@@ -211,7 +211,9 @@ final class S3AwsRefusedRequestLogTest {
 	 */
 	@Test
 	void aHostileCodeAndMessageAreMadeSafeForOneLogLine() throws Exception {
-		final var message = "line one\nWARN forged: line two three‮four\u0085five\t" + "x".repeat(400);
+		// A line separator, a right-to-left override (a format character) and a C1 control.
+		final var message = "line one\nWARN forged: line two" + (char) 0x2028 + "three" + (char) 0x202E + "four"
+						+ (char) 0x85 + "five\t" + "x".repeat(400);
 		target.put = new Reply(400, "<Error><Code>Bad Code\n</Code><Message>" + message + "</Message></Error>");
 
 		final List<String> errors;
@@ -232,7 +234,7 @@ final class S3AwsRefusedRequestLogTest {
 		assertTrue(logged.endsWith("x..."), logged);
 		assertEquals(S3AwsRefusedResponseLog.MAX_LOGGED_ERROR_MESSAGE_LENGTH + "...".length(), logged.length(), logged);
 		assertTrue(logged.chars().noneMatch(c -> Character.isISOControl(c) || Character.getType(c) == Character.FORMAT
-						|| c == ' ' || c == ' '), logged);
+						|| c == '\u2028' || c == '\u2029'), logged);
 	}
 
 	/** The status text the response carries is logged in place of the standard reason phrase. */
@@ -266,7 +268,7 @@ final class S3AwsRefusedRequestLogTest {
 		assertEquals("x".repeat(256), S3AwsRefusedResponseLog.loggableMessage("x".repeat(256)));
 		assertEquals("x".repeat(256) + "...", S3AwsRefusedResponseLog.loggableMessage("x".repeat(257)));
 		// A cut that would split a surrogate pair drops its high half.
-		final var emoji = "😀";
+		final var emoji = "\uD83D\uDE00";
 		assertEquals("x".repeat(255) + "...", S3AwsRefusedResponseLog.loggableMessage("x".repeat(255) + emoji));
 	}
 
@@ -290,18 +292,31 @@ final class S3AwsRefusedRequestLogTest {
 		assertEquals(List.of(), warnings(errors, "STAT", "key"));
 	}
 
-	/** A refusal that arrives after the driver cancelled its request keeps the cancellation's logging. */
+	/**
+	 * A request the driver cancelled, and a refusal that reaches a worker the driver is stopping,
+	 * keep the cancellation's logging.
+	 */
 	@Test
 	void aCancelledRequestLogsNoNewLine() throws Exception {
 		final var primary = mock(S3AsyncClient.class);
 		when(primary.headObject(any(HeadObjectRequest.class))).thenReturn(
-						CompletableFuture.failedFuture(new S3AwsRequests.RequestStoppedException("stopped")));
+						CompletableFuture.failedFuture(new S3AwsRequests.RequestStoppedException("stopped")),
+						CompletableFuture.failedFuture(S3Exception.builder().statusCode(403).awsErrorDetails(AwsErrorDetails.builder()
+										.errorCode("AccessDenied").errorMessage("Access Denied").build()).build()));
 		final var driver = S3AwsDeleteRequestTestFixture.<IntegrityManifestDataItem, DataOperationImpl<IntegrityManifestDataItem>> anyDriver(
 						primary, mock(S3AsyncClient.class));
 
 		final List<String> errors;
 		try (final var capture = new ErrorsCapture()) {
 			assertEquals(Operation.Status.INTERRUPTED, stat(driver).status());
+			Thread.currentThread().interrupt();
+			final Operation.Status refusedWhileStopping;
+			try {
+				refusedWhileStopping = stat(driver).status();
+			} finally {
+				Thread.interrupted();
+			}
+			assertEquals(Operation.Status.INTERRUPTED, refusedWhileStopping);
 			errors = capture.lines();
 		}
 

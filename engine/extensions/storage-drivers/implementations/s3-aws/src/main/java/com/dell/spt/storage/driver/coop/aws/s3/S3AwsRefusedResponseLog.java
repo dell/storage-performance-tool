@@ -186,7 +186,7 @@ final class S3AwsRefusedResponseLog {
 		final var text = new StringBuilder(Math.min(raw.length(), MAX_LOGGED_ERROR_MESSAGE_LENGTH) + CUT_MARK.length());
 		for (int i = 0; i < raw.length() && text.length() < MAX_LOGGED_ERROR_MESSAGE_LENGTH; i++) {
 			final char c = raw.charAt(i);
-			text.append(Character.isISOControl(c) || c == ' ' || c == ' '
+			text.append(Character.isISOControl(c) || c == '\u2028' || c == '\u2029'
 							|| Character.getType(c) == Character.FORMAT ? ' ' : c);
 		}
 		final boolean cut = text.length() < raw.length();
