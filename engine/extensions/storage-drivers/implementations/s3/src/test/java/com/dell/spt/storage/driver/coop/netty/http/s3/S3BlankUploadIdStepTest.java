@@ -104,9 +104,10 @@ final class S3BlankUploadIdStepTest {
 		final var counts = outcomes.get("CREATE-1");
 		assertEquals(0L, counts.get(0), outcomes::toString);
 		assertTrue(counts.get(1) > 0, outcomes::toString);
-		// an initiation in flight at the stop may be left unresolved, uncounted
+		// an initiation in flight at the stop may be left unresolved, uncounted, and one interrupted while it
+		// reconnects is counted failed without reaching the stub
 		final long initiations = count(isPhase("POST init"));
-		assertTrue(initiations == counts.get(1) || initiations == counts.get(1) + 1,
+		assertTrue(Math.abs(initiations - counts.get(1)) <= 1,
 						() -> initiations + " initiations: " + outcomes);
 		assertEquals(0, count(isPhase("PUT part")) + count(S3NicSetWorkloadTest::isAbort), () -> stub.requests().toString());
 		assertEquals(1, warnings.size(), warnings::toString);
