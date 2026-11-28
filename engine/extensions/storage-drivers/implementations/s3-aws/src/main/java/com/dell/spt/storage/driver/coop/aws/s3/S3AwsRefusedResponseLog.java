@@ -28,11 +28,14 @@ final class S3AwsRefusedResponseLog {
 
 	/**
 	 * Logs {@code failure} to {@code errLog} if it is a response from the target with a status that
-	 * is not 2xx; a 2xx error body and a failure without a status log nothing.
+	 * is not 2xx; a 2xx error body and a failure without a status log nothing. With {@code
+	 * statusOnly}, for a HEAD, whose answer has no body, only the status line is logged: the client
+	 * makes up an error code for a HEAD it was refused (such as {@code NoSuchKey} for a 404), which
+	 * the Netty driver, reading the empty body, does not log.
 	 *
 	 * @return whether it was logged
 	 */
-	static boolean log(final Logger errLog, final Object op, final Throwable failure) {
+	static boolean log(final Logger errLog, final Object op, final Throwable failure, final boolean statusOnly) {
 		if (!(failure instanceof AwsServiceException refusal)) {
 			return false;
 		}
@@ -42,7 +45,7 @@ final class S3AwsRefusedResponseLog {
 		}
 		errLog.warn("{}: {}", op, statusLine(refusal));
 		final AwsErrorDetails details = refusal.awsErrorDetails();
-		if (hasBody(details)) {
+		if (!statusOnly && hasBody(details)) {
 			errLog.warn(
 							"{}: S3 error code {}, message: {}",
 							op, loggableErrorCode(details.errorCode()), loggableMessage(details.errorMessage()));
@@ -148,9 +151,11 @@ final class S3AwsRefusedResponseLog {
 	/**
 	 * The code as it is logged: a plain S3 code name of at most {@link #MAX_LOGGED_ERROR_CODE_LENGTH}
 	 * letters, digits, dots, dashes and underscores; {@link #MISSING_ERROR_CODE} for no code; or else
-	 * {@link #UNREADABLE_ERROR_CODE}, so the target's text cannot forge log lines.
+	 * {@link #UNREADABLE_ERROR_CODE}, so the target's text cannot forge log lines. XML whitespace
+	 * around the code is dropped first, as the Netty driver drops it when it reads the code.
 	 */
-	static String loggableErrorCode(final String code) {
+	static String loggableErrorCode(final String raw) {
+		final String code = raw == null ? null : stripXmlWhitespace(raw);
 		if (code == null || code.isEmpty()) {
 			return MISSING_ERROR_CODE;
 		}
@@ -165,6 +170,23 @@ final class S3AwsRefusedResponseLog {
 			}
 		}
 		return code;
+	}
+
+	/** {@code text} without the XML whitespace (space, tab, carriage return, line feed) at either end. */
+	private static String stripXmlWhitespace(final String text) {
+		int start = 0;
+		int end = text.length();
+		while (start < end && isXmlWhitespace(text.charAt(start))) {
+			start++;
+		}
+		while (end > start && isXmlWhitespace(text.charAt(end - 1))) {
+			end--;
+		}
+		return text.substring(start, end);
+	}
+
+	private static boolean isXmlWhitespace(final char c) {
+		return c == ' ' || c == '\t' || c == '\r' || c == '\n';
 	}
 
 	/** The message as it is logged, by {@link #loggableText}, or {@link #MISSING_ERROR_CODE} when nothing is left. */

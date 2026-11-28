@@ -149,11 +149,11 @@ final class S3AwsRefusedRequestLogTest {
 	}
 
 	/**
-	 * A refused GET logs its status. The CRT client does not read a GET's error body, so there may be
-	 * no code to log.
+	 * A GET refused at the GET logs its status and its error code. (The transfer client sends a HEAD
+	 * first; a refusal of that HEAD has no body and logs its status only.)
 	 */
 	@Test
-	void aRefusedGetLogsItsStatus() throws Exception {
+	void aRefusedGetLogsItsStatusAndItsErrorCode() throws Exception {
 		target.get = new Reply(403, ACCESS_DENIED);
 
 		final List<String> errors;
@@ -165,8 +165,7 @@ final class S3AwsRefusedRequestLogTest {
 
 		assertEquals(Operation.Status.RESP_FAIL_AUTH, get.status(), target.requests::toString);
 		final var lines = warnings(errors, "READ", "refused-get");
-		assertEquals(STATUS_LINE, lines.get(0), lines::toString);
-		assertTrue(lines.equals(List.of(STATUS_LINE)) || lines.equals(List.of(STATUS_LINE, ERROR_CODE_LINE)), lines::toString);
+		assertEquals(List.of(STATUS_LINE, ERROR_CODE_LINE), lines);
 	}
 
 	/** A refusal without a body has no error code to log, as a Netty response with an empty body. */
@@ -258,6 +257,10 @@ final class S3AwsRefusedRequestLogTest {
 		assertEquals("(unreadable)", S3AwsRefusedResponseLog.loggableErrorCode("a".repeat(65)));
 		assertEquals("a".repeat(64), S3AwsRefusedResponseLog.loggableErrorCode("a".repeat(64)));
 		assertEquals("(unreadable)", S3AwsRefusedResponseLog.loggableErrorCode("Access Denied"));
+		// XML whitespace around a code is dropped, as the Netty driver drops it.
+		assertEquals("AccessDenied", S3AwsRefusedResponseLog.loggableErrorCode(" \n\tAccessDenied\r\n "));
+		assertEquals("(missing)", S3AwsRefusedResponseLog.loggableErrorCode(" \n "));
+		assertEquals("(unreadable)", S3AwsRefusedResponseLog.loggableErrorCode("\u00a0AccessDenied"));
 	}
 
 	@Test
@@ -323,13 +326,17 @@ final class S3AwsRefusedRequestLogTest {
 		assertEquals(List.of(), warnings(errors, "STAT", "key"));
 	}
 
-	/** A refused STAT through the same branch, from a mocked client, logs the pair too. */
+	/**
+	 * A refused STAT logs its status only, as the Netty driver does for a HEAD's empty body, though the
+	 * client gives the refusal an error code of its own (here, as for a HEAD answered 404,
+	 * {@code NoSuchKey}).
+	 */
 	@Test
-	void aRefusedStatLogsItsStatusAndItsErrorCode() throws Exception {
+	void aRefusedStatLogsOnlyItsStatus() throws Exception {
 		final var primary = mock(S3AsyncClient.class);
 		when(primary.headObject(any(HeadObjectRequest.class))).thenReturn(CompletableFuture.failedFuture(
-						S3Exception.builder().statusCode(403).awsErrorDetails(AwsErrorDetails.builder()
-										.errorCode("AccessDenied").errorMessage("Access Denied").build()).build()));
+						S3Exception.builder().statusCode(404).awsErrorDetails(AwsErrorDetails.builder()
+										.errorCode("NoSuchKey").errorMessage("The specified key does not exist.").build()).build()));
 		final var driver = S3AwsDeleteRequestTestFixture.<IntegrityManifestDataItem, DataOperationImpl<IntegrityManifestDataItem>> anyDriver(
 						primary, mock(S3AsyncClient.class));
 
@@ -340,8 +347,8 @@ final class S3AwsRefusedRequestLogTest {
 			errors = capture.lines();
 		}
 
-		assertEquals(Operation.Status.RESP_FAIL_AUTH, op.status());
-		assertEquals(List.of(STATUS_LINE, ERROR_CODE_LINE), warnings(errors, "STAT", "key"));
+		assertEquals(Operation.Status.RESP_FAIL_NOT_FOUND, op.status());
+		assertEquals(List.of("404 Not Found"), warnings(errors, "STAT", "key"));
 	}
 
 	/**
