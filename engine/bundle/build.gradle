@@ -139,6 +139,10 @@ def launcherRequiredJavaOptions = [
 	'-Dsun.rmi.transport.tcp.responseTimeout=10000',
 	'-Dsun.rmi.transport.tcp.handshakeTimeout=10000',
 ]
+// Options the image and launchers must not pass. On Java 25, -XX:-DoJVMTIVirtualThreadTransitions
+// lets a carrier stay pinned after a contended monitor, which deadlocks the engine's virtual-thread
+// carriers once its virtual threads outnumber them.
+def launcherRefusedJavaOptions = ['DoJVMTIVirtualThreadTransitions']
 
 def readImageJavaOptions = {
 	def entrypoint = imageEntrypoint.asFile
@@ -173,6 +177,11 @@ def readImageJavaOptions = {
 		if (defaults.count(required) != 1) {
 			throw new GradleException("${entrypoint}: DEFAULT_JAVA_OPTS must contain ${required} once")
 		}
+	}
+	def refused = (x86 + defaults).findAll { option -> launcherRefusedJavaOptions.any { option.contains(it) } }
+	if (refused) {
+		throw new GradleException("${entrypoint}: the default JVM options must not contain ${refused} " +
+			"(see launcherRefusedJavaOptions in engine/bundle/build.gradle)")
 	}
 	if (dockerfile.readLines('UTF-8').count { it ==~ /\s*ENV\s+GLIBC_TUNABLES\b.*/ } != 1) {
 		throw new GradleException("${dockerfile}: GLIBC_TUNABLES must be set on one ENV line")
@@ -226,8 +235,6 @@ task createRunScript {
 # - UseNUMA: NUMA-aware allocation for multi-socket servers
 # - Xshare:off: disable CDS to prevent SIGBUS when JDK/JAR resides on NFS
 # - UseAVX=2 (x86 JVMs only): avoid AVX-512 EVEX glibc code paths with known SIGBUS crashes
-# - DoJVMTIVirtualThreadTransitions: skip JVMTI mount/unmount notifications on every
-#   VirtualThread context switch; reduces per-op overhead when no debugging agent is attached
 # - sun.rmi.transport.tcp.responseTimeout: bounds how long the entry node's socket read
 #   waits for a reply to a distributed-coordination RMI call. Defaults to 0 (wait forever)
 #   in the JDK; without this, a transient network stall on the RMI connection hangs the
@@ -1853,7 +1860,7 @@ task dockerBuildImage(type: DockerBuildImage) {
     group = 'docker'
     description = 'Builds the Spt Docker image'
 
-    dependsOn assembleDist, copyScenarios
+    dependsOn assembleDist, copyScenarios, tasks.named('verifyLauncherJavaOptions')
 
     inputDir = projectDir
     images.add(dockerImageFullName)

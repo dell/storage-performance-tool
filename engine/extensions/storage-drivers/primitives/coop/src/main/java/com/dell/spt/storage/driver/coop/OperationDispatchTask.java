@@ -285,10 +285,18 @@ public final class OperationDispatchTask<I extends Item, O extends Operation<I>>
 							Level.TRACE, e,
 							"{}: failed to submit some load operations due to the illegal storage driver state ({})",
 							storageDriver.toString(), storageDriver.state());
+		} catch (final Error e) {
+			storageDriver.dispatchTaskFailed(e);
+			throw e;
 		} finally {
 			tempInOps.clear();
 			publishBacklog();
 		}
+	}
+
+	@Override
+	protected final void handleError(final Exception e) {
+		storageDriver.dispatchTaskFailed(e);
 	}
 
 	private void drainIncomingOperations(final int maxCount) {
@@ -321,8 +329,10 @@ public final class OperationDispatchTask<I extends Item, O extends Operation<I>>
 							|| state == OperationLifecycleState.GENERATOR_BUFFERED) {
 				// Existing extensions may still write the protected child queue directly.
 				// Claim their compatibility ownership before the task-local buffer is the
-				// only place retaining the identity.
-				if (!tracker.driverQueued(op)) {
+				// only place retaining the identity. Such an entry is one the driver created:
+				// every operation a load generator dispatches enters the driver through its
+				// input queue, and every in-tree child enters this queue already claimed.
+				if (!tracker.driverCreatedQueued(op)) {
 					tracker.unattempted(op);
 					buff.remove(i);
 				}
@@ -448,5 +458,6 @@ public final class OperationDispatchTask<I extends Item, O extends Operation<I>>
 		while (!deferredMpuQueue.isEmpty()) {
 			deferredMpuQueue.poll();
 		}
+		publishBacklog();
 	}
 }

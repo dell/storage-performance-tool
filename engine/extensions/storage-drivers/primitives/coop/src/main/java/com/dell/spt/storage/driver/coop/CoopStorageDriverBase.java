@@ -8,6 +8,7 @@ import static com.github.akurilov.commons.lang.Exceptions.throwUnchecked;
 import com.dell.spt.base.concurrent.ServiceTaskExecutor;
 import com.dell.spt.base.data.DataInput;
 import com.dell.spt.base.config.IllegalConfigurationException;
+import com.dell.spt.base.integrity.IntegrityTerminalException;
 import com.dell.spt.base.item.DataItem;
 import com.dell.spt.base.item.Item;
 import com.dell.spt.base.item.op.OpType;
@@ -15,8 +16,11 @@ import com.dell.spt.base.item.op.Operation;
 import com.dell.spt.base.item.op.composite.CompositeOperation;
 import com.dell.spt.base.item.op.data.DataOperationImpl;
 import com.dell.spt.base.item.op.partial.PartialOperation;
+import com.dell.spt.base.item.op.partial.data.PartialDataOperationFailureMark;
+import com.dell.spt.base.item.op.partial.data.PartialDataOperationImpl;
 import com.dell.spt.base.load.lifecycle.OperationLifecycleState;
 import com.dell.spt.base.load.lifecycle.OperationLifecycleTracker;
+import com.dell.spt.base.logging.LogUtil;
 import com.dell.spt.base.logging.Loggers;
 import com.dell.spt.base.storage.driver.CompositeResults;
 import com.dell.spt.base.storage.driver.StorageDriver;
@@ -40,6 +44,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.LongAdder;
 import java.util.concurrent.locks.ReentrantLock;
 import org.apache.logging.log4j.CloseableThreadContext;
+import org.apache.logging.log4j.Level;
 
 public abstract class CoopStorageDriverBase<I extends Item, O extends Operation<I>>
 				extends StorageDriverBase<I, O> implements StorageDriver<I, O> {
@@ -172,24 +177,31 @@ public abstract class CoopStorageDriverBase<I extends Item, O extends Operation<
 			throwUnchecked(new EOFException());
 		}
 		var i = from;
-		while (i < to && isStarted()) {
-			if (inOpQueue.remainingCapacity() == 0) {
-				break;
-			}
-			final O nextOp = ops.get(i);
-			if (!prepare(nextOp)) {
-				break;
-			}
-			admissionLock.lock();
-			try {
-				if (admissionOpen && offerIncomingOperation(nextOp)) {
-					i++;
-				} else {
+		try {
+			while (i < to && isStarted()) {
+				if (inOpQueue.remainingCapacity() == 0) {
 					break;
 				}
-			} finally {
-				admissionLock.unlock();
+				final O nextOp = ops.get(i);
+				if (!prepare(nextOp)) {
+					break;
+				}
+				admissionLock.lock();
+				try {
+					if (admissionOpen && offerIncomingOperation(nextOp)) {
+						i++;
+					} else {
+						break;
+					}
+				} finally {
+					admissionLock.unlock();
+				}
 			}
+		} catch (final Throwable t) {
+			if (i == from) {
+				throw t;
+			}
+			return keepAcceptedPrefix(i - from, t);
 		}
 		final var n = i - from;
 		scheduledOpCount.add(n);
@@ -199,32 +211,88 @@ public abstract class CoopStorageDriverBase<I extends Item, O extends Operation<
 		return n;
 	}
 
+	/**
+	 * A failure preparing a later operation of a batch must not hide the operations this call has
+	 * already queued: the caller would offer them again. The call reports the accepted prefix; the
+	 * failing operation is first in the caller's next call, which then reports the failure itself.
+	 * An {@link Error} or a terminal failure is thrown once the prefix is counted and dispatched: it
+	 * ends the step.
+	 */
+	private int keepAcceptedPrefix(final int accepted, final Throwable t) {
+		scheduledOpCount.add(accepted);
+		signalDispatch();
+		if (t instanceof Error error) {
+			throw error;
+		}
+		final var terminal = IntegrityTerminalException.find(t);
+		if (terminal != null) {
+			throw terminal;
+		}
+		if (t instanceof InterruptedException) {
+			Thread.currentThread().interrupt();
+			return accepted;
+		}
+		LogUtil.trace(Loggers.ERR, Level.WARN, t,
+						"{}: an operation failed to prepare after part of its batch was queued; it is offered again",
+						stepId);
+		return accepted;
+	}
+
 	@Override
 	public final int put(final List<O> ops) {
 		if (!isStarted() || !admissionOpen) {
 			throwUnchecked(new EOFException());
 		}
 		var n = 0;
-		for (final var nextOp : ops) {
-			if (!isStarted() || inOpQueue.remainingCapacity() == 0 || !prepare(nextOp)) {
-				break;
-			}
-			admissionLock.lock();
-			try {
-				if (admissionOpen && offerIncomingOperation(nextOp)) {
-					n++;
-				} else {
+		try {
+			for (final var nextOp : ops) {
+				if (!isStarted() || inOpQueue.remainingCapacity() == 0 || !prepare(nextOp)) {
 					break;
 				}
-			} finally {
-				admissionLock.unlock();
+				admissionLock.lock();
+				try {
+					if (admissionOpen && offerIncomingOperation(nextOp)) {
+						n++;
+					} else {
+						break;
+					}
+				} finally {
+					admissionLock.unlock();
+				}
 			}
+		} catch (final Throwable t) {
+			if (n == 0) {
+				throw t;
+			}
+			return keepAcceptedPrefix(n, t);
 		}
 		scheduledOpCount.add(n);
 		if (n > 0) {
 			signalDispatch();
 		}
 		return n;
+	}
+
+	/**
+	 * Records the failure that ended {@link OperationDispatchTask} as the step's terminal failure
+	 * while admission is open. A failure while admission closes, such as a transport refusing work
+	 * as it shuts down, does not fail a step that ends normally. Runs on the dispatch thread, so it
+	 * must not close admission or stop the driver: that waits for this thread to stop.
+	 */
+	void dispatchTaskFailed(final Throwable t) {
+		if (!admissionOpen || !isStarted()) {
+			Loggers.MSG.debug("{}: dispatch task ended on {} while admission closes", stepId, t.toString());
+			return;
+		}
+		final var found = IntegrityTerminalException.find(t);
+		recordTerminalFailure(found != null
+						? found
+						: new IntegrityTerminalException(
+										IntegrityTerminalException.Category.EXECUTION,
+										stepId,
+										"Storage driver dispatch stopped on an unexpected " + t.getClass().getName(),
+										t));
+		LogUtil.trace(Loggers.ERR, Level.ERROR, t, "{}: dispatch stopped on an unexpected failure", stepId);
 	}
 
 	private boolean offerIncomingOperation(final O op) {
@@ -387,7 +455,8 @@ public abstract class CoopStorageDriverBase<I extends Item, O extends Operation<
 
 	/**
 	 * A cooperative driver enqueues a successful, unfinished composite's parts in
-	 * {@link #handleCompleted}, and then the composite once more to finalize it.
+	 * {@link #handleCompleted}, and then finalizes the composite: it enqueues it once more, or for a
+	 * read may end it at its last range, see {@link #finishCompositeRead}.
 	 */
 	@Override
 	public final CompositeResults compositeResults() {
@@ -727,7 +796,7 @@ public abstract class CoopStorageDriverBase<I extends Item, O extends Operation<
 	private boolean enqueueChildOp(final O childOp, final O permitOwner, final String failureContext) {
 		if (admissionLock == null) {
 			if (!claimCompositeParentOwnership(childOp, permitOwner)
-							|| !claimChildQueueOwnership(childOp)) {
+							|| !claimChildQueueOwnership(childOp, permitOwner)) {
 				return false;
 			}
 			return tryEnqueueChildOp(childOp)
@@ -739,13 +808,13 @@ public abstract class CoopStorageDriverBase<I extends Item, O extends Operation<
 				return false;
 			}
 			if (!admissionOpen) {
-				claimChildQueueOwnership(childOp);
+				claimChildQueueOwnership(childOp, permitOwner);
 				operationLifecycle().unattempted(childOp);
 				settleRefusedCompositeParent(childOp, permitOwner);
 				safeReleaseMpuObjectPermit(permitOwner);
 				return false;
 			}
-			if (!claimChildQueueOwnership(childOp)) {
+			if (!claimChildQueueOwnership(childOp, permitOwner)) {
 				return false;
 			}
 			if (tryEnqueueChildOp(childOp)) {
@@ -788,7 +857,7 @@ public abstract class CoopStorageDriverBase<I extends Item, O extends Operation<
 				}
 				if (!admissionOpen) {
 					for (final O childOp : childOps) {
-						claimChildQueueOwnership(childOp);
+						claimChildQueueOwnership(childOp, permitOwner);
 						operationLifecycle().unattempted(childOp);
 					}
 					settleRefusedCompositeParent(childOps.get(0), permitOwner);
@@ -838,7 +907,7 @@ public abstract class CoopStorageDriverBase<I extends Item, O extends Operation<
 		final var claimed = new ArrayList<O>(childOps.size());
 		var allClaimed = true;
 		for (final O childOp : childOps) {
-			if (claimChildQueueOwnership(childOp)) {
+			if (claimChildQueueOwnership(childOp, permitOwner)) {
 				claimed.add(childOp);
 			} else {
 				allClaimed = false;
@@ -908,13 +977,25 @@ public abstract class CoopStorageDriverBase<I extends Item, O extends Operation<
 		return true;
 	}
 
-	private boolean claimChildQueueOwnership(final O childOp) {
+	private boolean claimChildQueueOwnership(final O childOp, final O permitOwner) {
 		final var lifecycle = operationLifecycle();
 		return !lifecycle.isEnabled()
 						|| lifecycle.stateOf(childOp) == OperationLifecycleState.DRIVER_QUEUED
 						|| (childOp instanceof CompositeOperation
 										&& lifecycle.stateOf(childOp) == OperationLifecycleState.DISPATCHED)
-						|| lifecycle.driverQueued(childOp);
+						|| queueChild(lifecycle, childOp, permitOwner);
+	}
+
+	/**
+	 * Takes queue custody of {@code childOp}. A composite's own finalization or abort is the
+	 * operation its load generator dispatched; any other child, a part or an extension's ordinary
+	 * child, the driver created, and the tracker records it so (see
+	 * {@link OperationLifecycleTracker#driverCreatedQueued}).
+	 */
+	private boolean queueChild(final OperationLifecycleTracker<O> lifecycle, final O childOp, final O permitOwner) {
+		return compositeParent(childOp, permitOwner) == childOp
+						? lifecycle.driverQueued(childOp)
+						: lifecycle.driverCreatedQueued(childOp);
 	}
 
 	@SuppressWarnings("unchecked")
@@ -1064,7 +1145,7 @@ public abstract class CoopStorageDriverBase<I extends Item, O extends Operation<
 		if (admissionLock == null) {
 			try {
 				if (childOpQueue.offer(childOp, childOpEnqueueTimeoutMillis(), TimeUnit.MILLISECONDS)) {
-					operationLifecycle().driverQueued(childOp);
+					queueChild(operationLifecycle(), childOp, permitOwner);
 					signalDispatch();
 					return ChildEnqueue.QUEUED;
 				}
@@ -1188,12 +1269,16 @@ public abstract class CoopStorageDriverBase<I extends Item, O extends Operation<
 	 * Under the composite's monitor: {@code childOp}, a range of the composite READ that is not sent,
 	 * ends as a failure out of retries, so {@link #shouldEnqueueFinalization} lets the read finish
 	 * without it. {@link PartialOperation} implementations that do not count retries never run out
-	 * of them, as in {@link #handleCompleted}; the only implementation counts them.
+	 * of them, as in {@link #handleCompleted}; the engine's own, {@link PartialDataOperationImpl},
+	 * counts them and is also marked as having recorded its failure.
 	 */
 	private static void settleRangeAsExhausted(final CompositeOperation<?> compositeOp, final Operation<?> childOp) {
 		if (childOp instanceof PartialOperation<?> range && range.parent() == compositeOp) {
 			for (var retries = range.retryCount(); retries < MAX_PART_RETRIES; retries++) {
 				range.incrementRetryCount();
+			}
+			if (range instanceof PartialDataOperationImpl<?> part) {
+				PartialDataOperationFailureMark.markFailureRecorded(part);
 			}
 			// The range never reaches finishResponse(), which settles a sent range.
 			compositeOp.markSubTaskCompleted();
@@ -1327,6 +1412,11 @@ public abstract class CoopStorageDriverBase<I extends Item, O extends Operation<
 						if (rangeRead || parentOp.get("mpuFailure") == null) {
 							parentOp.put("mpuFailure", op.status().name());
 						}
+						// Only now may the parent end: a sibling's completion that finds this part
+						// settled but unmarked waits for this one, which records the final status.
+						if (subOp instanceof PartialDataOperationImpl<?> part) {
+							PartialDataOperationFailureMark.markFailureRecorded(part);
+						}
 						if (rangeRead) {
 							// Range reads are stateless, so there is nothing to abort: the other
 							// ranges finish, and finalization reports this failure.
@@ -1348,17 +1438,37 @@ public abstract class CoopStorageDriverBase<I extends Item, O extends Operation<
 				// completing the multipart upload. The finalization gate prevents
 				// concurrent part completions from enqueueing the same parent twice.
 				// See timesUploadFinalization(). A composite READ's finalization sends no request, and
-				// its duration runs from its initial pass, so its timing is kept.
+				// its duration runs from its initial pass, so its timing is kept. A driver may end
+				// such a read here, see finishCompositeRead(); otherwise it is queued like the rest.
 				if (OpType.CREATE.equals(parentOp.type()) && timesUploadFinalization()) {
 					parentOp.resetTiming();
 				}
-				enqueueChildOp((O) parentOp, op, "completion operation");
+				if (!OpType.READ.equals(parentOp.type()) || !finishCompositeRead((O) parentOp)) {
+					enqueueChildOp((O) parentOp, op, "completion operation");
+				}
 			}
 		}
 		if (wakeDispatcher) {
 			signalDispatch();
 		}
 		return true;
+	}
+
+	/**
+	 * Ends {@code compositeRead}, whose ranges have all ended, on the thread that completed the last
+	 * of them, if this driver's finalization of a read sends no request. Queued, that finalization
+	 * would wait behind the work already queued ahead of it, so the read would be counted late, and
+	 * a stop would refuse it and leave the read unresolved with all its bytes transferred.
+	 *
+	 * <p>The read already owns its dispatched attempt, so an implementation neither takes a permit
+	 * nor crosses {@link #beginDispatch}, which refuses once admission closes. It sets the read's
+	 * status from the failure its ranges recorded, if any, and completes it. It is called at most
+	 * once per attempt, holding neither the read's monitor nor the admission lock.
+	 *
+	 * @return whether the read was ended; by default {@code false}, and the finalization is queued
+	 */
+	protected boolean finishCompositeRead(final O compositeRead) {
+		return false;
 	}
 
 	/**
@@ -1392,16 +1502,26 @@ public abstract class CoopStorageDriverBase<I extends Item, O extends Operation<
 			return false;
 		}
 		// A part settles before its completion takes the parent's lock, so a count of zero can include a
-		// failed part that is about to retry. Once a part has recorded a failure, the only failed parts
-		// that can end the operation are those out of retries.
-		final boolean failed = parentOp.get("mpuFailure") != null;
+		// failed part whose completion has not run yet: one about to retry, or one out of retries whose
+		// failure is not recorded yet. Only a failed part whose completion recorded its failure lets the
+		// operation end, so the operation ends with the failure recorded last, which then stays. Another
+		// PartialOperation type, an extension's own, is judged as through 5.17.0: once a part has
+		// recorded a failure, a failed part out of retries lets the operation end.
 		for (final var rawSubOp : parentOp.subOperations()) {
 			final var subOp = (PartialOperation) rawSubOp;
-			if (subOp.status() != Operation.Status.SUCC && !(failed && subOp.retryCount() >= MAX_PART_RETRIES)) {
+			if (subOp.status() != Operation.Status.SUCC && !failureSettled(parentOp, subOp)) {
 				return false;
 			}
 		}
 		return markFinalizationEnqueued(parentOp);
+	}
+
+	/** Under {@code parentOp}'s monitor: whether {@code subOp}, a failed part, no longer holds it. */
+	private static boolean failureSettled(final CompositeOperation<?> parentOp, final PartialOperation<?> subOp) {
+		if (subOp instanceof PartialDataOperationImpl<?> part) {
+			return PartialDataOperationFailureMark.failureRecorded(part);
+		}
+		return parentOp.get("mpuFailure") != null && subOp.retryCount() >= MAX_PART_RETRIES;
 	}
 
 	private static boolean markFinalizationEnqueued(final CompositeOperation parentOp) {
