@@ -590,6 +590,11 @@ public class S3AwsStorageDriver<I extends Item, O extends Operation<I>> extends 
 				logUnusableReply(op, originalStatus, failure, missingUploadIdReported);
 				LOG.debug("{} {} stack trace", op.type(), op.item().name(), e);
 			} else {
+				if (!(op instanceof ListOperation)) {
+					// A refusal's status and S3 error code go to errors.log, as on the s3 driver. A HEAD's
+					// answer has no body, so a STAT logs its status only.
+					S3AwsRefusedResponseLog.log(ERR_LOG, op, failure, op.type() == OpType.STAT);
+				}
 				LOG.error(
 								"{} {} requested version {} failed: {}: {}",
 								op.type(), op.item().name(), op.requestedVersionId(),
