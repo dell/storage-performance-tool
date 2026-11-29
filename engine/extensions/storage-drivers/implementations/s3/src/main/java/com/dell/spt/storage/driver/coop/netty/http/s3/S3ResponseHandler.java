@@ -306,7 +306,7 @@ public final class S3ResponseHandler<I extends Item, O extends Operation<I>>
 			// On error responses the server omits the ETag header; skip recording in that case
 			// (the part will be retried, and the contextData map rejects null values).
 			final String eTag = respHeaders.get(HttpHeaderNames.ETAG);
-			if (eTag != null) {
+			if (eTag != null && !eTag.isBlank()) {
 				final PartialDataOperation subTask = (PartialDataOperation) op;
 				final CompositeDataOperation mpuTask = subTask.parent();
 				final int partNum = subTask.partNumber() + 1;
@@ -318,6 +318,10 @@ public final class S3ResponseHandler<I extends Item, O extends Operation<I>>
 						mpuTask.put(S3Api.KEY_PART_CHECKSUM_PREFIX + partNum, checksumVal);
 					}
 				}
+			} else if (!responseFailed && Operation.Status.SUCC.equals(op.status())
+							&& (s3Driver == null || !s3Driver.defersPartETagCheck(channel, op, eTag != null))) {
+				// A 2xx part reply without an ETag cannot be named in the completion, so the part fails.
+				failPartWithoutETag(s3Driver, op, eTag != null);
 			}
 		}
 		final String versionId = respHeaders.get("x-amz-version-id");
@@ -610,10 +614,12 @@ public final class S3ResponseHandler<I extends Item, O extends Operation<I>>
 			} else {
 				finishOrdinaryListResponse(channel, (ListOperation<?>) op);
 			}
-		} else {
-			final Attribute<ByteBuf> contentAttr = channel.attr(MULTIPART_RESPONSE_ATTR_KEY);
-			final ByteBuf content = contentAttr.get();
-			if (content != null && content.readableBytes() > 0 && op instanceof CompositeDataOperation mpuOp) {
+		} else if (op instanceof CompositeDataOperation mpuOp) {
+			// a multipart response's body is only ever kept in its own buffer
+			final ByteBuf content = channel.hasAttr(MULTIPART_RESPONSE_ATTR_KEY)
+							? channel.attr(MULTIPART_RESPONSE_ATTR_KEY).get()
+							: null;
+			if (content != null && content.readableBytes() > 0) {
 				if (responseFailed) {
 					logFailedResponse(op, content);
 				}
@@ -621,10 +627,10 @@ public final class S3ResponseHandler<I extends Item, O extends Operation<I>>
 					// this is an MPU init response
 					final String contentStr = content.toString(UTF_8);
 					final Matcher m = PATTERN_UPLOAD_ID.matcher(contentStr);
-					if (m.find()) {
-						channel.attr(S3Api.KEY_ATTR_UPLOAD_ID).set(m.group(1));
-					} else if (!responseFailed && mpuOp.get(S3Api.KEY_MPU_ABORT) == null && OpType.CREATE.equals(op.type())) {
-						// a refusal has logged its status and code lines, and an abort or a ranged update is not an initiation
+					final String uploadId = m.find() ? m.group(1) : null;
+					if (uploadId != null && !uploadId.isBlank()) {
+						channel.attr(S3Api.KEY_ATTR_UPLOAD_ID).set(uploadId);
+					} else if (isSucceededInitiation(mpuOp)) {
 						logUploadIdNotFound(op, content);
 					}
 				} else {
@@ -635,13 +641,25 @@ public final class S3ResponseHandler<I extends Item, O extends Operation<I>>
 					}
 				}
 				content.clear();
-			} else if (responseFailed) {
-				finishFailedResponse(channel, op);
-			} else if (copyResponse) {
-				finishCopyResponse(channel, op);
+			} else if (!mpuOp.allSubOperationsDone() && isSucceededInitiation(mpuOp)) {
+				logUploadIdNotFound(op, null);
 			}
+		} else if (responseFailed) {
+			finishFailedResponse(channel, op);
+		} else if (copyResponse) {
+			finishCopyResponse(channel, op);
 		}
 		super.handleResponseContentFinish(channel, op);
+	}
+
+	/**
+	 * Whether the response of {@code mpuOp}, whose parts are not done, answered its initiation with
+	 * success. A refusal has logged its status and code lines, and an abort or a ranged update is not
+	 * an initiation.
+	 */
+	private boolean isSucceededInitiation(final CompositeDataOperation<?> mpuOp) {
+		return !responseFailed && mpuOp.get(S3Api.KEY_MPU_ABORT) == null && OpType.CREATE.equals(mpuOp.type())
+						&& Operation.Status.SUCC.equals(mpuOp.status());
 	}
 
 	/**
@@ -668,22 +686,52 @@ public final class S3ResponseHandler<I extends Item, O extends Operation<I>>
 	}
 
 	/**
-	 * Logs a 2xx initiation response without an upload ID: the first one of the driver's step at WARN,
-	 * as one line with the operation and an excerpt of the body's first {@link
-	 * #FAILED_RESPONSE_SCAN_BYTES} bytes after any leading XML whitespace, made safe by {@link #loggableText}; later ones at DEBUG with
-	 * the operation only. Each such operation already fails, so the step's counts name them all.
+	 * Logs a 2xx initiation response without an upload ID, or with a blank one: the first one of the
+	 * driver's step at WARN, as one line with the operation and an excerpt of the body's first {@link
+	 * #FAILED_RESPONSE_SCAN_BYTES} bytes after any leading XML whitespace, made safe by {@link #loggableText}, or {@value
+	 * #MISSING_ERROR_CODE} for a {@code null} or empty body; later ones at DEBUG with the operation only.
+	 * Each such operation already fails, so the step's counts name them all.
 	 */
 	private void logUploadIdNotFound(final Operation<?> op, final ByteBuf content) {
 		if (s3Driver == null || s3Driver.claimUploadIdNotFoundWarning()) {
-			final int start = skipXmlWhitespace(content, content.readerIndex(), content.writerIndex());
-			final int end = Math.min(content.writerIndex(), start + FAILED_RESPONSE_SCAN_BYTES);
-			final String excerpt = loggableText(content.toString(start, end - start, UTF_8), end == content.writerIndex());
+			final String excerpt;
+			if (content == null) {
+				excerpt = "";
+			} else {
+				final int start = skipXmlWhitespace(content, content.readerIndex(), content.writerIndex());
+				final int end = Math.min(content.writerIndex(), start + FAILED_RESPONSE_SCAN_BYTES);
+				excerpt = loggableText(content.toString(start, end - start, UTF_8), end == content.writerIndex());
+			}
 			Loggers.ERR.warn(
 							"{}: Upload id not found in the multipart initiation response, which starts: {} (logged once per step)",
 							op.toString(),
 							excerpt.isEmpty() ? MISSING_ERROR_CODE : excerpt);
 		} else {
 			Loggers.ERR.debug("{}: Upload id not found in the multipart initiation response", op.toString());
+		}
+	}
+
+	/**
+	 * Fails a part attempt answered 2xx with an {@code ETag} header that is missing, empty or blank as
+	 * {@code RESP_FAIL_NOT_FOUND}, and logs it: the first one of the driver's step at WARN, with the
+	 * part's S3 part number and whether the header was missing or empty (the decoder trims a blank
+	 * value to empty); later ones at DEBUG. Without a driver each is logged at WARN. The upload fails
+	 * with the part once the part runs out of retries.
+	 */
+	static void failPartWithoutETag(
+					final S3StorageDriver<?, ?> driver, final Operation<?> op, final boolean headerPresent) {
+		op.status(Operation.Status.RESP_FAIL_NOT_FOUND);
+		final int partNumber = ((PartialDataOperation<?>) op).partNumber() + 1;
+		if (driver == null || driver.claimPartETagNotFoundWarning()) {
+			Loggers.ERR.warn(
+							"{}: ETag not found in the multipart part upload response (part number {}, ETag header: {}) (logged once per step)",
+							op.toString(),
+							partNumber,
+							headerPresent ? "(empty)" : MISSING_ERROR_CODE);
+		} else {
+			Loggers.ERR.debug(
+							"{}: ETag not found in the multipart part upload response (part number {})",
+							op.toString(), partNumber);
 		}
 	}
 

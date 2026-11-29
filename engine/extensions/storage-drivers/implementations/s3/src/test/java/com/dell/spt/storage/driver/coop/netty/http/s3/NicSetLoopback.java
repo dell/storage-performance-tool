@@ -64,9 +64,11 @@ import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.BooleanSupplier;
+import java.util.function.Function;
 import java.util.function.IntPredicate;
 import java.util.function.Predicate;
 import java.util.function.ToLongFunction;
+import java.util.function.UnaryOperator;
 import java.util.regex.Pattern;
 import java.util.stream.IntStream;
 
@@ -162,12 +164,23 @@ final class NicSetLoopback implements AutoCloseable {
 	/** How long the stub waits before it answers each object request, chosen by the request itself; none by default. */
 	volatile ToLongFunction<Request> answerDelayMillis = request -> 0;
 	/**
+	 * The upload ID each 200 initiation reply carries, given the one the stub opened; {@code null}
+	 * answers with no body at all. The opened one by default.
+	 */
+	volatile UnaryOperator<String> initiationUploadId = uploadId -> uploadId;
+	/**
 	 * Which copies (a PUT with {@code x-amz-copy-source}) the stub answers 200 with {@link
 	 * #copyErrorBody}, as S3 may answer a copy that fails after its status line; such a copy writes
 	 * nothing. Every other copy copies its source and is answered with a {@code <CopyObjectResult>}.
 	 */
 	volatile Predicate<Request> failCopyWithErrorBody = request -> false;
 	volatile String copyErrorBody = "<Error><Code>InternalError</Code></Error>";
+	/** The {@code ETag} header of the 200 reply to each part, chosen by the part's request; {@code null} sends none. */
+	volatile Function<Request, String> partETag = request -> "\"etag-" + requests.size() + "\"";
+	/** The body of the 200 reply to each part, as a proxy may send one; none by default. */
+	volatile String partReplyBody;
+	/** The body of each multipart completion request the stub completed, in order. */
+	final List<String> completionBodies = new CopyOnWriteArrayList<>();
 
 	/** The storage configuration of a driver with these endpoints and NICs. */
 	static Config storage(final List<String> endpoints, final List<String> interfaces, final int concurrency) {
@@ -614,6 +627,17 @@ final class NicSetLoopback implements AutoCloseable {
 					return;
 				}
 				parts.put(Integer.parseInt(param(query, "partNumber")), body);
+				final var eTag = partETag.apply(request);
+				if (eTag != null) {
+					exchange.getResponseHeaders().set("ETag", eTag);
+				}
+				final var reply = partReplyBody;
+				if (reply == null) {
+					exchange.sendResponseHeaders(200, -1);
+				} else {
+					respond(exchange, 200, reply);
+				}
+				return;
 			} else if (exchange.getRequestHeaders().containsKey("x-amz-copy-source")) {
 				if (failCopyWithErrorBody.test(request)) {
 					respondInTwoChunks(exchange, copyErrorBody);
@@ -640,8 +664,13 @@ final class NicSetLoopback implements AutoCloseable {
 				final var uploadId = "upload-" + uploadIds.incrementAndGet();
 				uploads.put(uploadId, new ConcurrentSkipListMap<>());
 				peakOpenUploads.accumulateAndGet(uploads.size(), Math::max);
+				final var sentId = initiationUploadId.apply(uploadId);
+				if (sentId == null) {
+					exchange.sendResponseHeaders(200, -1);
+					return;
+				}
 				respond(exchange, 200, "<InitiateMultipartUploadResult><Bucket>bucket</Bucket><Key>k</Key><UploadId>"
-								+ uploadId + "</UploadId></InitiateMultipartUploadResult>");
+								+ sentId + "</UploadId></InitiateMultipartUploadResult>");
 			} else if (uploads.containsKey(param(query, "uploadId")) && failCompletionWithErrorBody.test(request)) {
 				respondInTwoChunks(exchange, completionErrorBody);
 			} else {
@@ -650,6 +679,7 @@ final class NicSetLoopback implements AutoCloseable {
 					exchange.sendResponseHeaders(404, -1);
 					return;
 				}
+				completionBodies.add(new String(body, StandardCharsets.UTF_8));
 				final var whole = new ByteArrayOutputStream();
 				parts.values().forEach(whole::writeBytes);
 				objects.put(path, whole.toByteArray());
