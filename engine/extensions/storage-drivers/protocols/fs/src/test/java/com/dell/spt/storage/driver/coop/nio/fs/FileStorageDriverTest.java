@@ -7,6 +7,7 @@ import com.dell.spt.base.item.DataItemFactoryImpl;
 import com.dell.spt.base.item.ItemFactory;
 import com.dell.spt.base.item.op.OpType;
 import com.dell.spt.base.item.op.Operation;
+import com.dell.spt.base.item.op.OperationRetryPolicy;
 import com.dell.spt.base.item.op.data.DataOperationImpl;
 import com.dell.spt.base.load.lifecycle.OperationLifecycleState;
 import com.dell.spt.base.logging.Loggers;
@@ -29,15 +30,19 @@ import java.nio.ByteBuffer;
 import java.nio.file.FileSystemException;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.attribute.PosixFilePermissions;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.BooleanSupplier;
 import java.util.function.ToLongFunction;
 
 import static org.junit.jupiter.api.Assertions.*;
+import static org.junit.jupiter.api.Assumptions.assumeFalse;
 import static org.junit.jupiter.api.Assumptions.assumeTrue;
 
 public class FileStorageDriverTest {
@@ -450,6 +455,30 @@ public class FileStorageDriverTest {
 		}
 	}
 
+	// An empty source path is no source: the CREATE writes generated data instead of copying.
+	@Test
+	public void createWithAnEmptySrcPathWritesGeneratedData() throws Exception {
+		try (var drv = newDriver(false)) {
+			final String name = "create-empty-src-path.bin";
+			final long size = 4096;
+			final Path dstDir = tempDir.resolve("empty-src-dst");
+
+			CollectingOpOutput<DataItemImpl> out = new CollectingOpOutput<>();
+			drv.operationResultOutput(out);
+			drv.start();
+
+			var op = newOp(OpType.CREATE, name, size, "", dstDir.toString());
+			assertTrue(drv.put(op));
+
+			Operation<DataItemImpl> res = out.await(5000);
+			assertNotNull(res);
+			assertEquals(Operation.Status.SUCC, res.status());
+			assertEquals(size, Files.size(dstDir.resolve(name)));
+
+			drv.stop();
+		}
+	}
+
 	@Test
 	public void createFromSrcCopiesContent() throws Exception {
 		final byte[] data = new byte[4096];
@@ -550,6 +579,417 @@ public class FileStorageDriverTest {
 		final Path srcAbs = srcDir.toAbsolutePath();
 		assertArrayEquals(dataA, Files.readAllBytes(underOutputPath(dstDir, srcAbs.resolve("a").toString())));
 		assertArrayEquals(dataB, Files.readAllBytes(underOutputPath(dstDir, srcAbs.resolve("b").toString())));
+	}
+
+	/** Runs one copy to its end and returns the completed operation. */
+	private Operation<DataItemImpl> copyOnce(final String name, final long size, final String srcPath,
+					final String dstPath) throws Exception {
+		try (var drv = newDriver(false)) {
+			CollectingOpOutput<DataItemImpl> out = new CollectingOpOutput<>();
+			drv.operationResultOutput(out);
+			drv.start();
+			assertTrue(drv.put(newOp(OpType.CREATE, name, size, srcPath, dstPath)));
+			Operation<DataItemImpl> res = out.await(5000);
+			assertNotNull(res, "no completed copy of " + name);
+			drv.stop();
+			return res;
+		}
+	}
+
+	private void assertCopyFailsAsOwnSource(final Path source, final String name, final String srcPath,
+					final String dstPath) throws Exception {
+		final byte[] data = sourceBytes(3000, 5);
+		Files.createDirectories(source.getParent());
+		Files.write(source, data);
+		final Operation<DataItemImpl> res = copyOnce(name, data.length, srcPath, dstPath);
+		assertEquals(Operation.Status.RESP_FAIL_CLIENT, res.status(), srcPath + " to " + dstPath);
+		assertFalse(OperationRetryPolicy.isRetryableStatus(res.status()), "load.op.retry must attempt it once");
+		assertArrayEquals(data, Files.readAllBytes(source), "the source must stay as it was");
+	}
+
+	@Test
+	public void aCopyOfAListedItemOntoItselfFailsAndKeepsTheSource() throws Exception {
+		final Path srcDir = tempDir.resolve("src");
+		final Path source = srcDir.resolve("f0");
+		// equal paths, then an output path above the input path
+		assertCopyFailsAsOwnSource(source, source.toString(), srcDir.toString(), srcDir.toString());
+		assertCopyFailsAsOwnSource(source, source.toString(), srcDir.toString(), tempDir.toString());
+	}
+
+	@Test
+	public void aCopyOfAnItemNamedUnderBothPathsFailsAndKeepsTheSource() throws Exception {
+		final Path srcDir = tempDir.resolve("src");
+		final Path dstDir = srcDir.resolve("out");
+		final Path source = dstDir.resolve("f0");
+		assertCopyFailsAsOwnSource(source, source.toString(), srcDir.toString(), dstDir.toString());
+	}
+
+	@Test
+	public void aCopyOfARelativeNameOntoItselfFailsAndKeepsTheSource() throws Exception {
+		final Path srcDir = tempDir.resolve("src");
+		final Path source = srcDir.resolve("f0");
+		assertCopyFailsAsOwnSource(source, "f0", srcDir.toString(), srcDir.toString());
+		assertCopyFailsAsOwnSource(source, "f0", srcDir.toString(), tempDir + "/./src");
+	}
+
+	@Test
+	public void anOutputPathThatOnlyLooksLikeTheInputPathStillCopies() throws Exception {
+		final Path srcDir = tempDir.resolve("pp");
+		final Path source = srcDir.resolve("f0");
+		final byte[] data = sourceBytes(3000, 6);
+		Files.createDirectories(srcDir);
+		Files.write(source, data);
+		// a sibling sharing a string prefix, then the input's parent written with ".."
+		for (final String dstPath : new String[]{tempDir + "/ppx", srcDir + "/.."
+		}) {
+			final Operation<DataItemImpl> res = copyOnce(source.toString(), data.length, srcDir.toString(), dstPath);
+			assertEquals(Operation.Status.SUCC, res.status(), dstPath);
+			assertArrayEquals(data, Files.readAllBytes(Path.of(dstPath, source.toString())), dstPath);
+			assertArrayEquals(data, Files.readAllBytes(source), dstPath);
+		}
+	}
+
+	@Test
+	public void ownSourceCopiesWarnOncePerDriver() throws Exception {
+		final Path srcDir = Files.createDirectories(tempDir.resolve("src"));
+		Files.write(srcDir.resolve("f0"), sourceBytes(100, 7));
+		Files.write(srcDir.resolve("f1"), sourceBytes(100, 8));
+		final List<String> warnings = captureOwnSourceWarnings(() -> {
+			try (var drv = newDriver(false)) {
+				CollectingOpOutput<DataItemImpl> out = new CollectingOpOutput<>();
+				drv.operationResultOutput(out);
+				drv.start();
+				for (final String name : new String[]{"f0", "f1"
+				}) {
+					assertTrue(drv.put(newOp(OpType.CREATE, name, 100, srcDir.toString(), srcDir.toString())));
+					Operation<DataItemImpl> res = out.await(5000);
+					assertNotNull(res, name);
+					assertEquals(Operation.Status.RESP_FAIL_CLIENT, res.status(), name);
+				}
+				drv.stop();
+			}
+		});
+		assertEquals(1, warnings.size(), warnings.toString());
+		assertTrue(warnings.get(0).contains(srcDir.resolve("f0").toString()), warnings.get(0));
+	}
+
+	@Test
+	public void aCopyOfAMissingSourceFailsAndCreatesNoDestination() throws Exception {
+		final Path srcDir = Files.createDirectories(tempDir.resolve("src"));
+		final Path dstDir = tempDir.resolve("dst");
+		final Operation<DataItemImpl> res = copyOnce("gone", 1000, srcDir.toString(), dstDir.toString());
+		assertEquals(Operation.Status.FAIL_IO, res.status());
+		// the driver base prepares the output path itself before the operation runs
+		try (var entries = Files.list(dstDir)) {
+			assertEquals(0, entries.count(), "a failed source must add nothing under the output path");
+		}
+	}
+
+	@Test
+	public void aCopyOfAnUnreadableSourceFailsAndCreatesNoDestination() throws Exception {
+		assumeFalse("root".equals(System.getProperty("user.name")), "root reads a mode 000 file");
+		final Path srcDir = Files.createDirectories(tempDir.resolve("src"));
+		final Path dstDir = Files.createDirectories(tempDir.resolve("dst"));
+		final Path source = srcDir.resolve("f0");
+		Files.write(source, sourceBytes(1000, 9));
+		Files.setPosixFilePermissions(source, PosixFilePermissions.fromString("---------"));
+		final Operation<DataItemImpl> res = copyOnce("f0", 1000, srcDir.toString(), dstDir.toString());
+		assertEquals(Operation.Status.FAIL_IO, res.status());
+		assertFalse(Files.exists(dstDir.resolve("f0")));
+	}
+
+	@Test
+	public void aCopyOfAMissingSourceKeepsAnEarlierCopy() throws Exception {
+		final Path srcDir = Files.createDirectories(tempDir.resolve("src"));
+		final Path dstDir = Files.createDirectories(tempDir.resolve("dst"));
+		final byte[] earlier = sourceBytes(3000, 10);
+		Files.write(dstDir.resolve("f0"), earlier);
+		final Operation<DataItemImpl> res = copyOnce("f0", 3000, srcDir.toString(), dstDir.toString());
+		assertEquals(Operation.Status.FAIL_IO, res.status());
+		assertArrayEquals(earlier, Files.readAllBytes(dstDir.resolve("f0")));
+	}
+
+	@Test
+	public void aRerunFromTheCopysOwnItemsOutputKeepsTheEarlierCopies() throws Exception {
+		final Path srcDir = Files.createDirectories(tempDir.resolve("src"));
+		final Path dstDir = Files.createDirectories(tempDir.resolve("dst"));
+		final byte[] data = sourceBytes(3000, 11);
+		Files.write(srcDir.resolve("f0"), data);
+		final Path copy = dstDir.resolve("f0");
+		Files.write(copy, data);
+		// the items output records the destination name, which is not a file under the input path
+		final Operation<DataItemImpl> res = copyOnce(copy.toString(), 3000, srcDir.toString(), dstDir.toString());
+		assertEquals(Operation.Status.FAIL_IO, res.status());
+		assertArrayEquals(data, Files.readAllBytes(copy));
+	}
+
+	@Test
+	public void everyRetryOfAMissingSourceFailsAndCreatesNoDestination() throws Exception {
+		final Path srcDir = Files.createDirectories(tempDir.resolve("src"));
+		final Path dstDir = Files.createDirectories(tempDir.resolve("dst"));
+		try (var drv = newDriver(false)) {
+			CollectingOpOutput<DataItemImpl> out = new CollectingOpOutput<>();
+			drv.operationResultOutput(out);
+			drv.start();
+			Operation<DataItemImpl> op = newOp(OpType.CREATE, "gone", 1000, srcDir.toString(), dstDir.toString());
+			for (int attempt = 0; attempt < 3; attempt++) {
+				assertTrue(drv.put(op));
+				final Operation<DataItemImpl> res = out.await(5000);
+				assertNotNull(res, "attempt " + attempt);
+				assertEquals(Operation.Status.FAIL_IO, res.status(), "attempt " + attempt);
+				assertTrue(OperationRetryPolicy.isRetryableStatus(res.status()));
+				assertFalse(Files.exists(dstDir.resolve("gone")), "attempt " + attempt);
+				res.reset();
+				res.startNextLifecycle();
+				op = res;
+			}
+			drv.stop();
+		}
+	}
+
+	@Test
+	public void aMissingSourceNamedByAbsolutePathAddsNoDirectoriesUnderTheOutputPath() throws Exception {
+		final Path srcDir = Files.createDirectories(tempDir.resolve("src"));
+		final Path dstDir = Files.createDirectories(tempDir.resolve("dst"));
+		final String name = srcDir.resolve("deep").resolve("gone").toString();
+		final Operation<DataItemImpl> res = copyOnce(name, 1000, srcDir.toString(), dstDir.toString());
+		assertEquals(Operation.Status.FAIL_IO, res.status());
+		try (var entries = Files.list(dstDir)) {
+			assertEquals(0, entries.count(), "nothing may be added under the output path");
+		}
+	}
+
+	@Test
+	public void aCopyOfASourceShorterThanItsItemFailsAsCorrupt() throws Exception {
+		final Path srcDir = Files.createDirectories(tempDir.resolve("src"));
+		final Path dstDir = Files.createDirectories(tempDir.resolve("dst"));
+		final byte[] data = sourceBytes(3000, 12);
+		Files.write(srcDir.resolve("f0"), data);
+		final Operation<DataItemImpl> res = copyOnce("f0", 9000, srcDir.toString(), dstDir.toString());
+		assertEquals(Operation.Status.RESP_FAIL_CORRUPT, res.status());
+		assertFalse(OperationRetryPolicy.isRetryableStatus(res.status()), "load.op.retry must attempt it once");
+		assertEquals(3000, ((DataOperationImpl<DataItemImpl>) res).countBytesDone());
+		assertEquals(9000, res.item().size());
+		assertArrayEquals(data, Files.readAllBytes(dstDir.resolve("f0")));
+	}
+
+	@Test
+	public void aCopyOfASourceLongerThanItsItemCopiesTheItemsSize() throws Exception {
+		final Path srcDir = Files.createDirectories(tempDir.resolve("src"));
+		final Path dstDir = Files.createDirectories(tempDir.resolve("dst"));
+		final byte[] data = sourceBytes(3000, 13);
+		Files.write(srcDir.resolve("f0"), data);
+		final Operation<DataItemImpl> res = copyOnce("f0", 1000, srcDir.toString(), dstDir.toString());
+		assertEquals(Operation.Status.SUCC, res.status());
+		assertArrayEquals(Arrays.copyOf(data, 1000), Files.readAllBytes(dstDir.resolve("f0")));
+	}
+
+	@Test
+	public void aCopyOntoItsSourceThroughALinkFailsInsteadOfRunningForever() throws Exception {
+		final Path srcDir = Files.createDirectories(tempDir.resolve("src"));
+		final Path link = Files.createSymbolicLink(tempDir.resolve("link"), srcDir);
+		Files.write(srcDir.resolve("f0"), sourceBytes(3000, 14));
+		// the guard compares paths and does not see the link, so this source is lost (documented)
+		final Operation<DataItemImpl> res = copyOnce("f0", 3000, srcDir.toString(), link.toString());
+		assertEquals(Operation.Status.RESP_FAIL_CORRUPT, res.status());
+	}
+
+	/** Puts the operation, waits for its result and makes it ready to be sent again. */
+	private static Operation<DataItemImpl> attempt(
+					final FileStorageDriver<DataItemImpl, Operation<DataItemImpl>> drv,
+					final CollectingOpOutput<DataItemImpl> out, final Operation<DataItemImpl> op,
+					final Operation.Status expected, final String label) throws Exception {
+		assertTrue(drv.put(op), label);
+		final Operation<DataItemImpl> res = out.await(5000);
+		assertNotNull(res, label);
+		assertEquals(expected, res.status(), label);
+		res.reset();
+		res.startNextLifecycle();
+		return res;
+	}
+
+	private void assertEveryAttemptCopies(final String name, final Path source, final Path copy,
+					final Path srcDir, final Path dstDir) throws Exception {
+		final byte[] data = sourceBytes(3000, 15);
+		Files.createDirectories(source.getParent());
+		Files.write(source, data);
+		try (var drv = newDriver(false)) {
+			CollectingOpOutput<DataItemImpl> out = new CollectingOpOutput<>();
+			drv.operationResultOutput(out);
+			drv.start();
+			Operation<DataItemImpl> op = newOp(OpType.CREATE, name, data.length, srcDir.toString(), dstDir.toString());
+			for (int i = 0; i < 3; i++) {
+				op = attempt(drv, out, op, Operation.Status.SUCC, name + " attempt " + i);
+				assertArrayEquals(data, Files.readAllBytes(copy), name + " attempt " + i);
+				assertArrayEquals(data, Files.readAllBytes(source), name + " attempt " + i);
+			}
+			drv.stop();
+		}
+	}
+
+	@Test
+	public void aCopySentAgainReadsTheSourceOfItsFirstAttempt() throws Exception {
+		final Path srcDir = tempDir.resolve("src");
+		final Path dstDir = tempDir.resolve("dst");
+		final Path source = srcDir.resolve("f0");
+		assertEveryAttemptCopies("f0", source, dstDir.resolve("f0"), srcDir, dstDir);
+	}
+
+	@Test
+	public void aCopyOfAnAbsoluteNameSentAgainReadsTheSourceOfItsFirstAttempt() throws Exception {
+		final Path srcDir = tempDir.resolve("src");
+		final Path dstDir = tempDir.resolve("dst");
+		final Path source = srcDir.resolve("f0");
+		assertEveryAttemptCopies(
+						source.toString(), source, underOutputPath(dstDir, source.toString()), srcDir, dstDir);
+	}
+
+	@Test
+	public void aCopyRetriedAfterItsSourceAppearsReadsThatSource() throws Exception {
+		final Path srcDir = Files.createDirectories(tempDir.resolve("src"));
+		final Path dstDir = Files.createDirectories(tempDir.resolve("dst"));
+		final byte[] data = sourceBytes(2222, 16);
+		try (var drv = newDriver(false)) {
+			CollectingOpOutput<DataItemImpl> out = new CollectingOpOutput<>();
+			drv.operationResultOutput(out);
+			drv.start();
+			Operation<DataItemImpl> op = newOp(OpType.CREATE, "late", data.length, srcDir.toString(), dstDir.toString());
+			op = attempt(drv, out, op, Operation.Status.FAIL_IO, "source missing");
+			assertFalse(Files.exists(dstDir.resolve("late")));
+			Files.write(srcDir.resolve("late"), data);
+			attempt(drv, out, op, Operation.Status.SUCC, "source present");
+			drv.stop();
+		}
+		assertArrayEquals(data, Files.readAllBytes(dstDir.resolve("late")));
+	}
+
+	@Test
+	public void recycledCopiesWithTheOutputPathUnderTheInputPathAreNotTakenForOwnSourceCopies() throws Exception {
+		final Path srcDir = Files.createDirectories(tempDir.resolve("src"));
+		final Path dstDir = Files.createDirectories(srcDir.resolve("out"));
+		final byte[] data0 = sourceBytes(3000, 17);
+		final byte[] data1 = sourceBytes(1000, 18);
+		Files.write(srcDir.resolve("f0"), data0);
+		Files.write(srcDir.resolve("f1"), data1);
+		final List<String> warnings = captureOwnSourceWarnings(() -> {
+			try (var drv = newDriver(false)) {
+				CollectingOpOutput<DataItemImpl> out = new CollectingOpOutput<>();
+				drv.operationResultOutput(out);
+				drv.start();
+				Operation<DataItemImpl> op0 = newOp(OpType.CREATE, "f0", data0.length, srcDir.toString(), dstDir.toString());
+				Operation<DataItemImpl> op1 = newOp(OpType.CREATE, "f1", data1.length, srcDir.toString(), dstDir.toString());
+				for (int i = 0; i < 3; i++) {
+					op0 = attempt(drv, out, op0, Operation.Status.SUCC, "f0 cycle " + i);
+					op1 = attempt(drv, out, op1, Operation.Status.SUCC, "f1 cycle " + i);
+				}
+				drv.stop();
+			}
+		});
+		assertEquals(List.of(), warnings);
+		assertArrayEquals(data0, Files.readAllBytes(dstDir.resolve("f0")));
+		assertArrayEquals(data1, Files.readAllBytes(dstDir.resolve("f1")));
+		assertArrayEquals(data0, Files.readAllBytes(srcDir.resolve("f0")));
+		assertArrayEquals(data1, Files.readAllBytes(srcDir.resolve("f1")));
+	}
+
+	@Test
+	public void everyRetryWithTheOutputPathUnderTheInputPathLooksForTheFirstSource() throws Exception {
+		final Path srcDir = Files.createDirectories(tempDir.resolve("src"));
+		final Path dstDir = Files.createDirectories(srcDir.resolve("out"));
+		final byte[] data = sourceBytes(1000, 19);
+		try (var drv = newDriver(false)) {
+			CollectingOpOutput<DataItemImpl> out = new CollectingOpOutput<>();
+			drv.operationResultOutput(out);
+			drv.start();
+			Operation<DataItemImpl> op = newOp(OpType.CREATE, "gone", data.length, srcDir.toString(), dstDir.toString());
+			for (int i = 0; i < 3; i++) {
+				op = attempt(drv, out, op, Operation.Status.FAIL_IO, "attempt " + i);
+				assertEquals("gone", op.copySource(), "attempt " + i);
+				assertFalse(Files.exists(dstDir.resolve("gone")), "attempt " + i);
+			}
+			// the source the retries were looking for is <input>/gone
+			Files.write(srcDir.resolve("gone"), data);
+			attempt(drv, out, op, Operation.Status.SUCC, "source present");
+			drv.stop();
+		}
+		assertArrayEquals(data, Files.readAllBytes(dstDir.resolve("gone")));
+	}
+
+	@Test
+	public void anOwnSourceCopySentAgainStillFails() throws Exception {
+		final Path srcDir = Files.createDirectories(tempDir.resolve("src"));
+		final byte[] data = sourceBytes(1000, 20);
+		Files.write(srcDir.resolve("f0"), data);
+		try (var drv = newDriver(false)) {
+			CollectingOpOutput<DataItemImpl> out = new CollectingOpOutput<>();
+			drv.operationResultOutput(out);
+			drv.start();
+			Operation<DataItemImpl> op = newOp(OpType.CREATE, "f0", data.length, srcDir.toString(), srcDir.toString());
+			for (int i = 0; i < 2; i++) {
+				op = attempt(drv, out, op, Operation.Status.RESP_FAIL_CLIENT, "attempt " + i);
+			}
+			drv.stop();
+		}
+		assertArrayEquals(data, Files.readAllBytes(srcDir.resolve("f0")));
+	}
+
+	@FunctionalInterface
+	private interface ThrowingRunnable {
+		void run() throws Exception;
+	}
+
+	/**
+	 * Runs {@code body} and returns the own-source warnings logged meanwhile. Engine loggers may be
+	 * asynchronous, so a marker logged before and after bounds what the body logged.
+	 */
+	private static List<String> captureOwnSourceWarnings(final ThrowingRunnable body) throws Exception {
+		final var appender = new OwnSourceWarningAppender();
+		appender.start();
+		final var logger = LoggerContext.getContext(false).getLogger(Loggers.ERR.getName());
+		logger.addAppender(appender);
+		try {
+			Loggers.ERR.warn(appender.startMarker);
+			awaitTrue(() -> appender.armed, "the start marker was not logged");
+			body.run();
+			Loggers.ERR.warn(appender.endMarker);
+			awaitTrue(() -> appender.drained, "the end marker was not logged");
+			return List.copyOf(appender.messages);
+		} finally {
+			logger.removeAppender(appender);
+			appender.stop();
+		}
+	}
+
+	private static void awaitTrue(final BooleanSupplier condition, final String message) throws Exception {
+		final long deadline = System.nanoTime() + 5_000_000_000L;
+		while (!condition.getAsBoolean() && System.nanoTime() < deadline) {
+			Thread.sleep(10);
+		}
+		assertTrue(condition.getAsBoolean(), message);
+	}
+
+	private static final class OwnSourceWarningAppender extends AbstractAppender {
+		final List<String> messages = Collections.synchronizedList(new ArrayList<>());
+		final String startMarker = "FileStorageDriverTest start " + System.nanoTime();
+		final String endMarker = "FileStorageDriverTest end " + System.nanoTime();
+		volatile boolean armed;
+		volatile boolean drained;
+
+		OwnSourceWarningAppender() {
+			super("testOwnSourceWarning", null, null, true, Property.EMPTY_ARRAY);
+		}
+
+		@Override
+		public void append(final LogEvent event) {
+			final String message = event.getMessage().getFormattedMessage();
+			if (message.equals(startMarker)) {
+				armed = true;
+			} else if (message.equals(endMarker)) {
+				drained = true;
+			} else if (armed && !drained && Level.WARN.equals(event.getLevel()) && message.contains("its own source")) {
+				messages.add(message);
+			}
+		}
 	}
 
 	@Test

@@ -39,6 +39,7 @@ import java.nio.file.Paths;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.ToLongFunction;
 
 import static com.dell.spt.base.Exceptions.throwUncheckedIfInterrupted;
@@ -57,6 +58,7 @@ public final class FileStorageDriver<I extends Item, O extends Operation<I>>
 	private final Map<DataOperation, FileChannel> srcOpenFiles = new ConcurrentHashMap<>();
 	private final Map<String, File> dstParentDirs = new ConcurrentHashMap<>();
 	private final Map<DataOperation, FileChannel> dstOpenFiles = new ConcurrentHashMap<>();
+	private final AtomicBoolean ownSourceCopyWarned = new AtomicBoolean();
 
 	public FileStorageDriver(
 					final String stepId, final DataInput dataInput, final Config storageConfig, final boolean verifyFlag,
@@ -65,22 +67,66 @@ public final class FileStorageDriver<I extends Item, O extends Operation<I>>
 		requestAuthTokenFunc = null; // do not use
 	}
 
+	private static boolean nameIsDstFile(final String fileItemName, final String dstPath) {
+		return dstPath == null || dstPath.isEmpty() || ItemNamePaths.startsWithPath(fileItemName, dstPath);
+	}
+
+	/**
+	 * Fails a copy whose destination is its own source file, which opening the destination would
+	 * truncate. Failed as a client error, which {@code load.op.retry} does not retry. Compares the
+	 * paths as text after normalising them, so a destination that reaches its source through a
+	 * symbolic or hard link is not detected: that copy still truncates the source, and then fails
+	 * at the end of the emptied file instead of running forever.
+	 */
+	private <F extends DataItem, D extends DataOperation<F>> boolean failedAsOwnSourceCopy(
+					final D op, final Path srcFilePath, final Path dstFilePath) {
+		final Path ownSource = srcFilePath.toAbsolutePath().normalize();
+		if (!ownSource.equals(dstFilePath.toAbsolutePath().normalize())) {
+			return false;
+		}
+		op.status(Operation.Status.RESP_FAIL_CLIENT);
+		if (ownSourceCopyWarned.compareAndSet(false, true)) {
+			Loggers.ERR.warn(
+							"The copy destination \"{}\" is its own source: such copies fail and the file is left as it is",
+							ownSource);
+		}
+		Loggers.MSG.debug("{}: the copy destination \"{}\" is its own source", op.item().name(), ownSource);
+		return true;
+	}
+
+	private static Path dstFilePath(final String fileItemName, final String dstPath) {
+		return nameIsDstFile(fileItemName, dstPath)
+						? FsConstants.FS.getPath(fileItemName)
+						: FsConstants.FS.getPath(dstPath, fileItemName);
+	}
+
 	private <F extends DataItem, D extends DataOperation<F>> FileChannel openDstFile(final D dataOp) {
+		return openDstFile(dataOp, null);
+	}
+
+	/** @param resolvedPath the destination file if the caller has resolved it already, or null */
+	private <F extends DataItem, D extends DataOperation<F>> FileChannel openDstFile(
+					final D dataOp, final Path resolvedPath) {
 		final var fileItemName = dataOp.item().name();
 		final var opType = dataOp.type();
 		final var dstPath = dataOp.dstPath();
 		final Path itemPath;
 		try {
-			if (dstPath == null || dstPath.isEmpty() || ItemNamePaths.startsWithPath(fileItemName, dstPath)) {
-				itemPath = FsConstants.FS.getPath(fileItemName);
-			} else {
+			final boolean nameIsDstFile = nameIsDstFile(fileItemName, dstPath);
+			if (!nameIsDstFile) {
 				if (!dstParentDirs.containsKey(dstPath)) {
 					final var parentDir = DirIoHelper.createParentDir(dstPath);
 					if (parentDir != null) {
 						dstParentDirs.putIfAbsent(dstPath, parentDir);
 					}
 				}
-				itemPath = FsConstants.FS.getPath(dstPath, fileItemName);
+			}
+			if (resolvedPath != null) {
+				itemPath = resolvedPath;
+			} else {
+				itemPath = nameIsDstFile
+								? FsConstants.FS.getPath(fileItemName)
+								: FsConstants.FS.getPath(dstPath, fileItemName);
 			}
 			if (OpType.CREATE.equals(opType)) {
 				try {
@@ -267,23 +313,40 @@ public final class FileStorageDriver<I extends Item, O extends Operation<I>>
 				break;
 
 			case CREATE:
-				dstChannel = dstChannelOf(op);
-				srcChannel = srcChannelOf(op);
-				if (dstChannel == null) {
-					break;
-				}
-				if (srcChannel == null) {
-					if (op.status().equals(Operation.Status.FAIL_IO)) {
-						break;
-					} else {
-						if (FileIoHelper.invokeCreate(item, op, dstChannel)) {
-							finishOperation((O) op);
-						}
-					}
-				} else { // copy the data from the src channel to the dst channel
-					if (FileIoHelper.invokeCopy(item, op, srcChannel, dstChannel)) {
+				final var copySrcPath = op.srcPath();
+				if (copySrcPath == null || copySrcPath.isEmpty()) {
+					dstChannel = dstChannelOf(op);
+					if (dstChannel != null && FileIoHelper.invokeCreate(item, op, dstChannel)) {
 						finishOperation((O) op);
 					}
+					break;
+				}
+				srcChannel = srcOpenFiles.get(op);
+				dstChannel = dstOpenFiles.get(op);
+				if (srcChannel == null || dstChannel == null) {
+					// Both paths are resolved once, here, for the guard and for the opens. The source is
+					// opened first: opening the destination creates or truncates it, so a copy whose source
+					// can't be opened must fail before that.
+					final Path dstFilePath = dstFilePath(item.name(), op.dstPath());
+					if (srcChannel == null) {
+						final Path srcFilePath = FileIoHelper.copySrcFilePath(op, copySrcPath);
+						if (failedAsOwnSourceCopy(op, srcFilePath, dstFilePath)) {
+							break;
+						}
+						srcChannel = FileIoHelper.openSrcFile(op, srcFilePath);
+						if (srcChannel == null) {
+							break;
+						}
+						srcOpenFiles.put(op, srcChannel);
+					}
+					dstChannel = openDstFile(op, dstFilePath);
+					if (dstChannel == null) {
+						break;
+					}
+					dstOpenFiles.put(op, dstChannel);
+				}
+				if (FileIoHelper.invokeCopy(item, op, srcChannel, dstChannel)) {
+					finishOperation((O) op);
 				}
 				break;
 

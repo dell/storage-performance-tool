@@ -45,9 +45,17 @@ public interface FileIoHelper {
 		long countBytesDone = op.countBytesDone();
 		final long contentSize = fileItem.size();
 		if (countBytesDone < contentSize && Operation.Status.ACTIVE.equals(op.status())) {
-			countBytesDone += srcChannel.transferTo(
-							countBytesDone, contentSize - countBytesDone, dstChannel);
+			final long n = srcChannel.transferTo(countBytesDone, contentSize - countBytesDone, dstChannel);
+			countBytesDone += n;
 			op.countBytesDone(countBytesDone);
+			// Only a pass that ended short of the item's size gets here. At the end of the source
+			// transferTo returns 0, never -1, so without this test the copy would be invoked forever.
+			if (countBytesDone < contentSize && n == 0 && srcChannel.size() <= countBytesDone) {
+				op.status(Operation.Status.RESP_FAIL_CORRUPT);
+				Loggers.MSG.debug(
+								"{}: content size mismatch, expected: {}, actual: {}", fileItem.name(), contentSize,
+								countBytesDone);
+			}
 		}
 		return countBytesDone >= contentSize;
 	}
@@ -546,15 +554,34 @@ public interface FileIoHelper {
 		return countBytesDone >= fileSize;
 	}
 
+	/** The source file of an item: its name alone when the name already holds the input path. */
+	static Path srcFilePath(final String fileItemName, final String srcPath) {
+		return ItemNamePaths.startsWithPath(fileItemName, srcPath)
+						? FS.getPath(fileItemName)
+						: FS.getPath(srcPath, fileItemName);
+	}
+
+	/**
+	 * The source file of a copy, for a non-empty input path. A copy sent again has an item renamed
+	 * under the output path, so it resolves the name its first attempt kept
+	 * ({@link Operation#copySource()}); the first attempt has none yet and uses the item's name.
+	 */
+	static <I extends DataItem, O extends DataOperation<I>> Path copySrcFilePath(
+					final O op, final String srcPath) {
+		final String keptSource = op.copySource();
+		return srcFilePath(keptSource != null ? keptSource : op.item().name(), srcPath);
+	}
+
 	static <I extends DataItem, O extends DataOperation<I>> FileChannel openSrcFile(final O op) {
 		final String srcPath = op.srcPath();
 		if (srcPath == null || srcPath.isEmpty()) {
 			return null;
 		}
-		final String fileItemName = op.item().name();
-		final Path srcFilePath = ItemNamePaths.startsWithPath(fileItemName, srcPath)
-						? FS.getPath(fileItemName)
-						: FS.getPath(srcPath, fileItemName);
+		return openSrcFile(op, srcFilePath(op.item().name(), srcPath));
+	}
+
+	static <I extends DataItem, O extends DataOperation<I>> FileChannel openSrcFile(
+					final O op, final Path srcFilePath) {
 		try {
 			return FS_PROVIDER.newFileChannel(srcFilePath, READ_OPEN_OPT);
 		} catch (final IOException e) {

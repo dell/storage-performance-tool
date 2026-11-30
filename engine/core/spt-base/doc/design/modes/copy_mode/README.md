@@ -40,6 +40,15 @@ sent while copying the objects so these requests may be significantly faster tha
      with each name, and `.` and `..` segments are compared as written on both sides. A relative output path never
      holds an absolute name, so it copies elsewhere and is not refused. An output path under the input path is fine
      on `fs`, because a listing does not descend into subdirectories.
+   * On `fs` the driver also fails each copy whose destination resolves to its own source file, which covers what the
+     start check can't see: an items file (with absolute or relative item names), an output path expression, or a
+     later pipeline sub-step. Such a copy used to truncate the source and never finish; now it fails with a client
+     error, is not retried, and leaves the source as it was. The driver compares the two file paths after making them
+     absolute and normalising them, so a path that passes through a symbolic link and then `..` can be failed as a
+     self-copy even when it resolves to another file. A destination that reaches its source through a symbolic or hard
+     link is not detected: the source is still truncated, and the copy now fails instead of running forever. Because
+     those copies now end, the step goes on to the next item, so every source reached that way is emptied, not only
+     one per concurrency slot.
 2. Copying the containers (Swift) is not supported
 3. Copying the buckets (S3) is not supported
 4. Copying the objects (Atmos) while using /rest/object interface is not supported yet

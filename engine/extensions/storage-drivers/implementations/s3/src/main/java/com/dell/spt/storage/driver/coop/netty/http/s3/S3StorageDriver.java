@@ -395,6 +395,8 @@ public class S3StorageDriver<I extends Item, O extends Operation<I>>
 	private final AtomicBoolean multipartResponseOverflowWarned = new AtomicBoolean();
 	// One WARN for a 2xx multipart initiation response without an upload ID; the rest go to DEBUG.
 	private final AtomicBoolean uploadIdNotFoundWarned = new AtomicBoolean();
+	// One WARN for a 2xx multipart part response without an ETag; the rest go to DEBUG.
+	private final AtomicBoolean partETagNotFoundWarned = new AtomicBoolean();
 	private final KernelRouteAborts<KernelRouteAbort> kernelRouteAborts = new KernelRouteAborts<>();
 	// Host of driver-built helper requests (bucket setup, listing, verification, abort).
 	private String helperAuthority;
@@ -2475,7 +2477,7 @@ public class S3StorageDriver<I extends Item, O extends Operation<I>>
 							&& compositeOp.get(S3Api.KEY_UPLOAD_ID) == null
 							&& !compositeOp.allSubOperationsDone()) {
 				final var initUploadId = channel.attr(S3Api.KEY_ATTR_UPLOAD_ID).getAndSet(null);
-				if (initUploadId == null) {
+				if (initUploadId == null || initUploadId.isBlank()) {
 					// A failed initiation keeps its own status, so load-op-retry retries it when the
 					// failure is transient; only an answer without an upload ID becomes not-found.
 					if (Operation.Status.SUCC.equals(op.status())) {
@@ -2638,6 +2640,35 @@ public class S3StorageDriver<I extends Item, O extends Operation<I>>
 	/** True only the first time it is called: whether this step should warn of an initiation response without an upload ID. */
 	boolean claimUploadIdNotFoundWarning() {
 		return uploadIdNotFoundWarned.compareAndSet(false, true);
+	}
+
+	/** True only the first time it is called: whether this step should warn of a part response without an ETag. */
+	boolean claimPartETagNotFoundWarning() {
+		return partETagNotFoundWarned.compareAndSet(false, true);
+	}
+
+	/**
+	 * Whether this driver judges a successful multipart part reply that {@code channel} carries, and
+	 * whose {@code ETag} header is missing, empty or blank, once it has classified the reply itself,
+	 * instead of the part failing at once as {@code RESP_FAIL_NOT_FOUND}. A driver that returns true
+	 * calls {@link #failPartWithoutETag} if the reply is otherwise a success. It is called only for
+	 * such a reply, never for a part reply with an ETag. False by default.
+	 *
+	 * @param headerPresent whether the reply had an {@code ETag} header, empty or blank
+	 */
+	protected boolean defersPartETagCheck(final Channel channel, final O op, final boolean headerPresent) {
+		return false;
+	}
+
+	/**
+	 * Fails a part attempt whose successful reply had no usable {@code ETag} as {@code
+	 * RESP_FAIL_NOT_FOUND}, and logs it as the S3 response handler does: the step's first one at WARN,
+	 * later ones at DEBUG.
+	 *
+	 * @param headerPresent whether the reply had an {@code ETag} header, empty or blank
+	 */
+	protected final void failPartWithoutETag(final O op, final boolean headerPresent) {
+		S3ResponseHandler.failPartWithoutETag(this, op, headerPresent);
 	}
 
 	/**
