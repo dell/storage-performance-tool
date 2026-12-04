@@ -6,6 +6,19 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 
 ## [Unreleased]
 
+### Added
+
+- **TLS stack and key-exchange group in the engine log** — The engine log names the TLS stack (`SunJSSE` or `BCJSSE`) once per step in every `pqcMode`, and the `negotiated TLS` line now ends with the key-exchange group and the stack, for example `group=X25519MLKEM768, stack=SunJSSE`.
+
+### Changed
+
+- **Unknown `pqcMode` refused** — An unknown `storage.net.ssl.pqcMode` value, such as `hybrid`, now stops the engine at start and names the valid values (`off`, `prefer`, `require`) instead of running as `off`. **Compatibility:** this includes a replayed archive that records such a value.
+- **`pqcMode=off` offers no post-quantum group** — `off` now drops the post-quantum groups from `namedGroups`, and offers `x25519, secp256r1, secp384r1` when the list is empty; since v5.17.0 it negotiated X25519MLKEM768 on the JDK 25 image. **Compatibility:** runs that relied on that now get a classical handshake, and `off` with only post-quantum groups in `namedGroups` stops at start.
+
+### Fixed
+
+- **`pqcMode=require` enforced** — `require` now offers only the post-quantum groups of `namedGroups`, over TLS 1.3 only, so a target with classical key exchange or TLS 1.2 refuses the handshake: the operation fails, and one ERROR per step names `pqcMode=require` and the offered groups. It also stops at start when `namedGroups` has no post-quantum group, `protocols` lacks `TLSv1.3`, `provider` is not `JDK`, or the TLS stack would not offer the group (SunJSSE on Java 21). **Compatibility:** runs that passed under `require` against such targets now fail.
+
 ## [5.17.1] - 2026-11-30
 
 ### Added

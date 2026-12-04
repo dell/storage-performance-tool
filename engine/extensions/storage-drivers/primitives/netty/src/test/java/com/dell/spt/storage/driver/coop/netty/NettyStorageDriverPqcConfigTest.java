@@ -1,6 +1,7 @@
 package com.dell.spt.storage.driver.coop.netty;
 
 import static com.dell.spt.base.Constants.APP_NAME;
+import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -227,6 +228,194 @@ class NettyStorageDriverPqcConfigTest {
 		assertThrows(IllegalArgumentException.class, () -> driver.applyNamedGroups(sslEngine));
 	}
 
+	@Test
+	void unknownPqcModeIsRefusedNamingTheValueAndTheValidOnes() {
+		for (final var mode : List.of("hybrid", "required", "on")) {
+			final var failure = assertThrows(
+							IllegalConfigurationException.class, () -> newDriver(storageConfig(mode, "BCJSSE")));
+			assertTrue(failure.getMessage().contains("\"" + mode + "\""), failure.getMessage());
+			assertTrue(failure.getMessage().contains("off, prefer, require"), failure.getMessage());
+		}
+	}
+
+	@Test
+	void unknownPqcModeIsRefusedWithTlsDisabledToo() {
+		final var config = storageConfig("hybrid", "BCJSSE");
+		config.val("net-ssl-enabled", false);
+		assertThrows(IllegalConfigurationException.class, () -> newDriver(config));
+	}
+
+	@Test
+	void pqcModeIgnoresCaseAndBlankIsOff() {
+		assertEquals("require", NettyStorageDriverBase.parsePqcMode("REQUIRE"));
+		assertEquals("prefer", NettyStorageDriverBase.parsePqcMode(" Prefer "));
+		assertEquals("off", NettyStorageDriverBase.parsePqcMode(null));
+		assertEquals("off", NettyStorageDriverBase.parsePqcMode(" "));
+	}
+
+	@Test
+	void requireWithoutPostQuantumGroupFailsAtStart() {
+		for (final var groups : List.of(List.<String> of(), List.of("x25519", "secp256r1"))) {
+			final var failure = assertThrows(
+							IllegalConfigurationException.class,
+							() -> newDriver(storageConfig("require", "BCJSSE", groups)));
+			assertTrue(failure.getMessage().contains("needs a post-quantum group"), failure.getMessage());
+		}
+	}
+
+	@Test
+	void requireWithoutTls13FailsAtStart() {
+		final var config = storageConfig("require", "BCJSSE");
+		config.val("net-ssl-protocols", List.of("TLSv1.2"));
+		final var failure = assertThrows(IllegalConfigurationException.class, () -> newDriver(config));
+		assertTrue(failure.getMessage().contains("needs TLSv1.3"), failure.getMessage());
+	}
+
+	@Test
+	void requireWithOpensslProviderFailsAtStart() {
+		final var config = storageConfig("require", "BCJSSE");
+		config.val("net-ssl-provider", "OPENSSL");
+		final var failure = assertThrows(IllegalConfigurationException.class, () -> newDriver(config));
+		assertTrue(failure.getMessage().contains("storage.net.ssl.provider=JDK"), failure.getMessage());
+	}
+
+	@Test
+	void requireOffersOnlyPostQuantumGroupsOverTls13() throws Exception {
+		final var config = storageConfig("require", "BCJSSE", List.of("x25519", "x25519mlkem768", "secp256r1"));
+		try (final var driver = newDriver(uniqueStep("require-offer"), config)) {
+			assertEquals(List.of("X25519MLKEM768"), connectionOffer(driver), "lower-case names match too");
+			assertEquals(List.of("TLSv1.3"), List.of(sslContextEngine(driver).getEnabledProtocols()));
+		}
+	}
+
+	@Test
+	void requireWithSunJsseFailsAtStartOnlyWhereItHasNoHybridGroup() throws Exception {
+		final var config = storageConfig("require", "SunJSSE");
+		if (Runtime.version().feature() < 24) {
+			final var failure = assertThrows(IllegalConfigurationException.class, () -> newDriver(config));
+			assertTrue(failure.getMessage().contains("SunJSSE offers no post-quantum group"), failure.getMessage());
+		} else {
+			try (final var driver = newDriver(uniqueStep("require-sunjsse"), config)) {
+				assertTrue(connectionOffer(driver).contains("X25519MLKEM768"));
+			}
+		}
+	}
+
+	@Test
+	void offDropsPostQuantumGroupsFromTheConfiguredList() {
+		assertArrayEquals(
+						new String[]{"x25519", "secp256r1"
+						},
+						NettyStorageDriverBase.offGroups(new String[]{"X25519MLKEM768", " x25519", "mlkem768", "secp256r1"
+						}));
+		assertArrayEquals(
+						NettyStorageDriverBase.OFF_DEFAULT_GROUPS.toArray(new String[0]),
+						NettyStorageDriverBase.offGroups(new String[0]));
+		final var failure = assertThrows(
+						IllegalConfigurationException.class,
+						() -> NettyStorageDriverBase.offGroups(new String[]{"X25519MLKEM768", "SecP256r1MLKEM768"
+						}));
+		assertTrue(failure.getMessage().contains("only post-quantum groups"), failure.getMessage());
+	}
+
+	@Test
+	void offUsesTheJdkStackAndOffersOnlyClassicalGroupsWhateverJsseProviderSays() throws Exception {
+		for (final var jsseProvider : java.util.Arrays.asList(null, "SunJSSE", "BCJSSE", "auto")) {
+			for (final var groups : List.of(
+							List.of("X25519MLKEM768", "x25519", "secp256r1"),
+							List.<String> of())) {
+				try (final var driver = newDriver(uniqueStep("off"), storageConfig("off", jsseProvider, groups))) {
+					final var offered = connectionOffer(driver);
+					assertFalse(TlsGroupSupport.offersPqcGroup(offered), jsseProvider + " " + groups + ": " + offered);
+					assertFalse(offered.isEmpty());
+					assertEquals("SunJSSE", stackName(driver), "jsseProvider=" + jsseProvider);
+				}
+			}
+		}
+	}
+
+	@Test
+	void offWithOnlyPostQuantumGroupsFailsAtStart() {
+		assertThrows(
+						IllegalConfigurationException.class,
+						() -> newDriver(storageConfig("off", null, List.of("X25519MLKEM768"))));
+	}
+
+	@Test
+	void stackLineIsLoggedOncePerStepInEveryMode() throws Exception {
+		final var capture = attachCapture();
+		try {
+			final var steps = new ArrayList<String>();
+			for (final var mode : List.of("off", "prefer", "require")) {
+				for (int step = 0; step < 2; step++) {
+					final var stepId = uniqueStep("stack-" + mode);
+					steps.add(stepId);
+					// bucket provisioning, then the load: two drivers per step
+					for (int driver = 0; driver < 2; driver++) {
+						try (final var d = newDriver(stepId, storageConfig(mode, "BCJSSE"))) {
+							assertNotNull(d);
+						}
+					}
+				}
+			}
+			LogUtil.flushAll();
+			for (final var stepId : steps) {
+				assertEquals(1, capture.countMessagesContaining(stepId + ": SSL/TLS stack: "), stepId);
+			}
+			assertTrue(capture.awaitMessageContaining("SSL/TLS stack: SunJSSE", 1000));
+			assertTrue(capture.awaitMessageContaining(
+							"SSL/TLS stack: BCJSSE" + NettyStorageDriverBase.BCJSSE_COST_NOTE, 1000));
+		} finally {
+			detachCapture(capture);
+		}
+	}
+
+	@Test
+	void negotiatedTlsLogAppendsGroupAndStack() throws Exception {
+		final var capture = attachCapture();
+		try {
+			final var driver = loggingDriver("tls-group-step");
+			final var stackField = NettyStorageDriverBase.class.getDeclaredField("sslStackName");
+			stackField.setAccessible(true);
+			stackField.set(driver, "BCJSSE");
+			final var sslHandler = mock(SslHandler.class);
+			final SSLEngine sslEngine = mock(SSLEngine.class);
+			final SSLSession sslSession = mock(SSLSession.class);
+			when(sslHandler.engine()).thenReturn(sslEngine);
+			when(sslEngine.getSession()).thenReturn(sslSession);
+			when(sslSession.getProtocol()).thenReturn("TLSv1.3");
+			when(sslSession.getCipherSuite()).thenReturn("TLS_AES_128_GCM_SHA256");
+
+			driver.logNegotiatedTls(sslHandler, "X25519MLKEM768");
+			assertTrue(capture.awaitMessageContaining(
+							"tls-group-step: negotiated TLS protocol=TLSv1.3, cipher=TLS_AES_128_GCM_SHA256, group=X25519MLKEM768, stack=BCJSSE",
+							1000));
+		} finally {
+			detachCapture(capture);
+		}
+	}
+
+	static String uniqueStep(final String prefix) {
+		return prefix + "-" + java.util.UUID.randomUUID();
+	}
+
+	static String stackName(final NettyStorageDriverBase<?, ?> driver) throws ReflectiveOperationException {
+		final var field = NettyStorageDriverBase.class.getDeclaredField("sslStackName");
+		field.setAccessible(true);
+		return (String) field.get(driver);
+	}
+
+	/** The groups a connection of {@code driver} offers: a handler from its context, with its groups applied. */
+	static List<String> connectionOffer(final NettyStorageDriverMock<Item, Operation<Item>> driver) throws Exception {
+		final var engine = sslContextEngine(driver);
+		((NettyStorageDriverBase<Item, Operation<Item>>) driver).applyNamedGroups(engine);
+		return TlsGroupSupport.offeredGroups(engine);
+	}
+
+	private static SSLEngine sslContextEngine(final NettyStorageDriverMock<Item, Operation<Item>> driver) {
+		return ((SslHandler) sslContext(driver).newHandler(io.netty.buffer.ByteBufAllocator.DEFAULT)).engine();
+	}
+
 	private static List<String> providerNames() {
 		final var providers = Security.getProviders();
 		final var names = new ArrayList<String>(providers.length);
@@ -236,7 +425,7 @@ class NettyStorageDriverPqcConfigTest {
 		return names;
 	}
 
-	private static SslContext sslContext(final NettyStorageDriverMock<Item, Operation<Item>> driver) {
+	static SslContext sslContext(final NettyStorageDriverMock<Item, Operation<Item>> driver) {
 		try {
 			final var sslCtxField = NettyStorageDriverBase.class.getDeclaredField("sslCtx");
 			sslCtxField.setAccessible(true);
@@ -246,10 +435,15 @@ class NettyStorageDriverPqcConfigTest {
 		}
 	}
 
-	private static NettyStorageDriverMock<Item, Operation<Item>> newDriver(final Config storageConfig)
+	static NettyStorageDriverMock<Item, Operation<Item>> newDriver(final Config storageConfig)
+					throws Exception {
+		return newDriver("test-step", storageConfig);
+	}
+
+	static NettyStorageDriverMock<Item, Operation<Item>> newDriver(final String stepId, final Config storageConfig)
 					throws Exception {
 		return new NettyStorageDriverMock<>(
-						"test-step",
+						stepId,
 						DataInput.instance(null, TEST_SEED, new SizeInBytes("64KB"), 16, false, 0.0, true),
 						storageConfig,
 						false,
@@ -283,7 +477,11 @@ class NettyStorageDriverPqcConfigTest {
 		return driver;
 	}
 
-	private static Config storageConfig(final String pqcMode, final String jsseProvider) {
+	static Config storageConfig(final String pqcMode, final String jsseProvider) {
+		return storageConfig(pqcMode, jsseProvider, List.of("X25519MLKEM768", "x25519", "secp256r1"));
+	}
+
+	static Config storageConfig(final String pqcMode, final String jsseProvider, final List<String> namedGroups) {
 		try {
 			final var configSchema = mergedSchema();
 			final Config config = new BasicConfig("-", configSchema);
@@ -321,10 +519,11 @@ class NettyStorageDriverPqcConfigTest {
 			config.val("storage-net-ssl-enabled", true);
 			config.val("storage-net-ssl-provider", "JDK");
 			config.val("storage-net-ssl-protocols", List.of("TLSv1.3", "TLSv1.2"));
-			config.val("storage-net-ssl-ciphers", List.of());
+			// null, as shipped: the stack's default suites
+			config.val("storage-net-ssl-ciphers", null);
 			config.val("storage-net-ssl-pqcMode", pqcMode);
 			config.val("storage-net-ssl-jsseProvider", jsseProvider);
-			config.val("storage-net-ssl-namedGroups", List.of("X25519MLKEM768", "x25519", "secp256r1"));
+			config.val("storage-net-ssl-namedGroups", namedGroups);
 
 			return config.configVal("storage");
 		} catch (final Exception e) {
@@ -359,7 +558,7 @@ class NettyStorageDriverPqcConfigTest {
 		}
 	}
 
-	private static CapturingAppender attachCapture() {
+	static CapturingAppender attachCapture() {
 		final var msgLogger = (org.apache.logging.log4j.core.Logger) LogManager.getLogger(Loggers.MSG.getName());
 		final var errLogger = (org.apache.logging.log4j.core.Logger) LogManager.getLogger(Loggers.ERR.getName());
 		// detachCapture puts these back, so that later tests in this JVM see the levels this one found
@@ -372,7 +571,7 @@ class NettyStorageDriverPqcConfigTest {
 		return appender;
 	}
 
-	private static void detachCapture(final CapturingAppender appender) throws InterruptedException {
+	static void detachCapture(final CapturingAppender appender) throws InterruptedException {
 		try {
 			LogUtil.flushAll();
 			Thread.sleep(25);
@@ -388,7 +587,7 @@ class NettyStorageDriverPqcConfigTest {
 		}
 	}
 
-	private static final class CapturingAppender extends AbstractAppender {
+	static final class CapturingAppender extends AbstractAppender {
 
 		private final List<String> messages = Collections.synchronizedList(new ArrayList<>());
 		private final Level previousMsgLevel;
@@ -425,6 +624,12 @@ class NettyStorageDriverPqcConfigTest {
 				}
 			}
 			return false;
+		}
+
+		List<String> messages() {
+			synchronized (messages) {
+				return List.copyOf(messages);
+			}
 		}
 
 		int countMessagesContaining(final String fragment) {

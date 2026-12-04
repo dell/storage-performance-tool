@@ -36,6 +36,7 @@ import com.github.akurilov.confuse.exceptions.InvalidValuePathException;
 import com.github.akurilov.netty.connection.pool.MultiNodeConnPoolImpl;
 import com.github.akurilov.netty.connection.pool.NonBlockingConnPool;
 import io.netty.bootstrap.Bootstrap;
+import io.netty.buffer.ByteBufAllocator;
 import io.netty.buffer.PooledByteBufAllocator;
 import io.netty.channel.Channel;
 import io.netty.channel.ChannelFuture;
@@ -48,6 +49,7 @@ import io.netty.channel.epoll.Epoll;
 import io.netty.channel.kqueue.KQueue;
 import io.netty.channel.pool.ChannelPoolHandler;
 import io.netty.channel.socket.SocketChannel;
+import io.netty.handler.ssl.JdkSslContext;
 import io.netty.handler.ssl.SslContext;
 import io.netty.handler.ssl.SslContextBuilder;
 import io.netty.handler.ssl.SslHandler;
@@ -84,6 +86,14 @@ public abstract class NettyStorageDriverBase<I extends Item, O extends Operation
 	private static final String BC_JSSE_PROVIDER_NAME = "BCJSSE";
 	private static final String BC_JSSE_PROVIDER_CLASS = "org.bouncycastle.jsse.provider.BouncyCastleJsseProvider";
 	private static final String BC_JCE_PROVIDER_CLASS = "org.bouncycastle.jce.provider.BouncyCastleProvider";
+	static final String PQC_MODE_OFF = "off";
+	static final String PQC_MODE_PREFER = "prefer";
+	static final String PQC_MODE_REQUIRE = "require";
+	private static final List<String> PQC_MODES = List.of(PQC_MODE_OFF, PQC_MODE_PREFER, PQC_MODE_REQUIRE);
+	private static final String TLS13 = "TLSv1.3";
+	/** Offered under {@code pqcMode=off} when {@code namedGroups} is empty, instead of the JDK default. */
+	static final List<String> OFF_DEFAULT_GROUPS = List.of("x25519", "secp256r1", "secp384r1");
+	static final String BCJSSE_COST_NOTE = " (Bouncy Castle TLS: handshakes on Bouncy Castle, records on the JDK's AES-GCM; more client CPU than SunJSSE on PUT)";
 
 	static final long IO_WORKER_SHUTDOWN_TIMEOUT_SECONDS = 5;
 	/** With a NIC set, the base group only serves control requests' unbound connections. */
@@ -116,8 +126,10 @@ public abstract class NettyStorageDriverBase<I extends Item, O extends Operation
 	private final SslContext sslCtx;
 	private final String[] sslNamedGroups;
 	private final String sslPqcMode;
+	private final String sslStackName;
 	private final AtomicBoolean namedGroupsWarned = new AtomicBoolean(false);
 	private final AtomicBoolean tlsHandshakeLogged = new AtomicBoolean(false);
+	private final AtomicBoolean pqcRefusalSeen = new AtomicBoolean(false);
 	private final AtomicBoolean channelFailureWarned = new AtomicBoolean(false);
 	private final AtomicBoolean connectionLeaseFailureWarned = new AtomicBoolean(false);
 	private final AtomicBoolean submissionFailureWarned = new AtomicBoolean(false);
@@ -137,15 +149,44 @@ public abstract class NettyStorageDriverBase<I extends Item, O extends Operation
 		final var netConfig = storageConfig.configVal("net");
 		final var sslConfig = netConfig.configVal("ssl");
 		sslFlag = sslConfig.boolVal("enabled");
+		final var pqcMode = parsePqcMode(sslStringVal(sslConfig, "pqcMode", PQC_MODE_OFF));
 		if (sslFlag) {
 			final var protocols = sslConfig.<String> listVal("protocols");
-			Loggers.MSG.info("{}: SSL/TLS protocols: {}", stepId, String.join(", ", protocols));
 			final var userCiphers = sslConfig.<String> listVal("ciphers");
 			final var providerName = sslConfig.stringVal("provider");
 			final var provider = SslProvider.valueOf(providerName);
-			sslPqcMode = normalizedPqcMode(sslStringVal(sslConfig, "pqcMode", "off"));
+			sslPqcMode = pqcMode;
 			final var jsseProviderName = sslStringVal(sslConfig, "jsseProvider", null);
-			sslNamedGroups = sslListVal(sslConfig, "namedGroups").toArray(new String[]{});
+			final var configuredGroups = sslListVal(sslConfig, "namedGroups").toArray(new String[]{});
+			final List<String> effectiveProtocols;
+			if (PQC_MODE_REQUIRE.equals(sslPqcMode)) {
+				if (!SslProvider.JDK.equals(provider)) {
+					throw new IllegalConfigurationException(
+									"pqcMode=require needs storage.net.ssl.provider=JDK (configured: " + providerName + ")");
+				}
+				if (!protocols.contains(TLS13)) {
+					throw new IllegalConfigurationException(
+									"pqcMode=require needs TLSv1.3 in storage.net.ssl.protocols (configured: "
+													+ String.join(", ", protocols)
+													+ ")");
+				}
+				sslNamedGroups = TlsGroupSupport.pqcGroups(configuredGroups);
+				if (sslNamedGroups.length == 0) {
+					throw new IllegalConfigurationException(
+									"pqcMode=require needs a post-quantum group in storage.net.ssl.namedGroups (configured: "
+													+ String.join(", ", configuredGroups)
+													+ "; post-quantum groups: X25519MLKEM768, SecP256r1MLKEM768, SecP384r1MLKEM1024, MLKEM512, MLKEM768, MLKEM1024)");
+				}
+				// TLS 1.2 key exchange (ECDHE, DHE, RSA) is classical
+				effectiveProtocols = List.of(TLS13);
+			} else if (PQC_MODE_OFF.equals(sslPqcMode)) {
+				sslNamedGroups = offGroups(configuredGroups);
+				effectiveProtocols = protocols;
+			} else {
+				sslNamedGroups = configuredGroups;
+				effectiveProtocols = protocols;
+			}
+			Loggers.MSG.info("{}: SSL/TLS protocols: {}", stepId, String.join(", ", effectiveProtocols));
 			Loggers.MSG.info("{}: SSL/TLS provider: {}", stepId, providerName);
 			if (sslNamedGroups.length > 0) {
 				Loggers.MSG.info("{}: SSL/TLS named groups: {}", stepId, String.join(", ", sslNamedGroups));
@@ -155,12 +196,12 @@ public abstract class NettyStorageDriverBase<I extends Item, O extends Operation
 								.forClient()
 								.trustManager(InsecureTrustManagerFactory.INSTANCE)
 								.sslProvider(provider)
-								.protocols(protocols.toArray(new String[]{}))
+								.protocols(effectiveProtocols)
 								.ciphers(userCiphers);
-				if (SslProvider.JDK.equals(provider) && !"off".equals(sslPqcMode)) {
+				if (SslProvider.JDK.equals(provider) && !PQC_MODE_OFF.equals(sslPqcMode)) {
 					final var jsseProvider = resolveJsseProvider(jsseProviderName);
 					if (jsseProvider == null) {
-						if ("require".equals(sslPqcMode)) {
+						if (PQC_MODE_REQUIRE.equals(sslPqcMode)) {
 							throw new IllegalConfigurationException(
 											"PQC TLS provider \"" + jsseProviderName + "\" is unavailable in require mode");
 						}
@@ -174,6 +215,16 @@ public abstract class NettyStorageDriverBase<I extends Item, O extends Operation
 					}
 				}
 				sslCtx = sslBuilder.build();
+				sslStackName = sslCtx instanceof JdkSslContext jdkSslCtx
+								? jdkSslCtx.context().getProvider().getName()
+								: providerName;
+				if (StepLogOnce.first(stepId, StepLogOnce.Kind.TLS_STACK)) {
+					Loggers.MSG.info("{}: SSL/TLS stack: {}{}", stepId, sslStackName,
+									BC_JSSE_PROVIDER_NAME.equals(sslStackName) ? BCJSSE_COST_NOTE : "");
+				}
+				if (!PQC_MODE_PREFER.equals(sslPqcMode)) {
+					checkClientHelloGroups();
+				}
 				Loggers.MSG.info("{}: SSL/TLS cipher suites: {}", stepId, sslCtx.cipherSuites());
 				Loggers.MSG.info("{}: SSL/TLS PQC mode: {}", stepId, sslPqcMode);
 			} catch (final SSLException e) {
@@ -182,7 +233,8 @@ public abstract class NettyStorageDriverBase<I extends Item, O extends Operation
 		} else {
 			sslCtx = null;
 			sslNamedGroups = new String[]{};
-			sslPqcMode = "off";
+			sslPqcMode = PQC_MODE_OFF;
+			sslStackName = null;
 		}
 		final var sto = netConfig.intVal("timeoutMilliSec");
 		if (sto > 0) {
@@ -1074,11 +1126,21 @@ public abstract class NettyStorageDriverBase<I extends Item, O extends Operation
 		final var pipeline = channel.pipeline();
 		if (sslFlag) {
 			Loggers.MSG.debug("{}: SSL/TLS is enabled for the channel", stepId);
+			// Only until the driver has logged a handshake: it removes itself, or the listener removes it
+			final var groupObserver = tlsHandshakeLogged.get() ? null : new TlsHandshakeGroupObserver();
+			if (groupObserver != null) {
+				pipeline.addLast(groupObserver);
+			}
 			final var sslHandler = (SslHandler) sslCtx.newHandler(channel.alloc());
 			applyNamedGroups(sslHandler.engine());
 			sslHandler.handshakeFuture().addListener(future -> {
+				if (groupObserver != null && pipeline.context(groupObserver) != null) {
+					pipeline.remove(groupObserver);
+				}
 				if (future.isSuccess()) {
-					logNegotiatedTls(sslHandler);
+					logNegotiatedTls(sslHandler, groupObserver == null ? null : groupObserver.negotiatedGroup());
+				} else if (PQC_MODE_REQUIRE.equals(sslPqcMode)) {
+					logPqcRefusal(future.cause());
 				}
 			});
 			pipeline.addLast(sslHandler);
@@ -1090,15 +1152,37 @@ public abstract class NettyStorageDriverBase<I extends Item, O extends Operation
 	}
 
 	void logNegotiatedTls(final SslHandler sslHandler) {
+		logNegotiatedTls(sslHandler, null);
+	}
+
+	void logNegotiatedTls(final SslHandler sslHandler, final String negotiatedGroup) {
 		if (!tlsHandshakeLogged.compareAndSet(false, true)) {
 			return;
 		}
 		final var session = sslHandler.engine().getSession();
 		Loggers.MSG.info(
-						"{}: negotiated TLS protocol={}, cipher={}",
+						"{}: negotiated TLS protocol={}, cipher={}, group={}, stack={}",
 						stepId,
 						session.getProtocol(),
-						session.getCipherSuite());
+						session.getCipherSuite(),
+						negotiatedGroup == null ? "unknown" : negotiatedGroup,
+						sslStackName == null ? "unknown" : sslStackName);
+	}
+
+	/**
+	 * Logs a handshake that failed under {@code pqcMode=require} once per step; the operation fails as for
+	 * any other connection failure. A handshake cut short by the driver's own stop is not a refusal.
+	 */
+	void logPqcRefusal(final Throwable cause) {
+		if (!isStopped() && !isClosed()
+						&& pqcRefusalSeen.compareAndSet(false, true)
+						&& StepLogOnce.first(stepId, StepLogOnce.Kind.PQC_REQUIRE_REFUSED)) {
+			Loggers.ERR.error(
+							"{}: TLS handshake failed under pqcMode=require (offered groups: {}; TLSv1.3 only): {}",
+							stepId,
+							String.join(", ", sslNamedGroups),
+							cause == null ? "unknown error" : cause.toString());
+		}
 	}
 
 	void applyNamedGroups(final SSLEngine sslEngine) {
@@ -1110,7 +1194,7 @@ public abstract class NettyStorageDriverBase<I extends Item, O extends Operation
 			sslParameters.setNamedGroups(sslNamedGroups);
 			sslEngine.setSSLParameters(sslParameters);
 		} catch (final RuntimeException e) {
-			if ("require".equals(sslPqcMode)) {
+			if (PQC_MODE_REQUIRE.equals(sslPqcMode)) {
 				throw e;
 			}
 			if (namedGroupsWarned.compareAndSet(false, true)) {
@@ -1119,17 +1203,70 @@ public abstract class NettyStorageDriverBase<I extends Item, O extends Operation
 		}
 	}
 
-	private static String normalizedPqcMode(final String mode) {
+	/** The {@code pqcMode} value, lower-cased; null or blank is {@code off}, and any other value is refused. */
+	static String parsePqcMode(final String mode) {
 		if (mode == null || mode.isBlank()) {
-			return "off";
+			return PQC_MODE_OFF;
 		}
-		switch (mode.toLowerCase(Locale.ROOT)) {
-		case "off":
-		case "prefer":
-		case "require":
-			return mode.toLowerCase(Locale.ROOT);
-		default:
-			return "off";
+		final var normalized = mode.trim().toLowerCase(Locale.ROOT);
+		if (!PQC_MODES.contains(normalized)) {
+			throw new IllegalConfigurationException(
+							"Unknown storage.net.ssl.pqcMode \"" + mode + "\"; valid values: " + String.join(", ", PQC_MODES));
+		}
+		return normalized;
+	}
+
+	/** The groups {@code pqcMode=off} offers: the configured ones without post-quantum groups. */
+	static String[] offGroups(final String[] configuredGroups) {
+		final var classical = TlsGroupSupport.classicalGroups(configuredGroups);
+		if (classical.length > 0) {
+			return classical;
+		}
+		if (TlsGroupSupport.pqcGroups(configuredGroups).length > 0) {
+			throw new IllegalConfigurationException(
+							"pqcMode=off offers no post-quantum group, but storage.net.ssl.namedGroups has only post-quantum groups ("
+											+ String.join(", ", configuredGroups)
+											+ "); add a classical group or use pqcMode=prefer");
+		}
+		// An empty list would leave the choice to the JDK, whose default may offer a post-quantum group
+		return OFF_DEFAULT_GROUPS.toArray(new String[0]);
+	}
+
+	/**
+	 * Writes one ClientHello from the built context with the groups a connection gets, and checks its
+	 * {@code supported_groups}: under {@code require} it must offer a post-quantum group, under {@code off} it
+	 * must not. Neither SunJSSE nor BCJSSE refuses a group it cannot offer, so the ClientHello is the record.
+	 */
+	private void checkClientHelloGroups() {
+		final List<String> offered;
+		try {
+			final var engine = sslCtx.newEngine(ByteBufAllocator.DEFAULT);
+			applyNamedGroups(engine);
+			offered = TlsGroupSupport.offeredGroups(engine);
+		} catch (final SSLException | RuntimeException e) {
+			throw new IllegalConfigurationException(
+							"pqcMode=" + sslPqcMode + ": the TLS stack " + sslStackName + " cannot write a ClientHello", e);
+		}
+		final boolean pqcOffered = TlsGroupSupport.offersPqcGroup(offered);
+		if (PQC_MODE_REQUIRE.equals(sslPqcMode) && !pqcOffered) {
+			throw new IllegalConfigurationException(
+							"pqcMode=require: the TLS stack "
+											+ sslStackName
+											+ " offers no post-quantum group of "
+											+ String.join(", ", sslNamedGroups)
+											+ " (offered: "
+											+ String.join(", ", offered)
+											+ ")");
+		}
+		if (PQC_MODE_OFF.equals(sslPqcMode) && pqcOffered) {
+			throw new IllegalConfigurationException(
+							"pqcMode=off: the TLS stack "
+											+ sslStackName
+											+ " offers a post-quantum group although storage.net.ssl.namedGroups is "
+											+ String.join(", ", sslNamedGroups)
+											+ " (offered: "
+											+ String.join(", ", offered)
+											+ "); check -Djdk.tls.namedGroups");
 		}
 	}
 

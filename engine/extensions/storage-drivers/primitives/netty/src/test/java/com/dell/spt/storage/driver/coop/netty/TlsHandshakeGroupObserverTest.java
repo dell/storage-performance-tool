@@ -1,0 +1,299 @@
+package com.dell.spt.storage.driver.coop.netty;
+
+import static org.junit.jupiter.api.Assertions.assertArrayEquals;
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+
+import io.netty.buffer.ByteBuf;
+import io.netty.buffer.Unpooled;
+import io.netty.channel.embedded.EmbeddedChannel;
+import java.io.ByteArrayOutputStream;
+import java.nio.charset.StandardCharsets;
+import java.util.Arrays;
+import org.junit.jupiter.api.Test;
+
+class TlsHandshakeGroupObserverTest {
+
+	private static final int RECORD_CCS = 20;
+	private static final int RECORD_HANDSHAKE = 22;
+	private static final int HS_SERVER_HELLO = 2;
+	private static final int HS_CERTIFICATE = 11;
+	private static final int HS_SERVER_KEY_EXCHANGE = 12;
+	private static final int HS_SERVER_HELLO_DONE = 14;
+	private static final byte[] HRR_RANDOM = {
+			(byte) 0xCF, (byte) 0x21, (byte) 0xAD, (byte) 0x74, (byte) 0xE5, (byte) 0x9A, (byte) 0x61, (byte) 0x11,
+			(byte) 0xBE, (byte) 0x1D, (byte) 0x8C, (byte) 0x02, (byte) 0x1E, (byte) 0x65, (byte) 0xB8, (byte) 0x91,
+			(byte) 0xC2, (byte) 0xA2, (byte) 0x11, (byte) 0x16, (byte) 0x7A, (byte) 0xBB, (byte) 0x8C, (byte) 0x5E,
+			(byte) 0x07, (byte) 0x9E, (byte) 0x09, (byte) 0xE2, (byte) 0xC8, (byte) 0xA8, (byte) 0x33, (byte) 0x9C
+	};
+
+	@Test
+	void readsX25519Mlkem768FromServerHelloFedOneByteAtATime() {
+		final var wire = record(RECORD_HANDSHAKE, handshake(HS_SERVER_HELLO, tls13ServerHello(new byte[32], 0x11ec)));
+		final var observer = new TlsHandshakeGroupObserver();
+		final var channel = new EmbeddedChannel(observer);
+		final var forwarded = new ByteArrayOutputStream();
+		for (final byte b : wire) {
+			channel.writeInbound(Unpooled.wrappedBuffer(new byte[]{b
+			}));
+			drainInbound(channel, forwarded);
+		}
+		assertArrayEquals(wire, forwarded.toByteArray(), "every byte is forwarded unchanged");
+		assertEquals("X25519MLKEM768", observer.negotiatedGroup());
+		assertNull(channel.pipeline().context(observer), "the observer removes itself");
+		channel.finishAndReleaseAll();
+	}
+
+	@Test
+	void skipsHelloRetryRequestAndReadsTheFollowingServerHello() {
+		final var hrr = record(RECORD_HANDSHAKE, handshake(HS_SERVER_HELLO,
+						serverHello(HRR_RANDOM, concat(ext(0x002b, 0x03, 0x04), ext(0x0033, 0x00, 0x17)))));
+		final var ccs = record(RECORD_CCS, new byte[]{1
+		});
+		final var serverHello = record(RECORD_HANDSHAKE, handshake(HS_SERVER_HELLO, tls13ServerHello(new byte[32], 0x0017)));
+		final var observer = new TlsHandshakeGroupObserver();
+		final var channel = new EmbeddedChannel(observer);
+		channel.writeInbound(Unpooled.wrappedBuffer(hrr));
+		assertNull(observer.negotiatedGroup(), "a HelloRetryRequest names no negotiated group");
+		assertNotNull(channel.pipeline().context(observer), "the observer waits for the real ServerHello");
+		channel.writeInbound(Unpooled.wrappedBuffer(ccs));
+		channel.writeInbound(Unpooled.wrappedBuffer(serverHello));
+		assertEquals("secp256r1", observer.negotiatedGroup());
+		assertNull(channel.pipeline().context(observer));
+		channel.finishAndReleaseAll();
+	}
+
+	@Test
+	void reportsPskOnlyResumptionWithoutKeyShare() {
+		final var body = serverHello(new byte[32], concat(ext(0x002b, 0x03, 0x04), ext(0x0029, 0x00, 0x00)));
+		final var observer = new TlsHandshakeGroupObserver();
+		final var channel = new EmbeddedChannel(observer);
+		channel.writeInbound(Unpooled.wrappedBuffer(record(RECORD_HANDSHAKE, handshake(HS_SERVER_HELLO, body))));
+		assertEquals(TlsHandshakeGroupObserver.RESUMED_PSK, observer.negotiatedGroup());
+		assertNull(channel.pipeline().context(observer));
+		channel.finishAndReleaseAll();
+	}
+
+	@Test
+	void readsTls12CurveAfterACertificateLargerThanTheBound() {
+		final var certificate = new byte[20_000];
+		Arrays.fill(certificate, (byte) 0x5a);
+		final var wire = concat(
+						record(RECORD_HANDSHAKE, handshake(HS_SERVER_HELLO, serverHello(new byte[32], null))),
+						// a 20 KB Certificate message spans two records
+						records(RECORD_HANDSHAKE, handshake(HS_CERTIFICATE, certificate), 16_384),
+						record(RECORD_HANDSHAKE, handshake(HS_SERVER_KEY_EXCHANGE, new byte[]{3, 0x00, 0x1d, 1, 0
+						})));
+		assertTrue(certificate.length > TlsHandshakeGroupObserver.MAX_BUFFERED_BYTES);
+		final var observer = new TlsHandshakeGroupObserver();
+		final var channel = new EmbeddedChannel(observer);
+		final var forwarded = new ByteArrayOutputStream();
+		channel.writeInbound(Unpooled.wrappedBuffer(wire));
+		drainInbound(channel, forwarded);
+		assertArrayEquals(wire, forwarded.toByteArray());
+		assertEquals("x25519", observer.negotiatedGroup());
+		assertNull(channel.pipeline().context(observer));
+		channel.finishAndReleaseAll();
+	}
+
+	@Test
+	void reportsNoneForTls12WithoutServerKeyExchange() {
+		final var wire = concat(
+						record(RECORD_HANDSHAKE, handshake(HS_SERVER_HELLO, serverHello(new byte[32], ext(0xff01, 0x00)))),
+						record(RECORD_HANDSHAKE, handshake(HS_CERTIFICATE, new byte[600])),
+						record(RECORD_HANDSHAKE, handshake(HS_SERVER_HELLO_DONE, new byte[0])));
+		final var observer = new TlsHandshakeGroupObserver();
+		final var channel = new EmbeddedChannel(observer);
+		channel.writeInbound(Unpooled.wrappedBuffer(wire));
+		assertEquals(TlsHandshakeGroupObserver.NONE, observer.negotiatedGroup(), "RSA key exchange has no group");
+		assertNull(channel.pipeline().context(observer));
+		channel.finishAndReleaseAll();
+	}
+
+	@Test
+	void readsServerHelloSplitAcrossTwoRecords() {
+		final var message = handshake(HS_SERVER_HELLO, tls13ServerHello(new byte[32], 0x11ec));
+		// the handshake header and the start of the body in one record, the rest in the next
+		final var wire = concat(
+						record(RECORD_HANDSHAKE, Arrays.copyOfRange(message, 0, 20)),
+						record(RECORD_HANDSHAKE, Arrays.copyOfRange(message, 20, message.length)));
+		final var observer = new TlsHandshakeGroupObserver();
+		final var channel = new EmbeddedChannel(observer);
+		final var forwarded = new ByteArrayOutputStream();
+		channel.writeInbound(Unpooled.wrappedBuffer(Arrays.copyOfRange(wire, 0, 7)));
+		channel.writeInbound(Unpooled.wrappedBuffer(Arrays.copyOfRange(wire, 7, wire.length)));
+		drainInbound(channel, forwarded);
+		assertArrayEquals(wire, forwarded.toByteArray());
+		assertEquals("X25519MLKEM768", observer.negotiatedGroup());
+		assertNull(channel.pipeline().context(observer));
+		channel.finishAndReleaseAll();
+	}
+
+	@Test
+	void readsServerHelloWhoseHandshakeHeaderIsSplitAcrossRecords() {
+		final var message = handshake(HS_SERVER_HELLO, tls13ServerHello(new byte[32], 0x001d));
+		final var wire = concat(
+						record(RECORD_HANDSHAKE, Arrays.copyOfRange(message, 0, 2)),
+						record(RECORD_HANDSHAKE, Arrays.copyOfRange(message, 2, message.length)));
+		final var observer = new TlsHandshakeGroupObserver();
+		final var channel = new EmbeddedChannel(observer);
+		channel.writeInbound(Unpooled.wrappedBuffer(wire));
+		assertEquals("x25519", observer.negotiatedGroup());
+		assertNull(channel.pipeline().context(observer));
+		channel.finishAndReleaseAll();
+	}
+
+	@Test
+	void truncatedServerHelloForwardsBytesAndReportsNothing() {
+		final var wire = record(RECORD_HANDSHAKE, handshake(HS_SERVER_HELLO, tls13ServerHello(new byte[32], 0x11ec)));
+		final var truncated = Arrays.copyOf(wire, wire.length - 30);
+		final var observer = new TlsHandshakeGroupObserver();
+		final var channel = new EmbeddedChannel(observer);
+		final var forwarded = new ByteArrayOutputStream();
+		channel.writeInbound(Unpooled.wrappedBuffer(truncated));
+		drainInbound(channel, forwarded);
+		assertArrayEquals(truncated, forwarded.toByteArray());
+		assertNull(observer.negotiatedGroup());
+		// the connection closes before the rest arrives: nothing throws, and the driver's handshake listener
+		// removes the observer (see NettyPqcHandshakeLoopbackTest)
+		channel.finishAndReleaseAll();
+	}
+
+	@Test
+	void malformedServerHelloRemovesObserverWithoutFailingTheConnection() {
+		// a ServerHello body far shorter than its fixed fields, framed correctly
+		final var wire = record(RECORD_HANDSHAKE, handshake(HS_SERVER_HELLO, new byte[]{3, 3, 1, 2, 3
+		}));
+		final var observer = new TlsHandshakeGroupObserver();
+		final var channel = new EmbeddedChannel(observer);
+		final var forwarded = new ByteArrayOutputStream();
+		channel.writeInbound(Unpooled.wrappedBuffer(wire));
+		drainInbound(channel, forwarded);
+		assertArrayEquals(wire, forwarded.toByteArray());
+		assertNull(observer.negotiatedGroup());
+		assertNull(channel.pipeline().context(observer));
+		channel.checkException();
+		channel.finishAndReleaseAll();
+	}
+
+	@Test
+	void serverHelloLongerThanTheBoundRemovesObserver() {
+		final var header = new byte[]{HS_SERVER_HELLO, 0, (byte) 0x50, 0
+		}; // claims 20480 bytes
+		final var observer = new TlsHandshakeGroupObserver();
+		final var channel = new EmbeddedChannel(observer);
+		channel.writeInbound(Unpooled.wrappedBuffer(record(RECORD_HANDSHAKE, header)));
+		assertNull(observer.negotiatedGroup());
+		assertNull(channel.pipeline().context(observer));
+		channel.finishAndReleaseAll();
+	}
+
+	@Test
+	void nonTlsBytesRemoveObserverAndAreForwarded() {
+		final var wire = "HTTP/1.1 400 Bad Request\r\n\r\n".getBytes(StandardCharsets.US_ASCII);
+		final var observer = new TlsHandshakeGroupObserver();
+		final var channel = new EmbeddedChannel(observer);
+		final var forwarded = new ByteArrayOutputStream();
+		channel.writeInbound(Unpooled.wrappedBuffer(wire));
+		drainInbound(channel, forwarded);
+		assertArrayEquals(wire, forwarded.toByteArray());
+		assertNull(observer.negotiatedGroup());
+		assertNull(channel.pipeline().context(observer));
+		channel.finishAndReleaseAll();
+	}
+
+	@Test
+	void readerIndexIsNotMoved() {
+		final var wire = record(RECORD_HANDSHAKE, handshake(HS_SERVER_HELLO, tls13ServerHello(new byte[32], 0x11ec)));
+		final var observer = new TlsHandshakeGroupObserver();
+		final var channel = new EmbeddedChannel(observer);
+		final var buf = Unpooled.wrappedBuffer(wire);
+		channel.writeInbound(buf);
+		final ByteBuf out = channel.readInbound();
+		assertEquals(0, out.readerIndex());
+		assertEquals(wire.length, out.readableBytes());
+		out.release();
+		channel.finishAndReleaseAll();
+	}
+
+	private static void drainInbound(final EmbeddedChannel channel, final ByteArrayOutputStream out) {
+		ByteBuf buf;
+		while ((buf = channel.readInbound()) != null) {
+			final var bytes = new byte[buf.readableBytes()];
+			buf.getBytes(buf.readerIndex(), bytes);
+			out.writeBytes(bytes);
+			buf.release();
+		}
+	}
+
+	private static byte[] tls13ServerHello(final byte[] random, final int group) {
+		final var keyShare = concat(new byte[]{(byte) (group >> 8), (byte) group, 0x00, 0x20
+		}, new byte[32]);
+		return serverHello(random, concat(ext(0x002b, 0x03, 0x04), ext(0x0033, keyShare)));
+	}
+
+	private static byte[] serverHello(final byte[] random, final byte[] extensions) {
+		final var out = new ByteArrayOutputStream();
+		out.write(0x03);
+		out.write(0x03);
+		out.writeBytes(random);
+		out.write(0); // legacy_session_id
+		out.write(0x13);
+		out.write(0x01); // TLS_AES_128_GCM_SHA256
+		out.write(0); // compression
+		if (extensions != null) {
+			out.write((extensions.length >> 8) & 0xff);
+			out.write(extensions.length & 0xff);
+			out.writeBytes(extensions);
+		}
+		return out.toByteArray();
+	}
+
+	private static byte[] handshake(final int type, final byte[] body) {
+		return concat(
+						new byte[]{(byte) type, (byte) (body.length >> 16), (byte) (body.length >> 8), (byte) body.length
+						},
+						body);
+	}
+
+	private static byte[] record(final int type, final byte[] fragment) {
+		return concat(
+						new byte[]{(byte) type, 0x03, 0x03, (byte) (fragment.length >> 8), (byte) fragment.length
+						},
+						fragment);
+	}
+
+	/** {@code payload} in records of at most {@code maxFragment} bytes. */
+	private static byte[] records(final int type, final byte[] payload, final int maxFragment) {
+		final var out = new ByteArrayOutputStream();
+		for (int i = 0; i < payload.length; i += maxFragment) {
+			out.writeBytes(record(type, Arrays.copyOfRange(payload, i, Math.min(payload.length, i + maxFragment))));
+		}
+		return out.toByteArray();
+	}
+
+	private static byte[] ext(final int type, final int... data) {
+		final var bytes = new byte[data.length];
+		for (int i = 0; i < data.length; i++) {
+			bytes[i] = (byte) data[i];
+		}
+		return ext(type, bytes);
+	}
+
+	private static byte[] ext(final int type, final byte[] data) {
+		return concat(
+						new byte[]{(byte) (type >> 8), (byte) type, (byte) (data.length >> 8), (byte) data.length
+						},
+						data);
+	}
+
+	private static byte[] concat(final byte[]... parts) {
+		final var out = new ByteArrayOutputStream();
+		for (final var part : parts) {
+			out.writeBytes(part);
+		}
+		return out.toByteArray();
+	}
+}
