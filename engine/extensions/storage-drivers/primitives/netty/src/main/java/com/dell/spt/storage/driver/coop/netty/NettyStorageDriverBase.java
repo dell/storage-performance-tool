@@ -98,7 +98,7 @@ public abstract class NettyStorageDriverBase<I extends Item, O extends Operation
 	private static final String TLS13 = "TLSv1.3";
 	/** Offered under {@code pqcMode=off} when {@code namedGroups} is empty, instead of the JDK default. */
 	static final List<String> OFF_DEFAULT_GROUPS = List.of("x25519", "secp256r1", "secp384r1");
-	static final String BCJSSE_COST_NOTE = " (Bouncy Castle TLS: handshakes and ChaCha20-Poly1305 records on Bouncy Castle, AES-GCM records on the JDK's AES-GCM; more client CPU than SunJSSE on PUT)";
+	static final String BCJSSE_COST_NOTE = " (Bouncy Castle TLS: handshakes and ChaCha20-Poly1305 records on Bouncy Castle, AES-GCM records on the JDK's AES-GCM; more client CPU than SunJSSE)";
 
 	static final long IO_WORKER_SHUTDOWN_TIMEOUT_SECONDS = 5;
 	/** With a NIC set, the base group only serves control requests' unbound connections. */
@@ -159,14 +159,14 @@ public abstract class NettyStorageDriverBase<I extends Item, O extends Operation
 		final var pqcMode = parsePqcMode(sslStringVal(sslConfig, "pqcMode", PQC_MODE_OFF));
 		if (sslFlag) {
 			// null as an empty list: refused under off and require, as an empty list is
-			final var protocols = sslListVal(sslConfig, "protocols");
+			final var protocols = List.of(trimmedNames(sslListVal(sslConfig, "protocols")));
 			final var userCiphers = sslConfig.<String> listVal("ciphers");
 			final var providerName = sslConfig.stringVal("provider");
 			final var provider = SslProvider.valueOf(providerName);
 			sslPqcMode = pqcMode;
 			final var jsseProviderName = sslStringVal(sslConfig, "jsseProvider", null);
 			// Trimmed before anything reads them: a list parsed from "x25519, X25519MLKEM768" keeps the space
-			final var configuredGroups = trimmedGroups(sslListVal(sslConfig, "namedGroups"));
+			final var configuredGroups = trimmedNames(sslListVal(sslConfig, "namedGroups"));
 			final List<String> effectiveProtocols;
 			if (PQC_MODE_REQUIRE.equals(sslPqcMode)) {
 				if (!SslProvider.JDK.equals(provider)) {
@@ -1396,14 +1396,14 @@ public abstract class NettyStorageDriverBase<I extends Item, O extends Operation
 	}
 
 	/**
-	 * The configured group names, trimmed and without blanks: a list parsed from {@code "x25519, X25519MLKEM768"}
-	 * keeps the space, and the TLS stacks drop a name they do not recognise.
+	 * The configured group or protocol names, trimmed and without blanks: a list parsed from
+	 * {@code "x25519, X25519MLKEM768"} keeps the space, and the TLS stacks drop or refuse a name they do not recognise.
 	 */
-	static String[] trimmedGroups(final List<String> groups) {
-		final var trimmed = new ArrayList<String>(groups.size());
-		for (final var group : groups) {
-			if (group != null && !group.isBlank()) {
-				trimmed.add(group.trim());
+	static String[] trimmedNames(final List<String> names) {
+		final var trimmed = new ArrayList<String>(names.size());
+		for (final var name : names) {
+			if (name != null && !name.isBlank()) {
+				trimmed.add(name.trim());
 			}
 		}
 		return trimmed.toArray(new String[]{});

@@ -218,12 +218,29 @@ class NettyPqcTlsSelectionTest {
 	}
 
 	@Test
-	void trimmedGroupsDropBlanks() {
+	void trimmedNamesDropBlanks() {
 		assertArrayEquals(
 						new String[]{"X25519MLKEM768", "x25519"
 						},
-						NettyStorageDriverBase.trimmedGroups(Arrays.asList(" X25519MLKEM768 ", "", "  ", null, "x25519")));
-		assertArrayEquals(new String[]{}, NettyStorageDriverBase.trimmedGroups(List.of()));
+						NettyStorageDriverBase.trimmedNames(Arrays.asList(" X25519MLKEM768 ", "", "  ", null, "x25519")));
+		assertArrayEquals(new String[]{}, NettyStorageDriverBase.trimmedNames(List.of()));
+	}
+
+	@Test
+	void spacedProtocolsAreTrimmed() throws Exception {
+		// "--storage-net-ssl-protocols=TLSv1.3, TLSv1.2" keeps the space; the JDK refuses " TLSv1.2" at connect
+		final var spaced = List.of("TLSv1.3", " TLSv1.2");
+		final var tls12 = List.of(" TLSv1.2 ");
+		for (final var mode : List.of("prefer", "off")) {
+			try (final var server = new Server(serverKeys, ALL_SERVER_GROUPS, TLS13_AND_12, BYTES);
+							final var driver = newDriver(storageConfig(mode, "auto", DEFAULT_GROUPS, spaced, null))) {
+				assertEquals("TLSv1.3", exchange(driver, clientGroup, server, BYTES, BYTES).protocol(), mode);
+			}
+			try (final var server = new Server(serverKeys, ALL_SERVER_GROUPS, TLS13_AND_12, BYTES);
+							final var driver = newDriver(storageConfig(mode, "auto", DEFAULT_GROUPS, tls12, null))) {
+				assertEquals("TLSv1.2", exchange(driver, clientGroup, server, BYTES, BYTES).protocol(), mode);
+			}
+		}
 	}
 
 	@Test
