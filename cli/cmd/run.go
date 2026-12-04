@@ -64,6 +64,7 @@ const (
 	flagAttachExistingWorkers = "attach-existing"
 	flagReadShuffle           = "shuffle"
 	flagReadShuffleBatchSize  = "shuffle-batch-size"
+	flagRandomObjects         = "random-objects"
 	flagReadPhasePauseSeconds = "read-phase-pause-seconds"
 	flagEngineOverride        = "engine-override"
 	flagPrefixShards          = "prefix-shards"
@@ -2917,6 +2918,7 @@ func init() {
 	runCmd.Flags().String(flagIntegrityRuntimeIdentityTier, constants.IntegrityRuntimeIdentityTierImage, "Distributed verification or guarded-prefix DELETE identity tier: image or payload (env: SPT_INTEGRITY_RUNTIME_IDENTITY_TIER)")
 	runCmd.Flags().Bool(flagReadShuffle, false, "Read workload: shuffle items within each fetched batch before issuing reads (widens randomness, increases engine buffer usage, and does not guarantee storage-cache avoidance)")
 	runCmd.Flags().Int(flagReadShuffleBatchSize, 0, fmt.Sprintf("Read workload: batch size to use with --shuffle (0 = use the bounded default, max %d)", constants.ReadShuffleMaxBatchSize))
+	runCmd.Flags().Bool(flagRandomObjects, false, "Read workload: pick each read's object uniformly at random, with replacement, from the whole item list instead of reading the list in order (each engine holds its share of the list in memory; unlike --shuffle, which only reorders each batch)")
 	runCmd.Flags().Int(flagReadPhasePauseSeconds, scenario.DefaultReadPhasePauseSeconds, "Read workload: seconds to settle between seed, read, and cleanup phases")
 	runCmd.Flags().Bool("force", false, "Resolve port conflicts and permit known engine build mismatches; does not override invalid build information or collection failures")
 
@@ -3197,6 +3199,8 @@ func buildScenarioParams(workloadType string, cmd *cobra.Command) (scenario.Para
 
 	readShuffleBatchSize, _ := cmd.Flags().GetInt(flagReadShuffleBatchSize)
 	params.ReadShuffleBatchSize = readShuffleBatchSize
+
+	params.ReadRandomObjects, _ = cmd.Flags().GetBool(flagRandomObjects)
 
 	readPhasePauseSeconds, _ := cmd.Flags().GetInt(flagReadPhasePauseSeconds)
 	params.ReadPhasePauseSeconds = readPhasePauseSeconds
