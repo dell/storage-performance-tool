@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 
 ## [Unreleased]
 
+### Fixed
+
+- **PQC TLS docs** — `cli/docs/PQC_TLS.md` and the Netty README now match the `pqcMode`, `jsseProvider` and `provider` behavior, state the cost of `prefer` before 5.17.2, and explain how to check the negotiated group. The `off` description is corrected: it offers no post-quantum group, though on the 5.17.0 and 5.17.1 images it negotiated one.
+
 ## [5.17.1] - 2026-11-30
 
 ### Added

@@ -27,11 +27,11 @@ count of the open connections may be limited by `storage-driver-limit-concurrenc
 | storage-net-transport                          | Enum | epoll | The I/O transport to use (see the [details](http://netty.io/wiki/native-transports.html)). By default uses "epoll". "nio" is the most compatible. For Linux, "iouring" is an alternative; for MacOS/BSD use "kqueue" (requires rebuilding).
 | storage-net-ssl-ciphers                        | List of strings | null | The list of ciphers to use if SSL is enabled. First cipher in the list that matches is applied. Make sure to match used ciphers and protocols. 
 | storage-net-ssl-enabled                        | Flag | false | The flag to enable the load through SSL/TLS. Currently only HTTPS implementation is available. Have no effect if configured storage type is filesystem.
-| storage-net-ssl-jsseProvider                   | String | BCJSSE | JSSE provider for PQC TLS. Used when `pqcMode` is `prefer` or `require`. Default resolves the Bouncy Castle JSSE provider without JVM-global registration.
+| storage-net-ssl-jsseProvider                   | String | auto | TLS stack for `pqcMode` `prefer` and `require`, not used by `off`: `auto` uses the JDK's TLS when it offers a configured PQC group (or none is configured), otherwise `BCJSSE`; `BCJSSE` uses Bouncy Castle TLS with the JDK's AES-GCM for records; another name is used as given. A blank value means `auto`.
 | storage-net-ssl-namedGroups                    | List of strings | X25519MLKEM768, x25519, secp256r1 | TLS named groups (key exchange curves) offered during the handshake. The first group supported by the target is selected.
-| storage-net-ssl-pqcMode                        | String | prefer | Post-quantum TLS mode: `off` (no PQC), `prefer` (attempt PQC with classical fallback), or `require` (fail if PQC provider unavailable).
+| storage-net-ssl-pqcMode                        | String | prefer | Post-quantum TLS mode: `off` (classical groups only, on the JDK's TLS stack), `prefer` (attempt PQC with classical fallback), or `require` (PQC groups only, over TLS 1.3; refused at start when PQC cannot be offered). Any other value is refused at start.
 | storage-net-ssl-protocols                      | List of strings | TLSv1.3, TLSv1.2 | The list of secure protocols to use if SSL is enabled 
-| storage-net-ssl-provider                       | String | OPENSSL | The SSL provider. May be "OPENSSL" (better performance) or "JDK" (fallback)
+| storage-net-ssl-provider                       | String | JDK | The SSL provider. "OPENSSL" needs a tcnative library, which the bundle does not ship; `require` needs "JDK"
 | storage-net-writeSpinCount                     | Integer | 1 | Maximum loop count for a write operation until WritableByteChannel.write(ByteBuffer) returns a non-zero value.
 
 ## 2. Node Balancing
@@ -50,9 +50,9 @@ java -jar spt-<VERSION>.jar \
 
 ### Post-Quantum TLS (PQC)
 
-When SSL is enabled, the driver defaults to `pqcMode=prefer`, which loads the Bouncy Castle JSSE provider and offers hybrid post-quantum key exchange groups (`X25519MLKEM768`, `x25519`, `secp256r1`) during the TLS 1.3 handshake. If the target or provider does not support PQC, the handshake falls back to classical TLS automatically.
+When SSL is enabled, the driver defaults to `pqcMode=prefer`. It offers hybrid post-quantum key exchange groups (`X25519MLKEM768`, `x25519`, `secp256r1`) during the TLS 1.3 handshake, and falls back to a classical group when the target does not accept PQC. With the default `jsseProvider=auto`, the JDK's own TLS stack carries the handshake when the JDK offers the PQC group (JDK 25), and Bouncy Castle TLS otherwise (JDK 21). See [`cli/docs/PQC_TLS.md`](../../../../../cli/docs/PQC_TLS.md) for the stacks and their cost.
 
-To require PQC (fail if unavailable):
+To require PQC (PQC groups only, over TLS 1.3; a target that does not accept PQC fails the operation):
 
 ```bash
 java -jar spt-<VERSION>.jar \
@@ -61,7 +61,7 @@ java -jar spt-<VERSION>.jar \
     ...
 ```
 
-To disable PQC entirely:
+To force classical TLS (no post-quantum group on any JDK):
 
 ```bash
 java -jar spt-<VERSION>.jar \
@@ -70,7 +70,7 @@ java -jar spt-<VERSION>.jar \
     ...
 ```
 
-See [`cli/docs/PQC_TLS.md`](../../../cli/docs/PQC_TLS.md) for the full guide including verification, troubleshooting, and driver coverage.
+See [`cli/docs/PQC_TLS.md`](../../../../../cli/docs/PQC_TLS.md) for the full guide including verification, troubleshooting, and driver coverage.
 
 ## 4. Connection Timeout
 
