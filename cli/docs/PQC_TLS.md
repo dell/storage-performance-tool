@@ -145,7 +145,7 @@ To check the group without the engine log:
 2. Otherwise, use the target's TLS log, or a packet capture of the ServerHello. In TLS 1.3 the ServerHello `key_share` extension is plaintext and names the selected group.
 3. `-Djavax.net.debug=ssl:handshake` on the engine JVM prints the group only when `SunJSSE` is the stack. `BCJSSE` ignores it.
 
-Under `BCJSSE`, the ClientHello may list `X25519MLKEM768` in `supported_groups` but send a key share only for `x25519`. A target that takes the first key share it supports then selects `x25519`, even though the hybrid group is listed. Check the logged group rather than the configuration.
+Under `BCJSSE`, the ClientHello may list `X25519MLKEM768` in `supported_groups` but send a key share only for `x25519`. A target that takes the first key share it supports then selects `x25519`, even though the hybrid group is listed. Check the logged group rather than the configuration. To make `BCJSSE` send the hybrid key share as well, set `SPT_JAVA_OPTS=-Dorg.bouncycastle.jsse.client.earlyKeyShares=X25519MLKEM768,x25519` in the environment of the SPT CLI. This applies to `prefer` on Java 21 and to an explicit `jsseProvider=BCJSSE`. On the Java 25 image, `prefer` and `require` use the JDK's TLS, which sends the hybrid key share.
 
 ---
 
