@@ -6,6 +6,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 
 ## [Unreleased]
 
+### Changed
+
+- **TLS stack for `pqcMode=prefer` and `require`** — `storage.net.ssl.jsseProvider` now defaults to `auto`: the engine uses the JDK's own TLS when the JDK's ClientHello offers one of the configured post-quantum groups (as Java 25 in the image does), or when `namedGroups` holds no post-quantum group; otherwise it uses Bouncy Castle TLS (`BCJSSE`). Bouncy Castle TLS now encrypts records with the JDK's AES-GCM, also when `jsseProvider=BCJSSE` is set; Bouncy Castle's own AES is no longer a choice. **Compatibility:** on the image, `prefer` and `require` now run on the JDK's TLS instead of `BCJSSE`; replayed 5.9.0 to 5.17.1 archives, which record `jsseProvider: BCJSSE`, keep Bouncy Castle TLS, now with the JDK's AES-GCM; a blank `jsseProvider` now means `auto`.
+
+### Fixed
+
+- **HTTPS CPU cost with `pqcMode=prefer`** — HTTPS on the Netty drivers (`s3`, `s3-rdma`, `s3-tables`, `atmos`, `swift`) no longer encrypts payloads with Bouncy Castle's pure-Java AES-GCM, which took about three times the client CPU of `pqcMode=off` for 1 MiB objects and limited throughput.
+
 ## [5.17.1] - 2026-11-30
 
 ### Added
