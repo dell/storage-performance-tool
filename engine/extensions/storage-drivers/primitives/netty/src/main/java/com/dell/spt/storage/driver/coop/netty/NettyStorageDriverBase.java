@@ -148,7 +148,7 @@ public abstract class NettyStorageDriverBase<I extends Item, O extends Operation
 			final var provider = SslProvider.valueOf(providerName);
 			sslPqcMode = normalizedPqcMode(sslStringVal(sslConfig, "pqcMode", "off"));
 			final var jsseProviderName = sslStringVal(sslConfig, "jsseProvider", null);
-			sslNamedGroups = sslListVal(sslConfig, "namedGroups").toArray(new String[]{});
+			sslNamedGroups = trimmedGroups(sslListVal(sslConfig, "namedGroups"));
 			Loggers.MSG.info("{}: SSL/TLS provider: {}", stepId, providerName);
 			if (sslNamedGroups.length > 0) {
 				Loggers.MSG.info("{}: SSL/TLS named groups: {}", stepId, String.join(", ", sslNamedGroups));
@@ -1159,8 +1159,9 @@ public abstract class NettyStorageDriverBase<I extends Item, O extends Operation
 	 * The name of the JDK's default TLS provider (for example {@code SunJSSE}) when it can serve the configured
 	 * groups' post-quantum key exchange, or {@code null} when SPT needs Bouncy Castle's TLS for it.
 	 *
-	 * <p>It can when the configured groups hold no post-quantum group, or when its ClientHello offers one of
-	 * the configured post-quantum groups. Only the ClientHello tells: the JDK accepts group names it does not
+	 * <p>It can when the configured groups hold no post-quantum group, when the configured protocols lack TLS 1.3
+	 * (no stack offers a post-quantum group over TLS 1.2), or when its ClientHello offers one of the configured
+	 * post-quantum groups. Only the ClientHello tells: the JDK accepts group names it does not
 	 * offer (JDK 21 drops the hybrid groups), and its default list omits groups it can offer. A probe that
 	 * fails counts as no offer.
 	 */
@@ -1173,7 +1174,8 @@ public abstract class NettyStorageDriverBase<I extends Item, O extends Operation
 			return null;
 		}
 		final var jdkProviderName = jdkContext.getProvider().getName();
-		if (!TlsGroupSupport.hasPqcGroup(namedGroups)) {
+		if (!TlsGroupSupport.hasPqcGroup(namedGroups) || !hasTls13(protocols)) {
+			// The post-quantum groups are TLS 1.3 only: no TLS stack offers one over TLS 1.2
 			return jdkProviderName;
 		}
 		final List<String> offered;
@@ -1205,22 +1207,38 @@ public abstract class NettyStorageDriverBase<I extends Item, O extends Operation
 			return null;
 		}
 		final var normalizedName = providerName.trim();
+		// BCJSSE is always SPT's own, with the JDK's AEAD ciphers, even when a BCJSSE is registered JVM-wide
+		if (BC_JSSE_PROVIDER_NAME.equalsIgnoreCase(normalizedName) || BC_JSSE_PROVIDER_CLASS.equals(normalizedName)) {
+			return newBouncyCastleJsseProvider();
+		}
 		final var provider = Security.getProvider(normalizedName);
 		if (provider != null) {
 			return provider;
 		}
-		if (BC_JSSE_PROVIDER_NAME.equalsIgnoreCase(normalizedName)) {
-			return newBouncyCastleJsseProvider();
-		}
-		final var directProvider = instantiateProviderClass(normalizedName);
-		if (directProvider != null) {
-			if (BC_JSSE_PROVIDER_CLASS.equals(directProvider.getClass().getName())) {
-				final var wiredProvider = newBouncyCastleJsseProvider();
-				return wiredProvider == null ? directProvider : wiredProvider;
+		return instantiateProviderClass(normalizedName);
+	}
+
+	private static boolean hasTls13(final List<String> protocols) {
+		for (final var protocol : protocols) {
+			if (protocol != null && "TLSv1.3".equalsIgnoreCase(protocol.trim())) {
+				return true;
 			}
-			return directProvider;
 		}
-		return null;
+		return false;
+	}
+
+	/**
+	 * The configured group names, trimmed and without blanks: a list parsed from {@code "x25519, X25519MLKEM768"}
+	 * keeps the space, and the TLS stacks drop a name they do not recognise.
+	 */
+	static String[] trimmedGroups(final List<String> groups) {
+		final var trimmed = new ArrayList<String>(groups.size());
+		for (final var group : groups) {
+			if (group != null && !group.isBlank()) {
+				trimmed.add(group.trim());
+			}
+		}
+		return trimmed.toArray(new String[]{});
 	}
 
 	private static Provider instantiateProviderClass(final String providerClassName) {

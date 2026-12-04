@@ -5,6 +5,7 @@ import static com.dell.spt.storage.driver.coop.netty.PqcTlsLoopback.JDK;
 import static com.dell.spt.storage.driver.coop.netty.PqcTlsLoopback.exchange;
 import static com.dell.spt.storage.driver.coop.netty.PqcTlsLoopback.newDriver;
 import static com.dell.spt.storage.driver.coop.netty.PqcTlsLoopback.storageConfig;
+import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
@@ -14,9 +15,11 @@ import static org.junit.jupiter.api.Assumptions.assumeFalse;
 
 import com.dell.spt.storage.driver.coop.netty.PqcTlsLoopback.Outcome;
 import com.dell.spt.storage.driver.coop.netty.PqcTlsLoopback.Server;
+import io.netty.buffer.ByteBufAllocator;
 import io.netty.channel.nio.NioEventLoopGroup;
 import java.nio.file.Path;
 import java.security.Provider;
+import java.util.Arrays;
 import java.util.List;
 import java.util.Locale;
 import java.util.stream.Stream;
@@ -170,8 +173,55 @@ class NettyPqcTlsSelectionTest {
 	}
 
 	@Test
+	void tls12OnlyStaysOnTheJdk() throws Exception {
+		// The post-quantum groups are TLS 1.3 only: no stack offers one over TLS 1.2, so BCJSSE would only cost CPU
+		final var tls12 = List.of("TLSv1.2");
+		assertEquals("SunJSSE", NettyStorageDriverBase.jdkTlsProviderOfferingPqc(tls12, DEFAULT_GROUPS.toArray(new String[]{})));
+		try (final var server = new Server(serverKeys, ALL_SERVER_GROUPS, TLS13_AND_12, BYTES);
+						final var driver = newDriver(storageConfig("prefer", "auto", DEFAULT_GROUPS, tls12, null))) {
+			final var outcome = exchange(driver, clientGroup, server, BYTES, BYTES);
+			System.out.printf(Locale.ROOT, "PQC-SELECTION JDK=%d protocols=%s -> %s%n", JDK, tls12, outcome);
+			assertStack("SunJSSE", outcome);
+			assertEquals("TLSv1.2", outcome.protocol());
+			assertEquals("x25519", outcome.group());
+		}
+	}
+
+	@Test
+	void groupNamesFromTheCliAreTrimmed() throws Exception {
+		// The engine CLI parses a list option by splitting at commas and keeps the spaces
+		final var config = storageConfig(
+						"prefer", "auto", DEFAULT_GROUPS, TLS13_AND_12, null, "--storage-net-ssl-namedGroups=x25519, X25519MLKEM768");
+		assertEquals(
+						List.of("x25519", " X25519MLKEM768"),
+						config.configVal("net").configVal("ssl").listVal("namedGroups"),
+						"test precondition: the parsed list keeps the space");
+		// A server with only the hybrid group: the handshake succeeds only if the client offers it
+		try (final var server = new Server(serverKeys, List.of("X25519MLKEM768"), TLS13_AND_12, BYTES);
+						final var driver = newDriver(config)) {
+			final var engine = PqcTlsLoopback.sslContext(driver).newEngine(ByteBufAllocator.DEFAULT);
+			((NettyStorageDriverBase<?, ?>) driver).applyNamedGroups(engine);
+			final var offered = TlsGroupSupport.offeredGroups(engine);
+			assertTrue(offered.contains("X25519MLKEM768"), offered.toString());
+			final var outcome = exchange(driver, clientGroup, server, BYTES, BYTES);
+			System.out.printf(Locale.ROOT, "PQC-SELECTION JDK=%d spaced CLI groups offered=%s -> %s%n", JDK, offered, outcome);
+			assertStack(JDK >= 25 ? "SunJSSE" : "BCJSSE", outcome);
+			assertEquals("X25519MLKEM768", outcome.group());
+		}
+	}
+
+	@Test
+	void trimmedGroupsDropBlanks() {
+		assertArrayEquals(
+						new String[]{"X25519MLKEM768", "x25519"
+						},
+						NettyStorageDriverBase.trimmedGroups(Arrays.asList(" X25519MLKEM768 ", "", "  ", null, "x25519")));
+		assertArrayEquals(new String[]{}, NettyStorageDriverBase.trimmedGroups(List.of()));
+	}
+
+	@Test
 	void probeFailuresCountAsNoOffer() {
-		assertNull(NettyStorageDriverBase.jdkTlsProviderOfferingPqc(List.of("TLSv9"), DEFAULT_GROUPS.toArray(new String[]{})));
+		assertNull(NettyStorageDriverBase.jdkTlsProviderOfferingPqc(List.of("TLSv1.3", "TLSv9"), DEFAULT_GROUPS.toArray(new String[]{})));
 	}
 
 	@Test

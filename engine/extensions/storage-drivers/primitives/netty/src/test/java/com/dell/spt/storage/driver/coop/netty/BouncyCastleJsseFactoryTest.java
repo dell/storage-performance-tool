@@ -10,6 +10,7 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNotSame;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
@@ -25,6 +26,7 @@ import com.github.akurilov.commons.system.SizeInBytes;
 import com.github.akurilov.confuse.Config;
 import io.netty.channel.nio.NioEventLoopGroup;
 import io.netty.handler.ssl.SslContext;
+import java.lang.reflect.Field;
 import java.lang.reflect.InvocationTargetException;
 import java.net.URL;
 import java.net.URLClassLoader;
@@ -39,6 +41,7 @@ import java.util.Locale;
 import java.util.concurrent.TimeUnit;
 import javax.crypto.Cipher;
 import javax.net.ssl.KeyManagerFactory;
+import javax.net.ssl.SSLEngine;
 import org.apache.logging.log4j.Level;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.core.LogEvent;
@@ -110,16 +113,37 @@ class BouncyCastleJsseFactoryTest {
 	}
 
 	@Test
-	void aProviderRegisteredJvmWideIsUsedAsGiven() throws Exception {
-		// A user who registers BCJSSE themselves keeps its own crypto: resolution looks the name up first
+	void aBcjsseRegisteredJvmWideIsNotUsed() throws Exception {
+		// BCJSSE always means SPT's own, with the JDK's AES-GCM, also when the JVM has one registered
 		final var registered = new BouncyCastleJsseProvider(new BouncyCastleProvider());
 		assertNull(Security.getProvider("BCJSSE"), "test precondition: BCJSSE not registered");
 		Security.addProvider(registered);
 		try {
-			assertSame(registered, resolve("BCJSSE"));
+			assertSame(registered, Security.getProvider("BCJSSE"));
+			for (final var name : List.of("BCJSSE", "bcjsse", " BCJSSE ", BouncyCastleJsseProvider.class.getName())) {
+				final var provider = resolve(name);
+				assertNotSame(registered, provider, name);
+				assertSplitAead(provider);
+			}
+			// Explicit BCJSSE, and auto's fallback to it (pure ML-KEM goes to Bouncy Castle on every JDK)
+			for (final var config : List.of(
+							storageConfig("prefer", "BCJSSE", DEFAULT_GROUPS, TLS13, null),
+							storageConfig("require", "BCJSSE", DEFAULT_GROUPS, TLS13, null),
+							storageConfig("prefer", "auto", List.of("MLKEM768", "x25519"), TLS13, null))) {
+				try (final var driver = newDriver(config)) {
+					final var provider = PqcTlsLoopback.jsseProvider(PqcTlsLoopback.sslContext(driver));
+					assertNotSame(registered, provider);
+					assertSplitAead(provider);
+				}
+			}
 		} finally {
 			Security.removeProvider(registered.getName());
 		}
+	}
+
+	@Test
+	void otherExplicitProvidersAreUsedAsGiven() throws Exception {
+		assertSame(Security.getProvider("SunJSSE"), resolve("SunJSSE"));
 	}
 
 	@Test
@@ -187,15 +211,67 @@ class BouncyCastleJsseFactoryTest {
 		}
 	}
 
+	/**
+	 * An exchange through explicit BCJSSE, which also checks the record ciphers of the live connection: AES-GCM is
+	 * the JDK's (SunJCE) in both directions, ChaCha20-Poly1305 stays on Bouncy Castle's code.
+	 */
 	private static Outcome splitExchange(final List<String> protocols, final List<String> ciphers) throws Exception {
 		try (final var server = new Server(serverKeys, DEFAULT_GROUPS, protocols, BYTES);
 						final var driver = newDriver(storageConfig("prefer", "BCJSSE", DEFAULT_GROUPS, protocols, ciphers))) {
-			final var outcome = exchange(driver, clientGroup, server, BYTES, BYTES);
-			System.out.printf(Locale.ROOT, "PQC-SPLIT JDK=%d protocols=%s ciphers=%s -> %s%n", JDK, protocols, ciphers, outcome);
+			final var recordCiphers = new ArrayList<String>();
+			final var outcome = exchange(driver, clientGroup, server, BYTES, BYTES, engine -> recordCiphers.addAll(recordCipherProviders(engine)));
+			System.out.printf(
+							Locale.ROOT,
+							"PQC-SPLIT JDK=%d protocols=%s ciphers=%s -> %s recordCiphers=%s%n",
+							JDK,
+							protocols,
+							ciphers,
+							outcome,
+							recordCiphers);
 			assertEquals("BCJSSE", outcome.stack());
 			assertSplitAead(outcome.provider());
+			final var expected = outcome.cipher().contains("_GCM_") ? "SunJCE" : "BC";
+			assertEquals(List.of(expected, expected), recordCiphers, "read and write record ciphers: " + outcome);
 			return outcome;
 		}
+	}
+
+	/**
+	 * The providers of the read and write record ciphers on a live Bouncy Castle client engine, read from bctls's
+	 * record stream: a bctls upgrade that builds AES-GCM by another route than {@code createAEADCipher} fails here.
+	 */
+	private static List<String> recordCipherProviders(final SSLEngine engine) {
+		try {
+			final Object recordStream = field(field(engine, "protocol"), "recordStream");
+			final var providers = new ArrayList<String>();
+			for (final var direction : List.of("readCipher:decryptCipher", "writeCipher:encryptCipher")) {
+				final var names = direction.split(":");
+				final Object impl = field(field(recordStream, names[0]), names[1]);
+				if (impl instanceof JceAEADCipherImpl jce) {
+					providers.add(cipherProvider(jce));
+				} else {
+					// Bouncy Castle's own AEAD (ChaCha20-Poly1305), not a JCE cipher
+					assertTrue(impl.getClass().getName().startsWith("org.bouncycastle."), impl.getClass().getName());
+					providers.add("BC");
+				}
+			}
+			return providers;
+		} catch (final Exception e) {
+			throw new AssertionError("cannot read the record ciphers of " + engine.getClass().getName(), e);
+		}
+	}
+
+	private static Object field(final Object target, final String name) throws ReflectiveOperationException {
+		for (Class<?> type = target.getClass(); type != null; type = type.getSuperclass()) {
+			try {
+				final Field field = type.getDeclaredField(name);
+				field.setAccessible(true);
+				return field.get(target);
+			} catch (final NoSuchFieldException ignored) {
+				// look in the superclass
+			}
+		}
+		throw new NoSuchFieldException(target.getClass().getName() + "." + name);
 	}
 
 	private static Provider resolve(final String name) throws Exception {

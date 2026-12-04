@@ -2,6 +2,7 @@ package com.dell.spt.storage.driver.coop.netty;
 
 import static com.dell.spt.base.Constants.APP_NAME;
 
+import com.dell.spt.base.config.CliArgUtil;
 import com.dell.spt.base.data.DataInput;
 import com.dell.spt.base.env.Extension;
 import com.dell.spt.base.item.Item;
@@ -37,11 +38,13 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.concurrent.CompletableFuture;
+import java.util.function.Consumer;
 import java.util.concurrent.TimeUnit;
 import java.util.stream.Collectors;
 import java.util.zip.CRC32;
 import javax.net.ssl.KeyManagerFactory;
 import javax.net.ssl.SSLContext;
+import javax.net.ssl.SSLEngine;
 import javax.net.ssl.SSLServerSocket;
 import javax.net.ssl.SSLSocket;
 import org.bouncycastle.jce.provider.BouncyCastleProvider;
@@ -192,6 +195,18 @@ final class PqcTlsLoopback {
 					final int sendBytes,
 					final int replyBytes)
 					throws Exception {
+		return exchange(driver, group, server, sendBytes, replyBytes, engine -> {});
+	}
+
+	/** As {@link #exchange}, and hands the client's live {@link SSLEngine} to {@code inspector} before closing. */
+	static Outcome exchange(
+					final NettyStorageDriverBase<?, ?> driver,
+					final NioEventLoopGroup group,
+					final Server server,
+					final int sendBytes,
+					final int replyBytes,
+					final Consumer<SSLEngine> inspector)
+					throws Exception {
 		final var sniffer = new ServerHelloSniffer();
 		final var reply = new ReplyCollector(8 + replyBytes);
 		final var channel = new Bootstrap()
@@ -240,6 +255,7 @@ final class PqcTlsLoopback {
 					throw new IllegalStateException("reply byte " + i + " differs");
 				}
 			}
+			inspector.accept(sslHandler.engine());
 			final var session = sslHandler.engine().getSession();
 			final var provider = jsseProvider(sslContext(driver));
 			return new Outcome(provider.getName(), provider, sniffer.group(), session.getProtocol(), session.getCipherSuite());
@@ -271,13 +287,17 @@ final class PqcTlsLoopback {
 						1);
 	}
 
-	/** The storage config of an HTTPS driver over JDK TLS with these PQC settings. */
+	/**
+	 * The storage config of an HTTPS driver over JDK TLS with these PQC settings, then the engine CLI arguments
+	 * {@code cliArgs} applied as the engine applies them.
+	 */
 	static Config storageConfig(
 					final String pqcMode,
 					final String jsseProvider,
 					final List<String> namedGroups,
 					final List<String> protocols,
-					final List<String> ciphers) {
+					final List<String> ciphers,
+					final String... cliArgs) {
 		try {
 			final Config config = new BasicConfig("-", mergedSchema());
 			config.val("storage-namespace", "");
@@ -314,6 +334,7 @@ final class PqcTlsLoopback {
 			config.val("storage-net-ssl-pqcMode", pqcMode);
 			config.val("storage-net-ssl-jsseProvider", jsseProvider);
 			config.val("storage-net-ssl-namedGroups", namedGroups);
+			CliArgUtil.parseArgs(cliArgs).forEach(config::val);
 			return config.configVal("storage");
 		} catch (final Exception e) {
 			throw new RuntimeException(e);
