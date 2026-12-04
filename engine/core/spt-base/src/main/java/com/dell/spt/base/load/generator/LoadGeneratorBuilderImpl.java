@@ -25,6 +25,7 @@ import com.dell.spt.base.item.io.BucketRotatingManifestInput;
 import com.dell.spt.base.item.io.IntegrityManifestItemInput;
 import com.dell.spt.base.item.io.ItemInputFactory;
 import com.dell.spt.base.item.io.ListPathItemInput;
+import com.dell.spt.base.item.io.RandomItemInput;
 import com.dell.spt.base.item.io.ShardedListPathItemInput;
 import com.dell.spt.base.item.naming.ItemNameInputFactory;
 import com.dell.spt.base.item.io.NewDataItemInput;
@@ -189,6 +190,7 @@ public class LoadGeneratorBuilderImpl<I extends Item, O extends Operation<I>, T 
 		final var opConfig = loadConfig.configVal("op");
 		final var countLimit = opConfig.longVal("limit-count");
 		final var shuffleFlag = opConfig.boolVal("shuffle");
+		final var randomItemsFlag = randomItemsFlag(opConfig);
 		if (itemConfig == null) {
 			throw new IllegalConfigurationException("Item config is not set");
 		}
@@ -484,6 +486,9 @@ public class LoadGeneratorBuilderImpl<I extends Item, O extends Operation<I>, T 
 						&& standaloneDelete.selectedBuckets().size() > 1
 						&& itemInput instanceof IntegrityManifestItemInput manifestInput) {
 			itemInput = rotateAcrossBuckets(manifestInput);
+		}
+		if (randomItemsFlag) {
+			itemInput = randomItems(itemInput, opType, recycleFlag, shuffleFlag);
 		}
 		// Note: load-op-retry is deliberately *not* OR'd into recycleFlag here (it used to
 		// be, to make the generator keep polling for late-arriving retries after item input
@@ -802,6 +807,52 @@ public class LoadGeneratorBuilderImpl<I extends Item, O extends Operation<I>, T 
 			LogUtil.exception(Level.WARN, e, "Failed to load the credentials from the file \"{}\"", file);
 		}
 		return credByPath;
+	}
+
+	/** Off when the setting is absent: configs and extension schemas made before it don't name it. */
+	static boolean randomItemsFlag(final Config opConfig) {
+		try {
+			return opConfig.boolVal("randomItems");
+		} catch (final RuntimeException absent) {
+			return false;
+		}
+	}
+
+	/**
+	 * Wraps a read's finite item input so that every operation reads an item picked at random from it.
+	 *
+	 * <p>The random input never ends, so recycle has nothing to replay and must be off; with it on, every
+	 * completed operation would wait in the recycle queue forever. With recycle and retry both off, a
+	 * {@code PENDING} result is the one outcome that would still go to that queue, but drivers publish
+	 * it only for multipart upload parts, never for a read.
+	 */
+	static <I extends Item> Input<I> randomItems(
+					final Input<I> itemInput, final OpType opType, final boolean recycleFlag, final boolean shuffleFlag) {
+		if (opType != OpType.READ) {
+			throw new IllegalConfigurationException(
+							"load-op-randomItems is supported only for read, not " + opType.name().toLowerCase(Locale.ROOT));
+		}
+		if (recycleFlag) {
+			throw new IllegalConfigurationException("load-op-randomItems can't be combined with load-op-recycle-mode");
+		}
+		if (shuffleFlag) {
+			throw new IllegalConfigurationException("load-op-randomItems can't be combined with load-op-shuffle");
+		}
+		// A generated input never ends, so loading it would never finish.
+		if (itemInput == null || itemInput instanceof NewItemInput) {
+			throw new IllegalConfigurationException("load-op-randomItems needs a finite item input, such as an items file");
+		}
+		// A handoff buffer reads as empty until the step before it delivers, so loading it would stop early.
+		if (itemInput instanceof TransferConvertBuffer) {
+			throw new IllegalConfigurationException("load-op-randomItems can't read from a pipeline handoff");
+		}
+		// Copies of manifest items would lose their version identity, and integrity reads each object once.
+		if (itemInput instanceof IntegrityManifestItemInput) {
+			throw new IllegalConfigurationException("load-op-randomItems can't read an integrity manifest");
+		}
+		final var randomInput = new RandomItemInput<>(itemInput);
+		Loggers.MSG.info("Reading items picked at random from {} loaded items", randomInput.size());
+		return randomInput;
 	}
 
 	private static <I extends Item> int loadSrcItems(
