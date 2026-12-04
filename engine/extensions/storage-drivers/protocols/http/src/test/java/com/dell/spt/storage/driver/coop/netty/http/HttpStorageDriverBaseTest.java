@@ -125,7 +125,8 @@ class HttpStorageDriverBaseTest {
 			cfg.val("storage-net-keepAlive", true);
 			cfg.val("storage-net-rcvBuf", 0);
 			cfg.val("storage-net-sndBuf", 0);
-			cfg.val("storage-net-ssl-protocols", List.of());
+			// the shipped protocols: with TLS on, the driver writes a ClientHello at start under pqcMode=off
+			cfg.val("storage-net-ssl-protocols", List.of("TLSv1.3", "TLSv1.2"));
 			cfg.val("storage-net-ssl-provider", "OPENSSL");
 			cfg.val("storage-net-tcpNoDelay", false);
 			cfg.val("storage-net-interestOpQueued", false);
