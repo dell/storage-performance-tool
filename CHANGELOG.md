@@ -12,7 +12,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 
 ### Changed
 
-- **Unknown `pqcMode` refused** — An unknown `storage.net.ssl.pqcMode` value, such as `hybrid`, now stops the engine at start and names the valid values (`off`, `prefer`, `require`) instead of running as `off`. **Compatibility:** this includes a replayed archive that records such a value.
+- **Unknown `pqcMode` refused** — An unknown `storage.net.ssl.pqcMode` value, such as `hybrid`, now stops the engine at start and names the valid values (`off`, `prefer`, `require`) instead of running as `off`, also when TLS is disabled. **Compatibility:** this includes a replayed archive that records such a value.
+- **A TLS configuration that cannot start a handshake stops at start** — Under `pqcMode` `off` or `require`, a TLS configuration that cannot write a ClientHello, such as an empty `storage.net.ssl.protocols` or `ciphers` list, now stops the engine at start; before, every connection failed.
 - **`pqcMode=off` offers no post-quantum group** — `off` now drops the post-quantum groups from `namedGroups`, and offers `x25519, secp256r1, secp384r1` when the list is empty; since v5.17.0 it negotiated X25519MLKEM768 on the JDK 25 image. **Compatibility:** runs that relied on that now get a classical handshake, and `off` with only post-quantum groups in `namedGroups` stops at start.
 
 ### Fixed
