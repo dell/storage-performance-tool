@@ -22,6 +22,10 @@ class TlsHandshakeGroupObserverTest {
 	private static final int HS_CERTIFICATE = 11;
 	private static final int HS_SERVER_KEY_EXCHANGE = 12;
 	private static final int HS_SERVER_HELLO_DONE = 14;
+	private static final int TLS_AES_128_GCM_SHA256 = 0x1301;
+	private static final int TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256 = 0xC02F;
+	private static final int TLS_DHE_RSA_WITH_AES_128_GCM_SHA256 = 0x009E;
+	private static final int TLS_RSA_WITH_AES_128_GCM_SHA256 = 0x009C;
 	private static final byte[] HRR_RANDOM = {
 			(byte) 0xCF, (byte) 0x21, (byte) 0xAD, (byte) 0x74, (byte) 0xE5, (byte) 0x9A, (byte) 0x61, (byte) 0x11,
 			(byte) 0xBE, (byte) 0x1D, (byte) 0x8C, (byte) 0x02, (byte) 0x1E, (byte) 0x65, (byte) 0xB8, (byte) 0x91,
@@ -81,7 +85,8 @@ class TlsHandshakeGroupObserverTest {
 		final var certificate = new byte[20_000];
 		Arrays.fill(certificate, (byte) 0x5a);
 		final var wire = concat(
-						record(RECORD_HANDSHAKE, handshake(HS_SERVER_HELLO, serverHello(new byte[32], null))),
+						record(RECORD_HANDSHAKE, handshake(HS_SERVER_HELLO,
+										serverHello(new byte[32], null, TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256))),
 						// a 20 KB Certificate message spans two records
 						records(RECORD_HANDSHAKE, handshake(HS_CERTIFICATE, certificate), 16_384),
 						record(RECORD_HANDSHAKE, handshake(HS_SERVER_KEY_EXCHANGE, new byte[]{3, 0x00, 0x1d, 1, 0
@@ -101,13 +106,42 @@ class TlsHandshakeGroupObserverTest {
 	@Test
 	void reportsNoneForTls12WithoutServerKeyExchange() {
 		final var wire = concat(
-						record(RECORD_HANDSHAKE, handshake(HS_SERVER_HELLO, serverHello(new byte[32], ext(0xff01, 0x00)))),
+						record(RECORD_HANDSHAKE, handshake(HS_SERVER_HELLO,
+										serverHello(new byte[32], ext(0xff01, 0x00), TLS_RSA_WITH_AES_128_GCM_SHA256))),
 						record(RECORD_HANDSHAKE, handshake(HS_CERTIFICATE, new byte[600])),
 						record(RECORD_HANDSHAKE, handshake(HS_SERVER_HELLO_DONE, new byte[0])));
 		final var observer = new TlsHandshakeGroupObserver();
 		final var channel = new EmbeddedChannel(observer);
 		channel.writeInbound(Unpooled.wrappedBuffer(wire));
 		assertEquals(TlsHandshakeGroupObserver.NONE, observer.negotiatedGroup(), "RSA key exchange has no group");
+		assertNull(channel.pipeline().context(observer));
+		channel.finishAndReleaseAll();
+	}
+
+	@Test
+	void reportsDheForATls12DheServerKeyExchangeWhosePrimeLengthLooksLikeANamedCurve() {
+		// ServerDHParams of a 6144-bit prime: dh_p length 0x0300, whose high byte is the named-curve type
+		final var dhParams = new byte[2 + 768 + 3 + 2 + 256];
+		dhParams[0] = 0x03;
+		dhParams[1] = 0x00;
+		dhParams[2] = (byte) 0xff;
+		dhParams[770] = 0x00;
+		dhParams[771] = 0x01;
+		dhParams[772] = 0x02;
+		dhParams[773] = 0x01;
+		dhParams[774] = 0x00;
+		final var wire = concat(
+						record(RECORD_HANDSHAKE, handshake(HS_SERVER_HELLO,
+										serverHello(new byte[32], ext(0xff01, 0x00), TLS_DHE_RSA_WITH_AES_128_GCM_SHA256))),
+						record(RECORD_HANDSHAKE, handshake(HS_CERTIFICATE, new byte[600])),
+						record(RECORD_HANDSHAKE, handshake(HS_SERVER_KEY_EXCHANGE, dhParams)));
+		final var observer = new TlsHandshakeGroupObserver();
+		final var channel = new EmbeddedChannel(observer);
+		final var forwarded = new ByteArrayOutputStream();
+		channel.writeInbound(Unpooled.wrappedBuffer(wire));
+		drainInbound(channel, forwarded);
+		assertArrayEquals(wire, forwarded.toByteArray());
+		assertEquals(TlsHandshakeGroupObserver.DHE, observer.negotiatedGroup(), "not the curve 0x00ff");
 		assertNull(channel.pipeline().context(observer));
 		channel.finishAndReleaseAll();
 	}
@@ -235,13 +269,17 @@ class TlsHandshakeGroupObserverTest {
 	}
 
 	private static byte[] serverHello(final byte[] random, final byte[] extensions) {
+		return serverHello(random, extensions, TLS_AES_128_GCM_SHA256);
+	}
+
+	private static byte[] serverHello(final byte[] random, final byte[] extensions, final int cipherSuite) {
 		final var out = new ByteArrayOutputStream();
 		out.write(0x03);
 		out.write(0x03);
 		out.writeBytes(random);
 		out.write(0); // legacy_session_id
-		out.write(0x13);
-		out.write(0x01); // TLS_AES_128_GCM_SHA256
+		out.write((cipherSuite >> 8) & 0xff);
+		out.write(cipherSuite & 0xff);
 		out.write(0); // compression
 		if (extensions != null) {
 			out.write((extensions.length >> 8) & 0xff);

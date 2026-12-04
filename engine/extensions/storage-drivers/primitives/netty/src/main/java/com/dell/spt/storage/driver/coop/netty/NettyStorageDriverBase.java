@@ -41,6 +41,8 @@ import io.netty.buffer.PooledByteBufAllocator;
 import io.netty.channel.Channel;
 import io.netty.channel.ChannelFuture;
 import io.netty.channel.ChannelFutureListener;
+import io.netty.channel.ChannelHandlerContext;
+import io.netty.channel.ChannelInboundHandlerAdapter;
 import io.netty.channel.ChannelInitializer;
 import io.netty.channel.ChannelOption;
 import io.netty.channel.ConnectTimeoutException;
@@ -115,6 +117,8 @@ public abstract class NettyStorageDriverBase<I extends Item, O extends Operation
 	// Groups a NIC-set subclass creates at start; always empty on the default route.
 	private final List<NamedIoGroup> extraIoGroups = new CopyOnWriteArrayList<>();
 	private volatile Boolean ioStoppedInTime;
+	// Set first in doStop(), which closes the channels before the state becomes STOPPED
+	private volatile boolean stopping;
 	protected final String storageNodeAddrs[];
 	protected final Bootstrap bootstrap;
 	protected final int storageNodePort;
@@ -151,7 +155,8 @@ public abstract class NettyStorageDriverBase<I extends Item, O extends Operation
 		sslFlag = sslConfig.boolVal("enabled");
 		final var pqcMode = parsePqcMode(sslStringVal(sslConfig, "pqcMode", PQC_MODE_OFF));
 		if (sslFlag) {
-			final var protocols = sslConfig.<String> listVal("protocols");
+			// null as an empty list: refused under off and require, as an empty list is
+			final var protocols = sslListVal(sslConfig, "protocols");
 			final var userCiphers = sslConfig.<String> listVal("ciphers");
 			final var providerName = sslConfig.stringVal("provider");
 			final var provider = SslProvider.valueOf(providerName);
@@ -218,12 +223,13 @@ public abstract class NettyStorageDriverBase<I extends Item, O extends Operation
 				sslStackName = sslCtx instanceof JdkSslContext jdkSslCtx
 								? jdkSslCtx.context().getProvider().getName()
 								: providerName;
+				if (!PQC_MODE_PREFER.equals(sslPqcMode)) {
+					checkClientHelloGroups();
+				}
+				// After the check, so that a refused start does not use up the step's line
 				if (StepLogOnce.first(stepId, StepLogOnce.Kind.TLS_STACK)) {
 					Loggers.MSG.info("{}: SSL/TLS stack: {}{}", stepId, sslStackName,
 									BC_JSSE_PROVIDER_NAME.equals(sslStackName) ? BCJSSE_COST_NOTE : "");
-				}
-				if (!PQC_MODE_PREFER.equals(sslPqcMode)) {
-					checkClientHelloGroups();
 				}
 				Loggers.MSG.info("{}: SSL/TLS cipher suites: {}", stepId, sslCtx.cipherSuites());
 				Loggers.MSG.info("{}: SSL/TLS PQC mode: {}", stepId, sslPqcMode);
@@ -1126,6 +1132,11 @@ public abstract class NettyStorageDriverBase<I extends Item, O extends Operation
 		final var pipeline = channel.pipeline();
 		if (sslFlag) {
 			Loggers.MSG.debug("{}: SSL/TLS is enabled for the channel", stepId);
+			// Under require, tells a refused handshake from a connect that failed before any TLS byte
+			final var connectMark = PQC_MODE_REQUIRE.equals(sslPqcMode) ? new ConnectMark() : null;
+			if (connectMark != null) {
+				pipeline.addLast(connectMark);
+			}
 			// Only until the driver has logged a handshake: it removes itself, or the listener removes it
 			final var groupObserver = tlsHandshakeLogged.get() ? null : new TlsHandshakeGroupObserver();
 			if (groupObserver != null) {
@@ -1137,10 +1148,13 @@ public abstract class NettyStorageDriverBase<I extends Item, O extends Operation
 				if (groupObserver != null && pipeline.context(groupObserver) != null) {
 					pipeline.remove(groupObserver);
 				}
+				if (connectMark != null && pipeline.context(connectMark) != null) {
+					pipeline.remove(connectMark);
+				}
 				if (future.isSuccess()) {
 					logNegotiatedTls(sslHandler, groupObserver == null ? null : groupObserver.negotiatedGroup());
-				} else if (PQC_MODE_REQUIRE.equals(sslPqcMode)) {
-					logPqcRefusal(future.cause());
+				} else if (connectMark != null) {
+					logPqcRefusal(connectMark.connected(), future.cause());
 				}
 			});
 			pipeline.addLast(sslHandler);
@@ -1171,10 +1185,14 @@ public abstract class NettyStorageDriverBase<I extends Item, O extends Operation
 
 	/**
 	 * Logs a handshake that failed under {@code pqcMode=require} once per step; the operation fails as for
-	 * any other connection failure. A handshake cut short by the driver's own stop is not a refusal.
+	 * any other connection failure. Neither a connection whose TCP connect failed ({@code connected} false)
+	 * nor a handshake cut short by the driver's own stop is a refusal, and neither uses up the step's ERROR.
 	 */
-	void logPqcRefusal(final Throwable cause) {
-		if (!isStopped() && !isClosed()
+	void logPqcRefusal(final boolean connected, final Throwable cause) {
+		if (connected
+						&& !stopping
+						&& !isStopped()
+						&& !isClosed()
 						&& pqcRefusalSeen.compareAndSet(false, true)
 						&& StepLogOnce.first(stepId, StepLogOnce.Kind.PQC_REQUIRE_REFUSED)) {
 			Loggers.ERR.error(
@@ -1348,6 +1366,8 @@ public abstract class NettyStorageDriverBase<I extends Item, O extends Operation
 
 	@Override
 	protected final void doStop() throws IllegalStateException {
+		// close() always stops first, so this covers every path that closes the channels
+		stopping = true;
 		try (final var ctx = CloseableThreadContext.put(KEY_STEP_ID, stepId).put(KEY_CLASS_NAME, CLS_NAME)) {
 			beforeIoShutdown();
 			Loggers.MSG.debug("{}: shutdown the I/O executor", toString());
@@ -1411,6 +1431,35 @@ public abstract class NettyStorageDriverBase<I extends Item, O extends Operation
 	}
 
 	record NamedIoGroup(String name, EventLoopGroup group) {}
+
+	/**
+	 * Records that a connection's TCP connect succeeded: {@code channelActive} fired, or the channel was
+	 * already active when the handler was added. It leaves the pipeline at {@code channelActive}.
+	 */
+	static final class ConnectMark extends ChannelInboundHandlerAdapter {
+
+		private volatile boolean connected;
+
+		boolean connected() {
+			return connected;
+		}
+
+		@Override
+		public void handlerAdded(final ChannelHandlerContext ctx) {
+			if (ctx.channel().isActive()) {
+				connected = true;
+			}
+		}
+
+		@Override
+		public void channelActive(final ChannelHandlerContext ctx) {
+			connected = true;
+			ctx.fireChannelActive();
+			if (ctx.pipeline().context(this) != null) {
+				ctx.pipeline().remove(this);
+			}
+		}
+	}
 
 	@Override
 	protected void doClose() throws IllegalStateException, IOException {

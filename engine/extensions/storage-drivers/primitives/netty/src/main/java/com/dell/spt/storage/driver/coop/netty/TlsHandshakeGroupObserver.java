@@ -4,6 +4,8 @@ import io.netty.buffer.ByteBuf;
 import io.netty.channel.ChannelHandlerContext;
 import io.netty.channel.ChannelInboundHandlerAdapter;
 import java.util.Arrays;
+import org.bouncycastle.tls.KeyExchangeAlgorithm;
+import org.bouncycastle.tls.TlsUtils;
 
 /**
  * Reads the negotiated key-exchange group from the server's plaintext handshake messages: the
@@ -18,8 +20,9 @@ import java.util.Arrays;
  * <ul>
  *   <li>A HelloRetryRequest (RFC 8446 4.1.3 magic random) is skipped; its group may never be negotiated.
  *   <li>A TLS 1.3 ServerHello with {@code pre_shared_key} and no {@code key_share} gives {@value #RESUMED_PSK}.
- *   <li>TLS 1.2 without a ServerKeyExchange (RSA key exchange) gives {@value #NONE}; one without a named
- *       curve gives no group.
+ *   <li>TLS 1.2 without a ServerKeyExchange (RSA key exchange) gives {@value #NONE}. The ServerKeyExchange is
+ *       read by the ServerHello's cipher suite: ECDHE gives its named curve, finite-field DHE gives
+ *       {@value #DHE}, and any other key exchange, or an ECDHE one without a named curve, gives no group.
  *   <li>Certificate and other bodies are skipped without buffering.
  * </ul>
  */
@@ -30,6 +33,8 @@ final class TlsHandshakeGroupObserver extends ChannelInboundHandlerAdapter {
 
 	static final String RESUMED_PSK = "resumed-psk";
 	static final String NONE = "none";
+	/** A TLS 1.2 finite-field Diffie-Hellman key exchange, whose ServerKeyExchange names no group. */
+	static final String DHE = "dhe";
 
 	private static final int MAX_RECORD_LENGTH = 16 * 1024 + 2048;
 	private static final int CONTENT_CHANGE_CIPHER_SPEC = 20;
@@ -65,6 +70,7 @@ final class TlsHandshakeGroupObserver extends ChannelInboundHandlerAdapter {
 	private byte[] messageBody;
 
 	private boolean tls12;
+	private int cipherSuite = -1;
 	private boolean done;
 	private volatile String negotiatedGroup;
 
@@ -181,9 +187,7 @@ final class TlsHandshakeGroupObserver extends ChannelInboundHandlerAdapter {
 		if (type == HS_SERVER_HELLO) {
 			readServerHello(body);
 		} else if (tls12 && type == HS_SERVER_KEY_EXCHANGE) {
-			if (body.length >= 3 && u8(body, 0) == CURVE_TYPE_NAMED) {
-				negotiatedGroup = TlsGroupSupport.groupName(u16(body, 1));
-			}
+			readServerKeyExchange(body);
 			done = true;
 		} else if (tls12 && type == HS_SERVER_HELLO_DONE) {
 			negotiatedGroup = NONE;
@@ -198,6 +202,7 @@ final class TlsHandshakeGroupObserver extends ChannelInboundHandlerAdapter {
 		}
 		int pos = 34;
 		pos += 1 + u8(body, pos);
+		cipherSuite = u16(body, pos);
 		pos += 3;
 		if (pos + 2 > body.length) {
 			tls12 = true; // no extensions: TLS 1.2 or older
@@ -234,6 +239,27 @@ final class TlsHandshakeGroupObserver extends ChannelInboundHandlerAdapter {
 			negotiatedGroup = RESUMED_PSK;
 		}
 		done = true;
+	}
+
+	/**
+	 * A DHE ServerKeyExchange starts with the prime's length, whose high byte can equal the named-curve type
+	 * (3 for a 6144-bit prime), so only an ECDHE suite's body is read as a curve.
+	 */
+	private void readServerKeyExchange(final byte[] body) {
+		switch (TlsUtils.getKeyExchangeAlgorithm(cipherSuite)) {
+		case KeyExchangeAlgorithm.ECDHE_ECDSA, KeyExchangeAlgorithm.ECDHE_RSA, KeyExchangeAlgorithm.ECDH_anon -> {
+			if (body.length >= 3 && u8(body, 0) == CURVE_TYPE_NAMED) {
+				negotiatedGroup = TlsGroupSupport.groupName(u16(body, 1));
+			}
+		}
+		case KeyExchangeAlgorithm.DHE_DSS, KeyExchangeAlgorithm.DHE_DSS_EXPORT, KeyExchangeAlgorithm.DHE_RSA,
+						KeyExchangeAlgorithm.DHE_RSA_EXPORT, KeyExchangeAlgorithm.DH_anon,
+						KeyExchangeAlgorithm.DH_anon_EXPORT ->
+			negotiatedGroup = DHE;
+		default -> {
+			// PSK, SRP or an unknown suite: the body does not start with the key-exchange parameters
+		}
+		}
 	}
 
 	private static int u8(final byte[] bytes, final int pos) {

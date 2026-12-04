@@ -281,6 +281,48 @@ class NettyStorageDriverPqcConfigTest {
 	}
 
 	@Test
+	void nullProtocolsAreAnEmptyListInEveryMode() throws Exception {
+		for (final var protocols : java.util.Arrays.asList(null, List.<String> of())) {
+			final var require = storageConfig("require", "BCJSSE");
+			require.val("net-ssl-protocols", protocols);
+			final var requireFailure = assertThrows(IllegalConfigurationException.class, () -> newDriver(require));
+			assertTrue(requireFailure.getMessage().contains("needs TLSv1.3"), requireFailure.getMessage());
+			final var off = storageConfig("off", null);
+			off.val("net-ssl-protocols", protocols);
+			final var offFailure = assertThrows(IllegalConfigurationException.class, () -> newDriver(off));
+			assertTrue(offFailure.getMessage().contains("cannot write a ClientHello"), offFailure.getMessage());
+			// prefer has no ClientHello check: it starts, as with an empty list, and its connections fail
+			final var prefer = storageConfig("prefer", "BCJSSE");
+			prefer.val("net-ssl-protocols", protocols);
+			try (final var driver = newDriver(uniqueStep("prefer-protocols"), prefer)) {
+				assertNotNull(driver);
+			}
+		}
+	}
+
+	@Test
+	void aStartRefusedByTheClientHelloCheckLeavesTheStackLineToTheStep() throws Exception {
+		final var stepId = uniqueStep("stack-refused");
+		final var capture = attachCapture();
+		try {
+			// an empty cipher list cannot write a ClientHello: refused by the check, after the context is built
+			final var refused = storageConfig("off", null);
+			refused.val("net-ssl-ciphers", List.of());
+			final var failure = assertThrows(IllegalConfigurationException.class, () -> newDriver(stepId, refused));
+			assertTrue(failure.getMessage().contains("cannot write a ClientHello"), failure.getMessage());
+			LogUtil.flushAll();
+			assertEquals(0, capture.countMessagesContaining(stepId + ": SSL/TLS stack: "), "a refused start logs no stack");
+			try (final var driver = newDriver(stepId, storageConfig("off", null))) {
+				assertNotNull(driver);
+			}
+			LogUtil.flushAll();
+			assertEquals(1, capture.countMessagesContaining(stepId + ": SSL/TLS stack: SunJSSE"), "the next start logs it");
+		} finally {
+			detachCapture(capture);
+		}
+	}
+
+	@Test
 	void requireOffersOnlyPostQuantumGroupsOverTls13() throws Exception {
 		final var config = storageConfig("require", "BCJSSE", List.of("x25519", "x25519mlkem768", "secp256r1"));
 		try (final var driver = newDriver(uniqueStep("require-offer"), config)) {

@@ -1,6 +1,8 @@
 package com.dell.spt.storage.driver.coop.netty;
 
 import static com.dell.spt.storage.driver.coop.netty.NettyStorageDriverPqcConfigTest.attachCapture;
+
+import com.dell.spt.storage.driver.coop.netty.NettyStorageDriverPqcConfigTest.CapturingAppender;
 import static com.dell.spt.storage.driver.coop.netty.NettyStorageDriverPqcConfigTest.detachCapture;
 import static com.dell.spt.storage.driver.coop.netty.NettyStorageDriverPqcConfigTest.newDriver;
 import static com.dell.spt.storage.driver.coop.netty.NettyStorageDriverPqcConfigTest.storageConfig;
@@ -12,6 +14,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import com.dell.spt.base.item.Item;
 import com.dell.spt.base.item.op.Operation;
+import com.dell.spt.base.logging.Loggers;
 import com.dell.spt.storage.driver.coop.netty.mock.NettyStorageDriverMock;
 import com.github.akurilov.confuse.Config;
 import io.netty.bootstrap.Bootstrap;
@@ -25,13 +28,17 @@ import io.netty.handler.ssl.SslHandler;
 import java.io.IOException;
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
+import java.net.ServerSocket;
+import java.net.Socket;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.security.KeyStore;
 import java.security.Provider;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.regex.Pattern;
 import javax.net.ssl.KeyManager;
 import javax.net.ssl.KeyManagerFactory;
@@ -115,6 +122,7 @@ class NettyPqcHandshakeLoopbackTest {
 			final var prefer = handshake("prefer", "SunJSSE", DEFAULT_GROUPS, List.of("TLS_AES_128_GCM_SHA256", dhe), server);
 			assertTrue(prefer.success(), prefer.toString());
 			assertEquals("TLSv1.2", prefer.protocol(), prefer.toString());
+			assertEquals(TlsHandshakeGroupObserver.DHE, prefer.group(), prefer.toString());
 			assertRefused(handshakeTwice("require", "BCJSSE", DEFAULT_GROUPS, List.of("TLS_AES_128_GCM_SHA256", dhe), server));
 		}
 	}
@@ -127,6 +135,86 @@ class NettyPqcHandshakeLoopbackTest {
 			assertTrue(prefer.success(), "BCJSSE enables RSA key exchange by default: " + prefer);
 			assertEquals("none", prefer.group(), "RSA key exchange has no group");
 			assertRefused(handshakeTwice("require", "BCJSSE", DEFAULT_GROUPS, null, server));
+		}
+	}
+
+	@Test
+	void aConnectFailureIsNotARefusalAndLeavesTheStepErrorToARealOne() throws Exception {
+		final int closedPort;
+		try (final var probe = new ServerSocket(0, 1, InetAddress.getLoopbackAddress())) {
+			closedPort = probe.getLocalPort();
+		}
+		try (final var pqc = TlsServer.start(bcjsse(), ecKeys, List.of("TLSv1.3"), List.of("X25519MLKEM768"), null);
+						final var classical = TlsServer.start(null, ecKeys, List.of("TLSv1.3"), List.of("x25519", "secp256r1"), null)) {
+			final var stepId = uniqueStep("connect-failure");
+			final var refusal = stepId + ": TLS handshake failed";
+			final var capture = attachCapture();
+			try (final var driver = newDriver(stepId, config("require", "BCJSSE", DEFAULT_GROUPS, null, pqc))) {
+				// one driver of one step: a PQC node, a node that is down, then a classical node
+				assertTrue(attempt(driver, pqc.port()), "the PQC node completes the handshake");
+				assertFalse(attempt(driver, closedPort), "the TCP connect fails");
+				awaitLogBarrier(capture, stepId);
+				assertEquals(0, capture.countMessagesContaining(refusal), "a connect failure is not a refusal: " + capture.messages());
+				assertFalse(attempt(driver, classical.port()), "the classical node refuses");
+				assertFalse(attempt(driver, classical.port()), "and again");
+				assertTrue(capture.awaitMessageContaining(refusal, 5000), "the real refusal is logged: " + capture.messages());
+				awaitLogBarrier(capture, stepId);
+				final var errors = capture.messages().stream().filter(m -> m.startsWith(refusal)).toList();
+				assertEquals(1, errors.size(), "once per step: " + errors);
+				assertTrue(errors.get(0).contains("offered groups: X25519MLKEM768"), errors.get(0));
+				assertFalse(errors.get(0).contains("removed before handshake completed"), "not the connect failure: " + errors.get(0));
+			} finally {
+				detachCapture(capture);
+			}
+		}
+	}
+
+	@Test
+	void aStopWithARequireHandshakeInFlightLogsNoRefusal() throws Exception {
+		final var held = new CopyOnWriteArrayList<Socket>();
+		try (final var server = new ServerSocket(0, 16, InetAddress.getLoopbackAddress())) {
+			// accepts TCP and never answers: the client's handshake stays in flight
+			final var acceptor = new Thread(() -> {
+				try {
+					while (true) {
+						held.add(server.accept());
+					}
+				} catch (final IOException closed) {
+					// the test closed the server
+				}
+			}, "stalling-server");
+			acceptor.setDaemon(true);
+			acceptor.start();
+			final var stepId = uniqueStep("stop-mid-handshake");
+			final var capture = attachCapture();
+			try {
+				final var config = storageConfig("require", "BCJSSE");
+				config.val("net-node-port", server.getLocalPort());
+				config.val("net-timeoutMilliSec", 30_000);
+				final var driver = newDriver(stepId, config);
+				final NettyStorageDriverBase<Item, Operation<Item>> base = driver;
+				// on the driver's own event loops, which its stop shuts down
+				final var connect = base.connectUnpooled(
+								new InetSocketAddress(InetAddress.getLoopbackAddress(), server.getLocalPort()), 5_000);
+				connect.syncUninterruptibly();
+				final var ssl = connect.channel().pipeline().get(SslHandler.class);
+				final long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+				while (held.isEmpty() && System.nanoTime() < deadline) {
+					Thread.sleep(10);
+				}
+				assertFalse(held.isEmpty(), "the server accepted");
+				assertFalse(ssl.handshakeFuture().isDone(), "the handshake is in flight");
+				driver.close();
+				assertTrue(ssl.handshakeFuture().isDone(), "the stop ended the handshake");
+				assertFalse(ssl.handshakeFuture().isSuccess());
+				awaitLogBarrier(capture, stepId);
+				assertEquals(0, capture.countMessagesContaining(stepId + ": TLS handshake failed"), capture.messages().toString());
+			} finally {
+				detachCapture(capture);
+				for (final var socket : held) {
+					socket.close();
+				}
+			}
 		}
 	}
 
@@ -294,6 +382,43 @@ class NettyPqcHandshakeLoopbackTest {
 		} finally {
 			channel.close().syncUninterruptibly();
 		}
+	}
+
+	/**
+	 * Waits until a line logged now on the driver's error logger has arrived, so that every line the driver
+	 * logged before it has arrived too: the loggers deliver through their own thread, in order.
+	 */
+	private static void awaitLogBarrier(final CapturingAppender capture, final String stepId) throws InterruptedException {
+		final var barrier = stepId + ": log barrier " + java.util.UUID.randomUUID();
+		Loggers.ERR.warn(barrier);
+		assertTrue(capture.awaitMessageContaining(barrier, 5000), "the barrier line arrived");
+	}
+
+	/**
+	 * Connects through the driver's own handlers to {@code port}, which may refuse the TCP connect, and
+	 * returns whether the handshake succeeded once the driver's handshake listener has run.
+	 */
+	private static boolean attempt(final NettyStorageDriverMock<Item, Operation<Item>> driver, final int port) {
+		final NettyStorageDriverBase<Item, Operation<Item>> base = driver;
+		final var ssl = new AtomicReference<SslHandler>();
+		final var connect = new Bootstrap()
+						.group(group)
+						.channel(NioSocketChannel.class)
+						.handler(new ChannelInitializer<SocketChannel>() {
+							@Override
+							protected void initChannel(final SocketChannel ch) {
+								base.appendHandlers(ch);
+								ssl.set(ch.pipeline().get(SslHandler.class));
+							}
+						})
+						.connect(new InetSocketAddress(InetAddress.getLoopbackAddress(), port));
+		connect.awaitUninterruptibly(10, TimeUnit.SECONDS);
+		final var handshake = ssl.get().handshakeFuture();
+		handshake.awaitUninterruptibly(10, TimeUnit.SECONDS);
+		// listeners run on the event loop in order: a later task sees the driver's listener done
+		connect.channel().eventLoop().submit(() -> {}).syncUninterruptibly();
+		connect.channel().close().syncUninterruptibly();
+		return handshake.isSuccess();
 	}
 
 	private static Channel open(final NettyStorageDriverMock<Item, Operation<Item>> driver, final TlsServer server) {
