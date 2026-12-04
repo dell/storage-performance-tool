@@ -44,7 +44,7 @@ storage:
     ssl:
       ciphers: null
       enabled: false
-      jsseProvider: BCJSSE
+      jsseProvider: auto
       namedGroups:
         - X25519MLKEM768
         - x25519
