@@ -2,7 +2,7 @@
 
 Netty uses its own I/O worker thread pool. The count of these threads is controlled by the `storage-driver-threads`
 configuration option; without it, the default route uses `max(4, hardware threads / 24)` event loops (see
-`EventLoopDefaults`), and each step reports the count in `event.loops.json`. However the connection pool allows to keep much more open connections at any moment of time. The
+`EventLoopDefaults`, and [When to set it](../../../../../cli/docs/EVENT_LOOPS.md#when-to-set-it)), and each step reports the count in `event.loops.json`. However the connection pool allows to keep much more open connections at any moment of time. The
 count of the open connections may be limited by `storage-driver-limit-concurrency` configuration option.
 
 ## 1. Configuration Reference
@@ -23,8 +23,8 @@ count of the open connections may be limited by `storage-driver-limit-concurrenc
 | storage-net-selectInterval                     | Integer > 0 | 100 |
 | storage-net-tcpNoDelay                         | Flag | true |
 | storage-net-timeoutMilliSec                    | Integer >= 0 | 30000 | The socket/response idle timeout (milliseconds). This is an idle timeout, not a total-request cap, so it does not penalize large-but-progressing transfers: a request fails when its response stays silent this long after its last request byte left for the socket, or within twice this long when its upload stops making progress. Bytes already in the socket buffers do not count as progress. 0 sets it to the largest value, `Integer.MAX_VALUE` ms (about 24.8 days). List-heavy workloads against large buckets may need more idle headroom (slow delimiter seeding/pagination) -- see the Connection Timeout section below.
-| storage-net-ioRatio                            | 0 < Integer < 100 | 50 | Internal [Netty's I/O ratio parameter](https://github.com/netty/netty/issues/1154#issuecomment-14870909). It's recommended to make it higher for large request/response payload (>1MB)
-| storage-net-transport                          | Enum | nio | The I/O transport to use (see the [details](http://netty.io/wiki/native-transports.html)). By default tries to use "nio" (the most compatible). For Linux try to use "epoll" or "iouring", for MacOS/BSD use "kqueue" (requires rebuilding).
+| storage-net-ioRatio                            | 0 < Integer < 100 | 80 | Internal [Netty's I/O ratio parameter](https://github.com/netty/netty/issues/1154#issuecomment-14870909). It's recommended to make it higher for large request/response payload (>1MB)
+| storage-net-transport                          | Enum | epoll | The I/O transport to use (see the [details](http://netty.io/wiki/native-transports.html)). By default uses "epoll". "nio" is the most compatible. For Linux, "iouring" is an alternative; for MacOS/BSD use "kqueue" (requires rebuilding).
 | storage-net-ssl-ciphers                        | List of strings | null | The list of ciphers to use if SSL is enabled. First cipher in the list that matches is applied. Make sure to match used ciphers and protocols. 
 | storage-net-ssl-enabled                        | Flag | false | The flag to enable the load through SSL/TLS. Currently only HTTPS implementation is available. Have no effect if configured storage type is filesystem.
 | storage-net-ssl-jsseProvider                   | String | BCJSSE | JSSE provider for PQC TLS. Used when `pqcMode` is `prefer` or `require`. Default resolves the Bouncy Castle JSSE provider without JVM-global registration.
