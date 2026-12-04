@@ -4,14 +4,26 @@ import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import com.dell.spt.storage.driver.coop.netty.TlsHandshakeGroupObserver.KeyExchange;
 import io.netty.buffer.ByteBuf;
 import io.netty.buffer.Unpooled;
+import io.netty.channel.ChannelHandler;
 import io.netty.channel.embedded.EmbeddedChannel;
 import java.io.ByteArrayOutputStream;
+import java.lang.reflect.Field;
+import java.lang.reflect.Modifier;
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.List;
+import java.util.Map;
+import java.util.TreeMap;
+import org.bouncycastle.tls.CipherSuite;
+import org.bouncycastle.tls.KeyExchangeAlgorithm;
+import org.bouncycastle.tls.TlsUtils;
 import org.junit.jupiter.api.Test;
 
 class TlsHandshakeGroupObserverTest {
@@ -250,6 +262,121 @@ class TlsHandshakeGroupObserverTest {
 		assertEquals(wire.length, out.readableBytes());
 		out.release();
 		channel.finishAndReleaseAll();
+	}
+
+	/**
+	 * IANA suites the local table holds that this Bouncy Castle does not know (RC4 and DES suites); every other entry
+	 * is checked against Bouncy Castle below.
+	 */
+	private static final Map<Integer, KeyExchange> IANA_ONLY = Map.ofEntries(
+					Map.entry(0xC007, KeyExchange.ECDHE), // TLS_ECDHE_ECDSA_WITH_RC4_128_SHA
+					Map.entry(0xC011, KeyExchange.ECDHE), // TLS_ECDHE_RSA_WITH_RC4_128_SHA
+					Map.entry(0xC016, KeyExchange.ECDHE), // TLS_ECDH_anon_WITH_RC4_128_SHA
+					Map.entry(0x0011, KeyExchange.DHE), // TLS_DHE_DSS_EXPORT_WITH_DES40_CBC_SHA
+					Map.entry(0x0012, KeyExchange.DHE), // TLS_DHE_DSS_WITH_DES_CBC_SHA
+					Map.entry(0x0014, KeyExchange.DHE), // TLS_DHE_RSA_EXPORT_WITH_DES40_CBC_SHA
+					Map.entry(0x0015, KeyExchange.DHE), // TLS_DHE_RSA_WITH_DES_CBC_SHA
+					Map.entry(0x0017, KeyExchange.DHE), // TLS_DH_anon_EXPORT_WITH_RC4_40_MD5
+					Map.entry(0x0018, KeyExchange.DHE), // TLS_DH_anon_WITH_RC4_128_MD5
+					Map.entry(0x0019, KeyExchange.DHE), // TLS_DH_anon_EXPORT_WITH_DES40_CBC_SHA
+					Map.entry(0x001A, KeyExchange.DHE)); // TLS_DH_anon_WITH_DES_CBC_SHA
+
+	@Test
+	void keyExchangeTableMatchesBouncyCastleForEverySuiteItKnows() throws Exception {
+		final var known = new TreeMap<Integer, String>();
+		final var mismatches = new ArrayList<String>();
+		for (final Field field : CipherSuite.class.getFields()) {
+			if (field.getType() != int.class || !Modifier.isStatic(field.getModifiers())) {
+				continue;
+			}
+			final int suite = field.getInt(null);
+			final var expected = bouncyCastleKeyExchange(suite);
+			if (expected == null) {
+				continue; // not a suite Bouncy Castle classifies
+			}
+			known.put(suite, field.getName());
+			final var actual = TlsHandshakeGroupObserver.keyExchange(suite);
+			if (actual != expected) {
+				mismatches.add(String.format("0x%04X %s: expected %s, was %s", suite, field.getName(), expected, actual));
+			}
+		}
+		assertTrue(known.size() > 250, "Bouncy Castle classifies " + known.size() + " suites");
+		assertEquals(List.of(), mismatches);
+		// The suites only the IANA registry adds are classified, and Bouncy Castle still does not know them
+		IANA_ONLY.forEach((suite, kind) -> {
+			assertEquals(kind, TlsHandshakeGroupObserver.keyExchange(suite), String.format("0x%04X", suite));
+			assertTrue(!known.containsKey(suite), String.format("0x%04X is now known to Bouncy Castle", suite));
+		});
+	}
+
+	@Test
+	void keyExchangeCoversTheCommonSuites() {
+		for (final int suite : List.of(0xC009, 0xC00A, 0xC013, 0xC014, 0xC023, 0xC024, 0xC027, 0xC028, 0xC02B, 0xC02C,
+						0xC02F, 0xC030, 0xC072, 0xC073, 0xC076, 0xC077, 0xCCA8, 0xCCA9)) {
+			assertEquals(KeyExchange.ECDHE, TlsHandshakeGroupObserver.keyExchange(suite), String.format("0x%04X", suite));
+		}
+		for (final int suite : List.of(0x0033, 0x0039, 0x0067, 0x006B, 0x009E, 0x009F, 0x00A2, 0x00A3, 0xCCAA)) {
+			assertEquals(KeyExchange.DHE, TlsHandshakeGroupObserver.keyExchange(suite), String.format("0x%04X", suite));
+		}
+		// static ECDH (no ServerKeyExchange), ECDHE_PSK and DHE_PSK (a PSK hint first), RSA, TLS 1.3, unknown
+		for (final int suite : List.of(0xC02D, 0xC031, 0xC074, 0xC035, 0xCCAC, 0x00AA, 0x009C, 0x1301, 0x0000, 0xFFFF, -1)) {
+			assertEquals(KeyExchange.OTHER, TlsHandshakeGroupObserver.keyExchange(suite), String.format("0x%04X", suite));
+		}
+	}
+
+	@Test
+	void loadsAndClassifiesWithoutTheBouncyCastleClasses() throws Exception {
+		final var loader = new BouncyCastleJsseFactoryTest.NoBouncyCastleLoader();
+		final var observerClass = loader.loadClass(TlsHandshakeGroupObserver.class.getName());
+		assertTrue(observerClass.getClassLoader() == loader, "the observer comes from the filtering loader");
+		assertThrows(ClassNotFoundException.class, () -> loader.loadClass(TlsUtils.class.getName()));
+		final var constructor = observerClass.getDeclaredConstructor();
+		constructor.setAccessible(true);
+		final var negotiatedGroup = observerClass.getDeclaredMethod("negotiatedGroup");
+		negotiatedGroup.setAccessible(true);
+		// a TLS 1.2 ECDHE handshake, then a DHE one: both are classified by the cipher suite
+		final var ecdhe = concat(
+						record(RECORD_HANDSHAKE, handshake(HS_SERVER_HELLO,
+										serverHello(new byte[32], ext(0xff01, 0x00), TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256))),
+						record(RECORD_HANDSHAKE, handshake(HS_SERVER_KEY_EXCHANGE, new byte[]{3, 0x00, 0x1d, 1, 0
+						})));
+		final var dhe = concat(
+						record(RECORD_HANDSHAKE, handshake(HS_SERVER_HELLO,
+										serverHello(new byte[32], ext(0xff01, 0x00), TLS_DHE_RSA_WITH_AES_128_GCM_SHA256))),
+						record(RECORD_HANDSHAKE, handshake(HS_SERVER_KEY_EXCHANGE, new byte[]{0x01, 0x00, 0x7f
+						})));
+		for (final var wire : List.of(ecdhe, dhe)) {
+			final var observer = (ChannelHandler) constructor.newInstance();
+			final var channel = new EmbeddedChannel(observer);
+			final var forwarded = new ByteArrayOutputStream();
+			channel.writeInbound(Unpooled.wrappedBuffer(wire));
+			channel.checkException();
+			drainInbound(channel, forwarded);
+			assertArrayEquals(wire, forwarded.toByteArray());
+			assertEquals(wire == ecdhe ? "x25519" : TlsHandshakeGroupObserver.DHE, negotiatedGroup.invoke(observer));
+			assertNull(channel.pipeline().context(observer));
+			channel.finishAndReleaseAll();
+		}
+	}
+
+	/** Bouncy Castle's key exchange of {@code suite} as the observer's kind, or null when it does not know it. */
+	private static KeyExchange bouncyCastleKeyExchange(final int suite) {
+		final int algorithm;
+		try {
+			algorithm = TlsUtils.getKeyExchangeAlgorithm(suite);
+		} catch (final RuntimeException unknown) {
+			return null;
+		}
+		return switch (algorithm) {
+		case -1 -> null;
+		case KeyExchangeAlgorithm.ECDHE_ECDSA, KeyExchangeAlgorithm.ECDHE_RSA, KeyExchangeAlgorithm.ECDH_anon ->
+			KeyExchange.ECDHE;
+		case KeyExchangeAlgorithm.DHE_DSS, KeyExchangeAlgorithm.DHE_DSS_EXPORT, KeyExchangeAlgorithm.DHE_RSA,
+						KeyExchangeAlgorithm.DHE_RSA_EXPORT, KeyExchangeAlgorithm.DH_anon,
+						KeyExchangeAlgorithm.DH_anon_EXPORT ->
+			KeyExchange.DHE;
+		default -> KeyExchange.OTHER;
+		};
 	}
 
 	private static void drainInbound(final EmbeddedChannel channel, final ByteArrayOutputStream out) {

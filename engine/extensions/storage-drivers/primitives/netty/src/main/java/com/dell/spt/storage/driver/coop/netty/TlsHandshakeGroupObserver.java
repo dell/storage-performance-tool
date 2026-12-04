@@ -4,8 +4,6 @@ import io.netty.buffer.ByteBuf;
 import io.netty.channel.ChannelHandlerContext;
 import io.netty.channel.ChannelInboundHandlerAdapter;
 import java.util.Arrays;
-import org.bouncycastle.tls.KeyExchangeAlgorithm;
-import org.bouncycastle.tls.TlsUtils;
 
 /**
  * Reads the negotiated key-exchange group from the server's plaintext handshake messages: the
@@ -246,20 +244,72 @@ final class TlsHandshakeGroupObserver extends ChannelInboundHandlerAdapter {
 	 * (3 for a 6144-bit prime), so only an ECDHE suite's body is read as a curve.
 	 */
 	private void readServerKeyExchange(final byte[] body) {
-		switch (TlsUtils.getKeyExchangeAlgorithm(cipherSuite)) {
-		case KeyExchangeAlgorithm.ECDHE_ECDSA, KeyExchangeAlgorithm.ECDHE_RSA, KeyExchangeAlgorithm.ECDH_anon -> {
+		switch (keyExchange(cipherSuite)) {
+		case ECDHE -> {
 			if (body.length >= 3 && u8(body, 0) == CURVE_TYPE_NAMED) {
 				negotiatedGroup = TlsGroupSupport.groupName(u16(body, 1));
 			}
 		}
-		case KeyExchangeAlgorithm.DHE_DSS, KeyExchangeAlgorithm.DHE_DSS_EXPORT, KeyExchangeAlgorithm.DHE_RSA,
-						KeyExchangeAlgorithm.DHE_RSA_EXPORT, KeyExchangeAlgorithm.DH_anon,
-						KeyExchangeAlgorithm.DH_anon_EXPORT ->
-			negotiatedGroup = DHE;
-		default -> {
+		case DHE -> negotiatedGroup = DHE;
+		case OTHER -> {
 			// PSK, SRP or an unknown suite: the body does not start with the key-exchange parameters
 		}
 		}
+	}
+
+	/** How a TLS 1.2 ServerKeyExchange of a cipher suite starts. */
+	enum KeyExchange {
+		/** ECDHE_ECDSA, ECDHE_RSA or ECDH_anon: {@code ServerECDHParams}, a named curve first. */
+		ECDHE,
+		/** DHE_DSS, DHE_RSA or DH_anon, export variants included: {@code ServerDHParams}, the prime first. */
+		DHE,
+		/** Anything else, including PSK, SRP, static (EC)DH, RSA and unknown suites. */
+		OTHER
+	}
+
+	/**
+	 * ECDHE_ECDSA, ECDHE_RSA and ECDH_anon suites of the IANA TLS Cipher Suites registry, sorted. A local table, so
+	 * that the observer needs no Bouncy Castle class: the driver also runs without them.
+	 */
+	private static final int[] ECDHE_SUITES = {
+			0xC006, 0xC007, 0xC008, 0xC009, 0xC00A, // ECDHE_ECDSA: NULL, RC4, 3DES, AES-CBC
+			0xC010, 0xC011, 0xC012, 0xC013, 0xC014, // ECDHE_RSA: NULL, RC4, 3DES, AES-CBC
+			0xC015, 0xC016, 0xC017, 0xC018, 0xC019, // ECDH_anon: NULL, RC4, 3DES, AES-CBC
+			0xC023, 0xC024, 0xC027, 0xC028, // AES-CBC SHA-2
+			0xC02B, 0xC02C, 0xC02F, 0xC030, // AES-GCM
+			0xC048, 0xC049, 0xC04C, 0xC04D, // ARIA-CBC
+			0xC05C, 0xC05D, 0xC060, 0xC061, // ARIA-GCM
+			0xC072, 0xC073, 0xC076, 0xC077, // Camellia-CBC
+			0xC086, 0xC087, 0xC08A, 0xC08B, // Camellia-GCM
+			0xC0AC, 0xC0AD, 0xC0AE, 0xC0AF, // AES-CCM
+			0xCCA8, 0xCCA9 // ChaCha20-Poly1305
+	};
+
+	/** DHE_DSS, DHE_RSA and DH_anon suites, export variants included, of the IANA registry, sorted. */
+	private static final int[] DHE_SUITES = {
+			0x0011, 0x0012, 0x0013, 0x0014, 0x0015, 0x0016, 0x0017, 0x0018, 0x0019, 0x001A, 0x001B, // DES, RC4, 3DES
+			0x0032, 0x0033, 0x0034, 0x0038, 0x0039, 0x003A, 0x0040, // AES-CBC
+			0x0044, 0x0045, 0x0046, // Camellia-CBC
+			0x0067, 0x006A, 0x006B, 0x006C, 0x006D, // AES-CBC SHA-256
+			0x0087, 0x0088, 0x0089, // Camellia-CBC
+			0x0099, 0x009A, 0x009B, // SEED
+			0x009E, 0x009F, 0x00A2, 0x00A3, 0x00A6, 0x00A7, // AES-GCM
+			0x00BD, 0x00BE, 0x00BF, 0x00C3, 0x00C4, 0x00C5, // Camellia-CBC SHA-2
+			0xC042, 0xC043, 0xC044, 0xC045, 0xC046, 0xC047, // ARIA-CBC
+			0xC052, 0xC053, 0xC056, 0xC057, 0xC05A, 0xC05B, // ARIA-GCM
+			0xC07C, 0xC07D, 0xC080, 0xC081, 0xC084, 0xC085, // Camellia-GCM
+			0xC09E, 0xC09F, 0xC0A2, 0xC0A3, // AES-CCM
+			0xCCAA // ChaCha20-Poly1305
+	};
+
+	static KeyExchange keyExchange(final int cipherSuite) {
+		if (Arrays.binarySearch(ECDHE_SUITES, cipherSuite) >= 0) {
+			return KeyExchange.ECDHE;
+		}
+		if (Arrays.binarySearch(DHE_SUITES, cipherSuite) >= 0) {
+			return KeyExchange.DHE;
+		}
+		return KeyExchange.OTHER;
 	}
 
 	private static int u8(final byte[] bytes, final int pos) {
