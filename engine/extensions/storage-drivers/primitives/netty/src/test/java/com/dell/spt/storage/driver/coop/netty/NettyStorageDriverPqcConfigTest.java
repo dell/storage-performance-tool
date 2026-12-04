@@ -6,6 +6,7 @@ import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.Mockito.CALLS_REAL_METHODS;
@@ -332,6 +333,27 @@ class NettyStorageDriverPqcConfigTest {
 				}
 			}
 		}
+	}
+
+	@Test
+	void clientHelloCheckRefusesAPqcOfferUnderOffAndNoneUnderRequire() {
+		// off: reached only if a stack ignored the explicit classical list (SunJSSE lets it override
+		// -Djdk.tls.namedGroups on Java 21 and 25, so no real stack here trips it)
+		final var offProblem = NettyStorageDriverBase.clientHelloProblem(
+						"off", "SunJSSE", new String[]{"x25519"
+						}, List.of("X25519MLKEM768", "x25519"));
+		assertNotNull(offProblem);
+		assertTrue(offProblem.contains("pqcMode=off") && offProblem.contains("offered: X25519MLKEM768, x25519"), offProblem);
+		assertNull(NettyStorageDriverBase.clientHelloProblem("off", "SunJSSE", new String[]{"x25519"
+		}, List.of("x25519")));
+		final var requireProblem = NettyStorageDriverBase.clientHelloProblem(
+						"require", "SunJSSE", new String[]{"X25519MLKEM768"
+						}, List.of());
+		assertNotNull(requireProblem);
+		assertTrue(requireProblem.contains("offers no post-quantum group of X25519MLKEM768"), requireProblem);
+		assertNull(NettyStorageDriverBase.clientHelloProblem(
+						"require", "BCJSSE", new String[]{"X25519MLKEM768"
+						}, List.of("X25519MLKEM768")));
 	}
 
 	@Test

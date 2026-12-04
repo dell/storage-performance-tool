@@ -1247,27 +1247,38 @@ public abstract class NettyStorageDriverBase<I extends Item, O extends Operation
 			throw new IllegalConfigurationException(
 							"pqcMode=" + sslPqcMode + ": the TLS stack " + sslStackName + " cannot write a ClientHello", e);
 		}
+		final var problem = clientHelloProblem(sslPqcMode, sslStackName, sslNamedGroups, offered);
+		if (problem != null) {
+			throw new IllegalConfigurationException(problem);
+		}
+	}
+
+	/**
+	 * Why the groups a ClientHello {@code offered} break {@code pqcMode}, or {@code null} when they do not:
+	 * {@code require} needs a post-quantum group, and {@code off} must have none.
+	 */
+	static String clientHelloProblem(
+					final String pqcMode, final String stack, final String[] namedGroups, final List<String> offered) {
 		final boolean pqcOffered = TlsGroupSupport.offersPqcGroup(offered);
-		if (PQC_MODE_REQUIRE.equals(sslPqcMode) && !pqcOffered) {
-			throw new IllegalConfigurationException(
-							"pqcMode=require: the TLS stack "
-											+ sslStackName
-											+ " offers no post-quantum group of "
-											+ String.join(", ", sslNamedGroups)
-											+ " (offered: "
-											+ String.join(", ", offered)
-											+ ")");
+		if (PQC_MODE_REQUIRE.equals(pqcMode) && !pqcOffered) {
+			return "pqcMode=require: the TLS stack "
+							+ stack
+							+ " offers no post-quantum group of "
+							+ String.join(", ", namedGroups)
+							+ " (offered: "
+							+ String.join(", ", offered)
+							+ ")";
 		}
-		if (PQC_MODE_OFF.equals(sslPqcMode) && pqcOffered) {
-			throw new IllegalConfigurationException(
-							"pqcMode=off: the TLS stack "
-											+ sslStackName
-											+ " offers a post-quantum group although storage.net.ssl.namedGroups is "
-											+ String.join(", ", sslNamedGroups)
-											+ " (offered: "
-											+ String.join(", ", offered)
-											+ "); check -Djdk.tls.namedGroups");
+		if (PQC_MODE_OFF.equals(pqcMode) && pqcOffered) {
+			return "pqcMode=off: the TLS stack "
+							+ stack
+							+ " offers a post-quantum group although storage.net.ssl.namedGroups is "
+							+ String.join(", ", namedGroups)
+							+ " (offered: "
+							+ String.join(", ", offered)
+							+ "); check -Djdk.tls.namedGroups";
 		}
+		return null;
 	}
 
 	private static Provider resolveJsseProvider(final String providerName) {
