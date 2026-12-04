@@ -63,6 +63,7 @@ type Params struct {
 	ItemsFile             string // Path to a local items.csv for read workload (skips seed phase)
 	ReadShuffle           bool   // Enable batch-local item shuffling for the read phase
 	ReadShuffleBatchSize  int    // Read-phase batch size override used when ReadShuffle is enabled
+	ReadRandomObjects     bool   // Pick each read's object at random, with replacement, from the item list
 	ReadPhasePauseSeconds int    // Seconds to settle between read scenario phases
 
 	// Standalone DELETE workload.
