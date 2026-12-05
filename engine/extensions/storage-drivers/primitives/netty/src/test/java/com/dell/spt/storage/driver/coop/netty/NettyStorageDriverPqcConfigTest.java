@@ -316,11 +316,15 @@ class NettyStorageDriverPqcConfigTest {
 		for (final var name : List.of("JDK", " JDK ", "jdk", "")) {
 			final var config = storageConfig("prefer", "BCJSSE");
 			config.val("net-ssl-provider", name);
-			newDriver(config);
+			try (final var driver = newDriver(config)) {
+				assertNotNull(driver, name);
+			}
 		}
 		final var missing = storageConfig("prefer", "BCJSSE");
 		missing.val("net-ssl-provider", null);
-		newDriver(missing);
+		try (final var driver = newDriver(missing)) {
+			assertNotNull(driver);
+		}
 	}
 
 	@Test
@@ -328,7 +332,9 @@ class NettyStorageDriverPqcConfigTest {
 		final var config = storageConfig("prefer", "BCJSSE");
 		config.val("net-ssl-enabled", false);
 		config.val("net-ssl-provider", "OPENSSL");
-		newDriver(config);
+		try (final var driver = newDriver(config)) {
+			assertNotNull(driver);
+		}
 	}
 
 	@Test

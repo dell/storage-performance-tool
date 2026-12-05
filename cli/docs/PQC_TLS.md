@@ -226,4 +226,6 @@ With TLS enabled, `storage.net.ssl.provider=OPENSSL` or `OPENSSL_REFCNT` stops t
 storage.net.ssl.provider=OPENSSL is not supported because the bundle does not ship netty-tcnative; use storage.net.ssl.provider=JDK
 ```
 
+Any other value stops it with `Unknown storage.net.ssl.provider "<value>"; valid value: JDK`. The value is trimmed and case-insensitive, so ` jdk ` means `JDK`; a blank value means `JDK`.
+
 Use `storage.net.ssl.provider=JDK`, the default. With TLS disabled the setting is ignored.
