@@ -26,7 +26,7 @@ The behavior is controlled by `pqcMode`:
 
 ### `prefer`
 
-With the default `jsseProvider` (`auto`), the stack is the JDK's own TLS when the JDK's ClientHello offers one of the configured post-quantum groups, or when no post-quantum group is configured. Otherwise it is `BCJSSE`. On the JDK 25 image the JDK offers `X25519MLKEM768`, so `prefer` runs on `SunJSSE`. On Temurin 21, `SunJSSE` does not offer it, so `prefer` runs on `BCJSSE`.
+With the default `jsseProvider` (`auto`), the stack is the JDK's own TLS when the JDK's ClientHello offers one of the configured post-quantum groups, when no post-quantum group is configured, or when `protocols` lacks `TLSv1.3` (no TLS stack offers a post-quantum group over TLS 1.2). Otherwise it is `BCJSSE`. On the JDK 25 image the JDK offers `X25519MLKEM768`, so `prefer` runs on `SunJSSE`. On Temurin 21, `SunJSSE` does not offer it, so `prefer` runs on `BCJSSE`.
 
 ### `require`
 
@@ -87,8 +87,8 @@ The defaults also set `storage-net-ssl-protocols` to `TLSv1.3, TLSv1.2` (TLS 1.3
 
 ### The TLS stack
 
-- `auto` (default): the JDK's own TLS (`SunJSSE`) when its ClientHello offers a configured post-quantum group, or when no post-quantum group is configured; otherwise Bouncy Castle TLS (`BCJSSE`), with the JDK's AES-GCM for records.
-- `BCJSSE`: Bouncy Castle TLS. Records are encrypted with the JDK's AES-GCM, not Bouncy Castle's own AES.
+- `auto` (default): the JDK's own TLS (`SunJSSE`) when its ClientHello offers a configured post-quantum group, when no post-quantum group is configured, or when `protocols` lacks `TLSv1.3`; otherwise Bouncy Castle TLS (`BCJSSE`), with the JDK's AES-GCM for records.
+- `BCJSSE`: Bouncy Castle TLS, loaded by the engine itself. AES-GCM records are encrypted with the JDK's AES-GCM, not Bouncy Castle's own AES; handshakes and ChaCha20-Poly1305 records stay on Bouncy Castle.
 - Another name, such as `SunJSSE`: used as given. On JDK 21, `SunJSSE` does not offer `X25519MLKEM768`, so `prefer` with `SunJSSE` negotiates `x25519`.
 
 ### Cost of `prefer`
@@ -102,7 +102,7 @@ Before 5.17.2, `prefer` (the default) encrypted HTTPS records with Bouncy Castle
 | `off` | 5.3 to 5.4 s | 5.7 to 5.9 s |
 | `prefer`, explicit `BCJSSE`, 5.17.2 | 6.1 s | 6.5 s |
 
-The direction is what matters, not the exact ratio. From 5.17.2, `prefer` is cheaper than before. On JDK 21 it still runs `BCJSSE` and costs more client CPU than `off`. An explicit `BCJSSE` costs more than the default on JDK 25.
+The direction is what matters, not the exact ratio. From 5.17.2, `prefer` is cheaper than before. A lab comparison of 5.17.1 and 5.17.2 on the Java 25 image, against one S3 server, confirmed it: under `prefer`, 1 MiB objects took about a twelfth of the client CPU per operation, with 3.8 times (PUT) and 12.9 times (GET) the throughput, and 4 KiB objects about half the CPU per operation; `prefer` then cost the same as `off`. On JDK 21 it still runs `BCJSSE` and costs more client CPU than `off`. An explicit `BCJSSE` costs more than the default on JDK 25.
 
 Record the `pqcMode`, the TLS stack (the `SSL/TLS stack:` line and the `stack=` field) and the JDK version with every result, and compare results only when these match.
 
@@ -114,7 +114,7 @@ SPT logs the TLS stack once per step:
 
 ```
 SSL/TLS stack: SunJSSE
-SSL/TLS stack: BCJSSE (Bouncy Castle TLS: handshakes on Bouncy Castle, records on the JDK's AES-GCM; more client CPU than SunJSSE on PUT)
+SSL/TLS stack: BCJSSE (Bouncy Castle TLS: handshakes and ChaCha20-Poly1305 records on Bouncy Castle, AES-GCM records on the JDK's AES-GCM; more client CPU than SunJSSE)
 ```
 
 It logs the negotiated TLS protocol, cipher, key-exchange group and stack once per driver, from its first handshake:
@@ -126,17 +126,20 @@ negotiated TLS protocol=TLSv1.3, cipher=TLS_AES_128_GCM_SHA256, group=X25519MLKE
 The `group=` field tells you what was negotiated:
 
 - `X25519MLKEM768`: post-quantum;
-- `x25519` or `secp256r1`: classical;
+- `x25519` or `secp256r1`: classical (TLS 1.3, or TLS 1.2 with ECDHE);
+- `dhe`: TLS 1.2 with finite-field Diffie-Hellman;
 - `none`: TLS 1.2 with RSA key exchange;
-- `resumed-psk`: TLS 1.3 resumption, with no new key exchange.
+- `resumed-psk`: TLS 1.3 resumption, with no new key exchange;
+- `unknown`: the group could not be read from the handshake.
 
 Initialization logs at INFO level show the active configuration:
 
 ```
-SSL/TLS PQC mode: prefer
-SSL/TLS JSSE provider: SunJSSE
-SSL/TLS named groups: X25519MLKEM768, x25519, secp256r1
 SSL/TLS protocols: TLSv1.3, TLSv1.2
+SSL/TLS provider: JDK
+SSL/TLS named groups: X25519MLKEM768, x25519, secp256r1
+SSL/TLS JSSE provider: SunJSSE
+SSL/TLS PQC mode: prefer
 ```
 
 To check the group without the engine log:
