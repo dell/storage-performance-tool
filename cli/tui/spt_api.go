@@ -180,7 +180,7 @@ type JSONMetricsOperations struct {
 
 // JSONMetricsBandwidth contains bandwidth-related metrics
 type JSONMetricsBandwidth struct {
-	BytesTotal    int64   `json:"bytes_total"`
+	BytesTotal    *int64  `json:"bytes_total"`
 	BytesRateLast float64 `json:"bytes_rate_last"`
 }
 
@@ -975,6 +975,11 @@ func stepToMetric(step *JSONMetricsStep, scope string, sampleTimestamp time.Time
 	if hasCorruptCount {
 		corruptCount = *step.Operations.CorruptCount
 	}
+	bytesTotal := int64(0)
+	hasBytesTotal := step.Bandwidth.BytesTotal != nil
+	if hasBytesTotal && *step.Bandwidth.BytesTotal > 0 {
+		bytesTotal = *step.Bandwidth.BytesTotal
+	}
 	partial := deleteMetricPartial(step, scope)
 	metric := &PerformanceMetric{
 		Timestamp:                time.UnixMilli(step.Timestamp),
@@ -989,6 +994,8 @@ func stepToMetric(step *JSONMetricsStep, scope string, sampleTimestamp time.Time
 		FailedCount:              step.Operations.FailedCount,
 		CorruptCount:             corruptCount,
 		HasCorruptCount:          hasCorruptCount,
+		BytesTotal:               bytesTotal,
+		HasBytesTotal:            hasBytesTotal,
 		StepTime:                 step.ElapsedTimeSeconds,
 		OpsPerSec:                int64(math.Round(step.Operations.SuccessRateLast)),
 		MiBPerSec:                int64(step.Bandwidth.BytesRateLast / float64(constants.BytesPerMiB)),

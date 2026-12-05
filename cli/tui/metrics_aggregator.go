@@ -129,6 +129,7 @@ func (ma *MetricsAggregator) sumWorkerMetrics(nodeMetrics map[string]*Performanc
 		totalLimitOps        int64
 		maxLimitTime         int64
 		allHaveCorruptCount  = true
+		allHaveBytesTotal    = true
 		minTestState         int
 	)
 
@@ -153,6 +154,11 @@ func (ma *MetricsAggregator) sumWorkerMetrics(nodeMetrics map[string]*Performanc
 			result.CorruptCount += metric.CorruptCount
 		} else {
 			allHaveCorruptCount = false
+		}
+		if metric.HasBytesTotal {
+			result.BytesTotal += metric.BytesTotal
+		} else {
+			allHaveBytesTotal = false
 		}
 		result.ConcurrencyCurrent += metric.ConcurrencyCurrent
 		result.ConcurrencyMean += metric.ConcurrencyMean
@@ -262,6 +268,10 @@ func (ma *MetricsAggregator) sumWorkerMetrics(nodeMetrics map[string]*Performanc
 	result.Unbounded = allUnbounded
 	result.OverallUnbounded = allOverallUnbounded
 	result.HasCorruptCount = metricCount > 0 && allHaveCorruptCount
+	result.HasBytesTotal = metricCount > 0 && allHaveBytesTotal
+	if !result.HasBytesTotal {
+		result.BytesTotal = 0
+	}
 
 	if limitMixed {
 		// Nodes disagree on the limit type, so no single limit describes the
@@ -668,6 +678,7 @@ func AggregateByOpType(metrics []*PerformanceMetric) (combined *PerformanceMetri
 	var totalLatencyWeight, totalDurationWeight, totalTTFBWeight int64
 	var ttfbMetricCount int
 	allHaveCorruptCount := true
+	allHaveBytesTotal := true
 	first := groupedMetrics[0]
 	allSameTTFBOpType := true
 
@@ -703,6 +714,11 @@ func AggregateByOpType(metrics []*PerformanceMetric) (combined *PerformanceMetri
 			agg.CorruptCount += m.CorruptCount
 		} else {
 			allHaveCorruptCount = false
+		}
+		if m.HasBytesTotal {
+			agg.BytesTotal += m.BytesTotal
+		} else {
+			allHaveBytesTotal = false
 		}
 		agg.ConcurrencyCurrent += m.ConcurrencyCurrent
 		agg.ConcurrencyMean += m.ConcurrencyMean
@@ -755,6 +771,10 @@ func AggregateByOpType(metrics []*PerformanceMetric) (combined *PerformanceMetri
 	}
 
 	agg.HasCorruptCount = allHaveCorruptCount
+	agg.HasBytesTotal = allHaveBytesTotal
+	if !agg.HasBytesTotal {
+		agg.BytesTotal = 0
+	}
 
 	// Completion: use the first metric's values (all ops in a mixed step
 	// share the same time limit and overall completion).

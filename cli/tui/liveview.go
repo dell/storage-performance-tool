@@ -208,7 +208,7 @@ func (l *LiveViewRenderer) transferCells(metric *PerformanceMetric) (string, str
 	if metric == nil {
 		return "0", "0"
 	}
-	return fmt.Sprintf("%d", l.calculateDoneMiB(metric.SuccessCount)),
+	return fmt.Sprintf("%d", l.doneMiB(metric)),
 		fmt.Sprintf("%d", metric.MiBPerSec)
 }
 
@@ -373,6 +373,25 @@ func (l *LiveViewRenderer) calculateElapsed(metric *PerformanceMetric) time.Dura
 	}
 
 	return time.Since(l.startTime)
+}
+
+// doneMiB returns the progress cell value for a metric sample: object count for
+// LIST, engine-reported cumulative bytes converted to MiB when present, or the
+// configured-size fallback estimate when bytes_total is absent.
+func (l *LiveViewRenderer) doneMiB(metric *PerformanceMetric) int64 {
+	if metric == nil {
+		return 0
+	}
+	if l.isListWorkload() {
+		return metric.SuccessCount
+	}
+	if metric.HasBytesTotal {
+		if metric.BytesTotal <= 0 {
+			return 0
+		}
+		return metric.BytesTotal / constants.BytesPerMiB
+	}
+	return l.calculateDoneMiB(metric.SuccessCount)
 }
 
 // calculateDoneMiB estimates the amount of data processed based on successful operations
