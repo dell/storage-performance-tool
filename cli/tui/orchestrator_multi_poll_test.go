@@ -104,7 +104,7 @@ func TestPollerSetsIsConnectedFlag(t *testing.T) {
 			step.Operations.FailedCount = 0
 			step.Operations.SuccessRateLast = 1000
 			step.Operations.FailedRateLast = 0
-			step.Bandwidth.BytesTotal = 1024
+			step.Bandwidth.BytesTotal = int64Ptr(1024)
 			step.Bandwidth.BytesRateLast = 1_048_576
 			step.Timing.LatencyMeanUs = 1000
 			step.Timing.DurationMeanUs = 2000
