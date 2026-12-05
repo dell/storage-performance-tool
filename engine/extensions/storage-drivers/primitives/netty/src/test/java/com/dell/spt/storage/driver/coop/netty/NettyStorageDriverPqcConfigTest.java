@@ -281,6 +281,63 @@ class NettyStorageDriverPqcConfigTest {
 	}
 
 	@Test
+	void sslProviderParsesJdkAndRefusesOpenSslAndUnknownNames() {
+		for (final var name : List.of("JDK", " JDK ", "jdk", "", "   ")) {
+			assertEquals(io.netty.handler.ssl.SslProvider.JDK, NettyStorageDriverBase.parseSslProvider(name), name);
+		}
+		assertEquals(io.netty.handler.ssl.SslProvider.JDK, NettyStorageDriverBase.parseSslProvider(null));
+		for (final var name : List.of("OPENSSL", "OPENSSL_REFCNT", "openssl", " OpenSSL ")) {
+			final var failure = assertThrows(IllegalConfigurationException.class,
+							() -> NettyStorageDriverBase.parseSslProvider(name));
+			assertTrue(failure.getMessage().contains("netty-tcnative"), failure.getMessage());
+			assertTrue(failure.getMessage().contains("storage.net.ssl.provider=JDK"), failure.getMessage());
+		}
+		final var unknown = assertThrows(IllegalConfigurationException.class,
+						() -> NettyStorageDriverBase.parseSslProvider(" BoringSSL "));
+		assertTrue(unknown.getMessage().contains("\" BoringSSL \""), unknown.getMessage());
+		assertTrue(unknown.getMessage().contains("valid value: JDK"), unknown.getMessage());
+	}
+
+	@Test
+	void openSslAndOpenSslRefcntAreRefusedWithTlsOnInEveryMode() throws Exception {
+		for (final var mode : List.of("off", "prefer", "require")) {
+			for (final var name : List.of("OPENSSL", "OPENSSL_REFCNT")) {
+				final var config = storageConfig(mode, "BCJSSE");
+				config.val("net-ssl-provider", name);
+				final var failure = assertThrows(IllegalConfigurationException.class, () -> newDriver(config));
+				assertTrue(failure.getMessage().contains("netty-tcnative"), mode + " " + failure.getMessage());
+				assertTrue(failure.getMessage().contains("storage.net.ssl.provider=JDK"), mode + " " + failure.getMessage());
+			}
+		}
+	}
+
+	@Test
+	void jdkProviderNamesAreAcceptedWithTlsOn() throws Exception {
+		for (final var name : List.of("JDK", " JDK ", "jdk", "")) {
+			final var config = storageConfig("prefer", "BCJSSE");
+			config.val("net-ssl-provider", name);
+			try (final var driver = newDriver(config)) {
+				assertNotNull(driver, name);
+			}
+		}
+		final var missing = storageConfig("prefer", "BCJSSE");
+		missing.val("net-ssl-provider", null);
+		try (final var driver = newDriver(missing)) {
+			assertNotNull(driver);
+		}
+	}
+
+	@Test
+	void openSslIsIgnoredWithTlsOff() throws Exception {
+		final var config = storageConfig("prefer", "BCJSSE");
+		config.val("net-ssl-enabled", false);
+		config.val("net-ssl-provider", "OPENSSL");
+		try (final var driver = newDriver(config)) {
+			assertNotNull(driver);
+		}
+	}
+
+	@Test
 	void nullProtocolsAreAnEmptyListInEveryMode() throws Exception {
 		for (final var protocols : java.util.Arrays.asList(null, List.<String> of())) {
 			final var require = storageConfig("require", "BCJSSE");
