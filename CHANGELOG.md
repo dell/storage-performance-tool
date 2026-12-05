@@ -6,6 +6,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 
 ## [Unreleased]
 
+### Changed
+
+- **TLS stack for `pqcMode=prefer` and `require`** — `storage.net.ssl.jsseProvider` now defaults to `auto`: the engine uses the JDK's own TLS when the JDK's ClientHello offers one of the configured post-quantum groups (as Java 25 in the image does), when `namedGroups` holds no post-quantum group, or when `protocols` lacks `TLSv1.3` (no TLS stack offers a post-quantum group over TLS 1.2); otherwise it uses Bouncy Castle TLS (`BCJSSE`). Bouncy Castle TLS is now always the engine's own and encrypts AES-GCM records with the JDK's AES-GCM: under `auto`, with `jsseProvider=BCJSSE` or its class name, and also when the JVM has a `BCJSSE` provider registered, which the engine no longer uses. Bouncy Castle's own AES-GCM is no longer a choice; other explicit `jsseProvider` values are used as given. **Compatibility:** on the image, `prefer` and `require` now run on the JDK's TLS instead of `BCJSSE`, and the `SSL/TLS JSSE provider` log line reads `SunJSSE` where 5.17.1 printed `BCJSSE`; on a JDK with JEP 527, a `namedGroups` list that mixes a pure ML-KEM group (such as `MLKEM768`) with a hybrid group now runs on the JDK's TLS, which does not offer the pure ML-KEM group (`jsseProvider=BCJSSE` offers it); replayed 5.9.0 to 5.17.1 archives, which record `jsseProvider: BCJSSE`, keep Bouncy Castle TLS, now with the JDK's AES-GCM; a blank `jsseProvider` now means `auto`.
+
+### Fixed
+
+- **HTTPS CPU cost with post-quantum TLS** — With `pqcMode=prefer` or `require`, and with an explicit `jsseProvider=BCJSSE`, HTTPS on the Netty drivers (`s3`, `s3-rdma`, `s3-tables`, `atmos`, `swift`) no longer encrypts payloads with Bouncy Castle's pure-Java AES-GCM, which took about three times the client CPU of `pqcMode=off` for 1 MiB objects and limited throughput.
+- **Spaces in `namedGroups`** — group names are trimmed and blank entries dropped, so `--storage-net-ssl-namedGroups="x25519, X25519MLKEM768"` offers `X25519MLKEM768` instead of dropping it.
+
 ## [5.17.1] - 2026-11-30
 
 ### Added
