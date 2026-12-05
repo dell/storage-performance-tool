@@ -101,6 +101,7 @@ const (
 	templateKeyItemsFile            = "ItemsFile"
 	templateKeyReadShuffle          = "ReadShuffle"
 	templateKeyReadShuffleBatchSize = "ReadShuffleBatchSize"
+	templateKeyReadRandomObjects    = "ReadRandomObjects"
 	templateKeyReadPhasePause       = "ReadPhasePauseSeconds"
 
 	stepOpCreate  = "create"

@@ -146,6 +146,7 @@ objects have been removed; those entries therefore no longer refer to readable o
 | `--integrity-max-console-failures` | | `20` | Verification only. Maximum corruption samples printed to the console (`0` suppresses samples; env: `SPT_INTEGRITY_MAX_CONSOLE_FAILURES`) |
 | `--shuffle` | | `false` | `read` only. Shuffle items within each fetched read batch before issuing reads |
 | `--shuffle-batch-size` | | `0` | `read` only. Batch size override used with `--shuffle` (`0` = bounded default `512000`, max `1000000`) |
+| `--random-objects` | | `false` | `read` only. Pick each read's object uniformly at random, with replacement, from the whole item list instead of reading it in order. Can't be combined with `--shuffle`. See [Read Objects at Random](#read-objects-at-random) |
 
 *Typically specify either `--object-count` or `--duration`, not both.*
 
@@ -1000,6 +1001,43 @@ Notes:
 - `--shuffle` only changes the read benchmark phase; it does not widen the seed or cleanup phases.
 - The default shuffle window is `512000` when `--shuffle` is enabled without `--shuffle-batch-size`.
 - `--shuffle-batch-size` is capped at `1000000` to keep engine buffer growth bounded.
+
+### Read Objects at Random
+
+By default a read goes through the item list in order and then replays it in the same order.
+`--random-objects` makes each read pick its object uniformly at random from the whole list, so
+storage caches and read-ahead don't see a repeating sequence:
+
+```bash
+spt run read \
+    --endpoints https://s3.example.com \
+    --access-key "$S3_ACCESS_KEY" \
+    --secret-key "$S3_SECRET_KEY" \
+    --bucket benchmark-test \
+    --threads 16 \
+    --items-file ./items.csv \
+    --duration 5m \
+    --random-objects
+```
+
+Notes:
+- Picks are with replacement: an object can be read more than once, and in a short run some may
+  not be read at all. Throughput and latency are reported as usual.
+- An object whose read failed stays in the pool and can be picked again, so the failure rate is
+  the storage's own.
+- Each engine loads its share of the item list into memory (the list is dealt evenly across
+  engines). Very large lists, tens of millions of objects, need several GB of engine heap.
+- Every engine needs at least one object: with fewer objects in the list than engines
+  (`--test-hosts`), the run fails at start instead of leaving an engine idle.
+- Picking a new object for every read costs more client CPU per operation than replaying the list
+  in order, which reuses its operations. On the engine's side, choosing and copying the object
+  measured about 0.1 µs per read for a small list and about 0.3 µs for a list of a million
+  objects, with about 120 bytes of garbage per read, before the cost of the new operation itself.
+- Works with seeded reads and with `--items-file`, for time or count limits, and with byte ranges.
+- Can't be combined with `--shuffle`, which only reorders objects within each fetched batch.
+- Not needed for `mixed`: its reads already pick objects at random.
+- Needs an engine image of the same version as the CLI or newer; an older image passed with
+  `--spt-image` doesn't know the setting.
 
 ### Write-Then-Read Workflow
 
