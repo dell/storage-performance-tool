@@ -10,9 +10,10 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
-import static org.junit.jupiter.api.Assumptions.assumeFalse;
 
+import com.dell.spt.base.config.IllegalConfigurationException;
 import com.dell.spt.storage.driver.coop.netty.PqcTlsLoopback.Outcome;
 import com.dell.spt.storage.driver.coop.netty.PqcTlsLoopback.Server;
 import io.netty.buffer.ByteBufAllocator;
@@ -68,8 +69,14 @@ class NettyPqcTlsSelectionTest {
 	}
 
 	private static void matrixCell(final String mode, final String jsse) throws Exception {
-		// Ticket 02 refuses require with SunJSSE on JDK 21 at start; its own tests own that cell
-		assumeFalse("require".equals(mode) && "SunJSSE".equals(jsse) && JDK < 25);
+		if ("require".equals(mode) && "SunJSSE".equals(jsse) && JDK < 25) {
+			// SunJSSE 21 offers no hybrid group: require's ClientHello check refuses it at start
+			final var refused = assertThrows(
+							IllegalConfigurationException.class,
+							() -> newDriver(storageConfig(mode, jsse, DEFAULT_GROUPS, TLS13_AND_12, null)).close());
+			assertTrue(refused.getMessage().contains("SunJSSE offers no post-quantum group"), refused.getMessage());
+			return;
+		}
 		final var outcome = run(mode, jsse, DEFAULT_GROUPS, ALL_SERVER_GROUPS);
 		final String expectedStack;
 		if ("off".equals(mode) || "SunJSSE".equals(jsse)) {
@@ -81,8 +88,8 @@ class NettyPqcTlsSelectionTest {
 		}
 		assertStack(expectedStack, outcome);
 		if ("off".equals(mode)) {
-			// What off offers is ticket 02's scope; here it only has to be a configured group
-			assertTrue(DEFAULT_GROUPS.stream().anyMatch(g -> g.equalsIgnoreCase(outcome.group())), outcome.toString());
+			// off offers only the configured classical groups, on the JDK's TLS whatever jsseProvider says
+			assertTrue(List.of("x25519", "secp256r1").contains(outcome.group()), outcome.toString());
 		} else if ("SunJSSE".equals(jsse) && JDK < 25) {
 			// SunJSSE 21 drops the hybrid group from setNamedGroups silently
 			assertEquals("x25519", outcome.group());
@@ -211,17 +218,50 @@ class NettyPqcTlsSelectionTest {
 	}
 
 	@Test
-	void trimmedGroupsDropBlanks() {
+	void trimmedNamesDropBlanks() {
 		assertArrayEquals(
 						new String[]{"X25519MLKEM768", "x25519"
 						},
-						NettyStorageDriverBase.trimmedGroups(Arrays.asList(" X25519MLKEM768 ", "", "  ", null, "x25519")));
-		assertArrayEquals(new String[]{}, NettyStorageDriverBase.trimmedGroups(List.of()));
+						NettyStorageDriverBase.trimmedNames(Arrays.asList(" X25519MLKEM768 ", "", "  ", null, "x25519")));
+		assertArrayEquals(new String[]{}, NettyStorageDriverBase.trimmedNames(List.of()));
 	}
 
 	@Test
-	void probeFailuresCountAsNoOffer() {
-		assertNull(NettyStorageDriverBase.jdkTlsProviderOfferingPqc(List.of("TLSv1.3", "TLSv9"), DEFAULT_GROUPS.toArray(new String[]{})));
+	void spacedProtocolsAreTrimmed() throws Exception {
+		// "--storage-net-ssl-protocols=TLSv1.3, TLSv1.2" keeps the space; the JDK refuses " TLSv1.2" at connect
+		final var spaced = List.of("TLSv1.3", " TLSv1.2");
+		final var tls12 = List.of(" TLSv1.2 ");
+		for (final var mode : List.of("prefer", "off")) {
+			try (final var server = new Server(serverKeys, ALL_SERVER_GROUPS, TLS13_AND_12, BYTES);
+							final var driver = newDriver(storageConfig(mode, "auto", DEFAULT_GROUPS, spaced, null))) {
+				assertEquals("TLSv1.3", exchange(driver, clientGroup, server, BYTES, BYTES).protocol(), mode);
+			}
+			try (final var server = new Server(serverKeys, ALL_SERVER_GROUPS, TLS13_AND_12, BYTES);
+							final var driver = newDriver(storageConfig(mode, "auto", DEFAULT_GROUPS, tls12, null))) {
+				assertEquals("TLSv1.2", exchange(driver, clientGroup, server, BYTES, BYTES).protocol(), mode);
+			}
+		}
+	}
+
+	@Test
+	void probeFailuresCountAsNoOffer() throws Exception {
+		final var withTlsv9 = List.of("TLSv1.3", "TLSv9");
+		assertNull(NettyStorageDriverBase.jdkTlsProviderOfferingPqc(withTlsv9, DEFAULT_GROUPS.toArray(new String[]{})));
+		// require offers TLSv1.3 only, so auto decides on that: the same list does not make its probe fail
+		try (final var driver = newDriver(storageConfig("require", "auto", DEFAULT_GROUPS, withTlsv9, null))) {
+			assertEquals(JDK >= 25 ? "SunJSSE" : "BCJSSE", PqcTlsLoopback.jsseProvider(PqcTlsLoopback.sslContext(driver)).getName());
+		}
+	}
+
+	@Test
+	void autoUnderRequireDecidesOnThePostQuantumGroupsAlone() throws Exception {
+		// require drops x25519 before auto's probe, and the ClientHello check then runs on the stack auto chose
+		final var outcome = run("require", "auto", List.of("x25519", "X25519MLKEM768"), ALL_SERVER_GROUPS);
+		assertStack(JDK >= 25 ? "SunJSSE" : "BCJSSE", outcome);
+		assertEquals("X25519MLKEM768", outcome.group());
+		final var pureMlkem = run("require", "auto", List.of("MLKEM768", "x25519"), ALL_SERVER_GROUPS);
+		assertStack("BCJSSE", pureMlkem);
+		assertEquals("MLKEM768", pureMlkem.group());
 	}
 
 	@Test

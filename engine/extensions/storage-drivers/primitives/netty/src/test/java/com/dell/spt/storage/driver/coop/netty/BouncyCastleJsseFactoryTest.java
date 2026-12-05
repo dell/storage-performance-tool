@@ -328,7 +328,7 @@ class BouncyCastleJsseFactoryTest {
 	 * Loads the netty driver package itself, child first, and refuses every Bouncy Castle class, as when the netty jar
 	 * is built without them. Everything else comes from the test class path.
 	 */
-	private static final class NoBouncyCastleLoader extends URLClassLoader {
+	static final class NoBouncyCastleLoader extends URLClassLoader {
 
 		private static final String DRIVER_PACKAGE = "com.dell.spt.storage.driver.coop.netty.";
 
