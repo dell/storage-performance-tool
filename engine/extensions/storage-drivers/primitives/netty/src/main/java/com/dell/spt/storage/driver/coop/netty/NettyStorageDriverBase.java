@@ -161,18 +161,13 @@ public abstract class NettyStorageDriverBase<I extends Item, O extends Operation
 			// null as an empty list: refused under off and require, as an empty list is
 			final var protocols = List.of(trimmedNames(sslListVal(sslConfig, "protocols")));
 			final var userCiphers = sslConfig.<String> listVal("ciphers");
-			final var providerName = sslConfig.stringVal("provider");
-			final var provider = SslProvider.valueOf(providerName);
+			final var provider = parseSslProvider(sslStringVal(sslConfig, "provider", SslProvider.JDK.name()));
 			sslPqcMode = pqcMode;
 			final var jsseProviderName = sslStringVal(sslConfig, "jsseProvider", null);
 			// Trimmed before anything reads them: a list parsed from "x25519, X25519MLKEM768" keeps the space
 			final var configuredGroups = trimmedNames(sslListVal(sslConfig, "namedGroups"));
 			final List<String> effectiveProtocols;
 			if (PQC_MODE_REQUIRE.equals(sslPqcMode)) {
-				if (!SslProvider.JDK.equals(provider)) {
-					throw new IllegalConfigurationException(
-									"pqcMode=require needs storage.net.ssl.provider=JDK (configured: " + providerName + ")");
-				}
 				if (!hasTls13(protocols)) {
 					throw new IllegalConfigurationException(
 									"pqcMode=require needs TLSv1.3 in storage.net.ssl.protocols (configured: "
@@ -196,7 +191,7 @@ public abstract class NettyStorageDriverBase<I extends Item, O extends Operation
 				effectiveProtocols = protocols;
 			}
 			Loggers.MSG.info("{}: SSL/TLS protocols: {}", stepId, String.join(", ", effectiveProtocols));
-			Loggers.MSG.info("{}: SSL/TLS provider: {}", stepId, providerName);
+			Loggers.MSG.info("{}: SSL/TLS provider: {}", stepId, provider.name());
 			if (sslNamedGroups.length > 0) {
 				Loggers.MSG.info("{}: SSL/TLS named groups: {}", stepId, String.join(", ", sslNamedGroups));
 			}
@@ -223,7 +218,7 @@ public abstract class NettyStorageDriverBase<I extends Item, O extends Operation
 				sslCtx = sslBuilder.build();
 				sslStackName = sslCtx instanceof JdkSslContext jdkSslCtx
 								? jdkSslCtx.context().getProvider().getName()
-								: providerName;
+								: provider.name();
 				if (!PQC_MODE_PREFER.equals(sslPqcMode)) {
 					checkClientHelloGroups();
 				}
@@ -1233,6 +1228,29 @@ public abstract class NettyStorageDriverBase<I extends Item, O extends Operation
 							"Unknown storage.net.ssl.pqcMode \"" + mode + "\"; valid values: " + String.join(", ", PQC_MODES));
 		}
 		return normalized;
+	}
+
+	/**
+	 * The Netty SSL provider for {@code storage.net.ssl.provider}: null or blank defaults to {@link SslProvider#JDK};
+	 * OpenSSL providers are refused because the bundle does not ship {@code netty-tcnative}; any other value is refused.
+	 */
+	static SslProvider parseSslProvider(final String providerName) {
+		if (providerName == null || providerName.isBlank()) {
+			return SslProvider.JDK;
+		}
+		final var trimmed = providerName.trim();
+		final var normalized = trimmed.toUpperCase(Locale.ROOT);
+		if (SslProvider.JDK.name().equals(normalized)) {
+			return SslProvider.JDK;
+		}
+		if (SslProvider.OPENSSL.name().equals(normalized) || SslProvider.OPENSSL_REFCNT.name().equals(normalized)) {
+			throw new IllegalConfigurationException(
+							"storage.net.ssl.provider="
+											+ trimmed
+											+ " is not supported because the bundle does not ship netty-tcnative; use storage.net.ssl.provider=JDK");
+		}
+		throw new IllegalConfigurationException(
+						"Unknown storage.net.ssl.provider \"" + providerName + "\"; valid value: JDK");
 	}
 
 	/** The groups {@code pqcMode=off} offers: the configured ones without post-quantum groups. */

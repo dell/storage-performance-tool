@@ -33,7 +33,6 @@ With the default `jsseProvider` (`auto`), the stack is the JDK's own TLS when th
 `require` offers only the post-quantum groups in `namedGroups`, over TLS 1.3 only, so a target with classical key exchange or TLS 1.2 refuses the handshake.
 
 - The driver stops at start, before any operation, when:
-  - `provider` is not `JDK`;
   - `protocols` does not contain `TLSv1.3`;
   - `namedGroups` has no post-quantum group;
   - the TLS stack's ClientHello would not offer a post-quantum group (for example `jsseProvider=SunJSSE` on JDK 21).
@@ -63,7 +62,7 @@ PQC settings live under `storage.net.ssl` in the Netty extension config schema. 
 | `storage-net-ssl-pqcMode` | string | `prefer` | PQC TLS mode: `off`, `prefer` or `require`. Any other value is refused at start, including on replay. |
 | `storage-net-ssl-jsseProvider` | string | `auto` | TLS stack for `prefer` and `require`: `auto` (see [TLS stack and cost](#tls-stack-and-cost)), `BCJSSE` (Bouncy Castle TLS), or another JSSE provider name, used as given. A blank value means `auto`. Not used by `off`. |
 | `storage-net-ssl-namedGroups` | list | `X25519MLKEM768, x25519, secp256r1` | TLS named groups (key exchange curves) |
-| `storage-net-ssl-provider` | string | `JDK` | SSL provider. `OPENSSL` needs a tcnative library, which the bundle does not ship; `require` needs `JDK`. |
+| `storage-net-ssl-provider` | string | `JDK` | SSL provider. Only `JDK` is supported: with TLS enabled, any other value (`OPENSSL`, `OPENSSL_REFCNT`) stops the engine at start, because the bundle does not ship netty-tcnative. |
 
 These can be overridden via engine CLI flags using confuse's dash-separated path resolution. For example, to force `require` mode:
 
@@ -185,7 +184,6 @@ The target selects the first group it supports from the client's offered list. I
 
 The message names the setting that cannot offer PQC. For example:
 
-- `pqcMode=require needs storage.net.ssl.provider=JDK`
 - `pqcMode=require needs TLSv1.3 in storage.net.ssl.protocols`
 - `pqcMode=require needs a post-quantum group in storage.net.ssl.namedGroups`
 - `pqcMode=require: the TLS stack SunJSSE offers no post-quantum group of X25519MLKEM768` (use `jsseProvider=auto` or `BCJSSE`, or a JDK that offers the group)
@@ -220,6 +218,14 @@ Verify that the Bouncy Castle JARs (`bcprov-jdk18on`, `bctls-jdk18on`, `bcutil-j
 
 The target may not support TLS 1.3. Check target-side TLS configuration. PQC key exchange requires TLS 1.3. If TLS 1.2 is negotiated, the handshake used classical key exchange regardless of the named groups configuration. Under `require` a TLS 1.2 handshake is refused.
 
-### `provider=OPENSSL` fails
+### `provider` other than `JDK` stops at start
 
-`OPENSSL` needs a tcnative library, which the bundle does not ship. Use `storage.net.ssl.provider=JDK`, the default.
+With TLS enabled, `storage.net.ssl.provider=OPENSSL` or `OPENSSL_REFCNT` stops the engine at start with:
+
+```
+storage.net.ssl.provider=OPENSSL is not supported because the bundle does not ship netty-tcnative; use storage.net.ssl.provider=JDK
+```
+
+Any other value stops it with `Unknown storage.net.ssl.provider "<value>"; valid value: JDK`. The value is trimmed and case-insensitive, so ` jdk ` means `JDK`; a blank value means `JDK`.
+
+Use `storage.net.ssl.provider=JDK`, the default. With TLS disabled the setting is ignored.

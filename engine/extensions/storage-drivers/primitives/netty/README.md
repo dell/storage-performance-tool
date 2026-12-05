@@ -31,7 +31,7 @@ count of the open connections may be limited by `storage-driver-limit-concurrenc
 | storage-net-ssl-namedGroups                    | List of strings | X25519MLKEM768, x25519, secp256r1 | TLS named groups (key exchange curves) offered during the handshake. The first group supported by the target is selected.
 | storage-net-ssl-pqcMode                        | String | prefer | Post-quantum TLS mode: `off` (classical groups only, on the JDK's TLS stack), `prefer` (attempt PQC with classical fallback), or `require` (PQC groups only, over TLS 1.3; refused at start when PQC cannot be offered). Any other value is refused at start.
 | storage-net-ssl-protocols                      | List of strings | TLSv1.3, TLSv1.2 | The list of secure protocols to use if SSL is enabled 
-| storage-net-ssl-provider                       | String | JDK | The SSL provider. "OPENSSL" needs a tcnative library, which the bundle does not ship; `require` needs "JDK"
+| storage-net-ssl-provider                       | String | JDK | The SSL provider. Only "JDK" is supported: with TLS enabled, "OPENSSL" or "OPENSSL_REFCNT" stops the engine at start, because the bundle does not ship netty-tcnative
 | storage-net-writeSpinCount                     | Integer | 1 | Maximum loop count for a write operation until WritableByteChannel.write(ByteBuffer) returns a non-zero value.
 
 ## 2. Node Balancing
