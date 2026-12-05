@@ -77,7 +77,7 @@ func TestDoneMiBUsesEngineBytesTotal(t *testing.T) {
 		{
 			name:     "list keeps the success count",
 			params:   scenario.ScenarioParams{WorkloadType: scenario.WorkloadTypeList},
-			metric:   PerformanceMetric{SuccessCount: 42, BytesTotal: 42 * mib, HasBytesTotal: true},
+			metric:   PerformanceMetric{SuccessCount: 42, BytesTotal: 7 * mib, HasBytesTotal: true},
 			expected: 42,
 		},
 		{
@@ -186,5 +186,30 @@ func TestAggregateByOpTypeBytesTotal(t *testing.T) {
 	combined, _ = AggregateByOpType(partial)
 	if combined == nil || combined.HasBytesTotal || combined.BytesTotal != 0 {
 		t.Fatalf("combined bytes = %+v, want absent with 0", combined)
+	}
+}
+
+// The combine loop of AggregateByOpType: a local mixed step, one row per op type.
+func TestAggregateByOpTypeMixedBytesTotal(t *testing.T) {
+	const mib = constants.BytesPerMiB
+	row := func(op string, bytes int64, has bool) *PerformanceMetric {
+		return &PerformanceMetric{NodeID: "a", Scope: "node", MetricsSchema: 3, OpType: op,
+			SuccessCount: 10, BytesTotal: bytes, HasBytesTotal: has}
+	}
+	combined, perOp := AggregateByOpType([]*PerformanceMetric{
+		row("READ", 3*mib/2, true), row("CREATE", 3*mib/2, true), row("DELETE", 0, true), row("STAT", 0, true),
+	})
+	if combined == nil || combined.OpType != "MIXED" || len(perOp) != 4 {
+		t.Fatalf("combined = %+v, perOp = %d, want MIXED over 4 op types", combined, len(perOp))
+	}
+	if !combined.HasBytesTotal || combined.BytesTotal != 3*mib {
+		t.Fatalf("mixed bytes = %d present=%t, want %d present", combined.BytesTotal, combined.HasBytesTotal, 3*mib)
+	}
+
+	combined, _ = AggregateByOpType([]*PerformanceMetric{
+		row("READ", 3*mib/2, true), row("CREATE", 3*mib/2, true), row("DELETE", 0, true), row("STAT", 7*mib, false),
+	})
+	if combined == nil || combined.HasBytesTotal || combined.BytesTotal != 0 {
+		t.Fatalf("mixed bytes with one row lacking the total = %+v, want absent with 0", combined)
 	}
 }
