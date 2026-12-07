@@ -77,8 +77,8 @@ public interface LogUtil {
 
 	/**
 	 * Waits until the asynchronous loggers have written every event queued before the call, for at
-	 * most {@code timeoutMillis}, then flushes the file appenders. A caller that logs an event and
-	 * then publishes a state from which a reader fetches the log file calls it in between.
+	 * most {@code timeoutMillis}. A caller that logs an event and then publishes a state from which a
+	 * reader fetches the log file calls it in between.
 	 *
 	 * @return whether the queue was seen empty in time; {@code true} at once for a synchronous
 	 *     logger context
@@ -109,7 +109,6 @@ public interface LogUtil {
 		} catch (final RuntimeException e) {
 			// A context that is stopping has no queue to wait for
 		}
-		flushAll();
 		return written;
 	}
 

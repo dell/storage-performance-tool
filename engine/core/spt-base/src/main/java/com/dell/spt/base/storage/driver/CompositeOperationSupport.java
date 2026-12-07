@@ -92,5 +92,10 @@ public final class CompositeOperationSupport {
 		Refusal(final String message) {
 			super(message, message, null);
 		}
+
+		@Override
+		public String publicMessage() {
+			return getMessage();
+		}
 	}
 }
