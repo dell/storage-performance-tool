@@ -89,8 +89,8 @@ type fileMountConfigurer interface {
 	SetFileMounts([]scenario.FileMount) error
 }
 
-type nodeLogResultsRootConfigurer interface {
-	setNodeLogResultsRoot(string)
+type diagnosticsResultsRootConfigurer interface {
+	setDiagnosticsResultsRoot(string)
 }
 
 func configureDockerFileMounts(ctx context.Context, dm DockerInterface, mounts []scenario.FileMount) error {
@@ -117,17 +117,17 @@ func cleanupSingleHostAmbiguousSubmission(ctx context.Context, dm DockerInterfac
 }
 
 // NewTestOrchestrator creates a new test orchestrator
-func NewTestOrchestrator(dm DockerInterface, apiPort string, nodeLogResultsRoot string) *TestOrchestrator {
+func NewTestOrchestrator(dm DockerInterface, apiPort string, resultsRoot string) *TestOrchestrator {
 	if apiPort == "" {
 		apiPort = constants.SptAPIPort
 	}
-	if configurer, ok := dm.(nodeLogResultsRootConfigurer); ok {
-		configurer.setNodeLogResultsRoot(nodeLogResultsRoot)
+	if configurer, ok := dm.(diagnosticsResultsRootConfigurer); ok {
+		configurer.setDiagnosticsResultsRoot(resultsRoot)
 	}
 	return &TestOrchestrator{
 		dockerManager:         dm,
 		apiPort:               apiPort,
-		resultsRoot:           nodeLogResultsRoot,
+		resultsRoot:           resultsRoot,
 		networkMode:           constants.DefaultNetworkMode,
 		stopCh:                make(chan struct{}),
 		stoppedCh:             make(chan struct{}),
