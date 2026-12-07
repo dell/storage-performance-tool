@@ -231,7 +231,8 @@ func isConnectionLoss(err error) bool {
 }
 
 // FetchArtifactsForSteps fetches artifacts for the provided step IDs and writes a manifest.
-// It returns ErrNoStepTotals if no step has the required metrics.total.csv, and a
+// It returns ErrNoStepTotals if no step has the required metrics.total.csv and no step's fetched
+// config.yaml turns the metrics summary off (output.metrics.summary.persist: false), and a
 // FetchTransportError for each step whose artifacts the engine stopped serving; the manifest
 // is written either way.
 func (f *Fetcher) FetchArtifactsForSteps(ctx context.Context, stepIDs []string) (*Manifest, error) {
@@ -259,7 +260,7 @@ func (f *Fetcher) FetchArtifactsForSteps(ctx context.Context, stepIDs []string) 
 		f.recordMissingNicFiles(&sm, nicNodes)
 		f.recordMissingEventLoopFiles(&sm, nodes)
 		man.Steps = append(man.Steps, sm)
-		haveAnyTotals = haveAnyTotals || hasSuccessfulGenericTotals(sm)
+		haveAnyTotals = haveAnyTotals || hasSuccessfulGenericTotals(sm) || f.summaryPersistDisabled(sm)
 		if transportErr != nil {
 			transportErrs = append(transportErrs, transportErr)
 		}
@@ -311,6 +312,21 @@ func hasSuccessfulGenericTotals(sm StepManifest) bool {
 		if file.Name == expected && file.Status == fileStatusOK {
 			return true
 		}
+	}
+	return false
+}
+
+// summaryPersistDisabled reports whether the step's successfully fetched config.yaml sets
+// output.metrics.summary.persist to false: such a step writes no metrics.total.csv by design. A
+// step whose config.yaml was not fetched can't be judged and reports false.
+func (f *Fetcher) summaryPersistDisabled(sm StepManifest) bool {
+	expected := sm.StepID + "." + constants.ResultsArtifactSuffixConfig
+	for _, file := range sm.Files {
+		if file.Name != expected || file.Status != fileStatusOK {
+			continue
+		}
+		content, err := os.ReadFile(filepath.Join(f.OutputDir, file.Name)) // #nosec G304 -- path is under the selected results directory
+		return err == nil && SummaryPersistDisabled(content)
 	}
 	return false
 }
