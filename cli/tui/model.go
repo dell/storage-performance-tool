@@ -112,6 +112,9 @@ type Model struct {
 	frameDumpMinInterval time.Duration
 	frameDumpLast        *time.Time
 	traceSink            *tuiTraceSink
+	// interrupted records the Ctrl-C key; before the run completes it makes the
+	// launcher return an interruption error, unlike q.
+	interrupted bool
 }
 
 type tuiTraceSink struct {
@@ -360,8 +363,13 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		mm.handleWindowResize(mt)
 		return mm, nil
 	case tea.KeyMsg:
-		if mt.String() == "q" || mt.String() == "ctrl+c" {
+		switch mt.String() {
+		case "q":
 			return m, tea.Quit
+		case "ctrl+c":
+			mm := m
+			mm.interrupted = true
+			return mm, tea.Quit
 		}
 		mm := m
 		mm.handleKey(mt)
@@ -524,7 +532,7 @@ func (m *Model) handleMetric(metric PerformanceMetric) {
 
 func (m *Model) handleAPIStatus(s apiStatusMsg) {
 	m.testStatus = s.State
-	if s.State == constants.StateCompleted || s.State == constants.StateFailed {
+	if isPresentationTerminalState(s.State) {
 		m.containerStatus = "Test " + s.State
 	}
 }
@@ -1219,7 +1227,9 @@ func startTUIWithScenarioAndParamsWithNetworkModeTrace(runCtx context.Context, i
 		}
 	}
 
-	return errors.Join(launchErr, stopErr, orchestrator.CompletionError())
+	completionErr := orchestrator.CompletionError()
+	return errors.Join(launchErr, stopErr, completionErr,
+		tuiInterruptError(finalModel, launchHooks, launchErr, completionErr, orchestrator.CompletionCh()))
 }
 
 // StartTUIWithMultiHostOrchestrator starts the TUI with a pre-configured multi-host orchestrator
@@ -1377,6 +1387,10 @@ func startTUIWithMultiHostOrchestratorWithTrace(runCtx context.Context, orchestr
 	finalModel, programErr := p.Run()
 	cancelLaunch()
 	launchErr := finishTUILaunch(runCtx, programErr, launchResult, launchHooks)
+	// Stop polling before this CLI's own /shutdown, which the engine reports as
+	// STOPPED, so the stop is never read as a stop from outside this CLI.
+	multiOrchestrator.StopMetricsPolling()
+	completionErr := multiOrchestrator.CompletionError()
 
 	// Stop all containers and cleanup
 	var stopErr error
@@ -1406,7 +1420,8 @@ func startTUIWithMultiHostOrchestratorWithTrace(runCtx context.Context, orchestr
 		}
 	}
 
-	return errors.Join(launchErr, stopErr, multiOrchestrator.CompletionError())
+	return errors.Join(launchErr, stopErr, completionErr,
+		tuiInterruptError(finalModel, launchHooks, launchErr, completionErr, multiOrchestrator.CompletionCh()))
 }
 
 // StartTUIWithScenarioAndParamsTimeout starts the TUI (single host) and exits after autoTerminateSeconds (>0).
@@ -1546,7 +1561,9 @@ func startTUIWithScenarioAndParamsNetworkModeTimeoutTrace(runCtx context.Context
 			m.liveViewRenderer.Stop()
 		}
 	}
-	return errors.Join(launchErr, stopErr, orchestrator.CompletionError())
+	completionErr := orchestrator.CompletionError()
+	return errors.Join(launchErr, stopErr, completionErr,
+		tuiInterruptError(finalModel, launchHooks, launchErr, completionErr, orchestrator.CompletionCh()))
 }
 
 // runAutoTerminateTimer ends the TUI at the auto-terminate deadline. When a run
@@ -1691,6 +1708,9 @@ func startTUIWithMultiHostOrchestratorTimeoutWithTrace(runCtx context.Context, o
 	cancelTimer()
 	cancelLaunch()
 	launchErr := finishTUILaunch(runCtx, programErr, launchResult, launchHooks)
+	// Stop polling before this CLI's own /shutdown (see above).
+	multiOrchestrator.StopMetricsPolling()
+	completionErr := multiOrchestrator.CompletionError()
 
 	var stopErr error
 	if orchestrator != nil && !launchHooks.SessionManaged() {
@@ -1715,11 +1735,35 @@ func startTUIWithMultiHostOrchestratorTimeoutWithTrace(runCtx context.Context, o
 			m.liveViewRenderer.Stop()
 		}
 	}
-	return errors.Join(launchErr, stopErr, multiOrchestrator.CompletionError())
+	return errors.Join(launchErr, stopErr, completionErr,
+		tuiInterruptError(finalModel, launchHooks, launchErr, completionErr, multiOrchestrator.CompletionCh()))
+}
+
+// tuiInterruptError returns context.Canceled when the Ctrl-C key closed the TUI
+// before a run without a RunSession completed. q, Ctrl-C after completion, and
+// runs that already failed add no error; with a RunSession, Ctrl-C only closes
+// the view and the session finishes the run.
+func tuiInterruptError(
+	finalModel tea.Model, hooks LaunchHooks, launchErr, completionErr error, completionCh <-chan struct{},
+) error {
+	m, ok := finalModel.(Model)
+	if !ok || !m.interrupted || hooks.SessionManaged() || launchErr != nil || completionErr != nil {
+		return nil
+	}
+	select {
+	case <-completionCh:
+		return nil
+	default:
+		return context.Canceled
+	}
 }
 
 func newProgramWithTrace(model Model, tracePath string, traceAppend bool) (*tea.Program, *os.File, error) {
-	opts := []tea.ProgramOption{tea.WithAltScreen()}
+	// The root command turns SIGINT and SIGTERM into p.Quit() through its
+	// signal.NotifyContext. Bubble Tea's own handler would race it: once p.Quit()
+	// ends the event loop, that handler blocks forever sending its quit message,
+	// and Program shutdown waits for it, freezing the CLI.
+	opts := []tea.ProgramOption{tea.WithAltScreen(), tea.WithoutSignalHandler()}
 	if tracePath == "" {
 		return tea.NewProgram(model, opts...), nil, nil
 	}

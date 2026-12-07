@@ -1080,26 +1080,30 @@ func (o *MultiHostOrchestrator) stopAllContainers(ctx context.Context, resources
 				labelPrefix := h.Info.Original
 				h.APIClient.LogReadySnapshotContext(ctx, "pre-shutdown/"+labelPrefix)
 				if err := h.APIClient.ShutdownContext(ctx); err != nil {
+					// The engine is gone or frozen: skip the linger, grace and
+					// post-shutdown snapshot, which would spend the cleanup budget
+					// before the container is removed.
 					logging.LogError("docker-multi", "graceful API shutdown failed, using container stop",
 						err,
 						"host", h.Info.Original)
-				}
-				// Wait for linger window best-effort
-				_ = h.APIClient.WaitForLingerContext(ctx, constants.APILingerDefault)
-				grace := time.NewTimer(constants.ContainerShutdownGrace)
-				select {
-				case <-ctx.Done():
-					if !grace.Stop() {
-						select {
-						case <-grace.C:
-						default:
+				} else {
+					// Wait for linger window best-effort
+					_ = h.APIClient.WaitForLingerContext(ctx, constants.APILingerDefault)
+					grace := time.NewTimer(constants.ContainerShutdownGrace)
+					select {
+					case <-ctx.Done():
+						if !grace.Stop() {
+							select {
+							case <-grace.C:
+							default:
+							}
 						}
+						result.err = ctx.Err()
+						return
+					case <-grace.C:
 					}
-					result.err = ctx.Err()
-					return
-				case <-grace.C:
+					h.APIClient.LogReadySnapshotContext(ctx, "post-shutdown/"+labelPrefix)
 				}
-				h.APIClient.LogReadySnapshotContext(ctx, "post-shutdown/"+labelPrefix)
 			}
 
 			// Stop the container - need to use the underlying Docker client
@@ -1419,6 +1423,7 @@ type MultiHostTestOrchestrator struct {
 	aggregator    *MetricsAggregator
 	metricsPoller MetricsPoller
 	pollInterval  time.Duration
+	pollingMu     sync.Mutex
 	pollingCancel context.CancelFunc
 	pollStates    map[string]*nodePollState
 	pollStateMu   sync.Mutex
@@ -1436,6 +1441,13 @@ type MultiHostTestOrchestrator struct {
 	messageSink func(string)
 
 	expectedStepIDs []string
+
+	// statusUnavailableTimeout bounds how long a run without a RunSession waits
+	// for the entry engine to answer; now is the clock it is measured with.
+	statusUnavailableTimeout time.Duration
+	now                      func() time.Time
+	// sessionManaged is true when a RunSession owns completion (auto-results).
+	sessionManaged bool
 
 	compatOnce         sync.Once
 	duplicateFleetOnce sync.Once
@@ -1468,19 +1480,21 @@ func NewMultiHostTestOrchestrator(multiHost *MultiHostOrchestrator) *MultiHostTe
 	}
 
 	return &MultiHostTestOrchestrator{
-		multiHost:         multiHost,
-		generateScenario:  scenario.GenerateScenario,
-		buildEndpointArgs: scenario.BuildEndpointArgs,
-		generateDefaults:  scenario.GenerateDefaults,
-		waitForAPIs:       multiHost.WaitForAPIs,
-		completionCh:      make(chan struct{}),
-		aggregator:        entryAggregator,
-		metricsPoller:     NewAPIMetricsPoller(),         // Default implementation
-		pollInterval:      constants.MetricsPollInterval, // Default poll interval
-		pollStates:        make(map[string]*nodePollState),
-		backoffCfg:        multiNodeBackoff,
-		randSource:        rand.New(rand.NewSource(time.Now().UnixNano())), // #nosec G404 -- jitter only
-		logJSONBodies:     os.Getenv("SPT_LOG_METRICS_BODY") == "1",
+		multiHost:                multiHost,
+		generateScenario:         scenario.GenerateScenario,
+		buildEndpointArgs:        scenario.BuildEndpointArgs,
+		generateDefaults:         scenario.GenerateDefaults,
+		waitForAPIs:              multiHost.WaitForAPIs,
+		completionCh:             make(chan struct{}),
+		aggregator:               entryAggregator,
+		metricsPoller:            NewAPIMetricsPoller(),         // Default implementation
+		pollInterval:             constants.MetricsPollInterval, // Default poll interval
+		statusUnavailableTimeout: constants.AutoResultsUnavailableTimeout,
+		now:                      time.Now,
+		pollStates:               make(map[string]*nodePollState),
+		backoffCfg:               multiNodeBackoff,
+		randSource:               rand.New(rand.NewSource(time.Now().UnixNano())), // #nosec G404 -- jitter only
+		logJSONBodies:            os.Getenv("SPT_LOG_METRICS_BODY") == "1",
 	}
 }
 
@@ -1616,6 +1630,8 @@ func (m *MultiHostTestOrchestrator) warnCompatibilityOnce(err error) {
 
 // StartMetricsPolling begins concurrent metrics collection from all ready hosts
 func (m *MultiHostTestOrchestrator) StartMetricsPolling(ctx context.Context) {
+	m.pollingMu.Lock()
+	defer m.pollingMu.Unlock()
 	if m.pollingCancel != nil {
 		// Already polling
 		return
@@ -1633,6 +1649,8 @@ func (m *MultiHostTestOrchestrator) StartMetricsPolling(ctx context.Context) {
 
 // StopMetricsPolling stops the metrics collection
 func (m *MultiHostTestOrchestrator) StopMetricsPolling() {
+	m.pollingMu.Lock()
+	defer m.pollingMu.Unlock()
 	if m.pollingCancel != nil {
 		m.pollingCancel()
 		m.pollingCancel = nil
@@ -1645,6 +1663,7 @@ func (m *MultiHostTestOrchestrator) metricsPollingLoop(ctx context.Context) {
 	ticker := time.NewTicker(m.pollInterval)
 	defer ticker.Stop()
 
+	unavailable := statusUnavailability{timeout: m.statusUnavailableTimeout, now: m.now}
 	completed := false
 	for {
 		select {
@@ -1653,20 +1672,46 @@ func (m *MultiHostTestOrchestrator) metricsPollingLoop(ctx context.Context) {
 			if update != nil && m.onMetrics != nil {
 				m.onMetrics(update)
 			}
-			if update != nil && shouldSignalCompletionForExpectedSteps(update.Aggregated, m.expectedStepIDs) {
+			if completed {
+				continue
+			}
+			// The entry's status comes first: an unbounded step, or a step that is
+			// not the last, can look finished in metrics after a stop.
+			attemptStart := unavailable.clock()
+			entryStatus, failure, statusErr := m.observeEntryStatus(ctx)
+			if ctx.Err() != nil {
+				// This CLI stopped polling; nothing read now is the run's outcome.
+				return
+			}
+			if failure != nil {
+				m.recordCompletionFailure(errors.Join(terminalDeletePolicyFailure(update), failure))
+				m.signalCompletion()
+				return
+			}
+			switch {
+			case statusErr == nil || m.entryMetricsConnected(update):
+				unavailable.answered()
+			case m.sessionManaged:
+				logging.LogDebug("orchestrator-multi", "failed to get entry status", "error", statusErr)
+			default:
+				logging.LogDebug("orchestrator-multi", "failed to get entry status", "error", statusErr)
+				if cause := unavailable.failed(attemptStart, "the entry engine", statusErr); cause != nil {
+					logging.LogError("orchestrator-multi", "status polling gave up after the entry engine stopped answering", cause)
+					if m.onStatusUpdate != nil {
+						m.onStatusUpdate(&TestStatus{State: constants.StateFailed, Message: cause.Error()})
+					}
+					m.recordCompletionFailure(cause)
+					m.signalCompletion()
+					return
+				}
+			}
+			if update != nil && shouldSignalCompletionForExpectedSteps(update.Aggregated, m.expectedStepIDs) &&
+				!entryStillRunsUnplannedSteps(m.expectedStepIDs, entryStatus) {
 				if failure := terminalDeletePolicyFailure(update); failure != nil {
 					m.recordCompletionFailure(failure)
 				}
 				m.signalCompletion()
 				completed = true
-			}
-			if completed {
-				continue
-			}
-			if failure := m.observeEntryTerminalFailure(ctx); failure != nil {
-				m.recordCompletionFailure(errors.Join(terminalDeletePolicyFailure(update), failure))
-				m.signalCompletion()
-				return
 			}
 		case <-ctx.Done():
 			return
@@ -1674,27 +1719,74 @@ func (m *MultiHostTestOrchestrator) metricsPollingLoop(ctx context.Context) {
 	}
 }
 
-// observeEntryTerminalFailure returns the failure the entry engine published as FAILED for the owned
-// run, or nil. A phase that fails during setup, before its slices start, publishes no metrics of its
-// own, so metrics-driven completion alone would wait for its step forever, whether or not earlier
-// phases published metrics.
-func (m *MultiHostTestOrchestrator) observeEntryTerminalFailure(ctx context.Context) error {
+// observeEntryStatus makes the tick's one status call to the entry engine. It
+// returns the status read, the owned run's terminal failure (FAILED, or STOPPED
+// by someone other than this CLI when no RunSession owns the run), and the error
+// of a status call that got no answer. A phase that fails during setup, before
+// its slices start, publishes no metrics of its own, so metrics-driven
+// completion alone would wait for its step forever.
+func (m *MultiHostTestOrchestrator) observeEntryStatus(ctx context.Context) (status *TestStatus, failure, statusErr error) {
+	client := m.entryAPIClient()
+	if client == nil {
+		return nil, nil, nil
+	}
+	status, err := client.GetStatusContext(ctx)
+	if err != nil {
+		return nil, nil, err
+	}
+	if ctx.Err() != nil {
+		// Polling stopped, possibly for this CLI's own /shutdown, which the
+		// engine also reports as STOPPED.
+		return nil, nil, ctx.Err()
+	}
+	if status == nil || !client.statusMatchesOwnedRun(status) {
+		return status, nil, nil
+	}
+	failure = m.ownedEntryTerminalFailure(status)
+	if failure != nil && m.onStatusUpdate != nil {
+		m.onStatusUpdate(status)
+	}
+	return status, failure, nil
+}
+
+// entryAPIClient returns the entry engine's API client, or nil.
+func (m *MultiHostTestOrchestrator) entryAPIClient() *SptAPIClient {
 	if m.multiHost == nil || len(m.multiHost.hosts) == 0 || m.multiHost.hosts[0] == nil {
 		return nil
 	}
-	client := m.multiHost.hosts[0].APIClient
-	if client == nil {
+	return m.multiHost.hosts[0].APIClient
+}
+
+// ownedEntryTerminalFailure returns the failure an owned entry status ends the
+// run with: FAILED, or STOPPED when no RunSession owns the run (this CLI's own
+// stop is excluded by the caller, which stops polling first).
+func (m *MultiHostTestOrchestrator) ownedEntryTerminalFailure(status *TestStatus) error {
+	switch {
+	case status.State == constants.StateFailed:
+		return ownedTerminalStatusFailure(status)
+	case status.State == constants.StateStopped && !m.sessionManaged:
+		return errExternalStop
+	default:
 		return nil
 	}
-	status, err := client.GetStatusContext(ctx)
-	if err != nil || status == nil || status.State != constants.StateFailed ||
-		!client.statusMatchesOwnedRun(status) {
-		return nil
+}
+
+// entryStillRunsUnplannedSteps reports whether metrics completion must wait:
+// without planned step IDs, a finished step 1 says nothing about a step 2 the
+// entry engine still runs.
+func entryStillRunsUnplannedSteps(expectedStepIDs []string, entryStatus *TestStatus) bool {
+	return len(expectedStepIDs) == 0 && entryStatus != nil && entryStatus.State == constants.StateRunning
+}
+
+// entryMetricsConnected reports whether the entry engine answered this tick's
+// metrics poll.
+func (m *MultiHostTestOrchestrator) entryMetricsConnected(update *MultiNodeMetricsUpdate) bool {
+	if update == nil || m.multiHost == nil || len(m.multiHost.hosts) == 0 ||
+		m.multiHost.hosts[0] == nil || m.multiHost.hosts[0].Info == nil {
+		return false
 	}
-	if m.onStatusUpdate != nil {
-		m.onStatusUpdate(status)
-	}
-	return ownedTerminalStatusFailure(status)
+	status, ok := update.NodeStatus[m.multiHost.hosts[0].Info.Original]
+	return ok && status.IsConnected
 }
 
 // shouldSignalCompletion reports whether an aggregated metrics sample indicates
@@ -2654,6 +2746,7 @@ func (m *MultiHostTestOrchestrator) StartTestWithLaunchHooks(
 			}
 
 			// 6) Start polling metrics
+			m.sessionManaged = hooks.SessionManaged()
 			m.StartMetricsPolling(ctx)
 
 			// 7) Start entry-node log relay to surface Spt stdout in headless/TUI
@@ -2850,6 +2943,7 @@ func (m *MultiHostTestOrchestrator) StartTestWithContentAndLaunchHooks(
 		m.onOutput(fmt.Sprintf("Single-host test started with run ID: %s", runID))
 	}
 
+	m.sessionManaged = hooks.SessionManaged()
 	m.StartMetricsPolling(ctx)
 	m.startEntryLogRelay(ctx)
 	return nil
@@ -2936,6 +3030,7 @@ func (m *MultiHostTestOrchestrator) startEntryAPIRun(
 		m.onOutput(fmt.Sprintf("%s started with run ID: %s", runLabel, runID))
 	}
 
+	m.sessionManaged = hooks.SessionManaged()
 	m.StartMetricsPolling(ctx)
 	m.startEntryLogRelay(ctx)
 	return nil
