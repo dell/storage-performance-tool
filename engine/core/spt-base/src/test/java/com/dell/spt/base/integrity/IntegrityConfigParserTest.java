@@ -3,6 +3,7 @@ package com.dell.spt.base.integrity;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -95,6 +96,69 @@ class IntegrityConfigParserTest {
 		final var negativeSelection = metadataStep("list");
 		negativeSelection.val("storage-integrity-selection-maxCount", -1L);
 		assertThrows(IllegalConfigurationException.class, () -> IntegrityConfig.validateLoadStep(negativeSelection));
+	}
+
+	private static final String MARKER = "AKIAFAKEMARKER0123456789";
+
+	/** A refusal a run gives while its steps are built is named publicly, without the value given. */
+	@Test
+	void aRefusedSettingHasAPublicMessageWithoutTheValue() {
+		final var unknownMode = TestConfigBuilder.config();
+		unknownMode.val("storage-integrity-mode", MARKER);
+		assertPublic("storage.integrity.mode has an unsupported value; valid values: none, metadata",
+						() -> IntegrityConfig.validateLoadStep(unknownMode));
+
+		final var unknownProvenance = TestConfigBuilder.config();
+		unknownProvenance.val("storage-integrity-input-provenance", MARKER);
+		assertPublic("storage.integrity.input.provenance has an unsupported value; "
+						+ "valid values: none, engine_step, cli_stager, external",
+						() -> IntegrityConfig.validateLoadStep(unknownProvenance));
+
+		final var algorithm = metadataStep("create");
+		algorithm.val("storage-integrity-algorithm", MARKER);
+		assertPublic("storage.integrity.algorithm must be sha256 in metadata mode",
+						() -> IntegrityConfig.validateLoadStep(algorithm));
+
+		final var driver = metadataStep("create");
+		driver.val("storage-driver-type", MARKER);
+		assertPublic("storage.integrity.mode=metadata needs storage.driver.type s3, s3-aws, s3-rdma",
+						() -> IntegrityConfig.validateLoadStep(driver));
+
+		final var opType = metadataStep(MARKER);
+		assertPublic("integrity metadata v1 needs load.op.type create, read, list or delete",
+						() -> IntegrityConfig.validateLoadStep(opType));
+
+		final var copy = metadataStep("create");
+		copy.val("item-input-file", MARKER);
+		assertPublic("copy CREATE operations are outside integrity metadata v1",
+						() -> IntegrityConfig.validateLoadStep(copy));
+
+		final var provenance = metadataStep("read");
+		provenance.val("storage-integrity-input-provenance", "none");
+		assertPublic("metadata-mode READ requires explicit storage.integrity.input.provenance",
+						() -> IntegrityConfig.validateLoadStep(provenance));
+
+		final var exactCount = TestConfigBuilder.config();
+		exactCount.val("storage-integrity-output-requireExactCount", true);
+		assertPublic("storage.integrity.output.requireExactCount requires metadata integrity mode",
+						() -> IntegrityConfig.validateLoadStep(exactCount));
+	}
+
+	/** The engine log keeps the value the run gave, as before. */
+	@Test
+	void aRefusedSettingKeepsTheValueInItsLogMessage() {
+		final var unknownMode = TestConfigBuilder.config();
+		unknownMode.val("storage-integrity-mode", MARKER);
+		final var failure = assertThrows(IllegalConfigurationException.class,
+						() -> IntegrityConfig.validateLoadStep(unknownMode));
+		assertEquals("storage.integrity.mode has unsupported value: " + MARKER, failure.getMessage());
+	}
+
+	private static void assertPublic(final String expected, final org.junit.jupiter.api.function.Executable call) {
+		final var failure = assertThrows(IllegalConfigurationException.class, call);
+		assertEquals(expected, failure.publicMessage());
+		assertSame(failure, IllegalConfigurationException.findPublic(failure));
+		assertFalse(failure.publicMessage().contains(MARKER), failure.publicMessage());
 	}
 
 	@Test
