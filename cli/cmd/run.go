@@ -1503,7 +1503,7 @@ func resultsFetchFailed(err error) bool {
 
 // lostEngineRunError returns the exit-1 error of a run that ended without a stop this CLI made
 // and without an engine FAILED state, but whose results are incomplete: the completion tracker
-// gave up (the engine stopped answering), the results fetch failed, or something outside this CLI
+// gave up (the engine stopped answering or the run showed no activity), the results fetch failed, or something outside this CLI
 // stopped the run (an external DELETE /run). A stop this CLI made (Ctrl-C, or a confirmed
 // auto-terminate) explains its own end and partial results, except that the engine lost during
 // the fetch after an auto-terminate still exits 1. It returns nil when none applies.
@@ -1515,7 +1515,7 @@ func lostEngineRunError(outcome autoResultsOutcome, autoTerminated bool) error {
 	case outcome.TrackerErr != nil && !autoTerminated:
 		return &ExitCodeError{
 			Code:  constants.ExitCodeWorkloadFailure,
-			Msg:   "the engine stopped answering before the run finished; results are incomplete: " + oneLineError(outcome.TrackerErr),
+			Msg:   "completion tracking failed before the run finished; results are incomplete: " + oneLineError(outcome.TrackerErr),
 			Cause: outcome.TrackerErr,
 		}
 	case resultsFetchFailed(outcome.ArtifactErr) && (!autoTerminated || results.IsFetchTransportError(outcome.ArtifactErr)):
@@ -1533,9 +1533,30 @@ func lostEngineRunError(outcome autoResultsOutcome, autoTerminated bool) error {
 	return nil
 }
 
-// oneLineError joins the lines of a joined error, for a one-line Error: message.
+// maxErrorLineCauses is how many causes of a joined error an Error: line names before it counts the rest.
+const maxErrorLineCauses = 3
+
+// oneLineError joins the causes of a joined error on one line, for an Error: message. It names the
+// first maxErrorLineCauses and counts the rest; the full error is in spt.log.
 func oneLineError(err error) string {
-	return strings.ReplaceAll(err.Error(), "\n", "; ")
+	var causes []string
+	var walk func(error)
+	walk = func(e error) {
+		if joined, ok := e.(interface{ Unwrap() []error }); ok {
+			for _, inner := range joined.Unwrap() {
+				walk(inner)
+			}
+			return
+		}
+		if e != nil {
+			causes = append(causes, strings.ReplaceAll(e.Error(), "\n", "; "))
+		}
+	}
+	walk(err)
+	if len(causes) > maxErrorLineCauses {
+		causes = append(causes[:maxErrorLineCauses], fmt.Sprintf("and %d more (see spt.log)", len(causes)-maxErrorLineCauses))
+	}
+	return strings.Join(causes, "; ")
 }
 
 // resolveOrdinaryRunError makes an engine FAILED status authoritative for workloads outside the
@@ -1706,7 +1727,7 @@ func resolveVerificationRunError(runErr error, outcome autoResultsOutcome, recei
 		causes = append(causes, outcome.CorruptionMetricsErr)
 	}
 	if outcome.ArtifactErr != nil {
-		reasons = append(reasons, "artifact retrieval: "+outcome.ArtifactErr.Error())
+		reasons = append(reasons, "artifact retrieval: "+oneLineError(outcome.ArtifactErr))
 		causes = append(causes, outcome.ArtifactErr)
 	}
 	if outcome.ShutdownErr != nil {

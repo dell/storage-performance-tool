@@ -15,7 +15,7 @@ import (
 )
 
 const (
-	lostTrackerMsg  = "the engine stopped answering before the run finished; results are incomplete: "
+	lostTrackerMsg  = "completion tracking failed before the run finished; results are incomplete: "
 	lostArtifactMsg = "results are incomplete: artifact retrieval: "
 	lostStoppedMsg  = "the run was stopped from outside this CLI"
 )
@@ -189,5 +189,19 @@ func TestAKillAfterACompleteFetchKeepsExit0(t *testing.T) {
 		Tracker: outcome.Tracker, ShutdownErr: outcome.ShutdownErr, SummaryRead: true, StepsWithResults: 1,
 	}); err != nil {
 		t.Fatalf("replay: err = %v", err)
+	}
+}
+
+// An Error: line names the first causes of a joined error and counts the rest, however deeply the
+// errors are joined; the full error goes to spt.log.
+func TestALongJoinedErrorIsCountedOnOneLine(t *testing.T) {
+	var lost []error
+	for i := 1; i <= 5; i++ {
+		lost = append(lost, &results.FetchTransportError{StepID: "w-001", Artifact: fmt.Sprintf("a%d", i), Err: errors.New("connection refused")})
+	}
+	got := oneLineError(errors.Join(errors.New("first\nsecond"), errors.Join(lost...)))
+	want := "first; second; step w-001: a1: connection refused; step w-001: a2: connection refused; and 3 more (see spt.log)"
+	if got != want {
+		t.Fatalf("oneLineError = %q, want %q", got, want)
 	}
 }
