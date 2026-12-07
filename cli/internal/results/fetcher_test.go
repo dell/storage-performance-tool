@@ -1623,6 +1623,162 @@ func TestFetcher_RequiredArtifactFailsOnAnythingBut404(t *testing.T) {
 	}
 }
 
+// suppressedStepConfig is a step config.yaml with the metrics summary off, beside a secret the
+// fetch masks: the persist key must survive the masking.
+func suppressedStepConfig(persist string) string {
+	config := "storage:\n  auth:\n    uid: LOCALACCESSKEY\n    secret: LOCALSECRETKEY\n"
+	if persist != "" {
+		config += "output:\n  metrics:\n    summary:\n      persist: " + persist + "\n"
+	}
+	return config
+}
+
+// suppressedStepHandlers serve a step whose metrics.total.csv 404s and whose Config is config;
+// configStatus other than 200 fails the Config download with that status.
+func suppressedStepHandlers(step, config string, configStatus int) map[string]http.HandlerFunc {
+	return map[string]http.HandlerFunc{
+		"/logs/" + step + "/index.json": stepIndexHandler(step,
+			map[string]any{"logger": "metrics.FileTotal", "size": 5},
+			map[string]any{"logger": "Config", "size": len(config)}),
+		"/logs/" + step + "/metrics.FileTotal": http.NotFound,
+		"/logs/" + step + "/Config": func(w http.ResponseWriter, _ *http.Request) {
+			if configStatus != http.StatusOK {
+				http.Error(w, "x", configStatus)
+				return
+			}
+			_, _ = w.Write([]byte(config))
+		},
+	}
+}
+
+// A step with output.metrics.summary.persist: false writes no metrics.total.csv by design, so a
+// healthy run of it has its totals accounted for; without the key, or with it true, it does not
+// (summary-persist-false-exits-1 01).
+func TestFetcher_SummaryPersistFalseAccountsForMissingTotals(t *testing.T) {
+	step := "mt-001-20250101.000000.000-create"
+	for _, tc := range []struct {
+		name         string
+		persist      string
+		configStatus int
+		wantNoTotals bool
+	}{
+		{name: "persist false", persist: "false", configStatus: http.StatusOK},
+		{name: "no persist key", configStatus: http.StatusOK, wantNoTotals: true},
+		{name: "persist true", persist: "true", configStatus: http.StatusOK, wantNoTotals: true},
+		{name: "persist false but config.yaml 404s", persist: "false", configStatus: http.StatusNotFound, wantNoTotals: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := newTestServer(t, suppressedStepHandlers(step, suppressedStepConfig(tc.persist), tc.configStatus))
+			defer srv.Close()
+			out := t.TempDir()
+			f := lostEngineFetcher(srv.URL, out)
+			f.Retries = 1
+			_, err := f.FetchArtifactsForSteps(context.Background(), []string{step})
+			if !tc.wantNoTotals {
+				if err != nil {
+					t.Fatalf("err = %v, want nil", err)
+				}
+				saved, readErr := os.ReadFile(filepath.Join(out, step+".config.yaml"))
+				if readErr != nil {
+					t.Fatal(readErr)
+				}
+				if strings.Contains(string(saved), "LOCALSECRETKEY") || !SummaryPersistDisabled(saved) {
+					t.Fatalf("saved config.yaml must be masked and keep persist: false:\n%s", saved)
+				}
+				return
+			}
+			if !errors.Is(err, ErrNoStepTotals) || IsFetchTransportError(err) {
+				t.Fatalf("err = %v, want only ErrNoStepTotals", err)
+			}
+		})
+	}
+}
+
+// One suppressing step and one step with totals: the run is accounted for.
+func TestFetcher_SuppressingStepBesideAStepWithTotalsSucceeds(t *testing.T) {
+	step1 := "mt-001-20250101.000000.000-seed"
+	step2 := "mt-002-20250101.000000.000-read"
+	handlers := suppressedStepHandlers(step1, suppressedStepConfig("false"), http.StatusOK)
+	handlers["/logs/"+step2+"/index.json"] = stepIndexHandler(step2, map[string]any{"logger": "metrics.FileTotal", "size": 5})
+	handlers["/logs/"+step2+"/metrics.FileTotal"] = func(w http.ResponseWriter, _ *http.Request) { _, _ = w.Write([]byte("total")) }
+	srv := newTestServer(t, handlers)
+	defer srv.Close()
+	if _, err := lostEngineFetcher(srv.URL, t.TempDir()).FetchArtifactsForSteps(context.Background(), []string{step1, step2}); err != nil {
+		t.Fatalf("err = %v", err)
+	}
+}
+
+// A suppressing step explains only its own missing totals: beside a step that writes totals but
+// has none (a seeded read whose read step lost them), the run still has no step totals; when every
+// step suppresses, it does not.
+func TestFetcher_SuppressingStepExplainsOnlyItsOwnTotals(t *testing.T) {
+	step1 := "mt-001-20250101.000000.000-seed"
+	step2 := "mt-002-20250101.000000.000-read"
+	handlers := suppressedStepHandlers(step1, suppressedStepConfig("false"), http.StatusOK)
+	for path, h := range suppressedStepHandlers(step2, suppressedStepConfig(""), http.StatusOK) {
+		handlers[path] = h
+	}
+	srv := newTestServer(t, handlers)
+	defer srv.Close()
+	_, err := lostEngineFetcher(srv.URL, t.TempDir()).FetchArtifactsForSteps(context.Background(), []string{step1, step2})
+	if !errors.Is(err, ErrNoStepTotals) || IsFetchTransportError(err) {
+		t.Fatalf("err = %v, want only ErrNoStepTotals", err)
+	}
+
+	handlers = suppressedStepHandlers(step1, suppressedStepConfig("false"), http.StatusOK)
+	for path, h := range suppressedStepHandlers(step2, suppressedStepConfig("false"), http.StatusOK) {
+		handlers[path] = h
+	}
+	all := newTestServer(t, handlers)
+	defer all.Close()
+	if _, err := lostEngineFetcher(all.URL, t.TempDir()).FetchArtifactsForSteps(context.Background(), []string{step1, step2}); err != nil {
+		t.Fatalf("every step suppresses: err = %v, want nil", err)
+	}
+}
+
+// A suppressing step does not hide a lost engine: a step whose index.json request fails is still a
+// transport error and has no totals, beside the suppressing step or on its own.
+func TestFetcher_SuppressingStepKeepsTheTransportError(t *testing.T) {
+	step1 := "mt-001-20250101.000000.000-seed"
+	step2 := "mt-002-20250101.000000.000-read"
+	handlers := suppressedStepHandlers(step1, suppressedStepConfig("false"), http.StatusOK)
+	handlers["/logs/"+step2+"/index.json"] = dropConnection(t)
+	srv := newTestServer(t, handlers)
+	defer srv.Close()
+	_, err := lostEngineFetcher(srv.URL, t.TempDir()).FetchArtifactsForSteps(context.Background(), []string{step1, step2})
+	wantTransportError(t, err, step2, "index.json")
+	if !errors.Is(err, ErrNoStepTotals) {
+		t.Fatalf("err = %v, want the no-totals error too", err)
+	}
+
+	lost := newTestServer(t, map[string]http.HandlerFunc{"/logs/" + step1 + "/index.json": dropConnection(t)})
+	defer lost.Close()
+	_, err = lostEngineFetcher(lost.URL, t.TempDir()).FetchArtifactsForSteps(context.Background(), []string{step1})
+	wantTransportError(t, err, step1, "index.json")
+	if !errors.Is(err, ErrNoStepTotals) {
+		t.Fatalf("err = %v, want the no-totals error too", err)
+	}
+}
+
+func TestSummaryPersistDisabled(t *testing.T) {
+	for _, tc := range []struct {
+		content string
+		want    bool
+	}{
+		{content: "output:\n  metrics:\n    summary:\n      persist: false\n", want: true},
+		{content: "output:\n  metrics:\n    summary:\n      persist: true\n"},
+		{content: "output:\n  metrics:\n    summary: {}\n"},
+		{content: ""},
+		{content: "output: [\n"},
+		// A limit of an unexpected type elsewhere does not hide the suppression.
+		{content: "load:\n  op:\n    limit:\n      count: [20]\noutput:\n  metrics:\n    summary:\n      persist: false\n", want: true},
+	} {
+		if got := SummaryPersistDisabled([]byte(tc.content)); got != tc.want {
+			t.Errorf("SummaryPersistDisabled(%q) = %v, want %v", tc.content, got, tc.want)
+		}
+	}
+}
+
 // The run's known secret values are masked in a fetched errors.log, as whole tokens only, and the
 // manifest records the masked size; other artifacts are saved as the engine wrote them.
 func TestFetcher_MasksSecretValuesInErrorsLog(t *testing.T) {
