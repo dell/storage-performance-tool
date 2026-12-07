@@ -115,16 +115,13 @@ public final class S3AwsStorageDriverFactory<I extends Item, O extends Operation
 		}
 
 		double targetThroughputInGbps;
-		long minimumPartSizeInBytes;
 		int maxConcurrency;
 
 		if (optimizeForSmallObjects) {
 			targetThroughputInGbps = 10.0;
-			minimumPartSizeInBytes = 8 * 1024 * 1024L;
 			maxConcurrency = 512;
 		} else {
 			targetThroughputInGbps = 20.0;
-			minimumPartSizeInBytes = 16 * 1024 * 1024L;
 			maxConcurrency = 256;
 		}
 
@@ -135,11 +132,7 @@ public final class S3AwsStorageDriverFactory<I extends Item, O extends Operation
 			LOG.debug("Could not read storage.crt.targetThroughputGbps from config, using default: {}", targetThroughputInGbps);
 		}
 
-		try {
-			minimumPartSizeInBytes = storageConfig.configVal("crt").longVal("minimumPartSizeBytes");
-		} catch (Exception e) {
-			LOG.debug("Could not read storage.crt.minimumPartSizeBytes from config, using default: {}", minimumPartSizeInBytes);
-		}
+		final long minimumPartSizeInBytes = crtMinimumPartSizeBytes(storageConfig, optimizeForSmallObjects);
 
 		try {
 			maxConcurrency = storageConfig.configVal("crt").intVal("maxConcurrency");
@@ -228,6 +221,31 @@ public final class S3AwsStorageDriverFactory<I extends Item, O extends Operation
 			constructionResources.closeOnFailure(failure);
 			throw failure;
 		}
+	}
+
+	/**
+	 * The object size above which the CRT client splits a PUT into a multipart upload of its own:
+	 * {@code storage.crt.minimumPartSizeBytes}, else 8 MiB when {@code storage.crt.optimizeForSmallObjects}
+	 * is set (its default) and 16 MiB when it is not.
+	 */
+	static long crtMinimumPartSizeBytes(final Config storageConfig) {
+		boolean optimizeForSmallObjects = true;
+		try {
+			optimizeForSmallObjects = storageConfig.configVal("crt").boolVal("optimizeForSmallObjects");
+		} catch (Exception e) {
+			LOG.debug("Could not read storage.crt.optimizeForSmallObjects from config, using default: {}", optimizeForSmallObjects);
+		}
+		return crtMinimumPartSizeBytes(storageConfig, optimizeForSmallObjects);
+	}
+
+	private static long crtMinimumPartSizeBytes(final Config storageConfig, final boolean optimizeForSmallObjects) {
+		long minimumPartSizeInBytes = optimizeForSmallObjects ? 8 * 1024 * 1024L : 16 * 1024 * 1024L;
+		try {
+			minimumPartSizeInBytes = storageConfig.configVal("crt").longVal("minimumPartSizeBytes");
+		} catch (Exception e) {
+			LOG.debug("Could not read storage.crt.minimumPartSizeBytes from config, using default: {}", minimumPartSizeInBytes);
+		}
+		return minimumPartSizeInBytes;
 	}
 
 	/**

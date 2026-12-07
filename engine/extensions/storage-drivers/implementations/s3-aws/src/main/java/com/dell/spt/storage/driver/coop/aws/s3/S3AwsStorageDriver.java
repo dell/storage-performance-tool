@@ -109,7 +109,8 @@ public class S3AwsStorageDriver<I extends Item, O extends Operation<I>> extends 
 	@Override
 	protected boolean integrityAdditionalPayloadPassRequired(final O op) {
 		return checksumEnabled && checksumAlgorithm != null
-						&& (op instanceof CompositeDataOperation || checksumAlgorithm != ChecksumAlgorithm.SHA256);
+						&& (op instanceof CompositeDataOperation || checksumAlgorithm != ChecksumAlgorithm.SHA256
+										|| crtSplitsPut(op.item()));
 	}
 
 	static final ExecutionAttribute<ListOperation<? extends PathItem>> LIST_TTFB_OPERATION_ATTRIBUTE = new ExecutionAttribute<>("sptListTtfbOperation");
@@ -121,6 +122,8 @@ public class S3AwsStorageDriver<I extends Item, O extends Operation<I>> extends 
 
 	// S3 API constants for multipart upload
 	private static final String KEY_UPLOAD_ID = "uploadId";
+	/** A part's checksum, as the target returned it, by this prefix and the part's 1-based number. */
+	private static final String KEY_PART_CHECKSUM_PREFIX = "checksum_";
 	private static final String KEY_MPU_ABORT = "mpuAbort";
 	private static final String KEY_MPU_FAILURE = "mpuFailure";
 	private static final String DELETE_TRANSPORT_FAILURE = "AWS SDK DELETE request failed";
@@ -145,6 +148,11 @@ public class S3AwsStorageDriver<I extends Item, O extends Operation<I>> extends 
 	private final Map<String, String> objectTags;
 	private final long smallObjectThresholdBytes;
 	private final long partSizeBytes;
+	/**
+	 * The object size above which the CRT client sends a PUT as a multipart upload of its own; 0 on a
+	 * driver built without its constructor.
+	 */
+	private final long crtMinimumPartSizeBytes;
 	private final AtomicBoolean stallFailureReported = new AtomicBoolean();
 	private final AtomicBoolean timeoutFailureReported = new AtomicBoolean();
 	private final AtomicBoolean cancellationReported = new AtomicBoolean();
@@ -318,6 +326,7 @@ public class S3AwsStorageDriver<I extends Item, O extends Operation<I>> extends 
 		this.lazyStandaloneDeleteResources = lazyStandaloneDeleteResources;
 		this.smallObjectThresholdBytes = smallObjectThresholdBytes;
 		this.partSizeBytes = partSizeBytes;
+		this.crtMinimumPartSizeBytes = S3AwsStorageDriverFactory.crtMinimumPartSizeBytes(config);
 
 		// Use virtual threads to support high concurrency without OS-level thread explosion
 		// This allows thousands of blocking operations while honoring user's --concurrency limit
@@ -1416,7 +1425,11 @@ public class S3AwsStorageDriver<I extends Item, O extends Operation<I>> extends 
 			reqBuilder.metadata(IntegrityMetadataCodec.logicalMetadata(op.integrityMetadata()));
 		}
 		if (checksumEnabled && checksumAlgorithm != null) {
-			if (checksumAlgorithm == ChecksumAlgorithm.SHA256 && op.integrityMetadata() != null) {
+			// The CRT client sends an object above its minimum part size as a multipart upload, where a
+			// whole-object SHA-256 becomes a full-object checksum that SHA-256 does not support; there it
+			// computes a checksum per part instead.
+			if (checksumAlgorithm == ChecksumAlgorithm.SHA256 && op.integrityMetadata() != null
+							&& !crtSplitsPut(op.item())) {
 				reqBuilder.checksumSHA256(Base64.getEncoder().encodeToString(
 								HexFormat.of().parseHex(op.integrityMetadata().digest())));
 			} else {
@@ -1473,6 +1486,18 @@ public class S3AwsStorageDriver<I extends Item, O extends Operation<I>> extends 
 		}
 		return CompletableFuture.failedFuture(
 						new UnsupportedOperationException("s3-aws PUT requires DataItem or PathItem"));
+	}
+
+	/** Whether the CRT client sends a PUT of {@code item} as a multipart upload of its own. */
+	private boolean crtSplitsPut(final Item item) {
+		if (crtMinimumPartSizeBytes <= 0 || !(item instanceof DataItem dataItem)) {
+			return false;
+		}
+		try {
+			return dataItem.size() > crtMinimumPartSizeBytes;
+		} catch (final IOException e) {
+			return false;
+		}
 	}
 
 	private CompletableFuture<Void> dispatchPutObject(
@@ -2302,6 +2327,11 @@ public class S3AwsStorageDriver<I extends Item, O extends Operation<I>> extends 
 						.key(bk[1])
 						.uploadId(uploadId)
 						.partNumber(partNumber);
+		// The client computes the part's checksum with the upload's algorithm, so that the part matches
+		// the upload and its value can be listed in the completion.
+		if (checksumEnabled && checksumAlgorithm != null) {
+			reqBuilder.checksumAlgorithm(checksumAlgorithm);
+		}
 
 		final DataItem dataItem = op.item();
 		if (dataItem != null) {
@@ -2320,6 +2350,12 @@ public class S3AwsStorageDriver<I extends Item, O extends Operation<I>> extends 
 				// Store the ETag in the parent operation context
 				// Key format: part number as string
 				parent.put(String.valueOf(partNumber), eTag);
+				if (checksumEnabled && checksumAlgorithm != null) {
+					final String partChecksum = partChecksum(response, checksumAlgorithm);
+					if (partChecksum != null && !partChecksum.isBlank()) {
+						parent.put(KEY_PART_CHECKSUM_PREFIX + partNumber, partChecksum);
+					}
+				}
 				return CompletableFuture.completedFuture(null);
 			} catch (IOException e) {
 				return CompletableFuture.failedFuture(e);
@@ -2350,10 +2386,17 @@ public class S3AwsStorageDriver<I extends Item, O extends Operation<I>> extends 
 				if (unusablePartETag(eTag)) {
 					return CompletableFuture.failedFuture(new MissingPartETagException(partNumber));
 				}
-				completedParts.add(CompletedPart.builder()
+				final var partBuilder = CompletedPart.builder()
 								.partNumber(partNumber)
-								.eTag(eTag)
-								.build());
+								.eTag(eTag);
+				if (checksumEnabled && checksumAlgorithm != null) {
+					final String partChecksum = op.get(KEY_PART_CHECKSUM_PREFIX + partNumber);
+					// A part whose reply carried no checksum is listed by its ETag alone.
+					if (partChecksum != null && !partChecksum.isBlank()) {
+						completedPartChecksum(partBuilder, checksumAlgorithm, partChecksum);
+					}
+				}
+				completedParts.add(partBuilder.build());
 			}
 		}
 
@@ -2370,6 +2413,31 @@ public class S3AwsStorageDriver<I extends Item, O extends Operation<I>> extends 
 		final var response = awaitRequest(s3AsyncClient.completeMultipartUpload(reqBuilder.build()));
 		captureResponseIdentity(op, response.versionId(), requestId(response));
 		return CompletableFuture.completedFuture(null);
+	}
+
+	/** The part checksum of {@code algorithm} that the target returned for a part, or {@code null}. */
+	private static String partChecksum(final UploadPartResponse response, final ChecksumAlgorithm algorithm) {
+		return switch (algorithm) {
+		case CRC32 -> response.checksumCRC32();
+		case CRC32_C -> response.checksumCRC32C();
+		case SHA1 -> response.checksumSHA1();
+		case SHA256 -> response.checksumSHA256();
+		case CRC64_NVME -> response.checksumCRC64NVME();
+		default -> null;
+		};
+	}
+
+	/** Lists a part's {@code checksum} of {@code algorithm} in its completion entry. */
+	private static void completedPartChecksum(
+					final CompletedPart.Builder builder, final ChecksumAlgorithm algorithm, final String checksum) {
+		switch (algorithm) {
+		case CRC32 -> builder.checksumCRC32(checksum);
+		case CRC32_C -> builder.checksumCRC32C(checksum);
+		case SHA1 -> builder.checksumSHA1(checksum);
+		case SHA256 -> builder.checksumSHA256(checksum);
+		case CRC64_NVME -> builder.checksumCRC64NVME(checksum);
+		default -> {}
+		}
 	}
 
 	/**
