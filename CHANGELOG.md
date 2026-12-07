@@ -9,6 +9,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 ### Fixed
 
 - **Local runs leave no undeletable engine logs** — Local single-host runs no longer leave engine-owned log files the user cannot delete in `/tmp/spt-node-logs-*` (or `/tmp/spt-diagnostics-*` with `SPT_JAVA_OPTS` and no results folder) or in the results folder's `.node-home`. The engine's logs stay inside its container, as on remote hosts; a startup error is still shown. **Compatibility:** the hidden `.node-home` folder is no longer written into the results folder, so the engine's node-level logs (`messages.log`, the full `config.yaml`, `3rdparty.log`) and the step files of an engine lost before its results were fetched are no longer kept. Diagnostics written into the results folder with `SPT_JAVA_OPTS` are unchanged.
+- **`s3-aws` multipart uploads with `--checksum`** — `s3-aws` multipart uploads with `--checksum` now send the configured algorithm on each part and list each part's checksum in CompleteMultipartUpload; uploads with crc32c, sha1, sha256 or crc64-nvme no longer fail there. Since 5.9.0 (crc64-nvme since 5.9.1). `write-verify --checksum sha256` without `--part-size` no longer fails on objects larger than `storage.crt.minimumPartSizeBytes`, and counts the client's per-part hashing as an additional payload pass. Since 5.14.0.
 
 ## [5.17.2] - 2026-12-06
 
