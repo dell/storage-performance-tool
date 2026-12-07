@@ -732,7 +732,8 @@ public class S3RdmaStorageDriver<I extends Item, O extends Operation<I>>
 			Loggers.MSG.debug("{}: RDMA submit: type={} size={} token={}", stepId, opType, size, token);
 
 			// A PUT the route refuses after its copy (a refused default-route submit, a cancelled NIC lane)
-			// is rewound to payloadStart there: the dispatcher submits a refused PUT again, and it copies again.
+			// is rewound to payloadStart there, as on the other nothing-was-sent paths: a refused default-route
+			// PUT is submitted again and copies again, and a PUT on a cancelled lane is settled unattempted.
 			return route.sendRdma(op, ctx);
 
 		} catch (final RdmaPayloadCopier.StoppedException e) {
