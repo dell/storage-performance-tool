@@ -109,7 +109,8 @@ public class S3AwsStorageDriver<I extends Item, O extends Operation<I>> extends 
 	@Override
 	protected boolean integrityAdditionalPayloadPassRequired(final O op) {
 		return checksumEnabled && checksumAlgorithm != null
-						&& (op instanceof CompositeDataOperation || checksumAlgorithm != ChecksumAlgorithm.SHA256);
+						&& (op instanceof CompositeDataOperation || checksumAlgorithm != ChecksumAlgorithm.SHA256
+										|| crtSplitsPut(op.item()));
 	}
 
 	static final ExecutionAttribute<ListOperation<? extends PathItem>> LIST_TTFB_OPERATION_ATTRIBUTE = new ExecutionAttribute<>("sptListTtfbOperation");

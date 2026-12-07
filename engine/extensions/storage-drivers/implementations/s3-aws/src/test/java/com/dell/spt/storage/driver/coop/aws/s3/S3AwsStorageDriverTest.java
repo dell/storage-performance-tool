@@ -404,6 +404,9 @@ public class S3AwsStorageDriverTest {
 							0, OpType.CREATE, item, null, "/bucket", TEST_CRED, null, 0);
 			op.integrityMetadata(metadata);
 
+			// The CRT client hashes every part when it splits the PUT: a pass over the payload of its own
+			assertEquals(!wholeObjectSha256,
+							drv.integrityAdditionalPayloadPassRequired((Operation<Item>) (Operation<?>) op));
 			drv.execute((Operation<Item>) (Operation<?>) op).join();
 
 			final ArgumentCaptor<PutObjectRequest> request = ArgumentCaptor.forClass(PutObjectRequest.class);
