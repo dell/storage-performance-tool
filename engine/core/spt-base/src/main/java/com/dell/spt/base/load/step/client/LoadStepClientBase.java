@@ -1152,9 +1152,13 @@ public abstract class LoadStepClientBase<T extends LoadStepClient<T>>
 			throw e;
 		} catch (final IllegalConfigurationException e) {
 			if (integrityConfig.enabled()) {
+				final var refusal = IllegalConfigurationException.findPublic(e);
 				throw terminalFailure(
 								IntegrityTerminalException.Category.CONFIGURATION,
-								"failed to initialize metadata verification storage driver",
+								refusal == null
+												? "failed to initialize metadata verification storage driver"
+												: "failed to initialize metadata verification storage driver: "
+																+ refusal.publicMessage(),
 								e);
 			}
 			LogUtil.exception(Level.ERROR, e, "{}: failed to init the storage driver", loadStepId());
@@ -1491,18 +1495,18 @@ public abstract class LoadStepClientBase<T extends LoadStepClient<T>>
 
 	/**
 	 * This message is public, so it counts the engine and leaves its address and the cause to the
-	 * log. A refused composite configuration is the exception: its message names only the driver
-	 * type, the op type and the setting, and is kept.
+	 * log. A configuration refusal with a public message, such as a refused composite configuration,
+	 * is the exception: that message names only settings and allowed values, and is kept.
 	 */
 	RunTerminalException sliceStartFailure(final Exception cause, final int slice, final int sliceCount) {
 		final var engine = "engine " + (slice + 1) + " of " + sliceCount;
 		final var typed = RunTerminalException.find(cause);
-		final var refusal = typed == null ? CompositeOperationSupport.find(cause) : null;
+		final var refusal = typed == null ? IllegalConfigurationException.findPublic(cause) : null;
 		if (refusal != null) {
 			return new RunTerminalException(
 							IntegrityTerminalException.Category.CONFIGURATION,
 							loadStepId(),
-							engine + " did not start: " + refusal.getMessage(),
+							engine + " did not start: " + refusal.publicMessage(),
 							cause);
 		}
 		if (typed == null) {
@@ -1554,8 +1558,8 @@ public abstract class LoadStepClientBase<T extends LoadStepClient<T>>
 
 	/**
 	 * A slice that didn't start under the admission barrier: its engine named, and the category of a
-	 * cause that has one, such as a bad items line. Another node's refusal for its step-id files reads
-	 * as {@link #sliceStartFailure} words it.
+	 * cause that has one, such as a bad items line, or a configuration refusal's public message.
+	 * Another node's refusal for its step-id files reads as {@link #sliceStartFailure} words it.
 	 */
 	RunTerminalException barrierStartFailure(
 					final Exception cause, final String engine, final int slice, final int sliceCount) {
@@ -1564,12 +1568,12 @@ public abstract class LoadStepClientBase<T extends LoadStepClient<T>>
 		if (nodeRefusal != null) {
 			return nodeRefusal;
 		}
-		final var refusal = typed == null ? CompositeOperationSupport.find(cause) : null;
+		final var refusal = typed == null ? IllegalConfigurationException.findPublic(cause) : null;
 		if (refusal != null) {
 			return new RunTerminalException(
 							IntegrityTerminalException.Category.CONFIGURATION,
 							loadStepId(),
-							"Step " + loadStepId() + " did not start: " + engine + ": " + refusal.getMessage(),
+							"Step " + loadStepId() + " did not start: " + engine + ": " + refusal.publicMessage(),
 							cause);
 		}
 		return new RunTerminalException(

@@ -7,6 +7,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
+import com.dell.spt.base.config.IllegalConfigurationException;
 import com.dell.spt.base.config.TestConfigBuilder;
 import com.dell.spt.base.control.run.RunTerminalException;
 import com.dell.spt.base.env.Extension;
@@ -95,6 +96,30 @@ class LoadStepLocalStartFailureTest {
 	@Test
 	void anInitFailureEndsTheRunWithItsReason() {
 		final var step = new Step(new IllegalStateException("No item input available"), List.of());
+		final var failure = assertThrows(RunTerminalException.class, step::run);
+		assertEquals(IntegrityTerminalException.Category.EXECUTION, failure.category());
+		assertEquals("step failed to start; see the engine log", failure.getMessage());
+	}
+
+	@Test
+	void anInitFailureOnARefusalWithAPublicMessageNamesIt() {
+		final var refusal = IllegalConfigurationException.publicFailure(
+						"S3-AWS driver does not support legacy item.data.verify; "
+										+ "use storage.integrity.mode=metadata for whole-object verification");
+		final var step = new Step(new IllegalStateException("Failed to initialize the storage driver", refusal), List.of());
+		final var failure = assertThrows(RunTerminalException.class, step::run);
+		assertEquals(IntegrityTerminalException.Category.CONFIGURATION, failure.category());
+		assertEquals("step failed to start: " + refusal.publicMessage(), failure.getMessage());
+		assertTrue(failure.stepId().startsWith("start-failure-"));
+	}
+
+	@Test
+	void anInitFailureOnARefusalWithoutAPublicMessageKeepsTheGenericMessage() {
+		final var step = new Step(
+						new IllegalStateException(
+										"Failed to initialize the storage driver",
+										new IllegalConfigurationException("Endpoint \"user:topsecret@10.0.0.1:9000\" is refused")),
+						List.of());
 		final var failure = assertThrows(RunTerminalException.class, step::run);
 		assertEquals(IntegrityTerminalException.Category.EXECUTION, failure.category());
 		assertEquals("step failed to start; see the engine log", failure.getMessage());

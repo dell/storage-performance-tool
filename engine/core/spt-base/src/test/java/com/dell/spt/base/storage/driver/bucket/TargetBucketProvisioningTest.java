@@ -4,6 +4,7 @@ import static org.junit.jupiter.api.Assertions.*;
 
 import com.dell.spt.base.Constants;
 import com.dell.spt.base.config.ConfigUtil;
+import com.dell.spt.base.config.IllegalConfigurationException;
 import com.dell.spt.base.control.run.RunScope;
 import com.dell.spt.base.control.run.RunTerminalException;
 import com.dell.spt.base.env.Extension;
@@ -379,6 +380,30 @@ class TargetBucketProvisioningTest {
 		config.val("storage-auth-secret", "secret-2");
 		assertEquals(fingerprint, TargetBucketProvisioning.fingerprint(config.configVal("storage")),
 						"the secret plays no part in the fingerprint");
+	}
+
+	@Test
+	void aControlClientRefusalWithAPublicMessageNamesIt() throws Exception {
+		extension.openFailure = new IllegalStateException(
+						"Failed to build the control client",
+						IllegalConfigurationException.publicFailure(
+										"storage.net.ssl.provider=openssl is not supported", "storage.net.ssl.provider=OPENSSL is not supported",
+										null));
+		final var failure = assertThrows(RunTerminalException.class, () -> provision(stepConfig("create", "/bench")));
+		assertEquals(Category.CONFIGURATION, failure.category());
+		assertEquals("step", failure.stepId());
+		assertEquals(
+						"failed to open the target-bucket control client: storage.net.ssl.provider=OPENSSL is not supported",
+						failure.getMessage());
+		assertSame(extension.openFailure, failure.getCause());
+	}
+
+	@Test
+	void aControlClientRefusalWithoutAPublicMessageKeepsTheGenericMessage() throws Exception {
+		extension.openFailure = new IllegalConfigurationException("Endpoint \"user:topsecret@10.0.0.1:9000\" is refused");
+		final var failure = assertThrows(RunTerminalException.class, () -> provision(stepConfig("create", "/bench")));
+		assertEquals(Category.CONFIGURATION, failure.category());
+		assertEquals("failed to open the target-bucket control client", failure.getMessage());
 	}
 
 	@Test

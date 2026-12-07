@@ -240,6 +240,39 @@ class NettyStorageDriverPqcConfigTest {
 	}
 
 	@Test
+	void tlsSettingRefusalsHavePublicMessagesThatQuoteNoConfiguredText() {
+		final var unknownMode = assertThrows(
+						IllegalConfigurationException.class, () -> newDriver(storageConfig("user:secret@host", "BCJSSE")));
+		assertEquals("Unknown storage.net.ssl.pqcMode value; valid values: off, prefer, require", unknownMode.publicMessage());
+
+		final var noTls13 = storageConfig("require", "BCJSSE");
+		noTls13.val("net-ssl-protocols", List.of("TLSv1.2"));
+		assertEquals(
+						"storage.net.ssl.pqcMode=require needs TLSv1.3 in storage.net.ssl.protocols",
+						assertThrows(IllegalConfigurationException.class, () -> newDriver(noTls13)).publicMessage());
+
+		final var noPqcGroup = assertThrows(
+						IllegalConfigurationException.class,
+						() -> newDriver(storageConfig("require", "BCJSSE", List.of("x25519", "secp256r1"))));
+		assertTrue(noPqcGroup.publicMessage().startsWith(
+						"storage.net.ssl.pqcMode=require needs a post-quantum group in storage.net.ssl.namedGroups"),
+						noPqcGroup.publicMessage());
+		assertFalse(noPqcGroup.publicMessage().contains("x25519"), noPqcGroup.publicMessage());
+
+		final var onlyPqc = assertThrows(
+						IllegalConfigurationException.class,
+						() -> newDriver(storageConfig("off", "BCJSSE", List.of("X25519MLKEM768"))));
+		assertTrue(onlyPqc.publicMessage().contains("has only post-quantum groups"), onlyPqc.publicMessage());
+		assertFalse(onlyPqc.publicMessage().contains("X25519MLKEM768"), onlyPqc.publicMessage());
+
+		final var missingJsse = assertThrows(
+						IllegalConfigurationException.class,
+						() -> newDriver(storageConfig("require", MISSING_JSSE_PROVIDER)));
+		assertTrue(missingJsse.publicMessage().contains("storage.net.ssl.jsseProvider"), missingJsse.publicMessage());
+		assertFalse(missingJsse.publicMessage().contains(MISSING_JSSE_PROVIDER), missingJsse.publicMessage());
+	}
+
+	@Test
 	void unknownPqcModeIsRefusedWithTlsDisabledToo() {
 		final var config = storageConfig("hybrid", "BCJSSE");
 		config.val("net-ssl-enabled", false);
@@ -291,11 +324,17 @@ class NettyStorageDriverPqcConfigTest {
 							() -> NettyStorageDriverBase.parseSslProvider(name));
 			assertTrue(failure.getMessage().contains("netty-tcnative"), failure.getMessage());
 			assertTrue(failure.getMessage().contains("storage.net.ssl.provider=JDK"), failure.getMessage());
+			// The public message names the provider by its upper-case name
+			assertEquals(
+							"storage.net.ssl.provider=" + name.strip().toUpperCase(java.util.Locale.ROOT)
+											+ " is not supported because the bundle does not ship netty-tcnative; use storage.net.ssl.provider=JDK",
+							failure.publicMessage());
 		}
 		final var unknown = assertThrows(IllegalConfigurationException.class,
 						() -> NettyStorageDriverBase.parseSslProvider(" BoringSSL "));
 		assertTrue(unknown.getMessage().contains("\" BoringSSL \""), unknown.getMessage());
 		assertTrue(unknown.getMessage().contains("valid value: JDK"), unknown.getMessage());
+		assertEquals("Unknown storage.net.ssl.provider value; valid value: JDK", unknown.publicMessage());
 	}
 
 	@Test

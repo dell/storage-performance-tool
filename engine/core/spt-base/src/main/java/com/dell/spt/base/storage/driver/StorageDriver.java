@@ -215,27 +215,32 @@ public interface StorageDriver<I extends Item, O extends Operation<I>>
 			final var selectedFactory = factories.stream()
 							.filter(factory -> driverType.equals(factory.id()))
 							.findFirst()
-							.orElseThrow(
-											() -> new IllegalConfigurationException(
-															"Failed to create the storage driver for the type \""
-																			+ driverType
-																			+ "\", available types: "
-																			+ Arrays.toString(
-																							factories.stream().map(StorageDriverFactory::id).toArray())));
+							.orElseThrow(() -> {
+								final var types = Arrays.toString(factories.stream().map(StorageDriverFactory::id).toArray());
+								return IllegalConfigurationException.publicFailure(
+												"Failed to create the storage driver for the type \"" + driverType + "\", available types: "
+																+ types,
+												"Unknown storage.driver.type value; available types: " + types,
+												null);
+							});
 			Loggers.MSG.info(
 							"{}: creating the storage driver instance for the type \"{}\"", stepId, driverType);
 
 			final var endpointSelection = EndpointSelectionConfig.selection(storageConfig);
 			if (!EndpointSelectionConfig.DEFAULT_SELECTION.equals(endpointSelection)
 							&& !(selectedFactory instanceof EndpointSelectionDriverFactory<?, ?, ?>)) {
-				throw new IllegalConfigurationException(
+				// The driver type is a factory's own id here; the selection is the configured text
+				throw IllegalConfigurationException.publicFailure(
 								"storage.net.endpoint.selection=" + endpointSelection
 												+ " is not supported by the storage driver type \"" + driverType
-												+ "\"; use the Netty s3 driver or the default selection");
+												+ "\"; use the Netty s3 driver or the default selection",
+								"a storage.net.endpoint.selection other than default is not supported by the storage driver type \""
+												+ driverType + "\"; use the Netty s3 driver or the default selection",
+								null);
 			}
 			if (NicSetConfig.isSet(storageConfig)) {
 				if (!(selectedFactory instanceof NicSetDriverFactory<?, ?, ?>)) {
-					throw new IllegalConfigurationException(
+					throw IllegalConfigurationException.publicFailure(
 									"storage.net.interfaces is not supported by the storage driver type \"" + driverType
 													+ "\"; use the Netty s3 or s3-rdma driver");
 				}
@@ -245,7 +250,7 @@ public interface StorageDriver<I extends Item, O extends Operation<I>>
 			if (rangePolicy != null) {
 				if (verifyFlag || !com.dell.spt.base.config.RangeReadConfig.DRIVER_TYPE.equals(driverType)
 								|| !(selectedFactory instanceof RangeReadDriverFactory<?, ?, ?>)) {
-					throw new IllegalConfigurationException(
+					throw IllegalConfigurationException.publicFailure(
 									"load.op.read.range requires an opt-in Netty s3 factory without verification");
 				}
 			}

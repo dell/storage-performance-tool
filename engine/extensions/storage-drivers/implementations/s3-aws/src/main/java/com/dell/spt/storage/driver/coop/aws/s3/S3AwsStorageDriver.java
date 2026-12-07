@@ -306,7 +306,7 @@ public class S3AwsStorageDriver<I extends Item, O extends Operation<I>> extends 
 		this.timeouts = S3AwsClientTimeouts.forDriver(config);
 		this.requestTimeoutNanos = timeouts.requestTimeout().toNanos();
 		if (verifyFlag) {
-			throw new IllegalConfigurationException(
+			throw IllegalConfigurationException.publicFailure(
 							"S3-AWS driver does not support legacy item.data.verify; "
 											+ "use storage.integrity.mode=metadata for whole-object verification");
 		}
