@@ -106,9 +106,20 @@ func TestARunWithNoPhaseThatAllFailedKeepsItsResult(t *testing.T) {
 	}
 }
 
+// A stop this CLI made (Ctrl-C, or a confirmed auto-terminate) explains the run's end, so its
+// phases are not judged. A stop nobody here made is an external DELETE /run, which exits 1.
 func TestAStoppedRunIsNotJudged(t *testing.T) {
-	if err := resolveOrdinaryRunError(nil, allFailedOutcome(constants.StateStopped)); err != nil {
-		t.Fatalf("err = %v", err)
+	interrupted := allFailedOutcome(constants.StateStopped)
+	interrupted.Interrupted = true
+	if err := resolveOrdinaryRunError(nil, interrupted); err != nil {
+		t.Fatalf("interrupted: err = %v", err)
+	}
+	external := allFailedOutcome(constants.StateStopped)
+	var exit *ExitCodeError
+	if err := resolveOrdinaryRunError(nil, external); !errors.As(err, &exit) ||
+		exit.Code != constants.ExitCodeWorkloadFailure || !strings.Contains(exit.Msg, "stopped from outside") ||
+		strings.Contains(exit.Msg, "phase Create") {
+		t.Fatalf("external stop: err = %v", err)
 	}
 }
 
@@ -146,10 +157,15 @@ func TestASavedSummaryOfAPhaseThatAllFailedReachesTheExitCode(t *testing.T) {
 	}
 }
 
+// A tracker that failed can't show a phase finished, so the run exits 1 for the lost engine, not
+// for a phase that all failed.
 func TestATrackerThatFailedCantShowAPhaseFinished(t *testing.T) {
 	outcome := allFailedOutcome(constants.StateRunning)
 	outcome.TrackerErr = errors.New("status polling failed")
-	if err := resolveOrdinaryRunError(nil, outcome); err != nil {
+	var exit *ExitCodeError
+	if err := resolveOrdinaryRunError(nil, outcome); !errors.As(err, &exit) ||
+		exit.Code != constants.ExitCodeWorkloadFailure || strings.Contains(exit.Msg, "phase Create") ||
+		!strings.Contains(exit.Msg, "status polling failed") {
 		t.Fatalf("err = %v", err)
 	}
 }

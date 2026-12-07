@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 
 ## [Unreleased]
 
+### Fixed
+
+- **A run that loses its engine exits 1** — When the engine stops answering before a run ends or while its results are fetched (for example, its container is removed), or the run is stopped from outside with `DELETE /run`, `spt run` and `spt replay` now exit 1 with an error saying the results are incomplete, instead of exiting 0. **Compatibility:** a script that saw exit 0 for such a run now sees 1.
+
 ## [5.17.2] - 2026-12-06
 
 ### Added
