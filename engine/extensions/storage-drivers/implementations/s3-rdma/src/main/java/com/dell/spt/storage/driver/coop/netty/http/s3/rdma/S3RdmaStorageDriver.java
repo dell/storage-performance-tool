@@ -119,6 +119,8 @@ public class S3RdmaStorageDriver<I extends Item, O extends Operation<I>>
 		boolean contentInvalidated;
 		/** The attempt's NIC with a NIC set; {@code null} on the default route, which has one. */
 		RdmaNic nic;
+		/** The item's position before its PUT payload was copied; negative when nothing was copied. */
+		long payloadStart = -1;
 
 		RdmaContext(final String token, final ByteBuffer buffer, final long mrHandle,
 						final OpType opType, final int size) {
@@ -222,6 +224,9 @@ public class S3RdmaStorageDriver<I extends Item, O extends Operation<I>>
 			// completion: that request was sent and failed while the parent was still submitting it.
 			if (submitted || !cleanupRdmaContext(op, true)) {
 				pathStats.rdmaRequestsSent.increment();
+			} else {
+				// Not sent: a resubmit copies the payload again, from where this copy started.
+				rewindPayload((DataOperation<?>) op, ctx.payloadStart);
 			}
 			return submitted;
 		}
@@ -382,7 +387,7 @@ public class S3RdmaStorageDriver<I extends Item, O extends Operation<I>>
 					Loggers.MSG.warn(
 									"{}: RDMA unavailable, falling back to HTTP for all operations", stepId);
 				} else {
-					throw new IllegalConfigurationException(
+					throw IllegalConfigurationException.publicFailure(
 									"RDMA initialization failed and fallback is disabled");
 				}
 			} else {
@@ -720,15 +725,15 @@ public class S3RdmaStorageDriver<I extends Item, O extends Operation<I>>
 			final RdmaContext ctx = new RdmaContext(token, buf, mrHandle, opType, size);
 			ctx.pooled = pooled;
 			ctx.contentInvalidated = invalidated;
+			ctx.payloadStart = payloadStart;
 			pooled = null;
 			mrHandle = 0;
 
 			Loggers.MSG.debug("{}: RDMA submit: type={} size={} token={}", stepId, opType, size, token);
 
-			// A PUT refused here after its copy (a refused default-route submit, a cancelled NIC lane) is
-			// not rewound: its item keeps the advanced position until the operation's reset() or a new
-			// item offset sets it to 0. A route that could prepare it again must reset the position first
-			// (none found so far).
+			// A PUT the route refuses after its copy (a refused default-route submit, a cancelled NIC lane)
+			// is rewound to payloadStart there, as on the other nothing-was-sent paths: a refused default-route
+			// PUT is submitted again and copies again, and a PUT on a cancelled lane is settled unattempted.
 			return route.sendRdma(op, ctx);
 
 		} catch (final RdmaPayloadCopier.StoppedException e) {
@@ -777,13 +782,14 @@ public class S3RdmaStorageDriver<I extends Item, O extends Operation<I>>
 	}
 
 	/**
-	 * Undoes the payload copy of a preparation that ends without an RDMA request. The copy leaves
-	 * the item at its end and the operation counted as written: without this, the HTTP fallback
-	 * would send an empty body and a failed operation would report bytes.
+	 * Undoes the payload copy of a preparation that ends without an RDMA request, or whose request
+	 * its route did not send. The copy leaves the item at its end and the operation counted as
+	 * written: without this, the HTTP fallback would send an empty body, a failed operation would
+	 * report bytes, and a resubmit would copy the bytes after the payload.
 	 *
 	 * @param payloadStart the item's position before the copy; negative if nothing was copied
 	 */
-	private static void rewindPayload(final DataOperation<?> dataOp, final long payloadStart) {
+	static void rewindPayload(final DataOperation<?> dataOp, final long payloadStart) {
 		if (payloadStart >= 0) {
 			dataOp.item().position(payloadStart);
 			dataOp.countBytesDone(0);

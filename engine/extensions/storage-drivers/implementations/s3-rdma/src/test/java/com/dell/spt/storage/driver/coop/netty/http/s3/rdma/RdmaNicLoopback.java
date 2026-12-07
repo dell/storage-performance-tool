@@ -44,7 +44,9 @@ import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
+import java.util.TreeMap;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentSkipListMap;
 import java.util.concurrent.CopyOnWriteArrayList;
@@ -92,9 +94,12 @@ final class RdmaNicLoopback implements AutoCloseable {
 					NICS.stream().map(RdmaNicLoopback::route).toList(),
 					SYSCTLS);
 
-	/** One request as the stub received it; {@code tokenNic} is -1 without a token. */
+	/**
+	 * One request as the stub received it; {@code tokenNic} is -1 without a token. {@code checksums} holds
+	 * its {@code x-amz-checksum-*} and {@code Content-MD5} headers, by lower-case name.
+	 */
 	record Request(int listener, String method, String path, String query, String host, String source, int port,
-					String range, String token, int tokenNic, int bodyLength) {
+					String range, String token, int tokenNic, int bodyLength, Map<String, String> checksums) {
 
 		/** A request on an object key; the bucket check is on the bucket itself. */
 		boolean isObjectRequest() {
@@ -537,7 +542,8 @@ final class RdmaNicLoopback implements AutoCloseable {
 			final var token = exchange.getRequestHeaders().getFirst(S3RdmaStorageDriver.RDMA_TOKEN_HEADER);
 			final var request = new Request(listener, exchange.getRequestMethod(), uri.getRawPath(), uri.getRawQuery(),
 							exchange.getRequestHeaders().getFirst("Host"), source, remote.getPort(),
-							exchange.getRequestHeaders().getFirst("Range"), token, tokenNic(token), body.length);
+							exchange.getRequestHeaders().getFirst("Range"), token, tokenNic(token), body.length,
+							checksums(exchange));
 			if (closeConnections) {
 				exchange.getResponseHeaders().set("Connection", "close");
 			}
@@ -571,6 +577,17 @@ final class RdmaNicLoopback implements AutoCloseable {
 				active.get(source).decrementAndGet();
 			}
 		}
+	}
+
+	private static Map<String, String> checksums(final HttpExchange exchange) {
+		final Map<String, String> checksums = new TreeMap<>();
+		exchange.getRequestHeaders().forEach((name, values) -> {
+			final var lower = name.toLowerCase(Locale.ROOT);
+			if (lower.startsWith("x-amz-checksum-") || "content-md5".equals(lower)) {
+				checksums.put(lower, values.get(0));
+			}
+		});
+		return checksums;
 	}
 
 	private int tokenNic(final String token) {

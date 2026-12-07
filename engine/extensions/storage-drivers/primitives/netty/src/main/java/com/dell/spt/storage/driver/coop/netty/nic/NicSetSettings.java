@@ -72,22 +72,32 @@ public record NicSetSettings(
 		}
 		final var selection = EndpointSelectionConfig.selection(storageConfig);
 		if (!EndpointSelectionConfig.DEFAULT_SELECTION.equals(selection)) {
-			throw new IllegalConfigurationException("storage.net.interfaces cannot be combined with "
-							+ "storage.net.endpoint.selection=" + selection + " (--endpoint-selection); use the default selection");
+			throw IllegalConfigurationException.publicFailure(
+							"storage.net.interfaces cannot be combined with storage.net.endpoint.selection=" + selection
+											+ " (--endpoint-selection); use the default selection",
+							"storage.net.interfaces cannot be combined with a storage.net.endpoint.selection"
+											+ " (--endpoint-selection) other than default; use the default selection",
+							null);
 		}
 		final var netConfig = storageConfig.configVal("net");
 		final var transport = NettyStorageDriverBase.resolveTransport(netConfig);
 		if (transport != Transport.EPOLL) {
-			throw new IllegalConfigurationException("storage.net.interfaces needs the epoll transport to bind connections "
+			// The transport is one of a fixed set
+			throw IllegalConfigurationException.publicFailure("storage.net.interfaces needs the epoll transport to bind connections "
 							+ "to a NIC, but storage.net.transport is " + transport.name().toLowerCase(Locale.ROOT));
 		}
 		if (!Epoll.isAvailable()) {
-			throw new IllegalConfigurationException("storage.net.interfaces needs the epoll transport to bind connections "
-							+ "to a NIC, but its native library did not load on this host: " + Epoll.unavailabilityCause());
+			// The native cause stays in the log
+			throw IllegalConfigurationException.publicFailure(
+							"storage.net.interfaces needs the epoll transport to bind connections "
+											+ "to a NIC, but its native library did not load on this host: " + Epoll.unavailabilityCause(),
+							"storage.net.interfaces needs the epoll transport to bind connections "
+											+ "to a NIC, but its native library did not load on this host",
+							null);
 		}
 		final var connAttemptsLimit = netConfig.intVal("node-connAttemptsLimit");
 		if (connAttemptsLimit > 0) {
-			throw new IllegalConfigurationException("storage.net.node.connAttemptsLimit=" + connAttemptsLimit
+			throw IllegalConfigurationException.publicFailure("storage.net.node.connAttemptsLimit=" + connAttemptsLimit
 							+ " cannot be combined with storage.net.interfaces, whose Paths back off instead; set it to 0");
 		}
 		final var timeout = netConfig.intVal("timeoutMilliSec");

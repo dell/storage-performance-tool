@@ -1097,7 +1097,11 @@ func startAutoResultsMonitor(parentCtx context.Context, baseURL, label, resultsD
 				}
 				mu.Unlock()
 			}
-			writeProgress("Auto-results: completion detected; fetching artifacts to %s...\n", root)
+			if outcome.TrackerErr != nil {
+				writeProgress("Auto-results: completion tracking failed; saving the available artifacts to %s...\n", root)
+			} else {
+				writeProgress("Auto-results: completion detected; fetching artifacts to %s...\n", root)
+			}
 
 			// Discovery is already filtered to expectedRunID. Fleet and node metrics
 			// therefore describe execution facts and may legitimately use IDs that
@@ -1123,9 +1127,9 @@ func startAutoResultsMonitor(parentCtx context.Context, baseURL, label, resultsD
 			if len(stepIDs) == 0 {
 				var logErr error
 				if discoverErr != nil {
-					logErr = fmt.Errorf("discover step IDs: %w", discoverErr)
+					logErr = fmt.Errorf("%w: discover step IDs: %w", errNoResultSteps, discoverErr)
 				} else {
-					logErr = fmt.Errorf("no steps reported by metrics/json or metrics/fleet/json")
+					logErr = fmt.Errorf("%w: no steps reported by metrics/json or metrics/fleet/json", errNoResultSteps)
 				}
 				outcome.ArtifactErr = errors.Join(outcome.ArtifactErr, logErr)
 				logging.LogError("auto-results", "no step IDs discovered; skipping fetch", logErr)
@@ -1187,6 +1191,8 @@ func startAutoResultsMonitor(parentCtx context.Context, baseURL, label, resultsD
 					}
 				}
 			}
+
+			fetchStepIDs = withFailureStep(fetchStepIDs, outcome.Tracker)
 
 			if metadata != nil {
 				metadata.ActualStepIDs = append([]string(nil), stepIDs...)
@@ -1485,27 +1491,103 @@ func stepRoleLifecycle(result *portcheck.RunResult, runtimeStepID, plannedStepID
 	return ""
 }
 
+// errNoResultSteps marks the artifact error of a run whose results fetch could not start because
+// no step of the run was found.
+var errNoResultSteps = errors.New("results fetch could not start")
+
+// resultsFetchFailed reports an artifact error that leaves a run's results incomplete: the fetch
+// could not start, no step has its totals, or the engine stopped serving artifacts mid-fetch. A
+// healthy engine's missing optional artifacts are recorded in the manifest and are not one.
+func resultsFetchFailed(err error) bool {
+	return errors.Is(err, errNoResultSteps) || errors.Is(err, results.ErrNoStepTotals) ||
+		results.IsFetchTransportError(err)
+}
+
+// lostEngineRunError returns the exit-1 error of a run that ended without a stop this CLI made
+// and without an engine FAILED state, but whose results are incomplete: the completion tracker
+// gave up (the engine stopped answering or the run showed no activity), the results fetch failed, or something outside this CLI
+// stopped the run (an external DELETE /run). A stop this CLI made (Ctrl-C, or a confirmed
+// auto-terminate) explains its own end and partial results, except that the engine lost during
+// the fetch after an auto-terminate still exits 1. It returns nil when none applies.
+func lostEngineRunError(outcome autoResultsOutcome, autoTerminated bool) error {
+	if outcome.Interrupted {
+		return nil
+	}
+	switch {
+	case outcome.TrackerErr != nil && !autoTerminated:
+		return &ExitCodeError{
+			Code:  constants.ExitCodeWorkloadFailure,
+			Msg:   "completion tracking failed before the run finished; results are incomplete: " + oneLineError(outcome.TrackerErr),
+			Cause: outcome.TrackerErr,
+		}
+	case resultsFetchFailed(outcome.ArtifactErr) && (!autoTerminated || results.IsFetchTransportError(outcome.ArtifactErr)):
+		return &ExitCodeError{
+			Code:  constants.ExitCodeWorkloadFailure,
+			Msg:   "results are incomplete: artifact retrieval: " + oneLineError(outcome.ArtifactErr),
+			Cause: outcome.ArtifactErr,
+		}
+	case outcome.Tracker != nil && outcome.Tracker.FinalState == constants.StateStopped && !autoTerminated:
+		return &ExitCodeError{
+			Code: constants.ExitCodeWorkloadFailure,
+			Msg:  "the run was stopped from outside this CLI (engine state STOPPED) before it finished; results are incomplete",
+		}
+	}
+	return nil
+}
+
+// maxErrorLineCauses is how many causes of a joined error an Error: line names before it counts the rest.
+const maxErrorLineCauses = 3
+
+// oneLineError joins the causes of a joined error on one line, for an Error: message. It names the
+// first maxErrorLineCauses and counts the rest; the full error is in spt.log.
+func oneLineError(err error) string {
+	var causes []string
+	var walk func(error)
+	walk = func(e error) {
+		if joined, ok := e.(interface{ Unwrap() []error }); ok {
+			for _, inner := range joined.Unwrap() {
+				walk(inner)
+			}
+			return
+		}
+		if e != nil {
+			causes = append(causes, strings.ReplaceAll(e.Error(), "\n", "; "))
+		}
+	}
+	walk(err)
+	if len(causes) > maxErrorLineCauses {
+		causes = append(causes[:maxErrorLineCauses], fmt.Sprintf("and %d more (see spt.log)", len(causes)-maxErrorLineCauses))
+	}
+	return strings.Join(causes, "; ")
+}
+
 // resolveOrdinaryRunError makes an engine FAILED status authoritative for workloads outside the
 // integrity and DELETE contracts: the run exits 1 with the engine's cause even when the presenter
-// reported none, and missing metrics or artifacts never replace that cause. A run that finished
-// cleanly also exits 1 if every request of a phase failed, since its numbers measured nothing. The
-// tracker of an ordinary run returns once its step files are stable, so a finished run can still
-// read RUNNING, and only a stop it saw keeps a run from being judged: the stop says why it ended. A
-// stop after the tracker returned only cut the last pause, so those phases had finished and are
-// judged. A tracker that failed can't say a phase finished, so its summary isn't judged.
+// reported none, and missing metrics or artifacts never replace that cause. A run whose engine
+// was lost or stopped from outside exits 1 (lostEngineRunError). A run that finished cleanly also
+// exits 1 if every request of a phase failed, since its numbers measured nothing. The tracker of an
+// ordinary run returns once its step files are stable, so a finished run can still read RUNNING,
+// and only a stop it saw keeps a run from being judged: the stop says why it ended. A stop after
+// the tracker returned only cut the last pause, so those phases had finished and are judged. A
+// tracker that failed can't say a phase finished, so its summary isn't judged.
 func resolveOrdinaryRunError(runErr error, outcome autoResultsOutcome) error {
-	stopped := outcome.Tracker != nil && outcome.Tracker.FinalState == constants.StateStopped
-	failed := outcome.Tracker != nil && outcome.Tracker.FinalState == constants.StateFailed
-	// A run auto-terminate stopped is judged as if it had ended there; a
-	// Ctrl-C still skips the check.
-	if (!stopped || outcome.stoppedAtDeadline()) && !failed && runErr == nil && outcome.TrackerErr == nil &&
-		len(outcome.AllFailedPhases) > 0 {
-		return &ExitCodeError{Code: constants.ExitCodeWorkloadFailure, Msg: allFailedPhasesReason(outcome.AllFailedPhases)}
-	}
 	if failure := trackedFailureError(runErr, outcome.Tracker); failure != nil {
 		return failure
 	}
-	return runErr
+	if runErr != nil {
+		return runErr
+	}
+	if lost := lostEngineRunError(outcome, outcome.AutoTerminated); lost != nil {
+		return lost
+	}
+	stopped := outcome.Tracker != nil && outcome.Tracker.FinalState == constants.StateStopped
+	// A run auto-terminate stopped is judged as if it had ended there; a
+	// Ctrl-C still skips the check.
+	if (!stopped || outcome.stoppedAtDeadline()) && outcome.TrackerErr == nil &&
+		len(outcome.AllFailedPhases) > 0 {
+		return &ExitCodeError{Code: constants.ExitCodeWorkloadFailure, Msg: allFailedPhasesReason(outcome.AllFailedPhases)}
+	}
+	return nil
 }
 
 // autoTerminateStopError returns the exit-1 error of a run whose
@@ -1647,7 +1729,7 @@ func resolveVerificationRunError(runErr error, outcome autoResultsOutcome, recei
 		causes = append(causes, outcome.CorruptionMetricsErr)
 	}
 	if outcome.ArtifactErr != nil {
-		reasons = append(reasons, "artifact retrieval: "+outcome.ArtifactErr.Error())
+		reasons = append(reasons, "artifact retrieval: "+oneLineError(outcome.ArtifactErr))
 		causes = append(causes, outcome.ArtifactErr)
 	}
 	if outcome.ShutdownErr != nil {
@@ -1848,6 +1930,15 @@ func uniqueStepIDs(lists ...[]string) []string {
 		}
 	}
 	return out
+}
+
+// withFailureStep adds the step the run failed in to the steps to fetch, so that its errors.log is
+// fetched: a step that fails before it publishes metrics is not in the discovered steps.
+func withFailureStep(fetch []string, tracker *portcheck.RunResult) []string {
+	if tracker == nil || tracker.FailureStepID == "" || slices.Contains(fetch, tracker.FailureStepID) {
+		return fetch
+	}
+	return uniqueStepIDs(fetch, []string{tracker.FailureStepID})
 }
 
 func selectResultStepIDs(expected, fleet, node []string) (selected, runtime []string) {

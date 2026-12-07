@@ -27,6 +27,7 @@ import com.dell.spt.base.item.DataItem;
 import com.dell.spt.base.item.DataItemImpl;
 import com.dell.spt.base.item.op.OpType;
 import com.dell.spt.base.item.op.Operation;
+import com.dell.spt.base.item.op.data.DataOperation;
 import com.dell.spt.base.item.op.data.DataOperationImpl;
 import com.dell.spt.base.item.op.partial.PartialOperation;
 import com.dell.spt.base.load.lifecycle.OperationLifecycleState;
@@ -489,6 +490,26 @@ final class S3RdmaNicSetLaneTest {
 		stub.transport(0).setBeforeToken(() -> enterAndAwait(entered, release));
 
 		stopWhileHeld(run, op(OpType.READ, "after-the-token"), entered, release);
+	}
+
+	@Test
+	void aPutStoppedAfterItsCopyIsRewoundAsIfNotCopied() throws Exception {
+		final var run = started(stub.listeners(1), 1, 1);
+		final var entered = new CountDownLatch(1);
+		final var release = hold();
+		final var put = op(OpType.CREATE, "stopped-after-its-copy");
+		// Held at the operation's own token, after its copy; a pool buffer's DEBUG diagnostic makes one before.
+		stub.transport(0).setBeforeToken(() -> {
+			if (((DataOperation<?>) put).countBytesDone() == SIZE) {
+				enterAndAwait(entered, release);
+			}
+		});
+
+		// Its send is refused, its copy done: the stop cancelled the lane.
+		stopWhileHeld(run, put, entered, release);
+
+		assertEquals(0, put.item().position(), "the item is back where its copy started");
+		assertEquals(0, ((DataOperation<?>) put).countBytesDone(), "nothing was sent, so no bytes count");
 	}
 
 	private void stopWhileHeld(final Run run, final Operation<DataItem> op, final CountDownLatch entered, final CountDownLatch release)

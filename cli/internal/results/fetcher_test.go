@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net/http"
@@ -1419,5 +1420,205 @@ func TestFetcherReplacesCorruptIndexWithFreshStepEvidence(t *testing.T) {
 	}
 	if strings.Contains(warningText, corruptContents) {
 		t.Fatalf("warning exposed corrupt index contents: %q", warningText)
+	}
+}
+
+// dropConnection ends the request without an answer, as an engine whose container was removed does.
+func dropConnection(t *testing.T) http.HandlerFunc {
+	return func(w http.ResponseWriter, _ *http.Request) {
+		hijacker, ok := w.(http.Hijacker)
+		if !ok {
+			t.Error("response writer cannot hijack")
+			return
+		}
+		conn, _, err := hijacker.Hijack()
+		if err != nil {
+			t.Errorf("hijack: %v", err)
+			return
+		}
+		_ = conn.Close()
+	}
+}
+
+func stepIndexHandler(step string, items ...map[string]any) http.HandlerFunc {
+	return func(w http.ResponseWriter, _ *http.Request) {
+		if items == nil {
+			items = []map[string]any{}
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"step_id": step, "items": items})
+	}
+}
+
+func lostEngineFetcher(url, out string) *Fetcher {
+	f := NewFetcher(url, out)
+	f.Sleeper = func(time.Duration) {}
+	f.Artifacts = []ArtifactSpec{
+		{Loggers: []string{"metrics.FileTotal"}, Suffix: "metrics.total.csv", Required: true},
+		{Loggers: []string{"Config"}, Suffix: "config.yaml", Required: true},
+		{Loggers: []string{"items.csv"}, Suffix: "items.csv", Required: false},
+	}
+	return f
+}
+
+func wantTransportError(t *testing.T, err error, step, artifact string) {
+	t.Helper()
+	var transportErr *FetchTransportError
+	if !errors.As(err, &transportErr) || !IsFetchTransportError(err) {
+		t.Fatalf("err = %v, want a FetchTransportError", err)
+	}
+	if transportErr.StepID != step || transportErr.Artifact != artifact {
+		t.Fatalf("transport error = %+v, want step %s artifact %s", transportErr, step, artifact)
+	}
+}
+
+func wantTotalsKept(t *testing.T, err error) {
+	t.Helper()
+	if errors.Is(err, ErrNoStepTotals) {
+		t.Fatalf("err = %v: a step has totals", err)
+	}
+}
+
+// The engine is lost after the first step's files: a healthy engine answers every step's index, so
+// the failed index of the second step means the results are incomplete, although a step has totals.
+func TestFetcher_EngineLostBeforeASecondStepIndexIsATransportError(t *testing.T) {
+	step1 := "mt-001-20250101.000000.000-seed"
+	step2 := "mt-002-20250101.000000.000-read"
+	srv := newTestServer(t, map[string]http.HandlerFunc{
+		"/logs/" + step1 + "/index.json":        stepIndexHandler(step1, map[string]any{"logger": "metrics.FileTotal", "size": 5}),
+		"/logs/" + step1 + "/metrics.FileTotal": func(w http.ResponseWriter, _ *http.Request) { _, _ = w.Write([]byte("total")) },
+		"/logs/" + step2 + "/index.json":        dropConnection(t),
+	})
+	defer srv.Close()
+	out := t.TempDir()
+	man, err := lostEngineFetcher(srv.URL, out).FetchArtifactsForSteps(context.Background(), []string{step1, step2})
+	wantTransportError(t, err, step2, "index.json")
+	wantTotalsKept(t, err)
+	if man == nil || len(man.Steps) != 2 {
+		t.Fatalf("manifest = %+v, want both steps recorded", man)
+	}
+	if _, statErr := os.Stat(filepath.Join(out, constants.ResultsManifestFileName)); statErr != nil {
+		t.Fatalf("manifest not written: %v", statErr)
+	}
+}
+
+// The engine refuses connections once it is gone; the step index request fails the same way.
+func TestFetcher_EngineRefusingConnectionsIsATransportError(t *testing.T) {
+	step := "mt-001-20250101.000000.000-create"
+	srv := httptest.NewServer(http.NotFoundHandler())
+	url := srv.URL
+	srv.Close()
+	_, err := lostEngineFetcher(url, t.TempDir()).FetchArtifactsForSteps(context.Background(), []string{step})
+	wantTransportError(t, err, step, "index.json")
+	if !errors.Is(err, ErrNoStepTotals) {
+		t.Fatalf("err = %v, want the no-totals error too", err)
+	}
+}
+
+func TestFetcher_HealthyEmptySecondStepSucceeds(t *testing.T) {
+	step1 := "mt-001-20250101.000000.000-create"
+	step2 := "pipeline_20250101.000000.000"
+	srv := newTestServer(t, map[string]http.HandlerFunc{
+		"/logs/" + step1 + "/index.json":        stepIndexHandler(step1, map[string]any{"logger": "metrics.FileTotal", "size": 5}),
+		"/logs/" + step1 + "/metrics.FileTotal": func(w http.ResponseWriter, _ *http.Request) { _, _ = w.Write([]byte("total")) },
+		"/logs/" + step2 + "/index.json":        stepIndexHandler(step2),
+	})
+	defer srv.Close()
+	if _, err := lostEngineFetcher(srv.URL, t.TempDir()).FetchArtifactsForSteps(context.Background(), []string{step1, step2}); err != nil {
+		t.Fatalf("err = %v", err)
+	}
+}
+
+// The incident's mid-fetch case: metrics.total.csv landed, then the engine went away before the
+// optional items.csv.
+func TestFetcher_OptionalItemsRefusedMidFetchIsATransportError(t *testing.T) {
+	step := "mt-001-20250101.000000.000-create"
+	srv := newTestServer(t, map[string]http.HandlerFunc{
+		"/logs/" + step + "/index.json": stepIndexHandler(step,
+			map[string]any{"logger": "metrics.FileTotal", "size": 5},
+			map[string]any{"logger": "items.csv", "size": 100}),
+		"/logs/" + step + "/metrics.FileTotal": func(w http.ResponseWriter, _ *http.Request) { _, _ = w.Write([]byte("total")) },
+		"/logs/" + step + "/items.csv":         dropConnection(t),
+	})
+	defer srv.Close()
+	f := lostEngineFetcher(srv.URL, t.TempDir())
+	man, err := f.FetchArtifactsForSteps(context.Background(), []string{step})
+	wantTransportError(t, err, step, step+".items.csv")
+	wantTotalsKept(t, err)
+	if !hasSuccessfulGenericTotals(man.Steps[0]) {
+		t.Fatalf("totals not kept: %+v", man.Steps[0].Files)
+	}
+}
+
+// A per-node source is optional too: an HTTP error stays in the manifest, a connection loss does not.
+func TestFetcher_NodeSourceFailsOnlyOnAConnectionLoss(t *testing.T) {
+	step := "mt-001-20250101.000000.000-create"
+	source := "operation.lifecycle.node-000.csv"
+	for _, tc := range []struct {
+		name    string
+		handler func(*testing.T) http.HandlerFunc
+		wantErr bool
+	}{
+		{name: "HTTP 500", handler: func(*testing.T) http.HandlerFunc {
+			return func(w http.ResponseWriter, _ *http.Request) { http.Error(w, "boom", http.StatusInternalServerError) }
+		}},
+		{name: "connection loss", handler: dropConnection, wantErr: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := newTestServer(t, map[string]http.HandlerFunc{
+				"/logs/" + step + "/index.json": stepIndexHandler(step,
+					map[string]any{"logger": "metrics.FileTotal", "size": 5},
+					map[string]any{"logger": source, "size": 10}),
+				"/logs/" + step + "/metrics.FileTotal": func(w http.ResponseWriter, _ *http.Request) { _, _ = w.Write([]byte("total")) },
+				"/logs/" + step + "/" + source:         tc.handler(t),
+			})
+			defer srv.Close()
+			f := lostEngineFetcher(srv.URL, t.TempDir())
+			f.Retries = 1
+			_, err := f.FetchArtifactsForSteps(context.Background(), []string{step})
+			if !tc.wantErr {
+				if err != nil {
+					t.Fatalf("err = %v, want nil", err)
+				}
+				return
+			}
+			wantTransportError(t, err, step, step+"."+source)
+			wantTotalsKept(t, err)
+		})
+	}
+}
+
+// A required artifact the engine fails to serve, other than with 404, leaves the results
+// incomplete; a 404 means the engine does not have it and stays in the manifest only.
+func TestFetcher_RequiredArtifactFailsOnAnythingBut404(t *testing.T) {
+	step := "mt-001-20250101.000000.000-create"
+	for _, tc := range []struct {
+		name    string
+		status  int
+		wantErr bool
+	}{
+		{name: "404", status: http.StatusNotFound},
+		{name: "500", status: http.StatusInternalServerError, wantErr: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := newTestServer(t, map[string]http.HandlerFunc{
+				"/logs/" + step + "/index.json": stepIndexHandler(step,
+					map[string]any{"logger": "metrics.FileTotal", "size": 5},
+					map[string]any{"logger": "Config", "size": 3}),
+				"/logs/" + step + "/metrics.FileTotal": func(w http.ResponseWriter, _ *http.Request) { _, _ = w.Write([]byte("total")) },
+				"/logs/" + step + "/Config":            func(w http.ResponseWriter, _ *http.Request) { http.Error(w, "x", tc.status) },
+			})
+			defer srv.Close()
+			f := lostEngineFetcher(srv.URL, t.TempDir())
+			f.Retries = 1
+			_, err := f.FetchArtifactsForSteps(context.Background(), []string{step})
+			if !tc.wantErr {
+				if err != nil {
+					t.Fatalf("err = %v, want nil", err)
+				}
+				return
+			}
+			wantTransportError(t, err, step, step+".config.yaml")
+			wantTotalsKept(t, err)
+		})
 	}
 }
