@@ -39,8 +39,12 @@ public final class EndpointSelectionSettings {
 					return mode;
 				}
 			}
-			throw new IllegalConfigurationException("storage.net.endpoint.selection (--endpoint-selection) must be "
-							+ "default, round-robin or per-request-dns, not \"" + value + "\"");
+			throw IllegalConfigurationException.publicFailure(
+							"storage.net.endpoint.selection (--endpoint-selection) must be "
+											+ "default, round-robin or per-request-dns, not \"" + value + "\"",
+							"storage.net.endpoint.selection (--endpoint-selection) must be "
+											+ "default, round-robin or per-request-dns",
+							null);
 		}
 	}
 
@@ -56,6 +60,7 @@ public final class EndpointSelectionSettings {
 	private static final String DNS_SERVER_SETTING = "storage.net.endpoint.dns.server (--dns-server)";
 	private static final String DNS_TIMEOUT_SETTING = "storage.net.endpoint.dns.timeoutMilliSec (--dns-timeout)";
 	private static final String CONNECT_TIMEOUT_SETTING = "storage.net.endpoint.connect.timeoutMilliSec (--endpoint-connect-timeout)";
+	private static final String ENDPOINT_PUBLIC = "An endpoint in storage.net.node.addrs";
 
 	private static final int MAX_PORT = 65_535;
 	private static final int MAX_HOSTNAME_LENGTH = 253;
@@ -110,10 +115,13 @@ public final class EndpointSelectionSettings {
 			final Set<InetSocketAddress> seen = new HashSet<>();
 			for (final var endpoint : endpoints) {
 				final var address = Ipv4Literal.parse(endpoint.host())
-								.orElseThrow(() -> new IllegalConfigurationException(
-												"Round-robin endpoints must be IPv4 addresses, not \"" + endpoint + "\""));
+								.orElseThrow(() -> IllegalConfigurationException.publicFailure(
+												"Round-robin endpoints must be IPv4 addresses, not \"" + endpoint + "\"",
+												"Round-robin endpoints in storage.net.node.addrs must be IPv4 addresses",
+												null));
 				final var destination = new InetSocketAddress(address, endpoint.port());
-				require(seen.add(destination), "Duplicate round-robin endpoint \"" + endpoint + "\"");
+				require(seen.add(destination), "Duplicate round-robin endpoint \"" + endpoint + "\"",
+								"Duplicate round-robin endpoint in storage.net.node.addrs");
 				destinations.add(destination);
 			}
 			final var hostname = hostnameSetting == null ? null : hostname(hostnameSetting, HOSTNAME_SETTING);
@@ -188,12 +196,17 @@ public final class EndpointSelectionSettings {
 			final var text = String.valueOf(entry).strip();
 			final var colon = text.indexOf(':');
 			if (colon != text.lastIndexOf(':')) {
-				throw new IllegalConfigurationException("IPv6 endpoints are not supported by endpoint selection: \""
-								+ text + "\"");
+				throw IllegalConfigurationException.publicFailure(
+								"IPv6 endpoints are not supported by endpoint selection: \"" + text + "\"",
+								"IPv6 endpoints in storage.net.node.addrs are not supported by storage.net.endpoint.selection",
+								null);
 			}
 			final var host = colon < 0 ? text : text.substring(0, colon);
-			final var port = colon < 0 ? sharedPort : port(text.substring(colon + 1), "Endpoint \"" + text + "\"");
-			require(port >= 1 && port <= MAX_PORT, "Endpoint \"" + text + "\" has no valid port");
+			final var port = colon < 0
+							? sharedPort
+							: port(text.substring(colon + 1), "Endpoint \"" + text + "\"", ENDPOINT_PUBLIC);
+			require(port >= 1 && port <= MAX_PORT, "Endpoint \"" + text + "\" has no valid port",
+							ENDPOINT_PUBLIC + " has no valid port");
 			endpoints.add(new Endpoint(host, port));
 		}
 		return endpoints;
@@ -203,9 +216,13 @@ public final class EndpointSelectionSettings {
 		final var colon = text.indexOf(':');
 		final var host = colon < 0 ? text : text.substring(0, colon);
 		final var address = Ipv4Literal.parse(host)
-						.orElseThrow(() -> new IllegalConfigurationException(
-										DNS_SERVER_SETTING + " must be an IPv4 address with an optional port, not \"" + text + "\""));
-		final var port = colon < 0 ? EndpointSelectionConstants.DNS_PORT : port(text.substring(colon + 1), DNS_SERVER_SETTING);
+						.orElseThrow(() -> IllegalConfigurationException.publicFailure(
+										DNS_SERVER_SETTING + " must be an IPv4 address with an optional port, not \"" + text + "\"",
+										DNS_SERVER_SETTING + " must be an IPv4 address with an optional port",
+										null));
+		final var port = colon < 0
+						? EndpointSelectionConstants.DNS_PORT
+						: port(text.substring(colon + 1), DNS_SERVER_SETTING, DNS_SERVER_SETTING);
 		return new InetSocketAddress(address, port);
 	}
 
@@ -216,10 +233,12 @@ public final class EndpointSelectionSettings {
 			name = name.substring(0, name.length() - 1);
 		}
 		name = name.toLowerCase(Locale.ROOT);
-		require(Ipv4Literal.parse(name).isEmpty(), what + " must be a hostname, not an IP address: \"" + text + "\"");
-		require(!name.isEmpty() && name.length() <= MAX_HOSTNAME_LENGTH, what + " is not a valid hostname: \"" + text + "\"");
+		require(Ipv4Literal.parse(name).isEmpty(), what + " must be a hostname, not an IP address: \"" + text + "\"",
+						what + " must be a hostname, not an IP address");
+		require(!name.isEmpty() && name.length() <= MAX_HOSTNAME_LENGTH, what + " is not a valid hostname: \"" + text + "\"",
+						what + " is not a valid hostname");
 		for (final var label : name.split("\\.", -1)) {
-			require(isLabel(label), what + " is not a valid hostname: \"" + text + "\"");
+			require(isLabel(label), what + " is not a valid hostname: \"" + text + "\"", what + " is not a valid hostname");
 		}
 		return name;
 	}
@@ -237,13 +256,19 @@ public final class EndpointSelectionSettings {
 		return true;
 	}
 
-	private static int port(final String text, final String what) {
+	/**
+	 * @param what names the setting for the log, and may quote it
+	 * @param publicWhat names the setting for the public message, quoting nothing configured
+	 */
+	private static int port(final String text, final String what, final String publicWhat) {
 		try {
 			final var port = Integer.parseInt(text);
-			require(port >= 1 && port <= MAX_PORT, what + " has an invalid port \"" + text + "\"");
+			require(port >= 1 && port <= MAX_PORT, what + " has an invalid port \"" + text + "\"",
+							publicWhat + " has an invalid port");
 			return port;
 		} catch (final NumberFormatException e) {
-			throw new IllegalConfigurationException(what + " has an invalid port \"" + text + "\"", e);
+			throw IllegalConfigurationException.publicFailure(
+							what + " has an invalid port \"" + text + "\"", publicWhat + " has an invalid port", e);
 		}
 	}
 
@@ -273,9 +298,18 @@ public final class EndpointSelectionSettings {
 		}
 	}
 
+	/** Refuses with a message that names only settings, fixed values and numbers, and is public. */
 	private static void require(final boolean condition, final String message) {
+		require(condition, message, message);
+	}
+
+	/**
+	 * Refuses with a log message that may quote a configured endpoint, host or DNS server, and a
+	 * public message that quotes none.
+	 */
+	private static void require(final boolean condition, final String logMessage, final String publicMessage) {
 		if (!condition) {
-			throw new IllegalConfigurationException(message);
+			throw IllegalConfigurationException.publicFailure(logMessage, publicMessage, null);
 		}
 	}
 }

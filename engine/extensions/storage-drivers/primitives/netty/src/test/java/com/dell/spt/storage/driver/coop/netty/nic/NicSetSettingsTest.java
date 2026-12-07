@@ -96,6 +96,7 @@ class NicSetSettingsTest {
 			final var failure = assertThrows(IllegalConfigurationException.class,
 							() -> NicSetSettings.fromStorage(storage(List.of("ens2np0"), transport, "default", 0, 1, 0)));
 			assertTrue(failure.getMessage().contains("storage.net.transport is " + transport), failure.getMessage());
+			assertEquals(failure.getMessage(), failure.publicMessage());
 		}
 	}
 
@@ -105,6 +106,10 @@ class NicSetSettingsTest {
 			final var failure = assertThrows(IllegalConfigurationException.class,
 							() -> NicSetSettings.fromStorage(storage(List.of("ens2np0"), "epoll", mode, 0, 1, 0)));
 			assertTrue(failure.getMessage().contains(mode), failure.getMessage());
+			assertEquals(
+							"storage.net.interfaces cannot be combined with a storage.net.endpoint.selection"
+											+ " (--endpoint-selection) other than default; use the default selection",
+							failure.publicMessage());
 		}
 	}
 
@@ -114,6 +119,7 @@ class NicSetSettingsTest {
 		final var failure = assertThrows(IllegalConfigurationException.class,
 						() -> NicSetSettings.fromStorage(storage(List.of("ens2np0"), "epoll", "default", 3, 1, 0)));
 		assertTrue(failure.getMessage().contains("connAttemptsLimit=3"), failure.getMessage());
+		assertEquals(failure.getMessage(), failure.publicMessage());
 	}
 
 	@Test

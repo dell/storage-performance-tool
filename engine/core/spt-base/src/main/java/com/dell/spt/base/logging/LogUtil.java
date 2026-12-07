@@ -9,12 +9,14 @@ import static com.dell.spt.base.env.DateUtil.TZ_UTC;
 import com.dell.spt.base.concurrent.DaemonBase;
 import com.dell.spt.base.concurrent.JvmExit;
 import java.util.Calendar;
+import java.util.concurrent.TimeUnit;
 import org.apache.logging.log4j.Level;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 import org.apache.logging.log4j.ThreadContext;
 import org.apache.logging.log4j.core.LoggerContext;
 import org.apache.logging.log4j.core.appender.AbstractOutputStreamAppender;
+import org.apache.logging.log4j.core.async.AsyncLoggerContext;
 import org.apache.logging.log4j.core.util.datetime.DatePrinter;
 import org.apache.logging.log4j.core.util.datetime.FastDateFormat;
 
@@ -71,6 +73,44 @@ public interface LogUtil {
 				}
 			}
 		}
+	}
+
+	/**
+	 * Waits until the asynchronous loggers have written every event queued before the call, for at
+	 * most {@code timeoutMillis}, then flushes the file appenders. A caller that logs an event and
+	 * then publishes a state from which a reader fetches the log file calls it in between.
+	 *
+	 * @return whether the queue was seen empty in time; {@code true} at once for a synchronous
+	 *     logger context
+	 */
+	static boolean awaitQueuedEvents(final long timeoutMillis) {
+		if (!(Loggers.ERR instanceof org.apache.logging.log4j.core.Logger coreLogger)
+						|| !(coreLogger.getContext() instanceof AsyncLoggerContext asyncContext)) {
+			return true;
+		}
+		boolean written = false;
+		try {
+			final var ringBuffer = asyncContext.createRingBufferAdmin();
+			final long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMillis);
+			// The consumer gives a slot back only after it has written the event in it; another thread
+			// that keeps logging can keep the queue from emptying, which the deadline bounds
+			while (true) {
+				if (ringBuffer.getRemainingCapacity() == ringBuffer.getBufferSize()) {
+					written = true;
+					break;
+				}
+				if (System.nanoTime() - deadline >= 0) {
+					break;
+				}
+				Thread.sleep(1);
+			}
+		} catch (final InterruptedException e) {
+			Thread.currentThread().interrupt();
+		} catch (final RuntimeException e) {
+			// A context that is stopping has no queue to wait for
+		}
+		flushAll();
+		return written;
 	}
 
 	/**

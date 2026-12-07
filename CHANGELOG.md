@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 
 ## [Unreleased]
 
+### Fixed
+
+- **Configuration errors name their cause** — When the storage driver refuses a setting while it is built (for example `storage.net.ssl.provider=OPENSSL`, an unknown `storage.net.ssl.pqcMode`, a `storage.crt` timeout out of range, or `storage.net.interfaces` without epoll), the run's error now includes the refusal's text instead of only a generic message, and the failed step's `errors.log` is saved with the results.
+
 ## [5.17.2] - 2026-12-06
 
 ### Added
