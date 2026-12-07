@@ -24,11 +24,13 @@ import com.github.akurilov.confuse.Config;
 import java.lang.reflect.Field;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
+import org.mockito.stubbing.Answer;
 
 /**
  * A step slice whose shutdown fails, as a local slice whose context's drain or storage driver shutdown
@@ -230,6 +232,69 @@ class StopFailureStillClosesTest {
 		assertEquals(List.of(second), List.of(first.getSuppressed()));
 		assertSame(first, assertThrows(IllegalStateException.class, failures::throwFirst));
 		assertFalse(Thread.interrupted(), "no stop request was collected");
+	}
+
+	@Test
+	@Timeout(60)
+	void aStepStopReturnsOnlyAfterEverySliceStopHasReturnedWhenOneSliceStopIsInterrupted() throws Exception {
+		final TestLoadStepClient client = clientWithThreeSlices();
+		final AtomicInteger returned = new AtomicInteger();
+		final AtomicBoolean siblingInterrupted = new AtomicBoolean();
+		doAnswer(invocation -> {
+			throw new InterruptedException("injected: stopped");
+		}).when(slices.get(1)).stop();
+		doAnswer(slowReturn(returned, siblingInterrupted)).when(slices.get(0)).stop();
+		doAnswer(slowReturn(returned, siblingInterrupted)).when(slices.get(2)).stop();
+
+		assertInstanceOf(InterruptedException.class, assertThrows(Throwable.class, client::close));
+
+		assertEquals(2, returned.get(), "both sibling stops have returned when the step stop throws");
+		assertFalse(siblingInterrupted.get(), "a sibling's stop does not start with the interrupt set");
+	}
+
+	@Test
+	@Timeout(60)
+	void aShutdownReturnsOnlyAfterEverySliceShutdownHasReturnedWhenOneSliceShutdownIsInterrupted() throws Exception {
+		final TestLoadStepClient client = clientWithThreeSlices();
+		final AtomicInteger returned = new AtomicInteger();
+		final AtomicBoolean siblingInterrupted = new AtomicBoolean();
+		doAnswer(invocation -> {
+			throw new InterruptedException("injected: stopped");
+		}).when(slices.get(1)).shutdown();
+		doAnswer(slowReturn(returned, siblingInterrupted)).when(slices.get(0)).shutdown();
+		doAnswer(slowReturn(returned, siblingInterrupted)).when(slices.get(2)).shutdown();
+
+		assertInstanceOf(InterruptedException.class, assertThrows(Throwable.class, client::doShutdown));
+
+		assertEquals(2, returned.get(), "both sibling shutdowns have returned when the shutdown throws");
+		assertFalse(siblingInterrupted.get(), "a sibling's shutdown does not start with the interrupt set");
+	}
+
+	@Test
+	@Timeout(60)
+	void aShutdownReturnsOnlyAfterEverySliceShutdownHasReturnedWhenOneSliceShutdownFails() throws Exception {
+		final TestLoadStepClient client = clientWithThreeSlices();
+		final AtomicInteger returned = new AtomicInteger();
+		final AtomicBoolean siblingInterrupted = new AtomicBoolean();
+		final AssertionError error = new AssertionError("injected");
+		doThrow(error).when(slices.get(1)).shutdown();
+		doAnswer(slowReturn(returned, siblingInterrupted)).when(slices.get(0)).shutdown();
+		doAnswer(slowReturn(returned, siblingInterrupted)).when(slices.get(2)).shutdown();
+
+		assertSame(error, assertThrows(AssertionError.class, client::doShutdown));
+
+		assertEquals(2, returned.get(), "both sibling shutdowns have returned when the shutdown throws");
+	}
+
+	private static Answer<Object> slowReturn(final AtomicInteger returned, final AtomicBoolean interrupted) {
+		return invocation -> {
+			Thread.sleep(200);
+			if (Thread.currentThread().isInterrupted()) {
+				interrupted.set(true);
+			}
+			returned.incrementAndGet();
+			return invocation.getMock();
+		};
 	}
 
 	private TestLoadStepClient clientWithThreeSlices() throws Exception {
