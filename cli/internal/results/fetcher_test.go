@@ -1487,3 +1487,69 @@ func TestFetcher_MasksSecretValuesInErrorsLog(t *testing.T) {
 		t.Fatalf("manifest has no errors.log entry: %+v", man.Steps[0].Files)
 	}
 }
+
+// When the errors.log rewrite cannot write the file, the file is removed and its manifest entry is an error.
+func TestFetcher_RecordsErrorsLogRewriteFailure(t *testing.T) {
+	step := "write-002-20261207.000000.000-create"
+	errorsLog := []byte("header Authorization=Bearer TOKEN123\n")
+	out := t.TempDir()
+	srv := newTestServer(t, map[string]http.HandlerFunc{
+		"/logs/" + step + "/index.json": func(w http.ResponseWriter, r *http.Request) {
+			idx := map[string]any{
+				"step_id": step,
+				"items": []map[string]any{
+					{"logger": "metrics.FileTotal", "href": "/logs/" + step + "/metrics.FileTotal", "size": 5},
+					{"logger": "Config", "href": "/logs/" + step + "/Config", "size": 3},
+					{"logger": "Messages", "href": "/logs/" + step + "/Messages", "size": 3},
+					{"logger": "Errors", "href": "/logs/" + step + "/Errors", "size": len(errorsLog)},
+				},
+			}
+			_ = json.NewEncoder(w).Encode(idx)
+		},
+		"/logs/" + step + "/metrics.FileTotal": func(w http.ResponseWriter, r *http.Request) { _, _ = w.Write([]byte("total")) },
+		"/logs/" + step + "/Config":            func(w http.ResponseWriter, r *http.Request) { _, _ = w.Write([]byte("a: b")) },
+		"/logs/" + step + "/Messages":          func(w http.ResponseWriter, r *http.Request) { _, _ = w.Write([]byte("msg")) },
+		"/logs/" + step + "/Errors": func(w http.ResponseWriter, r *http.Request) {
+			half := len(errorsLog) / 2
+			_, _ = w.Write(errorsLog[:half])
+			w.(http.Flusher).Flush()
+			// Make the download's temp file read-only while it is still being written, so the
+			// rewrite after the rename cannot open the artifact for writing.
+			for range 500 {
+				if matches, _ := filepath.Glob(filepath.Join(out, ".part-*")); len(matches) > 0 {
+					_ = os.Chmod(matches[0], 0o400)
+					break
+				}
+				time.Sleep(10 * time.Millisecond)
+			}
+			_, _ = w.Write(errorsLog[half:])
+		},
+	})
+	defer srv.Close()
+
+	f := NewFetcher(srv.URL, out)
+	f.Sleeper = func(time.Duration) {}
+	f.SecretValues = []string{"TOKEN123"}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	man, err := f.FetchArtifactsForSteps(ctx, []string{step})
+	if err != nil {
+		t.Fatalf("FetchArtifactsForSteps error: %v", err)
+	}
+
+	errorsName := step + ".errors.log"
+	if _, err := os.Stat(filepath.Join(out, errorsName)); !os.IsNotExist(err) {
+		t.Fatalf("errors.log stat = %v, want it removed", err)
+	}
+	for _, file := range man.Steps[0].Files {
+		if file.Name != errorsName {
+			continue
+		}
+		if file.Status != fileStatusError || !strings.Contains(file.Error, "write sanitized errors artifact") {
+			t.Fatalf("errors.log entry = %+v, want an error status from the rewrite", file)
+		}
+		return
+	}
+	t.Fatalf("%s not recorded in manifest: %+v", errorsName, man.Steps[0].Files)
+}

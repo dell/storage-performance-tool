@@ -217,3 +217,21 @@ func TestEngineOverrideMasksDashSeparatedPathMaps(t *testing.T) {
 		t.Errorf("EngineOverride() = %q, want %q", got, want)
 	}
 }
+
+// A semicolon inside a value is not a separator unless the text after it starts another override.
+func TestEngineOverrideKeepsSemicolonInsideValue(t *testing.T) {
+	override := `storage.net.http.uri.args={q: "a;b"}`
+	if got := EngineOverride(override); got != override {
+		t.Errorf("EngineOverride(%q) = %q, want it unchanged", override, got)
+	}
+	if got := EngineOverrideSecretValues([]string{override}); len(got) != 0 {
+		t.Errorf("EngineOverrideSecretValues(%q) = %q, want none", override, got)
+	}
+	secret := `storage.auth={secret: "x;y"}`
+	if got, want := EngineOverride(secret), "storage.auth={secret: '***'}"; got != want {
+		t.Errorf("EngineOverride(%q) = %q, want %q", secret, got, want)
+	}
+	if got, want := EngineOverrideSecretValues([]string{secret}), []string{"x;y"}; !reflect.DeepEqual(got, want) {
+		t.Errorf("EngineOverrideSecretValues(%q) = %q, want %q", secret, got, want)
+	}
+}

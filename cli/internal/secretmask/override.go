@@ -2,6 +2,7 @@ package secretmask
 
 import (
 	"bytes"
+	"regexp"
 	"slices"
 	"strings"
 	"unicode"
@@ -35,8 +36,8 @@ var (
 // Malformed entries are unclassified and therefore never echoed into diagnostics or retained
 // command artifacts.
 func EngineOverride(override string) string {
-	if strings.ContainsAny(override, ";\r\n") {
-		return engineOverrideSegments(override)
+	if segments, joined := joinedOverrideSegments(override); joined {
+		return engineOverrideSegments(override, segments)
 	}
 	path, value, hasValue := strings.Cut(override, "=")
 	if !hasValue || strings.TrimSpace(path) == "" {
@@ -69,10 +70,31 @@ func EngineOverride(override string) string {
 	return path + "=" + encoded
 }
 
-// engineOverrideSegments masks each override in a semicolon- or newline-joined flag value. It
-// returns the flag as typed when no segment changes.
-func engineOverrideSegments(override string) string {
+// overrideSegmentStart matches the start of an override after a separator: a path and an equals sign.
+var overrideSegmentStart = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9_.\-]*\s*=`)
+
+// joinedOverrideSegments returns the overrides of a flag joined with semicolons or newlines, and
+// whether it is joined. A later segment must start another override; otherwise the separator is
+// part of one override's value, as in storage.net.http.uri.args={q: "a;b"}.
+func joinedOverrideSegments(override string) ([]string, bool) {
+	if !strings.ContainsAny(override, ";\r\n") {
+		return nil, false
+	}
 	segments := overrideSegments(override)
+	if len(segments) < 2 {
+		return nil, false
+	}
+	for _, segment := range segments[1:] {
+		if !overrideSegmentStart.MatchString(segment) {
+			return nil, false
+		}
+	}
+	return segments, true
+}
+
+// engineOverrideSegments masks each segment of a joined flag value. It returns the flag as typed
+// when no segment changes.
+func engineOverrideSegments(override string, segments []string) string {
 	masked := make([]string, len(segments))
 	changed := false
 	for index, segment := range segments {
@@ -134,10 +156,10 @@ func EngineOverrideSecretValues(overrides []string) []string {
 }
 
 // splitEngineOverride returns the overrides a flag value holds: the value itself, or each segment
-// of a semicolon- or newline-joined value.
+// of a joined value.
 func splitEngineOverride(override string) []string {
-	if strings.ContainsAny(override, ";\r\n") {
-		return overrideSegments(override)
+	if segments, joined := joinedOverrideSegments(override); joined {
+		return segments
 	}
 	return []string{override}
 }
