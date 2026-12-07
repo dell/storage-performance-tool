@@ -16,7 +16,13 @@ import java.util.Collections;
 import java.util.Map;
 import java.util.TreeMap;
 
-/** Parsed fail-closed engine settings for the standalone DELETE request spine. */
+/**
+ * Parsed fail-closed engine settings for the standalone DELETE request spine.
+ *
+ * <p>A refusal while the settings are parsed is {@linkplain IllegalConfigurationException#publicFailure(String)
+ * public}: its public message names settings and fixed values, never a configured value, so a run
+ * refused while its steps are built names it in the {@code POST /run} answer and {@code /status}.
+ */
 public final class StandaloneDeleteConfig {
 	/** Shipped per-phase verification retry bound. */
 	public static final long DEFAULT_VERIFICATION_TIMEOUT_MILLIS = 30_000;
@@ -97,7 +103,7 @@ public final class StandaloneDeleteConfig {
 				return disabled();
 			}
 			if (optionalBoolean(loadConfig.configVal(OP_CONFIG_PATH), SHUFFLE_KEY, false)) {
-				throw new IllegalConfigurationException(
+				throw IllegalConfigurationException.publicFailure(
 								"Standalone DELETE cannot use load-op-shuffle");
 			}
 			boolean durationMode = false;
@@ -106,21 +112,18 @@ public final class StandaloneDeleteConfig {
 			} catch (final NoSuchElementException ignored) {
 				// Compatibility with extension-supplied schemas created before duration mode.
 			}
-			final Object rawDuration = loadConfig.configVal("step-limit").val("time");
-			final long durationSeconds = rawDuration instanceof String
-							? TimeUtil.getTimeInSeconds((String) rawDuration)
-							: TypeUtil.typeConvert(rawDuration, long.class);
+			final long durationSeconds = durationSeconds(loadConfig.configVal("step-limit").val("time"));
 			if (durationMode) {
 				if (durationSeconds <= 0) {
-					throw new IllegalConfigurationException(
+					throw IllegalConfigurationException.publicFailure(
 									"Standalone DELETE duration mode requires a positive load-step-limit-time");
 				}
 				if (loadConfig.configVal("op-limit").longVal("count") > 0) {
-					throw new IllegalConfigurationException(
+					throw IllegalConfigurationException.publicFailure(
 									"Standalone DELETE duration mode cannot use load-op-limit-count");
 				}
 			} else if (durationSeconds > 0) {
-				throw new IllegalConfigurationException(
+				throw IllegalConfigurationException.publicFailure(
 								"Standalone DELETE with a positive load-step-limit-time requires "
 												+ "load-op-delete-duration=true");
 			}
@@ -144,6 +147,20 @@ public final class StandaloneDeleteConfig {
 		} catch (final NoSuchElementException e) {
 			// Compatibility with extension-supplied schemas created before this optional node.
 			return disabled();
+		}
+	}
+
+	/** The step time limit in seconds; a refusal names the setting, never the value. */
+	private static long durationSeconds(final Object rawDuration) {
+		try {
+			return rawDuration instanceof String
+							? TimeUtil.getTimeInSeconds((String) rawDuration)
+							: TypeUtil.typeConvert(rawDuration, long.class);
+		} catch (final RuntimeException e) {
+			throw IllegalConfigurationException.publicFailure(
+							"Standalone DELETE cannot read load-step-limit-time as a duration",
+							"Standalone DELETE needs load-step-limit-time as a duration, such as 30s, 5m or 1h",
+							e);
 		}
 	}
 
@@ -176,7 +193,7 @@ public final class StandaloneDeleteConfig {
 		final String selectionOrder = optionalString(
 						config, SELECTION_ORDER_KEY, DELETE_SELECTION_ORDER_CANONICAL);
 		if (!DELETE_SELECTION_ORDER_CANONICAL.equals(selectionOrder)) {
-			throw new IllegalConfigurationException(
+			throw IllegalConfigurationException.publicFailure(
 							"load-op-delete-selectionOrder must be " + DELETE_SELECTION_ORDER_CANONICAL);
 		}
 		return selectionOrder;
@@ -205,15 +222,23 @@ public final class StandaloneDeleteConfig {
 			final String value = String.valueOf(raw);
 			final int separator = value.lastIndexOf('=');
 			if (separator <= 0 || separator == value.length() - 1) {
-				throw new IllegalConfigurationException("Invalid DELETE selected bucket metric: " + value);
+				throw invalidSelectedBucket(value, null);
 			}
 			try {
 				result.put(value.substring(0, separator), Long.parseLong(value.substring(separator + 1)));
 			} catch (final NumberFormatException failure) {
-				throw new IllegalConfigurationException("Invalid DELETE selected bucket metric: " + value, failure);
+				throw invalidSelectedBucket(value, failure);
 			}
 		}
 		return result;
+	}
+
+	/** The public message names the setting only: the entry holds a bucket name. */
+	private static IllegalConfigurationException invalidSelectedBucket(final String value, final Throwable cause) {
+		return IllegalConfigurationException.publicFailure(
+						"Invalid DELETE selected bucket metric: " + value,
+						"Invalid DELETE selected bucket metric in load-op-delete-selectedBuckets; give bucket=count",
+						cause);
 	}
 
 	/** Returns whether the standalone request spine is explicitly enabled. */

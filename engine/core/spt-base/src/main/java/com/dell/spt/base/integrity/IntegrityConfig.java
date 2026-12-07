@@ -10,8 +10,16 @@ import java.util.List;
 import java.util.Locale;
 import java.util.NoSuchElementException;
 import java.util.Set;
+import java.util.stream.Collectors;
+import java.util.stream.Stream;
 
-/** Parsed and validated {@code storage.integrity} configuration. */
+/**
+ * Parsed and validated {@code storage.integrity} configuration.
+ *
+ * <p>A refusal of a setting a run gives is {@linkplain IllegalConfigurationException#publicFailure(String)
+ * public}: its public message names settings and allowed values, never a configured value, so a run
+ * refused while its steps are built names it in the {@code POST /run} answer and {@code /status}.
+ */
 public record IntegrityConfig(
 			IntegrityMode mode,
 			String algorithm,
@@ -49,7 +57,7 @@ public record IntegrityConfig(
 		final String algorithm = normalize(config.stringVal("algorithm"));
 		if (mode == IntegrityMode.METADATA
 				&& !IntegrityMetadataCodec.ALGORITHM_SHA256.equals(algorithm)) {
-			throw new IllegalConfigurationException(
+			throw IllegalConfigurationException.publicFailure(
 					"storage.integrity.algorithm must be sha256 in metadata mode");
 		}
 
@@ -89,8 +97,11 @@ public record IntegrityConfig(
 
 	public static void requireSupportedDriver(final String driverType) {
 		if (!isSupportedDriver(driverType)) {
-			throw new IllegalConfigurationException(
-					"storage.integrity.mode=metadata is unsupported for driver " + driverType);
+			throw IllegalConfigurationException.publicFailure(
+					"storage.integrity.mode=metadata is unsupported for driver " + driverType,
+					"storage.integrity.mode=metadata needs storage.driver.type "
+							+ SUPPORTED_DRIVER_TYPES.stream().sorted().collect(Collectors.joining(", ")),
+					null);
 		}
 	}
 
@@ -129,7 +140,10 @@ public record IntegrityConfig(
 			throw excluded("UPDATE operations are outside integrity metadata v1");
 		}
 		if (!Set.of("create", "read", "list", "delete").contains(opType)) {
-			throw excluded("operation type " + opType + " is outside integrity metadata v1");
+			throw IllegalConfigurationException.publicFailure(
+					"operation type " + opType + " is outside integrity metadata v1",
+					"integrity metadata v1 needs load.op.type create, read, list or delete",
+					null);
 		}
 		if (requireNonEmptySelection && !"list".equals(opType)) {
 			throw excluded("storage.integrity.selection.requireNonEmpty is valid only for LIST");
@@ -212,8 +226,9 @@ public record IntegrityConfig(
 		return size.getMin() == 0 && size.getMax() == 0;
 	}
 
+	/** A refusal whose message names settings and fixed values only. */
 	private static IllegalConfigurationException excluded(final String message) {
-		return new IllegalConfigurationException(message);
+		return IllegalConfigurationException.publicFailure(message);
 	}
 
 	public void requireReadProvenance() {
@@ -222,7 +237,8 @@ public record IntegrityConfig(
 
 	public void requireInputProvenance(final String operation) {
 		if (enabled() && inputProvenance == IntegrityInputProvenance.NONE) {
-			throw new IllegalConfigurationException(
+			// The operation is an operation type's name, given by the engine
+			throw IllegalConfigurationException.publicFailure(
 					"metadata-mode " + operation
 							+ " requires explicit storage.integrity.input.provenance");
 		}
@@ -236,7 +252,12 @@ public record IntegrityConfig(
 				return value;
 			}
 		}
-		throw new IllegalConfigurationException(path + " has unsupported value: " + configuredValue);
+		throw IllegalConfigurationException.publicFailure(
+				path + " has unsupported value: " + configuredValue,
+				path + " has an unsupported value; valid values: "
+						+ Stream.of(values).map(value -> value.name().toLowerCase(Locale.ROOT))
+								.collect(Collectors.joining(", ")),
+				null);
 	}
 
 	private static String normalize(final String value) {

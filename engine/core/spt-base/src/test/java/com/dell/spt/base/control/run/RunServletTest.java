@@ -6,6 +6,7 @@ import static org.mockito.Mockito.*;
 import com.dell.spt.base.concurrent.SingleTaskExecutor;
 import com.dell.spt.base.buildinfo.EngineBuildInfoProvider;
 import com.dell.spt.base.config.DocumentValueTypesTest;
+import com.dell.spt.base.config.IllegalConfigurationException;
 import com.dell.spt.base.config.InvalidBooleanValueException;
 import com.dell.spt.base.config.InvalidTextValueException;
 import com.dell.spt.base.config.SchemaValueTypesTest;
@@ -41,6 +42,8 @@ import java.io.PrintWriter;
 import java.io.StringWriter;
 import com.dell.spt.base.control.ApiStatus;
 import com.dell.spt.base.load.step.LoadStepManagerService;
+import com.dell.spt.base.load.step.linear.LinearLoadStepExtension;
+import com.dell.spt.base.integrity.IntegrityTerminalException;
 
 /**
  * Test for RunServlet focusing on:
@@ -387,6 +390,72 @@ class RunServletTest {
 		wrapper.initCause(refused);
 		refused.initCause(wrapper);
 		assertEquals("load-op-limit-count: expected long, got string", RunServlet.badRequestMessage(wrapper, schema, "-"));
+	}
+
+	/**
+	 * A refusal raised while the run's steps are built, inside {@code POST /run}, answers its public
+	 * message: {@code spt run --engine-override storage.integrity.mode=bogus} and a standalone DELETE
+	 * whose time limit is not a duration.
+	 */
+	@ParameterizedTest
+	@CsvSource(delimiter = '|', textBlock = """
+					storage:\\n  integrity:\\n    mode: SECRET\\n | storage.integrity.mode has an unsupported value; valid values: none, metadata
+					load:\\n  op:\\n    delete:\\n      standalone: true\\n  step:\\n    limit:\\n      time: SECRET\\n | Standalone DELETE needs load-step-limit-time as a duration, such as 30s, 5m or 1h
+					{"load": {"op": {"delete": {"standalone": true}}, "step": {"limit": {"time": "abc"}}}} | Standalone DELETE needs load-step-limit-time as a duration, such as 30s, 5m or 1h
+					""")
+	void aRefusalWhileTheStepsAreBuiltIsNamedInTheBadRequestBodyWithoutTheValue(
+					final String document, final String expectedBody) throws Exception {
+		final var content = document.replace("\\n", "\n").replace("SECRET", SECRET);
+		final var servlet = new RunServlet(null, List.of(new LinearLoadStepExtension<>()), null,
+						TestConfigBuilder.config(), null, mock(LoadStepManagerService.class), new ApiStatus(),
+						mockScenarioExecutor);
+		final Part defaults = defaultsPart(content, content.startsWith("{") ? "application/json" : "application/yaml");
+		when(mockRequest.getHeader("Content-Type")).thenReturn("multipart/form-data; boundary=b");
+		when(mockRequest.getPart("defaults")).thenReturn(defaults);
+		final Part scenario = defaultsPart("Load.run();\n", "application/javascript");
+		when(mockRequest.getPart("scenario")).thenReturn(scenario);
+		final var body = new StringWriter();
+		when(mockResponse.getWriter()).thenReturn(new PrintWriter(body));
+
+		servlet.doPost(mockRequest, mockResponse);
+
+		verify(mockResponse).setStatus(HttpServletResponse.SC_BAD_REQUEST);
+		verify(mockResponse).setContentType("text/plain; charset=UTF-8");
+		assertEquals(expectedBody, body.toString(), content);
+		assertFalse(body.toString().contains(SECRET), body.toString());
+		verify(mockScenarioExecutor, never()).execute(any());
+	}
+
+	@Test
+	void aPublicRefusalAnywhereInTheCausesIsTheBadRequestBody() throws Exception {
+		final var schema = SchemaValueTypesTest.schema();
+		final var refusal = IllegalConfigurationException.publicFailure(
+						"storage.integrity.mode has unsupported value: " + SECRET, "the public message", null);
+		assertEquals("the public message", RunServlet.badRequestMessage(refusal, schema, "-"));
+		final var stepFailure = new IntegrityTerminalException(IntegrityTerminalException.Category.CONFIGURATION,
+						"step", "invalid storage.integrity configuration", refusal);
+		assertEquals("the public message", RunServlet.badRequestMessage(stepFailure, schema, "-"));
+		assertEquals("the public message", RunServlet.badRequestMessage(new IllegalStateException(refusal), null, "-"));
+	}
+
+	@Test
+	void aSchemaRefusalIsNamedBeforeAPublicRefusalThatWrapsIt() throws Exception {
+		final var refused = new InvalidValueTypeException("load-op-limit-count", long.class, String.class);
+		final var wrapper = IllegalConfigurationException.publicFailure("log", "the public message", refused);
+		assertEquals("load-op-limit-count: expected long, got string",
+						RunServlet.badRequestMessage(wrapper, SchemaValueTypesTest.schema(), "-"));
+	}
+
+	/** A refusal whose site did not vet a public message keeps the empty body: its message may quote a value. */
+	@Test
+	void aRefusalWithoutAPublicMessageKeepsItsEmptyBody() throws Exception {
+		final var refusal = new IllegalConfigurationException("storage.integrity.mode has unsupported value: " + SECRET);
+		assertNull(RunServlet.badRequestMessage(refusal, SchemaValueTypesTest.schema(), "-"));
+
+		RunServlet.setBadRequestResponse(mockResponse, new IllegalStateException(refusal));
+
+		verify(mockResponse).setStatus(HttpServletResponse.SC_BAD_REQUEST);
+		verify(mockResponse, never()).getWriter();
 	}
 
 	private static Part defaultsPart(final String content) throws IOException {

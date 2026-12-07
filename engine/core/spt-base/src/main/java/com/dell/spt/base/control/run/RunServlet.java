@@ -13,6 +13,7 @@ import com.dell.spt.base.buildinfo.EngineBuildInfoProvider;
 import com.dell.spt.base.control.ApiStatus;
 import com.dell.spt.base.config.ConfigFormat;
 import com.dell.spt.base.config.ConfigUtil;
+import com.dell.spt.base.config.IllegalConfigurationException;
 import com.dell.spt.base.config.InvalidBooleanValueException;
 import com.dell.spt.base.config.InvalidTextValueException;
 import com.dell.spt.base.env.Extension;
@@ -214,7 +215,8 @@ public class RunServlet extends HttpServlet {
 	/**
 	 * Answers 400. A setting the engine refused in the posted settings is named in the body, as plain
 	 * text, so the client that posted it can say which setting to correct; see
-	 * {@link #badRequestMessage}. Any other failure keeps the empty body it had.
+	 * {@link #badRequestMessage}. A refusal raised while the run's steps are built answers its vetted
+	 * public message, if it has one. Any other failure keeps the empty body it had.
 	 */
 	static void setBadRequestResponse(
 					final HttpServletResponse resp,
@@ -239,6 +241,9 @@ public class RunServlet extends HttpServlet {
 	 * group of settings names the group ({@code load-op-recycle: expected map}); an unknown key names
 	 * only the schema branch it was given under. A refused text value keeps its message, which names the
 	 * setting only. A refusal that cannot be placed against the schema answers a generic message.
+	 * Failing those, a configuration refusal raised while the run's steps are built answers its
+	 * {@linkplain IllegalConfigurationException#publicMessage() public message}, which its site vetted
+	 * to hold no configured value; a refusal without one keeps the empty body.
 	 */
 	static String badRequestMessage(final Throwable failure, final Map<String, Object> schema, final String pathSep) {
 		final Set<Throwable> visited = Collections.newSetFromMap(new IdentityHashMap<>());
@@ -281,7 +286,8 @@ public class RunServlet extends HttpServlet {
 								: UNPLACED_OPTION + " under \"" + prefix + "\"";
 			}
 		}
-		return null;
+		final var refusal = IllegalConfigurationException.findPublic(failure);
+		return refusal == null ? null : refusal.publicMessage();
 	}
 
 	/** The plain name of the kind of value a request gave, as a YAML or JSON parser reads it. */
