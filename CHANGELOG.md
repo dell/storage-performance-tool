@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 
 ## [Unreleased]
 
+### Fixed
+
+- **Local runs leave no undeletable engine logs** — Local single-host runs no longer leave engine-owned files the user cannot delete in `/tmp/spt-node-logs-*` (or `/tmp/spt-diagnostics-*` with `SPT_JAVA_OPTS`) or in the results folder. The engine's logs stay inside its container, as on remote hosts; a startup error is still shown. The hidden `.node-home` folder is no longer written into the results folder.
+
 ## [5.17.2] - 2026-12-06
 
 ### Added
