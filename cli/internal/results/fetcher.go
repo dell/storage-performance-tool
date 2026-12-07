@@ -231,8 +231,8 @@ func isConnectionLoss(err error) bool {
 }
 
 // FetchArtifactsForSteps fetches artifacts for the provided step IDs and writes a manifest.
-// It returns ErrNoStepTotals if no step has the required metrics.total.csv and no step's fetched
-// config.yaml turns the metrics summary off (output.metrics.summary.persist: false), and a
+// It returns ErrNoStepTotals if no step has the required metrics.total.csv, unless every step's
+// fetched config.yaml turns the metrics summary off (output.metrics.summary.persist: false), and a
 // FetchTransportError for each step whose artifacts the engine stopped serving; the manifest
 // is written either way.
 func (f *Fetcher) FetchArtifactsForSteps(ctx context.Context, stepIDs []string) (*Manifest, error) {
@@ -253,14 +253,19 @@ func (f *Fetcher) FetchArtifactsForSteps(ctx context.Context, stepIDs []string) 
 			"file", constants.ResultsMetadataFileName, "error", err)
 	}
 	nicNodes := nodes.NicNodes
-	haveAnyTotals := false
+	haveAnyTotals, unexplained := false, len(stepIDs) == 0
 	var transportErrs []error
 	for _, stepID := range stepIDs {
 		sm, transportErr := f.fetchStep(ctx, stepID)
 		f.recordMissingNicFiles(&sm, nicNodes)
 		f.recordMissingEventLoopFiles(&sm, nodes)
 		man.Steps = append(man.Steps, sm)
-		haveAnyTotals = haveAnyTotals || hasSuccessfulGenericTotals(sm) || f.summaryPersistDisabled(sm)
+		switch {
+		case hasSuccessfulGenericTotals(sm):
+			haveAnyTotals = true
+		case !f.summaryPersistDisabled(sm):
+			unexplained = true
+		}
 		if transportErr != nil {
 			transportErrs = append(transportErrs, transportErr)
 		}
@@ -274,7 +279,7 @@ func (f *Fetcher) FetchArtifactsForSteps(ctx context.Context, stepIDs []string) 
 		return nil, err
 	}
 
-	if !haveAnyTotals {
+	if !haveAnyTotals && unexplained {
 		transportErrs = append([]error{ErrNoStepTotals}, transportErrs...)
 	}
 	return man, errors.Join(transportErrs...)

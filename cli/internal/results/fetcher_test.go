@@ -1708,8 +1708,36 @@ func TestFetcher_SuppressingStepBesideAStepWithTotalsSucceeds(t *testing.T) {
 	}
 }
 
+// A suppressing step explains only its own missing totals: beside a step that writes totals but
+// has none (a seeded read whose read step lost them), the run still has no step totals; when every
+// step suppresses, it does not.
+func TestFetcher_SuppressingStepExplainsOnlyItsOwnTotals(t *testing.T) {
+	step1 := "mt-001-20250101.000000.000-seed"
+	step2 := "mt-002-20250101.000000.000-read"
+	handlers := suppressedStepHandlers(step1, suppressedStepConfig("false"), http.StatusOK)
+	for path, h := range suppressedStepHandlers(step2, suppressedStepConfig(""), http.StatusOK) {
+		handlers[path] = h
+	}
+	srv := newTestServer(t, handlers)
+	defer srv.Close()
+	_, err := lostEngineFetcher(srv.URL, t.TempDir()).FetchArtifactsForSteps(context.Background(), []string{step1, step2})
+	if !errors.Is(err, ErrNoStepTotals) || IsFetchTransportError(err) {
+		t.Fatalf("err = %v, want only ErrNoStepTotals", err)
+	}
+
+	handlers = suppressedStepHandlers(step1, suppressedStepConfig("false"), http.StatusOK)
+	for path, h := range suppressedStepHandlers(step2, suppressedStepConfig("false"), http.StatusOK) {
+		handlers[path] = h
+	}
+	all := newTestServer(t, handlers)
+	defer all.Close()
+	if _, err := lostEngineFetcher(all.URL, t.TempDir()).FetchArtifactsForSteps(context.Background(), []string{step1, step2}); err != nil {
+		t.Fatalf("every step suppresses: err = %v, want nil", err)
+	}
+}
+
 // A suppressing step does not hide a lost engine: a step whose index.json request fails is still a
-// transport error, beside the suppressing step or on its own.
+// transport error and has no totals, beside the suppressing step or on its own.
 func TestFetcher_SuppressingStepKeepsTheTransportError(t *testing.T) {
 	step1 := "mt-001-20250101.000000.000-seed"
 	step2 := "mt-002-20250101.000000.000-read"
@@ -1719,7 +1747,9 @@ func TestFetcher_SuppressingStepKeepsTheTransportError(t *testing.T) {
 	defer srv.Close()
 	_, err := lostEngineFetcher(srv.URL, t.TempDir()).FetchArtifactsForSteps(context.Background(), []string{step1, step2})
 	wantTransportError(t, err, step2, "index.json")
-	wantTotalsKept(t, err)
+	if !errors.Is(err, ErrNoStepTotals) {
+		t.Fatalf("err = %v, want the no-totals error too", err)
+	}
 
 	lost := newTestServer(t, map[string]http.HandlerFunc{"/logs/" + step1 + "/index.json": dropConnection(t)})
 	defer lost.Close()
