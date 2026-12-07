@@ -8,6 +8,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 
 ### Fixed
 
+- **`s3-aws` multipart uploads with `--checksum`** — `s3-aws` multipart uploads with `--checksum` now send the configured algorithm on each part and list each part's checksum in CompleteMultipartUpload; uploads with crc32c, sha1, sha256 or crc64-nvme no longer fail there. Since 5.9.0 (crc64-nvme since 5.9.1). `write-verify --checksum sha256` without `--part-size` no longer fails on objects larger than `storage.crt.minimumPartSizeBytes`, and counts the client's per-part hashing as an additional payload pass. Since 5.14.0.
 - **A run that loses its engine exits 1** — When the engine stops answering before a run ends or while its results are fetched (for example, its container is removed), the results fetch finds no step totals or runs out of time, or the run is stopped from outside with `DELETE /run`, `spt run` and `spt replay` now exit 1 with an error saying the results are incomplete, instead of exiting 0. A standalone DELETE run keeps its exit code. **Compatibility:** a script that saw exit 0 for such a run now sees 1, including a run with `output.metrics.summary.persist=false`, which writes no totals.
 
 ## [5.17.2] - 2026-12-06
