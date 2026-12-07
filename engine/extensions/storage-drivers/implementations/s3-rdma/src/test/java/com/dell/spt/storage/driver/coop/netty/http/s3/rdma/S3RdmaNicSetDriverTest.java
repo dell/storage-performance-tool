@@ -40,7 +40,9 @@ import com.dell.spt.storage.driver.coop.netty.http.s3.rdma.RdmaNicLoopback.Run;
 import com.dell.spt.storage.driver.coop.netty.nic.NicSetSettings;
 import com.github.akurilov.confuse.Config;
 import io.netty.channel.epoll.Epoll;
+import java.nio.ByteBuffer;
 import java.util.ArrayList;
+import java.util.Base64;
 import java.util.List;
 import java.util.Set;
 import java.util.concurrent.TimeUnit;
@@ -48,6 +50,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.LongSupplier;
 import java.util.stream.Collectors;
 import java.util.stream.IntStream;
+import java.util.zip.CRC32C;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -361,6 +364,63 @@ final class S3RdmaNicSetDriverTest {
 		assertEquals(1, run.nic(0).stats.prepareFailed.sum());
 		assertEquals(2048, stub.object(BUCKET + "/prepare-fails-once").length);
 		run.awaitIdle();
+	}
+
+	// ---------- checksums ----------
+
+	/** Not a multiple of the fixture's 64 KB data ring, so the bytes after a payload are not the payload's own. */
+	private static final int CHECKSUMMED_SIZE = 3 * 65536 + 4097;
+
+	@Test
+	void aPutAndEachPartWithAChecksumSendTheChecksumOfTheBytesTheStubReads() throws Exception {
+		final var root = RdmaNicLoopback.root(rdma(false, true, 1), stub.listeners(2), NICS.subList(0, 2), 2);
+		root.val("storage-checksum-enabled", true);
+		root.val("storage-checksum-algorithm", "crc32c");
+		final var run = started(root);
+
+		assertEquals(Operation.Status.SUCC, run.execute(op(OpType.CREATE, "checksummed", CHECKSUMMED_SIZE)).status());
+		final byte[] object = stub.object(BUCKET + "/checksummed");
+		assertArrayEquals(RdmaNicLoopback.expected("checksummed", CHECKSUMMED_SIZE), object);
+		final var put = stub.objectRequests().stream().filter(request -> "PUT".equals(request.method())).toList();
+		assertEquals(1, put.size(), () -> "requests: " + stub.objectRequests());
+		assertNotNull(put.get(0).token(), "the PUT went over RDMA");
+		assertEquals(crc32c(object, 0, object.length), put.get(0).checksums().get("x-amz-checksum-crc32c"), put.get(0)::toString);
+
+		final int parts = 2;
+		assertTrue(run.driver().put(upload("checksummed-upload", CHECKSUMMED_SIZE, parts)));
+		awaitUpload(run);
+		final byte[] whole = stub.object(BUCKET + "/checksummed-upload");
+		assertArrayEquals(freshBytes("checksummed-upload", CHECKSUMMED_SIZE * parts), whole);
+		final var partRequests = stub.objectRequests().stream()
+						.filter(request -> request.query() != null && request.query().contains("partNumber="))
+						.toList();
+		assertEquals(parts, partRequests.size(), () -> "requests: " + stub.objectRequests());
+		for (final Request part : partRequests) {
+			assertNotNull(part.token(), "the part went over RDMA");
+			final int number = Integer.parseInt(part.query().replaceAll(".*partNumber=(\\d+).*", "$1"));
+			assertEquals(crc32c(whole, (number - 1) * CHECKSUMMED_SIZE, CHECKSUMMED_SIZE),
+							part.checksums().get("x-amz-checksum-crc32c"), part::toString);
+		}
+		run.awaitIdle();
+	}
+
+	private static String crc32c(final byte[] bytes, final int from, final int length) {
+		final var crc = new CRC32C();
+		crc.update(bytes, from, length);
+		return Base64.getEncoder().encodeToString(ByteBuffer.allocate(Integer.BYTES).putInt((int) crc.getValue()).array());
+	}
+
+	/** The bytes of a fresh item {@code name} at offset 0, as {@link #upload} makes it. */
+	private static byte[] freshBytes(final String name, final int size) throws Exception {
+		try (final var input = RdmaNicLoopback.dataInput()) {
+			final var item = new DataItemImpl(name, 0, size);
+			item.dataInput(input);
+			final var buffer = ByteBuffer.allocate(size);
+			while (buffer.hasRemaining()) {
+				item.read(buffer);
+			}
+			return buffer.array();
+		}
 	}
 
 	// ---------- NIC pools ----------

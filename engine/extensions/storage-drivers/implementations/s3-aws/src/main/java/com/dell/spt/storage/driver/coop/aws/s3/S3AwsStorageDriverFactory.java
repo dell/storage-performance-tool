@@ -279,13 +279,13 @@ public final class S3AwsStorageDriverFactory<I extends Item, O extends Operation
 		try {
 			accessKey = storageConfig.stringVal("auth-uid");
 		} catch (Exception e) {
-			throw new IllegalConfigurationException(
+			throw IllegalConfigurationException.publicFailure(
 							"Missing required config: storage.auth.uid (access key)");
 		}
 		try {
 			secretKey = storageConfig.stringVal("auth-secret");
 		} catch (Exception e) {
-			throw new IllegalConfigurationException(
+			throw IllegalConfigurationException.publicFailure(
 							"Missing required config: storage.auth.secret (secret key)");
 		}
 		return AwsBasicCredentials.create(accessKey, secretKey);
@@ -386,7 +386,7 @@ public final class S3AwsStorageDriverFactory<I extends Item, O extends Operation
 		}
 
 		if (endpoint == null) {
-			throw new IllegalConfigurationException(
+			throw IllegalConfigurationException.publicFailure(
 							"Missing required config: storage.net.node.addrs " +
 											"(S3 endpoint address)");
 		}

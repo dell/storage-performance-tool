@@ -3,6 +3,7 @@ package com.dell.spt.storage.driver.coop.netty.http.s3.rdma;
 import com.dell.spt.base.config.InitialConfigSchemaProvider;
 import com.dell.spt.base.data.DataInput;
 import com.dell.spt.base.item.DataItem;
+import com.dell.spt.base.item.DataItemImpl;
 import com.dell.spt.base.item.Item;
 import com.dell.spt.base.item.op.OpType;
 import com.dell.spt.base.item.op.Operation;
@@ -21,6 +22,7 @@ import org.junit.jupiter.api.Test;
 import org.mockito.Mockito;
 
 import java.nio.ByteBuffer;
+import java.util.ArrayList;
 import java.nio.charset.StandardCharsets;
 import java.util.Base64;
 import java.util.HashMap;
@@ -34,6 +36,8 @@ import java.util.zip.Checksum;
 
 import static com.dell.spt.base.Constants.APP_NAME;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class S3RdmaChecksumParityTest {
 
@@ -211,5 +215,63 @@ class S3RdmaChecksumParityTest {
 		final byte[] payload = new byte[0];
 		final String expected = "AAAAAAAAAAA=";
 		assertEquals(expected, checksumHeaderFor("crc64-nvme", payload));
+	}
+
+	// ---------- after the RDMA copy ----------
+
+	/** Not a divisor of any size below, so the bytes after a payload are not the payload's own. */
+	private static final SizeInBytes RING_SIZE = new SizeInBytes("64KB");
+	private static final long ITEM_OFFSET = 12_345;
+	private static final List<String> ALGORITHMS = List.of("crc32", "crc32c", "sha1", "sha256", "crc64-nvme", "md5");
+	/** Below two copy parts, so one thread copies it; and above, so a copier with threads splits it. */
+	private static final int[] SIZES = {RdmaPayloadCopier.PART_BYTES - 7, 2 * RdmaPayloadCopier.PART_BYTES + 4097
+	};
+
+	@Test
+	void applyChecksumAfterTheRdmaCopyMatchesThatOfAFreshItem() throws Exception {
+		final List<String> mismatches = new ArrayList<>();
+		int checked = 0;
+		for (final String algorithm : ALGORITHMS) {
+			final TestS3RdmaDriver drv = new TestS3RdmaDriver(baseConfig(true, algorithm, "s3.us-east-1.amazonaws.com:443"));
+			for (final boolean dedupable : new boolean[]{true, false
+			}) {
+				try (final DataInput input = DataInput.instance(null, "7a42d9c483244167", RING_SIZE, 16, false, 0.0, dedupable);
+								final var single = new RdmaPayloadCopier(1, "rdma-checksum-single-");
+								final var split = new RdmaPayloadCopier(3, "rdma-checksum-split-");
+								final var stoppable = RdmaPayloadCopier.stoppable(2, "rdma-checksum-lane-")) {
+					for (final int size : SIZES) {
+						final String expected = checksumHeader(drv, algorithm, item(input, size));
+						assertNotNull(expected, algorithm);
+						for (final var copier : List.of(single, split, stoppable)) {
+							final DataItem copied = item(input, size);
+							copier.copy(copied, ByteBuffer.allocateDirect(size), size);
+							assertEquals(size, copied.position(), "the copy leaves the item at its end");
+							final String actual = checksumHeader(drv, algorithm, copied);
+							checked++;
+							if (!expected.equals(actual)) {
+								mismatches.add(algorithm + " dedupable=" + dedupable + " size=" + size + " copier="
+												+ (copier == single ? "single" : copier == split ? "split" : "stoppable"));
+							}
+						}
+					}
+				}
+			}
+		}
+		assertEquals(ALGORITHMS.size() * 2 * SIZES.length * 3, checked);
+		assertTrue(mismatches.isEmpty(), mismatches.size() + " of " + checked + " mismatched: " + mismatches);
+	}
+
+	private static DataItem item(final DataInput input, final int size) {
+		final var item = new DataItemImpl("obj", ITEM_OFFSET, size);
+		item.dataInput(input);
+		return item;
+	}
+
+	/** The checksum header of a PUT of {@code item}, which has no integrity metadata. */
+	private static String checksumHeader(final TestS3RdmaDriver drv, final String algorithm, final DataItem item) {
+		final Operation<Item> op = new OperationImpl<>(1, OpType.CREATE, item, null, "/bucket", TEST_CRED);
+		final HttpHeaders headers = new DefaultHttpHeaders();
+		drv.applyChecksumForTest(headers, op);
+		return headers.get(checksumHeaderName(algorithm));
 	}
 }

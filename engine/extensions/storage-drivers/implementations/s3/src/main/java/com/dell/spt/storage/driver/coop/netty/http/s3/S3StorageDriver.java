@@ -1808,6 +1808,8 @@ public class S3StorageDriver<I extends Item, O extends Operation<I>>
 		final MessageDigest digest = checksumStrategy.digestSupplier.get();
 
 		try {
+			// The RDMA copy runs before the request is built, and leaves the item at its end
+			dataItem.position(0);
 			// Reset the digest
 			digest.reset();
 

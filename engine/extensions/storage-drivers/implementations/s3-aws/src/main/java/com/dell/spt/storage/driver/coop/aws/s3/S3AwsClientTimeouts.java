@@ -105,29 +105,29 @@ record S3AwsClientTimeouts(
 	static S3AwsClientTimeouts from(final Config storageConfig) throws IllegalConfigurationException {
 		final Config crt = storageConfig.configVal("crt");
 		if (crt == null) {
-			throw new IllegalConfigurationException("Missing required config: storage.crt");
+			throw IllegalConfigurationException.publicFailure("Missing required config: storage.crt");
 		}
 		final long connectionMs = readMillis(crt, CONNECTION_TIMEOUT_KEY);
 		final long socketMs = readMillis(crt, SOCKET_TIMEOUT_KEY);
 		final long requestMs = readMillis(crt, REQUEST_TIMEOUT_KEY);
 		final long stopMs = readMillis(crt, STOP_TIMEOUT_KEY);
 		if (connectionMs <= 0) {
-			throw new IllegalConfigurationException(
+			throw IllegalConfigurationException.publicFailure(
 							"storage.crt." + CONNECTION_TIMEOUT_KEY + " must be a positive number of milliseconds, got "
 											+ connectionMs);
 		}
 		if (socketMs < 0 || (socketMs > 0 && socketMs < MINIMUM_STALL_TIMEOUT_MS)) {
-			throw new IllegalConfigurationException(
+			throw IllegalConfigurationException.publicFailure(
 							"storage.crt." + SOCKET_TIMEOUT_KEY + " must be 0 (stalled requests are not detected) or at least "
 											+ MINIMUM_STALL_TIMEOUT_MS + " milliseconds, got " + socketMs);
 		}
 		if (requestMs < 0) {
-			throw new IllegalConfigurationException(
+			throw IllegalConfigurationException.publicFailure(
 							"storage.crt." + REQUEST_TIMEOUT_KEY + " must be 0 (requests are waited for without bound) or a"
 											+ " positive number of milliseconds, got " + requestMs);
 		}
 		if (stopMs < 0) {
-			throw new IllegalConfigurationException(
+			throw IllegalConfigurationException.publicFailure(
 							"storage.crt." + STOP_TIMEOUT_KEY + " must be 0 (requests in flight are not cancelled when the step"
 											+ " stops) or a positive number of milliseconds, got " + stopMs);
 		}
@@ -140,8 +140,8 @@ record S3AwsClientTimeouts(
 		try {
 			return crt.intVal(key);
 		} catch (final RuntimeException failure) {
-			throw new IllegalConfigurationException(
-							"storage.crt." + key + " is missing or is not an integer number of milliseconds", failure);
+			final var message = "storage.crt." + key + " is missing or is not an integer number of milliseconds";
+			throw IllegalConfigurationException.publicFailure(message, message, failure);
 		}
 	}
 

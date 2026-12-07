@@ -95,6 +95,8 @@ public abstract class NettyStorageDriverBase<I extends Item, O extends Operation
 	static final String PQC_MODE_PREFER = "prefer";
 	static final String PQC_MODE_REQUIRE = "require";
 	private static final List<String> PQC_MODES = List.of(PQC_MODE_OFF, PQC_MODE_PREFER, PQC_MODE_REQUIRE);
+	/** The post-quantum groups a {@code pqcMode=require} refusal lists. */
+	private static final String PQC_GROUP_NAMES = "X25519MLKEM768, SecP256r1MLKEM768, SecP384r1MLKEM1024, MLKEM512, MLKEM768, MLKEM1024";
 	private static final String TLS13 = "TLSv1.3";
 	/** Offered under {@code pqcMode=off} when {@code namedGroups} is empty, instead of the JDK default. */
 	static final List<String> OFF_DEFAULT_GROUPS = List.of("x25519", "secp256r1", "secp384r1");
@@ -169,17 +171,22 @@ public abstract class NettyStorageDriverBase<I extends Item, O extends Operation
 			final List<String> effectiveProtocols;
 			if (PQC_MODE_REQUIRE.equals(sslPqcMode)) {
 				if (!hasTls13(protocols)) {
-					throw new IllegalConfigurationException(
+					throw IllegalConfigurationException.publicFailure(
 									"pqcMode=require needs TLSv1.3 in storage.net.ssl.protocols (configured: "
 													+ String.join(", ", protocols)
-													+ ")");
+													+ ")",
+									"storage.net.ssl.pqcMode=require needs TLSv1.3 in storage.net.ssl.protocols",
+									null);
 				}
 				sslNamedGroups = TlsGroupSupport.pqcGroups(configuredGroups);
 				if (sslNamedGroups.length == 0) {
-					throw new IllegalConfigurationException(
+					throw IllegalConfigurationException.publicFailure(
 									"pqcMode=require needs a post-quantum group in storage.net.ssl.namedGroups (configured: "
 													+ String.join(", ", configuredGroups)
-													+ "; post-quantum groups: X25519MLKEM768, SecP256r1MLKEM768, SecP384r1MLKEM1024, MLKEM512, MLKEM768, MLKEM1024)");
+													+ "; post-quantum groups: " + PQC_GROUP_NAMES + ")",
+									"storage.net.ssl.pqcMode=require needs a post-quantum group in storage.net.ssl.namedGroups"
+													+ " (post-quantum groups: " + PQC_GROUP_NAMES + ")",
+									null);
 				}
 				// TLS 1.2 key exchange (ECDHE, DHE, RSA) is classical
 				effectiveProtocols = List.of(TLS13);
@@ -1224,8 +1231,10 @@ public abstract class NettyStorageDriverBase<I extends Item, O extends Operation
 		}
 		final var normalized = mode.trim().toLowerCase(Locale.ROOT);
 		if (!PQC_MODES.contains(normalized)) {
-			throw new IllegalConfigurationException(
-							"Unknown storage.net.ssl.pqcMode \"" + mode + "\"; valid values: " + String.join(", ", PQC_MODES));
+			throw IllegalConfigurationException.publicFailure(
+							"Unknown storage.net.ssl.pqcMode \"" + mode + "\"; valid values: " + String.join(", ", PQC_MODES),
+							"Unknown storage.net.ssl.pqcMode value; valid values: " + String.join(", ", PQC_MODES),
+							null);
 		}
 		return normalized;
 	}
@@ -1244,13 +1253,20 @@ public abstract class NettyStorageDriverBase<I extends Item, O extends Operation
 			return SslProvider.JDK;
 		}
 		if (SslProvider.OPENSSL.name().equals(normalized) || SslProvider.OPENSSL_REFCNT.name().equals(normalized)) {
-			throw new IllegalConfigurationException(
+			// The public message names the provider by its upper-case name, one of a fixed set
+			throw IllegalConfigurationException.publicFailure(
 							"storage.net.ssl.provider="
 											+ trimmed
-											+ " is not supported because the bundle does not ship netty-tcnative; use storage.net.ssl.provider=JDK");
+											+ " is not supported because the bundle does not ship netty-tcnative; use storage.net.ssl.provider=JDK",
+							"storage.net.ssl.provider="
+											+ normalized
+											+ " is not supported because the bundle does not ship netty-tcnative; use storage.net.ssl.provider=JDK",
+							null);
 		}
-		throw new IllegalConfigurationException(
-						"Unknown storage.net.ssl.provider \"" + providerName + "\"; valid value: JDK");
+		throw IllegalConfigurationException.publicFailure(
+						"Unknown storage.net.ssl.provider \"" + providerName + "\"; valid value: JDK",
+						"Unknown storage.net.ssl.provider value; valid value: JDK",
+						null);
 	}
 
 	/** The groups {@code pqcMode=off} offers: the configured ones without post-quantum groups. */
@@ -1260,10 +1276,13 @@ public abstract class NettyStorageDriverBase<I extends Item, O extends Operation
 			return classical;
 		}
 		if (TlsGroupSupport.pqcGroups(configuredGroups).length > 0) {
-			throw new IllegalConfigurationException(
+			throw IllegalConfigurationException.publicFailure(
 							"pqcMode=off offers no post-quantum group, but storage.net.ssl.namedGroups has only post-quantum groups ("
 											+ String.join(", ", configuredGroups)
-											+ "); add a classical group or use pqcMode=prefer");
+											+ "); add a classical group or use pqcMode=prefer",
+							"storage.net.ssl.pqcMode=off offers no post-quantum group, but storage.net.ssl.namedGroups has only"
+											+ " post-quantum groups; add a classical group or use storage.net.ssl.pqcMode=prefer",
+							null);
 		}
 		// An empty list would leave the choice to the JDK, whose default may offer a post-quantum group
 		return OFF_DEFAULT_GROUPS.toArray(new String[0]);
@@ -1323,8 +1342,11 @@ public abstract class NettyStorageDriverBase<I extends Item, O extends Operation
 		final var jsseProvider = resolveJsseProvider(jsseProviderName);
 		if (jsseProvider == null) {
 			if (PQC_MODE_REQUIRE.equals(sslPqcMode)) {
-				throw new IllegalConfigurationException(
-								"PQC TLS provider \"" + jsseProviderName + "\" is unavailable in require mode");
+				throw IllegalConfigurationException.publicFailure(
+								"PQC TLS provider \"" + jsseProviderName + "\" is unavailable in require mode",
+								"the TLS provider storage.net.ssl.jsseProvider names is unavailable, and storage.net.ssl.pqcMode=require"
+												+ " needs it",
+								null);
 			}
 			Loggers.MSG.warn(
 							"{}: PQC TLS provider \"{}\" is unavailable; falling back to default JSSE provider",

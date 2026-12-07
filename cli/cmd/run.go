@@ -1192,6 +1192,8 @@ func startAutoResultsMonitor(parentCtx context.Context, baseURL, label, resultsD
 				}
 			}
 
+			fetchStepIDs = withFailureStep(fetchStepIDs, outcome.Tracker)
+
 			if metadata != nil {
 				metadata.ActualStepIDs = append([]string(nil), stepIDs...)
 				metadata.DiscoveredStepIDs = uniqueStepIDs(metadata.DiscoveredStepIDs, runtimeStepIDs)
@@ -1928,6 +1930,15 @@ func uniqueStepIDs(lists ...[]string) []string {
 		}
 	}
 	return out
+}
+
+// withFailureStep adds the step the run failed in to the steps to fetch, so that its errors.log is
+// fetched: a step that fails before it publishes metrics is not in the discovered steps.
+func withFailureStep(fetch []string, tracker *portcheck.RunResult) []string {
+	if tracker == nil || tracker.FailureStepID == "" || slices.Contains(fetch, tracker.FailureStepID) {
+		return fetch
+	}
+	return uniqueStepIDs(fetch, []string{tracker.FailureStepID})
 }
 
 func selectResultStepIDs(expected, fleet, node []string) (selected, runtime []string) {
