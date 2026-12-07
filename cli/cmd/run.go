@@ -644,8 +644,10 @@ var (
 	captureDriverStatsFunc        = results.CaptureTerminalDriverStatsForRunContext
 	observeDriverStatsFunc        = results.ObserveTerminalDriverStatsForRunContext
 	driverStatsCollectInterval    = constants.AutoResultsDriverStatsInterval
-	newResultsFetcherFunc         = func(baseURL, outputDir string) autoResultsFetcher {
-		return &fetcherAdapter{results.NewFetcher(baseURL, outputDir)}
+	newResultsFetcherFunc         = func(baseURL, outputDir string, secretValues []string) autoResultsFetcher {
+		fetcher := results.NewFetcher(baseURL, outputDir)
+		fetcher.SecretValues = secretValues
+		return &fetcherAdapter{fetcher}
 	}
 	makeResultsDirFunc           = os.MkdirAll
 	archivePreparedRunInputsFunc = archivePreparedRunInputs
@@ -1212,7 +1214,7 @@ func startAutoResultsMonitor(parentCtx context.Context, baseURL, label, resultsD
 			integrityFinalizationReady := artifactsReady
 			if artifactsReady {
 				writeProgress("Auto-results: fetching %d step(s): %s\n", len(fetchStepIDs), strings.Join(fetchStepIDs, ", "))
-				fetch := newResultsFetcherFunc(baseURL, root)
+				fetch := newResultsFetcherFunc(baseURL, root, metadata.knownSecretValues())
 				if _, ferr := fetch.FetchArtifactsForSteps(artifactCtx, fetchStepIDs); ferr != nil {
 					outcome.ArtifactErr = errors.Join(outcome.ArtifactErr, ferr)
 					logging.LogError("auto-results", "artifact fetch failed", ferr, "base_url", baseURL, "out", root)

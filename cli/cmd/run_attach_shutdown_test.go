@@ -74,7 +74,7 @@ func installAttachShutdownSeams(t *testing.T, interrupt bool) (shutdowns func() 
 	}
 	discoverStepIDsFunc = func(context.Context, string, int64) ([]string, error) { return nil, nil }
 	discoverFleetStepIDsFunc = func(context.Context, string, int64) ([]string, error) { return nil, nil }
-	newResultsFetcherFunc = func(_, output string) autoResultsFetcher {
+	newResultsFetcherFunc = func(_, output string, _ []string) autoResultsFetcher {
 		return &fakeFetcher{output: output}
 	}
 	generateRunSummaryFunc = func(context.Context, string, io.Writer, summary.RunEnd) (*summary.RunSummary, error) {

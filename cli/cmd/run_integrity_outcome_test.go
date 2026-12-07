@@ -205,7 +205,7 @@ func TestAutoResultsFetchesAnUnseenCompletedReadStep(t *testing.T) {
 				}}
 			}
 			fetcher := &fakeFetcher{manifest: &results.Manifest{}}
-			newResultsFetcherFunc = func(_, output string) autoResultsFetcher {
+			newResultsFetcherFunc = func(_, output string, _ []string) autoResultsFetcher {
 				fetcher.output = output
 				return fetcher
 			}
