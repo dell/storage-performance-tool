@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 
 ## [Unreleased]
 
+### Fixed
+
+- **`s3-aws` multipart uploads with `--checksum`** — `s3-aws` multipart uploads with `--checksum` now send the configured algorithm on each part and list each part's checksum in CompleteMultipartUpload; uploads with crc32c, sha1, sha256 or crc64-nvme no longer fail there. `write-verify --checksum sha256` without `--part-size` no longer fails on objects larger than `storage.crt.minimumPartSizeBytes`. Since 5.9.0.
+
 ## [5.17.2] - 2026-12-06
 
 ### Added

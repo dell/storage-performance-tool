@@ -377,6 +377,48 @@ public class S3AwsStorageDriverTest {
 			assertEquals("returned-version", op.returnedVersionId());
 		}
 
+		/**
+		 * The CRT client sends a PUT above its minimum part size as a multipart upload, where a
+		 * whole-object SHA-256 would be a full-object checksum: there the PUT asks for SHA-256 per part.
+		 * At or below it, the PUT carries the whole object's SHA-256.
+		 */
+		@ParameterizedTest
+		@CsvSource({"5, true", "4, true", "3, false"
+		})
+		@SuppressWarnings("unchecked")
+		void putCarriesTheWholeObjectSha256OnlyUpToTheCrtMinimumPartSize(
+						final long crtMinimumPartSizeBytes, final boolean wholeObjectSha256) throws Exception {
+			setChecksumFields(drv, true, ChecksumAlgorithm.SHA256);
+			final Field threshold = S3AwsStorageDriver.class.getDeclaredField("crtMinimumPartSizeBytes");
+			threshold.setAccessible(true);
+			threshold.setLong(drv, crtMinimumPartSizeBytes);
+			when(mockS3Client.putObject(any(PutObjectRequest.class), any(AsyncRequestBody.class)))
+							.thenReturn(CompletableFuture.completedFuture(PutObjectResponse.builder().build()));
+
+			final byte[] content = "body".getBytes(StandardCharsets.UTF_8);
+			final IntegrityMetadata metadata = metadataFor(content);
+			final DataItem item = new DataItemImpl("key", 0, content.length);
+			item.dataInput(DataInput.instance(
+							null, "7a42d9c483244167", new SizeInBytes("4MB"), 1, false));
+			final DataOperationImpl<DataItem> op = new DataOperationImpl<>(
+							0, OpType.CREATE, item, null, "/bucket", TEST_CRED, null, 0);
+			op.integrityMetadata(metadata);
+
+			drv.execute((Operation<Item>) (Operation<?>) op).join();
+
+			final ArgumentCaptor<PutObjectRequest> request = ArgumentCaptor.forClass(PutObjectRequest.class);
+			verify(mockS3Client).putObject(request.capture(), any(AsyncRequestBody.class));
+			if (wholeObjectSha256) {
+				assertEquals(
+								Base64.getEncoder().encodeToString(HexFormat.of().parseHex(metadata.digest())),
+								request.getValue().checksumSHA256());
+				assertNull(request.getValue().checksumAlgorithm());
+			} else {
+				assertNull(request.getValue().checksumSHA256());
+				assertEquals(ChecksumAlgorithm.SHA256, request.getValue().checksumAlgorithm());
+			}
+		}
+
 		@Test
 		@SuppressWarnings({"unchecked", "rawtypes"
 		})
