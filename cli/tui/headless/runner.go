@@ -362,19 +362,40 @@ func (r *MultiHostHeadlessRunner) runWithParams(ctx context.Context, image strin
 		return err
 	}
 
+	// Stop polling before this CLI's own /shutdown, which the engine reports as
+	// STOPPED, so the stop is never read as a stop from outside this CLI.
+	testOrchestrator.StopMetricsPolling()
+	completionErr = testOrchestrator.CompletionError()
+
 	// Stop all containers
 	r.output("SHUTDOWN", "Stopping all containers...")
 	stopErr := stopAllContainersAfterRun(ctx, r.orchestrator)
 	if stopErr != nil {
 		r.output("ERROR", fmt.Sprintf("Failed to stop containers: %v", stopErr))
-		if err == nil {
-			err = stopErr
-		}
 	} else {
 		r.output("SHUTDOWN", "All containers stopped successfully")
 	}
 
-	return multiHostShutdownResult(errors.Join(err, completionErr), stopErr)
+	return multiHostRunResult(err, ctx.Err(), completionErr, stopErr)
+}
+
+// multiHostRunResult maps a host-orchestrated run's wait result, the context
+// error observed after the stop, completion failure and container stop error
+// to the runner's result. A signal that arrives during an auto-terminate stop
+// replaces the auto-terminate result. A completion failure is returned as it
+// is: it can wrap an HTTP client timeout, which matches context.DeadlineExceeded
+// and must never read as an auto-terminate.
+func multiHostRunResult(runErr, interruptErr, completionErr, stopErr error) error {
+	if interruptErr != nil && errors.Is(runErr, errAutoTerminateReached) {
+		runErr = interruptErr
+	}
+	if completionErr != nil {
+		if runErr != nil && !errors.Is(runErr, errAutoTerminateReached) {
+			return errors.Join(runErr, completionErr, stopErr)
+		}
+		return errors.Join(completionErr, stopErr)
+	}
+	return multiHostShutdownResult(runErr, stopErr)
 }
 
 // stopSessionRunAtAutoTerminate has the run session stop the run at the
@@ -550,6 +571,7 @@ func (r *HeadlessRunner) runWithParams(ctx context.Context, image string, scenar
 	// Set up signal handling for graceful shutdown
 	sigChan := make(chan os.Signal, 1)
 	signal.Notify(sigChan, syscall.SIGINT, syscall.SIGTERM)
+	defer signal.Stop(sigChan)
 
 	// Create context that can be cancelled
 	runCtx, cancel := context.WithCancel(ctx)
@@ -557,9 +579,12 @@ func (r *HeadlessRunner) runWithParams(ctx context.Context, image string, scenar
 
 	// Handle signals in a goroutine
 	go func() {
-		sig := <-sigChan
-		r.output("SIGNAL", "Received signal %s, shutting down gracefully...", sig)
-		cancel()
+		select {
+		case sig := <-sigChan:
+			r.output("SIGNAL", "Received signal %s, shutting down gracefully...", sig)
+			cancel()
+		case <-runCtx.Done():
+		}
 	}()
 
 	// Initialize
@@ -728,6 +753,8 @@ func (r *HeadlessRunner) runBenchmark(ctx context.Context, scenarioPath string, 
 	case <-r.launchHooks.WorkloadTerminal():
 	}
 	completionErr := r.orchestrator.CompletionError()
+	// A signal or the caller's cancellation before the run completed interrupts it.
+	interrupted := ctx.Err() != nil && !channelClosed(r.orchestrator.CompletionCh())
 	// A run that ended on its own as the deadline fired counts as completed.
 	autoTerminated := deadline.reachedNow() && ctx.Err() == nil &&
 		!channelClosed(r.orchestrator.CompletionCh()) && !channelClosed(r.launchHooks.WorkloadTerminal())
@@ -777,12 +804,24 @@ func (r *HeadlessRunner) runBenchmark(ctx context.Context, scenarioPath string, 
 		r.output("ERROR", "Benchmark failed: %v", completionErr)
 		return completionErr
 	}
+	if interrupted {
+		return r.interrupted(ctx.Err())
+	}
 	if autoTerminated {
+		if err := ctx.Err(); err != nil {
+			// A signal arrived while the auto-terminate stop was running.
+			return r.interrupted(err)
+		}
 		r.output("COMPLETE", "Auto-terminate stopped the run")
 		return &AutoTerminateError{CleanupComplete: true}
 	}
 	r.output("COMPLETE", "Benchmark completed")
 	return nil
+}
+
+func (r *HeadlessRunner) interrupted(err error) error {
+	r.output("SHUTDOWN", "Benchmark interrupted: %v", err)
+	return err
 }
 
 func (r *HeadlessRunner) outputMetricsUpdate(update *tui.MultiNodeMetricsUpdate) {
