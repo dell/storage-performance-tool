@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 
 ## [Unreleased]
 
+### Fixed
+
+- **`s3-rdma` checksums** — `s3-rdma` PUTs and multipart parts with `--checksum` now send the checksum of their payload; before, they hashed the bytes after it, and a target that verifies checksums refused them. Since 5.2.0 (engine config), 5.7.1 (`--checksum`).
+
 ## [5.17.2] - 2026-12-06
 
 ### Added

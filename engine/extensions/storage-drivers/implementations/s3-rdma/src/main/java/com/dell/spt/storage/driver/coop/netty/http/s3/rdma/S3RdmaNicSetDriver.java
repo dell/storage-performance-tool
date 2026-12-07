@@ -862,6 +862,7 @@ final class S3RdmaNicSetDriver<I extends Item, O extends Operation<I>> extends S
 			prepared.nic = nic;
 			if (lane.cancelled()) {
 				releaseContext(prepared, true);
+				rewindPayload((DataOperation<?>) op, prepared.payloadStart);
 				return false;
 			}
 			context = prepared;
