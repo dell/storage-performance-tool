@@ -88,8 +88,8 @@ public class IllegalConfigurationException
 		final Set<Throwable> visited = Collections.newSetFromMap(new IdentityHashMap<>());
 		for (var cause = failure; cause != null && visited.add(cause); cause = cause.getCause()) {
 			if (cause instanceof IllegalConfigurationException refusal
-							&& refusal.publicMessage != null
-							&& !refusal.publicMessage.isBlank()) {
+							&& refusal.publicMessage() != null
+							&& !refusal.publicMessage().isBlank()) {
 				return refusal;
 			}
 		}
