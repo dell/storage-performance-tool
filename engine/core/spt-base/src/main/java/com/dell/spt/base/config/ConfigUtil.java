@@ -11,7 +11,10 @@ import com.fasterxml.jackson.databind.SerializationFeature;
 import com.fasterxml.jackson.dataformat.yaml.YAMLMapper;
 import com.dell.spt.base.logging.Loggers;
 import com.github.akurilov.commons.collection.TreeUtil;
+import com.github.akurilov.commons.reflection.TypeUtil;
 import com.github.akurilov.confuse.Config;
+import com.github.akurilov.confuse.exceptions.InvalidValuePathException;
+import com.github.akurilov.confuse.exceptions.InvalidValueTypeException;
 import com.github.akurilov.confuse.impl.BasicConfig;
 import java.io.File;
 import java.io.IOException;
@@ -292,6 +295,7 @@ public interface ConfigUtil {
 		});
 		validateBooleanValues(schema, configTree, "-");
 		DocumentValueTypes.settle(schema, configTree, "-", () -> mapper.getFactory().createParser(file));
+		validateSchemaValues(schema, configTree, "-");
 		return new BasicConfig("-", schema, configTree);
 	}
 
@@ -303,6 +307,7 @@ public interface ConfigUtil {
 		});
 		validateBooleanValues(schema, configTree, "-");
 		DocumentValueTypes.settle(schema, configTree, "-", () -> mapper.getFactory().createParser(content));
+		validateSchemaValues(schema, configTree, "-");
 		return new BasicConfig("-", schema, configTree);
 	}
 
@@ -609,7 +614,7 @@ public interface ConfigUtil {
 
 	/** Returns whether the schema types the setting at the path as a list. */
 	static boolean isListSetting(final Map<String, Object> schema, final String path, final String sep) {
-		return settingType(schema, path, sep) instanceof Class<?> type && List.class.isAssignableFrom(type);
+		return schemaNode(schema, path, sep) instanceof Class<?> type && List.class.isAssignableFrom(type);
 	}
 
 	/**
@@ -638,7 +643,7 @@ public interface ConfigUtil {
 
 	/** Returns whether the schema types the setting at the path as a boolean. */
 	static boolean isBooleanSetting(final Map<String, Object> schema, final String path, final String sep) {
-		return isBooleanType(settingType(schema, path, sep));
+		return isBooleanType(schemaNode(schema, path, sep));
 	}
 
 	/**
@@ -672,8 +677,8 @@ public interface ConfigUtil {
 	 * Refuses a string other than {@code true} or {@code false} at a boolean setting of a configuration
 	 * tree read from a defaults file or a run request. Such a file states a boolean as YAML or JSON
 	 * {@code true} or {@code false}; a quoted {@code "true"} or {@code "false"} passes, as on the
-	 * command line, and any other string would read as false. A value of another type is left to the
-	 * configuration, which refuses it.
+	 * command line, and any other string would read as false. A value of another type is left to
+	 * {@link #validateSchemaValues}, which refuses it.
 	 *
 	 * @throws InvalidBooleanValueException naming the setting and the value
 	 */
@@ -699,15 +704,195 @@ public interface ConfigUtil {
 		}
 	}
 
-	private static Object settingType(final Map<String, Object> schema, final String path, final String sep) {
+	/**
+	 * Refuses a value of a defaults tree, read from a defaults file or a run request, that the
+	 * configuration would refuse, before it builds the configuration: a value its setting cannot take,
+	 * a key the schema does not define, or a value that is not a map for a group of settings. The walk
+	 * follows the configuration's own, and checks a value with the same {@link TypeUtil} calls, so it
+	 * accepts what the configuration accepts. It gives the refusal the setting's whole path: the
+	 * configuration's own throws a {@link NumberFormatException} with no path and quoting the value,
+	 * or a type or path exception whose path repeats the last key.
+	 *
+	 * @throws InvalidValueTypeException for a value its setting cannot take, with the parse or cast
+	 *     failure as its cause
+	 * @throws SchemaPathException for an unknown key or a group given a value that is not a map
+	 */
+	static void validateSchemaValues(
+					final Map<String, Object> schema, final Map<String, Object> configTree, final String sep) {
+		if (schema != null && configTree != null) {
+			validateSchemaValues(schema, configTree, sep, null);
+		}
+	}
+
+	/**
+	 * An unknown key, or a value that is not a map for a group of settings, in a defaults tree. It
+	 * carries the schema branch the walk was in, made of the schema's own keys, so that a message can
+	 * name it without the key the document gave; splitting the path on the separator instead would
+	 * read a dashed key such as {@code limit-concurrency} as {@code limit} and {@code concurrency}.
+	 */
+	final class SchemaPathException extends InvalidValuePathException {
+
+		private final String schemaBranch;
+		private final boolean expectedMap;
+
+		SchemaPathException(final String fullPath, final String schemaBranch, final boolean expectedMap) {
+			super(fullPath);
+			this.schemaBranch = schemaBranch;
+			this.expectedMap = expectedMap;
+		}
+
+		/**
+		 * The schema branch the unknown key was given under, or {@code null} at the top level; or, when
+		 * {@link #expectedMap()}, the group given a value that is not a map.
+		 */
+		public String schemaBranch() {
+			return schemaBranch;
+		}
+
+		/** Whether a group was given a value that is not a map, rather than an unknown key given. */
+		public boolean expectedMap() {
+			return expectedMap;
+		}
+	}
+
+	private static void validateSchemaValues(
+					final Map<?, ?> schema, final Map<?, ?> configTree, final String sep, final String prefix) {
+		for (final var node : configTree.entrySet()) {
+			final var rawKey = node.getKey();
+			final var key = String.valueOf(rawKey);
+			final var path = prefix == null ? key : prefix + sep + key;
+			final var schemaVal = schema.get(rawKey);
+			final var value = node.getValue();
+			if (schemaVal == null) {
+				throw new SchemaPathException(path, prefix, false);
+			}
+			if (schemaVal instanceof Map<?, ?> branchSchema) {
+				if (value instanceof Map<?, ?> branch) {
+					validateSchemaValues(branchSchema, branch, sep, path);
+				} else {
+					throw new SchemaPathException(path, path, true);
+				}
+			} else if (schemaVal instanceof Class<?> expectedType) {
+				if (value == null) {
+					if (expectedType.isPrimitive()) {
+						throw new InvalidValueTypeException(path, expectedType, null);
+					}
+				} else if (!TypeUtil.typeEquals(expectedType, value.getClass())) {
+					try {
+						TypeUtil.typeConvert(value, expectedType);
+					} catch (final ClassCastException | NumberFormatException e) {
+						final var invalid = new InvalidValueTypeException(path, expectedType, value.getClass());
+						invalid.initCause(e);
+						throw invalid;
+					}
+				}
+			}
+		}
+	}
+
+	/**
+	 * Returns the schema entry (a {@link Class} for a leaf or a {@link Map} for a branch) at {@code path},
+	 * or {@code null} when the path is not defined in {@code schema}.
+	 */
+	static Object schemaNode(final Map<String, Object> schema, final String path, final String sep) {
+		if (schema == null || path == null || sep == null || sep.isEmpty()) {
+			return null;
+		}
 		Object node = schema;
 		for (final var part : path.split(Pattern.quote(sep), -1)) {
-			if (!(node instanceof Map<?, ?> branch)) {
+			if (!(node instanceof Map<?, ?> branch) || !branch.containsKey(part)) {
 				return null;
 			}
 			node = branch.get(part);
 		}
 		return node;
+	}
+
+	/**
+	 * Resolves {@code path} to a schema-defined leaf path made strictly of schema keys, or {@code null}
+	 * when it does not name one. Handles Confuse 1.2.1's duplicated leaf segment (e.g.
+	 * {@code storage-driver-threads-threads} -> {@code storage-driver-threads}) only when the exact
+	 * path is not itself a schema leaf.
+	 */
+	static String resolveSchemaLeafPath(final Map<String, Object> schema, final String path, final String sep) {
+		if (schema == null || path == null || sep == null || sep.isEmpty()) {
+			return null;
+		}
+		if (schemaNode(schema, path, sep) instanceof Class<?>) {
+			return path;
+		}
+		final int lastSep = path.lastIndexOf(sep);
+		if (lastSep <= 0) {
+			return null;
+		}
+		final var trimmed = path.substring(0, lastSep);
+		final var tail = path.substring(lastSep + sep.length());
+		final int prevSep = trimmed.lastIndexOf(sep);
+		final var prevSegment = prevSep < 0 ? trimmed : trimmed.substring(prevSep + sep.length());
+		if (tail.equals(prevSegment) && schemaNode(schema, trimmed, sep) instanceof Class<?>) {
+			return trimmed;
+		}
+		return null;
+	}
+
+	/**
+	 * The plain name of the type a schema leaf takes, for a message that names a refused setting:
+	 * {@code int}, {@code long}, {@code number}, {@code boolean}, {@code string}, {@code list},
+	 * {@code map}, or {@code value} for any other type.
+	 */
+	static String schemaTypeName(final Class<?> type) {
+		if (type == int.class || type == Integer.class
+						|| type == short.class || type == Short.class
+						|| type == byte.class || type == Byte.class) {
+			return "int";
+		}
+		if (type == long.class || type == Long.class) {
+			return "long";
+		}
+		if (type == double.class || type == Double.class || type == float.class || type == Float.class) {
+			return "number";
+		}
+		if (isBooleanType(type)) {
+			return "boolean";
+		}
+		if (type == String.class) {
+			return "string";
+		}
+		if (type != null && List.class.isAssignableFrom(type)) {
+			return "list";
+		}
+		if (type != null && Map.class.isAssignableFrom(type)) {
+			return "map";
+		}
+		return "value";
+	}
+
+	/**
+	 * Sets each value of a scenario's flattened settings, as {@code argValPairs.forEach(config::val)}
+	 * does, but refuses a value its setting cannot take with an {@link InvalidValueTypeException} for
+	 * the whole path, so that {@link ScenarioConfigurationException#publicMessage()} can name the
+	 * setting: the configuration itself throws a {@link NumberFormatException} with no path and
+	 * quoting the value, or a type exception naming the leaf key only. A refusal at a path the schema
+	 * does not type as a leaf is thrown as it is.
+	 */
+	static void setValues(final Config config, final Map<String, String> argValPairs) {
+		final var schema = config.schema();
+		final var sep = config.pathSep();
+		for (final var argValPair : argValPairs.entrySet()) {
+			final var path = argValPair.getKey();
+			final var value = argValPair.getValue();
+			try {
+				config.val(path, value);
+			} catch (final NumberFormatException | ClassCastException | InvalidValueTypeException e) {
+				if (!(schemaNode(schema, path, sep) instanceof Class<?> expectedType)) {
+					throw e;
+				}
+				final var refused = new InvalidValueTypeException(
+								path, expectedType, value == null ? null : value.getClass());
+				refused.initCause(e);
+				throw refused;
+			}
+		}
 	}
 
 	private static boolean isBooleanType(final Object type) {

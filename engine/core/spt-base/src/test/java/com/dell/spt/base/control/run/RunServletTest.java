@@ -6,7 +6,12 @@ import static org.mockito.Mockito.*;
 import com.dell.spt.base.concurrent.SingleTaskExecutor;
 import com.dell.spt.base.buildinfo.EngineBuildInfoProvider;
 import com.dell.spt.base.config.DocumentValueTypesTest;
+import com.dell.spt.base.config.InvalidBooleanValueException;
 import com.dell.spt.base.config.InvalidTextValueException;
+import com.dell.spt.base.config.SchemaValueTypesTest;
+import com.github.akurilov.confuse.exceptions.InvalidValuePathException;
+import com.github.akurilov.confuse.exceptions.InvalidValueTypeException;
+import com.github.akurilov.confuse.impl.BasicConfig;
 import com.dell.spt.base.config.TestConfigBuilder;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -217,7 +222,7 @@ class RunServletTest {
 
 		verify(mockResponse).setStatus(HttpServletResponse.SC_BAD_REQUEST);
 		verify(mockResponse).setContentType("text/plain; charset=UTF-8");
-		assertEquals("load-op-shuffle: \"no\" is not true or false", body.toString());
+		assertEquals("load-op-shuffle: expected boolean, got string", body.toString());
 		verify(mockScenarioExecutor, never()).execute(any());
 	}
 
@@ -268,6 +273,120 @@ class RunServletTest {
 
 		verify(mockResponse).setStatus(HttpServletResponse.SC_BAD_REQUEST);
 		verify(mockResponse, never()).getWriter();
+	}
+
+	private static final String SECRET = "AKIAFAKESECRET9876543210";
+
+	/** Each posted document, and the 400 body it answers: the setting and its type, never the value or key. */
+	@ParameterizedTest
+	@CsvSource(delimiter = '|', textBlock = """
+					storage:\\n  driver:\\n    threads: SECRET\\n | storage-driver-threads: expected int, got string
+					storage:\\n  driver:\\n    threads: true\\n | storage-driver-threads: expected int, got boolean
+					storage:\\n  driver:\\n    threads: [1, 2]\\n | storage-driver-threads: expected int, got list
+					storage:\\n  driver:\\n    threads:\\n      a: 1\\n | storage-driver-threads: expected int, got map
+					storage:\\n  driver:\\n    threads: 1.5\\n | storage-driver-threads: expected int, got number
+					storage:\\n  driver:\\n    threads: 99999999999\\n | storage-driver-threads: expected int, got long
+					storage:\\n  driver:\\n    threads: null\\n | storage-driver-threads: expected int, got null
+					load:\\n  op:\\n    limit:\\n      count: SECRET\\n | load-op-limit-count: expected long, got string
+					load:\\n  op:\\n    limit:\\n      count: true\\n | load-op-limit-count: expected long, got boolean
+					load:\\n  op:\\n    limit:\\n      count: null\\n | load-op-limit-count: expected long, got null
+					load:\\n  op:\\n    limit:\\n      rate: SECRET\\n | load-op-limit-rate: expected number, got string
+					load:\\n  op:\\n    limit:\\n      rate: true\\n | load-op-limit-rate: expected number, got boolean
+					load:\\n  batch:\\n    size: SECRET\\n | load-batch-size: expected int, got string
+					output:\\n  metrics:\\n    quantiles: 123\\n | output-metrics-quantiles: expected list, got int
+					storage:\\n  targetBucket:\\n    names: true\\n | storage-targetBucket-names: expected list, got boolean
+					storage:\\n  net:\\n    node:\\n      addrs: {a: SECRET}\\n | storage-net-node-addrs: expected list, got map
+					storage:\\n  net:\\n    node:\\n      addrs: true\\n | storage-net-node-addrs: expected list, got boolean
+					item:\\n  data:\\n    ranges:\\n      fixed:\\n        a: 1\\n | item-data-ranges-fixed: expected list, got map
+					storage:\\n  net:\\n    nodeInterfaces: SECRET\\n | storage-net-nodeInterfaces: expected map, got string
+					load:\\n  op:\\n    type: true\\n | load-op-type: expected string, got boolean
+					load:\\n  op:\\n    type: [1]\\n | load-op-type: expected string, got list
+					storage:\\n  integrity:\\n    mode: [1]\\n | storage-integrity-mode: expected string, got list
+					storage:\\n  auth:\\n    secret: [SECRET]\\n | storage-auth-secret: expected string, got list
+					storage:\\n  auth:\\n    secret: 1234567890123456789012\\n | storage-auth-secret: expected string, got number
+					load:\\n  op:\\n    shuffle: 1\\n | load-op-shuffle: expected boolean, got int
+					load:\\n  op:\\n    shuffle: null\\n | load-op-shuffle: expected boolean, got null
+					load:\\n  op:\\n    shuffle: SECRET\\n | load-op-shuffle: expected boolean, got string
+					load:\\n  op:\\n    recycle: true\\n | load-op-recycle: expected map
+					storage:\\n  net:\\n    ssl: maybe\\n | storage-net-ssl: expected map
+					load:\\n  op:\\n    op: 1\\n | invalid configuration option under "load-op"
+					load:\\n  op:\\n    SECRET: 1\\n | invalid configuration option under "load-op"
+					load:\\n  "op-SECRET": 1\\n | invalid configuration option under "load"
+					load:\\n  "op-recycle": true\\n | invalid configuration option under "load"
+					storage:\\n  driver:\\n    limit-concurrency: 5\\n | invalid configuration option under "storage-driver"
+					storage:\\n  driver:\\n    limit-concurrency: abc\\n | invalid configuration option under "storage-driver"
+					SECRET: 1\\n | invalid configuration option
+					{"load": {"op": {"limit": {"count": "SECRET"}}}} | load-op-limit-count: expected long, got string
+					{"storage": {"driver": {"threads": [1]}}} | storage-driver-threads: expected int, got list
+					{"load": {"op": {"SECRET": 1}}} | invalid configuration option under "load-op"
+					""")
+	void aSettingOfTheWrongTypeIsNamedInTheBadRequestBodyWithoutTheValue(
+					final String document, final String expectedBody) throws Exception {
+		final var content = document.replace("\\n", "\n").replace("SECRET", SECRET);
+		final var stepSvc = mock(LoadStepManagerService.class);
+		final var servlet = new RunServlet(null, Collections.emptyList(), null,
+						new BasicConfig("-", SchemaValueTypesTest.schema()), null, stepSvc, new ApiStatus(),
+						mockScenarioExecutor);
+		final var contentType = content.startsWith("{") ? "application/json" : "application/yaml";
+		final Part defaults = defaultsPart(content, contentType);
+		when(mockRequest.getHeader("Content-Type")).thenReturn("multipart/form-data; boundary=b");
+		when(mockRequest.getPart("defaults")).thenReturn(defaults);
+		final var body = new StringWriter();
+		when(mockResponse.getWriter()).thenReturn(new PrintWriter(body));
+
+		servlet.doPost(mockRequest, mockResponse);
+
+		verify(mockResponse).setStatus(HttpServletResponse.SC_BAD_REQUEST);
+		verify(mockResponse).setContentType("text/plain; charset=UTF-8");
+		assertEquals(expectedBody, body.toString(), content);
+		assertFalse(body.toString().contains(SECRET), body.toString());
+		assertFalse(body.toString().contains("123456789"), body.toString());
+		verify(mockScenarioExecutor, never()).execute(any());
+	}
+
+	@Test
+	void aRefusalFromAnotherRouteIsCheckedAgainstTheSchemaBeforeItIsNamed() throws Exception {
+		final var schema = SchemaValueTypesTest.schema();
+		// The configuration's own refusal doubles the leaf key
+		assertEquals("storage-driver-threads: expected int, got boolean", RunServlet.badRequestMessage(
+						new InvalidValueTypeException("storage-driver-threads-threads", int.class, Boolean.class), schema, "-"));
+		assertEquals(RunServlet.UNPLACED_VALUE_TYPE, RunServlet.badRequestMessage(
+						new InvalidValueTypeException("storage-auth-" + SECRET, int.class, String.class), schema, "-"));
+		assertEquals("invalid configuration option under \"load-op-recycle\"", RunServlet.badRequestMessage(
+						new InvalidValuePathException("load-op-recycle-recycle"), schema, "-"));
+		assertEquals(RunServlet.UNPLACED_OPTION, RunServlet.badRequestMessage(
+						new InvalidValuePathException(SECRET), schema, "-"));
+		assertEquals(RunServlet.UNPLACED_BOOLEAN, RunServlet.badRequestMessage(
+						new InvalidBooleanValueException("load-op-limit-count", SECRET), schema, "-"));
+		assertEquals(RunServlet.UNPLACED_BOOLEAN, RunServlet.badRequestMessage(
+						new InvalidBooleanValueException(SECRET, SECRET), schema, "-"));
+	}
+
+	@Test
+	void aSchemaRefusalWithNoSchemaToCheckItAgainstAnswersAGenericBody() throws Exception {
+		final var body = new StringWriter();
+		when(mockResponse.getWriter()).thenReturn(new PrintWriter(body));
+
+		RunServlet.setBadRequestResponse(mockResponse,
+						new IllegalStateException(new InvalidValueTypeException("storage-driver-threads", int.class, String.class)));
+
+		verify(mockResponse).setStatus(HttpServletResponse.SC_BAD_REQUEST);
+		assertEquals(RunServlet.UNPLACED_VALUE_TYPE, body.toString());
+	}
+
+	@Test
+	void aCyclicCauseChainEndsTheWalk() throws Exception {
+		final var schema = SchemaValueTypesTest.schema();
+		final var a = new IllegalStateException("a");
+		final var b = new IllegalStateException("b", a);
+		a.initCause(b);
+		assertNull(RunServlet.badRequestMessage(a, schema, "-"));
+
+		final var wrapper = new IllegalStateException("wrapper");
+		final var refused = new InvalidValueTypeException("load-op-limit-count", long.class, String.class);
+		wrapper.initCause(refused);
+		refused.initCause(wrapper);
+		assertEquals("load-op-limit-count: expected long, got string", RunServlet.badRequestMessage(wrapper, schema, "-"));
 	}
 
 	private static Part defaultsPart(final String content) throws IOException {

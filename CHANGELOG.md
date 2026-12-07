@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 
 ## [Unreleased]
 
+### Fixed
+
+- **A setting of the wrong type is named** — When a run's settings give a value its setting cannot take (for example `--engine-override storage.driver.threads=abc`, a list where a number goes, or a value for a group of settings), the error now names the setting and the type it takes, never the value, instead of ending with an empty `status 400:` reason. An unknown setting names only the group it was given under, never the key as typed. A refused true/false value is no longer quoted. A scenario's `config(...)` or `append(...)` with such a value is named in `/status` the same way.
+
 ## [5.17.2] - 2026-12-06
 
 ### Added
