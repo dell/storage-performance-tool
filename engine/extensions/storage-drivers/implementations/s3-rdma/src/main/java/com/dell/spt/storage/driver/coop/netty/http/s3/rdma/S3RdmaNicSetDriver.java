@@ -154,8 +154,12 @@ final class S3RdmaNicSetDriver<I extends Item, O extends Operation<I>> extends S
 		this.nicSet = new NicSetSupport(toString(), settings, environment);
 		final var shortfall = rdmaConfig().getPoolShortfall();
 		if (!PoolDemandConfig.SHORTFALL_FAIL.equals(shortfall) && !PoolDemandConfig.SHORTFALL_WARN.equals(shortfall)) {
-			throw new IllegalConfigurationException(PoolDemandConfig.SHORTFALL_SETTING + " must be " + PoolDemandConfig.SHORTFALL_FAIL
-							+ " or " + PoolDemandConfig.SHORTFALL_WARN + ", not \"" + shortfall + "\"");
+			throw IllegalConfigurationException.publicFailure(
+							PoolDemandConfig.SHORTFALL_SETTING + " must be " + PoolDemandConfig.SHORTFALL_FAIL
+											+ " or " + PoolDemandConfig.SHORTFALL_WARN + ", not \"" + shortfall + "\"",
+							PoolDemandConfig.SHORTFALL_SETTING + " must be " + PoolDemandConfig.SHORTFALL_FAIL
+											+ " or " + PoolDemandConfig.SHORTFALL_WARN,
+							null);
 		}
 		this.multipartObjects = limitOf(storageConfig, "driver-limit-multipart-objects");
 		this.multipartParts = limitOf(storageConfig, "driver-limit-multipart-parts");

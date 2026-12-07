@@ -5,6 +5,7 @@ import static com.dell.spt.base.Constants.KEY_STEP_ID;
 import static com.github.akurilov.commons.lang.Exceptions.throwUnchecked;
 
 import com.dell.spt.base.concurrent.DaemonBase;
+import com.dell.spt.base.config.IllegalConfigurationException;
 import com.dell.spt.base.control.run.RunScope;
 import com.dell.spt.base.control.run.RunTerminalException;
 import com.dell.spt.base.env.Extension;
@@ -196,8 +197,12 @@ public final class TargetBucketProvisioning {
 			throwUnchecked(e);
 			return;
 		} catch (final RuntimeException e) {
-			throw new RunTerminalException(
-							Category.CONFIGURATION, stepId, "failed to open the target-bucket control client", e);
+			// Only a configuration refusal's public message is shown; any other cause is left to the log
+			final var refusal = IllegalConfigurationException.findPublic(e);
+			final var message = refusal == null
+							? "failed to open the target-bucket control client"
+							: "failed to open the target-bucket control client: " + refusal.publicMessage();
+			throw new RunTerminalException(Category.CONFIGURATION, stepId, message, e);
 		}
 		try (control) {
 			for (final var target : driverTargets.targets.values()) {

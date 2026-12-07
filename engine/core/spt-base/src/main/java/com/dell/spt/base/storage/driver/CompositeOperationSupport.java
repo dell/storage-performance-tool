@@ -90,7 +90,12 @@ public final class CompositeOperationSupport {
 		private static final long serialVersionUID = 1L;
 
 		Refusal(final String message) {
-			super(message);
+			super(message, message, null);
+		}
+
+		@Override
+		public String publicMessage() {
+			return getMessage();
 		}
 	}
 }

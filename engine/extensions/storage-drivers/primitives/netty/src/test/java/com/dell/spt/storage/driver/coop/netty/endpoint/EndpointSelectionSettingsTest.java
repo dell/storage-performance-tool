@@ -2,6 +2,8 @@ package com.dell.spt.storage.driver.coop.netty.endpoint;
 
 import static com.dell.spt.base.Constants.APP_NAME;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -130,6 +132,43 @@ class EndpointSelectionSettingsTest {
 		assertRejected(with(one, "net-endpoint-dns-server", "10.0.0.53:0"), "invalid port");
 		assertRejected(with(one, "net-endpoint-dns-timeoutMilliSec", 0), "between 1 and");
 		assertRejected(with(one, "net-node-slice", true), "slice");
+	}
+
+	@Test
+	void everyRefusalHasAPublicMessageThatQuotesNoEndpointHostOrServer() throws Exception {
+		final Map<String, Object> rr = Map.of("net-endpoint-selection", "round-robin", "net-node-port", 9020);
+		final Map<String, Object> dns = Map.of("net-endpoint-selection", "per-request-dns", "net-node-port", 9020);
+		final var oneRr = with(rr, "net-node-addrs", List.of("10.0.0.1"));
+		final var oneDns = with(dns, "net-node-addrs", List.of("s3.example.test"));
+		final List<Map<String, Object>> refused = List.of(
+						Map.of("net-endpoint-selection", "user:topsecret@10.0.0.7"),
+						with(rr, "net-node-addrs", List.of("user:topsecret@10.0.0.1:9000")),
+						with(rr, "net-node-addrs", List.of("s3.example.test")),
+						with(rr, "net-node-addrs", List.of("10.0.0.1", "10.0.0.1:9020")),
+						with(rr, "net-node-addrs", List.of("[::1]:9020")),
+						with(rr, "net-node-addrs", List.of("10.0.0.1:0")),
+						with(rr, "net-node-addrs", List.of("10.0.0.1:x")),
+						with(oneRr, "net-node-slice", true),
+						with(oneRr, "net-endpoint-dns-server", "10.0.0.53"),
+						with(oneRr, "net-endpoint-hostname", "10.0.0.9"),
+						with(oneRr, "net-endpoint-hostname", "bad_name.test"),
+						with(oneRr, "net-endpoint-connect-timeoutMilliSec", 0),
+						with(dns, "net-node-addrs", List.of("a.example.test", "b.example.test")),
+						with(dns, "net-node-addrs", List.of("10.0.0.1")),
+						with(dns, "net-node-addrs", List.of("-bad.example.test")),
+						with(oneDns, "net-endpoint-hostname", "s3.example.test"),
+						with(oneDns, "net-endpoint-dns-server", "dns.example.test"),
+						with(oneDns, "net-endpoint-dns-server", "10.0.0.53:0"),
+						with(oneDns, "net-endpoint-dns-timeoutMilliSec", 0));
+		for (final var overrides : refused) {
+			final var failure = assertThrows(IllegalConfigurationException.class, () -> parse(overrides));
+			final var message = failure.publicMessage();
+			assertNotNull(message, failure.getMessage());
+			for (final var configured : List.of(
+							"topsecret", "10.0.0", "example.test", "::1", "bad_name", "dns.example", ":0", ":x")) {
+				assertFalse(message.contains(configured), overrides + " -> " + message);
+			}
+		}
 	}
 
 	@Test

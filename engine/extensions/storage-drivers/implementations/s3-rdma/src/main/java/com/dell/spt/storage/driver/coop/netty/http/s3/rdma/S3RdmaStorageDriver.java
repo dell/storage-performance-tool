@@ -387,7 +387,7 @@ public class S3RdmaStorageDriver<I extends Item, O extends Operation<I>>
 					Loggers.MSG.warn(
 									"{}: RDMA unavailable, falling back to HTTP for all operations", stepId);
 				} else {
-					throw new IllegalConfigurationException(
+					throw IllegalConfigurationException.publicFailure(
 									"RDMA initialization failed and fallback is disabled");
 				}
 			} else {
