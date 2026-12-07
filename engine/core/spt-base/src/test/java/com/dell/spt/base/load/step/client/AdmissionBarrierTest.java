@@ -13,6 +13,7 @@ import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 import com.dell.spt.base.control.run.RunTerminalException;
+import com.dell.spt.base.integrity.IntegrityTerminalException;
 import com.dell.spt.base.load.step.LoadStep;
 import com.dell.spt.base.load.step.PreparationStatus;
 import com.dell.spt.base.load.step.PreparationStatus.State;
@@ -21,8 +22,12 @@ import com.dell.spt.base.load.step.service.LoadStepServiceImpl;
 import com.dell.spt.base.logging.Loggers;
 import com.dell.spt.base.svc.ServiceUtil;
 import java.net.ServerSocket;
+import java.rmi.ConnectException;
+import java.rmi.ConnectIOException;
+import java.rmi.NoSuchObjectException;
 import java.rmi.RemoteException;
 import java.rmi.ServerException;
+import java.rmi.UnknownHostException;
 import java.rmi.UnmarshalException;
 import java.util.List;
 import java.util.concurrent.CopyOnWriteArrayList;
@@ -421,5 +426,34 @@ class AdmissionBarrierTest {
 				System.setProperty("java.rmi.server.hostname", originalHost);
 			}
 		}
+	}
+
+	@Test
+	void anUnreachableEngineIsSaidSoAloneAndAsTheCauseOfARemoteException() {
+		final List<Throwable> unreachable = List.of(
+						new ConnectException("refused"),
+						new ConnectIOException("i/o"),
+						new UnknownHostException("host"),
+						new NoSuchObjectException("gone"));
+		for (final var cause : unreachable) {
+			final var name = cause.getClass().getSimpleName();
+			assertEquals("the engine could not be reached", AdmissionBarrier.publicCause(cause), name);
+			assertEquals("the engine could not be reached",
+							AdmissionBarrier.publicCause(new RemoteException("wrapper", cause)), name + " in a RemoteException");
+		}
+	}
+
+	@Test
+	void aTypedFailureIsSaidBeforeAnUnreachableEngine() {
+		final var typed = new RunTerminalException(IntegrityTerminalException.Category.EXECUTION,
+						"target bucket is missing", new ConnectException("refused"));
+		assertEquals("target bucket is missing", AdmissionBarrier.publicCause(new RemoteException("wrapper", typed)));
+	}
+
+	@Test
+	void aRemoteExceptionWithoutAnAnswerPointsToTheLogAndQuotesNoText() {
+		final var cause = AdmissionBarrier.publicCause(new RemoteException("internal detail"));
+		assertEquals("see the engine log", cause);
+		assertFalse(cause.contains("internal detail"));
 	}
 }
