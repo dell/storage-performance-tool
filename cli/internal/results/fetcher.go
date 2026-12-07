@@ -175,6 +175,9 @@ type Fetcher struct {
 	RetryDelay time.Duration
 	Sleeper    func(time.Duration)
 	Artifacts  []ArtifactSpec
+	// SecretValues are the run's known secret values (its access and secret key and the
+	// credentials in its engine overrides); each fetched errors.log has them masked.
+	SecretValues []string
 }
 
 // NewFetcher constructs a Fetcher with sensible defaults.
@@ -422,6 +425,16 @@ func (f *Fetcher) fetchStep(ctx context.Context, stepID string) (StepManifest, e
 				sm.Files = append(sm.Files, FileStatus{Name: name, Size: 0, Status: fileStatusError, Error: sanitizeErr.Error()})
 				continue
 			}
+		case constants.ResultsArtifactSuffixErrors:
+			if len(f.SecretValues) > 0 {
+				var sanitizeErr error
+				size, sanitizeErr = sanitizeErrorsArtifact(outPath, f.SecretValues)
+				if sanitizeErr != nil {
+					_ = os.Remove(outPath)
+					sm.Files = append(sm.Files, FileStatus{Name: name, Size: 0, Status: fileStatusError, Error: sanitizeErr.Error()})
+					continue
+				}
+			}
 		case constants.ResultsArtifactSuffixExtResults:
 			size = normalizeResultXML(outPath, "result")
 		case constants.ResultsArtifactSuffixExtResultsThreshold:
@@ -483,6 +496,20 @@ func sanitizeConfigArtifact(filePath string) (int64, error) {
 	masked := secretmask.YAML(raw)
 	if err := os.WriteFile(filePath, masked, 0o600); err != nil {
 		return 0, fmt.Errorf("write sanitized config artifact: %w", err)
+	}
+	return int64(len(masked)), nil
+}
+
+// sanitizeErrorsArtifact masks the run's known secret values in a fetched errors.log and returns
+// its new size.
+func sanitizeErrorsArtifact(filePath string, secretValues []string) (int64, error) {
+	raw, err := os.ReadFile(filePath) // #nosec G304 -- path constructed internally from results directory
+	if err != nil {
+		return 0, fmt.Errorf("read errors artifact: %w", err)
+	}
+	masked := []byte(secretmask.KnownValues(string(raw), secretValues))
+	if err := os.WriteFile(filePath, masked, 0o600); err != nil {
+		return 0, fmt.Errorf("write sanitized errors artifact: %w", err)
 	}
 	return int64(len(masked)), nil
 }

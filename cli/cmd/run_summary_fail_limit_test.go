@@ -170,7 +170,7 @@ func TestInterruptedRunReconciledToCompletedGetsNoFailureLimitWarning(t *testing
 	}
 	discoverStepIDsFunc = func(context.Context, string, int64) ([]string, error) { return []string{stepID}, nil }
 	discoverFleetStepIDsFunc = func(context.Context, string, int64) ([]string, error) { return nil, nil }
-	newResultsFetcherFunc = func(_, outputDir string) autoResultsFetcher {
+	newResultsFetcherFunc = func(_, outputDir string, _ []string) autoResultsFetcher {
 		return &fakeFetcher{output: outputDir, onFetch: func(string, []string) error { return nil }}
 	}
 	requestShutdownAllFunc = func(context.Context, []*hostparse.HostInfo, string, time.Duration, int64, bool) error {

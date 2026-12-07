@@ -61,13 +61,50 @@ func environmentValues() []maskValue {
 		values = append(values, value)
 	}
 	// Longest first, so host:port is masked whole before its host matches.
+	sortLongestFirst(values)
+	return values
+}
+
+// minKnownValueLength is the shortest value KnownValues masks, so a short placeholder value does
+// not mask ordinary words.
+const minKnownValueLength = 4
+
+// KnownValues masks, in s, each whole-token occurrence of one of values, in exact case, using the
+// token rule of EnvironmentValues. Values shorter than four characters, after trimming spaces, are
+// not masked.
+func KnownValues(s string, values []string) string {
+	if s == "" {
+		return s
+	}
+	seen := make(map[maskValue]struct{}, len(values))
+	tokens := make([]maskValue, 0, len(values))
+	for _, value := range values {
+		value = strings.TrimSpace(value)
+		if utf8.RuneCountInString(value) < minKnownValueLength {
+			continue
+		}
+		token := maskValue{text: value}
+		if _, ok := seen[token]; ok {
+			continue
+		}
+		seen[token] = struct{}{}
+		tokens = append(tokens, token)
+	}
+	if len(tokens) == 0 {
+		return s
+	}
+	sortLongestFirst(tokens)
+	return maskTokens(s, tokens)
+}
+
+// sortLongestFirst orders values so that a longer value is matched before a value it contains.
+func sortLongestFirst(values []maskValue) {
 	sort.Slice(values, func(i, j int) bool {
 		if len(values[i].text) != len(values[j].text) {
 			return len(values[i].text) > len(values[j].text)
 		}
 		return values[i].text < values[j].text
 	})
-	return values
 }
 
 // endpointForms returns an endpoint's host:port (when it has a port) and its host, without

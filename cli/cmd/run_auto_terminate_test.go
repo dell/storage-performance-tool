@@ -137,7 +137,7 @@ func installAutoTerminateMonitorSeams(t *testing.T, fake *autoTerminateFake) {
 	newRunTrackerFunc = func(string) autoResultsRunTracker { return fake }
 	discoverStepIDsFunc = func(context.Context, string, int64) ([]string, error) { return []string{"mock-step"}, nil }
 	discoverFleetStepIDsFunc = func(context.Context, string, int64) ([]string, error) { return nil, nil }
-	newResultsFetcherFunc = func(_, output string) autoResultsFetcher {
+	newResultsFetcherFunc = func(_, output string, _ []string) autoResultsFetcher {
 		return &fakeFetcher{
 			output: output,
 			onContext: func(ctx context.Context) {
