@@ -476,7 +476,7 @@ func TestStartAutoResults_StaleDiscoveredIDsFromPriorRun(t *testing.T) {
 	}
 
 	fetcher := &fakeFetcher{}
-	newResultsFetcherFunc = func(baseURL, outputDir string) autoResultsFetcher {
+	newResultsFetcherFunc = func(baseURL, outputDir string, _ []string) autoResultsFetcher {
 		fetcher.baseURL = baseURL
 		fetcher.output = outputDir
 		return fetcher
@@ -548,7 +548,7 @@ func TestAutoResultsCleanupOnlySkipsEngineEvidenceAndFinalizes(t *testing.T) {
 		discoveries.Add(1)
 		return nil, nil
 	}
-	newResultsFetcherFunc = func(_, output string) autoResultsFetcher {
+	newResultsFetcherFunc = func(_, output string, _ []string) autoResultsFetcher {
 		fetches.Add(1)
 		return &fakeFetcher{output: output}
 	}
@@ -687,7 +687,7 @@ func TestAutoResultsMonitorArmCancelInterleavings(t *testing.T) {
 				discoveries.Add(1)
 				return nil, nil
 			}
-			newResultsFetcherFunc = func(_, output string) autoResultsFetcher {
+			newResultsFetcherFunc = func(_, output string, _ []string) autoResultsFetcher {
 				fetches.Add(1)
 				return &fakeFetcher{output: output}
 			}
@@ -940,7 +940,7 @@ func TestAutoResultsLaunchGateRejectsAllPreSubmissionEvidence(t *testing.T) {
 		return nil, nil
 	}
 	var fetches atomic.Int32
-	newResultsFetcherFunc = func(_, output string) autoResultsFetcher {
+	newResultsFetcherFunc = func(_, output string, _ []string) autoResultsFetcher {
 		return &fakeFetcher{output: output, onFetch: func(_ string, _ []string) error {
 			fetches.Add(1)
 			return nil
@@ -1055,7 +1055,7 @@ func TestAutoResultsBindsLingeringEngineAndFleetEvidenceToArmedRun(t *testing.T)
 	discoverStepIDsFunc = results.DiscoverStepIDsForRunContext
 	discoverFleetStepIDsFunc = results.DiscoverFleetStepIDsForRunContext
 	fetcher := &fakeFetcher{}
-	newResultsFetcherFunc = func(_, output string) autoResultsFetcher {
+	newResultsFetcherFunc = func(_, output string, _ []string) autoResultsFetcher {
 		fetcher.output = output
 		return fetcher
 	}
@@ -1131,7 +1131,7 @@ func TestStartAutoResults_NodeRuntimeDiscoveryReplacesExpectedAliases(t *testing
 	}
 
 	fetcher := &fakeFetcher{}
-	newResultsFetcherFunc = func(baseURL, outputDir string) autoResultsFetcher {
+	newResultsFetcherFunc = func(baseURL, outputDir string, _ []string) autoResultsFetcher {
 		fetcher.baseURL = baseURL
 		fetcher.output = outputDir
 		return fetcher
@@ -1227,7 +1227,7 @@ func TestStartAutoResults_FleetDiscoveryPreferred(t *testing.T) {
 	}
 
 	fetcher := &fakeFetcher{}
-	newResultsFetcherFunc = func(baseURL, outputDir string) autoResultsFetcher {
+	newResultsFetcherFunc = func(baseURL, outputDir string, _ []string) autoResultsFetcher {
 		fetcher.baseURL = baseURL
 		fetcher.output = outputDir
 		return fetcher
@@ -1293,7 +1293,7 @@ func TestStartAutoResults_FleetUnavailableFallback(t *testing.T) {
 	discoverFleetStepIDsFunc = func(_ context.Context, baseURL string, _ int64) ([]string, error) { return nil, nil }
 
 	fetcher := &fakeFetcher{}
-	newResultsFetcherFunc = func(baseURL, outputDir string) autoResultsFetcher {
+	newResultsFetcherFunc = func(baseURL, outputDir string, _ []string) autoResultsFetcher {
 		fetcher.baseURL = baseURL
 		fetcher.output = outputDir
 		return fetcher
@@ -1382,7 +1382,7 @@ func TestStartAutoResults_AppendsTraceArtifactToManifest(t *testing.T) {
 			return os.WriteFile(filepath.Join(output, constants.ResultsManifestFileName), data, 0o600)
 		},
 	}
-	newResultsFetcherFunc = func(baseURL, outputDir string) autoResultsFetcher {
+	newResultsFetcherFunc = func(baseURL, outputDir string, _ []string) autoResultsFetcher {
 		fetcher.baseURL = baseURL
 		fetcher.output = outputDir
 		return fetcher
@@ -1460,7 +1460,7 @@ func TestStartAutoResults_EmitsSummaryAfterShutdown(t *testing.T) {
 	newRunTrackerFunc = func(baseURL string) autoResultsRunTracker { return &fakeRunTracker{} }
 	discoverStepIDsFunc = func(_ context.Context, baseURL string, _ int64) ([]string, error) { return []string{stepID}, nil }
 	discoverFleetStepIDsFunc = func(_ context.Context, baseURL string, _ int64) ([]string, error) { return nil, nil }
-	newResultsFetcherFunc = func(baseURL, outputDir string) autoResultsFetcher {
+	newResultsFetcherFunc = func(baseURL, outputDir string, _ []string) autoResultsFetcher {
 		return &fakeFetcher{output: outputDir}
 	}
 	requestShutdownAllFunc = func(context.Context, []*hostparse.HostInfo, string, time.Duration, int64, bool) error {
@@ -1553,7 +1553,7 @@ func TestStartAutoResults_FetchFailureStillShutsDownAndEmitsSummary(t *testing.T
 	}
 	discoverStepIDsFunc = func(context.Context, string, int64) ([]string, error) { return []string{stepID}, nil }
 	discoverFleetStepIDsFunc = func(context.Context, string, int64) ([]string, error) { return nil, nil }
-	newResultsFetcherFunc = func(string, string) autoResultsFetcher {
+	newResultsFetcherFunc = func(string, string, []string) autoResultsFetcher {
 		return &fakeFetcher{err: errors.New("truncated integrity artifact")}
 	}
 
@@ -1633,7 +1633,7 @@ func TestStartAutoResults_FinalizesResourcesWhenGracefulShutdownDisabled(t *test
 	newRunTrackerFunc = func(baseURL string) autoResultsRunTracker { return &fakeRunTracker{} }
 	discoverStepIDsFunc = func(_ context.Context, baseURL string, _ int64) ([]string, error) { return []string{stepID}, nil }
 	discoverFleetStepIDsFunc = func(_ context.Context, baseURL string, _ int64) ([]string, error) { return nil, nil }
-	newResultsFetcherFunc = func(baseURL, outputDir string) autoResultsFetcher {
+	newResultsFetcherFunc = func(baseURL, outputDir string, _ []string) autoResultsFetcher {
 		return &fakeFetcher{output: outputDir}
 	}
 	generateRunSummaryFunc = func(ctx context.Context, runDir string, out io.Writer, _ summary.RunEnd) (*summary.RunSummary, error) {
@@ -1751,7 +1751,7 @@ func TestStartAutoResultsCancellationUsesIndependentPhaseContextsWithShutdown(t 
 		return nil, nil
 	}
 	var shutdownCalled int32
-	newResultsFetcherFunc = func(_, outputDir string) autoResultsFetcher {
+	newResultsFetcherFunc = func(_, outputDir string, _ []string) autoResultsFetcher {
 		return &fakeFetcher{output: outputDir, onFetch: func(_ string, _ []string) error {
 			return nil
 		}, onContext: func(ctx context.Context) {
@@ -1843,7 +1843,7 @@ func TestStartAutoResultsKeepsPreparedInputsThroughConsumersAndReportsCleanupFai
 		return nil
 	}
 	var fetchErr error
-	newResultsFetcherFunc = func(_, outputDir string) autoResultsFetcher {
+	newResultsFetcherFunc = func(_, outputDir string, _ []string) autoResultsFetcher {
 		return &fakeFetcher{
 			output: outputDir,
 			onFetch: func(_ string, _ []string) error {
@@ -1953,7 +1953,7 @@ func TestStartAutoResultsArtifactTimeoutCannotStarveFinalization(t *testing.T) {
 		return nil, nil
 	}
 	fetchStarted := make(chan struct{})
-	newResultsFetcherFunc = func(_, outputDir string) autoResultsFetcher {
+	newResultsFetcherFunc = func(_, outputDir string, _ []string) autoResultsFetcher {
 		return &fakeFetcher{
 			output: outputDir,
 			onContext: func(ctx context.Context) {
@@ -2129,7 +2129,7 @@ func TestInterruptedVerificationReconcilesStopBeforeSalvageAndPersistsIndex(t *t
 	resultsRoot := t.TempDir()
 	fetchErr := errors.New("partial artifact fetch")
 	var fetchCalls atomic.Int32
-	newResultsFetcherFunc = func(_, outputDir string) autoResultsFetcher {
+	newResultsFetcherFunc = func(_, outputDir string, _ []string) autoResultsFetcher {
 		return &fakeFetcher{output: outputDir, onFetch: func(output string, stepIDs []string) error {
 			if !shutdownFinished.Load() {
 				t.Error("verification artifact salvage started before shutdown reconciliation")

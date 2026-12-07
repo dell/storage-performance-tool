@@ -47,7 +47,7 @@ func TestAHealthyRunWithTheSummaryOffExits0(t *testing.T) {
 			}))
 			defer srv.Close()
 			installAutoResultsFakes(t, []string{step})
-			newResultsFetcherFunc = func(_, output string) autoResultsFetcher {
+			newResultsFetcherFunc = func(_, output string, _ []string) autoResultsFetcher {
 				fetcher := results.NewFetcher(srv.URL, output)
 				fetcher.Sleeper = func(time.Duration) {}
 				return &fetcherAdapter{fetcher}

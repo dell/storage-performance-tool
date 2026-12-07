@@ -141,6 +141,9 @@ A step in which any engine has a NIC set, from `--interfaces` or a host override
    - `Step read1 did not start: 1 of 3 engines failed preparation — 198.51.100.12:1099: <its message>`
    - `Step read1 did not start: preparation did not finish within 10m (load.step.preparation.timeout) — 198.51.100.12:1099: still probing paths`
    - `Step read1 did not start: the engine on 198.51.100.12:1099 does not support the admission barrier, which a step with a NIC set needs; run the same SPT image on every host`
+   - `Step read1 did not start: 198.51.100.12:1099: <cause>`
+
+   In the last bullet and in the `stopped` line below, `<cause>` is `the engine could not be reached`, a typed failure's message, or `see the engine log`. The full cause is in the entry node's log.
 
    A slice that cannot be released stops the step: `Step read1 stopped: admission could not be released on 198.51.100.12:1099: <cause>`. Each engine still writes its per-path file, with the rows it reached and an `end` row with `complete=false`.
 
