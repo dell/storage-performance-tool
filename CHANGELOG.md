@@ -9,6 +9,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 ### Fixed
 
 - **A run without auto-results no longer waits forever for a lost engine** — With `--auto-results=false`, `spt run` and `spt replay` now give up when the engine has not answered for 2 minutes (for example, its container was removed or it froze) and exit 1 with an error, instead of waiting indefinitely. A frozen remote engine's container is now removed at the end of the run. **Compatibility:** such a run used to hang until it was killed; it now ends with exit 1.
+- **Stopping a run without auto-results exits 1** — With `--auto-results=false`, a run or replay interrupted with Ctrl-C or SIGTERM, or stopped from outside with `DELETE /run`, now exits 1 with an error, instead of exiting 0 with `Benchmark completed`. A remote-host run stopped from outside now ends instead of waiting forever. Pressing Ctrl-C in the TUI before the run completes exits 1, and the TUI no longer freezes when it receives SIGINT or SIGTERM. **Compatibility:** a script that saw exit 0 for such a run now sees 1.
 
 ## [5.17.2] - 2026-12-06
 

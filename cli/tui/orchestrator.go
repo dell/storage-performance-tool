@@ -550,13 +550,21 @@ func (o *TestOrchestrator) monitorStatus(ctx context.Context) {
 					continue
 				}
 				logging.LogInfo("orchestrator", "test finished", "state", status.State)
+				// Decide the engine's verdict before the terminal metrics: a run
+				// stopped before any slice started has none to capture.
+				statusFailure := ownedTerminalStatusFailure(status)
+				externalStop := statusFailure == nil && o.stoppedOutsideThisCLI(ctx, status)
+				if externalStop {
+					statusFailure = errExternalStop
+				}
 				ready, terminalErr, captureErr := o.publishTerminalMetrics()
 				if captureErr != nil {
-					if statusFailure := ownedTerminalStatusFailure(status); statusFailure != nil {
-						// The engine's FAILED cause is authoritative. A run that failed before
-						// any slice started has no metrics, so their absence is not the cause.
-						logging.LogWarn("orchestrator", "terminal metrics unavailable for failed run",
-							"error", captureErr.Error())
+					if statusFailure != nil {
+						// The engine's FAILED cause, or a stop from outside this CLI, is
+						// authoritative. A run that ended before any slice started has
+						// no metrics, so their absence is not the cause.
+						logging.LogWarn("orchestrator", "terminal metrics unavailable for failed or stopped run",
+							"state", status.State, "error", captureErr.Error())
 						o.failOwnedTerminalRun(statusFailure)
 					} else {
 						o.failTerminalMetricsCapture(captureErr)
@@ -565,9 +573,14 @@ func (o *TestOrchestrator) monitorStatus(ctx context.Context) {
 					return
 				}
 				if !ready {
+					if externalStop {
+						o.failOwnedTerminalRun(statusFailure)
+						o.signalCompletion()
+						return
+					}
 					continue
 				}
-				terminalErr = errors.Join(terminalErr, ownedTerminalStatusFailure(status))
+				terminalErr = errors.Join(terminalErr, statusFailure)
 				if terminalErr != nil {
 					o.failOwnedTerminalRun(terminalErr)
 				}
@@ -583,6 +596,20 @@ func (o *TestOrchestrator) monitorStatus(ctx context.Context) {
 			}
 		}
 	}
+}
+
+// errExternalStop ends a run without a RunSession that the engine reports
+// STOPPED although this CLI did not stop it.
+var errExternalStop = errors.New(
+	"the run was stopped outside this CLI (engine state STOPPED, for example DELETE /run) before it finished")
+
+// stoppedOutsideThisCLI reports whether an owned STOPPED status means someone
+// else stopped the run. The engine also publishes STOPPED for this CLI's own
+// /shutdown, so a STOPPED read after this CLI began its own stop does not count,
+// and a RunSession, when there is one, decides the run's outcome itself.
+func (o *TestOrchestrator) stoppedOutsideThisCLI(ctx context.Context, status *TestStatus) bool {
+	return status != nil && status.State == constants.StateStopped &&
+		!o.sessionManaged && ctx.Err() == nil && !o.stopRequested()
 }
 
 func ownedTerminalStatusFailure(status *TestStatus) error {
