@@ -677,3 +677,15 @@ func TestAutoResultsPassesRunSecretValuesToFetcher(t *testing.T) {
 		}
 	}
 }
+
+func TestCaptureEnvAppliedFlagsMasksEngineOverrideMapLiteral(t *testing.T) {
+	cmd := &cobra.Command{Use: "test"}
+	cmd.Flags().StringArray(flagEngineOverride, []string{}, "")
+	markEnvApplied(cmd, flagEngineOverride, "storage.auth={uid: AKIDX, secret: TOPSECRET}; storage.driver.threads=6")
+
+	applied := captureEnvAppliedFlags(cmd)
+	want := "storage.auth={uid: '***', secret: '***'}; storage.driver.threads=6"
+	if applied[flagEngineOverride] != want {
+		t.Fatalf("engine override stored as %q, want %q", applied[flagEngineOverride], want)
+	}
+}

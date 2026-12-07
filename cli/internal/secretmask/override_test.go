@@ -140,3 +140,80 @@ func TestEngineOverrideSecretValues(t *testing.T) {
 		t.Fatalf("EngineOverrideSecretValues() = %q, want %q", got, want)
 	}
 }
+
+// A mistyped value under a secret ancestor is masked whole, since its text may hold a credential
+// the parse did not classify.
+func TestEngineOverrideMasksMistypedAncestorValues(t *testing.T) {
+	cases := map[string]string{
+		"storage.auth=uid:AKIDX,secret:TOPSECRET":           "storage.auth=***",
+		"storage.net.http.headers=Authorization:TOPSECRET":  "storage.net.http.headers=***",
+		`storage.auth="{secret: TOPSECRET}"`:                "storage.auth=***",
+		"storage.net.http.headers={Authorization:Bearer X}": "storage.net.http.headers=***",
+		"storage.auth={token:X}":                            "storage.auth=***",
+		"storage={auth: {secret:X}}":                        "storage=***",
+		"storage.net.http.headers={Accept: text}":           "storage.net.http.headers={Accept: text}",
+		"storage.auth.token=null":                           "storage.auth.token=***",
+		"storage.driver={threads: 6}":                       "storage.driver={threads: 6}",
+	}
+	for override, want := range cases {
+		if got := EngineOverride(override); got != want {
+			t.Errorf("EngineOverride(%q) = %q, want %q", override, got, want)
+		}
+	}
+}
+
+func TestEngineOverrideSecretValuesCoverMistypedAncestorValues(t *testing.T) {
+	cases := map[string][]string{
+		"storage.auth=uid:AKIDX,secret:TOPSECRET":           {"uid:AKIDX,secret:TOPSECRET"},
+		"storage.net.http.headers=Authorization:TOPSECRET":  {"Authorization:TOPSECRET"},
+		`storage.auth="{secret: TOPSECRET}"`:                {"{secret: TOPSECRET}"},
+		"storage.net.http.headers={Authorization:Bearer X}": {"Bearer X"},
+		"storage.auth={token:X}":                            {"X"},
+		"storage={auth: {secret:X}}":                        {"X"},
+	}
+	for override, want := range cases {
+		if got := EngineOverrideSecretValues([]string{override}); !reflect.DeepEqual(got, want) {
+			t.Errorf("EngineOverrideSecretValues(%q) = %q, want %q", override, got, want)
+		}
+	}
+}
+
+// Overrides joined in one flag are each masked, and the flag is returned as typed when none changes.
+func TestEngineOverrideMasksJoinedSegments(t *testing.T) {
+	cases := map[string]string{
+		"storage.driver.threads=1; storage.auth.token=RVOTHERSECRET789": "storage.driver.threads=1; storage.auth.token=***",
+		"storage.driver.threads=1\nstorage.auth.token=RVOTHERSECRET789": "storage.driver.threads=1; storage.auth.token=***",
+		"storage.driver.threads=1;storage.driver.name=x":                "storage.driver.threads=1;storage.driver.name=x",
+	}
+	for override, want := range cases {
+		if got := EngineOverride(override); got != want {
+			t.Errorf("EngineOverride(%q) = %q, want %q", override, got, want)
+		}
+	}
+	if got, want := EngineOverrideSecretValues([]string{"storage.driver.threads=1; storage.auth.token=RVOTHERSECRET789"}), []string{"RVOTHERSECRET789"}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("EngineOverrideSecretValues(joined) = %q, want %q", got, want)
+	}
+}
+
+// A null or boolean is not a secret, and a map's keys never are: only its values are.
+func TestEngineOverrideSecretValuesSkipKeysNullAndBool(t *testing.T) {
+	cases := map[string][]string{
+		"storage.auth.token=null":          nil,
+		"storage.auth.token=true":          nil,
+		"storage.auth={token: null}":       nil,
+		"storage.auth.token={uid: a}":      {"a"},
+		"storage.auth={uid: AKIDX, x: []}": {"AKIDX"},
+	}
+	for override, want := range cases {
+		if got := EngineOverrideSecretValues([]string{override}); !reflect.DeepEqual(got, want) {
+			t.Errorf("EngineOverrideSecretValues(%q) = %q, want %q", override, got, want)
+		}
+	}
+}
+
+// A dash-separated path reaches a map value the same way a dotted one does.
+func TestEngineOverrideMasksDashSeparatedPathMaps(t *testing.T) {
+	if got, want := EngineOverride("storage-auth={uid: a, secret: b}"), "storage-auth={uid: '***', secret: '***'}"; got != want {
+		t.Errorf("EngineOverride() = %q, want %q", got, want)
+	}
+}

@@ -35,6 +35,9 @@ var (
 // Malformed entries are unclassified and therefore never echoed into diagnostics or retained
 // command artifacts.
 func EngineOverride(override string) string {
+	if strings.ContainsAny(override, ";\r\n") {
+		return engineOverrideSegments(override)
+	}
 	path, value, hasValue := strings.Cut(override, "=")
 	if !hasValue || strings.TrimSpace(path) == "" {
 		return invalidEngineOverride
@@ -50,6 +53,9 @@ func EngineOverride(override string) string {
 		}
 		return override
 	}
+	if isKnownSecretAncestor(parts) && (isSecretScalar(node) || len(colonKeySecrets(nil, node, parts)) > 0) {
+		return path + "=" + masked
+	}
 	if node == nil || (node.Kind != yaml.MappingNode && node.Kind != yaml.SequenceNode) {
 		return override
 	}
@@ -61,6 +67,34 @@ func EngineOverride(override string) string {
 		return path + "=" + masked
 	}
 	return path + "=" + encoded
+}
+
+// engineOverrideSegments masks each override in a semicolon- or newline-joined flag value. It
+// returns the flag as typed when no segment changes.
+func engineOverrideSegments(override string) string {
+	segments := overrideSegments(override)
+	masked := make([]string, len(segments))
+	changed := false
+	for index, segment := range segments {
+		masked[index] = EngineOverride(segment)
+		changed = changed || masked[index] != segment
+	}
+	if !changed {
+		return override
+	}
+	return strings.Join(masked, "; ")
+}
+
+// overrideSegments splits a flag value into its overrides, on the separators SPT_ENGINE_OVERRIDES
+// uses, each trimmed.
+func overrideSegments(value string) []string {
+	parts := strings.FieldsFunc(value, func(char rune) bool {
+		return char == ';' || char == '\n' || char == '\r'
+	})
+	for index, part := range parts {
+		parts[index] = strings.TrimSpace(part)
+	}
+	return parts
 }
 
 // EngineOverrides returns a detached, sanitized snapshot.
@@ -77,14 +111,12 @@ func EngineOverrides(overrides []string) []string {
 
 // EngineOverrideList masks semicolon/newline-separated environment snapshots.
 func EngineOverrideList(value string) string {
-	parts := strings.FieldsFunc(value, func(char rune) bool {
-		return char == ';' || char == '\n' || char == '\r'
-	})
+	parts := overrideSegments(value)
 	if len(parts) == 0 {
 		return EngineOverride(value)
 	}
 	for index, part := range parts {
-		parts[index] = EngineOverride(strings.TrimSpace(part))
+		parts[index] = EngineOverride(part)
 	}
 	return strings.Join(parts, "; ")
 }
@@ -94,28 +126,55 @@ func EngineOverrideList(value string) string {
 func EngineOverrideSecretValues(overrides []string) []string {
 	var values []string
 	for _, override := range overrides {
-		path, value, hasValue := strings.Cut(override, "=")
-		if !hasValue || strings.TrimSpace(path) == "" {
-			continue
+		for _, segment := range splitEngineOverride(override) {
+			values = appendOverrideSecretValues(values, segment)
 		}
-		parts := overridePathParts(path)
-		node, err := parseOverrideValue(value)
-		if isSensitiveEnginePath(path) || isKnownSecretPath(parts) {
-			if err != nil || node == nil {
-				values = append(values, strings.TrimSpace(value))
-				continue
-			}
-			values = appendScalars(values, node)
-			continue
-		}
+	}
+	return values
+}
+
+// splitEngineOverride returns the overrides a flag value holds: the value itself, or each segment
+// of a semicolon- or newline-joined value.
+func splitEngineOverride(override string) []string {
+	if strings.ContainsAny(override, ";\r\n") {
+		return overrideSegments(override)
+	}
+	return []string{override}
+}
+
+func appendOverrideSecretValues(values []string, override string) []string {
+	path, value, hasValue := strings.Cut(override, "=")
+	if !hasValue || strings.TrimSpace(path) == "" {
+		return values
+	}
+	parts := overridePathParts(path)
+	node, err := parseOverrideValue(value)
+	if isSensitiveEnginePath(path) || isKnownSecretPath(parts) {
 		if err != nil || node == nil {
-			continue
+			return append(values, strings.TrimSpace(value))
 		}
-		var secrets []*yaml.Node
-		maskKnownSecrets(node, parts, &secrets)
-		for _, secret := range secrets {
-			values = appendScalars(values, secret)
+		return appendScalars(values, node)
+	}
+	if isKnownSecretAncestor(parts) {
+		if err != nil {
+			return append(values, strings.TrimSpace(value))
 		}
+		if isSecretScalar(node) {
+			return append(values, node.Value)
+		}
+		for _, secret := range colonKeySecrets(nil, node, parts) {
+			if secret != "" {
+				values = append(values, secret)
+			}
+		}
+	}
+	if err != nil || node == nil {
+		return values
+	}
+	var secrets []*yaml.Node
+	maskKnownSecrets(node, parts, &secrets)
+	for _, secret := range secrets {
+		values = appendScalars(values, secret)
 	}
 	return values
 }
@@ -209,16 +268,65 @@ func maskKnownSecrets(node *yaml.Node, path []string, secrets *[]*yaml.Node) boo
 	return found
 }
 
-// appendScalars appends the text of every scalar in node.
+// appendScalars appends the text of every scalar in node that can be a secret: the values of a
+// map, never its keys, and no null or boolean.
 func appendScalars(values []string, node *yaml.Node) []string {
 	if node == nil {
 		return values
 	}
-	if node.Kind == yaml.ScalarNode {
+	switch node.Kind {
+	case yaml.ScalarNode:
+		if isNullOrBool(node) {
+			return values
+		}
 		return append(values, node.Value)
+	case yaml.MappingNode:
+		for i := 1; i < len(node.Content); i += 2 {
+			values = appendScalars(values, node.Content[i])
+		}
+		return values
 	}
 	for _, child := range node.Content {
 		values = appendScalars(values, child)
+	}
+	return values
+}
+
+// isSecretScalar reports whether node is a non-empty string, number or other scalar that is not
+// null or boolean.
+func isSecretScalar(node *yaml.Node) bool {
+	return node != nil && node.Kind == yaml.ScalarNode && node.Value != "" && !isNullOrBool(node)
+}
+
+func isNullOrBool(node *yaml.Node) bool {
+	tag := node.ShortTag()
+	return tag == "!!null" || tag == "!!bool"
+}
+
+// colonKeySecrets appends the text after the first colon of each key that has one, in a map at the
+// storage.auth or storage.net.http.headers path, where such a key is a credential written as
+// key:value. Empty text is appended too, so the caller can tell a key with a colon from none.
+func colonKeySecrets(values []string, node *yaml.Node, path []string) []string {
+	if node == nil {
+		return values
+	}
+	switch node.Kind {
+	case yaml.MappingNode:
+		secretMap := slices.Equal(path, authSettingPath) || slices.Equal(path, headersSettingPath)
+		for i := 0; i+1 < len(node.Content); i += 2 {
+			key := ""
+			if node.Content[i] != nil {
+				key = node.Content[i].Value
+			}
+			if _, after, found := strings.Cut(key, ":"); found && secretMap {
+				values = append(values, strings.TrimSpace(after))
+			}
+			values = colonKeySecrets(values, node.Content[i+1], append(slices.Clip(path), key))
+		}
+	case yaml.SequenceNode:
+		for _, child := range node.Content {
+			values = colonKeySecrets(values, child, path)
+		}
 	}
 	return values
 }

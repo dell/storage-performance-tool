@@ -82,3 +82,11 @@ func TestKnownValuesMasksWholeTokensOnly(t *testing.T) {
 		t.Fatalf("KnownValues() without values changed the text: %s", got)
 	}
 }
+
+func TestKnownValuesPreservesCRLFAndInvalidUTF8OutsideMatches(t *testing.T) {
+	in := "line one\r\nTOPSECRET\r\n\xff\xfe end\r\n"
+	want := "line one\r\n***\r\n\xff\xfe end\r\n"
+	if got := KnownValues(in, []string{"TOPSECRET"}); got != want {
+		t.Fatalf("KnownValues() = %q, want %q", got, want)
+	}
+}
