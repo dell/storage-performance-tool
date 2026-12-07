@@ -1557,9 +1557,11 @@ public abstract class LoadStepClientBase<T extends LoadStepClient<T>>
 	}
 
 	/**
-	 * A slice that didn't start under the admission barrier: its engine named, and the category of a
-	 * cause that has one, such as a bad items line, or a configuration refusal's public message.
-	 * Another node's refusal for its step-id files reads as {@link #sliceStartFailure} words it.
+	 * A slice that didn't start under the admission barrier: its engine named, and the category and
+	 * message of a cause that has one, such as a bad items line, or a configuration refusal's public
+	 * message. Any other cause's own text stays in the log, and the message says what
+	 * {@link AdmissionBarrier#publicCause} gives. Another node's refusal for its step-id files reads
+	 * as {@link #sliceStartFailure} words it.
 	 */
 	RunTerminalException barrierStartFailure(
 					final Exception cause, final String engine, final int slice, final int sliceCount) {
@@ -1579,7 +1581,7 @@ public abstract class LoadStepClientBase<T extends LoadStepClient<T>>
 		return new RunTerminalException(
 						typed != null ? typed.category() : IntegrityTerminalException.Category.EXECUTION,
 						loadStepId(),
-						"Step " + loadStepId() + " did not start: " + engine + ": " + cause.getMessage(),
+						"Step " + loadStepId() + " did not start: " + engine + ": " + AdmissionBarrier.publicCause(cause),
 						cause);
 	}
 
