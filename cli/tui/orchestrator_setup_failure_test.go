@@ -143,7 +143,7 @@ func TestDistributedFailureOfAnotherRunIsIgnored(t *testing.T) {
 	orchestrator.hosts[0].APIClient.SetRunID("41")
 	wrapper := NewMultiHostTestOrchestrator(orchestrator)
 
-	if failure := wrapper.observeEntryTerminalFailure(context.Background()); failure != nil {
+	if failure, _ := wrapper.observeEntryStatus(context.Background()); failure != nil {
 		t.Fatalf("a FAILED status attributed to another run must not complete this one: %v", failure)
 	}
 }

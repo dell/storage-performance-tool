@@ -367,14 +367,25 @@ func (r *MultiHostHeadlessRunner) runWithParams(ctx context.Context, image strin
 	stopErr := stopAllContainersAfterRun(ctx, r.orchestrator)
 	if stopErr != nil {
 		r.output("ERROR", fmt.Sprintf("Failed to stop containers: %v", stopErr))
-		if err == nil {
-			err = stopErr
-		}
 	} else {
 		r.output("SHUTDOWN", "All containers stopped successfully")
 	}
 
-	return multiHostShutdownResult(errors.Join(err, completionErr), stopErr)
+	return multiHostRunResult(err, completionErr, stopErr)
+}
+
+// multiHostRunResult maps a host-orchestrated run's wait result, completion
+// failure and container stop error to the runner's result. A completion
+// failure is returned as it is: it can wrap an HTTP client timeout, which
+// matches context.DeadlineExceeded and must never read as an auto-terminate.
+func multiHostRunResult(runErr, completionErr, stopErr error) error {
+	if completionErr != nil {
+		if runErr != nil && !errors.Is(runErr, errAutoTerminateReached) {
+			return errors.Join(runErr, completionErr, stopErr)
+		}
+		return errors.Join(completionErr, stopErr)
+	}
+	return multiHostShutdownResult(runErr, stopErr)
 }
 
 // stopSessionRunAtAutoTerminate has the run session stop the run at the

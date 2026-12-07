@@ -55,6 +55,15 @@ type TestOrchestrator struct {
 	cleanupTimeout     time.Duration
 	statusInterval     time.Duration
 
+	// statusUnavailableTimeout bounds how long a run without a RunSession waits
+	// for a successful status after the engine stops answering. now is the clock
+	// it is measured with; tests inject a fake one.
+	statusUnavailableTimeout time.Duration
+	now                      func() time.Time
+	// sessionManaged is true when a RunSession owns completion (auto-results);
+	// its tracker then stays the only authority on a lost engine.
+	sessionManaged bool
+
 	// Callbacks for status updates
 	onStatusUpdate func(status *TestStatus)
 	onMetrics      func(update *MultiNodeMetricsUpdate)
@@ -125,19 +134,21 @@ func NewTestOrchestrator(dm DockerInterface, apiPort string, nodeLogResultsRoot 
 		configurer.setNodeLogResultsRoot(nodeLogResultsRoot)
 	}
 	return &TestOrchestrator{
-		dockerManager:         dm,
-		apiPort:               apiPort,
-		resultsRoot:           nodeLogResultsRoot,
-		networkMode:           constants.DefaultNetworkMode,
-		stopCh:                make(chan struct{}),
-		stoppedCh:             make(chan struct{}),
-		completionCh:          make(chan struct{}),
-		lastSuccessfulMetrics: time.Now(),
-		metricsState:          newNodePollState(),
-		metricsBackoffCfg:     singleNodeBackoff,
-		statusInterval:        defaultStatusInterval,
-		randSource:            rand.New(rand.NewSource(time.Now().UnixNano())), // #nosec G404 -- non-crypto jitter source
-		logJSONBodies:         os.Getenv("SPT_LOG_METRICS_BODY") == "1",
+		dockerManager:            dm,
+		apiPort:                  apiPort,
+		resultsRoot:              nodeLogResultsRoot,
+		networkMode:              constants.DefaultNetworkMode,
+		stopCh:                   make(chan struct{}),
+		stoppedCh:                make(chan struct{}),
+		completionCh:             make(chan struct{}),
+		lastSuccessfulMetrics:    time.Now(),
+		metricsState:             newNodePollState(),
+		metricsBackoffCfg:        singleNodeBackoff,
+		statusInterval:           defaultStatusInterval,
+		statusUnavailableTimeout: constants.AutoResultsUnavailableTimeout,
+		now:                      time.Now,
+		randSource:               rand.New(rand.NewSource(time.Now().UnixNano())), // #nosec G404 -- non-crypto jitter source
+		logJSONBodies:            os.Getenv("SPT_LOG_METRICS_BODY") == "1",
 	}
 }
 
@@ -401,6 +412,7 @@ func (o *TestOrchestrator) StartTestWithContentAndLaunchHooks(
 	}
 
 	if submitErr == nil {
+		o.sessionManaged = hooks.SessionManaged()
 		// Start monitoring goroutines only while the launch context remains active.
 		go o.monitorStatus(ctx)
 		go o.monitorMetrics(ctx)
@@ -429,11 +441,72 @@ func isPresentationTerminalState(state string) bool {
 	}
 }
 
+// statusUnavailability measures how long the engine has given no successful
+// status for a run that no RunSession owns.
+type statusUnavailability struct {
+	timeout time.Duration
+	now     func() time.Time
+	since   time.Time
+}
+
+func (u *statusUnavailability) clock() time.Time {
+	if u.now == nil {
+		return time.Now()
+	}
+	return u.now()
+}
+
+func (u *statusUnavailability) bound() time.Duration {
+	if u.timeout <= 0 {
+		return constants.AutoResultsUnavailableTimeout
+	}
+	return u.timeout
+}
+
+// failed records a failed status poll that started at attemptStart. Once the
+// engine has given no successful status for the bound, it returns the run's
+// failure cause; otherwise nil.
+func (u *statusUnavailability) failed(attemptStart time.Time, engine string, err error) error {
+	if u.since.IsZero() {
+		u.since = attemptStart
+	}
+	if u.clock().Sub(u.since) < u.bound() {
+		return nil
+	}
+	return fmt.Errorf("%s stopped answering for %s before the run finished: %w", engine, u.bound(), err)
+}
+
+// answered resets the clock after the engine answered.
+func (u *statusUnavailability) answered() {
+	u.since = time.Time{}
+}
+
+func (o *TestOrchestrator) stopRequested() bool {
+	select {
+	case <-o.stopCh:
+		return true
+	default:
+		return false
+	}
+}
+
+// giveUpOnUnavailableEngine ends a run whose engine stopped answering: the
+// status callback sees FAILED with the cause, which becomes the completion error.
+func (o *TestOrchestrator) giveUpOnUnavailableEngine(cause error) {
+	logging.LogError("orchestrator", "status polling gave up after the engine stopped answering", cause)
+	if o.onStatusUpdate != nil {
+		o.onStatusUpdate(&TestStatus{State: constants.StateFailed, Message: cause.Error()})
+	}
+	o.recordCompletionFailure(cause)
+	o.signalCompletion()
+}
+
 // monitorStatus polls the test status periodically
 func (o *TestOrchestrator) monitorStatus(ctx context.Context) {
 	ticker := time.NewTicker(o.statusInterval)
 	defer ticker.Stop()
 
+	unavailable := statusUnavailability{timeout: o.statusUnavailableTimeout, now: o.now}
 	for {
 		select {
 		case <-ctx.Done():
@@ -441,11 +514,27 @@ func (o *TestOrchestrator) monitorStatus(ctx context.Context) {
 		case <-o.stopCh:
 			return
 		case <-ticker.C:
-			status, err := o.apiClient.GetStatus()
+			attemptStart := unavailable.clock()
+			status, err := o.apiClient.GetStatusContext(ctx)
 			if err != nil {
+				if ctx.Err() != nil || o.stopRequested() {
+					// This CLI is stopping the run; a failed poll is not engine loss.
+					return
+				}
 				logging.LogDebug("orchestrator", "failed to get status", "error", err)
+				if o.sessionManaged {
+					continue
+				}
+				// Only a successful status resets the clock: local mode has no
+				// metrics-driven completion, so a status endpoint that keeps failing
+				// while metrics answer would otherwise wait forever.
+				if cause := unavailable.failed(attemptStart, "the engine", err); cause != nil {
+					o.giveUpOnUnavailableEngine(cause)
+					return
+				}
 				continue
 			}
+			unavailable.answered()
 
 			if o.onStatusUpdate != nil && status != nil {
 				o.onStatusUpdate(status)
@@ -931,7 +1020,8 @@ func (o *TestOrchestrator) StopTest() error {
 
 		if err := o.apiClient.Shutdown(); err != nil {
 			logging.LogError("orchestrator", "failed to request shutdown via API", err)
-			// Continue with cleanup even if API stop fails
+			// Continue with cleanup even if API stop fails. The engine is gone or
+			// frozen, so skip the stop grace and post-shutdown snapshot as well.
 		} else {
 			// Wait for /status linger window
 			_ = o.apiClient.WaitForLinger(constants.APILingerDefault)
@@ -939,12 +1029,11 @@ func (o *TestOrchestrator) StopTest() error {
 			if o.onOutput != nil {
 				o.onOutput("Node shutdown requested")
 			}
+			// Give the test a moment to stop cleanly (shorter in tests)
+			time.Sleep(100 * time.Millisecond)
+
+			o.apiClient.LogReadySnapshot("post-shutdown")
 		}
-
-		// Give the test a moment to stop cleanly (shorter in tests)
-		time.Sleep(100 * time.Millisecond)
-
-		o.apiClient.LogReadySnapshot("post-shutdown")
 	}
 
 	// Cleanup container

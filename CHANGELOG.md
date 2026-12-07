@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 
 ## [Unreleased]
 
+### Fixed
+
+- **A run without auto-results no longer waits forever for a lost engine** — With `--auto-results=false`, `spt run` and `spt replay` now give up when the engine has not answered for 2 minutes (for example, its container was removed or it froze) and exit 1 with an error, instead of waiting indefinitely. A frozen remote engine's container is now removed at the end of the run. **Compatibility:** such a run used to hang until it was killed; it now ends with exit 1.
+
 ## [5.17.2] - 2026-12-06
 
 ### Added
