@@ -18,15 +18,23 @@ import com.dell.spt.base.load.step.PreparationStatus;
 import com.dell.spt.base.load.step.PreparationStatus.State;
 import com.dell.spt.base.load.step.service.LoadStepService;
 import com.dell.spt.base.load.step.service.LoadStepServiceImpl;
+import com.dell.spt.base.logging.Loggers;
 import com.dell.spt.base.svc.ServiceUtil;
 import java.net.ServerSocket;
 import java.rmi.RemoteException;
 import java.rmi.ServerException;
 import java.rmi.UnmarshalException;
+import java.util.List;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
+import org.apache.logging.log4j.Level;
+import org.apache.logging.log4j.core.LogEvent;
+import org.apache.logging.log4j.core.LoggerContext;
+import org.apache.logging.log4j.core.appender.AbstractAppender;
+import org.apache.logging.log4j.core.config.Property;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 
@@ -140,7 +148,111 @@ class AdmissionBarrierTest {
 		final LoadStep unreachable = mock(LoadStep.class);
 		doThrow(new RemoteException("connection refused")).when(unreachable).startPreparation(anyLong(), anyLong());
 		final var failure = assertThrows(RunTerminalException.class, () -> barrier.arm("198.51.100.12:1099", unreachable));
-		assertTrue(failure.getMessage().startsWith("Step read1 did not start: 198.51.100.12:1099: connection refused"), failure.getMessage());
+		assertEquals("Step read1 did not start: 198.51.100.12:1099: see the engine log", failure.getMessage());
+	}
+
+	@Test
+	void aFailedCallToAnEngineQuotesNoExceptionText() throws Exception {
+		try (var errors = new ErrorLines()) {
+			aFailedCallToAnEngineQuotesNoExceptionText(errors);
+		}
+	}
+
+	private void aFailedCallToAnEngineQuotesNoExceptionText(final ErrorLines errors) throws Exception {
+		final String node = "198.51.100.12:1099";
+		final var refused = new java.rmi.ConnectException("Connection refused to host: 198.51.100.12");
+		final var internal = new ServerException(
+						"RemoteException occurred in server thread", new IllegalStateException("boom 192.0.2.7 token=abc"));
+
+		final LoadStep refusesArm = mock(LoadStep.class);
+		doThrow(refused).when(refusesArm).startPreparation(anyLong(), anyLong());
+		assertEquals("Step read1 did not start: " + node + ": the engine could not be reached",
+						assertThrows(RunTerminalException.class, () -> barrier.arm(node, refusesArm)).getMessage());
+		final LoadStep failsArm = mock(LoadStep.class);
+		doThrow(internal).when(failsArm).startPreparation(anyLong(), anyLong());
+		assertSeeTheLog("Step read1 did not start: " + node + ": see the engine log",
+						assertThrows(RunTerminalException.class, () -> barrier.arm(node, failsArm)), node);
+		errors.await("read1", node, "could not arm", "boom 192.0.2.7");
+
+		for (final RemoteException thrown : List.<RemoteException> of(refused, internal)) {
+			final var statusBarrier = new AdmissionBarrier("read1", TimeUnit.MINUTES.toNanos(10), "10m", now::get, 1);
+			final LoadStep worker = mock(LoadStep.class);
+			when(worker.preparationStatus(statusBarrier.id())).thenThrow(thrown);
+			statusBarrier.arm(node, worker);
+			final var failure = assertThrows(RunTerminalException.class, statusBarrier::awaitAndRelease);
+			assertSeeTheLog("Step read1 did not start: " + node + ": " + publicCause(thrown), failure, node);
+			errors.await("read1", node, "preparation status", thrown == internal ? "boom 192.0.2.7" : "Connection refused");
+
+			final var releaseBarrier = new AdmissionBarrier("read1", TimeUnit.MINUTES.toNanos(10), "10m", now::get, 1);
+			final LoadStep unreleased = mock(LoadStep.class);
+			when(unreleased.preparationStatus(releaseBarrier.id())).thenReturn(status(State.READY, "ready", ""));
+			when(unreleased.releasePreparedAdmission(releaseBarrier.id())).thenThrow(thrown);
+			releaseBarrier.arm(node, unreleased);
+			final var stopped = assertThrows(RunTerminalException.class, releaseBarrier::awaitAndRelease);
+			assertSeeTheLog(
+							"Step read1 stopped: admission could not be released on " + node + ": " + publicCause(thrown), stopped, node);
+			errors.await("read1", node, "could not release", thrown == internal ? "boom 192.0.2.7" : "Connection refused");
+		}
+	}
+
+	@Test
+	void aTypedFailureFromAnEngineKeepsItsPublicMessage() throws Exception {
+		final var typed = new RunTerminalException(
+						com.dell.spt.base.integrity.IntegrityTerminalException.Category.INPUT, "items file line 7 is blank", null);
+		final LoadStep worker = mock(LoadStep.class);
+		doThrow(new ServerException("RemoteException occurred in server thread", new RemoteException("nested", typed)))
+						.when(worker).startPreparation(anyLong(), anyLong());
+		assertEquals("Step read1 did not start: 198.51.100.12:1099: items file line 7 is blank",
+						assertThrows(RunTerminalException.class, () -> barrier.arm("198.51.100.12:1099", worker)).getMessage());
+	}
+
+	/** The ERROR lines of the errors logger while it is open; the engine's loggers are asynchronous. */
+	private static final class ErrorLines extends AbstractAppender implements AutoCloseable {
+		private final List<String> messages = new CopyOnWriteArrayList<>();
+		private final org.apache.logging.log4j.core.Logger errors = LoggerContext.getContext(false).getLogger(Loggers.ERR.getName());
+		private final Level level = errors.getLevel();
+
+		ErrorLines() {
+			super("admissionBarrierErrors", null, null, true, Property.EMPTY_ARRAY);
+			start();
+			errors.addAppender(this);
+			errors.setLevel(Level.ERROR);
+		}
+
+		@Override
+		public void append(final LogEvent event) {
+			if (Level.ERROR.equals(event.getLevel())) {
+				messages.add(event.getMessage().getFormattedMessage());
+			}
+		}
+
+		/** Waits for one ERROR line holding every part. */
+		void await(final String... parts) throws InterruptedException {
+			final long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+			while (messages.stream().noneMatch(message -> List.of(parts).stream().allMatch(message::contains))) {
+				assertTrue(System.nanoTime() < deadline, "no ERROR line with " + List.of(parts) + " in " + messages);
+				Thread.sleep(5);
+			}
+		}
+
+		@Override
+		public void close() {
+			errors.removeAppender(this);
+			errors.setLevel(level);
+			stop();
+		}
+	}
+
+	private static String publicCause(final RemoteException thrown) {
+		return thrown instanceof java.rmi.ConnectException ? "the engine could not be reached" : "see the engine log";
+	}
+
+	private static void assertSeeTheLog(final String want, final RunTerminalException failure, final String node) {
+		assertEquals(want, failure.getMessage());
+		for (final String leak : List.of("boom", "192.0.2.7", "token", "RemoteException", "Connection refused")) {
+			assertFalse(failure.getMessage().contains(leak), failure.getMessage());
+		}
+		assertTrue(failure.getMessage().contains(node), failure.getMessage());
 	}
 
 	@Test

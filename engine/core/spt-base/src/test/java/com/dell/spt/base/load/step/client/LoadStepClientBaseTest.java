@@ -545,11 +545,35 @@ class LoadStepClientBaseTest {
 		final var input = client.barrierStartFailure(new IllegalStateException("wrapped", typed), "entry", 0, 2);
 		assertEquals(IntegrityTerminalException.Category.INPUT, input.category());
 		assertEquals(client.loadStepId(), input.stepId());
-		assertTrue(input.getMessage().contains("did not start: entry:"), input.getMessage());
+		assertEquals("Step " + client.loadStepId() + " did not start: entry: items file line 7 is blank", input.getMessage());
 
 		final var other = client.barrierStartFailure(new IllegalStateException("refused"), "198.51.100.12:1099", 1, 2);
 		assertEquals(IntegrityTerminalException.Category.EXECUTION, other.category());
-		assertTrue(other.getMessage().contains("198.51.100.12:1099: refused"), other.getMessage());
+		assertEquals("Step " + client.loadStepId() + " did not start: 198.51.100.12:1099: see the engine log", other.getMessage());
+
+		// A worker's own exception crosses RMI inside a ServerException; its text stays in the entry's log.
+		final var remote = client.barrierStartFailure(
+						new java.rmi.ServerException(
+										"RemoteException occurred in server thread", new IllegalStateException("boom 192.0.2.7 token=abc")),
+						"198.51.100.12:1099", 1, 2);
+		assertEquals(IntegrityTerminalException.Category.EXECUTION, remote.category());
+		assertEquals("Step " + client.loadStepId() + " did not start: 198.51.100.12:1099: see the engine log", remote.getMessage());
+		for (final String leak : List.of("boom", "192.0.2.7", "RemoteException")) {
+			assertFalse(remote.getMessage().contains(leak), remote.getMessage());
+		}
+
+		final var typedRemote = client.barrierStartFailure(
+						new java.rmi.ServerException("RemoteException occurred in server thread", typed), "198.51.100.12:1099", 1, 2);
+		assertEquals(IntegrityTerminalException.Category.INPUT, typedRemote.category());
+		assertEquals(
+						"Step " + client.loadStepId() + " did not start: 198.51.100.12:1099: items file line 7 is blank",
+						typedRemote.getMessage());
+
+		final var unreachable = client.barrierStartFailure(
+						new java.rmi.ConnectException("Connection refused to host: 198.51.100.12"), "198.51.100.12:1099", 1, 2);
+		assertEquals(
+						"Step " + client.loadStepId() + " did not start: 198.51.100.12:1099: the engine could not be reached",
+						unreachable.getMessage());
 	}
 
 	@Test
