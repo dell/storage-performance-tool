@@ -1274,6 +1274,7 @@ func StartTUIWithMultiHostRunOptions(
 // run, in order; tests replace them.
 var (
 	stopMultiHostTUIPolling    = func(o *MultiHostTestOrchestrator) { o.StopMetricsPolling() }
+	readMultiHostTUICompletion = func(o *MultiHostTestOrchestrator) error { return o.CompletionError() }
 	stopMultiHostTUIContainers = func(ctx context.Context, o *MultiHostOrchestrator) error { return o.StopAllContainers(ctx) }
 )
 
@@ -1285,7 +1286,7 @@ func finishMultiHostTUIRun(
 	launchHooks LaunchHooks,
 ) (completionErr, stopErr error) {
 	stopMultiHostTUIPolling(multiOrchestrator)
-	completionErr = multiOrchestrator.CompletionError()
+	completionErr = readMultiHostTUICompletion(multiOrchestrator)
 
 	if orchestrator != nil && !launchHooks.SessionManaged() {
 		fmt.Printf("Stopping containers on %d hosts...\n", orchestrator.GetHostCount())

@@ -371,6 +371,7 @@ func (r *MultiHostHeadlessRunner) runWithParams(ctx context.Context, image strin
 // stopPolling and stopContainers are the two calls that end a multi-host run, in order; tests replace them.
 var (
 	stopPolling    = func(o *tui.MultiHostTestOrchestrator) { o.StopMetricsPolling() }
+	readCompletion = func(o *tui.MultiHostTestOrchestrator) error { return o.CompletionError() }
 	stopContainers = stopAllContainersAfterRun
 )
 
@@ -380,7 +381,7 @@ func (r *MultiHostHeadlessRunner) stopPollingThenContainers(
 	ctx context.Context, testOrchestrator *tui.MultiHostTestOrchestrator,
 ) (completionErr, stopErr error) {
 	stopPolling(testOrchestrator)
-	completionErr = testOrchestrator.CompletionError()
+	completionErr = readCompletion(testOrchestrator)
 
 	r.output("SHUTDOWN", "Stopping all containers...")
 	stopErr = stopContainers(ctx, r.orchestrator)
