@@ -615,7 +615,7 @@ final class S3NicSetWorkloadTest {
 	}
 
 	@Test
-	void aMixedStepsWithLingeringRepliesStayWithinTheShares() throws Exception {
+	void aMixedStepWithLingeringRepliesStaysWithinTheShares() throws Exception {
 		mixedStepsStayWithinTheShares(20);
 	}
 
