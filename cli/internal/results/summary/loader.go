@@ -100,6 +100,8 @@ type StepData struct {
 	// Lifecycle is the merged operation.lifecycle.csv of a MetricsSuppressed step, for the seed
 	// shortfall warning; nil for any other step or when the file is absent or unreadable.
 	Lifecycle *OperationLifecycle
+	// SavedItems is the step's items.csv when the run asked for --save-items; nil otherwise.
+	SavedItems *SavedItems
 }
 
 // StepStatus indicates ingestion completeness for a step.
@@ -327,6 +329,9 @@ func (l *Loader) Load(ctx context.Context, runDir string) (*RunData, error) {
 			if step.MetricsSuppressed {
 				step.Lifecycle = lifecycle
 			}
+		}
+		if params.ScenarioParams.SaveItems {
+			step.SavedItems = loadSavedItems(ctx, runDir, sm)
 		}
 
 		deleteArtifactsExpected := params.DeleteArtifactsVersion > 0 &&
@@ -803,6 +808,7 @@ type ScenarioParams struct {
 	StatDistrib    int      `json:"StatDistrib"`
 	Duration       string   `json:"Duration"`
 	Cleanup        bool     `json:"Cleanup"`
+	SaveItems      bool     `json:"SaveItems"`
 	KeepScenario   bool     `json:"KeepScenario"`
 	SliceEndpoints bool     `json:"SliceEndpoints"`
 	Interfaces     []string `json:"Interfaces"`

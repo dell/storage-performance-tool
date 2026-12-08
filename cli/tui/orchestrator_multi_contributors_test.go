@@ -44,7 +44,8 @@ func newSingleRemoteHostTestOrchestrator(t *testing.T) (*MultiHostOrchestrator, 
 // run must still know its metric contributors, or the terminal DELETE check and the driver
 // statistics capture refuse the run.
 func TestSingleReadyHostStartRecordsTheEntryAsTheOnlyMetricContributor(t *testing.T) {
-	params := scenario.ScenarioParams{WorkloadType: "mock", Threads: 1, ObjectSize: "1MB"}
+	params := scenario.ScenarioParams{WorkloadType: "mock", Threads: 1, ObjectSize: "1MB",
+		EngineOverrides: []string{scenario.OpTracePersistPath + "=true"}}
 	tests := map[string]func(context.Context, *MultiHostTestOrchestrator) error{
 		"caller-provided content, as spt run starts it": func(ctx context.Context, wrapper *MultiHostTestOrchestrator) error {
 			return wrapper.StartTestWithContentAndLaunchHooks(
@@ -66,10 +67,16 @@ func TestSingleReadyHostStartRecordsTheEntryAsTheOnlyMetricContributor(t *testin
 			ctx, cancel := context.WithCancel(context.Background())
 			defer cancel()
 
+			// One engine collects nothing from other nodes, so the launch resets an earlier run's
+			// final-state wait even for a run that persists op traces.
+			wrapper.requireTerminal = true
 			if err := start(ctx, wrapper); err != nil {
 				t.Fatalf("single-host start error = %v", err)
 			}
 			defer func() { _ = wrapper.StopTest() }()
+			if wrapper.requireTerminal {
+				t.Fatal("a single-host launch kept the final-state wait")
+			}
 
 			if got := len(mockDocker.GetContainerCalls()); got != 1 {
 				t.Fatalf("node-mode container starts = %d, want the single-host branch's one", got)

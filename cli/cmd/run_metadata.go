@@ -93,6 +93,11 @@ type runMetadata struct {
 	// secretValues are the run's known secret values in clear, for masking fetched artifacts;
 	// they are never written.
 	secretValues []string
+	// engineOverrides are the run's engine overrides as submitted, unmasked, for the final-state decision;
+	// they are never written.
+	engineOverrides []string
+	// readyHosts is the number of hosts the run launches on, known once they are connected; 0 when not known.
+	readyHosts int
 }
 
 type runLifecycleMetadata struct {
@@ -223,6 +228,7 @@ func buildRunMetadata(in runMetadataInput) *runMetadata {
 		AutoTerminateSeconds: in.AutoTerminateSeconds,
 		runID:                in.Params.RunID,
 		secretValues:         runSecretValues(in.Params),
+		engineOverrides:      append([]string(nil), in.Params.EngineOverrides...),
 	}
 	meta.NicNodes = nicNodesMetadata(in.HostInfos, in.Params.Interfaces, in.Params.HostInterfaces)
 	meta.HostInterfaces = hostInterfacesMetadata(in.Params.HostInterfaces)
