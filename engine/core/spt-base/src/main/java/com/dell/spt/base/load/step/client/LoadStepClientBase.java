@@ -3853,21 +3853,32 @@ public abstract class LoadStepClientBase<T extends LoadStepClient<T>>
 	/**
 	 * Calls each slice in parallel and returns once every call has ended, so no call is still running
 	 * when the step's stop or shutdown returns. The first failure is then thrown, with each later
-	 * different one suppressed under it.
+	 * different one suppressed under it. An interrupt a failed call leaves is cleared from its thread, and
+	 * set again on the thrown failure unless that failure is the InterruptedException itself.
 	 */
-	private static void forEachSliceInParallel(final Stream<LoadStep> slices, final Consumer<LoadStep> call) {
+	static void forEachSliceInParallel(final Stream<LoadStep> slices, final Consumer<LoadStep> call) {
 		final var failure = new AtomicReference<Throwable>();
+		final var interrupted = new AtomicBoolean();
 		slices.parallel().forEach(slice -> {
 			try {
 				call.accept(slice);
 			} catch (final Throwable e) {
-				if (!failure.compareAndSet(null, e) && failure.get() != e) {
-					failure.get().addSuppressed(e);
+				// The failure carries any stop request, so the thread's next call, maybe a sibling's, starts clear.
+				final var stopRequest = Thread.interrupted();
+				if (stopRequest || e instanceof InterruptedException) {
+					interrupted.set(true);
+				}
+				final Throwable prior = failure.compareAndExchange(null, e);
+				if (prior != null && prior != e) {
+					prior.addSuppressed(e);
 				}
 			}
 		});
 		final Throwable first = failure.get();
 		if (first != null) {
+			if (interrupted.get() && !(first instanceof InterruptedException)) {
+				Thread.currentThread().interrupt();
+			}
 			throwUnchecked(first);
 		}
 	}
