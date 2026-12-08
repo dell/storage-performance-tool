@@ -3095,7 +3095,7 @@ func (m *MultiHostTestOrchestrator) startEntryAPIRun(
 
 // setCompletionRules records, before polling starts, who owns completion and whether the run
 // completes only at the entry's COMPLETED. Only a distributed launch's entry collects the other
-// nodes' files, so a single ready host never waits; LIST is excluded by EngineFinalStateRequired.
+// nodes' files, so a single ready host or the primary-only LIST branch never waits.
 func (m *MultiHostTestOrchestrator) setCompletionRules(params scenario.ScenarioParams, hooks LaunchHooks, distributed bool) {
 	m.sessionManaged = hooks.SessionManaged()
 	m.requireTerminal = scenario.EngineFinalStateRequired(

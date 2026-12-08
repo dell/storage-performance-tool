@@ -51,7 +51,7 @@ func TestAutoResultsRequiresTerminalStateForDistributedCollectingRuns(t *testing
 		{"distributed list with save-items", false,
 			finalStateMetadata(WorkloadTypeList, true, false, scenario.Params{SaveItems: true}), false},
 		{"distributed list with op traces", false,
-			finalStateMetadata(WorkloadTypeList, true, false, scenario.Params{EngineOverrides: traceOn}), false},
+			finalStateMetadata(WorkloadTypeList, true, false, scenario.Params{EngineOverrides: traceOn}), true},
 		{"distributed read with op traces", false,
 			finalStateMetadata(WorkloadTypeRead, true, false, scenario.Params{EngineOverrides: traceOn}), true},
 		{"distributed mixed with a PUT share", false,

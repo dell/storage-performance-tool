@@ -18,7 +18,7 @@ func TestEngineFinalStateRequired(t *testing.T) {
 		{"single-host write with save-items", false, workloadTypeWrite, true, nil, 0, false},
 		{"distributed write without save-items", true, workloadTypeWrite, false, nil, 0, false},
 		{"distributed list with save-items", true, workloadTypeList, true, nil, 0, false},
-		{"distributed list with op traces", true, workloadTypeList, false, traceOn, 0, false},
+		{"distributed list with op traces", true, workloadTypeList, false, traceOn, 0, true},
 		{"distributed delete", true, workloadTypeDelete, false, nil, 0, false},
 		{"distributed trace override flag form", true, workloadTypeRead, false, traceOn, 0, true},
 		{"distributed trace override map form", true, workloadTypeRead, false, []string{"output.metrics.trace={persist: true}"}, 0, true},
