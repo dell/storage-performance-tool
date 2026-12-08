@@ -326,7 +326,7 @@ func runNeedsEngineFinalState(metadata *runMetadata) bool {
 	params := metadata.ScenarioParams
 	distributed := metadata.MultiHost != nil && metadata.MultiHost.Enabled
 	return scenario.EngineFinalStateRequired(
-		distributed, metadata.WorkloadType, params.SaveItems, params.EngineOverrides, params.PutDistrib)
+		distributed, metadata.WorkloadType, params.SaveItems, metadata.engineOverrides, params.PutDistrib)
 }
 
 func configureAutoResultsTracker(tracker autoResultsRunTracker, expectedRunID int64, debug, requireTerminal bool) {

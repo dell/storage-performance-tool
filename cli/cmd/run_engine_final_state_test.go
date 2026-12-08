@@ -2,10 +2,13 @@ package cmd
 
 import (
 	"context"
+	"encoding/json"
 	"io"
+	"strings"
 	"testing"
 
 	"github.com/dell/storage-performance-tool/cli/internal/constants"
+	"github.com/dell/storage-performance-tool/cli/internal/hostparse"
 	"github.com/dell/storage-performance-tool/cli/internal/portcheck"
 	"github.com/dell/storage-performance-tool/cli/internal/scenario"
 )
@@ -13,9 +16,10 @@ import (
 func finalStateMetadata(workload string, distributed, attach bool, params scenario.Params) *runMetadata {
 	params.WorkloadType = workload
 	return &runMetadata{
-		WorkloadType:   workload,
-		ScenarioParams: params,
-		MultiHost:      &runMultiHostMetadata{Enabled: distributed, AttachExisting: attach},
+		WorkloadType:    workload,
+		ScenarioParams:  params,
+		engineOverrides: params.EngineOverrides,
+		MultiHost:       &runMultiHostMetadata{Enabled: distributed, AttachExisting: attach},
 	}
 }
 
@@ -79,6 +83,50 @@ func TestAutoResultsTrackerRequiresTheEngineFinalStateForADistributedSaveItemsWr
 			if !tracker.requireTerminalCalled || tracker.requireTerminalValue != tc.want {
 				t.Fatalf("requireTerminal called=%t value=%t, want %t",
 					tracker.requireTerminalCalled, tracker.requireTerminalValue, tc.want)
+			}
+		})
+	}
+}
+
+func TestRunNeedsEngineFinalStateReadsUnmaskedOverrides(t *testing.T) {
+	hosts := []*hostparse.HostInfo{{Host: "entry.example"}, {Host: "worker.example"}}
+	trace := scenario.OpTracePersistPath + "=true"
+	for _, tc := range []struct {
+		name      string
+		overrides []string
+		want      bool
+	}{
+		{"token header before trace", []string{"storage.net.http.headers.x-amz-security-token=tok-531", trace}, true},
+		{"trace before secret", []string{trace, "storage.auth.secret=pw-531"}, true},
+		{"authorization header with trace", []string{"storage.net.http.headers.Authorization=Bearer abc-531", trace}, true},
+		{"secret without trace", []string{"storage.auth.secret=pw-531"}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			meta := buildRunMetadata(runMetadataInput{
+				WorkloadType: scenario.WorkloadTypeRead,
+				Params:       scenario.Params{EngineOverrides: tc.overrides},
+				HostInfos:    hosts,
+			})
+			if got := autoResultsRequiresTerminalState(false, meta); got != tc.want {
+				t.Fatalf("autoResultsRequiresTerminalState() = %v, want %v", got, tc.want)
+			}
+			masked := false
+			for _, o := range meta.ScenarioParams.EngineOverrides {
+				if strings.Contains(o, "***") {
+					masked = true
+				}
+			}
+			if !masked {
+				t.Fatalf("ScenarioParams.EngineOverrides = %v, want the masked form", meta.ScenarioParams.EngineOverrides)
+			}
+			raw, err := json.Marshal(meta)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, secret := range []string{"tok-531", "pw-531", "abc-531"} {
+				if strings.Contains(string(raw), secret) {
+					t.Fatalf("serialized metadata contains %q", secret)
+				}
 			}
 		})
 	}
