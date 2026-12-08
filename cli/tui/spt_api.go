@@ -23,6 +23,7 @@ import (
 	"github.com/dell/storage-performance-tool/cli/internal/constants"
 	"github.com/dell/storage-performance-tool/cli/internal/deletemetrics"
 	"github.com/dell/storage-performance-tool/cli/internal/logging"
+	"github.com/dell/storage-performance-tool/cli/internal/portcheck"
 )
 
 const apiLogPreviewLen = 160
@@ -652,7 +653,12 @@ func statusMatchesSubmission(status *TestStatus, expectedRunID int64) bool {
 	if err != nil || runID != expectedRunID {
 		return false
 	}
-	switch strings.ToUpper(strings.TrimSpace(status.State)) {
+	return isValidRunState(status.State)
+}
+
+// isValidRunState reports whether a status state is one of the six states an engine reports for a run.
+func isValidRunState(state string) bool {
+	switch strings.ToUpper(strings.TrimSpace(state)) {
 	case constants.StateStarting, constants.StateInitializing, constants.StateRunning,
 		constants.StateCompleted, constants.StateFailed, constants.StateStopped:
 		return true
@@ -694,6 +700,35 @@ func (c *SptAPIClient) statusMatchesOwnedRun(status *TestStatus) bool {
 		return !requireAttribution
 	}
 	return ownedRunID != "" && strings.TrimSpace(status.RunID) == ownedRunID
+}
+
+func (c *SptAPIClient) requiresStatusAttribution() (string, bool) {
+	c.mu.Lock()
+	ownedRunID := c.runID
+	requireAttribution := c.requireStatusAttribution
+	c.mu.Unlock()
+	return ownedRunID, requireAttribution && ownedRunID != ""
+}
+
+// ownedRunLost returns the error for an answered /status that no longer reports the owned run:
+// run attribution is required, and the status names no run, another run, or IDLE. It returns nil
+// in compatibility mode and for a status of the owned run.
+func (c *SptAPIClient) ownedRunLost(status *TestStatus, engine string) error {
+	if status == nil {
+		return nil
+	}
+	ownedRunID, required := c.requiresStatusAttribution()
+	if !required {
+		return nil
+	}
+	observed := ""
+	if status.runIDFromPayload {
+		observed = strings.TrimSpace(status.RunID)
+	}
+	if observed == ownedRunID {
+		return nil
+	}
+	return fmt.Errorf("%s %s", engine, portcheck.OwnedRunLostReason(ownedRunID, status.State, observed))
 }
 
 // GetStatus retrieves the current test status

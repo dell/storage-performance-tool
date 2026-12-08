@@ -1664,7 +1664,16 @@ func (m *MultiHostTestOrchestrator) metricsPollingLoop(ctx context.Context) {
 	defer ticker.Stop()
 
 	unavailable := statusUnavailability{timeout: m.statusUnavailableTimeout, now: m.now}
+	seenOwnedRun := false
 	completed := false
+	giveUp := func(cause error) {
+		logging.LogError("orchestrator-multi", "status polling gave up after the entry engine stopped answering", cause)
+		if m.onStatusUpdate != nil {
+			m.onStatusUpdate(&TestStatus{State: constants.StateFailed, Message: cause.Error()})
+		}
+		m.recordCompletionFailure(cause)
+		m.signalCompletion()
+	}
 	for {
 		select {
 		case <-ticker.C:
@@ -1688,24 +1697,43 @@ func (m *MultiHostTestOrchestrator) metricsPollingLoop(ctx context.Context) {
 				m.signalCompletion()
 				return
 			}
+			var entryLost error
+			if statusErr == nil {
+				if client := m.entryAPIClient(); client != nil {
+					entryLost = client.ownedRunLost(entryStatus, "the entry engine")
+				}
+			}
 			switch {
-			case statusErr == nil || m.entryMetricsConnected(update):
+			case statusErr == nil && entryLost == nil:
+				if entryStatus != nil && isValidRunState(entryStatus.State) {
+					seenOwnedRun = true
+				}
+				unavailable.answered()
+			case statusErr == nil && m.sessionManaged:
+				logging.LogDebug("orchestrator-multi", "entry status does not report the owned run", "error", entryLost)
+			case statusErr == nil:
+				// The entry answered /status, but not for this run: IDLE after a restart, or another run.
+				// Metrics do not override it, and the clock keeps running.
+				if seenOwnedRun {
+					giveUp(fmt.Errorf("%w before the run finished", entryLost))
+					return
+				}
+				if cause := unavailable.failed(attemptStart, "the entry engine", entryLost); cause != nil {
+					giveUp(cause)
+					return
+				}
+			case m.entryHasOwnedMetrics(update):
 				unavailable.answered()
 			case m.sessionManaged:
 				logging.LogDebug("orchestrator-multi", "failed to get entry status", "error", statusErr)
 			default:
 				logging.LogDebug("orchestrator-multi", "failed to get entry status", "error", statusErr)
 				if cause := unavailable.failed(attemptStart, "the entry engine", statusErr); cause != nil {
-					logging.LogError("orchestrator-multi", "status polling gave up after the entry engine stopped answering", cause)
-					if m.onStatusUpdate != nil {
-						m.onStatusUpdate(&TestStatus{State: constants.StateFailed, Message: cause.Error()})
-					}
-					m.recordCompletionFailure(cause)
-					m.signalCompletion()
+					giveUp(cause)
 					return
 				}
 			}
-			if update != nil && shouldSignalCompletionForExpectedSteps(update.Aggregated, m.expectedStepIDs) &&
+			if entryLost == nil && update != nil && shouldSignalCompletionForExpectedSteps(update.Aggregated, m.expectedStepIDs) &&
 				!entryStillRunsUnplannedSteps(m.expectedStepIDs, entryStatus) {
 				if failure := terminalDeletePolicyFailure(update); failure != nil {
 					m.recordCompletionFailure(failure)
@@ -1778,15 +1806,26 @@ func entryStillRunsUnplannedSteps(expectedStepIDs []string, entryStatus *TestSta
 	return len(expectedStepIDs) == 0 && entryStatus != nil && entryStatus.State == constants.StateRunning
 }
 
-// entryMetricsConnected reports whether the entry engine answered this tick's
-// metrics poll.
-func (m *MultiHostTestOrchestrator) entryMetricsConnected(update *MultiNodeMetricsUpdate) bool {
+// entryHasOwnedMetrics reports whether this tick's metrics poll delivered a row
+// of the entry engine attributed to the owned run. An idle sample or another
+// run's rows do not count while attribution is required.
+func (m *MultiHostTestOrchestrator) entryHasOwnedMetrics(update *MultiNodeMetricsUpdate) bool {
 	if update == nil || m.multiHost == nil || len(m.multiHost.hosts) == 0 ||
 		m.multiHost.hosts[0] == nil || m.multiHost.hosts[0].Info == nil {
 		return false
 	}
-	status, ok := update.NodeStatus[m.multiHost.hosts[0].Info.Original]
-	return ok && status.IsConnected
+	metric := update.PerNode[m.multiHost.hosts[0].Info.Original]
+	if metric == nil {
+		return false
+	}
+	client := m.entryAPIClient()
+	if client == nil {
+		return true
+	}
+	if ownedRunID, required := client.requiresStatusAttribution(); required {
+		return strings.TrimSpace(metric.RunID) == ownedRunID
+	}
+	return true
 }
 
 // shouldSignalCompletion reports whether an aggregated metrics sample indicates

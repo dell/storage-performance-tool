@@ -507,6 +507,7 @@ func (o *TestOrchestrator) monitorStatus(ctx context.Context) {
 	defer ticker.Stop()
 
 	unavailable := statusUnavailability{timeout: o.statusUnavailableTimeout, now: o.now}
+	seenOwnedRun := false
 	for {
 		select {
 		case <-ctx.Done():
@@ -534,7 +535,25 @@ func (o *TestOrchestrator) monitorStatus(ctx context.Context) {
 				}
 				continue
 			}
-			unavailable.answered()
+			if lost := o.apiClient.ownedRunLost(status, "the engine"); lost != nil && !o.sessionManaged {
+				if ctx.Err() != nil || o.stopRequested() {
+					return
+				}
+				if seenOwnedRun {
+					o.giveUpOnUnavailableEngine(fmt.Errorf("%w before the run finished", lost))
+					return
+				}
+				// Before the owned run was seen, the foreign status is not the engine answering for this run.
+				if cause := unavailable.failed(attemptStart, "the engine", lost); cause != nil {
+					o.giveUpOnUnavailableEngine(cause)
+					return
+				}
+			} else {
+				if status != nil && lost == nil && isValidRunState(status.State) {
+					seenOwnedRun = true
+				}
+				unavailable.answered()
+			}
 
 			if o.onStatusUpdate != nil && status != nil {
 				o.onStatusUpdate(status)
