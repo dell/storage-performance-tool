@@ -20,6 +20,8 @@ func TestEngineFinalStateRequired(t *testing.T) {
 		{"distributed list with save-items", true, workloadTypeList, true, nil, 0, false},
 		{"distributed delete", true, workloadTypeDelete, false, nil, 0, false},
 		{"distributed trace override flag form", true, workloadTypeRead, false, traceOn, 0, true},
+		{"distributed trace override map form", true, workloadTypeRead, false, []string{"output.metrics.trace={persist: true}"}, 0, true},
+		{"distributed trace override dash form", true, workloadTypeRead, false, []string{"output-metrics-trace-persist=true"}, 0, true},
 		{"distributed trace override false", true, workloadTypeRead, false, traceOff, 0, false},
 		{"single-host trace override", false, workloadTypeRead, false, traceOn, 0, false},
 		{"distributed mixed with PUT share", true, workloadTypeMixed, false, nil, 15, true},

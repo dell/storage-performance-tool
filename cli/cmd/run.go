@@ -308,6 +308,27 @@ func (m *autoResultsMonitor) markWorkloadTerminal() {
 	}
 }
 
+// autoResultsRequiresTerminalState reports whether completion waits for the engine's final state
+// rather than a stable totals file. A DELETE's outcome requires it, and a large step can look done
+// well before the engine reports it. A distributed run whose entry collects the nodes' item lists or
+// op traces after the totals row needs it too, or the fetch and /shutdown race that copy.
+func autoResultsRequiresTerminalState(verificationRun bool, metadata *runMetadata) bool {
+	if verificationRun {
+		return true
+	}
+	if metadata == nil {
+		return false
+	}
+	return metadata.WorkloadType == WorkloadTypeDelete || runNeedsEngineFinalState(metadata)
+}
+
+func runNeedsEngineFinalState(metadata *runMetadata) bool {
+	params := metadata.ScenarioParams
+	distributed := metadata.MultiHost != nil && metadata.MultiHost.Enabled
+	return scenario.EngineFinalStateRequired(
+		distributed, metadata.WorkloadType, params.SaveItems, params.EngineOverrides, params.PutDistrib)
+}
+
 func configureAutoResultsTracker(tracker autoResultsRunTracker, expectedRunID int64, debug, requireTerminal bool) {
 	tracker.SetExpectedRunID(expectedRunID)
 	tracker.SetDebug(debug)
@@ -924,9 +945,7 @@ func startAutoResultsMonitor(parentCtx context.Context, baseURL, label, resultsD
 		} else {
 			writeProgress("Auto-results: launch armed for run %d\n", expectedRunID)
 			tracker := newRunTrackerFunc(baseURL)
-			// A DELETE's outcome requires the engine's final state too, and a large step can look done
-			// well before the engine reports it.
-			requireTerminal := verificationRun || (metadata != nil && metadata.WorkloadType == WorkloadTypeDelete)
+			requireTerminal := autoResultsRequiresTerminalState(verificationRun, metadata)
 			configureAutoResultsTracker(tracker, expectedRunID, debug, requireTerminal)
 			// Wait for terminal run state; step IDs discovered later via metrics/json
 			if len(expectedStepIDs) > 0 {

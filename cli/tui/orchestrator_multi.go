@@ -1448,6 +1448,9 @@ type MultiHostTestOrchestrator struct {
 	now                      func() time.Time
 	// sessionManaged is true when a RunSession owns completion (auto-results).
 	sessionManaged bool
+	// requireTerminal is true when the run ends only at the entry's COMPLETED: its entry collects
+	// the nodes' item lists or op traces after the terminal metrics rows.
+	requireTerminal bool
 
 	compatOnce         sync.Once
 	duplicateFleetOnce sync.Once
@@ -1733,8 +1736,7 @@ func (m *MultiHostTestOrchestrator) metricsPollingLoop(ctx context.Context) {
 					return
 				}
 			}
-			if entryLost == nil && update != nil && shouldSignalCompletionForExpectedSteps(update.Aggregated, m.expectedStepIDs) &&
-				!entryStillRunsUnplannedSteps(m.expectedStepIDs, entryStatus) {
+			if m.completionReached(update, entryStatus, statusErr, entryLost) {
 				if failure := terminalDeletePolicyFailure(update); failure != nil {
 					m.recordCompletionFailure(failure)
 				}
@@ -1745,6 +1747,22 @@ func (m *MultiHostTestOrchestrator) metricsPollingLoop(ctx context.Context) {
 			return
 		}
 	}
+}
+
+// completionReached reports whether this tick ends the run normally. Terminal metrics rows end it,
+// unless the entry still runs unplanned steps or must reach COMPLETED first: a run whose entry
+// collects the nodes' files after those rows ends only when the entry reports COMPLETED.
+func (m *MultiHostTestOrchestrator) completionReached(
+	update *MultiNodeMetricsUpdate, entryStatus *TestStatus, statusErr, entryLost error,
+) bool {
+	if entryLost != nil {
+		return false
+	}
+	if m.requireTerminal {
+		return statusErr == nil && entryStatus != nil && entryStatus.State == constants.StateCompleted
+	}
+	return update != nil && shouldSignalCompletionForExpectedSteps(update.Aggregated, m.expectedStepIDs) &&
+		!entryStillRunsUnplannedSteps(m.expectedStepIDs, entryStatus)
 }
 
 // observeEntryStatus makes the tick's one status call to the entry engine. It
@@ -2785,7 +2803,7 @@ func (m *MultiHostTestOrchestrator) StartTestWithLaunchHooks(
 			}
 
 			// 6) Start polling metrics
-			m.sessionManaged = hooks.SessionManaged()
+			m.setCompletionRules(params, hooks)
 			m.StartMetricsPolling(ctx)
 
 			// 7) Start entry-node log relay to surface Spt stdout in headless/TUI
@@ -2982,7 +3000,7 @@ func (m *MultiHostTestOrchestrator) StartTestWithContentAndLaunchHooks(
 		m.onOutput(fmt.Sprintf("Single-host test started with run ID: %s", runID))
 	}
 
-	m.sessionManaged = hooks.SessionManaged()
+	m.setCompletionRules(params, hooks)
 	m.StartMetricsPolling(ctx)
 	m.startEntryLogRelay(ctx)
 	return nil
@@ -3069,10 +3087,19 @@ func (m *MultiHostTestOrchestrator) startEntryAPIRun(
 		m.onOutput(fmt.Sprintf("%s started with run ID: %s", runLabel, runID))
 	}
 
-	m.sessionManaged = hooks.SessionManaged()
+	m.setCompletionRules(params, hooks)
 	m.StartMetricsPolling(ctx)
 	m.startEntryLogRelay(ctx)
 	return nil
+}
+
+// setCompletionRules records, before polling starts, who owns completion and whether the run
+// completes only at the entry's COMPLETED.
+func (m *MultiHostTestOrchestrator) setCompletionRules(params scenario.ScenarioParams, hooks LaunchHooks) {
+	m.sessionManaged = hooks.SessionManaged()
+	m.requireTerminal = scenario.EngineFinalStateRequired(
+		m.multiHost != nil && len(m.multiHost.hosts) > 1,
+		params.WorkloadType, params.SaveItems, params.EngineOverrides, params.PutDistrib)
 }
 
 func (m *MultiHostTestOrchestrator) startEntryLogRelay(ctx context.Context) {
