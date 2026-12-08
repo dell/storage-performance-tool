@@ -540,7 +540,7 @@ func (o *TestOrchestrator) monitorStatus(ctx context.Context) {
 					return
 				}
 				if seenOwnedRun {
-					o.giveUpOnUnavailableEngine(lost)
+					o.giveUpOnUnavailableEngine(fmt.Errorf("%w before the run finished", lost))
 					return
 				}
 				// Before the owned run was seen, the foreign status is not the engine answering for this run.
@@ -549,7 +549,7 @@ func (o *TestOrchestrator) monitorStatus(ctx context.Context) {
 					return
 				}
 			} else {
-				if status != nil && lost == nil {
+				if status != nil && lost == nil && isValidRunState(status.State) {
 					seenOwnedRun = true
 				}
 				unavailable.answered()

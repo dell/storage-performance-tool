@@ -76,18 +76,21 @@ func TestMonitorStatusIdleFromTheStartGivesUpOnlyAtTheBound(t *testing.T) {
 	}
 }
 
-func TestMonitorStatusStopOrCancelOnTheBoundPollRecordsNoFailure(t *testing.T) {
-	// The poll that crosses the bound is the stop's own: the engine answers IDLE, then the CLI stops.
-	for _, seen := range []bool{false, true} {
-		t.Run(map[bool]string{false: "before the owned run", true: "after the owned run"}[seen], func(t *testing.T) {
-			ownedCalls := int32(0)
-			if seen {
-				ownedCalls = 2
-			}
+func TestMonitorStatusStopOrCancelOnTheLostPollRecordsNoFailure(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		ownedCalls int32
+		cancelCtx  bool
+	}{
+		{"seen stop", 2, false},
+		{"seen cancel", 2, true},
+		{"before-seen stop at the bound", 0, false},
+		{"before-seen cancel at the bound", 0, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
 			var calls atomic.Int32
-			var cancel context.CancelFunc
-			ctx, cancelCtx := context.WithCancel(context.Background())
-			cancel = cancelCtx
+			var orchestrator *TestOrchestrator
+			ctx, cancel := context.WithCancel(context.Background())
 			defer cancel()
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				w.Header().Set("Content-Type", "application/json")
@@ -95,24 +98,30 @@ func TestMonitorStatusStopOrCancelOnTheBoundPollRecordsNoFailure(t *testing.T) {
 					_, _ = w.Write([]byte("[]"))
 					return
 				}
-				if calls.Add(1) <= ownedCalls {
+				n := calls.Add(1)
+				if n <= tc.ownedCalls {
 					_, _ = w.Write([]byte(`{"state":"RUNNING","run_id":77,"step_id":"none"}`))
 					return
 				}
-				cancel()
 				_, _ = w.Write([]byte(idleAfterRestart))
+				if tc.cancelCtx {
+					cancel()
+					return
+				}
+				orchestrator.stopOnce.Do(func() { close(orchestrator.stopCh) })
 			}))
 			defer server.Close()
-			orchestrator, recorder := newUnavailableTestOrchestrator(server.URL, newSteppingClock(30*time.Second))
+			var recorder *statusRecorder
+			orchestrator, recorder = newUnavailableTestOrchestrator(server.URL, newSteppingClock(time.Hour))
 			orchestrator.apiClient.SetRunID("77")
 			go orchestrator.monitorStatus(ctx)
 			select {
 			case <-orchestrator.CompletionCh():
-				t.Fatalf("a stop on the bound poll became a failure: %v", orchestrator.CompletionError())
-			case <-time.After(200 * time.Millisecond):
+				t.Fatalf("a stop on the lost poll became a failure: %v", orchestrator.CompletionError())
+			case <-time.After(300 * time.Millisecond):
 			}
 			if failed := recorder.failedStatus(); failed != nil {
-				t.Fatalf("a FAILED update was recorded on a stop: %+v", failed)
+				t.Fatalf("FAILED update recorded on a stop: %+v", failed)
 			}
 		})
 	}

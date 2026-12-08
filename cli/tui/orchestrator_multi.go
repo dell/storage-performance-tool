@@ -1705,7 +1705,7 @@ func (m *MultiHostTestOrchestrator) metricsPollingLoop(ctx context.Context) {
 			}
 			switch {
 			case statusErr == nil && entryLost == nil:
-				if entryStatus != nil {
+				if entryStatus != nil && isValidRunState(entryStatus.State) {
 					seenOwnedRun = true
 				}
 				unavailable.answered()
@@ -1715,7 +1715,7 @@ func (m *MultiHostTestOrchestrator) metricsPollingLoop(ctx context.Context) {
 				// The entry answered /status, but not for this run: IDLE after a restart, or another run.
 				// Metrics do not override it, and the clock keeps running.
 				if seenOwnedRun {
-					giveUp(entryLost)
+					giveUp(fmt.Errorf("%w before the run finished", entryLost))
 					return
 				}
 				if cause := unavailable.failed(attemptStart, "the entry engine", entryLost); cause != nil {
@@ -1733,7 +1733,7 @@ func (m *MultiHostTestOrchestrator) metricsPollingLoop(ctx context.Context) {
 					return
 				}
 			}
-			if update != nil && shouldSignalCompletionForExpectedSteps(update.Aggregated, m.expectedStepIDs) &&
+			if entryLost == nil && update != nil && shouldSignalCompletionForExpectedSteps(update.Aggregated, m.expectedStepIDs) &&
 				!entryStillRunsUnplannedSteps(m.expectedStepIDs, entryStatus) {
 				if failure := terminalDeletePolicyFailure(update); failure != nil {
 					m.recordCompletionFailure(failure)

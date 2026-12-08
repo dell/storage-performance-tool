@@ -653,7 +653,12 @@ func statusMatchesSubmission(status *TestStatus, expectedRunID int64) bool {
 	if err != nil || runID != expectedRunID {
 		return false
 	}
-	switch strings.ToUpper(strings.TrimSpace(status.State)) {
+	return isValidRunState(status.State)
+}
+
+// isValidRunState reports whether a status state is one of the six states an engine reports for a run.
+func isValidRunState(state string) bool {
+	switch strings.ToUpper(strings.TrimSpace(state)) {
 	case constants.StateStarting, constants.StateInitializing, constants.StateRunning,
 		constants.StateCompleted, constants.StateFailed, constants.StateStopped:
 		return true
@@ -720,11 +725,10 @@ func (c *SptAPIClient) ownedRunLost(status *TestStatus, engine string) error {
 	if status.runIDFromPayload {
 		observed = strings.TrimSpace(status.RunID)
 	}
-	if observed == ownedRunID && status.State != constants.StateIdle {
+	if observed == ownedRunID {
 		return nil
 	}
-	return fmt.Errorf("%s %s before the run finished",
-		engine, portcheck.OwnedRunLostReason(ownedRunID, status.State, observed))
+	return fmt.Errorf("%s %s", engine, portcheck.OwnedRunLostReason(ownedRunID, status.State, observed))
 }
 
 // GetStatus retrieves the current test status
