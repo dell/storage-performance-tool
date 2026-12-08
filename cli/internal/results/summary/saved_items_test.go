@@ -175,3 +175,112 @@ func TestSavedItemsWarningIsLoadedAggregatedAndRendered(t *testing.T) {
 		}
 	}
 }
+
+func TestLoadSavedItemsWarnsWhenItemsIsNotARegularFile(t *testing.T) {
+	cases := map[string]func(t *testing.T, path string){
+		"directory": func(t *testing.T, path string) {
+			if err := os.Mkdir(path, 0o700); err != nil {
+				t.Fatal(err)
+			}
+		},
+		"escaping symlink": func(t *testing.T, path string) {
+			outside := filepath.Join(t.TempDir(), "items.csv")
+			if err := os.WriteFile(outside, []byte("a,1\n"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Symlink(outside, path); err != nil {
+				t.Skip("symlinks unavailable: ", err)
+			}
+		},
+	}
+	for name, create := range cases {
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			create(t, filepath.Join(dir, savedItemsStepID+"."+constants.ResultsArtifactSuffixItems))
+			done := make(chan *SavedItems, 1)
+			go func() { done <- loadSavedItems(context.Background(), dir, savedItemsManifest(fileStatusOK, "")) }()
+			select {
+			case got := <-done:
+				if !got.Saved || got.ReadError == "" {
+					t.Fatalf("loadSavedItems() = %+v, want a read error", got)
+				}
+			case <-time.After(5 * time.Second):
+				t.Fatal("loadSavedItems blocked on a non-regular items.csv")
+			}
+		})
+	}
+}
+
+func TestSavedItemsWarningSkipsRowCountWhenMetricsAreNotSuppressed(t *testing.T) {
+	step := &StepData{
+		SavedItems: &SavedItems{Saved: true, Rows: 1},
+		Limits:     &StepLimits{},
+		Lifecycle:  &OperationLifecycle{CountsKnown: true, Total: LifecycleCounts{Accepted: 5}},
+	}
+	params := &RunParams{ScenarioParams: ScenarioParams{SaveItems: true}}
+	if got := savedItemsWarning("Write", params, step, "CREATE", nil); got != "" {
+		t.Fatalf("savedItemsWarning() = %q, want no row-count comparison", got)
+	}
+}
+
+func TestAggregateWarnsOnlyForTheCreateStepOfACleanupRun(t *testing.T) {
+	const deleteID = "delete-step"
+	for _, tc := range []struct {
+		name string
+		rows int
+		want bool
+	}{
+		{"short items.csv", 90, true},
+		{"complete items.csv", 100, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			writeSavedItems(t, dir, strings.Repeat("item\n", tc.rows))
+			data := &RunData{
+				RunID:     "mt-20261208.100000.000",
+				StepOrder: []string{savedItemsStepID, deleteID},
+				End:       RunEndCompleted,
+				Params: &RunParams{WorkloadType: "write", ScenarioParams: ScenarioParams{
+					WorkloadType: "write", ObjectSize: "1KiB", Duration: "10s", SaveItems: true,
+				}},
+				Steps: map[string]*StepData{
+					savedItemsStepID: {
+						StepID: savedItemsStepID,
+						Status: StepStatusComplete,
+						Metrics: &MetricsTotals{StepID: savedItemsStepID, Rows: []MetricsTotalsRow{
+							{Operation: "CREATE", SuccessCount: 100, SizeBytes: 102400, StepDurationSeconds: 10, ThroughputAvgOps: 10, NodeCount: 2},
+						}},
+						SavedItems: loadSavedItems(context.Background(), dir, savedItemsManifest(fileStatusOK, "")),
+					},
+					deleteID: {
+						StepID: deleteID,
+						Status: StepStatusComplete,
+						Metrics: &MetricsTotals{StepID: deleteID, Rows: []MetricsTotalsRow{
+							{Operation: "DELETE", SuccessCount: 100, SizeBytes: 102400, StepDurationSeconds: 5, ThroughputAvgOps: 20, NodeCount: 2},
+						}},
+						SavedItems: &SavedItems{},
+					},
+				},
+			}
+			summary, err := Aggregate(data)
+			if err != nil {
+				t.Fatalf("Aggregate: %v", err)
+			}
+			var warnings []string
+			for _, w := range summary.Warnings {
+				if strings.Contains(w, "items.csv") {
+					warnings = append(warnings, w)
+				}
+			}
+			if !tc.want {
+				if len(warnings) != 0 {
+					t.Fatalf("warnings = %q, want none", warnings)
+				}
+				return
+			}
+			if len(warnings) != 1 || strings.Contains(warnings[0], deleteID) || !strings.Contains(warnings[0], "items.csv has 90 rows") {
+				t.Fatalf("warnings = %q, want one CREATE-step warning", warnings)
+			}
+		})
+	}
+}
