@@ -2,6 +2,7 @@ package tui
 
 import (
 	"context"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -488,19 +489,25 @@ func TestMultiHostMetricsPollingEntryFailedKeepsItsMessage(t *testing.T) {
 	}))
 	defer server.Close()
 
-	_, wrapper, _ := newUnavailableMultiHostOrchestrator(t, server.URL, newSteppingClock(time.Hour))
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-	wrapper.StartMetricsPolling(ctx)
-	defer wrapper.StopMetricsPolling()
-	select {
-	case <-wrapper.CompletionCh():
-	case <-ctx.Done():
-		t.Fatal("entry FAILED did not complete the run")
-	}
-	err := wrapper.CompletionError()
-	if err == nil || !strings.Contains(err.Error(), "engine cause") || strings.Contains(err.Error(), "stopped answering") {
-		t.Fatalf("completion error = %v, want the entry engine's own cause", err)
+	// A run that waits for the entry's COMPLETED fails on FAILED the same way.
+	for _, requireTerminal := range []bool{false, true} {
+		t.Run(fmt.Sprintf("requireTerminal=%t", requireTerminal), func(t *testing.T) {
+			_, wrapper, _ := newUnavailableMultiHostOrchestrator(t, server.URL, newSteppingClock(time.Hour))
+			wrapper.requireTerminal = requireTerminal
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			wrapper.StartMetricsPolling(ctx)
+			defer wrapper.StopMetricsPolling()
+			select {
+			case <-wrapper.CompletionCh():
+			case <-ctx.Done():
+				t.Fatal("entry FAILED did not complete the run")
+			}
+			err := wrapper.CompletionError()
+			if err == nil || !strings.Contains(err.Error(), "engine cause") || strings.Contains(err.Error(), "stopped answering") {
+				t.Fatalf("completion error = %v, want the entry engine's own cause", err)
+			}
+		})
 	}
 }
 

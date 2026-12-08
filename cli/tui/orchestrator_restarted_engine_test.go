@@ -2,6 +2,7 @@ package tui
 
 import (
 	"context"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -143,23 +144,29 @@ func TestMonitorStatusIdleAfterAnOwnedRunStillAnsweringIsNotLostInCompatibilityM
 }
 
 func TestMultiHostEndsWhenTheEntryNoLongerReportsTheOwnedRun(t *testing.T) {
-	server := restartedEngineServer(t, "41", 3, idleAfterRestart)
-	defer server.Close()
-	_, wrapper, recorder := newUnavailableMultiHostOrchestrator(t, server.URL, newSteppingClock(time.Millisecond))
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	wrapper.StartMetricsPolling(ctx)
-	defer wrapper.StopMetricsPolling()
-	select {
-	case <-wrapper.CompletionCh():
-	case <-ctx.Done():
-		t.Fatal("multi-host polling did not end after the entry lost the owned run")
-	}
-	if err := wrapper.CompletionError(); err == nil || !strings.Contains(err.Error(), "the entry engine no longer reports run 41") {
-		t.Fatalf("completion error = %v", err)
-	}
-	if failed := recorder.failedStatus(); failed == nil {
-		t.Fatalf("no FAILED status forwarded: %+v", recorder.statuses)
+	// A run that waits for the entry's COMPLETED ends on the lost run the same way.
+	for _, requireTerminal := range []bool{false, true} {
+		t.Run(fmt.Sprintf("requireTerminal=%t", requireTerminal), func(t *testing.T) {
+			server := restartedEngineServer(t, "41", 3, idleAfterRestart)
+			defer server.Close()
+			_, wrapper, recorder := newUnavailableMultiHostOrchestrator(t, server.URL, newSteppingClock(time.Millisecond))
+			wrapper.requireTerminal = requireTerminal
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			wrapper.StartMetricsPolling(ctx)
+			defer wrapper.StopMetricsPolling()
+			select {
+			case <-wrapper.CompletionCh():
+			case <-ctx.Done():
+				t.Fatal("multi-host polling did not end after the entry lost the owned run")
+			}
+			if err := wrapper.CompletionError(); err == nil || !strings.Contains(err.Error(), "the entry engine no longer reports run 41") {
+				t.Fatalf("completion error = %v", err)
+			}
+			if failed := recorder.failedStatus(); failed == nil {
+				t.Fatalf("no FAILED status forwarded: %+v", recorder.statuses)
+			}
+		})
 	}
 }
 
