@@ -65,8 +65,10 @@ func countSavedItemRows(ctx context.Context, runDir, name string) (int64, error)
 	buf := make([]byte, savedItemsReadBufferBytes)
 	var rows int64
 	for {
-		if err := ctx.Err(); err != nil {
-			return rows, err
+		if ctx != nil {
+			if err := ctx.Err(); err != nil {
+				return rows, err
+			}
 		}
 		n, readErr := file.Read(buf)
 		rows += int64(bytes.Count(buf[:n], []byte{'\n'}))

@@ -37,6 +37,15 @@ func TestLoadSavedItemsCountsOnlyCompleteRows(t *testing.T) {
 	}
 }
 
+func TestLoadSavedItemsCountsWithANilContext(t *testing.T) {
+	dir := t.TempDir()
+	writeSavedItems(t, dir, "a,1\nb,2\n")
+	got := loadSavedItems(nil, dir, savedItemsManifest(fileStatusOK, ""))
+	if !got.Saved || got.Rows != 2 || got.ReadError != "" {
+		t.Fatalf("loadSavedItems() = %+v, want 2 saved rows", got)
+	}
+}
+
 func TestLoadSavedItemsReportsAMissingOrFailedFetch(t *testing.T) {
 	dir := t.TempDir()
 	if got := loadSavedItems(context.Background(), dir, &results.StepManifest{StepID: savedItemsStepID}); got.Saved || got.FetchErr != "" {
