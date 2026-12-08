@@ -4,13 +4,19 @@ import (
 	"context"
 	"encoding/json"
 	"io"
+	"path/filepath"
 	"strings"
 	"testing"
 
 	"github.com/dell/storage-performance-tool/cli/internal/constants"
+	"github.com/dell/storage-performance-tool/cli/internal/engineinfo"
 	"github.com/dell/storage-performance-tool/cli/internal/hostparse"
+	"github.com/dell/storage-performance-tool/cli/internal/integrity"
 	"github.com/dell/storage-performance-tool/cli/internal/portcheck"
 	"github.com/dell/storage-performance-tool/cli/internal/scenario"
+	"github.com/dell/storage-performance-tool/cli/tui"
+	"github.com/dell/storage-performance-tool/cli/tui/headless"
+	"github.com/spf13/cobra"
 )
 
 func finalStateMetadata(workload string, distributed, attach bool, params scenario.Params) *runMetadata {
@@ -57,6 +63,86 @@ func TestAutoResultsRequiresTerminalStateForDistributedCollectingRuns(t *testing
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			if got := autoResultsRequiresTerminalState(tc.verification, tc.metadata); got != tc.want {
+				t.Fatalf("autoResultsRequiresTerminalState() = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestAutoResultsRequiresTerminalStateFollowsTheReadyHostCount(t *testing.T) {
+	hosts := []*hostparse.HostInfo{{Host: "entry.example"}, {Host: "worker.example"}}
+	for _, tc := range []struct {
+		name       string
+		workload   string
+		readyHosts int
+		want       bool
+	}{
+		{"write, ready hosts not known", WorkloadTypeWrite, 0, true},
+		{"write, both hosts ready", WorkloadTypeWrite, 2, true},
+		{"write, one host ready", WorkloadTypeWrite, 1, false},
+		{"delete, one host ready", WorkloadTypeDelete, 1, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			meta := buildRunMetadata(runMetadataInput{
+				WorkloadType: tc.workload,
+				Params:       scenario.Params{SaveItems: true},
+				HostInfos:    hosts,
+			})
+			meta.readyHosts = tc.readyHosts
+			if got := autoResultsRequiresTerminalState(false, meta); got != tc.want {
+				t.Fatalf("autoResultsRequiresTerminalState() = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+// With --min-hosts leaving one ready host, the run launches a single engine, so the auto-results
+// tracker does not wait for the engine's final state, as the orchestrator does not.
+func TestRunCommandFinalStateWaitFollowsTheReadyHosts(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		readyHosts int
+		want       bool
+	}{{"both hosts ready", 2, true}, {"one host ready", 1, false}} {
+		t.Run(tc.name, func(t *testing.T) {
+			workDir := t.TempDir()
+			t.Chdir(workDir)
+			setRunEngineInfoFlags(t, "entry.example,worker.example", "1", "", false, true)
+			setGlobalRunFlagForTest(t, "results-dir", filepath.Join(workDir, "results"))
+			setGlobalRunFlagForTest(t, "save-items", "true")
+			restore := installRunEngineInfoCommandSeams(t)
+			defer restore()
+			shouldRunHeadlessForRun = func(*cobra.Command) bool { return true }
+			evaluateEngineIdentityGate = func(
+				ctx context.Context, _ engineinfo.FleetCollector, descriptors []engineinfo.ParticipantDescriptor, force bool,
+			) (engineinfo.GateOutcome, error) {
+				return engineinfo.EvaluateGate(ctx, fixedFleetCollector{
+					fleet: runGateFleet(engineinfo.ConsistencyConsistent, engineinfo.StatusCollected),
+				}, descriptors, force)
+			}
+			origReady, origAuto := readyHostCountFunc, startAutoResultsFunc
+			t.Cleanup(func() { readyHostCountFunc, startAutoResultsFunc = origReady, origAuto })
+			readyHostCountFunc = func(*tui.MultiHostOrchestrator) int { return tc.readyHosts }
+			var captured *runMetadata
+			startAutoResultsFunc = func(
+				_ context.Context, _, _, _ string, _ []string, _ int64, _ bool, _ []*hostparse.HostInfo,
+				_ string, _ bool, _ int, _ string, metadata *runMetadata, _ io.Writer, _ io.Writer, _ string,
+				_ func(context.Context), _ ...*integrity.FinalizeOptions,
+			) *autoResultsMonitor {
+				captured = metadata
+				return nil
+			}
+			startMultiHostHeadlessRunFunc = func(
+				*tui.MultiHostOrchestrator, string, string, scenario.Params, headless.HeadlessOptions,
+			) error {
+				return nil
+			}
+
+			_ = runCmd.RunE(runCmd, []string{WorkloadTypeWrite})
+			if captured == nil {
+				t.Fatal("auto-results monitor was not started")
+			}
+			if got := autoResultsRequiresTerminalState(false, captured); got != tc.want {
 				t.Fatalf("autoResultsRequiresTerminalState() = %v, want %v", got, tc.want)
 			}
 		})

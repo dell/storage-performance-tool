@@ -324,7 +324,7 @@ func autoResultsRequiresTerminalState(verificationRun bool, metadata *runMetadat
 
 func runNeedsEngineFinalState(metadata *runMetadata) bool {
 	params := metadata.ScenarioParams
-	distributed := metadata.MultiHost != nil && metadata.MultiHost.Enabled
+	distributed := metadata.MultiHost != nil && metadata.MultiHost.Enabled && metadata.readyHosts != 1
 	return scenario.EngineFinalStateRequired(
 		distributed, metadata.WorkloadType, params.SaveItems, metadata.engineOverrides, params.PutDistrib)
 }
@@ -642,6 +642,11 @@ var (
 	// SSH while production continues to use the concrete orchestrator.
 	connectMultiHostOrchestratorFunc = func(ctx context.Context, orchestrator *tui.MultiHostOrchestrator) error {
 		return orchestrator.ConnectHosts(ctx)
+	}
+	// readyHostCountFunc reads how many connected hosts a run launches on. It is a test seam:
+	// command tests cannot mark a host ready.
+	readyHostCountFunc = func(orchestrator *tui.MultiHostOrchestrator) int {
+		return orchestrator.GetReadyHostCount()
 	}
 	// executionParticipantHostsFunc reads a distributed run's locked execution participants. It is
 	// a test seam: command tests cannot start the RMI topology that locks them.
@@ -2864,6 +2869,7 @@ seeded %s objects, batches %d targets per logical request, and does not verify r
 					return err
 				}
 			}
+			metadata.readyHosts = readyHostCountFunc(orchestrator)
 			startAutoResultsMonitoring()
 
 			// Check if we should run in headless mode

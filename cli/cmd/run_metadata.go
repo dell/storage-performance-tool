@@ -96,6 +96,8 @@ type runMetadata struct {
 	// engineOverrides are the run's engine overrides as submitted, unmasked, for the final-state decision;
 	// they are never written.
 	engineOverrides []string
+	// readyHosts is the number of hosts the run launches on, known once they are connected; 0 when not known.
+	readyHosts int
 }
 
 type runLifecycleMetadata struct {
