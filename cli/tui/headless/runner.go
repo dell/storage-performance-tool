@@ -362,21 +362,34 @@ func (r *MultiHostHeadlessRunner) runWithParams(ctx context.Context, image strin
 		return err
 	}
 
-	// Stop polling before this CLI's own /shutdown, which the engine reports as
-	// STOPPED, so the stop is never read as a stop from outside this CLI.
-	testOrchestrator.StopMetricsPolling()
+	var stopErr error
+	completionErr, stopErr = r.stopPollingThenContainers(ctx, testOrchestrator)
+
+	return multiHostRunResult(err, ctx.Err(), completionErr, stopErr)
+}
+
+// stopPolling and stopContainers are the two calls that end a multi-host run, in order; tests replace them.
+var (
+	stopPolling    = func(o *tui.MultiHostTestOrchestrator) { o.StopMetricsPolling() }
+	stopContainers = stopAllContainersAfterRun
+)
+
+// stopPollingThenContainers stops polling before this CLI's own /shutdown, which the engine reports as
+// STOPPED, so the stop is never read as a stop from outside this CLI. The completion is read before the stop.
+func (r *MultiHostHeadlessRunner) stopPollingThenContainers(
+	ctx context.Context, testOrchestrator *tui.MultiHostTestOrchestrator,
+) (completionErr, stopErr error) {
+	stopPolling(testOrchestrator)
 	completionErr = testOrchestrator.CompletionError()
 
-	// Stop all containers
 	r.output("SHUTDOWN", "Stopping all containers...")
-	stopErr := stopAllContainersAfterRun(ctx, r.orchestrator)
+	stopErr = stopContainers(ctx, r.orchestrator)
 	if stopErr != nil {
 		r.output("ERROR", fmt.Sprintf("Failed to stop containers: %v", stopErr))
 	} else {
 		r.output("SHUTDOWN", "All containers stopped successfully")
 	}
-
-	return multiHostRunResult(err, ctx.Err(), completionErr, stopErr)
+	return completionErr, stopErr
 }
 
 // multiHostRunResult maps a host-orchestrated run's wait result, the context
