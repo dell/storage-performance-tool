@@ -102,6 +102,35 @@ type stepProbe struct {
 	completedAt time.Time
 }
 
+// OwnedRunLostError reports that the engine no longer reports the owned run: after the run was
+// seen, /status answered with another run ID, with none, or IDLE. The engine binds /status to a run
+// before accepting it and keeps that binding through every terminal state, so only a restarted
+// engine (IDLE with no run ID) or a replacing run drops it.
+type OwnedRunLostError struct {
+	ExpectedRunID int64
+	State         string
+	ObservedRunID int64
+}
+
+func (e *OwnedRunLostError) Error() string {
+	observed := ""
+	if e.ObservedRunID != 0 {
+		observed = strconv.FormatInt(e.ObservedRunID, 10)
+	}
+	return "the engine " + OwnedRunLostReason(strconv.FormatInt(e.ExpectedRunID, 10), e.State, observed)
+}
+
+// OwnedRunLostReason describes what the engine reports instead of the owned run. An empty
+// observedRunID means the status carried no run ID. Messages that name their own engine share it.
+func OwnedRunLostReason(expectedRunID, state, observedRunID string) string {
+	observed := "with no run ID"
+	if observedRunID != "" {
+		observed = "with run " + observedRunID
+	}
+	return fmt.Sprintf("no longer reports run %s (it reports %s %s): it was restarted, or another run replaced it",
+		expectedRunID, state, observed)
+}
+
 // WaitForCompletion polls until the run is terminal or all steps are confirmed complete.
 func (t *RunTracker) WaitForCompletion(ctx context.Context, stepIDs []string) (*RunResult, error) {
 	if t.Client == nil {
@@ -118,6 +147,10 @@ func (t *RunTracker) WaitForCompletion(ctx context.Context, stepIDs []string) (*
 	terminalStatusUnavailableSince := time.Time{}
 	lastIncompatibleState := ""
 	lastIncompatibleRunID := int64(0)
+	// seenOwnedRun is per wait: the engine has answered for the owned run at least once.
+	seenOwnedRun := false
+	// lostBeforeSeen is the latest status mismatch seen before the owned run, which the bounds wrap.
+	var lostBeforeSeen error
 	startupSince := t.Clock.Now()
 	t.seenActive = false
 	t.lastJSONTimestamp = 0
@@ -131,13 +164,24 @@ func (t *RunTracker) WaitForCompletion(ctx context.Context, stepIDs []string) (*
 		}
 
 		// 1) Check run state
-		status, terminal, trackerAvailable, matchingStateValid := t.checkRunState(ctx)
+		status, observed, terminal, trackerAvailable, matchingStateValid, statusMismatch := t.checkRunState(ctx)
 		state := status.State
 		if t.Debug {
 			logging.LogDebug("auto-results", "poll",
 				"state", state,
 				"seen_active", t.seenActive,
-				"terminal", terminal)
+				"terminal", terminal,
+				"status_mismatch", statusMismatch)
+		}
+		if matchingStateValid && t.ExpectedRunID > 0 {
+			seenOwnedRun = true
+		}
+		if statusMismatch {
+			lost := &OwnedRunLostError{ExpectedRunID: t.ExpectedRunID, State: observed.State, ObservedRunID: observed.RunID}
+			if seenOwnedRun {
+				return populateStepLifecycles(final, stepState, stepIDs), lost
+			}
+			lostBeforeSeen = lost
 		}
 		if state != "" {
 			final.FinalState = state
@@ -180,12 +224,15 @@ func (t *RunTracker) WaitForCompletion(ctx context.Context, stepIDs []string) (*
 						message += fmt.Sprintf("; last incompatible state %q for run %d",
 							lastIncompatibleState, lastIncompatibleRunID)
 					}
+					if lostBeforeSeen != nil {
+						return populateStepLifecycles(final, stepState, stepIDs), fmt.Errorf("%s: %w", message, lostBeforeSeen)
+					}
 					return populateStepLifecycles(final, stepState, stepIDs), errors.New(message)
 				}
 			}
-			if state != "" && !matchingStateValid {
-				lastIncompatibleState = state
-				lastIncompatibleRunID = status.RunID
+			if observed.State != "" && !matchingStateValid {
+				lastIncompatibleState = observed.State
+				lastIncompatibleRunID = observed.RunID
 			}
 		}
 
@@ -196,14 +243,16 @@ func (t *RunTracker) WaitForCompletion(ctx context.Context, stepIDs []string) (*
 				continue
 			}
 			done, size, mod, probeAvailable, err := t.probeStepFile(ctx, id)
-			if probeAvailable {
+			if probeAvailable && !statusMismatch {
 				trackerAvailable = true
 			}
 			if err != nil {
 				logging.LogDebug("tracker", "probe error", "stepId", id, "error", err.Error())
 			}
 			if done && size > 0 {
-				t.seenActive = true
+				if !statusMismatch {
+					t.seenActive = true
+				}
 				st.started = true
 				if st.okCount == 0 {
 					st.seenSize = size
@@ -235,14 +284,18 @@ func (t *RunTracker) WaitForCompletion(ctx context.Context, stepIDs []string) (*
 		}
 
 		// 3) Idle fallback when /run is not available
-		usedIdle, isIdle, idleAvailable := t.checkIdle(ctx)
-		if idleAvailable {
+		usedIdle, isIdle, idleAvailable, matchedOwnedMetrics := t.checkIdle(ctx)
+		// Verification proves the run only through its structured status, so metrics do not count there.
+		if matchedOwnedMetrics && !t.RequireTerminalState {
+			seenOwnedRun = true
+		}
+		if idleAvailable && !statusMismatch {
 			trackerAvailable = true
 		}
 		if t.Debug {
 			logging.LogDebug("auto-results", "idle_check", "used", usedIdle, "is_idle", isIdle)
 		}
-		if !t.RequireTerminalState && usedIdle && isIdle {
+		if !t.RequireTerminalState && !statusMismatch && usedIdle && isIdle {
 			if idleSince.IsZero() {
 				idleSince = t.Clock.Now()
 			}
@@ -275,6 +328,10 @@ func (t *RunTracker) WaitForCompletion(ctx context.Context, stepIDs []string) (*
 				unavailableTimeout = constants.AutoResultsUnavailableTimeout
 			}
 			if t.Clock.Now().Sub(unavailableSince) >= unavailableTimeout {
+				if lostBeforeSeen != nil {
+					return populateStepLifecycles(final, stepState, stepIDs), fmt.Errorf(
+						"completion tracker unavailable for %s: %w", unavailableTimeout, lostBeforeSeen)
+				}
 				return populateStepLifecycles(final, stepState, stepIDs), fmt.Errorf(
 					"completion tracker unavailable for %s", unavailableTimeout)
 			}
@@ -289,6 +346,10 @@ func (t *RunTracker) WaitForCompletion(ctx context.Context, stepIDs []string) (*
 				startupTimeout = constants.AutoResultsStartupTimeout
 			}
 			if t.Clock.Now().Sub(startupSince) >= startupTimeout {
+				if lostBeforeSeen != nil {
+					return populateStepLifecycles(final, stepState, stepIDs), fmt.Errorf(
+						"completion tracker observed no run activity for %s: %w", startupTimeout, lostBeforeSeen)
+				}
 				return populateStepLifecycles(final, stepState, stepIDs), fmt.Errorf(
 					"completion tracker observed no run activity for %s", startupTimeout)
 			}
@@ -306,7 +367,7 @@ func (t *RunTracker) WaitForCompletion(ctx context.Context, stepIDs []string) (*
 			}
 			continue
 		}
-		if terminal || (len(stepState) > 0 && allDone) {
+		if terminal || (!statusMismatch && len(stepState) > 0 && allDone) {
 			if terminal && final.FinalState == constants.StateCompleted {
 				markStepsCompleted(stepState, t.Clock.Now())
 			}
@@ -361,32 +422,33 @@ func populateStepLifecycles(final *RunResult, stepState map[string]*stepProbe, s
 	return final
 }
 
-func (t *RunTracker) checkRunState(ctx context.Context) (status terminalStatus, terminal, available, matchingStateValid bool) {
+func (t *RunTracker) checkRunState(ctx context.Context) (status, observed terminalStatus, terminal, available, matchingStateValid, statusMismatch bool) {
 	// New contract: rely on /status only and retain its structured terminal cause.
-	if status, err := t.Client.getStatusDetail(ctx); err == nil {
-		if t.ExpectedRunID > 0 && status.RunID != t.ExpectedRunID {
-			// The endpoint is healthy, but it is describing an idle node or a
-			// retained prior run. Do not let that evidence arm or finish this run.
-			return terminalStatus{}, false, true, false
-		}
-		switch status.State {
-		case constants.StateRunning:
-			t.seenActive = true
-			return status, false, true, true
-		case constants.StateStarting, constants.StateInitializing:
-			// A matching structured startup state proves that the submitted run
-			// exists even before it has emitted operations or step files.
-			t.seenActive = true
-			return status, false, true, true
-		case constants.StateIdle:
-			return status, !t.RequireTerminalState && t.seenActive, true, !t.RequireTerminalState
-		case constants.StateCompleted, constants.StateFailed, constants.StateStopped:
-			return status, true, true, true
-		default:
-			return status, false, false, false
-		}
+	st, err := t.Client.getStatusDetail(ctx)
+	if err != nil {
+		return terminalStatus{}, terminalStatus{}, false, false, false, false
 	}
-	return terminalStatus{}, false, false, false
+	if t.ExpectedRunID > 0 && (st.State == constants.StateIdle || st.RunID != t.ExpectedRunID) {
+		// The endpoint answered, but it describes a restarted (IDLE, no run ID) or
+		// another run. That is not availability for this run, nor its activity or end.
+		return terminalStatus{}, st, false, false, false, true
+	}
+	switch st.State {
+	case constants.StateRunning:
+		t.seenActive = true
+		return st, st, false, true, true, false
+	case constants.StateStarting, constants.StateInitializing:
+		// A matching structured startup state proves that the submitted run
+		// exists even before it has emitted operations or step files.
+		t.seenActive = true
+		return st, st, false, true, true, false
+	case constants.StateIdle:
+		return st, st, !t.RequireTerminalState && t.seenActive, true, !t.RequireTerminalState, false
+	case constants.StateCompleted, constants.StateFailed, constants.StateStopped:
+		return st, st, true, true, true, false
+	default:
+		return st, st, false, false, false, false
+	}
 }
 
 func isStructuredTerminalState(state string) bool {
@@ -399,16 +461,19 @@ func isStructuredTerminalState(state string) bool {
 }
 
 // checkIdle tries to infer idle state via /metrics when /run is absent or unhelpful.
-// Returns (usedIdleProbe, currentlyIdle, APIAvailable).
-func (t *RunTracker) checkIdle(ctx context.Context) (bool, bool, bool) {
+// Returns (usedIdleProbe, currentlyIdle, APIAvailable, matchedExpectedRunMetrics).
+func (t *RunTracker) checkIdle(ctx context.Context) (bool, bool, bool, bool) {
 	steps, err := t.Client.getMetricsJSON(ctx)
-	if err != nil || len(steps) == 0 {
-		// If metrics endpoint responds but returns no steps, consider this an idle signal
-		// in single-host runs after we've observed activity.
-		if err == nil && len(steps) == 0 {
-			return true, t.seenActive, true
+	if err != nil {
+		return false, false, false, false
+	}
+	if len(steps) == 0 {
+		// An endpoint with no steps is an idle signal in single-host runs after we've
+		// observed activity. With an expected run it names no run, so it proves nothing.
+		if t.ExpectedRunID > 0 {
+			return true, false, false, false
 		}
-		return false, false, false
+		return true, t.seenActive, true, false
 	}
 	if t.ExpectedRunID > 0 {
 		matching := steps[:0]
@@ -419,9 +484,9 @@ func (t *RunTracker) checkIdle(ctx context.Context) (bool, bool, bool) {
 		}
 		steps = matching
 		if len(steps) == 0 {
-			// A healthy endpoint containing only another run's retained metrics
-			// is availability, not activity or an idle signal for this run.
-			return true, false, true
+			// An idle sample or another run's retained metrics is neither activity,
+			// an idle signal, nor availability for the expected run.
+			return true, false, false, false
 		}
 	}
 	t.seenActive = true
@@ -442,11 +507,12 @@ func (t *RunTracker) checkIdle(ctx context.Context) (bool, bool, bool) {
 	// Idle if no rates and timestamp unchanged since last check
 	unchanged := (maxTS == t.lastJSONTimestamp && t.lastJSONTimestamp != 0)
 	t.lastJSONTimestamp = maxTS
+	matched := t.ExpectedRunID > 0
 	// Prefer explicit terminal flag when present, keep legacy heuristic as fallback
 	if (hasTerminal && sumRates == 0 && unchanged) || (sumRates == 0 && unchanged) {
-		return true, true, true
+		return true, true, true, matched
 	}
-	return true, false, true
+	return true, false, true, matched
 }
 
 // probeStepFile checks if metrics.total.csv exists for a step using HEAD and returns its size and last-modified when available.

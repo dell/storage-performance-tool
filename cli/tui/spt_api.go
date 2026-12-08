@@ -23,6 +23,7 @@ import (
 	"github.com/dell/storage-performance-tool/cli/internal/constants"
 	"github.com/dell/storage-performance-tool/cli/internal/deletemetrics"
 	"github.com/dell/storage-performance-tool/cli/internal/logging"
+	"github.com/dell/storage-performance-tool/cli/internal/portcheck"
 )
 
 const apiLogPreviewLen = 160
@@ -694,6 +695,36 @@ func (c *SptAPIClient) statusMatchesOwnedRun(status *TestStatus) bool {
 		return !requireAttribution
 	}
 	return ownedRunID != "" && strings.TrimSpace(status.RunID) == ownedRunID
+}
+
+func (c *SptAPIClient) requiresStatusAttribution() (string, bool) {
+	c.mu.Lock()
+	ownedRunID := c.runID
+	requireAttribution := c.requireStatusAttribution
+	c.mu.Unlock()
+	return ownedRunID, requireAttribution && ownedRunID != ""
+}
+
+// ownedRunLost returns the error for an answered /status that no longer reports the owned run:
+// run attribution is required, and the status names no run, another run, or IDLE. It returns nil
+// in compatibility mode and for a status of the owned run.
+func (c *SptAPIClient) ownedRunLost(status *TestStatus, engine string) error {
+	if status == nil {
+		return nil
+	}
+	ownedRunID, required := c.requiresStatusAttribution()
+	if !required {
+		return nil
+	}
+	observed := ""
+	if status.runIDFromPayload {
+		observed = strings.TrimSpace(status.RunID)
+	}
+	if observed == ownedRunID && status.State != constants.StateIdle {
+		return nil
+	}
+	return fmt.Errorf("%s %s before the run finished",
+		engine, portcheck.OwnedRunLostReason(ownedRunID, status.State, observed))
 }
 
 // GetStatus retrieves the current test status
