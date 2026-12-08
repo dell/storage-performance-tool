@@ -6,6 +6,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -63,6 +64,9 @@ func TestRunTrackerOwnedRunThenIdleIsLostNotCompletion(t *testing.T) {
 			if !errors.As(err, &lost) || lost.ExpectedRunID != ownedRunID || lost.State != "IDLE" {
 				t.Fatalf("requireTerminal=%v observed=%v: WaitForCompletion() error = %v, want OwnedRunLostError",
 					requireTerminal, observed, err)
+			}
+			if observed["run_id"] != nil && (lost.ObservedRunID != 99 || !strings.Contains(err.Error(), "with run 99")) {
+				t.Fatalf("requireTerminal=%v: WaitForCompletion() error = %v, want the observed run 99 named", requireTerminal, err)
 			}
 		}
 	}

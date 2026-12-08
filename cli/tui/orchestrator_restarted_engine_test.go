@@ -70,7 +70,7 @@ func TestMonitorStatusIdleFromTheStartGivesUpOnlyAtTheBound(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	go orchestrator.monitorStatus(ctx)
-	requireUnavailableGiveUp(t, ctx, orchestrator.CompletionCh(), orchestrator.CompletionError, recorder, engineUnavailableMessage)
+	requireUnavailableGiveUp(t, ctx, orchestrator.CompletionCh(), orchestrator.CompletionError, recorder, engineBeforeSeenLossMessage)
 	if err := orchestrator.CompletionError(); !strings.Contains(err.Error(), "no longer reports run 77") {
 		t.Fatalf("completion error = %v, want the foreign status as the cause", err)
 	}
@@ -160,6 +160,91 @@ func TestMultiHostEndsWhenTheEntryNoLongerReportsTheOwnedRun(t *testing.T) {
 	}
 	if failed := recorder.failedStatus(); failed == nil {
 		t.Fatalf("no FAILED status forwarded: %+v", recorder.statuses)
+	}
+}
+
+const engineBeforeSeenLossMessage = "the engine stopped answering for 2m0s before the run finished: " +
+	"the engine no longer reports run 77 (it reports IDLE with no run ID): it was restarted, or another run replaced it"
+
+func TestMonitorStatusIdleNamingTheOwnedRunIsNotLost(t *testing.T) {
+	server := restartedEngineServer(t, "41", 0, `{"state":"IDLE","run_id":41}`)
+	defer server.Close()
+	orchestrator, _ := newUnavailableTestOrchestrator(server.URL, newSteppingClock(time.Millisecond))
+	orchestrator.apiClient.SetRunID("41")
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go orchestrator.monitorStatus(ctx)
+	select {
+	case <-orchestrator.CompletionCh():
+		t.Fatalf("IDLE naming the owned run gave up: %v", orchestrator.CompletionError())
+	case <-time.After(300 * time.Millisecond):
+	}
+}
+
+func TestMultiHostIdleNamingTheOwnedRunIsNotLost(t *testing.T) {
+	server := restartedEngineServer(t, "41", 0, `{"state":"IDLE","run_id":41}`)
+	defer server.Close()
+	_, wrapper, _ := newUnavailableMultiHostOrchestrator(t, server.URL, newSteppingClock(time.Millisecond))
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	wrapper.StartMetricsPolling(ctx)
+	defer wrapper.StopMetricsPolling()
+	select {
+	case <-wrapper.CompletionCh():
+		t.Fatalf("IDLE naming the owned run gave up: %v", wrapper.CompletionError())
+	case <-time.After(300 * time.Millisecond):
+	}
+}
+
+func TestMonitorStatusUnknownOwnedStateDoesNotArmTheLossRule(t *testing.T) {
+	var calls atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.URL.Path != "/status" {
+			_, _ = w.Write([]byte("[]"))
+			return
+		}
+		if calls.Add(1) == 1 {
+			_, _ = w.Write([]byte(`{"state":"UNKNOWN","run_id":77,"step_id":"none"}`))
+			return
+		}
+		_, _ = w.Write([]byte(idleAfterRestart))
+	}))
+	defer server.Close()
+	orchestrator, _ := newUnavailableTestOrchestrator(server.URL, newSteppingClock(time.Millisecond))
+	orchestrator.apiClient.SetRunID("77")
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go orchestrator.monitorStatus(ctx)
+	select {
+	case <-orchestrator.CompletionCh():
+		t.Fatalf("an unknown owned state armed the loss rule: %v", orchestrator.CompletionError())
+	case <-time.After(300 * time.Millisecond):
+	}
+}
+
+func TestMultiHostFirstPollCompletedMetricWithIdleEntryDoesNotCompleteCleanly(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.URL.Path == "/status" {
+			_, _ = w.Write([]byte(idleAfterRestart))
+			return
+		}
+		_, _ = w.Write([]byte(completedStepPayload(t, "step1")))
+	}))
+	defer server.Close()
+
+	_, wrapper, _ := newUnavailableMultiHostOrchestrator(t, server.URL, newSteppingClock(time.Second))
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	wrapper.StartMetricsPolling(ctx)
+	defer wrapper.StopMetricsPolling()
+	select {
+	case <-wrapper.CompletionCh():
+		if err := wrapper.CompletionError(); err == nil {
+			t.Fatal("a completed first-poll metric completed cleanly while the entry no longer reports the owned run")
+		}
+	case <-time.After(time.Second):
 	}
 }
 
