@@ -2803,7 +2803,7 @@ func (m *MultiHostTestOrchestrator) StartTestWithLaunchHooks(
 			}
 
 			// 6) Start polling metrics
-			m.setCompletionRules(params, hooks)
+			m.setCompletionRules(params, hooks, false)
 			m.StartMetricsPolling(ctx)
 
 			// 7) Start entry-node log relay to surface Spt stdout in headless/TUI
@@ -3000,7 +3000,7 @@ func (m *MultiHostTestOrchestrator) StartTestWithContentAndLaunchHooks(
 		m.onOutput(fmt.Sprintf("Single-host test started with run ID: %s", runID))
 	}
 
-	m.setCompletionRules(params, hooks)
+	m.setCompletionRules(params, hooks, false)
 	m.StartMetricsPolling(ctx)
 	m.startEntryLogRelay(ctx)
 	return nil
@@ -3087,19 +3087,19 @@ func (m *MultiHostTestOrchestrator) startEntryAPIRun(
 		m.onOutput(fmt.Sprintf("%s started with run ID: %s", runLabel, runID))
 	}
 
-	m.setCompletionRules(params, hooks)
+	m.setCompletionRules(params, hooks, true)
 	m.StartMetricsPolling(ctx)
 	m.startEntryLogRelay(ctx)
 	return nil
 }
 
 // setCompletionRules records, before polling starts, who owns completion and whether the run
-// completes only at the entry's COMPLETED.
-func (m *MultiHostTestOrchestrator) setCompletionRules(params scenario.ScenarioParams, hooks LaunchHooks) {
+// completes only at the entry's COMPLETED. Only a distributed launch's entry collects the other
+// nodes' files; a LIST or a single ready host runs one engine.
+func (m *MultiHostTestOrchestrator) setCompletionRules(params scenario.ScenarioParams, hooks LaunchHooks, distributed bool) {
 	m.sessionManaged = hooks.SessionManaged()
 	m.requireTerminal = scenario.EngineFinalStateRequired(
-		m.multiHost != nil && len(m.multiHost.hosts) > 1,
-		params.WorkloadType, params.SaveItems, params.EngineOverrides, params.PutDistrib)
+		distributed, params.WorkloadType, params.SaveItems, params.EngineOverrides, params.PutDistrib)
 }
 
 func (m *MultiHostTestOrchestrator) startEntryLogRelay(ctx context.Context) {
