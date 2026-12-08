@@ -603,6 +603,16 @@ final class S3RdmaNicSetDriverTest {
 
 	@Test
 	void withSharesEachNicCarriesItsShareAndNoMore() throws Exception {
+		sharesStayWithinTheirShares(0);
+	}
+
+	@Test
+	void withLingeringRepliesEachNicCarriesItsShareAndNoMore() throws Exception {
+		sharesStayWithinTheirShares(20);
+	}
+
+	private void sharesStayWithinTheirShares(final long lingerAfterReplyMillis) throws Exception {
+		stub.lingerAfterReplyMillis = lingerAfterReplyMillis;
 		final var run = started(stub.listeners(2), 2, 4);
 		final var admission = run.pool().admission();
 		stub.hold();
