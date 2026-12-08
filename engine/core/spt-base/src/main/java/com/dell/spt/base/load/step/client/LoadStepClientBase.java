@@ -128,7 +128,10 @@ import java.util.concurrent.locks.ReentrantLock;
 import java.time.Duration;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Consumer;
 import java.util.stream.Collectors;
+import java.util.stream.Stream;
 
 import org.apache.logging.log4j.Level;
 
@@ -2655,7 +2658,7 @@ public abstract class LoadStepClientBase<T extends LoadStepClient<T>>
 			return;
 		}
 		// A lost slice has had its one close.
-		stepSlices.stream().filter(s -> s != null && !isLostSlice(s)).parallel().forEach(stepSlice -> {
+		forEachSliceInParallel(stepSlices.stream().filter(s -> s != null && !isLostSlice(s)), stepSlice -> {
 			try (final var logCtx = put(KEY_STEP_ID, loadStepId()).put(KEY_CLASS_NAME, getClass().getSimpleName())) {
 				stepSlice.shutdown();
 			} catch (final RemoteException | RuntimeException e) {
@@ -3837,14 +3840,46 @@ public abstract class LoadStepClientBase<T extends LoadStepClient<T>>
 	private void stopSlicesAtStop(final IdentityHashMap<LoadStep, Thread> stoppedAtOnce) {
 		// Each slice that no stop at once reached stops now, without waiting for a stop at once that a
 		// slow drain holds up; a slice stopped at once, the entry's own among them, is not stopped again.
-		stepSlices.stream()
-						.filter(s -> s != null && !stoppedAtOnce.containsKey(s))
-						.parallel()
-						.forEach(this::stopSlice);
+		forEachSliceInParallel(
+						stepSlices.stream().filter(s -> s != null && !stoppedAtOnce.containsKey(s)),
+						this::stopSlice);
 		// A stop at once that failed before it was sent, as at a slow loadStepId call, is sent now, once
 		// its thread has ended, so the two never overlap. After an interrupt, the close's stop does it.
 		if (awaitStopsAtOnce(stoppedAtOnce.values())) {
-			takeUnsentStopsAtOnce().parallelStream().forEach(this::stopSlice);
+			forEachSliceInParallel(takeUnsentStopsAtOnce().stream(), this::stopSlice);
+		}
+	}
+
+	/**
+	 * Calls each slice in parallel and returns once every call has ended, so no call is still running
+	 * when the step's stop or shutdown returns. The first failure is then thrown, with each later
+	 * different one suppressed under it. An interrupt a failed call leaves is cleared from its thread, and
+	 * set again on the thrown failure unless that failure is the InterruptedException itself.
+	 */
+	static void forEachSliceInParallel(final Stream<LoadStep> slices, final Consumer<LoadStep> call) {
+		final var failure = new AtomicReference<Throwable>();
+		final var interrupted = new AtomicBoolean();
+		slices.parallel().forEach(slice -> {
+			try {
+				call.accept(slice);
+			} catch (final Throwable e) {
+				// The failure carries any stop request, so the thread's next call, maybe a sibling's, starts clear.
+				final var stopRequest = Thread.interrupted();
+				if (stopRequest || e instanceof InterruptedException) {
+					interrupted.set(true);
+				}
+				final Throwable prior = failure.compareAndExchange(null, e);
+				if (prior != null && prior != e) {
+					prior.addSuppressed(e);
+				}
+			}
+		});
+		final Throwable first = failure.get();
+		if (first != null) {
+			if (interrupted.get() && !(first instanceof InterruptedException)) {
+				Thread.currentThread().interrupt();
+			}
+			throwUnchecked(first);
 		}
 	}
 
