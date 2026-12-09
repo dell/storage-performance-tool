@@ -22,6 +22,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
 import java.util.UUID;
+import java.util.concurrent.TimeUnit;
 import java.util.regex.Pattern;
 import java.util.stream.Stream;
 import org.apache.commons.csv.CSVFormat;
@@ -126,7 +127,14 @@ public final class CsvLoggerArtifactAggregator implements AutoCloseable {
 
 	private void collectAndPublish(final int sliceCount) throws IOException {
 		// The entry's file is written through the asynchronous logger: wait for its last rows
-		if (!LogUtil.awaitQueuedEventsUninterruptibly(LogDrainBounds.ARTIFACT_AGGREGATION_MILLIS)) {
+		final long drainStart = System.nanoTime();
+		final boolean drained = LogUtil.awaitQueuedEventsUninterruptibly(LogDrainBounds.ARTIFACT_AGGREGATION_MILLIS);
+		Loggers.MSG.debug(
+						"{}: waited {} ms for the queued log events before collecting {}",
+						loadStepId,
+						TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - drainStart),
+						artifactName);
+		if (!drained) {
 			Loggers.ERR.warn(
 							"{}: the entry's queued log events were not written within {} ms; {} may miss its last rows",
 							loadStepId,

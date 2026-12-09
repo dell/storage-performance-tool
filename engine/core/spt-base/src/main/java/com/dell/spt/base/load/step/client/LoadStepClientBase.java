@@ -766,7 +766,8 @@ public abstract class LoadStepClientBase<T extends LoadStepClient<T>>
 					final Set<Integer> warnedOlder,
 					final long deadline,
 					final long budgetMillis) {
-		while (true) {
+		final long start = System.nanoTime();
+		for (var calls = 0;; calls++) {
 			final long leftMillis = TimeUnit.NANOSECONDS.toMillis(deadline - System.nanoTime());
 			if (leftMillis <= 0) {
 				Loggers.ERR.warn(
@@ -778,6 +779,12 @@ public abstract class LoadStepClientBase<T extends LoadStepClient<T>>
 			}
 			try {
 				if (fileMgr.drainLogs(Math.min(leftMillis, LogDrainBounds.WORKER_CALL_MILLIS))) {
+					Loggers.MSG.debug(
+									"{}: engine {} reported its queued log events written after {} ms and {} call(s)",
+									stepId,
+									index,
+									TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start),
+									calls + 1);
 					return;
 				}
 			} catch (final IOException | RuntimeException e) {

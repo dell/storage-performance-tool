@@ -44,6 +44,7 @@ public class OpTraceLogFileAggregator implements Closeable {
 	private final LongPredicate chunkDrain;
 	// Set once a wait for a copied chunk times out: a consumer that is stuck costs that wait once.
 	private final AtomicBoolean chunkDrainTimedOut = new AtomicBoolean();
+	private final LongAdder chunkDrainNanos = new LongAdder();
 
 	public OpTraceLogFileAggregator(final String loadStepId, final List<FileManager> fileMgrs) {
 		this(loadStepId, fileMgrs, LogUtil::awaitQueuedEventsUninterruptibly);
@@ -121,7 +122,8 @@ public class OpTraceLogFileAggregator implements Closeable {
 																	final var fileMgr = entry.getKey();
 																	final var remoteIoTraceLogFileName = entry.getValue();
 																	if (!transferToLocal(
-																					fileMgr, remoteIoTraceLogFileName, byteCounter, chunkDrain, chunkDrainTimedOut)) {
+																					fileMgr, remoteIoTraceLogFileName, byteCounter, chunkDrain, chunkDrainTimedOut,
+																					chunkDrainNanos)) {
 																		return;
 																	}
 																	try {
@@ -165,6 +167,10 @@ public class OpTraceLogFileAggregator implements Closeable {
 							"\"{}\": transferred {} of the operation traces data",
 							loadStepId,
 							BinarySizeFormat.formatFixedSize(byteCounter.longValue()));
+			Loggers.MSG.debug(
+							"\"{}\": the copy waited {} ms in all for the copied operation traces to be written",
+							loadStepId,
+							TimeUnit.NANOSECONDS.toMillis(chunkDrainNanos.sum()));
 		}
 	}
 
@@ -174,7 +180,7 @@ public class OpTraceLogFileAggregator implements Closeable {
 					final LongAdder byteCounter) {
 		return transferToLocal(
 						fileMgr, remoteIoTraceLogFileName, byteCounter, LogUtil::awaitQueuedEventsUninterruptibly,
-						new AtomicBoolean());
+						new AtomicBoolean(), new LongAdder());
 	}
 
 	/**
@@ -193,7 +199,8 @@ public class OpTraceLogFileAggregator implements Closeable {
 					final String remoteIoTraceLogFileName,
 					final LongAdder byteCounter,
 					final LongPredicate chunkDrain,
-					final AtomicBoolean drainTimedOut) {
+					final AtomicBoolean drainTimedOut,
+					final LongAdder drainNanos) {
 		long transferredByteCount = 0;
 		try (final Instance logCtx = put(KEY_CLASS_NAME, OpTraceLogFileAggregator.class.getSimpleName())) {
 			byte[] data;
@@ -202,7 +209,13 @@ public class OpTraceLogFileAggregator implements Closeable {
 				Loggers.OP_TRACES.info(new String(data, StandardCharsets.UTF_8));
 				transferredByteCount += data.length;
 				byteCounter.add(data.length);
-				if (!drainTimedOut.get() && !chunkDrain.test(LogDrainBounds.TRACE_CHUNK_MILLIS)) {
+				if (drainTimedOut.get()) {
+					continue;
+				}
+				final long waitStart = System.nanoTime();
+				final boolean written = chunkDrain.test(LogDrainBounds.TRACE_CHUNK_MILLIS);
+				drainNanos.add(System.nanoTime() - waitStart);
+				if (!written) {
 					drainTimedOut.set(true);
 					Loggers.ERR.warn(
 									"The operation trace copied from \"{}\" was not written within {} ms; the copy goes on without waiting, and the run's end waits for the rest",

@@ -1865,7 +1865,12 @@ public abstract class LoadStepLocalBase extends LoadStepBase {
 	 * timeout; the entry then polls {@code drainLogs} for what is left.
 	 */
 	private static void drainQueuedLogEvents() {
-		LogUtil.awaitQueuedEventsUninterruptibly(LogDrainBounds.SLICE_CLOSE_MILLIS);
+		final long start = System.nanoTime();
+		final boolean written = LogUtil.awaitQueuedEventsUninterruptibly(LogDrainBounds.SLICE_CLOSE_MILLIS);
+		Loggers.MSG.debug(
+						"The slice's close waited {} ms for the queued log events: {}",
+						TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start),
+						written ? "written" : "not all written");
 	}
 
 	/** The publishes' copies of the contexts would keep their queues and drivers reachable. */
