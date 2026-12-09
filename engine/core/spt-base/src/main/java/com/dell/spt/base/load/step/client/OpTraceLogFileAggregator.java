@@ -174,15 +174,6 @@ public class OpTraceLogFileAggregator implements Closeable {
 		}
 	}
 
-	private static boolean transferToLocal(
-					final FileManager fileMgr,
-					final String remoteIoTraceLogFileName,
-					final LongAdder byteCounter) {
-		return transferToLocal(
-						fileMgr, remoteIoTraceLogFileName, byteCounter, LogUtil::awaitQueuedEventsUninterruptibly,
-						new AtomicBoolean(), new LongAdder());
-	}
-
 	/**
 	 * Copies the remote file into the local operation traces log. Returns {@code false} when the
 	 * remote file does not exist before anything was copied: the engine traced nothing under this

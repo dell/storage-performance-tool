@@ -30,8 +30,10 @@ import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ForkJoinWorkerThread;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.LongAdder;
 import java.util.function.Consumer;
+import java.util.function.LongPredicate;
 import org.apache.logging.log4j.CloseableThreadContext;
 import org.apache.logging.log4j.Level;
 import org.apache.logging.log4j.ThreadContext;
@@ -44,18 +46,20 @@ import org.junit.jupiter.api.Test;
 
 /**
  * Tests the operation trace collection of {@link OpTraceLogFileAggregator}, and its
- * {@link OpTraceLogFileAggregator#transferToLocal(FileManager, String, LongAdder)} via reflection.
+ * {@code transferToLocal} via reflection.
  */
 public class OpTraceLogFileAggregatorTest {
 
 	@Test
 	public void transferToLocalStopsOnEof() throws Exception {
 		final Method method = OpTraceLogFileAggregator.class.getDeclaredMethod(
-						"transferToLocal", FileManager.class, String.class, LongAdder.class);
+						"transferToLocal", FileManager.class, String.class, LongAdder.class, LongPredicate.class,
+						AtomicBoolean.class, LongAdder.class);
 		method.setAccessible(true);
 		final RecordingFileManager fileManager = new RecordingFileManager("trace.log", "entry".getBytes(StandardCharsets.UTF_8));
 		final LongAdder counter = new LongAdder();
-		method.invoke(null, fileManager, "trace.log", counter);
+		final LongPredicate written = maxWaitMillis -> true;
+		method.invoke(null, fileManager, "trace.log", counter, written, new AtomicBoolean(), new LongAdder());
 		assertEquals(1, fileManager.transferCount());
 		assertEquals(5L, counter.longValue());
 	}

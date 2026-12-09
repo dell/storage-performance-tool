@@ -106,6 +106,7 @@ import java.util.EnumSet;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.IdentityHashMap;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.NoSuchElementException;
@@ -125,6 +126,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.locks.LockSupport;
 import java.util.concurrent.locks.ReentrantLock;
 import java.time.Duration;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -135,7 +137,9 @@ import java.util.function.IntPredicate;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
 
+import org.apache.logging.log4j.CloseableThreadContext;
 import org.apache.logging.log4j.Level;
+import org.apache.logging.log4j.ThreadContext;
 
 public abstract class LoadStepClientBase<T extends LoadStepClient<T>>
 				extends LoadStepBase
@@ -729,16 +733,14 @@ public abstract class LoadStepClientBase<T extends LoadStepClient<T>>
 	}
 
 	/**
-	 * Whether a node failed {@link LoadStepManagerService#prepareStepIdFiles} for not knowing it: its
-	 * server wraps an unknown method as a {@code ServerException} around an {@code UnmarshalException}.
-	 */
-	/**
 	 * Waits for each worker's queued log events, its last operation trace and integrity rows among
-	 * them, to reach its files before the entry collects and deletes them. Each worker is polled with
-	 * {@link FileManager#drainLogs} calls of at most {@link LogDrainBounds#WORKER_CALL_MILLIS}, well
-	 * under the RMI response timeout, until it reports its queue written or the budget for all workers
-	 * is spent; a worker whose slice the entry lost is not called. A worker that does not know the call
-	 * is warned of once and its files are collected without waiting, as before.
+	 * them, to reach its files before the entry collects and deletes them. Each worker is polled on a
+	 * daemon thread of its own with {@link FileManager#drainLogs} calls of at most {@link
+	 * LogDrainBounds#WORKER_CALL_MILLIS}, well under the RMI response timeout, until it reports its
+	 * queue written; the caller waits for them until the budget for all workers is spent, whatever its
+	 * interrupt status, which it keeps, and leaves a worker that has not answered by then. A worker
+	 * whose slice the entry lost is not called. A worker that does not know the call is warned of once
+	 * and its files are collected without waiting, as before.
 	 *
 	 * @param fileMgrs one per slice, the entry's first: it is not called
 	 * @param skipped whether the slice of this index is lost
@@ -751,34 +753,77 @@ public abstract class LoadStepClientBase<T extends LoadStepClient<T>>
 					final Set<Integer> warnedOlder,
 					final long budgetMillis) {
 		final long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(budgetMillis);
+		// The records go to the step's logs by the caller's log context.
+		final Map<String, String> logContext = ThreadContext.getImmutableContext();
+		final var polls = new LinkedHashMap<Integer, Thread>();
+		final Set<Integer> settled = ConcurrentHashMap.newKeySet();
+		final var ended = new AtomicBoolean();
 		for (var i = 1; i < fileMgrs.size(); i++) {
 			final var fileMgr = fileMgrs.get(i);
-			if (fileMgr instanceof FileManagerService && !skipped.test(i)) {
-				drainWorkerLogs(stepId, i, fileMgr, warnedOlder, deadline, budgetMillis);
+			if (!(fileMgr instanceof FileManagerService) || skipped.test(i)) {
+				continue;
 			}
+			final int index = i;
+			polls.put(index, Thread.ofPlatform().daemon().name("spt-drain-logs-" + stepId + "-" + index).start(() -> {
+				try (var ctx = CloseableThreadContext.putAll(logContext)) {
+					pollWorkerLogDrain(stepId, index, fileMgr, warnedOlder, deadline, ended, settled);
+				}
+			}));
+		}
+		// An interrupt doesn't end the wait: a stopped step's workers still write their last rows.
+		boolean interrupted = Thread.interrupted();
+		for (final var poll : polls.entrySet()) {
+			final var thread = poll.getValue();
+			long left;
+			while (thread.isAlive() && (left = deadline - System.nanoTime()) > 0) {
+				try {
+					thread.join(Duration.ofNanos(left));
+				} catch (final InterruptedException e) {
+					interrupted = true;
+				}
+			}
+		}
+		ended.set(true);
+		for (final var index : polls.keySet()) {
+			if (!settled.contains(index)) {
+				Loggers.ERR.warn(
+								"{}: engine {} had not reported its queued log events written when the entry's {} ms wait for the workers ended; its op.trace.csv and integrity files may miss their last rows",
+								stepId,
+								index,
+								budgetMillis);
+			}
+		}
+		if (interrupted) {
+			Thread.currentThread().interrupt();
 		}
 	}
 
-	private static void drainWorkerLogs(
+	/**
+	 * Polls one worker until it reports its queued log events written, the budget is spent, or the
+	 * caller has stopped waiting ({@code ended}). A worker that answers, written, too old to know the
+	 * call, or failing, is {@code settled}; the caller warns of every other one, and a call that
+	 * returns after the caller stopped waiting warns of nothing. Calls are at least {@link
+	 * LogDrainBounds#WORKER_POLL_PAUSE_MILLIS} apart, so that a worker that answers at once is not
+	 * called in a tight loop.
+	 */
+	private static void pollWorkerLogDrain(
 					final String stepId,
 					final int index,
 					final FileManager fileMgr,
 					final Set<Integer> warnedOlder,
 					final long deadline,
-					final long budgetMillis) {
+					final AtomicBoolean ended,
+					final Set<Integer> settled) {
 		final long start = System.nanoTime();
-		for (var calls = 0;; calls++) {
+		for (var calls = 0; !ended.get(); calls++) {
 			final long leftMillis = TimeUnit.NANOSECONDS.toMillis(deadline - System.nanoTime());
 			if (leftMillis <= 0) {
-				Loggers.ERR.warn(
-								"{}: engine {} had not written its queued log events when the entry's {} ms wait for the workers ended; its op.trace.csv and integrity files may miss their last rows",
-								stepId,
-								index,
-								budgetMillis);
 				return;
 			}
+			final long callStart = System.nanoTime();
 			try {
 				if (fileMgr.drainLogs(Math.min(leftMillis, LogDrainBounds.WORKER_CALL_MILLIS))) {
+					settled.add(index);
 					Loggers.MSG.debug(
 									"{}: engine {} reported its queued log events written after {} ms and {} call(s)",
 									stepId,
@@ -788,6 +833,10 @@ public abstract class LoadStepClientBase<T extends LoadStepClient<T>>
 					return;
 				}
 			} catch (final IOException | RuntimeException e) {
+				if (ended.get()) {
+					return;
+				}
+				settled.add(index);
 				if (lacksLogDrain(e)) {
 					if (warnedOlder.add(index)) {
 						Loggers.ERR.warn(
@@ -800,6 +849,11 @@ public abstract class LoadStepClientBase<T extends LoadStepClient<T>>
 									Level.WARN, e, "{}: failed to wait for engine {} to write its queued log events", stepId, index);
 				}
 				return;
+			}
+			final long pauseNanos = TimeUnit.MILLISECONDS.toNanos(LogDrainBounds.WORKER_POLL_PAUSE_MILLIS)
+							- (System.nanoTime() - callStart);
+			if (pauseNanos > 0) {
+				LockSupport.parkNanos(Math.min(pauseNanos, deadline - System.nanoTime()));
 			}
 		}
 	}
@@ -815,6 +869,10 @@ public abstract class LoadStepClientBase<T extends LoadStepClient<T>>
 		return false;
 	}
 
+	/**
+	 * Whether a node failed {@link LoadStepManagerService#prepareStepIdFiles} for not knowing it: its
+	 * server wraps an unknown method as a {@code ServerException} around an {@code UnmarshalException}.
+	 */
 	static boolean lacksStepIdFilesPreparation(final Throwable failure) {
 		for (Throwable cause = failure; cause != null; cause = cause.getCause()) {
 			final String message = cause.getMessage();

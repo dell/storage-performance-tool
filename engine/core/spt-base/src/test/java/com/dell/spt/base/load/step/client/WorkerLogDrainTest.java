@@ -4,8 +4,8 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.anyLong;
+import static org.mockito.Mockito.atLeastOnce;
 import static org.mockito.Mockito.mock;
-import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
@@ -26,6 +26,7 @@ import java.util.List;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.TimeUnit;
 import org.apache.logging.log4j.Level;
@@ -86,10 +87,63 @@ class WorkerLogDrainTest {
 		final long elapsedMillis = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start);
 
 		assertTrue(elapsedMillis < 5_000, "the poll ended at its budget: " + elapsedMillis + " ms");
-		verify(next, never()).drainLogs(anyLong());
+		verify(next, atLeastOnce()).drainLogs(anyLong());
 		assertEquals(2, warnings.size(), warnings.toString());
-		assertTrue(warnings.get(0).contains(": engine 1 had not written its queued log events"), warnings.toString());
-		assertTrue(warnings.get(1).contains(": engine 2 had not written its queued log events"), warnings.toString());
+		assertTrue(warnings.get(0).contains(": engine 1 had not reported its queued log events written"), warnings.toString());
+		assertTrue(warnings.get(1).contains(": engine 2 had not reported its queued log events written"), warnings.toString());
+	}
+
+	/** A worker whose call never returns holds the close to the budget, and its late answer adds nothing. */
+	@Test
+	void aFrozenWorkerHoldsTheCloseOnlyToTheBudget() throws Exception {
+		final var release = new CountDownLatch(1);
+		final var answered = new CountDownLatch(1);
+		final FileManagerService frozen = mock(FileManagerService.class);
+		when(frozen.drainLogs(anyLong())).thenAnswer(invocation -> {
+			try {
+				release.await(30, TimeUnit.SECONDS);
+				return false;
+			} finally {
+				answered.countDown();
+			}
+		});
+		final FileManagerService ready = mock(FileManagerService.class);
+		when(ready.drainLogs(anyLong())).thenReturn(true);
+		final long[] elapsedMillis = new long[1];
+
+		final List<String> warnings = warningsWhile(stepId -> {
+			final long start = System.nanoTime();
+			LoadStepClientBase.drainWorkerLogs(
+							stepId, List.of(mock(FileManager.class), frozen, ready), index -> false,
+							ConcurrentHashMap.newKeySet(), 300);
+			elapsedMillis[0] = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start);
+			release.countDown();
+			assertTrue(answered.await(5, TimeUnit.SECONDS));
+			Thread.sleep(200);
+		});
+
+		assertTrue(elapsedMillis[0] < 2_000, "the close was held to the budget: " + elapsedMillis[0] + " ms");
+		verify(ready).drainLogs(anyLong());
+		verify(frozen, times(1)).drainLogs(anyLong());
+		assertEquals(1, warnings.size(), warnings.toString());
+		assertTrue(warnings.getFirst().contains(": engine 1 had not reported its queued log events written"), warnings.toString());
+	}
+
+	/** A worker that answers at once without waiting is called at most once per pause. */
+	@Test
+	void aWorkerThatAnswersAtOnceIsNotCalledInATightLoop() throws Exception {
+		final FileManagerService eager = mock(FileManagerService.class);
+		when(eager.drainLogs(anyLong())).thenReturn(false);
+		final long budgetMillis = 500;
+
+		warningsWhile(stepId -> LoadStepClientBase.drainWorkerLogs(
+						stepId, List.of(mock(FileManager.class), eager), index -> false, ConcurrentHashMap.newKeySet(),
+						budgetMillis));
+
+		final var asked = ArgumentCaptor.forClass(Long.class);
+		verify(eager, atLeastOnce()).drainLogs(asked.capture());
+		final int calls = asked.getAllValues().size();
+		assertTrue(calls <= budgetMillis / LogDrainBounds.WORKER_POLL_PAUSE_MILLIS + 2, "calls: " + calls);
 	}
 
 	/**

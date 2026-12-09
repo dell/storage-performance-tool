@@ -799,6 +799,7 @@ class StopBetweenSliceStartsTest {
 						.thenAnswer(call -> remoteFile(node, call.getArgument(0)));
 		when(files.newTmpFileName()).thenReturn(remoteFile(node, "items"));
 		when(files.fileSize(anyString())).thenReturn(0L);
+		when(files.drainLogs(anyLong())).thenReturn(true);
 		when(files.readFromFile(anyString(), anyLong())).thenAnswer(call -> {
 			final String name = call.getArgument(0);
 			final boolean output = name.equals(remoteFile(node, "items"))
