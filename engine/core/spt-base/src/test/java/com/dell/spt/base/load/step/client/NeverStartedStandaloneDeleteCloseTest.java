@@ -27,6 +27,7 @@ import com.dell.spt.base.load.step.LoadStepFactory;
 import com.dell.spt.base.load.step.file.FileManager;
 import com.dell.spt.base.load.step.linear.LinearLoadStepLocal;
 import com.dell.spt.base.load.step.service.LoadStepManagerServiceImpl;
+import com.dell.spt.base.logging.FencedLogCapture;
 import com.dell.spt.base.logging.Loggers;
 import com.dell.spt.base.metrics.MetricsConstants;
 import com.dell.spt.base.metrics.MetricsManager;
@@ -35,18 +36,11 @@ import com.github.akurilov.confuse.Config;
 import java.lang.reflect.Field;
 import java.net.ServerSocket;
 import java.nio.file.NoSuchFileException;
-import java.util.ArrayList;
-import java.util.Collections;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
-import org.apache.logging.log4j.core.LogEvent;
-import org.apache.logging.log4j.core.Logger;
-import org.apache.logging.log4j.core.LoggerContext;
-import org.apache.logging.log4j.core.appender.AbstractAppender;
-import org.apache.logging.log4j.core.config.Property;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -67,28 +61,21 @@ class NeverStartedStandaloneDeleteCloseTest {
 
 	private final String stepId = "never-started-delete-" + UUID.randomUUID();
 	private final MetricsManager metricsMgr = mock(MetricsManager.class);
-	private final List<String> messages = Collections.synchronizedList(new ArrayList<>());
-	private final AbstractAppender appender = new AbstractAppender(
-					"neverStartedDeleteCapture", null, null, true, Property.EMPTY_ARRAY) {
-		@Override
-		public void append(final LogEvent event) {
-			messages.add(event.getMessage().getFormattedMessage());
-		}
-	};
+	private FencedLogCapture capture;
 	private String originalRmiHostname;
 	private boolean rmiHostnameSet;
 	private LoadStepManagerServiceImpl node;
 
 	@BeforeEach
 	void captureMessages() {
-		appender.start();
-		messageLogger().addAppender(appender);
+		capture = FencedLogCapture.attach("neverStartedDeleteCapture", Loggers.MSG);
 	}
 
 	@AfterEach
 	void cleanUp() throws Exception {
-		messageLogger().removeAppender(appender);
-		appender.stop();
+		if (capture != null) {
+			capture.detach();
+		}
 		JvmExitTestSupport.reset();
 		// A start's interrupt must not leak into the next test.
 		Thread.interrupted();
@@ -304,12 +291,11 @@ class NeverStartedStandaloneDeleteCloseTest {
 	}
 
 	private void assertNoVerdict() {
-		final List<String> budgetLines;
-		synchronized (messages) {
-			budgetLines = messages.stream()
-							.filter(message -> message.startsWith(stepId + ": ") && message.contains(BUDGET_LINE))
-							.toList();
-		}
+		// the loggers deliver through their own thread: wait until every line logged so far has arrived
+		capture.drain();
+		final List<String> budgetLines = capture.messages().stream()
+						.filter(message -> message.startsWith(stepId + ": ") && message.contains(BUDGET_LINE))
+						.toList();
 		assertEquals(List.of(), budgetLines);
 		verify(metricsMgr, never()).updateTerminalDeleteFailureOutcome(anyString(), anyString());
 	}
@@ -410,9 +396,5 @@ class NeverStartedStandaloneDeleteCloseTest {
 		config.val("item-data-verify", false);
 		config.val("item-output-file", "");
 		return config;
-	}
-
-	private static Logger messageLogger() {
-		return LoggerContext.getContext(false).getLogger(Loggers.MSG.getName());
 	}
 }
