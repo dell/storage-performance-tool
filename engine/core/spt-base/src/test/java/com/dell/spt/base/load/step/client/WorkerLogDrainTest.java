@@ -152,12 +152,13 @@ class WorkerLogDrainTest {
 	void aFullQueueBehindAStuckConsumerDoesNotHoldTheCloseAfterTheBudget() throws Exception {
 		final FileManagerService stuck = mock(FileManagerService.class);
 		when(stuck.drainLogs(anyLong())).thenReturn(false);
+		final List<FileManager> fileMgrs = List.of(mock(FileManager.class), stuck);
 		final ExecutorService closer = Executors.newSingleThreadExecutor();
 		try (var full = new FullLogQueue()) {
 			final long start = System.nanoTime();
 			closer.submit(() -> LoadStepClientBase.drainWorkerLogs(
-							"worker-log-drain-" + UUID.randomUUID(), List.of(mock(FileManager.class), stuck), index -> false,
-							ConcurrentHashMap.newKeySet(), 300)).get(5, TimeUnit.SECONDS);
+							"worker-log-drain-" + UUID.randomUUID(), fileMgrs, index -> false, ConcurrentHashMap.newKeySet(), 300))
+							.get(5, TimeUnit.SECONDS);
 			final long elapsedMillis = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start);
 
 			assertTrue(elapsedMillis < 2_000, "the close was held: " + elapsedMillis + " ms");

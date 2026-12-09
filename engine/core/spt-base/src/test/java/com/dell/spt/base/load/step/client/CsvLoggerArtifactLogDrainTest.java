@@ -104,11 +104,14 @@ class CsvLoggerArtifactLogDrainTest {
 		final Path second = Files.createDirectory(tempDir.resolve("full-second"));
 		final var timedOut = new AtomicBoolean();
 		final ExecutorService closer = Executors.newSingleThreadExecutor();
+		// Built before the queue is full and the clock starts: the first mock of a JVM takes a while
+		final var firstAggregator = aggregator(first, true, timedOut, recordingDrain(first, false));
+		final var secondAggregator = aggregator(second, true, timedOut, recordingDrain(second, false));
 		try (var full = new FullLogQueue()) {
 			final long start = System.nanoTime();
 			closer.submit(() -> {
-				aggregator(first, true, timedOut, recordingDrain(first, false)).close();
-				aggregator(second, true, timedOut, recordingDrain(second, false)).close();
+				firstAggregator.close();
+				secondAggregator.close();
 				return null;
 			}).get(5, TimeUnit.SECONDS);
 			final long elapsedMillis = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start);
