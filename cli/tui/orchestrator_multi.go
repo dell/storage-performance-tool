@@ -1448,8 +1448,9 @@ type MultiHostTestOrchestrator struct {
 	now                      func() time.Time
 	// sessionManaged is true when a RunSession owns completion (auto-results).
 	sessionManaged bool
-	// requireTerminal is true when the run ends only at the entry's COMPLETED: its entry collects
-	// the nodes' item lists or op traces after the terminal metrics rows.
+	// requireTerminal is true when the run ends only at the entry's COMPLETED, every workload but
+	// LIST: the entry writes or merges step files after the terminal metrics rows, and only the
+	// final state means they are written.
 	requireTerminal bool
 
 	compatOnce         sync.Once
@@ -1669,6 +1670,7 @@ func (m *MultiHostTestOrchestrator) metricsPollingLoop(ctx context.Context) {
 	unavailable := statusUnavailability{timeout: m.statusUnavailableTimeout, now: m.now}
 	seenOwnedRun := false
 	completed := false
+	terminalMetricsAttempts := 0
 	giveUp := func(cause error) {
 		logging.LogError("orchestrator-multi", "status polling gave up after the entry engine stopped answering", cause)
 		if m.onStatusUpdate != nil {
@@ -1725,7 +1727,9 @@ func (m *MultiHostTestOrchestrator) metricsPollingLoop(ctx context.Context) {
 					giveUp(cause)
 					return
 				}
-			case m.entryHasOwnedMetrics(update):
+			case !m.requireTerminal && m.entryHasOwnedMetrics(update):
+				// Metrics stand in for an unanswered /status only when they can end the run. A run
+				// that ends only at COMPLETED needs /status, so its outage keeps the clock running.
 				unavailable.answered()
 			case m.sessionManaged:
 				logging.LogDebug("orchestrator-multi", "failed to get entry status", "error", statusErr)
@@ -1736,22 +1740,49 @@ func (m *MultiHostTestOrchestrator) metricsPollingLoop(ctx context.Context) {
 					return
 				}
 			}
-			if m.completionReached(update, entryStatus, statusErr, entryLost) {
-				if failure := terminalDeletePolicyFailure(update); failure != nil {
-					m.recordCompletionFailure(failure)
-				}
-				m.signalCompletion()
-				completed = true
+			if !m.completionReached(update, entryStatus, statusErr, entryLost) {
+				continue
 			}
+			if m.requireTerminal {
+				// COMPLETED does not carry the DELETE outcome: wait, a bounded number of
+				// COMPLETED ticks, for terminal metrics that do, as the local orchestrator does.
+				if update == nil || !terminalMetricsReady(update) {
+					terminalMetricsAttempts++
+					if terminalMetricsAttempts < constants.TerminalMetricsCaptureAttempts {
+						logging.LogDebug("orchestrator-multi",
+							"waiting for controller-authoritative terminal DELETE metrics",
+							"attempt", terminalMetricsAttempts)
+						continue
+					}
+					cause := fmt.Errorf("terminal DELETE metrics capture failed after %d attempts: %w",
+						terminalMetricsAttempts, errTerminalDeleteMetricsUnavailable)
+					logging.LogError("orchestrator-multi", "terminal DELETE metrics capture failed", cause)
+					m.recordCompletionFailure(cause)
+					m.signalCompletion()
+					completed = true
+					continue
+				}
+				terminalMetricsAttempts = 0
+			}
+			if failure := terminalDeletePolicyFailure(update); failure != nil {
+				m.recordCompletionFailure(failure)
+			}
+			m.signalCompletion()
+			completed = true
 		case <-ctx.Done():
 			return
 		}
 	}
 }
 
-// completionReached reports whether this tick ends the run normally. Terminal metrics rows end it,
-// unless the entry still runs unplanned steps or must reach COMPLETED first: a run whose entry
-// collects the nodes' files after those rows ends only when the entry reports COMPLETED.
+// errTerminalDeleteMetricsUnavailable is the cause when an entry reports COMPLETED but its terminal
+// DELETE metrics never become ready.
+var errTerminalDeleteMetricsUnavailable = errors.New(
+	"controller-authoritative terminal DELETE metrics are unavailable")
+
+// completionReached reports whether this tick ends the run normally. Terminal metrics rows end a
+// LIST run, unless the entry still runs unplanned steps; every other run ends only when the entry
+// reports COMPLETED, because the entry writes or merges step files after those rows.
 func (m *MultiHostTestOrchestrator) completionReached(
 	update *MultiNodeMetricsUpdate, entryStatus *TestStatus, statusErr, entryLost error,
 ) bool {
@@ -2803,7 +2834,7 @@ func (m *MultiHostTestOrchestrator) StartTestWithLaunchHooks(
 			}
 
 			// 6) Start polling metrics
-			m.setCompletionRules(params, hooks, false)
+			m.setCompletionRules(params, hooks)
 			m.StartMetricsPolling(ctx)
 
 			// 7) Start entry-node log relay to surface Spt stdout in headless/TUI
@@ -3000,7 +3031,7 @@ func (m *MultiHostTestOrchestrator) StartTestWithContentAndLaunchHooks(
 		m.onOutput(fmt.Sprintf("Single-host test started with run ID: %s", runID))
 	}
 
-	m.setCompletionRules(params, hooks, false)
+	m.setCompletionRules(params, hooks)
 	m.StartMetricsPolling(ctx)
 	m.startEntryLogRelay(ctx)
 	return nil
@@ -3087,19 +3118,19 @@ func (m *MultiHostTestOrchestrator) startEntryAPIRun(
 		m.onOutput(fmt.Sprintf("%s started with run ID: %s", runLabel, runID))
 	}
 
-	m.setCompletionRules(params, hooks, true)
+	m.setCompletionRules(params, hooks)
 	m.StartMetricsPolling(ctx)
 	m.startEntryLogRelay(ctx)
 	return nil
 }
 
 // setCompletionRules records, before polling starts, who owns completion and whether the run
-// completes only at the entry's COMPLETED. Only a distributed launch's entry collects the other
-// nodes' files, so a single ready host or the primary-only LIST branch never waits.
-func (m *MultiHostTestOrchestrator) setCompletionRules(params scenario.ScenarioParams, hooks LaunchHooks, distributed bool) {
+// completes only at the entry's COMPLETED. Every launch branch waits for it except LIST's: the
+// entry writes or merges step files after the terminal metrics rows (see
+// scenario.EngineFinalStateRequired).
+func (m *MultiHostTestOrchestrator) setCompletionRules(params scenario.ScenarioParams, hooks LaunchHooks) {
 	m.sessionManaged = hooks.SessionManaged()
-	m.requireTerminal = scenario.EngineFinalStateRequired(
-		distributed, params.WorkloadType, params.SaveItems, params.EngineOverrides, params.PutDistrib)
+	m.requireTerminal = scenario.EngineFinalStateRequired(params.WorkloadType)
 }
 
 func (m *MultiHostTestOrchestrator) startEntryLogRelay(ctx context.Context) {

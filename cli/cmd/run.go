@@ -309,24 +309,11 @@ func (m *autoResultsMonitor) markWorkloadTerminal() {
 }
 
 // autoResultsRequiresTerminalState reports whether completion waits for the engine's final state
-// rather than a stable totals file. A DELETE's outcome requires it, and a large step can look done
-// well before the engine reports it. A distributed run whose entry collects the nodes' item lists or
-// op traces after the totals row needs it too, or the fetch and /shutdown race that copy.
+// rather than a stable totals file. A verification run needs it for its outcome; every other run
+// but LIST needs it because the engine writes or merges step files after the totals row (see
+// scenario.EngineFinalStateRequired), so a fetch on stable totals races that write.
 func autoResultsRequiresTerminalState(verificationRun bool, metadata *runMetadata) bool {
-	if verificationRun {
-		return true
-	}
-	if metadata == nil {
-		return false
-	}
-	return metadata.WorkloadType == WorkloadTypeDelete || runNeedsEngineFinalState(metadata)
-}
-
-func runNeedsEngineFinalState(metadata *runMetadata) bool {
-	params := metadata.ScenarioParams
-	distributed := metadata.MultiHost != nil && metadata.MultiHost.Enabled && metadata.readyHosts != 1
-	return scenario.EngineFinalStateRequired(
-		distributed, metadata.WorkloadType, params.SaveItems, metadata.engineOverrides, params.PutDistrib)
+	return verificationRun || (metadata != nil && scenario.EngineFinalStateRequired(metadata.WorkloadType))
 }
 
 func configureAutoResultsTracker(tracker autoResultsRunTracker, expectedRunID int64, debug, requireTerminal bool) {
@@ -642,11 +629,6 @@ var (
 	// SSH while production continues to use the concrete orchestrator.
 	connectMultiHostOrchestratorFunc = func(ctx context.Context, orchestrator *tui.MultiHostOrchestrator) error {
 		return orchestrator.ConnectHosts(ctx)
-	}
-	// readyHostCountFunc reads how many connected hosts a run launches on. It is a test seam:
-	// command tests cannot mark a host ready.
-	readyHostCountFunc = func(orchestrator *tui.MultiHostOrchestrator) int {
-		return orchestrator.GetReadyHostCount()
 	}
 	// executionParticipantHostsFunc reads a distributed run's locked execution participants. It is
 	// a test seam: command tests cannot start the RMI topology that locks them.
@@ -2869,7 +2851,6 @@ seeded %s objects, batches %d targets per logical request, and does not verify r
 					return err
 				}
 			}
-			metadata.readyHosts = readyHostCountFunc(orchestrator)
 			startAutoResultsMonitoring()
 
 			// Check if we should run in headless mode

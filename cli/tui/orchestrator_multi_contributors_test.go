@@ -67,15 +67,15 @@ func TestSingleReadyHostStartRecordsTheEntryAsTheOnlyMetricContributor(t *testin
 			ctx, cancel := context.WithCancel(context.Background())
 			defer cancel()
 
-			// One engine collects nothing from other nodes, so the launch resets an earlier run's
-			// final-state wait even for a run that persists op traces.
-			wrapper.requireTerminal = true
+			// One remote engine still writes and merges step files after the totals row, so the
+			// single-host launch waits for the engine's final state, as a distributed one does.
+			wrapper.requireTerminal = false
 			if err := start(ctx, wrapper); err != nil {
 				t.Fatalf("single-host start error = %v", err)
 			}
 			defer func() { _ = wrapper.StopTest() }()
-			if wrapper.requireTerminal {
-				t.Fatal("a single-host launch kept the final-state wait")
+			if !wrapper.requireTerminal {
+				t.Fatal("a single-host launch does not wait for the engine's final state")
 			}
 
 			if got := len(mockDocker.GetContainerCalls()); got != 1 {
