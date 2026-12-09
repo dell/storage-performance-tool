@@ -1582,6 +1582,26 @@ func oneLineError(err error) string {
 	return strings.Join(causes, "; ")
 }
 
+// summaryFailureError returns the exit-1 error of a run whose results summary could not be
+// loaded, rendered or saved: the summary is the run's evidence, so the run did not produce what it
+// was for. It returns nil when the run had no summary failure, and when the summary was not
+// expected to be complete: a run that Ctrl-C ended, or that auto-terminate stopped at its deadline
+// (stoppedAtDeadline), explains its own missing evidence, as lostEngineRunError allows. A run that
+// had already ended on its own at the deadline is judged normally. A run with --auto-results=false
+// makes no summary, and a run with output.metrics.summary.persist=false still makes one without
+// its totals, so neither has a summary failure. Each resolver calls it last, so a cause it already
+// names keeps its own message.
+func summaryFailureError(outcome autoResultsOutcome, stoppedAtDeadline bool) error {
+	if outcome.SummaryErr == nil || outcome.Interrupted || stoppedAtDeadline {
+		return nil
+	}
+	return &ExitCodeError{
+		Code:  constants.ExitCodeWorkloadFailure,
+		Msg:   "the results summary could not be produced: " + oneLineError(outcome.SummaryErr),
+		Cause: outcome.SummaryErr,
+	}
+}
+
 // resolveOrdinaryRunError makes an engine FAILED status authoritative for workloads outside the
 // integrity and DELETE contracts: the run exits 1 with the engine's cause even when the presenter
 // reported none, and missing metrics or artifacts never replace that cause. A run whose engine
@@ -1591,7 +1611,8 @@ func oneLineError(err error) string {
 // finished run can still read RUNNING, and only a stop it saw keeps a run from being judged: the
 // stop says why it ended. A stop after the tracker returned only cut the last pause, so those
 // phases had finished and are judged. A tracker that failed can't say a phase finished, so its
-// summary isn't judged. Every other run's tracker returns at the engine's final state.
+// summary isn't judged. Every other run's tracker returns at the engine's final state. A run whose
+// results summary could not be produced exits 1 last (summaryFailureError).
 func resolveOrdinaryRunError(runErr error, outcome autoResultsOutcome) error {
 	if failure := trackedFailureError(runErr, outcome.Tracker); failure != nil {
 		return failure
@@ -1599,7 +1620,10 @@ func resolveOrdinaryRunError(runErr error, outcome autoResultsOutcome) error {
 	if runErr != nil {
 		return runErr
 	}
-	if lost := lostEngineRunError(outcome, outcome.AutoTerminated); lost != nil {
+	// An auto-terminate stop that found the run already ended takes the normal rules. An
+	// unconfirmed stop has already exited 1 (autoTerminateStopError).
+	stoppedAtDeadline := outcome.AutoTerminated && outcome.AutoTerminateStop != autoTerminateRunAlreadyEnded
+	if lost := lostEngineRunError(outcome, stoppedAtDeadline); lost != nil {
 		return lost
 	}
 	stopped := outcome.Tracker != nil && outcome.Tracker.FinalState == constants.StateStopped
@@ -1609,7 +1633,7 @@ func resolveOrdinaryRunError(runErr error, outcome autoResultsOutcome) error {
 		len(outcome.AllFailedPhases) > 0 {
 		return &ExitCodeError{Code: constants.ExitCodeWorkloadFailure, Msg: allFailedPhasesReason(outcome.AllFailedPhases)}
 	}
-	return nil
+	return summaryFailureError(outcome, stoppedAtDeadline)
 }
 
 // autoTerminateStopError returns the exit-1 error of a run whose
@@ -1851,9 +1875,11 @@ func resolveRunCompletionError(
 			reasons = append(reasons, "terminal engine status was not captured")
 		}
 		if len(reasons) == 0 {
-			if cleanupOnlyFailure &&
-				(runErr == nil || runcontrol.IsOnlyOwnedEngineTerminalFailure(runErr)) {
-				return nil
+			// A failed seeded cleanup doesn't decide the DELETE verdict, but its summary still must
+			// be produced. Any other run error keeps its own message.
+			if runErr == nil || (cleanupOnlyFailure && runcontrol.IsOnlyOwnedEngineTerminalFailure(runErr)) {
+				stoppedAtDeadline := outcome.AutoTerminated && outcome.AutoTerminateStop != autoTerminateRunAlreadyEnded
+				return summaryFailureError(outcome, stoppedAtDeadline)
 			}
 			return runErr
 		}

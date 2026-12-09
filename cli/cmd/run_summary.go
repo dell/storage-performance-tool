@@ -2,19 +2,27 @@ package cmd
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"os"
 	"path/filepath"
+	"syscall"
 
 	"github.com/dell/storage-performance-tool/cli/internal/constants"
 	"github.com/dell/storage-performance-tool/cli/internal/logging"
 	"github.com/dell/storage-performance-tool/cli/internal/results/summary"
 )
 
+// traceSink is the trace file a final summary is appended to.
+type traceSink interface {
+	io.WriteCloser
+	Sync() error
+}
+
 type summaryTraceWriter struct {
 	output   io.Writer
-	trace    *os.File
+	trace    traceSink
 	traceErr error
 }
 
@@ -53,8 +61,16 @@ func (w *summaryTraceWriter) Flush() {
 		flusher.Flush()
 	}
 	if w.traceErr == nil {
-		w.traceErr = w.trace.Sync()
+		if err := w.trace.Sync(); !syncUnsupported(err) {
+			w.traceErr = err
+		}
 	}
+}
+
+// syncUnsupported reports a Sync error of a trace target that can't be synced, such as /dev/null
+// or a pipe (EINVAL) or a file system without fsync (ENOTSUP). Its writes were not lost.
+func syncUnsupported(err error) bool {
+	return errors.Is(err, syscall.EINVAL) || errors.Is(err, syscall.ENOTSUP)
 }
 
 func (w *summaryTraceWriter) Close() error {
