@@ -8,7 +8,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 
 ### Fixed
 
-- **Op traces and integrity files are complete when a run ends** — A distributed run with operation tracing could report the run complete while the entry engine was still writing the end of `op.trace.csv`, or lose the last rows a worker had traced, so the saved trace came back missing or short with exit 0; `integrity.failures.csv`, `integrity.performance.csv` and `multipart.lifecycle.csv` had the same gap. The engine now writes every queued row, within a bound, before it reports the run's end. Since 5.0.1.
+- **Op traces and integrity files are complete when a run ends** — A run with operation tracing could report the run complete while the entry engine was still writing the end of `op.trace.csv`, and a distributed run could lose the last rows a worker had traced, so the saved trace came back missing or short with exit 0; `integrity.failures.csv`, `integrity.performance.csv` and `multipart.lifecycle.csv` had the same gap. The engine now writes every queued row, within a bound, before it reports a run COMPLETED or FAILED. Since 5.0.1. **Compatibility:** a step's close and the run's end now wait for queued log rows: milliseconds on a healthy disk, and up to about 10 s per wait when an engine's log disk is slow; when a wait runs out the engine logs a WARN to `errors.log`, unless its log queue is full, and the file may miss its last rows. A worker on 5.17.3 or older under a 5.17.4 entry still completes the step, with one WARN per step naming the engine, and its files can still miss their last rows. A run stopped while the entry is copying the workers' traces still reports STOPPED before `op.trace.csv` is complete, as in 5.17.3.
 
 ## [5.17.3] - 2026-12-09
 
