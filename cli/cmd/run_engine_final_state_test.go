@@ -30,6 +30,14 @@ func finalStateMetadata(workload string, distributed, attach bool, params scenar
 	}
 }
 
+// tracedListMetadata is a LIST's metadata whose engine overrides persist op traces.
+func tracedListMetadata(multiHost bool, readyHosts int) *runMetadata {
+	meta := finalStateMetadata(WorkloadTypeList, multiHost, false, scenario.Params{})
+	meta.engineOverrides = []string{scenario.OpTracePersistPath + "=true"}
+	meta.readyHosts = readyHosts
+	return meta
+}
+
 // Every run but LIST waits for the engine's final state: the engine writes or merges step files
 // after the totals row, on one engine as on many.
 func TestAutoResultsRequiresTerminalStateForEveryRunButList(t *testing.T) {
@@ -54,6 +62,12 @@ func TestAutoResultsRequiresTerminalStateForEveryRunButList(t *testing.T) {
 			finalStateMetadata(WorkloadTypeList, true, false, scenario.Params{SaveItems: true}), false},
 		{"replay metadata", false, finalStateMetadata("replay", true, false, scenario.Params{}), true},
 		{"no multi-host metadata", false, &runMetadata{WorkloadType: WorkloadTypeWrite}, true},
+		// A LIST waits only when it is distributed and persists op traces (#531).
+		{"multi-host traced list", false, tracedListMetadata(true, 0), true},
+		{"multi-host traced list on two ready hosts", false, tracedListMetadata(true, 2), true},
+		{"multi-host traced list on one ready host", false, tracedListMetadata(true, 1), false},
+		{"local traced list", false, tracedListMetadata(false, 0), false},
+		{"multi-host untraced list", false, finalStateMetadata(WorkloadTypeList, true, false, scenario.Params{}), false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			if got := autoResultsRequiresTerminalState(tc.verification, tc.metadata); got != tc.want {
@@ -64,17 +78,23 @@ func TestAutoResultsRequiresTerminalStateForEveryRunButList(t *testing.T) {
 }
 
 // The command builds the metadata the auto-results monitor decides from: a single remote host
-// waits as a distributed run does, and LIST does not.
+// waits as a distributed run does, and a LIST waits only when it persists op traces on more than
+// one ready host.
 func TestRunCommandFinalStateWaitCoversEveryRemoteRoute(t *testing.T) {
 	for _, tc := range []struct {
-		name     string
-		hosts    string
-		workload string
-		want     bool
+		name       string
+		hosts      string
+		workload   string
+		readyHosts int
+		traced     bool
+		want       bool
 	}{
-		{"two hosts write", "entry.example,worker.example", WorkloadTypeWrite, true},
-		{"one remote host write", "entry.example", WorkloadTypeWrite, true},
-		{"two hosts list", "entry.example,worker.example", WorkloadTypeList, false},
+		{"two hosts write", "entry.example,worker.example", WorkloadTypeWrite, 0, false, true},
+		{"two hosts write, one ready", "entry.example,worker.example", WorkloadTypeWrite, 1, false, true},
+		{"one remote host write", "entry.example", WorkloadTypeWrite, 0, false, true},
+		{"two hosts list", "entry.example,worker.example", WorkloadTypeList, 2, false, false},
+		{"two hosts traced list", "entry.example,worker.example", WorkloadTypeList, 2, true, true},
+		{"two hosts traced list, one ready", "entry.example,worker.example", WorkloadTypeList, 1, true, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			workDir := t.TempDir()
@@ -82,6 +102,9 @@ func TestRunCommandFinalStateWaitCoversEveryRemoteRoute(t *testing.T) {
 			setRunEngineInfoFlags(t, tc.hosts, "1", "", false, true)
 			if tc.workload == WorkloadTypeList {
 				setGlobalRunFlagForTest(t, "object-count", "0")
+			}
+			if tc.traced {
+				setGlobalRunFlagForTest(t, flagEngineOverride, scenario.OpTracePersistPath+"=true")
 			}
 			setGlobalRunFlagForTest(t, "results-dir", filepath.Join(workDir, "results"))
 			restore := installRunEngineInfoCommandSeams(t)
@@ -94,8 +117,11 @@ func TestRunCommandFinalStateWaitCoversEveryRemoteRoute(t *testing.T) {
 					fleet: runGateFleet(engineinfo.ConsistencyConsistent, engineinfo.StatusCollected),
 				}, descriptors, force)
 			}
-			origAuto := startAutoResultsFunc
-			t.Cleanup(func() { startAutoResultsFunc = origAuto })
+			origReady, origAuto := readyHostCountFunc, startAutoResultsFunc
+			t.Cleanup(func() { readyHostCountFunc, startAutoResultsFunc = origReady, origAuto })
+			if tc.readyHosts > 0 {
+				readyHostCountFunc = func(*tui.MultiHostOrchestrator) int { return tc.readyHosts }
+			}
 			var captured *runMetadata
 			startAutoResultsFunc = func(
 				_ context.Context, _, _, _ string, _ []string, _ int64, _ bool, _ []*hostparse.HostInfo,
@@ -132,6 +158,8 @@ func TestAutoResultsTrackerRequiresTheEngineFinalStateForEveryRunButList(t *test
 		{"local write", WorkloadTypeWrite, false, true},
 		{"distributed write", WorkloadTypeWrite, true, true},
 		{"local list", WorkloadTypeList, false, false},
+		{"distributed traced list", WorkloadTypeList, true, true},
+		{"local traced list", WorkloadTypeList, false, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			step := "mt-001-20261208.100000.000-x"
@@ -140,6 +168,9 @@ func TestAutoResultsTrackerRequiresTheEngineFinalStateForEveryRunButList(t *test
 			newRunTrackerFunc = func(string) autoResultsRunTracker { return tracker }
 			root := t.TempDir()
 			metadata := finalStateMetadata(tc.workload, tc.distributed, false, scenario.Params{})
+			if strings.HasSuffix(tc.name, "traced list") {
+				metadata.engineOverrides = []string{scenario.OpTracePersistPath + "=true"}
+			}
 			metadata.ResultsRoot = root
 			monitor := startAutoResultsMonitor(
 				context.Background(), "http://127.0.0.1:1", "mt", root, []string{step}, 42, false, nil, "9999",
@@ -154,26 +185,37 @@ func TestAutoResultsTrackerRequiresTheEngineFinalStateForEveryRunButList(t *test
 	}
 }
 
-// The wait no longer reads the engine overrides, and the metadata keeps its masked overrides.
-func TestAutoResultsFinalStateWaitIgnoresTheEngineOverrides(t *testing.T) {
+// A distributed LIST's wait reads the overrides as submitted, while the metadata keeps them masked.
+func TestAutoResultsFinalStateReadsUnmaskedOverrides(t *testing.T) {
 	hosts := []*hostparse.HostInfo{{Host: "entry.example"}, {Host: "worker.example"}}
 	trace := scenario.OpTracePersistPath + "=true"
 	for _, tc := range []struct {
 		name      string
 		overrides []string
+		want      bool
 	}{
-		{"token header before trace", []string{"storage.net.http.headers.x-amz-security-token=tok-531", trace}},
-		{"trace before secret", []string{trace, "storage.auth.secret=pw-531"}},
-		{"secret without trace", []string{"storage.auth.secret=pw-531"}},
+		{"token header before trace", []string{"storage.net.http.headers.x-amz-security-token=tok-531", trace}, true},
+		{"trace before secret", []string{trace, "storage.auth.secret=pw-531"}, true},
+		{"authorization header with trace", []string{"storage.net.http.headers.Authorization=Bearer abc-531", trace}, true},
+		{"secret without trace", []string{"storage.auth.secret=pw-531"}, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			meta := buildRunMetadata(runMetadataInput{
+				WorkloadType: scenario.WorkloadTypeList,
+				Params:       scenario.Params{EngineOverrides: tc.overrides},
+				HostInfos:    hosts,
+			})
+			if got := autoResultsRequiresTerminalState(false, meta); got != tc.want {
+				t.Fatalf("autoResultsRequiresTerminalState() = %v, want %v", got, tc.want)
+			}
+			// Any other workload waits whatever its overrides.
+			read := buildRunMetadata(runMetadataInput{
 				WorkloadType: scenario.WorkloadTypeRead,
 				Params:       scenario.Params{EngineOverrides: tc.overrides},
 				HostInfos:    hosts,
 			})
-			if !autoResultsRequiresTerminalState(false, meta) {
-				t.Fatal("autoResultsRequiresTerminalState() = false, want true")
+			if !autoResultsRequiresTerminalState(false, read) {
+				t.Fatal("autoResultsRequiresTerminalState(read) = false, want true")
 			}
 			masked := false
 			for _, o := range meta.ScenarioParams.EngineOverrides {
@@ -188,7 +230,7 @@ func TestAutoResultsFinalStateWaitIgnoresTheEngineOverrides(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			for _, secret := range []string{"tok-531", "pw-531"} {
+			for _, secret := range []string{"tok-531", "pw-531", "abc-531"} {
 				if strings.Contains(string(raw), secret) {
 					t.Fatalf("serialized metadata contains %q", secret)
 				}
@@ -284,7 +326,8 @@ func TestReplayRoutesWaitForTheEngineFinalState(t *testing.T) {
 			if path != tc.wantPath {
 				t.Fatalf("route = %q, want %q", path, tc.wantPath)
 			}
-			if !scenario.EngineFinalStateRequired(launched.WorkloadType) {
+			// Not distributed is the stricter case: the write params wait on every route.
+			if !scenario.EngineFinalStateRequired(false, launched.WorkloadType, launched.EngineOverrides) {
 				t.Fatalf("the orchestrator would not wait for replay params with workload %q", launched.WorkloadType)
 			}
 			if monitored == nil {

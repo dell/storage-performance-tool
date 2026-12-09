@@ -1448,9 +1448,9 @@ type MultiHostTestOrchestrator struct {
 	now                      func() time.Time
 	// sessionManaged is true when a RunSession owns completion (auto-results).
 	sessionManaged bool
-	// requireTerminal is true when the run ends only at the entry's COMPLETED, every workload but
-	// LIST: the entry writes or merges step files after the terminal metrics rows, and only the
-	// final state means they are written.
+	// requireTerminal is true when the run ends only at the entry's COMPLETED: every workload but
+	// LIST, and a distributed LIST that persists op traces. The entry writes or merges step files
+	// after the terminal metrics rows, and only the final state means they are written.
 	requireTerminal bool
 
 	compatOnce         sync.Once
@@ -2834,7 +2834,7 @@ func (m *MultiHostTestOrchestrator) StartTestWithLaunchHooks(
 			}
 
 			// 6) Start polling metrics
-			m.setCompletionRules(params, hooks)
+			m.setCompletionRules(params, hooks, false)
 			m.StartMetricsPolling(ctx)
 
 			// 7) Start entry-node log relay to surface Spt stdout in headless/TUI
@@ -3031,7 +3031,7 @@ func (m *MultiHostTestOrchestrator) StartTestWithContentAndLaunchHooks(
 		m.onOutput(fmt.Sprintf("Single-host test started with run ID: %s", runID))
 	}
 
-	m.setCompletionRules(params, hooks)
+	m.setCompletionRules(params, hooks, false)
 	m.StartMetricsPolling(ctx)
 	m.startEntryLogRelay(ctx)
 	return nil
@@ -3118,19 +3118,20 @@ func (m *MultiHostTestOrchestrator) startEntryAPIRun(
 		m.onOutput(fmt.Sprintf("%s started with run ID: %s", runLabel, runID))
 	}
 
-	m.setCompletionRules(params, hooks)
+	m.setCompletionRules(params, hooks, true)
 	m.StartMetricsPolling(ctx)
 	m.startEntryLogRelay(ctx)
 	return nil
 }
 
 // setCompletionRules records, before polling starts, who owns completion and whether the run
-// completes only at the entry's COMPLETED. Every launch branch waits for it except LIST's: the
-// entry writes or merges step files after the terminal metrics rows (see
-// scenario.EngineFinalStateRequired).
-func (m *MultiHostTestOrchestrator) setCompletionRules(params scenario.ScenarioParams, hooks LaunchHooks) {
+// completes only at the entry's COMPLETED. Every workload but LIST waits for it: the entry writes
+// or merges step files after the terminal metrics rows (see scenario.EngineFinalStateRequired).
+// A LIST waits only on a distributed launch that persists op traces; the primary-only LIST branch
+// and a single ready host are not distributed.
+func (m *MultiHostTestOrchestrator) setCompletionRules(params scenario.ScenarioParams, hooks LaunchHooks, distributed bool) {
 	m.sessionManaged = hooks.SessionManaged()
-	m.requireTerminal = scenario.EngineFinalStateRequired(params.WorkloadType)
+	m.requireTerminal = scenario.EngineFinalStateRequired(distributed, params.WorkloadType, params.EngineOverrides)
 }
 
 func (m *MultiHostTestOrchestrator) startEntryLogRelay(ctx context.Context) {

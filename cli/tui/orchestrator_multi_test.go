@@ -2426,7 +2426,7 @@ func TestMultiHostTestOrchestrator_CompletionCh_ClosesOnTerminalStatus(t *testin
 		WorkloadType: scenario.WorkloadTypeList, Threads: 1, Bucket: "demo", Endpoint: "http://minio:9000",
 		SaveItems: true, EngineOverrides: []string{scenario.OpTracePersistPath + "=true"},
 	}
-	// LIST keeps its stable-totals completion, so its launch resets an earlier run's final-state wait.
+	// A LIST runs on the primary alone, so its launch resets an earlier run's final-state wait.
 	wrapper.requireTerminal = true
 	if err := wrapper.StartTest(ctx, "test-image", params); err != nil {
 		t.Fatalf("StartTest returned error: %v", err)

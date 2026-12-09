@@ -59,6 +59,7 @@ func replayParams() scenario.ScenarioParams {
 }
 
 func TestSetCompletionRulesRequiresTerminalForEveryWorkloadButList(t *testing.T) {
+	traced := []string{scenario.OpTracePersistPath + "=true"}
 	for _, tc := range []struct {
 		name   string
 		params scenario.ScenarioParams
@@ -74,10 +75,34 @@ func TestSetCompletionRulesRequiresTerminalForEveryWorkloadButList(t *testing.T)
 		{"list", scenario.ScenarioParams{WorkloadType: workload.List}, false},
 		{"LIST", scenario.ScenarioParams{WorkloadType: "LIST"}, false},
 	} {
+		for _, distributed := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s distributed=%v", tc.name, distributed), func(t *testing.T) {
+				_, wrapper, _ := newUnavailableMultiHostOrchestrator(t, closedServerURL(), newSteppingClock(time.Second), "worker")
+				wrapper.requireTerminal = !tc.want
+				wrapper.setCompletionRules(tc.params, NewLaunchHooks(nil), distributed)
+				if wrapper.requireTerminal != tc.want {
+					t.Fatalf("requireTerminal = %v, want %v", wrapper.requireTerminal, tc.want)
+				}
+			})
+		}
+	}
+
+	// A LIST waits only on a distributed launch that persists op traces (#531).
+	for _, tc := range []struct {
+		name        string
+		overrides   []string
+		distributed bool
+		want        bool
+	}{
+		{"distributed traced list", traced, true, true},
+		{"traced list on the primary alone or one host", traced, false, false},
+		{"distributed untraced list", []string{scenario.OpTracePersistPath + "=false"}, true, false},
+	} {
 		t.Run(tc.name, func(t *testing.T) {
 			_, wrapper, _ := newUnavailableMultiHostOrchestrator(t, closedServerURL(), newSteppingClock(time.Second), "worker")
 			wrapper.requireTerminal = !tc.want
-			wrapper.setCompletionRules(tc.params, NewLaunchHooks(nil))
+			params := scenario.ScenarioParams{WorkloadType: workload.List, EngineOverrides: tc.overrides}
+			wrapper.setCompletionRules(params, NewLaunchHooks(nil), tc.distributed)
 			if wrapper.requireTerminal != tc.want {
 				t.Fatalf("requireTerminal = %v, want %v", wrapper.requireTerminal, tc.want)
 			}
@@ -174,11 +199,16 @@ func TestEntryAPIRunRequiresTheFinalStateForEveryWorkloadButList(t *testing.T) {
 	for _, tc := range []struct {
 		name   string
 		params scenario.ScenarioParams
+		want   bool
 	}{
-		{"write without save-items", scenario.ScenarioParams{WorkloadType: workload.Write}},
-		{"write with save-items", scenario.ScenarioParams{WorkloadType: workload.Write, SaveItems: true}},
-		{"replay", replayParams()},
-		{"delete", scenario.ScenarioParams{WorkloadType: workload.Delete}},
+		{"write without save-items", scenario.ScenarioParams{WorkloadType: workload.Write}, true},
+		{"write with save-items", scenario.ScenarioParams{WorkloadType: workload.Write, SaveItems: true}, true},
+		{"replay", replayParams(), true},
+		{"delete", scenario.ScenarioParams{WorkloadType: workload.Delete}, true},
+		// The entry API launch is distributed: a LIST that persists op traces waits (#531).
+		{"list with op traces", scenario.ScenarioParams{WorkloadType: workload.List,
+			EngineOverrides: []string{scenario.OpTracePersistPath + "=true"}}, true},
+		{"list without op traces", scenario.ScenarioParams{WorkloadType: workload.List}, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -198,6 +228,7 @@ func TestEntryAPIRunRequiresTheFinalStateForEveryWorkloadButList(t *testing.T) {
 			defer server.Close()
 			_, wrapper, _ := newUnavailableMultiHostOrchestrator(t, server.URL, newSteppingClock(time.Millisecond), "worker")
 			wrapper.waitForAPIs = func(context.Context, time.Duration) error { return nil }
+			wrapper.requireTerminal = !tc.want
 			ctx, cancel := context.WithCancel(context.Background())
 			defer cancel()
 			err := wrapper.startEntryAPIRun(ctx, "repo/spt:test", tc.params,
@@ -206,8 +237,8 @@ func TestEntryAPIRunRequiresTheFinalStateForEveryWorkloadButList(t *testing.T) {
 				t.Fatalf("startEntryAPIRun() error = %v", err)
 			}
 			defer wrapper.StopMetricsPolling()
-			if !wrapper.requireTerminal {
-				t.Fatalf("a distributed %s does not wait for the entry's COMPLETED", tc.name)
+			if wrapper.requireTerminal != tc.want {
+				t.Fatalf("a distributed %s: requireTerminal = %v, want %v", tc.name, wrapper.requireTerminal, tc.want)
 			}
 		})
 	}
@@ -223,7 +254,7 @@ func TestMultiHostMetricsPollingReplayParamsCompleteAtTheEntrysCompleted(t *test
 	// Only the entry answers; the worker's poll fails, so the rows come from the entry alone.
 	wrapper.multiHost.hosts = wrapper.multiHost.hosts[:1]
 	wrapper.expectedStepIDs = []string{"s-create"}
-	wrapper.setCompletionRules(replayParams(), NewLaunchHooks(nil))
+	wrapper.setCompletionRules(replayParams(), NewLaunchHooks(nil), true)
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	wrapper.StartMetricsPolling(ctx)
@@ -280,7 +311,7 @@ func startDeletePolling(t *testing.T, serverURL string) *MultiHostTestOrchestrat
 	t.Helper()
 	_, wrapper, _ := newUnavailableMultiHostOrchestrator(t, serverURL, newSteppingClock(time.Millisecond))
 	wrapper.expectedStepIDs = []string{policyTestStep}
-	wrapper.setCompletionRules(scenario.ScenarioParams{WorkloadType: workload.Delete}, NewLaunchHooks(nil))
+	wrapper.setCompletionRules(scenario.ScenarioParams{WorkloadType: workload.Delete}, NewLaunchHooks(nil), true)
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	t.Cleanup(cancel)
 	wrapper.StartMetricsPolling(ctx)
@@ -366,7 +397,7 @@ func TestMultiHostWaitingRunGivesUpOnAStatusOutageDespiteEntryMetrics(t *testing
 	defer server.Close()
 
 	_, wrapper, recorder := newUnavailableMultiHostOrchestrator(t, server.URL, newSteppingClock(30*time.Second))
-	wrapper.setCompletionRules(scenario.ScenarioParams{WorkloadType: workload.Write}, NewLaunchHooks(nil))
+	wrapper.setCompletionRules(scenario.ScenarioParams{WorkloadType: workload.Write}, NewLaunchHooks(nil), true)
 	if !wrapper.requireTerminal || wrapper.sessionManaged {
 		t.Fatalf("requireTerminal=%t sessionManaged=%t, want a waiting run without a RunSession",
 			wrapper.requireTerminal, wrapper.sessionManaged)
