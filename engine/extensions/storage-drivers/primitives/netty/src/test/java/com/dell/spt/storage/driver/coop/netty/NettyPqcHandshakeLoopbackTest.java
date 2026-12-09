@@ -311,6 +311,8 @@ class NettyPqcHandshakeLoopbackTest {
 				}
 			}
 			capture.awaitMessageContaining(stepId + ": TLS handshake failed", 5000);
+			// every line the drivers logged, a duplicate ERROR included, has reached the capture
+			capture.drain();
 			final var errors = new ArrayList<String>();
 			for (final var message : capture.messages()) {
 				if (message.startsWith(stepId + ": TLS handshake failed")) {

@@ -15,23 +15,17 @@ import com.dell.spt.base.config.ConfigFormat;
 import com.dell.spt.base.config.ConfigUtil;
 import com.dell.spt.base.env.Extension;
 import com.dell.spt.base.load.step.linear.LinearLoadStepExtension;
+import com.dell.spt.base.logging.FencedLogCapture;
 import com.dell.spt.base.logging.Loggers;
 import com.dell.spt.base.metrics.MetricsManager;
 import com.github.akurilov.confuse.Config;
 import com.github.akurilov.confuse.SchemaProvider;
 import java.nio.charset.StandardCharsets;
-import java.util.ArrayList;
-import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
 import javax.script.ScriptEngine;
-import org.apache.logging.log4j.core.LogEvent;
-import org.apache.logging.log4j.core.Logger;
-import org.apache.logging.log4j.core.LoggerContext;
-import org.apache.logging.log4j.core.appender.AbstractAppender;
-import org.apache.logging.log4j.core.config.Property;
 import org.junit.jupiter.api.Test;
 
 /**
@@ -59,18 +53,9 @@ class StandaloneDeletePrototypeCloseTest {
 			bindings.put(call.getArgument(0), call.getArgument(1));
 			return null;
 		}).when(engine).put(anyString(), any());
-		final List<String> messages = Collections.synchronizedList(new ArrayList<>());
-		final AbstractAppender appender = new AbstractAppender(
-						"deletePrototypeCapture", null, null, true, Property.EMPTY_ARRAY) {
-			@Override
-			public void append(final LogEvent event) {
-				messages.add(event.getMessage().getFormattedMessage());
-			}
-		};
-		appender.start();
-		final Logger logger = LoggerContext.getContext(false).getLogger(Loggers.MSG.getName());
-		logger.addAppender(appender);
+		final var capture = FencedLogCapture.attach("deletePrototypeCapture", Loggers.MSG);
 		final Map<String, Throwable> closeFailures = new LinkedHashMap<>();
+		final List<String> messages;
 		try {
 			final List<Extension> extensions = List.of(new LinearLoadStepExtension<>());
 			ScenarioUtil.registerStepTypes(engine, extensions, config, metrics);
@@ -84,15 +69,15 @@ class StandaloneDeletePrototypeCloseTest {
 				}
 				assertTrue(prototype.isClosed(), binding.getKey() + " did not close");
 			}
+			// the loggers deliver through their own thread: wait until every line logged above has arrived
+			capture.drain();
+			messages = capture.messages();
 		} finally {
-			logger.removeAppender(appender);
-			appender.stop();
+			capture.detach();
 		}
 
 		assertEquals(Map.of(), closeFailures);
-		synchronized (messages) {
-			assertEquals(List.of(), messages.stream().filter(message -> message.contains("Standalone DELETE")).toList());
-		}
+		assertEquals(List.of(), messages.stream().filter(message -> message.contains("Standalone DELETE")).toList());
 		verify(metrics, never()).updateTerminalDeleteFailureOutcome(anyString(), anyString());
 	}
 }

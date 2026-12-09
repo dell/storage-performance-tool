@@ -19,7 +19,6 @@ import com.dell.spt.base.data.DataInput;
 import com.dell.spt.base.env.Extension;
 import com.dell.spt.base.item.Item;
 import com.dell.spt.base.item.op.Operation;
-import com.dell.spt.base.logging.LogUtil;
 import com.dell.spt.base.logging.Loggers;
 import com.dell.spt.base.storage.driver.StorageDriverBase;
 import com.dell.spt.storage.driver.coop.netty.mock.NettyStorageDriverMock;
@@ -40,11 +39,14 @@ import java.util.Collections;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.stream.Collectors;
 import org.apache.logging.log4j.Level;
-import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.core.LogEvent;
+import org.apache.logging.log4j.core.Logger;
 import org.apache.logging.log4j.core.appender.AbstractAppender;
 import org.apache.logging.log4j.core.config.Property;
 import org.junit.jupiter.api.Test;
@@ -147,8 +149,10 @@ class NettyStorageDriverPqcConfigTest {
 					assertNotNull(sslContext(driver));
 				}
 			});
-			assertFalse(
-							capture.awaitMessageContaining(JSSE_PROVIDER_WARNING_FRAGMENT, 250),
+			capture.drain();
+			assertEquals(
+							0,
+							capture.countMessagesContaining(JSSE_PROVIDER_WARNING_FRAGMENT),
 							"off mode should not attempt PQC provider resolution");
 		} finally {
 			detachCapture(capture);
@@ -183,6 +187,7 @@ class NettyStorageDriverPqcConfigTest {
 							capture.awaitMessageContaining(
 											"negotiated TLS protocol=TLSv1.3, cipher=TLS_AES_128_GCM_SHA256", 1000),
 							"negotiated protocol/cipher should be emitted to SPT logs");
+			capture.drain();
 			assertEquals(
 							1,
 							capture.countMessagesContaining("negotiated TLS protocol=TLSv1.3, cipher=TLS_AES_128_GCM_SHA256"),
@@ -208,6 +213,7 @@ class NettyStorageDriverPqcConfigTest {
 			assertTrue(
 							capture.awaitMessageContaining(NAMED_GROUPS_WARNING_FRAGMENT, 1000),
 							"prefer mode should warn when named groups cannot be applied");
+			capture.drain();
 			assertEquals(
 							1,
 							capture.countMessagesContaining(NAMED_GROUPS_WARNING_FRAGMENT),
@@ -406,12 +412,12 @@ class NettyStorageDriverPqcConfigTest {
 			refused.val("net-ssl-ciphers", List.of());
 			final var failure = assertThrows(IllegalConfigurationException.class, () -> newDriver(stepId, refused));
 			assertTrue(failure.getMessage().contains("cannot write a ClientHello"), failure.getMessage());
-			LogUtil.flushAll();
+			capture.drain();
 			assertEquals(0, capture.countMessagesContaining(stepId + ": SSL/TLS stack: "), "a refused start logs no stack");
 			try (final var driver = newDriver(stepId, storageConfig("off", null))) {
 				assertNotNull(driver);
 			}
-			LogUtil.flushAll();
+			capture.drain();
 			assertEquals(1, capture.countMessagesContaining(stepId + ": SSL/TLS stack: SunJSSE"), "the next start logs it");
 		} finally {
 			detachCapture(capture);
@@ -518,7 +524,7 @@ class NettyStorageDriverPqcConfigTest {
 					}
 				}
 			}
-			LogUtil.flushAll();
+			capture.drain();
 			for (final var stepId : steps) {
 				assertEquals(1, capture.countMessagesContaining(stepId + ": SSL/TLS stack: "), stepId);
 			}
@@ -719,49 +725,124 @@ class NettyStorageDriverPqcConfigTest {
 	}
 
 	static CapturingAppender attachCapture() {
-		final var msgLogger = (org.apache.logging.log4j.core.Logger) LogManager.getLogger(Loggers.MSG.getName());
-		final var errLogger = (org.apache.logging.log4j.core.Logger) LogManager.getLogger(Loggers.ERR.getName());
+		final var msgLogger = (Logger) Loggers.MSG;
+		final var errLogger = (Logger) Loggers.ERR;
+		final var previousMsgLevel = msgLogger.getLevel();
+		final var previousErrLevel = errLogger.getLevel();
+		final var msgLevelChanged = previousMsgLevel == null
+						|| (previousMsgLevel.isMoreSpecificThan(Level.INFO) && !Level.INFO.equals(previousMsgLevel));
+		final var errLevelChanged = previousErrLevel == null
+						|| (previousErrLevel.isMoreSpecificThan(Level.WARN) && !Level.WARN.equals(previousErrLevel));
 		// detachCapture puts these back, so that later tests in this JVM see the levels this one found
-		final var appender = new CapturingAppender(msgLogger.getLevel(), errLogger.getLevel());
+		final var appender = new CapturingAppender(
+						msgLogger, errLogger, previousMsgLevel, msgLevelChanged, previousErrLevel, errLevelChanged);
 		appender.start();
 		msgLogger.addAppender(appender);
 		errLogger.addAppender(appender);
-		msgLogger.setLevel(Level.INFO);
-		errLogger.setLevel(Level.WARN);
+		if (msgLevelChanged) {
+			msgLogger.setLevel(Level.INFO);
+		}
+		if (errLevelChanged) {
+			errLogger.setLevel(Level.WARN);
+		}
+		try {
+			appender.drain();
+			appender.messages.clear();
+		} catch (final Throwable t) {
+			try {
+				detachCapture(appender);
+			} catch (final InterruptedException e) {
+				Thread.currentThread().interrupt();
+			}
+			throw t;
+		}
 		return appender;
 	}
 
 	static void detachCapture(final CapturingAppender appender) throws InterruptedException {
 		try {
-			LogUtil.flushAll();
-			Thread.sleep(25);
+			appender.drain(2_000, false);
 		} finally {
-			// Even when the wait is interrupted or the flush fails, so that the appender and levels never stay
-			final var msgLogger = (org.apache.logging.log4j.core.Logger) LogManager.getLogger(Loggers.MSG.getName());
-			final var errLogger = (org.apache.logging.log4j.core.Logger) LogManager.getLogger(Loggers.ERR.getName());
-			msgLogger.removeAppender(appender);
-			errLogger.removeAppender(appender);
-			msgLogger.setLevel(appender.previousMsgLevel);
-			errLogger.setLevel(appender.previousErrLevel);
+			// Even when the wait is interrupted or the drain fails, so that the appender and levels never stay
+			appender.msgLogger.removeAppender(appender);
+			appender.errLogger.removeAppender(appender);
+			if (appender.msgLevelChanged) {
+				appender.msgLogger.setLevel(appender.previousMsgLevel);
+			}
+			if (appender.errLevelChanged) {
+				appender.errLogger.setLevel(appender.previousErrLevel);
+			}
 			appender.stop();
 		}
 	}
 
 	static final class CapturingAppender extends AbstractAppender {
 
-		private final List<String> messages = Collections.synchronizedList(new ArrayList<>());
-		private final Level previousMsgLevel;
-		private final Level previousErrLevel;
+		private static final AtomicLong SEQ = new AtomicLong();
 
-		private CapturingAppender(final Level previousMsgLevel, final Level previousErrLevel) {
-			super("netty-pqc-capture", null, null, true, Property.EMPTY_ARRAY);
+		private final Logger msgLogger;
+		private final Logger errLogger;
+		private final List<String> messages = Collections.synchronizedList(new ArrayList<>());
+		private final ConcurrentHashMap<String, CountDownLatch> fences = new ConcurrentHashMap<>();
+		private final Level previousMsgLevel;
+		private final boolean msgLevelChanged;
+		private final Level previousErrLevel;
+		private final boolean errLevelChanged;
+
+		private CapturingAppender(
+						final Logger msgLogger,
+						final Logger errLogger,
+						final Level previousMsgLevel,
+						final boolean msgLevelChanged,
+						final Level previousErrLevel,
+						final boolean errLevelChanged) {
+			super("netty-pqc-capture-" + SEQ.incrementAndGet(), null, null, true, Property.EMPTY_ARRAY);
+			this.msgLogger = msgLogger;
+			this.errLogger = errLogger;
 			this.previousMsgLevel = previousMsgLevel;
+			this.msgLevelChanged = msgLevelChanged;
 			this.previousErrLevel = previousErrLevel;
+			this.errLevelChanged = errLevelChanged;
 		}
 
 		@Override
 		public void append(final LogEvent event) {
-			messages.add(event.getMessage().getFormattedMessage());
+			final var message = event.getMessage().getFormattedMessage();
+			final var latch = fences.remove(message);
+			if (latch != null) {
+				latch.countDown();
+				return;
+			}
+			messages.add(message);
+		}
+
+		void drain() {
+			drain(10_000, true);
+		}
+
+		private void drain(final long timeoutMillis, final boolean failOnTimeout) {
+			drainLogger(msgLogger, timeoutMillis, failOnTimeout);
+			drainLogger(errLogger, timeoutMillis, failOnTimeout);
+		}
+
+		private void drainLogger(final Logger target, final long timeoutMillis, final boolean failOnTimeout) {
+			final var token = "netty-pqc-fence-" + SEQ.incrementAndGet();
+			final var latch = new CountDownLatch(1);
+			fences.put(token, latch);
+			target.warn(token);
+			try {
+				final boolean arrived = latch.await(timeoutMillis, TimeUnit.MILLISECONDS);
+				if (!arrived && failOnTimeout) {
+					throw new AssertionError("Async log fence was not delivered within " + timeoutMillis + " ms");
+				}
+			} catch (final InterruptedException e) {
+				Thread.currentThread().interrupt();
+				if (failOnTimeout) {
+					throw new AssertionError("Interrupted while draining async logger", e);
+				}
+			} finally {
+				fences.remove(token);
+			}
 		}
 
 		boolean awaitMessageContaining(final String fragment, final long timeoutMs) throws InterruptedException {
