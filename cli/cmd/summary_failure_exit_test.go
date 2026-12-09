@@ -343,10 +343,13 @@ func TestARunWhoseSummaryCannotBeProducedExits1(t *testing.T) {
 		name       string
 		totals     string // "" serves no metrics.total.csv
 		config     string
-		unwritable bool // the results folder is made read-only once the files are fetched
+		unwritable bool   // the results folder is made read-only once the files are fetched
+		traceFile  string // --trace-file
 		wantMsg    string
 	}{
 		{name: "healthy", totals: summaryFailureMetricsHeader + summaryFailureMetricsRow, config: "output: {}\n"},
+		{name: "healthy with the trace to /dev/null", totals: summaryFailureMetricsHeader + summaryFailureMetricsRow,
+			config: "output: {}\n", traceFile: os.DevNull},
 		{name: "summary totals off", config: persistOff},
 		{name: "header-only totals", totals: summaryFailureMetricsHeader, config: "output: {}\n",
 			wantMsg: summaryFailureMsg + "load results: step " + step + ": metrics totals contains no data rows"},
@@ -395,7 +398,7 @@ func TestARunWhoseSummaryCannotBeProducedExits1(t *testing.T) {
 			monitor := startAutoResultsMonitor(
 				context.Background(), "http://127.0.0.1:1", "w", root, []string{step}, 42, false, nil, "9999",
 				false, 0, "", &runMetadata{ResultsRoot: root, WorkloadType: WorkloadTypeWrite},
-				io.Discard, io.Discard, "", nil)
+				io.Discard, io.Discard, tc.traceFile, nil)
 			monitor.Arm()
 			var outcome autoResultsOutcome
 			select {
