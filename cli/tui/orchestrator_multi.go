@@ -1761,6 +1761,9 @@ func (m *MultiHostTestOrchestrator) metricsPollingLoop(ctx context.Context) {
 					capturing = true
 					captureReads = 1
 					update = m.collectAllMetrics(ctx, true)
+					if ctx.Err() != nil {
+						return
+					}
 					if update != nil && m.onMetrics != nil {
 						m.onMetrics(update)
 					}

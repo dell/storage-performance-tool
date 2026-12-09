@@ -153,9 +153,9 @@ func writeAtomic(path string, data []byte, perm os.FileMode) error {
 // summaryRunEnd is how the run ended, for summary warnings that only fit a run the engine
 // ended on its own. It judges the run as resolveOrdinaryRunError does: the tracker of a LIST that
 // does not wait for the engine's final state returns once its step files are stable, so a finished
-// run can still read RUNNING or no state (a --cleanup or --items-file run in its last pause), and
-// only a stop or failure it saw, a tracker error, or a run this CLI ended keeps a run from counting
-// as completed. Every other run's tracker returns at the engine's final state.
+// run can still read RUNNING or no state, and only a stop or failure it saw, a tracker error, or a
+// run this CLI ended keeps a run from counting as completed. Every other run's tracker returns at
+// the engine's final state.
 func summaryRunEnd(outcome *autoResultsOutcome) summary.RunEnd {
 	switch {
 	case outcome == nil:
