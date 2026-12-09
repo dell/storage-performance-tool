@@ -10,6 +10,7 @@ import com.dell.spt.base.concurrent.JvmExitTestSupport;
 import com.dell.spt.base.load.lifecycle.OperationLifecycleArtifact;
 import com.dell.spt.base.load.lifecycle.OperationLifecycleCounters;
 import com.dell.spt.base.load.step.file.FileManager;
+import com.dell.spt.base.logging.FullLogQueue;
 import com.dell.spt.base.logging.LogDrainBounds;
 import java.io.IOException;
 import java.nio.file.Files;
@@ -17,6 +18,9 @@ import java.nio.file.Path;
 import java.util.List;
 import java.util.UUID;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.LongPredicate;
 import org.junit.jupiter.api.AfterEach;
@@ -88,6 +92,33 @@ class CsvLoggerArtifactLogDrainTest {
 		aggregator(dir, true, new AtomicBoolean(), recordingDrain(dir, true)).close();
 
 		assertEquals(List.of(), drains);
+	}
+
+	/**
+	 * A stuck log writer behind a full queue does not hold the collection: what the waits found is not
+	 * logged while the queue has no room.
+	 */
+	@Test
+	void aFullQueueBehindAStuckConsumerDoesNotHoldTheCollection() throws Exception {
+		final Path first = Files.createDirectory(tempDir.resolve("full-first"));
+		final Path second = Files.createDirectory(tempDir.resolve("full-second"));
+		final var timedOut = new AtomicBoolean();
+		final ExecutorService closer = Executors.newSingleThreadExecutor();
+		try (var full = new FullLogQueue()) {
+			final long start = System.nanoTime();
+			closer.submit(() -> {
+				aggregator(first, true, timedOut, recordingDrain(first, false)).close();
+				aggregator(second, true, timedOut, recordingDrain(second, false)).close();
+				return null;
+			}).get(5, TimeUnit.SECONDS);
+			final long elapsedMillis = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start);
+
+			assertTrue(elapsedMillis < 2_000, "the collection was not held: " + elapsedMillis + " ms");
+			assertEquals(0, full.freeSlots(), "the queue stayed full");
+			assertTrue(Files.exists(CsvLoggerArtifactAggregator.nodeSourcePath(second.resolve(ARTIFACT), 0)));
+		} finally {
+			closer.shutdownNow();
+		}
 	}
 
 	/** Records each wait's bound, and whether the entry's file was still uncollected when it began. */

@@ -102,6 +102,22 @@ class StatusAwareRunLogDrainTest {
 		assertEquals(ApiStatus.State.FAILED, status.state());
 	}
 
+	/** A wait that fails does not keep a terminal failure from being reported. */
+	@Test
+	void aTerminalFailureIsReportedEvenWhenItsWaitFails() {
+		status.setRunning("step", RUN_ID);
+		final Run delegate = mock(Run.class);
+		doThrow(new IntegrityTerminalException(IntegrityTerminalException.Category.PUBLICATION, "step", "rename failed", null))
+						.when(delegate).run();
+		final var run = new RunServlet.StatusAwareRun(delegate, status, maxWaitMillis -> {
+			throw new IllegalStateException("the wait failed");
+		});
+
+		assertThrows(RuntimeException.class, run::run);
+
+		assertEquals(ApiStatus.State.FAILED, status.state());
+	}
+
 	@Test
 	void aStoppedRunWaitsForTheShorterBoundOnItsInterruptedThread() throws Exception {
 		status.setRunning("step", RUN_ID);

@@ -1,7 +1,9 @@
 package com.dell.spt.base.load.step.client;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTimeoutPreemptively;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.Mockito.atLeastOnce;
@@ -14,6 +16,7 @@ import static org.mockito.Mockito.withSettings;
 
 import com.dell.spt.base.load.step.file.FileManager;
 import com.dell.spt.base.load.step.service.file.FileManagerService;
+import com.dell.spt.base.logging.FullLogQueue;
 import com.dell.spt.base.logging.LogDrainBounds;
 import com.dell.spt.base.logging.Loggers;
 import java.io.IOException;
@@ -23,11 +26,14 @@ import java.rmi.RemoteException;
 import java.rmi.server.RemoteObject;
 import java.rmi.server.RemoteObjectInvocationHandler;
 import java.rmi.server.UnicastRemoteObject;
+import java.time.Duration;
 import java.util.List;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -129,6 +135,36 @@ class WorkerLogDrainTest {
 		verify(frozen, times(1)).drainLogs(anyLong());
 		assertEquals(1, warnings.size(), warnings.toString());
 		assertTrue(warnings.getFirst().contains(": engine 1 had not reported its queued log events written"), warnings.toString());
+	}
+
+	/** A failure whose causes loop is walked a bounded depth, not forever. */
+	@Test
+	void aFailureWithALoopOfCausesIsNotAnOlderWorker() {
+		final var first = new IOException("first");
+		final var second = new IOException("second", first);
+		first.initCause(second);
+
+		assertTimeoutPreemptively(Duration.ofSeconds(2), () -> assertFalse(LoadStepClientBase.lacksLogDrain(first)));
+	}
+
+	/** A stuck log writer behind a full queue does not hold the close past the budget: the warning is not logged. */
+	@Test
+	void aFullQueueBehindAStuckConsumerDoesNotHoldTheCloseAfterTheBudget() throws Exception {
+		final FileManagerService stuck = mock(FileManagerService.class);
+		when(stuck.drainLogs(anyLong())).thenReturn(false);
+		final ExecutorService closer = Executors.newSingleThreadExecutor();
+		try (var full = new FullLogQueue()) {
+			final long start = System.nanoTime();
+			closer.submit(() -> LoadStepClientBase.drainWorkerLogs(
+							"worker-log-drain-" + UUID.randomUUID(), List.of(mock(FileManager.class), stuck), index -> false,
+							ConcurrentHashMap.newKeySet(), 300)).get(5, TimeUnit.SECONDS);
+			final long elapsedMillis = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start);
+
+			assertTrue(elapsedMillis < 2_000, "the close was held: " + elapsedMillis + " ms");
+			assertEquals(0, full.freeSlots(), "the queue stayed full");
+		} finally {
+			closer.shutdownNow();
+		}
 	}
 
 	/** A worker that answers at once without waiting is called at most once per pause. */
