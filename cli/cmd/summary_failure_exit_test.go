@@ -11,6 +11,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"syscall"
 	"testing"
@@ -33,6 +34,11 @@ var summaryLoadErr = fmt.Errorf("load results: %w", errors.Join(
 	errors.New("step w-002: range header: EOF")))
 
 const summaryLoadLine = "load results: step w-001: metrics totals empty; step w-002: range header: EOF"
+
+// summaryBudgetErr is a summary that ran out of its time budget, wrapped as the DELETE evidence
+// validator and generateRunSummary wrap it.
+var summaryBudgetErr = fmt.Errorf("load results: %w", fmt.Errorf("step d-001-delete: %w",
+	fmt.Errorf("DELETE artifact validation canceled: %w", context.DeadlineExceeded)))
 
 // summaryFailureCase is one end of a run with a summary error. wantMsg is a substring of the
 // exit-1 message, empty for exit 0; wantNotMsg must not appear in it.
@@ -97,6 +103,8 @@ func commonSummaryFailureCases() []summaryFailureCase {
 			outcome: autoResultsOutcome{Tracker: completedTracker(), SummaryRead: true, StepsWithResults: 2,
 				SummaryErr: errors.New("write report: create temp file: permission denied")},
 			wantMsg: summaryFailureMsg + "write report: create temp file: permission denied"},
+		{name: "a summary out of its time budget",
+			outcome: autoResultsOutcome{Tracker: completedTracker(), SummaryErr: summaryBudgetErr}},
 		{name: "summary error after a confirmed auto-terminate",
 			outcome: withAutoTerminate(autoResultsOutcome{
 				Tracker:    &portcheck.RunResult{FinalState: constants.StateStopped},
@@ -249,6 +257,19 @@ func TestADeleteRunWhoseSummaryFailsExits1(t *testing.T) {
 			outcome: withAutoTerminate(autoResultsOutcome{Tracker: completedTracker(), SummaryErr: hashErr},
 				autoTerminateRunAlreadyEnded),
 			wantMsg: summaryFailureMsg + hashErr.Error()}, params},
+		// A DELETE has no deadline exemption: a stop accepted as the DELETE completed on its own
+		// leaves a complete DELETE, judged as one.
+		{summaryFailureCase{name: "summary error when the stop was accepted as the DELETE completed",
+			outcome: withAutoTerminate(autoResultsOutcome{Tracker: completedTracker(), SummaryErr: hashErr},
+				autoTerminateStopConfirmed),
+			wantMsg: summaryFailureMsg + hashErr.Error()}, params},
+		{summaryFailureCase{name: "a DELETE the deadline stopped keeps its STOPPED reason",
+			outcome: withAutoTerminate(autoResultsOutcome{
+				Tracker: &portcheck.RunResult{FinalState: constants.StateStopped}, SummaryErr: hashErr},
+				autoTerminateStopConfirmed),
+			wantMsg: "engine terminal state is STOPPED", wantNotMsg: summaryFailureMsg}, params},
+		{summaryFailureCase{name: "a DELETE whose summary ran out of its time budget",
+			outcome: autoResultsOutcome{Tracker: completedTracker(), SummaryErr: summaryBudgetErr}}, params},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			checkSummaryFailureExit(t, tc.summaryFailureCase,
@@ -260,14 +281,16 @@ func TestADeleteRunWhoseSummaryFailsExits1(t *testing.T) {
 // fakeTraceSink is a trace file whose Sync fails with syncErr.
 type fakeTraceSink struct {
 	syncErr error
+	syncs   int
 }
 
 func (f *fakeTraceSink) Write(p []byte) (int, error) { return len(p), nil }
 func (f *fakeTraceSink) Close() error                { return nil }
-func (f *fakeTraceSink) Sync() error                 { return f.syncErr }
+func (f *fakeTraceSink) Sync() error                 { f.syncs++; return f.syncErr }
 
-// A trace target that can't be synced, such as /dev/null or a pipe, keeps the summary it was
-// written; any other sync error is still the summary's error.
+// A trace target that isn't a regular file, such as os.DevNull or a pipe, is not synced, so it
+// keeps the summary it was written on every platform. A regular file is synced, and only a file
+// system without sync is excused; any other sync error is still the summary's error.
 func TestTheSummaryTraceIgnoresATargetThatCannotSync(t *testing.T) {
 	t.Run("/dev/null", func(t *testing.T) {
 		writer, err := newSummaryTraceWriter(io.Discard, os.DevNull)
@@ -295,7 +318,10 @@ func TestTheSummaryTraceIgnoresATargetThatCannotSync(t *testing.T) {
 			data, _ := io.ReadAll(reader)
 			drained <- string(data)
 		}()
-		writer := &summaryTraceWriter{output: io.Discard, trace: pipe}
+		writer := newSummaryTraceFileWriter(io.Discard, pipe)
+		if writer.regular {
+			t.Fatal("a pipe counts as a regular file")
+		}
 		if _, err := io.WriteString(writer, "Totals: duration 1s\n"); err != nil {
 			t.Fatal(err)
 		}
@@ -309,23 +335,83 @@ func TestTheSummaryTraceIgnoresATargetThatCannotSync(t *testing.T) {
 			t.Fatalf("pipe got %q", got)
 		}
 	})
+	t.Run("regular file", func(t *testing.T) {
+		writer, err := newSummaryTraceWriter(io.Discard, filepath.Join(t.TempDir(), "trace.log"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !writer.regular {
+			t.Fatal("a regular file is not synced")
+		}
+		if _, err := io.WriteString(writer, "Totals: duration 1s\n"); err != nil {
+			t.Fatal(err)
+		}
+		if err := writer.Close(); err != nil || writer.Err() != nil {
+			t.Fatalf("close = %v, trace error = %v", err, writer.Err())
+		}
+	})
+	t.Run("a target that isn't a regular file is not synced", func(t *testing.T) {
+		sink := &fakeTraceSink{syncErr: &fs.PathError{Op: "sync", Path: "/dev/tty", Err: syscall.EIO}}
+		writer := &summaryTraceWriter{output: io.Discard, trace: sink}
+		writer.Flush()
+		if err := writer.Err(); err != nil || sink.syncs != 0 {
+			t.Fatalf("trace error = %v after %d syncs, want no sync", err, sink.syncs)
+		}
+	})
 	for _, tc := range []struct {
 		name    string
 		syncErr error
 		want    bool
 	}{
-		{name: "EINVAL", syncErr: &fs.PathError{Op: "sync", Path: "/dev/null", Err: syscall.EINVAL}},
-		{name: "ENOTSUP", syncErr: &fs.PathError{Op: "sync", Path: "/mnt/trace.log", Err: syscall.ENOTSUP}},
-		{name: "EIO", syncErr: &fs.PathError{Op: "sync", Path: "/mnt/trace.log", Err: syscall.EIO}, want: true},
+		{name: "unsupported", syncErr: &fs.PathError{Op: "sync", Path: "trace.log", Err: errors.ErrUnsupported}},
+		{name: "ENOTSUP", syncErr: &fs.PathError{Op: "sync", Path: "trace.log", Err: syscall.ENOTSUP}},
+		{name: "EINVAL", syncErr: &fs.PathError{Op: "sync", Path: "trace.log", Err: syscall.EINVAL}, want: true},
+		{name: "EIO", syncErr: &fs.PathError{Op: "sync", Path: "trace.log", Err: syscall.EIO}, want: true},
 		{name: "closed", syncErr: os.ErrClosed, want: true},
 	} {
-		t.Run(tc.name, func(t *testing.T) {
-			writer := &summaryTraceWriter{output: io.Discard, trace: &fakeTraceSink{syncErr: tc.syncErr}}
+		t.Run("regular file sync "+tc.name, func(t *testing.T) {
+			sink := &fakeTraceSink{syncErr: tc.syncErr}
+			writer := &summaryTraceWriter{output: io.Discard, trace: sink, regular: true}
 			writer.Flush()
-			if got := writer.Err(); (got != nil) != tc.want || tc.want && !errors.Is(got, tc.syncErr) {
-				t.Fatalf("trace error = %v, want error %t", got, tc.want)
+			if got := writer.Err(); sink.syncs != 1 || (got != nil) != tc.want || tc.want && !errors.Is(got, tc.syncErr) {
+				t.Fatalf("trace error = %v after %d syncs, want error %t", got, sink.syncs, tc.want)
 			}
 		})
+	}
+}
+
+// A summary that runs out of its own time budget keeps the run's exit 0, on the ordinary and the
+// DELETE route, as before: only the CLI's budget was short. The budget is the monitor's own.
+func TestASummaryOutOfItsTimeBudgetKeepsExit0(t *testing.T) {
+	const step = "d-001-20261209.100000.000-delete"
+	installAutoResultsFakes(t, []string{step})
+	originalBudgets := autoResultsPhaseBudgets
+	t.Cleanup(func() { autoResultsPhaseBudgets = originalBudgets })
+	autoResultsPhaseBudgets.Summary = 200 * time.Millisecond
+	generateRunSummaryFunc = func(ctx context.Context, _ string, _ io.Writer, _ summary.RunEnd) (*summary.RunSummary, error) {
+		<-ctx.Done()
+		return nil, fmt.Errorf("load results: %w", fmt.Errorf("step %s: %w", step,
+			fmt.Errorf("DELETE artifact validation canceled: %w", ctx.Err())))
+	}
+	root := t.TempDir()
+	monitor := startAutoResultsMonitor(
+		context.Background(), "http://127.0.0.1:1", "d", root, []string{step}, 42, false, nil, "9999",
+		false, 0, "", &runMetadata{ResultsRoot: root, WorkloadType: WorkloadTypeWrite},
+		io.Discard, io.Discard, "", nil)
+	monitor.Arm()
+	var outcome autoResultsOutcome
+	select {
+	case outcome = <-monitor.done:
+	case <-time.After(10 * time.Second):
+		t.Fatal("monitor did not complete")
+	}
+	if !errors.Is(outcome.SummaryErr, context.DeadlineExceeded) {
+		t.Fatalf("summary err = %v, want the summary budget's deadline", outcome.SummaryErr)
+	}
+	for _, workload := range []string{WorkloadTypeWrite, scenario.WorkloadTypeDelete} {
+		if err := resolveRunCompletionError(nil, outcome, true, scenario.Params{WorkloadType: workload}); err != nil {
+			t.Errorf("%s: err = %v, want exit 0", workload, err)
+		}
 	}
 }
 
@@ -358,6 +444,9 @@ func TestARunWhoseSummaryCannotBeProducedExits1(t *testing.T) {
 			wantMsg: summaryFailureMsg + "write report: create temp file: "},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			if tc.unwritable && (runtime.GOOS == "windows" || os.Geteuid() == 0) {
+				t.Skip("a read-only folder stays writable on Windows and for root")
+			}
 			items := []map[string]any{{"logger": "Config", "size": len(tc.config)}}
 			if tc.totals != "" {
 				items = append(items, map[string]any{"logger": "metrics.FileTotal", "size": len(tc.totals)})
@@ -386,12 +475,17 @@ func TestARunWhoseSummaryCannotBeProducedExits1(t *testing.T) {
 				return &fetcherAdapter{fetcher}
 			}
 			root := t.TempDir()
+			// The summary runs on the monitor's goroutine, so a chmod failure is reported back
+			// through chmodErr, which the monitor's done channel publishes.
+			var chmodErr error
+			if tc.unwritable {
+				t.Cleanup(func() { _ = os.Chmod(root, 0o755) })
+			}
 			generateRunSummaryFunc = func(ctx context.Context, runDir string, out io.Writer, end summary.RunEnd) (*summary.RunSummary, error) {
 				if tc.unwritable {
-					if err := os.Chmod(runDir, 0o555); err != nil {
-						t.Fatal(err)
+					if chmodErr = os.Chmod(runDir, 0o555); chmodErr != nil {
+						return nil, chmodErr
 					}
-					t.Cleanup(func() { _ = os.Chmod(runDir, 0o755) })
 				}
 				return generateRunSummary(ctx, runDir, out, end)
 			}
@@ -405,6 +499,9 @@ func TestARunWhoseSummaryCannotBeProducedExits1(t *testing.T) {
 			case outcome = <-monitor.done:
 			case <-time.After(10 * time.Second):
 				t.Fatal("monitor did not complete")
+			}
+			if chmodErr != nil {
+				t.Fatalf("make the results folder read-only: %v", chmodErr)
 			}
 			err := resolveRunCompletionError(nil, outcome, true, scenario.Params{WorkloadType: WorkloadTypeWrite})
 			summaries, _ := filepath.Glob(filepath.Join(root, "spt_*_results_summary.txt"))

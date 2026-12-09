@@ -7,7 +7,6 @@ import (
 	"io"
 	"os"
 	"path/filepath"
-	"syscall"
 
 	"github.com/dell/storage-performance-tool/cli/internal/constants"
 	"github.com/dell/storage-performance-tool/cli/internal/logging"
@@ -21,20 +20,30 @@ type traceSink interface {
 }
 
 type summaryTraceWriter struct {
-	output   io.Writer
-	trace    traceSink
+	output io.Writer
+	trace  traceSink
+	// regular marks a trace that is a regular file. Only a regular file is synced: a device such as
+	// /dev/null or NUL, a tty or a pipe has nothing to flush, and each platform rejects its sync with
+	// a different error.
+	regular  bool
 	traceErr error
 }
 
 func newSummaryTraceWriter(output io.Writer, tracePath string) (*summaryTraceWriter, error) {
-	if output == nil {
-		output = io.Discard
-	}
 	trace, err := os.OpenFile(tracePath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600) // #nosec G304 -- validated local trace path
 	if err != nil {
 		return nil, err
 	}
-	return &summaryTraceWriter{output: output, trace: trace}, nil
+	return newSummaryTraceFileWriter(output, trace), nil
+}
+
+// newSummaryTraceFileWriter appends the summary written to output to an open trace file.
+func newSummaryTraceFileWriter(output io.Writer, trace *os.File) *summaryTraceWriter {
+	if output == nil {
+		output = io.Discard
+	}
+	info, err := trace.Stat()
+	return &summaryTraceWriter{output: output, trace: trace, regular: err == nil && info.Mode().IsRegular()}
 }
 
 func (w *summaryTraceWriter) Write(p []byte) (int, error) {
@@ -60,17 +69,18 @@ func (w *summaryTraceWriter) Flush() {
 	if flusher, ok := w.output.(interface{ Flush() }); ok {
 		flusher.Flush()
 	}
-	if w.traceErr == nil {
+	if w.traceErr == nil && w.regular {
 		if err := w.trace.Sync(); !syncUnsupported(err) {
 			w.traceErr = err
 		}
 	}
 }
 
-// syncUnsupported reports a Sync error of a trace target that can't be synced, such as /dev/null
-// or a pipe (EINVAL) or a file system without fsync (ENOTSUP). Its writes were not lost.
+// syncUnsupported reports the Sync error of a regular file on a file system that has no sync. Its
+// writes were not lost. errors.ErrUnsupported also matches syscall.ENOTSUP, EOPNOTSUPP and ENOSYS
+// on Unix, and ERROR_NOT_SUPPORTED on Windows (syscall.Errno.Is).
 func syncUnsupported(err error) bool {
-	return errors.Is(err, syscall.EINVAL) || errors.Is(err, syscall.ENOTSUP)
+	return errors.Is(err, errors.ErrUnsupported)
 }
 
 func (w *summaryTraceWriter) Close() error {

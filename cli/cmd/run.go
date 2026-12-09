@@ -1589,10 +1589,15 @@ func oneLineError(err error) string {
 // (stoppedAtDeadline), explains its own missing evidence, as lostEngineRunError allows. A run that
 // had already ended on its own at the deadline is judged normally. A run with --auto-results=false
 // makes no summary, and a run with output.metrics.summary.persist=false still makes one without
-// its totals, so neither has a summary failure. Each resolver calls it last, so a cause it already
-// names keeps its own message.
+// its totals, so neither has a summary failure. A summary that ran out of its own time budget
+// (autoResultsPhaseBudgets.Summary) doesn't fail the run either: the run and its evidence are whole,
+// and only the CLI's budget was too short for them, such as a very large DELETE's validation. The
+// summary context derives from context.WithoutCancel, so no run cancellation or Ctrl-C ends it, and
+// context.DeadlineExceeded can only be its own deadline. Each resolver calls it last, so a cause it
+// already names keeps its own message.
 func summaryFailureError(outcome autoResultsOutcome, stoppedAtDeadline bool) error {
-	if outcome.SummaryErr == nil || outcome.Interrupted || stoppedAtDeadline {
+	if outcome.SummaryErr == nil || outcome.Interrupted || stoppedAtDeadline ||
+		errors.Is(outcome.SummaryErr, context.DeadlineExceeded) {
 		return nil
 	}
 	return &ExitCodeError{
@@ -1622,8 +1627,8 @@ func resolveOrdinaryRunError(runErr error, outcome autoResultsOutcome) error {
 	}
 	// An auto-terminate stop that found the run already ended takes the normal rules. An
 	// unconfirmed stop has already exited 1 (autoTerminateStopError).
-	stoppedAtDeadline := outcome.AutoTerminated && outcome.AutoTerminateStop != autoTerminateRunAlreadyEnded
-	if lost := lostEngineRunError(outcome, stoppedAtDeadline); lost != nil {
+	autoTerminatedNotAlreadyEnded := outcome.AutoTerminated && outcome.AutoTerminateStop != autoTerminateRunAlreadyEnded
+	if lost := lostEngineRunError(outcome, autoTerminatedNotAlreadyEnded); lost != nil {
 		return lost
 	}
 	stopped := outcome.Tracker != nil && outcome.Tracker.FinalState == constants.StateStopped
@@ -1633,7 +1638,7 @@ func resolveOrdinaryRunError(runErr error, outcome autoResultsOutcome) error {
 		len(outcome.AllFailedPhases) > 0 {
 		return &ExitCodeError{Code: constants.ExitCodeWorkloadFailure, Msg: allFailedPhasesReason(outcome.AllFailedPhases)}
 	}
-	return summaryFailureError(outcome, stoppedAtDeadline)
+	return summaryFailureError(outcome, autoTerminatedNotAlreadyEnded)
 }
 
 // autoTerminateStopError returns the exit-1 error of a run whose
@@ -1876,10 +1881,11 @@ func resolveRunCompletionError(
 		}
 		if len(reasons) == 0 {
 			// A failed seeded cleanup doesn't decide the DELETE verdict, but its summary still must
-			// be produced. Any other run error keeps its own message.
+			// be produced. Any other run error keeps its own message. A DELETE has no deadline
+			// exemption: one the deadline stopped exits 1 on its STOPPED state above, and one whose
+			// stop was accepted as it completed on its own is judged as complete.
 			if runErr == nil || (cleanupOnlyFailure && runcontrol.IsOnlyOwnedEngineTerminalFailure(runErr)) {
-				stoppedAtDeadline := outcome.AutoTerminated && outcome.AutoTerminateStop != autoTerminateRunAlreadyEnded
-				return summaryFailureError(outcome, stoppedAtDeadline)
+				return summaryFailureError(outcome, false)
 			}
 			return runErr
 		}
