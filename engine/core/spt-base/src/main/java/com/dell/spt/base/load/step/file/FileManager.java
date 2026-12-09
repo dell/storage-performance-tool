@@ -65,15 +65,13 @@ public interface FileManager extends Remote {
 	 * for at most {@code maxWaitMillis}, and at most {@link
 	 * com.dell.spt.base.logging.LogDrainBounds#WORKER_CALL_MILLIS} however long the caller asks for, so
 	 * that the entry polls it again within its own budget. An engine older than this method answers it
-	 * with an {@link java.rmi.UnmarshalException} for an unrecognized method hash: a remote call is
-	 * sent to the engine whether or not this default exists, so the default answers only for an
-	 * implementation that queues nothing.
+	 * with an {@link java.rmi.UnmarshalException} for an unrecognized method hash. It is not a default
+	 * method: an interface with one is initialized with each implementation, and this interface's own
+	 * {@link #INSTANCE} initializes one, so two threads could deadlock initializing the two.
 	 *
-	 * @return whether the queue was seen empty; {@code true} by default
+	 * @return whether the queue was seen empty
 	 */
-	default boolean drainLogs(final long maxWaitMillis) throws IOException {
-		return true;
-	}
+	boolean drainLogs(final long maxWaitMillis) throws IOException;
 
 	static OpenOption[] readOpenOptions() {
 		return READ_OPTIONS.toArray(OpenOption[]::new);

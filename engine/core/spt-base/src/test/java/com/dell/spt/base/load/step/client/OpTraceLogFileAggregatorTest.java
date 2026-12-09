@@ -411,6 +411,11 @@ public class OpTraceLogFileAggregatorTest {
 			throw new UnsupportedOperationException();
 		}
 
+		@Override
+		public boolean drainLogs(final long maxWaitMillis) {
+			throw new UnsupportedOperationException();
+		}
+
 		int transferCount() {
 			return transferCount;
 		}
