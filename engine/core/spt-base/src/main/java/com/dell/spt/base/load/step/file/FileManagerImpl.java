@@ -4,6 +4,8 @@ import static com.dell.spt.base.Constants.KEY_STEP_ID;
 import static com.github.akurilov.commons.system.DirectMemUtil.REUSABLE_BUFF_SIZE_MAX;
 import static org.apache.logging.log4j.CloseableThreadContext.put;
 
+import com.dell.spt.base.logging.LogDrainBounds;
+import com.dell.spt.base.logging.LogUtil;
 import java.io.EOFException;
 import java.io.File;
 import java.io.IOException;
@@ -128,5 +130,10 @@ public class FileManagerImpl implements FileManager {
 		if (!new File(fileName).delete()) {
 			throw new FileSystemException(fileName, null, "Failed to delete");
 		}
+	}
+
+	@Override
+	public final boolean drainLogs(final long maxWaitMillis) {
+		return LogUtil.awaitQueuedEventsUninterruptibly(Math.min(maxWaitMillis, LogDrainBounds.WORKER_CALL_MILLIS));
 	}
 }

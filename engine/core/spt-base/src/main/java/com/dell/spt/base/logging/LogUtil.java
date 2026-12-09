@@ -113,6 +113,69 @@ public interface LogUtil {
 	}
 
 	/**
+	 * Waits for the asynchronous loggers to write every queued event, for at most {@code maxWaitMillis},
+	 * and gives up once they make no progress for {@link LogDrainBounds#STALL_MILLIS}. An interrupt,
+	 * pending or arriving, does not end the wait; the thread's interrupt flag is restored before it
+	 * returns. Nothing is flushed: a file appender writes through, and flushing a blocked console
+	 * stream could hang past the bound.
+	 *
+	 * @return whether the queue was seen empty; {@code true} at once for a synchronous logger context
+	 */
+	static boolean awaitQueuedEventsUninterruptibly(final long maxWaitMillis) {
+		return awaitQueuedEventsUninterruptibly(LogDrainBounds.STALL_MILLIS, maxWaitMillis);
+	}
+
+	/**
+	 * As {@link #awaitQueuedEventsUninterruptibly(long)}, giving up after {@code stallMillis} with no
+	 * progress. Progress is a new high of the queue's free capacity: a logger that keeps logging holds
+	 * the queue near empty without emptying it, and costs the stall window, not the whole bound.
+	 */
+	static boolean awaitQueuedEventsUninterruptibly(final long stallMillis, final long maxWaitMillis) {
+		if (!(Loggers.ERR instanceof org.apache.logging.log4j.core.Logger coreLogger)
+						|| !(coreLogger.getContext() instanceof AsyncLoggerContext asyncContext)) {
+			return true;
+		}
+		boolean interrupted = Thread.interrupted();
+		boolean written = false;
+		try {
+			final var ringBuffer = asyncContext.createRingBufferAdmin();
+			final long bufferSize = ringBuffer.getBufferSize();
+			final long start = System.nanoTime();
+			final long deadline = start + TimeUnit.MILLISECONDS.toNanos(Math.max(0L, maxWaitMillis));
+			final long stallNanos = TimeUnit.MILLISECONDS.toNanos(Math.max(0L, stallMillis));
+			long lastProgress = start;
+			long highestFree = ringBuffer.getRemainingCapacity();
+			while (true) {
+				final long free = ringBuffer.getRemainingCapacity();
+				if (free == bufferSize) {
+					written = true;
+					break;
+				}
+				final long now = System.nanoTime();
+				if (free > highestFree) {
+					highestFree = free;
+					lastProgress = now;
+				}
+				if (now - deadline >= 0 || now - lastProgress >= stallNanos) {
+					break;
+				}
+				try {
+					Thread.sleep(1);
+				} catch (final InterruptedException e) {
+					interrupted = true;
+				}
+			}
+		} catch (final RuntimeException e) {
+			// A context that is stopping has no queue to wait for
+		} finally {
+			if (interrupted) {
+				Thread.currentThread().interrupt();
+			}
+		}
+		return written;
+	}
+
+	/**
 	 * Closes the engine's daemons, then stops the Log4j contexts so the queued log events are written,
 	 * waiting for at most the configured {@code shutdownTimeout} in all. This thread writes nothing to
 	 * stdout or stderr, which a reader that stopped reading could block past that wait.

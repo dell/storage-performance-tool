@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 
 ## [Unreleased]
 
+### Fixed
+
+- **Op traces and integrity files are complete when a run ends** — A distributed run with operation tracing could report the run complete while the entry engine was still writing the end of `op.trace.csv`, or lose the last rows a worker had traced, so the saved trace came back missing or short with exit 0; `integrity.failures.csv`, `integrity.performance.csv` and `multipart.lifecycle.csv` had the same gap. The engine now writes every queued row, within a bound, before it reports the run's end. Since 5.0.1.
+
 ## [5.17.3] - 2026-12-09
 
 ### Fixed

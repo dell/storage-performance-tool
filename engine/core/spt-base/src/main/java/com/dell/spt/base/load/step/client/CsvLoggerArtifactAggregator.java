@@ -8,6 +8,7 @@ import com.dell.spt.base.integrity.IntegrityCsvFormat;
 import com.dell.spt.base.integrity.IntegrityTerminalException;
 import com.dell.spt.base.integrity.IntegrityTerminalException.Category;
 import com.dell.spt.base.load.step.file.FileManager;
+import com.dell.spt.base.logging.LogDrainBounds;
 import com.dell.spt.base.logging.LogUtil;
 import com.dell.spt.base.logging.Loggers;
 import java.io.EOFException;
@@ -124,7 +125,14 @@ public final class CsvLoggerArtifactAggregator implements AutoCloseable {
 	}
 
 	private void collectAndPublish(final int sliceCount) throws IOException {
-		LogUtil.flushAll();
+		// The entry's file is written through the asynchronous logger: wait for its last rows
+		if (!LogUtil.awaitQueuedEventsUninterruptibly(LogDrainBounds.ARTIFACT_AGGREGATION_MILLIS)) {
+			Loggers.ERR.warn(
+							"{}: the entry's queued log events were not written within {} ms; {} may miss its last rows",
+							loadStepId,
+							LogDrainBounds.ARTIFACT_AGGREGATION_MILLIS,
+							artifactName);
+		}
 		final Path parent = canonicalPath.toAbsolutePath().getParent();
 		Files.createDirectories(parent);
 		for (int i = 0; i < sliceCount; i++) {

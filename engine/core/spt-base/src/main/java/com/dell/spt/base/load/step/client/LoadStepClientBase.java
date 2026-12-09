@@ -61,6 +61,7 @@ import com.dell.spt.base.load.step.client.metrics.MetricsAggregator;
 import com.dell.spt.base.load.step.client.metrics.MetricsAggregatorImpl;
 import com.dell.spt.base.load.step.file.FileManager;
 import com.dell.spt.base.load.step.service.file.FileManagerService;
+import com.dell.spt.base.logging.LogDrainBounds;
 import com.dell.spt.base.logging.LogUtil;
 import com.dell.spt.base.logging.Loggers;
 import com.dell.spt.base.metrics.MetricsConstants;
@@ -130,6 +131,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
+import java.util.function.IntPredicate;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
 
@@ -207,6 +209,8 @@ public abstract class LoadStepClientBase<T extends LoadStepClient<T>>
 	 * go of its slices.
 	 */
 	private final Set<Integer> lostNodeIndexes = ConcurrentHashMap.newKeySet();
+	// The engines, by slice index, that are too old to report their queued log events written: each warned once.
+	private final Set<Integer> enginesWithoutLogDrain = ConcurrentHashMap.newKeySet();
 	private List<BucketRows.Contribution> bucketContributions;
 	private final List<FileManager> fileMgrs = new ArrayList<>();
 	// for the core configuration options which are using the files
@@ -728,6 +732,82 @@ public abstract class LoadStepClientBase<T extends LoadStepClient<T>>
 	 * Whether a node failed {@link LoadStepManagerService#prepareStepIdFiles} for not knowing it: its
 	 * server wraps an unknown method as a {@code ServerException} around an {@code UnmarshalException}.
 	 */
+	/**
+	 * Waits for each worker's queued log events, its last operation trace and integrity rows among
+	 * them, to reach its files before the entry collects and deletes them. Each worker is polled with
+	 * {@link FileManager#drainLogs} calls of at most {@link LogDrainBounds#WORKER_CALL_MILLIS}, well
+	 * under the RMI response timeout, until it reports its queue written or the budget for all workers
+	 * is spent; a worker whose slice the entry lost is not called. A worker that does not know the call
+	 * is warned of once and its files are collected without waiting, as before.
+	 *
+	 * @param fileMgrs one per slice, the entry's first: it is not called
+	 * @param skipped whether the slice of this index is lost
+	 * @param warnedOlder the slice indexes of engines already warned of as too old
+	 */
+	static void drainWorkerLogs(
+					final String stepId,
+					final List<FileManager> fileMgrs,
+					final IntPredicate skipped,
+					final Set<Integer> warnedOlder,
+					final long budgetMillis) {
+		final long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(budgetMillis);
+		for (var i = 1; i < fileMgrs.size(); i++) {
+			final var fileMgr = fileMgrs.get(i);
+			if (fileMgr instanceof FileManagerService && !skipped.test(i)) {
+				drainWorkerLogs(stepId, i, fileMgr, warnedOlder, deadline, budgetMillis);
+			}
+		}
+	}
+
+	private static void drainWorkerLogs(
+					final String stepId,
+					final int index,
+					final FileManager fileMgr,
+					final Set<Integer> warnedOlder,
+					final long deadline,
+					final long budgetMillis) {
+		while (true) {
+			final long leftMillis = TimeUnit.NANOSECONDS.toMillis(deadline - System.nanoTime());
+			if (leftMillis <= 0) {
+				Loggers.ERR.warn(
+								"{}: engine {} had not written its queued log events when the entry's {} ms wait for the workers ended; its op.trace.csv and integrity files may miss their last rows",
+								stepId,
+								index,
+								budgetMillis);
+				return;
+			}
+			try {
+				if (fileMgr.drainLogs(Math.min(leftMillis, LogDrainBounds.WORKER_CALL_MILLIS))) {
+					return;
+				}
+			} catch (final IOException | RuntimeException e) {
+				if (lacksLogDrain(e)) {
+					if (warnedOlder.add(index)) {
+						Loggers.ERR.warn(
+										"{}: engine {} runs an older version that cannot report its queued log events written; its files are collected without waiting, and its op.trace.csv and integrity files may miss their last rows",
+										stepId,
+										index);
+					}
+				} else {
+					LogUtil.exception(
+									Level.WARN, e, "{}: failed to wait for engine {} to write its queued log events", stepId, index);
+				}
+				return;
+			}
+		}
+	}
+
+	/** Whether the failure is a worker's answer to a method it does not have, such as {@code drainLogs}. */
+	static boolean lacksLogDrain(final Throwable failure) {
+		for (Throwable cause = failure; cause != null; cause = cause.getCause()) {
+			final String message = cause.getMessage();
+			if (cause instanceof UnmarshalException && message != null && message.contains("unrecognized method hash")) {
+				return true;
+			}
+		}
+		return false;
+	}
+
 	static boolean lacksStepIdFilesPreparation(final Throwable failure) {
 		for (Throwable cause = failure; cause != null; cause = cause.getCause()) {
 			final String message = cause.getMessage();
@@ -4349,6 +4429,12 @@ public abstract class LoadStepClientBase<T extends LoadStepClient<T>>
 				}
 			}
 			Loggers.MSG.debug("{}: closed all {} step slices", loadStepId(), stepSlices.size());
+			if (!JvmExit.begun()) {
+				// The shutdown hook writes the queues at JVM exit, within its own bound.
+				drainWorkerLogs(
+								loadStepId(), fileMgrs, lostNodeIndexes::contains, enginesWithoutLogDrain,
+								LogDrainBounds.WORKER_BUDGET_MILLIS);
+			}
 			if (!durationMode || (durationSlicesClosed && terminalCause == null)) {
 				stepSlices.clear();
 				sliceLost = false;

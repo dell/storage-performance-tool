@@ -32,6 +32,7 @@ import com.dell.spt.base.load.step.file.FileManager;
 import com.dell.spt.base.storage.driver.AdmissionPhase;
 import com.dell.spt.base.load.step.local.context.LoadStepContext;
 import com.dell.spt.base.load.step.local.context.LoadStepContextImpl;
+import com.dell.spt.base.logging.LogDrainBounds;
 import com.dell.spt.base.logging.LogUtil;
 import com.dell.spt.base.logging.Loggers;
 import com.dell.spt.base.metrics.MetricsManager;
@@ -1801,6 +1802,7 @@ public abstract class LoadStepLocalBase extends LoadStepBase {
 				throw failure;
 			} finally {
 				publishNicPaths();
+				drainQueuedLogEvents();
 			}
 			releaseContextCopies();
 			released = true;
@@ -1847,12 +1849,23 @@ public abstract class LoadStepLocalBase extends LoadStepBase {
 		stepContexts.clear();
 		releaseContextCopies();
 		released = true;
+		drainQueuedLogEvents();
 		if (failure instanceof IOException e) {
 			throw e;
 		}
 		if (failure instanceof RuntimeException e) {
 			throw e;
 		}
+	}
+
+	/**
+	 * Waits, briefly, for this engine's queued log events, such as the slice's last operation trace
+	 * and integrity rows, to reach their files before the close returns and the entry reads them. A
+	 * worker's close runs inside the entry's call, so the wait stays well under its RMI response
+	 * timeout; the entry then polls {@code drainLogs} for what is left.
+	 */
+	private static void drainQueuedLogEvents() {
+		LogUtil.awaitQueuedEventsUninterruptibly(LogDrainBounds.SLICE_CLOSE_MILLIS);
 	}
 
 	/** The publishes' copies of the contexts would keep their queues and drivers reachable. */
