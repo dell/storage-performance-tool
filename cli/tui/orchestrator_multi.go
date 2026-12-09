@@ -1452,6 +1452,9 @@ type MultiHostTestOrchestrator struct {
 	// LIST, and a distributed LIST that persists op traces. The entry writes or merges step files
 	// after the terminal metrics rows, and only the final state means they are written.
 	requireTerminal bool
+	// deleteWorkload is true for a DELETE run: at COMPLETED it also needs the final step's terminal
+	// DELETE row, which carries the run's failure policy and verification verdict.
+	deleteWorkload bool
 
 	compatOnce         sync.Once
 	duplicateFleetOnce sync.Once
@@ -1670,7 +1673,10 @@ func (m *MultiHostTestOrchestrator) metricsPollingLoop(ctx context.Context) {
 	unavailable := statusUnavailability{timeout: m.statusUnavailableTimeout, now: m.now}
 	seenOwnedRun := false
 	completed := false
-	terminalMetricsAttempts := 0
+	// capturing is true once a DELETE has reached COMPLETED without its terminal DELETE row; each
+	// later read then polls every node, and captureReads counts those reads.
+	capturing := false
+	captureReads := 0
 	giveUp := func(cause error) {
 		logging.LogError("orchestrator-multi", "status polling gave up after the entry engine stopped answering", cause)
 		if m.onStatusUpdate != nil {
@@ -1682,7 +1688,7 @@ func (m *MultiHostTestOrchestrator) metricsPollingLoop(ctx context.Context) {
 	for {
 		select {
 		case <-ticker.C:
-			update := m.collectAllMetrics(ctx)
+			update := m.collectAllMetrics(ctx, capturing && !completed)
 			if update != nil && m.onMetrics != nil {
 				m.onMetrics(update)
 			}
@@ -1740,29 +1746,40 @@ func (m *MultiHostTestOrchestrator) metricsPollingLoop(ctx context.Context) {
 					return
 				}
 			}
-			if !m.completionReached(update, entryStatus, statusErr, entryLost) {
-				continue
-			}
-			if m.requireTerminal {
-				// COMPLETED does not carry the DELETE outcome: wait, a bounded number of
-				// COMPLETED ticks, for terminal metrics that do, as the local orchestrator does.
-				if update == nil || !terminalMetricsReady(update) {
-					terminalMetricsAttempts++
-					if terminalMetricsAttempts < constants.TerminalMetricsCaptureAttempts {
-						logging.LogDebug("orchestrator-multi",
-							"waiting for controller-authoritative terminal DELETE metrics",
-							"attempt", terminalMetricsAttempts)
-						continue
-					}
-					cause := fmt.Errorf("terminal DELETE metrics capture failed after %d attempts: %w",
-						terminalMetricsAttempts, errTerminalDeleteMetricsUnavailable)
-					logging.LogError("orchestrator-multi", "terminal DELETE metrics capture failed", cause)
-					m.recordCompletionFailure(cause)
-					m.signalCompletion()
-					completed = true
+			if capturing {
+				// The entry reported COMPLETED on an earlier tick, so this tick's read, taken
+				// from every node, is the next capture attempt.
+				captureReads++
+			} else {
+				if !m.completionReached(update, entryStatus, statusErr, entryLost) {
 					continue
 				}
-				terminalMetricsAttempts = 0
+				if m.requireTerminal && !m.terminalDeleteMetricsReady(update) {
+					// COMPLETED does not carry the DELETE outcome, and this tick's read was taken
+					// before the status. Capture the final step's terminal DELETE row with fresh
+					// reads of every node, a bounded number of times, as the local orchestrator does.
+					capturing = true
+					captureReads = 1
+					update = m.collectAllMetrics(ctx, true)
+					if update != nil && m.onMetrics != nil {
+						m.onMetrics(update)
+					}
+				}
+			}
+			if capturing && !m.terminalDeleteMetricsReady(update) {
+				if captureReads < constants.TerminalMetricsCaptureAttempts {
+					logging.LogDebug("orchestrator-multi",
+						"waiting for controller-authoritative terminal DELETE metrics",
+						"attempt", captureReads)
+					continue
+				}
+				cause := fmt.Errorf("terminal DELETE metrics capture failed after %d attempts: %w",
+					captureReads, errTerminalDeleteMetricsUnavailable)
+				logging.LogError("orchestrator-multi", "terminal DELETE metrics capture failed", cause)
+				m.recordCompletionFailure(cause)
+				m.signalCompletion()
+				completed = true
+				continue
 			}
 			if failure := terminalDeletePolicyFailure(update); failure != nil {
 				m.recordCompletionFailure(failure)
@@ -1773,6 +1790,31 @@ func (m *MultiHostTestOrchestrator) metricsPollingLoop(ctx context.Context) {
 			return
 		}
 	}
+}
+
+// terminalDeleteMetricsReady reports whether update can end a run that reached COMPLETED. A run
+// that is not a DELETE always can. A DELETE needs its terminal DELETE row from the final planned
+// step: the row carries the failure policy and verification verdict that COMPLETED does not.
+// No row (a failed, empty or skipped read, or node outcomes that do not aggregate) or an earlier
+// step's row is not ready.
+func (m *MultiHostTestOrchestrator) terminalDeleteMetricsReady(update *MultiNodeMetricsUpdate) bool {
+	if !m.deleteWorkload {
+		return true
+	}
+	if update == nil {
+		return false
+	}
+	metric := update.Aggregated
+	if metric == nil || !strings.EqualFold(metric.OpType, "DELETE") {
+		metric = update.PerOpType["DELETE"]
+	}
+	if metric == nil || !strings.EqualFold(metric.OpType, "DELETE") {
+		return false
+	}
+	if len(m.expectedStepIDs) > 0 && metric.StepID != m.expectedStepIDs[len(m.expectedStepIDs)-1] {
+		return false
+	}
+	return terminalMetricsReady(update)
 }
 
 // errTerminalDeleteMetricsUnavailable is the cause when an entry reports COMPLETED but its terminal
@@ -1935,15 +1977,16 @@ func shouldSignalCompletionForExpectedSteps(agg *PerformanceMetric, expectedStep
 	return shouldSignalCompletion(agg)
 }
 
-// collectAllMetrics polls all ready hosts and creates a MultiNodeMetricsUpdate
-func (m *MultiHostTestOrchestrator) collectAllMetrics(ctx context.Context) *MultiNodeMetricsUpdate {
+// collectAllMetrics polls all ready hosts and creates a MultiNodeMetricsUpdate. With ignoreBackoff
+// it polls every ready host, even one whose poll backoff has not expired.
+func (m *MultiHostTestOrchestrator) collectAllMetrics(ctx context.Context, ignoreBackoff bool) *MultiNodeMetricsUpdate {
 	readyHosts := m.multiHost.GetReadyHosts()
 	if len(readyHosts) == 0 {
 		return nil
 	}
 
 	// Poll all nodes concurrently
-	results := m.pollNodesConcurrently(ctx, readyHosts)
+	results := m.pollNodesConcurrently(ctx, readyHosts, ignoreBackoff)
 
 	// Aggregate the per-node primary metrics using the same contributor
 	// identifiers that the engine publishes in its fleet metrics.
@@ -2413,8 +2456,9 @@ type PollResults struct {
 	ContributorIDs map[string]string // Host display identifier to fleet contributor identifier.
 }
 
-// pollNodesConcurrently polls metrics from all hosts in parallel
-func (m *MultiHostTestOrchestrator) pollNodesConcurrently(ctx context.Context, hosts []*HostConnection) PollResults {
+// pollNodesConcurrently polls metrics from all hosts in parallel. A host whose poll backoff has not
+// expired is skipped unless ignoreBackoff is set; every poll still updates the host's backoff.
+func (m *MultiHostTestOrchestrator) pollNodesConcurrently(ctx context.Context, hosts []*HostConnection, ignoreBackoff bool) PollResults {
 	results := PollResults{
 		Metrics:        make(map[string]*PerformanceMetric),
 		AllMetrics:     make(map[string][]*PerformanceMetric),
@@ -2447,7 +2491,7 @@ func (m *MultiHostTestOrchestrator) pollNodesConcurrently(ctx context.Context, h
 		contributorID := m.fleetContributorID(host)
 		state := m.getPollState(nodeID)
 		now := time.Now()
-		if !state.shouldPoll(now) {
+		if !ignoreBackoff && !state.shouldPoll(now) {
 			logging.LogDebug("metrics-poll", "skipping node poll due to backoff", "node", nodeID)
 			resultsChan <- nodeResult{
 				nodeID:        nodeID,
@@ -3132,6 +3176,7 @@ func (m *MultiHostTestOrchestrator) startEntryAPIRun(
 func (m *MultiHostTestOrchestrator) setCompletionRules(params scenario.ScenarioParams, hooks LaunchHooks, distributed bool) {
 	m.sessionManaged = hooks.SessionManaged()
 	m.requireTerminal = scenario.EngineFinalStateRequired(distributed, params.WorkloadType, params.EngineOverrides)
+	m.deleteWorkload = strings.EqualFold(strings.TrimSpace(params.WorkloadType), scenario.WorkloadTypeDelete)
 }
 
 func (m *MultiHostTestOrchestrator) startEntryLogRelay(ctx context.Context) {

@@ -38,7 +38,8 @@ func TestCompletionReachedWaitsForCompletedWhenTheRunRequiresTheFinalState(t *te
 		{"terminal metrics end a LIST run", false, terminalMetricsUpdate(), running, nil, nil, true},
 		{"terminal metrics while RUNNING do not end a waiting run", true, terminalMetricsUpdate(), running, nil, nil, false},
 		{"COMPLETED reaches the end of a waiting run", true, terminalMetricsUpdate(), completed, nil, nil, true},
-		// The polling loop then holds completion until terminal metrics are read.
+		// COMPLETED alone ends a waiting run that is not a DELETE; a DELETE then also needs the final
+		// step's terminal DELETE row, which the polling loop reads fresh from every node.
 		{"COMPLETED without metrics reaches the end of a waiting run", true, nil, completed, nil, nil, true},
 		{"an unanswered status does not end a waiting run", true, terminalMetricsUpdate(), nil, errors.New("timeout"), nil, false},
 		{"a lost owned run never ends a waiting run normally", true, terminalMetricsUpdate(), completed, nil, lost, false},
@@ -274,7 +275,8 @@ func TestMultiHostMetricsPollingReplayParamsCompleteAtTheEntrysCompleted(t *test
 
 // deleteMetricsLagServer answers /status with COMPLETED for run 41 throughout, and
 // /metrics/json with a pre-terminal DELETE row (failure-budget outcome still running) for
-// pendingPolls polls, then with the terminal row whose outcome is final.
+// pendingPolls reads, then with the terminal row whose outcome is final. The first read is the
+// first tick's, taken before its status; every later read follows a COMPLETED status.
 func deleteMetricsLagServer(
 	t *testing.T, pendingPolls int32, final string, statusCalls, metricsCalls *atomic.Int32,
 ) *httptest.Server {
@@ -325,36 +327,44 @@ func startDeletePolling(t *testing.T, serverURL string) *MultiHostTestOrchestrat
 }
 
 // Trap (a): COMPLETED arrives before the DELETE's terminal metrics. Completion waits for them, so
-// the rejected failure policy they carry is recorded and the run exits 1, not 0.
+// the rejected failure policy they carry is recorded and the run exits 1, not 0. The last of the
+// bounded fresh reads after COMPLETED still counts.
 func TestMultiHostDeleteCompletedBeforeTerminalMetricsKeepsTheRejectedPolicy(t *testing.T) {
-	const pendingPolls = constants.TerminalMetricsCaptureAttempts - 1
+	// The first tick's read, then all but the last capture read, are pending.
+	const pendingPolls = constants.TerminalMetricsCaptureAttempts
 	var statusCalls, metricsCalls atomic.Int32
 	server := deleteMetricsLagServer(t, pendingPolls, deletemetrics.OutcomeFailed, &statusCalls, &metricsCalls)
 	wrapper := startDeletePolling(t, server.URL)
 	requireDeletePolicyLeaf(t, wrapper.CompletionError(), false, deleteVerdicts[0].text)
-	if got := statusCalls.Load(); got != pendingPolls+1 {
-		t.Fatalf("completed after %d COMPLETED ticks, want %d: on the first with terminal metrics", got, pendingPolls+1)
+	if got := metricsCalls.Load(); got != pendingPolls+1 {
+		t.Fatalf("completed after %d metrics reads, want %d: on the first terminal one", got, pendingPolls+1)
 	}
 }
 
-// Trap (a): terminal DELETE metrics never arrive. The run fails after the bounded number of
-// COMPLETED ticks, with the local orchestrator's text.
+// Trap (a): terminal DELETE metrics never arrive. The run fails after the bounded number of fresh
+// reads after COMPLETED, with the local orchestrator's text.
 func TestMultiHostDeleteWithoutTerminalMetricsFailsAfterTheAttemptBound(t *testing.T) {
 	var statusCalls, metricsCalls atomic.Int32
 	server := deleteMetricsLagServer(t, 1<<30, deletemetrics.OutcomeFailed, &statusCalls, &metricsCalls)
 	wrapper := startDeletePolling(t, server.URL)
-	err := wrapper.CompletionError()
+	requireDeleteCaptureFailure(t, wrapper.CompletionError())
+	// The first tick's read came before its COMPLETED status, so it is not an attempt.
+	if got := metricsCalls.Load() - 1; got != constants.TerminalMetricsCaptureAttempts {
+		t.Fatalf("gave up after %d reads after COMPLETED, want %d", got, constants.TerminalMetricsCaptureAttempts)
+	}
+}
+
+func requireDeleteCaptureFailure(t *testing.T, err error) {
+	t.Helper()
 	want := fmt.Sprintf("terminal DELETE metrics capture failed after %d attempts: "+
 		"controller-authoritative terminal DELETE metrics are unavailable", constants.TerminalMetricsCaptureAttempts)
 	if err == nil || err.Error() != want || !errors.Is(err, errTerminalDeleteMetricsUnavailable) {
 		t.Fatalf("CompletionError() = %v, want %q", err, want)
 	}
-	if got := statusCalls.Load(); got != constants.TerminalMetricsCaptureAttempts {
-		t.Fatalf("gave up after %d COMPLETED ticks, want %d", got, constants.TerminalMetricsCaptureAttempts)
-	}
 }
 
-// A DELETE whose terminal metrics pass the policy completes cleanly once they arrive.
+// A DELETE whose terminal metrics pass the policy completes cleanly once they arrive: here on the
+// first fresh read after COMPLETED, within the COMPLETED tick.
 func TestMultiHostDeleteCompletesOnTerminalMetricsThatPass(t *testing.T) {
 	var statusCalls, metricsCalls atomic.Int32
 	server := deleteMetricsLagServer(t, 1, deletemetrics.OutcomeCompletedCleanly, &statusCalls, &metricsCalls)
@@ -362,8 +372,11 @@ func TestMultiHostDeleteCompletesOnTerminalMetricsThatPass(t *testing.T) {
 	if err := wrapper.CompletionError(); err != nil {
 		t.Fatalf("CompletionError() = %v, want nil", err)
 	}
-	if got := statusCalls.Load(); got != 2 {
-		t.Fatalf("completed after %d COMPLETED ticks, want 2", got)
+	if got := metricsCalls.Load(); got != 2 {
+		t.Fatalf("completed after %d metrics reads, want 2", got)
+	}
+	if got := statusCalls.Load(); got != 1 {
+		t.Fatalf("completed after %d COMPLETED ticks, want 1", got)
 	}
 }
 

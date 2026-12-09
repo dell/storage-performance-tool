@@ -148,6 +148,7 @@ func TestPollerSetsIsConnectedFlag(t *testing.T) {
 		//nolint:staticcheck // SA1019 is not applicable here
 		context.Background(),
 		[]*HostConnection{orchestrator.hosts[0], orchestrator.hosts[1]},
+		false,
 	)
 
 	// Assert connectivity flags
@@ -173,7 +174,7 @@ func TestPollerSetsIsConnectedFlag(t *testing.T) {
 		t.Fatalf("entry metric contributor = %q, want %q", m.NodeID, fleetLocalContributorID)
 	}
 
-	update := wrapper.collectAllMetrics(context.Background())
+	update := wrapper.collectAllMetrics(context.Background(), false)
 	if update == nil || update.Aggregated == nil {
 		t.Fatal("expected a fail-closed aggregate from the successful contributor")
 	}
@@ -343,6 +344,7 @@ func TestPollerDemotesPhaseOnParseError(t *testing.T) {
 	results := wrapper.pollNodesConcurrently(
 		context.Background(),
 		[]*HostConnection{orchestrator.hosts[0]},
+		false,
 	)
 
 	status, ok := results.Status["parseHost"]
@@ -384,7 +386,7 @@ func TestPollerMarksIdleAsInactive(t *testing.T) {
 	orchestrator.hosts[0].APIClient = NewSptAPIClient(idleSrv.URL)
 
 	wrapper := NewMultiHostTestOrchestrator(orchestrator)
-	results := wrapper.pollNodesConcurrently(context.Background(), orchestrator.GetReadyHosts())
+	results := wrapper.pollNodesConcurrently(context.Background(), orchestrator.GetReadyHosts(), false)
 
 	status, ok := results.Status["idleHost"]
 	if !ok {
@@ -420,7 +422,7 @@ func TestPollerSkipsNodeDuringBackoff(t *testing.T) {
 	state := wrapper.getPollState("nodeA")
 	state.recordFailure(time.Now(), errors.New("boom"), pollErrorRetryable, wrapper.backoffCfg, func(time.Duration) time.Duration { return 0 })
 
-	results := wrapper.pollNodesConcurrently(context.Background(), orchestrator.GetReadyHosts())
+	results := wrapper.pollNodesConcurrently(context.Background(), orchestrator.GetReadyHosts(), false)
 	if atomic.LoadInt32(&hits) != 0 {
 		t.Fatalf("expected no HTTP calls while in backoff, saw %d", hits)
 	}
@@ -450,7 +452,7 @@ func TestPollerKeepsNodeConnectedOnParseError(t *testing.T) {
 	orchestrator.hosts[0].APIClient = NewSptAPIClient(server.URL)
 
 	wrapper := NewMultiHostTestOrchestrator(orchestrator)
-	results := wrapper.pollNodesConcurrently(context.Background(), orchestrator.GetReadyHosts())
+	results := wrapper.pollNodesConcurrently(context.Background(), orchestrator.GetReadyHosts(), false)
 
 	status, ok := results.Status["parseHost"]
 	if !ok {
@@ -492,7 +494,7 @@ func TestPollerLogsVerbosePayloadOnParseError(t *testing.T) {
 	orchestrator.hosts[0].APIClient = NewSptAPIClient(server.URL)
 
 	wrapper := NewMultiHostTestOrchestrator(orchestrator)
-	results := wrapper.pollNodesConcurrently(context.Background(), orchestrator.GetReadyHosts())
+	results := wrapper.pollNodesConcurrently(context.Background(), orchestrator.GetReadyHosts(), false)
 	if atomic.LoadInt32(&verboseHits) != 1 {
 		t.Fatalf("expected one verbose fetch, got %d", verboseHits)
 	}
@@ -529,12 +531,12 @@ func TestMultiHostCompatibilityWarning(t *testing.T) {
 		messages = append(messages, msg)
 	})
 
-	wrapper.pollNodesConcurrently(context.Background(), orchestrator.GetReadyHosts())
+	wrapper.pollNodesConcurrently(context.Background(), orchestrator.GetReadyHosts(), false)
 	if len(messages) != 1 {
 		t.Fatalf("expected one compatibility warning, got %d", len(messages))
 	}
 
-	wrapper.pollNodesConcurrently(context.Background(), orchestrator.GetReadyHosts())
+	wrapper.pollNodesConcurrently(context.Background(), orchestrator.GetReadyHosts(), false)
 	if len(messages) != 1 {
 		t.Fatalf("expected warning only once, got %d", len(messages))
 	}
@@ -569,7 +571,7 @@ func TestMultiHostWarmupMetricsArePendingNotIncompatible(t *testing.T) {
 	})
 	poll := func() NodeConnectionStatus {
 		t.Helper()
-		results := wrapper.pollNodesConcurrently(context.Background(), orchestrator.GetReadyHosts())
+		results := wrapper.pollNodesConcurrently(context.Background(), orchestrator.GetReadyHosts(), false)
 		status, ok := results.Status["warmup"]
 		if !ok {
 			t.Fatal("expected status for warmup host")

@@ -1586,11 +1586,12 @@ func oneLineError(err error) string {
 // integrity and DELETE contracts: the run exits 1 with the engine's cause even when the presenter
 // reported none, and missing metrics or artifacts never replace that cause. A run whose engine
 // was lost or stopped from outside exits 1 (lostEngineRunError). A run that finished cleanly also
-// exits 1 if every request of a phase failed, since its numbers measured nothing. The tracker of an
-// ordinary run returns once its step files are stable, so a finished run can still read RUNNING,
-// and only a stop it saw keeps a run from being judged: the stop says why it ended. A stop after
-// the tracker returned only cut the last pause, so those phases had finished and are judged. A
-// tracker that failed can't say a phase finished, so its summary isn't judged.
+// exits 1 if every request of a phase failed, since its numbers measured nothing. The tracker of a
+// LIST that does not wait for the engine's final state returns once its step files are stable, so a
+// finished run can still read RUNNING, and only a stop it saw keeps a run from being judged: the
+// stop says why it ended. A stop after the tracker returned only cut the last pause, so those
+// phases had finished and are judged. A tracker that failed can't say a phase finished, so its
+// summary isn't judged. Every other run's tracker returns at the engine's final state.
 func resolveOrdinaryRunError(runErr error, outcome autoResultsOutcome) error {
 	if failure := trackedFailureError(runErr, outcome.Tracker); failure != nil {
 		return failure

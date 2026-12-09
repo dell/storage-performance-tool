@@ -4,7 +4,10 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
+	"net/http"
+	"net/http/httptest"
 	"path/filepath"
 	"strings"
 	"sync/atomic"
@@ -55,7 +58,8 @@ func TestAutoResultsRequiresTerminalStateForEveryRunButList(t *testing.T) {
 		{"local delete", false, finalStateMetadata(WorkloadTypeDelete, false, false, scenario.Params{}), true},
 		{"local mixed without a PUT share", false, finalStateMetadata(WorkloadTypeMixed, false, false, scenario.Params{}), true},
 		{"local list", false, finalStateMetadata(WorkloadTypeList, false, false, scenario.Params{}), false},
-		{"single remote host write", false, finalStateMetadata(WorkloadTypeWrite, true, false, scenario.Params{}), true},
+		// A single remote host runs one engine, so its metadata is not multi-host.
+		{"single remote host write", false, finalStateMetadata(WorkloadTypeWrite, false, false, scenario.Params{}), true},
 		{"distributed write without save-items", false, finalStateMetadata(WorkloadTypeWrite, true, false, scenario.Params{}), true},
 		{"attached workers write", false, finalStateMetadata(WorkloadTypeWrite, true, true, scenario.Params{}), true},
 		{"distributed list with save-items", false,
@@ -243,8 +247,44 @@ func TestAutoResultsFinalStateReadsUnmaskedOverrides(t *testing.T) {
 // orchestrator's rule and the auto-results monitor's rule wait for the engine's final state, so
 // a multi-host replay whose last step writes items.csv fetches it complete.
 func TestReplayRoutesWaitForTheEngineFinalState(t *testing.T) {
-	server := newReplayArchiveServer(t)
-	defer server.Close()
+	for _, archive := range []struct {
+		name   string
+		server func(*testing.T) *httptest.Server
+	}{
+		{"JSON archive", newReplayArchiveServer},
+		{"JavaScript archive", newReplayJavaScriptArchiveServer},
+	} {
+		t.Run(archive.name, func(t *testing.T) {
+			server := archive.server(t)
+			defer server.Close()
+			replayRoutesWaitForTheEngineFinalState(t, server)
+		})
+	}
+}
+
+// newReplayJavaScriptArchiveServer serves an archive whose scenario is a JavaScript file.
+func newReplayJavaScriptArchiveServer(t *testing.T) *httptest.Server {
+	t.Helper()
+	mux := http.NewServeMux()
+	mux.HandleFunc("/", func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = fmt.Fprint(w, `<a href="run.sh">run</a><a href="scenario.js">scenario</a>`)
+	})
+	mux.HandleFunc("/run.sh", func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = fmt.Fprint(w, `export BUCKET=archive-bucket
+java -jar ${MONGOOSE_DIR}/mongoose.jar --item-output-path=${BUCKET} --test-scenario-file=/tmp/scenario.js`)
+	})
+	mux.HandleFunc("/scenario.js", func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = fmt.Fprint(w, `Load
+    .config({"storage":{"driver":{"type":"s3"}}})
+    .config({"item":{"data":{"size":"1KB"}},"load":{"step":{"id":"JS-W","limit":{"count":1}}}})
+    .run();
+`)
+	})
+	return httptest.NewServer(mux)
+}
+
+func replayRoutesWaitForTheEngineFinalState(t *testing.T, server *httptest.Server) {
+	t.Helper()
 	for _, tc := range []struct {
 		name     string
 		hosts    string
