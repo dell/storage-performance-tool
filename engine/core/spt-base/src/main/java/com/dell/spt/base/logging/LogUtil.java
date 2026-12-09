@@ -176,6 +176,28 @@ public interface LogUtil {
 	}
 
 	/**
+	 * Whether the asynchronous loggers' queue has at least {@link LogDrainBounds#QUEUE_HEADROOM_SLOTS}
+	 * free slots, so that a log call returns at once. It does not wait. A caller whose wait for the
+	 * queue ran out checks it before it logs so: with a full queue and a stuck consumer, the log call
+	 * would block past every bound. {@code true} for a synchronous or stopped logger context.
+	 */
+	static boolean hasQueueHeadroom() {
+		if (!(Loggers.ERR instanceof org.apache.logging.log4j.core.Logger coreLogger)
+						|| !(coreLogger.getContext() instanceof AsyncLoggerContext asyncContext)) {
+			return true;
+		}
+		try {
+			final var ringBuffer = asyncContext.createRingBufferAdmin();
+			// A stopped context reports a size of 0: it queues nothing
+			return ringBuffer.getBufferSize() == 0
+							|| ringBuffer.getRemainingCapacity() >= LogDrainBounds.QUEUE_HEADROOM_SLOTS;
+		} catch (final RuntimeException e) {
+			// A context that is stopping has no queue to block on
+			return true;
+		}
+	}
+
+	/**
 	 * Closes the engine's daemons, then stops the Log4j contexts so the queued log events are written,
 	 * waiting for at most the configured {@code shutdownTimeout} in all. This thread writes nothing to
 	 * stdout or stderr, which a reader that stopped reading could block past that wait.

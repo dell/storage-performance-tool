@@ -10,6 +10,7 @@ import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
+import static org.mockito.Mockito.withSettings;
 
 import com.dell.spt.base.load.step.file.FileManager;
 import com.dell.spt.base.load.step.service.file.FileManagerService;
@@ -29,6 +30,7 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import org.apache.logging.log4j.Level;
 import org.apache.logging.log4j.core.LogEvent;
 import org.apache.logging.log4j.core.Logger;
@@ -132,18 +134,65 @@ class WorkerLogDrainTest {
 	/** A worker that answers at once without waiting is called at most once per pause. */
 	@Test
 	void aWorkerThatAnswersAtOnceIsNotCalledInATightLoop() throws Exception {
-		final FileManagerService eager = mock(FileManagerService.class);
-		when(eager.drainLogs(anyLong())).thenReturn(false);
+		final var calls = new AtomicInteger();
+		// Counts without recording each call, so a tight loop fails the assertion rather than the heap
+		final FileManagerService eager = mock(FileManagerService.class, withSettings().stubOnly());
+		when(eager.drainLogs(anyLong())).thenAnswer(invocation -> {
+			calls.incrementAndGet();
+			return false;
+		});
 		final long budgetMillis = 500;
 
 		warningsWhile(stepId -> LoadStepClientBase.drainWorkerLogs(
 						stepId, List.of(mock(FileManager.class), eager), index -> false, ConcurrentHashMap.newKeySet(),
 						budgetMillis));
 
-		final var asked = ArgumentCaptor.forClass(Long.class);
-		verify(eager, atLeastOnce()).drainLogs(asked.capture());
-		final int calls = asked.getAllValues().size();
-		assertTrue(calls <= budgetMillis / LogDrainBounds.WORKER_POLL_PAUSE_MILLIS + 2, "calls: " + calls);
+		assertTrue(calls.get() >= 1, "calls: " + calls.get());
+		assertTrue(calls.get() <= budgetMillis / LogDrainBounds.WORKER_POLL_PAUSE_MILLIS + 2, "calls: " + calls.get());
+	}
+
+	/** A close on an interrupted thread still polls the workers, and leaves the interrupt set. */
+	@Test
+	void anInterruptedCallerKeepsItsInterrupt() throws Exception {
+		final FileManagerService slow = mock(FileManagerService.class);
+		when(slow.drainLogs(anyLong())).thenAnswer(invocation -> {
+			Thread.sleep(100);
+			return true;
+		});
+		final boolean[] interruptedAfter = new boolean[1];
+
+		final List<String> warnings = warningsWhile(stepId -> {
+			Thread.currentThread().interrupt();
+			try {
+				LoadStepClientBase.drainWorkerLogs(
+								stepId, List.of(mock(FileManager.class), slow), index -> false, ConcurrentHashMap.newKeySet(),
+								LogDrainBounds.WORKER_BUDGET_MILLIS);
+			} finally {
+				interruptedAfter[0] = Thread.interrupted();
+			}
+		});
+
+		assertTrue(interruptedAfter[0], "the caller's interrupt is kept");
+		verify(slow).drainLogs(anyLong());
+		assertEquals(List.of(), warnings);
+	}
+
+	/** A retried close does not call again a worker it found too old. */
+	@Test
+	void aWorkerFoundTooOldIsNotCalledAgainOnARetriedClose() throws Exception {
+		final FileManagerService older = mock(FileManagerService.class);
+		final FileManagerService current = mock(FileManagerService.class);
+		when(current.drainLogs(anyLong())).thenReturn(true);
+		final Set<Integer> warnedOlder = ConcurrentHashMap.newKeySet();
+		warnedOlder.add(1);
+
+		final List<String> warnings = warningsWhile(stepId -> LoadStepClientBase.drainWorkerLogs(
+						stepId, List.of(mock(FileManager.class), older, current), index -> false, warnedOlder,
+						LogDrainBounds.WORKER_BUDGET_MILLIS));
+
+		verifyNoInteractions(older);
+		verify(current).drainLogs(anyLong());
+		assertEquals(List.of(), warnings);
 	}
 
 	/**

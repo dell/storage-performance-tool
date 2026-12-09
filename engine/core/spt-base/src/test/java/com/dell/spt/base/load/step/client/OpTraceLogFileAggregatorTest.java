@@ -54,12 +54,12 @@ public class OpTraceLogFileAggregatorTest {
 	public void transferToLocalStopsOnEof() throws Exception {
 		final Method method = OpTraceLogFileAggregator.class.getDeclaredMethod(
 						"transferToLocal", FileManager.class, String.class, LongAdder.class, LongPredicate.class,
-						AtomicBoolean.class, LongAdder.class);
+						AtomicBoolean.class, AtomicBoolean.class, LongAdder.class);
 		method.setAccessible(true);
 		final RecordingFileManager fileManager = new RecordingFileManager("trace.log", "entry".getBytes(StandardCharsets.UTF_8));
 		final LongAdder counter = new LongAdder();
 		final LongPredicate written = maxWaitMillis -> true;
-		method.invoke(null, fileManager, "trace.log", counter, written, new AtomicBoolean(), new LongAdder());
+		method.invoke(null, fileManager, "trace.log", counter, written, new AtomicBoolean(), new AtomicBoolean(), new LongAdder());
 		assertEquals(1, fileManager.transferCount());
 		assertEquals(5L, counter.longValue());
 	}
@@ -408,11 +408,6 @@ public class OpTraceLogFileAggregatorTest {
 
 		@Override
 		public void deleteFile(final String fileName) throws IOException {
-			throw new UnsupportedOperationException();
-		}
-
-		@Override
-		public boolean drainLogs(final long maxWaitMillis) {
 			throw new UnsupportedOperationException();
 		}
 

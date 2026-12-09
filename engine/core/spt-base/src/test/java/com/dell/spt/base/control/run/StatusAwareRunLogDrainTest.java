@@ -13,6 +13,7 @@ import com.dell.spt.base.concurrent.JvmExitTestSupport;
 import com.dell.spt.base.concurrent.SingleTaskExecutorImpl;
 import com.dell.spt.base.control.ApiStatus;
 import com.dell.spt.base.integrity.IntegrityTerminalException;
+import com.dell.spt.base.logging.FullLogQueue;
 import com.dell.spt.base.logging.LogDrainBounds;
 import com.dell.spt.base.logging.LogUtil;
 import com.dell.spt.base.logging.Loggers;
@@ -21,6 +22,8 @@ import java.util.List;
 import java.util.UUID;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.LongPredicate;
@@ -139,6 +142,30 @@ class StatusAwareRunLogDrainTest {
 
 		assertEquals(List.of(), drains);
 		assertEquals(ApiStatus.State.STOPPED, status.state());
+	}
+
+	/**
+	 * A queue that is full behind a stuck consumer: the wait runs out, and the end is reported within
+	 * the wait's bound, with no warning logged into the full queue, where the log call would block.
+	 */
+	@Test
+	void aFullQueueBehindAStuckConsumerDoesNotHoldTheEndPastTheWait() throws Exception {
+		status.setRunning("step", RUN_ID);
+		final var run = new RunServlet.StatusAwareRun(
+						mock(Run.class), status, maxWaitMillis -> LogUtil.awaitQueuedEventsUninterruptibly(Math.min(maxWaitMillis, 300)));
+		final ExecutorService executor = Executors.newSingleThreadExecutor();
+		try (final var queue = new FullLogQueue()) {
+			final long start = System.nanoTime();
+			final var ended = executor.submit(run);
+			ended.get(5, TimeUnit.SECONDS);
+			final long elapsedMillis = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start);
+
+			assertEquals(ApiStatus.State.COMPLETED, status.state());
+			assertTrue(elapsedMillis < 2_000, "the end waited for the wait only: " + elapsedMillis + " ms");
+			assertEquals(0, queue.freeSlots(), "the queue stayed full");
+		} finally {
+			executor.shutdownNow();
+		}
 	}
 
 	/** Records the status when it is called, its bound and whether the thread was interrupted. */

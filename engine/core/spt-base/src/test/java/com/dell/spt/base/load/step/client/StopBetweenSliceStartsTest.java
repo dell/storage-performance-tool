@@ -263,6 +263,9 @@ class StopBetweenSliceStartsTest {
 		verify(files.get(0), atLeastOnce()).readFromFile(remoteFile(0, Loggers.OP_TRACES.getName()), 0);
 		verify(files.get(1), never()).readFromFile(anyString(), anyLong());
 		verify(files.get(1), never()).deleteFile(anyString());
+		// Only the started node is asked to write its queued log events.
+		verify(files.get(0)).drainLogs(anyLong());
+		verify(files.get(1), never()).drainLogs(anyLong());
 		assertTrue(Files.isRegularFile(itemOutput));
 	}
 
@@ -295,6 +298,8 @@ class StopBetweenSliceStartsTest {
 		assertEquals(List.of(), warnings);
 		verify(worker, never()).readFromFile(anyString(), anyLong());
 		verify(worker, never()).deleteFile(anyString());
+		// No slice started, so no worker is asked to write its queued log events.
+		verify(worker, never()).drainLogs(anyLong());
 	}
 
 	@Test

@@ -531,8 +531,11 @@ public class RunServlet extends HttpServlet {
 			try {
 				failure = runDelegate();
 			} catch (final RunTerminalException e) {
-				drainLogsOnce();
-				apiStatus.setFailed(e.stepId(), e.category(), e.getMessage());
+				try {
+					drainLogsOnce();
+				} finally {
+					apiStatus.setFailed(e.stepId(), e.category(), e.getMessage());
+				}
 				throw e;
 			} catch (final Error e) {
 				// A Java error from a call the scenario makes passes the script engine as it is
@@ -572,7 +575,9 @@ public class RunServlet extends HttpServlet {
 		 * Waits for the queued log events once, before the first terminal status this run publishes:
 		 * for at most {@link LogDrainBounds#RUN_STOPPED_MILLIS} after a requested stop, else {@link
 		 * LogDrainBounds#RUN_END_MILLIS}. An interrupt does not cut the wait short: a stop interrupts
-		 * the scenario thread before it gets here. Once the JVM has begun to exit it does not wait.
+		 * the scenario thread before it gets here. Once the JVM has begun to exit it does not wait. A
+		 * wait that runs out is warned of only while the queue has room: a log call into a full queue
+		 * would hold the end back past the bound.
 		 */
 		private void drainLogsOnce() {
 			if (logsDrained) {
@@ -585,10 +590,11 @@ public class RunServlet extends HttpServlet {
 			final long maxWaitMillis = stopRequested.get()
 							? LogDrainBounds.RUN_STOPPED_MILLIS
 							: LogDrainBounds.RUN_END_MILLIS;
-			if (!logDrain.test(maxWaitMillis)) {
+			final long start = System.nanoTime();
+			if (!logDrain.test(maxWaitMillis) && LogUtil.hasQueueHeadroom()) {
 				Loggers.ERR.warn(
-								"The run's queued log events were not written within {} ms; its end is reported, and its files may miss their last rows",
-								maxWaitMillis);
+								"The run's queued log events were not written after {} ms; its end is reported, and its files may miss their last rows",
+								TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start));
 			}
 		}
 

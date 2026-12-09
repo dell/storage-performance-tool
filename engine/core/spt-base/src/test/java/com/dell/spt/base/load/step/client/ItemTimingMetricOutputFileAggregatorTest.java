@@ -89,10 +89,5 @@ public class ItemTimingMetricOutputFileAggregatorTest {
 		public void deleteFile(final String fileName) throws IOException {
 			throw new UnsupportedOperationException();
 		}
-
-		@Override
-		public boolean drainLogs(final long maxWaitMillis) {
-			throw new UnsupportedOperationException();
-		}
 	}
 }

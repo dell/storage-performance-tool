@@ -215,6 +215,9 @@ public abstract class LoadStepClientBase<T extends LoadStepClient<T>>
 	private final Set<Integer> lostNodeIndexes = ConcurrentHashMap.newKeySet();
 	// The engines, by slice index, that are too old to report their queued log events written: each warned once.
 	private final Set<Integer> enginesWithoutLogDrain = ConcurrentHashMap.newKeySet();
+	// Set once a wait of a close's aggregators for the entry's queued log events times out, so that a
+	// stuck consumer costs that wait once per close; each close starts it again.
+	private final AtomicBoolean logDrainTimedOut = new AtomicBoolean();
 	private List<BucketRows.Contribution> bucketContributions;
 	private final List<FileManager> fileMgrs = new ArrayList<>();
 	// for the core configuration options which are using the files
@@ -739,10 +742,12 @@ public abstract class LoadStepClientBase<T extends LoadStepClient<T>>
 	 * LogDrainBounds#WORKER_CALL_MILLIS}, well under the RMI response timeout, until it reports its
 	 * queue written; the caller waits for them until the budget for all workers is spent, whatever its
 	 * interrupt status, which it keeps, and leaves a worker that has not answered by then. A worker
-	 * whose slice the entry lost is not called. A worker that does not know the call is warned of once
-	 * and its files are collected without waiting, as before.
+	 * whose slice the entry lost is not called, nor one already warned of as too old. A worker that
+	 * does not know the call is warned of once and its files are collected without waiting, as before.
+	 * Each worker has one outcome, logged by whichever of its poll and the caller claims it first, and
+	 * only while the queue has room, so that a full queue cannot hold the close.
 	 *
-	 * @param fileMgrs one per slice, the entry's first: it is not called
+	 * @param fileMgrs one per slice whose files the entry collects, the entry's first: it is not called
 	 * @param skipped whether the slice of this index is lost
 	 * @param warnedOlder the slice indexes of engines already warned of as too old
 	 */
@@ -752,21 +757,23 @@ public abstract class LoadStepClientBase<T extends LoadStepClient<T>>
 					final IntPredicate skipped,
 					final Set<Integer> warnedOlder,
 					final long budgetMillis) {
-		final long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(budgetMillis);
+		final long start = System.nanoTime();
+		final long deadline = start + TimeUnit.MILLISECONDS.toNanos(budgetMillis);
 		// The records go to the step's logs by the caller's log context.
 		final Map<String, String> logContext = ThreadContext.getImmutableContext();
 		final var polls = new LinkedHashMap<Integer, Thread>();
-		final Set<Integer> settled = ConcurrentHashMap.newKeySet();
-		final var ended = new AtomicBoolean();
+		final var outcomes = new LinkedHashMap<Integer, AtomicBoolean>();
 		for (var i = 1; i < fileMgrs.size(); i++) {
 			final var fileMgr = fileMgrs.get(i);
-			if (!(fileMgr instanceof FileManagerService) || skipped.test(i)) {
+			if (!(fileMgr instanceof FileManagerService) || skipped.test(i) || warnedOlder.contains(i)) {
 				continue;
 			}
 			final int index = i;
+			final var outcome = new AtomicBoolean();
+			outcomes.put(index, outcome);
 			polls.put(index, Thread.ofPlatform().daemon().name("spt-drain-logs-" + stepId + "-" + index).start(() -> {
 				try (var ctx = CloseableThreadContext.putAll(logContext)) {
-					pollWorkerLogDrain(stepId, index, fileMgr, warnedOlder, deadline, ended, settled);
+					pollWorkerLogDrain(stepId, index, fileMgr, warnedOlder, deadline, outcome);
 				}
 			}));
 		}
@@ -783,14 +790,14 @@ public abstract class LoadStepClientBase<T extends LoadStepClient<T>>
 				}
 			}
 		}
-		ended.set(true);
-		for (final var index : polls.keySet()) {
-			if (!settled.contains(index)) {
+		final long waitedMillis = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start);
+		for (final var outcome : outcomes.entrySet()) {
+			if (outcome.getValue().compareAndSet(false, true) && LogUtil.hasQueueHeadroom()) {
 				Loggers.ERR.warn(
-								"{}: engine {} had not reported its queued log events written when the entry's {} ms wait for the workers ended; its op.trace.csv and integrity files may miss their last rows",
+								"{}: engine {} had not reported its queued log events written when the entry stopped waiting for the workers after {} ms; its op.trace.csv and integrity files may miss their last rows",
 								stepId,
-								index,
-								budgetMillis);
+								outcome.getKey(),
+								waitedMillis);
 			}
 		}
 		if (interrupted) {
@@ -800,9 +807,9 @@ public abstract class LoadStepClientBase<T extends LoadStepClient<T>>
 
 	/**
 	 * Polls one worker until it reports its queued log events written, the budget is spent, or the
-	 * caller has stopped waiting ({@code ended}). A worker that answers, written, too old to know the
-	 * call, or failing, is {@code settled}; the caller warns of every other one, and a call that
-	 * returns after the caller stopped waiting warns of nothing. Calls are at least {@link
+	 * caller has claimed the worker's {@code outcome} as it stopped waiting. A worker that answers,
+	 * written, too old to know the call, or failing, has its outcome claimed here and logged; a call
+	 * that returns after the caller claimed it logs nothing. Calls are at least {@link
 	 * LogDrainBounds#WORKER_POLL_PAUSE_MILLIS} apart, so that a worker that answers at once is not
 	 * called in a tight loop.
 	 */
@@ -812,10 +819,9 @@ public abstract class LoadStepClientBase<T extends LoadStepClient<T>>
 					final FileManager fileMgr,
 					final Set<Integer> warnedOlder,
 					final long deadline,
-					final AtomicBoolean ended,
-					final Set<Integer> settled) {
+					final AtomicBoolean outcome) {
 		final long start = System.nanoTime();
-		for (var calls = 0; !ended.get(); calls++) {
+		for (var calls = 0; !outcome.get(); calls++) {
 			final long leftMillis = TimeUnit.NANOSECONDS.toMillis(deadline - System.nanoTime());
 			if (leftMillis <= 0) {
 				return;
@@ -823,28 +829,28 @@ public abstract class LoadStepClientBase<T extends LoadStepClient<T>>
 			final long callStart = System.nanoTime();
 			try {
 				if (fileMgr.drainLogs(Math.min(leftMillis, LogDrainBounds.WORKER_CALL_MILLIS))) {
-					settled.add(index);
-					Loggers.MSG.debug(
-									"{}: engine {} reported its queued log events written after {} ms and {} call(s)",
-									stepId,
-									index,
-									TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start),
-									calls + 1);
+					if (outcome.compareAndSet(false, true) && LogUtil.hasQueueHeadroom()) {
+						Loggers.MSG.debug(
+										"{}: engine {} reported its queued log events written after {} ms and {} call(s)",
+										stepId,
+										index,
+										TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start),
+										calls + 1);
+					}
 					return;
 				}
 			} catch (final IOException | RuntimeException e) {
-				if (ended.get()) {
+				if (!outcome.compareAndSet(false, true)) {
 					return;
 				}
-				settled.add(index);
 				if (lacksLogDrain(e)) {
-					if (warnedOlder.add(index)) {
+					if (warnedOlder.add(index) && LogUtil.hasQueueHeadroom()) {
 						Loggers.ERR.warn(
-										"{}: engine {} runs an older version that cannot report its queued log events written; its files are collected without waiting, and its op.trace.csv and integrity files may miss their last rows",
+										"{}: engine {} runs an older version that cannot report its queued log events written; its files are collected without waiting for its queued rows",
 										stepId,
 										index);
 					}
-				} else {
+				} else if (LogUtil.hasQueueHeadroom()) {
 					LogUtil.exception(
 									Level.WARN, e, "{}: failed to wait for engine {} to write its queued log events", stepId, index);
 				}
@@ -860,11 +866,13 @@ public abstract class LoadStepClientBase<T extends LoadStepClient<T>>
 
 	/** Whether the failure is a worker's answer to a method it does not have, such as {@code drainLogs}. */
 	static boolean lacksLogDrain(final Throwable failure) {
-		for (Throwable cause = failure; cause != null; cause = cause.getCause()) {
+		Throwable cause = failure;
+		for (var depth = 0; cause != null && depth < 16; depth++) {
 			final String message = cause.getMessage();
 			if (cause instanceof UnmarshalException && message != null && message.contains("unrecognized method hash")) {
 				return true;
 			}
+			cause = cause.getCause();
 		}
 		return false;
 	}
@@ -1248,8 +1256,9 @@ public abstract class LoadStepClientBase<T extends LoadStepClient<T>>
 		if (operationLifecycleAggregators.isEmpty()) {
 			try {
 				for (final var artifact : StepIdFiles.operationLifecycle(opType, StepIdFiles.rangeRead(config, ctxConfigs))) {
+					// The slices write these files at once, not through the asynchronous loggers.
 					operationLifecycleAggregators.add(new CsvLoggerArtifactAggregator(loadStepId(), fileMgrs,
-									artifact.loggerName(), artifact.fileName(), artifact.header()));
+									artifact.loggerName(), artifact.fileName(), artifact.header(), false, logDrainTimedOut));
 				}
 			} catch (final IOException e) {
 				throw new IllegalStateException("failed to initialize operation lifecycle aggregation", e);
@@ -1353,7 +1362,7 @@ public abstract class LoadStepClientBase<T extends LoadStepClient<T>>
 		}
 
 		if (config.boolVal("output-metrics-trace-persist") && opTraceStepIds.add(outputStepId)) {
-			opTraceLogFileAggregators.add(new OpTraceLogFileAggregator(outputStepId, fileMgrs));
+			opTraceLogFileAggregators.add(new OpTraceLogFileAggregator(outputStepId, fileMgrs, logDrainTimedOut));
 			Loggers.MSG.debug("{}: operation traces log file aggregator initialized", outputStepId);
 		}
 		final var storageAuthFile = storageConfig.stringVal("auth-file");
@@ -1373,7 +1382,8 @@ public abstract class LoadStepClientBase<T extends LoadStepClient<T>>
 		try {
 			for (final var artifact : StepIdFiles.integrity(integrityConfig, opType, itemConfig)) {
 				integrityLogFileAggregators.add(new CsvLoggerArtifactAggregator(
-								loadStepId(), fileMgrs, artifact.loggerName(), artifact.fileName(), artifact.header()));
+								loadStepId(), fileMgrs, artifact.loggerName(), artifact.fileName(), artifact.header(), true,
+								logDrainTimedOut));
 			}
 		} catch (final IOException e) {
 			throw terminalFailure(
@@ -4494,11 +4504,12 @@ public abstract class LoadStepClientBase<T extends LoadStepClient<T>>
 				}
 			}
 			Loggers.MSG.debug("{}: closed all {} step slices", loadStepId(), stepSlices.size());
+			logDrainTimedOut.set(false);
 			if (!JvmExit.begun()) {
 				// The shutdown hook writes the queues at JVM exit, within its own bound.
 				drainWorkerLogs(
-								loadStepId(), fileMgrs, lostNodeIndexes::contains, enginesWithoutLogDrain,
-								LogDrainBounds.WORKER_BUDGET_MILLIS);
+								loadStepId(), fileMgrs.subList(0, collectedSliceCount(slicesStarted)), lostNodeIndexes::contains,
+								enginesWithoutLogDrain, LogDrainBounds.WORKER_BUDGET_MILLIS);
 			}
 			if (!durationMode || (durationSlicesClosed && terminalCause == null)) {
 				stepSlices.clear();
@@ -4706,6 +4717,17 @@ public abstract class LoadStepClientBase<T extends LoadStepClient<T>>
 	 */
 	private boolean closesAsStoppedStart(final int slicesStarted) {
 		return startStopped || noSliceStarted(slicesStarted);
+	}
+
+	/**
+	 * How many slices, from the first, the close's aggregators collect files from: every one, or after
+	 * a start that ended as a stop or at a slice refused for its step-id files, the slices whose start
+	 * returned only, none when no slice started. The others wrote nothing of this step.
+	 */
+	private int collectedSliceCount(final int slicesStarted) {
+		return closesAsStoppedStart(slicesStarted) || sliceRefusedForStepIdFiles
+						? Math.min(slicesStarted, fileMgrs.size())
+						: fileMgrs.size();
 	}
 
 	/**

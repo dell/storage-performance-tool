@@ -41,5 +41,12 @@ public final class LogDrainBounds {
 	/** Before a run reports {@code STOPPED}. */
 	public static final long RUN_STOPPED_MILLIS = 2_000L;
 
+	/**
+	 * The free slots the asynchronous loggers' queue must have for a wait's caller to log what the
+	 * wait found: a log call into a full queue blocks until the consumer frees a slot, which a stuck
+	 * consumer never does.
+	 */
+	public static final int QUEUE_HEADROOM_SLOTS = 64;
+
 	private LogDrainBounds() {}
 }

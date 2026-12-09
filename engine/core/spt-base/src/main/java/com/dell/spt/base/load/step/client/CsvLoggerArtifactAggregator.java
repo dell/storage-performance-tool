@@ -2,6 +2,7 @@ package com.dell.spt.base.load.step.client;
 
 import static com.dell.spt.base.Exceptions.throwUncheckedIfInterrupted;
 
+import com.dell.spt.base.concurrent.JvmExit;
 import com.dell.spt.base.integrity.FailurePreservingCleanup;
 import com.dell.spt.base.integrity.IntegrityManifestCompletion;
 import com.dell.spt.base.integrity.IntegrityCsvFormat;
@@ -23,6 +24,8 @@ import java.util.List;
 import java.util.Locale;
 import java.util.UUID;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.LongPredicate;
 import java.util.regex.Pattern;
 import java.util.stream.Stream;
 import org.apache.commons.csv.CSVFormat;
@@ -38,7 +41,11 @@ public final class CsvLoggerArtifactAggregator implements AutoCloseable {
 	private final List<FileManager> fileManagers;
 	private final List<String> sourceNames;
 	private final Path canonicalPath;
+	private final boolean loggedAsynchronously;
+	private final AtomicBoolean logDrainTimedOut;
+	private final LongPredicate logDrain;
 
+	/** As the full constructor, for an artifact written through the asynchronous loggers, with a timeout of its own. */
 	public CsvLoggerArtifactAggregator(
 					final String loadStepId,
 					final List<FileManager> fileManagers,
@@ -46,6 +53,47 @@ public final class CsvLoggerArtifactAggregator implements AutoCloseable {
 					final String artifactName,
 					final String expectedHeader)
 					throws IOException {
+		this(loadStepId, fileManagers, loggerName, artifactName, expectedHeader, true, new AtomicBoolean());
+	}
+
+	/**
+	 * @param loggedAsynchronously whether the slices write the artifact through the asynchronous
+	 *     loggers, so that the entry's file can still have rows queued; a file written at once, such
+	 *     as {@code operation.lifecycle.csv}, is collected without waiting
+	 * @param logDrainTimedOut set once a wait for the entry's queued log events times out, and shared
+	 *     by the aggregators of one step's close: a consumer that is stuck costs that wait once
+	 */
+	public CsvLoggerArtifactAggregator(
+					final String loadStepId,
+					final List<FileManager> fileManagers,
+					final String loggerName,
+					final String artifactName,
+					final String expectedHeader,
+					final boolean loggedAsynchronously,
+					final AtomicBoolean logDrainTimedOut)
+					throws IOException {
+		this(
+						loadStepId, fileManagers, loggerName, artifactName, expectedHeader, loggedAsynchronously,
+						logDrainTimedOut, LogUtil::awaitQueuedEventsUninterruptibly);
+	}
+
+	/**
+	 * @param logDrain waits up to the given milliseconds for the queued log events to be written,
+	 *     and tells whether they were
+	 */
+	CsvLoggerArtifactAggregator(
+					final String loadStepId,
+					final List<FileManager> fileManagers,
+					final String loggerName,
+					final String artifactName,
+					final String expectedHeader,
+					final boolean loggedAsynchronously,
+					final AtomicBoolean logDrainTimedOut,
+					final LongPredicate logDrain)
+					throws IOException {
+		this.loggedAsynchronously = loggedAsynchronously;
+		this.logDrainTimedOut = logDrainTimedOut;
+		this.logDrain = logDrain;
 		this.loadStepId = loadStepId;
 		this.artifactName = artifactName;
 		this.expectedHeader = CSVFormat.RFC4180.parse(new java.io.StringReader(expectedHeader + "\r\n"))
@@ -125,22 +173,46 @@ public final class CsvLoggerArtifactAggregator implements AutoCloseable {
 		}
 	}
 
-	private void collectAndPublish(final int sliceCount) throws IOException {
-		// The entry's file is written through the asynchronous logger: wait for its last rows
-		final long drainStart = System.nanoTime();
-		final boolean drained = LogUtil.awaitQueuedEventsUninterruptibly(LogDrainBounds.ARTIFACT_AGGREGATION_MILLIS);
-		Loggers.MSG.debug(
-						"{}: waited {} ms for the queued log events before collecting {}",
-						loadStepId,
-						TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - drainStart),
-						artifactName);
-		if (!drained) {
-			Loggers.ERR.warn(
-							"{}: the entry's queued log events were not written within {} ms; {} may miss its last rows",
-							loadStepId,
-							LogDrainBounds.ARTIFACT_AGGREGATION_MILLIS,
-							artifactName);
+	/**
+	 * Waits, within a bound, for the entry's file of an artifact written through the asynchronous
+	 * loggers to receive its queued rows. It does not wait once an earlier wait of this step's close
+	 * has timed out, nor once the JVM has begun to exit, when the shutdown hook writes the queue. What
+	 * it found is logged only while the queue has room, so that a full queue cannot hold the close.
+	 */
+	private void awaitQueuedRows() {
+		if (!loggedAsynchronously || JvmExit.begun()) {
+			return;
 		}
+		if (logDrainTimedOut.get()) {
+			if (LogUtil.hasQueueHeadroom()) {
+				Loggers.ERR.warn(
+								"{}: {} is collected without waiting for the entry's queued log events, as an earlier wait of this step's close ran out; it may miss its last rows",
+								loadStepId,
+								artifactName);
+			}
+			return;
+		}
+		final long start = System.nanoTime();
+		final boolean drained = logDrain.test(LogDrainBounds.ARTIFACT_AGGREGATION_MILLIS);
+		final long waitedMillis = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start);
+		if (!drained) {
+			logDrainTimedOut.set(true);
+		}
+		if (LogUtil.hasQueueHeadroom()) {
+			Loggers.MSG.debug(
+							"{}: waited {} ms for the queued log events before collecting {}", loadStepId, waitedMillis, artifactName);
+			if (!drained) {
+				Loggers.ERR.warn(
+								"{}: the entry's queued log events were not written after {} ms; {} may miss its last rows",
+								loadStepId,
+								waitedMillis,
+								artifactName);
+			}
+		}
+	}
+
+	private void collectAndPublish(final int sliceCount) throws IOException {
+		awaitQueuedRows();
 		final Path parent = canonicalPath.toAbsolutePath().getParent();
 		Files.createDirectories(parent);
 		for (int i = 0; i < sliceCount; i++) {
