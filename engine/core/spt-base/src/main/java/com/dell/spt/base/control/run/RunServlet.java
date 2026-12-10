@@ -19,6 +19,7 @@ import com.dell.spt.base.config.InvalidTextValueException;
 import com.dell.spt.base.env.Extension;
 import com.dell.spt.base.load.step.LoadStepManagerService;
 import com.dell.spt.base.load.step.ScenarioUtil;
+import com.dell.spt.base.logging.LogDrainBounds;
 import com.dell.spt.base.logging.LogUtil;
 import com.dell.spt.base.logging.Loggers;
 import com.dell.spt.base.metrics.MetricsManager;
@@ -46,6 +47,7 @@ import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.function.BiConsumer;
+import java.util.function.LongPredicate;
 import java.util.stream.Collectors;
 import javax.script.ScriptEngine;
 import javax.servlet.ServletException;
@@ -477,7 +479,9 @@ public class RunServlet extends HttpServlet {
 	 * Wrapper around a Run that publishes terminal status only after the
 	 * delegate's cleanup has returned: {@code STOPPED} after a requested stop or once the JVM has begun
 	 * to exit, {@code FAILED} with a category and an engine-built message after a scenario failure,
-	 * else {@code COMPLETED}.
+	 * else {@code COMPLETED}. Before it publishes, it waits, once and within a bound, for the queued
+	 * log events, such as the copied operation traces, to reach the step's files, which a reader
+	 * fetches at the terminal status; at JVM exit the shutdown hook writes them instead.
 	 */
 	static final class StatusAwareRun implements Run {
 
@@ -490,10 +494,22 @@ public class RunServlet extends HttpServlet {
 		private final AtomicBoolean stopRequested = new AtomicBoolean();
 		private final AtomicReference<ExecutionState> executionState = new AtomicReference<>(ExecutionState.NEW);
 		private final CountDownLatch completion = new CountDownLatch(1);
+		private final LongPredicate logDrain;
+		// Only the thread that runs the delegate reads and sets it.
+		private boolean logsDrained;
 
 		StatusAwareRun(final Run delegate, final ApiStatus apiStatus) {
+			this(delegate, apiStatus, LogUtil::awaitQueuedEventsUninterruptibly);
+		}
+
+		/**
+		 * @param logDrain waits up to the given milliseconds for the queued log events to be written,
+		 *     and tells whether they were
+		 */
+		StatusAwareRun(final Run delegate, final ApiStatus apiStatus, final LongPredicate logDrain) {
 			this.delegate = delegate;
 			this.apiStatus = apiStatus;
+			this.logDrain = logDrain;
 		}
 
 		@Override
@@ -515,7 +531,11 @@ public class RunServlet extends HttpServlet {
 			try {
 				failure = runDelegate();
 			} catch (final RunTerminalException e) {
-				apiStatus.setFailed(e.stepId(), e.category(), e.getMessage());
+				try {
+					drainLogsOnce();
+				} finally {
+					apiStatus.setFailed(e.stepId(), e.category(), e.getMessage());
+				}
 				throw e;
 			} catch (final Error e) {
 				// A Java error from a call the scenario makes passes the script engine as it is
@@ -532,6 +552,7 @@ public class RunServlet extends HttpServlet {
 				}
 			} finally {
 				try {
+					drainLogsOnce();
 					// A stop's interruption reaches the scenario as a failure, so a requested stop wins. The
 					// shutdown hook stops the run with no request, and the scenario may then end normally.
 					if (stopRequested.get() || JvmExit.begun()) {
@@ -547,6 +568,33 @@ public class RunServlet extends HttpServlet {
 					executionState.set(ExecutionState.FINISHED);
 					completion.countDown();
 				}
+			}
+		}
+
+		/**
+		 * Waits for the queued log events once, before the first terminal status this run publishes:
+		 * for at most {@link LogDrainBounds#RUN_STOPPED_MILLIS} after a requested stop, else {@link
+		 * LogDrainBounds#RUN_END_MILLIS}. An interrupt does not cut the wait short: a stop interrupts
+		 * the scenario thread before it gets here. Once the JVM has begun to exit it does not wait. A
+		 * wait that runs out is warned of only while the queue has room: a log call into a full queue
+		 * would hold the end back past the bound.
+		 */
+		private void drainLogsOnce() {
+			if (logsDrained) {
+				return;
+			}
+			logsDrained = true;
+			if (JvmExit.begun()) {
+				return;
+			}
+			final long maxWaitMillis = stopRequested.get()
+							? LogDrainBounds.RUN_STOPPED_MILLIS
+							: LogDrainBounds.RUN_END_MILLIS;
+			final long start = System.nanoTime();
+			if (!logDrain.test(maxWaitMillis) && LogUtil.hasQueueHeadroom()) {
+				Loggers.ERR.warn(
+								"The run's queued log events were not written after {} ms; its end is reported, and its files may miss their last rows",
+								TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start));
 			}
 		}
 

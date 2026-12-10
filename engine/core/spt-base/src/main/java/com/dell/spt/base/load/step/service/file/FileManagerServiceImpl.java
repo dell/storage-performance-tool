@@ -64,4 +64,9 @@ public final class FileManagerServiceImpl extends ServiceBase implements FileMan
 	public final void deleteFile(final String fileName) throws IOException {
 		localFileMgr.deleteFile(fileName);
 	}
+
+	@Override
+	public final boolean drainLogs(final long maxWaitMillis) throws IOException {
+		return localFileMgr.drainLogs(maxWaitMillis);
+	}
 }

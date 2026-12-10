@@ -59,6 +59,20 @@ public interface FileManager extends Remote {
 
 	void deleteFile(final String fileName) throws IOException;
 
+	/**
+	 * Waits for this engine's asynchronous loggers to write the events they have queued, such as its
+	 * operation trace and integrity rows, so that the entry reads a step's files whole. A call waits
+	 * for at most {@code maxWaitMillis}, and at most {@link
+	 * com.dell.spt.base.logging.LogDrainBounds#WORKER_CALL_MILLIS} however long the caller asks for, so
+	 * that the entry polls it again within its own budget. An engine older than this method answers it
+	 * with an {@link java.rmi.UnmarshalException} for an unrecognized method hash. It is not a default
+	 * method: an interface with one is initialized with each implementation, and this interface's own
+	 * {@link #INSTANCE} initializes one, so two threads could deadlock initializing the two.
+	 *
+	 * @return whether the queue was seen empty
+	 */
+	boolean drainLogs(final long maxWaitMillis) throws IOException;
+
 	static OpenOption[] readOpenOptions() {
 		return READ_OPTIONS.toArray(OpenOption[]::new);
 	}

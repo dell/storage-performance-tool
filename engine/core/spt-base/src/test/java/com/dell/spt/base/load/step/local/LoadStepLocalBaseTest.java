@@ -24,11 +24,16 @@ import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.eq;
 
+import com.dell.spt.base.concurrent.JvmExit;
+import com.dell.spt.base.concurrent.JvmExitTestSupport;
 import com.dell.spt.base.config.TestConfigBuilder;
 import com.dell.spt.base.env.Extension;
 import com.dell.spt.base.load.step.PreparationStatus;
 import com.dell.spt.base.control.run.RunTerminalException;
+import com.dell.spt.base.logging.FullLogQueue;
+import com.dell.spt.base.logging.LogDrainBounds;
 import com.dell.spt.base.logging.Loggers;
+import com.dell.spt.base.logging.SlowLogEvent;
 import com.dell.spt.base.integrity.IntegrityTerminalException;
 import com.dell.spt.base.item.op.OpType;
 import com.dell.spt.base.item.op.deletion.DeleteObjectLifecycleSnapshot;
@@ -1745,6 +1750,78 @@ class LoadStepLocalBaseTest {
 		case STOP -> verify(context, mode).stop();
 		case CLOSE -> verify(context, mode).close();
 		default -> throw new AssertionError(phase);
+		}
+	}
+
+	/** A slice's close returns only once the queued log events, such as its last trace rows, are written. */
+	@Test
+	void aSliceCloseWaitsForASlowQueuedLogEvent() throws Exception {
+		final Config config = baseConfig();
+		config.val("load-step-id", "close-drain-" + UUID.randomUUID());
+		final TestLoadStepLocalBase loadStep = new TestLoadStepLocalBase(config, mockMetricsManager(), mockContext());
+		try (final var event = new SlowLogEvent(400)) {
+			event.log();
+
+			loadStep.close();
+
+			assertTrue(event.written(), "the event was written before the close returned");
+		}
+	}
+
+	/** A standalone DELETE in duration mode closes on its own path, which waits as well. */
+	@Test
+	void aDurationSliceCloseWaitsForASlowQueuedLogEvent() throws Exception {
+		final Config config = durationConfig();
+		config.val("load-step-id", "duration-close-drain-" + UUID.randomUUID());
+		final LoadStepContext context = mock(LoadStepContext.class);
+		final TestLoadStepLocalBase loadStep = new TestLoadStepLocalBase(config, mockMetricsManager(), context);
+		assertDoesNotThrow(loadStep::stop);
+		try (final var event = new SlowLogEvent(400)) {
+			event.log();
+
+			loadStep.close();
+
+			verify(context).close();
+			assertTrue(event.written(), "the event was written before the close returned");
+		}
+	}
+
+	/** Once the JVM has begun to exit, the shutdown hook writes the queue: the close does not wait. */
+	@Test
+	void aSliceCloseAtJvmExitDoesNotWait() throws Exception {
+		final Config config = baseConfig();
+		config.val("load-step-id", "exit-close-drain-" + UUID.randomUUID());
+		final TestLoadStepLocalBase loadStep = new TestLoadStepLocalBase(config, mockMetricsManager(), mockContext());
+		try (final var event = new SlowLogEvent(1_000)) {
+			JvmExit.markBegun();
+			event.log();
+
+			loadStep.close();
+
+			assertFalse(event.written(), "the close waited for the event");
+		} finally {
+			JvmExitTestSupport.reset();
+		}
+	}
+
+	/**
+	 * A queue that is full behind a stuck consumer: the slice's wait ends at its bound, and nothing is
+	 * logged into the full queue, where the log call would block the close past the RMI timeout.
+	 */
+	@Test
+	void aFullQueueBehindAStuckConsumerHoldsTheSliceCloseWaitToItsBound() throws Exception {
+		final var executor = java.util.concurrent.Executors.newSingleThreadExecutor();
+		try (final var queue = new FullLogQueue()) {
+			final long start = System.nanoTime();
+			executor.submit(LoadStepLocalBase::drainQueuedLogEvents).get(5, TimeUnit.SECONDS);
+			final long elapsedMillis = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start);
+
+			assertTrue(
+							elapsedMillis < LogDrainBounds.SLICE_CLOSE_MILLIS + 1_500,
+							"the wait ended at its bound: " + elapsedMillis + " ms");
+			assertEquals(0, queue.freeSlots(), "the queue stayed full");
+		} finally {
+			executor.shutdownNow();
 		}
 	}
 
