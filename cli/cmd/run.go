@@ -1593,11 +1593,12 @@ func oneLineError(err error) string {
 // (autoResultsPhaseBudgets.Summary) doesn't fail the run either: the run and its evidence are whole,
 // and only the CLI's budget was too short for them, such as a very large DELETE's validation. The
 // summary context derives from context.WithoutCancel, so no run cancellation or Ctrl-C ends it, and
-// context.DeadlineExceeded can only be its own deadline. Each resolver calls it last, so a cause it
-// already names keeps its own message.
+// context.DeadlineExceeded can only be its own deadline. The deadline must be the summary's only
+// cause (onlySummaryDeadline): a real failure joined with it still exits 1. Each resolver calls it
+// last, so a cause it already names keeps its own message.
 func summaryFailureError(outcome autoResultsOutcome, stoppedAtDeadline bool) error {
 	if outcome.SummaryErr == nil || outcome.Interrupted || stoppedAtDeadline ||
-		errors.Is(outcome.SummaryErr, context.DeadlineExceeded) {
+		onlySummaryDeadline(outcome.SummaryErr) {
 		return nil
 	}
 	return &ExitCodeError{
@@ -1605,6 +1606,26 @@ func summaryFailureError(outcome autoResultsOutcome, stoppedAtDeadline bool) err
 		Msg:   "the results summary could not be produced: " + oneLineError(outcome.SummaryErr),
 		Cause: outcome.SummaryErr,
 	}
+}
+
+// onlySummaryDeadline reports whether every cause of a summary error is context.DeadlineExceeded.
+// The summary's errors are joined (errors.Join) and wrapped (fmt.Errorf with %w), as in
+// "load results: <step errors joined>", so it walks both: a join counts only when every element
+// does, and a wrapper counts when what it wraps counts.
+func onlySummaryDeadline(err error) bool {
+	if joined, ok := err.(interface{ Unwrap() []error }); ok {
+		causes := joined.Unwrap()
+		for _, cause := range causes {
+			if !onlySummaryDeadline(cause) {
+				return false
+			}
+		}
+		return len(causes) > 0
+	}
+	if wrapper, ok := err.(interface{ Unwrap() error }); ok {
+		return onlySummaryDeadline(wrapper.Unwrap())
+	}
+	return errors.Is(err, context.DeadlineExceeded)
 }
 
 // resolveOrdinaryRunError makes an engine FAILED status authoritative for workloads outside the

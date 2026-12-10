@@ -520,3 +520,51 @@ func TestARunWhoseSummaryCannotBeProducedExits1(t *testing.T) {
 		})
 	}
 }
+
+// A summary that ran out of its time budget keeps exit 0 only when the deadline is its only cause:
+// a real failure joined with it, at any depth, still exits 1, on the ordinary and the DELETE route.
+func TestASummaryDeadlineExemptsOnlyADeadline(t *testing.T) {
+	deadline := func(where string) error {
+		return fmt.Errorf("%s: %w", where, context.DeadlineExceeded)
+	}
+	closeErr := fmt.Errorf("close trace after final summary: %w",
+		&fs.PathError{Op: "close", Path: "trace.log", Err: syscall.EIO})
+	metadataErr := fmt.Errorf("write final lifecycle metadata: %w",
+		errors.New("create temp metadata: open .runmeta-1.tmp: permission denied"))
+	for _, tc := range []struct {
+		name       string
+		summaryErr error
+		wantMsg    string
+	}{
+		{name: "the deadline itself", summaryErr: context.DeadlineExceeded},
+		{name: "deadline only", summaryErr: summaryBudgetErr},
+		{name: "deadline joined with a trace close error",
+			summaryErr: errors.Join(summaryBudgetErr, closeErr),
+			wantMsg:    summaryFailureMsg + "load results: step d-001-delete: DELETE artifact validation canceled: context deadline exceeded; close trace after final summary: close trace.log: "},
+		{name: "deadline joined with a lifecycle metadata error",
+			summaryErr: errors.Join(summaryBudgetErr, metadataErr),
+			wantMsg:    summaryFailureMsg + "load results: step d-001-delete: DELETE artifact validation canceled: context deadline exceeded; write final lifecycle metadata: create temp metadata"},
+		{name: "a nested join where every leaf is the deadline",
+			summaryErr: errors.Join(summaryBudgetErr,
+				fmt.Errorf("load results: %w", errors.Join(deadline("step w-001"), deadline("step w-002"))))},
+		{name: "a nested join with one real error",
+			summaryErr: errors.Join(summaryBudgetErr,
+				errors.Join(deadline("step w-001"), errors.New("refresh final trace artifact: create temp manifest: permission denied"))),
+			wantMsg: "refresh final trace artifact: create temp manifest: permission denied"},
+		// generateRunSummary wraps the loader's joined step errors in one %w: a step that ran out
+		// of time beside a step whose evidence is corrupt is still a failed summary.
+		{name: "a wrapped join of a deadline and an artifact error",
+			summaryErr: fmt.Errorf("load results: %w", errors.Join(
+				deadline("step d-001-delete: DELETE artifact validation canceled"),
+				fmt.Errorf("step r-002-read: range header: %w", io.EOF))),
+			wantMsg: summaryFailureMsg + "load results: step d-001-delete: DELETE artifact validation canceled: context deadline exceeded; step r-002-read: range header: EOF"},
+	} {
+		for _, workload := range []string{WorkloadTypeWrite, scenario.WorkloadTypeDelete} {
+			t.Run(workload+"/"+tc.name, func(t *testing.T) {
+				outcome := autoResultsOutcome{Tracker: completedTracker(), SummaryErr: tc.summaryErr}
+				checkSummaryFailureExit(t, summaryFailureCase{outcome: outcome, wantMsg: tc.wantMsg},
+					resolveRunCompletionError(nil, outcome, true, scenario.Params{WorkloadType: workload}))
+			})
+		}
+	}
+}
