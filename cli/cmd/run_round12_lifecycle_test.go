@@ -136,11 +136,12 @@ func TestResolveRunCompletionErrorLeadsADeleteFailureWithTheFailedStep(t *testin
 }
 
 // A DELETE's final check requires COMPLETED, so its tracker must not stop at "every step looks done".
-func TestAutoResultsTrackerRequiresTheEngineFinalStateOnlyForADelete(t *testing.T) {
+// Every other run but LIST waits too, for the step files the engine writes after the totals row.
+func TestAutoResultsTrackerRequiresTheEngineFinalStateForADelete(t *testing.T) {
 	for _, test := range []struct {
 		workload string
 		want     bool
-	}{{WorkloadTypeDelete, true}, {WorkloadTypeWrite, false}} {
+	}{{WorkloadTypeDelete, true}, {WorkloadTypeWrite, true}, {WorkloadTypeList, false}} {
 		t.Run(test.workload, func(t *testing.T) {
 			step := "mt-001-20260823.100000.000-x"
 			installAutoResultsFakes(t, []string{step})

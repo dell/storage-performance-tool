@@ -1,19 +1,17 @@
 package scenario
 
-// EngineFinalStateRequired reports whether a distributed run must wait for the engine's COMPLETED
-// state before the CLI fetches its results: a write with --save-items, any run that persists op
-// traces, or a mixed run with a PUT share.
-func EngineFinalStateRequired(distributed bool, workload string, saveItems bool, engineOverrides []string, putDistrib int) bool {
-	if !distributed {
-		return false
-	}
-	switch {
-	case workload == workloadTypeWrite && saveItems:
-		return true
-	case EngineOverridesPersistOpTraces(engineOverrides):
-		return true
-	case workload == workloadTypeMixed && putDistrib > 0:
+import "strings"
+
+// EngineFinalStateRequired reports whether a run must wait for the engine's final state
+// (COMPLETED, FAILED or STOPPED) before the CLI fetches its results. Every workload but LIST
+// does: the engine writes or merges step files after the totals row, among them the bucket
+// totals, operation.lifecycle.csv, range.read.csv, the event-loop and NIC-path reports, a
+// multi-context metrics.total.csv and result.xml, item lists and op traces. Only the final state
+// means they are all written. LIST keeps its stable-totals completion unless a distributed LIST
+// persists op traces, which its entry collects from the other nodes after the totals row (#531).
+func EngineFinalStateRequired(distributed bool, workload string, engineOverrides []string) bool {
+	if !strings.EqualFold(strings.TrimSpace(workload), workloadTypeList) {
 		return true
 	}
-	return false
+	return distributed && EngineOverridesPersistOpTraces(engineOverrides)
 }

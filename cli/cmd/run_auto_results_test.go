@@ -497,7 +497,7 @@ func TestStartAutoResults_StaleDiscoveredIDsFromPriorRun(t *testing.T) {
 	tracker.mu.Lock()
 	if !tracker.requireTerminalCalled || tracker.requireTerminalValue {
 		tracker.mu.Unlock()
-		t.Fatalf("ordinary terminal policy = called %t value %t, want explicit false",
+		t.Fatalf("terminal policy without run metadata = called %t value %t, want explicit false",
 			tracker.requireTerminalCalled, tracker.requireTerminalValue)
 	}
 	tracker.mu.Unlock()

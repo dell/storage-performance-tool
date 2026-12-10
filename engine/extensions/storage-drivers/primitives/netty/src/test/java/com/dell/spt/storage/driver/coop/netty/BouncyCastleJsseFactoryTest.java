@@ -18,7 +18,6 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import com.dell.spt.base.config.IllegalConfigurationException;
 import com.dell.spt.base.data.DataInput;
-import com.dell.spt.base.logging.LogUtil;
 import com.dell.spt.base.logging.Loggers;
 import com.dell.spt.storage.driver.coop.netty.PqcTlsLoopback.Outcome;
 import com.dell.spt.storage.driver.coop.netty.PqcTlsLoopback.Server;
@@ -38,13 +37,16 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
 import java.util.Locale;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicLong;
 import javax.crypto.Cipher;
 import javax.net.ssl.KeyManagerFactory;
 import javax.net.ssl.SSLEngine;
 import org.apache.logging.log4j.Level;
-import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.core.LogEvent;
+import org.apache.logging.log4j.core.Logger;
 import org.apache.logging.log4j.core.appender.AbstractAppender;
 import org.apache.logging.log4j.core.config.Property;
 import org.bouncycastle.jce.provider.BouncyCastleProvider;
@@ -368,46 +370,95 @@ class BouncyCastleJsseFactoryTest {
 	}
 
 	private static CapturingAppender attachCapture() {
-		final var msgLogger = (org.apache.logging.log4j.core.Logger) LogManager.getLogger(Loggers.MSG.getName());
-		final var appender = new CapturingAppender(msgLogger.getLevel());
+		final var msgLogger = (Logger) Loggers.MSG;
+		final var previousLevel = msgLogger.getLevel();
+		final var levelChanged = previousLevel == null
+						|| (previousLevel.isMoreSpecificThan(Level.INFO) && !Level.INFO.equals(previousLevel));
+		final var appender = new CapturingAppender(msgLogger, previousLevel, levelChanged);
 		appender.start();
 		msgLogger.addAppender(appender);
-		msgLogger.setLevel(Level.INFO);
+		if (levelChanged) {
+			msgLogger.setLevel(Level.INFO);
+		}
+		try {
+			appender.clear();
+		} catch (final Throwable t) {
+			detachCapture(appender);
+			throw t;
+		}
 		return appender;
 	}
 
 	private static void detachCapture(final CapturingAppender appender) {
-		LogUtil.flushAll();
-		final var msgLogger = (org.apache.logging.log4j.core.Logger) LogManager.getLogger(Loggers.MSG.getName());
-		msgLogger.removeAppender(appender);
-		msgLogger.setLevel(appender.previousLevel);
-		appender.stop();
+		try {
+			appender.drain(2_000, false);
+		} finally {
+			appender.logger.removeAppender(appender);
+			if (appender.levelChanged) {
+				appender.logger.setLevel(appender.previousLevel);
+			}
+			appender.stop();
+		}
 	}
 
 	private static final class CapturingAppender extends AbstractAppender {
 
-		private final List<String> messages = Collections.synchronizedList(new ArrayList<>());
-		private final Level previousLevel;
+		private static final AtomicLong SEQ = new AtomicLong();
 
-		private CapturingAppender(final Level previousLevel) {
-			super("netty-no-bc-capture", null, null, true, Property.EMPTY_ARRAY);
+		private final Logger logger;
+		private final List<String> messages = Collections.synchronizedList(new ArrayList<>());
+		private final ConcurrentHashMap<String, CountDownLatch> fences = new ConcurrentHashMap<>();
+		private final Level previousLevel;
+		private final boolean levelChanged;
+
+		private CapturingAppender(final Logger logger, final Level previousLevel, final boolean levelChanged) {
+			super("netty-no-bc-capture-" + SEQ.incrementAndGet(), null, null, true, Property.EMPTY_ARRAY);
+			this.logger = logger;
 			this.previousLevel = previousLevel;
+			this.levelChanged = levelChanged;
 		}
 
 		@Override
 		public void append(final LogEvent event) {
-			messages.add(event.getMessage().getFormattedMessage());
+			final var message = event.getMessage().getFormattedMessage();
+			final var latch = fences.remove(message);
+			if (latch != null) {
+				latch.countDown();
+				return;
+			}
+			messages.add(message);
 		}
 
 		boolean contains(final String fragment) {
-			LogUtil.flushAll();
+			drain(10_000, true);
 			synchronized (messages) {
 				return messages.stream().anyMatch(m -> m.contains(fragment));
 			}
 		}
 
 		void clear() {
+			drain(10_000, true);
 			messages.clear();
+		}
+
+		private void drain(final long timeoutMillis, final boolean failOnTimeout) {
+			final var token = "netty-no-bc-fence-" + SEQ.incrementAndGet();
+			final var latch = new CountDownLatch(1);
+			fences.put(token, latch);
+			logger.warn(token);
+			try {
+				final boolean arrived = latch.await(timeoutMillis, TimeUnit.MILLISECONDS);
+				if (!arrived && failOnTimeout) {
+					throw new AssertionError("Async log fence was not delivered within " + timeoutMillis + " ms");
+				}
+			} catch (final InterruptedException e) {
+				Thread.currentThread().interrupt();
+				if (failOnTimeout) {
+					throw new AssertionError("Interrupted while draining async logger", e);
+				}
+			} finally {
+				fences.remove(token);
+			}
 		}
 	}
 }
