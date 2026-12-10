@@ -55,6 +55,7 @@ type autoTerminateFake struct {
 	stopFound   bool  // DELETE /run found the run active
 	stopErr     error // DELETE /run failed
 	allFailed   bool  // every request of the run failed
+	summaryErr  error // the results summary could not be produced
 	onStop      func()
 	calls       atomic.Int32
 	shutdown    chan struct{}
@@ -157,6 +158,9 @@ func installAutoTerminateMonitorSeams(t *testing.T, fake *autoTerminateFake) {
 		fake.mu.Lock()
 		fake.summaryEnds = append(fake.summaryEnds, end)
 		fake.mu.Unlock()
+		if fake.summaryErr != nil {
+			return nil, fake.summaryErr
+		}
 		if !fake.allFailed {
 			return nil, nil
 		}
@@ -225,6 +229,7 @@ const (
 	autoTerminateWantUnconfirmed = "auto-terminate: the stop at the deadline was not confirmed"
 	autoTerminateWantAllFailed   = "every request of phase Write failed"
 	autoTerminateWantInterrupt   = "interrupt"
+	autoTerminateWantNoSummary   = "the results summary could not be produced: load results: step mock-step: required partial READ evidence is unavailable"
 
 	autoTerminateClosingStopped = "Auto-terminate: the run was stopped at the 1 s deadline"
 	autoTerminateClosingEnded   = "Auto-terminate: the run had already ended at the 1 s deadline"
@@ -240,6 +245,9 @@ type autoTerminateCommandCase struct {
 	stopFails  bool
 	allFailed  bool
 	ctrlC      bool
+	// summaryFails: the results summary can't be loaded, as when the deadline stops a partial
+	// READ before its READ step leaves its evidence.
+	summaryFails bool
 
 	want        string // autoTerminateWant*
 	wantEvents  []string
@@ -329,6 +337,25 @@ var autoTerminateCommandCases = []autoTerminateCommandCase{
 	{
 		name: "ctrl-c during the stop", shutdownOn: true, stopFound: true, ctrlC: true,
 		want: autoTerminateWantInterrupt, wantEvents: []string{"stop", "fetch", "shutdown"},
+	},
+	{
+		name: "stopped before the evidence a summary needs", shutdownOn: true, stopFound: true, summaryFails: true,
+		want: autoTerminateWantExit0, wantEvents: []string{"stop", "fetch", "shutdown"},
+		wantLines:   []string{autoTerminateMonitorStopped, "Auto-results: summary generation encountered issues; see log."},
+		wantClosing: autoTerminateClosingStopped,
+	},
+	{
+		name: "stop accepted but the run completed on its own without a summary", shutdownOn: true, stopFound: true,
+		engine: engineCompletesDuringStop, summaryFails: true,
+		want: autoTerminateWantExit0, wantEvents: []string{"stop", "fetch", "shutdown"},
+		wantClosing: autoTerminateClosingEnded, noStoppedLine: true,
+	},
+	{
+		name: "run already ended at the deadline without a summary", shutdownOn: true,
+		engine: engineAlreadyCompleted, summaryFails: true,
+		want: autoTerminateWantNoSummary, wantEvents: []string{"stop", "fetch", "shutdown"},
+		wantLines:   []string{fmt.Sprintf(autoTerminateMonitorEnded, constants.StateCompleted)},
+		wantClosing: autoTerminateClosingEnded, noStoppedLine: true,
 	},
 }
 
@@ -422,6 +449,9 @@ func setAutoTerminateGate(t *testing.T) {
 
 func newAutoTerminateFake(test autoTerminateCommandCase, cancel context.CancelFunc) *autoTerminateFake {
 	fake := &autoTerminateFake{engine: test.engine, stopFound: test.stopFound, allFailed: test.allFailed}
+	if test.summaryFails {
+		fake.summaryErr = errors.New("load results: step mock-step: required partial READ evidence is unavailable")
+	}
 	if test.stopFails {
 		fake.stopErr = errors.New("stop status 500")
 	}
