@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 
 ## [Unreleased]
 
+### Fixed
+
+- **Runs wait for the engine to finish writing their results** — Every run except LIST now waits for the engine's final state before fetching its results: local, remote single-host and multi-host runs, and `spt replay`. Before, a run could fetch `metrics.bucket.total.csv`, `metrics.bucket.steady.total.csv`, `operation.lifecycle.csv`, `range.read.csv`, the event-loop and NIC-path reports, a multi-context `metrics.total.csv` or `result.xml`, or a multi-host replay's `items.csv` while the engine was still writing it, and save it short or missing without an error; a partial READ then had no results summary. A remote or multi-host DELETE whose final DELETE metrics cannot be read within about 2 s of the engine reporting the run done now exits 1, as a local one does. Since 5.11.0. **Compatibility:** such runs end up to about 1 s later; Ctrl-C while the engine finishes, or a run the engine reports FAILED while it finishes, exits 1 instead of 0; and an engine that does not answer `/status` for 2 minutes before the run is done fails the run, even while its metrics still answer.
+
 ## [5.17.3] - 2026-12-09
 
 ### Fixed

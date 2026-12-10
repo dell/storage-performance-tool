@@ -309,9 +309,10 @@ func (m *autoResultsMonitor) markWorkloadTerminal() {
 }
 
 // autoResultsRequiresTerminalState reports whether completion waits for the engine's final state
-// rather than a stable totals file. A DELETE's outcome requires it, and a large step can look done
-// well before the engine reports it. A distributed run whose entry collects the nodes' item lists or
-// op traces after the totals row needs it too, or the fetch and /shutdown race that copy.
+// rather than a stable totals file. A verification run needs it for its outcome; every other run
+// but LIST needs it because the engine writes or merges step files after the totals row (see
+// scenario.EngineFinalStateRequired), so a fetch on stable totals races that write. A distributed
+// LIST waits only when it persists op traces.
 func autoResultsRequiresTerminalState(verificationRun bool, metadata *runMetadata) bool {
 	if verificationRun {
 		return true
@@ -319,14 +320,8 @@ func autoResultsRequiresTerminalState(verificationRun bool, metadata *runMetadat
 	if metadata == nil {
 		return false
 	}
-	return metadata.WorkloadType == WorkloadTypeDelete || runNeedsEngineFinalState(metadata)
-}
-
-func runNeedsEngineFinalState(metadata *runMetadata) bool {
-	params := metadata.ScenarioParams
 	distributed := metadata.MultiHost != nil && metadata.MultiHost.Enabled && metadata.readyHosts != 1
-	return scenario.EngineFinalStateRequired(
-		distributed, metadata.WorkloadType, params.SaveItems, metadata.engineOverrides, params.PutDistrib)
+	return scenario.EngineFinalStateRequired(distributed, metadata.WorkloadType, metadata.engineOverrides)
 }
 
 func configureAutoResultsTracker(tracker autoResultsRunTracker, expectedRunID int64, debug, requireTerminal bool) {
@@ -1591,11 +1586,12 @@ func oneLineError(err error) string {
 // integrity and DELETE contracts: the run exits 1 with the engine's cause even when the presenter
 // reported none, and missing metrics or artifacts never replace that cause. A run whose engine
 // was lost or stopped from outside exits 1 (lostEngineRunError). A run that finished cleanly also
-// exits 1 if every request of a phase failed, since its numbers measured nothing. The tracker of an
-// ordinary run returns once its step files are stable, so a finished run can still read RUNNING,
-// and only a stop it saw keeps a run from being judged: the stop says why it ended. A stop after
-// the tracker returned only cut the last pause, so those phases had finished and are judged. A
-// tracker that failed can't say a phase finished, so its summary isn't judged.
+// exits 1 if every request of a phase failed, since its numbers measured nothing. The tracker of a
+// LIST that does not wait for the engine's final state returns once its step files are stable, so a
+// finished run can still read RUNNING, and only a stop it saw keeps a run from being judged: the
+// stop says why it ended. A stop after the tracker returned only cut the last pause, so those
+// phases had finished and are judged. A tracker that failed can't say a phase finished, so its
+// summary isn't judged. Every other run's tracker returns at the engine's final state.
 func resolveOrdinaryRunError(runErr error, outcome autoResultsOutcome) error {
 	if failure := trackedFailureError(runErr, outcome.Tracker); failure != nil {
 		return failure
