@@ -16,6 +16,7 @@ import java.io.IOException;
 import java.io.ObjectInputStream;
 import java.io.ObjectOutputStream;
 import java.nio.ByteBuffer;
+import java.security.MessageDigest;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HexFormat;
@@ -27,6 +28,9 @@ class DedupeStampResumeTest {
 	private static final String DST = "/bucket";
 	private static final long SIZE = 16L * 1024 * 1024 + 12_345;
 	private static final long SMALL_SIZE = 300_000L;
+	/** SHA-256 of the bytes f49c528d1 emits for these two routes, from running the same bodies on it. */
+	private static final String BASE_ITEMS_FILE_UPDATE_SHA256 = "c2f31baa3f290a3d5abe5cd0d8f6edcbdbabf40f2ec8b44631bd48e22cffb597";
+	private static final String BASE_RENAME_BEFORE_EMISSION_SHA256 = "05c75338551d3d6e5fbe80dcb8b1c9a52ff6d9e08505cca1fbe735cee936ecf3";
 
 	private static DataInput input(final boolean dedupable) throws Exception {
 		return DataInput.instance(null, "7a42d9c483244167", new SizeInBytes("1MB"), 25, false, 0.0, dedupable);
@@ -55,6 +59,10 @@ class DedupeStampResumeTest {
 		}
 		item.position(0);
 		return res;
+	}
+
+	private static String sha256(final byte[] bytes) throws Exception {
+		return HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(bytes));
 	}
 
 	/** Object id stamped in the first whole 4 KiB chunk of an emitted part, as hex. */
@@ -123,7 +131,7 @@ class DedupeStampResumeTest {
 	}
 
 	@Test
-	void multipartObjectsMatchTheSinglePutAndTheWholeObjectPreHash() throws Exception {
+	void multipartObjectsMatchTheSinglePutInPlainAndPreHashedWrites() throws Exception {
 		for (final long partSize : new long[]{5_500_000L, 6L * 1024 * 1024
 		}) {
 			for (final boolean dedupable : new boolean[]{false, true
@@ -132,14 +140,22 @@ class DedupeStampResumeTest {
 					final boolean first = object == 1;
 					final String name = "mpu" + object;
 					final byte[] singlePut = emit(item(name, SIZE, dedupable));
-					final List<String> ids = new ArrayList<>();
-					final byte[] whole = multipartBytes(item(name, SIZE, dedupable), partSize, first, false, false, ids);
-					if (!dedupable) {
-						assertEquals(1, ids.stream().distinct().count(), "part stamps of " + name + " differ: " + ids);
+					for (final boolean preHashed : new boolean[]{false, true
+					}) {
+						final DataItemImpl parent = item(name, SIZE, dedupable);
+						final byte[] preHash = preHashed ? emit(parent) : null;
+						final List<String> ids = new ArrayList<>();
+						final byte[] whole = multipartBytes(parent, partSize, first, false, false, ids);
+						if (!dedupable) {
+							assertEquals(1, ids.stream().distinct().count(), "part stamps of " + name + " differ: " + ids);
+						}
+						final String caseName = "partSize=" + partSize + ", object=" + name + ", dedupable=" + dedupable
+										+ ", preHashed=" + preHashed;
+						assertArrayEquals(singlePut, whole, "single-PUT match, " + caseName);
+						if (preHashed) {
+							assertArrayEquals(preHash, whole, "pre-hash match, " + caseName);
+						}
 					}
-					assertArrayEquals(
-									singlePut, whole,
-									"single-PUT match, partSize=" + partSize + ", object=" + name + ", dedupable=" + dedupable);
 				}
 			}
 		}
@@ -230,6 +246,21 @@ class DedupeStampResumeTest {
 			renamedOp.reset();
 			assertArrayEquals(before, emit(renamed), "response-handler rename to " + newName);
 		}
+	}
+
+	@Test
+	void itemsFileUpdateRowKeepsTheBaseBytes() throws Exception {
+		final DataItemImpl update = new DataItemImpl("/bucket/fil,1234abcd,300000,0/");
+		update.dataInput(input(false));
+		new DataOperationImpl<>(0, OpType.UPDATE, update, null, null, null, null, 0);
+		assertEquals(BASE_ITEMS_FILE_UPDATE_SHA256, sha256(emit(update)), "name=" + update.name());
+	}
+
+	@Test
+	void renameBeforeFirstEmissionKeepsTheBaseBytes() throws Exception {
+		final DataItemImpl renamed = item("ctorName", SMALL_SIZE, false);
+		renamed.name("userName");
+		assertEquals(BASE_RENAME_BEFORE_EMISSION_SHA256, sha256(emit(renamed)));
 	}
 
 	@Test
