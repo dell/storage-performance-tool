@@ -33,6 +33,7 @@ public class DataItemImpl extends ItemImpl implements DataItem {
 	private static final int STAMP_SIZE = 16;
 	private static final long FNV64_OFFSET_BASIS = 0xcbf29ce484222325L;
 	private static final long FNV64_PRIME = 0x100000001b3L;
+	private static final Object OBJECT_ID_CACHED = new Object();
 	//
 	private static final char LAYER_MASK_SEP = '/';
 	//
@@ -44,7 +45,9 @@ public class DataItemImpl extends ItemImpl implements DataItem {
 	protected long offset = 0;
 	protected long position = 0;
 	protected long size = 0;
-	private transient String cachedObjectIdSourceName = null;
+	// Not serialized: a deserialized unaligned slice loses it.
+	protected long sliceOffset = 0;
+	private transient Object stampSourceName = null;
 	private transient long cachedObjectId = 0;
 	//
 	protected final BitSet modifiedRangesMask = new BitSet(Long.SIZE);
@@ -147,9 +150,15 @@ public class DataItemImpl extends ItemImpl implements DataItem {
 					final long internalOffset,
 					final long size,
 					final boolean nextLayer) {
+		if (baseDataItem.name() != null) {
+			name(baseDataItem.name());
+		}
+		this.stampSourceName = baseDataItem.stampSourceName;
+		this.cachedObjectId = baseDataItem.cachedObjectId;
 		this.dataInput = baseDataItem.dataInput;
 		this.dataInputSize = baseDataItem.dataInputSize;
 		this.offset = baseDataItem.offset + internalOffset;
+		this.sliceOffset = baseDataItem.sliceOffset + internalOffset;
 		this.size = size;
 		this.layerNum = baseDataItem.layerNum + (nextLayer ? 1 : 0);
 	}
@@ -247,6 +256,7 @@ public class DataItemImpl extends ItemImpl implements DataItem {
 	public final void offset(final long offset) {
 		this.offset = offset < 0 ? Long.MAX_VALUE + offset + 1 : offset;
 		position = 0;
+		sliceOffset = 0;
 	}
 
 	//
@@ -259,6 +269,9 @@ public class DataItemImpl extends ItemImpl implements DataItem {
 			throw new IllegalArgumentException();
 		}
 		final DataItemImpl dataItemSlice = new DataItemImpl(name(), offset + from, partSize, layerNum);
+		dataItemSlice.sliceOffset = this.sliceOffset + from;
+		dataItemSlice.stampSourceName = this.stampSourceName;
+		dataItemSlice.cachedObjectId = this.cachedObjectId;
 		final var dataInput = this.dataInput;
 		if (dataInput != null) {
 			dataItemSlice.dataInput(dataInput);
@@ -350,22 +363,31 @@ public class DataItemImpl extends ItemImpl implements DataItem {
 		return hash;
 	}
 
+	/** Keeps the stamp object id on the name the item had before {@code buildItemPath} renames it. */
+	public final void latchObjectIdSourceName() {
+		if (stampSourceName == null) {
+			stampSourceName = name();
+		}
+	}
+
 	private long objectId() {
-		final String itemName = name();
+		final Object src = stampSourceName;
+		if (src == OBJECT_ID_CACHED) {
+			return cachedObjectId;
+		}
+		final String itemName = src != null ? (String) src : name();
 		if (itemName == null) {
 			return 0;
 		}
-		if (!itemName.equals(cachedObjectIdSourceName)) {
-			cachedObjectId = fnv1a64(itemName);
-			cachedObjectIdSourceName = itemName;
-		}
+		cachedObjectId = fnv1a64(itemName);
+		stampSourceName = OBJECT_ID_CACHED;
 		return cachedObjectId;
 	}
 
-	private void writeStamp(final ByteBuffer stampBuffer) {
+	private void writeStamp(final ByteBuffer stampBuffer, final long chunkStartOffset) {
 		stampBuffer.clear();
 		stampBuffer.putLong(objectId());
-		stampBuffer.putLong(offset + position);
+		stampBuffer.putLong(chunkStartOffset);
 		stampBuffer.flip();
 	}
 
@@ -388,13 +410,13 @@ public class DataItemImpl extends ItemImpl implements DataItem {
 		long doneCount = 0;
 		final long maxCount = dst.remaining();
 		while (doneCount < maxCount && dst.remaining() > 0) {
-			final long chunkOffset = position % CHUNK_SIZE;
+			final long chunkOffset = (sliceOffset + position) % CHUNK_SIZE;
 			if (chunkOffset < STAMP_SIZE) {
 				if (maxCount - doneCount <= 0 || dst.remaining() == 0) {
 					break;
 				}
 				final ByteBuffer stampBuff = STAMP_BUFFER.get();
-				writeStamp(stampBuff);
+				writeStamp(stampBuff, offset + position - chunkOffset);
 				stampBuff.position((int) chunkOffset);
 				final int stampRemaining = STAMP_SIZE - (int) chunkOffset;
 				final int stampToPut = (int) Math.min(Math.min(stampRemaining, maxCount - doneCount), dst.remaining());
@@ -477,10 +499,10 @@ public class DataItemImpl extends ItemImpl implements DataItem {
 			return doneCount;
 		}
 		while (doneCount < maxCount) {
-			final long chunkOffset = position % CHUNK_SIZE;
+			final long chunkOffset = (sliceOffset + position) % CHUNK_SIZE;
 			if (chunkOffset < STAMP_SIZE) {
 				final ByteBuffer stampBuff = STAMP_BUFFER.get();
-				writeStamp(stampBuff);
+				writeStamp(stampBuff, offset + position - chunkOffset);
 				stampBuff.position((int) chunkOffset);
 				final int stampRemaining = STAMP_SIZE - (int) chunkOffset;
 				final int stampToWrite = (int) Math.min(stampRemaining, maxCount - doneCount);
@@ -538,10 +560,10 @@ public class DataItemImpl extends ItemImpl implements DataItem {
 		final ByteBuffer ringBuff = dataInput.getLayer(layerNum).asReadOnlyBuffer();
 		long doneCount = 0;
 		while (doneCount < maxCount) {
-			final long chunkOffset = position % CHUNK_SIZE;
+			final long chunkOffset = (sliceOffset + position) % CHUNK_SIZE;
 			if (chunkOffset < STAMP_SIZE) {
 				final ByteBuffer stampBuff = STAMP_BUFFER.get();
-				writeStamp(stampBuff);
+				writeStamp(stampBuff, offset + position - chunkOffset);
 				stampBuff.position((int) chunkOffset);
 				final int stampRemaining = STAMP_SIZE - (int) chunkOffset;
 				final int stampToWrite = (int) Math.min(stampRemaining, maxCount - doneCount);
@@ -588,10 +610,10 @@ public class DataItemImpl extends ItemImpl implements DataItem {
 			return;
 		}
 		if (!dataInput.isDedupable()) {
-			final long chunkOffset = position % CHUNK_SIZE;
+			final long chunkOffset = (sliceOffset + position) % CHUNK_SIZE;
 			if (chunkOffset < STAMP_SIZE) {
 				final ByteBuffer stampBuff = ByteBuffer.allocate(STAMP_SIZE);
-				writeStamp(stampBuff);
+				writeStamp(stampBuff, offset + position - chunkOffset);
 				stampBuff.position((int) chunkOffset);
 				final int stampRemaining = STAMP_SIZE - (int) chunkOffset;
 				final int stampToWrite = (int) Math.min(stampRemaining, maxCount);
@@ -709,6 +731,9 @@ public class DataItemImpl extends ItemImpl implements DataItem {
 	@Override
 	public void readExternal(final ObjectInput in) throws IOException, ClassNotFoundException {
 		super.readExternal(in);
+		stampSourceName = null;
+		cachedObjectId = 0;
+		sliceOffset = 0;
 		layerNum = in.readInt();
 		offset = in.readLong();
 		position = in.readLong();

@@ -5,6 +5,7 @@ import static java.lang.System.nanoTime;
 
 import com.dell.spt.base.integrity.IntegrityMetadata;
 import com.dell.spt.base.integrity.IntegrityVerificationResult;
+import com.dell.spt.base.item.DataItemImpl;
 import com.dell.spt.base.item.IntegrityManifestDataItem;
 import com.dell.spt.base.item.Item;
 import com.dell.spt.base.item.ItemNamePaths;
@@ -120,6 +121,9 @@ public interface Operation<I extends Item> {
 	default void buildItemPath(final I item, final String itemPath) {
 		if (item instanceof IntegrityManifestDataItem) {
 			return;
+		}
+		if (item instanceof DataItemImpl dataItem) {
+			dataItem.latchObjectIdSourceName();
 		}
 		String itemName = item.name();
 		if (itemPath == null || itemPath.isEmpty()) {

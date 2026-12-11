@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 
 ## [Unreleased]
 
+### Fixed
+
+- **Anti-dedupe stamps keep each object's bytes** — Anti-dedupe stamping (`--object-data-dedupable=false`): `write-verify` no longer reports multipart or retried objects as corrupt, and `--checksum` writes are no longer rejected. Each part and retry now stamps the object's own id at the object's 4 KiB boundaries, and a Netty write cut short inside a stamp resumes with the right bytes. Multipart objects with a part size that isn't a multiple of 4 KiB, retried writes and writes cut inside a stamp carry different bytes than in 5.17.x; first-time single-PUT output and `dedupable=true` output are unchanged.
+
 ## [5.17.4] - 2026-12-11
 
 ### Fixed

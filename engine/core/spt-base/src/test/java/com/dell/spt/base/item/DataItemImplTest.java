@@ -20,7 +20,9 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
+import java.security.MessageDigest;
 import java.util.ArrayList;
+import java.util.HexFormat;
 import java.util.List;
 
 import org.junit.jupiter.api.Test;
@@ -458,6 +460,184 @@ public class DataItemImplTest {
 		assertEquals(100L, first.getLong());
 		assertEquals(fnv1a64("async-stamp-item"), second.getLong());
 		assertEquals(100L + 4096L, second.getLong());
+	}
+
+	@Test
+	public void aligned1MiBAndTwelveKiBOutputKeepsItsGoldenHashes() throws Exception {
+		for (final boolean dedupable : new boolean[]{false, true
+		}) {
+			final DataInput dataInput = DataInput.instance(
+							null, "7a42d9c483244167", new SizeInBytes("1MB"), 25, false, 0.0, dedupable);
+			for (final long size : new long[]{12_388L, 1_048_576L
+			}) {
+				final String expected = switch ((int) size) {
+				case 12_388 -> dedupable
+								? "b5a0fd728b46d7683bd976555c1e9035e42a54609928ff1d311d2cd9718c0655"
+								: "be7212bbfc615dc7e8e0f234b4a444d193ba8bafb817edd86df4f8c44b349875";
+				default -> dedupable
+								? "4712522f3e707419504cc4dbe2cffc1335965f19bc8c198149b5ab32afe78b68"
+								: "8669434cbc34b9ad5fc4f7116a5509edf4d0c7dd58411f846dcabd0ed8be2e3d";
+				};
+				final byte[] out = readAll(stampedItem(dataInput, size), 65_536);
+				assertEquals(expected, HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(out)),
+								"dedupable=" + dedupable + ", size=" + size);
+			}
+		}
+	}
+
+	@Test
+	public void everyEmittingMethodHoldsTheSameBytesAtAnyPieceSize() throws Exception {
+		final DataInput dataInput = DataInput.instance(
+						null, "7a42d9c483244167", new SizeInBytes("1MB"), 25, false, 0.0, false);
+		for (final long size : new long[]{12_388L, 1_048_576L
+		}) {
+			final byte[] expected = readAll(stampedItem(dataInput, size), 65_536);
+			for (final int piece : new int[]{1, 5, 8, 15, 16, 17
+			}) {
+				assertArrayEquals(expected, readAll(stampedItem(dataInput, size), piece),
+								"read, piece=" + piece + ", size=" + size);
+			}
+			assertArrayEquals(expected, writeToFile(stampedItem(dataInput, size)), "file, size=" + size);
+			for (int max = 1; max <= 15; max++) {
+				assertArrayEquals(expected, writeToSocketCapped(stampedItem(dataInput, size), max),
+								"socket, max=" + max + ", size=" + size);
+				assertArrayEquals(expected, writeToAsyncCapped(stampedItem(dataInput, size), max),
+								"async, max=" + max + ", size=" + size);
+			}
+		}
+	}
+
+	private static DataItemImpl stampedItem(final DataInput dataInput, final long size) {
+		final DataItemImpl item = new DataItemImpl("probe-object-0001", 100L, size);
+		item.dataInput(dataInput);
+		return item;
+	}
+
+	private static byte[] readAll(final DataItemImpl item, final int piece) {
+		final ByteArrayOutputStream out = new ByteArrayOutputStream();
+		final ByteBuffer dst = ByteBuffer.allocate(piece);
+		while (item.position() < item.size()) {
+			dst.clear();
+			dst.limit((int) Math.min(piece, item.size() - item.position()));
+			final int n = item.read(dst);
+			if (n <= 0) {
+				fail("no progress at position " + item.position());
+			}
+			out.write(dst.array(), 0, n);
+		}
+		return out.toByteArray();
+	}
+
+	private static byte[] writeToSocketCapped(final DataItemImpl item, final int maxPerCall) throws IOException {
+		final ByteArrayOutputStream out = new ByteArrayOutputStream();
+		final WritableByteChannel channel = new WritableByteChannel() {
+			@Override
+			public int write(final ByteBuffer src) {
+				final int n = Math.min(maxPerCall, src.remaining());
+				final byte[] tmp = new byte[n];
+				src.get(tmp);
+				out.write(tmp, 0, n);
+				return n;
+			}
+
+			@Override
+			public boolean isOpen() {
+				return true;
+			}
+
+			@Override
+			public void close() {}
+		};
+		while (item.position() < item.size()) {
+			if (item.writeToSocketChannel(channel, item.size() - item.position()) <= 0) {
+				fail("no progress at position " + item.position());
+			}
+		}
+		return out.toByteArray();
+	}
+
+	private static byte[] writeToFile(final DataItemImpl item) throws IOException {
+		final Path tmp = Files.createTempFile("dataitemimpl-identity", ".bin");
+		try (final FileChannel fc = FileChannel.open(tmp, StandardOpenOption.WRITE, StandardOpenOption.TRUNCATE_EXISTING)) {
+			while (item.position() < item.size()) {
+				if (item.writeToFileChannel(fc, item.size() - item.position()) <= 0) {
+					fail("no progress at position " + item.position());
+				}
+			}
+		}
+		final byte[] res = Files.readAllBytes(tmp);
+		Files.delete(tmp);
+		return res;
+	}
+
+	private static byte[] writeToAsyncCapped(final DataItemImpl item, final int maxPerCall) {
+		final CopyingAsyncChannel channel = new CopyingAsyncChannel(maxPerCall);
+		final CompletionHandler<Integer, Object> advance = new CompletionHandler<>() {
+			@Override
+			public void completed(final Integer result, final Object attachment) {
+				if (result <= 0) {
+					fail("no progress at position " + item.position());
+				}
+				item.position(item.position() + result);
+			}
+
+			@Override
+			public void failed(final Throwable exc, final Object attachment) {
+				fail(exc);
+			}
+		};
+		while (item.position() < item.size()) {
+			item.writeToAsyncChannel(channel, item.position(), item.size() - item.position(), null, advance);
+		}
+		return channel.copied();
+	}
+
+	private static final class CopyingAsyncChannel implements AsyncChannel {
+
+		private final int maxPerCall;
+		private final ByteArrayOutputStream out = new ByteArrayOutputStream();
+
+		private CopyingAsyncChannel(final int maxPerCall) {
+			this.maxPerCall = maxPerCall;
+		}
+
+		private byte[] copied() {
+			return out.toByteArray();
+		}
+
+		@Override
+		public boolean isFileChannel() {
+			return false;
+		}
+
+		@Override
+		public AsynchronousChannel wrapped() {
+			return this;
+		}
+
+		@Override
+		public <A> void read(
+						final ByteBuffer dst, final long position, final A attach, final CompletionHandler<Integer, ? super A> handler) {
+			throw new UnsupportedOperationException("read not used in this test");
+		}
+
+		@Override
+		public <A> void write(
+						final ByteBuffer src, final long position, final A attach, final CompletionHandler<Integer, ? super A> handler) {
+			final int n = Math.min(maxPerCall, src.remaining());
+			final byte[] tmp = new byte[n];
+			src.get(tmp);
+			out.write(tmp, 0, n);
+			handler.completed(n, attach);
+		}
+
+		@Override
+		public boolean isOpen() {
+			return true;
+		}
+
+		@Override
+		public void close() {}
 	}
 
 	private static final class CapturingAsyncChannel implements AsyncChannel {

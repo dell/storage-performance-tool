@@ -52,7 +52,7 @@ class RdmaPayloadCopierTest {
 			try (final DataInput input = input(dedupable); final var single = new RdmaPayloadCopier(1, "unused-")) {
 				for (final int size : sizes) {
 					final byte[] expected = copy(single, item(input, size), size);
-					for (final int threads : new int[]{2, 3, 8
+					for (final int threads : new int[]{2, 3, 4, 8
 					}) {
 						try (final var copier = new RdmaPayloadCopier(threads, "rdma-copy-same-bytes-")) {
 							final var item = item(input, size);
