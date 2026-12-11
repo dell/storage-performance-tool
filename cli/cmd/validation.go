@@ -195,6 +195,26 @@ func validateReadShuffleFlags(cmd *cobra.Command, workloadType string) error {
 	return nil
 }
 
+// validateRandomObjectsFlag accepts --random-objects only for read, where it replaces the in-order
+// read of the item list, and refuses it with --shuffle, which reorders the same reads another way.
+func validateRandomObjectsFlag(cmd *cobra.Command, workloadType string) error {
+	if !cmd.Flags().Changed(flagRandomObjects) {
+		return nil
+	}
+	if workloadType == WorkloadTypeMixed {
+		return errors.New(ErrRandomObjectsMixed)
+	}
+	if workloadType != WorkloadTypeRead {
+		return fmt.Errorf(ErrFlagNotSupported, "--"+flagRandomObjects, workloadType)
+	}
+	randomObjects, _ := cmd.Flags().GetBool(flagRandomObjects)
+	shuffle, _ := cmd.Flags().GetBool(flagReadShuffle)
+	if randomObjects && shuffle {
+		return errors.New(ErrRandomObjectsWithShuffle)
+	}
+	return nil
+}
+
 func validateReadPhasePauseFlag(cmd *cobra.Command, workloadType string) error {
 	if !cmd.Flags().Changed(flagReadPhasePauseSeconds) {
 		return nil
@@ -328,10 +348,12 @@ var integrityExcludedEngineOverridePaths = map[string]struct{}{
 	"load.op.recycle.mode":           {},
 	"load.op.recycle.content.update": {},
 	"load.op.type":                   {},
+	"load.op.randomItems":            {},
 }
 
 var standaloneDeleteExcludedEngineOverridePaths = map[string]struct{}{
-	"load.op.shuffle": {},
+	"load.op.shuffle":     {},
+	"load.op.randomItems": {},
 }
 
 func normalizeEngineOverridePath(path string) string {
@@ -409,6 +431,11 @@ func ValidateRunCommand(cmd *cobra.Command, args []string) error {
 	}
 
 	if err := validateReadShuffleFlags(cmd, workloadType); err != nil {
+		cmd.SilenceUsage = false
+		return err
+	}
+
+	if err := validateRandomObjectsFlag(cmd, workloadType); err != nil {
 		cmd.SilenceUsage = false
 		return err
 	}

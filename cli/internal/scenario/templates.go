@@ -638,9 +638,10 @@ ReadLoad
 {{end}}            "op": {
                 "type": "read",{{if .RangePolicy}}
                 "read": {"range": {{.RangePolicy}}},{{end}}{{if .ReadShuffle}}
-                "shuffle": true,{{end}}
+                "shuffle": true,{{end}}{{if .ReadRandomObjects}}
+                "randomItems": true,{{end}}
                 "recycle": {
-                    "mode": true
+                    "mode": {{if .ReadRandomObjects}}false{{else}}true{{end}}
                 }
             },
             "step": {
@@ -788,9 +789,10 @@ ReadLoad
 {{end}}            "op": {
                 "type": "read",{{if .RangePolicy}}
                 "read": {"range": {{.RangePolicy}}},{{end}}{{if .ReadShuffle}}
-                "shuffle": true,{{end}}
+                "shuffle": true,{{end}}{{if .ReadRandomObjects}}
+                "randomItems": true,{{end}}
                 "recycle": {
-                    "mode": true
+                    "mode": {{if .ReadRandomObjects}}false{{else}}true{{end}}
                 },
                 "limit": {
                     "count": readCount
@@ -931,9 +933,10 @@ ReadLoad
 {{end}}            "op": {
                 "type": "read",{{if .RangePolicy}}
                 "read": {"range": {{.RangePolicy}}},{{end}}{{if .ReadShuffle}}
-                "shuffle": true,{{end}}
+                "shuffle": true,{{end}}{{if .ReadRandomObjects}}
+                "randomItems": true,{{end}}
                 "recycle": {
-                    "mode": true
+                    "mode": {{if .ReadRandomObjects}}false{{else}}true{{end}}
                 }
             },
             "step": {
@@ -1050,9 +1053,10 @@ ReadLoad
 {{end}}            "op": {
                 "type": "read",{{if .RangePolicy}}
                 "read": {"range": {{.RangePolicy}}},{{end}}{{if .ReadShuffle}}
-                "shuffle": true,{{end}}
+                "shuffle": true,{{end}}{{if .ReadRandomObjects}}
+                "randomItems": true,{{end}}
                 "recycle": {
-                    "mode": true
+                    "mode": {{if .ReadRandomObjects}}false{{else}}true{{end}}
                 },
                 "limit": {
                     "count": readCount
@@ -1176,9 +1180,10 @@ ReadLoad
 {{end}}            "op": {
                 "type": "read",{{if .RangePolicy}}
                 "read": {"range": {{.RangePolicy}}},{{end}}{{if .ReadShuffle}}
-                "shuffle": true,{{end}}
+                "shuffle": true,{{end}}{{if .ReadRandomObjects}}
+                "randomItems": true,{{end}}
                 "recycle": {
-                    "mode": true
+                    "mode": {{if .ReadRandomObjects}}false{{else}}true{{end}}
                 }
             },
             "step": {
@@ -1293,9 +1298,10 @@ ReadLoad
 {{end}}            "op": {
                 "type": "read",{{if .RangePolicy}}
                 "read": {"range": {{.RangePolicy}}},{{end}}{{if .ReadShuffle}}
-                "shuffle": true,{{end}}
+                "shuffle": true,{{end}}{{if .ReadRandomObjects}}
+                "randomItems": true,{{end}}
                 "recycle": {
-                    "mode": true
+                    "mode": {{if .ReadRandomObjects}}false{{else}}true{{end}}
                 }
             },
             "step": {
@@ -1381,9 +1387,10 @@ ReadLoad
 {{end}}            "op": {
                 "type": "read",{{if .RangePolicy}}
                 "read": {"range": {{.RangePolicy}}},{{end}}{{if .ReadShuffle}}
-                "shuffle": true,{{end}}
+                "shuffle": true,{{end}}{{if .ReadRandomObjects}}
+                "randomItems": true,{{end}}
                 "recycle": {
-                    "mode": true
+                    "mode": {{if .ReadRandomObjects}}false{{else}}true{{end}}
                 },
                 "limit": {
                     "count": readCount
@@ -1469,9 +1476,10 @@ ReadLoad
 {{end}}            "op": {
                 "type": "read",{{if .RangePolicy}}
                 "read": {"range": {{.RangePolicy}}},{{end}}{{if .ReadShuffle}}
-                "shuffle": true,{{end}}
+                "shuffle": true,{{end}}{{if .ReadRandomObjects}}
+                "randomItems": true,{{end}}
                 "recycle": {
-                    "mode": true
+                    "mode": {{if .ReadRandomObjects}}false{{else}}true{{end}}
                 }
             },
             "step": {
@@ -1581,9 +1589,10 @@ ReadLoad
 {{end}}            "op": {
                 "type": "read",{{if .RangePolicy}}
                 "read": {"range": {{.RangePolicy}}},{{end}}{{if .ReadShuffle}}
-                "shuffle": true,{{end}}
+                "shuffle": true,{{end}}{{if .ReadRandomObjects}}
+                "randomItems": true,{{end}}
                 "recycle": {
-                    "mode": true
+                    "mode": {{if .ReadRandomObjects}}false{{else}}true{{end}}
                 },
                 "limit": {
                     "count": readCount

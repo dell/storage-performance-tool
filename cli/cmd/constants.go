@@ -64,6 +64,8 @@ const (
 	ErrReadShuffleBatchRequiresToggle = "--shuffle-batch-size requires --shuffle"
 	ErrReadShuffleBatchPositive       = "--shuffle-batch-size must be > 0"
 	ErrReadShuffleBatchTooLarge       = "--shuffle-batch-size must be <= %d"
+	ErrRandomObjectsMixed             = "--random-objects flag is not supported for mixed workload: its reads already pick objects at random"
+	ErrRandomObjectsWithShuffle       = "--random-objects can't be combined with --shuffle"
 	ErrReadPhasePausePositive         = "--read-phase-pause-seconds must be > 0"
 )
 
