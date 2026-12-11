@@ -56,8 +56,9 @@ Examples:
 		if err := initializeLogger(); err != nil { // idempotent
 			return err
 		}
-		return applyEnvDefaultsToVerifyFlags(cmd)
+		return argumentError(applyEnvDefaultsToVerifyFlags(cmd))
 	},
+	Args: argumentArgs(cobra.NoArgs),
 	RunE: runVerify,
 }
 

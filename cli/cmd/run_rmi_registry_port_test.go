@@ -187,7 +187,7 @@ func TestRunCmdExitsOneWhenTheDistributedAPIWaitFails(t *testing.T) {
 			return runCmd.RunE(runCmd, []string{WorkloadTypeDelete})
 		},
 	}
-	if code := executeCommandCode(command); code != 1 {
+	if code := executeCommandCode(command, nil); code != 1 {
 		t.Fatalf("exit status = %d, want 1", code)
 	}
 	if launches != 1 {

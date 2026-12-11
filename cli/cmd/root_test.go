@@ -257,7 +257,7 @@ func TestExecuteCommandCodeHonorsParentCancellation(t *testing.T) {
 	command.SetContext(parent)
 	done := make(chan int, 1)
 	go func() {
-		done <- executeCommandCode(command)
+		done <- executeCommandCode(command, nil)
 	}()
 
 	cancel()

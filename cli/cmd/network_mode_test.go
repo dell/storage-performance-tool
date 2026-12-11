@@ -165,8 +165,8 @@ func TestRunCmdRefusesAnUnknownNetworkModeBeforeAnyStart(t *testing.T) {
 						return runCmd.RunE(runCmd, []string{WorkloadTypeDelete})
 					},
 				}
-				if code := executeCommandCode(command); code != 1 {
-					t.Fatalf("exit status = %d, want 1", code)
+				if code := executeCommandCode(command, nil); code != 2 {
+					t.Fatalf("exit status = %d, want 2", code)
 				}
 			})
 		}
@@ -331,8 +331,8 @@ func TestReplayCommandRefusesAnUnknownNetworkModeBeforeAnyFetchOrStart(t *testin
 				exitCmd.SetOut(&out)
 				exitCmd.SilenceErrors = true
 				exitCmd.SetArgs(args)
-				if code := executeCommandCode(exitCmd); code != 1 {
-					t.Fatalf("exit status = %d, want 1", code)
+				if code := executeCommandCode(exitCmd, args); code != 2 {
+					t.Fatalf("exit status = %d, want 2", code)
 				}
 				if got := requests.Load(); got != 0 {
 					t.Fatalf("archive requests = %d, want 0", got)
@@ -507,8 +507,8 @@ func TestRunCmdRefusesANICSetWithAnyBridgeSpelling(t *testing.T) {
 						return runCmd.RunE(runCmd, []string{WorkloadTypeDelete})
 					},
 				}
-				if code := executeCommandCode(command); code != 1 {
-					t.Fatalf("exit status = %d, want 1", code)
+				if code := executeCommandCode(command, nil); code != 2 {
+					t.Fatalf("exit status = %d, want 2", code)
 				}
 			})
 		}
@@ -542,8 +542,8 @@ func TestReplayCommandRefusesANICSetWithAnyBridgeSpelling(t *testing.T) {
 				if err := newCmd().Execute(); err == nil || err.Error() != tc.want {
 					t.Fatalf("Execute() error = %v, want %q", err, tc.want)
 				}
-				if code := executeCommandCode(newCmd()); code != 1 {
-					t.Fatalf("exit status = %d, want 1", code)
+				if code := executeCommandCode(newCmd(), nil); code != 2 {
+					t.Fatalf("exit status = %d, want 2", code)
 				}
 				if got := requests.Load(); got != 0 {
 					t.Fatalf("archive requests = %d, want 0", got)

@@ -2322,7 +2322,7 @@ func requestShutdownAll(ctx context.Context, hosts []*hostparse.HostInfo, apiPor
 // validatePortFlag rejects a TCP port flag value outside 1-65535.
 func validatePortFlag(flag string, port int) error {
 	if port < 1 || port > 65535 {
-		return fmt.Errorf("--%s must be between 1 and 65535, got %d", flag, port)
+		return argumentError(fmt.Errorf("--%s must be between 1 and 65535, got %d", flag, port))
 	}
 	return nil
 }
@@ -2339,11 +2339,11 @@ func normalizeAPIPortFlag(cmd *cobra.Command) (int, error) {
 	}
 	value := strings.TrimSpace(raw)
 	if value == "" || strings.TrimLeft(value, "0123456789") != "" {
-		return 0, fmt.Errorf("--%s must be between 1 and 65535, got %q", flagAPIPort, raw)
+		return 0, argumentError(fmt.Errorf("--%s must be between 1 and 65535, got %q", flagAPIPort, raw))
 	}
 	port, err := strconv.Atoi(value)
 	if err != nil || port < 1 || port > 65535 {
-		return 0, fmt.Errorf("--%s must be between 1 and 65535, got %s", flagAPIPort, value)
+		return 0, argumentError(fmt.Errorf("--%s must be between 1 and 65535, got %s", flagAPIPort, value))
 	}
 	if canonical := strconv.Itoa(port); canonical != raw {
 		if err := cmd.Flags().Set(flagAPIPort, canonical); err != nil {
@@ -2359,8 +2359,8 @@ func validateDistinctEnginePorts(apiPort, registryPort int) error {
 	if apiPort != registryPort {
 		return nil
 	}
-	return fmt.Errorf("--%s and --%s are both %d; every engine serves both ports, so they must differ",
-		flagAPIPort, flagRMIRegistryPort, apiPort)
+	return argumentError(fmt.Errorf("--%s and --%s are both %d; every engine serves both ports, so they must differ",
+		flagAPIPort, flagRMIRegistryPort, apiPort))
 }
 
 // checkPortConflicts checks for and resolves port conflicts before launching
@@ -2490,8 +2490,8 @@ whole-bucket selection additionally requires --allow-empty-prefix. DELETE defaul
 seeded %s objects, batches %d targets per logical request, and does not verify removal unless
 --verify or --validate-inventory enables verification.`, constants.DefaultSeedObjectCount,
 		scenario.DefaultDeleteObjectSize, scenario.DefaultDeleteBatchSize),
-	Args:         cobra.ExactArgs(1), // Enforce that exactly one argument (workload type) is provided
-	SilenceUsage: true,               // Suppress usage on runtime errors; validation will re-enable
+	Args:         argumentArgs(cobra.ExactArgs(1)), // Enforce that exactly one argument (workload type) is provided
+	SilenceUsage: true,                             // Suppress usage on runtime errors; validation will re-enable
 	PersistentPreRunE: func(cmd *cobra.Command, _ []string) error {
 		// Ensure .env and logger are initialized at the subcommand level.
 		_ = config.LoadDotEnv()
@@ -2499,7 +2499,7 @@ seeded %s objects, batches %d targets per logical request, and does not verify r
 			return err
 		}
 		// Allow .env/OS env to populate flags before validation.
-		return applyEnvDefaultsToRunFlags(cmd)
+		return argumentError(applyEnvDefaultsToRunFlags(cmd))
 	},
 	PreRunE: ValidateRunCommand,
 	RunE: func(cmd *cobra.Command, args []string) (runErr error) {
@@ -2507,12 +2507,12 @@ seeded %s objects, batches %d targets per logical request, and does not verify r
 
 		// Validate workload type
 		if err := validateRunWorkloadTypeFunc(workloadType); err != nil {
-			return err
+			return argumentError(err)
 		}
 		// Refuse a --network-mode typo, and normalise an accepted spelling for every route, before the
 		// scenario file, any port check or host connection.
 		if err := normalizeNetworkModeFlag(cmd); err != nil {
-			return err
+			return argumentError(err)
 		}
 
 		// Build scenario parameters
@@ -2552,6 +2552,9 @@ seeded %s objects, batches %d targets per logical request, and does not verify r
 			}
 		}()
 		params = prepared.Params()
+		if _, err := scenario.BuildEngineStartupArgs(params); err != nil {
+			return argumentError(err)
+		}
 		scenarioContent := string(prepared.ScenarioJS())
 		expectedStepIDs := prepared.ExpectedStepIDs()
 		verificationRun := scenario.IsIntegrityWorkload(params)
@@ -2621,7 +2624,7 @@ seeded %s objects, batches %d targets per logical request, and does not verify r
 
 		hostInfos, err := hostparse.ParseTestHosts(testHostsStr)
 		if err != nil {
-			return fmt.Errorf("invalid test hosts: %w", err)
+			return argumentError(fmt.Errorf("invalid test hosts: %w", err))
 		}
 		integrityIdentityTier, _ := cmd.Flags().GetString(flagIntegrityRuntimeIdentityTier)
 
@@ -2632,11 +2635,11 @@ seeded %s objects, batches %d targets per logical request, and does not verify r
 
 		// Validate min-hosts doesn't exceed total hosts
 		if minHosts > len(hostInfos) {
-			return fmt.Errorf("min-hosts (%d) cannot exceed total hosts (%d)", minHosts, len(hostInfos))
+			return argumentError(fmt.Errorf("min-hosts (%d) cannot exceed total hosts (%d)", minHosts, len(hostInfos)))
 		}
 
 		if attachExisting && len(hostInfos) < 2 {
-			return fmt.Errorf("--%s requires at least two hosts (entry + worker)", flagAttachExistingWorkers)
+			return argumentError(fmt.Errorf("--%s requires at least two hosts (entry + worker)", flagAttachExistingWorkers))
 		}
 
 		logger.Debug("Parsed test hosts",

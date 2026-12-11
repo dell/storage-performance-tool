@@ -19,12 +19,12 @@ import (
 func validateEngineFormatFlags(params scenario.Params, tablesTestVector string) error {
 	if scenarioSendsObjectSize(params) {
 		if err := engineformat.CheckSize(params.ObjectSize); err != nil {
-			return fmt.Errorf("--object-size must be a size such as 4KiB, 1MB or 1KB-1MB, got %q", params.ObjectSize)
+			return argumentError(fmt.Errorf("--object-size must be a size such as 4KiB, 1MB or 1KB-1MB, got %q", params.ObjectSize))
 		}
 	}
 	if scenarioSendsDuration(params, tablesTestVector) {
 		if err := engineformat.CheckDuration(params.Duration); err != nil {
-			return fmt.Errorf("--duration must be a time such as 30s, 5m or 1h, got %q", params.Duration)
+			return argumentError(fmt.Errorf("--duration must be a time such as 30s, 5m or 1h, got %q", params.Duration))
 		}
 	}
 	return nil

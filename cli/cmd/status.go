@@ -43,8 +43,9 @@ operators to spot stalled or unhealthy nodes while a workload is running.`,
 				return err
 			}
 			// Status reads only HOSTS: it has no NIC, endpoint or thread flags to fill.
-			return applyEnvHostsDefault(cmd)
+			return argumentError(applyEnvHostsDefault(cmd))
 		},
+		Args: argumentArgs(cobra.NoArgs),
 		RunE: runStatus,
 	}
 
@@ -151,7 +152,7 @@ func runStatus(cmd *cobra.Command, _ []string) error {
 	hostString, _ := cmd.Flags().GetString("test-hosts")
 	hostInfos, err := hostparse.ParseTestHosts(hostString)
 	if err != nil {
-		return fmt.Errorf("invalid test hosts: %w", err)
+		return argumentError(fmt.Errorf("invalid test hosts: %w", err))
 	}
 
 	logging.LogInfo("status", "collecting node status",

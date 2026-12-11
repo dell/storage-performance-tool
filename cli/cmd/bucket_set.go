@@ -61,7 +61,7 @@ func resolveBucketSet(cmd *cobra.Command) (bucketSet, error) {
 	if source == "--"+flagBucketsFile {
 		path, _ := cmd.Flags().GetString(flagBucketsFile)
 		if names, err = readBucketsFile(path); err != nil {
-			return bucketSet{}, err
+			return bucketSet{}, fileError(err)
 		}
 	} else {
 		raw, _ := cmd.Flags().GetStringSlice(flagBuckets)
@@ -71,7 +71,12 @@ func resolveBucketSet(cmd *cobra.Command) (bucketSet, error) {
 		}
 	}
 	if err := scenario.ValidateBucketList(names); err != nil {
-		return bucketSet{}, fmt.Errorf("%s: %w", source, err)
+		listErr := fmt.Errorf("%s: %w", source, err)
+		if source == "--"+flagBucketsFile {
+			// The names come from a file the user names, so bad contents are a file error.
+			return bucketSet{}, fileError(listErr)
+		}
+		return bucketSet{}, argumentError(listErr)
 	}
 	if len(names) == 1 {
 		return bucketSet{Bucket: names[0]}, nil
@@ -88,7 +93,7 @@ func bucketListSource(cmd *cobra.Command) (string, error) {
 	source := ""
 	switch {
 	case listed && fromFile:
-		return "", fmt.Errorf("--%s and --%s cannot be used together; list the buckets once", flagBuckets, flagBucketsFile)
+		return "", argumentError(fmt.Errorf("--%s and --%s cannot be used together; list the buckets once", flagBuckets, flagBucketsFile))
 	case fromFile:
 		source = "--" + flagBucketsFile
 	case listed && flagFromEnv(cmd, flagBuckets):
@@ -99,11 +104,11 @@ func bucketListSource(cmd *cobra.Command) (string, error) {
 		return "", nil
 	}
 	if flagGiven(cmd, flagBucketCount) {
-		return "", fmt.Errorf("%s and --%s cannot be used together: a list names every bucket of the set "+
-			"(use --bucket with --%s for generated names)", source, flagBucketCount, flagBucketCount)
+		return "", argumentError(fmt.Errorf("%s and --%s cannot be used together: a list names every bucket of the set "+
+			"(use --bucket with --%s for generated names)", source, flagBucketCount, flagBucketCount))
 	}
 	if flagGiven(cmd, "bucket") {
-		return "", fmt.Errorf("%s and --bucket cannot be used together: a list names every bucket of the set", source)
+		return "", argumentError(fmt.Errorf("%s and --bucket cannot be used together: a list names every bucket of the set", source))
 	}
 	return source, nil
 }
@@ -114,7 +119,7 @@ func bucketListSource(cmd *cobra.Command) (string, error) {
 func readBucketsFile(path string) ([]string, error) {
 	path = strings.TrimSpace(path)
 	if path == "" {
-		return nil, fmt.Errorf("--%s needs a file path", flagBucketsFile)
+		return nil, argumentError(fmt.Errorf("--%s needs a file path", flagBucketsFile))
 	}
 	info, err := os.Stat(path) // #nosec G304 -- the user names the file to read
 	if err != nil {
@@ -158,8 +163,8 @@ func readBucketsFile(path string) ([]string, error) {
 func applyBucketList(cmd *cobra.Command, params *scenario.Params, set bucketSet) error {
 	for _, override := range params.EngineOverrides {
 		if scenario.EngineOverrideSets(override, strings.Split(targetBucketNamesPath, ".")...) {
-			return fmt.Errorf("engine override %q sets %s, which is not supported; use --%s or --%s",
-				secretmask.EngineOverride(override), targetBucketNamesPath, flagBuckets, flagBucketsFile)
+			return argumentError(fmt.Errorf("engine override %q sets %s, which is not supported; use --%s or --%s",
+				secretmask.EngineOverride(override), targetBucketNamesPath, flagBuckets, flagBucketsFile))
 		}
 	}
 	if len(set.Names) < 2 {
@@ -172,14 +177,14 @@ func applyBucketList(cmd *cobra.Command, params *scenario.Params, set bucketSet)
 	}
 	if reason := bucketCountUnsupportedReason(*params); reason != "" {
 		if set.Source == constants.EnvS3Buckets {
-			return fmt.Errorf("%s with %d buckets is not supported for %s; %s", set.Source, len(set.Names), reason,
-				envBucketListWayOut(*params))
+			return argumentError(fmt.Errorf("%s with %d buckets is not supported for %s; %s", set.Source, len(set.Names), reason,
+				envBucketListWayOut(*params)))
 		}
-		return fmt.Errorf("%s with %d buckets is not supported for %s", set.Source, len(set.Names), reason)
+		return argumentError(fmt.Errorf("%s with %d buckets is not supported for %s", set.Source, len(set.Names), reason))
 	}
 	if params.WorkloadType == WorkloadTypeDelete && seededDeleteBatchSize(cmd) > scenario.MinDeleteBatchSize {
-		return fmt.Errorf("%s with %d buckets and seeded delete requires --%s=1: each DELETE request covers one bucket, "+
-			"and batching across buckets is not supported", set.Source, len(set.Names), flagDeleteBatchSize)
+		return argumentError(fmt.Errorf("%s with %d buckets and seeded delete requires --%s=1: each DELETE request covers one bucket, "+
+			"and batching across buckets is not supported", set.Source, len(set.Names), flagDeleteBatchSize))
 	}
 	params.BucketNames = set.Names
 	return nil

@@ -369,9 +369,18 @@ func mustStringArrayFlag(cmd *cobra.Command, name string) []string {
 	return values
 }
 
-// ValidateRunCommand performs all validation for the run command
+// ValidateRunCommand performs all validation for the run command. Each error is a command-line
+// argument error and exits 2.
 func ValidateRunCommand(cmd *cobra.Command, args []string) error {
+	return argumentError(validateRunCommandFlags(cmd, args))
+}
+
+func validateRunCommandFlags(cmd *cobra.Command, args []string) error {
 	workloadType := args[0]
+
+	if err := validateRunWorkloadTypeFunc(workloadType); err != nil {
+		return err
+	}
 
 	if err := validatePrefixFlag(cmd, workloadType); err != nil {
 		cmd.SilenceUsage = false

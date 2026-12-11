@@ -508,6 +508,7 @@ spt update --output /tmp/spt-release
 Key behavior:
 
 - `--check` prints `current=<version> latest=<version> available=<true|false>` without downloading or writing files. Exit code `10` means a newer release is available; `0` means up to date.
+- A command-line argument error (an unknown command or flag, a bad or conflicting flag value) exits `2` before anything runs. A run failure, an unreadable file or a value only the engine checks exits `1`. See [SPT Syntax](docs/SPT_SYNTAX.md#exit-codes).
 - Downloads are verified against the release `SHA256SUMS` file before any output file or running binary is replaced. This is integrity verification, not signed authenticity verification.
 - Local/dev builds (`dev`, `*-dev+<commit>`, `*-SNAPSHOT`) refuse running-binary self-update so local development binaries are not overwritten by a GitHub release. Use `--output <path>` to download a release binary separately.
 - Windows running-binary self-update is disabled for now; use `--output <path>` to download a verified Windows release binary.

@@ -18,7 +18,7 @@ func TestExecuteCommandCodeMapsExitCodeError(t *testing.T) {
 			return &ExitCodeError{Code: 10}
 		},
 	}
-	if got := executeCommandCode(cmd); got != 10 {
+	if got := executeCommandCode(cmd, nil); got != 10 {
 		t.Fatalf("executeCommandCode = %d, want 10", got)
 	}
 }

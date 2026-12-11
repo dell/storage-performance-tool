@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 
 ## [Unreleased]
 
+### Changed
+
+- **`spt` exit status for argument errors** — An argument error now exits 2: an unknown command or flag, a flag value of the wrong type or out of range, a conflicting or missing flag, extra or missing positional arguments, and a bad value in an environment variable or `.env` entry that stands in for a flag. A run, start or scenario failure still exits 1, as does a file that can't be read or holds bad contents, a port conflict or an unreachable host. Values that only the engine checks, such as an `--engine-override` value, still exit 1 as start failures. `update --check` still exits 10 when an update is available, and integrity corruption still exits 20. **Compatibility:** a script that tested for exit 1 after a bad command line now sees 2; one that tests for a nonzero status is unaffected.
+
 ### Fixed
 
 - **Anti-dedupe stamps keep each object's bytes** — Anti-dedupe stamping (`--object-data-dedupable=false`): `write-verify` no longer reports multipart or retried objects as corrupt, and `--checksum` writes are no longer rejected. Each part and retry now stamps the object's own id at the object's 4 KiB boundaries, and a Netty write cut short inside a stamp resumes with the right bytes. Multipart objects with a part size that isn't a multiple of 4 KiB, retried writes and writes cut inside a stamp carry different bytes than in 5.17.x; first-time single-PUT output and `dedupable=true` output are unchanged.

@@ -17,6 +17,7 @@ import (
 
 	"github.com/dell/storage-performance-tool/cli/internal/buildinfo"
 	"github.com/dell/storage-performance-tool/cli/internal/config"
+	"github.com/dell/storage-performance-tool/cli/internal/constants"
 	"github.com/dell/storage-performance-tool/cli/internal/logging"
 	"github.com/dell/storage-performance-tool/cli/tui"
 	"github.com/spf13/cobra"
@@ -41,7 +42,14 @@ var rootCmd = &cobra.Command{
 	Short: "A CLI wrapper for the Spt benchmarking tool for S3-compatible storage.",
 	Long: `spt is a command-line interface (CLI) wrapper designed to simplify the use of the Spt benchmarking tool for S3-compatible storage.
 
-It provides a user-friendly interface to execute various benchmark tests (e.g., write, read, mixed, delete, list, tables) against S3 endpoints, manage Spt Docker images, and inspect test results.`,
+It provides a user-friendly interface to execute various benchmark tests (e.g., write, read, mixed, delete, list, tables) against S3 endpoints, manage Spt Docker images, and inspect test results.
+
+Exit codes:
+  0   success
+  1   run, start or scenario failure, a file that cannot be read, or an unreachable host
+  2   argument error: an unknown command or flag, a bad or missing value, or a conflicting flag
+  10  an update is available (update --check)
+  20  integrity corruption found by verification`,
 	SilenceUsage: true, // Don't auto-print usage on runtime errors
 	PersistentPreRunE: func(_ *cobra.Command, _ []string) error {
 		// Load .env files before logger so flags/env fallbacks can read them.
@@ -95,12 +103,22 @@ func Execute() {
 }
 
 func executeRoot() int {
-	return executeCommandCode(rootCmd)
+	return executeCommandCode(rootCmd, os.Args[1:])
 }
 
-func executeCommandCode(cmd *cobra.Command) int {
+func executeCommandCode(cmd *cobra.Command, args []string) int {
 	ctx, stop := signal.NotifyContext(commandContext(cmd), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+	cmd.InitDefaultCompletionCmd()
+	if completion, _, err := cmd.Find([]string{"completion"}); err == nil && completion.Name() == "completion" {
+		for _, shell := range completion.Commands() {
+			check := shell.Args
+			if check == nil {
+				check = cobra.NoArgs
+			}
+			shell.Args = argumentArgs(check)
+		}
+	}
 	err := cmd.ExecuteContext(ctx)
 	if err == nil {
 		return 0
@@ -109,7 +127,45 @@ func executeCommandCode(cmd *cobra.Command) int {
 	if errors.As(err, &exitErr) {
 		return exitErr.Code
 	}
+	// cmd.Find reports an unknown command without matching message text.
+	if _, _, findErr := cmd.Find(args); findErr != nil {
+		return constants.ExitCodeArgumentError
+	}
 	return 1
+}
+
+// argumentError classes err as a command-line argument error, which exits 2. An error that already
+// carries an exit code keeps it, found through errors.As, so joined errors keep their code. Any other
+// error is wrapped with its message and cause unchanged.
+func argumentError(err error) error {
+	if err == nil {
+		return nil
+	}
+	var exitErr *ExitCodeError
+	if errors.As(err, &exitErr) {
+		return err
+	}
+	return &ExitCodeError{Code: constants.ExitCodeArgumentError, Msg: err.Error(), Cause: err}
+}
+
+// fileError classes err as a failure of a file the user named, which exits 1. An error that already
+// carries an exit code keeps it, so an argument error inside the file's read stays 2.
+func fileError(err error) error {
+	if err == nil {
+		return nil
+	}
+	var exitErr *ExitCodeError
+	if errors.As(err, &exitErr) {
+		return err
+	}
+	return &ExitCodeError{Code: constants.ExitCodeWorkloadFailure, Msg: err.Error(), Cause: err}
+}
+
+// argumentArgs wraps a cobra positional-argument check so its failure exits 2.
+func argumentArgs(check cobra.PositionalArgs) cobra.PositionalArgs {
+	return func(cmd *cobra.Command, args []string) error {
+		return argumentError(check(cmd, args))
+	}
 }
 
 func commandContext(cmd *cobra.Command) context.Context {
@@ -140,7 +196,7 @@ func initializeLogger() error {
 	case "error":
 		level = slog.LevelError
 	default:
-		return fmt.Errorf("invalid log level: %s", logLevel)
+		return argumentError(fmt.Errorf("invalid log level: %s", logLevel))
 	}
 
 	// Open log file
@@ -197,6 +253,8 @@ func init() {
 	// Cobra also supports local flags, which will only run
 	// when this action is called directly.
 	rootCmd.Flags().BoolP("toggle", "t", false, "Help message for toggle")
+
+	rootCmd.SetFlagErrorFunc(func(_ *cobra.Command, err error) error { return argumentError(err) })
 
 	rootCmd.Version = buildinfo.Version
 	rootCmd.SetVersionTemplate(fmt.Sprintf("spt version: %s\ncommit: %s\nbuilt: %s\n", buildinfo.Version, buildinfo.Commit, buildinfo.BuildDate))

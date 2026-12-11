@@ -93,11 +93,11 @@ func prepareRunBundleWithDependencies(
 
 	scenarioText, err := deps.GenerateScenario(preparedParams)
 	if err != nil {
-		return fail(fmt.Errorf("generate scenario: %w", err))
+		return fail(argumentError(fmt.Errorf("generate scenario: %w", err)))
 	}
 	defaultsYAML, err := deps.GenerateDefaults(preparedParams)
 	if err != nil {
-		return fail(fmt.Errorf("generate defaults: %w", err))
+		return fail(argumentError(fmt.Errorf("generate defaults: %w", err)))
 	}
 	plan, planErr := deps.BuildStepPlan(scenarioText)
 	if planErr != nil && scenario.IsIntegrityWorkload(preparedParams) {

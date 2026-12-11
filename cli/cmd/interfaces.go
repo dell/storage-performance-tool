@@ -71,8 +71,8 @@ func readInterfaces(cmd *cobra.Command) ([]string, string, error) {
 
 func requireHostNetwork(cmd *cobra.Command, source string) error {
 	if networkMode, _ := cmd.Flags().GetString("network-mode"); networkMode == constants.BridgeNetworkMode {
-		return fmt.Errorf("%s needs --network-mode %s: a bridge-network container sees only its own interface",
-			source, constants.HostNetworkMode)
+		return argumentError(fmt.Errorf("%s needs --network-mode %s: a bridge-network container sees only its own interface",
+			source, constants.HostNetworkMode))
 	}
 	return nil
 }

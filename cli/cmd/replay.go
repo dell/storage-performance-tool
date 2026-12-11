@@ -27,13 +27,14 @@ import (
 var replayCmd = &cobra.Command{
 	Use:          "replay",
 	Short:        "Import archived run artifacts and generate an equivalent replay workload.",
+	Args:         argumentArgs(cobra.NoArgs),
 	SilenceUsage: true,
 	PersistentPreRunE: func(cmd *cobra.Command, _ []string) error {
 		_ = config.LoadDotEnv()
 		if err := initializeLogger(); err != nil {
 			return err
 		}
-		return applyEnvDefaultsToRunFlags(cmd)
+		return argumentError(applyEnvDefaultsToRunFlags(cmd))
 	},
 	RunE: runReplay,
 }
@@ -63,12 +64,12 @@ func runReplay(cmd *cobra.Command, _ []string) error {
 	generateOnly, _ := cmd.Flags().GetBool("generate-only")
 	sourceURL, _ := cmd.Flags().GetString("from")
 	if strings.TrimSpace(sourceURL) == "" {
-		return fmt.Errorf("--from URL is required")
+		return argumentError(fmt.Errorf("--from URL is required"))
 	}
 	// Refuse a --network-mode typo, and normalise an accepted spelling for every route, before the
 	// archive is fetched or any host is contacted.
 	if err := normalizeNetworkModeFlag(cmd); err != nil {
-		return err
+		return argumentError(err)
 	}
 	registryPort, err := replayRMIRegistryPort(cmd)
 	if err != nil {
@@ -88,7 +89,7 @@ func runReplay(cmd *cobra.Command, _ []string) error {
 	// Replay merges these flags with archived settings; generation validates the effective result.
 	endpointSelection, err := readEndpointSelectionFlags(cmd)
 	if err != nil {
-		return err
+		return argumentError(err)
 	}
 	// Replay never keeps an archived NIC set; only this flag sets one (D61).
 	out := cmd.OutOrStdout()
@@ -96,14 +97,14 @@ func runReplay(cmd *cobra.Command, _ []string) error {
 	if err != nil {
 		err = replay.InvalidInterfacesError(err)
 		_, _ = fmt.Fprintf(out, "Replay failure class: %s\n", replay.ErrorClass(err))
-		return err
+		return argumentError(err)
 	}
 
 	hostInterfaces, hostInterfacesSource, err := readHostInterfaces(cmd)
 	if err != nil {
 		err = replay.InvalidInterfacesError(err)
 		_, _ = fmt.Fprintf(out, "Replay failure class: %s\n", replay.ErrorClass(err))
-		return err
+		return argumentError(err)
 	}
 
 	generated, err := replay.Generate(cmd.Context(), replay.Options{
@@ -130,6 +131,9 @@ func runReplay(cmd *cobra.Command, _ []string) error {
 			_, _ = fmt.Fprintln(out, generated.Preflight)
 		}
 		_, _ = fmt.Fprintf(out, "Replay failure class: %s\n", replay.ErrorClass(err))
+		if replay.IsInvalidSourceURL(err) {
+			return argumentError(err)
+		}
 		return err
 	}
 
@@ -145,21 +149,21 @@ func runReplay(cmd *cobra.Command, _ []string) error {
 
 	hostInfos, err := hostparse.ParseTestHosts(testHosts)
 	if err != nil {
-		return fmt.Errorf("invalid test hosts: %w", err)
+		return argumentError(fmt.Errorf("invalid test hosts: %w", err))
 	}
 	minHosts, _ := cmd.Flags().GetInt("min-hosts")
 	if minHosts == 0 {
 		minHosts = len(hostInfos)
 	}
 	if minHosts < 1 {
-		return fmt.Errorf("min-hosts must be at least 1")
+		return argumentError(fmt.Errorf("min-hosts must be at least 1"))
 	}
 	if minHosts > len(hostInfos) {
-		return fmt.Errorf("min-hosts (%d) cannot exceed total hosts (%d)", minHosts, len(hostInfos))
+		return argumentError(fmt.Errorf("min-hosts (%d) cannot exceed total hosts (%d)", minHosts, len(hostInfos)))
 	}
 	attachExisting, _ := cmd.Flags().GetBool(flagAttachExistingWorkers)
 	if attachExisting && len(hostInfos) < 2 {
-		return fmt.Errorf("--%s requires at least two hosts (entry + worker)", flagAttachExistingWorkers)
+		return argumentError(fmt.Errorf("--%s requires at least two hosts (entry + worker)", flagAttachExistingWorkers))
 	}
 	remoteSingleHost := len(hostInfos) == 1 && !hostInfos[0].IsLocal
 	multiHostReplay := len(hostInfos) > 1

@@ -192,6 +192,12 @@ func classifiedErrorf(class, format string, args ...any) error {
 	return newClassifiedError(class, fmt.Sprintf(format, args...), nil)
 }
 
+// IsInvalidSourceURL reports whether err means the replay source URL itself is invalid, before any
+// archive is fetched.
+func IsInvalidSourceURL(err error) bool {
+	return ErrorClass(err) == failureInvalidSourceURL
+}
+
 // ErrorClass returns the stable replay failure class for err.
 func ErrorClass(err error) string {
 	if err == nil {

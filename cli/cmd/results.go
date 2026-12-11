@@ -18,6 +18,7 @@ var resultsCmd = &cobra.Command{
 	Short: "Manages and inspects past benchmark results.",
 	Long: `The 'results' command group is for listing, inspecting, and managing past benchmark results.
 This command is intended for future scope to provide insights into previous Spt runs.`,
+	Args: argumentArgs(cobra.NoArgs),
 	PersistentPreRunE: func(_ *cobra.Command, _ []string) error {
 		// Load .env so any environment-based defaults are in place.
 		_ = config.LoadDotEnv()

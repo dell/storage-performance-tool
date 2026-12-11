@@ -55,6 +55,18 @@ Variable expansion: use `$VAR` or `${VAR}`. Command substitutions like `$(pwd)` 
 
 ---
 
+## Exit Codes
+
+| Exit code | Meaning |
+|-----------|---------|
+| `0` | Success |
+| `1` | A run, verification, status, replay or file failure, or a value only the engine checks |
+| `2` | Argument error: an unknown command or flag, a missing or bad flag value, or a conflicting combination of flags. Nothing ran |
+| `10` | `update --check`: a newer release is available |
+| `20` | Integrity corruption found by verification |
+
+An environment variable or `.env` entry that stands in for a flag exits `2` like the flag. A bad bucket name from `--buckets` or `S3_BUCKETS` exits `2`; a `--buckets-file` that cannot be read or holds bad names exits `1`.
+
 ## Core Command: `spt run`
 
 The `run` command executes a benchmark. Its structure is `spt run <type> [options]`, where `<type>` is a mandatory argument specifying the workload.
@@ -1572,6 +1584,7 @@ spt update [--check] [--pre] [--yes] [--timeout 30s] [--output <path>] [--token 
 | `0` | Check succeeded and the CLI is already up to date |
 | `10` | Check succeeded and a newer release is available |
 | `1` | Check failed, for example due to network, rate-limit, parse, or unsupported-platform errors |
+| `2` | Argument error, such as `--check` with `--output` or `--yes`, or a non-positive `--timeout` |
 
 `--check` prints one stable line, for example:
 

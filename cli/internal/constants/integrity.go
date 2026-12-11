@@ -78,10 +78,3 @@ const (
 	IntegrityCompletionVersionLegacy  = 1
 	IntegrityCompletionVersionCurrent = 2
 )
-
-// Verification process exit codes are stable public automation contracts.
-const (
-	ExitCodeSuccess             = 0
-	ExitCodeWorkloadFailure     = 1
-	ExitCodeIntegrityCorruption = 20
-)

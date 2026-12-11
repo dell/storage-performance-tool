@@ -63,6 +63,7 @@ func newUpdateCommand() *cobra.Command {
 	cmd := &cobra.Command{
 		Use:           "update",
 		Short:         "Check for and install SPT CLI updates",
+		Args:          argumentArgs(cobra.NoArgs),
 		SilenceUsage:  true,
 		SilenceErrors: true,
 		PersistentPreRunE: func(cmd *cobra.Command, _ []string) error {
@@ -72,6 +73,10 @@ func newUpdateCommand() *cobra.Command {
 			return runUpdateCommand(cmd, opts)
 		},
 	}
+	// SilenceErrors hides flag parse errors from cobra, so this prints them.
+	cmd.SetFlagErrorFunc(func(c *cobra.Command, err error) error {
+		return argumentError(updateUserError(c, "%v", err))
+	})
 	cmd.Flags().BoolVar(&opts.check, "check", false, "Check whether an update is available without downloading or writing files")
 	cmd.Flags().BoolVar(&opts.pre, "pre", false, "Consider prerelease tags")
 	cmd.Flags().BoolVarP(&opts.yes, "yes", "y", false, "Skip confirmation prompts")
@@ -85,7 +90,8 @@ func updatePreRun(cmd *cobra.Command) error {
 	config.LoadDotEnv()
 	if inheritedFlagChanged(cmd, "log-file") {
 		if err := initializeLogger(); err != nil {
-			return updateUserError(cmd, "%v", err)
+			_, _ = fmt.Fprintln(cmd.ErrOrStderr(), err)
+			return err
 		}
 	}
 	return nil
@@ -103,13 +109,13 @@ func inheritedFlagChanged(cmd *cobra.Command, name string) bool {
 
 func runUpdateCommand(cmd *cobra.Command, opts *updateOptions) error {
 	if opts.check && opts.output != "" {
-		return updateUserError(cmd, "--check cannot be combined with --output")
+		return argumentError(updateUserError(cmd, "--check cannot be combined with --output"))
 	}
 	if opts.check && opts.yes {
-		return updateUserError(cmd, "--check cannot be combined with --yes")
+		return argumentError(updateUserError(cmd, "--check cannot be combined with --yes"))
 	}
 	if opts.timeout <= 0 {
-		return updateUserError(cmd, "--timeout must be positive")
+		return argumentError(updateUserError(cmd, "--timeout must be positive"))
 	}
 
 	token := resolveUpdateToken(opts.token)

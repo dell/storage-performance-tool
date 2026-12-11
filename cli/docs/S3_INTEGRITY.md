@@ -189,6 +189,7 @@ is rejected.
 |---:|---|
 | `0` | Every required phase and integrity check succeeded |
 | `1` | Non-corruption workload, orchestration, artifact, cleanup, or completeness failure |
+| `2` | Argument error: a flag or argument the command rejects before anything runs |
 | `20` | At least one persisted-data corruption was observed |
 
 Code `20` takes precedence if corruption and another failure both occur. The
