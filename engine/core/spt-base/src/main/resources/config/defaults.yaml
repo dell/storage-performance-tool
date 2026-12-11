@@ -168,7 +168,7 @@ run:
   node: false
   port: 9999
   scenario: null
-  version: 5.17.3
+  version: 5.17.4
 
 log:
   level: info
