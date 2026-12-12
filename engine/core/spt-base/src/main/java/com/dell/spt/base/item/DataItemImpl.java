@@ -387,11 +387,8 @@ public class DataItemImpl extends ItemImpl implements DataItem {
 	@Override
 	public final int read(final ByteBuffer dst) {
 		final int mode = dataInput.dedupeMode();
-		if (mode == DataInput.DEDUPE_MODE_TARGET_RATIO) {
-			return readTargetRatio(dst);
-		}
-		final ByteBuffer ringBuff = dataInput.getLayer(layerNum).asReadOnlyBuffer();
-		if (mode == DataInput.DEDUPE_MODE_RING || dst.remaining() == 0) {
+		if (mode == DataInput.DEDUPE_MODE_RING) {
+			final ByteBuffer ringBuff = dataInput.getLayer(layerNum).asReadOnlyBuffer();
 			final int ringPos = (int) ((offset + position) % dataInputSize);
 			ringBuff.limit(dataInputSize);
 			ringBuff.position(ringPos);
@@ -401,6 +398,13 @@ public class DataItemImpl extends ItemImpl implements DataItem {
 			position += n;
 			return n;
 		}
+		if (mode == DataInput.DEDUPE_MODE_TARGET_RATIO) {
+			return readTargetRatio(dst);
+		}
+		if (dst.remaining() == 0) {
+			return 0;
+		}
+		final ByteBuffer ringBuff = dataInput.getLayer(layerNum).asReadOnlyBuffer();
 		final int startRemaining = dst.remaining();
 		long doneCount = 0;
 		final long maxCount = dst.remaining();
@@ -473,13 +477,10 @@ public class DataItemImpl extends ItemImpl implements DataItem {
 			return 0;
 		}
 		final int mode = dataInput.dedupeMode();
-		if (mode == DataInput.DEDUPE_MODE_TARGET_RATIO) {
-			return writeTargetRatioToSocketChannel(chanDst, maxCount);
-		}
-		final ByteBuffer ringBuff = dataInput.getLayer(layerNum).asReadOnlyBuffer();
-		long doneCount = 0;
-		int n, m;
 		if (mode == DataInput.DEDUPE_MODE_RING) {
+			final ByteBuffer ringBuff = dataInput.getLayer(layerNum).asReadOnlyBuffer();
+			long doneCount = 0;
+			int n, m;
 			// spin while not done either destination channel consumes all the data
 			while (doneCount < maxCount) {
 				final int ringPos = (int) ((offset + position) % dataInputSize);
@@ -496,6 +497,12 @@ public class DataItemImpl extends ItemImpl implements DataItem {
 			}
 			return doneCount;
 		}
+		if (mode == DataInput.DEDUPE_MODE_TARGET_RATIO) {
+			return writeTargetRatioToChannel(chanDst, maxCount);
+		}
+		final ByteBuffer ringBuff = dataInput.getLayer(layerNum).asReadOnlyBuffer();
+		long doneCount = 0;
+		int n, m;
 		while (doneCount < maxCount) {
 			final long chunkOffset = (sliceOffset + position) % CHUNK_SIZE;
 			if (chunkOffset < STAMP_SIZE) {
@@ -545,9 +552,6 @@ public class DataItemImpl extends ItemImpl implements DataItem {
 			return 0;
 		}
 		final int mode = dataInput.dedupeMode();
-		if (mode == DataInput.DEDUPE_MODE_TARGET_RATIO) {
-			return writeTargetRatioToFileChannel(chanDst, maxCount);
-		}
 		if (mode == DataInput.DEDUPE_MODE_RING) {
 			final ByteBuffer ringBuff = dataInput.getLayer(layerNum).asReadOnlyBuffer();
 			int n = (int) ((offset + position) % dataInputSize);
@@ -558,6 +562,9 @@ public class DataItemImpl extends ItemImpl implements DataItem {
 			n = chanDst.write(ringBuff);
 			position += n;
 			return n;
+		}
+		if (mode == DataInput.DEDUPE_MODE_TARGET_RATIO) {
+			return writeTargetRatioToChannel(chanDst, maxCount);
 		}
 		final ByteBuffer ringBuff = dataInput.getLayer(layerNum).asReadOnlyBuffer();
 		long doneCount = 0;
@@ -612,38 +619,38 @@ public class DataItemImpl extends ItemImpl implements DataItem {
 			return;
 		}
 		final int mode = dataInput.dedupeMode();
+		if (mode == DataInput.DEDUPE_MODE_RING) {
+			final ByteBuffer ringBuff = dataInput.getLayer(layerNum).asReadOnlyBuffer();
+			int n = (int) ((offset + position) % dataInputSize);
+			ringBuff.limit(dataInputSize);
+			ringBuff.position(n);
+			n = (int) Math.min(maxCount, ringBuff.remaining());
+			ringBuff.limit(ringBuff.position() + n);
+			dstChan.write(ringBuff, dstPos, attach, handler);
+			return;
+		}
 		if (mode == DataInput.DEDUPE_MODE_TARGET_RATIO) {
 			writeTargetRatioToAsyncChannel(dstChan, dstPos, maxCount, attach, handler);
 			return;
 		}
-		if (mode != DataInput.DEDUPE_MODE_RING) {
-			final long chunkOffset = (sliceOffset + position) % CHUNK_SIZE;
-			if (chunkOffset < STAMP_SIZE) {
-				final ByteBuffer stampBuff = ByteBuffer.allocate(STAMP_SIZE);
-				writeStamp(stampBuff, offset + position - chunkOffset);
-				stampBuff.position((int) chunkOffset);
-				final int stampRemaining = STAMP_SIZE - (int) chunkOffset;
-				final int stampToWrite = (int) Math.min(stampRemaining, maxCount);
-				stampBuff.limit(stampBuff.position() + stampToWrite);
-				dstChan.write(stampBuff, dstPos, attach, handler);
-				return;
-			}
-			final ByteBuffer ringBuff = dataInput.getLayer(layerNum).asReadOnlyBuffer();
-			final long chunkRemaining = CHUNK_SIZE - Math.max(chunkOffset, STAMP_SIZE);
-			final int ringPos = (int) ((offset + position) % dataInputSize);
-			ringBuff.limit(dataInputSize);
-			ringBuff.position(ringPos);
-			final int n = (int) Math.min(Math.min(maxCount, chunkRemaining), ringBuff.remaining());
-			ringBuff.limit(ringPos + n);
-			dstChan.write(ringBuff, dstPos, attach, handler);
+		final long chunkOffset = (sliceOffset + position) % CHUNK_SIZE;
+		if (chunkOffset < STAMP_SIZE) {
+			final ByteBuffer stampBuff = ByteBuffer.allocate(STAMP_SIZE);
+			writeStamp(stampBuff, offset + position - chunkOffset);
+			stampBuff.position((int) chunkOffset);
+			final int stampRemaining = STAMP_SIZE - (int) chunkOffset;
+			final int stampToWrite = (int) Math.min(stampRemaining, maxCount);
+			stampBuff.limit(stampBuff.position() + stampToWrite);
+			dstChan.write(stampBuff, dstPos, attach, handler);
 			return;
 		}
 		final ByteBuffer ringBuff = dataInput.getLayer(layerNum).asReadOnlyBuffer();
-		int n = (int) ((offset + position) % dataInputSize);
+		final long chunkRemaining = CHUNK_SIZE - Math.max(chunkOffset, STAMP_SIZE);
+		final int ringPos = (int) ((offset + position) % dataInputSize);
 		ringBuff.limit(dataInputSize);
-		ringBuff.position(n);
-		n = (int) Math.min(maxCount, ringBuff.remaining());
-		ringBuff.limit(ringBuff.position() + n);
+		ringBuff.position(ringPos);
+		final int n = (int) Math.min(Math.min(maxCount, chunkRemaining), ringBuff.remaining());
+		ringBuff.limit(ringPos + n);
 		dstChan.write(ringBuff, dstPos, attach, handler);
 	}
 
@@ -663,37 +670,36 @@ public class DataItemImpl extends ItemImpl implements DataItem {
 		return count;
 	}
 
-	private long writeTargetRatioToSocketChannel(final WritableByteChannel chanDst, final long maxCount)
-					throws IOException {
+	/**
+	 * Writes up to {@code maxCount} bytes of the target ratio shape to a channel, a block segment at a time: the
+	 * unique block bytes are staged, a duplicate block is written straight from the ring. A partial write stops
+	 * the segment, and the position moves by what was written.
+	 */
+	private long writeTargetRatioToChannel(final WritableByteChannel chanDst, final long maxCount) throws IOException {
+		final long objId = objectId();
+		final long stepU64 = dataInput.dedupeUniqueStep();
+		final long phase = DataDedupeConfig.splitmix64(objId ^ PHASE_CONST);
+		final int unit = dataInput.dedupeUnit();
+		final int poolSlots = dataInput.dedupePoolSlots();
 		final ByteBuffer ringBuff = dataInput.getLayer(layerNum).asReadOnlyBuffer();
 		final ByteBuffer staging = TARGET_RATIO_STAGING.get();
 		long doneCount = 0;
 		while (doneCount < maxCount) {
-			final int n = (int) Math.min(maxCount - doneCount, staging.capacity());
-			staging.clear();
-			putTargetRatio(staging, ringBuff, n);
-			staging.flip();
-			final int m = chanDst.write(staging);
-			doneCount += m;
-			position += m;
-			if (m < n) {
-				break;
+			final long objPos = sliceOffset + position;
+			final long blockIdx = objPos / unit;
+			final int blockOff = (int) (objPos - blockIdx * unit);
+			final int n = (int) Math.min(Math.min(maxCount - doneCount, unit - blockOff), STAGING_BUFFER_SIZE);
+			final int m;
+			if (isUniqueBlock(blockIdx, stepU64, phase)) {
+				staging.clear();
+				putTargetRatio(staging, ringBuff, n);
+				staging.flip();
+				m = chanDst.write(staging);
+			} else {
+				final long slot = Long.remainderUnsigned(DataDedupeConfig.splitmix64(objId * SLOT_CONST + blockIdx), poolSlots);
+				setRingWindow(ringBuff, (int) (slot * unit + blockOff), n);
+				m = chanDst.write(ringBuff);
 			}
-		}
-		return doneCount;
-	}
-
-	private long writeTargetRatioToFileChannel(final FileChannel chanDst, final long maxCount)
-					throws IOException {
-		final ByteBuffer ringBuff = dataInput.getLayer(layerNum).asReadOnlyBuffer();
-		final ByteBuffer staging = TARGET_RATIO_STAGING.get();
-		long doneCount = 0;
-		while (doneCount < maxCount) {
-			final int n = (int) Math.min(maxCount - doneCount, staging.capacity());
-			staging.clear();
-			putTargetRatio(staging, ringBuff, n);
-			staging.flip();
-			final int m = chanDst.write(staging);
 			doneCount += m;
 			position += m;
 			if (m < n) {
@@ -721,6 +727,7 @@ public class DataItemImpl extends ItemImpl implements DataItem {
 	private void putTargetRatio(final ByteBuffer dst, final ByteBuffer ringBuff, final int count) {
 		final long objId = objectId();
 		final long stepU64 = dataInput.dedupeUniqueStep();
+		final long phase = DataDedupeConfig.splitmix64(objId ^ PHASE_CONST);
 		final int unit = dataInput.dedupeUnit();
 		final int poolSlots = dataInput.dedupePoolSlots();
 		final long stampId = objId ^ dataInput.dedupeSalt() ^ (layerNum > 0 ? DataDedupeConfig.splitmix64(layerNum) : 0L);
@@ -731,7 +738,7 @@ public class DataItemImpl extends ItemImpl implements DataItem {
 		while (remaining > 0) {
 			final long blockIdx = objPos / unit;
 			final int blockOff = (int) (objPos - blockIdx * unit);
-			if (isUniqueBlock(objId, blockIdx, stepU64)) {
+			if (isUniqueBlock(blockIdx, stepU64, phase)) {
 				final int chunkOff = (int) (objPos & (CHUNK_SIZE - 1));
 				final long chunkStart = objPos - chunkOff;
 				final int chunkEnd = chunkOff + Math.min(remaining, CHUNK_SIZE - chunkOff);
@@ -757,17 +764,21 @@ public class DataItemImpl extends ItemImpl implements DataItem {
 	}
 
 	private void putRing(final ByteBuffer dst, final ByteBuffer ringBuff, final int ringPos, final int n) {
-		ringBuff.limit(dataInputSize);
-		ringBuff.position(ringPos);
-		ringBuff.limit(ringPos + n);
+		setRingWindow(ringBuff, ringPos, n);
 		dst.put(ringBuff);
 	}
 
-	private static boolean isUniqueBlock(final long objId, final long blockIdx, final long stepU64) {
+	private void setRingWindow(final ByteBuffer ringBuff, final int ringPos, final int n) {
+		ringBuff.limit(dataInputSize);
+		ringBuff.position(ringPos);
+		ringBuff.limit(ringPos + n);
+	}
+
+	private static boolean isUniqueBlock(final long blockIdx, final long stepU64, final long phase) {
 		if (stepU64 == 0L) {
 			return true;
 		}
-		final long frac = blockIdx * stepU64 + DataDedupeConfig.splitmix64(objId ^ PHASE_CONST);
+		final long frac = blockIdx * stepU64 + phase;
 		return Long.compareUnsigned(frac + stepU64, frac) < 0;
 	}
 
