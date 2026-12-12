@@ -70,6 +70,7 @@ import java.net.ConnectException;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
+import java.security.MessageDigest;
 import java.util.Base64;
 import java.util.ArrayDeque;
 import java.util.AbstractList;
@@ -1413,6 +1414,70 @@ public class S3StorageDriverTest {
 		}
 		final String expected = reference64BitChecksum(new CRC64NVME(), payload);
 		assertChecksumHeader("crc64-nvme", payload, expected);
+	}
+
+	private static com.dell.spt.base.item.DataItemImpl shapedRoot(final long size, final double ratio) throws Exception {
+		final var dataInput = com.dell.spt.base.data.DataInput.instance(
+						null, "7a42d9c483244167", new com.github.akurilov.commons.system.SizeInBytes("1MB"), 1, false, 50.0, true,
+						ratio, 128 * 1024, 0x2b7e1516L);
+		final var root = new com.dell.spt.base.item.DataItemImpl("/bucket/obj", 0, size);
+		root.dataInput(dataInput);
+		return root;
+	}
+
+	private static byte[] rootBytes(final DataItem root, final long from, final long size) throws IOException {
+		root.position(from);
+		final var buf = ByteBuffer.allocate((int) size);
+		while (buf.hasRemaining()) {
+			if (root.read(buf) <= 0) {
+				break;
+			}
+		}
+		root.position(0);
+		return buf.array();
+	}
+
+	private static String referenceDigest(final String algorithm, final byte[] bytes) throws Exception {
+		return switch (algorithm) {
+		case "sha256" -> Base64.getEncoder().encodeToString(MessageDigest.getInstance("SHA-256").digest(bytes));
+		case "crc32c" -> reference32BitChecksum(new CRC32C(), bytes);
+		default -> throw new IllegalArgumentException(algorithm);
+		};
+	}
+
+	@Test
+	void applyChecksum_shapedSinglePut_matchesRootDigest() throws Exception {
+		for (final String algorithm : new String[]{"sha256", "crc32c"
+		}) {
+			final long size = 192L * 1024;
+			final var root = shapedRoot(size, 3.0);
+			final Config cfg = baseConfig(false, 4, true, algorithm, "s3.us-east-1.amazonaws.com:443");
+			final TestS3Driver drv = new TestS3Driver(cfg);
+			final Operation<Item> op = new OperationImpl<>(1, OpType.CREATE, root, null, "/bucket", TEST_CRED);
+			final HttpHeaders headers = new DefaultHttpHeaders();
+			drv.applyChecksum(headers, op);
+			assertEquals(referenceDigest(algorithm, rootBytes(root, 0, size)), headers.get(checksumHeaderName(algorithm)), algorithm);
+		}
+	}
+
+	@Test
+	void applyChecksum_shapedPart_atSliceOffset_matchesRootDigest() throws Exception {
+		for (final String algorithm : new String[]{"sha256", "crc32c"
+		}) {
+			final long from = 5_500_000L;
+			final long partSize = 1024L * 1024;
+			final var root = shapedRoot(8L * 1024 * 1024, 2.5);
+			final Config cfg = baseConfig(false, 4, true, algorithm, "s3.us-east-1.amazonaws.com:443");
+			final TestS3Driver drv = new TestS3Driver(cfg);
+			final var parent = new com.dell.spt.base.item.op.composite.data.CompositeDataOperationImpl<com.dell.spt.base.item.DataItem>(
+							0, OpType.CREATE, root, "/bucket", null, TEST_CRED, null, 0, partSize);
+			final var part = new com.dell.spt.base.item.op.partial.data.PartialDataOperationImpl<com.dell.spt.base.item.DataItem>(
+							0, OpType.CREATE, root.slice(from, partSize), "/bucket", null, TEST_CRED, 0, parent);
+			final HttpHeaders headers = new DefaultHttpHeaders();
+			drv.applyChecksum(headers, (Operation<Item>) (Operation<?>) part);
+			assertEquals(
+							referenceDigest(algorithm, rootBytes(root, from, partSize)), headers.get(checksumHeaderName(algorithm)), algorithm);
+		}
 	}
 
 	@Test

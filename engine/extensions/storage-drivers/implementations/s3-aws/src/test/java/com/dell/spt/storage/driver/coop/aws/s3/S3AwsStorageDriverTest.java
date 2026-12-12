@@ -73,6 +73,7 @@ import software.amazon.awssdk.http.async.SdkAsyncHttpClient;
 
 import com.github.akurilov.commons.collection.Range;
 import java.io.ByteArrayInputStream;
+import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.lang.reflect.Field;
 import java.nio.ByteBuffer;
@@ -342,6 +343,67 @@ public class S3AwsStorageDriverTest {
 		assertEquals("key", request.getValue().key());
 		verify(mockS3Client, never()).putObject(any(PutObjectRequest.class), any(AsyncRequestBody.class));
 		verify(mockS3Client, never()).createMultipartUpload(any(CreateMultipartUploadRequest.class));
+	}
+
+	@Nested
+	class ShapedBodyTest {
+
+		@ParameterizedTest
+		@CsvSource({"4096, 3.0", "196608, 2.5", "196608, 1.0"
+		})
+		@SuppressWarnings("unchecked")
+		void putBodyBytesEqualTheShapedItemRead(final long size, final double ratio) throws Exception {
+			when(mockS3Client.putObject(any(PutObjectRequest.class), any(AsyncRequestBody.class)))
+							.thenReturn(CompletableFuture.completedFuture(PutObjectResponse.builder().build()));
+			final var dataInput = DataInput.instance(
+							null, "7a42d9c483244167", new SizeInBytes("1MB"), 1, false, 50.0, true, ratio, 128 * 1024, 0x2b7e1516L);
+			final DataItem item = new DataItemImpl("key", 0, size);
+			item.dataInput(dataInput);
+			final DataItem reference = new DataItemImpl("key", 0, size);
+			reference.dataInput(dataInput);
+			final var expected = ByteBuffer.allocate((int) size);
+			while (expected.hasRemaining()) {
+				reference.read(expected);
+			}
+			final DataOperationImpl<DataItem> op = new DataOperationImpl<>(
+							0, OpType.CREATE, item, null, "/bucket", TEST_CRED, null, 0);
+
+			drv.execute((Operation<Item>) (Operation<?>) op).join();
+
+			final ArgumentCaptor<AsyncRequestBody> body = ArgumentCaptor.forClass(AsyncRequestBody.class);
+			verify(mockS3Client).putObject(any(PutObjectRequest.class), body.capture());
+			assertArrayEquals(expected.array(), bodyBytes(body.getValue()), size + " B at ratio " + ratio);
+		}
+
+		private static byte[] bodyBytes(final AsyncRequestBody body) throws Exception {
+			final var out = new ByteArrayOutputStream();
+			final var done = new CompletableFuture<Void>();
+			body.subscribe(new Subscriber<ByteBuffer>() {
+				@Override
+				public void onSubscribe(final Subscription subscription) {
+					subscription.request(Long.MAX_VALUE);
+				}
+
+				@Override
+				public void onNext(final ByteBuffer buffer) {
+					final var chunk = new byte[buffer.remaining()];
+					buffer.get(chunk);
+					out.write(chunk, 0, chunk.length);
+				}
+
+				@Override
+				public void onError(final Throwable failure) {
+					done.completeExceptionally(failure);
+				}
+
+				@Override
+				public void onComplete() {
+					done.complete(null);
+				}
+			});
+			done.get(30, TimeUnit.SECONDS);
+			return out.toByteArray();
+		}
 	}
 
 	@Nested
