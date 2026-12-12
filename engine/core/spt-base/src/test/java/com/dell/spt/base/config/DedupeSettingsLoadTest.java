@@ -43,8 +43,6 @@ class DedupeSettingsLoadTest {
 	void aSaltFormLoadsWithoutBeingRefused(final String yamlValue, final String expected) throws Exception {
 		final var document = "item:\n  data:\n    dedupe:\n      ratio: 3\n      unit: 64KiB\n      salt: " + yamlValue + "\n";
 		final var dedupe = dedupe(ConfigUtil.loadConfig(document, ConfigFormat.YAML, schema()));
-		System.out.println("SALT_PROBE yaml=" + yamlValue + " java=" + dedupe.val("salt").getClass().getName()
-						+ " text=" + dedupe.val("salt"));
 		assertEquals(expected, String.valueOf(dedupe.val("salt")));
 		assertTrue(dedupe.doubleVal("ratio") == 3.0);
 		assertEquals("64KiB", dedupe.stringVal("unit"));

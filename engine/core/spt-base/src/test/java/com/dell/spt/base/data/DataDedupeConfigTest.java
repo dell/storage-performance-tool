@@ -59,6 +59,19 @@ class DataDedupeConfigTest {
 	}
 
 	@Test
+	void aPublicRefusalNamesTheSettingAndNotTheInput() {
+		final var salt = assertThrows(
+						IllegalConfigurationException.class, () -> DataDedupeConfig.parseSalt("0xSECRET-zz"));
+		assertEquals(
+						"item.data.dedupe.salt must be an unsigned 64-bit decimal or a 0x hex value",
+						salt.publicMessage());
+		final var unit = assertThrows(
+						IllegalConfigurationException.class, () -> DataDedupeConfig.parseUnit("4KiB-SECRET"));
+		assertEquals("item.data.dedupe.unit must be one size, not a range", unit.publicMessage());
+		assertTrue(salt.getMessage().contains("0xSECRET-zz"), salt.getMessage());
+	}
+
+	@Test
 	void aSaltIsAnUnsigned64BitDecimalOrHex() {
 		assertEquals(-1L, DataDedupeConfig.parseSalt("0xffffffffffffffff"));
 		assertEquals(-1L, DataDedupeConfig.parseSalt("18446744073709551615"));

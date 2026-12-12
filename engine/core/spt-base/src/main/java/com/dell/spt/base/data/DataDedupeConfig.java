@@ -34,6 +34,9 @@ public final class DataDedupeConfig {
 
 	private DataDedupeConfig() {}
 
+	private static final String UNIT_PUBLIC = "item.data.dedupe.unit must be a power of two from 4KiB to item.data.input.layer.size";
+	private static final String SALT_PUBLIC = "item.data.dedupe.salt must be an unsigned 64-bit decimal or a 0x hex value";
+
 	public static void validateRatio(final double ratio) {
 		if (ratio == 0.0) {
 			return;
@@ -48,9 +51,23 @@ public final class DataDedupeConfig {
 	public static void validateUnit(final long unitBytes, final long layerSizeBytes) {
 		if (unitBytes < MIN_UNIT_BYTES || (unitBytes & (unitBytes - 1)) != 0 || unitBytes > layerSizeBytes) {
 			throw IllegalConfigurationException.publicFailure(
-							"item.data.dedupe.unit must be a power of two from 4KiB to item.data.input.layer.size ("
-											+ layerSizeBytes + " bytes), got: " + unitBytes);
+							UNIT_PUBLIC + " (" + layerSizeBytes + " bytes), got: " + unitBytes);
 		}
+	}
+
+	/** The {@code item.data} section of a configuration, or {@code null} when it has none. */
+	public static Config itemDataConfig(final Config config) {
+		final Config item = config == null ? null : config.configVal("item");
+		return item == null ? null : item.configVal("data");
+	}
+
+	/**
+	 * The salt the configuration sets explicitly, or 0 when it sets none. Its ratio is not checked, so a
+	 * context whose own ratio is off still reports the salt it carries.
+	 */
+	public static long explicitSalt(final Config itemDataConfig) {
+		final Config dedupe = itemDataConfig == null ? null : itemDataConfig.configVal("dedupe");
+		return dedupe == null ? 0L : parseSalt(dedupe.val("salt"));
 	}
 
 	/**
@@ -82,11 +99,12 @@ public final class DataDedupeConfig {
 			bytes = BinarySizeFormat.parseFixedSize(value);
 		} catch (final RuntimeException e) {
 			throw IllegalConfigurationException.publicFailure(
-							"item.data.dedupe.unit must be one size, not a range, got: " + value);
+							"item.data.dedupe.unit must be one size, not a range, got: " + value,
+							"item.data.dedupe.unit must be one size, not a range", e);
 		}
 		if (bytes > Integer.MAX_VALUE) {
 			throw IllegalConfigurationException.publicFailure(
-							"item.data.dedupe.unit must be a power of two from 4KiB to item.data.input.layer.size, got: " + value);
+							UNIT_PUBLIC + ", got: " + value, UNIT_PUBLIC, null);
 		}
 		return (int) bytes;
 	}
@@ -99,17 +117,17 @@ public final class DataDedupeConfig {
 		if (raw == null) {
 			return 0L;
 		}
-		final String invalid = "item.data.dedupe.salt must be an unsigned 64-bit decimal or a 0x hex value, got: " + raw;
+		final String logMessage = SALT_PUBLIC + ", got: " + raw;
 		if (raw instanceof BigInteger big) {
 			if (big.signum() < 0 || big.bitLength() > Long.SIZE) {
-				throw IllegalConfigurationException.publicFailure(invalid);
+				throw IllegalConfigurationException.publicFailure(logMessage, SALT_PUBLIC, null);
 			}
 			return big.longValue();
 		}
 		if (raw instanceof Integer || raw instanceof Long) {
 			final long value = ((Number) raw).longValue();
 			if (value < 0) {
-				throw IllegalConfigurationException.publicFailure(invalid);
+				throw IllegalConfigurationException.publicFailure(logMessage, SALT_PUBLIC, null);
 			}
 			return value;
 		}
@@ -120,10 +138,10 @@ public final class DataDedupeConfig {
 				}
 				return Long.parseUnsignedLong(text);
 			} catch (final NumberFormatException e) {
-				throw IllegalConfigurationException.publicFailure(invalid);
+				throw IllegalConfigurationException.publicFailure(logMessage, SALT_PUBLIC, e);
 			}
 		}
-		throw IllegalConfigurationException.publicFailure(invalid);
+		throw IllegalConfigurationException.publicFailure(logMessage, SALT_PUBLIC, null);
 	}
 
 	/**

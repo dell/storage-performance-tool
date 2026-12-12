@@ -188,7 +188,7 @@ public abstract class LoadStepBase extends DaemonBase implements LoadStep, Runna
 	}
 
 	private static void validateDedupeConfig(final Config config) {
-		final var itemData = config.configVal("item").configVal("data");
+		final var itemData = DataDedupeConfig.itemDataConfig(config);
 		final var settings = DataDedupeConfig.settings(itemData);
 		if (!settings.active()) {
 			return;
@@ -744,6 +744,11 @@ public abstract class LoadStepBase extends DaemonBase implements LoadStep, Runna
 					final Config metricsConfig,
 					final SizeInBytes itemDataSize,
 					final boolean outputColorFlag);
+
+	protected final boolean effectiveVerifyFlag(
+					final boolean verifyFlag, final boolean dedupable, final String stepId) {
+		return effectiveVerifyFlag(verifyFlag, dedupable, 0.0, stepId);
+	}
 
 	protected final boolean effectiveVerifyFlag(
 					final boolean verifyFlag, final boolean dedupable, final double dedupeRatio, final String stepId) {
