@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"github.com/dell/storage-performance-tool/cli/internal/constants"
+	"github.com/dell/storage-performance-tool/cli/internal/scenario"
 	"github.com/spf13/cobra"
 )
 
@@ -176,6 +177,58 @@ func TestDedupeRunParamsRecordRatioUnitAndSalt(t *testing.T) {
 		if fields[key] != want {
 			t.Errorf("scenarioParams.%s = %v; want %v", key, fields[key], want)
 		}
+	}
+}
+
+// TestDedupeDefaultsCarryTheDedupeBlock parses a run through the root command, then generates its
+// defaults the way prepareRun does. An active ratio writes the item.data.dedupe block without
+// dedupable; an inactive ratio writes no dedupe block.
+func TestDedupeDefaultsCarryTheDedupeBlock(t *testing.T) {
+	tests := []struct {
+		name    string
+		extra   []string
+		want    []string
+		notWant []string
+	}{
+		{
+			name:    "active ratio",
+			extra:   []string{"--object-data-dedupe-ratio", "3:1", "--object-data-dedupe-salt", "0x1f"},
+			want:    []string{"dedupe:", "ratio: 3", "unit: 128KiB", `salt: "0x000000000000001f"`},
+			notWant: []string{"dedupable"},
+		},
+		{
+			name:    "inactive ratio",
+			notWant: []string{"dedupe:", "dedupable"},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			prepareRootExecution(t)
+			restoreCommandFlags(t)
+			t.Chdir(t.TempDir())
+			got, stderr := runRootCase(t, s3Run("write", tt.extra...))
+			if got != 0 {
+				t.Fatalf("exit status = %d, want 0; stderr: %q", got, stderr)
+			}
+			params, err := buildScenarioParams("write", dedupeRunCmd(t))
+			if err != nil {
+				t.Fatalf("buildScenarioParams: %v", err)
+			}
+			defaults, err := scenario.GenerateDefaults(params)
+			if err != nil {
+				t.Fatalf("GenerateDefaults: %v", err)
+			}
+			for _, want := range tt.want {
+				if !strings.Contains(string(defaults), want) {
+					t.Errorf("defaults lack %q:\n%s", want, defaults)
+				}
+			}
+			for _, notWant := range tt.notWant {
+				if strings.Contains(string(defaults), notWant) {
+					t.Errorf("defaults contain %q:\n%s", notWant, defaults)
+				}
+			}
+		})
 	}
 }
 
