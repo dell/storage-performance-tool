@@ -118,6 +118,12 @@ type Params struct {
 
 	ObjectDataCompressibility float64 // Object data compressibility percentage [0..100]
 	ObjectDataDedupable       bool    // True keeps repeating ring-buffer data dedupe-friendly; false enables anti-dedupe stamping
+	// ObjectDataDedupeRatio is the target dedupe ratio N (N:1); 0 is off and omitted from artifacts.
+	ObjectDataDedupeRatio float64 `json:",omitempty"`
+	// ObjectDataDedupeUnit is the dedupe block unit in space-free IEC form (128KiB); empty when off.
+	ObjectDataDedupeUnit string `json:",omitempty"`
+	// ObjectDataDedupeSalt is the run salt as "0x%016x"; empty when off.
+	ObjectDataDedupeSalt string `json:",omitempty"`
 
 	// Stable timestamp for step IDs.  When set, all Generate*Scenario
 	// functions use this value instead of calling time.Now(), ensuring that

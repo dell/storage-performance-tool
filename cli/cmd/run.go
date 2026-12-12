@@ -2611,6 +2611,7 @@ seeded %s objects, batches %d targets per logical request, and does not verify r
 		// Check if generate-only flag is set
 		if generateOnly {
 			writeIgnoredFlagWarnings(cmd.ErrOrStderr(), cmd, workloadType)
+			writeDedupePartSizeWarning(cmd.ErrOrStderr(), params)
 			fmt.Printf("Generated scenario file: %s\n", scenarioPath)
 			fmt.Printf("\nSelected Options:\n%s\n", formatScenarioParams(params))
 			fmt.Printf("\nScenario content:\n%s\n", scenarioContent)
@@ -2880,6 +2881,7 @@ seeded %s objects, batches %d targets per logical request, and does not verify r
 		}
 
 		writeIgnoredFlagWarnings(cmd.ErrOrStderr(), cmd, workloadType)
+		writeDedupePartSizeWarning(cmd.ErrOrStderr(), params)
 		fmt.Printf("Launching %s workload against %s...\n", workloadType, endpoint)
 		fmt.Printf("Container: %s\n", sptImage)
 
@@ -3050,6 +3052,9 @@ func init() {
 	runCmd.Flags().StringP("object-size", "o", "", fmt.Sprintf("Object size (e.g., 1MiB, 256KiB, 4GiB); seeded DELETE defaults to %s", scenario.DefaultDeleteObjectSize))
 	runCmd.Flags().Float64("object-data-compressibility", 0.0, "Compressibility percentage of object payloads (0.0 to 100.0, default 0.0)")
 	runCmd.Flags().Bool("object-data-dedupable", true, "Allow object payloads to be deduplicated by the storage array (default true)")
+	runCmd.Flags().String(flagObjectDataDedupeRatio, "", "Target dedupe ratio N or N:1 (1 to 10000); 0 is off and cancels an env ratio; not with --object-data-dedupable or file payload input")
+	runCmd.Flags().String(flagObjectDataDedupeUnit, "", "Dedupe block unit: a power of two from 4KiB, e.g. 128KiB (default 128KiB); needs an active ratio")
+	runCmd.Flags().String(flagObjectDataDedupeSalt, "", "Run salt for the target ratio, unsigned 64-bit decimal or 0x hex (default: drawn at random); needs an active ratio")
 	runCmd.Flags().IntP("object-count", "n", 0, "Fixed object count; seeded DELETE creates this many identities, while manifest/existing-prefix DELETE caps the canonical selection")
 	runCmd.Flags().Int(flagDeleteBatchSize, scenario.DefaultDeleteBatchSize, fmt.Sprintf("Standalone DELETE logical request size (the minimum %d uses DeleteObject; larger values up to %d use DeleteObjects)", scenario.MinDeleteBatchSize, scenario.MaxDeleteBatchSize))
 	runCmd.Flags().Bool(flagDeleteExisting, false, "Destructive DELETE opt-in: discover and freeze current keys under the exact --bucket/--prefix before timing")
@@ -3540,8 +3545,9 @@ func buildScenarioParams(workloadType string, cmd *cobra.Command) (scenario.Para
 		return params, fmt.Errorf("invalid --object-data-compressibility value %v: must be in range [0, 100]", objectDataCompressibility)
 	}
 	params.ObjectDataCompressibility = objectDataCompressibility
-	objectDataDedupable, _ := cmd.Flags().GetBool("object-data-dedupable")
-	params.ObjectDataDedupable = objectDataDedupable
+	if err := resolveRunDedupe(cmd, &params); err != nil {
+		return params, err
+	}
 
 	// TUI layout
 	minimalTUI, _ := cmd.Flags().GetBool("minimal")

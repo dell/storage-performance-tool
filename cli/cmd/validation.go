@@ -307,7 +307,8 @@ func validateIntegrityWorkloadFlags(cmd *cobra.Command, workloadType string) err
 	unsupported := []string{
 		"duration", "part-size", "mpu-concurrent-objects", "mpu-concurrent-parts",
 		"cleanup", "save-items", "object-size", "object-data-compressibility",
-		"object-data-dedupable", "seed-objects", flagCreatePrefix, flagPrefixShards,
+		"object-data-dedupable", flagObjectDataDedupeRatio, flagObjectDataDedupeUnit, flagObjectDataDedupeSalt,
+		"seed-objects", flagCreatePrefix, flagPrefixShards,
 	}
 	for _, name := range unsupported {
 		// Applicability is based on the effective configuration, irrespective

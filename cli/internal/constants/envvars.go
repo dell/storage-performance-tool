@@ -36,6 +36,9 @@ const (
 	// Object data shaping configuration
 	EnvObjectDataCompressibility = "SPT_OBJECT_DATA_COMPRESSIBILITY"
 	EnvObjectDataDedupable       = "SPT_OBJECT_DATA_DEDUPABLE"
+	EnvObjectDataDedupeRatio     = "SPT_OBJECT_DATA_DEDUPE_RATIO"
+	EnvObjectDataDedupeUnit      = "SPT_OBJECT_DATA_DEDUPE_UNIT"
+	EnvObjectDataDedupeSalt      = "SPT_OBJECT_DATA_DEDUPE_SALT"
 
 	// RDMA configuration environment variables
 	EnvRdmaLocalIP   = "RDMA_LOCAL_IP"

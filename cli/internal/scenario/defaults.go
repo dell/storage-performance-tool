@@ -65,8 +65,16 @@ type ItemConfig struct {
 
 // ItemDataConfig represents item.data configuration.
 type ItemDataConfig struct {
-	Input     *ItemDataInputConfig `yaml:"input,omitempty"`
-	Dedupable *bool                `yaml:"dedupable,omitempty"`
+	Input     *ItemDataInputConfig  `yaml:"input,omitempty"`
+	Dedupable *bool                 `yaml:"dedupable,omitempty"`
+	Dedupe    *ItemDataDedupeConfig `yaml:"dedupe,omitempty"`
+}
+
+// ItemDataDedupeConfig represents item.data.dedupe configuration, written only when the target ratio is active.
+type ItemDataDedupeConfig struct {
+	Ratio float64 `yaml:"ratio"`
+	Unit  string  `yaml:"unit"`
+	Salt  string  `yaml:"salt"`
 }
 
 // ItemDataInputConfig represents item.data.input configuration.
@@ -396,7 +404,8 @@ func GenerateDefaults(params Params) ([]byte, error) {
 		return nil, fmt.Errorf("unsupported workload type: %s", params.WorkloadType)
 	}
 
-	needsItemData := params.ObjectDataCompressibility > 0.0 || !params.ObjectDataDedupable
+	dedupeActive := params.ObjectDataDedupeRatio > 0.0
+	needsItemData := params.ObjectDataCompressibility > 0.0 || !params.ObjectDataDedupable || dedupeActive
 	if needsItemData {
 		if config.Item == nil {
 			config.Item = &ItemConfig{}
@@ -410,7 +419,13 @@ func GenerateDefaults(params Params) ([]byte, error) {
 			}
 			config.Item.Data.Input.Compressibility = params.ObjectDataCompressibility
 		}
-		if !params.ObjectDataDedupable {
+		if dedupeActive {
+			config.Item.Data.Dedupe = &ItemDataDedupeConfig{
+				Ratio: params.ObjectDataDedupeRatio,
+				Unit:  params.ObjectDataDedupeUnit,
+				Salt:  params.ObjectDataDedupeSalt,
+			}
+		} else if !params.ObjectDataDedupable {
 			dedupable := false
 			config.Item.Data.Dedupable = &dedupable
 		}

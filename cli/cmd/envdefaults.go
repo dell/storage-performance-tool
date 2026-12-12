@@ -261,6 +261,15 @@ func applyEnvDefaultsToRunFlags(cmd *cobra.Command) error {
 			}
 		}
 	}
+	if err := setIf(flagObjectDataDedupeRatio, constants.EnvObjectDataDedupeRatio); err != nil {
+		return err
+	}
+	if err := setIf(flagObjectDataDedupeUnit, constants.EnvObjectDataDedupeUnit); err != nil {
+		return err
+	}
+	if err := setIf(flagObjectDataDedupeSalt, constants.EnvObjectDataDedupeSalt); err != nil {
+		return err
+	}
 
 	return nil
 }
