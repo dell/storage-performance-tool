@@ -1,0 +1,57 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/spt-build-info",
+    "crates/spt-core",
+    "crates/spt-data",
+    "crates/spt-lifecycle",
+    "crates/spt-metrics",
+    "crates/spt-bakeoff",
+]
+
+[workspace.package]
+version = "6.0.0-alpha.0"
+edition = "2024"
+license = "MIT"
+
+[workspace.dependencies]
+axum = "0.8"
+aws-lc-rs = "1"
+bytes = "1"
+clap = { version = "4", features = ["derive", "env"] }
+foreign-types-shared = "0.1"
+hdrhistogram = "7"
+hex = "0.4"
+http = "1"
+http-body-util = "0.1"
+httparse = "1"
+hyper = { version = "1", features = ["client", "http1"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+libc = "0.2"
+monoio = "0.2"
+openssl = { version = "0.10", features = ["vendored"] }
+openssl-sys = { version = "0.9", features = ["vendored"] }
+rustls = { version = "0.23", default-features = false, features = ["aws-lc-rs", "std", "tls12"] }
+rustls-pki-types = "1"
+rustls-rustcrypto = "0.0.2-alpha"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+socket2 = { version = "0.5", features = ["all"] }
+thiserror = "2"
+time = { version = "0.3", features = ["formatting"] }
+tokio = { version = "1", features = ["rt", "rt-multi-thread", "net", "io-util", "time", "sync", "macros", "signal"] }
+tokio-openssl = "0.6"
+tokio-rustls = { version = "0.26", default-features = false, features = ["aws-lc-rs", "tls12"] }
+
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "warn"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+panic = "abort"
+strip = false

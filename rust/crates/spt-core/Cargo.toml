@@ -1,0 +1,13 @@
+[package]
+name = "spt-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+serde.workspace = true
+time.workspace = true
+
+[lints]
+workspace = true

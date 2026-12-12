@@ -1,0 +1,55 @@
+[package]
+name = "spt-bakeoff"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[[bin]]
+name = "spt-bakeoff"
+path = "src/main.rs"
+
+[[bin]]
+name = "spt-bakeoff-stub"
+path = "src/bin/stub.rs"
+
+[features]
+default = ["io_uring", "openssl_tls"]
+io_uring = ["dep:monoio"]
+openssl_tls = ["dep:openssl", "dep:openssl-sys", "dep:foreign-types-shared", "dep:tokio-openssl"]
+pure_rust_tls = ["dep:rustls-rustcrypto"]
+
+[dependencies]
+aws-lc-rs.workspace = true
+axum.workspace = true
+bytes.workspace = true
+clap.workspace = true
+foreign-types-shared = { workspace = true, optional = true }
+hex.workspace = true
+http.workspace = true
+http-body-util.workspace = true
+httparse.workspace = true
+hyper.workspace = true
+hyper-util.workspace = true
+libc.workspace = true
+monoio = { workspace = true, optional = true }
+openssl = { workspace = true, optional = true }
+openssl-sys = { workspace = true, optional = true }
+rustls.workspace = true
+rustls-pki-types.workspace = true
+rustls-rustcrypto = { workspace = true, optional = true }
+serde.workspace = true
+serde_json.workspace = true
+socket2.workspace = true
+spt-build-info = { path = "../spt-build-info" }
+spt-core = { path = "../spt-core" }
+spt-data = { path = "../spt-data" }
+spt-lifecycle = { path = "../spt-lifecycle" }
+spt-metrics = { path = "../spt-metrics" }
+thiserror.workspace = true
+tokio.workspace = true
+tokio-openssl = { workspace = true, optional = true }
+tokio-rustls.workspace = true
+
+[lints]
+workspace = true

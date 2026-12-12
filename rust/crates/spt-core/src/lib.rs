@@ -1,0 +1,157 @@
+//! Canonical SPT domain vocabulary (`CONTEXT.md`) and UTC timestamp formatters.
+
+use serde::{Deserialize, Serialize};
+use std::time::{SystemTime, UNIX_EPOCH};
+use time::OffsetDateTime;
+
+/// Logical workload operation type matching Java `com.dell.spt.base.item.op.OpType`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "UPPERCASE")]
+pub enum OpType {
+    Noop,
+    Create,
+    Read,
+    Update,
+    Delete,
+    List,
+    Stat,
+}
+
+impl OpType {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Noop => "NOOP",
+            Self::Create => "CREATE",
+            Self::Read => "READ",
+            Self::Update => "UPDATE",
+            Self::Delete => "DELETE",
+            Self::List => "LIST",
+            Self::Stat => "STAT",
+        }
+    }
+}
+
+/// Terminal classification every selected identity holds once the engine no longer owns it
+/// (`CONTEXT.md` Accounted State; ADR 0004).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AccountedState {
+    Accepted,
+    Failed,
+    Unattempted,
+    Unresolved,
+}
+
+/// Single authoritative stage that owns an operation (`CONTEXT.md` Operation Custody; ADR 0002).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CustodyStage {
+    Free,
+    Generator,
+    DriverQueue,
+    DispatchedTransport,
+    TerminalRecord,
+}
+
+/// Classification of a Steady-State Window's coverage (`CONTEXT.md`; ADR 0007).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum SteadyWindowStatus {
+    Valid,
+    Short,
+    NotReached,
+    Incomplete,
+}
+
+impl SteadyWindowStatus {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Valid => "valid",
+            Self::Short => "short",
+            Self::NotReached => "not-reached",
+            Self::Incomplete => "incomplete",
+        }
+    }
+}
+
+/// Formats a UTC `SystemTime` matching Java `DateUtil.PATTERN_ISO8601` (`yyyy-MM-dd'T'HH:mm:ss,SSS`).
+pub fn format_spt_iso8601_utc(ts: SystemTime) -> String {
+    let dur = ts.duration_since(UNIX_EPOCH).unwrap_or_default();
+    let dt = OffsetDateTime::from_unix_timestamp_nanos(dur.as_nanos() as i128)
+        .unwrap_or(OffsetDateTime::UNIX_EPOCH);
+    let ms = dt.millisecond();
+    format!(
+        "{:04}-{:02}-{:02}T{:02}:{:02}:{:02},{:03}",
+        dt.year(),
+        dt.month() as u8,
+        dt.day(),
+        dt.hour(),
+        dt.minute(),
+        dt.second(),
+        ms
+    )
+}
+
+/// Formats UTC `amz_date` (`yyyyMMdd'T'HHmmss'Z'`) and `date_stamp` (`yyyyMMdd`) into stack buffers.
+pub fn format_amz_utc(ts: SystemTime) -> ([u8; 16], [u8; 8]) {
+    let dur = ts.duration_since(UNIX_EPOCH).unwrap_or_default();
+    let dt = OffsetDateTime::from_unix_timestamp(dur.as_secs() as i64)
+        .unwrap_or(OffsetDateTime::UNIX_EPOCH);
+    let y = dt.year() as u32;
+    let mo = dt.month() as u32;
+    let d = dt.day() as u32;
+    let h = dt.hour() as u32;
+    let mi = dt.minute() as u32;
+    let s = dt.second() as u32;
+
+    let mut amz = [0u8; 16];
+    let mut day = [0u8; 8];
+
+    write_4digits(&mut day[0..4], y);
+    write_2digits(&mut day[4..6], mo);
+    write_2digits(&mut day[6..8], d);
+
+    amz[0..8].copy_from_slice(&day);
+    amz[8] = b'T';
+    write_2digits(&mut amz[9..11], h);
+    write_2digits(&mut amz[11..13], mi);
+    write_2digits(&mut amz[13..15], s);
+    amz[15] = b'Z';
+
+    (amz, day)
+}
+
+#[inline]
+fn write_2digits(dst: &mut [u8], val: u32) {
+    dst[0] = b'0' + ((val / 10) % 10) as u8;
+    dst[1] = b'0' + (val % 10) as u8;
+}
+
+#[inline]
+fn write_4digits(dst: &mut [u8], val: u32) {
+    dst[0] = b'0' + ((val / 1000) % 10) as u8;
+    dst[1] = b'0' + ((val / 100) % 10) as u8;
+    dst[2] = b'0' + ((val / 10) % 10) as u8;
+    dst[3] = b'0' + (val % 10) as u8;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn formats_iso8601_with_comma_millis() {
+        let ts = UNIX_EPOCH + Duration::from_millis(1_700_000_000_123);
+        let s = format_spt_iso8601_utc(ts);
+        assert_eq!(s, "2023-11-14T22:13:20,123");
+    }
+
+    #[test]
+    fn formats_amz_utc_correctly() {
+        let ts = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        let (amz, day) = format_amz_utc(ts);
+        assert_eq!(&day, b"20231114");
+        assert_eq!(&amz, b"20231114T221320Z");
+    }
+}

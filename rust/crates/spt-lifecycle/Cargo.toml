@@ -1,0 +1,12 @@
+[package]
+name = "spt-lifecycle"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+spt-core = { path = "../spt-core" }
+
+[lints]
+workspace = true
