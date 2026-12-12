@@ -177,14 +177,24 @@ public abstract class LoadStepBase extends DaemonBase implements LoadStep, Runna
 
 	/** Checks the target ratio settings of the base and every context configuration before any target is touched. */
 	private void validateDedupeConfiguration() {
-		validateDedupeConfig(this.config);
+		final var configs = new ArrayList<Config>();
+		configs.add(this.config);
 		if (this.ctxConfigs != null) {
 			this.ctxConfigs.forEach(context -> {
 				final var merged = TreeUtil.reduceForest(
 								List.of(Config.deepToMap(this.config), Config.deepToMap(context)));
-				validateDedupeConfig(new BasicConfig(this.config.pathSep(), this.config.schema(), merged));
+				configs.add(new BasicConfig(this.config.pathSep(), this.config.schema(), merged));
 			});
 		}
+		final var anyActive = configs.stream()
+						.anyMatch(candidate -> DataDedupeConfig.settings(DataDedupeConfig.itemDataConfig(candidate)).active());
+		configs.forEach(candidate -> {
+			if (anyActive) {
+				// Refused here even on a ratio-off configuration, since the step's configs share one salt.
+				DataDedupeConfig.explicitSalt(DataDedupeConfig.itemDataConfig(candidate));
+			}
+			validateDedupeConfig(candidate);
+		});
 	}
 
 	private static void validateDedupeConfig(final Config config) {

@@ -19,6 +19,9 @@ class DedupeStartRefusalTest {
 
 	private static class Step extends LoadStepLocalBase {
 
+		private int provisionCalls;
+		private int initCalls;
+
 		private Step(final Config config, final List<Config> ctxConfigs) {
 			super(config, List.<Extension> of(), ctxConfigs, mock(MetricsManager.class));
 		}
@@ -29,7 +32,13 @@ class DedupeStartRefusalTest {
 		}
 
 		@Override
+		protected void provisionTargetBuckets() {
+			provisionCalls++;
+		}
+
+		@Override
 		protected void init() {
+			initCalls++;
 			stepContexts.addAll(List.<LoadStepContext> of());
 		}
 	}
@@ -124,5 +133,34 @@ class DedupeStartRefusalTest {
 		assertRefused(
 						refusedRun(config(), List.of(ctx)),
 						"item.data.dedupe.ratio must be 0 (off) or a number from 1 to 10000, got: 20000.0");
+	}
+
+	@Test
+	void aBadSaltOnARatioOffBaseIsRefusedBeforeAnyTargetIsTouched() {
+		final var base = config();
+		base.val("item-data-dedupe-salt", "not-a-salt");
+		final var ctx = TestConfigBuilder.config();
+		ctx.val("item-data-dedupe-ratio", 2.0);
+		ctx.val("item-data-dedupe-salt", "0x1111");
+		final var step = new Step(base, List.of(ctx));
+		assertRefused(
+						assertThrows(RunTerminalException.class, step::run),
+						"item.data.dedupe.salt must be an unsigned 64-bit decimal or a 0x hex value");
+		assertEquals(0, step.provisionCalls);
+		assertEquals(0, step.initCalls);
+	}
+
+	@Test
+	void aBadSaltOnARatioOffContextIsRefusedBeforeAnyTargetIsTouched() {
+		final var base = config();
+		base.val("item-data-dedupe-ratio", 2.0);
+		final var ctx = TestConfigBuilder.config();
+		ctx.val("item-data-dedupe-salt", "not-a-salt");
+		final var step = new Step(base, List.of(ctx));
+		assertRefused(
+						assertThrows(RunTerminalException.class, step::run),
+						"item.data.dedupe.salt must be an unsigned 64-bit decimal or a 0x hex value");
+		assertEquals(0, step.provisionCalls);
+		assertEquals(0, step.initCalls);
 	}
 }
