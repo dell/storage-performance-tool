@@ -1257,7 +1257,7 @@ Limits:
 - **Scope.** The ratio is promised for full-object writes (PUT and multipart create). Updates, appends and ranged updates are best effort. It does not apply to server-side copies, `s3-tables`, `read --items-file`, `delete`, `list` or `stat`.
 - **Explicit salts.** Serial names written twice within one step repeat unique blocks. Different steps, runs and replays do not, because their salts differ.
 - **Replay.** `spt replay` does not carry a ratio. The replayed workload writes ordinary data.
-- **Mixed versions.** Set a ratio only when the entry and every worker run 5.18 or later. An older worker ignores the ratio silently and writes ordinary data.
+- **Mixed versions.** A step that sets a ratio is refused at start (exit 1) when a worker runs an SPT that cannot honour it. The entry names the lacking engines and writes no slice, so the run never mixes ordinary data into a ratio run. Run the same SPT version on the entry and every worker. The entry also warns once per step about workers on a different build; that warning never refuses the step.
 - **Legacy verify.** With a ratio set, the engine turns `item.data.verify` off with a warning. Use `write-verify` to check the data as it is written, as described in [S3 Persisted-Data Integrity Verification](S3_INTEGRITY.md). `read-verify` takes no ratio flags.
 
 ### Mixed Workload
