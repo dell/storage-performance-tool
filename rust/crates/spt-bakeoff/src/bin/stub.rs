@@ -334,6 +334,14 @@ async fn serve_http1<S: AsyncRead + AsyncWrite + Unpin>(
         "HTTP/1.1 200 OK\r\nETag: \"00000000000000000000000000000000\"\r\nContent-Length: {}\r\n{conn_hdr}\r\n",
         get_body.len()
     );
+    let get_resp_coalesced: Option<Vec<u8>> = if get_body.len() <= 64 * 1024 {
+        let mut combined = Vec::with_capacity(get_resp_head.len() + get_body.len());
+        combined.extend_from_slice(get_resp_head.as_bytes());
+        combined.extend_from_slice(get_body);
+        Some(combined)
+    } else {
+        None
+    };
 
     let head_resp = format!(
         "HTTP/1.1 200 OK\r\nETag: \"00000000000000000000000000000000\"\r\nContent-Length: 0\r\n{conn_hdr}\r\n"
@@ -408,8 +416,12 @@ async fn serve_http1<S: AsyncRead + AsyncWrite + Unpin>(
             }
             _ => {
                 counters.get_requests.fetch_add(1, Ordering::Relaxed);
-                stream.write_all(get_resp_head.as_bytes()).await?;
-                stream.write_all(get_body).await?;
+                if let Some(ref combined) = get_resp_coalesced {
+                    stream.write_all(combined).await?;
+                } else {
+                    stream.write_all(get_resp_head.as_bytes()).await?;
+                    stream.write_all(get_body).await?;
+                }
             }
         }
         stream.flush().await?;

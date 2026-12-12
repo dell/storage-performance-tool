@@ -7,10 +7,14 @@ use std::io;
 use std::net::{SocketAddr, TcpStream};
 use std::time::Duration;
 
+#[cfg(test)]
 pub const BUFF_SIZE_MIN: usize = 4 * 1024;
+#[cfg(test)]
 pub const BUFF_SIZE_MAX: usize = 16 * 1024 * 1024;
 
-/// Computes exact `NettyStorageDriverBase.adjustIoBuffers` SO_SNDBUF / SO_RCVBUF sizes.
+/// Legacy `NettyStorageDriverBase.adjustIoBuffers` clamping formula (unused on live pooled sockets
+/// in v5.17.4 because `MultiNodeConnPoolImpl` clones `Bootstrap` before `adjustIoBuffers()` runs).
+#[cfg(test)]
 pub fn io_buffer_sizes(op_type: OpType, object_size: usize) -> (usize, usize) {
     let clamped = object_size.clamp(BUFF_SIZE_MIN, BUFF_SIZE_MAX);
     match op_type {
@@ -20,13 +24,15 @@ pub fn io_buffer_sizes(op_type: OpType, object_size: usize) -> (usize, usize) {
     }
 }
 
-/// Connects a TCP socket configured identically to `NettyStorageDriverBase` (`defaults-storage-net.yaml`):
-/// `TCP_NODELAY=true`, `SO_KEEPALIVE=true`, `SO_REUSEADDR=true`, `SO_LINGER=0`, and per-op buffer clamping.
+/// Connects a TCP socket matching the effective live options of `v5.17.4` `NettyStorageDriverBase`
+/// (`defaults-storage-net.yaml`: `TCP_NODELAY=true`, `SO_KEEPALIVE=true`, `SO_REUSEADDR=true`,
+/// `SO_LINGER=0`, and OS-default TCP buffer autotuning because `rcvBuf=0`/`sndBuf=0` and
+/// `MultiNodeConnPoolImpl` clones `Bootstrap` before `adjustIoBuffers()` runs).
 #[cfg(all(target_os = "linux", feature = "io_uring"))]
 pub fn connect_configured_tcp(
     addr: SocketAddr,
-    op_type: OpType,
-    object_size: usize,
+    _op_type: OpType,
+    _object_size: usize,
     connect_timeout: Duration,
 ) -> io::Result<TcpStream> {
     let domain = match addr {
@@ -39,22 +45,18 @@ pub fn connect_configured_tcp(
     sock.set_reuse_address(true)?;
     sock.set_linger(Some(Duration::ZERO))?;
 
-    let (snd_buf, rcv_buf) = io_buffer_sizes(op_type, object_size);
-    sock.set_send_buffer_size(snd_buf)?;
-    sock.set_recv_buffer_size(rcv_buf)?;
-
     sock.connect_timeout(&addr.into(), connect_timeout)?;
     let std_stream: TcpStream = sock.into();
     std_stream.set_nonblocking(true)?;
     Ok(std_stream)
 }
 
-/// Non-blocking async TCP connect configured identically to `NettyStorageDriverBase`.
-/// Never blocks the Tokio reactor thread during handshake/reconnect storms.
+/// Non-blocking async TCP connect matching effective live `v5.17.4` `NettyStorageDriverBase`
+/// pooled socket options. Never blocks the Tokio reactor thread during handshake/reconnect storms.
 pub async fn connect_configured_tcp_async(
     addr: SocketAddr,
-    op_type: OpType,
-    object_size: usize,
+    _op_type: OpType,
+    _object_size: usize,
     connect_timeout: Duration,
 ) -> io::Result<tokio::net::TcpStream> {
     let domain = match addr {
@@ -67,10 +69,6 @@ pub async fn connect_configured_tcp_async(
     sock.set_keepalive(true)?;
     sock.set_reuse_address(true)?;
     sock.set_linger(Some(Duration::ZERO))?;
-
-    let (snd_buf, rcv_buf) = io_buffer_sizes(op_type, object_size);
-    sock.set_send_buffer_size(snd_buf)?;
-    sock.set_recv_buffer_size(rcv_buf)?;
 
     match sock.connect(&addr.into()) {
         Ok(()) => {}
