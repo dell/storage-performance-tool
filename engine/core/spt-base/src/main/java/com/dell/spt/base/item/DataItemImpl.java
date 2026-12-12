@@ -678,7 +678,7 @@ public class DataItemImpl extends ItemImpl implements DataItem {
 	private long writeTargetRatioToChannel(final WritableByteChannel chanDst, final long maxCount) throws IOException {
 		final long objId = objectId();
 		final long stepU64 = dataInput.dedupeUniqueStep();
-		final long phase = DataDedupeConfig.splitmix64(objId ^ PHASE_CONST);
+		final long phase = uniquePhase(objId);
 		final int unit = dataInput.dedupeUnit();
 		final int poolSlots = dataInput.dedupePoolSlots();
 		final ByteBuffer ringBuff = dataInput.getLayer(layerNum).asReadOnlyBuffer();
@@ -727,7 +727,7 @@ public class DataItemImpl extends ItemImpl implements DataItem {
 	private void putTargetRatio(final ByteBuffer dst, final ByteBuffer ringBuff, final int count) {
 		final long objId = objectId();
 		final long stepU64 = dataInput.dedupeUniqueStep();
-		final long phase = DataDedupeConfig.splitmix64(objId ^ PHASE_CONST);
+		final long phase = uniquePhase(objId);
 		final int unit = dataInput.dedupeUnit();
 		final int poolSlots = dataInput.dedupePoolSlots();
 		final long stampId = objId ^ dataInput.dedupeSalt() ^ (layerNum > 0 ? DataDedupeConfig.splitmix64(layerNum) : 0L);
@@ -774,7 +774,11 @@ public class DataItemImpl extends ItemImpl implements DataItem {
 		ringBuff.limit(ringPos + n);
 	}
 
-	private static boolean isUniqueBlock(final long blockIdx, final long stepU64, final long phase) {
+	static long uniquePhase(final long objId) {
+		return DataDedupeConfig.splitmix64(objId ^ PHASE_CONST);
+	}
+
+	static boolean isUniqueBlock(final long blockIdx, final long stepU64, final long phase) {
 		if (stepU64 == 0L) {
 			return true;
 		}

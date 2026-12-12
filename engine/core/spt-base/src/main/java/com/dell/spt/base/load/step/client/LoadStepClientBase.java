@@ -538,6 +538,7 @@ public abstract class LoadStepClientBase<T extends LoadStepClient<T>>
 		if (!active) {
 			return OptionalLong.empty();
 		}
+		// The base's explicit salt wins; else the first context's, even when that context's ratio is off.
 		var explicitSalt = DataDedupeConfig.explicitSalt(dedupeDataConfig(config));
 		for (var i = 0; explicitSalt == 0L && ctxConfigs != null && i < ctxConfigs.size(); i++) {
 			explicitSalt = DataDedupeConfig.explicitSalt(dedupeDataConfig(ctxConfigs.get(i)));
