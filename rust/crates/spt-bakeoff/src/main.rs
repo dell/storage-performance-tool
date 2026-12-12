@@ -134,6 +134,10 @@ struct Args {
     #[arg(long, default_value = "rust-bakeoff-step")]
     step_id: String,
 
+    /// Local HTTP control/metrics API bind host (use 0.0.0.0 on wrk1 for controller polling).
+    #[arg(long, default_value = "127.0.0.1")]
+    api_bind: String,
+
     /// Local HTTP control/metrics API bind port (0 disables listener).
     #[arg(long, default_value_t = 9999)]
     api_port: u16,
@@ -321,6 +325,7 @@ fn run(args: Args, build_info: EngineBuildInfo) -> Result<(), String> {
     let duration_secs = args.duration_secs;
     let steady_start_secs = args.steady_start_secs;
     let steady_end_secs = args.steady_end_secs;
+    let api_bind = args.api_bind.clone();
     let api_port = args.api_port;
 
     let nvcsw_capture = Arc::new(std::sync::Mutex::new((0u64, 0u64)));
@@ -339,7 +344,7 @@ fn run(args: Args, build_info: EngineBuildInfo) -> Result<(), String> {
                 if api_port > 0 {
                     let app = control_router(Arc::clone(&reg_ctrl));
                     if let Ok(listener) =
-                        tokio::net::TcpListener::bind(("127.0.0.1", api_port)).await
+                        tokio::net::TcpListener::bind((api_bind.as_str(), api_port)).await
                     {
                         let shut = Arc::clone(&api_shutdown);
                         tokio::spawn(async move {
