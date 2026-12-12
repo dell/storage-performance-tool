@@ -1,5 +1,6 @@
 package com.dell.spt.storage.driver.coop.nio.fs;
 
+import com.dell.spt.base.data.DataInput;
 import com.dell.spt.base.data.SeedDataInput;
 import com.dell.spt.base.item.DataItem;
 import com.dell.spt.base.item.DataItemImpl;
@@ -7,6 +8,7 @@ import com.dell.spt.base.item.op.OpType;
 import com.dell.spt.base.item.op.Operation;
 import com.dell.spt.base.item.op.data.DataOperationImpl;
 import com.github.akurilov.commons.collection.Range;
+import com.github.akurilov.commons.system.SizeInBytes;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 
@@ -117,6 +119,44 @@ public class FileIoHelperTest {
 			}
 			assertTrue(done);
 			assertEquals(size, op.countBytesDone());
+		}
+	}
+
+	@Test
+	public void invokeCreateOfShapedItemWritesBytesEqualToRead() throws Exception {
+		final long rootSize = 8L * 1024 * 1024;
+		final long size = 1024L * 1024;
+		for (final double ratio : new double[]{1.0, 2.5, 3.0
+		}) {
+			final var dataInput = DataInput.instance(
+							null, "7a42d9c483244167", new SizeInBytes("1MB"), 1, false, 50.0, true,
+							ratio, 128 * 1024, 0x2b7e1516L);
+			for (final long from : new long[]{0L, 5_500_000L
+			}) {
+				final var root = new DataItemImpl("x", 0, rootSize);
+				root.dataInput(dataInput);
+				final var reference = new DataItemImpl("x", 0, rootSize);
+				reference.dataInput(dataInput);
+				reference.position(from);
+				final var expected = ByteBuffer.allocate((int) size);
+				while (expected.hasRemaining()) {
+					reference.read(expected);
+				}
+				final var item = root.slice(from, size);
+				final var op = new DataOperationImpl<>(0, OpType.CREATE, item, null, null, null, null, 0);
+				op.startRequest();
+				final Path dst = Files.createTempFile("fs-create-shaped-", ".bin");
+				try (final FileChannel dstCh = FileChannel.open(dst, StandardOpenOption.WRITE, StandardOpenOption.TRUNCATE_EXISTING)) {
+					boolean done = FileIoHelper.invokeCreate(item, op, dstCh);
+					int guard = 0;
+					while (!done && guard++ < 8) {
+						done = FileIoHelper.invokeCreate(item, op, dstCh);
+					}
+					assertTrue(done, "ratio " + ratio + " offset " + from);
+				}
+				assertArrayEquals(expected.array(), Files.readAllBytes(dst), "ratio " + ratio + " offset " + from);
+				Files.delete(dst);
+			}
 		}
 	}
 
