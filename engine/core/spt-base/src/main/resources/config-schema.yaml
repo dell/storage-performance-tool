@@ -3,6 +3,10 @@
 item:
   data:
     dedupable: boolean
+    dedupe:
+      ratio: double
+      salt: any
+      unit: string
     input:
       compressibility: double
       file: string

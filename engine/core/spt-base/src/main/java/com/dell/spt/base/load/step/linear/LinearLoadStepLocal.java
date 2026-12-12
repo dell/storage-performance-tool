@@ -2,6 +2,7 @@ package com.dell.spt.base.load.step.linear;
 
 import com.dell.spt.base.config.IllegalConfigurationException;
 import com.dell.spt.base.config.NicSetConfig;
+import com.dell.spt.base.data.DataDedupeConfig;
 import com.dell.spt.base.data.DataInput;
 import com.dell.spt.base.env.Extension;
 import com.dell.spt.base.item.Item;
@@ -102,12 +103,14 @@ public class LinearLoadStepLocal
 				dataLayerSize = new SizeInBytes(TypeUtil.typeConvert(dataLayerSizeRaw, int.class));
 			}
 
+			final var dedupe = DataDedupeConfig.settings(dataConfig);
 			final DataInput dataInput = DataInput.instance(
 							dataInputConfig.stringVal("file"), dataInputConfig.stringVal("seed"), dataLayerSize,
 							dataLayerConfig.intVal("cache"), dataLayerConfig.boolVal("heap"),
-							dataInputConfig.doubleVal("compressibility"), dataConfig.boolVal("dedupable"));
+							dataInputConfig.doubleVal("compressibility"), dataConfig.boolVal("dedupable"),
+							dedupe.ratio(), dedupe.unitBytes(), dedupe.salt());
 			final boolean effectiveVerifyFlag = effectiveVerifyFlag(
-							dataConfig.boolVal("verify"), dataConfig.boolVal("dedupable"), testStepId);
+							dataConfig.boolVal("verify"), dataConfig.boolVal("dedupable"), dedupe.ratio(), testStepId);
 
 			final int batchSize = loadConfig.intVal("batch-size");
 

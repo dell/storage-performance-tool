@@ -3,6 +3,10 @@
 item:
   data:
     dedupable: true
+    dedupe:
+      ratio: 0.0
+      salt: 0
+      unit: 128KiB
     input:
       compressibility: 0.0
       file: null

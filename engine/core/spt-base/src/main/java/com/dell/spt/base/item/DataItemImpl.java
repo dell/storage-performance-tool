@@ -4,6 +4,7 @@ import static com.dell.spt.base.item.DataItem.rangeOffset;
 import static java.lang.Math.min;
 
 import com.dell.spt.base.data.DataCorruptionException;
+import com.dell.spt.base.data.DataDedupeConfig;
 import com.dell.spt.base.data.DataInput;
 import com.dell.spt.base.data.DataSizeException;
 import java.io.IOException;
@@ -13,7 +14,6 @@ import java.nio.ByteBuffer;
 import java.nio.channels.CompletionHandler;
 import java.nio.channels.FileChannel;
 import java.nio.channels.WritableByteChannel;
-import java.nio.charset.StandardCharsets;
 import java.util.BitSet;
 
 import com.dell.spt.base.item.io.AsyncChannel;
@@ -31,8 +31,9 @@ public class DataItemImpl extends ItemImpl implements DataItem {
 	private static final String STR_EMPTY_MASK = "0";
 	private static final int CHUNK_SIZE = 4096;
 	private static final int STAMP_SIZE = 16;
-	private static final long FNV64_OFFSET_BASIS = 0xcbf29ce484222325L;
-	private static final long FNV64_PRIME = 0x100000001b3L;
+	private static final int STAGING_BUFFER_SIZE = 64 * 1024;
+	private static final long PHASE_CONST = 0x517CC1B727220A95L;
+	private static final long SLOT_CONST = 0x9E3779B97F4A7C15L;
 	private static final Object OBJECT_ID_CACHED = new Object();
 	//
 	private static final char LAYER_MASK_SEP = '/';
@@ -354,15 +355,6 @@ public class DataItemImpl extends ItemImpl implements DataItem {
 
 	private static final ThreadLocal<ByteBuffer> STAMP_BUFFER = ThreadLocal.withInitial(() -> ByteBuffer.allocate(STAMP_SIZE));
 
-	private static long fnv1a64(final String value) {
-		long hash = FNV64_OFFSET_BASIS;
-		for (final byte b : value.getBytes(StandardCharsets.UTF_8)) {
-			hash ^= b & 0xFFL;
-			hash *= FNV64_PRIME;
-		}
-		return hash;
-	}
-
 	/** Keeps the stamp object id on the name the item had before {@code buildItemPath} renames it. */
 	public final void latchObjectIdSourceName() {
 		if (stampSourceName == null) {
@@ -379,7 +371,7 @@ public class DataItemImpl extends ItemImpl implements DataItem {
 		if (itemName == null) {
 			return 0;
 		}
-		cachedObjectId = fnv1a64(itemName);
+		cachedObjectId = DataDedupeConfig.fnv1a64(itemName);
 		stampSourceName = OBJECT_ID_CACHED;
 		return cachedObjectId;
 	}
@@ -394,9 +386,12 @@ public class DataItemImpl extends ItemImpl implements DataItem {
 	//
 	@Override
 	public final int read(final ByteBuffer dst) {
-		final boolean dedupable = dataInput.isDedupable();
+		final int mode = dataInput.dedupeMode();
+		if (mode == DataInput.DEDUPE_MODE_TARGET_RATIO) {
+			return readTargetRatio(dst);
+		}
 		final ByteBuffer ringBuff = dataInput.getLayer(layerNum).asReadOnlyBuffer();
-		if (dedupable || dst.remaining() == 0) {
+		if (mode == DataInput.DEDUPE_MODE_RING || dst.remaining() == 0) {
 			final int ringPos = (int) ((offset + position) % dataInputSize);
 			ringBuff.limit(dataInputSize);
 			ringBuff.position(ringPos);
@@ -477,11 +472,14 @@ public class DataItemImpl extends ItemImpl implements DataItem {
 		if (maxCount <= 0) {
 			return 0;
 		}
+		final int mode = dataInput.dedupeMode();
+		if (mode == DataInput.DEDUPE_MODE_TARGET_RATIO) {
+			return writeTargetRatioToSocketChannel(chanDst, maxCount);
+		}
 		final ByteBuffer ringBuff = dataInput.getLayer(layerNum).asReadOnlyBuffer();
-		final boolean dedupable = dataInput.isDedupable();
 		long doneCount = 0;
 		int n, m;
-		if (dedupable) {
+		if (mode == DataInput.DEDUPE_MODE_RING) {
 			// spin while not done either destination channel consumes all the data
 			while (doneCount < maxCount) {
 				final int ringPos = (int) ((offset + position) % dataInputSize);
@@ -546,7 +544,11 @@ public class DataItemImpl extends ItemImpl implements DataItem {
 		if (maxCount <= 0) {
 			return 0;
 		}
-		if (dataInput.isDedupable()) {
+		final int mode = dataInput.dedupeMode();
+		if (mode == DataInput.DEDUPE_MODE_TARGET_RATIO) {
+			return writeTargetRatioToFileChannel(chanDst, maxCount);
+		}
+		if (mode == DataInput.DEDUPE_MODE_RING) {
 			final ByteBuffer ringBuff = dataInput.getLayer(layerNum).asReadOnlyBuffer();
 			int n = (int) ((offset + position) % dataInputSize);
 			ringBuff.limit(dataInputSize);
@@ -609,7 +611,12 @@ public class DataItemImpl extends ItemImpl implements DataItem {
 			handler.completed(0, attach);
 			return;
 		}
-		if (!dataInput.isDedupable()) {
+		final int mode = dataInput.dedupeMode();
+		if (mode == DataInput.DEDUPE_MODE_TARGET_RATIO) {
+			writeTargetRatioToAsyncChannel(dstChan, dstPos, maxCount, attach, handler);
+			return;
+		}
+		if (mode != DataInput.DEDUPE_MODE_RING) {
 			final long chunkOffset = (sliceOffset + position) % CHUNK_SIZE;
 			if (chunkOffset < STAMP_SIZE) {
 				final ByteBuffer stampBuff = ByteBuffer.allocate(STAMP_SIZE);
@@ -645,6 +652,129 @@ public class DataItemImpl extends ItemImpl implements DataItem {
 		final ByteBuffer ringBuff = dataInput.getLayer(layerNum).asReadOnlyBuffer();
 		ringBuff.position((int) ((offset + position) % dataInputSize));
 		verify(inBuff, ringBuff);
+	}
+
+	private static final ThreadLocal<ByteBuffer> TARGET_RATIO_STAGING = ThreadLocal.withInitial(() -> ByteBuffer.allocateDirect(STAGING_BUFFER_SIZE));
+
+	private int readTargetRatio(final ByteBuffer dst) {
+		final int count = dst.remaining();
+		putTargetRatio(dst, dataInput.getLayer(layerNum).asReadOnlyBuffer(), count);
+		position += count;
+		return count;
+	}
+
+	private long writeTargetRatioToSocketChannel(final WritableByteChannel chanDst, final long maxCount)
+					throws IOException {
+		final ByteBuffer ringBuff = dataInput.getLayer(layerNum).asReadOnlyBuffer();
+		final ByteBuffer staging = TARGET_RATIO_STAGING.get();
+		long doneCount = 0;
+		while (doneCount < maxCount) {
+			final int n = (int) Math.min(maxCount - doneCount, staging.capacity());
+			staging.clear();
+			putTargetRatio(staging, ringBuff, n);
+			staging.flip();
+			final int m = chanDst.write(staging);
+			doneCount += m;
+			position += m;
+			if (m < n) {
+				break;
+			}
+		}
+		return doneCount;
+	}
+
+	private long writeTargetRatioToFileChannel(final FileChannel chanDst, final long maxCount)
+					throws IOException {
+		final ByteBuffer ringBuff = dataInput.getLayer(layerNum).asReadOnlyBuffer();
+		final ByteBuffer staging = TARGET_RATIO_STAGING.get();
+		long doneCount = 0;
+		while (doneCount < maxCount) {
+			final int n = (int) Math.min(maxCount - doneCount, staging.capacity());
+			staging.clear();
+			putTargetRatio(staging, ringBuff, n);
+			staging.flip();
+			final int m = chanDst.write(staging);
+			doneCount += m;
+			position += m;
+			if (m < n) {
+				break;
+			}
+		}
+		return doneCount;
+	}
+
+	private <A> void writeTargetRatioToAsyncChannel(
+					final AsyncChannel dstChan, final long dstPos, final long maxCount, final A attach,
+					final CompletionHandler<Integer, ? super A> handler) {
+		final int n = (int) Math.min(maxCount, STAGING_BUFFER_SIZE);
+		final ByteBuffer buff = ByteBuffer.allocate(n);
+		putTargetRatio(buff, dataInput.getLayer(layerNum).asReadOnlyBuffer(), n);
+		buff.flip();
+		dstChan.write(buff, dstPos, attach, handler);
+	}
+
+	/**
+	 * Puts {@code count} bytes of the target ratio shape, from the item's position, into {@code dst}.
+	 * The position doesn't move. Bytes depend only on the object, its position, the layer and the
+	 * settings, so every emission path gives the same bytes.
+	 */
+	private void putTargetRatio(final ByteBuffer dst, final ByteBuffer ringBuff, final int count) {
+		final long objId = objectId();
+		final long stepU64 = dataInput.dedupeUniqueStep();
+		final int unit = dataInput.dedupeUnit();
+		final int poolSlots = dataInput.dedupePoolSlots();
+		final long stampId = objId ^ dataInput.dedupeSalt() ^ (layerNum > 0 ? DataDedupeConfig.splitmix64(layerNum) : 0L);
+		final long rootOffset = offset - sliceOffset;
+		final long ringChunks = dataInputSize / CHUNK_SIZE;
+		long objPos = sliceOffset + position;
+		int remaining = count;
+		while (remaining > 0) {
+			final long blockIdx = objPos / unit;
+			final int blockOff = (int) (objPos - blockIdx * unit);
+			if (isUniqueBlock(objId, blockIdx, stepU64)) {
+				final int chunkOff = (int) (objPos & (CHUNK_SIZE - 1));
+				final long chunkStart = objPos - chunkOff;
+				final int chunkEnd = chunkOff + Math.min(remaining, CHUNK_SIZE - chunkOff);
+				for (var k = chunkOff; k < Math.min(chunkEnd, STAMP_SIZE); k++) {
+					dst.put(stampByte(stampId, rootOffset + chunkStart, k));
+				}
+				final int ringFrom = Math.max(chunkOff, STAMP_SIZE);
+				if (ringFrom < chunkEnd) {
+					final long ringChunk = Long.remainderUnsigned((rootOffset >>> 12) + (chunkStart >>> 12), ringChunks);
+					putRing(dst, ringBuff, (int) (ringChunk * CHUNK_SIZE + ringFrom), chunkEnd - ringFrom);
+				}
+				final int take = chunkEnd - chunkOff;
+				objPos += take;
+				remaining -= take;
+			} else {
+				final int take = Math.min(remaining, unit - blockOff);
+				final long slot = Long.remainderUnsigned(DataDedupeConfig.splitmix64(objId * SLOT_CONST + blockIdx), poolSlots);
+				putRing(dst, ringBuff, (int) (slot * unit + blockOff), take);
+				objPos += take;
+				remaining -= take;
+			}
+		}
+	}
+
+	private void putRing(final ByteBuffer dst, final ByteBuffer ringBuff, final int ringPos, final int n) {
+		ringBuff.limit(dataInputSize);
+		ringBuff.position(ringPos);
+		ringBuff.limit(ringPos + n);
+		dst.put(ringBuff);
+	}
+
+	private static boolean isUniqueBlock(final long objId, final long blockIdx, final long stepU64) {
+		if (stepU64 == 0L) {
+			return true;
+		}
+		final long frac = blockIdx * stepU64 + DataDedupeConfig.splitmix64(objId ^ PHASE_CONST);
+		return Long.compareUnsigned(frac + stepU64, frac) < 0;
+	}
+
+	private static byte stampByte(final long stampId, final long stampOffset, final int k) {
+		return k < 8
+						? (byte) (stampId >>> (56 - 8 * k))
+						: (byte) (stampOffset >>> (56 - 8 * (k - 8)));
 	}
 
 	private void verify(final ByteBuffer inBuff, final ByteBuffer ringBuff)

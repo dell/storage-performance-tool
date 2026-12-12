@@ -25,12 +25,40 @@ public interface DataInput
 		FILE, SEED
 	}
 
+	int DEDUPE_MODE_RING = 0;
+	int DEDUPE_MODE_STAMP_ALL = 1;
+	int DEDUPE_MODE_TARGET_RATIO = 2;
+
 	int getSize();
 
 	ByteBuffer getLayer(final int layerIndex);
 
 	default boolean isDedupable() {
 		return true;
+	}
+
+	default int dedupeMode() {
+		return isDedupable() ? DEDUPE_MODE_RING : DEDUPE_MODE_STAMP_ALL;
+	}
+
+	default double dedupeRatio() {
+		return 0.0;
+	}
+
+	default int dedupeUnit() {
+		return DataDedupeConfig.DEFAULT_UNIT_BYTES;
+	}
+
+	default long dedupeSalt() {
+		return 0L;
+	}
+
+	default long dedupeUniqueStep() {
+		return 0L;
+	}
+
+	default int dedupePoolSlots() {
+		return 0;
 	}
 
 	static void validateCompressibility(final double compressibility) {
@@ -56,13 +84,29 @@ public interface DataInput
 	static DataInput instance(
 					final String inputFilePath, final String seed, final SizeInBytes layerSize, final int layerCacheLimit,
 					final boolean isInHeapMem, final double compressibility, final boolean dedupable) throws IOException, IllegalStateException, IllegalArgumentException {
+		return instance(
+						inputFilePath, seed, layerSize, layerCacheLimit, isInHeapMem, compressibility, dedupable,
+						0.0, DataDedupeConfig.DEFAULT_UNIT_BYTES, 0L);
+	}
+
+	static DataInput instance(
+					final String inputFilePath, final String seed, final SizeInBytes layerSize, final int layerCacheLimit,
+					final boolean isInHeapMem, final double compressibility, final boolean dedupable,
+					final double dedupeRatio, final int dedupeUnitBytes, final long dedupeSalt) throws IOException, IllegalStateException, IllegalArgumentException {
 		final DataInput instance;
 		validateCompressibility(compressibility);
+		DataDedupeConfig.validateRatio(dedupeRatio);
 		final long layerSizeBytes = layerSize.get();
 		if (layerSizeBytes > Integer.MAX_VALUE) {
 			throw new IllegalArgumentException("Item data layer size should be less than 2GB");
 		}
+		if (dedupeRatio > 0.0) {
+			DataDedupeConfig.validateUnit(dedupeUnitBytes, layerSizeBytes);
+		}
 		if (inputFilePath != null && !inputFilePath.isEmpty()) {
+			if (dedupeRatio > 0.0) {
+				throw new IllegalArgumentException("item.data.dedupe.ratio is not supported with item.data.input.file");
+			}
 			if (!dedupable) {
 				throw new IllegalArgumentException(
 								"item.data.dedupable=false is not supported when item.data.input.file is set; file-based input must remain dedupable");
@@ -87,7 +131,8 @@ public interface DataInput
 			}
 		} else {
 			instance = new SeedDataInput(
-							Long.parseLong(seed, 0x10), (int) layerSizeBytes, layerCacheLimit, isInHeapMem, compressibility, dedupable);
+							Long.parseLong(seed, 0x10), (int) layerSizeBytes, layerCacheLimit, isInHeapMem,
+							compressibility, dedupable, dedupeRatio, dedupeUnitBytes, dedupeSalt);
 		}
 		return instance;
 	}

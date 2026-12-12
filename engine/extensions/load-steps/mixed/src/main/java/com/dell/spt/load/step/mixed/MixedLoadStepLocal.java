@@ -6,6 +6,7 @@ import com.dell.spt.base.concurrent.ServiceTaskExecutor;
 import com.dell.spt.base.config.ConstantValueInputImpl;
 import com.dell.spt.base.config.NicSetConfig;
 import com.dell.spt.base.config.IllegalConfigurationException;
+import com.dell.spt.base.data.DataDedupeConfig;
 import com.dell.spt.base.data.DataInput;
 import com.dell.spt.base.env.Extension;
 import com.dell.spt.base.item.DataItemImpl;
@@ -257,6 +258,7 @@ public final class MixedLoadStepLocal extends LoadStepLocalBase {
 		}
 
 		// ── 6. Initialise DataInput ────────────────────────────────────────
+		final var dedupe = DataDedupeConfig.settings(dataConfig);
 		final DataInput dataInput;
 		try {
 			final Object dataLayerSizeRaw = dataLayerConfig.val("size");
@@ -270,7 +272,8 @@ public final class MixedLoadStepLocal extends LoadStepLocalBase {
 							dataLayerConfig.intVal("cache"),
 							dataLayerConfig.boolVal("heap"),
 							dataInputConfig.doubleVal("compressibility"),
-							dataConfig.boolVal("dedupable"));
+							dataConfig.boolVal("dedupable"),
+							dedupe.ratio(), dedupe.unitBytes(), dedupe.salt());
 		} catch (final IOException e) {
 			throw new IllegalStateException("Failed to initialize the data input", e);
 		}
@@ -287,7 +290,7 @@ public final class MixedLoadStepLocal extends LoadStepLocalBase {
 		final StorageDriver driver;
 		try {
 			final boolean effectiveVerifyFlag = effectiveVerifyFlag(
-							dataConfig.boolVal("verify"), dataConfig.boolVal("dedupable"), stepId);
+							dataConfig.boolVal("verify"), dataConfig.boolVal("dedupable"), dedupe.ratio(), stepId);
 			if (putWeight > 0) {
 				NicSetConfig.requireSupportedWorkload(
 								storageConfig, OpType.CREATE, itemConfig.configVal("input").stringVal("path"));
