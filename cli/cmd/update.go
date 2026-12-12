@@ -61,9 +61,14 @@ var (
 func newUpdateCommand() *cobra.Command {
 	opts := &updateOptions{timeout: defaultUpdateTimeout}
 	cmd := &cobra.Command{
-		Use:           "update",
-		Short:         "Check for and install SPT CLI updates",
-		Args:          argumentArgs(cobra.NoArgs),
+		Use:   "update",
+		Short: "Check for and install SPT CLI updates",
+		Args: func(c *cobra.Command, args []string) error {
+			if err := cobra.NoArgs(c, args); err != nil {
+				return argumentError(updateUserError(c, "%v", err))
+			}
+			return nil
+		},
 		SilenceUsage:  true,
 		SilenceErrors: true,
 		PersistentPreRunE: func(cmd *cobra.Command, _ []string) error {
@@ -145,7 +150,7 @@ func runUpdateCommand(cmd *cobra.Command, opts *updateOptions) error {
 	if opts.check {
 		_, _ = fmt.Fprintf(cmd.OutOrStdout(), "current=%s latest=%s available=%t\n", current, latestVersion.String(), available)
 		if available {
-			return &ExitCodeError{Code: 10}
+			return &ExitCodeError{Code: constants.ExitCodeUpdateAvailable}
 		}
 		return nil
 	}

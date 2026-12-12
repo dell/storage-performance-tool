@@ -80,7 +80,8 @@ For persisted-data qualification, use `write-verify` to write each object with
 versioned SHA-256 metadata and either read it back once or preserve its manifest
 for later campaigns, then use `read-verify` for later checks. These are
 correctness workloads, not ordinary benchmarks; corruption returns exit code
-`20` and leaves a resumable `verify-remaining.csv`. See [S3 Persisted-Data Integrity](docs/S3_INTEGRITY.md).
+`20` and leaves a resumable `verify-remaining.csv`. A command-line argument error
+exits `2` before anything runs. See [S3 Persisted-Data Integrity](docs/S3_INTEGRITY.md).
 
 For an operator-focused DELETE walkthrough, including destructive selection modes,
 verification, artifacts, and recovery, see [S3 DELETE](docs/S3_DELETE.md).

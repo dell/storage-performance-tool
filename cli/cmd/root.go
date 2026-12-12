@@ -112,11 +112,18 @@ func executeCommandCode(cmd *cobra.Command, args []string) int {
 	cmd.InitDefaultCompletionCmd()
 	if completion, _, err := cmd.Find([]string{"completion"}); err == nil && completion.Name() == "completion" {
 		for _, shell := range completion.Commands() {
+			if shell.Annotations[argumentArgsAnnotation] != "" {
+				continue
+			}
 			check := shell.Args
 			if check == nil {
 				check = cobra.NoArgs
 			}
 			shell.Args = argumentArgs(check)
+			if shell.Annotations == nil {
+				shell.Annotations = map[string]string{}
+			}
+			shell.Annotations[argumentArgsAnnotation] = "true"
 		}
 	}
 	err := cmd.ExecuteContext(ctx)
@@ -160,6 +167,9 @@ func fileError(err error) error {
 	}
 	return &ExitCodeError{Code: constants.ExitCodeWorkloadFailure, Msg: err.Error(), Cause: err}
 }
+
+// argumentArgsAnnotation marks a command whose positional-argument check argumentArgs already wraps.
+const argumentArgsAnnotation = "spt-argument-args"
 
 // argumentArgs wraps a cobra positional-argument check so its failure exits 2.
 func argumentArgs(check cobra.PositionalArgs) cobra.PositionalArgs {

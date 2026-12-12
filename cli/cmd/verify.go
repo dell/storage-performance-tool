@@ -158,7 +158,7 @@ func runVerify(cmd *cobra.Command, _ []string) error {
 	// Parse hosts
 	hosts, err := hostparse.ParseTestHosts(hostString)
 	if err != nil {
-		return fmt.Errorf("invalid host specification: %w", err)
+		return argumentError(fmt.Errorf("invalid host specification: %w", err))
 	}
 
 	// Default min-hosts to all if not specified
@@ -168,20 +168,20 @@ func runVerify(cmd *cobra.Command, _ []string) error {
 
 	// Validate configuration
 	if minHosts > len(hosts) {
-		return fmt.Errorf("min-hosts (%d) cannot be greater than total hosts (%d)", minHosts, len(hosts))
+		return argumentError(fmt.Errorf("min-hosts (%d) cannot be greater than total hosts (%d)", minHosts, len(hosts)))
 	}
 
 	if err := validateNetworkMode(networkMode); err != nil {
-		return err
+		return argumentError(err)
 	}
 
 	hostInterfaces, _, err := readHostInterfaces(cmd)
 	if err != nil {
-		return err
+		return argumentError(err)
 	}
 	interfaces, endpoints, err := verifyNicPlanInputs(cmd, interfacesValue, networkMode, len(nicplan.AnyNicSet(hostInterfaces)) > 0)
 	if err != nil {
-		return err
+		return argumentError(err)
 	}
 	workloadType, _ := cmd.Flags().GetString("workload")
 	writeIgnoredVerifyFlagWarnings(cmd.ErrOrStderr(), cmd, workloadType)
@@ -221,12 +221,17 @@ func runVerify(cmd *cobra.Command, _ []string) error {
 		Threads:        threads,
 	}
 
-	report := verifyHostsFunc(hosts, config)
 	attached, _ := cmd.Flags().GetBool(flagAttachExistingWorkers)
-	if err := verifyPoolPreview(commandContext(cmd), cmd, verifyPoolInput{
+	poolInput := verifyPoolInput{
 		hosts: hosts, interfaces: interfaces, hostInterfaces: hostInterfaces, endpoints: endpoints,
 		slice: sliceEndpoints, threads: threads, attached: attached,
-	}, report); err != nil {
+	}
+	if _, _, err := verifyPoolParams(cmd, poolInput); err != nil {
+		return argumentError(err)
+	}
+
+	report := verifyHostsFunc(hosts, config)
+	if err := verifyPoolPreview(commandContext(cmd), cmd, poolInput, report); err != nil {
 		return err
 	}
 

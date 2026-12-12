@@ -2518,7 +2518,7 @@ seeded %s objects, batches %d targets per logical request, and does not verify r
 		// Build scenario parameters
 		params, err := buildScenarioParams(workloadType, cmd)
 		if err != nil {
-			return err
+			return argumentError(err)
 		}
 
 		// Every public run emits schema-v4 metrics, whose distributed identity contract
@@ -2535,9 +2535,36 @@ seeded %s objects, batches %d targets per logical request, and does not verify r
 			warnSeedSize(params)
 		}
 
+		// Parse and validate test hosts before the bundle is written, so --generate-only refuses them too.
+		testHostsStr, _ := cmd.Flags().GetString("test-hosts")
+		minHosts, _ := cmd.Flags().GetInt("min-hosts")
+		attachExisting, _ := cmd.Flags().GetBool(flagAttachExistingWorkers)
+
+		hostInfos, err := hostparse.ParseTestHosts(testHostsStr)
+		if err != nil {
+			return argumentError(fmt.Errorf("invalid test hosts: %w", err))
+		}
+
+		// Set default min-hosts to total host count if not specified
+		if minHosts == 0 {
+			minHosts = len(hostInfos)
+		}
+
+		// Validate min-hosts doesn't exceed total hosts
+		if minHosts > len(hostInfos) {
+			return argumentError(fmt.Errorf("min-hosts (%d) cannot exceed total hosts (%d)", minHosts, len(hostInfos)))
+		}
+
+		if attachExisting && len(hostInfos) < 2 {
+			return argumentError(fmt.Errorf("--%s requires at least two hosts (entry + worker)", flagAttachExistingWorkers))
+		}
+
 		// Lock the base timestamp so every generator used during preparation
 		// observes one run identity.
 		params.BaseTimestamp = scenario.BaseTimestamp()
+		if _, err := scenario.BuildEngineStartupArgs(params); err != nil {
+			return argumentError(err)
+		}
 		generateOnly, _ := cmd.Flags().GetBool("generate-only")
 		scenarioFile := fmt.Sprintf("spt-scenario-%d.js", time.Now().Unix())
 		scenarioPath := filepath.Join(".", scenarioFile)
@@ -2552,9 +2579,6 @@ seeded %s objects, batches %d targets per logical request, and does not verify r
 			}
 		}()
 		params = prepared.Params()
-		if _, err := scenario.BuildEngineStartupArgs(params); err != nil {
-			return argumentError(err)
-		}
 		scenarioContent := string(prepared.ScenarioJS())
 		expectedStepIDs := prepared.ExpectedStepIDs()
 		verificationRun := scenario.IsIntegrityWorkload(params)
@@ -2617,30 +2641,7 @@ seeded %s objects, batches %d targets per logical request, and does not verify r
 			fmt.Println("Using AWS SDK S3 driver (s3-aws).")
 		}
 
-		// Parse and validate test hosts
-		testHostsStr, _ := cmd.Flags().GetString("test-hosts")
-		minHosts, _ := cmd.Flags().GetInt("min-hosts")
-		attachExisting, _ := cmd.Flags().GetBool(flagAttachExistingWorkers)
-
-		hostInfos, err := hostparse.ParseTestHosts(testHostsStr)
-		if err != nil {
-			return argumentError(fmt.Errorf("invalid test hosts: %w", err))
-		}
 		integrityIdentityTier, _ := cmd.Flags().GetString(flagIntegrityRuntimeIdentityTier)
-
-		// Set default min-hosts to total host count if not specified
-		if minHosts == 0 {
-			minHosts = len(hostInfos)
-		}
-
-		// Validate min-hosts doesn't exceed total hosts
-		if minHosts > len(hostInfos) {
-			return argumentError(fmt.Errorf("min-hosts (%d) cannot exceed total hosts (%d)", minHosts, len(hostInfos)))
-		}
-
-		if attachExisting && len(hostInfos) < 2 {
-			return argumentError(fmt.Errorf("--%s requires at least two hosts (entry + worker)", flagAttachExistingWorkers))
-		}
 
 		logger.Debug("Parsed test hosts",
 			"total_hosts", len(hostInfos),

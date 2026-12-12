@@ -170,7 +170,7 @@ objects: `--object-count` caps its deterministic discovery selection and
 `--items-file` bypasses discovery. Verification workloads do not support
 `--attach-existing`; both require automatic result collection. See
 [S3_INTEGRITY.md](S3_INTEGRITY.md) for metadata, artifacts, resumability, empty
-selection behavior, and exit codes `0`, `1`, and `20`.
+selection behavior, and exit codes `0`, `1`, `2`, and `20`.
 
 For fixed/random partial READ examples, supported combinations, count/retry
 semantics, and `range.read.csv`, see [Partial-object READs](PARTIAL_READS.md).

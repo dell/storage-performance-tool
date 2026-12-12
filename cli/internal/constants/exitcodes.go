@@ -8,4 +8,6 @@ const (
 	ExitCodeWorkloadFailure     = 1
 	ExitCodeArgumentError       = 2
 	ExitCodeIntegrityCorruption = 20
+	// ExitCodeUpdateAvailable is what spt update --check exits with when a newer release exists.
+	ExitCodeUpdateAvailable = 10
 )
