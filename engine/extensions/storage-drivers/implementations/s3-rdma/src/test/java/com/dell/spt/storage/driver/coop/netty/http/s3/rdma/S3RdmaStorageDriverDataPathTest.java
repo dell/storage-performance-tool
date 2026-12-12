@@ -11,6 +11,7 @@ import com.dell.spt.base.item.op.data.DataOperationImpl;
 import com.dell.spt.base.storage.Credential;
 import com.dell.spt.storage.driver.coop.netty.NettyStorageDriver;
 import com.github.akurilov.commons.io.Output;
+import com.github.akurilov.commons.system.SizeInBytes;
 import io.netty.channel.embedded.EmbeddedChannel;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
@@ -20,7 +21,9 @@ import java.lang.reflect.Constructor;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 import java.nio.ByteBuffer;
+import java.security.MessageDigest;
 import java.util.ArrayList;
+import java.util.Base64;
 import java.util.List;
 import java.util.concurrent.ConcurrentHashMap;
 
@@ -253,6 +256,41 @@ public class S3RdmaStorageDriverDataPathTest {
 	}
 
 	// ---------- Resource lifecycle with FakeRdmaTransport ----------
+
+	@Test
+	void shapedPayloadCopy_bytesEqualReadAndWholeObjectDigest() throws Exception {
+		final long size = 5_500_000L;
+		for (final int copyThreads : new int[]{1, 4
+		}) {
+			for (final double ratio : new double[]{1.0, 2.5, 3.0
+			}) {
+				final var dataInput = DataInput.instance(
+								null, "7a42d9c483244167", new SizeInBytes("1MB"), 1, false, 50.0, true,
+								ratio, 128 * 1024, 0x2b7e1516L);
+				final DataItemImpl item = new DataItemImpl("testItem", 0, size);
+				item.dataInput(dataInput);
+				final DataItemImpl reference = new DataItemImpl("testItem", 0, size);
+				reference.dataInput(dataInput);
+				final var expected = ByteBuffer.allocate((int) size);
+				while (expected.hasRemaining()) {
+					reference.read(expected);
+				}
+				final var config = new RdmaConfig(true, THRESHOLD, true, "auto", "", "WARN", 30000L, false, true, copyThreads);
+				final var driver = newDriver(config, new FakeRdmaTransport(config));
+				final ByteBuffer actual = ByteBuffer.allocateDirect((int) size);
+
+				copyPayload(driver, item, actual, (int) size);
+
+				final var copied = new byte[(int) size];
+				actual.get(0, copied);
+				final String label = "copyThreads " + copyThreads + " ratio " + ratio;
+				assertArrayEquals(expected.array(), copied, label);
+				assertEquals(
+								Base64.getEncoder().encodeToString(MessageDigest.getInstance("SHA-256").digest(expected.array())),
+								Base64.getEncoder().encodeToString(MessageDigest.getInstance("SHA-256").digest(copied)), label);
+			}
+		}
+	}
 
 	@Test
 	void testCleanup_deregistersOnFakeTransport() throws Exception {

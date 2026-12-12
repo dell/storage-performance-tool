@@ -24,6 +24,7 @@ import org.mockito.Mockito;
 import java.nio.ByteBuffer;
 import java.util.ArrayList;
 import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
 import java.util.Base64;
 import java.util.HashMap;
 import java.util.List;
@@ -186,6 +187,33 @@ class S3RdmaChecksumParityTest {
 
 		void applyChecksumForTest(final HttpHeaders headers, final Operation<Item> op) {
 			super.applyChecksum(headers, op);
+		}
+	}
+
+	@Test
+	void applyChecksum_shapedItemAfterRdmaCopy_matchesReadDigest() throws Exception {
+		final long size = 192L * 1024;
+		for (final String algorithm : new String[]{"sha256", "crc32c"
+		}) {
+			final var dataInput = DataInput.instance(
+							null, "7a42d9c483244167", new SizeInBytes("1MB"), 1, false, 50.0, true, 3.0, 128 * 1024, 0x2b7e1516L);
+			final var item = new DataItemImpl("/bucket/obj", 0, size);
+			item.dataInput(dataInput);
+			final var reference = new DataItemImpl("/bucket/obj", 0, size);
+			reference.dataInput(dataInput);
+			final var expected = ByteBuffer.allocate((int) size);
+			while (expected.hasRemaining()) {
+				reference.read(expected);
+			}
+			final var drv = new TestS3RdmaDriver(baseConfig(true, algorithm, "s3.us-east-1.amazonaws.com:443"));
+			drv.payloadCopier().copy(item, ByteBuffer.allocateDirect((int) size), (int) size);
+			final Operation<Item> op = new OperationImpl<>(1, OpType.CREATE, item, null, "/bucket", TEST_CRED);
+			final HttpHeaders headers = new DefaultHttpHeaders();
+			drv.applyChecksumForTest(headers, op);
+			final String digest = "sha256".equals(algorithm)
+							? Base64.getEncoder().encodeToString(MessageDigest.getInstance("SHA-256").digest(expected.array()))
+							: reference32BitChecksum(new CRC32C(), expected.array());
+			assertEquals(digest, headers.get(checksumHeaderName(algorithm)), algorithm);
 		}
 	}
 
