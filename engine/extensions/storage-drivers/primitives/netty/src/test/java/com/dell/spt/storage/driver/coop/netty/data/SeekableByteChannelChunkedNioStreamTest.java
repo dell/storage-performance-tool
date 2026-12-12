@@ -2,11 +2,15 @@ package com.dell.spt.storage.driver.coop.netty.data;
 
 import static org.junit.jupiter.api.Assertions.*;
 
+import com.dell.spt.base.data.DataInput;
+import com.dell.spt.base.item.DataItemImpl;
+import com.github.akurilov.commons.system.SizeInBytes;
 import io.netty.buffer.ByteBuf;
 import io.netty.buffer.UnpooledByteBufAllocator;
 
 import org.junit.jupiter.api.Test;
 
+import java.io.ByteArrayOutputStream;
 import java.nio.ByteBuffer;
 import java.nio.channels.SeekableByteChannel;
 
@@ -100,6 +104,44 @@ class SeekableByteChannelChunkedNioStreamTest {
 
 		chunk.release();
 		stream.close();
+	}
+
+	@Test
+	void shapedStreamBytesEqualRootReadAtEverySliceOffset() throws Exception {
+		final long rootSize = 8L * 1024 * 1024;
+		final long sliceSize = 1024L * 1024;
+		for (final double ratio : new double[]{1.0, 2.5, 3.0
+		}) {
+			try (final var dataInput = DataInput.instance(
+							null, "7a42d9c483244167", new SizeInBytes("1MB"), 1, false, 50.0, true,
+							ratio, 128 * 1024, 0x2b7e1516L)) {
+				final var root = new DataItemImpl("item", 0, rootSize);
+				root.dataInput(dataInput);
+				for (final long from : new long[]{0L, 5L * 1024 * 1024, 5_500_000L
+				}) {
+					root.position(from);
+					final var expected = new byte[(int) sliceSize];
+					final var expectedBuf = ByteBuffer.wrap(expected);
+					while (expectedBuf.hasRemaining()) {
+						root.read(expectedBuf);
+					}
+					final var stream = new SeekableByteChannelChunkedNioStream(root.slice(from, sliceSize));
+					final var out = new ByteArrayOutputStream();
+					try {
+						while (!stream.isEndOfInput()) {
+							final ByteBuf chunk = stream.readChunk(UnpooledByteBufAllocator.DEFAULT);
+							final var bytes = new byte[chunk.readableBytes()];
+							chunk.readBytes(bytes);
+							out.write(bytes, 0, bytes.length);
+							chunk.release();
+						}
+					} finally {
+						stream.close();
+					}
+					assertArrayEquals(expected, out.toByteArray(), () -> "ratio " + ratio + " offset " + from);
+				}
+			}
+		}
 	}
 
 	@Test

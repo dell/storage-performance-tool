@@ -1,6 +1,7 @@
 package com.dell.spt.storage.driver.coop.netty.data;
 
 import static org.junit.jupiter.api.Assertions.assertAll;
+import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertIterableEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -11,6 +12,7 @@ import com.github.akurilov.commons.system.SizeInBytes;
 
 import org.junit.jupiter.api.Test;
 
+import java.io.ByteArrayOutputStream;
 import java.nio.ByteBuffer;
 import java.nio.channels.WritableByteChannel;
 import java.util.ArrayList;
@@ -55,6 +57,72 @@ class DataItemFileRegionTest {
 				region.release();
 				target.close();
 			}
+		}
+	}
+
+	@Test
+	void shapedRegionBytesEqualRootReadAtEverySliceOffset() throws Exception {
+		final long rootSize = 8L * 1024 * 1024;
+		final long sliceSize = 1024L * 1024;
+		for (final double ratio : new double[]{1.0, 2.5, 3.0
+		}) {
+			try (final var dataInput = DataInput.instance(
+							null, "7a42d9c483244167", new SizeInBytes("1MB"), 1, false, 50.0, true,
+							ratio, 128 * 1024, 0x2b7e1516L)) {
+				final var root = new DataItemImpl("item", 0, rootSize);
+				root.dataInput(dataInput);
+				for (final long from : new long[]{0L, 5L * 1024 * 1024, 5_500_000L
+				}) {
+					root.position(from);
+					final var expected = new byte[(int) sliceSize];
+					final var expectedBuf = ByteBuffer.wrap(expected);
+					while (expectedBuf.hasRemaining()) {
+						root.read(expectedBuf);
+					}
+					final var region = new DataItemFileRegion(root.slice(from, sliceSize));
+					final var target = new CollectingWritableByteChannel();
+					try {
+						while (target.written() < region.count()) {
+							region.transferTo(target, target.written());
+						}
+					} finally {
+						region.release();
+					}
+					assertArrayEquals(expected, target.bytes(), () -> "ratio " + ratio + " offset " + from);
+				}
+			}
+		}
+	}
+
+	private static final class CollectingWritableByteChannel implements WritableByteChannel {
+		private final ByteArrayOutputStream out = new ByteArrayOutputStream();
+		private boolean open = true;
+
+		@Override
+		public int write(final ByteBuffer source) {
+			final int n = source.remaining();
+			final var chunk = new byte[n];
+			source.get(chunk);
+			out.write(chunk, 0, n);
+			return n;
+		}
+
+		private long written() {
+			return out.size();
+		}
+
+		private byte[] bytes() {
+			return out.toByteArray();
+		}
+
+		@Override
+		public boolean isOpen() {
+			return open;
+		}
+
+		@Override
+		public void close() {
+			open = false;
 		}
 	}
 
