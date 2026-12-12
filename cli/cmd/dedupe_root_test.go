@@ -50,6 +50,12 @@ func TestDedupeArgumentErrorsExitTwo(t *testing.T) {
 		{name: "env ratio malformed under a CLI override", extra: []string{ratio, "3"}, env: map[string]string{constants.EnvObjectDataDedupeRatio: "abc"}, contains: constants.EnvObjectDataDedupeRatio},
 		{name: "env unit malformed", extra: []string{ratio, "3"}, env: map[string]string{constants.EnvObjectDataDedupeUnit: "6KiB"}, contains: constants.EnvObjectDataDedupeUnit},
 		{name: "env salt malformed", extra: []string{ratio, "3"}, env: map[string]string{constants.EnvObjectDataDedupeSalt: "-1"}, contains: constants.EnvObjectDataDedupeSalt},
+		{name: "explicit salt 0", extra: []string{ratio, "3", "--object-data-dedupe-salt", "0"}, contains: "salt 0 means no salt"},
+		{name: "env salt 0", extra: []string{ratio, "3"}, env: map[string]string{constants.EnvObjectDataDedupeSalt: "0"}, contains: constants.EnvObjectDataDedupeSalt},
+		{name: "explicit empty ratio", extra: []string{ratio, ""}, contains: "--object-data-dedupe-ratio value: the value is empty"},
+		{name: "explicit empty ratio over an env ratio", extra: []string{ratio, ""}, env: map[string]string{constants.EnvObjectDataDedupeRatio: "3"}, contains: "--object-data-dedupe-ratio value: the value is empty"},
+		{name: "explicit empty unit", extra: []string{ratio, "3", "--object-data-dedupe-unit", ""}, contains: "--object-data-dedupe-unit value: the value is empty"},
+		{name: "explicit empty salt", extra: []string{ratio, "3", "--object-data-dedupe-salt", ""}, contains: "--object-data-dedupe-salt value: the value is empty"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -84,6 +90,7 @@ func TestDedupeExplicitValuesWinOverEnvironment(t *testing.T) {
 		wantNotice string
 	}{
 		{name: "explicit ratio wins silently over env dedupable", extra: []string{"--object-data-dedupe-ratio", "3:1"}, env: map[string]string{constants.EnvObjectDataDedupable: "true"}},
+		{name: "explicit ratio wins silently over env dedupable false", extra: []string{"--object-data-dedupe-ratio", "3:1"}, env: map[string]string{constants.EnvObjectDataDedupable: "false"}},
 		{name: "explicit dedupable drops an env ratio with one notice", extra: []string{"--object-data-dedupable=false"}, env: map[string]string{constants.EnvObjectDataDedupeRatio: "3", constants.EnvObjectDataDedupeSalt: "7"}, wantNotice: "Ignoring SPT_OBJECT_DATA_DEDUPE_RATIO"},
 		{name: "explicit 0 cancels an env ratio with env unit and salt", extra: []string{"--object-data-dedupe-ratio", "0"}, env: map[string]string{constants.EnvObjectDataDedupeRatio: "3", constants.EnvObjectDataDedupeUnit: "4KiB", constants.EnvObjectDataDedupeSalt: "7"}},
 	}
@@ -104,6 +111,9 @@ func TestDedupeExplicitValuesWinOverEnvironment(t *testing.T) {
 			}
 			if tt.wantNotice != "" && !strings.Contains(stderr, tt.wantNotice) {
 				t.Fatalf("stderr = %q, want notice %q", stderr, tt.wantNotice)
+			}
+			if tt.wantNotice == "" && stderr != "" {
+				t.Fatalf("silent precedence printed %q; want empty stderr", stderr)
 			}
 		})
 	}
@@ -136,8 +146,8 @@ func TestDedupeReadVerifyRefusesEveryNewFlag(t *testing.T) {
 			args := append([]string{"run", "read-verify", "-e", probeEndpoint, "-a", "AKFAKE", "--secret-key", "SKFAKE",
 				"-b", "rev-b", "--generate-only"}, tt.extra...)
 			got, stderr := runRootCase(t, args)
-			if got == 0 {
-				t.Fatalf("read-verify accepted a target-ratio setting; stderr: %q", stderr)
+			if got != constants.ExitCodeArgumentError {
+				t.Fatalf("exit status = %d, want %d; stderr: %q", got, constants.ExitCodeArgumentError, stderr)
 			}
 			if !strings.Contains(stderr, "object-data-dedupe") && !strings.Contains(stderr, "SPT_OBJECT_DATA_DEDUPE") {
 				t.Fatalf("refusal does not name the setting: %q", stderr)
