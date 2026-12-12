@@ -1258,7 +1258,7 @@ Limits:
 - **Explicit salts.** Serial names written twice within one step repeat unique blocks. Different steps, runs and replays do not, because their salts differ.
 - **Replay.** `spt replay` does not carry a ratio. The replayed workload writes ordinary data.
 - **Mixed versions.** Set a ratio only when the entry and every worker run 5.18 or later. An older worker ignores the ratio silently and writes ordinary data.
-- **Legacy verify.** With a ratio set, the legacy S3 verify path is off. Use `write-verify` and `read-verify` to check the data, as described in [S3 Persisted-Data Integrity Verification](S3_INTEGRITY.md).
+- **Legacy verify.** With a ratio set, the engine turns `item.data.verify` off with a warning. Use `write-verify` to check the data as it is written, as described in [S3 Persisted-Data Integrity Verification](S3_INTEGRITY.md). `read-verify` takes no ratio flags.
 
 ### Mixed Workload
 

@@ -408,7 +408,7 @@ mutating phase requires `--confirm-target-mutation`.
 
 ## Target dedupe ratio
 
-With `--object-data-dedupe-ratio` set, the legacy verify path is off, so its checks do not apply to the generated data. Use `write-verify` and `read-verify` to check the data. The ratio's rules are in [SPT_SYNTAX.md](SPT_SYNTAX.md#target-dedupe-ratio).
+With `--object-data-dedupe-ratio` set, the engine turns `item.data.verify` off with a warning, so the legacy verify checks do not run. Use `write-verify` to check the data as it is written; `read-verify` re-reads objects that `write-verify` recorded and takes no ratio flags. The ratio's rules are in [SPT_SYNTAX.md](SPT_SYNTAX.md#target-dedupe-ratio).
 
 ## Version 1 boundaries
 
