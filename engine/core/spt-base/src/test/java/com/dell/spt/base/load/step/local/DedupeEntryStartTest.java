@@ -9,6 +9,7 @@ import static org.mockito.Mockito.mock;
 
 import com.dell.spt.base.config.IllegalConfigurationException;
 import com.dell.spt.base.config.TestConfigBuilder;
+import com.dell.spt.base.control.run.RunTerminalException;
 import com.dell.spt.base.data.DataDedupeConfig;
 import com.dell.spt.base.env.Extension;
 import com.dell.spt.base.load.step.linear.LinearLoadStepClient;
@@ -116,6 +117,23 @@ class DedupeEntryStartTest {
 						.get("item")).get("data")).get("dedupe");
 		// The entry's first step of a fresh run: sequence 0.
 		assertEquals(DataDedupeConfig.stepSalt(RUN_SALT, stepId, 0), DataDedupeConfig.parseSalt(dedupe.get("salt")));
+	}
+
+	@Test
+	void aRefusedRunReportsTheRefusalAsItsStartFailure() throws Exception {
+		final var stepId = "dedupe-run-refused-" + UUID.randomUUID();
+		final var config = config(stepId, 0.5);
+		try (var ignored = CloseableThreadContext.put(KEY_HOME_DIR, homeDir.toString())) {
+			final var client = new LinearLoadStepClient(config, extensions(), null, mock(MetricsManager.class));
+			try {
+				final var failure = assertThrows(RunTerminalException.class, client::run);
+				assertEquals(
+								"step failed to start: item.data.dedupe.ratio must be 0 (off) or a number from 1 to 10000, got: 0.5",
+								failure.getMessage());
+			} finally {
+				client.close();
+			}
+		}
 	}
 
 	@Test
