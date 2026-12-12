@@ -279,10 +279,16 @@ class DataItemImplTargetRatioTest {
 			final var slice = whole0.slice(from, Math.min(part, size - from));
 			final byte[] expected = java.util.Arrays.copyOfRange(whole, (int) from, (int) (from + slice.size()));
 			assertArrayEquals(expected, readAll(slice, 4097), "slice from " + from);
+			assertArrayEquals(expected, writeToSocketCapped(whole0.slice(from, Math.min(part, size - from)), 4097),
+							"socket slice from " + from);
+			assertArrayEquals(expected, writeToFile(whole0.slice(from, Math.min(part, size - from))),
+							"file slice from " + from);
 			final long inner = 5L;
 			final var nested = slice.slice(inner, slice.size() - inner);
 			assertArrayEquals(java.util.Arrays.copyOfRange(expected, (int) inner, (int) slice.size()), readAll(nested, 15),
 							"slice of slice from " + from);
+			assertArrayEquals(java.util.Arrays.copyOfRange(expected, (int) inner, (int) slice.size()),
+							writeToFile(slice.slice(inner, slice.size() - inner)), "file slice of slice from " + from);
 		}
 	}
 
@@ -347,12 +353,16 @@ class DataItemImplTargetRatioTest {
 	}
 
 	@Test
-	void aLayerAboveZeroAndEveryCompressibilityLevelRunWithoutHang() throws Exception {
+	void aLayerAboveZeroAndEveryCompressibilityLevelHoldTheSameBytesOnEveryPath() throws Exception {
 		for (final double compressibility : new double[]{0.0, 50.0, 75.0, 100.0
 		}) {
 			final var input = input(3.0, compressibility);
-			final var item = item(input, "layer-object", 1L << 33, 300_000L, 1);
-			assertEquals(readAll(item, 300_000).length, 300_000, "compressibility " + compressibility);
+			final byte[] expected = readAll(item(input, "layer-object", 1L << 33, 300_000L, 1), 300_000);
+			assertEquals(300_000, expected.length, "compressibility " + compressibility);
+			assertArrayEquals(expected, writeToSocketCapped(item(input, "layer-object", 1L << 33, 300_000L, 1), 4097),
+							"socket, compressibility " + compressibility);
+			assertArrayEquals(expected, writeToFile(item(input, "layer-object", 1L << 33, 300_000L, 1)),
+							"file, compressibility " + compressibility);
 		}
 	}
 
