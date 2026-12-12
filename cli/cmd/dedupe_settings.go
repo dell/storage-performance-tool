@@ -254,19 +254,64 @@ func writeDedupeEnvNotice(output io.Writer, cmd *cobra.Command) {
 // writeDedupePartSizeWarning warns when an active ratio's part size is not a multiple of its unit.
 // params.PartSize is empty for a run that ignores the part size, so those runs get no warning.
 func writeDedupePartSizeWarning(output io.Writer, params scenario.Params) {
-	if params.ObjectDataDedupeRatio == 0 || params.PartSize == "" {
+	shape := effectiveDedupe(params)
+	if shape.Ratio == 0 || params.PartSize == "" {
 		return
 	}
 	partSize, err := sizeparse.Parse(params.PartSize)
 	if err != nil {
 		return
 	}
-	unit, err := sizeparse.Parse(params.ObjectDataDedupeUnit)
+	unit, err := sizeparse.Parse(shape.Unit)
 	if err != nil || unit <= 0 || partSize%unit == 0 {
 		return
 	}
-	_, _ = fmt.Fprintf(output, "Warning: part size %s is not a multiple of the dedupe unit %s; the target dedupe ratio holds only when the part size is a multiple of the unit\n",
-		params.PartSize, params.ObjectDataDedupeUnit)
+	_, _ = fmt.Fprintf(output, "Warning: part size %s is not a multiple of the dedupe unit %s; arrays that align each part separately see a lower dedupe ratio\n",
+		params.PartSize, shape.Unit)
+}
+
+// recordEffectiveDedupe records the dedupe shape the engine receives when an engine override
+// changed the one the flags resolved to. A defaults error is left for the scenario build to report.
+func recordEffectiveDedupe(params *scenario.Params) {
+	params.ObjectDataDedupeEffective = nil
+	if len(params.EngineOverrides) == 0 {
+		return
+	}
+	effective, err := scenario.EffectiveDedupe(*params)
+	if err != nil || effective == scenario.RequestedDedupe(*params) {
+		return
+	}
+	params.ObjectDataDedupeEffective = &effective
+}
+
+// effectiveDedupe is the dedupe shape the engine receives.
+func effectiveDedupe(params scenario.Params) scenario.DedupeShape {
+	if params.ObjectDataDedupeEffective != nil {
+		return *params.ObjectDataDedupeEffective
+	}
+	return scenario.RequestedDedupe(params)
+}
+
+// describeDedupe names a dedupe shape for a warning or the selected options.
+func describeDedupe(shape scenario.DedupeShape) string {
+	if shape.Ratio <= 0 {
+		return "no ratio"
+	}
+	salt := shape.Salt
+	if salt == scenario.FormatDedupeSalt(0) {
+		salt = "drawn by the engine"
+	}
+	return fmt.Sprintf("ratio %g, unit %s, salt %s", shape.Ratio, shape.Unit, salt)
+}
+
+// writeDedupeOverrideWarning warns when an engine override changed the dedupe shape the flags set.
+// The run still starts with the engine's shape; spt_run_params.json records both.
+func writeDedupeOverrideWarning(output io.Writer, params scenario.Params) {
+	if params.ObjectDataDedupeEffective == nil {
+		return
+	}
+	_, _ = fmt.Fprintf(output, "Warning: --engine-override changes the target dedupe settings: the flags give %s, the engine gets %s\n",
+		describeDedupe(scenario.RequestedDedupe(params)), describeDedupe(*params.ObjectDataDedupeEffective))
 }
 
 // envValue returns an environment variable with surrounding space trimmed.

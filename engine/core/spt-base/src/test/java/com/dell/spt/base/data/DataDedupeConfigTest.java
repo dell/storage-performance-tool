@@ -100,7 +100,7 @@ class DataDedupeConfigTest {
 
 	@Test
 	void aStepSaltReceivedByAWorkerIsUsedAsItIsNotDerivedAgain() throws Exception {
-		final long derived = DataDedupeConfig.stepSalt(0x1122334455667788L, "step-a", 3);
+		final long derived = DataDedupeConfig.stepSalt(0x1122334455667788L, 3);
 		final var settings = DataDedupeConfig.settings(itemData(3.0, "128KiB", DataDedupeConfig.formatSalt(derived)));
 		assertEquals(derived, settings.salt());
 		final var input = DataInput.instance(
@@ -118,13 +118,13 @@ class DataDedupeConfigTest {
 	}
 
 	@Test
-	void aStepSaltIsDeterministicAndDiffersByStepAndSequence() {
+	void aStepSaltIsDeterministicAndDiffersBySequenceAndRunSalt() {
 		final long run = 0x1122334455667788L;
-		final long first = DataDedupeConfig.stepSalt(run, "step-a", 0);
-		assertEquals(first, DataDedupeConfig.stepSalt(run, "step-a", 0));
-		assertNotEquals(first, DataDedupeConfig.stepSalt(run, "step-a", 1));
-		assertNotEquals(first, DataDedupeConfig.stepSalt(run, "step-b", 0));
-		assertNotEquals(first, DataDedupeConfig.stepSalt(run + 1, "step-a", 0));
+		final long first = DataDedupeConfig.stepSalt(run, 0);
+		assertEquals(first, DataDedupeConfig.stepSalt(run, 0));
+		assertNotEquals(first, DataDedupeConfig.stepSalt(run, 1));
+		assertNotEquals(first, DataDedupeConfig.stepSalt(run + 1, 0));
+		assertNotEquals(run, first, "the run salt is not used as the step salt");
 		assertNotEquals(0L, DataDedupeConfig.drawRunSalt());
 	}
 }

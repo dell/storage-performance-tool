@@ -32,7 +32,7 @@ class DedupeWorkerConfigRecordTest {
 	@Test
 	void aWorkerRecordsTheStepSaltItReceivesInItsConfigYaml() throws Exception {
 		final var stepId = "dedupe-worker-record-" + UUID.randomUUID();
-		final long receivedSalt = DataDedupeConfig.stepSalt(0x1122334455667788L, stepId, 0);
+		final long receivedSalt = DataDedupeConfig.stepSalt(0x1122334455667788L, 0);
 		final var config = TestConfigBuilder.config();
 		config.val("load-step-id", stepId);
 		config.val("run-id", 9L);

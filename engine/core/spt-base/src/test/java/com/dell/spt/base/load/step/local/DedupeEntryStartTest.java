@@ -1,5 +1,6 @@
 package com.dell.spt.base.load.step.local;
 
+import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
@@ -10,7 +11,9 @@ import com.dell.spt.base.config.IllegalConfigurationException;
 import com.dell.spt.base.config.TestConfigBuilder;
 import com.dell.spt.base.control.run.RunTerminalException;
 import com.dell.spt.base.data.DataDedupeConfig;
+import com.dell.spt.base.data.DataInput;
 import com.dell.spt.base.env.Extension;
+import com.dell.spt.base.item.DataItemImpl;
 import com.dell.spt.base.load.step.file.FileManager;
 import com.dell.spt.base.load.step.linear.LinearLoadStepClient;
 import com.dell.spt.base.load.step.linear.LinearLoadStepExtension;
@@ -18,8 +21,10 @@ import com.dell.spt.base.load.step.local.SteadyLifecycleSupport.LatencyDriverExt
 import com.dell.spt.base.logging.Loggers;
 import com.dell.spt.base.metrics.MetricsManager;
 import com.fasterxml.jackson.dataformat.yaml.YAMLMapper;
+import com.github.akurilov.commons.system.SizeInBytes;
 import com.github.akurilov.confuse.Config;
 import java.io.IOException;
+import java.nio.ByteBuffer;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
@@ -125,8 +130,38 @@ class DedupeEntryStartTest {
 		assertEquals(1, recorded.size(), "config.yaml documents");
 		// The entry's first step of a fresh run: sequence 0.
 		assertEquals(
-						DataDedupeConfig.formatSalt(DataDedupeConfig.stepSalt(RUN_SALT, stepId, 0)),
+						DataDedupeConfig.formatSalt(DataDedupeConfig.stepSalt(RUN_SALT, 0)),
 						dedupeSaltOf(recorded.get(0)));
+	}
+
+	@Test
+	void twoRunsWithTheSameExplicitSaltStartedAtDifferentTimesGiveTheSameStepSaltAndBytes() throws Exception {
+		// CLI step ids differ only in the run's base timestamp.
+		final var unique = UUID.randomUUID();
+		final var earlierId = "fixed-salt-" + unique + "-001-20261212.140209.351-create";
+		final var laterId = "fixed-salt-" + unique + "-001-20261212.140209.384-create";
+		startAndClose(config(earlierId, 3.0, System.nanoTime()));
+		startAndClose(config(laterId, 3.0, System.nanoTime()));
+		awaitSalt(configYaml(earlierId));
+		awaitSalt(configYaml(laterId));
+		final var earlier = dedupeSaltOf(documents(configYaml(earlierId)).get(0));
+		assertEquals(earlier, dedupeSaltOf(documents(configYaml(laterId)).get(0)));
+		assertArrayEquals(shapedBytes(earlier), shapedBytes(dedupeSaltOf(documents(configYaml(laterId)).get(0))));
+	}
+
+	/** The first 1 MiB of item {@code test1} at offset 1, generated with the recorded step salt. */
+	private static byte[] shapedBytes(final String recordedSalt) throws Exception {
+		try (final var input = DataInput.instance(
+						null, "7a42d9c483244167", new SizeInBytes("4MB"), 1, false, 0.0, true, 3.0,
+						DataDedupeConfig.DEFAULT_UNIT_BYTES, DataDedupeConfig.parseSalt(recordedSalt))) {
+			final var item = new DataItemImpl("test1", 1, 1 << 20);
+			item.dataInput(input);
+			final var bytes = ByteBuffer.allocate(1 << 20);
+			while (bytes.hasRemaining()) {
+				item.read(bytes);
+			}
+			return bytes.array();
+		}
 	}
 
 	@Test
@@ -143,10 +178,10 @@ class DedupeEntryStartTest {
 		awaitSalt(configYaml(firstId));
 		awaitSalt(configYaml(secondId));
 		assertEquals(
-						DataDedupeConfig.formatSalt(DataDedupeConfig.stepSalt(0x1111L, firstId, 0)),
+						DataDedupeConfig.formatSalt(DataDedupeConfig.stepSalt(0x1111L, 0)),
 						dedupeSaltOf(documents(configYaml(firstId)).get(0)));
 		assertEquals(
-						DataDedupeConfig.formatSalt(DataDedupeConfig.stepSalt(0x2222L, secondId, 1)),
+						DataDedupeConfig.formatSalt(DataDedupeConfig.stepSalt(0x2222L, 1)),
 						dedupeSaltOf(documents(configYaml(secondId)).get(0)));
 		// The configuration the caller holds keeps the salt it was given.
 		assertEquals("0x2222", second.stringVal("item-data-dedupe-salt"));
@@ -169,7 +204,7 @@ class DedupeEntryStartTest {
 			client.close();
 		}
 		awaitSalt(configYaml(stepId));
-		final var expected = DataDedupeConfig.formatSalt(DataDedupeConfig.stepSalt(0x1111L, stepId, 0));
+		final var expected = DataDedupeConfig.formatSalt(DataDedupeConfig.stepSalt(0x1111L, 0));
 		final var recorded = documents(configYaml(stepId));
 		assertFalse(recorded.isEmpty());
 		for (final var document : recorded) {
@@ -181,7 +216,7 @@ class DedupeEntryStartTest {
 		startAndClose(next);
 		awaitSalt(configYaml(nextId));
 		assertEquals(
-						DataDedupeConfig.formatSalt(DataDedupeConfig.stepSalt(RUN_SALT, nextId, 1)),
+						DataDedupeConfig.formatSalt(DataDedupeConfig.stepSalt(RUN_SALT, 1)),
 						dedupeSaltOf(documents(configYaml(nextId)).get(0)));
 	}
 

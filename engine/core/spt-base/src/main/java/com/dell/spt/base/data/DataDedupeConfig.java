@@ -167,9 +167,13 @@ public final class DataDedupeConfig {
 		return salt;
 	}
 
-	/** The salt of one step of a run, from the run salt, the step id and the step's sequence number. */
-	public static long stepSalt(final long runSalt, final String stepId, final long stepSeq) {
-		return splitmix64(runSalt ^ fnv1a64(stepId + "#" + stepSeq));
+	/**
+	 * The salt of one step of a run, from the run salt and the step's sequence number among the run's ratio steps. The
+	 * step id is not an input, because it carries the run's start time: the same run salt then gives the same step
+	 * salts in another run that starts its ratio steps in the same order.
+	 */
+	public static long stepSalt(final long runSalt, final long stepSeq) {
+		return splitmix64(runSalt ^ fnv1a64("#" + stepSeq));
 	}
 
 	/**

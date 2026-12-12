@@ -124,6 +124,9 @@ type Params struct {
 	ObjectDataDedupeUnit string `json:",omitempty"`
 	// ObjectDataDedupeSalt is the run salt as "0x%016x"; empty when off.
 	ObjectDataDedupeSalt string `json:",omitempty"`
+	// ObjectDataDedupeEffective is the dedupe shape the engine receives when an engine override
+	// changed the one above; nil when none did.
+	ObjectDataDedupeEffective *DedupeShape `json:",omitempty"`
 
 	// Stable timestamp for step IDs.  When set, all Generate*Scenario
 	// functions use this value instead of calling time.Now(), ensuring that

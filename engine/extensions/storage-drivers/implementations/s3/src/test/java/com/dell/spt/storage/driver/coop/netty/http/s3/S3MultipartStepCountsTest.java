@@ -1111,7 +1111,7 @@ final class S3MultipartStepCountsTest {
 		final var root = new DataItemImpl(path.substring(path.lastIndexOf('/') + 1), written.offset(), bytes);
 		root.dataInput(DataInput.instance(
 						null, "7a42d9c483244167", new SizeInBytes("1MB"), 1, false, 50.0, true, 3.0, 128 * 1024,
-						DataDedupeConfig.stepSalt(0x2b7e1516L, stepId, 0)));
+						DataDedupeConfig.stepSalt(0x2b7e1516L, 0)));
 		final var expected = ByteBuffer.allocate((int) bytes);
 		while (expected.hasRemaining()) {
 			root.read(expected);

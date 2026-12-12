@@ -148,6 +148,9 @@ type metricsSnapshot struct {
 
 func runStatus(cmd *cobra.Command, _ []string) error {
 	isTesting = true
+	if _, err := normalizeAPIPortFlag(cmd); err != nil {
+		return err
+	}
 	apiPort := getAPIPort(cmd)
 	hostString, _ := cmd.Flags().GetString("test-hosts")
 	hostInfos, err := hostparse.ParseTestHosts(hostString)

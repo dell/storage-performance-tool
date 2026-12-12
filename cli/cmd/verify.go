@@ -167,6 +167,9 @@ func runVerify(cmd *cobra.Command, _ []string) error {
 	}
 
 	// Validate configuration
+	if minHosts < 1 {
+		return argumentError(fmt.Errorf("min-hosts must be at least 1"))
+	}
 	if minHosts > len(hosts) {
 		return argumentError(fmt.Errorf("min-hosts (%d) cannot be greater than total hosts (%d)", minHosts, len(hosts)))
 	}

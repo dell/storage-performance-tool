@@ -97,3 +97,54 @@ func ParseDedupeSalt(raw string) (uint64, error) {
 func FormatDedupeSalt(salt uint64) string {
 	return fmt.Sprintf("0x%016x", salt)
 }
+
+// DedupeShape is a target dedupe ratio with its unit and salt, in the form the run parameters
+// record them. An inactive ratio has an empty unit and salt; a salt of 0 means the engine draws one.
+type DedupeShape struct {
+	Ratio float64 `json:",omitempty"`
+	Unit  string  `json:",omitempty"`
+	Salt  string  `json:",omitempty"`
+}
+
+// RequestedDedupe is the dedupe shape the flags and environment resolved to.
+func RequestedDedupe(params Params) DedupeShape {
+	return DedupeShape{Ratio: params.ObjectDataDedupeRatio, Unit: params.ObjectDataDedupeUnit, Salt: params.ObjectDataDedupeSalt}
+}
+
+// EffectiveDedupe is the dedupe shape the engine receives: item.data.dedupe of the generated
+// defaults after every engine override, including one that replaces item.data or item as a whole.
+// A missing key takes the engine default: no ratio, the default unit and a drawn salt.
+func EffectiveDedupe(params Params) (DedupeShape, error) {
+	root, err := EffectiveDefaults(params)
+	if err != nil {
+		return DedupeShape{}, err
+	}
+	dedupe := root
+	for _, key := range []string{"item", "data", "dedupe"} {
+		next, _ := dedupe[key].(map[string]any)
+		dedupe = next
+	}
+	ratio := 0.0
+	if raw, ok := dedupe["ratio"]; ok && raw != nil {
+		if ratio, err = strconv.ParseFloat(fmt.Sprint(raw), 64); err != nil {
+			return DedupeShape{}, fmt.Errorf("item.data.dedupe.ratio is not a number: %w", err)
+		}
+	}
+	if ratio <= 0 {
+		return DedupeShape{}, nil
+	}
+	shape := DedupeShape{Ratio: ratio, Unit: DedupeUnitDefault, Salt: FormatDedupeSalt(0)}
+	if raw, ok := dedupe["unit"]; ok && raw != nil {
+		shape.Unit = fmt.Sprint(raw)
+		if size, err := sizeparse.Parse(shape.Unit); err == nil && size%1024 == 0 {
+			shape.Unit = FormatDedupeUnit(size)
+		}
+	}
+	if raw, ok := dedupe["salt"]; ok && raw != nil {
+		shape.Salt = fmt.Sprint(raw)
+		if salt, err := ParseDedupeSalt(shape.Salt); err == nil {
+			shape.Salt = FormatDedupeSalt(salt)
+		}
+	}
+	return shape, nil
+}

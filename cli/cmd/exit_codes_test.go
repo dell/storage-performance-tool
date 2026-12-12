@@ -153,6 +153,9 @@ func TestExecuteCommandCodeExitsTwoForArgumentErrors(t *testing.T) {
 			map[string]string{constants.EnvS3Buckets: duplicateBuckets}, constants.ExitCodeArgumentError, "dup-one"},
 		{"replay source with an unsupported scheme", []string{"replay", "--from", "ftp://127.0.0.1/archive.tgz"}, nil, constants.ExitCodeArgumentError, "ftp"},
 		{"invalid status host list", []string{"status", "--test-hosts", ",,"}, nil, constants.ExitCodeArgumentError, "invalid test hosts"},
+		{"status api port not a number", []string{"status", "--api-port", "abc"}, nil, constants.ExitCodeArgumentError, "--api-port must be between 1 and 65535"},
+		{"status api port out of range", []string{"status", "--api-port", "70000"}, nil, constants.ExitCodeArgumentError, "--api-port must be between 1 and 65535"},
+		{"run negative min hosts", []string{"run", "mock", "--duration", "10s", "--generate-only", "--min-hosts=-3"}, nil, constants.ExitCodeArgumentError, "min-hosts must be at least 1"},
 
 		// Run argument checks that used to exit 1.
 		{"read with a bad range size", s3Run("read", "--range-size", "bogus"), nil, constants.ExitCodeArgumentError, "--range-size: invalid size"},
@@ -179,6 +182,7 @@ func TestExecuteCommandCodeExitsTwoForArgumentErrors(t *testing.T) {
 		{"verify bad network mode", []string{"verify", "--network-mode", "bogus"}, nil, constants.ExitCodeArgumentError, "network-mode must be"},
 		{"verify test hosts empty entries", []string{"verify", "--test-hosts", ",,"}, nil, constants.ExitCodeArgumentError, "invalid host specification"},
 		{"verify min hosts above the host count", []string{"verify", "--min-hosts", "5"}, nil, constants.ExitCodeArgumentError, "min-hosts (5) cannot be greater than total hosts (1)"},
+		{"verify negative min hosts", []string{"verify", "--min-hosts=-1"}, nil, constants.ExitCodeArgumentError, "min-hosts must be at least 1"},
 		{"verify host interfaces for an unknown host", []string{"verify", "--host-interfaces", "nosuchhost=eth0"}, nil, constants.ExitCodeArgumentError, "--host-interfaces"},
 		{"verify host interfaces from the environment", []string{"verify"}, map[string]string{constants.EnvHostInterfaces: "nosuchhost=eth0"}, constants.ExitCodeArgumentError, "SPT_HOST_INTERFACES"},
 		{"verify interfaces without host networking", []string{"verify", "--interfaces", "eth0", "--network-mode", "bridge"}, nil, constants.ExitCodeArgumentError, "--interfaces needs --network-mode host"},

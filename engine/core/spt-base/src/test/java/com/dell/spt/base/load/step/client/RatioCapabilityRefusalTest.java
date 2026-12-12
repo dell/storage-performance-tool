@@ -57,7 +57,7 @@ class RatioCapabilityRefusalTest {
 		final var message = refusal(manager, List.of(NODE));
 		assertEquals(
 						"Step ratio-capability: item.data.dedupe.ratio=3.0 needs every engine to support "
-										+ "item.data.dedupe.ratio/1 (SPT 5.18 or later); 1 of 2 engines does not. "
+										+ "item.data.dedupe.ratio/1; 1 of 2 engines does not. "
 										+ "Run the same SPT version on the entry and every worker, or remove the ratio.",
 						message);
 		assertFalse(message.contains(NODE), message);

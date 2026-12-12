@@ -128,7 +128,7 @@ class RatioRefusalStartTest {
 		final var captured = ArgumentCaptor.forClass(Config.class);
 		verify(nextFactory).createLocal(captured.capture(), anyList(), anyList(), any());
 		assertEquals(
-						DataDedupeConfig.formatSalt(DataDedupeConfig.stepSalt(0x2222L, nextId, 0)),
+						DataDedupeConfig.formatSalt(DataDedupeConfig.stepSalt(0x2222L, 0)),
 						captured.getValue().stringVal("item-data-dedupe-salt"));
 	}
 

@@ -2527,6 +2527,7 @@ seeded %s objects, batches %d targets per logical request, and does not verify r
 		if params.RunID <= 0 {
 			params.RunID = time.Now().UnixMilli()
 		}
+		recordEffectiveDedupe(&params)
 		writeDeleteSeedConcurrencyWarning(cmd.ErrOrStderr(), params)
 		writeDeleteExistingSafetyWarning(cmd.ErrOrStderr(), params)
 
@@ -2548,6 +2549,10 @@ seeded %s objects, batches %d targets per logical request, and does not verify r
 		// Set default min-hosts to total host count if not specified
 		if minHosts == 0 {
 			minHosts = len(hostInfos)
+		}
+
+		if minHosts < 1 {
+			return argumentError(fmt.Errorf("min-hosts must be at least 1"))
 		}
 
 		// Validate min-hosts doesn't exceed total hosts
@@ -2612,6 +2617,7 @@ seeded %s objects, batches %d targets per logical request, and does not verify r
 		if generateOnly {
 			writeIgnoredFlagWarnings(cmd.ErrOrStderr(), cmd, workloadType)
 			writeDedupePartSizeWarning(cmd.ErrOrStderr(), params)
+			writeDedupeOverrideWarning(cmd.ErrOrStderr(), params)
 			writeDedupeEnvNotice(cmd.ErrOrStderr(), cmd)
 			fmt.Printf("Generated scenario file: %s\n", scenarioPath)
 			fmt.Printf("\nSelected Options:\n%s\n", formatScenarioParams(params))
@@ -2883,6 +2889,7 @@ seeded %s objects, batches %d targets per logical request, and does not verify r
 
 		writeIgnoredFlagWarnings(cmd.ErrOrStderr(), cmd, workloadType)
 		writeDedupePartSizeWarning(cmd.ErrOrStderr(), params)
+		writeDedupeOverrideWarning(cmd.ErrOrStderr(), params)
 		writeDedupeEnvNotice(cmd.ErrOrStderr(), cmd)
 		fmt.Printf("Launching %s workload against %s...\n", workloadType, endpoint)
 		fmt.Printf("Container: %s\n", sptImage)
@@ -3889,6 +3896,9 @@ func formatScenarioParams(params scenario.Params) string {
 	if params.ObjectDataDedupeRatio > 0 {
 		lines = append(lines, fmt.Sprintf("Dedupe Ratio: %g (unit %s, salt %s)",
 			params.ObjectDataDedupeRatio, params.ObjectDataDedupeUnit, params.ObjectDataDedupeSalt))
+	}
+	if params.ObjectDataDedupeEffective != nil {
+		lines = append(lines, "Dedupe after --engine-override: "+describeDedupe(*params.ObjectDataDedupeEffective))
 	}
 
 	// Existing-prefix DELETE interprets an omitted cap as the full discovered selection.

@@ -99,7 +99,7 @@ class DedupeStepSaltsTest {
 		offCtx.val(SALT_KEY, "0x2222");
 		final var contexts = List.of(activeCtx, offCtx);
 
-		final var first = LoadStepClientBase.stepDedupeSalt(salts, base, contexts, stepId);
+		final var first = LoadStepClientBase.stepDedupeSalt(salts, base, contexts);
 		assertTrue(first.isPresent());
 		final var baseSlices = List.of(ConfigSliceUtil.initSlice(base), ConfigSliceUtil.initSlice(base));
 		final var activeCtxSlices = List.of(ConfigSliceUtil.initSlice(activeCtx));
@@ -107,7 +107,7 @@ class DedupeStepSaltsTest {
 		LoadStepClientBase.writeDedupeSalt(first.getAsLong(), baseSlices);
 		LoadStepClientBase.writeDedupeSalt(first.getAsLong(), activeCtxSlices);
 		LoadStepClientBase.writeDedupeSalt(first.getAsLong(), offCtxSlices);
-		final var expected = DataDedupeConfig.formatSalt(DataDedupeConfig.stepSalt(0x1111L, stepId, 0));
+		final var expected = DataDedupeConfig.formatSalt(DataDedupeConfig.stepSalt(0x1111L, 0));
 		for (final var slice : baseSlices) {
 			assertEquals(expected, slice.stringVal(SALT_KEY));
 		}
@@ -119,8 +119,8 @@ class DedupeStepSaltsTest {
 
 		final var nextBase = config(stepId, 7L, 3.0, 0.0);
 		nextBase.val(SALT_KEY, "0x1111");
-		final var next = LoadStepClientBase.stepDedupeSalt(salts, nextBase, List.of(), stepId);
-		assertEquals(DataDedupeConfig.stepSalt(0x1111L, stepId, 1), next.getAsLong());
+		final var next = LoadStepClientBase.stepDedupeSalt(salts, nextBase, List.of());
+		assertEquals(DataDedupeConfig.stepSalt(0x1111L, 1), next.getAsLong());
 	}
 
 	@Test
@@ -129,17 +129,17 @@ class DedupeStepSaltsTest {
 		final var base = config(stepId, 9L, 0.0, 0.0);
 		final var offCtx = config(stepId + "-off", 9L, 0.0, 0.0);
 		offCtx.val(SALT_KEY, "0x3333");
-		final var salt = LoadStepClientBase.stepDedupeSalt(salts, base, List.of(offCtx), stepId);
+		final var salt = LoadStepClientBase.stepDedupeSalt(salts, base, List.of(offCtx));
 		assertFalse(salt.isPresent(), "no ratio-active configuration, so no step salt");
 		final var active = config(stepId, 9L, 2.0, 0.0);
-		final var withCtx = LoadStepClientBase.stepDedupeSalt(salts, active, List.of(offCtx), stepId);
-		assertEquals(DataDedupeConfig.stepSalt(0x3333L, stepId, 0), withCtx.getAsLong());
+		final var withCtx = LoadStepClientBase.stepDedupeSalt(salts, active, List.of(offCtx));
+		assertEquals(DataDedupeConfig.stepSalt(0x3333L, 0), withCtx.getAsLong());
 	}
 
 	@Test
 	void everySliceOfAClientStepWithTwoNodesCarriesTheSameStepSalt() throws Exception {
 		final var base = config(stepId, 7L, 3.0, 0.0);
-		final var step = LoadStepClientBase.stepDedupeSalt(new RunDedupeSalts(), base, List.of(), stepId);
+		final var step = LoadStepClientBase.stepDedupeSalt(new RunDedupeSalts(), base, List.of());
 		final var nodes = List.of("node-a.test:1099", "node-b.test:1099");
 		final var sliceCount = 1 + nodes.size();
 		final List<Config> slices;
@@ -161,7 +161,7 @@ class DedupeStepSaltsTest {
 	@Test
 	void theBaseConfigurationGetsNoSaltWrittenIntoItAtTheStart() {
 		final var base = config(stepId, 7L, 3.0, 0.0);
-		LoadStepClientBase.stepDedupeSalt(new RunDedupeSalts(), base, List.of(), stepId);
+		LoadStepClientBase.stepDedupeSalt(new RunDedupeSalts(), base, List.of());
 		assertEquals(0, ((Number) base.val(SALT_KEY)).intValue());
 	}
 
