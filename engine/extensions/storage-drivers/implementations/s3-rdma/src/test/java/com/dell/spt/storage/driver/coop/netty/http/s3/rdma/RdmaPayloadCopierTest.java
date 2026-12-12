@@ -68,6 +68,23 @@ class RdmaPayloadCopierTest {
 	}
 
 	@Test
+	void splitCopyHoldsTheSameBytesAsASingleThreadCopyInRatioMode() throws Exception {
+		final int[] sizes = {2 * PART, 2 * PART + 1, 5 * PART + 12_345
+		};
+		try (final DataInput input = ratioInput(); final var single = new RdmaPayloadCopier(1, "unused-")) {
+			for (final int size : sizes) {
+				final byte[] expected = copy(single, item(input, size), size);
+				try (final var copier = new RdmaPayloadCopier(4, "rdma-copy-ratio-")) {
+					final var item = item(input, size);
+					assertArrayEquals(expected, copy(copier, item, size), "ratio mode, size=" + size + ", threads=4");
+					assertTrue(item.slices > 0, "the payload must be split");
+					assertEquals(size, item.position());
+				}
+			}
+		}
+	}
+
+	@Test
 	void partsAreCopiedAtTheSameTimeByTheCallerAndThePool() throws Exception {
 		final int parts = 4;
 		final int size = parts * PART + 7;
@@ -494,6 +511,12 @@ class RdmaPayloadCopierTest {
 
 	private static DataInput input(final boolean dedupable) throws IOException {
 		return DataInput.instance(null, "7a42d9c483244167", RING_SIZE, 16, false, 0.0, dedupable);
+	}
+
+	private static DataInput ratioInput() throws IOException {
+		return DataInput.instance(
+						null, "7a42d9c483244167", new SizeInBytes(1 << 20), 16, false, 0.0, true,
+						3.0, 128 * 1024, 0x0123456789abcdefL);
 	}
 
 	private static SliceCountingItem item(final DataInput input, final long size) {

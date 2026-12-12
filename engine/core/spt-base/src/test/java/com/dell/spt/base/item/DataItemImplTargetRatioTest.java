@@ -1,0 +1,405 @@
+package com.dell.spt.base.item;
+
+import static org.junit.jupiter.api.Assertions.assertArrayEquals;
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.junit.jupiter.api.Assertions.fail;
+
+import com.dell.spt.base.data.DataInput;
+import com.dell.spt.base.item.io.AsyncChannel;
+import com.github.akurilov.commons.system.SizeInBytes;
+import java.io.ByteArrayOutputStream;
+import java.io.IOException;
+import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
+import java.nio.channels.AsynchronousChannel;
+import java.nio.channels.CompletionHandler;
+import java.nio.channels.FileChannel;
+import java.nio.channels.WritableByteChannel;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.StandardOpenOption;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
+import java.util.ArrayList;
+import java.util.Base64;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Set;
+import org.junit.jupiter.api.Test;
+
+/**
+ * The target ratio shape: every emission path holds the same bytes at any piece size and any slice,
+ * and the block decisions meet the ratio at each object, grain and aggregate level.
+ */
+class DataItemImplTargetRatioTest {
+
+	private static final String SEED = "7a42d9c483244167";
+	private static final long SALT = 0x0123456789abcdefL;
+	private static final int UNIT = 128 * 1024;
+	private static final int LAYER = 1 << 20;
+	private static final long SALT_B = 0x0fedcba987654321L;
+	private static final double[] RATIOS = {1.0, 1.5, 2.0, 2.5, 3.0, 5.0
+	};
+	private static final int[] PIECES = {1, 5, 15, 16, 17, 4095, 4097, 131073
+	};
+
+	private static final long FNV64_OFFSET_BASIS = 0xcbf29ce484222325L;
+	private static final long FNV64_PRIME = 0x100000001b3L;
+
+	private static long fnv1a64(final String value) {
+		long hash = FNV64_OFFSET_BASIS;
+		for (final byte b : value.getBytes(java.nio.charset.StandardCharsets.UTF_8)) {
+			hash ^= b & 0xFFL;
+			hash *= FNV64_PRIME;
+		}
+		return hash;
+	}
+
+	private static DataInput input(final double ratio, final double compressibility) throws IOException {
+		return DataInput.instance(null, SEED, new SizeInBytes(LAYER), 16, true, compressibility, true, ratio, UNIT, SALT);
+	}
+
+	private static DataItemImpl item(final DataInput input, final String name, final long offset, final long size, final int layerNum) {
+		final DataItemImpl item = new DataItemImpl(name, offset, size, layerNum);
+		item.dataInput(input);
+		return item;
+	}
+
+	private static byte[] readAll(final DataItemImpl item, final int piece) {
+		final ByteArrayOutputStream out = new ByteArrayOutputStream();
+		final ByteBuffer dst = ByteBuffer.allocate(piece);
+		while (item.position() < item.size()) {
+			dst.clear();
+			dst.limit((int) Math.min(piece, item.size() - item.position()));
+			final int n = item.read(dst);
+			if (n <= 0) {
+				fail("no progress at position " + item.position());
+			}
+			out.write(dst.array(), 0, n);
+		}
+		return out.toByteArray();
+	}
+
+	private static byte[] writeToSocketCapped(final DataItemImpl item, final int maxPerCall) throws IOException {
+		final ByteArrayOutputStream out = new ByteArrayOutputStream();
+		final WritableByteChannel channel = new WritableByteChannel() {
+			@Override
+			public int write(final ByteBuffer src) {
+				final int n = Math.min(maxPerCall, src.remaining());
+				final byte[] tmp = new byte[n];
+				src.get(tmp);
+				out.write(tmp, 0, n);
+				return n;
+			}
+
+			@Override
+			public boolean isOpen() {
+				return true;
+			}
+
+			@Override
+			public void close() {}
+		};
+		while (item.position() < item.size()) {
+			if (item.writeToSocketChannel(channel, item.size() - item.position()) <= 0) {
+				fail("no progress at position " + item.position());
+			}
+		}
+		return out.toByteArray();
+	}
+
+	private static byte[] writeToFile(final DataItemImpl item) throws IOException {
+		final Path tmp = Files.createTempFile("dataitemimpl-target-ratio", ".bin");
+		try (final FileChannel fc = FileChannel.open(tmp, StandardOpenOption.WRITE, StandardOpenOption.TRUNCATE_EXISTING)) {
+			while (item.position() < item.size()) {
+				if (item.writeToFileChannel(fc, item.size() - item.position()) <= 0) {
+					fail("no progress at position " + item.position());
+				}
+			}
+		}
+		final byte[] res = Files.readAllBytes(tmp);
+		Files.delete(tmp);
+		return res;
+	}
+
+	private static byte[] writeToAsyncCapped(final DataItemImpl item, final int maxPerCall) {
+		final CopyingAsyncChannel channel = new CopyingAsyncChannel(maxPerCall);
+		final CompletionHandler<Integer, Object> advance = new CompletionHandler<>() {
+			@Override
+			public void completed(final Integer result, final Object attachment) {
+				if (result <= 0) {
+					fail("no progress at position " + item.position());
+				}
+				item.position(item.position() + result);
+			}
+
+			@Override
+			public void failed(final Throwable exc, final Object attachment) {
+				fail(exc);
+			}
+		};
+		while (item.position() < item.size()) {
+			item.writeToAsyncChannel(channel, item.position(), item.size() - item.position(), null, advance);
+		}
+		return channel.copied();
+	}
+
+	private static final class CopyingAsyncChannel implements AsyncChannel {
+
+		private final int maxPerCall;
+		private final ByteArrayOutputStream out = new ByteArrayOutputStream();
+
+		private CopyingAsyncChannel(final int maxPerCall) {
+			this.maxPerCall = maxPerCall;
+		}
+
+		private byte[] copied() {
+			return out.toByteArray();
+		}
+
+		@Override
+		public boolean isFileChannel() {
+			return false;
+		}
+
+		@Override
+		public AsynchronousChannel wrapped() {
+			return this;
+		}
+
+		@Override
+		public <A> void read(
+						final ByteBuffer dst, final long position, final A attach, final CompletionHandler<Integer, ? super A> handler) {
+			throw new UnsupportedOperationException("read not used in this test");
+		}
+
+		@Override
+		public <A> void write(
+						final ByteBuffer src, final long position, final A attach, final CompletionHandler<Integer, ? super A> handler) {
+			final int n = Math.min(maxPerCall, src.remaining());
+			final byte[] tmp = new byte[n];
+			src.get(tmp);
+			out.write(tmp, 0, n);
+			handler.completed(n, attach);
+		}
+
+		@Override
+		public boolean isOpen() {
+			return true;
+		}
+
+		@Override
+		public void close() {}
+	}
+
+	@Test
+	void everyEmissionPathHoldsTheSameBytesAtAnyPieceSize() throws Exception {
+		final int size = 12_388;
+		for (final double ratio : RATIOS) {
+			final var input = input(ratio, 0.0);
+			final byte[] expected = readAll(item(input, "identity-object", 5_500_000L, size, 0), size);
+			for (final int piece : PIECES) {
+				assertArrayEquals(expected, readAll(item(input, "identity-object", 5_500_000L, size, 0), piece),
+								"read, ratio=" + ratio + ", piece=" + piece);
+			}
+			for (final int cap : new int[]{1, 15, 4097
+			}) {
+				assertArrayEquals(expected, writeToSocketCapped(item(input, "identity-object", 5_500_000L, size, 0), cap),
+								"socket, ratio=" + ratio + ", cap=" + cap);
+				assertArrayEquals(expected, writeToAsyncCapped(item(input, "identity-object", 5_500_000L, size, 0), cap),
+								"async, ratio=" + ratio + ", cap=" + cap);
+			}
+			assertArrayEquals(expected, writeToFile(item(input, "identity-object", 5_500_000L, size, 0)), "file, ratio=" + ratio);
+		}
+	}
+
+	@Test
+	void aSliceHoldsTheBytesOfTheWholeObjectAtItsOffset() throws Exception {
+		final int size = 1 << 20;
+		final var input = input(3.0, 0.0);
+		final byte[] whole = readAll(item(input, "slice-object", 0L, size, 0), 65_536);
+		for (final long from : new long[]{0L, 5_000L, 300_000L, 3 * 4096L
+		}) {
+			final long part = 300_000L;
+			final var whole0 = item(input, "slice-object", 0L, size, 0);
+			final var slice = whole0.slice(from, Math.min(part, size - from));
+			final byte[] expected = java.util.Arrays.copyOfRange(whole, (int) from, (int) (from + slice.size()));
+			assertArrayEquals(expected, readAll(slice, 4097), "slice from " + from);
+			final long inner = 5L;
+			final var nested = slice.slice(inner, slice.size() - inner);
+			assertArrayEquals(java.util.Arrays.copyOfRange(expected, (int) inner, (int) slice.size()), readAll(nested, 15),
+							"slice of slice from " + from);
+		}
+	}
+
+	@Test
+	void aLittleEndianBufferHoldsTheSameBytes() throws Exception {
+		final int size = 9_000;
+		final var input = input(3.0, 0.0);
+		final byte[] expected = readAll(item(input, "order-object", 0L, size, 0), size);
+		final var item = item(input, "order-object", 0L, size, 0);
+		final ByteBuffer dst = ByteBuffer.allocate(size).order(ByteOrder.LITTLE_ENDIAN);
+		item.read(dst);
+		assertArrayEquals(expected, dst.array(), "little-endian buffer");
+	}
+
+	@Test
+	void aLayerAboveZeroAndEveryCompressibilityLevelRunWithoutHang() throws Exception {
+		for (final double compressibility : new double[]{0.0, 50.0, 75.0, 100.0
+		}) {
+			final var input = input(3.0, compressibility);
+			final var item = item(input, "layer-object", 1L << 33, 300_000L, 1);
+			assertEquals(readAll(item, 300_000).length, 300_000, "compressibility " + compressibility);
+		}
+	}
+
+	private static boolean hasStampAt(final DataItemImpl item, final long blockStart, final long stampId) {
+		item.position(blockStart);
+		final ByteBuffer head = ByteBuffer.allocate(16);
+		item.read(head);
+		return head.getLong(0) == stampId && head.getLong(8) == item.offset() + blockStart;
+	}
+
+	private static List<Boolean> uniqueBlocks(final DataInput input, final String name, final long offset, final long size, final long salt) {
+		final var item = item(input, name, offset, size, 0);
+		final long stampId = fnv1a64(name) ^ salt;
+		final List<Boolean> unique = new ArrayList<>();
+		for (long blockStart = 0; blockStart < size; blockStart += UNIT) {
+			unique.add(hasStampAt(item, blockStart, stampId));
+		}
+		return unique;
+	}
+
+	@Test
+	void eachObjectHasFloorOrCeilingOfItsBlocksAsUniqueBlocks() throws Exception {
+		final long[] sizes = {4096, 64 * 1024, 128 * 1024, 192 * 1024, 1 << 20
+		};
+		for (final double ratio : RATIOS) {
+			final var input = input(ratio, 0.0);
+			for (var i = 0; i < 50; i++) {
+				for (final long size : sizes) {
+					final var unique = uniqueBlocks(input, "a-object-" + i, (long) i << 24, size, SALT);
+					final long blocks = unique.size();
+					final long count = unique.stream().filter(u -> u).count();
+					final long floor = (long) Math.floor(blocks / ratio);
+					assertTrue(count == floor || count == floor + 1,
+									"ratio=" + ratio + ", size=" + size + ", unique=" + count + ", blocks=" + blocks);
+				}
+			}
+		}
+	}
+
+	private static DataInput inputWithSalt(final double ratio, final long salt) throws IOException {
+		return DataInput.instance(null, SEED, new SizeInBytes(LAYER), 16, true, 0.0, true, ratio, UNIT, salt);
+	}
+
+	private static byte[] bytesOf(final DataInput input, final String name, final long offset, final long size) {
+		final var item = item(input, name, offset, size, 0);
+		final var buf = ByteBuffer.allocate((int) size);
+		while (buf.hasRemaining()) {
+			item.read(buf);
+		}
+		return buf.array();
+	}
+
+	@Test
+	void stepSaltsShareNoUniqueBlockHashesAndShareThePoolHashes() throws Exception {
+		final var md = MessageDigest.getInstance("SHA-256");
+		final var inputA = inputWithSalt(2.0, SALT);
+		final var inputB = inputWithSalt(2.0, SALT_B);
+		final long size = 1 << 20;
+		var uniqueSeen = 0;
+		var poolSeen = 0;
+		for (var i = 0; i < 20; i++) {
+			final var name = "salt-object-" + i;
+			final long offset = (long) i << 24;
+			final var unique = uniqueBlocks(inputA, name, offset, size, SALT);
+			assertEquals(unique, uniqueBlocks(inputB, name, offset, size, SALT_B), name);
+			final byte[] a = bytesOf(inputA, name, offset, size);
+			final byte[] b = bytesOf(inputB, name, offset, size);
+			assertArrayEquals(a, bytesOf(inputA, name, offset, size), "same salt, same bytes: " + name);
+			for (var block = 0; block < unique.size(); block++) {
+				final int from = (int) (block * UNIT);
+				final boolean same = digest(md, a, from, (int) UNIT).equals(digest(md, b, from, (int) UNIT));
+				assertEquals(!unique.get(block), same, name + " block " + block);
+				if (unique.get(block)) {
+					uniqueSeen++;
+				} else {
+					poolSeen++;
+				}
+			}
+		}
+		assertTrue(uniqueSeen > 0 && poolSeen > 0, "unique=" + uniqueSeen + ", pool=" + poolSeen);
+	}
+
+	private static String digest(final MessageDigest md, final byte[] bytes, final int from, final int len) {
+		md.reset();
+		md.update(bytes, from, len);
+		return Base64.getEncoder().encodeToString(md.digest());
+	}
+
+	@Test
+	void distinctGrainsAreTheUniqueGrainsPlusThePoolGrainsAtEachGrain() throws Exception {
+		final MessageDigest md;
+		try {
+			md = MessageDigest.getInstance("SHA-256");
+		} catch (final NoSuchAlgorithmException e) {
+			throw new AssertionError(e);
+		}
+		final int objects = 32;
+		final long objectSize = 1 << 20;
+		for (final double ratio : new double[]{2.0, 3.0
+		}) {
+			final var input = input(ratio, 0.0);
+			final List<byte[]> bodies = new ArrayList<>();
+			final List<List<Boolean>> uniqueByObject = new ArrayList<>();
+			for (var i = 0; i < objects; i++) {
+				final String name = "g-object-" + i;
+				final long offset = (long) i << 24;
+				bodies.add(readAll(item(input, name, offset, objectSize, 0), 65_536));
+				uniqueByObject.add(uniqueBlocks(input, name, offset, objectSize, SALT));
+			}
+			for (final int grainKib : new int[]{4, 8, 32, 128
+			}) {
+				final int grain = grainKib * 1024;
+				final Set<String> all = new HashSet<>();
+				final Set<String> pool = new HashSet<>();
+				long uniqueGrains = 0;
+				for (var i = 0; i < objects; i++) {
+					final byte[] body = bodies.get(i);
+					for (var g = 0; g < objectSize; g += grain) {
+						final String hash = digest(md, body, g, grain);
+						all.add(hash);
+						if (uniqueByObject.get(i).get(g / UNIT)) {
+							uniqueGrains++;
+						} else {
+							pool.add(hash);
+						}
+					}
+				}
+				assertEquals(uniqueGrains + pool.size(), all.size(),
+								"ratio=" + ratio + ", grain=" + grainKib + " KiB");
+			}
+		}
+	}
+
+	@Test
+	void theAggregateUniqueFractionIsOneOverTheRatioOverManyObjects() throws Exception {
+		final long objects = 200_000;
+		for (final double ratio : RATIOS) {
+			final var input = input(ratio, 0.0);
+			long unique = 0;
+			for (long i = 0; i < objects; i++) {
+				final var item = item(input, "c-object-" + i, i << 22, 4096, 0);
+				final long stampId = fnv1a64("c-object-" + i) ^ SALT;
+				if (hasStampAt(item, 0L, stampId)) {
+					unique++;
+				}
+			}
+			final double fraction = (double) unique / objects;
+			assertTrue(Math.abs(fraction - 1.0 / ratio) <= 0.015,
+							"ratio=" + ratio + ", fraction=" + fraction);
+		}
+	}
+}

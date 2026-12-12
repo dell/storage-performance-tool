@@ -165,6 +165,15 @@ class LoadStepLocalBaseTest {
 	}
 
 	@Test
+	void effectiveVerifyFlagIsOffInRatioModeWhateverDedupable() {
+		final Config config = baseConfig();
+		config.val("load-step-id", "step-verify-ratio");
+		final TestLoadStepLocalBase loadStep = new TestLoadStepLocalBase(config, mockMetricsManager(), mockContext());
+		assertFalse(loadStep.effectiveVerifyFlagForTest(true, true, 3.0, "step-verify-ratio"));
+		assertFalse(loadStep.effectiveVerifyFlagForTest(true, false, 3.0, "step-verify-ratio"));
+	}
+
+	@Test
 	void standaloneDeletePublishesAggregatedWorkerObjectCounters() {
 		final Config config = baseConfig();
 		config.val("load-op-type", "delete");
@@ -1894,7 +1903,12 @@ class LoadStepLocalBaseTest {
 
 		boolean effectiveVerifyFlagForTest(
 						final boolean verifyFlag, final boolean dedupable, final String stepId) {
-			return effectiveVerifyFlag(verifyFlag, dedupable, stepId);
+			return effectiveVerifyFlagForTest(verifyFlag, dedupable, 0.0, stepId);
+		}
+
+		boolean effectiveVerifyFlagForTest(
+						final boolean verifyFlag, final boolean dedupable, final double dedupeRatio, final String stepId) {
+			return effectiveVerifyFlag(verifyFlag, dedupable, dedupeRatio, stepId);
 		}
 
 		void startContextsForTest() {

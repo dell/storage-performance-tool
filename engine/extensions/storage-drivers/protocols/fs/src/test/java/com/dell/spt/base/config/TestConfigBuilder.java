@@ -77,6 +77,16 @@ public final class TestConfigBuilder {
 
 		schema.put("storage", storage);
 
+		Map<String, Object> dedupeSchema = new HashMap<>();
+		dedupeSchema.put("ratio", Double.class);
+		dedupeSchema.put("salt", Object.class);
+		dedupeSchema.put("unit", String.class);
+		Map<String, Object> itemDataSchema = new HashMap<>();
+		itemDataSchema.put("dedupe", dedupeSchema);
+		Map<String, Object> itemSchema = new HashMap<>();
+		itemSchema.put("data", itemDataSchema);
+		schema.put("item", itemSchema);
+
 		return schema;
 	}
 
@@ -88,6 +98,16 @@ public final class TestConfigBuilder {
 		batch.put("size", 16); // may be overridden in tests
 		load.put("batch", batch);
 		values.put("load", load);
+
+		Map<String, Object> dedupe = new HashMap<>();
+		dedupe.put("ratio", 0.0);
+		dedupe.put("salt", 0);
+		dedupe.put("unit", "128KiB");
+		Map<String, Object> itemData = new HashMap<>();
+		itemData.put("dedupe", dedupe);
+		Map<String, Object> item = new HashMap<>();
+		item.put("data", itemData);
+		values.put("item", item);
 
 		Map<String, Object> storage = new HashMap<>();
 		storage.put("namespace", "");

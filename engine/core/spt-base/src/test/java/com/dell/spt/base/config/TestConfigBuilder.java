@@ -198,6 +198,7 @@ public class TestConfigBuilder {
 		Map<String, Object> itemDataInput = new HashMap<>();
 		itemDataInput.put("file", "");
 		itemDataInput.put("seed", "7a42d9c483244167");
+		itemDataInput.put("compressibility", 0.0);
 		Map<String, Object> itemDataInputLayer = new HashMap<>();
 		itemDataInputLayer.put("cache", 16);
 		itemDataInputLayer.put("heap", false);
@@ -212,6 +213,11 @@ public class TestConfigBuilder {
 		itemDataRanges.put("threshold", 0);
 		itemData.put("ranges", itemDataRanges);
 
+		Map<String, Object> itemDataDedupe = new HashMap<>();
+		itemDataDedupe.put("ratio", 0.0);
+		itemDataDedupe.put("salt", 0);
+		itemDataDedupe.put("unit", "128KiB");
+		itemData.put("dedupe", itemDataDedupe);
 		itemData.put("size", "1MB");
 		itemData.put("verify", false);
 		item.put("data", itemData);
