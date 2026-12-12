@@ -185,7 +185,7 @@ func resolveRunDedupe(cmd *cobra.Command, params *scenario.Params) error {
 		return err
 	}
 	if settings.notice != "" {
-		fmt.Fprintln(cmd.ErrOrStderr(), settings.notice)
+		_, _ = fmt.Fprintln(cmd.ErrOrStderr(), settings.notice)
 	}
 	params.ObjectDataDedupable = settings.dedupable
 	params.ObjectDataDedupeRatio = settings.ratio
@@ -208,7 +208,7 @@ func writeDedupePartSizeWarning(output io.Writer, params scenario.Params) {
 	if err != nil || unit <= 0 || partSize%unit == 0 {
 		return
 	}
-	fmt.Fprintf(output, "Warning: part size %s is not a multiple of the dedupe unit %s; the target dedupe ratio holds only when the part size is a multiple of the unit\n",
+	_, _ = fmt.Fprintf(output, "Warning: part size %s is not a multiple of the dedupe unit %s; the target dedupe ratio holds only when the part size is a multiple of the unit\n",
 		params.PartSize, params.ObjectDataDedupeUnit)
 }
 
