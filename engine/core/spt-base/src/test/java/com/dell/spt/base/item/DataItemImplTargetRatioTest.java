@@ -56,17 +56,17 @@ class DataItemImplTargetRatioTest {
 		return hash;
 	}
 
-	private static DataInput input(final double ratio, final double compressibility) throws IOException {
+	static DataInput input(final double ratio, final double compressibility) throws IOException {
 		return DataInput.instance(null, SEED, new SizeInBytes(LAYER), 16, true, compressibility, true, ratio, UNIT, SALT);
 	}
 
-	private static DataItemImpl item(final DataInput input, final String name, final long offset, final long size, final int layerNum) {
+	static DataItemImpl item(final DataInput input, final String name, final long offset, final long size, final int layerNum) {
 		final DataItemImpl item = new DataItemImpl(name, offset, size, layerNum);
 		item.dataInput(input);
 		return item;
 	}
 
-	private static byte[] readAll(final DataItemImpl item, final int piece) {
+	static byte[] readAll(final DataItemImpl item, final int piece) {
 		final ByteArrayOutputStream out = new ByteArrayOutputStream();
 		final ByteBuffer dst = ByteBuffer.allocate(piece);
 		while (item.position() < item.size()) {
@@ -81,7 +81,7 @@ class DataItemImplTargetRatioTest {
 		return out.toByteArray();
 	}
 
-	private static byte[] writeToSocketCapped(final DataItemImpl item, final int maxPerCall) throws IOException {
+	static byte[] writeToSocketCapped(final DataItemImpl item, final int maxPerCall) throws IOException {
 		final ByteArrayOutputStream out = new ByteArrayOutputStream();
 		final WritableByteChannel channel = new WritableByteChannel() {
 			@Override
@@ -109,7 +109,7 @@ class DataItemImplTargetRatioTest {
 		return out.toByteArray();
 	}
 
-	private static byte[] writeToFile(final DataItemImpl item) throws IOException {
+	static byte[] writeToFile(final DataItemImpl item) throws IOException {
 		final Path tmp = Files.createTempFile("dataitemimpl-target-ratio", ".bin");
 		try (final FileChannel fc = FileChannel.open(tmp, StandardOpenOption.WRITE, StandardOpenOption.TRUNCATE_EXISTING)) {
 			while (item.position() < item.size()) {
@@ -123,7 +123,7 @@ class DataItemImplTargetRatioTest {
 		return res;
 	}
 
-	private static byte[] writeToAsyncCapped(final DataItemImpl item, final int maxPerCall) {
+	static byte[] writeToAsyncCapped(final DataItemImpl item, final int maxPerCall) {
 		final CopyingAsyncChannel channel = new CopyingAsyncChannel(maxPerCall);
 		final CompletionHandler<Integer, Object> advance = new CompletionHandler<>() {
 			@Override
@@ -193,24 +193,71 @@ class DataItemImplTargetRatioTest {
 		public void close() {}
 	}
 
+	/**
+	 * Whether each block of the whole item is unique, by the selection the emitters use. The item must start at
+	 * position 0, so its blocks are the object's blocks.
+	 */
+	static List<Boolean> blockKinds(final DataInput input, final DataItemImpl item) {
+		final long stepU64 = input.dedupeUniqueStep();
+		final long phase = DataItemImpl.uniquePhase(item.objectId());
+		final List<Boolean> kinds = new ArrayList<>();
+		for (long blockStart = 0; blockStart < item.size(); blockStart += UNIT) {
+			kinds.add(DataItemImpl.isUniqueBlock(blockStart / UNIT, stepU64, phase));
+		}
+		return kinds;
+	}
+
+	/**
+	 * Asserts the item crosses the 64 KiB staging boundary (size above two units) and that its blocks hold a
+	 * unique block and a duplicate block, so both emission routes and a transition between them are covered.
+	 */
+	static void assertBlockMix(final DataInput input, final DataItemImpl item, final double ratio) {
+		assertTrue(item.size() > 2L * UNIT, "size " + item.size() + " does not cross the staging boundary");
+		final List<Boolean> kinds = blockKinds(input, item);
+		if (ratio == 1.0) {
+			assertTrue(kinds.stream().allMatch(kind -> kind), "ratio 1 has only unique blocks: " + kinds);
+			return;
+		}
+		assertTrue(kinds.contains(true) && kinds.contains(false), "ratio " + ratio + " blocks " + kinds);
+	}
+
+	/** The size of the identity objects: three blocks, the last one partial, above the staging boundary. */
+	private static final int IDENTITY_SIZE = 2 * UNIT + 12_388;
+
+	/**
+	 * The first name, from {@code prefix}, whose item mixes unique and duplicate blocks at this ratio, so the
+	 * identity checks at every ratio cover both kinds. A ratio of 1 has only unique blocks, so any name serves.
+	 */
+	static String mixedName(final DataInput input, final String prefix, final long offset, final long size, final double ratio) {
+		for (var k = 0;; k++) {
+			final var name = prefix + k;
+			final var kinds = blockKinds(input, item(input, name, offset, size, 0));
+			if (ratio == 1.0 || (kinds.contains(true) && kinds.contains(false))) {
+				return name;
+			}
+		}
+	}
+
 	@Test
 	void everyEmissionPathHoldsTheSameBytesAtAnyPieceSize() throws Exception {
-		final int size = 12_388;
+		final int size = IDENTITY_SIZE;
 		for (final double ratio : RATIOS) {
 			final var input = input(ratio, 0.0);
-			final byte[] expected = readAll(item(input, "identity-object", 5_500_000L, size, 0), size);
+			final var name = mixedName(input, "identity-object-", 5_500_000L, size, ratio);
+			assertBlockMix(input, item(input, name, 5_500_000L, size, 0), ratio);
+			final byte[] expected = readAll(item(input, name, 5_500_000L, size, 0), size);
 			for (final int piece : PIECES) {
-				assertArrayEquals(expected, readAll(item(input, "identity-object", 5_500_000L, size, 0), piece),
+				assertArrayEquals(expected, readAll(item(input, name, 5_500_000L, size, 0), piece),
 								"read, ratio=" + ratio + ", piece=" + piece);
 			}
 			for (final int cap : new int[]{1, 15, 4097
 			}) {
-				assertArrayEquals(expected, writeToSocketCapped(item(input, "identity-object", 5_500_000L, size, 0), cap),
+				assertArrayEquals(expected, writeToSocketCapped(item(input, name, 5_500_000L, size, 0), cap),
 								"socket, ratio=" + ratio + ", cap=" + cap);
-				assertArrayEquals(expected, writeToAsyncCapped(item(input, "identity-object", 5_500_000L, size, 0), cap),
+				assertArrayEquals(expected, writeToAsyncCapped(item(input, name, 5_500_000L, size, 0), cap),
 								"async, ratio=" + ratio + ", cap=" + cap);
 			}
-			assertArrayEquals(expected, writeToFile(item(input, "identity-object", 5_500_000L, size, 0)), "file, ratio=" + ratio);
+			assertArrayEquals(expected, writeToFile(item(input, name, 5_500_000L, size, 0)), "file, ratio=" + ratio);
 		}
 	}
 
@@ -235,13 +282,62 @@ class DataItemImplTargetRatioTest {
 
 	@Test
 	void aLittleEndianBufferHoldsTheSameBytes() throws Exception {
-		final int size = 9_000;
+		final int size = IDENTITY_SIZE;
 		final var input = input(3.0, 0.0);
-		final byte[] expected = readAll(item(input, "order-object", 0L, size, 0), size);
-		final var item = item(input, "order-object", 0L, size, 0);
+		assertBlockMix(input, item(input, "identity-object", 5_500_000L, size, 0), 3.0);
+		final byte[] expected = readAll(item(input, "identity-object", 5_500_000L, size, 0), size);
+		final var item = item(input, "identity-object", 5_500_000L, size, 0);
 		final ByteBuffer dst = ByteBuffer.allocate(size).order(ByteOrder.LITTLE_ENDIAN);
 		item.read(dst);
 		assertArrayEquals(expected, dst.array(), "little-endian buffer");
+	}
+
+	@Test
+	void aNearMaxOffsetAndARingWrappingSliceHoldTheSameBytesOnEveryPath() throws Exception {
+		final int size = IDENTITY_SIZE;
+		// Ends 1 MiB short of Long.MAX_VALUE, and wraps the 1 MiB ring 100 KB into the object.
+		final long offset = ((Long.MAX_VALUE >>> 20) << 20) - 100_000L;
+		for (final double ratio : new double[]{0.0, 3.0
+		}) {
+			final var input = input(ratio, 0.0);
+			final byte[] whole = readAll(item(input, "far-object", offset, size, 0), 65_536);
+			if (ratio > 0) {
+				assertBlockMix(input, item(input, "far-object", offset, size, 0), ratio);
+			}
+			assertArrayEquals(whole, writeToSocketCapped(item(input, "far-object", offset, size, 0), 4097),
+							"socket, ratio=" + ratio);
+			assertArrayEquals(whole, writeToAsyncCapped(item(input, "far-object", offset, size, 0), 15),
+							"async, ratio=" + ratio);
+			assertArrayEquals(whole, writeToFile(item(input, "far-object", offset, size, 0)), "file, ratio=" + ratio);
+			final var slice = item(input, "far-object", offset, size, 0).slice(50_000L, 200_000L);
+			assertArrayEquals(java.util.Arrays.copyOfRange(whole, 50_000, 250_000), readAll(slice, 4097),
+							"slice across the ring wrap, ratio=" + ratio);
+		}
+	}
+
+	@Test
+	void aLayerOf200000BytesHoldsTheSameBytesOnEveryPath() throws Exception {
+		final int size = IDENTITY_SIZE;
+		final var input = DataInput.instance(null, SEED, new SizeInBytes(200_000), 16, true, 0.0, true, 3.0, UNIT, SALT);
+		assertBlockMix(input, item(input, "small-layer-object", 0L, size, 0), 3.0);
+		final byte[] expected = readAll(item(input, "small-layer-object", 0L, size, 0), 65_536);
+		assertArrayEquals(expected, writeToSocketCapped(item(input, "small-layer-object", 0L, size, 0), 4097), "socket");
+		assertArrayEquals(expected, writeToAsyncCapped(item(input, "small-layer-object", 0L, size, 0), 15), "async");
+		assertArrayEquals(expected, writeToFile(item(input, "small-layer-object", 0L, size, 0)), "file");
+	}
+
+	@Test
+	void theBytesOfANonDedupableItemDoNotDependOnTheSalt() throws Exception {
+		final int size = IDENTITY_SIZE;
+		for (final boolean dedupable : new boolean[]{false, true
+		}) {
+			final var a = DataInput.instance(null, SEED, new SizeInBytes(LAYER), 16, true, 0.0, dedupable, 0.0, UNIT, SALT);
+			final var b = DataInput.instance(null, SEED, new SizeInBytes(LAYER), 16, true, 0.0, dedupable, 0.0, UNIT, SALT_B);
+			assertArrayEquals(
+							readAll(item(a, "salt-free-object", 0L, size, 0), 65_536),
+							readAll(item(b, "salt-free-object", 0L, size, 0), 65_536),
+							"dedupable=" + dedupable);
+		}
 	}
 
 	@Test
@@ -282,9 +378,15 @@ class DataItemImplTargetRatioTest {
 					final var unique = uniqueBlocks(input, "a-object-" + i, (long) i << 24, size, SALT);
 					final long blocks = unique.size();
 					final long count = unique.stream().filter(u -> u).count();
-					final long floor = (long) Math.floor(blocks / ratio);
-					assertTrue(count == floor || count == floor + 1,
-									"ratio=" + ratio + ", size=" + size + ", unique=" + count + ", blocks=" + blocks);
+					final double exact = blocks / ratio;
+					if (exact == Math.rint(exact)) {
+						assertEquals((long) exact, count,
+										"ratio=" + ratio + ", size=" + size + ", blocks=" + blocks);
+					} else {
+						final long floor = (long) Math.floor(exact);
+						assertTrue(count == floor || count == floor + 1,
+										"ratio=" + ratio + ", size=" + size + ", unique=" + count + ", blocks=" + blocks);
+					}
 				}
 			}
 		}

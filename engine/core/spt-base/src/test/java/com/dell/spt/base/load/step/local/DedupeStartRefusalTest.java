@@ -80,6 +80,34 @@ class DedupeStartRefusalTest {
 	}
 
 	@Test
+	void aUnitOfSixKibIsRefusedAsNotAPowerOfTwo() {
+		final var config = config();
+		config.val("item-data-dedupe-ratio", 2.0);
+		config.val("item-data-dedupe-unit", "6KiB");
+		assertRefused(
+						refusedRun(config, List.of()),
+						"item.data.dedupe.unit must be a power of two from 4KiB to item.data.input.layer.size (4194304 bytes), got: 6144");
+	}
+
+	@Test
+	void aRangeUnitIsRefusedAsNotOneSize() {
+		final var config = config();
+		config.val("item-data-dedupe-ratio", 2.0);
+		config.val("item-data-dedupe-unit", "4KiB-8KiB");
+		assertRefused(refusedRun(config, List.of()), "item.data.dedupe.unit must be one size, not a range");
+	}
+
+	@Test
+	void aRangeLayerSizeIsRefusedWhenTheRatioIsSet() {
+		final var config = config();
+		config.val("item-data-dedupe-ratio", 2.0);
+		config.val("item-data-input-layer-size", "4MiB-8MiB");
+		assertRefused(
+						refusedRun(config, List.of()),
+						"item.data.input.layer.size must be one size when item.data.dedupe.ratio is set");
+	}
+
+	@Test
 	void aRatioWithAnInputFileIsRefused() {
 		final var config = config();
 		config.val("item-data-dedupe-ratio", 2.0);

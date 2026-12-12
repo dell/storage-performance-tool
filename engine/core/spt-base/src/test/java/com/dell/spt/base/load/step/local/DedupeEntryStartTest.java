@@ -155,6 +155,39 @@ class DedupeEntryStartTest {
 	}
 
 	@Test
+	void aTwoContextStartGivesEveryConfigRecordOneStepSaltAndTheNextStepOfTheRunTheNextSequenceNumber() throws Exception {
+		final var stepId = "dedupe-pipeline-" + UUID.randomUUID();
+		final long runId = System.nanoTime();
+		final var base = config(stepId, 3.0, runId);
+		base.val("item-data-dedupe-salt", "0x1111");
+		final var ctxA = config(stepId, 3.0, runId);
+		ctxA.val("item-data-dedupe-salt", "0x2222");
+		final var ctxOff = config(stepId, 0.0, runId);
+		ctxOff.val("item-data-dedupe-salt", "0x3333");
+		final var client = new LinearLoadStepClient(base, extensions(), List.of(ctxA, ctxOff), mock(MetricsManager.class));
+		try {
+			client.start();
+		} finally {
+			client.close();
+		}
+		awaitSalt(configYaml(stepId));
+		final var expected = DataDedupeConfig.formatSalt(DataDedupeConfig.stepSalt(0x1111L, stepId, 0));
+		final var recorded = documents(configYaml(stepId));
+		assertFalse(recorded.isEmpty());
+		for (final var document : recorded) {
+			assertEquals(expected, dedupeSaltOf(document), "config.yaml document");
+		}
+		final var nextId = "dedupe-pipeline-next-" + UUID.randomUUID();
+		final var next = config(nextId, 3.0, runId);
+		next.val("item-data-dedupe-salt", "0x0123456789abcdef");
+		startAndClose(next);
+		awaitSalt(configYaml(nextId));
+		assertEquals(
+						DataDedupeConfig.formatSalt(DataDedupeConfig.stepSalt(RUN_SALT, nextId, 1)),
+						dedupeSaltOf(documents(configYaml(nextId)).get(0)));
+	}
+
+	@Test
 	void aRefusedRunReportsTheRefusalAsItsStartFailure() throws Exception {
 		final var stepId = "dedupe-run-refused-" + UUID.randomUUID();
 		final var config = config(stepId, 0.5, System.nanoTime());

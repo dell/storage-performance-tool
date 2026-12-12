@@ -1,5 +1,6 @@
 package com.dell.spt.base.item;
 
+import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 
 import com.dell.spt.base.data.DataInput;
@@ -52,6 +53,54 @@ class DataItemImplByteFixtureTest {
 			}
 			assertEquals(row[3], toHex(md.digest()), "dedupable=" + dedupable + " offset=" + offset + " size=" + size);
 		}
+	}
+
+	@Test
+	void ringRowsHoldTheRecordedDigestOnEveryChannelPath() throws Exception {
+		for (final var row : EXPECTED) {
+			if (!Boolean.parseBoolean(row[0])) {
+				continue;
+			}
+			final long offset = Long.parseLong(row[1]);
+			final long size = Long.parseLong(row[2]);
+			final var input = DataInput.instance(null, "7a42d9c483244167", new SizeInBytes(1 << 20), 16, true, 0.0, true);
+			assertEquals(row[3], sha256Hex(DataItemImplTargetRatioTest.writeToSocketCapped(
+							item(input, offset, size), 4097)), "socket offset=" + offset);
+			assertEquals(row[3], sha256Hex(DataItemImplTargetRatioTest.writeToAsyncCapped(
+							item(input, offset, size), 15)), "async offset=" + offset);
+			assertEquals(row[3], sha256Hex(DataItemImplTargetRatioTest.writeToFile(item(input, offset, size))),
+							"file offset=" + offset);
+		}
+	}
+
+	@Test
+	void anUnalignedRingSliceHoldsTheRecordedWholeObjectsBytes() throws Exception {
+		final var input = DataInput.instance(null, "7a42d9c483244167", new SizeInBytes(1 << 20), 16, true, 0.0, true);
+		final byte[] whole = DataItemImplTargetRatioTest.readAll(item(input, 0L, 1 << 20), 65_536);
+		assertEquals("05214b259a0a48356f41b82aaaf98eaad3626cde6b50ea20cea278c0fbeea678", sha256Hex(whole));
+		for (final long from : new long[]{4103L, 1L
+		}) {
+			final int len = 300_000;
+			final byte[] expected = java.util.Arrays.copyOfRange(whole, (int) from, (int) from + len);
+			final var slice = item(input, 0L, 1 << 20).slice(from, len);
+			assertArrayEquals(expected, DataItemImplTargetRatioTest.readAll(slice, 4097), "read, from=" + from);
+			assertArrayEquals(expected, DataItemImplTargetRatioTest.writeToSocketCapped(
+							item(input, 0L, 1 << 20).slice(from, len), 15), "socket, from=" + from);
+			assertArrayEquals(expected, DataItemImplTargetRatioTest.writeToAsyncCapped(
+							item(input, 0L, 1 << 20).slice(from, len), 4097), "async, from=" + from);
+			assertArrayEquals(expected, DataItemImplTargetRatioTest.writeToFile(
+							item(input, 0L, 1 << 20).slice(from, len)), "file, from=" + from);
+		}
+	}
+
+	private static DataItemImpl item(final DataInput input, final long offset, final long size) {
+		final var item = new DataItemImpl("fixture-object", offset, size);
+		item.dataInput(input);
+		return item;
+	}
+
+	private static String sha256Hex(final byte[] bytes) throws Exception {
+		return toHex(MessageDigest.getInstance("SHA-256").digest(bytes));
 	}
 
 	private static String toHex(final byte[] bytes) {

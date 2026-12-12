@@ -3,11 +3,13 @@ package com.dell.spt.base.load.step.client;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.mockito.Mockito.mock;
 
 import com.dell.spt.base.config.TestConfigBuilder;
 import com.dell.spt.base.data.DataDedupeConfig;
 import com.dell.spt.base.data.RunDedupeSalts;
 import com.dell.spt.base.logging.Loggers;
+import com.dell.spt.base.metrics.MetricsManager;
 import com.github.akurilov.confuse.Config;
 import java.util.List;
 import java.util.UUID;
@@ -132,6 +134,28 @@ class DedupeStepSaltsTest {
 		final var active = config(stepId, 9L, 2.0, 0.0);
 		final var withCtx = LoadStepClientBase.stepDedupeSalt(salts, active, List.of(offCtx), stepId);
 		assertEquals(DataDedupeConfig.stepSalt(0x3333L, stepId, 0), withCtx.getAsLong());
+	}
+
+	@Test
+	void everySliceOfAClientStepWithTwoNodesCarriesTheSameStepSalt() throws Exception {
+		final var base = config(stepId, 7L, 3.0, 0.0);
+		final var step = LoadStepClientBase.stepDedupeSalt(new RunDedupeSalts(), base, List.of(), stepId);
+		final var nodes = List.of("node-a.test:1099", "node-b.test:1099");
+		final var sliceCount = 1 + nodes.size();
+		final List<Config> slices;
+		final var client = new TestLoadStepClient(base, List.of(), null, mock(MetricsManager.class));
+		try {
+			slices = client.sliceConfig(base, sliceCount, nodes, false, true);
+		} finally {
+			client.close();
+		}
+		LoadStepClientBase.writeDedupeSalt(step.getAsLong(), slices);
+		final var expected = DataDedupeConfig.formatSalt(step.getAsLong());
+		assertEquals(sliceCount, slices.size());
+		for (final var slice : slices) {
+			assertEquals(expected, slice.stringVal(SALT_KEY));
+			assertEquals(3.0, slice.doubleVal("item-data-dedupe-ratio"));
+		}
 	}
 
 	@Test
