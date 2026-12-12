@@ -1,17 +1,24 @@
 package com.dell.spt.storage.driver.coop.netty.http.s3;
 
+import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.api.Assumptions.assumeTrue;
 
 import com.dell.spt.storage.driver.coop.netty.http.s3.NicSetLoopback.Request;
+import com.dell.spt.base.data.DataDedupeConfig;
+import com.dell.spt.base.data.DataInput;
 import com.dell.spt.base.integrity.IntegrityCsvArtifacts;
+import com.dell.spt.base.item.DataItemImpl;
 import com.dell.spt.base.load.lifecycle.OperationLifecycleArtifact;
 import com.dell.spt.base.load.step.file.FileManager;
 import com.dell.spt.base.logging.Loggers;
+import com.github.akurilov.commons.system.SizeInBytes;
 import io.netty.channel.epoll.Epoll;
 import java.io.IOException;
 import java.io.UncheckedIOException;
+import java.nio.ByteBuffer;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.List;
@@ -76,6 +83,7 @@ final class S3MultipartStepCountsTest {
 	/** The last recycled or read step's own elapsed time, from its last metrics snapshot, by operation type and concurrency limit. */
 	private final Map<String, Long> stepElapsedMillis = new ConcurrentHashMap<>();
 	private String stepId;
+	private long runId;
 
 	@TempDir
 	Path tempDir;
@@ -1039,11 +1047,61 @@ final class S3MultipartStepCountsTest {
 						""".formatted(System.nanoTime(), items, TIME_LIMIT, count, recycle, retry, LONG_WAIT_LIMIT_SECONDS, items));
 	}
 
+	@Test
+	void aShapedMultipartObjectWithAlignedPartsIsStoredAsItsRead() throws Exception {
+		assertShapedMultipartObjectIsStoredAsItsRead("10MiB", "5MiB", 10L * 1024 * 1024);
+	}
+
+	@Test
+	void aShapedMultipartObjectWithUnalignedPartsIsStoredAsItsRead() throws Exception {
+		assertShapedMultipartObjectIsStoredAsItsRead("11000000", "5500000", 11_000_000L);
+	}
+
+	private void assertShapedMultipartObjectIsStoredAsItsRead(final String size, final String threshold, final long bytes)
+					throws Exception {
+		final var items = tempDir.resolve("items-" + System.nanoTime() + ".csv").toString();
+		timed(null, """
+						Load.config({
+							"load": {
+								"step": {"limit": {"time": "%s"}},
+								"op": {"limit": {"count": 1}, "retry": false, "retryLimit": 1, "wait": {"limit": %d}}
+							},
+							"storage": {"driver": {"limit": {"concurrency": 1}}},
+							"item": {"data": {
+								"size": "%s", "ranges": {"threshold": "%s"}, "dedupable": true,
+								"dedupe": {"ratio": 3.0, "unit": "128KiB", "salt": "0x2b7e1516"},
+								"input": {"seed": "7a42d9c483244167", "compressibility": 50.0, "layer": {"size": "1MB", "cache": 1, "heap": false}}
+							}, "output": {"file": "%s"}}
+						}).run();
+						""".formatted(TIME_LIMIT, LONG_WAIT_LIMIT_SECONDS, size, threshold, items));
+		final var rows = Files.readAllLines(Path.of(items)).stream().filter(row -> !row.isBlank()).toList();
+		assertEquals(1, rows.size(), rows::toString);
+		final var written = new DataItemImpl(rows.get(0));
+		final var complete = stub.objectRequests().stream()
+						.filter(request -> S3NicSetWorkloadTest.phase(request).equals("POST complete"))
+						.toList();
+		assertEquals(1, complete.size(), () -> "one completed upload: " + stub.objectRequests());
+		final var path = complete.get(0).path();
+		assertEquals(path, written.name(), () -> "items row " + rows.get(0));
+		final var stored = stub.object(path);
+		assertNotNull(stored, path);
+		final var root = new DataItemImpl(path.substring(path.lastIndexOf('/') + 1), written.offset(), bytes);
+		root.dataInput(DataInput.instance(
+						null, "7a42d9c483244167", new SizeInBytes("1MB"), 1, false, 50.0, true, 3.0, 128 * 1024,
+						DataDedupeConfig.stepSalt(0x2b7e1516L, stepId, 0)));
+		final var expected = ByteBuffer.allocate((int) bytes);
+		while (expected.hasRemaining()) {
+			root.read(expected);
+		}
+		assertArrayEquals(expected.array(), stored, () -> "item row " + rows.get(0) + " stored " + stored.length + " bytes");
+	}
+
 	private Map<String, List<Long>> timed(final NicSetLoopback.Factory factory, final String scenario) throws Exception {
 		final var started = System.nanoTime();
 		stepId = "multipart-counts-" + System.nanoTime();
+		runId = System.nanoTime() & Long.MAX_VALUE;
 		final var outcomes = factory == null
-						? S3NicSetWorkloadTest.runScenarioTimed(stub.listeners(1), stepId, scenario, stepElapsedMillis)
+						? S3NicSetWorkloadTest.runScenarioTimed(stub.listeners(1), stepId, scenario, stepElapsedMillis, runId)
 						: S3NicSetWorkloadTest.runScenario(stub.listeners(1), factory, stepId, scenario);
 		stepMillis = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - started);
 		return outcomes;
