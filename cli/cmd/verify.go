@@ -183,6 +183,15 @@ func runVerify(cmd *cobra.Command, _ []string) error {
 	if err != nil {
 		return argumentError(err)
 	}
+	attached, _ := cmd.Flags().GetBool(flagAttachExistingWorkers)
+	poolInput := verifyPoolInput{
+		hosts: hosts, interfaces: interfaces, hostInterfaces: hostInterfaces, endpoints: endpoints,
+		slice: sliceEndpoints, threads: threads, attached: attached,
+	}
+	if _, _, err := verifyPoolParams(cmd, poolInput); err != nil {
+		return argumentError(err)
+	}
+
 	workloadType, _ := cmd.Flags().GetString("workload")
 	writeIgnoredVerifyFlagWarnings(cmd.ErrOrStderr(), cmd, workloadType)
 
@@ -219,15 +228,6 @@ func runVerify(cmd *cobra.Command, _ []string) error {
 		Endpoints:      endpoints,
 		SliceEndpoints: sliceEndpoints,
 		Threads:        threads,
-	}
-
-	attached, _ := cmd.Flags().GetBool(flagAttachExistingWorkers)
-	poolInput := verifyPoolInput{
-		hosts: hosts, interfaces: interfaces, hostInterfaces: hostInterfaces, endpoints: endpoints,
-		slice: sliceEndpoints, threads: threads, attached: attached,
-	}
-	if _, _, err := verifyPoolParams(cmd, poolInput); err != nil {
-		return argumentError(err)
 	}
 
 	report := verifyHostsFunc(hosts, config)

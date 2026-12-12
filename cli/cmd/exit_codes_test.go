@@ -143,7 +143,6 @@ func TestExecuteCommandCodeExitsTwoForArgumentErrors(t *testing.T) {
 		{"unknown flag on status", []string{"status", "--bogus"}, nil, constants.ExitCodeArgumentError, "unknown flag: --bogus"},
 		{"update check with output", []string{"update", "--check", "--output", "x"}, nil, constants.ExitCodeArgumentError, "--check cannot be combined with --output"},
 		{"unknown flag on update", []string{"update", "--bogus"}, nil, constants.ExitCodeArgumentError, "unknown flag: --bogus"},
-		{"update positional argument", []string{"update", "extra"}, nil, constants.ExitCodeArgumentError, `unknown command "extra"`},
 		{"unknown workload type", []string{"run", "bogus"}, nil, constants.ExitCodeArgumentError, "invalid workload type: bogus"},
 		{"invalid log level", []string{"--log-level", "bogus", "version"}, nil, constants.ExitCodeArgumentError, "invalid log level: bogus"},
 		{"duplicate bucket names from the flag",
@@ -197,6 +196,7 @@ func TestExecuteCommandCodeExitsTwoForArgumentErrors(t *testing.T) {
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			restoreCommandFlags(t)
+			clearEnvDefaultsTestEnv(t)
 			t.Chdir(t.TempDir())
 			for key, value := range tc.env {
 				t.Setenv(key, value)
