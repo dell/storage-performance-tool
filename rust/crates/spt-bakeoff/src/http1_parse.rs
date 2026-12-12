@@ -93,3 +93,39 @@ pub fn scan_chunked_progress(buf: &[u8]) -> io::Result<(usize, bool)> {
 fn find_crlf(slice: &[u8]) -> Option<usize> {
     slice.windows(2).position(|w| w == b"\r\n")
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_content_length_and_connection_close() {
+        let raw = b"HTTP/1.1 200 OK\r\nContent-Length: 4096\r\nConnection: close\r\n\r\nbody";
+        let h = parse_response_head(raw).unwrap().unwrap();
+        assert_eq!(h.status, 200);
+        assert_eq!(h.content_length, Some(4096));
+        assert!(!h.chunked);
+        assert!(h.connection_close);
+        assert_eq!(&raw[h.head_len..], b"body");
+    }
+
+    #[test]
+    fn returns_none_for_partial_headers() {
+        assert!(
+            parse_response_head(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n")
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn scans_chunked_encoding_progress() {
+        let body = b"4\r\nWiki\r\n5\r\npedia\r\n0\r\n\r\n";
+        let (consumed, done) = scan_chunked_progress(&body[..10]).unwrap();
+        assert_eq!(consumed, 9);
+        assert!(!done);
+        let (consumed_all, done_all) = scan_chunked_progress(body).unwrap();
+        assert_eq!(consumed_all, body.len());
+        assert!(done_all);
+    }
+}

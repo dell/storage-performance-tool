@@ -3,13 +3,15 @@
 use std::fs::File;
 use std::io::{BufRead, BufReader};
 use std::path::Path;
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-/// Fixed-interval rate pacer matching SPT `PacedRateThrottle` (no initial burst credit).
+/// Fixed-interval rate pacer matching SPT `PacedRateThrottle` (no initial burst credit;
+/// epoch starts lazily on first slot acquisition to match Java).
 pub struct PacedRateThrottle {
     interval_ns: u64,
-    start: Instant,
+    start: OnceLock<Instant>,
     next_slot: AtomicU64,
 }
 
@@ -21,7 +23,7 @@ impl PacedRateThrottle {
         let interval_ns = (1_000_000_000.0 / ops_per_sec).round().max(1.0) as u64;
         Some(Self {
             interval_ns,
-            start: Instant::now(),
+            start: OnceLock::new(),
             next_slot: AtomicU64::new(0),
         })
     }
@@ -29,9 +31,10 @@ impl PacedRateThrottle {
     /// Reserves the next paced slot and returns how long the caller should sleep before dispatching.
     #[inline]
     pub fn reserve_delay(&self) -> Option<Duration> {
+        let start = *self.start.get_or_init(Instant::now);
         let slot = self.next_slot.fetch_add(1, Ordering::Relaxed);
         let target_ns = slot.saturating_mul(self.interval_ns);
-        let elapsed_ns = self.start.elapsed().as_nanos() as u64;
+        let elapsed_ns = start.elapsed().as_nanos() as u64;
         if target_ns > elapsed_ns {
             Some(Duration::from_nanos(target_ns - elapsed_ns))
         } else {
@@ -155,5 +158,38 @@ fn format_radix36(mut n: u64, out: &mut String) {
     }
     for &b in tmp[..len].iter().rev() {
         out.push(b as char);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn throttle_starts_lazily_and_paces_subsequent_slots() {
+        assert!(PacedRateThrottle::new(0.0).is_none());
+        assert!(PacedRateThrottle::new(-5.0).is_none());
+        let p = PacedRateThrottle::new(100.0).unwrap();
+        assert!(p.reserve_delay().is_none()); // slot 0 at t=0
+        let d1 = p.reserve_delay().expect("slot 1 must sleep ~10ms");
+        assert!(d1 >= Duration::from_millis(5) && d1 <= Duration::from_millis(12));
+    }
+
+    #[test]
+    fn unique_write_and_synthetic_hot_set_format_uris() {
+        let ks = KeySource::unique_write("bkt", "case-1");
+        let mut s = String::new();
+        ks.next_uri(&mut s);
+        assert_eq!(s, "/bkt/case-1/1");
+        ks.next_uri(&mut s);
+        assert_eq!(s, "/bkt/case-1/2");
+
+        let hs = KeySource::synthetic_hot_set("bkt", 2);
+        hs.next_uri(&mut s);
+        assert_eq!(s, "/bkt/object-0000");
+        hs.next_uri(&mut s);
+        assert_eq!(s, "/bkt/object-0001");
+        hs.next_uri(&mut s);
+        assert_eq!(s, "/bkt/object-0000");
     }
 }

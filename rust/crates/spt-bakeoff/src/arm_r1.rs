@@ -4,7 +4,7 @@
 use crate::http1_parse::{parse_response_head, scan_chunked_progress};
 use crate::pacing::{KeySource, PacedRateThrottle};
 use crate::sigv4::{SigV4Credentials, SigV4Signer};
-use crate::sockopts::{allowed_cpus, connect_configured_tcp, pin_current_thread};
+use crate::sockopts::{allowed_cpus, connect_configured_tcp_async, pin_current_thread};
 use crate::tls::{BakeoffStream, TlsClientState};
 use aws_lc_rs::digest;
 use spt_core::{AccountedState, OpType};
@@ -19,7 +19,6 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::TcpStream;
 
 const IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
@@ -122,8 +121,9 @@ async fn run_shard(
 }
 
 async fn open_connection(cfg: &R1Config) -> io::Result<BakeoffStream> {
-    let std_tcp = connect_configured_tcp(cfg.addr, cfg.op_type, cfg.object_size, CONNECT_TIMEOUT)?;
-    let tokio_tcp = TcpStream::from_std(std_tcp)?;
+    let tokio_tcp =
+        connect_configured_tcp_async(cfg.addr, cfg.op_type, cfg.object_size, CONNECT_TIMEOUT)
+            .await?;
     cfg.tls.wrap(tokio_tcp).await
 }
 
@@ -156,7 +156,9 @@ async fn connection_loop(
         };
         let _ = slab.borrow_mut().mark_driver_queued(handle);
 
-        // Ensure connected
+        let op_start = Instant::now();
+
+        // Ensure connected (non-blocking async connect + TLS handshake timed inside op_start)
         let stream = match conn.as_mut() {
             Some(s) => s,
             None => match open_connection(&cfg).await {
@@ -167,6 +169,7 @@ async fn connection_loop(
                 Err(_) => {
                     let _ = slab.borrow_mut().complete(handle, AccountedState::Failed);
                     metrics.record_failure();
+                    tokio::time::sleep(Duration::from_millis(10)).await;
                     continue;
                 }
             },
@@ -195,7 +198,6 @@ async fn connection_loop(
 
         let _ = slab.borrow_mut().mark_dispatched(handle);
         metrics.inc_in_flight();
-        let op_start = Instant::now();
 
         let res = execute_one_http1(
             stream,
@@ -293,6 +295,11 @@ async fn execute_one_http1(
             body_sent += n;
         }
     }
+
+    // Flush buffered TLS ciphertext (C2: tokio-rustls poll_write may buffer tail records until flush).
+    tokio::time::timeout(IDLE_TIMEOUT, stream.flush())
+        .await
+        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "flush timeout"))??;
 
     let req_done = Instant::now();
 

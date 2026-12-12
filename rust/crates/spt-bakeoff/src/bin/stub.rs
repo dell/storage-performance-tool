@@ -393,6 +393,7 @@ async fn serve_http1<S: AsyncRead + AsyncWrite + Unpin>(
                 stream.write_all(get_body).await?;
             }
         }
+        stream.flush().await?;
 
         if close_after {
             let _ = stream.shutdown().await;

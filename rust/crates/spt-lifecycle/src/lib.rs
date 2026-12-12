@@ -42,8 +42,15 @@ impl CustodyTotals {
         self.in_custody += other.in_custody;
     }
 
-    /// Verifies ADR 0004 lossless terminal accounting invariants.
+    /// Verifies ADR 0004 lossless terminal accounting with zero unresolved operations.
     pub fn is_terminally_reconciled(&self) -> bool {
+        self.in_custody == 0
+            && self.unresolved == 0
+            && self.selected == self.accepted + self.failed + self.unattempted
+    }
+
+    /// Verifies lossless accounting equation even when post-drain-bound unresolved ops exist.
+    pub fn is_losslessly_accounted(&self) -> bool {
         self.in_custody == 0
             && self.selected == self.accepted + self.failed + self.unattempted + self.unresolved
     }
@@ -215,7 +222,8 @@ mod tests {
         assert!(!slab.complete(h1, AccountedState::Accepted));
 
         let totals = slab.finalize_stop();
-        assert!(totals.is_terminally_reconciled());
+        assert!(totals.is_losslessly_accounted());
+        assert!(!totals.is_terminally_reconciled()); // h4 was unresolved
         assert_eq!(totals.selected, 4);
         assert_eq!(totals.accepted, 1);
         assert_eq!(totals.failed, 1);

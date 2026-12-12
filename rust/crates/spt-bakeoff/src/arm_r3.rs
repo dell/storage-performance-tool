@@ -1,9 +1,16 @@
 //! Arm R3 (Standard multi-threaded Tokio work-stealing + low-level `hyper::client::conn::http1`).
+//!
+//! Parity improvements (M4 / M10):
+//! - Zero-copy PUT body via `Bytes::from_owner` backed directly by the shared 4 MiB `SeedRingBuffer`
+//! - Streaming GET response body frame counting (zero full-body concatenation)
+//! - Non-blocking async TCP connect (`connect_configured_tcp_async`)
+//! - Clean `Connection: close` handling so server-initiated closes never fail the next op
 
 use crate::pacing::{KeySource, PacedRateThrottle};
 use crate::sigv4::{DEFAULT_USER_AGENT, SigV4Credentials, SigV4Signer};
-use crate::sockopts::connect_configured_tcp;
+use crate::sockopts::connect_configured_tcp_async;
 use bytes::Bytes;
+use http::header::CONNECTION;
 use http::{Method, Request};
 use http_body_util::{BodyExt, Full};
 use hyper::client::conn::http1::{self, SendRequest};
@@ -17,10 +24,45 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
-use tokio::net::TcpStream;
 
 const IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Zero-copy `Bytes` owner pointing directly into the immutable 4 MiB `SeedRingBuffer`.
+struct RingSliceOwner {
+    ring: Arc<SeedRingBuffer>,
+    offset: usize,
+    len: usize,
+}
+
+impl AsRef<[u8]> for RingSliceOwner {
+    fn as_ref(&self) -> &[u8] {
+        self.ring.slice_at(self.offset, self.len)
+    }
+}
+
+fn zero_copy_put_bytes(ring: &Arc<SeedRingBuffer>, ring_offset: usize, put_len: usize) -> Bytes {
+    if put_len == 0 {
+        return Bytes::new();
+    }
+    let slice = ring.slice_at(ring_offset, put_len);
+    if slice.len() == put_len {
+        return Bytes::from_owner(RingSliceOwner {
+            ring: Arc::clone(ring),
+            offset: ring_offset,
+            len: put_len,
+        });
+    }
+    // Non-power-of-two size wrapping across the 4 MiB ring boundary: stitch two slices.
+    let mut v = Vec::with_capacity(put_len);
+    let mut copied = 0usize;
+    while copied < put_len {
+        let s = ring.slice_at(ring_offset + copied, put_len - copied);
+        v.extend_from_slice(s);
+        copied += s.len();
+    }
+    Bytes::from(v)
+}
 
 pub struct R3Config {
     pub addr: SocketAddr,
@@ -70,8 +112,9 @@ pub fn run_r3(cfg: Arc<R3Config>) -> io::Result<CustodyTotals> {
 }
 
 async fn open_hyper_conn(cfg: &R3Config) -> io::Result<SendRequest<Full<Bytes>>> {
-    let std_tcp = connect_configured_tcp(cfg.addr, cfg.op_type, cfg.object_size, CONNECT_TIMEOUT)?;
-    let tokio_tcp = TcpStream::from_std(std_tcp)?;
+    let tokio_tcp =
+        connect_configured_tcp_async(cfg.addr, cfg.op_type, cfg.object_size, CONNECT_TIMEOUT)
+            .await?;
     let io = TokioIo::new(tokio_tcp);
     let (sender, conn) = http1::handshake(io)
         .await
@@ -108,16 +151,19 @@ async fn hyper_conn_loop(
         };
         let _ = slab.mark_driver_queued(handle);
 
+        let op_start = Instant::now();
         let conn = match sender.as_mut() {
-            Some(s) => s,
-            None => match open_hyper_conn(&cfg).await {
+            Some(s) if !s.is_closed() => s,
+            _ => match open_hyper_conn(&cfg).await {
                 Ok(s) => {
                     sender = Some(s);
                     sender.as_mut().expect("just set")
                 }
                 Err(_) => {
+                    sender = None;
                     let _ = slab.complete(handle, AccountedState::Failed);
                     metrics.record_failure();
+                    tokio::time::sleep(Duration::from_millis(10)).await;
                     continue;
                 }
             },
@@ -137,19 +183,7 @@ async fn hyper_conn_loop(
         } else {
             Method::GET
         };
-
-        let body_bytes = if put_len > 0 {
-            let mut v = Vec::with_capacity(put_len);
-            let mut copied = 0usize;
-            while copied < put_len {
-                let s = cfg.ring.slice_at(ring_offset + copied, put_len - copied);
-                v.extend_from_slice(s);
-                copied += s.len();
-            }
-            Bytes::from(v)
-        } else {
-            Bytes::new()
-        };
+        let body_bytes = zero_copy_put_bytes(&cfg.ring, ring_offset, put_len);
 
         let req = match Request::builder()
             .method(method)
@@ -172,15 +206,26 @@ async fn hyper_conn_loop(
 
         let _ = slab.mark_dispatched(handle);
         metrics.inc_in_flight();
-        let op_start = Instant::now();
 
         let res = tokio::time::timeout(IDLE_TIMEOUT, async {
             conn.ready().await?;
             let resp = conn.send_request(req).await?;
             let first_byte = Instant::now();
             let status = resp.status().as_u16();
-            let collected = resp.into_body().collect().await?.to_bytes();
-            Ok::<_, hyper::Error>((status, collected.len(), first_byte))
+            let close_after = resp
+                .headers()
+                .get(CONNECTION)
+                .and_then(|v| v.to_str().ok())
+                .is_some_and(|s| s.to_ascii_lowercase().contains("close"));
+            let mut body = resp.into_body();
+            let mut resp_len = 0usize;
+            while let Some(frame_res) = body.frame().await {
+                let frame = frame_res?;
+                if let Some(data) = frame.data_ref() {
+                    resp_len += data.len();
+                }
+            }
+            Ok::<_, hyper::Error>((status, resp_len, first_byte, close_after))
         })
         .await;
 
@@ -188,12 +233,15 @@ async fn hyper_conn_loop(
         ring_offset = ring_offset.wrapping_add(put_len) % cfg.ring.len();
 
         match res {
-            Ok(Ok((status, resp_len, first_byte))) if (200..300).contains(&status) => {
+            Ok(Ok((status, resp_len, first_byte, close_after))) if (200..300).contains(&status) => {
                 let dur_us = op_start.elapsed().as_micros() as u64;
                 let ttfb_us = first_byte.saturating_duration_since(op_start).as_micros() as u64;
                 let xferred = if put_len > 0 { put_len } else { resp_len };
                 let _ = slab.complete(handle, AccountedState::Accepted);
                 metrics.record_success(xferred as u64, dur_us, ttfb_us, ttfb_us);
+                if close_after {
+                    sender = None;
+                }
             }
             _ => {
                 let _ = slab.complete(handle, AccountedState::Failed);

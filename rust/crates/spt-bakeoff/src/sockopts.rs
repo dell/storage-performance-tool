@@ -22,6 +22,7 @@ pub fn io_buffer_sizes(op_type: OpType, object_size: usize) -> (usize, usize) {
 
 /// Connects a TCP socket configured identically to `NettyStorageDriverBase` (`defaults-storage-net.yaml`):
 /// `TCP_NODELAY=true`, `SO_KEEPALIVE=true`, `SO_REUSEADDR=true`, `SO_LINGER=0`, and per-op buffer clamping.
+#[cfg(all(target_os = "linux", feature = "io_uring"))]
 pub fn connect_configured_tcp(
     addr: SocketAddr,
     op_type: OpType,
@@ -46,6 +47,47 @@ pub fn connect_configured_tcp(
     let std_stream: TcpStream = sock.into();
     std_stream.set_nonblocking(true)?;
     Ok(std_stream)
+}
+
+/// Non-blocking async TCP connect configured identically to `NettyStorageDriverBase`.
+/// Never blocks the Tokio reactor thread during handshake/reconnect storms.
+pub async fn connect_configured_tcp_async(
+    addr: SocketAddr,
+    op_type: OpType,
+    object_size: usize,
+    connect_timeout: Duration,
+) -> io::Result<tokio::net::TcpStream> {
+    let domain = match addr {
+        SocketAddr::V4(_) => Domain::IPV4,
+        SocketAddr::V6(_) => Domain::IPV6,
+    };
+    let sock = Socket::new(domain, Type::STREAM, Some(Protocol::TCP))?;
+    sock.set_nonblocking(true)?;
+    sock.set_nodelay(true)?;
+    sock.set_keepalive(true)?;
+    sock.set_reuse_address(true)?;
+    sock.set_linger(Some(Duration::ZERO))?;
+
+    let (snd_buf, rcv_buf) = io_buffer_sizes(op_type, object_size);
+    sock.set_send_buffer_size(snd_buf)?;
+    sock.set_recv_buffer_size(rcv_buf)?;
+
+    match sock.connect(&addr.into()) {
+        Ok(()) => {}
+        Err(e) if e.raw_os_error() == Some(libc::EINPROGRESS) => {}
+        Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
+        Err(e) => return Err(e),
+    }
+
+    let std_stream: TcpStream = sock.into();
+    let tokio_stream = tokio::net::TcpStream::from_std(std_stream)?;
+    tokio::time::timeout(connect_timeout, tokio_stream.writable())
+        .await
+        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "tcp connect timeout"))??;
+    if let Some(err) = tokio_stream.take_error()? {
+        return Err(err);
+    }
+    Ok(tokio_stream)
 }
 
 /// Returns the CPUs currently allowed for this process via `sched_getaffinity`.

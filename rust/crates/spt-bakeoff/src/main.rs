@@ -111,12 +111,12 @@ struct Args {
     prefix: String,
 
     /// S3 access key (or env S3_ACCESS_KEY).
-    #[arg(long, env = "S3_ACCESS_KEY", default_value = "test")]
-    access_key: String,
+    #[arg(long, env = "S3_ACCESS_KEY", hide_env_values = true)]
+    access_key: Option<String>,
 
     /// S3 secret key (or env S3_SECRET_KEY).
-    #[arg(long, env = "S3_SECRET_KEY", default_value = "test")]
-    secret_key: String,
+    #[arg(long, env = "S3_SECRET_KEY", hide_env_values = true)]
+    secret_key: Option<String>,
 
     /// S3 region.
     #[arg(long, default_value = "us-east-1")]
@@ -247,6 +247,19 @@ fn main() {
 }
 
 fn run(args: Args, build_info: EngineBuildInfo) -> Result<(), String> {
+    let access_key = args
+        .access_key
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "missing S3 credentials: set S3_ACCESS_KEY or --access-key".to_string())?
+        .to_string();
+    let secret_key = args
+        .secret_key
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "missing S3 credentials: set S3_SECRET_KEY or --secret-key".to_string())?
+        .to_string();
+
     let (addr, sni, host_header, is_https) = parse_endpoint(&args.endpoint)?;
     if is_https && args.tls == TlsArm::None {
         return Err("https endpoint requires --tls t1|t2|t3".to_string());
@@ -302,8 +315,8 @@ fn run(args: Args, build_info: EngineBuildInfo) -> Result<(), String> {
     });
     let throttle = PacedRateThrottle::new(args.rate).map(Arc::new);
     let creds = SigV4Credentials {
-        access_key: args.access_key.clone(),
-        secret_key: args.secret_key.clone(),
+        access_key,
+        secret_key,
         region: args.region.clone(),
         host_header,
     };
@@ -330,6 +343,7 @@ fn run(args: Args, build_info: EngineBuildInfo) -> Result<(), String> {
 
     let nvcsw_capture = Arc::new(std::sync::Mutex::new((0u64, 0u64)));
     let nvcsw_ctrl = Arc::clone(&nvcsw_capture);
+    let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<Result<(), String>>(1);
 
     let ctrl_handle = std::thread::Builder::new()
         .name("spt-control-sweeper".into())
@@ -343,21 +357,27 @@ fn run(args: Args, build_info: EngineBuildInfo) -> Result<(), String> {
                 let api_shutdown = Arc::new(AtomicBool::new(false));
                 if api_port > 0 {
                     let app = control_router(Arc::clone(&reg_ctrl));
-                    if let Ok(listener) =
-                        tokio::net::TcpListener::bind((api_bind.as_str(), api_port)).await
-                    {
-                        let shut = Arc::clone(&api_shutdown);
-                        tokio::spawn(async move {
-                            let _ = axum::serve(listener, app)
-                                .with_graceful_shutdown(async move {
-                                    while !shut.load(Ordering::Relaxed) {
-                                        tokio::time::sleep(Duration::from_millis(25)).await;
-                                    }
-                                })
-                                .await;
-                        });
+                    match tokio::net::TcpListener::bind((api_bind.as_str(), api_port)).await {
+                        Ok(listener) => {
+                            let shut = Arc::clone(&api_shutdown);
+                            tokio::spawn(async move {
+                                let _ = axum::serve(listener, app)
+                                    .with_graceful_shutdown(async move {
+                                        while !shut.load(Ordering::Relaxed) {
+                                            tokio::time::sleep(Duration::from_millis(25)).await;
+                                        }
+                                    })
+                                    .await;
+                            });
+                        }
+                        Err(e) => {
+                            let msg = format!("failed to bind API {api_bind}:{api_port}: {e}");
+                            let _ = ready_tx.send(Err(msg.clone()));
+                            return Err(msg);
+                        }
                     }
                 }
+                let _ = ready_tx.send(Ok(()));
 
                 let mut csv = CsvMetricsWriter::create(&step_dir_ctrl)
                     .map_err(|e| format!("create metrics.csv: {e}"))?;
@@ -426,6 +446,10 @@ fn run(args: Args, build_info: EngineBuildInfo) -> Result<(), String> {
             })
         })
         .map_err(|e| format!("spawn control thread: {e}"))?;
+
+    ready_rx
+        .recv()
+        .map_err(|_| "control thread exited before readiness".to_string())??;
 
     // Execute selected hot-path arm
     let custody = match args.arm {

@@ -8,7 +8,9 @@
 
 use clap::ValueEnum;
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
-use rustls::crypto::CryptoProvider;
+use rustls::crypto::{
+    CryptoProvider, WebPkiSupportedAlgorithms, verify_tls12_signature, verify_tls13_signature,
+};
 use rustls::{ClientConfig, DigitallySignedStruct, NamedGroup, SignatureScheme};
 use rustls_pki_types::{CertificateDer, ServerName, UnixTime};
 use std::fs::OpenOptions;
@@ -47,9 +49,21 @@ impl PqcMode {
     }
 }
 
-/// No-verify certificate verifier matching Java `InsecureTrustManagerFactory.INSTANCE`.
+/// No-verify certificate chain verifier matching Java `InsecureTrustManagerFactory.INSTANCE`
+/// and OpenSSL `SSL_VERIFY_NONE`: skips CA chain trust ONLY while STILL verifying TLS 1.2/1.3
+/// `CertificateVerify` handshake signatures for full cryptographic work-equivalence (H5).
 #[derive(Debug)]
-struct InsecureVerifier;
+struct InsecureVerifier {
+    supported: WebPkiSupportedAlgorithms,
+}
+
+impl InsecureVerifier {
+    fn new(provider: &CryptoProvider) -> Self {
+        Self {
+            supported: provider.signature_verification_algorithms,
+        }
+    }
+}
 
 impl ServerCertVerifier for InsecureVerifier {
     fn verify_server_cert(
@@ -65,34 +79,24 @@ impl ServerCertVerifier for InsecureVerifier {
 
     fn verify_tls12_signature(
         &self,
-        _message: &[u8],
-        _cert: &CertificateDer<'_>,
-        _dss: &DigitallySignedStruct,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
     ) -> Result<HandshakeSignatureValid, rustls::Error> {
-        Ok(HandshakeSignatureValid::assertion())
+        verify_tls12_signature(message, cert, dss, &self.supported)
     }
 
     fn verify_tls13_signature(
         &self,
-        _message: &[u8],
-        _cert: &CertificateDer<'_>,
-        _dss: &DigitallySignedStruct,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
     ) -> Result<HandshakeSignatureValid, rustls::Error> {
-        Ok(HandshakeSignatureValid::assertion())
+        verify_tls13_signature(message, cert, dss, &self.supported)
     }
 
     fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
-        vec![
-            SignatureScheme::ECDSA_NISTP256_SHA256,
-            SignatureScheme::ECDSA_NISTP384_SHA384,
-            SignatureScheme::RSA_PSS_SHA256,
-            SignatureScheme::RSA_PSS_SHA384,
-            SignatureScheme::RSA_PSS_SHA512,
-            SignatureScheme::RSA_PKCS1_SHA256,
-            SignatureScheme::RSA_PKCS1_SHA384,
-            SignatureScheme::RSA_PKCS1_SHA512,
-            SignatureScheme::ED25519,
-        ]
+        self.supported.supported_schemes()
     }
 }
 
@@ -208,11 +212,12 @@ impl TlsClientState {
             }),
             TlsArm::T1 => {
                 let provider = build_t1_provider(pqc_mode)?;
+                let verifier = Arc::new(InsecureVerifier::new(&provider));
                 let mut cfg = ClientConfig::builder_with_provider(Arc::new(provider))
                     .with_protocol_versions(&[&rustls::version::TLS13])
                     .map_err(|e| format!("rustls TLS13 config failed: {e}"))?
                     .dangerous()
-                    .with_custom_certificate_verifier(Arc::new(InsecureVerifier))
+                    .with_custom_certificate_verifier(verifier)
                     .with_no_client_auth();
                 cfg.resumption = rustls::client::Resumption::disabled();
                 Ok(Self {
@@ -236,12 +241,18 @@ impl TlsClientState {
                                 .to_string(),
                         );
                     }
-                    let provider = rustls_rustcrypto::provider();
+                    let mut provider = rustls_rustcrypto::provider();
+                    if pqc_mode == PqcMode::Off {
+                        provider
+                            .kx_groups
+                            .retain(|g| g.name() == NamedGroup::X25519);
+                    }
+                    let verifier = Arc::new(InsecureVerifier::new(&provider));
                     let mut cfg = ClientConfig::builder_with_provider(Arc::new(provider))
                         .with_protocol_versions(&[&rustls::version::TLS13])
                         .map_err(|e| format!("rustls-rustcrypto TLS13 config failed: {e}"))?
                         .dangerous()
-                        .with_custom_certificate_verifier(Arc::new(InsecureVerifier))
+                        .with_custom_certificate_verifier(verifier)
                         .with_no_client_auth();
                     cfg.resumption = rustls::client::Resumption::disabled();
                     Ok(Self {
