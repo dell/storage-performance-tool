@@ -3884,6 +3884,11 @@ func formatScenarioParams(params scenario.Params) string {
 		lines = append(lines, fmt.Sprintf("Part Size: %s (multipart upload)", params.PartSize))
 	}
 
+	if params.ObjectDataDedupeRatio > 0 {
+		lines = append(lines, fmt.Sprintf("Dedupe Ratio: %g (unit %s, salt %s)",
+			params.ObjectDataDedupeRatio, params.ObjectDataDedupeUnit, params.ObjectDataDedupeSalt))
+	}
+
 	// Existing-prefix DELETE interprets an omitted cap as the full discovered selection.
 	if params.WorkloadType == WorkloadTypeDelete && params.DeleteExisting && params.ObjectCount <= 0 {
 		lines = append(lines, "Object Count: "+deleteAllDiscoveredLabel)

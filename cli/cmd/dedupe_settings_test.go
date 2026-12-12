@@ -100,6 +100,24 @@ func TestValidateDedupeEnvRefusesMalformedValueEvenWhenOverridden(t *testing.T) 
 	}
 }
 
+func TestFormatScenarioParamsShowsTheDedupeRatioOnlyWhenActive(t *testing.T) {
+	base := scenario.Params{WorkloadType: "write", Endpoint: "http://127.0.0.1:9", Threads: 1, ObjectSize: "1MB", Duration: "10s"}
+
+	inactive := formatScenarioParams(base)
+	if strings.Contains(inactive, "Dedupe") {
+		t.Fatalf("inactive ratio printed a dedupe line:\n%s", inactive)
+	}
+
+	active := base
+	active.ObjectDataDedupeRatio = 3
+	active.ObjectDataDedupeUnit = "128KiB"
+	active.ObjectDataDedupeSalt = "0x000000000000001f"
+	want := "Dedupe Ratio: 3 (unit 128KiB, salt 0x000000000000001f)"
+	if got := formatScenarioParams(active); !strings.Contains(got, want) {
+		t.Fatalf("active ratio output lacks %q:\n%s", want, got)
+	}
+}
+
 func TestWriteDedupePartSizeWarning(t *testing.T) {
 	tests := []struct {
 		name     string
