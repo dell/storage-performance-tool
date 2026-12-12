@@ -143,7 +143,7 @@ objects have been removed; those entries therefore no longer refer to readable o
 | `--object-data-dedupable` | | `true` | Whether generated data remains dedupe-friendly. Set `false` to stamp every 4KB with a 16-byte object-id + offset header that practically eliminates inline deduplication. Incompatible with file-based data input. (env: `SPT_OBJECT_DATA_DEDUPABLE`) |
 | `--object-data-dedupe-ratio` | | `0` | Target dedupe ratio R, as `N` or `N:1` from 1 to 10000; `0` is off and cancels an env ratio. Generated data has dedupe ratio R at block sizes that divide the unit (see [Target dedupe ratio](#target-dedupe-ratio)). Not with an explicit `--object-data-dedupable`. (env: `SPT_OBJECT_DATA_DEDUPE_RATIO`) |
 | `--object-data-dedupe-unit` | | `128KiB` | Dedupe block unit U: a power of two from 4KiB, such as `128KiB` or `4MiB`. Needs an active ratio. (env: `SPT_OBJECT_DATA_DEDUPE_UNIT`) |
-| `--object-data-dedupe-salt` | | drawn at random | Run salt, as an unsigned 64-bit decimal or `0x` hex. Needs an active ratio. Give the same salt to reproduce the bytes. (env: `SPT_OBJECT_DATA_DEDUPE_SALT`) |
+| `--object-data-dedupe-salt` | | drawn at random | Run salt, as an unsigned 64-bit decimal or `0x`/`0X` hex. Needs an active ratio. Give the same salt to reproduce the bytes. A salt of 0 is refused; omit the flag to draw one. (env: `SPT_OBJECT_DATA_DEDUPE_SALT`) |
 | `--save-items` | | `false` | Save `items.csv` listing created objects (`write` only) |
 | `--items-file` | | `""` | Path to an item manifest for `read`, a canonical manifest for `read-verify`, or, for explicit-manifest DELETE, a canonical manifest or the `items.csv` an S3 `write --save-items` saved (current-key deletes; see [S3 DELETE](S3_DELETE.md#saved-s3-items-file)). Omit it for owned seeded DELETE; mutually exclusive with `--delete-existing` |
 | `--delete-batch-size` | | `100` | Standalone DELETE canonical identities per logical request (`1` through `1000`); multi-bucket manifests require `1` |
@@ -1237,7 +1237,7 @@ spt run write \
 
 ### Target dedupe ratio
 
-`--object-data-dedupe-ratio R` generates data whose dedupe ratio is R: the logical bytes written divided by the distinct bytes among them, counted in fixed blocks. SPT generates data with a dedupe ratio of R at fixed block sizes from 4 KiB up to the unit U (`--object-data-dedupe-unit`, default `128KiB`) that divide U, for full-object writes. Only a block size that divides U keeps R. Other sizes lose ratio: R = 3 gives about 2.65 at 12 KiB blocks with U = 128 KiB.
+`--object-data-dedupe-ratio R` generates data whose dedupe ratio is R: the logical bytes written divided by the distinct bytes among them, counted in fixed blocks. SPT generates data with a dedupe ratio of R at fixed block sizes from 4 KiB up to the unit U (`--object-data-dedupe-unit`, default `128KiB`) that divide U, for full-object writes. Only a block size that divides U keeps R. Other sizes lose ratio: R = 3 gives about 2.65 at 12 KiB blocks with U = 128 KiB. U is a power of two from 4 KiB to 4 MiB; with `--engine-override item.data.input.layer.size` set, U may be as large as that layer size, and the engine checks the exact bound.
 
 SPT does not claim that an array will report R. The array's reported ratio depends on its chunking, alignment, compression order and accounting.
 
@@ -1254,8 +1254,9 @@ Limits:
 - **Multipart part size.** Arrays that align each multipart part separately lose ratio when the part size is not a multiple of U. SPT warns when `--part-size` is not a multiple of the unit and the ratio is active; the run still starts.
 - **Content-defined chunking.** Arrays that chunk by content lose ratio at the default unit. For such arrays, raise the unit, for example to `512KiB`. At R = 3 that recovers about 2.5 to 2.8 at 8 to 64 KiB average chunks.
 - **Compress before dedupe.** A compression window larger than U collapses dedupe.
+- **Large fills.** On large fills the engine's 32-slot pool refcount limits how many distinct blocks a step holds, so a large unit can fall short of R. Raise `item.data.input.layer.size` with `--engine-override` to give the unit room, and check the ratio on a representative fill before relying on it.
 - **Scope.** The ratio is promised for full-object writes (PUT and multipart create). Updates, appends and ranged updates are best effort. It does not apply to server-side copies, `s3-tables`, `read --items-file`, `delete`, `list` or `stat`.
-- **Explicit salts.** Serial names written twice within one step repeat unique blocks. Different steps, runs and replays do not, because their salts differ.
+- **Salts.** Serial names written twice within one step repeat unique blocks. Different steps and runs draw different salts, so they do not repeat each other's unique blocks. Give the same `--object-data-dedupe-salt` to reproduce the bytes. A salt of 0 is refused, because the engine reads `item.data.dedupe.salt: 0` as no salt and draws a run salt itself; omit the flag to draw one.
 - **Replay.** `spt replay` does not carry a ratio. The replayed workload writes ordinary data.
 - **Mixed versions.** A step that sets a ratio is refused at start (exit 1) when a worker runs an SPT that cannot honour it. The entry names the lacking engines and writes no slice, so the run never mixes ordinary data into a ratio run. Run the same SPT version on the entry and every worker. The entry also warns once per step about workers on a different build; that warning never refuses the step.
 - **Legacy verify.** With a ratio set, the engine turns `item.data.verify` off with a warning. Use `write-verify` to check the data as it is written, as described in [S3 Persisted-Data Integrity Verification](S3_INTEGRITY.md). `read-verify` takes no ratio flags.
