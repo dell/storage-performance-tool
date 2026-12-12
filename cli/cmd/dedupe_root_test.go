@@ -1,0 +1,213 @@
+package cmd
+
+import (
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/dell/storage-performance-tool/cli/internal/constants"
+	"github.com/spf13/cobra"
+)
+
+// dedupeRunCmd returns the run command of rootCmd, whose flags hold the values of the last case.
+func dedupeRunCmd(t *testing.T) *cobra.Command {
+	t.Helper()
+	runCmd, _, err := rootCmd.Find([]string{"run"})
+	if err != nil {
+		t.Fatalf("find run command: %v", err)
+	}
+	return runCmd
+}
+
+// TestDedupeArgumentErrorsExitTwo runs each target-ratio refusal through the real rootCmd. Each
+// refusal exits 2, names the setting in its message, and leaves no scenario file.
+func TestDedupeArgumentErrorsExitTwo(t *testing.T) {
+	const ratio = "--object-data-dedupe-ratio"
+	tests := []struct {
+		name     string
+		extra    []string
+		env      map[string]string
+		contains string
+	}{
+		{name: "explicit ratio with explicit dedupable true", extra: []string{ratio, "3", "--object-data-dedupable=true"}, contains: "--object-data-dedupable cannot be combined with --object-data-dedupe-ratio"},
+		{name: "explicit ratio with explicit dedupable false", extra: []string{ratio, "3", "--object-data-dedupable=false"}, contains: "--object-data-dedupable cannot be combined with --object-data-dedupe-ratio"},
+		{name: "env ratio with env dedupable and no CLI override", env: map[string]string{constants.EnvObjectDataDedupeRatio: "3", constants.EnvObjectDataDedupable: "false"}, contains: "SPT_OBJECT_DATA_DEDUPABLE cannot be combined with SPT_OBJECT_DATA_DEDUPE_RATIO"},
+		{name: "explicit unit without an active ratio", extra: []string{"--object-data-dedupe-unit", "128KiB"}, contains: "need an active --object-data-dedupe-ratio"},
+		{name: "explicit salt without an active ratio", extra: []string{"--object-data-dedupe-salt", "7"}, contains: "need an active --object-data-dedupe-ratio"},
+		{name: "explicit 0 with an explicit unit", extra: []string{ratio, "0", "--object-data-dedupe-unit", "128KiB"}, contains: "need an active --object-data-dedupe-ratio"},
+		{name: "ratio 3:2", extra: []string{ratio, "3:2"}, contains: "--object-data-dedupe-ratio"},
+		{name: "ratio abc", extra: []string{ratio, "abc"}, contains: "--object-data-dedupe-ratio"},
+		{name: "ratio -1", extra: []string{ratio, "-1"}, contains: "--object-data-dedupe-ratio"},
+		{name: "ratio below 1", extra: []string{ratio, "0.5"}, contains: "--object-data-dedupe-ratio"},
+		{name: "unit 3KiB", extra: []string{ratio, "3", "--object-data-dedupe-unit", "3KiB"}, contains: "--object-data-dedupe-unit"},
+		{name: "unit 6KiB", extra: []string{ratio, "3", "--object-data-dedupe-unit", "6KiB"}, contains: "--object-data-dedupe-unit"},
+		{name: "unit 8MiB without a layer override", extra: []string{ratio, "3", "--object-data-dedupe-unit", "8MiB"}, contains: "--object-data-dedupe-unit"},
+		{name: "salt -1", extra: []string{ratio, "3", "--object-data-dedupe-salt", "-1"}, contains: "--object-data-dedupe-salt"},
+		{name: "salt 0b101", extra: []string{ratio, "3", "--object-data-dedupe-salt", "0b101"}, contains: "--object-data-dedupe-salt"},
+		{name: "env ratio malformed under a CLI override", extra: []string{ratio, "3"}, env: map[string]string{constants.EnvObjectDataDedupeRatio: "abc"}, contains: constants.EnvObjectDataDedupeRatio},
+		{name: "env unit malformed", extra: []string{ratio, "3"}, env: map[string]string{constants.EnvObjectDataDedupeUnit: "6KiB"}, contains: constants.EnvObjectDataDedupeUnit},
+		{name: "env salt malformed", extra: []string{ratio, "3"}, env: map[string]string{constants.EnvObjectDataDedupeSalt: "-1"}, contains: constants.EnvObjectDataDedupeSalt},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			prepareRootExecution(t)
+			restoreCommandFlags(t)
+			t.Chdir(t.TempDir())
+			for key, value := range tt.env {
+				t.Setenv(key, value)
+			}
+			got, stderr := runRootCase(t, s3Run("write", tt.extra...))
+			if got != constants.ExitCodeArgumentError {
+				t.Fatalf("exit status = %d, want %d; stderr: %q", got, constants.ExitCodeArgumentError, stderr)
+			}
+			if !strings.Contains(stderr, tt.contains) {
+				t.Fatalf("stderr = %q, want it to contain %q", stderr, tt.contains)
+			}
+			if spt, _ := filepath.Glob("spt-scenario-*.js"); len(spt) > 0 {
+				t.Fatalf("refused run left a scenario file: %v", spt)
+			}
+		})
+	}
+}
+
+// TestDedupeExplicitValuesWinOverEnvironment checks the precedence rules that do not refuse: an
+// explicit ratio wins over an env dedupable, and an explicit dedupable drops an env ratio with one
+// notice. Both runs exit 0.
+func TestDedupeExplicitValuesWinOverEnvironment(t *testing.T) {
+	tests := []struct {
+		name       string
+		extra      []string
+		env        map[string]string
+		wantNotice string
+	}{
+		{name: "explicit ratio wins silently over env dedupable", extra: []string{"--object-data-dedupe-ratio", "3:1"}, env: map[string]string{constants.EnvObjectDataDedupable: "true"}},
+		{name: "explicit dedupable drops an env ratio with one notice", extra: []string{"--object-data-dedupable=false"}, env: map[string]string{constants.EnvObjectDataDedupeRatio: "3", constants.EnvObjectDataDedupeSalt: "7"}, wantNotice: "Ignoring SPT_OBJECT_DATA_DEDUPE_RATIO"},
+		{name: "explicit 0 cancels an env ratio with env unit and salt", extra: []string{"--object-data-dedupe-ratio", "0"}, env: map[string]string{constants.EnvObjectDataDedupeRatio: "3", constants.EnvObjectDataDedupeUnit: "4KiB", constants.EnvObjectDataDedupeSalt: "7"}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			prepareRootExecution(t)
+			restoreCommandFlags(t)
+			t.Chdir(t.TempDir())
+			for key, value := range tt.env {
+				t.Setenv(key, value)
+			}
+			got, stderr := runRootCase(t, s3Run("write", tt.extra...))
+			if got != 0 {
+				t.Fatalf("exit status = %d, want 0; stderr: %q", got, stderr)
+			}
+			if strings.Contains(stderr, "cannot be combined") {
+				t.Fatalf("explicit value printed a conflict: %q", stderr)
+			}
+			if tt.wantNotice != "" && !strings.Contains(stderr, tt.wantNotice) {
+				t.Fatalf("stderr = %q, want notice %q", stderr, tt.wantNotice)
+			}
+		})
+	}
+}
+
+// TestDedupeReadVerifyRefusesEveryNewFlag checks that read-verify refuses the three flags, and an
+// env ratio of 0, whether they come from argv or from the environment.
+func TestDedupeReadVerifyRefusesEveryNewFlag(t *testing.T) {
+	tests := []struct {
+		name  string
+		extra []string
+		env   map[string]string
+	}{
+		{name: "ratio argv", extra: []string{"--object-data-dedupe-ratio", "3"}},
+		{name: "unit argv", extra: []string{"--object-data-dedupe-unit", "128KiB"}},
+		{name: "salt argv", extra: []string{"--object-data-dedupe-salt", "7"}},
+		{name: "ratio env", env: map[string]string{constants.EnvObjectDataDedupeRatio: "3"}},
+		{name: "ratio 0 env", env: map[string]string{constants.EnvObjectDataDedupeRatio: "0"}},
+		{name: "unit env", env: map[string]string{constants.EnvObjectDataDedupeUnit: "128KiB"}},
+		{name: "salt env", env: map[string]string{constants.EnvObjectDataDedupeSalt: "7"}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			prepareRootExecution(t)
+			restoreCommandFlags(t)
+			t.Chdir(t.TempDir())
+			for key, value := range tt.env {
+				t.Setenv(key, value)
+			}
+			args := append([]string{"run", "read-verify", "-e", probeEndpoint, "-a", "AKFAKE", "--secret-key", "SKFAKE",
+				"-b", "rev-b", "--generate-only"}, tt.extra...)
+			got, stderr := runRootCase(t, args)
+			if got == 0 {
+				t.Fatalf("read-verify accepted a target-ratio setting; stderr: %q", stderr)
+			}
+			if !strings.Contains(stderr, "object-data-dedupe") && !strings.Contains(stderr, "SPT_OBJECT_DATA_DEDUPE") {
+				t.Fatalf("refusal does not name the setting: %q", stderr)
+			}
+		})
+	}
+}
+
+// TestDedupeRunParamsRecordRatioUnitAndSalt checks the values spt_run_params.json writes for a run
+// with a fixed salt: the ratio, unit and salt as the CLI emits them.
+func TestDedupeRunParamsRecordRatioUnitAndSalt(t *testing.T) {
+	prepareRootExecution(t)
+	restoreCommandFlags(t)
+	t.Chdir(t.TempDir())
+	got, stderr := runRootCase(t, s3Run("write", "--object-data-dedupe-ratio", "3:1", "--object-data-dedupe-salt", "0x1f"))
+	if got != 0 {
+		t.Fatalf("exit status = %d, want 0; stderr: %q", got, stderr)
+	}
+	params, err := buildScenarioParams("write", dedupeRunCmd(t))
+	if err != nil {
+		t.Fatalf("buildScenarioParams: %v", err)
+	}
+	raw, err := json.Marshal(maskScenarioParams(params))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var fields map[string]any
+	if err := json.Unmarshal(raw, &fields); err != nil {
+		t.Fatal(err)
+	}
+	for key, want := range map[string]any{
+		"ObjectDataDedupeRatio": 3.0,
+		"ObjectDataDedupeUnit":  "128KiB",
+		"ObjectDataDedupeSalt":  "0x000000000000001f",
+		"ObjectDataDedupable":   true,
+	} {
+		if fields[key] != want {
+			t.Errorf("scenarioParams.%s = %v; want %v", key, fields[key], want)
+		}
+	}
+}
+
+// TestDedupePartSizeWarning checks the warning on a run that uses the part size, and its silence
+// on the runs that ignore it.
+func TestDedupePartSizeWarning(t *testing.T) {
+	itemsFile := filepath.Join(t.TempDir(), "items.txt")
+	if err := os.WriteFile(itemsFile, []byte("obj-1\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	tests := []struct {
+		name     string
+		args     []string
+		wantWarn bool
+	}{
+		{name: "multipart write with a part size not a multiple of the unit", args: s3Run("write", "--part-size", "5500000", "--object-data-dedupe-ratio", "3"), wantWarn: true},
+		{name: "multipart write with a part size that is a multiple of the unit", args: s3Run("write", "--part-size", "4MiB", "--object-data-dedupe-ratio", "3")},
+		{name: "mixed ignores the part size", args: s3Run("mixed", "--part-size", "5500000", "--object-data-dedupe-ratio", "3")},
+		{name: "read of an items file ignores the part size", args: s3Run("read", "--items-file", itemsFile, "--part-size", "5500000", "--object-data-dedupe-ratio", "3")},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			prepareRootExecution(t)
+			restoreCommandFlags(t)
+			t.Chdir(t.TempDir())
+			got, stderr := runRootCase(t, tt.args)
+			if got != 0 {
+				t.Fatalf("exit status = %d, want 0; stderr: %q", got, stderr)
+			}
+			if present := strings.Contains(stderr, "not a multiple of the dedupe unit"); present != tt.wantWarn {
+				t.Fatalf("warning present = %v; want %v; stderr: %q", present, tt.wantWarn, stderr)
+			}
+		})
+	}
+}
