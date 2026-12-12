@@ -87,10 +87,11 @@ func TestDedupeExplicitValuesWinOverEnvironment(t *testing.T) {
 		name       string
 		extra      []string
 		env        map[string]string
+		wantRatio  float64
 		wantNotice string
 	}{
-		{name: "explicit ratio wins silently over env dedupable", extra: []string{"--object-data-dedupe-ratio", "3:1"}, env: map[string]string{constants.EnvObjectDataDedupable: "true"}},
-		{name: "explicit ratio wins silently over env dedupable false", extra: []string{"--object-data-dedupe-ratio", "3:1"}, env: map[string]string{constants.EnvObjectDataDedupable: "false"}},
+		{name: "explicit ratio wins silently over env dedupable", extra: []string{"--object-data-dedupe-ratio", "3:1"}, env: map[string]string{constants.EnvObjectDataDedupable: "true"}, wantRatio: 3},
+		{name: "explicit ratio wins silently over env dedupable false", extra: []string{"--object-data-dedupe-ratio", "3:1"}, env: map[string]string{constants.EnvObjectDataDedupable: "false"}, wantRatio: 3},
 		{name: "explicit dedupable drops an env ratio with one notice", extra: []string{"--object-data-dedupable=false"}, env: map[string]string{constants.EnvObjectDataDedupeRatio: "3", constants.EnvObjectDataDedupeSalt: "7"}, wantNotice: "Ignoring SPT_OBJECT_DATA_DEDUPE_RATIO"},
 		{name: "explicit 0 cancels an env ratio with env unit and salt", extra: []string{"--object-data-dedupe-ratio", "0"}, env: map[string]string{constants.EnvObjectDataDedupeRatio: "3", constants.EnvObjectDataDedupeUnit: "4KiB", constants.EnvObjectDataDedupeSalt: "7"}},
 	}
@@ -115,7 +116,37 @@ func TestDedupeExplicitValuesWinOverEnvironment(t *testing.T) {
 			if tt.wantNotice == "" && stderr != "" {
 				t.Fatalf("silent precedence printed %q; want empty stderr", stderr)
 			}
+			params, err := buildScenarioParams("write", dedupeRunCmd(t))
+			if err != nil {
+				t.Fatalf("buildScenarioParams: %v", err)
+			}
+			if params.ObjectDataDedupeRatio != tt.wantRatio {
+				t.Fatalf("resolved ratio = %v, want %v", params.ObjectDataDedupeRatio, tt.wantRatio)
+			}
+			if tt.wantRatio == 0 {
+				if params.ObjectDataDedupeUnit != "" || params.ObjectDataDedupeSalt != "" {
+					t.Fatalf("inactive ratio kept unit %q and salt %q; want both empty", params.ObjectDataDedupeUnit, params.ObjectDataDedupeSalt)
+				}
+			} else if params.ObjectDataDedupeSalt == "" {
+				t.Fatalf("active ratio resolved no salt")
+			}
 		})
+	}
+}
+
+// TestDedupeEnvRatioNoticeSilentWhenLaterValidationFails checks that the env-ignored notice waits for
+// the argument checks: a run that a later check refuses prints no notice.
+func TestDedupeEnvRatioNoticeSilentWhenLaterValidationFails(t *testing.T) {
+	prepareRootExecution(t)
+	restoreCommandFlags(t)
+	t.Chdir(t.TempDir())
+	t.Setenv(constants.EnvObjectDataDedupeRatio, "3")
+	got, stderr := runRootCase(t, s3Run("write", "--object-data-dedupable=false", "--min-hosts", "99"))
+	if got != constants.ExitCodeArgumentError {
+		t.Fatalf("exit status = %d, want %d; stderr: %q", got, constants.ExitCodeArgumentError, stderr)
+	}
+	if strings.Contains(stderr, "Ignoring SPT_OBJECT_DATA_DEDUPE_RATIO") {
+		t.Fatalf("notice printed before a later refusal: %q", stderr)
 	}
 }
 

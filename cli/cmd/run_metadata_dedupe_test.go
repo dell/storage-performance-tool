@@ -1,6 +1,7 @@
 package cmd
 
 import (
+	"encoding/json"
 	"testing"
 
 	"github.com/dell/storage-performance-tool/cli/internal/constants"
@@ -70,6 +71,22 @@ func TestBuildRunMetadataInactiveRatioRecordsNoDedupeFlags(t *testing.T) {
 		}
 		if _, ok := meta.CLI.EnvAppliedFlags[flag]; ok {
 			t.Errorf("inactive ratio recorded %s as env-applied: %+v", flag, meta.CLI.EnvAppliedFlags)
+		}
+	}
+
+	body, err := json.Marshal(meta)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var doc struct {
+		ScenarioParams map[string]any `json:"scenarioParams"`
+	}
+	if err := json.Unmarshal(body, &doc); err != nil {
+		t.Fatal(err)
+	}
+	for _, field := range []string{"ObjectDataDedupeRatio", "ObjectDataDedupeUnit", "ObjectDataDedupeSalt"} {
+		if _, ok := doc.ScenarioParams[field]; ok {
+			t.Errorf("inactive ratio marshalled %s into scenarioParams: %s", field, body)
 		}
 	}
 }
