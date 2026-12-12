@@ -524,7 +524,7 @@ Settings live under `item.data` in the config schema (`config-schema.yaml`) and 
 | `item.data.dedupable` | `boolean` | `true` | When `true`, the engine uses its standard ring-buffer data which may deduplicate across objects. When `false`, the engine stamps every 4KB of the output stream with a 16-byte header (8-byte deterministic object ID + 8-byte absolute stream offset) to defeat inline deduplication. |
 | `item.data.dedupe.ratio` | `double` | `0.0` (off) | Target dedupe ratio R (1 to 10000). Generated data has dedupe ratio R at block sizes that divide `item.data.dedupe.unit`. Set by the CLI with `--object-data-dedupe-ratio`. |
 | `item.data.dedupe.unit` | `string` | `128KiB` | Dedupe block unit U: a power of two from 4KiB, up to `item.data.input.layer.size` (default `4MiB`), in IEC form such as `128KiB`. Read only when the ratio is active. |
-| `item.data.dedupe.salt` | `any` | `0` | Run salt, an unsigned 64-bit decimal or a `0x` hex string. The engine derives a salt for each step from it. `0` means no salt: the engine draws a run salt. The CLI refuses an explicit 0 and always writes a nonzero salt. Quote the hex form in YAML. |
+| `item.data.dedupe.salt` | `any` | `0` | Run salt, an unsigned 64-bit decimal or a `0x` hex string. The engine derives a salt for each step from it. `0` means no salt: the engine draws a run salt and logs it in the step's messages. The CLI refuses an explicit 0 and always writes a nonzero salt. Quote the hex form in YAML. |
 
 ### Compressibility Model
 

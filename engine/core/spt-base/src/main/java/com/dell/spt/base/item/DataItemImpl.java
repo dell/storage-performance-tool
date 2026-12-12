@@ -355,9 +355,12 @@ public class DataItemImpl extends ItemImpl implements DataItem {
 
 	private static final ThreadLocal<ByteBuffer> STAMP_BUFFER = ThreadLocal.withInitial(() -> ByteBuffer.allocate(STAMP_SIZE));
 
-	/** Keeps the stamp object id on the name the item had before {@code buildItemPath} renames it. */
+	/**
+	 * Keeps the stamp object id on the name the item had before {@code buildItemPath} renames it. The ring route
+	 * never reads the object id, so a ring item keeps no name.
+	 */
 	public final void latchObjectIdSourceName() {
-		if (stampSourceName == null) {
+		if (stampSourceName == null && (dataInput == null || dataInput.dedupeMode() != DataInput.DEDUPE_MODE_RING)) {
 			stampSourceName = name();
 		}
 	}

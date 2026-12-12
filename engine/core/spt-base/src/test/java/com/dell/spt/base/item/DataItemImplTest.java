@@ -570,6 +570,21 @@ public class DataItemImplTest {
 	}
 
 	@Test
+	public void onlyAStampingItemLatchesItsNameBeforeTheRename() throws Exception {
+		for (final boolean dedupable : new boolean[]{true, false
+		}) {
+			final DataItemImpl item = new DataItemImpl("leaf-0001", 0L, 4096L);
+			item.dataInput(com.dell.spt.base.data.DataInput.instance(
+							null, "7a42d9c483244167", new com.github.akurilov.commons.system.SizeInBytes("1MB"), 1, false,
+							0.0, dedupable));
+			item.latchObjectIdSourceName();
+			item.name("/bucket/prefix/leaf-0001");
+			final String expected = dedupable ? "/bucket/prefix/leaf-0001" : "leaf-0001";
+			assertEquals(com.dell.spt.base.data.DataDedupeConfig.fnv1a64(expected), item.objectId(), "dedupable=" + dedupable);
+		}
+	}
+
+	@Test
 	public void theLayerCopyOfAnUnnamedItemStaysUnnamed() {
 		final DataItemImpl layerCopy = new DataItemImpl(new DataItemImpl(), 0L, 10L, false);
 		assertNull(layerCopy.name());

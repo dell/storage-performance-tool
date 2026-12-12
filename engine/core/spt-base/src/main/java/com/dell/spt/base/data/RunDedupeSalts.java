@@ -1,5 +1,6 @@
 package com.dell.spt.base.data;
 
+import com.dell.spt.base.logging.Loggers;
 import java.util.HashMap;
 import java.util.Map;
 
@@ -37,6 +38,9 @@ public final class RunDedupeSalts {
 		} else {
 			if (run.drawnSalt == 0L) {
 				run.drawnSalt = DataDedupeConfig.drawRunSalt();
+				Loggers.MSG.info(
+								"Drew run salt {} for the target ratio steps of run {}; set item.data.dedupe.salt to it to reproduce them",
+								DataDedupeConfig.formatSalt(run.drawnSalt), runId);
 			}
 			runSalt = run.drawnSalt;
 		}
