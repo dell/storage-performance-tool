@@ -71,6 +71,13 @@ class RatioCapabilityRefusalTest {
 	}
 
 	@Test
+	void twoLackingEnginesDoNot() throws Exception {
+		final var manager = mock(LoadStepManagerService.class);
+		when(manager.engineCapabilities()).thenThrow(new RemoteException(LoadStepManagerService.NO_ENGINE_CAPABILITIES));
+		assertTrue(refusal(manager, List.of(NODE, OTHER_NODE)).contains("2 of 3 engines do not"));
+	}
+
+	@Test
 	void aWorkerWithoutTheRatioCapabilityRefusesTheStep() throws Exception {
 		final var manager = mock(LoadStepManagerService.class);
 		when(manager.engineCapabilities()).thenReturn(Set.of("item.data.dedupe.salt/1"));

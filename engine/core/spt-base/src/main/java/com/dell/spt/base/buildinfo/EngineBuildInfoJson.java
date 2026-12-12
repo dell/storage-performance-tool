@@ -11,14 +11,28 @@ import java.util.Objects;
 public final class EngineBuildInfoJson {
 
 	private static final ObjectMapper MAPPER = new ObjectMapper();
+	private static final int SCHEMA_VERSION = 1;
 	/** The fields that name a build; the build time is left out. */
 	private static final List<String> BUILD_FIELDS = List.of("product", "version", "revision", "development", "source_dirty");
 
 	private EngineBuildInfoJson() {}
 
-	/** Whether two records name the same build, by {@link #BUILD_FIELDS}; a record that is not JSON names none. */
+	/** Whether a record is JSON with the schema version this engine reads. */
+	public static boolean readable(final String record) {
+		if (record == null) {
+			return false;
+		}
+		try {
+			final JsonNode version = MAPPER.readTree(record).path("schema_version");
+			return version.isInt() && version.asInt() == SCHEMA_VERSION;
+		} catch (final JsonProcessingException e) {
+			return false;
+		}
+	}
+
+	/** Whether two records name the same build, by {@link #BUILD_FIELDS}; a record that is not {@link #readable} names none. */
 	public static boolean sameBuild(final String local, final String remote) {
-		if (remote == null) {
+		if (!readable(remote)) {
 			return false;
 		}
 		try {

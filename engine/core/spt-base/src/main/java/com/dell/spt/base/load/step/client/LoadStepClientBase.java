@@ -812,7 +812,7 @@ public abstract class LoadStepClientBase<T extends LoadStepClient<T>>
 	/** Ends the start as a stop when this thread was interrupted or the JVM is exiting. */
 	private static void throwIfStartStopped(final String stepId, final String node) {
 		if (Thread.currentThread().isInterrupted() || JvmExit.begun()) {
-			throwUnchecked(new InterruptedException(stepId + ": stopped while preparing the step's files on node " + node));
+			throwUnchecked(new InterruptedException(stepId + ": stopped while starting the step on node " + node));
 		}
 	}
 
@@ -1021,7 +1021,9 @@ public abstract class LoadStepClientBase<T extends LoadStepClient<T>>
 				continue;
 			}
 			throwIfStartStopped(stepId, node);
-			if (!EngineBuildInfoJson.sameBuild(local, remote)) {
+			if (!EngineBuildInfoJson.readable(remote)) {
+				others.add(node + " (build not reported)");
+			} else if (!EngineBuildInfoJson.sameBuild(local, remote)) {
 				others.add(node + " (different build)");
 			}
 		}
@@ -1082,7 +1084,7 @@ public abstract class LoadStepClientBase<T extends LoadStepClient<T>>
 							stepId,
 							"Step " + stepId + ": item.data.dedupe.ratio=" + needed.getAsDouble() + " needs every engine to support "
 											+ LoadStepManagerService.CAPABILITY_DEDUPE_RATIO + " (SPT 5.18 or later); " + lacking + " of "
-											+ (1 + nodeAddrs.size()) + " engines does not. Run the same SPT version on the entry and every worker, or remove the ratio.",
+											+ (1 + nodeAddrs.size()) + " engines " + (lacking == 1 ? "does" : "do") + " not. Run the same SPT version on the entry and every worker, or remove the ratio.",
 							null);
 		}
 	}

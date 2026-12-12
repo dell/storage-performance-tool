@@ -2,6 +2,7 @@ package com.dell.spt.base.load.step.client;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
@@ -74,5 +75,45 @@ class EngineBuildRecordTest {
 		when(manager.engineVersion()).thenThrow(new RemoteException("connect", new ConnectException("refused")));
 		final var others = LoadStepClientBase.nodesOnOtherBuilds("step", List.of(NODE), node -> manager);
 		assertEquals(List.of(NODE + " (build not reported)"), others);
+	}
+
+	@Test
+	void eachBuildFieldAloneNamesAnotherBuild() {
+		for (final var field : List.of("product", "version", "revision", "development", "source_dirty")) {
+			final var changed = LOCAL.replaceFirst("\"" + field + "\":[^,}]*", "\"" + field + "\":\"changed\"");
+			assertFalse(changed.equals(LOCAL), field);
+			assertFalse(EngineBuildInfoJson.sameBuild(LOCAL, changed), field);
+		}
+	}
+
+	@Test
+	void anAnswerThatIsNullEmptyOrNotSchemaOneIsReportedAsNotReported() throws Exception {
+		final var answers = List.of(
+						"",
+						"null",
+						"not json",
+						LOCAL.replaceFirst("\"schema_version\":1", "\"schema_version\":2"));
+		for (final var answer : answers) {
+			final var manager = mock(LoadStepManagerService.class);
+			when(manager.engineVersion()).thenReturn(answer);
+			assertEquals(List.of(NODE + " (build not reported)"),
+							LoadStepClientBase.nodesOnOtherBuilds("step", List.of(NODE), node -> manager), answer);
+		}
+		final var missing = mock(LoadStepManagerService.class);
+		assertEquals(List.of(NODE + " (build not reported)"),
+						LoadStepClientBase.nodesOnOtherBuilds("step", List.of(NODE), node -> missing));
+	}
+
+	@Test
+	void aStopDuringTheBuildCheckNamesTheStep() {
+		final var manager = mock(LoadStepManagerService.class);
+		Thread.currentThread().interrupt();
+		try {
+			final var failure = assertThrows(InterruptedException.class,
+							() -> LoadStepClientBase.nodesOnOtherBuilds("step", List.of(NODE), node -> manager));
+			assertEquals("step: stopped while starting the step on node " + NODE, failure.getMessage());
+		} finally {
+			Thread.interrupted();
+		}
 	}
 }

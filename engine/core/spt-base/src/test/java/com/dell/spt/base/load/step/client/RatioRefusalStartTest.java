@@ -1,6 +1,7 @@
 package com.dell.spt.base.load.step.client;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -16,9 +17,11 @@ import static org.mockito.Mockito.when;
 import com.dell.spt.base.config.TestConfigBuilder;
 import com.dell.spt.base.control.run.RunTerminalException;
 import com.dell.spt.base.data.DataDedupeConfig;
+import com.dell.spt.base.integrity.IntegrityTerminalException;
 import com.dell.spt.base.load.step.LoadStep;
 import com.dell.spt.base.load.step.LoadStepFactory;
 import com.dell.spt.base.load.step.LoadStepManagerService;
+import com.dell.spt.base.load.step.StepIdInUseException;
 import com.dell.spt.base.load.step.file.FileManager;
 import com.dell.spt.base.metrics.MetricsManager;
 import com.github.akurilov.confuse.Config;
@@ -61,20 +64,39 @@ class RatioRefusalStartTest {
 		return config;
 	}
 
-	@Test
-	void aRefusedStepStartsNoFilePreparationNorSliceAndDrawsNoStepSalt() throws Exception {
-		final long runId = System.nanoTime();
-		final var refusedId = "ratio-refused-" + UUID.randomUUID();
+	private static LoadStepManagerService supportingManager() throws Exception {
 		final var supporting = mock(LoadStepManagerService.class);
 		when(supporting.engineCapabilities()).thenReturn(Set.of(LoadStepManagerService.CAPABILITY_DEDUPE_RATIO));
 		when(supporting.prepareStepIdFiles(anyLong(), anyString(), anyList())).thenReturn(true);
-		final var older = mock(LoadStepManagerService.class);
-		when(older.engineCapabilities())
-						.thenThrow(new RemoteException(LoadStepManagerService.NO_ENGINE_CAPABILITIES));
+		return supporting;
+	}
+
+	private static FileManager workerFilesWithEarlierRun() throws Exception {
 		final var workerFiles = mock(FileManager.class);
 		when(workerFiles.logFileName(anyString(), anyString()))
 						.thenAnswer(call -> "/worker/" + call.getArgument(0) + "-" + call.getArgument(1));
 		when(workerFiles.fileSize(anyString())).thenReturn(1L);
+		return workerFiles;
+	}
+
+	private static boolean causedBy(final Throwable failure, final Class<? extends Throwable> type) {
+		for (Throwable cause = failure; cause != null; cause = cause.getCause()) {
+			if (type.isInstance(cause)) {
+				return true;
+			}
+		}
+		return false;
+	}
+
+	@Test
+	void aRefusedStepStartsNoFilePreparationNorSliceAndDrawsNoStepSalt() throws Exception {
+		final long runId = System.nanoTime();
+		final var refusedId = "ratio-refused-" + UUID.randomUUID();
+		final var supporting = supportingManager();
+		final var older = mock(LoadStepManagerService.class);
+		when(older.engineCapabilities())
+						.thenThrow(new RemoteException(LoadStepManagerService.NO_ENGINE_CAPABILITIES));
+		final var workerFiles = workerFilesWithEarlierRun();
 		final var refusedFactory = factory();
 		final var refused = new TestLoadStepClient(
 						config(refusedId, runId, List.of(NODE, OLDER_NODE), "0x1111"),
@@ -108,5 +130,51 @@ class RatioRefusalStartTest {
 		assertEquals(
 						DataDedupeConfig.formatSalt(DataDedupeConfig.stepSalt(0x2222L, nextId, 0)),
 						captured.getValue().stringVal("item-data-dedupe-salt"));
+	}
+
+	@Test
+	void aRefusedStepIdIsFreeForAStepOfTheSameRunOnceEveryNodeSupportsTheRatio() throws Exception {
+		final long runId = System.nanoTime();
+		final var stepId = "ratio-refused-" + UUID.randomUUID();
+		final var workerFiles = workerFilesWithEarlierRun();
+		final var older = mock(LoadStepManagerService.class);
+		when(older.engineCapabilities())
+						.thenThrow(new RemoteException(LoadStepManagerService.NO_ENGINE_CAPABILITIES));
+		final var refused = new TestLoadStepClient(
+						config(stepId, runId, List.of(NODE, OLDER_NODE), "0x1111"),
+						List.of(factory()), null, mock(MetricsManager.class))
+						.withNodeFileManagers(Map.of(NODE, workerFiles, OLDER_NODE, workerFiles))
+						.withNodeStepManagers(Map.of(NODE, supportingManager(), OLDER_NODE, older));
+		try {
+			final var thrown = assertThrows(RuntimeException.class, refused::start);
+			final var cause = RunTerminalException.find(thrown);
+			assertNotNull(cause, thrown.toString());
+			assertEquals(IntegrityTerminalException.Category.CONFIGURATION, cause.category());
+		} finally {
+			refused.close();
+		}
+
+		final var retrySupporting = supportingManager();
+		final var retry = new TestLoadStepClient(
+						config(stepId, runId, List.of(NODE), "0x3333"),
+						List.of(factory()), null, mock(MetricsManager.class))
+						.withNodeFileManagers(Map.of(NODE, workerFiles))
+						.withNodeStepManagers(Map.of(NODE, retrySupporting));
+		RuntimeException outcome = null;
+		try {
+			retry.start();
+		} catch (final RuntimeException failure) {
+			outcome = failure;
+		} finally {
+			try {
+				retry.close();
+			} catch (final RuntimeException failure) {
+				if (outcome == null) {
+					outcome = failure;
+				}
+			}
+		}
+		assertFalse(outcome != null && causedBy(outcome, StepIdInUseException.class), String.valueOf(outcome));
+		verify(retrySupporting).prepareStepIdFiles(anyLong(), anyString(), anyList());
 	}
 }
