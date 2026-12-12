@@ -2,7 +2,14 @@ package cmd
 
 import (
 	"fmt"
+	"go/ast"
+	"go/parser"
+	"go/token"
+	"io/fs"
 	"os"
+	"path/filepath"
+	"slices"
+	"sort"
 	"strings"
 	"testing"
 
@@ -49,38 +56,117 @@ func newVerifyLikeCmd() *cobra.Command {
 
 func clearEnvDefaultsTestEnv(t *testing.T) {
 	t.Helper()
-	for _, key := range []string{
-		"S3_ENDPOINT",
-		"S3_ENDPOINTS",
-		"S3_ACCESS_KEY",
-		"S3_SECRET_KEY",
-		"S3_BUCKET",
-		constants.EnvS3Buckets,
-		"HOSTS",
-		"THREADS",
-		constants.EnvInterfaces,
-		constants.EnvHostInterfaces,
-		constants.EnvSkipImagePull,
-		constants.EnvS3AuthVersion,
-		constants.EnvS3Region,
-		constants.EnvRdmaEnabled,
-		constants.EnvRdmaLocalIP,
-		constants.EnvRdmaDevice,
-		constants.EnvRdmaLogLevel,
-		constants.EnvRdmaThreshold,
-		constants.EnvRdmaTimeout,
-		constants.EnvRdmaFallback,
-		constants.EnvRdmaAllowMissingBytesHeader,
-		constants.EnvRdmaBufferPool,
-		constants.EnvRdmaCopyThreads,
-		constants.EnvServiceThreads,
-		constants.EnvEngineOverrides,
-		constants.EnvPartSize,
-		constants.EnvS3Driver,
-		constants.EnvDeferVerification,
-	} {
+	for _, key := range cliEnvKeys(t) {
 		t.Setenv(key, "")
 	}
+}
+
+// cliPackageDir is the cmd directory as the package loaded, so the source scan does not depend on
+// a test's working directory after it has changed it.
+var cliPackageDir, _ = os.Getwd()
+
+// cliEnvKeys returns every environment variable the CLI reads, parsed from the sources so a new
+// variable needs no edit here: the Env constants of internal/constants, and the constants or
+// literal names passed to os.Getenv or os.LookupEnv in any non-test file of the CLI module.
+func cliEnvKeys(t *testing.T) []string {
+	t.Helper()
+	moduleDir := filepath.Join(cliPackageDir, "..")
+	fset := token.NewFileSet()
+	envValues := map[string]string{}
+	constFiles, err := filepath.Glob(filepath.Join(moduleDir, "internal", "constants", "*.go"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, path := range constFiles {
+		if strings.HasSuffix(path, "_test.go") {
+			continue
+		}
+		file, err := parser.ParseFile(fset, path, nil, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, decl := range file.Decls {
+			gen, ok := decl.(*ast.GenDecl)
+			if !ok || gen.Tok != token.CONST {
+				continue
+			}
+			for _, spec := range gen.Specs {
+				vs := spec.(*ast.ValueSpec)
+				for i, name := range vs.Names {
+					if !strings.HasPrefix(name.Name, "Env") || i >= len(vs.Values) {
+						continue
+					}
+					if lit, ok := vs.Values[i].(*ast.BasicLit); ok && lit.Kind == token.STRING {
+						envValues[name.Name] = strings.Trim(lit.Value, "\"`")
+					}
+				}
+			}
+		}
+	}
+	var sources []string
+	err = filepath.WalkDir(moduleDir, func(path string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if d.IsDir() && path != moduleDir && (d.Name() == "vendor" || d.Name() == "testdata" || strings.HasPrefix(d.Name(), ".")) {
+			return filepath.SkipDir
+		}
+		if !d.IsDir() && strings.HasSuffix(path, ".go") && !strings.HasSuffix(path, "_test.go") {
+			sources = append(sources, path)
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	keys := map[string]bool{}
+	for _, path := range sources {
+		file, err := parser.ParseFile(fset, path, nil, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ast.Inspect(file, func(n ast.Node) bool {
+			switch node := n.(type) {
+			case *ast.SelectorExpr:
+				if ident, ok := node.X.(*ast.Ident); ok && ident.Name == "constants" {
+					if value, ok := envValues[node.Sel.Name]; ok {
+						keys[value] = true
+					}
+				}
+			case *ast.CallExpr:
+				sel, ok := node.Fun.(*ast.SelectorExpr)
+				if !ok || len(node.Args) == 0 || !isOSEnvLookup(sel) {
+					return true
+				}
+				if lit, ok := node.Args[0].(*ast.BasicLit); ok && lit.Kind == token.STRING {
+					keys[strings.Trim(lit.Value, "\"`")] = true
+				}
+			}
+			return true
+		})
+	}
+	out := make([]string, 0, len(keys))
+	for key := range keys {
+		out = append(out, key)
+	}
+	sort.Strings(out)
+	return out
+}
+
+func TestCLIEnvKeysFindsEveryDefaultTheCLIReads(t *testing.T) {
+	t.Chdir(t.TempDir())
+	keys := cliEnvKeys(t)
+	for _, want := range []string{"HOSTS", "THREADS", "S3_ENDPOINT", "S3_ENDPOINTS", "S3_BUCKET",
+		"SPT_CHECKSUM", "SPT_S3_DRIVER", "SPT_INTERFACES", "SPT_HOST_INTERFACES", "RDMA_POOL_SHORTFALL", "SPT_ENGINE_OVERRIDES"} {
+		if !slices.Contains(keys, want) {
+			t.Fatalf("cliEnvKeys() = %v, missing %s", keys, want)
+		}
+	}
+}
+
+func isOSEnvLookup(sel *ast.SelectorExpr) bool {
+	pkg, ok := sel.X.(*ast.Ident)
+	return ok && pkg.Name == "os" && (sel.Sel.Name == "Getenv" || sel.Sel.Name == "LookupEnv")
 }
 
 func TestApplyEnvDefaultsToRunFlags(t *testing.T) {
