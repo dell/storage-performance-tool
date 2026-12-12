@@ -39,7 +39,12 @@ func TestResolveDedupeSettingsMatrix(t *testing.T) {
 		{name: "unit above 4MiB without layer override", in: dedupeFlags{ratio: "3", ratioGiven: true, unit: "8MiB", unitGiven: true, dedupable: true}, wantErr: "--object-data-dedupe-unit"},
 		{name: "unit above 4MiB with layer override", in: dedupeFlags{ratio: "3", ratioGiven: true, unit: "8MiB", unitGiven: true, dedupable: true, layerOverridden: true}, wantRatio: 3, wantUnit: "8MiB", wantSalt: "0x0000000000001234", wantDedupe: true},
 		{name: "bad salt", in: dedupeFlags{ratio: "3", ratioGiven: true, salt: "-1", saltGiven: true, dedupable: true}, wantErr: "--object-data-dedupe-salt"},
-		{name: "explicit zero salt round-trips", in: dedupeFlags{ratio: "3", ratioGiven: true, salt: "0", saltGiven: true, dedupable: true}, wantRatio: 3, wantUnit: "128KiB", wantSalt: "0x0000000000000000", wantDedupe: true},
+		{name: "explicit zero salt is refused", in: dedupeFlags{ratio: "3", ratioGiven: true, salt: "0", saltGiven: true, dedupable: true}, wantErr: "salt 0 means no salt; give a nonzero salt or omit it to draw one"},
+		{name: "explicit 0X salt is read as hex", in: dedupeFlags{ratio: "3", ratioGiven: true, salt: "0X1f", saltGiven: true, dedupable: true}, wantRatio: 3, wantUnit: "128KiB", wantSalt: "0x000000000000001f", wantDedupe: true},
+		{name: "explicit empty ratio is refused even with an env ratio", in: dedupeFlags{ratio: "", ratioGiven: true, dedupable: true, dedupableEnv: true}, wantErr: "--object-data-dedupe-ratio value: the value is empty"},
+		{name: "explicit empty unit is refused", in: dedupeFlags{ratio: "3", ratioGiven: true, unit: "", unitGiven: true, dedupable: true}, wantErr: "--object-data-dedupe-unit value: the value is empty"},
+		{name: "explicit empty salt is refused", in: dedupeFlags{ratio: "3", ratioGiven: true, salt: "", saltGiven: true, dedupable: true}, wantErr: "--object-data-dedupe-salt value: the value is empty"},
+		{name: "explicit empty ratio is refused when the ratio is off", in: dedupeFlags{ratio: "", ratioGiven: true, dedupable: true}, wantErr: "--object-data-dedupe-ratio value: the value is empty"},
 		{name: "salt drawn when ratio active and none given", in: dedupeFlags{ratio: "2.5:1", ratioGiven: true, dedupable: true}, wantRatio: 2.5, wantUnit: "128KiB", wantSalt: "0x0000000000001234", wantDedupe: true},
 		{name: "unit spelled with a space is emitted without one", in: dedupeFlags{ratio: "3", ratioGiven: true, unit: "128 KiB", unitGiven: true, dedupable: true}, wantRatio: 3, wantUnit: "128KiB", wantSalt: "0x0000000000001234", wantDedupe: true},
 	}

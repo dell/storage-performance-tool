@@ -51,7 +51,7 @@ func TestFormatDedupeUnit(t *testing.T) {
 
 func TestParseDedupeSalt(t *testing.T) {
 	valid := map[string]uint64{
-		"0x1F": 0x1F, "31": 31, "0": 0, "18446744073709551615": 1<<64 - 1, "010": 10,
+		"0x1F": 0x1F, "0X1F": 0x1F, "31": 31, "0": 0, "18446744073709551615": 1<<64 - 1, "010": 10,
 	}
 	for raw, want := range valid {
 		got, err := ParseDedupeSalt(raw)

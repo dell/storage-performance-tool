@@ -54,9 +54,17 @@ func ParseDedupeUnit(raw string, maxBytes int64) (int64, error) {
 		return 0, fmt.Errorf("the unit must be a size such as 128KiB, got %q: %w", raw, err)
 	}
 	if size < dedupeUnitMin || size&(size-1) != 0 || size > maxBytes {
-		return 0, fmt.Errorf("the unit must be a power of two from 4KiB to %s, got %q", FormatDedupeUnit(maxBytes), raw)
+		return 0, fmt.Errorf("the unit must be a power of two from 4KiB to %s, got %q", dedupeUnitBound(maxBytes), raw)
 	}
 	return size, nil
+}
+
+// dedupeUnitBound names the largest unit: the synthetic bound stands for the layer size an override sets.
+func dedupeUnitBound(maxBytes int64) string {
+	if maxBytes == DedupeUnitMaxNoLayer {
+		return "item.data.input.layer.size"
+	}
+	return FormatDedupeUnit(maxBytes)
 }
 
 // FormatDedupeUnit writes a unit in the space-free IEC form the engine parses (4KiB, 128KiB, 4MiB).
@@ -67,14 +75,14 @@ func FormatDedupeUnit(bytes int64) string {
 	return fmt.Sprintf("%dKiB", bytes/1024)
 }
 
-// ParseDedupeSalt reads an unsigned 64-bit salt: 0x for hex, otherwise base 10. Octal and 0b are
-// never read.
+// ParseDedupeSalt reads an unsigned 64-bit salt: 0x or 0X for hex, otherwise base 10. Octal and 0b
+// are never read.
 func ParseDedupeSalt(raw string) (uint64, error) {
 	var (
 		value uint64
 		err   error
 	)
-	if strings.HasPrefix(raw, "0x") {
+	if strings.HasPrefix(raw, "0x") || strings.HasPrefix(raw, "0X") {
 		value, err = strconv.ParseUint(raw[2:], 16, 64)
 	} else {
 		value, err = strconv.ParseUint(raw, 10, 64)

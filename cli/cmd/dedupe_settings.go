@@ -48,10 +48,51 @@ type dedupeSettings struct {
 	notice string
 }
 
+// envRatioIgnored reports whether an environment ratio yields to an explicit --object-data-dedupable.
+func envRatioIgnored(in dedupeFlags, ratio float64) bool {
+	return ratio > 0 && !in.ratioGiven && in.dedupableGiven
+}
+
+func envRatioIgnoredNotice() string {
+	return fmt.Sprintf("Ignoring %s, %s and %s: --%s is set",
+		constants.EnvObjectDataDedupeRatio, constants.EnvObjectDataDedupeUnit,
+		constants.EnvObjectDataDedupeSalt, flagObjectDataDedupable)
+}
+
+// refuseEmptyDedupeValues refuses a flag given with an empty value, even when an environment value
+// would otherwise apply.
+func refuseEmptyDedupeValues(in dedupeFlags) error {
+	if in.ratioGiven && in.ratio == "" {
+		return fmt.Errorf("invalid --%s value: the value is empty", flagObjectDataDedupeRatio)
+	}
+	if in.unitGiven && in.unit == "" {
+		return fmt.Errorf("invalid --%s value: the value is empty", flagObjectDataDedupeUnit)
+	}
+	if in.saltGiven && in.salt == "" {
+		return fmt.Errorf("invalid --%s value: the value is empty", flagObjectDataDedupeSalt)
+	}
+	return nil
+}
+
+// parseDedupeSaltValue reads a run salt and refuses 0, which the engine treats as no salt.
+func parseDedupeSaltValue(raw string) (uint64, error) {
+	value, err := scenario.ParseDedupeSalt(raw)
+	if err != nil {
+		return 0, err
+	}
+	if value == 0 {
+		return 0, fmt.Errorf("salt 0 means no salt; give a nonzero salt or omit it to draw one")
+	}
+	return value, nil
+}
+
 // resolveDedupeSettings applies the §11.2 rules. newSalt draws a salt only when the ratio is active
 // and no salt is given; the caller draws it once per run.
 func resolveDedupeSettings(in dedupeFlags, newSalt func() (uint64, error)) (dedupeSettings, error) {
 	out := dedupeSettings{dedupable: in.dedupable}
+	if err := refuseEmptyDedupeValues(in); err != nil {
+		return out, err
+	}
 	ratio := 0.0
 	if in.ratio != "" {
 		var err error
@@ -61,10 +102,8 @@ func resolveDedupeSettings(in dedupeFlags, newSalt func() (uint64, error)) (dedu
 		}
 	}
 
-	if ratio > 0 && !in.ratioGiven && in.dedupableGiven {
-		out.notice = fmt.Sprintf("Ignoring %s, %s and %s: --%s is set",
-			constants.EnvObjectDataDedupeRatio, constants.EnvObjectDataDedupeUnit,
-			constants.EnvObjectDataDedupeSalt, flagObjectDataDedupable)
+	if envRatioIgnored(in, ratio) {
+		out.notice = envRatioIgnoredNotice()
 		ratio = 0
 	}
 	if ratio > 0 && in.ratioGiven && in.dedupableGiven {
@@ -83,13 +122,9 @@ func resolveDedupeSettings(in dedupeFlags, newSalt func() (uint64, error)) (dedu
 		return out, nil
 	}
 
-	maxUnit := int64(scenario.DedupeUnitMaxDefault)
-	if in.layerOverridden {
-		maxUnit = scenario.DedupeUnitMaxNoLayer
-	}
 	unit := scenario.DedupeUnitDefault
 	if in.unit != "" {
-		bytes, err := scenario.ParseDedupeUnit(in.unit, maxUnit)
+		bytes, err := scenario.ParseDedupeUnit(in.unit, dedupeUnitMax(in.layerOverridden))
 		if err != nil {
 			return out, fmt.Errorf("invalid --%s value: %w", flagObjectDataDedupeUnit, err)
 		}
@@ -98,7 +133,7 @@ func resolveDedupeSettings(in dedupeFlags, newSalt func() (uint64, error)) (dedu
 
 	salt := ""
 	if in.salt != "" {
-		value, err := scenario.ParseDedupeSalt(in.salt)
+		value, err := parseDedupeSaltValue(in.salt)
 		if err != nil {
 			return out, fmt.Errorf("invalid --%s value: %w", flagObjectDataDedupeSalt, err)
 		}
@@ -118,6 +153,15 @@ func resolveDedupeSettings(in dedupeFlags, newSalt func() (uint64, error)) (dedu
 	return out, nil
 }
 
+// dedupeUnitMax is the largest unit a run accepts: the default layer size bounds it unless
+// --engine-override sets the layer size.
+func dedupeUnitMax(layerOverridden bool) int64 {
+	if layerOverridden {
+		return scenario.DedupeUnitMaxNoLayer
+	}
+	return int64(scenario.DedupeUnitMaxDefault)
+}
+
 // validateDedupeEnv refuses a malformed environment value even when a command-line value overrides it.
 func validateDedupeEnv(maxUnit int64) error {
 	if raw := envValue(constants.EnvObjectDataDedupeRatio); raw != "" {
@@ -131,25 +175,28 @@ func validateDedupeEnv(maxUnit int64) error {
 		}
 	}
 	if raw := envValue(constants.EnvObjectDataDedupeSalt); raw != "" {
-		if _, err := scenario.ParseDedupeSalt(raw); err != nil {
+		if _, err := parseDedupeSaltValue(raw); err != nil {
 			return fmt.Errorf("invalid %s value: %w", constants.EnvObjectDataDedupeSalt, err)
 		}
 	}
 	return nil
 }
 
-// randomDedupeSalt draws a run salt from crypto/rand.
+// randomDedupeSalt draws a nonzero run salt from crypto/rand; 0 means no salt to the engine.
 func randomDedupeSalt() (uint64, error) {
 	var buf [8]byte
-	if _, err := rand.Read(buf[:]); err != nil {
-		return 0, fmt.Errorf("crypto/rand: %w", err)
+	for {
+		if _, err := rand.Read(buf[:]); err != nil {
+			return 0, fmt.Errorf("crypto/rand: %w", err)
+		}
+		if salt := binary.BigEndian.Uint64(buf[:]); salt != 0 {
+			return salt, nil
+		}
 	}
-	return binary.BigEndian.Uint64(buf[:]), nil
 }
 
-// resolveRunDedupe sets the target ratio, unit, salt and dedupable value on a run's params. It runs
-// once per run from buildScenarioParams, so the salt is drawn once for every artifact and phase.
-func resolveRunDedupe(cmd *cobra.Command, params *scenario.Params) error {
+// dedupeFlagsFromCmd reads the target-ratio flags of a run command.
+func dedupeFlagsFromCmd(cmd *cobra.Command) dedupeFlags {
 	overrides, _ := cmd.Flags().GetStringArray(flagEngineOverride)
 	layerOverridden := false
 	for _, override := range overrides {
@@ -157,19 +204,11 @@ func resolveRunDedupe(cmd *cobra.Command, params *scenario.Params) error {
 			layerOverridden = true
 		}
 	}
-	maxUnit := int64(scenario.DedupeUnitMaxDefault)
-	if layerOverridden {
-		maxUnit = scenario.DedupeUnitMaxNoLayer
-	}
-	if err := validateDedupeEnv(maxUnit); err != nil {
-		return err
-	}
-
 	ratio, _ := cmd.Flags().GetString(flagObjectDataDedupeRatio)
 	unit, _ := cmd.Flags().GetString(flagObjectDataDedupeUnit)
 	salt, _ := cmd.Flags().GetString(flagObjectDataDedupeSalt)
 	dedupable, _ := cmd.Flags().GetBool(flagObjectDataDedupable)
-	settings, err := resolveDedupeSettings(dedupeFlags{
+	return dedupeFlags{
 		ratio:           ratio,
 		unit:            unit,
 		salt:            salt,
@@ -180,18 +219,36 @@ func resolveRunDedupe(cmd *cobra.Command, params *scenario.Params) error {
 		dedupableGiven:  flagGiven(cmd, flagObjectDataDedupable),
 		dedupableEnv:    flagFromEnv(cmd, flagObjectDataDedupable),
 		layerOverridden: layerOverridden,
-	}, randomDedupeSalt)
-	if err != nil {
+	}
+}
+
+// resolveRunDedupe sets the target ratio, unit, salt and dedupable value on a run's params. It runs
+// once per run from buildScenarioParams, so the salt is drawn once for every artifact and phase.
+func resolveRunDedupe(cmd *cobra.Command, params *scenario.Params) error {
+	in := dedupeFlagsFromCmd(cmd)
+	if err := validateDedupeEnv(dedupeUnitMax(in.layerOverridden)); err != nil {
 		return err
 	}
-	if settings.notice != "" {
-		_, _ = fmt.Fprintln(cmd.ErrOrStderr(), settings.notice)
+	settings, err := resolveDedupeSettings(in, randomDedupeSalt)
+	if err != nil {
+		return err
 	}
 	params.ObjectDataDedupable = settings.dedupable
 	params.ObjectDataDedupeRatio = settings.ratio
 	params.ObjectDataDedupeUnit = settings.unit
 	params.ObjectDataDedupeSalt = settings.salt
 	return nil
+}
+
+// writeDedupeEnvNotice names an environment ratio that an explicit --object-data-dedupable ignored.
+// It runs with the other warnings, after every argument is validated.
+func writeDedupeEnvNotice(output io.Writer, cmd *cobra.Command) {
+	in := dedupeFlagsFromCmd(cmd)
+	ratio, err := scenario.ParseDedupeRatio(in.ratio)
+	if err != nil || !envRatioIgnored(in, ratio) {
+		return
+	}
+	_, _ = fmt.Fprintln(output, envRatioIgnoredNotice())
 }
 
 // writeDedupePartSizeWarning warns when an active ratio's part size is not a multiple of its unit.
