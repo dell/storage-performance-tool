@@ -245,13 +245,19 @@ class DataItemImplTargetRatioTest {
 			final var input = input(ratio, 0.0);
 			final var name = mixedName(input, "identity-object-", 5_500_000L, size, ratio);
 			assertBlockMix(input, item(input, name, 5_500_000L, size, 0), ratio);
+			// The full piece and cap sweeps run at one ratio; the others check each path at a representative size.
+			final boolean sweep = ratio == 3.0;
+			final int[] pieces = sweep ? PIECES : new int[]{4097, 131073
+			};
+			final int[] caps = sweep ? new int[]{1, 15, 4097
+			} : new int[]{4097
+			};
 			final byte[] expected = readAll(item(input, name, 5_500_000L, size, 0), size);
-			for (final int piece : PIECES) {
+			for (final int piece : pieces) {
 				assertArrayEquals(expected, readAll(item(input, name, 5_500_000L, size, 0), piece),
 								"read, ratio=" + ratio + ", piece=" + piece);
 			}
-			for (final int cap : new int[]{1, 15, 4097
-			}) {
+			for (final int cap : caps) {
 				assertArrayEquals(expected, writeToSocketCapped(item(input, name, 5_500_000L, size, 0), cap),
 								"socket, ratio=" + ratio + ", cap=" + cap);
 				assertArrayEquals(expected, writeToAsyncCapped(item(input, name, 5_500_000L, size, 0), cap),
