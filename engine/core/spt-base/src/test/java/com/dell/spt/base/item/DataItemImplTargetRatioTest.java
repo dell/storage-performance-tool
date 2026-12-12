@@ -353,6 +353,44 @@ class DataItemImplTargetRatioTest {
 	}
 
 	@Test
+	void everyRatioKeepsTheCompressibleTailOfEveryChunk() throws Exception {
+		for (final double compressibility : new double[]{25.0, 50.0, 75.0, 90.0
+		}) {
+			final int head = (int) (4096 * (1.0 - compressibility / 100.0));
+			final double tailShare = (4096 - head) / 4096.0;
+			for (final double ratio : new double[]{1.0, 1.5, 2.0, 3.0, 5.0, 12.0
+			}) {
+				final String what = "ratio " + ratio + ", compressibility " + compressibility;
+				final byte[] out = readAll(item(input(ratio, compressibility), "compressible-object", 12_345L, 2_000_000L, 0), 65_536);
+				long tailNonZero = 0;
+				long headZeros = 0;
+				long headBytes = 0;
+				long zeros = 0;
+				for (int p = 0; p < out.length; p++) {
+					final int k = p & 4095;
+					if (k >= head) {
+						if (out[p] != 0) {
+							tailNonZero++;
+						}
+					} else if (k >= 16) {
+						// The 16 stamp bytes of a unique chunk carry the chunk's offset, whose high bytes are zero.
+						headBytes++;
+						if (out[p] == 0) {
+							headZeros++;
+						}
+					}
+					if (out[p] == 0) {
+						zeros++;
+					}
+				}
+				assertEquals(0, tailNonZero, "non-zero bytes in the compressible tail of a 4 KiB chunk, " + what);
+				assertTrue(headZeros * 64 < headBytes, "the incompressible head is mostly zeros, " + what);
+				assertEquals(tailShare, (double) zeros / out.length, 0.005, "zero share, " + what);
+			}
+		}
+	}
+
+	@Test
 	void aLayerAboveZeroAndEveryCompressibilityLevelHoldTheSameBytesOnEveryPath() throws Exception {
 		for (final double compressibility : new double[]{0.0, 50.0, 75.0, 100.0
 		}) {
