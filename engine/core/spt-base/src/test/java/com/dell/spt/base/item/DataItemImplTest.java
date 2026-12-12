@@ -5,6 +5,7 @@ import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertNotSame;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.fail;
 
@@ -22,6 +23,7 @@ import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
 import java.security.MessageDigest;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.HexFormat;
 import java.util.List;
 
@@ -497,15 +499,96 @@ public class DataItemImplTest {
 				assertArrayEquals(expected, readAll(stampedItem(dataInput, size), piece),
 								"read, piece=" + piece + ", size=" + size);
 			}
-			assertArrayEquals(expected, writeToFile(stampedItem(dataInput, size)), "file, size=" + size);
+			assertArrayEquals(expected, writeToFile(stampedItem(dataInput, size), Long.MAX_VALUE),
+							"file, size=" + size);
+			for (final long piece : CAPPED_PIECES) {
+				assertArrayEquals(expected, writeToFile(stampedItem(dataInput, size), piece),
+								"file, piece=" + piece + ", size=" + size);
+				for (final int max : new int[]{1, 15
+				}) {
+					assertArrayEquals(expected, writeToSocketCapped(stampedItem(dataInput, size), piece, max),
+									"socket, piece=" + piece + ", max=" + max + ", size=" + size);
+					assertArrayEquals(expected, writeToAsyncCapped(stampedItem(dataInput, size), piece, max),
+									"async, piece=" + piece + ", max=" + max + ", size=" + size);
+				}
+			}
 			for (int max = 1; max <= 15; max++) {
-				assertArrayEquals(expected, writeToSocketCapped(stampedItem(dataInput, size), max),
+				assertArrayEquals(expected, writeToSocketCapped(stampedItem(dataInput, size), Long.MAX_VALUE, max),
 								"socket, max=" + max + ", size=" + size);
-				assertArrayEquals(expected, writeToAsyncCapped(stampedItem(dataInput, size), max),
+				assertArrayEquals(expected, writeToAsyncCapped(stampedItem(dataInput, size), Long.MAX_VALUE, max),
 								"async, max=" + max + ", size=" + size);
 			}
 		}
 	}
+
+	@Test
+	public void unalignedSlicesWriteTheWholeObjectsBytesOnEveryPath() throws Exception {
+		final DataInput dataInput = DataInput.instance(
+						null, "7a42d9c483244167", new SizeInBytes("1MB"), 25, false, 0.0, false);
+		final long size = 100_000L;
+		final byte[] whole = readAll(stampedItem(dataInput, size), 65_536);
+		// {from, length, nested from, nested length}: a start inside a stamp, a start past a boundary, and a
+		// nested slice of a slice. A nested from of -1 means no nested slice.
+		final long[][] cases = {
+				{1, 8_195, -1, 0
+				},
+				{4_103, 4_099, -1, 0
+				},
+				{5_000, 90_000, -1, 0
+				},
+				{5_000, 90_000, 4_097, 20_000
+				}
+		};
+		for (final long[] c : cases) {
+			final int from = (int) (c[2] < 0 ? c[0] : c[0] + c[2]);
+			final int to = (int) (c[2] < 0 ? c[0] + c[1] : c[0] + c[2] + c[3]);
+			final byte[] expected = Arrays.copyOfRange(whole, from, to);
+			for (final long piece : new long[]{Long.MAX_VALUE, 4_097L
+			}) {
+				final String label = "from=" + c[0] + ", length=" + c[1] + ", nested=" + c[2] + ", piece=" + piece;
+				assertArrayEquals(expected, writeToFile(slice(dataInput, size, c), piece), "file, " + label);
+				assertArrayEquals(expected, writeToSocketCapped(slice(dataInput, size, c), piece, 15), "socket, " + label);
+				assertArrayEquals(expected, writeToAsyncCapped(slice(dataInput, size, c), piece, 15), "async, " + label);
+			}
+		}
+	}
+
+	private static DataItemImpl slice(final DataInput dataInput, final long size, final long[] c) {
+		final DataItemImpl slice = stampedItem(dataInput, size).slice(c[0], c[1]);
+		return c[2] < 0 ? slice : slice.slice(c[2], c[3]);
+	}
+
+	@Test
+	public void theLayerCopyKeepsTheNameSliceOffsetAndObjectId() {
+		final DataItemImpl slice = new DataItemImpl("probe-object-0001", 100L, 1_000_000L).slice(4_097L, 8_000L);
+		final DataItemImpl layerCopy = new DataItemImpl(slice, 16L, 4_000L, true);
+		assertEquals("probe-object-0001", layerCopy.name());
+		assertEquals(slice.sliceOffset + 16L, layerCopy.sliceOffset);
+		assertEquals(slice.offset() + 16L, layerCopy.offset());
+		assertEquals(slice.layerNum + 1, layerCopy.layerNum);
+		assertEquals(slice.objectId(), layerCopy.objectId());
+	}
+
+	@Test
+	public void theLayerCopyOfAnUnnamedItemStaysUnnamed() {
+		final DataItemImpl layerCopy = new DataItemImpl(new DataItemImpl(), 0L, 10L, false);
+		assertNull(layerCopy.name());
+		assertEquals(10L, layerCopy.size());
+	}
+
+	@Test
+	public void settingTheOffsetResetsTheSliceOffsetAndPosition() {
+		final DataItemImpl slice = new DataItemImpl("probe-object-0001", 100L, 1_000_000L).slice(4_097L, 8_000L);
+		slice.position(10L);
+		slice.offset(500L);
+		assertEquals(500L, slice.offset());
+		assertEquals(0L, slice.sliceOffset);
+		assertEquals(0L, slice.position());
+	}
+
+	/** Caller-side piece sizes: 1 and 5 cut inside a stamp, 4095 and 4097 cross the 4 KiB boundary. */
+	private static final long[] CAPPED_PIECES = {1, 5, 8, 15, 16, 17, 4095, 4097
+	};
 
 	private static DataItemImpl stampedItem(final DataInput dataInput, final long size) {
 		final DataItemImpl item = new DataItemImpl("probe-object-0001", 100L, size);
@@ -528,7 +611,8 @@ public class DataItemImplTest {
 		return out.toByteArray();
 	}
 
-	private static byte[] writeToSocketCapped(final DataItemImpl item, final int maxPerCall) throws IOException {
+	private static byte[] writeToSocketCapped(final DataItemImpl item, final long piece, final int maxPerCall)
+					throws IOException {
 		final ByteArrayOutputStream out = new ByteArrayOutputStream();
 		final WritableByteChannel channel = new WritableByteChannel() {
 			@Override
@@ -549,28 +633,30 @@ public class DataItemImplTest {
 			public void close() {}
 		};
 		while (item.position() < item.size()) {
-			if (item.writeToSocketChannel(channel, item.size() - item.position()) <= 0) {
+			if (item.writeToSocketChannel(channel, Math.min(piece, item.size() - item.position())) <= 0) {
 				fail("no progress at position " + item.position());
 			}
 		}
 		return out.toByteArray();
 	}
 
-	private static byte[] writeToFile(final DataItemImpl item) throws IOException {
+	private static byte[] writeToFile(final DataItemImpl item, final long piece) throws IOException {
 		final Path tmp = Files.createTempFile("dataitemimpl-identity", ".bin");
-		try (final FileChannel fc = FileChannel.open(tmp, StandardOpenOption.WRITE, StandardOpenOption.TRUNCATE_EXISTING)) {
-			while (item.position() < item.size()) {
-				if (item.writeToFileChannel(fc, item.size() - item.position()) <= 0) {
-					fail("no progress at position " + item.position());
+		try {
+			try (final FileChannel fc = FileChannel.open(tmp, StandardOpenOption.WRITE, StandardOpenOption.TRUNCATE_EXISTING)) {
+				while (item.position() < item.size()) {
+					if (item.writeToFileChannel(fc, Math.min(piece, item.size() - item.position())) <= 0) {
+						fail("no progress at position " + item.position());
+					}
 				}
 			}
+			return Files.readAllBytes(tmp);
+		} finally {
+			Files.delete(tmp);
 		}
-		final byte[] res = Files.readAllBytes(tmp);
-		Files.delete(tmp);
-		return res;
 	}
 
-	private static byte[] writeToAsyncCapped(final DataItemImpl item, final int maxPerCall) {
+	private static byte[] writeToAsyncCapped(final DataItemImpl item, final long piece, final int maxPerCall) {
 		final CopyingAsyncChannel channel = new CopyingAsyncChannel(maxPerCall);
 		final CompletionHandler<Integer, Object> advance = new CompletionHandler<>() {
 			@Override
@@ -587,7 +673,8 @@ public class DataItemImplTest {
 			}
 		};
 		while (item.position() < item.size()) {
-			item.writeToAsyncChannel(channel, item.position(), item.size() - item.position(), null, advance);
+			item.writeToAsyncChannel(
+							channel, item.position(), Math.min(piece, item.size() - item.position()), null, advance);
 		}
 		return channel.copied();
 	}

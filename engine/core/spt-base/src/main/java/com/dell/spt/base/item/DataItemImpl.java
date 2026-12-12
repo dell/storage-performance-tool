@@ -362,7 +362,7 @@ public class DataItemImpl extends ItemImpl implements DataItem {
 		}
 	}
 
-	private long objectId() {
+	long objectId() {
 		final Object src = stampSourceName;
 		if (src == OBJECT_ID_CACHED) {
 			return cachedObjectId;

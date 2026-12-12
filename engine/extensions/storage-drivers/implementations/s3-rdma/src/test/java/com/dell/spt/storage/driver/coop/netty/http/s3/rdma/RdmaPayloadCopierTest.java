@@ -18,6 +18,7 @@ import com.dell.spt.base.item.DataItemImpl;
 import com.github.akurilov.commons.system.SizeInBytes;
 import java.io.IOException;
 import java.nio.ByteBuffer;
+import java.util.Arrays;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CountDownLatch;
@@ -79,6 +80,34 @@ class RdmaPayloadCopierTest {
 					assertArrayEquals(expected, copy(copier, item, size), "ratio mode, size=" + size + ", threads=4");
 					assertTrue(item.slices > 0, "the payload must be split");
 					assertEquals(size, item.position());
+				}
+			}
+		}
+	}
+
+	@Test
+	void unalignedSlicesCopyTheWholeObjectsBytesAtTheirOffsets() throws Exception {
+		final int size = 10 * PART + 12_345;
+		for (final boolean dedupable : new boolean[]{true, false
+		}) {
+			try (final DataInput input = input(dedupable); final var single = new RdmaPayloadCopier(1, "unused-")) {
+				final byte[] whole = copy(single, item(input, size), size);
+				try (final var copier = new RdmaPayloadCopier(4, "rdma-copy-unaligned-")) {
+					// A multipart slice starting past a 4 KiB boundary, and one starting inside a stamp.
+					for (final long[] range : new long[][]{{6_000_000L, 2L * PART + 1
+							}, {5L * 4_096 + 9, PART
+							}
+					}) {
+						final int from = (int) range[0];
+						final int length = (int) range[1];
+						final var part = item(input, size).slice(range[0], range[1]);
+						assertArrayEquals(Arrays.copyOfRange(whole, from, from + length),
+										copy(copier, part, length), "dedupable=" + dedupable + ", from=" + from);
+					}
+					final int from = 6_000_000 + 4_097;
+					final var nested = item(input, size).slice(6_000_000L, 2L * PART + 1).slice(4_097L, PART);
+					assertArrayEquals(Arrays.copyOfRange(whole, from, from + PART), copy(copier, nested, PART),
+									"dedupable=" + dedupable + ", nested");
 				}
 			}
 		}
