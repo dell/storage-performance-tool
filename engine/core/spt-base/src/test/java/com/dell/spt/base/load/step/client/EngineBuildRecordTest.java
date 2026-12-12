@@ -19,9 +19,8 @@ class EngineBuildRecordTest {
 
 	private static final String NODE = "node-address.invalid";
 	private static final String LOCAL = EngineBuildInfoJson.serialize(EngineBuildInfoProvider.global().snapshot());
-	private static final String OTHER_VERSION =
-					"{\"schema_version\":1,\"product\":\"spt-engine\",\"version\":\"0.0.1-other\","
-									+ "\"revision\":\"other\",\"build_time\":\"2000-01-01T00:00:00Z\",\"development\":false,\"source_dirty\":null}";
+	private static final String OTHER_VERSION = "{\"schema_version\":1,\"product\":\"spt-engine\",\"version\":\"0.0.1-other\","
+					+ "\"revision\":\"other\",\"build_time\":\"2000-01-01T00:00:00Z\",\"development\":false,\"source_dirty\":null}";
 
 	@Test
 	void aRecordWithTheSameBuildFieldsNamesTheSameBuild() {
