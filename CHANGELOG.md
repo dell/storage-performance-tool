@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 
 ## [Unreleased]
 
+### Added
+
+- **Target dedupe ratio** — `spt run` generates data with a chosen dedupe ratio, `--object-data-dedupe-ratio N` or `N:1` (1 to 10000; `0` is off), with `--object-data-dedupe-unit` (a power of two from 4KiB, default `128KiB`) and `--object-data-dedupe-salt` (decimal or `0x` hex). The env vars are `SPT_OBJECT_DATA_DEDUPE_RATIO`, `SPT_OBJECT_DATA_DEDUPE_UNIT` and `SPT_OBJECT_DATA_DEDUPE_SALT`. The engine keys are `item.data.dedupe.{ratio,unit,salt}`, written to `defaults.yaml` only when the ratio is active. `spt_run_params.json` records the ratio, unit and salt. The ratio holds for fixed blocks that divide the unit, on full-object writes, and only when the entry and every worker run 5.18 or later. `spt replay` does not carry a ratio. See the Target dedupe ratio section of `cli/docs/SPT_SYNTAX.md` for the limits.
+
 ### Changed
 
 - **`spt` exit status for argument errors** — An argument error now exits 2: an unknown command or flag, a flag value of the wrong type or out of range, a conflicting or missing flag, extra or missing positional arguments, and a bad value in an environment variable or `.env` entry that stands in for a flag. A run, start or scenario failure still exits 1, as does a file that can't be read or holds bad contents, a port conflict or an unreachable host. Values that only the engine checks, such as an `--engine-override` value, still exit 1 as start failures. `update --check` still exits 10 when an update is available, and integrity corruption still exits 20. `spt update` prints the message for an extra argument, and `verify` and `run --generate-only` refuse these arguments before any host check or scenario file is written. **Compatibility:** a script that tested for exit 1 after a bad command line now sees 2; one that tests for a nonzero status is unaffected.

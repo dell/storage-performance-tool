@@ -406,6 +406,10 @@ hardware path must be qualified separately on RDMA-capable systems. It only
 creates or removes bucket names beginning with `spt-version-qual-`, and every
 mutating phase requires `--confirm-target-mutation`.
 
+## Target dedupe ratio
+
+With `--object-data-dedupe-ratio` set, the legacy verify path is off, so its checks do not apply to the generated data. Use `write-verify` and `read-verify` to check the data. The ratio's rules are in [SPT_SYNTAX.md](SPT_SYNTAX.md#target-dedupe-ratio).
+
 ## Version 1 boundaries
 
 - Verification commands require the Linux CLI; Windows fails preflight before

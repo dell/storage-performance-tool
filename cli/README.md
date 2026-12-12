@@ -239,6 +239,7 @@ DELETE detail retains compatibility with engines that do not expose the detailed
 - **Comprehensive Logging**: Configurable file-based logging for debugging
 - **Infrastructure Verification**: Pre-flight checks for distributed testing nodes
 - **Replay Archived Workloads**: Import archived SPT or legacy Mongoose artifacts and replay the equivalent S3 workload against a current target
+- **Target Dedupe Ratio**: Generate data with a chosen dedupe ratio (`--object-data-dedupe-ratio`), with `--object-data-dedupe-unit` and `--object-data-dedupe-salt`. Limits and the mixed-version rule are in [SPT_SYNTAX.md](docs/SPT_SYNTAX.md#target-dedupe-ratio)
 - **S3 Compatible**: Works with any S3-compatible storage endpoint
 
 ## Installation

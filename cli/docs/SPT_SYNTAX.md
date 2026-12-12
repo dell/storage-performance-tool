@@ -45,7 +45,7 @@ You can use these variables to avoid repeating sensitive or commonly used parame
 - **Multipart upload:** `SPT_PART_SIZE` (part size, e.g. `64MB`)
 - **Checksum:** `SPT_CHECKSUM` (algorithm: `crc32`, `crc32c`, `sha1`, `sha256`, `crc64-nvme`)
 - **Integrity qualification:** `SPT_DEFER_VERIFICATION` (true/false), `SPT_INTEGRITY_MAX_CONSOLE_FAILURES`, `SPT_INTEGRITY_RUNTIME_IDENTITY_TIER` (`image` or `payload`)
-- **Data shaping:** `SPT_OBJECT_DATA_COMPRESSIBILITY` (0-100, default 0), `SPT_OBJECT_DATA_DEDUPABLE` (true/false, default true)
+- **Data shaping:** `SPT_OBJECT_DATA_COMPRESSIBILITY` (0-100, default 0), `SPT_OBJECT_DATA_DEDUPABLE` (true/false, default true), `SPT_OBJECT_DATA_DEDUPE_RATIO` (N or N:1, 0 is off), `SPT_OBJECT_DATA_DEDUPE_UNIT` (default 128KiB), `SPT_OBJECT_DATA_DEDUPE_SALT` (decimal or 0x hex)
 - **Storage driver:** `SPT_S3_DRIVER` (driver backend: `default`, `aws`, `rdma`)
 - **RDMA:** `SPT_RDMA`, `RDMA_LOCAL_IP`, `RDMA_DEVICE`, `RDMA_LOG_LEVEL`, `RDMA_THRESHOLD_BYTES`, `RDMA_TIMEOUT_MS`, `RDMA_FALLBACK_ENABLED`, `RDMA_ALLOW_MISSING_BYTES_HEADER`, `RDMA_BUFFER_POOL`, `RDMA_COPY_THREADS`
 
@@ -141,6 +141,9 @@ objects have been removed; those entries therefore no longer refer to readable o
 | `--checksum` | | `""` | Enable S3 checksum validation with the specified algorithm: `crc32`, `crc32c`, `sha1`, `sha256`, `crc64-nvme`. Omit to disable checksums. When set with `--part-size`, checksums are applied per part. (env: `SPT_CHECKSUM`) |
 | `--object-data-compressibility` | | `0` | Target compressibility percentage for generated object data (0-100). Each 4KB chunk is split into random and zero-filled portions. 0 = fully random, 100 = fully compressible. (env: `SPT_OBJECT_DATA_COMPRESSIBILITY`) |
 | `--object-data-dedupable` | | `true` | Whether generated data remains dedupe-friendly. Set `false` to stamp every 4KB with a 16-byte object-id + offset header that practically eliminates inline deduplication. Incompatible with file-based data input. (env: `SPT_OBJECT_DATA_DEDUPABLE`) |
+| `--object-data-dedupe-ratio` | | `0` | Target dedupe ratio R, as `N` or `N:1` from 1 to 10000; `0` is off and cancels an env ratio. Generated data has dedupe ratio R at block sizes that divide the unit (see [Target dedupe ratio](#target-dedupe-ratio)). Not with an explicit `--object-data-dedupable`. (env: `SPT_OBJECT_DATA_DEDUPE_RATIO`) |
+| `--object-data-dedupe-unit` | | `128KiB` | Dedupe block unit U: a power of two from 4KiB, such as `128KiB` or `4MiB`. Needs an active ratio. (env: `SPT_OBJECT_DATA_DEDUPE_UNIT`) |
+| `--object-data-dedupe-salt` | | drawn at random | Run salt, as an unsigned 64-bit decimal or `0x` hex. Needs an active ratio. Give the same salt to reproduce the bytes. (env: `SPT_OBJECT_DATA_DEDUPE_SALT`) |
 | `--save-items` | | `false` | Save `items.csv` listing created objects (`write` only) |
 | `--items-file` | | `""` | Path to an item manifest for `read`, a canonical manifest for `read-verify`, or, for explicit-manifest DELETE, a canonical manifest or the `items.csv` an S3 `write --save-items` saved (current-key deletes; see [S3 DELETE](S3_DELETE.md#saved-s3-items-file)). Omit it for owned seeded DELETE; mutually exclusive with `--delete-existing` |
 | `--delete-batch-size` | | `100` | Standalone DELETE canonical identities per logical request (`1` through `1000`); multi-bucket manifests require `1` |
@@ -1232,6 +1235,31 @@ spt run write \
 - `--object-data-dedupable=false` is incompatible with file-based data input (`item.data.input.file`). If both are configured, the engine rejects the configuration with a clear error.
 - When `--object-data-dedupable=false` is set, data integrity verification is disabled in incompatible paths and a warning is logged. Full stamp-aware verification is planned for a future release.
 
+### Target dedupe ratio
+
+`--object-data-dedupe-ratio R` generates data whose dedupe ratio is R: the logical bytes written divided by the distinct bytes among them, counted in fixed blocks. SPT generates data with a dedupe ratio of R at fixed block sizes from 4 KiB up to the unit U (`--object-data-dedupe-unit`, default `128KiB`) that divide U, for full-object writes. Only a block size that divides U keeps R. Other sizes lose ratio: R = 3 gives about 2.65 at 12 KiB blocks with U = 128 KiB.
+
+SPT does not claim that an array will report R. The array's reported ratio depends on its chunking, alignment, compression order and accounting.
+
+```bash
+spt run write -e http://s3.example:9000 -a KEY -s SECRET -b bench \
+  --object-data-dedupe-ratio 3:1 --object-data-dedupe-unit 128KiB
+```
+
+The unit and salt are recorded in `defaults.yaml` under `item.data.dedupe` and in `spt_run_params.json`. When the ratio is active and no `--object-data-dedupe-salt` is given, the CLI draws a salt at random once per run. Each step derives its own salt from the run salt, so steps and runs do not repeat unique blocks.
+
+Limits:
+
+- **Array behaviour.** The array must deduplicate fixed blocks of a grain G with 4 KiB ≤ G ≤ U that divides U, with objects stored block-aligned. A grain of 2U collapses the ratio to about 1.3 at R = 3. A constant header in front of the data, or unaligned packing of objects, also lowers the ratio.
+- **Multipart part size.** Arrays that align each multipart part separately lose ratio when the part size is not a multiple of U. SPT warns when `--part-size` is not a multiple of the unit and the ratio is active; the run still starts.
+- **Content-defined chunking.** Arrays that chunk by content lose ratio at the default unit. For such arrays, raise the unit, for example to `512KiB`. At R = 3 that recovers about 2.5 to 2.8 at 8 to 64 KiB average chunks.
+- **Compress before dedupe.** A compression window larger than U collapses dedupe.
+- **Scope.** The ratio is promised for full-object writes (PUT and multipart create). Updates, appends and ranged updates are best effort. It does not apply to server-side copies, `s3-tables`, `read --items-file`, `delete`, `list` or `stat`.
+- **Explicit salts.** Serial names written twice within one step repeat unique blocks. Different steps, runs and replays do not, because their salts differ.
+- **Replay.** `spt replay` does not carry a ratio. The replayed workload writes ordinary data.
+- **Mixed versions.** Set a ratio only when the entry and every worker run 5.18 or later. An older worker ignores the ratio silently and writes ordinary data.
+- **Legacy verify.** With a ratio set, the legacy S3 verify path is off. Use `write-verify` and `read-verify` to check the data, as described in [S3 Persisted-Data Integrity Verification](S3_INTEGRITY.md).
+
 ### Mixed Workload
 
 The `mixed` workload runs GET, PUT, DELETE, and STAT operations concurrently with configurable weights. A seed phase pre-creates objects, then the benchmark phase issues operations at the specified distribution for the given duration.
@@ -1626,6 +1654,7 @@ current=5.10.4 latest=5.11.0 available=true
 | `mixed` workload | Implemented |
 | Data compressibility control (`--object-data-compressibility`) | Implemented |
 | Anti-dedupe stamping (`--object-data-dedupable`) | Implemented |
+| Target dedupe ratio (`--object-data-dedupe-ratio`) | Implemented |
 | Post-quantum TLS (`pqcMode`: `off`/`prefer`/`require`) | Implemented |
 | `delete` workload | Implemented |
 | `results` command | Planned (stub exists) |
