@@ -129,6 +129,36 @@ class DataItemFileRegionTest {
 		}
 	}
 
+	@Test
+	void shapedWholeRootRegionBytesEqualRootRead() throws Exception {
+		final long rootSize = 8L * 1024 * 1024;
+		for (final double ratio : new double[]{1.0, 2.5, 3.0
+		}) {
+			try (final var dataInput = DataInput.instance(
+							null, "7a42d9c483244167", new SizeInBytes("1MB"), 1, false, 50.0, true,
+							ratio, 128 * 1024, 0x2b7e1516L)) {
+				final var root = new DataItemImpl("item", 0, rootSize);
+				root.dataInput(dataInput);
+				final var expected = new byte[(int) rootSize];
+				final var expectedBuf = ByteBuffer.wrap(expected);
+				while (expectedBuf.hasRemaining()) {
+					root.read(expectedBuf);
+				}
+				root.position(0);
+				final var region = new DataItemFileRegion(root);
+				final var target = new CollectingLimitedWritableByteChannel(7);
+				try {
+					while (target.written() < region.count()) {
+						region.transferTo(target, target.written());
+					}
+				} finally {
+					region.release();
+				}
+				assertArrayEquals(expected, target.bytes(), () -> "ratio " + ratio + " whole root");
+			}
+		}
+	}
+
 	private static final class CollectingLimitedWritableByteChannel implements WritableByteChannel {
 		private final int maxBytesPerWrite;
 		private final ByteArrayOutputStream out = new ByteArrayOutputStream();

@@ -13,6 +13,7 @@ import com.dell.spt.base.data.DataInput;
 import com.dell.spt.base.env.Extension;
 import com.dell.spt.base.item.DataItem;
 import com.dell.spt.base.item.DataItemImpl;
+import com.dell.spt.base.item.io.IntegrityManifestItemInput;
 import com.dell.spt.base.item.op.OpType;
 import com.dell.spt.base.item.op.Operation;
 import com.dell.spt.base.item.op.OperationRetryPolicy;
@@ -34,8 +35,10 @@ import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.security.MessageDigest;
 import java.util.ArrayList;
 import java.util.Comparator;
+import java.util.HexFormat;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -639,44 +642,56 @@ final class S3AwsMultipartStepCountsTest {
 
 	@Test
 	void aShapedMultipartObjectWithAlignedPartsIsStoredAsItsRead() throws Exception {
-		assertShapedMultipartObjectIsStoredAsItsRead("10MiB", "5MiB", 10L * 1024 * 1024);
+		assertShapedMultipartObjectIsStoredAsItsRead("10MiB", "5MiB", 10L * 1024 * 1024, false);
 	}
 
 	@Test
 	void aShapedMultipartObjectWithUnalignedPartsIsStoredAsItsRead() throws Exception {
-		assertShapedMultipartObjectIsStoredAsItsRead("11000000", "5500000", 11_000_000L);
+		assertShapedMultipartObjectIsStoredAsItsRead("11000000", "5500000", 11_000_000L, false);
+	}
+
+	@Test
+	void aShapedMultipartObjectWithAlignedPartsAndIntegrityMetadataIsStoredAsItsRead() throws Exception {
+		assertShapedMultipartObjectIsStoredAsItsRead("10MiB", "5MiB", 10L * 1024 * 1024, true);
+	}
+
+	@Test
+	void aShapedMultipartObjectWithUnalignedPartsAndIntegrityMetadataIsStoredAsItsRead() throws Exception {
+		assertShapedMultipartObjectIsStoredAsItsRead("11000000", "5500000", 11_000_000L, true);
 	}
 
 	/**
 	 * One shaped multipart write of {@code size} in parts of {@code threshold}: the parts, in part-number order,
 	 * are the object the stub stores, and it equals the item's read bytes at the offset the items file records.
+	 * With integrity metadata, the one initiation carries the SHA-256 of that stored object.
 	 */
-	private void assertShapedMultipartObjectIsStoredAsItsRead(final String size, final String threshold, final long bytes)
-					throws Exception {
+	private void assertShapedMultipartObjectIsStoredAsItsRead(
+					final String size, final String threshold, final long bytes, final boolean withIntegrity) throws Exception {
 		final var stepId = "s3-aws-shaped-multipart-" + System.nanoTime();
 		final var items = home.resolve("items-" + System.nanoTime() + ".csv").toString();
+		final var integrity = withIntegrity ? ", \"integrity\": {\"mode\": \"metadata\"}" : "";
 		final var scenario = """
 						Load.config({
 							"load": {
 								"step": {"id": "%s", "limit": {"time": "%s"}},
 								"op": {"limit": {"count": 1}, "retry": false, "retryLimit": 1, "wait": {"limit": %d}}
 							},
-							"storage": {"driver": {"limit": {"concurrency": 1}}},
+							"storage": {"driver": {"limit": {"concurrency": 1}}%s},
 							"item": {"data": {
 								"size": "%s", "ranges": {"threshold": "%s"}, "dedupable": true,
 								"dedupe": {"ratio": 3.0, "unit": "128KiB", "salt": "0x2b7e1516"},
 								"input": {"seed": "7a42d9c483244167", "compressibility": 50.0, "layer": {"size": "1MB", "cache": 1, "heap": false}}
 							}, "output": {"file": "%s"}}
 						}).run();
-						""".formatted(stepId, TIME_LIMIT, WAIT_LIMIT_SECONDS, size, threshold, items);
+						""".formatted(stepId, TIME_LIMIT, WAIT_LIMIT_SECONDS, integrity, size, threshold, items);
 		final var outcomes = run(stepId, System.nanoTime() & Long.MAX_VALUE, scenario);
 		assertEquals(List.of(1L, 0L), outcomes.get("CREATE-1"), outcomes::toString);
 
-		final var rows = Files.readAllLines(Path.of(items)).stream().filter(row -> !row.isBlank()).toList();
+		final var manifestHeader = String.join(",", IntegrityManifestItemInput.HEADER);
+		final var rows = Files.readAllLines(Path.of(items)).stream()
+						.filter(row -> !row.isBlank() && !row.equals(manifestHeader))
+						.toList();
 		assertEquals(1, rows.size(), rows::toString);
-		final var written = new DataItemImpl(rows.get(0));
-		final var name = written.name().substring(written.name().lastIndexOf('/') + 1);
-
 		final var parts = stub.receivedParts.stream()
 						.sorted(Comparator.comparingInt(part -> partNumber(part.query())))
 						.toList();
@@ -685,7 +700,15 @@ final class S3AwsMultipartStepCountsTest {
 			stored.writeBytes(part.payload());
 		}
 		assertEquals(bytes, stored.size(), () -> parts.size() + " parts: " + stub.receivedParts);
-
+		if (withIntegrity) {
+			// A manifest row has no offset, so the stored parts are checked against the initiation digest.
+			final var initiation = stub.receivedInitiations.get(0);
+			final var digest = HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(stored.toByteArray()));
+			assertEquals(digest, initiation.header("x-amz-meta-spt-integrity-digest"), () -> "digest on initiation: " + initiation.headers());
+			return;
+		}
+		final var written = new DataItemImpl(rows.get(0));
+		final var name = written.name().substring(written.name().lastIndexOf('/') + 1);
 		final var root = new DataItemImpl(name, written.offset(), bytes);
 		root.dataInput(DataInput.instance(
 						null, "7a42d9c483244167", new SizeInBytes("1MB"), 1, false, 50.0, true, 3.0, 128 * 1024,

@@ -145,6 +145,54 @@ class SeekableByteChannelChunkedNioStreamTest {
 	}
 
 	@Test
+	void shapedWholeRootStreamBytesEqualRootRead() throws Exception {
+		assertShapedRootStreamEqualsRead(8L * 1024 * 1024, new double[]{1.0, 2.5, 3.0
+		}, 1);
+	}
+
+	@Test
+	void shapedRootLargerThanOneChunkStreamBytesEqualRootRead() throws Exception {
+		assertShapedRootStreamEqualsRead(20L * 1024 * 1024, new double[]{3.0
+		}, 2);
+	}
+
+	private static void assertShapedRootStreamEqualsRead(final long rootSize, final double[] ratios, final int minChunks)
+					throws Exception {
+		for (final double ratio : ratios) {
+			try (final var dataInput = DataInput.instance(
+							null, "7a42d9c483244167", new SizeInBytes("1MB"), 1, false, 50.0, true,
+							ratio, 128 * 1024, 0x2b7e1516L)) {
+				final var root = new DataItemImpl("item", 0, rootSize);
+				root.dataInput(dataInput);
+				final var expected = new byte[(int) rootSize];
+				final var expectedBuf = ByteBuffer.wrap(expected);
+				while (expectedBuf.hasRemaining()) {
+					root.read(expectedBuf);
+				}
+				root.position(0);
+				final var stream = new SeekableByteChannelChunkedNioStream(root);
+				final var out = new ByteArrayOutputStream();
+				int chunks = 0;
+				try {
+					while (!stream.isEndOfInput()) {
+						final ByteBuf chunk = stream.readChunk(UnpooledByteBufAllocator.DEFAULT);
+						final var bytes = new byte[chunk.readableBytes()];
+						chunk.readBytes(bytes);
+						out.write(bytes, 0, bytes.length);
+						chunk.release();
+						chunks++;
+					}
+				} finally {
+					stream.close();
+				}
+				final int chunkCount = chunks;
+				assertTrue(chunkCount >= minChunks, () -> "chunks " + chunkCount + " for " + rootSize + " B");
+				assertArrayEquals(expected, out.toByteArray(), () -> "ratio " + ratio + " root " + rootSize);
+			}
+		}
+	}
+
+	@Test
 	void readsInMultipleChunks_largeContent() throws Exception {
 		// Create data larger than BUFF_SIZE_MAX to trigger chunking.
 		// BUFF_SIZE_MAX is defined in StorageDriver, typically 1MB.

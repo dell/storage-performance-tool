@@ -3,6 +3,7 @@ package com.dell.spt.storage.driver.coop.aws.s3;
 import com.dell.spt.base.Constants;
 import com.dell.spt.base.config.ConfigFormat;
 import com.dell.spt.base.config.ConfigUtil;
+import com.dell.spt.base.data.DataDedupeConfig;
 import com.dell.spt.base.data.DataInput;
 import com.dell.spt.base.integrity.IntegrityConfig;
 import com.dell.spt.base.integrity.IntegrityInputProvenance;
@@ -348,18 +349,41 @@ public class S3AwsStorageDriverTest {
 	@Nested
 	class ShapedBodyTest {
 
+		private static final String SHAPED_KEY = "obj-0000";
+		private static final int SHAPED_UNIT = 128 * 1024;
+		private static final long PHASE_CONST = 0x517CC1B727220A95L;
+
+		/** Whether a block of the object named {@code name} is unique at {@code ratio}, from the dedupe selection. */
+		private static boolean hasUniqueBlock(final String name, final long size, final double ratio) {
+			final long step = DataDedupeConfig.uniqueStep(ratio);
+			final long phase = DataDedupeConfig.splitmix64(DataDedupeConfig.fnv1a64(name) ^ PHASE_CONST);
+			final long blocks = (size + SHAPED_UNIT - 1) / SHAPED_UNIT;
+			for (long block = 0; block < blocks; block++) {
+				if (step == 0L) {
+					return true;
+				}
+				final long frac = block * step + phase;
+				if (Long.compareUnsigned(frac + step, frac) < 0) {
+					return true;
+				}
+			}
+			return false;
+		}
+
 		@ParameterizedTest
-		@CsvSource({"4096, 3.0", "196608, 2.5", "196608, 1.0"
+		@CsvSource({"4096, 3.0", "4096, 1.0", "196608, 2.5", "196608, 1.0"
 		})
 		@SuppressWarnings("unchecked")
 		void putBodyBytesEqualTheShapedItemRead(final long size, final double ratio) throws Exception {
+			assertTrue(hasUniqueBlock(SHAPED_KEY, size, ratio),
+							"no unique block for " + size + " B at ratio " + ratio + "; the body would be duplicate-only");
 			when(mockS3Client.putObject(any(PutObjectRequest.class), any(AsyncRequestBody.class)))
 							.thenReturn(CompletableFuture.completedFuture(PutObjectResponse.builder().build()));
 			final var dataInput = DataInput.instance(
-							null, "7a42d9c483244167", new SizeInBytes("1MB"), 1, false, 50.0, true, ratio, 128 * 1024, 0x2b7e1516L);
-			final DataItem item = new DataItemImpl("key", 0, size);
+							null, "7a42d9c483244167", new SizeInBytes("1MB"), 1, false, 50.0, true, ratio, SHAPED_UNIT, 0x2b7e1516L);
+			final DataItem item = new DataItemImpl(SHAPED_KEY, 0, size);
 			item.dataInput(dataInput);
-			final DataItem reference = new DataItemImpl("key", 0, size);
+			final DataItem reference = new DataItemImpl(SHAPED_KEY, 0, size);
 			reference.dataInput(dataInput);
 			final var expected = ByteBuffer.allocate((int) size);
 			while (expected.hasRemaining()) {

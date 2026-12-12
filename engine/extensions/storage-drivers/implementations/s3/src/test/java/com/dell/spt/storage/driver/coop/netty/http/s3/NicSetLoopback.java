@@ -120,6 +120,8 @@ final class NicSetLoopback implements AutoCloseable {
 	private final List<HttpServer> servers = new ArrayList<>();
 	private final ExecutorService serverThreads = Executors.newCachedThreadPool();
 	private final List<Request> requests = new CopyOnWriteArrayList<>();
+	/** The integrity digest header of each multipart initiation, in arrival order. */
+	private final List<String> initiationDigests = new CopyOnWriteArrayList<>();
 	private final Map<String, byte[]> objects = new ConcurrentHashMap<>();
 	/** Each upload's parts by number; parts of one upload arrive on several listeners at once. */
 	private final Map<String, Map<Integer, byte[]>> uploads = new ConcurrentHashMap<>();
@@ -505,6 +507,10 @@ final class NicSetLoopback implements AutoCloseable {
 		return List.copyOf(requests);
 	}
 
+	List<String> initiationDigests() {
+		return List.copyOf(initiationDigests);
+	}
+
 	/** The requests on object keys; the bucket check and listings are on the bucket itself. */
 	List<Request> objectRequests() {
 		return requests.stream().filter(Request::isObjectRequest).toList();
@@ -612,6 +618,12 @@ final class NicSetLoopback implements AutoCloseable {
 			final var stopCounting = countUntilReply(source);
 			try {
 				requests.add(request);
+				if ("POST".equals(request.method()) && request.query() != null && request.query().contains("uploads")) {
+					final var digest = exchange.getRequestHeaders().getFirst("x-amz-meta-spt-integrity-digest");
+					if (digest != null) {
+						initiationDigests.add(digest);
+					}
+				}
 				final var objectRequest = request.isObjectRequest() ? objectRequestCount.incrementAndGet() : 0;
 				if (objectRequest > 0 && dropOnListener.test(listener)) {
 					dropExchange(exchange);

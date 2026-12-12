@@ -1470,9 +1470,9 @@ public class S3StorageDriverTest {
 			final Config cfg = baseConfig(false, 4, true, algorithm, "s3.us-east-1.amazonaws.com:443");
 			final TestS3Driver drv = new TestS3Driver(cfg);
 			final var parent = new com.dell.spt.base.item.op.composite.data.CompositeDataOperationImpl<com.dell.spt.base.item.DataItem>(
-							0, OpType.CREATE, root, "/bucket", null, TEST_CRED, null, 0, partSize);
+							0, OpType.CREATE, root, null, "/bucket", TEST_CRED, null, 0, partSize);
 			final var part = new com.dell.spt.base.item.op.partial.data.PartialDataOperationImpl<com.dell.spt.base.item.DataItem>(
-							0, OpType.CREATE, root.slice(from, partSize), "/bucket", null, TEST_CRED, 0, parent);
+							0, OpType.CREATE, root.slice(from, partSize), null, "/bucket", TEST_CRED, 0, parent);
 			final HttpHeaders headers = new DefaultHttpHeaders();
 			drv.applyChecksum(headers, (Operation<Item>) (Operation<?>) part);
 			assertEquals(

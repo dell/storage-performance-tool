@@ -11,6 +11,7 @@ import com.dell.spt.base.data.DataDedupeConfig;
 import com.dell.spt.base.data.DataInput;
 import com.dell.spt.base.integrity.IntegrityCsvArtifacts;
 import com.dell.spt.base.item.DataItemImpl;
+import com.dell.spt.base.item.io.IntegrityManifestItemInput;
 import com.dell.spt.base.load.lifecycle.OperationLifecycleArtifact;
 import com.dell.spt.base.load.step.file.FileManager;
 import com.dell.spt.base.logging.Loggers;
@@ -21,6 +22,8 @@ import java.io.UncheckedIOException;
 import java.nio.ByteBuffer;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.security.MessageDigest;
+import java.util.HexFormat;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -1049,42 +1052,62 @@ final class S3MultipartStepCountsTest {
 
 	@Test
 	void aShapedMultipartObjectWithAlignedPartsIsStoredAsItsRead() throws Exception {
-		assertShapedMultipartObjectIsStoredAsItsRead("10MiB", "5MiB", 10L * 1024 * 1024);
+		assertShapedMultipartObjectIsStoredAsItsRead("10MiB", "5MiB", 10L * 1024 * 1024, false);
 	}
 
 	@Test
 	void aShapedMultipartObjectWithUnalignedPartsIsStoredAsItsRead() throws Exception {
-		assertShapedMultipartObjectIsStoredAsItsRead("11000000", "5500000", 11_000_000L);
+		assertShapedMultipartObjectIsStoredAsItsRead("11000000", "5500000", 11_000_000L, false);
 	}
 
-	private void assertShapedMultipartObjectIsStoredAsItsRead(final String size, final String threshold, final long bytes)
-					throws Exception {
+	@Test
+	void aShapedMultipartObjectWithAlignedPartsAndIntegrityMetadataIsStoredAsItsRead() throws Exception {
+		assertShapedMultipartObjectIsStoredAsItsRead("10MiB", "5MiB", 10L * 1024 * 1024, true);
+	}
+
+	@Test
+	void aShapedMultipartObjectWithUnalignedPartsAndIntegrityMetadataIsStoredAsItsRead() throws Exception {
+		assertShapedMultipartObjectIsStoredAsItsRead("11000000", "5500000", 11_000_000L, true);
+	}
+
+	private void assertShapedMultipartObjectIsStoredAsItsRead(
+					final String size, final String threshold, final long bytes, final boolean withIntegrity) throws Exception {
 		final var items = tempDir.resolve("items-" + System.nanoTime() + ".csv").toString();
+		final var integrity = withIntegrity ? ", \"integrity\": {\"mode\": \"metadata\"}" : "";
 		timed(null, """
 						Load.config({
 							"load": {
 								"step": {"limit": {"time": "%s"}},
 								"op": {"limit": {"count": 1}, "retry": false, "retryLimit": 1, "wait": {"limit": %d}}
 							},
-							"storage": {"driver": {"limit": {"concurrency": 1}}},
+							"storage": {"driver": {"limit": {"concurrency": 1}}%s},
 							"item": {"data": {
 								"size": "%s", "ranges": {"threshold": "%s"}, "dedupable": true,
 								"dedupe": {"ratio": 3.0, "unit": "128KiB", "salt": "0x2b7e1516"},
 								"input": {"seed": "7a42d9c483244167", "compressibility": 50.0, "layer": {"size": "1MB", "cache": 1, "heap": false}}
 							}, "output": {"file": "%s"}}
 						}).run();
-						""".formatted(TIME_LIMIT, LONG_WAIT_LIMIT_SECONDS, size, threshold, items));
-		final var rows = Files.readAllLines(Path.of(items)).stream().filter(row -> !row.isBlank()).toList();
+						""".formatted(TIME_LIMIT, LONG_WAIT_LIMIT_SECONDS, integrity, size, threshold, items));
+		final var manifestHeader = String.join(",", IntegrityManifestItemInput.HEADER);
+		final var rows = Files.readAllLines(Path.of(items)).stream()
+						.filter(row -> !row.isBlank() && !row.equals(manifestHeader))
+						.toList();
 		assertEquals(1, rows.size(), rows::toString);
-		final var written = new DataItemImpl(rows.get(0));
 		final var complete = stub.objectRequests().stream()
 						.filter(request -> S3NicSetWorkloadTest.phase(request).equals("POST complete"))
 						.toList();
 		assertEquals(1, complete.size(), () -> "one completed upload: " + stub.objectRequests());
 		final var path = complete.get(0).path();
-		assertEquals(path, written.name(), () -> "items row " + rows.get(0));
 		final var stored = stub.object(path);
 		assertNotNull(stored, path);
+		if (withIntegrity) {
+			// A manifest row has no offset, so the stored object is checked against the initiation digest.
+			final var digest = HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(stored));
+			assertEquals(List.of(digest), stub.initiationDigests(), () -> "digest on initiation for " + path);
+			return;
+		}
+		final var written = new DataItemImpl(rows.get(0));
+		assertEquals(path, written.name(), () -> "items row " + rows.get(0));
 		final var root = new DataItemImpl(path.substring(path.lastIndexOf('/') + 1), written.offset(), bytes);
 		root.dataInput(DataInput.instance(
 						null, "7a42d9c483244167", new SizeInBytes("1MB"), 1, false, 50.0, true, 3.0, 128 * 1024,
