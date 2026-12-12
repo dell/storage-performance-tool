@@ -33,11 +33,17 @@ func TestReadVerifyRejectsUnsupportedDotEnvDefaultsBeforeExecution(t *testing.T)
 		{name: "part size", envKey: constants.EnvPartSize, value: "5MiB", flag: "part-size"},
 		{name: "compressibility", envKey: constants.EnvObjectDataCompressibility, value: "25", flag: "object-data-compressibility"},
 		{name: "dedupable", envKey: constants.EnvObjectDataDedupable, value: "false", flag: "object-data-dedupable"},
+		{name: "dedupe ratio", envKey: constants.EnvObjectDataDedupeRatio, value: "3", flag: flagObjectDataDedupeRatio},
+		{name: "dedupe unit", envKey: constants.EnvObjectDataDedupeUnit, value: "128KiB", flag: flagObjectDataDedupeUnit},
+		{name: "dedupe salt", envKey: constants.EnvObjectDataDedupeSalt, value: "7", flag: flagObjectDataDedupeSalt},
 	}
 	allKeys := []string{
 		constants.EnvPartSize,
 		constants.EnvObjectDataCompressibility,
 		constants.EnvObjectDataDedupable,
+		constants.EnvObjectDataDedupeRatio,
+		constants.EnvObjectDataDedupeUnit,
+		constants.EnvObjectDataDedupeSalt,
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {

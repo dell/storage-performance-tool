@@ -84,7 +84,8 @@ func TestRunCmdKeepsSptRdmaOnlyForTheRdmaDriverOnEveryRoute(t *testing.T) {
 				clearEnvDefaultsTestEnv(t)
 				for _, key := range []string{constants.EnvChecksum, constants.EnvIntegrityMaxConsoleFails,
 					constants.EnvIntegrityRuntimeIdentity, constants.EnvObjectDataCompressibility,
-					constants.EnvObjectDataDedupable, constants.EnvRdmaPoolShortfall} {
+					constants.EnvObjectDataDedupable, constants.EnvObjectDataDedupeRatio,
+					constants.EnvObjectDataDedupeUnit, constants.EnvObjectDataDedupeSalt, constants.EnvRdmaPoolShortfall} {
 					t.Setenv(key, "")
 				}
 				t.Setenv(constants.EnvRdmaEnabled, tc.rdmaEnv)

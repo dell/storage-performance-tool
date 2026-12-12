@@ -43,6 +43,9 @@ func newRunLikeCmd() *cobra.Command {
 	c.Flags().StringArray(flagEngineOverride, []string{}, "")
 	c.Flags().String("s3-driver", "default", "")
 	c.Flags().String("part-size", "", "")
+	c.Flags().String(flagObjectDataDedupeRatio, "", "")
+	c.Flags().String(flagObjectDataDedupeUnit, "", "")
+	c.Flags().String(flagObjectDataDedupeSalt, "", "")
 	c.Flags().Bool(flagDeferVerification, false, "")
 	c.Flags().Int("auth-version", 4, "")
 	return c

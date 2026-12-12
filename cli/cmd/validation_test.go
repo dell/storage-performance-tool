@@ -498,6 +498,9 @@ func newIntegrityValidationCommand(t *testing.T) *cobra.Command {
 	cmd.Flags().Bool(flagDeferVerification, false, "")
 	cmd.Flags().Int("integrity-max-console-failures", 20, "")
 	cmd.Flags().Bool("auto-results", true, "")
+	cmd.Flags().String(flagObjectDataDedupeRatio, "", "")
+	cmd.Flags().String(flagObjectDataDedupeUnit, "", "")
+	cmd.Flags().String(flagObjectDataDedupeSalt, "", "")
 	cmd.Flags().String("items-file", "", "")
 	cmd.Flags().StringArray(flagEngineOverride, nil, "")
 	cmd.Flags().String(flagIntegrityRuntimeIdentityTier, constants.IntegrityRuntimeIdentityTierImage, "")
@@ -695,6 +698,9 @@ func TestValidateReadVerifyRejectsEffectiveOSEnvironmentOptions(t *testing.T) {
 		{name: "part size", envKey: constants.EnvPartSize, value: "5MiB", flag: "part-size"},
 		{name: "compressibility", envKey: constants.EnvObjectDataCompressibility, value: "25", flag: "object-data-compressibility"},
 		{name: "dedupable", envKey: constants.EnvObjectDataDedupable, value: "false", flag: "object-data-dedupable"},
+		{name: "dedupe ratio", envKey: constants.EnvObjectDataDedupeRatio, value: "3", flag: flagObjectDataDedupeRatio},
+		{name: "dedupe unit", envKey: constants.EnvObjectDataDedupeUnit, value: "128KiB", flag: flagObjectDataDedupeUnit},
+		{name: "dedupe salt", envKey: constants.EnvObjectDataDedupeSalt, value: "7", flag: flagObjectDataDedupeSalt},
 		{name: "deferred verification", envKey: constants.EnvDeferVerification, value: "true", flag: flagDeferVerification},
 	}
 	for _, test := range tests {
