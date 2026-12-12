@@ -104,7 +104,7 @@ final class RdmaPayloadCopier implements AutoCloseable {
 	void copy(final DataItem item, final ByteBuffer dst, final int size) throws IOException {
 		dst.clear();
 		dst.limit(size);
-		// A slice restarts the item's stamp chunks, so only a copy from the item's start is split.
+		// A copy from a non-zero position is not split.
 		final int parts = helpers == null || item.position() != 0 ? 1 : Math.min(threads, size / PART_BYTES);
 		if (parts < 2 && !stoppable) {
 			fill(item, dst, size);
