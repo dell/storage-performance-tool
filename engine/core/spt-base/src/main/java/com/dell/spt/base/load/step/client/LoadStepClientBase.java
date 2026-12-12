@@ -114,6 +114,7 @@ import java.util.Map;
 import java.util.NoSuchElementException;
 import java.util.Locale;
 import java.util.Objects;
+import java.util.OptionalDouble;
 import java.util.OptionalLong;
 import java.util.Set;
 import java.util.concurrent.Callable;
@@ -686,6 +687,7 @@ public abstract class LoadStepClientBase<T extends LoadStepClient<T>>
 		}
 		fileMgrs.clear();
 		initFileManagers(nodeAddrs, fileMgrs);
+		refuseUnsupportedRatio(loadStepId(), effectiveStepConfigs(), nodeAddrs, this::resolveStepManager);
 		// A step that publishes none of the files claims no id: a later one of the run may be the first.
 		final boolean firstInRun = !nodeAddrs.isEmpty() && !paths.isEmpty()
 						&& RUN_STEP_IDS.firstInRun(runId(), loadStepId());
@@ -956,9 +958,14 @@ public abstract class LoadStepClientBase<T extends LoadStepClient<T>>
 	 * server wraps an unknown method as a {@code ServerException} around an {@code UnmarshalException}.
 	 */
 	static boolean lacksStepIdFilesPreparation(final Throwable failure) {
+		return lacksMethod(failure, LoadStepManagerService.NO_STEP_ID_FILES_PREPARATION);
+	}
+
+	/** Whether a failure is a node's answer to a call it does not know: the default's message, or an unknown method hash. */
+	static boolean lacksMethod(final Throwable failure, final String defaultMessage) {
 		for (Throwable cause = failure; cause != null; cause = cause.getCause()) {
 			final String message = cause.getMessage();
-			if (message != null && message.contains(LoadStepManagerService.NO_STEP_ID_FILES_PREPARATION)) {
+			if (message != null && message.contains(defaultMessage)) {
 				return true;
 			}
 			if (cause instanceof UnmarshalException && message != null && message.contains("unrecognized method hash")) {
@@ -966,6 +973,78 @@ public abstract class LoadStepClientBase<T extends LoadStepClient<T>>
 			}
 		}
 		return false;
+	}
+
+	/** Each sub-step's effective configuration, as {@link #effectiveConfig} gives each metrics row; the base alone without contexts. */
+	protected List<Config> effectiveStepConfigs() {
+		if (ctxConfigs == null || ctxConfigs.isEmpty()) {
+			return List.of(config);
+		}
+		final var configs = new ArrayList<Config>(ctxConfigs.size());
+		for (var originIndex = 0; originIndex < ctxConfigs.size(); originIndex++) {
+			final var effective = effectiveConfig(originIndex);
+			configs.add(effective == null ? config : effective);
+		}
+		return configs;
+	}
+
+	/** The ratio the step's nodes must honour: the first above zero among its effective configurations. */
+	static OptionalDouble neededDedupeRatio(final List<Config> effectiveConfigs) {
+		for (final var effective : effectiveConfigs) {
+			final var settings = DataDedupeConfig.settings(dedupeDataConfig(effective));
+			if (settings.active()) {
+				return OptionalDouble.of(settings.ratio());
+			}
+		}
+		return OptionalDouble.empty();
+	}
+
+	/**
+	 * Refuses the step when a node cannot honour the target dedupe ratio its effective configurations need, before any
+	 * node prepares files or starts a slice. The nodes are asked only when a ratio is needed; a node that does not know
+	 * the call is counted as one that lacks the capability, and any other failure of the call stays the start's failure.
+	 */
+	static void refuseUnsupportedRatio(
+					final String stepId, final List<Config> effectiveConfigs, final List<String> nodeAddrs, final StepManagers managers) {
+		final var needed = neededDedupeRatio(effectiveConfigs);
+		if (needed.isEmpty()) {
+			return;
+		}
+		var lacking = 0;
+		for (final var node : nodeAddrs) {
+			throwIfStartStopped(stepId, node);
+			final boolean supported;
+			try {
+				final var manager = managers.resolve(node);
+				if (manager == null) {
+					throw new IllegalStateException("no step manager service @ " + node);
+				}
+				supported = manager.engineCapabilities().contains(LoadStepManagerService.CAPABILITY_DEDUPE_RATIO);
+			} catch (final Exception failure) {
+				throwUncheckedIfInterrupted(failure);
+				throwIfStartStopped(stepId, node);
+				if (!lacksMethod(failure, LoadStepManagerService.NO_ENGINE_CAPABILITIES)) {
+					throwUnchecked(failure);
+				}
+				Loggers.ERR.error("{}: node {} does not know the engine capabilities call, so it runs an older SPT", stepId, node);
+				lacking++;
+				continue;
+			}
+			throwIfStartStopped(stepId, node);
+			if (!supported) {
+				Loggers.ERR.error("{}: node {} does not support {}", stepId, node, LoadStepManagerService.CAPABILITY_DEDUPE_RATIO);
+				lacking++;
+			}
+		}
+		if (lacking > 0) {
+			throw new RunTerminalException(
+							IntegrityTerminalException.Category.CONFIGURATION,
+							stepId,
+							"Step " + stepId + ": item.data.dedupe.ratio=" + needed.getAsDouble() + " needs every engine to support "
+											+ LoadStepManagerService.CAPABILITY_DEDUPE_RATIO + " (SPT 5.18 or later); " + lacking + " of "
+											+ (1 + nodeAddrs.size()) + " engines does not. Run the same SPT version on the entry and every worker, or remove the ratio.",
+							null);
+		}
 	}
 
 	private AdmissionBarrier newAdmissionBarrier() {

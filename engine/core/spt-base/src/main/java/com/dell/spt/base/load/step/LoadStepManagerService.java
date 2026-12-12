@@ -5,12 +5,17 @@ import com.dell.spt.base.svc.Service;
 import com.github.akurilov.confuse.Config;
 import java.rmi.RemoteException;
 import java.util.List;
+import java.util.Set;
 
 public interface LoadStepManagerService extends Service {
 
 	String SVC_NAME = "load/step/manager";
 	/** The message of {@link #prepareStepIdFiles}'s default, which the Entry Node recognizes as an older worker's. */
 	String NO_STEP_ID_FILES_PREPARATION = "worker does not prepare a step's files";
+	/** The message of {@link #engineCapabilities}'s default, which the Entry Node recognizes as an older worker's. */
+	String NO_ENGINE_CAPABILITIES = "NO_ENGINE_CAPABILITIES";
+	/** A worker that honours {@code item.data.dedupe.ratio}; the {@code /1} is the generator's block layout version. */
+	String CAPABILITY_DEDUPE_RATIO = "item.data.dedupe.ratio/1";
 
 	String newStepService(final String stepType, final Config config, final List<Config> ctxConfigs)
 					throws RemoteException;
@@ -53,5 +58,15 @@ public interface LoadStepManagerService extends Service {
 	default boolean prepareStepIdFiles(final long runId, final String stepId, final List<String> loggerNames)
 					throws RemoteException {
 		throw new RemoteException(NO_STEP_ID_FILES_PREPARATION);
+	}
+
+	/**
+	 * The capabilities this node honours, such as {@link #CAPABILITY_DEDUPE_RATIO}. The Entry Node calls it only for a
+	 * step that needs one; an older node does not know the call.
+	 *
+	 * @throws RemoteException also when the node does not know the call, as {@link #NO_ENGINE_CAPABILITIES}
+	 */
+	default Set<String> engineCapabilities() throws RemoteException {
+		throw new RemoteException(NO_ENGINE_CAPABILITIES);
 	}
 }

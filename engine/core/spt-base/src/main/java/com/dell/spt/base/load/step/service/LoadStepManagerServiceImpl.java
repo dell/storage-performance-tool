@@ -18,6 +18,7 @@ import java.rmi.RemoteException;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Set;
 import java.util.concurrent.CopyOnWriteArrayList;
 import org.apache.logging.log4j.CloseableThreadContext;
 import org.apache.logging.log4j.Level;
@@ -101,6 +102,11 @@ public final class LoadStepManagerServiceImpl extends ServiceBase
 	@Override
 	public final boolean hasOpenSlices() {
 		return !openStepSvcs.isEmpty();
+	}
+
+	@Override
+	public final Set<String> engineCapabilities() {
+		return Set.of(CAPABILITY_DEDUPE_RATIO);
 	}
 
 	@Override
