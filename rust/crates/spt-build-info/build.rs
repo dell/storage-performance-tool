@@ -5,6 +5,12 @@ fn main() {
     println!("cargo:rerun-if-env-changed=SPT_BUILD_VERSION");
     println!("cargo:rerun-if-env-changed=SPT_BUILD_REVISION");
     println!("cargo:rerun-if-env-changed=SPT_BUILD_RELEASE");
+    if let Some(git_dir) = git_output(&["rev-parse", "--git-dir"]) {
+        println!("cargo:rerun-if-changed={git_dir}/HEAD");
+        if let Some(ref_path) = git_output(&["symbolic-ref", "-q", "HEAD"]) {
+            println!("cargo:rerun-if-changed={git_dir}/{ref_path}");
+        }
+    }
 
     let target = std::env::var("TARGET").unwrap_or_else(|_| "unknown".to_string());
     println!("cargo:rustc-env=SPT_TARGET_TRIPLE={target}");

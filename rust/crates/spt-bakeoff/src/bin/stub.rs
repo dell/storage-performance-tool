@@ -30,6 +30,12 @@ enum AllowedGroup {
     Both,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum PinnedCipher {
+    Aes128,
+    Aes256,
+}
+
 #[derive(Parser, Debug)]
 #[command(
     name = "spt-bakeoff-stub",
@@ -63,6 +69,10 @@ struct Args {
     /// Allowed server TLS 1.3 key-exchange group(s) for strict per-cell enforcement.
     #[arg(long, value_enum, default_value_t = AllowedGroup::Both)]
     tls_group: AllowedGroup,
+
+    /// Pinned TLS 1.3 AEAD cipher suite across all arms for cryptographic work-equivalence (Blocker #5).
+    #[arg(long, value_enum, default_value_t = PinnedCipher::Aes128)]
+    tls_cipher: PinnedCipher,
 
     /// Send `Connection: close` and close TCP connection after every response (for handshake cells).
     #[arg(long)]
@@ -146,6 +156,7 @@ fn build_tls_acceptor(
     cert_path: &PathBuf,
     key_path: &PathBuf,
     group: AllowedGroup,
+    cipher: PinnedCipher,
 ) -> Result<TlsAcceptor, String> {
     let certs: Vec<CertificateDer<'static>> = CertificateDer::pem_file_iter(cert_path)
         .map_err(|e| format!("read cert {}: {e}", cert_path.display()))?
@@ -155,6 +166,14 @@ fn build_tls_acceptor(
         .map_err(|e| format!("read key {}: {e}", key_path.display()))?;
 
     let mut provider = rustls::crypto::aws_lc_rs::default_provider();
+    provider.cipher_suites = match cipher {
+        PinnedCipher::Aes128 => {
+            vec![rustls::crypto::aws_lc_rs::cipher_suite::TLS13_AES_128_GCM_SHA256]
+        }
+        PinnedCipher::Aes256 => {
+            vec![rustls::crypto::aws_lc_rs::cipher_suite::TLS13_AES_256_GCM_SHA384]
+        }
+    };
     provider.kx_groups = match group {
         AllowedGroup::X25519 => vec![rustls::crypto::aws_lc_rs::kx_group::X25519],
         AllowedGroup::X25519Mlkem768 => vec![rustls::crypto::aws_lc_rs::kx_group::X25519MLKEM768],
@@ -194,7 +213,7 @@ fn main() {
 
 async fn run_stub(args: Args) -> Result<(), String> {
     let acceptor = match (&args.tls_cert, &args.tls_key) {
-        (Some(c), Some(k)) => Some(build_tls_acceptor(c, k, args.tls_group)?),
+        (Some(c), Some(k)) => Some(build_tls_acceptor(c, k, args.tls_group, args.tls_cipher)?),
         (None, None) => None,
         _ => return Err("both --tls-cert and --tls-key must be specified together".to_string()),
     };
