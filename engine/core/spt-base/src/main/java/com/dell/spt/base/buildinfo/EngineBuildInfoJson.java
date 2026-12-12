@@ -1,15 +1,39 @@
 package com.dell.spt.base.buildinfo;
 
 import com.fasterxml.jackson.core.JsonProcessingException;
+import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ObjectNode;
+import java.util.List;
+import java.util.Objects;
 
 /** Canonical schema-1 JSON representation shared by every engine build-information surface. */
 public final class EngineBuildInfoJson {
 
 	private static final ObjectMapper MAPPER = new ObjectMapper();
+	/** The fields that name a build; the build time is left out. */
+	private static final List<String> BUILD_FIELDS = List.of("product", "version", "revision", "development", "source_dirty");
 
 	private EngineBuildInfoJson() {}
+
+	/** Whether two records name the same build, by {@link #BUILD_FIELDS}; a record that is not JSON names none. */
+	public static boolean sameBuild(final String local, final String remote) {
+		if (remote == null) {
+			return false;
+		}
+		try {
+			final JsonNode localRoot = MAPPER.readTree(local);
+			final JsonNode remoteRoot = MAPPER.readTree(remote);
+			for (final var field : BUILD_FIELDS) {
+				if (!Objects.equals(localRoot.get(field), remoteRoot.get(field))) {
+					return false;
+				}
+			}
+			return true;
+		} catch (final JsonProcessingException e) {
+			return false;
+		}
+	}
 
 	public static String serialize(final EngineBuildInfo buildInfo) {
 		final ObjectNode root = MAPPER.createObjectNode();

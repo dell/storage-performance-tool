@@ -4,6 +4,8 @@ import static com.dell.spt.base.Constants.KEY_CLASS_NAME;
 import static com.dell.spt.base.Constants.KEY_STEP_ID;
 import static org.apache.logging.log4j.CloseableThreadContext.Instance;
 
+import com.dell.spt.base.buildinfo.EngineBuildInfoJson;
+import com.dell.spt.base.buildinfo.EngineBuildInfoProvider;
 import com.dell.spt.base.env.Extension;
 import com.dell.spt.base.load.step.EarlierRunFiles;
 import com.dell.spt.base.load.step.LoadStepManagerService;
@@ -107,6 +109,11 @@ public final class LoadStepManagerServiceImpl extends ServiceBase
 	@Override
 	public final Set<String> engineCapabilities() {
 		return Set.of(CAPABILITY_DEDUPE_RATIO);
+	}
+
+	@Override
+	public final String engineVersion() {
+		return EngineBuildInfoJson.serialize(EngineBuildInfoProvider.global().snapshot());
 	}
 
 	@Override

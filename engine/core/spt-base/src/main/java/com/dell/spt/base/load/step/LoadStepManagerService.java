@@ -16,6 +16,8 @@ public interface LoadStepManagerService extends Service {
 	String NO_ENGINE_CAPABILITIES = "NO_ENGINE_CAPABILITIES";
 	/** A worker that honours {@code item.data.dedupe.ratio}; the {@code /1} is the generator's block layout version. */
 	String CAPABILITY_DEDUPE_RATIO = "item.data.dedupe.ratio/1";
+	/** The message of {@link #engineVersion}'s default, which the Entry Node recognizes as an older worker's. */
+	String NO_ENGINE_VERSION = "NO_ENGINE_VERSION";
 
 	String newStepService(final String stepType, final Config config, final List<Config> ctxConfigs)
 					throws RemoteException;
@@ -68,5 +70,15 @@ public interface LoadStepManagerService extends Service {
 	 */
 	default Set<String> engineCapabilities() throws RemoteException {
 		throw new RemoteException(NO_ENGINE_CAPABILITIES);
+	}
+
+	/**
+	 * The Engine Build Record of this node, the JSON that {@code /version} serves. The Entry Node compares it with its
+	 * own on every step with remote nodes and never refuses for a difference.
+	 *
+	 * @throws RemoteException also when the node does not know the call, as {@link #NO_ENGINE_VERSION}
+	 */
+	default String engineVersion() throws RemoteException {
+		throw new RemoteException(NO_ENGINE_VERSION);
 	}
 }

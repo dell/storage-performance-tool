@@ -23,6 +23,7 @@ import static com.github.akurilov.commons.lang.Exceptions.throwUnchecked;
 import static org.apache.logging.log4j.CloseableThreadContext.put;
 
 import com.github.akurilov.commons.collection.TreeUtil;
+import com.dell.spt.base.buildinfo.EngineBuildInfoJson;
 import com.dell.spt.base.buildinfo.EngineBuildInfoProvider;
 import com.dell.spt.base.concurrent.JvmExit;
 import com.dell.spt.base.config.AliasingUtil;
@@ -688,6 +689,10 @@ public abstract class LoadStepClientBase<T extends LoadStepClient<T>>
 		fileMgrs.clear();
 		initFileManagers(nodeAddrs, fileMgrs);
 		refuseUnsupportedRatio(loadStepId(), effectiveStepConfigs(), nodeAddrs, this::resolveStepManager);
+		final var otherBuilds = nodesOnOtherBuilds(loadStepId(), nodeAddrs, this::resolveStepManager);
+		if (!otherBuilds.isEmpty()) {
+			Loggers.MSG.warn("{}: engines on a different build than the entry: {}", loadStepId(), otherBuilds);
+		}
 		// A step that publishes none of the files claims no id: a later one of the run may be the first.
 		final boolean firstInRun = !nodeAddrs.isEmpty() && !paths.isEmpty()
 						&& RUN_STEP_IDS.firstInRun(runId(), loadStepId());
@@ -986,6 +991,41 @@ public abstract class LoadStepClientBase<T extends LoadStepClient<T>>
 			configs.add(effective == null ? config : effective);
 		}
 		return configs;
+	}
+
+	/**
+	 * The nodes whose build differs from this engine's, that do not know the version call (an older SPT), or whose answer
+	 * cannot be read. Each is asked once; a difference is reported for the step and never refuses it.
+	 */
+	static List<String> nodesOnOtherBuilds(final String stepId, final List<String> nodeAddrs, final StepManagers managers) {
+		final var others = new ArrayList<String>();
+		if (nodeAddrs.isEmpty()) {
+			return others;
+		}
+		final var local = EngineBuildInfoJson.serialize(EngineBuildInfoProvider.global().snapshot());
+		for (final var node : nodeAddrs) {
+			throwIfStartStopped(stepId, node);
+			final String remote;
+			try {
+				final var manager = managers.resolve(node);
+				if (manager == null) {
+					throw new IllegalStateException("no step manager service @ " + node);
+				}
+				remote = manager.engineVersion();
+			} catch (final Exception failure) {
+				throwUncheckedIfInterrupted(failure);
+				throwIfStartStopped(stepId, node);
+				others.add(node + (lacksMethod(failure, LoadStepManagerService.NO_ENGINE_VERSION)
+								? " (older SPT)"
+								: " (build not reported)"));
+				continue;
+			}
+			throwIfStartStopped(stepId, node);
+			if (!EngineBuildInfoJson.sameBuild(local, remote)) {
+				others.add(node + " (different build)");
+			}
+		}
+		return others;
 	}
 
 	/** The ratio the step's nodes must honour: the first above zero among its effective configurations. */
