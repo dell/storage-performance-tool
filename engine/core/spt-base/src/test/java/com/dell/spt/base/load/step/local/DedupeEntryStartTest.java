@@ -1,6 +1,5 @@
 package com.dell.spt.base.load.step.local;
 
-import static com.dell.spt.base.Constants.KEY_HOME_DIR;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
@@ -28,7 +27,6 @@ import java.util.List;
 import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.TimeUnit;
-import org.apache.logging.log4j.CloseableThreadContext;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
@@ -156,7 +154,7 @@ class DedupeEntryStartTest {
 
 	@Test
 	void aTwoContextStartGivesEveryConfigRecordOneStepSaltAndTheNextStepOfTheRunTheNextSequenceNumber() throws Exception {
-		final var stepId = "dedupe-pipeline-" + UUID.randomUUID();
+		final var stepId = "dedupe-two-context-" + UUID.randomUUID();
 		final long runId = System.nanoTime();
 		final var base = config(stepId, 3.0, runId);
 		base.val("item-data-dedupe-salt", "0x1111");
@@ -177,7 +175,7 @@ class DedupeEntryStartTest {
 		for (final var document : recorded) {
 			assertEquals(expected, dedupeSaltOf(document), "config.yaml document");
 		}
-		final var nextId = "dedupe-pipeline-next-" + UUID.randomUUID();
+		final var nextId = "dedupe-two-context-next-" + UUID.randomUUID();
 		final var next = config(nextId, 3.0, runId);
 		next.val("item-data-dedupe-salt", "0x0123456789abcdef");
 		startAndClose(next);
@@ -191,16 +189,14 @@ class DedupeEntryStartTest {
 	void aRefusedRunReportsTheRefusalAsItsStartFailure() throws Exception {
 		final var stepId = "dedupe-run-refused-" + UUID.randomUUID();
 		final var config = config(stepId, 0.5, System.nanoTime());
-		try (var ignored = CloseableThreadContext.put(KEY_HOME_DIR, homeDir.toString())) {
-			final var client = new LinearLoadStepClient(config, extensions(), null, mock(MetricsManager.class));
-			try {
-				final var failure = assertThrows(RunTerminalException.class, client::run);
-				assertEquals(
-								"step failed to start: item.data.dedupe.ratio must be 0 (off) or a number from 1 to 10000, got: 0.5",
-								failure.getMessage());
-			} finally {
-				client.close();
-			}
+		final var client = new LinearLoadStepClient(config, extensions(), null, mock(MetricsManager.class));
+		try {
+			final var failure = assertThrows(RunTerminalException.class, client::run);
+			assertEquals(
+							"step failed to start: item.data.dedupe.ratio must be 0 (off) or a number from 1 to 10000, got: 0.5",
+							failure.getMessage());
+		} finally {
+			client.close();
 		}
 	}
 
@@ -208,14 +204,12 @@ class DedupeEntryStartTest {
 	void aRefusedStartCreatesNoSliceAndWritesNoStepConfig() throws Exception {
 		final var stepId = "dedupe-refused-" + UUID.randomUUID();
 		final var config = config(stepId, 0.5, System.nanoTime());
-		try (var ignored = CloseableThreadContext.put(KEY_HOME_DIR, homeDir.toString())) {
-			final var client = new LinearLoadStepClient(config, extensions(), null, mock(MetricsManager.class));
-			try {
-				final var failure = assertThrows(IllegalConfigurationException.class, client::start);
-				assertTrue(failure.getMessage().contains("item.data.dedupe.ratio"), failure.getMessage());
-			} finally {
-				client.close();
-			}
+		final var client = new LinearLoadStepClient(config, extensions(), null, mock(MetricsManager.class));
+		try {
+			final var failure = assertThrows(IllegalConfigurationException.class, client::start);
+			assertTrue(failure.getMessage().contains("item.data.dedupe.ratio"), failure.getMessage());
+		} finally {
+			client.close();
 		}
 		assertFalse(Files.exists(configYaml(stepId)), "a slice was started for a refused step");
 	}
