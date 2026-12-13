@@ -174,7 +174,7 @@ struct BakeoffRusageSummary {
     terminally_reconciled: bool,
 }
 
-#[derive(Default, Clone, Copy)]
+#[derive(Default, Clone, Copy, Debug, PartialEq)]
 struct SteadyWindowCapture {
     nvcsw_start: u64,
     nvcsw_end: u64,
@@ -184,6 +184,31 @@ struct SteadyWindowCapture {
     elapsed_end_s: f64,
     captured_start: bool,
     captured_end: bool,
+}
+
+impl SteadyWindowCapture {
+    fn observe_edges(
+        &mut self,
+        elapsed: Duration,
+        steady_start_secs: u64,
+        steady_end_secs: u64,
+        mut sample: impl FnMut() -> (u64, u64, f64),
+    ) {
+        if !self.captured_start && elapsed >= Duration::from_secs(steady_start_secs) {
+            let (nvcsw, succ, elapsed_s) = sample();
+            self.nvcsw_start = nvcsw;
+            self.count_succ_start = succ;
+            self.elapsed_start_s = elapsed_s;
+            self.captured_start = true;
+        }
+        if !self.captured_end && elapsed >= Duration::from_secs(steady_end_secs) {
+            let (nvcsw, succ, elapsed_s) = sample();
+            self.nvcsw_end = nvcsw;
+            self.count_succ_end = succ;
+            self.elapsed_end_s = elapsed_s;
+            self.captured_end = true;
+        }
+    }
 }
 
 #[allow(unused_mut)]
@@ -404,8 +429,6 @@ fn run(args: Args, build_info: EngineBuildInfo) -> Result<(), String> {
                 let started = Instant::now();
                 let mut tick = tokio::time::interval(Duration::from_millis(10));
                 let mut tick_count: u64 = 0;
-                let mut captured_start = false;
-                let mut captured_end = false;
 
                 loop {
                     tick.tick().await;
@@ -427,29 +450,13 @@ fn run(args: Args, build_info: EngineBuildInfo) -> Result<(), String> {
                     // Capture getrusage(RUSAGE_SELF).ru_nvcsw and cumulative count_succ
                     // together at exact harness steady-window edges so VCS/op numerator
                     // and denominator cover the identical interval (Audit A3).
-                    if !captured_start && elapsed >= Duration::from_secs(steady_start_secs) {
-                        captured_start = true;
-                        let nvcsw_now = process_voluntary_ctxt_switches();
-                        let (succ_now, _, _, _, _) = reg_ctrl.raw_totals();
-                        let elapsed_now = started.elapsed().as_secs_f64();
-                        if let Ok(mut c) = steady_ctrl.lock() {
-                            c.nvcsw_start = nvcsw_now;
-                            c.count_succ_start = succ_now;
-                            c.elapsed_start_s = elapsed_now;
-                            c.captured_start = true;
-                        }
-                    }
-                    if !captured_end && elapsed >= Duration::from_secs(steady_end_secs) {
-                        captured_end = true;
-                        let nvcsw_now = process_voluntary_ctxt_switches();
-                        let (succ_now, _, _, _, _) = reg_ctrl.raw_totals();
-                        let elapsed_now = started.elapsed().as_secs_f64();
-                        if let Ok(mut c) = steady_ctrl.lock() {
-                            c.nvcsw_end = nvcsw_now;
-                            c.count_succ_end = succ_now;
-                            c.elapsed_end_s = elapsed_now;
-                            c.captured_end = true;
-                        }
+                    if let Ok(mut c) = steady_ctrl.lock() {
+                        c.observe_edges(elapsed, steady_start_secs, steady_end_secs, || {
+                            let nvcsw_now = process_voluntary_ctxt_switches();
+                            let (succ_now, _, _, _, _) = reg_ctrl.raw_totals();
+                            let elapsed_now = started.elapsed().as_secs_f64();
+                            (nvcsw_now, succ_now, elapsed_now)
+                        });
                     }
 
                     // 1 s periodic metrics.csv emission
@@ -465,16 +472,16 @@ fn run(args: Args, build_info: EngineBuildInfo) -> Result<(), String> {
                         if let Ok(mut st) = reg_ctrl.steady.lock() {
                             st.close_window(end_snap);
                         }
-                        if !captured_end {
-                            let nvcsw_now = process_voluntary_ctxt_switches();
-                            let (succ_now, _, _, _, _) = reg_ctrl.raw_totals();
-                            let elapsed_now = started.elapsed().as_secs_f64();
-                            if let Ok(mut c) = steady_ctrl.lock() {
-                                c.nvcsw_end = nvcsw_now;
-                                c.count_succ_end = succ_now;
-                                c.elapsed_end_s = elapsed_now;
-                                c.captured_end = true;
-                            }
+                        // Only capture steady_end if steady_end_secs was actually reached;
+                        // never falsely mark captured_end=true on truncated/misconfigured runs.
+                        let final_elapsed = started.elapsed();
+                        if let Ok(mut c) = steady_ctrl.lock() {
+                            c.observe_edges(final_elapsed, steady_start_secs, steady_end_secs, || {
+                                let nvcsw_now = process_voluntary_ctxt_switches();
+                                let (succ_now, _, _, _, _) = reg_ctrl.raw_totals();
+                                let elapsed_now = started.elapsed().as_secs_f64();
+                                (nvcsw_now, succ_now, elapsed_now)
+                            });
                         }
                         stop_ctrl.store(true, Ordering::Release);
                         break;
@@ -593,4 +600,41 @@ fn run(args: Args, build_info: EngineBuildInfo) -> Result<(), String> {
         return Err(format!("custody reconciliation failed: {custody:?}"));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn steady_window_capture_records_both_edges_once_and_rejects_early_end() {
+        let mut cap = SteadyWindowCapture::default();
+        // Before start: nothing captured
+        cap.observe_edges(Duration::from_secs(19), 20, 110, || (100, 1000, 19.0));
+        assert!(!cap.captured_start);
+        assert!(!cap.captured_end);
+
+        // At start edge: captures start only
+        cap.observe_edges(Duration::from_secs(20), 20, 110, || (200, 2000, 20.001));
+        assert!(cap.captured_start);
+        assert!(!cap.captured_end);
+        assert_eq!(cap.nvcsw_start, 200);
+        assert_eq!(cap.count_succ_start, 2000);
+
+        // Mid-window: neither overwritten nor end falsely marked
+        cap.observe_edges(Duration::from_secs(60), 20, 110, || (600, 6000, 60.0));
+        assert_eq!(cap.nvcsw_start, 200);
+        assert!(!cap.captured_end);
+
+        // At end edge: captures end
+        cap.observe_edges(Duration::from_secs(110), 20, 110, || (1100, 11000, 110.002));
+        assert!(cap.captured_end);
+        assert_eq!(cap.nvcsw_end.saturating_sub(cap.nvcsw_start), 900);
+        assert_eq!(cap.count_succ_end.saturating_sub(cap.count_succ_start), 9000);
+
+        // Subsequent ticks do not overwrite end
+        cap.observe_edges(Duration::from_secs(120), 20, 110, || (9999, 99999, 120.0));
+        assert_eq!(cap.nvcsw_end, 1100);
+        assert_eq!(cap.count_succ_end, 11000);
+    }
 }
