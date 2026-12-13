@@ -26,6 +26,7 @@ import java.util.Base64;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
+import java.util.zip.Deflater;
 import org.junit.jupiter.api.Test;
 
 /**
@@ -353,19 +354,23 @@ class DataItemImplTargetRatioTest {
 	}
 
 	@Test
-	void everyRatioKeepsTheCompressibleTailOfEveryChunk() throws Exception {
-		for (final double compressibility : new double[]{25.0, 50.0, 75.0, 90.0
+	void everyRatioKeepsTheCompressibilityOfTheData() throws Exception {
+		final long offset = 12_345L;
+		final long size = 2_000_000L;
+		for (final double compressibility : new double[]{0.0, 10.0, 25.0, 33.0, 50.0, 75.0, 90.0
 		}) {
 			final int head = (int) (4096 * (1.0 - compressibility / 100.0));
-			final double tailShare = (4096 - head) / 4096.0;
+			final double ringDeflate = deflateRatio(readAll(item(input(0.0, compressibility), "compressible-object", offset, size, 0), 65_536));
 			for (final double ratio : new double[]{1.0, 1.5, 2.0, 3.0, 5.0, 12.0
 			}) {
 				final String what = "ratio " + ratio + ", compressibility " + compressibility;
-				final byte[] out = readAll(item(input(ratio, compressibility), "compressible-object", 12_345L, 2_000_000L, 0), 65_536);
+				final var input = input(ratio, compressibility);
+				final String name = mixedName(input, "compressible-object-", offset, size, ratio);
+				assertBlockMix(input, item(input, name, offset, size, 0), ratio);
+				final byte[] out = readAll(item(input, name, offset, size, 0), 65_536);
 				long tailNonZero = 0;
 				long headZeros = 0;
 				long headBytes = 0;
-				long zeros = 0;
 				for (int p = 0; p < out.length; p++) {
 					final int k = p & 4095;
 					if (k >= head) {
@@ -379,15 +384,27 @@ class DataItemImplTargetRatioTest {
 							headZeros++;
 						}
 					}
-					if (out[p] == 0) {
-						zeros++;
-					}
 				}
 				assertEquals(0, tailNonZero, "non-zero bytes in the compressible tail of a 4 KiB chunk, " + what);
-				assertTrue(headZeros * 64 < headBytes, "the incompressible head is mostly zeros, " + what);
-				assertEquals(tailShare, (double) zeros / out.length, 0.005, "zero share, " + what);
+				assertTrue(headZeros * 64 < headBytes, "more than 1/64 of the incompressible head is zeros, " + what);
+				// The stamps compress a little, so ratio data compresses up to 2.6 % better than the ring data.
+				final double deflate = deflateRatio(out) / ringDeflate;
+				assertTrue(deflate > 0.99 && deflate < 1.05, "deflate ratio " + deflate + " of the data without a ratio, " + what);
 			}
 		}
+	}
+
+	private static double deflateRatio(final byte[] data) {
+		final Deflater deflater = new Deflater(Deflater.DEFAULT_COMPRESSION, true);
+		deflater.setInput(data);
+		deflater.finish();
+		final byte[] out = new byte[1 << 16];
+		long compressed = 0;
+		while (!deflater.finished()) {
+			compressed += deflater.deflate(out);
+		}
+		deflater.end();
+		return (double) data.length / compressed;
 	}
 
 	@Test
