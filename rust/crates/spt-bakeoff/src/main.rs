@@ -154,9 +154,17 @@ struct BakeoffRusageSummary {
     pqc_mode: String,
     steady_start_secs: u64,
     steady_end_secs: u64,
+    steady_captured_start: bool,
+    steady_captured_end: bool,
+    steady_elapsed_start_s: f64,
+    steady_elapsed_end_s: f64,
+    steady_elapsed_delta_s: f64,
     nvcsw_start: u64,
     nvcsw_end: u64,
     nvcsw_steady_delta: u64,
+    count_succ_start: u64,
+    count_succ_end: u64,
+    count_succ_steady_delta: u64,
     selected: u64,
     accepted: u64,
     failed: u64,
@@ -164,6 +172,18 @@ struct BakeoffRusageSummary {
     unresolved: u64,
     in_custody: u64,
     terminally_reconciled: bool,
+}
+
+#[derive(Default, Clone, Copy)]
+struct SteadyWindowCapture {
+    nvcsw_start: u64,
+    nvcsw_end: u64,
+    count_succ_start: u64,
+    count_succ_end: u64,
+    elapsed_start_s: f64,
+    elapsed_end_s: f64,
+    captured_start: bool,
+    captured_end: bool,
 }
 
 #[allow(unused_mut)]
@@ -341,8 +361,8 @@ fn run(args: Args, build_info: EngineBuildInfo) -> Result<(), String> {
     let api_bind = args.api_bind.clone();
     let api_port = args.api_port;
 
-    let nvcsw_capture = Arc::new(std::sync::Mutex::new((0u64, 0u64)));
-    let nvcsw_ctrl = Arc::clone(&nvcsw_capture);
+    let steady_capture = Arc::new(std::sync::Mutex::new(SteadyWindowCapture::default()));
+    let steady_ctrl = Arc::clone(&steady_capture);
     let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<Result<(), String>>(1);
 
     let ctrl_handle = std::thread::Builder::new()
@@ -404,17 +424,31 @@ fn run(args: Args, build_info: EngineBuildInfo) -> Result<(), String> {
                         reg_ctrl.update_live_json("RUNNING");
                     }
 
-                    // Capture getrusage(RUSAGE_SELF).ru_nvcsw at harness steady-window edges
-                    if !captured_start && elapsed.as_secs() >= steady_start_secs {
+                    // Capture getrusage(RUSAGE_SELF).ru_nvcsw and cumulative count_succ
+                    // together at exact harness steady-window edges so VCS/op numerator
+                    // and denominator cover the identical interval (Audit A3).
+                    if !captured_start && elapsed >= Duration::from_secs(steady_start_secs) {
                         captured_start = true;
-                        if let Ok(mut c) = nvcsw_ctrl.lock() {
-                            c.0 = process_voluntary_ctxt_switches();
+                        let nvcsw_now = process_voluntary_ctxt_switches();
+                        let (succ_now, _, _, _, _) = reg_ctrl.raw_totals();
+                        let elapsed_now = started.elapsed().as_secs_f64();
+                        if let Ok(mut c) = steady_ctrl.lock() {
+                            c.nvcsw_start = nvcsw_now;
+                            c.count_succ_start = succ_now;
+                            c.elapsed_start_s = elapsed_now;
+                            c.captured_start = true;
                         }
                     }
-                    if !captured_end && elapsed.as_secs() >= steady_end_secs {
+                    if !captured_end && elapsed >= Duration::from_secs(steady_end_secs) {
                         captured_end = true;
-                        if let Ok(mut c) = nvcsw_ctrl.lock() {
-                            c.1 = process_voluntary_ctxt_switches();
+                        let nvcsw_now = process_voluntary_ctxt_switches();
+                        let (succ_now, _, _, _, _) = reg_ctrl.raw_totals();
+                        let elapsed_now = started.elapsed().as_secs_f64();
+                        if let Ok(mut c) = steady_ctrl.lock() {
+                            c.nvcsw_end = nvcsw_now;
+                            c.count_succ_end = succ_now;
+                            c.elapsed_end_s = elapsed_now;
+                            c.captured_end = true;
                         }
                     }
 
@@ -431,8 +465,16 @@ fn run(args: Args, build_info: EngineBuildInfo) -> Result<(), String> {
                         if let Ok(mut st) = reg_ctrl.steady.lock() {
                             st.close_window(end_snap);
                         }
-                        if !captured_end && let Ok(mut c) = nvcsw_ctrl.lock() {
-                            c.1 = process_voluntary_ctxt_switches();
+                        if !captured_end {
+                            let nvcsw_now = process_voluntary_ctxt_switches();
+                            let (succ_now, _, _, _, _) = reg_ctrl.raw_totals();
+                            let elapsed_now = started.elapsed().as_secs_f64();
+                            if let Ok(mut c) = steady_ctrl.lock() {
+                                c.nvcsw_end = nvcsw_now;
+                                c.count_succ_end = succ_now;
+                                c.elapsed_end_s = elapsed_now;
+                                c.captured_end = true;
+                            }
                         }
                         stop_ctrl.store(true, Ordering::Release);
                         break;
@@ -515,16 +557,24 @@ fn run(args: Args, build_info: EngineBuildInfo) -> Result<(), String> {
     CsvMetricsWriter::write_terminal_files(&step_dir, &registry, &final_snap)
         .map_err(|e| format!("write terminal CSVs: {e}"))?;
 
-    let (nvcsw_start, nvcsw_end) = *nvcsw_capture.lock().expect("nvcsw lock");
+    let cap = *steady_capture.lock().expect("steady capture lock");
     let summary = BakeoffRusageSummary {
         arm: format!("{:?}", args.arm).to_lowercase(),
         tls_arm: format!("{:?}", args.tls).to_lowercase(),
         pqc_mode: args.pqc_mode.as_str().to_string(),
         steady_start_secs: args.steady_start_secs,
         steady_end_secs: args.steady_end_secs,
-        nvcsw_start,
-        nvcsw_end,
-        nvcsw_steady_delta: nvcsw_end.saturating_sub(nvcsw_start),
+        steady_captured_start: cap.captured_start,
+        steady_captured_end: cap.captured_end,
+        steady_elapsed_start_s: cap.elapsed_start_s,
+        steady_elapsed_end_s: cap.elapsed_end_s,
+        steady_elapsed_delta_s: (cap.elapsed_end_s - cap.elapsed_start_s).max(0.0),
+        nvcsw_start: cap.nvcsw_start,
+        nvcsw_end: cap.nvcsw_end,
+        nvcsw_steady_delta: cap.nvcsw_end.saturating_sub(cap.nvcsw_start),
+        count_succ_start: cap.count_succ_start,
+        count_succ_end: cap.count_succ_end,
+        count_succ_steady_delta: cap.count_succ_end.saturating_sub(cap.count_succ_start),
         selected: custody.selected,
         accepted: custody.accepted,
         failed: custody.failed,
