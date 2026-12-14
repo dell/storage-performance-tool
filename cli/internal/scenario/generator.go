@@ -120,6 +120,19 @@ func GenerateWriteScenario(params Params) (string, error) {
 	return buf.String(), nil
 }
 
+// Read steps loop by default. The step config takes precedence over engine
+// defaults, so carry an explicit opt-out into the read phase itself.
+func readRecycleMode(overrides []string) bool {
+	switch mode := engineOverrideValue(overrides, "load", "op", "recycle", "mode").(type) {
+	case bool:
+		return mode
+	case string:
+		return !strings.EqualFold(mode, "false")
+	default:
+		return true
+	}
+}
+
 // GenerateReadScenario creates a read benchmark scenario with seed, read, and optional cleanup phases.
 func GenerateReadScenario(params Params) (string, error) {
 	policy, err := ParseRangePolicy(params)
@@ -178,6 +191,7 @@ func GenerateReadScenario(params Params) (string, error) {
 		templateKeyStorageDriverType:    fmt.Sprintf(`"%s"`, driverType),
 		templateKeySeedCount:            seedCount,
 		"RangePolicy":                   rangeJSON,
+		"ReadRecycle":                   readRecycleMode(params.EngineOverrides),
 		templateKeyReadShuffle:          params.ReadShuffle,
 		templateKeyReadShuffleBatchSize: readShuffleBatchSize,
 		templateKeyReadPhasePause:       readPhasePauseSeconds,

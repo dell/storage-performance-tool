@@ -524,6 +524,8 @@ see [S3_INTEGRITY.md](S3_INTEGRITY.md).
 
 **`--save-items` / `--items-file` workflow:** By default, `read` workloads seed their own objects via an internal write phase. When you need independent control over the write and read phases (different concurrency, duration, or to reuse a data set across multiple reads), use `--save-items` on a `write` run to persist the object list, then pass the resulting `items.csv` to a `read` run via `--items-file`. See [Write-Then-Read Workflow](#write-then-read-workflow) below for examples.
 
+Read steps reuse successful items once the input runs out. To read each input row at most once, set `--engine-override load.op.recycle.mode=false`. This applies to seeded reads and `--items-file` reads. If the input runs out first, the read step can finish before the requested duration or count.
+
 **`--shuffle` / `--shuffle-batch-size` behavior:** These flags apply only to `read` workloads and only affect the `ReadLoad` phase. `--shuffle` enables engine-side item shuffling within each fetched batch. `--shuffle-batch-size` requires `--shuffle`, uses the bounded default when omitted, and is capped to avoid large buffer growth in seed/scatter/cleanup paths.
 
 **`--prefix-shards` behavior:** SPT normally places generated object keys into

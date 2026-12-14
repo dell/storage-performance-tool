@@ -640,21 +640,7 @@ const OpTracePersistPath = "output.metrics.trace.persist"
 // when it is "true" in any case. Overrides that do not apply turn on nothing; GenerateDefaults
 // reports them.
 func EngineOverridesPersistOpTraces(overrides []string) bool {
-	root := map[string]any{}
-	for _, override := range overrides {
-		if err := applyEngineOverride(root, override); err != nil {
-			return false
-		}
-	}
-	var node any = root
-	for _, part := range strings.Split(OpTracePersistPath, ".") {
-		children, ok := node.(map[string]any)
-		if !ok {
-			return false
-		}
-		node = children[part]
-	}
-	switch value := node.(type) {
+	switch value := engineOverrideValue(overrides, strings.Split(OpTracePersistPath, ".")...).(type) {
 	case bool:
 		return value
 	case string:
@@ -662,6 +648,26 @@ func EngineOverridesPersistOpTraces(overrides []string) bool {
 	default:
 		return false
 	}
+}
+
+// engineOverrideValue resolves a leaf after all overrides, including replacements of
+// parent maps. GenerateDefaults reports invalid overrides.
+func engineOverrideValue(overrides []string, path ...string) any {
+	root := map[string]any{}
+	for _, override := range overrides {
+		if err := applyEngineOverride(root, override); err != nil {
+			return nil
+		}
+	}
+	var node any = root
+	for _, part := range path {
+		children, ok := node.(map[string]any)
+		if !ok {
+			return nil
+		}
+		node = children[part]
+	}
+	return node
 }
 
 // EngineOverrideSets reports whether an engine override sets the configuration path, directly or
