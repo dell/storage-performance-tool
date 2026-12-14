@@ -18,16 +18,19 @@ func TestReadRecycleOverride(t *testing.T) {
 		{"map", []string{"load.op={recycle: {mode: false}}"}, false},
 		{"last wins", []string{"load.op.recycle.mode=false", "load.op.recycle={mode: true}"}, true},
 		{"parent replaced", []string{"load.op.recycle.mode=false", "load.op.recycle={}"}, true},
-		{"unrelated", []string{"load.op.recycle.content-update=false"}, true},
+		{"unrelated", []string{"load.op.recycle.content.update=false"}, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			for _, file := range []string{"", "manifest.csv"} {
 				for _, cleanup := range []bool{true, false} {
-					for _, count := range []int{0, 7} {
+					for _, limit := range []struct {
+						duration string
+						count    int
+					}{{}, {"2s", 0}, {"", 7}} {
 						p := Params{
 							WorkloadType: WorkloadTypeRead, Endpoint: "http://localhost:9000",
-							Bucket: "bucket", Threads: 1, ObjectSize: "10KiB", Duration: "2s",
-							ObjectCount: count, ItemsFile: file, Cleanup: cleanup, EngineOverrides: tc.overrides,
+							Bucket: "bucket", Threads: 1, ObjectSize: "10KiB", Duration: limit.duration,
+							ObjectCount: limit.count, ItemsFile: file, Cleanup: cleanup, EngineOverrides: tc.overrides,
 						}
 						js, err := GenerateScenario(p)
 						if err != nil {
@@ -54,7 +57,7 @@ func TestReadRecycleOverride(t *testing.T) {
 							if kind == "read" {
 								found++
 								if mode != tc.want {
-									t.Fatalf("file=%q cleanup=%t count=%d read recycle mode=%v, want %t", file, cleanup, count, mode, tc.want)
+									t.Fatalf("file=%q cleanup=%t limit=%+v read recycle mode=%v, want %t", file, cleanup, limit, mode, tc.want)
 								}
 							} else if set {
 								t.Fatalf("unexpected recycle mode on %v", kind)
