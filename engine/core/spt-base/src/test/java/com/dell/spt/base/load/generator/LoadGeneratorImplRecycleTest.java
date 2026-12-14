@@ -25,6 +25,7 @@ import com.dell.spt.base.storage.driver.ListOptions;
 import com.dell.spt.base.storage.driver.StorageDriver;
 import com.github.akurilov.commons.concurrent.throttle.Throttle;
 import com.github.akurilov.commons.io.Input;
+import com.github.akurilov.commons.io.file.FileInput;
 import com.github.akurilov.commons.io.Output;
 import java.io.IOException;
 import java.util.ArrayList;
@@ -84,6 +85,93 @@ class LoadGeneratorImplRecycleTest {
 	@AfterEach
 	void tearDown() {
 		generator.close();
+	}
+
+	@Test
+	void aReadCompletionCanPublishWhileTheUnusedTailIsRecovered() throws Exception {
+		final var tracker = spy(new OperationLifecycleTracker<DataOperation<DataItem>>());
+		final FileInput<DataItem> file = mock(FileInput.class);
+		try (var reads = new LoadGeneratorImpl<>(file, opsBuilder, List.of(), output, BATCH_SIZE, 0, 2, true, false)) {
+			reads.operationLifecycle(tracker);
+			final var first = newOp("first");
+			final var last = newOp("last");
+			for (final var op : List.of(first, last)) {
+				op.status(Operation.Status.SUCC);
+				assertTrue(tracker.dispatched(op));
+				assertTrue(tracker.completionStarted(op));
+			}
+			final var unused = (DataOperation<DataItem>) first.result();
+			reads.recycle(unused);
+			assertTrue(tracker.terminal(first));
+			reads.closeAdmission();
+			final var recovering = new CountDownLatch(1);
+			final var proceed = new CountDownLatch(1);
+			doAnswer(call -> {
+				recovering.countDown();
+				assertTrue(proceed.await(10, TimeUnit.SECONDS));
+				return call.callRealMethod();
+			}).when(tracker).unattempted(same(unused));
+
+			try (var executor = java.util.concurrent.Executors.newVirtualThreadPerTaskExecutor()) {
+				final var recovery = executor.submit(reads::recoverBufferedOperations);
+				try {
+					assertTrue(recovering.await(5, TimeUnit.SECONDS));
+					assertTrue(executor.submit(() -> {
+						reads.recycle((DataOperation<DataItem>) last.result());
+						return tracker.terminal(last);
+					}).get(5, TimeUnit.SECONDS));
+				} finally {
+					proceed.countDown();
+				}
+				assertEquals(List.of(unused), recovery.get(5, TimeUnit.SECONDS));
+			}
+			assertTrue(tracker.counters().reconciled());
+			assertEquals(2, tracker.counters().accepted());
+			assertEquals(1, tracker.counters().unattempted());
+		}
+	}
+
+	@Test
+	void fileReadDefersNextAdmissionAndRecoversTheUnusedTailOnce() throws Exception {
+		final var tracker = new OperationLifecycleTracker<DataOperation<DataItem>>();
+		final FileInput<DataItem> file = mock(FileInput.class);
+		try (var reads = new LoadGeneratorImpl<>(file, opsBuilder, List.of(), output, BATCH_SIZE, 2, 2, true, false)) {
+			reads.operationLifecycle(tracker);
+			final var results = new ArrayList<DataOperation<DataItem>>();
+			for (int i = 0; i < 12; i++) {
+				final var original = newOp("read-" + i);
+				assertTrue(tracker.dispatched(original));
+				original.status(Operation.Status.SUCC);
+				assertTrue(tracker.completionStarted(original));
+				final var result = (DataOperation<DataItem>) original.result();
+				reads.recycle(result);
+				assertTrue(tracker.terminal(original));
+				assertNotSame(original.lifecycle(), result.lifecycle());
+				results.add(result);
+			}
+			assertFalse(reads.isNothingToRecycle());
+			assertFalse(tracker.hasOutstandingOperations(), "idle read results should not grow the admission registries");
+			reads.doWork(); // EOF
+			reads.doWork(); // count permits only two
+			assertEquals(2, output.received.size());
+			for (int i = 0; i < 2; i++) {
+				assertSame(results.get(i), output.received.get(i));
+				assertEquals(OperationLifecycleState.GENERATOR_BUFFERED, results.get(i).lifecycle().state());
+				assertTrue(tracker.driverQueued(results.get(i)));
+			}
+			reads.closeAdmission();
+			final var recovered = reads.recoverBufferedOperations();
+			assertEquals(10, recovered.size());
+			for (int i = 2; i < results.size(); i++) {
+				assertSame(results.get(i), recovered.get(i - 2));
+				assertEquals(OperationLifecycleState.UNATTEMPTED, results.get(i).lifecycle().state());
+			}
+			assertTrue(reads.recoverBufferedOperations().isEmpty());
+			assertTrue(reads.isNothingToRecycle());
+			assertEquals(10, tracker.snapshot().unattempted());
+			assertEquals(2, tracker.snapshot().driverQueued());
+			assertEquals(24, tracker.counters().selected());
+		}
 	}
 
 	/**

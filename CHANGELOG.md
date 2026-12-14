@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 
 ## [Unreleased]
 
+### Fixed
+
+- **Large recycling reads** — The engine can finish recording successful reads while it recovers unused items from a large input file. Previously a distributed read could stall at shutdown and log a step-slice timeout. (#539)
+
 ## [5.17.4] - 2026-12-11
 
 ### Fixed
