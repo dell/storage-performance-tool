@@ -857,6 +857,46 @@ class LoadStepClientBaseTest {
 		assertDoesNotThrow(() -> client.requireAnItemPerEngine(config, 1, 2));
 	}
 
+	/** Each engine loads its own share to pick from, so random items need one per engine under any limit. */
+	@Test
+	void randomItemsNeedAnItemOnEveryEngineWhetherLimitedByCountOrByTime() throws Exception {
+		testConfig.val("load-step-limit-time", 0);
+		final var counted = new TestLoadStepClient(testConfig, extensions, ctxConfigs, mockMetricsManager);
+		final Config config = recycleCountRead(tempDir.resolve("one.csv").toString());
+		config.val("load-op-recycle-mode", false);
+		config.val("load-op-randomItems", true);
+		final var failure = assertThrows(
+						RunTerminalException.class, () -> counted.requireAnItemPerEngine(config, 1, 2));
+		assertEquals(IntegrityTerminalException.Category.INPUT, failure.category());
+		assertEquals(counted.loadStepId(), failure.stepId());
+		assertEquals(
+						"the items file has 1 item for 2 engines; with --random-objects each engine needs at least one: "
+										+ "add items, or pass fewer --test-hosts",
+						failure.getMessage());
+
+		// A duration step with no count limit is refused the same way.
+		config.val("load-op-limit-count", 0L);
+		testConfig.val("load-step-limit-time", "5s");
+		final var timed = new TestLoadStepClient(testConfig, extensions, ctxConfigs, mockMetricsManager);
+		assertEquals(
+						failure.getMessage(),
+						assertThrows(RunTerminalException.class, () -> timed.requireAnItemPerEngine(config, 1, 2))
+										.getMessage());
+
+		assertDoesNotThrow(() -> timed.requireAnItemPerEngine(config, 2, 2), "an item for each engine");
+		assertDoesNotThrow(() -> timed.requireAnItemPerEngine(config, 0, 2), "no items at all is checked elsewhere");
+		config.val("load-op-randomItems", false);
+		assertDoesNotThrow(() -> timed.requireAnItemPerEngine(config, 1, 2), "in order, a duration step runs as before");
+	}
+
+	@Test
+	void randomItemsAreRequestedOnlyWhenTheSettingIsOn() throws Exception {
+		final Config config = recycleCountRead(tempDir.resolve("one.csv").toString());
+		assertFalse(LoadStepClientBase.randomItemsRequested(config), "off by default");
+		config.val("load-op-randomItems", true);
+		assertTrue(LoadStepClientBase.randomItemsRequested(config));
+	}
+
 	@Test
 	void metadataSliceRunIdMustMatchBeforeStart() throws Exception {
 		final LoadStep slice = mock(LoadStep.class);
