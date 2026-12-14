@@ -146,7 +146,7 @@ objects have been removed; those entries therefore no longer refer to readable o
 | `--integrity-max-console-failures` | | `20` | Verification only. Maximum corruption samples printed to the console (`0` suppresses samples; env: `SPT_INTEGRITY_MAX_CONSOLE_FAILURES`) |
 | `--shuffle` | | `false` | `read` only. Shuffle items within each fetched read batch before issuing reads |
 | `--shuffle-batch-size` | | `0` | `read` only. Batch size override used with `--shuffle` (`0` = bounded default `512000`, max `1000000`) |
-| `--random-objects` | | `false` | `read` only. Pick each read's object uniformly at random, with replacement, from the whole item list instead of reading it in order. Can't be combined with `--shuffle`. See [Read Objects at Random](#read-objects-at-random) |
+| `--random-objects` | | `false` | `read` only. Pick each read's object uniformly at random, with replacement, from the engine's share of the item list instead of reading it in order. Can't be combined with `--shuffle`. See [Read Objects at Random](#read-objects-at-random) |
 
 *Typically specify either `--object-count` or `--duration`, not both.*
 
@@ -1005,8 +1005,9 @@ Notes:
 ### Read Objects at Random
 
 By default a read goes through the item list in order and then replays it in the same order.
-`--random-objects` makes each read pick its object uniformly at random from the whole list, so
-storage caches and read-ahead don't see a repeating sequence:
+`--random-objects` makes each read pick its object uniformly at random from the list, so storage
+caches and read-ahead don't see a repeating sequence. In a distributed run the list is dealt
+evenly across the engines, and each engine picks only from its own share:
 
 ```bash
 spt run read \
@@ -1022,18 +1023,32 @@ spt run read \
 
 Notes:
 - Picks are with replacement: an object can be read more than once, and in a short run some may
-  not be read at all. Throughput and latency are reported as usual.
+  not be read at all.
+- **Duration runs end late.** The engine builds reads ahead of the storage driver. When the time
+  is up, the reads it built but didn't send are marked unattempted, and that adds about a second
+  or two to a short run's elapsed time (more with byte ranges). Mean throughput over the whole
+  run is therefore a little lower than an in-order read of the same storage would show: about
+  1–4% on a 60-second read. The reads built ahead also hold memory, one copied object each.
 - An object whose read failed stays in the pool and can be picked again, so the failure rate is
   the storage's own.
-- Each engine loads its share of the item list into memory (the list is dealt evenly across
-  engines). Very large lists, tens of millions of objects, need several GB of engine heap.
-- Every engine needs at least one object: with fewer objects in the list than engines
-  (`--test-hosts`), the run fails at start instead of leaving an engine idle.
-- Picking a new object for every read costs more client CPU per operation than replaying the list
-  in order, which reuses its operations. On the engine's side, choosing and copying the object
-  measured about 0.1 µs per read for a small list and about 0.3 µs for a list of a million
-  objects, with about 120 bytes of garbage per read, before the cost of the new operation itself.
-- Works with seeded reads and with `--items-file`, for time or count limits, and with byte ranges.
+- A missing object is logged at WARN only for the first 10 failed reads of each engine's step;
+  the rest go to `errors.log` at DEBUG, and one closing line gives how many were not logged at
+  WARN. The failure counts include them all. A read split into parts with `--part-size` uses one of the
+  10 for each failed part. This applies to the HTTP-based drivers (`s3`, `s3-rdma`, `s3-tables`, `swift` and `atmos`);
+  other drivers, such as `s3-aws` and `fs`, still log each one.
+- **Memory.** Each engine holds its share of the item list in memory: about 180 bytes per object
+  with 16-character names, 200 with 40 and 270 with 100, plus the reads built ahead. The engine
+  image's default heap is 4 GiB (`-Xmx4g`): a 10-million-object list ran in it, and failed with
+  `OutOfMemoryError` in 2 GiB. To raise it, set `SPT_JAVA_OPTS=-Xmx8g` (or more) in the
+  environment of the SPT CLI.
+- Every engine needs at least one object: with fewer objects in the list than engines, the run
+  fails before any engine starts. Add objects, or pass fewer `--test-hosts`.
+- **CPU.** Picking a new object for every read costs more client CPU per operation than reading
+  the list in order: recycle reuses each operation and its object, while a random read builds a
+  new operation and copies the object. For most runs the storage, not the client, sets the rate.
+  If you compare random and in-order runs near the client's limit, check client CPU in both.
+- Works with seeded reads and with `--items-file` (an `items.csv` or a canonical manifest), for
+  time or count limits, and with byte ranges.
 - Can't be combined with `--shuffle`, which only reorders objects within each fetched batch.
 - Not needed for `mixed`: its reads already pick objects at random.
 - Needs an engine image of the same version as the CLI or newer; an older image passed with
