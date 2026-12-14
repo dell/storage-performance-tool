@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 
 ## [Unreleased]
 
+### Fixed
+
+- **Read recycling override** — `spt run read` now honors `--engine-override load.op.recycle.mode=false` for seeded reads and `--items-file`. A read with this override can finish early when it exhausts the input. Reads still recycle by default. (#539)
+
 ## [5.17.4] - 2026-12-11
 
 ### Fixed
