@@ -6,10 +6,16 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 
 ## [Unreleased]
 
+## [5.17.5] - 2026-12-14
+
 ### Fixed
 
-- **Read recycling override** — `spt run read` now honors `--engine-override load.op.recycle.mode=false` for seeded reads and `--items-file`. A read with this override can finish early when it exhausts the input. Reads still recycle by default. (#539)
-- **Large recycling reads** — The engine can finish recording successful reads while it recovers unused items from a large input file. Previously a distributed read could stall at shutdown and log a step-slice timeout. (#539)
+- **Distributed read shutdown** — When a large `--items-file` read reaches its time limit, the engine can record successful responses while it recovers unused items. Previously, reads could appear stuck in flight and the engine could report a step-slice timeout. (#539, PR #542)
+- **Read recycling override** — `spt run read` now honors `--engine-override load.op.recycle.mode=false` for seeded reads and `--items-file` reads. With this setting, the read step can finish early when it exhausts the input. Reads still recycle by default. (#539, PR #541)
+
+### Changed
+
+- **Go dependencies** — Updated `golang.org/x/sys` to v0.51.0, `x/net` to v0.65.0 and `x/text` to v0.45.0 for the CLI, and `x/tools` to v0.54.0 and `x/mod` to v0.44.0 for the dead-code checker. (PR #540)
 
 ## [5.17.4] - 2026-12-11
 
