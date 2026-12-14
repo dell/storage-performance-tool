@@ -215,6 +215,31 @@ func validateRandomObjectsFlag(cmd *cobra.Command, workloadType string) error {
 	return nil
 }
 
+// randomItemsEngineOverridePath is the engine setting that --random-objects sets on a read step.
+const randomItemsEngineOverridePath = "load.op.randomItems"
+
+// validateRandomItemsEngineOverride refuses load.op.randomItems as a raw engine override, whatever its
+// value, outside a read of an items file without --cleanup. An engine override reaches every step of
+// the run, so on any other workload, or on a read that seeds or cleans up, it would reach a step that
+// can't take it. --engine-override holds SPT_ENGINE_OVERRIDES when the flag is not given.
+func validateRandomItemsEngineOverride(cmd *cobra.Command, workloadType string) error {
+	for _, override := range mustStringArrayFlag(cmd, flagEngineOverride) {
+		path, _, _ := strings.Cut(override, "=")
+		if normalizeEngineOverridePath(path) != randomItemsEngineOverridePath {
+			continue
+		}
+		if workloadType != WorkloadTypeRead {
+			return fmt.Errorf(ErrRandomItemsOverrideWorkload, randomItemsEngineOverridePath, workloadType)
+		}
+		itemsFile, _ := cmd.Flags().GetString("items-file")
+		cleanup, _ := cmd.Flags().GetBool("cleanup")
+		if itemsFile == "" || cleanup {
+			return fmt.Errorf(ErrRandomItemsOverrideSeedOrCleanup, randomItemsEngineOverridePath)
+		}
+	}
+	return nil
+}
+
 func validateReadPhasePauseFlag(cmd *cobra.Command, workloadType string) error {
 	if !cmd.Flags().Changed(flagReadPhasePauseSeconds) {
 		return nil
@@ -436,6 +461,10 @@ func ValidateRunCommand(cmd *cobra.Command, args []string) error {
 	}
 
 	if err := validateRandomObjectsFlag(cmd, workloadType); err != nil {
+		cmd.SilenceUsage = false
+		return err
+	}
+	if err := validateRandomItemsEngineOverride(cmd, workloadType); err != nil {
 		cmd.SilenceUsage = false
 		return err
 	}

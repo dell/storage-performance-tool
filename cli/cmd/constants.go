@@ -66,7 +66,11 @@ const (
 	ErrReadShuffleBatchTooLarge       = "--shuffle-batch-size must be <= %d"
 	ErrRandomObjectsMixed             = "--random-objects flag is not supported for mixed workload: its reads already pick objects at random"
 	ErrRandomObjectsWithShuffle       = "--random-objects can't be combined with --shuffle"
-	ErrReadPhasePausePositive         = "--read-phase-pause-seconds must be > 0"
+	// ErrRandomItemsOverrideWorkload and ErrRandomItemsOverrideSeedOrCleanup refuse the raw engine
+	// setting where --random-objects would be refused, or where it would reach more than the read step.
+	ErrRandomItemsOverrideWorkload      = "engine override %q is not supported for %s; use --random-objects with the read workload"
+	ErrRandomItemsOverrideSeedOrCleanup = "engine override %q would also apply to the seed or cleanup step; use --random-objects"
+	ErrReadPhasePausePositive           = "--read-phase-pause-seconds must be > 0"
 )
 
 // Spt parameter constants
