@@ -1,16 +1,21 @@
 package com.dell.spt.base.item.io;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertNotSame;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
-import com.dell.spt.base.config.IllegalConfigurationException;
 import com.dell.spt.base.control.run.RunTerminalException;
+import com.dell.spt.base.data.DataInput;
+import com.dell.spt.base.integrity.IntegrityTerminalException;
 import com.dell.spt.base.item.DataItem;
 import com.dell.spt.base.item.DataItemFactoryImpl;
+import com.dell.spt.base.item.DataItemImpl;
+import com.dell.spt.base.item.IntegrityManifestDataItem;
 import com.dell.spt.base.item.Item;
 import com.dell.spt.base.item.ItemFactoryImpl;
 import com.github.akurilov.commons.io.Input;
@@ -19,9 +24,12 @@ import java.io.EOFException;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import org.junit.jupiter.api.Test;
+import org.mockito.Mockito;
 
 class RandomItemInputTest {
 
@@ -111,20 +119,119 @@ class RandomItemInputTest {
 	}
 
 	@Test
-	void anItemThatIsNotDataIsHandedOutAsItIs() {
+	void anItemThatIsNotDataIsRefused() {
+		// Copying such an item isn't possible, and sharing one between operations in flight corrupts it.
 		final var src = new TrackingInput<Item>(new CsvItemInput<>(
 						new ByteArrayInputStream("/b/p\n".getBytes(StandardCharsets.UTF_8)), new ItemFactoryImpl<>()));
-		final var input = new RandomItemInput<>(src);
-		assertSame(input.get(), input.get());
+		final var failure = assertThrows(RunTerminalException.class, () -> new RandomItemInput<>(src));
+		assertEquals(IntegrityTerminalException.Category.CONFIGURATION, failure.category());
+		assertTrue(failure.getMessage().contains("reads data items only"), failure.getMessage());
+		assertTrue(src.closed);
+	}
+
+	@Test
+	void aSubclassOfADataItemIsRefusedRatherThanCopiedAsItsParent() {
+		final DataItem subclassed = new DataItemImpl("/b/s", 0, 10, 0) {};
+		final var failure = assertThrows(
+						RunTerminalException.class, () -> new RandomItemInput<>(listSource(List.of(subclassed))));
+		assertTrue(failure.getMessage().contains("reads data items only"), failure.getMessage());
+	}
+
+	@Test
+	void aManifestItemIsCopiedWithItsBucketVersionAndLayer() {
+		final var nested = new IntegrityManifestDataItem("bucket-a", "dir/nested~key", 123, "v~1");
+		final var plain = new IntegrityManifestDataItem("bucket-b", "flat", 7, null);
+		final var input = new RandomItemInput<DataItem>(listSource(List.of(nested, plain)));
+		final List<DataItem> picks = new ArrayList<>();
+		for (int i = 0; i < 20; i++) {
+			assertEquals(64, input.get(picks, 64));
+		}
+		final Set<String> names = new HashSet<>();
+		for (final DataItem pick : picks) {
+			final var copy = assertInstanceOf(IntegrityManifestDataItem.class, pick);
+			assertNotSame(nested, copy);
+			assertNotSame(plain, copy);
+			final var original = copy.name().equals(nested.name()) ? nested : plain;
+			assertEquals(original.bucket(), copy.bucket());
+			assertEquals(original.name(), copy.name());
+			assertEquals(original.size(), copy.size());
+			assertEquals(original.versionId(), copy.versionId());
+			assertEquals(0, copy.offset());
+			assertEquals(original.layer(), copy.layer());
+			assertFalse(copy.isUpdated());
+			names.add(copy.name());
+		}
+		assertEquals(Set.of("dir/nested~key", "flat"), names, "both rows are picked");
+	}
+
+	@Test
+	void anUpdatedManifestItemIsRefused() {
+		final var updated = new IntegrityManifestDataItem("bucket", "key", 10, null);
+		updated.layer(1);
+		final var failure = assertThrows(
+						RunTerminalException.class, () -> new RandomItemInput<DataItem>(listSource(List.of(updated))));
+		assertTrue(failure.getMessage().contains("updated manifest item"), failure.getMessage());
+	}
+
+	@Test
+	void eachCopyKeepsItsDataInput() {
+		// Item data verification reads the expected bytes through it.
+		final DataInput dataInput = Mockito.mock(DataInput.class);
+		final var plain = new DataItemImpl("/b/d", 0, 10, 0);
+		plain.dataInput(dataInput);
+		final var manifest = new IntegrityManifestDataItem("bucket", "m", 10, null);
+		manifest.dataInput(dataInput);
+		for (final DataItem item : List.<DataItem> of(plain, manifest)) {
+			final var input = new RandomItemInput<>(listSource(List.of(item)));
+			final DataItem copy = input.get();
+			assertNotSame(item, copy);
+			assertSame(dataInput, copy.dataInput());
+		}
 	}
 
 	@Test
 	void anEmptySourceFailsAndIsClosed() {
 		final var src = source("");
-		final var failure = assertThrows(IllegalConfigurationException.class, () -> new RandomItemInput<>(src));
-		assertTrue(failure.getMessage().contains("at least one item on every engine"), failure.getMessage());
-		assertTrue(failure.getMessage().contains("fewer test hosts"), failure.getMessage());
+		final var failure = assertThrows(RunTerminalException.class, () -> new RandomItemInput<>(src));
+		assertEquals(IntegrityTerminalException.Category.INPUT, failure.category());
+		assertEquals(RandomItemInput.EMPTY_SHARE_MESSAGE, failure.getMessage());
+		assertTrue(failure.getMessage().contains("--test-hosts"), failure.getMessage());
+		assertFalse(failure.getMessage().contains("Csv"), "the internal source isn't named: " + failure.getMessage());
 		assertTrue(src.closed);
+	}
+
+	private static <I extends Item> Input<I> listSource(final List<I> items) {
+		return new Input<>() {
+			private int next;
+
+			@Override
+			public I get() {
+				return next < items.size() ? items.get(next++) : null;
+			}
+
+			@Override
+			public int get(final List<I> buffer, final int limit) {
+				int n = 0;
+				while (n < limit && next < items.size()) {
+					buffer.add(items.get(next++));
+					n++;
+				}
+				return n;
+			}
+
+			@Override
+			public long skip(final long count) {
+				return 0;
+			}
+
+			@Override
+			public void reset() {
+				next = 0;
+			}
+
+			@Override
+			public void close() {}
+		};
 	}
 
 	@Test

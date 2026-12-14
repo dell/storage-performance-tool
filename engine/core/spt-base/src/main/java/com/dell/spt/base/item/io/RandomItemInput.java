@@ -2,9 +2,12 @@ package com.dell.spt.base.item.io;
 
 import static com.github.akurilov.commons.lang.Exceptions.throwUnchecked;
 
-import com.dell.spt.base.config.IllegalConfigurationException;
+import com.dell.spt.base.control.run.RunTerminalException;
+import com.dell.spt.base.integrity.IntegrityTerminalException;
 import com.dell.spt.base.item.DataItemImpl;
+import com.dell.spt.base.item.IntegrityManifestDataItem;
 import com.dell.spt.base.item.Item;
+import com.dell.spt.base.logging.Loggers;
 import com.github.akurilov.commons.io.Input;
 import java.io.EOFException;
 import java.util.ArrayList;
@@ -28,13 +31,16 @@ public final class RandomItemInput<I extends Item> implements Input<I> {
 	/** How many items each read of the source asks for while loading. */
 	static final int LOAD_BATCH_SIZE = 4096;
 
+	/** The public message for an engine whose share of the item list is empty. */
+	static final String EMPTY_SHARE_MESSAGE = "this engine received no items for load-op-randomItems: add items, or pass fewer --test-hosts";
+
 	private final String sourceName;
 	private volatile I[] items;
 
 	/**
 	 * Loads every item of {@code source}, then closes it.
 	 *
-	 * @throws IllegalConfigurationException if the source has no items
+	 * @throws RunTerminalException if the source has no items, or an item this input can't copy faithfully
 	 */
 	@SuppressWarnings("unchecked")
 	public RandomItemInput(final Input<I> source) {
@@ -51,11 +57,39 @@ public final class RandomItemInput<I extends Item> implements Input<I> {
 		}
 		if (loaded.isEmpty()) {
 			// The list is dealt across the engines, so an engine can get nothing when it is shorter than their count.
-			throw new IllegalConfigurationException(
-							"load-op-randomItems needs at least one item on every engine, but " + sourceName
-											+ " has none here: use an item list with at least as many items as engines, or fewer test hosts");
+			// The entry node refuses that before any engine starts; this is the last guard. The source is named
+			// only in the log: it is an engine-local temporary input.
+			Loggers.ERR.debug("{}: no items to pick from at random", sourceName);
+			throw new RunTerminalException(
+							IntegrityTerminalException.Category.INPUT, EMPTY_SHARE_MESSAGE, null);
+		}
+		// Checked once over the whole list, so items a source adds in the call that ends it are checked too.
+		for (final I item : loaded) {
+			refuseUncopyable(item);
 		}
 		this.items = loaded.toArray((I[]) new Item[0]);
+	}
+
+	/**
+	 * Refuses an item that {@link #independentCopy} can't copy with all its fields: anything but a plain
+	 * data item or a manifest item that was never updated. Exact classes, so that a future subclass is
+	 * refused rather than copied as its parent, which would drop its own fields.
+	 */
+	private static void refuseUncopyable(final Item item) {
+		final Class<?> type = item.getClass();
+		if (type == IntegrityManifestDataItem.class) {
+			if (((DataItemImpl) item).isUpdated()) {
+				throw new RunTerminalException(
+								IntegrityTerminalException.Category.CONFIGURATION,
+								"load-op-randomItems can't read an updated manifest item",
+								null);
+			}
+		} else if (type != DataItemImpl.class) {
+			throw new RunTerminalException(
+							IntegrityTerminalException.Category.CONFIGURATION,
+							"load-op-randomItems reads data items only, not " + type.getSimpleName(),
+							null);
+		}
 	}
 
 	/** Reads the source to its end. An end-of-input ends the load; any other failure, a bad line say, is thrown. */
@@ -124,23 +158,32 @@ public final class RandomItemInput<I extends Item> implements Input<I> {
 		return "RandomItems(" + sourceName + ")";
 	}
 
-	/** Mirrors {@code PoolItemInput.randomItem()} in the mixed load step. */
+	/**
+	 * A copy with every field an operation reads, of an item {@link #refuseUncopyable} accepted. A plain
+	 * data item is copied as {@code PoolItemInput.randomItem()} in the mixed load step does; a manifest item
+	 * keeps its bucket, version ID and layer. {@code selectionIndex} is left out on purpose: it is local to
+	 * the mixed pool that sets it, and unused here.
+	 */
 	private I independentCopy(final I item) {
-		if (item instanceof DataItemImpl dataItem) {
-			final DataItemImpl copy;
-			if (dataItem.isUpdated()) {
-				copy = new DataItemImpl(dataItem.toString());
-			} else {
-				copy = new DataItemImpl(dataItem.name(), dataItem.offset(), dataItem.size(), dataItem.layer());
-			}
-			final var dataInput = dataItem.dataInput();
-			if (dataInput != null) {
-				copy.dataInput(dataInput);
-			}
-			@SuppressWarnings("unchecked")
-			final I typedCopy = (I) copy;
-			return typedCopy;
+		final DataItemImpl copy;
+		if (item instanceof IntegrityManifestDataItem manifestItem) {
+			final var manifestCopy = new IntegrityManifestDataItem(
+							manifestItem.bucket(), manifestItem.name(), manifestItem.size(), manifestItem.versionId());
+			manifestCopy.layer(manifestItem.layer());
+			copy = manifestCopy;
+		} else if (item instanceof DataItemImpl dataItem) {
+			copy = dataItem.isUpdated()
+							? new DataItemImpl(dataItem.toString())
+							: new DataItemImpl(dataItem.name(), dataItem.offset(), dataItem.size(), dataItem.layer());
+		} else {
+			throw new IllegalStateException("unexpected item type for load-op-randomItems: " + item.getClass().getName());
 		}
-		return item;
+		final var dataInput = ((DataItemImpl) item).dataInput();
+		if (dataInput != null) {
+			copy.dataInput(dataInput);
+		}
+		@SuppressWarnings("unchecked")
+		final I typedCopy = (I) copy;
+		return typedCopy;
 	}
 }
