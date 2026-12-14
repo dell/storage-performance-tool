@@ -6,6 +6,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 
 ## [Unreleased]
 
+### Added
+
+- **Read objects at random** — `spt run read --random-objects` picks each read's object uniformly at random, with replacement, from the engine's share of the item list, seeded or from `--items-file` (an `items.csv` or a canonical manifest), instead of reading it in order. It is refused with `--shuffle`, on every workload but `read`, and with fewer objects than engines. **Compatibility:** `--engine-override load.op.randomItems` (or `SPT_ENGINE_OVERRIDES`), with any value, is now refused outside a `read` of an items file without `--cleanup`; use `--random-objects`. (#511)
+- **Engine option `load.op.randomItems`** — `--load-op-randomItems`, off by default, is what `--random-objects` sets; it needs recycle off. The engine refuses it with recycle, shuffle, integrity verification, non-data items, or an endless item input. With it on, the HTTP-based drivers (`s3`, `s3-rdma`, `s3-tables`, `swift` and `atmos`) log missing-object failures past the first 10 of a step at DEBUG, with a closing count. An engine image older than the CLI doesn't know the option. (#511)
+
 ## [5.17.1] - 2026-11-30
 
 ### Added
