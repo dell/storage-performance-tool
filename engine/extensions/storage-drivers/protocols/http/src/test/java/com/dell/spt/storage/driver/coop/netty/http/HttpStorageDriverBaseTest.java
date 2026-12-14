@@ -251,6 +251,72 @@ class HttpStorageDriverBaseTest {
 		}
 	}
 
+	/** Unless the load generator asks, every missing object is logged at WARN, as before. */
+	@Test
+	void missingObjectWarningsAreUnlimitedUntilAsked() throws Exception {
+		final var driver = new TestHttpDriver(baseConfig());
+		try {
+			for (int i = 0; i < 3 * HttpStorageDriverBase.MISSING_OBJECT_WARNINGS; i++) {
+				assertTrue(driver.claimMissingObjectWarning());
+			}
+			assertEquals(0, driver.missingObjectWarningsSuppressed());
+		} finally {
+			driver.close();
+		}
+	}
+
+	/** Once asked, the step's first few missing objects warn and the rest are counted. */
+	@Test
+	void onceLimitedOnlyTheFirstMissingObjectsWarnAndTheRestAreCounted() throws Exception {
+		final var driver = new TestHttpDriver(baseConfig());
+		try {
+			driver.limitMissingObjectWarnings();
+			for (int i = 0; i < HttpStorageDriverBase.MISSING_OBJECT_WARNINGS; i++) {
+				assertTrue(driver.claimMissingObjectWarning(), "warning " + i);
+			}
+			for (int i = 0; i < 5; i++) {
+				assertFalse(driver.claimMissingObjectWarning());
+			}
+			assertEquals(5, driver.missingObjectWarningsSuppressed());
+		} finally {
+			assertDoesNotThrow(driver::close, "the closing count is logged and the driver closes");
+		}
+	}
+
+	/** Closing a limited driver logs one WARN line with the count not logged at WARN, under its step. */
+	@Test
+	void closingALimitedDriverLogsHowManyWereNotWarned() throws Exception {
+		final var driver = new TestHttpDriver(baseConfig());
+		final var logger = (org.apache.logging.log4j.core.Logger) org.apache.logging.log4j.LogManager.getLogger(
+						com.dell.spt.base.logging.Loggers.ERR.getName());
+		final var closingLine = new java.util.concurrent.CompletableFuture<org.apache.logging.log4j.core.LogEvent>();
+		final var appender = new org.apache.logging.log4j.core.appender.AbstractAppender(
+						"missing-object-count", null, null, true, org.apache.logging.log4j.core.config.Property.EMPTY_ARRAY) {
+			@Override
+			public void append(final org.apache.logging.log4j.core.LogEvent event) {
+				if (event.getMessage().getFormattedMessage().contains("more missing-object read failures")) {
+					closingLine.complete(event.toImmutable());
+				}
+			}
+		};
+		appender.start();
+		logger.addAppender(appender);
+		try {
+			driver.limitMissingObjectWarnings();
+			for (int i = 0; i < HttpStorageDriverBase.MISSING_OBJECT_WARNINGS + 3; i++) {
+				driver.claimMissingObjectWarning();
+			}
+			driver.close();
+			final var event = closingLine.get(30, java.util.concurrent.TimeUnit.SECONDS);
+			assertEquals(org.apache.logging.log4j.Level.WARN, event.getLevel());
+			assertTrue(event.getMessage().getFormattedMessage().startsWith("3 more missing-object read failures"));
+			assertEquals("test-http", event.getContextData().<String> getValue(com.dell.spt.base.Constants.KEY_STEP_ID));
+		} finally {
+			logger.removeAppender(appender);
+			appender.stop();
+		}
+	}
+
 	@Test
 	void deleteResponseFirstByteIsMarkedBeforeSplitHeadersCanBeDecoded() throws Exception {
 		final var driver = new TestHttpDriver(baseConfig());
