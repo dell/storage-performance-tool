@@ -62,7 +62,35 @@ func TestGenerateReadScenario_RandomObjectsInEveryReadTemplate(t *testing.T) {
 			if strings.Contains(got, inOrderReadOp) {
 				t.Fatalf("a random objects read must not keep recycle on\nGot:\n%s", got)
 			}
+			assertOnlyTheReadStepPicksAtRandom(t, got)
 		})
+	}
+}
+
+// assertOnlyTheReadStepPicksAtRandom checks the parsed step configs: the read step picks at random
+// with recycle off, and the seed and cleanup steps carry no randomItems setting.
+func assertOnlyTheReadStepPicksAtRandom(t *testing.T, script string) {
+	t.Helper()
+	reads := 0
+	for _, config := range readStepConfigs(t, script) {
+		op := stepOp(config)
+		if op == nil {
+			continue
+		}
+		if op["type"] != "read" {
+			if _, ok := op["randomItems"]; ok {
+				t.Fatalf("a %v step must not carry randomItems: %v", op["type"], op)
+			}
+			continue
+		}
+		reads++
+		recycle, _ := op["recycle"].(map[string]any)
+		if op["randomItems"] != true || recycle["mode"] != false {
+			t.Fatalf("read step op = %v, want randomItems true and recycle mode false", op)
+		}
+	}
+	if reads != 1 {
+		t.Fatalf("found %d read steps, want 1", reads)
 	}
 }
 
