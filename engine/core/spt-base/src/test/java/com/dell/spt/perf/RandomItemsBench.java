@@ -27,15 +27,26 @@ import java.util.concurrent.atomic.LongAdder;
  *
  * <p>Arms, run interleaved within a case in a rotating order so machine drift hits all of them:
  * <ul>
- *   <li>{@code inOrder}: walks a loaded array and hands out the same objects again, which is the
- *       item cost of a recycled read today: recycle reuses the operation and its item.
+ *   <li>{@code inOrder}: walks a loaded array and hands out the same objects again, a stand-in
+ *       for a recycled read, which reuses its operation and item (it is not the recycle queue).
  *   <li>{@code randomPick}: a random index into the same array with no copy, the floor for random.
  *   <li>{@code random}: {@link RandomItemInput} as the engine runs it, a random pick plus the item copy.
  * </ul>
  *
- * <p>This measures the item selection only. A random read also builds a new operation for every
- * item where recycle reuses one; that cost lands in the operation builder and needs an end-to-end
- * run to see. CPU time is each worker thread's own.
+ * <p>Every arm reads each item it hands out, so all of them pay the same memory access per item.
+ * CPU time is each worker thread's own.
+ *
+ * <p>What it does not measure, so its numbers are a development aid and not a published figure:
+ * <ul>
+ *   <li>building the read operation: a random read builds a new one per item where recycle reuses
+ *       one, and that cost lands in the operation builder;
+ *   <li>the storage driver, the network, and the storage system, which dominate a real read;
+ *   <li>loading the item list at the start of a step;
+ *   <li>the recycle queue itself, which the {@code inOrder} arm stands in for;
+ *   <li>the engine's threading: it picks on its generator thread under the generator's input lock, where
+ *       the arms here run on 1, 8 or 32 threads of their own;
+ *   <li>a real engine's heap, item names and sizes, which change the cache misses it sees.
+ * </ul>
  */
 public final class RandomItemsBench {
 
@@ -162,7 +173,7 @@ public final class RandomItemsBench {
 				buffer.add(items[next]);
 				next = next + 1 == items.length ? 0 : next + 1;
 			}
-			acc += buffer.get(BATCH - 1).offset();
+			acc += touchAll(buffer);
 			ops += BATCH;
 		}
 		SINK.add(acc);
@@ -180,7 +191,7 @@ public final class RandomItemsBench {
 			for (int i = 0; i < BATCH; i++) {
 				buffer.add(items[rnd.nextInt(items.length)]);
 			}
-			acc += buffer.get(BATCH - 1).offset();
+			acc += touchAll(buffer);
 			ops += BATCH;
 		}
 		SINK.add(acc);
@@ -195,10 +206,22 @@ public final class RandomItemsBench {
 		while (!stop.now) {
 			buffer.clear();
 			ops += random.get(buffer, BATCH);
-			acc += buffer.get(BATCH - 1).offset();
+			acc += touchAll(buffer);
 		}
 		SINK.add(acc);
 		return ops;
+	}
+
+	/**
+	 * Reads every picked item, as the engine does when it builds the item's read, so each arm pays
+	 * the memory access for every item it hands out and not just for the last of a batch.
+	 */
+	private static long touchAll(final List<DataItem> buffer) {
+		long acc = 0;
+		for (int i = 0; i < buffer.size(); i++) {
+			acc += buffer.get(i).offset();
+		}
+		return acc;
 	}
 
 	private static long gcMillis() {
