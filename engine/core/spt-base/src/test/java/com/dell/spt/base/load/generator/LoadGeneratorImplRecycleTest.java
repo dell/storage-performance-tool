@@ -132,6 +132,22 @@ class LoadGeneratorImplRecycleTest {
 	}
 
 	@Test
+	void fileReadWithoutTrackingStillRecoversEachUnusedResultOnce() throws Exception {
+		final FileInput<DataItem> file = mock(FileInput.class);
+		try (var reads = new LoadGeneratorImpl<>(file, opsBuilder, List.of(), output, BATCH_SIZE, 0, 2, true, false)) {
+			reads.operationLifecycle(OperationLifecycleTracker.disabled());
+			final var original = newOp("unused");
+			original.status(Operation.Status.SUCC);
+			final var result = (DataOperation<DataItem>) original.result();
+			reads.recycle(result);
+			reads.closeAdmission();
+			assertEquals(List.of(result), reads.recoverBufferedOperations());
+			assertTrue(reads.recoverBufferedOperations().isEmpty());
+			assertTrue(reads.isNothingToRecycle());
+		}
+	}
+
+	@Test
 	void fileReadDefersNextAdmissionAndRecoversTheUnusedTailOnce() throws Exception {
 		final var tracker = new OperationLifecycleTracker<DataOperation<DataItem>>();
 		final FileInput<DataItem> file = mock(FileInput.class);
