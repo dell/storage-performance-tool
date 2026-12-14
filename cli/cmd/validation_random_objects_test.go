@@ -35,6 +35,18 @@ func TestValidateRandomObjectsFlag(t *testing.T) {
 			errContains:  "already pick objects at random",
 		},
 		{
+			name:         "mixed is told its reads are already random even set to false",
+			workloadType: WorkloadTypeMixed,
+			flags:        map[string]string{flagRandomObjects: "false"},
+			errContains:  ErrRandomObjectsMixed,
+		},
+		{
+			name:         "write refuses random objects set to false",
+			workloadType: WorkloadTypeWrite,
+			flags:        map[string]string{flagRandomObjects: "false"},
+			errContains:  "--random-objects flag is not supported for write workload",
+		},
+		{
 			name:         "write refuses random objects",
 			workloadType: WorkloadTypeWrite,
 			flags:        map[string]string{flagRandomObjects: "true"},
