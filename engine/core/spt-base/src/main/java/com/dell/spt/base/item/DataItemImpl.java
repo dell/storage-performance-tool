@@ -407,7 +407,11 @@ public class DataItemImpl extends ItemImpl implements DataItem {
 		if (dst.remaining() == 0) {
 			return 0;
 		}
-		final ByteBuffer ringBuff = dataInput.getLayer(layerNum).asReadOnlyBuffer();
+		return readStamped(dst);
+	}
+
+	private int readStamped(final ByteBuffer dst) {
+		final ByteBuffer layer = dataInput.getLayer(layerNum);
 		final int startRemaining = dst.remaining();
 		long doneCount = 0;
 		final long maxCount = dst.remaining();
@@ -433,14 +437,14 @@ public class DataItemImpl extends ItemImpl implements DataItem {
 			}
 			final long chunkRemaining = CHUNK_SIZE - Math.max(chunkOffset, STAMP_SIZE);
 			final int ringPos = (int) ((offset + position) % dataInputSize);
-			ringBuff.limit(dataInputSize);
-			ringBuff.position(ringPos);
-			final int n = (int) Math.min(Math.min(maxCount - doneCount, chunkRemaining), ringBuff.remaining());
+			final int n = (int) Math.min(Math.min(maxCount - doneCount, chunkRemaining), dataInputSize - ringPos);
 			if (n <= 0) {
 				break;
 			}
-			ringBuff.limit(ringPos + n);
-			dst.put(ringBuff);
+			// An absolute copy leaves the shared layer's position and limit alone, so no per-call duplicate.
+			final int dstPos = dst.position();
+			dst.put(dstPos, layer, ringPos, n);
+			dst.position(dstPos + n);
 			position += n;
 			doneCount += n;
 		}
