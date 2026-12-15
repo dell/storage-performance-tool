@@ -20,6 +20,17 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 - **Distributed workers keep each step's configuration** — A worker now writes the step configuration it receives to that step's `config.yaml`, which `GET /logs/<stepId>/Config` serves on the worker. Before, the record went to an engine log outside the step's directory, and the request answered 404.
 - **Anti-dedupe stamps keep each object's bytes** — Anti-dedupe stamping (`--object-data-dedupable=false`): `write-verify` no longer reports multipart or retried objects as corrupt, and `--checksum` writes are no longer rejected. Each part and retry now stamps the object's own id at the object's 4 KiB boundaries, and a Netty write cut short inside a stamp resumes with the right bytes. Multipart objects, retried writes, writes cut inside a stamp, and updates or appends whose range starts off a 4 KiB boundary carry different bytes than in 5.17.x (there, objects after the first in a multipart run stamped the renamed path, even with aligned parts); first-time single-PUT output and `dedupable=true` output are unchanged.
 
+## [5.17.5] - 2026-12-14
+
+### Fixed
+
+- **Distributed read shutdown** — When a large `--items-file` read reaches its time limit, the engine can record successful responses while it recovers unused items. Previously, reads could appear stuck in flight and the engine could report a step-slice timeout. (#539, PR #542)
+- **Read recycling override** — `spt run read` now honors `--engine-override load.op.recycle.mode=false` for seeded reads and `--items-file` reads. With this setting, the read step can finish early when it exhausts the input. Reads still recycle by default. (#539, PR #541)
+
+### Changed
+
+- **Go dependencies** — Updated `golang.org/x/sys` to v0.51.0, `x/net` to v0.65.0 and `x/text` to v0.45.0 for the CLI, and `x/tools` to v0.54.0 and `x/mod` to v0.44.0 for the dead-code checker. (PR #540)
+
 ## [5.17.4] - 2026-12-11
 
 ### Fixed
