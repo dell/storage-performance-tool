@@ -146,6 +146,7 @@ objects have been removed; those entries therefore no longer refer to readable o
 | `--integrity-max-console-failures` | | `20` | Verification only. Maximum corruption samples printed to the console (`0` suppresses samples; env: `SPT_INTEGRITY_MAX_CONSOLE_FAILURES`) |
 | `--shuffle` | | `false` | `read` only. Shuffle items within each fetched read batch before issuing reads |
 | `--shuffle-batch-size` | | `0` | `read` only. Batch size override used with `--shuffle` (`0` = bounded default `512000`, max `1000000`) |
+| `--random-objects` | | `false` | `read` only. Pick each read's object uniformly at random, with replacement, from the engine's share of the item list instead of reading it in order. Can't be combined with `--shuffle`. See [Read Objects at Random](#read-objects-at-random) |
 
 *Typically specify either `--object-count` or `--duration`, not both.*
 
@@ -1002,6 +1003,80 @@ Notes:
 - `--shuffle` only changes the read benchmark phase; it does not widen the seed or cleanup phases.
 - The default shuffle window is `512000` when `--shuffle` is enabled without `--shuffle-batch-size`.
 - `--shuffle-batch-size` is capped at `1000000` to keep engine buffer growth bounded.
+
+### Read Objects at Random
+
+By default a read goes through the item list in order and then replays it in the same order.
+`--random-objects` makes each read pick its object uniformly at random from the list, so storage
+caches and read-ahead don't see a repeating sequence. In a distributed run the list is dealt
+evenly across the engines, and each engine picks only from its own share:
+
+```bash
+spt run read \
+    --endpoints https://s3.example.com \
+    --access-key "$S3_ACCESS_KEY" \
+    --secret-key "$S3_SECRET_KEY" \
+    --bucket benchmark-test \
+    --threads 16 \
+    --items-file ./items.csv \
+    --duration 5m \
+    --random-objects
+```
+
+Notes:
+- Picks are with replacement: an object can be read more than once, and in a short run some may
+  not be read at all.
+- **Duration runs end late, and the engine works ahead.** The engine builds reads far ahead of
+  the storage driver, until its input queue is full (1,000,000 operations by default), each
+  holding a copied object, even when the item list is short. They take memory and client CPU
+  that an in-order read doesn't spend. When the time is up, the reads it built but didn't send
+  are marked unattempted (`unattempted` in the step's `operation.lifecycle.csv`), and that adds
+  about a second to a run's elapsed time, or 3 to 4 seconds with byte ranges. Whole-run mean
+  throughput therefore understates the rate. In runs of more than about 20 seconds, compare the
+  steady figures, whose window ends before that tail; shorter runs show them as `n/a`. Throughput
+  can also be lower than an in-order read of the same storage would show, especially when the
+  client is CPU-bound; the difference has not been measured on qualified hardware.
+- An object whose read failed stays in the pool and can be picked again, so the failure rate is
+  the storage's own. Failures therefore keep adding up, and a read of a list with missing objects
+  can stop early at the engine's failure limit, `load.op.limit.fail.count` (100,000 by default,
+  split across the engines). In a distributed run the step stops early only once every engine has
+  reached its share; one that reaches it first reads on until then. The summary doesn't name that
+  stop. Raise the limit with `--engine-override load.op.limit.fail.count=<n>`, or take the
+  missing objects out of the list.
+- A missing object is logged at WARN only for the first 10 failed reads of each engine's step;
+  the rest go to `errors.log` at DEBUG, and one closing line gives how many were not logged at
+  WARN. The failure counts include them all. A read split into parts with `--part-size` uses one
+  of the 10 for each failed part. This applies to the HTTP-based drivers (`s3`, `s3-rdma`,
+  `s3-tables`, `swift` and `atmos`); other drivers, such as `s3-aws` and `fs`, still log each one.
+  Byte-range reads log no line for a missing object, with or without `--random-objects`; the
+  failure counts include them.
+- **Memory.** Each engine holds its share of the item list in memory: about 180 bytes per object
+  with 16-character names, 200 with 40 and 270 with 100 (measured with `items.csv`; a canonical
+  manifest's rows also hold a bucket name), plus the reads built ahead. The engine
+  image's default heap is 4 GiB (`-Xmx4g`): a 10-million-object list ran in it, and failed with
+  `OutOfMemoryError` in 2 GiB. To raise it, set `SPT_JAVA_OPTS=-Xmx8g` (or more) in the
+  environment of the SPT CLI.
+- Every engine needs at least one object: with fewer objects in the list than engines, the read
+  step fails before any engine starts reading. Add objects, or pass fewer `--test-hosts`.
+- **CPU.** Picking a new object for every read costs more client CPU per operation than reading
+  the list in order: recycle reuses each operation and its object, while a random read builds a
+  new operation and copies the object. For most runs the storage, not the client, sets the rate.
+  If you compare random and in-order runs near the client's limit, check client CPU in both.
+- Works with seeded reads and with `--items-file` (an `items.csv` or a canonical manifest), for
+  time or count limits, and with byte ranges.
+- A canonical manifest is refused, before any engine starts reading, if a row has a `version_id`
+  (a read would get the current version while `--cleanup` deletes the listed one), or a key that
+  starts or ends with `/` or contains `//` (the request would address another key). Leave
+  `version_id` empty to read current keys.
+- `--cleanup` with `--items-file` deletes every object in the file, including any the random reads
+  never picked.
+- `--engine-override load.op.randomItems` (or `SPT_ENGINE_OVERRIDES`) is refused on every workload:
+  an override reaches every step of the run. Use `--random-objects`. An override that turns on
+  `load.op.shuffle` or `load.op.recycle.mode` is refused with `--random-objects`.
+- Can't be combined with `--shuffle`, which only reorders objects within each fetched batch.
+- Not needed for `mixed`: its reads already pick objects at random.
+- Needs an engine image of the same version as the CLI or newer; an older image passed with
+  `--spt-image` doesn't know the setting.
 
 ### Write-Then-Read Workflow
 

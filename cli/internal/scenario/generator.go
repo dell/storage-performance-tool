@@ -191,9 +191,10 @@ func GenerateReadScenario(params Params) (string, error) {
 		templateKeyStorageDriverType:    fmt.Sprintf(`"%s"`, driverType),
 		templateKeySeedCount:            seedCount,
 		"RangePolicy":                   rangeJSON,
-		"ReadRecycle":                   readRecycleMode(params.EngineOverrides),
+		"ReadRecycle":                   !params.ReadRandomObjects && readRecycleMode(params.EngineOverrides),
 		templateKeyReadShuffle:          params.ReadShuffle,
 		templateKeyReadShuffleBatchSize: readShuffleBatchSize,
+		templateKeyReadRandomObjects:    params.ReadRandomObjects,
 		templateKeyReadPhasePause:       readPhasePauseSeconds,
 		// Step IDs: seed=1, read=2, delete=3 (read-from-file: read=1, delete=2)
 		templateKeyStepIDSeed:   formatStepID(params.Label, 1, ts, stepOpSeed),

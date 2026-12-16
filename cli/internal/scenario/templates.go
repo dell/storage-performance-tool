@@ -638,7 +638,8 @@ ReadLoad
 {{end}}            "op": {
                 "type": "read",{{if .RangePolicy}}
                 "read": {"range": {{.RangePolicy}}},{{end}}{{if .ReadShuffle}}
-                "shuffle": true,{{end}}
+                "shuffle": true,{{end}}{{if .ReadRandomObjects}}
+                "randomItems": true,{{end}}
                 "recycle": {
                     "mode": {{.ReadRecycle}}
                 }
@@ -788,7 +789,8 @@ ReadLoad
 {{end}}            "op": {
                 "type": "read",{{if .RangePolicy}}
                 "read": {"range": {{.RangePolicy}}},{{end}}{{if .ReadShuffle}}
-                "shuffle": true,{{end}}
+                "shuffle": true,{{end}}{{if .ReadRandomObjects}}
+                "randomItems": true,{{end}}
                 "recycle": {
                     "mode": {{.ReadRecycle}}
                 },
@@ -931,7 +933,8 @@ ReadLoad
 {{end}}            "op": {
                 "type": "read",{{if .RangePolicy}}
                 "read": {"range": {{.RangePolicy}}},{{end}}{{if .ReadShuffle}}
-                "shuffle": true,{{end}}
+                "shuffle": true,{{end}}{{if .ReadRandomObjects}}
+                "randomItems": true,{{end}}
                 "recycle": {
                     "mode": {{.ReadRecycle}}
                 }
@@ -1050,7 +1053,8 @@ ReadLoad
 {{end}}            "op": {
                 "type": "read",{{if .RangePolicy}}
                 "read": {"range": {{.RangePolicy}}},{{end}}{{if .ReadShuffle}}
-                "shuffle": true,{{end}}
+                "shuffle": true,{{end}}{{if .ReadRandomObjects}}
+                "randomItems": true,{{end}}
                 "recycle": {
                     "mode": {{.ReadRecycle}}
                 },
@@ -1176,7 +1180,8 @@ ReadLoad
 {{end}}            "op": {
                 "type": "read",{{if .RangePolicy}}
                 "read": {"range": {{.RangePolicy}}},{{end}}{{if .ReadShuffle}}
-                "shuffle": true,{{end}}
+                "shuffle": true,{{end}}{{if .ReadRandomObjects}}
+                "randomItems": true,{{end}}
                 "recycle": {
                     "mode": {{.ReadRecycle}}
                 }
@@ -1293,7 +1298,8 @@ ReadLoad
 {{end}}            "op": {
                 "type": "read",{{if .RangePolicy}}
                 "read": {"range": {{.RangePolicy}}},{{end}}{{if .ReadShuffle}}
-                "shuffle": true,{{end}}
+                "shuffle": true,{{end}}{{if .ReadRandomObjects}}
+                "randomItems": true,{{end}}
                 "recycle": {
                     "mode": {{.ReadRecycle}}
                 }
@@ -1381,7 +1387,8 @@ ReadLoad
 {{end}}            "op": {
                 "type": "read",{{if .RangePolicy}}
                 "read": {"range": {{.RangePolicy}}},{{end}}{{if .ReadShuffle}}
-                "shuffle": true,{{end}}
+                "shuffle": true,{{end}}{{if .ReadRandomObjects}}
+                "randomItems": true,{{end}}
                 "recycle": {
                     "mode": {{.ReadRecycle}}
                 },
@@ -1469,7 +1476,8 @@ ReadLoad
 {{end}}            "op": {
                 "type": "read",{{if .RangePolicy}}
                 "read": {"range": {{.RangePolicy}}},{{end}}{{if .ReadShuffle}}
-                "shuffle": true,{{end}}
+                "shuffle": true,{{end}}{{if .ReadRandomObjects}}
+                "randomItems": true,{{end}}
                 "recycle": {
                     "mode": {{.ReadRecycle}}
                 }
@@ -1581,7 +1589,8 @@ ReadLoad
 {{end}}            "op": {
                 "type": "read",{{if .RangePolicy}}
                 "read": {"range": {{.RangePolicy}}},{{end}}{{if .ReadShuffle}}
-                "shuffle": true,{{end}}
+                "shuffle": true,{{end}}{{if .ReadRandomObjects}}
+                "randomItems": true,{{end}}
                 "recycle": {
                     "mode": {{.ReadRecycle}}
                 },

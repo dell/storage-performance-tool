@@ -6,6 +6,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 
 ## [Unreleased]
 
+### Added
+
+- **Read objects at random** — `spt run read --random-objects` picks each read's object uniformly at random, with replacement, from the engine's share of the item list, seeded or from `--items-file` (an `items.csv` or a canonical manifest), instead of reading it in order; an object whose read failed can be picked again. It is refused with `--shuffle` or an engine override that turns on `load.op.shuffle` or `load.op.recycle.mode`, on every workload but `read`, with fewer objects than engines, and for a canonical manifest with a `version_id` value or a key that starts or ends with `/` or contains `//`. **Compatibility:** `--engine-override load.op.randomItems` (or `SPT_ENGINE_OVERRIDES`), with any value and in any form, is refused on every workload; use `--random-objects`. (#511)
+- **Engine option `load.op.randomItems`** — `--load-op-randomItems`, off by default, is what `--random-objects` sets; it needs recycle off. The engine refuses it with recycle, shuffle, integrity verification, non-data items, an endless item input, or the manifest rows `--random-objects` refuses. With it on, the HTTP-based drivers (`s3`, `s3-rdma`, `s3-tables`, `swift` and `atmos`) log missing-object failures past the first 10 of a step at DEBUG, with a closing count. An engine image older than the CLI doesn't know the option. (#511)
+
 ### Changed
 
 - **Old internal engine image no longer treated as SPT** — Port-conflict reports no longer count a container from the pre-release internal `mongoose-v5` image as an SPT container. Containers from `ghcr.io/dell/storage-performance-tool`, from any image whose name contains `spt`, or named `spt-verify*` count as before.

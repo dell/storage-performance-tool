@@ -132,6 +132,52 @@ class HttpResponseHandlerBaseTest {
 		verify(op).status(expectedOpStatus);
 	}
 
+	/** The driver decides whether a missing object is logged at WARN; the handler asks once per failure. */
+	@SuppressWarnings("unchecked")
+	@Test
+	void aMissingObjectFollowsTheDriversWarningBudget() {
+		final DataOperation<DataItemImpl> op = mock(DataOperation.class);
+		when(driver.claimMissingObjectWarning()).thenReturn(true, false);
+
+		assertFalse(invokeHandleResponseStatus(op, HttpStatusClass.CLIENT_ERROR, HttpResponseStatus.NOT_FOUND));
+		assertTrue(handler.warnFailure, "within the budget: WARN");
+		assertFalse(invokeHandleResponseStatus(op, HttpStatusClass.CLIENT_ERROR, HttpResponseStatus.NOT_FOUND));
+		assertFalse(handler.warnFailure, "past the budget: DEBUG");
+		verify(driver, times(2)).claimMissingObjectWarning();
+	}
+
+	/** Every other failure is logged at WARN as before, and never uses the budget. */
+	@SuppressWarnings("unchecked")
+	@Test
+	void anyOtherFailureIsLoggedAtWarnWithoutAsking() {
+		final DataOperation<DataItemImpl> op = mock(DataOperation.class);
+		when(driver.claimMissingObjectWarning()).thenReturn(false);
+
+		invokeHandleResponseStatus(op, HttpStatusClass.CLIENT_ERROR, HttpResponseStatus.NOT_FOUND);
+		assertFalse(handler.warnFailure);
+		invokeHandleResponseStatus(op, HttpStatusClass.SERVER_ERROR, HttpResponseStatus.SERVICE_UNAVAILABLE);
+		assertTrue(handler.warnFailure, "a 503 is always WARN");
+		invokeHandleResponseStatus(op, HttpStatusClass.CLIENT_ERROR, HttpResponseStatus.FORBIDDEN);
+		assertTrue(handler.warnFailure, "a 403 is always WARN");
+		verify(driver, times(1)).claimMissingObjectWarning();
+	}
+
+	/** Some handler tests build a handler without a driver: a missing object is then logged at WARN, as before. */
+	@SuppressWarnings("unchecked")
+	@Test
+	void withoutADriverAMissingObjectIsLoggedAtWarn() {
+		final DataOperation<DataItemImpl> op = mock(DataOperation.class);
+		final HttpResponseHandlerBase<DataItemImpl, DataOperation<DataItemImpl>> noDriver = new HttpResponseHandlerBase<>(null, false) {
+			@Override
+			protected void handleResponseHeaders(
+							final io.netty.channel.Channel channel,
+							final DataOperation<DataItemImpl> op,
+							final io.netty.handler.codec.http.HttpHeaders respHeaders) {}
+		};
+		noDriver.handleResponseStatus(op, HttpStatusClass.CLIENT_ERROR, HttpResponseStatus.NOT_FOUND);
+		assertTrue(noDriver.warnFailure);
+	}
+
 	@SuppressWarnings("unchecked")
 	@Test
 	void startsDataResponseOnlyForFirstNonEmptyReadChunk() throws Exception {

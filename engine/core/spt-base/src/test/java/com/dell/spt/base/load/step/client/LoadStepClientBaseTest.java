@@ -6,6 +6,7 @@ import com.dell.spt.base.concurrent.ServiceTaskExecutor;
 import com.dell.spt.base.env.Extension;
 import com.dell.spt.base.integrity.IntegrityManifestCompletion;
 import com.dell.spt.base.integrity.IntegrityTerminalException;
+import com.dell.spt.base.item.IntegrityManifestDataItem;
 import com.dell.spt.base.item.ItemType;
 import com.dell.spt.base.load.step.DurationAwaitStatus;
 import com.dell.spt.base.load.step.LoadStep;
@@ -879,6 +880,63 @@ class LoadStepClientBaseTest {
 		final var client = new TestLoadStepClient(testConfig, extensions, ctxConfigs, mockMetricsManager);
 		final Config config = recycleCountRead(tempDir.resolve("one.csv").toString());
 		assertDoesNotThrow(() -> client.requireAnItemPerEngine(config, 1, 2));
+	}
+
+	/** Each engine loads its own share to pick from, so random items need one per engine under any limit. */
+	@Test
+	void randomItemsNeedAnItemOnEveryEngineWhetherLimitedByCountOrByTime() throws Exception {
+		testConfig.val("load-step-limit-time", 0);
+		final var counted = new TestLoadStepClient(testConfig, extensions, ctxConfigs, mockMetricsManager);
+		final Config config = recycleCountRead(tempDir.resolve("one.csv").toString());
+		config.val("load-op-recycle-mode", false);
+		config.val("load-op-randomItems", true);
+		final var failure = assertThrows(
+						RunTerminalException.class, () -> counted.requireAnItemPerEngine(config, 1, 2));
+		assertEquals(IntegrityTerminalException.Category.INPUT, failure.category());
+		assertEquals(counted.loadStepId(), failure.stepId());
+		assertEquals(
+						"the items file has 1 item for 2 engines; with --random-objects each engine needs at least one: "
+										+ "add items, or pass fewer --test-hosts",
+						failure.getMessage());
+
+		// A duration step with no count limit is refused the same way.
+		config.val("load-op-limit-count", 0L);
+		testConfig.val("load-step-limit-time", "5s");
+		final var timed = new TestLoadStepClient(testConfig, extensions, ctxConfigs, mockMetricsManager);
+		assertEquals(
+						failure.getMessage(),
+						assertThrows(RunTerminalException.class, () -> timed.requireAnItemPerEngine(config, 1, 2))
+										.getMessage());
+
+		assertDoesNotThrow(() -> timed.requireAnItemPerEngine(config, 2, 2), "an item for each engine");
+		assertDoesNotThrow(() -> timed.requireAnItemPerEngine(config, 0, 2), "no items at all is checked elsewhere");
+		config.val("load-op-randomItems", false);
+		assertDoesNotThrow(() -> timed.requireAnItemPerEngine(config, 1, 2), "in order, a duration step runs as before");
+	}
+
+	@Test
+	void randomItemsAreRequestedOnlyWhenTheSettingIsOn() throws Exception {
+		final Config config = recycleCountRead(tempDir.resolve("one.csv").toString());
+		assertFalse(LoadStepClientBase.randomItemsRequested(config), "off by default");
+		config.val("load-op-randomItems", true);
+		assertTrue(LoadStepClientBase.randomItemsRequested(config));
+	}
+
+	/** A random-items read checks each item it distributes, so a refused row fails it before any engine reads. */
+	@Test
+	void onlyARandomItemsReadOfSuppliedItemsChecksTheItemsItDistributes() throws Exception {
+		final Config config = recycleCountRead(tempDir.resolve("one.csv").toString());
+		assertNull(LoadStepClientBase.distributedItemCheck(config, OpType.READ, true, false), "off by default");
+		config.val("load-op-randomItems", true);
+		assertNull(LoadStepClientBase.distributedItemCheck(config, OpType.READ, false, false), "supplies no items");
+		assertNull(LoadStepClientBase.distributedItemCheck(config, OpType.DELETE, true, false), "not a read");
+		assertNull(LoadStepClientBase.distributedItemCheck(config, OpType.READ, true, true), "a mixed step");
+		final var check = LoadStepClientBase.distributedItemCheck(config, OpType.READ, true, false);
+		assertDoesNotThrow(() -> check.accept(new IntegrityManifestDataItem("bucket", "key", 10, null)));
+		final var failure = assertThrows(
+						RunTerminalException.class,
+						() -> check.accept(new IntegrityManifestDataItem("bucket", "key", 10, "v1")));
+		assertEquals(IntegrityTerminalException.Category.INPUT, failure.category());
 	}
 
 	@Test
