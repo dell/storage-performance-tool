@@ -216,7 +216,7 @@ func validateRandomObjectsFlag(cmd *cobra.Command, workloadType string) error {
 	if shuffle, _ := cmd.Flags().GetBool(flagReadShuffle); shuffle {
 		return errors.New(ErrRandomObjectsWithShuffle)
 	}
-	if scenario.EngineOverridesTurnOn(mustStringArrayFlag(cmd, flagEngineOverride), readShuffleEngineOverridePath) {
+	if scenario.EngineOverridesTurnOn(engineOverrideFlag(cmd), readShuffleEngineOverridePath) {
 		return fmt.Errorf(ErrRandomObjectsShuffleOverride, readShuffleEngineOverridePath)
 	}
 	return nil
@@ -233,7 +233,7 @@ const (
 // An engine override reaches every step of the run, and the setting suits only the read step, which
 // --random-objects sets it on. --engine-override holds SPT_ENGINE_OVERRIDES when the flag is not given.
 func validateRandomItemsEngineOverride(cmd *cobra.Command) error {
-	for _, override := range mustStringArrayFlag(cmd, flagEngineOverride) {
+	for _, override := range engineOverrideFlag(cmd) {
 		if scenario.EngineOverrideSets(override, strings.Split(randomItemsEngineOverridePath, ".")...) {
 			return fmt.Errorf(ErrRandomItemsOverride, secretmask.EngineOverride(override))
 		}
@@ -328,7 +328,7 @@ func validateIntegrityWorkloadFlags(cmd *cobra.Command, workloadType string) err
 			return errors.New("--defer-verification cannot be used with --cleanup")
 		}
 	}
-	for _, override := range mustStringArrayFlag(cmd, flagEngineOverride) {
+	for _, override := range engineOverrideFlag(cmd) {
 		path, value, _ := strings.Cut(override, "=")
 		normalized := normalizeEngineOverridePath(path)
 		if _, excluded := integrityExcludedEngineOverridePaths[normalized]; excluded {
@@ -390,7 +390,7 @@ func normalizeEngineOverridePath(path string) string {
 // cannot run with. --engine-override holds SPT_ENGINE_OVERRIDES, from the environment or .env, when
 // the flag is not given.
 func validateStandaloneDeleteEngineOverrides(cmd *cobra.Command) error {
-	overrides := mustStringArrayFlag(cmd, flagEngineOverride)
+	overrides := engineOverrideFlag(cmd)
 	for _, override := range overrides {
 		path, value, _ := strings.Cut(override, "=")
 		if _, excluded := standaloneDeleteExcludedEngineOverridePaths[normalizeEngineOverridePath(path)]; excluded {
@@ -409,11 +409,12 @@ func validateStandaloneDeleteEngineOverrides(cmd *cobra.Command) error {
 	return nil
 }
 
-func mustStringArrayFlag(cmd *cobra.Command, name string) []string {
-	if cmd.Flags().Lookup(name) == nil {
+// engineOverrideFlag returns the --engine-override values, or none on a command without the flag.
+func engineOverrideFlag(cmd *cobra.Command) []string {
+	if cmd.Flags().Lookup(flagEngineOverride) == nil {
 		return nil
 	}
-	values, _ := cmd.Flags().GetStringArray(name)
+	values, _ := cmd.Flags().GetStringArray(flagEngineOverride)
 	return values
 }
 
