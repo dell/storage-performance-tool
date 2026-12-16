@@ -8,14 +8,11 @@ import (
 	"github.com/dell/storage-performance-tool/cli/internal/constants"
 )
 
-// The raw engine setting behind --random-objects is refused, whatever its value, wherever it would
-// reach a step that can't take it; a read of an items file without --cleanup still accepts it.
-func TestRandomItemsEngineOverrideIsRefusedOutsideAPlainRead(t *testing.T) {
+// The raw engine setting behind --random-objects is refused on every workload, whatever its value
+// and however the override sets it, since an override reaches every step of the run.
+func TestRandomItemsEngineOverrideIsRefused(t *testing.T) {
 	items := writeIgnoredFlagItems(t)
-	workloadRefusal := func(workload string) string {
-		return fmt.Sprintf(ErrRandomItemsOverrideWorkload, randomItemsEngineOverridePath, workload)
-	}
-	seedOrCleanup := fmt.Sprintf(ErrRandomItemsOverrideSeedOrCleanup, randomItemsEngineOverridePath)
+	refusal := func(override string) string { return fmt.Sprintf(ErrRandomItemsOverride, override) }
 	for _, test := range []struct {
 		name     string
 		workload string
@@ -23,34 +20,43 @@ func TestRandomItemsEngineOverrideIsRefusedOutsideAPlainRead(t *testing.T) {
 		env      string
 		want     string
 	}{
-		{name: "read of an items file accepts it", workload: WorkloadTypeRead,
-			args: []string{"--duration", "10s", "--items-file", items, "--engine-override", "load.op.randomItems=true"}},
-		{name: "read of an items file accepts the dash form", workload: WorkloadTypeRead,
-			args: []string{"--duration", "10s", "--items-file", items, "--engine-override", "load-op-randomItems=true"}},
 		{name: "an unrelated override still passes on a seeded read", workload: WorkloadTypeRead,
 			args: []string{"--duration", "10s", "--engine-override", "storage.driver.threads=6"}},
-		{name: "a seeded read refuses it", workload: WorkloadTypeRead,
-			args: []string{"--duration", "10s", "--engine-override", "load.op.randomItems=true"}, want: seedOrCleanup},
+		{name: "an unrelated load.op map still passes", workload: WorkloadTypeRead,
+			args: []string{"--duration", "10s", "--engine-override", "load.op={retry: true}"}},
+		{name: "a read of an items file refuses it", workload: WorkloadTypeRead,
+			args: []string{"--duration", "10s", "--items-file", items, "--engine-override", "load.op.randomItems=true"},
+			want: refusal("load.op.randomItems=true")},
+		{name: "the dash form", workload: WorkloadTypeRead,
+			args: []string{"--duration", "10s", "--items-file", items, "--engine-override", "load-op-randomItems=true"},
+			want: refusal("load-op-randomItems=true")},
+		{name: "a map value of load.op", workload: WorkloadTypeRead,
+			args: []string{"--duration", "10s", "--cleanup", "--engine-override", "load.op={randomItems: true}"},
+			want: refusal("load.op={randomItems: true}")},
+		{name: "a map value of load", workload: WorkloadTypeRead,
+			args: []string{"--duration", "10s", "--engine-override", "load={op: {randomItems: true}}"},
+			want: refusal("load={op: {randomItems: true}}")},
 		{name: "a seeded read refuses it set to false", workload: WorkloadTypeRead,
-			args: []string{"--duration", "10s", "--engine-override", "load.op.randomItems=false"}, want: seedOrCleanup},
-		{name: "a read with cleanup refuses it", workload: WorkloadTypeRead,
-			args: []string{"--duration", "10s", "--items-file", items, "--cleanup", "--engine-override", "load.op.randomItems=true"},
-			want: seedOrCleanup},
+			args: []string{"--duration", "10s", "--engine-override", "load.op.randomItems=false"},
+			want: refusal("load.op.randomItems=false")},
+		{name: "alongside --random-objects", workload: WorkloadTypeRead,
+			args: []string{"--duration", "10s", "--random-objects", "--engine-override", "load.op.randomItems=true"},
+			want: refusal("load.op.randomItems=true")},
 		{name: "mixed refuses the dash form", workload: WorkloadTypeMixed,
 			args: append(append([]string{}, ignoredFlagMixed...), "--engine-override", "load-op-randomItems=true"),
-			want: workloadRefusal(WorkloadTypeMixed)},
+			want: refusal("load-op-randomItems=true")},
 		{name: "write refuses it set to false", workload: WorkloadTypeWrite,
 			args: []string{"--object-count", "5", "--engine-override", "load.op.randomItems=false"},
-			want: workloadRefusal(WorkloadTypeWrite)},
+			want: refusal("load.op.randomItems=false")},
 		{name: "read-verify gets this message ahead of the integrity exclusion", workload: WorkloadTypeReadVerify,
 			args: []string{"--items-file", items, "--engine-override", "load.op.randomItems=true"},
-			want: workloadRefusal(WorkloadTypeReadVerify)},
+			want: refusal("load.op.randomItems=true")},
 		{name: "write-verify gets this message ahead of the integrity exclusion", workload: WorkloadTypeWriteVerify,
 			args: []string{"--object-count", "5", "--engine-override", "load.op.randomItems=true"},
-			want: workloadRefusal(WorkloadTypeWriteVerify)},
+			want: refusal("load.op.randomItems=true")},
 		{name: "from SPT_ENGINE_OVERRIDES", workload: WorkloadTypeWrite,
 			args: []string{"--object-count", "5"}, env: "storage.driver.threads=6; load.op.randomItems=true",
-			want: workloadRefusal(WorkloadTypeWrite)},
+			want: refusal("load.op.randomItems=true")},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			clearEnvDefaultsTestEnv(t)
@@ -69,6 +75,51 @@ func TestRandomItemsEngineOverrideIsRefusedOutsideAPlainRead(t *testing.T) {
 			}
 		})
 	}
+}
+
+// --random-objects is refused with an engine override that turns shuffle on, in any form, before a
+// seeded read writes its objects; one that leaves shuffle off passes.
+func TestRandomObjectsRefusesAShuffleEngineOverride(t *testing.T) {
+	refusal := fmt.Sprintf(ErrRandomObjectsShuffleOverride, readShuffleEngineOverridePath)
+	for _, test := range []struct {
+		name string
+		args []string
+		env  string
+		want string
+	}{
+		{name: "the dotted path", args: []string{"--engine-override", "load.op.shuffle=true"}, want: refusal},
+		{name: "the dash form", args: []string{"--engine-override", "load-op-shuffle=TRUE"}, want: refusal},
+		{name: "a map value of load.op", args: []string{"--engine-override", "load.op={shuffle: true}"}, want: refusal},
+		{name: "from SPT_ENGINE_OVERRIDES", env: "load.op.shuffle=true", want: refusal},
+		{name: "a later override turns it off", args: []string{
+			"--engine-override", "load.op.shuffle=true", "--engine-override", "load.op.shuffle=false"}},
+		{name: "shuffle off", args: []string{"--engine-override", "load.op.shuffle=false"}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			clearEnvDefaultsTestEnv(t)
+			if test.env != "" {
+				t.Setenv(constants.EnvEngineOverrides, test.env)
+			}
+			args := append([]string{"--duration", "10s", "--random-objects"}, test.args...)
+			_, _, err := ignoredFlagRun(t, "", WorkloadTypeRead, args...)
+			if test.want == "" {
+				if err != nil {
+					t.Fatalf("error = %v, want none", err)
+				}
+				return
+			}
+			if err == nil || !strings.Contains(err.Error(), test.want) {
+				t.Fatalf("error = %v, want containing %q", err, test.want)
+			}
+		})
+	}
+	t.Run("without --random-objects a shuffle override passes", func(t *testing.T) {
+		clearEnvDefaultsTestEnv(t)
+		if _, _, err := ignoredFlagRun(t, "", WorkloadTypeRead,
+			"--duration", "10s", "--engine-override", "load.op.shuffle=true"); err != nil {
+			t.Fatalf("error = %v, want none", err)
+		}
+	})
 }
 
 // On delete the standalone-DELETE exclusion, checked first, keeps its own message.
