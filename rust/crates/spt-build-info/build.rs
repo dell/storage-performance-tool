@@ -16,7 +16,16 @@ fn main() {
     // A source archive can be unpacked inside an unrelated Git checkout.
     let root = Path::new("../../..");
     let (identity, dirty) = if root.join(".git").exists() {
-        let identity = git(root, &["show", "-s", "--format=%H %ct", "HEAD"]);
+        let identity = git(
+            root,
+            &[
+                "show",
+                "--no-show-signature",
+                "-s",
+                "--format=%H %ct",
+                "HEAD",
+            ],
+        );
         let dirty = git(root, &["status", "--porcelain", "--untracked-files=normal"])
             .map(|status| !status.is_empty());
         (identity, dirty)
@@ -34,6 +43,7 @@ fn main() {
     let revision = env::var("SPT_BUILD_REVISION")
         .ok()
         .filter(|v| !v.trim().is_empty())
+        .map(|hash| hash.to_ascii_lowercase())
         .or_else(|| source.map(|(hash, _)| hash.to_owned()));
     if let Some(hash) = &revision {
         assert!(
@@ -43,6 +53,7 @@ fn main() {
     }
     let epoch = env::var("SOURCE_DATE_EPOCH")
         .ok()
+        .filter(|v| !v.trim().is_empty())
         .or_else(|| source.map(|(_, secs)| secs.to_owned()));
     let build_time = epoch.map(|secs| {
         secs.parse()
@@ -89,8 +100,16 @@ fn main() {
 }
 
 fn git(root: &Path, args: &[&str]) -> Option<String> {
+    // Hooks and nested builds may export a different repository or index.
+    // Let Git resolve this checkout's .git directory or worktree pointer.
     let out = Command::new("git")
         .current_dir(root)
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_COMMON_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .env_remove("GIT_INDEX_FILE")
+        .env_remove("GIT_OBJECT_DIRECTORY")
+        .env_remove("GIT_ALTERNATE_OBJECT_DIRECTORIES")
         .args(args)
         .output()
         .ok()?;

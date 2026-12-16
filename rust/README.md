@@ -35,8 +35,11 @@ revision and commit timestamp. `git archive` substitutes both into
 source of provenance reports `unknown` for missing values. Without Git, dirty
 state is `null`. Build-time inputs are never read again at runtime.
 
-- `SOURCE_DATE_EPOCH` sets the UTC build time in Unix seconds.
+- `SOURCE_DATE_EPOCH` sets the UTC build time in Unix seconds. A blank value
+  falls back to the commit time.
 - `SPT_BUILD_REVISION` supplies a full 40- or 64-digit hexadecimal revision.
+  The build normalizes it to lowercase. In a development build this override
+  can differ from the checkout, whose dirty state is still reported.
 - `SPT_BUILD_RELEASE=true` requires a clean Git checkout, a matching revision
   and a known timestamp. A Cargo release profile alone still produces a
   development record. Archives cannot prove a clean checkout.
@@ -59,4 +62,5 @@ cargo test --locked -p spt-bakeoff --test version -- --include-ignored
 
 Run [tests/archive.sh](tests/archive.sh) from a clean checkout with dependencies
 cached to verify that an offline archive retains the commit and timestamp even
-when it reuses the checkout's Cargo build directory.
+when it reuses the checkout's Cargo build directory. The script also checks
+release validation, dirty sources and linked checkouts with inherited Git settings.
