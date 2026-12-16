@@ -1031,19 +1031,27 @@ Notes:
   holding a copied object, even when the item list is short. They take memory and client CPU
   that an in-order read doesn't spend. When the time is up, the reads it built but didn't send
   are marked unattempted (`unattempted` in the step's `operation.lifecycle.csv`), and that adds
-  about a second or two to a short run's elapsed time (more with byte ranges). Throughput can therefore be lower than an in-order read of the same
-  storage would show, especially on short runs or when the client is CPU-bound; the difference
-  has not been measured on qualified hardware.
+  about a second to a run's elapsed time, or 3 to 4 seconds with byte ranges. Whole-run mean
+  throughput therefore understates the rate; compare the steady figures, whose window ends before
+  that tail. Throughput can also be lower than an in-order read of the same storage would show,
+  especially when the client is CPU-bound; the difference has not been measured on qualified
+  hardware.
 - An object whose read failed stays in the pool and can be picked again, so the failure rate is
-  the storage's own.
+  the storage's own. Failures therefore keep adding up, and a read of a list with missing objects
+  can stop early at the engine's failure limit, `load.op.limit.fail.count` (100,000 by default,
+  split across the engines). In a distributed run the summary doesn't name that stop. Raise it
+  with `--engine-override load.op.limit.fail.count=<n>`, or take the missing objects out of the
+  list.
 - A missing object is logged at WARN only for the first 10 failed reads of each engine's step;
   the rest go to `errors.log` at DEBUG, and one closing line gives how many were not logged at
-  WARN. The failure counts include them all. A read split into parts with `--part-size` uses one of the
-  10 for each failed part. This applies to the HTTP-based drivers (`s3`, `s3-rdma`, `s3-tables`, `swift` and `atmos`);
-  other drivers, such as `s3-aws` and `fs`, still log each one. Byte-range reads log no line for a
-  missing object, with or without `--random-objects`; the failure counts include them.
+  WARN. The failure counts include them all. A read split into parts with `--part-size` uses one
+  of the 10 for each failed part. This applies to the HTTP-based drivers (`s3`, `s3-rdma`,
+  `s3-tables`, `swift` and `atmos`); other drivers, such as `s3-aws` and `fs`, still log each one.
+  Byte-range reads log no line for a missing object, with or without `--random-objects`; the
+  failure counts include them.
 - **Memory.** Each engine holds its share of the item list in memory: about 180 bytes per object
-  with 16-character names, 200 with 40 and 270 with 100, plus the reads built ahead. The engine
+  with 16-character names, 200 with 40 and 270 with 100 (measured with `items.csv`; a canonical
+  manifest's rows also hold a bucket name), plus the reads built ahead. The engine
   image's default heap is 4 GiB (`-Xmx4g`): a 10-million-object list ran in it, and failed with
   `OutOfMemoryError` in 2 GiB. To raise it, set `SPT_JAVA_OPTS=-Xmx8g` (or more) in the
   environment of the SPT CLI.
@@ -1055,10 +1063,10 @@ Notes:
   If you compare random and in-order runs near the client's limit, check client CPU in both.
 - Works with seeded reads and with `--items-file` (an `items.csv` or a canonical manifest), for
   time or count limits, and with byte ranges.
-- A canonical manifest is refused, before any read, if a row has a `version_id` (a read would get
-  the current version while `--cleanup` deletes the listed one), or a key that starts or ends with
-  `/` or contains `//` (the request would address another key). Leave `version_id` empty to read
-  current keys.
+- A canonical manifest is refused, before any engine starts reading, if a row has a `version_id`
+  (a read would get the current version while `--cleanup` deletes the listed one), or a key that
+  starts or ends with `/` or contains `//` (the request would address another key). Leave
+  `version_id` empty to read current keys.
 - `--cleanup` with `--items-file` deletes every object in the file, including any the random reads
   never picked.
 - `--engine-override load.op.randomItems` (or `SPT_ENGINE_OVERRIDES`) is refused on every workload:
