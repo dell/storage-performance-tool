@@ -1029,15 +1029,16 @@ Notes:
 - **Duration runs end late.** The engine builds reads ahead of the storage driver. When the time
   is up, the reads it built but didn't send are marked unattempted, and that adds about a second
   or two to a short run's elapsed time (more with byte ranges). Mean throughput over the whole
-  run is therefore a little lower than an in-order read of the same storage would show: about
-  1–4% on a 60-second read. The reads built ahead also hold memory, one copied object each.
+  run is therefore a little lower than an in-order read of the same storage would show, most on
+  short runs. The reads built ahead also hold memory, one copied object each.
 - An object whose read failed stays in the pool and can be picked again, so the failure rate is
   the storage's own.
 - A missing object is logged at WARN only for the first 10 failed reads of each engine's step;
   the rest go to `errors.log` at DEBUG, and one closing line gives how many were not logged at
   WARN. The failure counts include them all. A read split into parts with `--part-size` uses one of the
   10 for each failed part. This applies to the HTTP-based drivers (`s3`, `s3-rdma`, `s3-tables`, `swift` and `atmos`);
-  other drivers, such as `s3-aws` and `fs`, still log each one.
+  other drivers, such as `s3-aws` and `fs`, still log each one. Byte-range reads log no line for a
+  missing object, with or without `--random-objects`; the failure counts include them.
 - **Memory.** Each engine holds its share of the item list in memory: about 180 bytes per object
   with 16-character names, 200 with 40 and 270 with 100, plus the reads built ahead. The engine
   image's default heap is 4 GiB (`-Xmx4g`): a 10-million-object list ran in it, and failed with
@@ -1051,6 +1052,13 @@ Notes:
   If you compare random and in-order runs near the client's limit, check client CPU in both.
 - Works with seeded reads and with `--items-file` (an `items.csv` or a canonical manifest), for
   time or count limits, and with byte ranges.
+- A canonical manifest is refused, before any read, if a row has a `version_id` (a read would get
+  the current version while `--cleanup` deletes the listed one), or a key that starts or ends with
+  `/` or contains `//` (the request would address another key). Leave `version_id` empty to read
+  current keys.
+- `--engine-override load.op.randomItems` (or `SPT_ENGINE_OVERRIDES`) is refused on every workload:
+  an override reaches every step of the run. Use `--random-objects`. An override that turns on
+  `load.op.shuffle` is refused with `--random-objects`.
 - Can't be combined with `--shuffle`, which only reorders objects within each fetched batch.
 - Not needed for `mixed`: its reads already pick objects at random.
 - Needs an engine image of the same version as the CLI or newer; an older image passed with
