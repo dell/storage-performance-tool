@@ -391,13 +391,11 @@ public class DataItemImpl extends ItemImpl implements DataItem {
 	public final int read(final ByteBuffer dst) {
 		final int mode = dataInput.dedupeMode();
 		if (mode == DataInput.DEDUPE_MODE_RING) {
-			final ByteBuffer ringBuff = dataInput.getLayer(layerNum).asReadOnlyBuffer();
 			final int ringPos = (int) ((offset + position) % dataInputSize);
-			ringBuff.limit(dataInputSize);
-			ringBuff.position(ringPos);
-			final int n = Math.min(dst.remaining(), ringBuff.remaining());
-			ringBuff.limit(ringPos + n);
-			dst.put(ringBuff);
+			final int n = Math.min(dst.remaining(), dataInputSize - ringPos);
+			final int dstPos = dst.position();
+			dst.put(dstPos, dataInput.getLayer(layerNum), ringPos, n);
+			dst.position(dstPos + n);
 			position += n;
 			return n;
 		}
