@@ -7,6 +7,10 @@ publish = false
 
 [dependencies]
 serde.workspace = true
+time = { workspace = true, features = ["parsing"] }
+
+[build-dependencies]
+time.workspace = true
 
 [dev-dependencies]
 serde_json.workspace = true

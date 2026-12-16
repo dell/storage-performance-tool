@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 
 ## [Unreleased]
 
+### Added
+
+- **Native CLI preview** — The separate Rust build supports `spt version`, `spt --version` and `spt version --json`. The JSON includes the build target and compiled features. The Rust bake-off engine now reports `spt-engine` and a full source revision when known so the existing Go collector can read its version. The shipped CLI and engine are unchanged.
+
 ## [5.17.4] - 2026-12-11
 
 ### Fixed

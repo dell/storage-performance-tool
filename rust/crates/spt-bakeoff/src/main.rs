@@ -262,7 +262,7 @@ fn parse_endpoint(ep: &str) -> Result<(SocketAddr, String, String, bool), String
 
 fn main() {
     let args = Args::parse();
-    let build_info = EngineBuildInfo::current(compiled_features());
+    let build_info = EngineBuildInfo::current(compiled_features()).legacy_record();
 
     if args.version {
         println!(

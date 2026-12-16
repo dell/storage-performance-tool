@@ -1,6 +1,18 @@
 //! Engine Build Identity (ADR 0001 + v6 features/target extension) and SemVer 2.0 validation.
 
 use serde::{Deserialize, Serialize};
+use time::{OffsetDateTime, UtcOffset, format_description::well_known::Rfc3339};
+
+const PRODUCT: &str = "spt-engine";
+const NATIVE_SCHEMA: u32 = 2;
+const UNKNOWN: &str = "unknown";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Consistency {
+    Consistent,
+    Mismatched,
+    Indeterminate,
+}
 
 /// Immutable provenance of a particular SPT engine distribution build.
 /// Preserves schema v1 core fields while adding v6 `features` and `target` fields.
@@ -12,6 +24,8 @@ pub struct EngineBuildInfo {
     pub revision: String,
     pub build_time: String,
     pub development: bool,
+    // An explicit JSON null means unknown. An omitted field is malformed.
+    #[serde(deserialize_with = "Deserialize::deserialize")]
     pub source_dirty: Option<bool>,
     pub target: String,
     pub features: Vec<String>,
@@ -28,8 +42,8 @@ impl EngineBuildInfo {
             _ => None,
         };
         Self {
-            schema_version: 1,
-            product: "spt".to_string(),
+            schema_version: NATIVE_SCHEMA,
+            product: PRODUCT.to_string(),
             version: env!("CARGO_PKG_VERSION").to_string(),
             revision: env!("SPT_GIT_REVISION").to_string(),
             build_time: env!("SPT_BUILD_TIME").to_string(),
@@ -38,6 +52,78 @@ impl EngineBuildInfo {
             target: env!("SPT_TARGET_TRIPLE").to_string(),
             features,
         }
+    }
+
+    /// The v5 Go collector accepts additive fields but rejects newer schema numbers.
+    /// Never use this representation as proof of native fleet consistency.
+    pub fn legacy_record(mut self) -> Self {
+        self.schema_version = 1;
+        self
+    }
+
+    fn valid_native(&self) -> bool {
+        let full_revision = matches!(self.revision.len(), 40 | 64)
+            && self.revision.bytes().all(|b| b.is_ascii_hexdigit());
+        let utc = OffsetDateTime::parse(&self.build_time, &Rfc3339)
+            .is_ok_and(|dt| dt.offset() == UtcOffset::UTC);
+        self.schema_version == NATIVE_SCHEMA
+            && self.product == PRODUCT
+            && is_valid_semver(&self.version)
+            && (full_revision || (self.development && self.revision == UNKNOWN))
+            && (utc || (self.development && self.build_time == UNKNOWN))
+            && (self.development || self.source_dirty == Some(false))
+            && self.target != UNKNOWN
+            && valid_name(&self.target)
+            && self.features.iter().all(|name| valid_name(name))
+            && self.features.windows(2).all(|pair| pair[0] < pair[1])
+    }
+}
+
+fn valid_name(value: &str) -> bool {
+    !value.is_empty()
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+}
+
+/// Compare native Engine Participants. An incomplete participant cannot hide
+/// a known mismatch between two other participants. As in v5, build time is
+/// provenance and does not distinguish two builds of the same source.
+pub fn assess_native(records: &[EngineBuildInfo]) -> Consistency {
+    let mut first = None;
+    let mut revision = None;
+    let mut dirty = None;
+    let mut complete = !records.is_empty();
+    for record in records {
+        if !record.valid_native() {
+            complete = false;
+            continue;
+        }
+        let reference = *first.get_or_insert(record);
+        if reference.version != record.version
+            || reference.development != record.development
+            || reference.target != record.target
+            || reference.features != record.features
+        {
+            return Consistency::Mismatched;
+        }
+        if record.revision == UNKNOWN {
+            complete = false;
+        } else if *revision.get_or_insert(&record.revision) != &record.revision {
+            return Consistency::Mismatched;
+        }
+        if let Some(value) = record.source_dirty {
+            if *dirty.get_or_insert(value) != value {
+                return Consistency::Mismatched;
+            }
+        } else {
+            complete = false;
+        }
+    }
+    if complete {
+        Consistency::Consistent
+    } else {
+        Consistency::Indeterminate
     }
 }
 
@@ -155,12 +241,95 @@ mod tests {
     #[test]
     fn build_info_serializes_with_required_fields() {
         let info = EngineBuildInfo::current(vec!["s3".into(), "r1".into()]);
-        assert_eq!(info.schema_version, 1);
-        assert_eq!(info.product, "spt");
+        assert_eq!(info.schema_version, 2);
+        assert_eq!(info.product, "spt-engine");
+        assert!(info.valid_native());
         assert!(is_valid_semver(&info.version));
         assert_eq!(info.features, vec!["r1", "s3"]);
         let json = serde_json::to_string(&info).unwrap();
         let parsed: EngineBuildInfo = serde_json::from_str(&json).unwrap();
         assert_eq!(parsed, info);
+    }
+
+    fn participant() -> EngineBuildInfo {
+        EngineBuildInfo {
+            revision: "a".repeat(40),
+            build_time: "2026-01-01T00:00:00Z".into(),
+            source_dirty: Some(false),
+            development: true,
+            target: "x86_64-unknown-linux-gnu".into(),
+            ..EngineBuildInfo::current(vec!["s3".into(), "rdma".into(), "s3".into()])
+        }
+    }
+
+    #[test]
+    fn compares_known_fields_even_with_incomplete_participants() {
+        let a = participant();
+        let mut b = a.clone();
+        b.build_time = "2026-02-02T00:00:00Z".into();
+        assert_eq!(assess_native(&[a.clone(), b]), Consistency::Consistent);
+        assert_eq!(assess_native(&[]), Consistency::Indeterminate);
+        let legacy = a.clone().legacy_record();
+        assert_eq!(legacy.schema_version, 1);
+        assert_eq!(
+            assess_native(&[a.clone(), legacy.clone()]),
+            Consistency::Indeterminate
+        );
+        let mut incomplete = a.clone();
+        incomplete.revision = UNKNOWN.into();
+        incomplete.source_dirty = None;
+        assert_eq!(
+            assess_native(&[a.clone(), incomplete.clone()]),
+            Consistency::Indeterminate
+        );
+        let changes: [fn(&mut EngineBuildInfo); 6] = [
+            |b| {
+                b.features.remove(0);
+            },
+            |b| b.target = "x86_64-unknown-linux-musl".into(),
+            |b| b.revision = "b".repeat(64),
+            |b| b.source_dirty = Some(true),
+            |b| b.version = "6.0.0-alpha.1".into(),
+            |b| b.development = false,
+        ];
+        for change in changes {
+            let mut b = a.clone();
+            change(&mut b);
+            assert_eq!(
+                assess_native(&[legacy.clone(), incomplete.clone(), a.clone(), b]),
+                Consistency::Mismatched
+            );
+        }
+    }
+
+    #[test]
+    fn malformed_or_incomplete_records_never_prove_consistency() {
+        let valid = serde_json::to_value(participant()).unwrap();
+        for field in ["target", "features", "source_dirty"] {
+            let mut value = valid.clone();
+            value.as_object_mut().unwrap().remove(field);
+            assert!(serde_json::from_value::<EngineBuildInfo>(value).is_err());
+        }
+        use serde_json::json;
+        for (key, value) in [
+            ("schema_version", json!(3)),
+            ("product", json!("spt")),
+            ("revision", json!("012345abcdef")),
+            ("build_time", json!("2026-01-01T01:00:00+01:00")),
+            ("version", json!("01.0.0")),
+            ("features", json!(["s3", "s3"])),
+            ("features", json!(["s3", "rdma"])),
+            ("target", json!("")),
+            ("source_dirty", json!(null)),
+        ] {
+            let mut wire = valid.clone();
+            wire[key] = value;
+            let parsed = serde_json::from_value(wire).unwrap();
+            assert_eq!(
+                assess_native(&[parsed]),
+                Consistency::Indeterminate,
+                "{key}"
+            );
+        }
     }
 }
