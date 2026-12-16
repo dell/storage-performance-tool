@@ -21,7 +21,10 @@ fn main() {
             .map(|status| !status.is_empty());
         (identity, dirty)
     } else {
-        (Some(include_str!("archive.txt").trim().to_owned()), None)
+        // A cached build script may have been compiled in a different checkout.
+        // Read this archive's substituted metadata when the script runs.
+        let archive = std::fs::read_to_string("archive.txt").expect("read archive metadata");
+        (Some(archive.trim().to_owned()), None)
     };
     let source = identity
         .as_deref()

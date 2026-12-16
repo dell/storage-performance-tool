@@ -56,3 +56,7 @@ and runs the existing Go collector against the Rust version response.
 ```sh
 cargo test --locked -p spt-bakeoff --test version -- --include-ignored
 ```
+
+Run [tests/archive.sh](tests/archive.sh) from a clean checkout with dependencies
+cached to verify that an offline archive retains the commit and timestamp even
+when it reuses the checkout's Cargo build directory.
