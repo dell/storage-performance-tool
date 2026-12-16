@@ -1039,9 +1039,10 @@ Notes:
 - An object whose read failed stays in the pool and can be picked again, so the failure rate is
   the storage's own. Failures therefore keep adding up, and a read of a list with missing objects
   can stop early at the engine's failure limit, `load.op.limit.fail.count` (100,000 by default,
-  split across the engines). In a distributed run an engine stops when it reaches its share while
-  the others read on, and the summary doesn't name that stop. Raise the limit with
-  `--engine-override load.op.limit.fail.count=<n>`, or take the missing objects out of the list.
+  split across the engines). In a distributed run the step stops early only once every engine has
+  reached its share; one that reaches it first reads on until then. The summary doesn't name that
+  stop. Raise the limit with `--engine-override load.op.limit.fail.count=<n>`, or take the
+  missing objects out of the list.
 - A missing object is logged at WARN only for the first 10 failed reads of each engine's step;
   the rest go to `errors.log` at DEBUG, and one closing line gives how many were not logged at
   WARN. The failure counts include them all. A read split into parts with `--part-size` uses one

@@ -926,10 +926,12 @@ class LoadStepClientBaseTest {
 	@Test
 	void onlyARandomItemsReadOfSuppliedItemsChecksTheItemsItDistributes() throws Exception {
 		final Config config = recycleCountRead(tempDir.resolve("one.csv").toString());
-		assertNull(LoadStepClientBase.distributedItemCheck(config, true), "off by default");
+		assertNull(LoadStepClientBase.distributedItemCheck(config, OpType.READ, true, false), "off by default");
 		config.val("load-op-randomItems", true);
-		assertNull(LoadStepClientBase.distributedItemCheck(config, false), "not a plain read of supplied items");
-		final var check = LoadStepClientBase.distributedItemCheck(config, true);
+		assertNull(LoadStepClientBase.distributedItemCheck(config, OpType.READ, false, false), "supplies no items");
+		assertNull(LoadStepClientBase.distributedItemCheck(config, OpType.DELETE, true, false), "not a read");
+		assertNull(LoadStepClientBase.distributedItemCheck(config, OpType.READ, true, true), "a mixed step");
+		final var check = LoadStepClientBase.distributedItemCheck(config, OpType.READ, true, false);
 		assertDoesNotThrow(() -> check.accept(new IntegrityManifestDataItem("bucket", "key", 10, null)));
 		final var failure = assertThrows(
 						RunTerminalException.class,
