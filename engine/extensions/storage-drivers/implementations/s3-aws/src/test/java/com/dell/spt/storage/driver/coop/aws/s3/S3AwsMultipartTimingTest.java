@@ -19,6 +19,7 @@ import com.github.akurilov.commons.io.Output;
 import com.github.akurilov.commons.system.SizeInBytes;
 import com.sun.net.httpserver.HttpExchange;
 import com.sun.net.httpserver.HttpServer;
+import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
@@ -29,6 +30,7 @@ import java.time.ZonedDateTime;
 import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
@@ -39,6 +41,7 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.BinaryOperator;
 import java.util.function.IntFunction;
 import java.util.function.IntPredicate;
 import java.util.function.Predicate;
@@ -395,6 +398,22 @@ final class S3AwsMultipartTimingTest {
 		volatile IntFunction<String> partETag = n -> "\"etag-" + n + "\"";
 		/** The body of each completion request that was answered 200, in order. */
 		final List<String> completionBodies = new CopyOnWriteArrayList<>();
+		/** Every part request, in the order received. */
+		final List<ReceivedRequest> receivedParts = new CopyOnWriteArrayList<>();
+		/** Every initiation request, in the order received. */
+		final List<ReceivedRequest> receivedInitiations = new CopyOnWriteArrayList<>();
+		/** Every PUT that is neither a part nor a copy, in the order received. */
+		final List<ReceivedRequest> receivedObjectPuts = new CopyOnWriteArrayList<>();
+		/**
+		 * The value of the {@code x-amz-checksum-*} header a part's 200 reply returns, from the name
+		 * and value of the part's checksum trailer; {@code null} returns none, as by default.
+		 */
+		volatile BinaryOperator<String> partChecksumReply = (name, value) -> null;
+		/**
+		 * Whether an initiation that asks for a full-object SHA-256 checksum is refused with 400
+		 * {@code InvalidRequest}, as SeaweedFS refuses it: SHA-256 is a composite-only algorithm.
+		 */
+		volatile boolean refuseFullObjectSha256;
 
 		MultipartStub() {
 			try {
@@ -422,6 +441,8 @@ final class S3AwsMultipartTimingTest {
 				exchange.getResponseHeaders().set("Date", DateTimeFormatter.RFC_1123_DATE_TIME.format(ZonedDateTime.now(ZoneOffset.UTC)));
 				if ("PUT".equals(method) && query.contains("partNumber=")) {
 					final var n = partRequests.incrementAndGet();
+					final var part = ReceivedRequest.of(exchange, requestBody);
+					receivedParts.add(part);
 					if (n >= partGateFrom) {
 						awaitGate(partGate);
 					}
@@ -435,8 +456,24 @@ final class S3AwsMultipartTimingTest {
 					if (eTag != null) {
 						exchange.getResponseHeaders().set("ETag", eTag);
 					}
+					for (final var trailer : part.trailers().entrySet()) {
+						if (trailer.getKey().startsWith("x-amz-checksum-")) {
+							final var reply = partChecksumReply.apply(trailer.getKey(), trailer.getValue());
+							if (reply != null) {
+								exchange.getResponseHeaders().set(trailer.getKey(), reply);
+							}
+						}
+					}
 					empty(exchange, 200);
 				} else if ("POST".equals(method) && query.contains("uploads")) {
+					final var initiation = ReceivedRequest.of(exchange, requestBody);
+					receivedInitiations.add(initiation);
+					if (refuseFullObjectSha256 && "full_object".equalsIgnoreCase(initiation.header("x-amz-checksum-type"))
+									&& "SHA256".equalsIgnoreCase(initiation.header("x-amz-checksum-algorithm"))) {
+						respond(exchange, 400, "<Error><Code>InvalidRequest</Code>"
+										+ "<Message>x-amz-checksum-sha256 does not support FULL_OBJECT checksums</Message></Error>");
+						return;
+					}
 					final var n = initiations.incrementAndGet();
 					final var body = initiationBody.apply(n);
 					if (body != null) {
@@ -465,6 +502,9 @@ final class S3AwsMultipartTimingTest {
 					exchange.sendResponseHeaders(204, -1);
 				} else if ("PUT".equals(method) && exchange.getRequestHeaders().containsKey("x-amz-copy-source")) {
 					respond(exchange, 200, "<CopyObjectResult><ETag>\"copied\"</ETag></CopyObjectResult>");
+				} else if ("PUT".equals(method)) {
+					receivedObjectPuts.add(ReceivedRequest.of(exchange, requestBody));
+					empty(exchange, 200);
 				} else {
 					empty(exchange, 200);
 				}
@@ -548,6 +588,79 @@ final class S3AwsMultipartTimingTest {
 		public void close() {
 			server.stop(0);
 			threads.shutdownNow();
+		}
+
+		/**
+		 * A request as received: its query, headers by lower-case name, and its payload and trailers,
+		 * decoded from {@code aws-chunked} when the request is sent so.
+		 */
+		record ReceivedRequest(String query, Map<String, String> headers, byte[] payload, Map<String, String> trailers) {
+
+			static ReceivedRequest of(final HttpExchange exchange, final byte[] body) {
+				final Map<String, String> headers = new ConcurrentHashMap<>();
+				exchange.getRequestHeaders().forEach((name, values) -> headers.put(name.toLowerCase(Locale.ROOT), values.get(0)));
+				final var query = exchange.getRequestURI().getRawQuery() == null ? "" : exchange.getRequestURI().getRawQuery();
+				final Map<String, String> trailers = new ConcurrentHashMap<>();
+				final var encoding = headers.getOrDefault("content-encoding", "");
+				final var payload = encoding.contains("aws-chunked") ? decodeAwsChunked(body, trailers) : body;
+				return new ReceivedRequest(query, Map.copyOf(headers), payload, Map.copyOf(trailers));
+			}
+
+			/** The header {@code name} (lower case), or {@code null}. */
+			String header(final String name) {
+				return headers.get(name);
+			}
+
+			/** The request's {@code partNumber}, or 0. */
+			int partNumber() {
+				for (final var param : query.split("&")) {
+					if (param.startsWith("partNumber=")) {
+						return Integer.parseInt(param.substring("partNumber=".length()));
+					}
+				}
+				return 0;
+			}
+
+			/** Decodes an unsigned {@code aws-chunked} body into its payload, putting its trailers in {@code trailers}. */
+			private static byte[] decodeAwsChunked(final byte[] body, final Map<String, String> trailers) {
+				final var payload = new ByteArrayOutputStream();
+				var pos = 0;
+				while (true) {
+					final var eol = lineEnd(body, pos);
+					var sizeLine = new String(body, pos, eol - pos, StandardCharsets.US_ASCII);
+					final var extension = sizeLine.indexOf(';');
+					if (extension >= 0) {
+						sizeLine = sizeLine.substring(0, extension);
+					}
+					final var size = Integer.parseInt(sizeLine.trim(), 16);
+					pos = eol + 2;
+					if (size == 0) {
+						break;
+					}
+					payload.write(body, pos, size);
+					pos += size + 2;
+				}
+				while (pos < body.length) {
+					final var eol = lineEnd(body, pos);
+					if (eol == pos) {
+						break;
+					}
+					final var line = new String(body, pos, eol - pos, StandardCharsets.US_ASCII);
+					final var colon = line.indexOf(':');
+					trailers.put(line.substring(0, colon).trim().toLowerCase(Locale.ROOT), line.substring(colon + 1).trim());
+					pos = eol + 2;
+				}
+				return payload.toByteArray();
+			}
+
+			private static int lineEnd(final byte[] body, final int from) {
+				for (var i = from; i + 1 < body.length; i++) {
+					if (body[i] == '\r' && body[i + 1] == '\n') {
+						return i;
+					}
+				}
+				return body.length;
+			}
 		}
 	}
 

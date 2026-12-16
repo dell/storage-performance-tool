@@ -112,6 +112,9 @@ type Model struct {
 	frameDumpMinInterval time.Duration
 	frameDumpLast        *time.Time
 	traceSink            *tuiTraceSink
+	// interrupted records the Ctrl-C key; before the run completes it makes the
+	// launcher return an interruption error, unlike q.
+	interrupted bool
 }
 
 type tuiTraceSink struct {
@@ -360,8 +363,13 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		mm.handleWindowResize(mt)
 		return mm, nil
 	case tea.KeyMsg:
-		if mt.String() == "q" || mt.String() == "ctrl+c" {
+		switch mt.String() {
+		case "q":
 			return m, tea.Quit
+		case "ctrl+c":
+			mm := m
+			mm.interrupted = true
+			return mm, tea.Quit
 		}
 		mm := m
 		mm.handleKey(mt)
@@ -524,7 +532,7 @@ func (m *Model) handleMetric(metric PerformanceMetric) {
 
 func (m *Model) handleAPIStatus(s apiStatusMsg) {
 	m.testStatus = s.State
-	if s.State == constants.StateCompleted || s.State == constants.StateFailed {
+	if isPresentationTerminalState(s.State) {
 		m.containerStatus = "Test " + s.State
 	}
 }
@@ -1219,7 +1227,9 @@ func startTUIWithScenarioAndParamsWithNetworkModeTrace(runCtx context.Context, i
 		}
 	}
 
-	return errors.Join(launchErr, stopErr, orchestrator.CompletionError())
+	completionErr := orchestrator.CompletionError()
+	return errors.Join(launchErr, stopErr, completionErr,
+		tuiInterruptError(finalModel, launchHooks, launchErr, completionErr, orchestrator.CompletionCh()))
 }
 
 // StartTUIWithMultiHostOrchestrator starts the TUI with a pre-configured multi-host orchestrator
@@ -1258,6 +1268,39 @@ func StartTUIWithMultiHostRunOptions(
 		orchestrator, image, scenarioPath, params, options.SetSummarySink,
 		options.TracePath, options.TraceAppend, options.ScenarioContent,
 		options.DefaultsContent, options.LaunchHooks, options.Verbose)
+}
+
+// stopMultiHostTUIPolling and stopMultiHostTUIContainers are the two calls that end a multi-host TUI
+// run, in order; tests replace them.
+var (
+	stopMultiHostTUIPolling    = func(o *MultiHostTestOrchestrator) { o.StopMetricsPolling() }
+	readMultiHostTUICompletion = func(o *MultiHostTestOrchestrator) error { return o.CompletionError() }
+	stopMultiHostTUIContainers = func(ctx context.Context, o *MultiHostOrchestrator) error { return o.StopAllContainers(ctx) }
+)
+
+// finishMultiHostTUIRun stops polling and reads the completion before this CLI's own containers stop.
+// Polling stops first because the engine reports its own /shutdown as STOPPED, which must never be
+// read as a stop from outside this CLI.
+func finishMultiHostTUIRun(
+	runCtx context.Context, orchestrator *MultiHostOrchestrator, multiOrchestrator *MultiHostTestOrchestrator,
+	launchHooks LaunchHooks,
+) (completionErr, stopErr error) {
+	stopMultiHostTUIPolling(multiOrchestrator)
+	completionErr = readMultiHostTUICompletion(multiOrchestrator)
+
+	if orchestrator != nil && !launchHooks.SessionManaged() {
+		fmt.Printf("Stopping containers on %d hosts...\n", orchestrator.GetHostCount())
+		cleanupCtx, cancelCleanup := boundedDetachedContext(runCtx, constants.ContainerCleanupTimeout)
+		stopErr = stopMultiHostTUIContainers(cleanupCtx, orchestrator)
+		cancelCleanup()
+		if stopErr != nil {
+			fmt.Printf("Warning: Failed to stop all containers cleanly: %v\n", stopErr)
+			logging.LogError("tui-multi", "failed to stop containers", stopErr)
+		} else {
+			fmt.Println("All containers stopped successfully.")
+		}
+	}
+	return completionErr, stopErr
 }
 
 func startTUIWithMultiHostOrchestratorWithTrace(runCtx context.Context, orchestrator *MultiHostOrchestrator, image string, scenarioPath string, params scenario.ScenarioParams, setSummarySink func(func(string)), tracePath string, traceAppend bool, scenarioContent, defaultsContent []byte, launchHooks LaunchHooks, verbose bool) error {
@@ -1377,21 +1420,7 @@ func startTUIWithMultiHostOrchestratorWithTrace(runCtx context.Context, orchestr
 	finalModel, programErr := p.Run()
 	cancelLaunch()
 	launchErr := finishTUILaunch(runCtx, programErr, launchResult, launchHooks)
-
-	// Stop all containers and cleanup
-	var stopErr error
-	if orchestrator != nil && !launchHooks.SessionManaged() {
-		fmt.Printf("Stopping containers on %d hosts...\n", orchestrator.GetHostCount())
-		cleanupCtx, cancelCleanup := boundedDetachedContext(runCtx, constants.ContainerCleanupTimeout)
-		stopErr = orchestrator.StopAllContainers(cleanupCtx)
-		cancelCleanup()
-		if stopErr != nil {
-			fmt.Printf("Warning: Failed to stop all containers cleanly: %v\n", stopErr)
-			logging.LogError("tui-multi", "failed to stop containers", stopErr)
-		} else {
-			fmt.Println("All containers stopped successfully.")
-		}
-	}
+	completionErr, stopErr := finishMultiHostTUIRun(runCtx, orchestrator, multiOrchestrator, launchHooks)
 
 	// Cleanup scenario file if needed
 	if scenarioPath != "" && !params.KeepScenario && !launchHooks.SessionManaged() {
@@ -1406,7 +1435,8 @@ func startTUIWithMultiHostOrchestratorWithTrace(runCtx context.Context, orchestr
 		}
 	}
 
-	return errors.Join(launchErr, stopErr, multiOrchestrator.CompletionError())
+	return errors.Join(launchErr, stopErr, completionErr,
+		tuiInterruptError(finalModel, launchHooks, launchErr, completionErr, multiOrchestrator.CompletionCh()))
 }
 
 // StartTUIWithScenarioAndParamsTimeout starts the TUI (single host) and exits after autoTerminateSeconds (>0).
@@ -1546,7 +1576,9 @@ func startTUIWithScenarioAndParamsNetworkModeTimeoutTrace(runCtx context.Context
 			m.liveViewRenderer.Stop()
 		}
 	}
-	return errors.Join(launchErr, stopErr, orchestrator.CompletionError())
+	completionErr := orchestrator.CompletionError()
+	return errors.Join(launchErr, stopErr, completionErr,
+		tuiInterruptError(finalModel, launchHooks, launchErr, completionErr, orchestrator.CompletionCh()))
 }
 
 // runAutoTerminateTimer ends the TUI at the auto-terminate deadline. When a run
@@ -1691,20 +1723,7 @@ func startTUIWithMultiHostOrchestratorTimeoutWithTrace(runCtx context.Context, o
 	cancelTimer()
 	cancelLaunch()
 	launchErr := finishTUILaunch(runCtx, programErr, launchResult, launchHooks)
-
-	var stopErr error
-	if orchestrator != nil && !launchHooks.SessionManaged() {
-		fmt.Printf("Stopping containers on %d hosts...\n", orchestrator.GetHostCount())
-		cleanupCtx, cancelCleanup := boundedDetachedContext(runCtx, constants.ContainerCleanupTimeout)
-		stopErr = orchestrator.StopAllContainers(cleanupCtx)
-		cancelCleanup()
-		if stopErr != nil {
-			fmt.Printf("Warning: Failed to stop all containers cleanly: %v\n", stopErr)
-			logging.LogError("tui-multi", "failed to stop containers", stopErr)
-		} else {
-			fmt.Println("All containers stopped successfully.")
-		}
-	}
+	completionErr, stopErr := finishMultiHostTUIRun(runCtx, orchestrator, multiOrchestrator, launchHooks)
 
 	if scenarioPath != "" && !params.KeepScenario && !launchHooks.SessionManaged() {
 		logging.GetLogger().Debug("Cleaning up input scenario file", "file", scenarioPath)
@@ -1715,11 +1734,41 @@ func startTUIWithMultiHostOrchestratorTimeoutWithTrace(runCtx context.Context, o
 			m.liveViewRenderer.Stop()
 		}
 	}
-	return errors.Join(launchErr, stopErr, multiOrchestrator.CompletionError())
+	return errors.Join(launchErr, stopErr, completionErr,
+		tuiInterruptError(finalModel, launchHooks, launchErr, completionErr, multiOrchestrator.CompletionCh()))
+}
+
+// tuiInterruptError returns context.Canceled when the Ctrl-C key closed the TUI
+// before a run without a RunSession completed. q, Ctrl-C after completion, and
+// runs that already failed add no error; with a RunSession, Ctrl-C only closes
+// the view and the session finishes the run.
+func tuiInterruptError(
+	finalModel tea.Model, hooks LaunchHooks, launchErr, completionErr error, completionCh <-chan struct{},
+) error {
+	m, ok := finalModel.(Model)
+	if !ok || !m.interrupted || hooks.SessionManaged() || launchErr != nil || completionErr != nil {
+		return nil
+	}
+	select {
+	case <-completionCh:
+		return nil
+	default:
+		return context.Canceled
+	}
+}
+
+// tuiProgramOptions are the Bubble Tea options of every TUI program. The signal-handler
+// opt-out is pinned by a test, because a removed opt-out freezes the CLI on SIGINT.
+func tuiProgramOptions() []tea.ProgramOption {
+	return []tea.ProgramOption{tea.WithAltScreen(), tea.WithoutSignalHandler()}
 }
 
 func newProgramWithTrace(model Model, tracePath string, traceAppend bool) (*tea.Program, *os.File, error) {
-	opts := []tea.ProgramOption{tea.WithAltScreen()}
+	// The root command turns SIGINT and SIGTERM into p.Quit() through its
+	// signal.NotifyContext. Bubble Tea's own handler would race it: once p.Quit()
+	// ends the event loop, that handler blocks forever sending its quit message,
+	// and Program shutdown waits for it, freezing the CLI.
+	opts := tuiProgramOptions()
 	if tracePath == "" {
 		return tea.NewProgram(model, opts...), nil, nil
 	}

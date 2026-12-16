@@ -5,6 +5,7 @@ Copyright © 2025 Dell Technologies
 package tui
 
 import (
+	"archive/tar"
 	"bytes"
 	"context"
 	"errors"
@@ -12,6 +13,7 @@ import (
 	"io"
 	"log/slog"
 	"os"
+	"path"
 	"path/filepath"
 	"sort"
 	"strconv"
@@ -36,17 +38,18 @@ import (
 )
 
 const (
-	dockerBindAllInterfaces     = "0.0.0.0"
-	dockerCgroupPermissionsRWM  = "rwm"
-	dockerLabelTrue             = "true"
-	dockerMemlockUlimitName     = "memlock"
-	dockerNodeModeArg           = "--run-node=true"
-	dockerNodeLogMount          = "/spt-node-logs"
-	dockerNodeLogResultsDirName = ".node-home"
-	itemFileCreateMode          = 0o600
-	itemFileMountMode           = 0o444
-	itemFileStagingDirPattern   = "spt-items-*"
-	nodeLogDirPattern           = "spt-node-logs-*"
+	dockerBindAllInterfaces    = "0.0.0.0"
+	dockerCgroupPermissionsRWM = "rwm"
+	dockerLabelTrue            = "true"
+	dockerMemlockUlimitName    = "memlock"
+	dockerNodeModeArg          = "--run-node=true"
+	nodeErrorLogCopyTimeout    = 5 * time.Second
+	nodeErrorLogMaxFileBytes   = 1 << 20 // 1 MiB cap per errors.log read
+	// inContainerDiagnosticsDirMode is drwxrwxrwt, as for /tmp.
+	inContainerDiagnosticsDirMode = 0o1777
+	itemFileCreateMode            = 0o600
+	itemFileMountMode             = 0o444
+	itemFileStagingDirPattern     = "spt-items-*"
 )
 
 // DockerManager handles Docker operations for the TUI
@@ -55,6 +58,8 @@ type dockerClient interface {
 	ImageInspect(ctx context.Context, imageID string, inspectOpts ...client.ImageInspectOption) (image.InspectResponse, error)
 	ImagePull(ctx context.Context, ref string, options image.PullOptions) (io.ReadCloser, error)
 	ContainerLogs(ctx context.Context, container string, options container.LogsOptions) (io.ReadCloser, error)
+	CopyFromContainer(ctx context.Context, containerID, srcPath string) (io.ReadCloser, container.PathStat, error)
+	CopyToContainer(ctx context.Context, containerID, dstPath string, content io.Reader, options container.CopyToContainerOptions) error
 	ContainerInspect(ctx context.Context, containerID string) (container.InspectResponse, error)
 	ContainerCreate(ctx context.Context, config *container.Config, hostConfig *container.HostConfig, networkingConfig *network.NetworkingConfig, platform *ocispec.Platform, containerName string) (container.CreateResponse, error)
 	ContainerStart(ctx context.Context, containerID string, options container.StartOptions) error
@@ -74,17 +79,17 @@ type DockerManager struct {
 	cancel              context.CancelFunc
 	hostInfo            *hostparse.HostInfo  // New field to track host information
 	remote              *RemoteDockerManager // When non-nil, delegate operations to remote CLI manager
-	nodeLogDir          string
-	nodeLogResultsRoot  string
-	preserveNodeLogDir  bool
 	diagnosticsRoot     string
 	diagnosticsDir      string
 	diagnosticsRole     string
 	diagnosticsDone     bool
 	diagnosticsRec      *diagnosticsRecord
 	diagnosticsStopDone bool
-	fileMounts          []scenario.FileMount
-	itemFileStagingDir  string
+	// diagnosticsInContainer is set when SPT_JAVA_OPTS is set without a results folder: the
+	// diagnostics directory is created inside the container and no host folder is made.
+	diagnosticsInContainer bool
+	fileMounts             []scenario.FileMount
+	itemFileStagingDir     string
 }
 
 // HasManagedResources reports container or remote staging ownership after cleanup.
@@ -320,11 +325,6 @@ func (dm *DockerManager) pullImageContext(ctx context.Context, imageName string)
 	return nil
 }
 
-func (dm *DockerManager) setNodeLogResultsRoot(resultsRoot string) {
-	dm.nodeLogResultsRoot = strings.TrimSpace(resultsRoot)
-	dm.setDiagnosticsResultsRoot(resultsRoot)
-}
-
 func (dm *DockerManager) setDiagnosticsResultsRoot(resultsRoot string) {
 	dm.diagnosticsRoot = strings.TrimSpace(resultsRoot)
 	if dm.remote != nil {
@@ -332,82 +332,38 @@ func (dm *DockerManager) setDiagnosticsResultsRoot(resultsRoot string) {
 	}
 }
 
-func (dm *DockerManager) prepareNodeLogCapture() ([]string, []string) {
-	if dm.nodeLogDir != "" {
-		_ = os.RemoveAll(dm.nodeLogDir)
-		dm.nodeLogDir = ""
-	}
-	preserve := dm.nodeLogResultsRoot != ""
-	var (
-		dir string
-		err error
-	)
-	if preserve {
-		if dir, err = filepath.Abs(filepath.Join(dm.nodeLogResultsRoot, dockerNodeLogResultsDirName)); err != nil {
-			logging.LogWarn("docker", "failed to resolve node log capture directory", "path", dm.nodeLogResultsRoot, "error", err.Error())
-			return nil, nil
-		}
-		if err = os.RemoveAll(dir); err != nil {
-			logging.LogWarn("docker", "failed to reset node log capture directory", "path", dir, "error", err.Error())
-			return nil, nil
-		}
-		err = os.MkdirAll(dir, 0o777) // #nosec G301 -- container user must be able to traverse and write the bind mount
-	} else {
-		dir, err = os.MkdirTemp("", nodeLogDirPattern)
-	}
-	if err != nil {
-		logging.LogWarn("docker", "failed to create node log capture directory", "error", err.Error())
-		return nil, nil
-	}
-	if err := os.Chmod(dir, 0o777); err != nil { // #nosec G302 -- container user must be able to traverse and write the bind mount
-		if !preserve {
-			_ = os.RemoveAll(dir)
-		}
-		logging.LogWarn("docker", "failed to prepare node log capture directory permissions", "path", dir, "error", err.Error())
-		return nil, nil
-	}
-	dm.nodeLogDir = dir
-	dm.preserveNodeLogDir = preserve
-	return []string{fmt.Sprintf("%s:%s", dir, dockerNodeLogMount)}, []string{constants.EnvSptLogDir + "=" + dockerNodeLogMount}
-}
-
+// prepareDiagnosticsCapture readies the engine's diagnostics directory when SPT_JAVA_OPTS is set.
+// With a results folder, the host folder there is bind-mounted and kept with the results. Without
+// one, the diagnostics would be discarded at cleanup, and a host folder the container writes into
+// can hold engine-owned subdirectories the invoking user cannot remove; so the directory stays
+// inside the container instead (see prepareInContainerDiagnosticsDir) and no host folder is made.
 func (dm *DockerManager) prepareDiagnosticsCapture(role string) []string {
+	dm.releaseDiagnosticsCapture()
 	if !diagnosticsEnabled() {
 		return nil
 	}
-	if dm.diagnosticsDir != "" {
-		dm.cleanupDiagnosticsDir()
+	if dm.diagnosticsRoot == "" {
+		dm.diagnosticsInContainer = true
+		return nil
 	}
 	host := diagnosticsDefaultHost
 	if dm.hostInfo != nil {
 		host = dm.hostInfo.Host
 	}
-	preserve := dm.diagnosticsRoot != ""
-	var (
-		dir string
-		err error
-	)
-	if preserve {
-		if dir, err = filepath.Abs(diagnosticsLocalDir(dm.diagnosticsRoot, host, role)); err != nil {
-			logging.LogWarn("docker", "failed to resolve diagnostics directory", "path", dm.diagnosticsRoot, "error", err.Error())
-			return nil
-		}
-		if err = os.RemoveAll(dir); err != nil {
-			logging.LogWarn("docker", "failed to reset diagnostics directory", "path", dir, "error", err.Error())
-			return nil
-		}
-		err = os.MkdirAll(dir, 0o777) // #nosec G301 -- container user must be able to write JVM diagnostics.
-	} else {
-		dir, err = os.MkdirTemp("", "spt-diagnostics-*")
-	}
+	dir, err := filepath.Abs(diagnosticsLocalDir(dm.diagnosticsRoot, host, role))
 	if err != nil {
+		logging.LogWarn("docker", "failed to resolve diagnostics directory", "path", dm.diagnosticsRoot, "error", err.Error())
+		return nil
+	}
+	if err = os.RemoveAll(dir); err != nil {
+		logging.LogWarn("docker", "failed to reset diagnostics directory", "path", dir, "error", err.Error())
+		return nil
+	}
+	if err = os.MkdirAll(dir, 0o777); err != nil { // #nosec G301 -- container user must be able to write JVM diagnostics.
 		logging.LogWarn("docker", "failed to create diagnostics directory", "error", err.Error())
 		return nil
 	}
 	if err := os.Chmod(dir, 0o777); err != nil { // #nosec G302 -- container user must be able to write JVM diagnostics.
-		if !preserve {
-			_ = os.RemoveAll(dir)
-		}
 		logging.LogWarn("docker", "failed to prepare diagnostics directory permissions", "path", dir, "error", err.Error())
 		return nil
 	}
@@ -419,22 +375,37 @@ func (dm *DockerManager) prepareDiagnosticsCapture(role string) []string {
 	return []string{fmt.Sprintf("%s:%s", dir, dockerDiagnosticsMount)}
 }
 
-func (dm *DockerManager) cleanupDiagnosticsDir() {
-	if dm.diagnosticsDir == "" {
+// prepareInContainerDiagnosticsDir creates the diagnostics directory inside a created, not yet
+// started container when there is no results folder to bind-mount. The directory is world-writable
+// with the sticky bit, like /tmp, so the engine can write there whatever user the image runs as.
+// It goes away with the container.
+func (dm *DockerManager) prepareInContainerDiagnosticsDir(ctx context.Context, containerID string) {
+	if !dm.diagnosticsInContainer || containerID == "" {
 		return
 	}
-	if dm.diagnosticsRoot != "" {
-		dm.diagnosticsDir = ""
-		return
+	if err := dm.client.CopyToContainer(normalizeContext(ctx), containerID, "/", inContainerDiagnosticsDirArchive(), container.CopyToContainerOptions{}); err != nil {
+		logging.LogWarn("docker", "failed to create the diagnostics directory in the container", "container_id", containerID, "path", dockerDiagnosticsMount, "error", err.Error())
 	}
-	if err := os.RemoveAll(dm.diagnosticsDir); err != nil {
-		logging.LogWarn("docker", "failed to remove diagnostics directory", "path", dm.diagnosticsDir, "error", err.Error())
-	}
+}
+
+func inContainerDiagnosticsDirArchive() io.Reader {
+	var buf bytes.Buffer
+	tw := tar.NewWriter(&buf)
+	_ = tw.WriteHeader(&tar.Header{
+		Name:     strings.TrimPrefix(dockerDiagnosticsMount, "/") + "/",
+		Typeflag: tar.TypeDir,
+		Mode:     inContainerDiagnosticsDirMode,
+		ModTime:  time.Now(),
+	})
+	_ = tw.Close()
+	return &buf
+}
+
+// releaseDiagnosticsCapture forgets the current diagnostics directory. A results-backed directory
+// is kept on purpose, and its record stays available to the caller after cleanup.
+func (dm *DockerManager) releaseDiagnosticsCapture() {
 	dm.diagnosticsDir = ""
-	dm.diagnosticsRole = ""
-	dm.diagnosticsDone = false
-	dm.diagnosticsRec = nil
-	dm.diagnosticsStopDone = false
+	dm.diagnosticsInContainer = false
 }
 
 func (dm *DockerManager) collectDiagnostics(ctx context.Context) (*diagnosticsRecord, error) {
@@ -510,7 +481,7 @@ func (dm *DockerManager) gracefulStopForDiagnostics(ctx context.Context) error {
 }
 
 // ContainerDiagnosticTail returns recent container startup diagnostics from Docker logs
-// plus engine error logs captured through the private node log mount.
+// plus engine error logs copied from the container's managed log root.
 func (dm *DockerManager) ContainerDiagnosticTail(containerID string, maxLines int) (string, error) {
 	var parts []string
 	if dockerLogs, err := dm.ContainerLogTail(containerID, maxLines); err == nil && strings.TrimSpace(dockerLogs) != "" {
@@ -518,7 +489,7 @@ func (dm *DockerManager) ContainerDiagnosticTail(containerID string, maxLines in
 	} else if err != nil {
 		parts = append(parts, fmt.Sprintf("Docker logs unavailable: %v", err))
 	}
-	if errorLogs := dm.nodeErrorLogTail(maxLines); strings.TrimSpace(errorLogs) != "" {
+	if errorLogs := dm.nodeErrorLogTail(containerID, maxLines); strings.TrimSpace(errorLogs) != "" {
 		parts = append(parts, "Engine errors.log:\n"+strings.TrimSpace(errorLogs))
 	}
 	if len(parts) == 0 {
@@ -562,18 +533,43 @@ func (dm *DockerManager) containerLogTailContext(ctx context.Context, containerI
 	return tailLines(strings.Join([]string{stdout.String(), stderr.String()}, "\n"), maxLines), nil
 }
 
-func (dm *DockerManager) nodeErrorLogTail(maxLines int) string {
-	if dm.nodeLogDir == "" {
+// nodeErrorLogTail copies the engine's log folder out of the container (running or exited, before
+// it is removed) and returns the last maxLines lines of each step's errors.log. Only regular files
+// at log/<step>/errors.log count, and at most nodeErrorLogMaxFileBytes of each file's tail is read.
+func (dm *DockerManager) nodeErrorLogTail(containerID string, maxLines int) string {
+	if dm.client == nil || containerID == "" {
 		return ""
 	}
-	matches, err := filepath.Glob(filepath.Join(dm.nodeLogDir, "log", "*", "errors.log"))
-	if err != nil || len(matches) == 0 {
+	ctx, cancel := context.WithTimeout(normalizeContext(dm.ctx), nodeErrorLogCopyTimeout)
+	defer cancel()
+
+	srcPath := path.Join(constants.ManagedContainerLogRoot, "log")
+	rc, _, err := dm.client.CopyFromContainer(ctx, containerID, srcPath)
+	if err != nil {
 		return ""
 	}
-	sort.Strings(matches)
-	var b strings.Builder
-	for _, path := range matches {
-		data, err := os.ReadFile(path) // #nosec G304 -- path is under the private temp log dir we created.
+	defer func() { _ = rc.Close() }()
+
+	type stepErrorLog struct {
+		step    string
+		content string
+	}
+	var found []stepErrorLog
+	tr := tar.NewReader(rc)
+	for {
+		hdr, err := tr.Next()
+		if err != nil { // io.EOF, or a truncated archive: keep what was read
+			break
+		}
+		if hdr.Typeflag != tar.TypeReg {
+			continue
+		}
+		clean := path.Clean(strings.TrimPrefix(hdr.Name, "./"))
+		parts := strings.Split(clean, "/")
+		if len(parts) != 3 || parts[0] != "log" || parts[1] == "" || parts[1] == "." || parts[1] == ".." || parts[2] != "errors.log" {
+			continue
+		}
+		data, err := readTailBytes(tr, hdr.Size, nodeErrorLogMaxFileBytes)
 		if err != nil {
 			continue
 		}
@@ -581,14 +577,35 @@ func (dm *DockerManager) nodeErrorLogTail(maxLines int) string {
 		if content == "" {
 			continue
 		}
+		found = append(found, stepErrorLog{step: parts[1], content: content})
+	}
+	if len(found) == 0 {
+		return ""
+	}
+	sort.Slice(found, func(i, j int) bool {
+		return found[i].step < found[j].step
+	})
+	var b strings.Builder
+	for _, entry := range found {
 		if b.Len() > 0 {
 			b.WriteString("\n\n")
 		}
-		b.WriteString(filepath.Base(filepath.Dir(path)))
+		b.WriteString(entry.step)
 		b.WriteString("/errors.log\n")
-		b.WriteString(content)
+		b.WriteString(entry.content)
 	}
 	return b.String()
+}
+
+// readTailBytes returns the last maxBytes bytes of a reader that holds size bytes, such as a tar
+// entry, skipping the rest without keeping it.
+func readTailBytes(r io.Reader, size, maxBytes int64) ([]byte, error) {
+	if size > maxBytes {
+		if _, err := io.CopyN(io.Discard, r, size-maxBytes); err != nil {
+			return nil, err
+		}
+	}
+	return io.ReadAll(io.LimitReader(r, maxBytes))
 }
 
 func tailLines(content string, maxLines int) string {
@@ -642,17 +659,18 @@ func (dm *DockerManager) StartContainerContext(ctx context.Context, image string
 
 	if err != nil {
 		logging.LogError("docker", "failed to create container", err, "image", image)
-		dm.cleanupDiagnosticsDir()
+		dm.releaseDiagnosticsCapture()
 		return "", fmt.Errorf("failed to create container: %w", err)
 	}
 
 	dm.containerID = resp.ID
 	logging.LogContainerEvent("created", resp.ID)
+	dm.prepareInContainerDiagnosticsDir(ctx, resp.ID)
 
 	// Start container
 	if err := dm.client.ContainerStart(ctx, resp.ID, container.StartOptions{}); err != nil {
 		logging.LogError("docker", "failed to start container", err, "container_id", resp.ID)
-		dm.cleanupDiagnosticsDir()
+		dm.releaseDiagnosticsCapture()
 		return "", fmt.Errorf("failed to start container: %w", err)
 	}
 
@@ -715,17 +733,18 @@ func (dm *DockerManager) StartContainerWithScenarioContext(
 
 	if err != nil {
 		logging.LogError("docker", "failed to create container", err, "image", image)
-		dm.cleanupDiagnosticsDir()
+		dm.releaseDiagnosticsCapture()
 		return "", fmt.Errorf("failed to create container: %w", err)
 	}
 
 	dm.containerID = resp.ID
 	logging.LogContainerEvent("created", resp.ID)
+	dm.prepareInContainerDiagnosticsDir(ctx, resp.ID)
 
 	// Start container
 	if err := dm.client.ContainerStart(ctx, resp.ID, container.StartOptions{}); err != nil {
 		logging.LogError("docker", "failed to start container", err, "container_id", resp.ID)
-		dm.cleanupDiagnosticsDir()
+		dm.releaseDiagnosticsCapture()
 		return "", fmt.Errorf("failed to start container: %w", err)
 	}
 
@@ -784,15 +803,14 @@ func (dm *DockerManager) StartContainerInNodeModeContext(
 		envVars = append(envVars, constants.EnvSptJavaOpts+"="+v)
 	}
 	envVars = withEngineOptions(envVars)
-	logBinds, logEnv := dm.prepareNodeLogCapture()
+	envVars = append(envVars, constants.EnvSptLogDir+"="+constants.ManagedContainerLogRoot)
 	diagnosticBinds := dm.prepareDiagnosticsCapture(constants.DockerRoleNode)
-	envVars = append(envVars, logEnv...)
 
 	labels := dm.baseLabels(constants.DockerRoleNode)
 
 	useHostNetwork := selectedNodeNetworkMode(networkMode) == command.NetworkModeHost
 	hostConfig := &container.HostConfig{
-		Binds: append(append(logBinds, diagnosticBinds...), dm.itemFileBindSpecs()...),
+		Binds: append(diagnosticBinds, dm.itemFileBindSpecs()...),
 	}
 	if useHostNetwork {
 		hostConfig.NetworkMode = container.NetworkMode(command.NetworkModeHost)
@@ -834,13 +852,13 @@ func (dm *DockerManager) StartContainerInNodeModeContext(
 
 	if err != nil {
 		logging.LogError("docker", "failed to create container in node mode", err, "image", image, "port", apiPort)
-		dm.cleanupNodeLogDir()
-		dm.cleanupDiagnosticsDir()
+		dm.releaseDiagnosticsCapture()
 		return "", fmt.Errorf("failed to create container: %w", err)
 	}
 
 	dm.containerID = resp.ID
 	logging.LogContainerEvent("created", dm.containerID)
+	dm.prepareInContainerDiagnosticsDir(ctx, dm.containerID)
 
 	// Start the container
 	if err := dm.client.ContainerStart(ctx, dm.containerID, container.StartOptions{}); err != nil {
@@ -853,8 +871,7 @@ func (dm *DockerManager) StartContainerInNodeModeContext(
 			logging.LogContainerEvent("cleaned up after start failure", dm.containerID)
 			dm.containerID = ""
 		}
-		dm.cleanupNodeLogDir()
-		dm.cleanupDiagnosticsDir()
+		dm.releaseDiagnosticsCapture()
 
 		return "", fmt.Errorf("failed to start container: %w", err)
 	}
@@ -971,12 +988,13 @@ func (dm *DockerManager) startWorkerNodeOnPorts(
 	resp, err := dm.client.ContainerCreate(ctx, containerConfig, hostConfig, nil, nil, "")
 	if err != nil {
 		logging.LogError("docker", "failed to create worker node container", err, "image", image, "rmi_hostname", rmiHostname)
-		dm.cleanupDiagnosticsDir()
+		dm.releaseDiagnosticsCapture()
 		return "", fmt.Errorf("failed to create container: %w", err)
 	}
 
 	dm.containerID = resp.ID
 	logging.LogContainerEvent("created", dm.containerID)
+	dm.prepareInContainerDiagnosticsDir(ctx, dm.containerID)
 
 	// Start the container
 	if err := dm.client.ContainerStart(ctx, dm.containerID, container.StartOptions{}); err != nil {
@@ -989,7 +1007,7 @@ func (dm *DockerManager) startWorkerNodeOnPorts(
 			logging.LogContainerEvent("cleaned up after start failure", dm.containerID)
 			dm.containerID = ""
 		}
-		dm.cleanupDiagnosticsDir()
+		dm.releaseDiagnosticsCapture()
 
 		return "", fmt.Errorf("failed to start container: %w", err)
 	}
@@ -1097,12 +1115,13 @@ func (dm *DockerManager) startEntryNodeOnPorts(
 	resp, err := dm.client.ContainerCreate(ctx, containerConfig, hostConfig, nil, nil, "")
 	if err != nil {
 		logging.LogError("docker", "failed to create entry node container", err, "image", image, "workers", len(workerAddresses))
-		dm.cleanupDiagnosticsDir()
+		dm.releaseDiagnosticsCapture()
 		return "", fmt.Errorf("failed to create container: %w", err)
 	}
 
 	dm.containerID = resp.ID
 	logging.LogContainerEvent("created", dm.containerID)
+	dm.prepareInContainerDiagnosticsDir(ctx, dm.containerID)
 
 	// Start the container
 	if err := dm.client.ContainerStart(ctx, dm.containerID, container.StartOptions{}); err != nil {
@@ -1115,7 +1134,7 @@ func (dm *DockerManager) startEntryNodeOnPorts(
 			logging.LogContainerEvent("cleaned up after start failure", dm.containerID)
 			dm.containerID = ""
 		}
-		dm.cleanupDiagnosticsDir()
+		dm.releaseDiagnosticsCapture()
 
 		return "", fmt.Errorf("failed to start container: %w", err)
 	}
@@ -1316,8 +1335,7 @@ func (dm *DockerManager) cleanupContext(ctx context.Context, collectDiagnostics 
 		return dm.remote.CleanupResourcesContext(ctx)
 	}
 	if dm.containerID == "" {
-		dm.cleanupNodeLogDir()
-		dm.cleanupDiagnosticsDir()
+		dm.releaseDiagnosticsCapture()
 		return dm.cleanupItemFileStagingDir()
 	}
 
@@ -1364,8 +1382,7 @@ func (dm *DockerManager) cleanupContext(ctx context.Context, collectDiagnostics 
 
 	logging.LogContainerEvent("removed", dm.containerID)
 	dm.containerID = ""
-	dm.cleanupNodeLogDir()
-	dm.cleanupDiagnosticsDir()
+	dm.releaseDiagnosticsCapture()
 	if err := dm.cleanupItemFileStagingDir(); err != nil {
 		cleanupErrs = append(cleanupErrs, err)
 	}
@@ -1373,20 +1390,6 @@ func (dm *DockerManager) cleanupContext(ctx context.Context, collectDiagnostics 
 		cleanupErrs = append(cleanupErrs, err)
 	}
 	return errors.Join(cleanupErrs...)
-}
-
-func (dm *DockerManager) cleanupNodeLogDir() {
-	if dm.nodeLogDir == "" {
-		return
-	}
-	if dm.preserveNodeLogDir {
-		dm.nodeLogDir = ""
-		return
-	}
-	if err := os.RemoveAll(dm.nodeLogDir); err != nil {
-		logging.LogWarn("docker", "failed to remove node log capture directory", "path", dm.nodeLogDir, "error", err.Error())
-	}
-	dm.nodeLogDir = ""
 }
 
 func isContainerAlreadyStoppedOrGone(err error) bool {

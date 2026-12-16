@@ -32,6 +32,8 @@ type PerformanceMetric struct {
 	FailedCount        int64   // Failed operations count
 	CorruptCount       int64   // Integrity corruption failures (a subset of FailedCount)
 	HasCorruptCount    bool    // Whether the engine supplied operations.corrupt_count
+	BytesTotal         int64   // Cumulative bytes transferred reported by the engine
+	HasBytesTotal      bool    // Whether the engine supplied bandwidth.bytes_total
 	StepTime           float64 // Step time in seconds
 	OpsPerSec          int64   // Last Rate [op/s] - primary chart metric
 	MiBPerSec          int64   // Last Rate [MiB/s] - secondary chart metric

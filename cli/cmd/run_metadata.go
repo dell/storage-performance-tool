@@ -90,6 +90,14 @@ type runMetadata struct {
 	engineIdentity          *engineinfo.GateOutcome                                 `json:"-"`
 	engineIdentityError     string                                                  `json:"-"`
 	runID                   int64                                                   `json:"-"`
+	// secretValues are the run's known secret values in clear, for masking fetched artifacts;
+	// they are never written.
+	secretValues []string
+	// engineOverrides are the run's engine overrides as submitted, unmasked, for the final-state decision;
+	// they are never written.
+	engineOverrides []string
+	// readyHosts is the number of hosts the run launches on, known once they are connected; 0 when not known.
+	readyHosts int
 }
 
 type runLifecycleMetadata struct {
@@ -219,6 +227,8 @@ func buildRunMetadata(in runMetadataInput) *runMetadata {
 		CLI:                  cliInfo,
 		AutoTerminateSeconds: in.AutoTerminateSeconds,
 		runID:                in.Params.RunID,
+		secretValues:         runSecretValues(in.Params),
+		engineOverrides:      append([]string(nil), in.Params.EngineOverrides...),
 	}
 	meta.NicNodes = nicNodesMetadata(in.HostInfos, in.Params.Interfaces, in.Params.HostInterfaces)
 	meta.HostInterfaces = hostInterfacesMetadata(in.Params.HostInterfaces)
@@ -398,6 +408,23 @@ func plannedDeleteArtifactStepIDs(stepIDs []string) []string {
 
 func snapshotResultsOptions(opts ResultsOptions) resultsOptionsSnapshot {
 	return resultsOptionsSnapshot(opts)
+}
+
+// runSecretValues returns the run's known secret values: the access and secret key it uses, from
+// flag, .env or environment, and the credentials in its engine overrides.
+func runSecretValues(p scenario.Params) []string {
+	overrideValues := secretmask.EngineOverrideSecretValues(p.EngineOverrides)
+	values := make([]string, 0, 2+len(overrideValues))
+	values = append(values, p.AccessKey, p.SecretKey)
+	return append(values, overrideValues...)
+}
+
+// knownSecretValues returns the run's known secret values; nil when there is no metadata.
+func (meta *runMetadata) knownSecretValues() []string {
+	if meta == nil {
+		return nil
+	}
+	return meta.secretValues
 }
 
 func maskScenarioParams(p scenario.Params) scenario.Params {

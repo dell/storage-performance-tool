@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/dell/storage-performance-tool/cli/internal/constants"
 	"github.com/dell/storage-performance-tool/cli/internal/scenario"
 )
 
@@ -98,6 +99,8 @@ func (d *DebugLayoutRenderer) createSampleModel(withData bool) Model {
 			ConcurrencyCurrent: 4,
 			SuccessCount:       1000,
 			FailedCount:        5,
+			BytesTotal:         1000 * constants.BytesPerMiB,
+			HasBytesTotal:      true,
 			OpsPerSec:          200,
 			MiBPerSec:          200,
 			StepTime:           30.5,

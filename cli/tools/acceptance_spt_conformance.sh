@@ -2,7 +2,7 @@
 set -euo pipefail
 
 # Spt v5 API conformance validator for the results fast-path
-# Validates the 4 phases described in planning/RESULTS_GATHER_OPTIONS.md context update:
+# Validates 4 phases:
 # 1) Stable JSON /status with linger
 # 2) Non-empty /metrics/json at idle with terminal:true and zero last rates
 # 3) HEAD support for /logs + uniform 404 for unknown logger

@@ -44,7 +44,9 @@ import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
+import java.util.TreeMap;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentSkipListMap;
 import java.util.concurrent.CopyOnWriteArrayList;
@@ -53,6 +55,7 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.BooleanSupplier;
 import java.util.function.Function;
@@ -81,6 +84,7 @@ final class RdmaNicLoopback implements AutoCloseable {
 	static final byte SERVER_GET_FILL = 0x5a;
 	/** Byte offset of a device's DC target number from its index. */
 	private static final int DCTN_BASE = 0x100;
+	private static final ThreadLocal<Runnable> REPLY_STARTED = new ThreadLocal<>();
 	private static final long HOLD_SECONDS = 30;
 
 	/** Leaves pool placement out unless a test asks for it, whatever this host has. */
@@ -92,9 +96,12 @@ final class RdmaNicLoopback implements AutoCloseable {
 					NICS.stream().map(RdmaNicLoopback::route).toList(),
 					SYSCTLS);
 
-	/** One request as the stub received it; {@code tokenNic} is -1 without a token. */
+	/**
+	 * One request as the stub received it; {@code tokenNic} is -1 without a token. {@code checksums} holds
+	 * its {@code x-amz-checksum-*} and {@code Content-MD5} headers, by lower-case name.
+	 */
 	record Request(int listener, String method, String path, String query, String host, String source, int port,
-					String range, String token, int tokenNic, int bodyLength) {
+					String range, String token, int tokenNic, int bodyLength, Map<String, String> checksums) {
 
 		/** A request on an object key; the bucket check is on the bucket itself. */
 		boolean isObjectRequest() {
@@ -113,6 +120,8 @@ final class RdmaNicLoopback implements AutoCloseable {
 	private final Map<String, byte[]> objects = new ConcurrentHashMap<>();
 	private final Map<String, Map<Integer, byte[]>> uploads = new ConcurrentHashMap<>();
 	private final AtomicInteger uploadIds = new AtomicInteger();
+	/** How long the stub holds each handler after its reply, a test of the counter's end; 0 by default. */
+	volatile long lingerAfterReplyMillis;
 	private final Map<String, AtomicInteger> active = new ConcurrentHashMap<>();
 	private final Map<String, AtomicInteger> peaks = new ConcurrentHashMap<>();
 	private final AtomicInteger objectRequestCount = new AtomicInteger();
@@ -493,7 +502,7 @@ final class RdmaNicLoopback implements AutoCloseable {
 		gate.countDown();
 	}
 
-	/** The most requests from {@code source} the stub was answering at once. */
+	/** The most requests from {@code source} the stub had not yet started answering. */
 	int peakConcurrency(final String source) {
 		final var peak = peaks.get(source);
 		return peak == null ? 0 : peak.get();
@@ -528,6 +537,43 @@ final class RdmaNicLoopback implements AutoCloseable {
 		serverThreads.shutdownNow();
 	}
 
+	private Runnable countUntilReply(final String source) {
+		final var counting = new AtomicBoolean(true);
+		final Runnable stop = () -> {
+			if (counting.compareAndSet(true, false)) {
+				active.get(source).decrementAndGet();
+			}
+		};
+		REPLY_STARTED.set(stop);
+		return stop;
+	}
+
+	private void lingerAfterReply() {
+		if (lingerAfterReplyMillis > 0) {
+			try {
+				TimeUnit.MILLISECONDS.sleep(lingerAfterReplyMillis);
+			} catch (final InterruptedException e) {
+				Thread.currentThread().interrupt();
+			}
+		}
+	}
+
+	private static void sendReply(final HttpExchange exchange, final int status, final long length) throws IOException {
+		final var stop = REPLY_STARTED.get();
+		if (stop != null) {
+			stop.run();
+		}
+		exchange.sendResponseHeaders(status, length);
+	}
+
+	private static void dropExchange(final HttpExchange exchange) {
+		final var stop = REPLY_STARTED.get();
+		if (stop != null) {
+			stop.run();
+		}
+		exchange.close();
+	}
+
 	private void handle(final int listener, final HttpExchange exchange) throws IOException {
 		try (exchange) {
 			final var body = exchange.getRequestBody().readAllBytes();
@@ -537,27 +583,29 @@ final class RdmaNicLoopback implements AutoCloseable {
 			final var token = exchange.getRequestHeaders().getFirst(S3RdmaStorageDriver.RDMA_TOKEN_HEADER);
 			final var request = new Request(listener, exchange.getRequestMethod(), uri.getRawPath(), uri.getRawQuery(),
 							exchange.getRequestHeaders().getFirst("Host"), source, remote.getPort(),
-							exchange.getRequestHeaders().getFirst("Range"), token, tokenNic(token), body.length);
+							exchange.getRequestHeaders().getFirst("Range"), token, tokenNic(token), body.length,
+							checksums(exchange));
 			if (closeConnections) {
 				exchange.getResponseHeaders().set("Connection", "close");
 			}
 			final var concurrent = active.computeIfAbsent(source, unused -> new AtomicInteger()).incrementAndGet();
 			peaks.computeIfAbsent(source, unused -> new AtomicInteger()).accumulateAndGet(concurrent, Math::max);
+			final var stopCounting = countUntilReply(source);
 			try {
 				requests.add(request);
 				if (request.isObjectRequest() && (failObjectRequest.test(objectRequestCount.incrementAndGet())
 								|| (failParts && "PUT".equals(request.method()) && request.query() != null
 												&& request.query().contains("partNumber=")))) {
-					exchange.sendResponseHeaders(503, -1);
+					sendReply(exchange, 503, -1);
 					return;
 				}
 				if (request.isObjectRequest() && dropOnListener.test(listener)) {
-					exchange.close();
+					dropExchange(exchange);
 					return;
 				}
 				final var currentGate = gate;
 				if (request.isObjectRequest() && held.test(request) && !currentGate.await(HOLD_SECONDS, TimeUnit.SECONDS)) {
-					exchange.sendResponseHeaders(503, -1);
+					sendReply(exchange, 503, -1);
 					return;
 				}
 				if (token != null) {
@@ -568,9 +616,22 @@ final class RdmaNicLoopback implements AutoCloseable {
 			} catch (final InterruptedException e) {
 				Thread.currentThread().interrupt();
 			} finally {
-				active.get(source).decrementAndGet();
+				lingerAfterReply();
+				stopCounting.run();
+				REPLY_STARTED.remove();
 			}
 		}
+	}
+
+	private static Map<String, String> checksums(final HttpExchange exchange) {
+		final Map<String, String> checksums = new TreeMap<>();
+		exchange.getRequestHeaders().forEach((name, values) -> {
+			final var lower = name.toLowerCase(Locale.ROOT);
+			if (lower.startsWith("x-amz-checksum-") || "content-md5".equals(lower)) {
+				checksums.put(lower, values.get(0));
+			}
+		});
+		return checksums;
 	}
 
 	private int tokenNic(final String token) {
@@ -585,10 +646,10 @@ final class RdmaNicLoopback implements AutoCloseable {
 			exchange.getResponseHeaders().set(RdmaReplyContract.REPLY_HEADER, "501");
 			if ("GET".equals(request.method())) {
 				final var content = content(path);
-				exchange.sendResponseHeaders(200, content.length);
+				sendReply(exchange, 200, content.length);
 				exchange.getResponseBody().write(content);
 			} else {
-				exchange.sendResponseHeaders(200, -1);
+				sendReply(exchange, 200, -1);
 			}
 			return;
 		}
@@ -607,13 +668,13 @@ final class RdmaNicLoopback implements AutoCloseable {
 			} else {
 				objects.put(path, payload);
 			}
-			exchange.sendResponseHeaders(200, -1);
+			sendReply(exchange, 200, -1);
 			return;
 		}
 		clientMemory.put(content(path), 0, size);
 		exchange.getResponseHeaders().set(RdmaReplyContract.BYTES_TRANSFERRED_HEADER, Integer.toString(size));
 		objectResponseHeaders.forEach((name, value) -> exchange.getResponseHeaders().set(name, value));
-		exchange.sendResponseHeaders(200, -1);
+		sendReply(exchange, 200, -1);
 	}
 
 	/** The object at {@code path}, or the server's fill for one nobody wrote. */
@@ -639,7 +700,7 @@ final class RdmaNicLoopback implements AutoCloseable {
 				objects.put(path, body);
 			}
 			exchange.getResponseHeaders().set("ETag", "\"etag-" + requests.size() + "\"");
-			exchange.sendResponseHeaders(200, -1);
+			sendReply(exchange, 200, -1);
 		}
 		case "POST" -> {
 			if (query.contains("uploads")) {
@@ -661,11 +722,11 @@ final class RdmaNicLoopback implements AutoCloseable {
 			} else {
 				objects.remove(path);
 			}
-			exchange.sendResponseHeaders(204, -1);
+			sendReply(exchange, 204, -1);
 		}
 		case "HEAD" -> {
 			exchange.getResponseHeaders().set("Content-Length", "0");
-			exchange.sendResponseHeaders(200, -1);
+			sendReply(exchange, 200, -1);
 		}
 		case "GET" -> {
 			if (!request.isObjectRequest()) {
@@ -678,20 +739,20 @@ final class RdmaNicLoopback implements AutoCloseable {
 				final var first = Integer.parseInt(bounds[0]);
 				final var last = Integer.parseInt(bounds[1]);
 				exchange.getResponseHeaders().set("Content-Range", "bytes " + first + "-" + last + "/" + content.length);
-				exchange.sendResponseHeaders(206, last - first + 1);
+				sendReply(exchange, 206, last - first + 1);
 				exchange.getResponseBody().write(Arrays.copyOfRange(content, first, last + 1));
 				return;
 			}
-			exchange.sendResponseHeaders(200, content.length == 0 ? -1 : content.length);
+			sendReply(exchange, 200, content.length == 0 ? -1 : content.length);
 			exchange.getResponseBody().write(content);
 		}
-		default -> exchange.sendResponseHeaders(405, -1);
+		default -> sendReply(exchange, 405, -1);
 		}
 	}
 
 	private static void respond(final HttpExchange exchange, final String xml) throws IOException {
 		final var bytes = xml.getBytes(StandardCharsets.UTF_8);
-		exchange.sendResponseHeaders(200, bytes.length);
+		sendReply(exchange, 200, bytes.length);
 		exchange.getResponseBody().write(bytes);
 	}
 

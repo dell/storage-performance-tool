@@ -20,7 +20,6 @@ jacksonAnnotations = "2.22"
 jetty = "9.4.58.v20250814"  # Updated from 9.4.56 - security fixes, staying on 9.x for compatibility
 netty = "4.1.140.Final"  # Updated from 4.1.139
 nettyConnectionPool = "1.2.1"
-nettyTcNative = "2.0.85.Final"  # Updated to match netty 4.1.140
 nettyIoUring = "0.0.26.Final"  # Latest; used with netty 4.1.140
 
 # Spt internal libraries
@@ -110,7 +109,6 @@ netty-resolver-dns = { module = "io.netty:netty-resolver-dns", version.ref = "ne
 netty-transport = { module = "io.netty:netty-transport", version.ref = "netty" }
 netty-transport-native-epoll = { module = "io.netty:netty-transport-native-epoll", version.ref = "netty" }
 netty-transport-native-kqueue = { module = "io.netty:netty-transport-native-kqueue", version.ref = "netty" }
-netty-tcnative-boringssl-static = { module = "io.netty:netty-tcnative-boringssl-static", version.ref = "nettyTcNative" }
 netty-incubator-transport-native-io_uring = { module = "io.netty.incubator:netty-incubator-transport-native-io_uring", version.ref = "nettyIoUring" }
 
 # Spt internal libraries

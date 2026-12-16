@@ -10,7 +10,9 @@ import java.util.Set;
  *
  * <p>The message is public: it reaches {@code /status}, the CLI and the run metadata, so it must
  * carry no credentials, authorization material, query strings, response bodies or internal
- * endpoints. The cause is technical detail for the engine's own logs.
+ * endpoints. The cause is technical detail for the engine's own logs. An engine address the user
+ * configured ({@code --test-hosts}, {@code load.step.node.addrs}) may appear, as NIC-set start
+ * failures name the engine by it.
  */
 public class RunTerminalException extends RuntimeException {
 

@@ -549,3 +549,93 @@ func TestMultiHostHeadlessRunner_VerboseMode(t *testing.T) {
 		})
 	}
 }
+
+// A completion failure can wrap an HTTP client timeout, which matches
+// context.DeadlineExceeded. It must stay the run's error, never an auto-terminate.
+func TestMultiHostRunResultKeepsCompletionFailureWrappingClientTimeout(t *testing.T) {
+	completionErr := fmt.Errorf("the entry engine stopped answering for 2m0s before the run finished: %w",
+		fmt.Errorf("failed to get status: %w", context.DeadlineExceeded))
+	stopErr := errors.New("stop failed")
+	interruptErr := errors.New("interrupted by signal: terminated")
+
+	for _, tt := range []struct {
+		name      string
+		runErr    error
+		interrupt error
+		stopErr   error
+		want      []error
+		notWant   []error
+	}{
+		{name: "without stop error", want: []error{completionErr}},
+		{name: "with stop error", stopErr: stopErr, want: []error{completionErr, stopErr}},
+		{name: "at the auto-terminate deadline", runErr: errAutoTerminateReached,
+			want: []error{completionErr}, notWant: []error{errAutoTerminateReached}},
+		{name: "at the auto-terminate deadline and a signal during the stop", runErr: errAutoTerminateReached,
+			interrupt: context.Canceled, want: []error{completionErr, context.Canceled},
+			notWant: []error{errAutoTerminateReached}},
+		{name: "after an interruption", runErr: interruptErr, stopErr: stopErr,
+			want: []error{interruptErr, completionErr, stopErr}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			err := multiHostRunResult(tt.runErr, tt.interrupt, completionErr, tt.stopErr)
+			if autoTerminated, _ := AutoTerminateState(err); autoTerminated {
+				t.Fatalf("multiHostRunResult() = %v, read as an auto-terminate", err)
+			}
+			for _, want := range tt.want {
+				if !errors.Is(err, want) {
+					t.Fatalf("multiHostRunResult() = %v, want errors.Is(..., %v)", err, want)
+				}
+			}
+			for _, notWant := range tt.notWant {
+				if errors.Is(err, notWant) {
+					t.Fatalf("multiHostRunResult() = %v, must not carry %v", err, notWant)
+				}
+			}
+		})
+	}
+}
+
+func TestMultiHostRunResultWithoutCompletionFailureKeepsShutdownMapping(t *testing.T) {
+	if autoTerminated, cleanupComplete := AutoTerminateState(multiHostRunResult(errAutoTerminateReached, nil, nil, nil)); !autoTerminated || !cleanupComplete {
+		t.Fatal("a confirmed auto-terminate with no completion failure must stay an auto-terminate")
+	}
+	stopErr := errors.New("stop failed")
+	if err := multiHostRunResult(nil, nil, nil, stopErr); !errors.Is(err, stopErr) {
+		t.Fatalf("multiHostRunResult(nil, nil, nil, stop) = %v, want the stop error", err)
+	}
+	if err := multiHostRunResult(nil, nil, nil, nil); err != nil {
+		t.Fatalf("multiHostRunResult(nil, nil, nil, nil) = %v, want nil", err)
+	}
+}
+
+// A signal during the auto-terminate stop must not read as a clean auto-terminate.
+func TestMultiHostRunResultSignalDuringAutoTerminateStop(t *testing.T) {
+	stopErr := errors.New("stop failed")
+	for _, tt := range []struct {
+		name    string
+		stopErr error
+	}{
+		{name: "without stop error"},
+		{name: "with stop error", stopErr: stopErr},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			err := multiHostRunResult(errAutoTerminateReached, context.Canceled, nil, tt.stopErr)
+			if autoTerminated, _ := AutoTerminateState(err); autoTerminated {
+				t.Fatalf("multiHostRunResult() = %v, read as an auto-terminate", err)
+			}
+			if !errors.Is(err, context.Canceled) {
+				t.Fatalf("multiHostRunResult() = %v, want errors.Is(..., context.Canceled)", err)
+			}
+			if tt.stopErr != nil && !errors.Is(err, tt.stopErr) {
+				t.Fatalf("multiHostRunResult() = %v, want the stop error too", err)
+			}
+		})
+	}
+}
+
+func TestMultiHostRunResultAutoTerminateWithoutSignalKeepsCleanupComplete(t *testing.T) {
+	err := multiHostRunResult(errAutoTerminateReached, nil, nil, nil)
+	if autoTerminated, cleanupComplete := AutoTerminateState(err); !autoTerminated || !cleanupComplete {
+		t.Fatalf("multiHostRunResult() = %v, want an auto-terminate with cleanup complete", err)
+	}
+}

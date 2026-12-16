@@ -58,8 +58,8 @@ const (
 	steadyStatusIncomplete = "incomplete"
 )
 
-// A valid window covers enough turnovers and says nothing about whether the rate held (ADR 0007
-// D6), so the CLI warns past these cutoffs. They are uncalibrated: 594 recorded valid windows, nearly
+// A valid window covers enough turnovers and says nothing about whether the rate held, so the CLI
+// warns past these cutoffs. They are uncalibrated: 594 recorded valid windows, nearly
 // all healthy lab runs, reached no worse than a Trend of -11% or a CV of 0.25, apart from one outage.
 const (
 	steadyWarnTrendPercent = -50.0

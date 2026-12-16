@@ -359,9 +359,7 @@ class S3SigV2CanonicalResourceTest {
 	/**
 	 * A cross-check, not the primary proof (the canonical-string tests above are). The vector is the
 	 * ListObjects example of the AWS SigV2 REST authentication documentation ("Signing and
-	 * authenticating REST requests", with AWS's published example key), as quoted in the SPT ticket
-	 * {@code .scratch/s3-v2-list-signature} 01; it was recomputed there but not checked against the
-	 * AWS page. The expected signature here is computed with {@link Mac} over a hand-built string to
+	 * authenticating REST requests", with AWS's published example key). The expected signature here is computed with {@link Mac} over a hand-built string to
 	 * sign and compared with the published value, and the driver must produce the same bytes.
 	 */
 	@Test

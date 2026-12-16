@@ -142,7 +142,7 @@ func runUnseenRead(t *testing.T, run unseenReadRun) unseenReadResult {
 	fetcher := &fakeFetcher{onFetch: func(root string, stepIDs []string) error {
 		return writeUnseenReadStepFiles(root, stepIDs, run)
 	}}
-	newResultsFetcherFunc = func(_, output string) autoResultsFetcher {
+	newResultsFetcherFunc = func(_, output string, _ []string) autoResultsFetcher {
 		fetcher.output = output
 		return fetcher
 	}

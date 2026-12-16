@@ -44,9 +44,11 @@ import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.util.Base64;
 import java.util.List;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.stream.IntStream;
 import org.apache.logging.log4j.Level;
 import org.apache.logging.log4j.LogManager;
@@ -57,6 +59,7 @@ import org.junit.jupiter.api.Test;
 
 final class S3DeleteRequestAdapterTest {
 	private static final String CAPTURE_DRAIN_SENTINEL = "standalone-delete-log-capture-drained";
+	private static final AtomicLong FENCE_SEQ = new AtomicLong();
 
 	@Test
 	void oneCurrentTargetBuildsOrdinarySignedObjectDelete() throws Exception {
@@ -328,6 +331,9 @@ final class S3DeleteRequestAdapterTest {
 		logger.addAppender(appender);
 		logger.setLevel(Level.DEBUG);
 		try (final var driver = new DeleteDriver(config(false))) {
+			// events queued before the capture was attached stay out of it
+			appender.drain(logger, 10_000, true);
+			appender.clear();
 			for (int attempt = 0; attempt < 2; attempt++) {
 				final var oversized = operation(target("one", null), target("two", null));
 				reconcile(driver, oversized, oversizedXml.toString());
@@ -341,11 +347,17 @@ final class S3DeleteRequestAdapterTest {
 				assertEquals(DeleteFailureClassification.PROTOCOL,
 								truncated.deleteResult().failureClassification());
 			}
+			// the loggers deliver through their own thread: wait until every line logged above has arrived
+			appender.drain(logger, 10_000, true);
 		} finally {
-			logger.setLevel(originalLevel);
-			logger.removeAppender(appender);
-			appender.stop();
-			S3ResponseHandler.resetDeleteResponseDiagnosticsForTest();
+			try {
+				appender.drain(logger, 2_000, false);
+			} finally {
+				logger.setLevel(originalLevel);
+				logger.removeAppender(appender);
+				appender.stop();
+				S3ResponseHandler.resetDeleteResponseDiagnosticsForTest();
+			}
 		}
 
 		final List<String> diagnostics = appender.messages.stream()
@@ -622,6 +634,7 @@ final class S3DeleteRequestAdapterTest {
 		private final List<Level> levels = new CopyOnWriteArrayList<>();
 		private final CountDownLatch requestFailures = new CountDownLatch(3);
 		private final CountDownLatch drain = new CountDownLatch(1);
+		private final ConcurrentHashMap<String, CountDownLatch> fences = new ConcurrentHashMap<>();
 
 		private CapturingAppender() {
 			super("delete-response-diagnostic-capture", null, null, true, Property.EMPTY_ARRAY);
@@ -630,6 +643,11 @@ final class S3DeleteRequestAdapterTest {
 		@Override
 		public void append(final LogEvent event) {
 			final String message = event.getMessage().getFormattedMessage();
+			final CountDownLatch fence = fences.remove(message);
+			if (fence != null) {
+				fence.countDown();
+				return;
+			}
 			messages.add(message);
 			levels.add(event.getLevel());
 			if (message.startsWith("Send HTTP request failure")) {
@@ -648,6 +666,38 @@ final class S3DeleteRequestAdapterTest {
 		private boolean awaitDrain(final long timeout, final TimeUnit timeUnit)
 						throws InterruptedException {
 			return drain.await(timeout, timeUnit);
+		}
+
+		private void clear() {
+			messages.clear();
+			levels.clear();
+		}
+
+		/**
+		 * Logs a unique WARN line on {@code target} and waits until it reaches this appender, so that every
+		 * line the test thread logged there before it has arrived too: the loggers deliver in order.
+		 */
+		private void drain(
+						final org.apache.logging.log4j.core.Logger target,
+						final long timeoutMillis,
+						final boolean failOnTimeout) {
+			final String token = "delete-response-capture-fence-" + FENCE_SEQ.incrementAndGet();
+			final var latch = new CountDownLatch(1);
+			fences.put(token, latch);
+			target.warn(token);
+			try {
+				final boolean arrived = latch.await(timeoutMillis, TimeUnit.MILLISECONDS);
+				if (!arrived && failOnTimeout) {
+					throw new AssertionError("Async log fence was not delivered within " + timeoutMillis + " ms");
+				}
+			} catch (final InterruptedException e) {
+				Thread.currentThread().interrupt();
+				if (failOnTimeout) {
+					throw new AssertionError("Interrupted while draining async logger", e);
+				}
+			} finally {
+				fences.remove(token);
+			}
 		}
 	}
 }

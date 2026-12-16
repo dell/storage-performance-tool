@@ -47,7 +47,7 @@ func SanitizeArgs(args []string) []string {
 		}
 		if isSensitiveShortFlag(arg) {
 			out[i] = arg
-			if strings.Contains(arg, "=") {
+			if len(arg) > 2 {
 				out[i] = sensitiveShortPrefix(arg)
 			} else if i+1 < len(args) {
 				out[i+1] = redactedValue
@@ -101,25 +101,17 @@ func isSensitiveLongFlag(flag string) bool {
 	}
 }
 
+// isSensitiveShortFlag reports whether arg is -s or -a, with its value in the next argument,
+// attached (-sVALUE) or after an equals sign (-s=VALUE). Every run and replay shorthand takes a
+// value, so the characters after -s or -a are that value.
 func isSensitiveShortFlag(arg string) bool {
-	if !strings.HasPrefix(arg, "-") || strings.HasPrefix(arg, "--") {
-		return false
-	}
-	base := arg
-	if strings.Contains(arg, "=") {
-		base = arg[:strings.Index(arg, "=")]
-	}
-	switch base {
-	case "-s", "-a":
-		return true
-	default:
-		return false
-	}
+	return strings.HasPrefix(arg, "-s") || strings.HasPrefix(arg, "-a")
 }
 
+// sensitiveShortPrefix masks the value carried in a -s or -a argument: -s=*** or -s***.
 func sensitiveShortPrefix(arg string) string {
-	if idx := strings.Index(arg, "="); idx != -1 {
-		return arg[:idx+1] + redactedValue
+	if arg[2] == '=' {
+		return arg[:3] + redactedValue
 	}
-	return arg
+	return arg[:2] + redactedValue
 }

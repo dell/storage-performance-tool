@@ -53,17 +53,20 @@ class S3RangeStorageDriver extends S3StorageDriver<DataItem, RangeReadOperation<
 	private static Config validate(Config storage, RangeReadPolicy policy) {
 		Objects.requireNonNull(policy);
 		if (!"none".equals(storage.stringVal("integrity-mode")))
-			throw new IllegalConfigurationException("Range READ does not support integrity verification");
+			throw IllegalConfigurationException.publicFailure("Range READ does not support integrity verification");
 		if (storage.boolVal("object-tagging-enabled"))
-			throw new IllegalConfigurationException("Range READ does not support object tagging operations");
+			throw IllegalConfigurationException.publicFailure("Range READ does not support object tagging operations");
 		if (storage.boolVal("net-http-read-metadata-only"))
-			throw new IllegalConfigurationException("Range READ requires an object body, not metadata-only READ");
+			throw IllegalConfigurationException.publicFailure("Range READ requires an object body, not metadata-only READ");
 		if (storage.intVal("net-timeoutMilliSec") <= 0)
-			throw new IllegalConfigurationException("Range READ requires a positive storage.net.timeoutMilliSec");
+			throw IllegalConfigurationException.publicFailure("Range READ requires a positive storage.net.timeoutMilliSec");
 		try {
 			Math.addExact(storage.intVal("driver-limit-queue-input"), Math.max(1, storage.intVal("driver-limit-concurrency")));
 		} catch (ArithmeticException invalid) {
-			throw new IllegalConfigurationException("Range READ outstanding capacity exceeds signed-32-bit bounds", invalid);
+			throw IllegalConfigurationException.publicFailure(
+							"Range READ outstanding capacity exceeds signed-32-bit bounds",
+							"Range READ outstanding capacity exceeds signed-32-bit bounds",
+							invalid);
 		}
 		return storage;
 	}

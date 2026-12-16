@@ -15,26 +15,25 @@ import (
 	"github.com/dell/storage-performance-tool/cli/internal/results"
 )
 
-// Lifecycle rows measured in the triage of mixed-seed-step-fail-limit-silent 01 (mcli-poc
-// comparison/results/triage-20261121/mixed-seed-step-fail-limit-silent).
+// Lifecycle rows measured in real runs.
 const (
-	// Every second PUT failing, load.op.limit.fail.count=20 (out/cli-seedcut-get50-stat50-fc20).
+	// Every second PUT failing, load.op.limit.fail.count=20.
 	seedCutRow = "1,1795700418814,mt-001-seed,1470ae42-ad74-4e74-a980-4f49e1df5b59,1,true,2500,27,28,2445,0,55,0,0,0"
-	// Every tenth PUT failing, default limit (out/cli-seed10pct-get50-stat50).
+	// Every tenth PUT failing, default limit.
 	seedTenthRow = "1,1795700418814,mt-001-seed,w0,1,true,2500,2250,250,0,0,2500,0,0,0"
-	// Every seed PUT failing, fail count 20 (second-opinion-probe/t2-mixed-allfail-real.txt).
+	// Every seed PUT failing, fail count 20.
 	seedAllFailedRow = "1,1795700418814,mt-001-seed,w0,1,true,2500,0,28,2472,0,28,0,0,0"
-	// 75% PUT failures, load.op.limit.fail.rate=true (second-opinion-probe/t2-mixed-failrate.txt).
+	// 75% PUT failures, load.op.limit.fail.rate=true.
 	seedRateRow = "1,1795700418814,mt-001-seed,w0,1,true,2500,88,263,2149,0,351,0,0,0"
-	// --seed-objects 10000, above load.batch.size (second-opinion-probe/t2-mixed-seed10000-fc20.txt).
+	// --seed-objects 10000, above load.batch.size.
 	seedTenThousandRow = "1,1795700418814,mt-001-seed,w0,1,true,10000,31,30,9939,0,61,0,0,0"
-	// Two engines, count 500, fail count 20 (second-opinion-probe/t2-dist-seed-fc20.txt).
+	// Two engines, count 500, fail count 20.
 	seedDistRow0 = "1,1795271620154,t2-dist-seed,b12e65b9-67ab-479d-82a7-5ffc9961d29d,1,true,250,40,124,86,0,164,0,0,0"
 	seedDistRow1 = "1,1795271620154,t2-dist-seed,26defe94-eb2e-43cc-8674-c5ad659ebb5d,1,true,250,6,14,230,0,20,0,0,0"
 	// A healthy seed.
 	seedFullRow = "1,1795700418814,mt-001-seed,w0,1,true,2500,2500,0,0,0,2500,0,0,0"
 	// spt run write --duration 2s with summary persistence off: selected is the generator's
-	// prefetch (second-opinion-probe/t2-write-duration-persist-false.txt).
+	// prefetch.
 	timeLimitedCreateRow = "1,1795700418814,spt-001-write,w0,1,true,786432,398,0,786034,0,398,0,0,0"
 
 	seedStepID = "spt-001-20261126.120000.000-seed"
@@ -344,10 +343,9 @@ func TestAggregateSeedShortfallWarning(t *testing.T) {
 			t.Fatalf("seed warnings = %q, want %q", lines, last)
 		}
 	})
-	// A multipart seed from a fetched result (mcli-poc comparison/results/batch7-20261114/
-	// multipart-cleanup-abort-wait/results/cand-d0/mt-20261115.090439.504): 16 objects of 8 MiB in
-	// 1 MiB parts, every completion failed with 400, items.csv empty. Its lifecycle row counts the
-	// requests of each upload (160 selected, 144 accepted), not objects, so there is no warning.
+	// A multipart seed from a fetched result: 16 objects of 8 MiB in 1 MiB parts, every completion
+	// failed with 400, items.csv empty. Its lifecycle row counts the requests of each upload (160
+	// selected, 144 accepted), not objects, so there is no warning.
 	t.Run("multipart seed from a fetched result", func(t *testing.T) {
 		t.Parallel()
 		multipartConfig, err := os.ReadFile(filepath.Join("testdata", "multipart_seed_step.config.yaml"))

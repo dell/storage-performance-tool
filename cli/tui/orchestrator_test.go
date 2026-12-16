@@ -24,15 +24,12 @@ import (
 	"github.com/dell/storage-performance-tool/cli/internal/scenario"
 )
 
-func TestNewTestOrchestratorConfiguresNodeLogResultsRoot(t *testing.T) {
+func TestNewTestOrchestratorConfiguresDiagnosticsResultsRoot(t *testing.T) {
 	resultsRoot := t.TempDir()
 	dm := &DockerManager{}
 	_ = NewTestOrchestrator(dm, constants.SptAPIPort, resultsRoot)
-	if dm.nodeLogResultsRoot != resultsRoot {
-		t.Fatalf("nodeLogResultsRoot = %q, want %q", dm.nodeLogResultsRoot, resultsRoot)
-	}
-	if dm.preserveNodeLogDir {
-		t.Fatal("preserveNodeLogDir should remain false until capture is prepared")
+	if dm.diagnosticsRoot != resultsRoot {
+		t.Fatalf("diagnosticsRoot = %q, want %q", dm.diagnosticsRoot, resultsRoot)
 	}
 }
 

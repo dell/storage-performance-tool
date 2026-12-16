@@ -3,6 +3,7 @@ package com.dell.spt.base.storage.driver;
 import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.Mockito.CALLS_REAL_METHODS;
@@ -169,4 +170,16 @@ class CompositeOperationSupportTest {
 	/** An external driver that inherits that unrelated default. */
 	abstract static class UnrelatedDefaultDriver<I extends Item, O extends Operation<I>>
 					implements StorageDriver<I, O>, UnrelatedCapability {}
+
+	@Test
+	void aRefusalWithoutAPublicFieldStillShowsItsMessage() throws Exception {
+		final var message = "composite operations need a driver with composite support";
+		final var refusal = new CompositeOperationSupport.Refusal(message);
+		final var publicMessageField = IllegalConfigurationException.class.getDeclaredField("publicMessage");
+		publicMessageField.setAccessible(true);
+		publicMessageField.set(refusal, null);
+		final var wrapper = new IllegalStateException("wrapper", refusal);
+		assertSame(refusal, IllegalConfigurationException.findPublic(wrapper));
+		assertEquals(message, IllegalConfigurationException.findPublic(wrapper).publicMessage());
+	}
 }

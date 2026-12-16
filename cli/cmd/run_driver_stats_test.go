@@ -669,7 +669,7 @@ func installAutoResultsFakes(t *testing.T, runtimeStepIDs []string) {
 	discoverFleetStepIDsFunc = func(context.Context, string, int64) ([]string, error) {
 		return append([]string(nil), runtimeStepIDs...), nil
 	}
-	newResultsFetcherFunc = func(_, output string) autoResultsFetcher {
+	newResultsFetcherFunc = func(_, output string, _ []string) autoResultsFetcher {
 		return &fakeFetcher{output: output, manifest: &results.Manifest{}}
 	}
 	generateRunSummaryFunc = func(context.Context, string, io.Writer, summary.RunEnd) (*summary.RunSummary, error) { return nil, nil }

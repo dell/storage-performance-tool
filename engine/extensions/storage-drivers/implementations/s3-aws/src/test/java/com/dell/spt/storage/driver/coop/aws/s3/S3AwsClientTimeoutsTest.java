@@ -113,6 +113,8 @@ final class S3AwsClientTimeoutsTest {
 
 		assertTrue(failure.getMessage().contains("storage.crt." + flag.substring("storage-crt-".length())),
 						failure.getMessage());
+		// The message names the key, its range and the number given, so the run's error shows it
+		assertEquals(failure.getMessage(), failure.publicMessage());
 	}
 
 	@ParameterizedTest(name = "{0} ms is {1} s for the native monitor")

@@ -611,6 +611,16 @@ final class S3NicSetWorkloadTest {
 
 	@Test
 	void aMixedStepsGetsPutsDeletesAndHeadsStayWithinTheShares() throws Exception {
+		mixedStepsStayWithinTheShares(0);
+	}
+
+	@Test
+	void aMixedStepWithLingeringRepliesStaysWithinTheShares() throws Exception {
+		mixedStepsStayWithinTheShares(20);
+	}
+
+	private void mixedStepsStayWithinTheShares(final long lingerAfterReplyMillis) throws Exception {
+		stub.lingerAfterReplyMillis = lingerAfterReplyMillis;
 		final var endpoints = stub.listeners(2);
 		final var run = started(endpoints, nics(2), 4, false);
 		execute(run, ops(OpType.CREATE, "mixed-", 8)).forEach(result -> assertEquals(SUCC, result.status()));
@@ -752,9 +762,8 @@ final class S3NicSetWorkloadTest {
 	 * and permits, on different NICs and with different limits.
 	 *
 	 * <p>The reading context's operations are not asserted: its generator can take the handoff empty,
-	 * before the first write ends, and then ends with no reads on either route
-	 * ({@code .scratch/pipeline-handoff-race}). The weighted canary below has two contexts carry
-	 * traffic at once.
+	 * before the first write ends, and then ends with no reads on either route. The weighted canary
+	 * below has two contexts carry traffic at once.
 	 */
 	@Test
 	void aPipelineStepsContextsGetTheirOwnDriversPathPoolsAndPermits() throws Exception {

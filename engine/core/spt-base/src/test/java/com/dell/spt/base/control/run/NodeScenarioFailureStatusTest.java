@@ -135,7 +135,36 @@ class NodeScenarioFailureStatusTest {
 	void aBadNumberIsAConfigurationFailureThatDoesNotQuoteTheValue() {
 		final var status = runOnNode("Load.config({load: {op: {limit: {count: \"" + MARKER + "\"}}}}).run();");
 		assertFailed(status, Category.CONFIGURATION);
-		assertEquals("scenario failed: NumberFormatException; see the node's log", status.failureMessage());
+		assertEquals("load-op-limit-count: expected long", status.failureMessage());
+		assertNoMarker(status);
+	}
+
+	@ParameterizedTest
+	@ValueSource(strings = {"\"MARKER\"", "1.5", "99999999999", "true"
+	})
+	void aValueOfTheWrongTypeIsNamedByTheTypeTheSettingTakes(final String value) {
+		// The scenario's values reach the configuration as text, so the message does not name the value's kind
+		final var status = runOnNode(
+						"Load.config({storage: {driver: {threads: " + value.replace("MARKER", MARKER) + "}}}).run();");
+		assertFailed(status, Category.CONFIGURATION);
+		assertEquals("storage-driver-threads: expected int", status.failureMessage());
+		assertNoMarker(status);
+	}
+
+	@Test
+	void aBadNumberInAnAppendIsNamedTheSameWay() {
+		final var status = runOnNode("Load.append({load: {op: {limit: {rate: \"" + MARKER + "\"}}}}).run();");
+		assertFailed(status, Category.CONFIGURATION);
+		assertEquals("load-op-limit-rate: expected number", status.failureMessage());
+		assertNoMarker(status);
+	}
+
+	@Test
+	void anUnknownKeyWithABadNumberIsNeverPublished() {
+		final var status = runOnNode(
+						"var o = {}; o[\"" + MARKER + "\"] = \"abc\"; Load.config({load: {op: {limit: o}}}).run();");
+		assertFailed(status, Category.CONFIGURATION);
+		assertEquals("invalid configuration option under \"load-op-limit\"", status.failureMessage());
 		assertNoMarker(status);
 	}
 

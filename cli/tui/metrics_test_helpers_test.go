@@ -8,6 +8,8 @@ import (
 
 const testSampleTimestamp = "2025-09-23T16:18:56.000000000Z"
 
+func int64Ptr(v int64) *int64 { return &v }
+
 func newTestStep() JSONMetricsStep {
 	return JSONMetricsStep{
 		MetricsSchema:      2,
@@ -33,7 +35,7 @@ func newTestStep() JSONMetricsStep {
 			FailedRateLast:  0.2,
 		},
 		Bandwidth: JSONMetricsBandwidth{
-			BytesTotal:    1_048_576_000,
+			BytesTotal:    int64Ptr(1_048_576_000),
 			BytesRateLast: 52_428_800.0,
 		},
 		Timing: JSONMetricsTiming{

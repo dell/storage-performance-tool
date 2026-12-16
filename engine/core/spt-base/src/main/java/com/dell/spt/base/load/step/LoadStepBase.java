@@ -991,10 +991,21 @@ public abstract class LoadStepBase extends DaemonBase implements LoadStep, Runna
 						null);
 	}
 
-	/** A step that didn't start ends the run, unless a stop interrupted it, which is that stop. */
+	/**
+	 * A step that didn't start ends the run, unless a stop interrupted it, which is that stop. A
+	 * configuration refusal's public message is shown; any other cause is left to the log.
+	 */
 	private RunTerminalException startFailure(final Throwable cause) {
 		if (Thread.currentThread().isInterrupted()) {
 			throwUnchecked(new InterruptedException(loadStepId() + ": stopped while starting"));
+		}
+		final var refusal = IllegalConfigurationException.findPublic(cause);
+		if (refusal != null) {
+			return new RunTerminalException(
+							IntegrityTerminalException.Category.CONFIGURATION,
+							loadStepId(),
+							"step failed to start: " + refusal.publicMessage(),
+							cause);
 		}
 		return new RunTerminalException(
 						IntegrityTerminalException.Category.EXECUTION,

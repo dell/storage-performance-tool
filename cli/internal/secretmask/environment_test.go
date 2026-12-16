@@ -68,3 +68,25 @@ func TestEnvironmentValuesWithoutSettingsLeavesText(t *testing.T) {
 		t.Fatalf("EnvironmentValues() = %q, want the text unchanged", got)
 	}
 }
+
+func TestKnownValuesMasksWholeTokensOnly(t *testing.T) {
+	values := []string{"AKIDLOCAL", "s3cr/t+key", "abc", " ", "", "AKIDLOCAL"}
+	in := "key=AKIDLOCAL <AWSAccessKeyId>AKIDLOCAL</AWSAccessKeyId> AKIDLOCAL2 xAKIDLOCAL " +
+		"sig s3cr/t+key; abc stays abcdef"
+	want := "key=*** <AWSAccessKeyId>***</AWSAccessKeyId> AKIDLOCAL2 xAKIDLOCAL " +
+		"sig ***; abc stays abcdef"
+	if got := KnownValues(in, values); got != want {
+		t.Fatalf("KnownValues()\nwant: %s\ngot:  %s", want, got)
+	}
+	if got := KnownValues(in, nil); got != in {
+		t.Fatalf("KnownValues() without values changed the text: %s", got)
+	}
+}
+
+func TestKnownValuesPreservesCRLFAndInvalidUTF8OutsideMatches(t *testing.T) {
+	in := "line one\r\nTOPSECRET\r\n\xff\xfe end\r\n"
+	want := "line one\r\n***\r\n\xff\xfe end\r\n"
+	if got := KnownValues(in, []string{"TOPSECRET"}); got != want {
+		t.Fatalf("KnownValues() = %q, want %q", got, want)
+	}
+}

@@ -12,7 +12,7 @@ ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")"/.. && pwd)"
 PRIMARY_HOST=${PRIMARY_HOST:-}
 WORKER_HOSTS=${WORKER_HOSTS:-}
 if [ -z "${WORKER_HOSTS}" ]; then
-  HOSTS=${HOSTS:-"root@spt-test-1.cec.delllabs.net,root@spt-test-2.cec.delllabs.net,root@spt-test-3.cec.delllabs.net,root@spt-test-4.cec.delllabs.net"}
+  HOSTS=${HOSTS:-"root@spt-node-1.example,root@spt-node-2.example,root@spt-node-3.example,root@spt-node-4.example"}
   WORKER_HOSTS="$HOSTS"
 fi
 SPT_IMAGE=${SPT_IMAGE:-"ghcr.io/dell/storage-performance-tool"}

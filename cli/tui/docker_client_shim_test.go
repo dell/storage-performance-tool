@@ -1,6 +1,7 @@
 package tui
 
 import (
+	"archive/tar"
 	"bytes"
 	"context"
 	"errors"
@@ -38,6 +39,15 @@ type fakeDockerClient struct {
 	createContainerConfig *container.Config
 	containerState        *container.State
 	containerInspectErr   error
+	copyFromBody          []byte
+	copyFromPath          string
+	copyFromErr           error
+	started               bool
+	copyToCalls           int
+	copyToPath            string
+	copyToBody            []byte
+	copyToAfterStart      bool
+	copyToErr             error
 }
 
 func (f *fakeDockerClient) ImageInspect(ctx context.Context, imageID string, _ ...client.ImageInspectOption) (image.InspectResponse, error) {
@@ -56,6 +66,27 @@ func (f *fakeDockerClient) ContainerLogs(ctx context.Context, container string, 
 	_, _ = stdcopy.NewStdWriter(&logs, stdcopy.Stdout).Write([]byte("log1\nlog2\n"))
 	return io.NopCloser(bytes.NewReader(logs.Bytes())), nil
 }
+func (f *fakeDockerClient) CopyFromContainer(ctx context.Context, containerID, srcPath string) (io.ReadCloser, container.PathStat, error) {
+	f.copyFromPath = srcPath
+	if f.copyFromErr != nil {
+		return nil, container.PathStat{}, f.copyFromErr
+	}
+	if f.copyFromBody == nil {
+		return nil, container.PathStat{}, errors.New("not found")
+	}
+	return io.NopCloser(bytes.NewReader(f.copyFromBody)), container.PathStat{}, nil
+}
+func (f *fakeDockerClient) CopyToContainer(ctx context.Context, containerID, dstPath string, content io.Reader, options container.CopyToContainerOptions) error {
+	f.copyToCalls++
+	f.copyToPath = dstPath
+	f.copyToAfterStart = f.copyToAfterStart || f.started
+	body, err := io.ReadAll(content)
+	if err != nil {
+		return err
+	}
+	f.copyToBody = body
+	return f.copyToErr
+}
 func (f *fakeDockerClient) ContainerInspect(ctx context.Context, containerID string) (container.InspectResponse, error) {
 	if f.containerInspectErr != nil {
 		return container.InspectResponse{}, f.containerInspectErr
@@ -72,6 +103,7 @@ func (f *fakeDockerClient) ContainerCreate(ctx context.Context, config *containe
 	return container.CreateResponse{ID: "abc"}, nil
 }
 func (f *fakeDockerClient) ContainerStart(ctx context.Context, containerID string, options container.StartOptions) error {
+	f.started = true
 	return nil
 }
 func (f *fakeDockerClient) ContainerStop(ctx context.Context, containerID string, options container.StopOptions) error {
@@ -541,27 +573,40 @@ func TestContainerDiagnosticTailIncludesDockerAndEngineErrors(t *testing.T) {
 	_, _ = stdcopy.NewStdWriter(&dockerLogs, stdcopy.Stdout).Write([]byte("console-start --access-key LOCALACCESS\n"))
 	_, _ = stdcopy.NewStdWriter(&dockerLogs, stdcopy.Stderr).Write([]byte("console-fatal\n"))
 
-	logDir := t.TempDir()
-	errorDir := filepath.Join(logDir, "log", "none-20260605.215723.824")
-	if err := os.MkdirAll(errorDir, 0o700); err != nil {
-		t.Fatalf("mkdir error log dir: %v", err)
+	var logArchive bytes.Buffer
+	tw := tar.NewWriter(&logArchive)
+	addTarFile := func(name, body string) {
+		t.Helper()
+		hdr := &tar.Header{Name: name, Mode: 0o600, Size: int64(len(body)), Typeflag: tar.TypeReg}
+		if err := tw.WriteHeader(hdr); err != nil {
+			t.Fatalf("write tar header %s: %v", name, err)
+		}
+		if _, err := tw.Write([]byte(body)); err != nil {
+			t.Fatalf("write tar body %s: %v", name, err)
+		}
 	}
-	if err := os.WriteFile(filepath.Join(errorDir, "errors.log"), []byte("Run node failure\nstorage.auth.secret=LOCALSECRET\njava.io.IOException: Permission denied\n"), 0o600); err != nil {
-		t.Fatalf("write errors.log: %v", err)
+	addTarFile("log/none-20260605.215723.824/errors.log", "Run node failure\nstorage.auth.secret=LOCALSECRET\njava.io.IOException: Permission denied\n")
+	addTarFile("log/none-20260605.215723.824/messages.log", "ignored non-error log\n")
+	addTarFile("log/../escape/errors.log", "ignored traversal\n")
+	if err := tw.Close(); err != nil {
+		t.Fatalf("close tar: %v", err)
 	}
 
-	f := &fakeDockerClient{logBody: dockerLogs.Bytes()}
-	dm := &DockerManager{client: f, ctx: context.Background(), nodeLogDir: logDir}
+	f := &fakeDockerClient{logBody: dockerLogs.Bytes(), copyFromBody: logArchive.Bytes()}
+	dm := &DockerManager{client: f, ctx: context.Background()}
 	got, err := dm.ContainerDiagnosticTail("cid", 7)
 	if err != nil {
 		t.Fatalf("ContainerDiagnosticTail() error = %v", err)
+	}
+	if f.copyFromPath != constants.ManagedContainerLogRoot+"/log" {
+		t.Fatalf("copyFromPath = %q, want %q", f.copyFromPath, constants.ManagedContainerLogRoot+"/log")
 	}
 	for _, want := range []string{"Docker logs:", "console-start", "console-fatal", "Engine errors.log:", "Permission denied"} {
 		if !strings.Contains(got, want) {
 			t.Fatalf("diagnostics missing %q:\n%s", want, got)
 		}
 	}
-	for _, leaked := range []string{"LOCALACCESS", "LOCALSECRET"} {
+	for _, leaked := range []string{"LOCALACCESS", "LOCALSECRET", "ignored non-error log", "ignored traversal"} {
 		if strings.Contains(got, leaked) {
 			t.Fatalf("diagnostics leaked %q:\n%s", leaked, got)
 		}
@@ -571,113 +616,6 @@ func TestContainerDiagnosticTailIncludesDockerAndEngineErrors(t *testing.T) {
 	}
 	if f.logOptions.Tail != "7" {
 		t.Fatalf("docker log tail = %q, want 7", f.logOptions.Tail)
-	}
-}
-
-func TestDockerManager_PrepareNodeLogCaptureUsesConfiguredResultsRoot(t *testing.T) {
-	resultsRoot := t.TempDir()
-	dm := &DockerManager{}
-	dm.setNodeLogResultsRoot(resultsRoot)
-
-	binds, env := dm.prepareNodeLogCapture()
-	wantDir := filepath.Join(resultsRoot, dockerNodeLogResultsDirName)
-	if dm.nodeLogDir != wantDir {
-		t.Fatalf("nodeLogDir = %q, want %q", dm.nodeLogDir, wantDir)
-	}
-	if !dm.preserveNodeLogDir {
-		t.Fatal("preserveNodeLogDir = false, want true")
-	}
-	if len(binds) != 1 || binds[0] != wantDir+":"+dockerNodeLogMount {
-		t.Fatalf("binds = %v, want %q", binds, wantDir+":"+dockerNodeLogMount)
-	}
-	if len(env) != 1 || env[0] != constants.EnvSptLogDir+"="+dockerNodeLogMount {
-		t.Fatalf("env = %v", env)
-	}
-	info, err := os.Stat(wantDir)
-	if err != nil {
-		t.Fatalf("stat node log dir: %v", err)
-	}
-	if info.Mode().Perm()&0o003 != 0o003 {
-		t.Fatalf("node log dir perms = %o, want other write+execute set", info.Mode().Perm())
-	}
-}
-
-func TestDockerManager_PrepareNodeLogCaptureResolvesRelativeResultsRoot(t *testing.T) {
-	t.Chdir(t.TempDir())
-	cwd, err := os.Getwd()
-	if err != nil {
-		t.Fatalf("Getwd() error = %v", err)
-	}
-
-	dm := &DockerManager{}
-	relativeRoot := filepath.Join("results", "run-123")
-	dm.setNodeLogResultsRoot(relativeRoot)
-
-	binds, _ := dm.prepareNodeLogCapture()
-	wantDir := filepath.Join(cwd, relativeRoot, dockerNodeLogResultsDirName)
-	if dm.nodeLogDir != wantDir {
-		t.Fatalf("nodeLogDir = %q, want %q", dm.nodeLogDir, wantDir)
-	}
-	if len(binds) != 1 || binds[0] != wantDir+":"+dockerNodeLogMount {
-		t.Fatalf("binds = %v, want %q", binds, wantDir+":"+dockerNodeLogMount)
-	}
-}
-
-func TestDockerManager_CleanupRemovesTemporaryNodeLogDir(t *testing.T) {
-	dm := &DockerManager{}
-	dm.prepareNodeLogCapture()
-	logDir := dm.nodeLogDir
-	if logDir == "" {
-		t.Fatal("nodeLogDir not set")
-	}
-	if err := dm.Cleanup(); err != nil {
-		t.Fatalf("Cleanup() error = %v", err)
-	}
-	if _, err := os.Stat(logDir); !os.IsNotExist(err) {
-		t.Fatalf("temp node log dir still exists, stat err = %v", err)
-	}
-}
-
-func TestDockerManager_CleanupPreservesConfiguredNodeLogDir(t *testing.T) {
-	resultsRoot := t.TempDir()
-	dm := &DockerManager{}
-	dm.setNodeLogResultsRoot(resultsRoot)
-	dm.prepareNodeLogCapture()
-	logDir := dm.nodeLogDir
-	marker := filepath.Join(logDir, "marker.txt")
-	if err := os.WriteFile(marker, []byte("ok"), 0o600); err != nil {
-		t.Fatalf("write marker: %v", err)
-	}
-	if err := dm.Cleanup(); err != nil {
-		t.Fatalf("Cleanup() error = %v", err)
-	}
-	if _, err := os.Stat(marker); err != nil {
-		t.Fatalf("marker missing after cleanup: %v", err)
-	}
-}
-
-func TestStartContainerInNodeModeUsesConfiguredNodeLogDir(t *testing.T) {
-	resultsRoot := t.TempDir()
-	f := &fakeDockerClient{}
-	dm := &DockerManager{client: f, ctx: context.Background()}
-	dm.setNodeLogResultsRoot(resultsRoot)
-
-	if _, err := dm.StartContainerInNodeMode("test-image", "10080", constants.BridgeNetworkMode, nil); err != nil {
-		t.Fatalf("StartContainerInNodeMode() error = %v", err)
-	}
-	wantDir := filepath.Join(resultsRoot, dockerNodeLogResultsDirName)
-	wantBind := wantDir + ":" + dockerNodeLogMount
-	if f.createHostConfig == nil {
-		t.Fatal("ContainerCreate host config was nil")
-	}
-	if !containsString(f.createHostConfig.Binds, wantBind) {
-		t.Fatalf("host binds = %v, want %q", f.createHostConfig.Binds, wantBind)
-	}
-	if f.createContainerConfig == nil {
-		t.Fatal("ContainerCreate container config was nil")
-	}
-	if !containsString(f.createContainerConfig.Env, constants.EnvSptLogDir+"="+dockerNodeLogMount) {
-		t.Fatalf("env = %v, want SPT_LOG_DIR", f.createContainerConfig.Env)
 	}
 }
 

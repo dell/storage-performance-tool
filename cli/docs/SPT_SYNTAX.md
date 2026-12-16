@@ -114,7 +114,7 @@ objects have been removed; those entries therefore no longer refer to readable o
 
 | Flag | Short | Default | Description |
 |------|-------|---------|-------------|
-| `--threads` | `-t` | `1` | Number of parallel client threads |
+| `--threads` | `-t` | `1` | Concurrent in-flight operations (connections) per engine; does not change Netty event-loop threads (override with `--engine-override storage.driver.threads=N`; see [Event Loops](EVENT_LOOPS.md#when-to-set-it)) |
 | `--object-size` | `-o` | `""` | Size of each generated object (e.g., `1MiB`, `256KiB`, `4GiB`; legacy `MB`, `KB`, and `GB` remain accepted as 1024-based aliases). Seeded DELETE resolves an omitted value explicitly to `1KiB`; ignored for `list` and manifest DELETE. `read --items-file` takes each object's size from the file: with this flag omitted, the summary shows the measured average, such as `64.00 KiB avg`, or `—` for a partial READ (`--range-size`) or a READ with no successes, and with it, the summary shows the given value |
 | `--part-size` | | `""` | Enable multipart upload with the given part size (e.g., `5MiB`, `64MiB`, `256MiB`; legacy `MB` remains accepted as a 1024-based alias). Applies to `write`, the CREATE phase of `write-verify`, and both phases of a seeded `read`, whose read phase splits each larger object into parallel range GETs ([notes](#multipart-upload-write)) |
 | `--mpu-concurrent-objects` | | `0` | Max concurrent multipart objects in flight (`0` = unlimited). Requires `--part-size` |
@@ -524,6 +524,8 @@ is not a snapshot of concurrent mutations. Unversioned-bucket results are target
 see [S3_INTEGRITY.md](S3_INTEGRITY.md).
 
 **`--save-items` / `--items-file` workflow:** By default, `read` workloads seed their own objects via an internal write phase. When you need independent control over the write and read phases (different concurrency, duration, or to reuse a data set across multiple reads), use `--save-items` on a `write` run to persist the object list, then pass the resulting `items.csv` to a `read` run via `--items-file`. See [Write-Then-Read Workflow](#write-then-read-workflow) below for examples.
+
+Read steps reuse successful items once the input runs out. To read each input row at most once, set `--engine-override load.op.recycle.mode=false`. This applies to seeded reads and `--items-file` reads. If the input runs out first, the read step can finish before the requested duration or count.
 
 **`--shuffle` / `--shuffle-batch-size` behavior:** These flags apply only to `read` workloads and only affect the `ReadLoad` phase. `--shuffle` enables engine-side item shuffling within each fetched batch. `--shuffle-batch-size` requires `--shuffle`, uses the bounded default when omitted, and is capped to avoid large buffer growth in seed/scatter/cleanup paths.
 

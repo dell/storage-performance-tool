@@ -58,6 +58,7 @@ import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Base64;
 import java.util.Collections;
 import java.util.HexFormat;
 import java.util.HashMap;
@@ -80,6 +81,7 @@ import java.util.function.Supplier;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import java.util.stream.Collectors;
+import java.util.zip.CRC32C;
 import org.apache.logging.log4j.Level;
 import org.apache.logging.log4j.core.LogEvent;
 import org.apache.logging.log4j.core.LoggerContext;
@@ -130,6 +132,8 @@ final class S3RdmaReplyLoopbackTest {
 	/** When set, the object response's body as bytes, in place of the reply's text body. */
 	private volatile byte[] objectBodyBytes;
 	private final List<Integer> serverReadSizes = new CopyOnWriteArrayList<>();
+	/** Each PUT payload the server read from client memory, with the CRC32C header of its request. */
+	private final List<ChecksummedRead> checksummedReads = new CopyOnWriteArrayList<>();
 	/** While set, a part reply that performed its transfer carries no ETag either. */
 	private volatile boolean partETagOmitted;
 
@@ -143,6 +147,15 @@ final class S3RdmaReplyLoopbackTest {
 					String bytesTransferred,
 					String body,
 					boolean performTransfer) {}
+
+	/** A PUT payload the emulated server read, and the {@code x-amz-checksum-crc32c} header its request carried. */
+	private record ChecksummedRead(String rawQuery, String crc32cHeader, byte[] payload) {
+
+		void assertHeaderDescribesThePayload() {
+			assertEquals(crc32c(payload), crc32cHeader,
+							"query=" + rawQuery + " size=" + payload.length + ": the header must be the CRC32C of the payload");
+		}
+	}
 
 	private record CapturedRequest(
 					String method,
@@ -1989,6 +2002,122 @@ final class S3RdmaReplyLoopbackTest {
 		return null;
 	}
 
+	// ---------- PUT checksum ----------
+
+	// The RDMA copy leaves the item at its end before the request, and so its checksum header, is
+	// built. Sizes are not multiples of the 64 KB data ring of newDriver: there the bytes after the
+	// payload are the payload's own, and a header computed over them would match by coincidence.
+
+	@Test
+	void putWithChecksumSendsTheChecksumOfTheBytesTheServerReads() throws Exception {
+		reply = TRANSFERRED;
+		try (final var driver = newDriver(false, S3RdmaReplyLoopbackTest::crc32cChecksum)) {
+			final var result = execute(driver, op(OpType.CREATE, PAYLOAD_SIZE));
+
+			assertEquals(Operation.Status.SUCC, result.status());
+			final ChecksummedRead read = onlyChecksummedRead();
+			assertArrayEquals(expectedPayload("obj-CREATE", PAYLOAD_SIZE), read.payload());
+			read.assertHeaderDescribesThePayload();
+		}
+	}
+
+	@Test
+	void putCopiedOnSeveralThreadsWithChecksumSendsTheChecksumOfTheBytesTheServerReads() throws Exception {
+		reply = TRANSFERRED;
+		final int copyThreads = 4;
+		final int size = copyThreads * RdmaPayloadCopier.PART_BYTES + 4097;
+		try (final var driver = newDriver(false, config -> {
+			crc32cChecksum(config);
+			config.val("storage-rdma-copyThreads", copyThreads);
+		})) {
+			final var result = execute(driver, op(OpType.CREATE, size));
+
+			assertEquals(Operation.Status.SUCC, result.status());
+			assertEquals(copyThreads - 1, copyThreadsAlive(), "the payload was copied in parts");
+			final ChecksummedRead read = onlyChecksummedRead();
+			assertArrayEquals(expectedPayload("obj-CREATE", size), read.payload());
+			read.assertHeaderDescribesThePayload();
+		}
+	}
+
+	@Test
+	void uploadPartsWithChecksumEachSendTheChecksumOfTheBytesTheServerReads() throws Exception {
+		reply = TRANSFERRED;
+		final int parts = 2;
+		try (final var driver = newDriver(false, S3RdmaReplyLoopbackTest::crc32cChecksum)) {
+			final var result = executeUntil(driver, multipartUpload(PAYLOAD_SIZE, parts),
+							done -> done instanceof CompositeDataOperation<?> composite && composite.allSubOperationsDone());
+
+			assertEquals(Operation.Status.SUCC, result.status(), "requests: " + requests);
+			assertEquals(parts, checksummedReads.size(), "requests: " + requests);
+			final byte[] whole = expectedPayload("obj", PAYLOAD_SIZE * parts);
+			for (final ChecksummedRead read : checksummedReads) {
+				assertTrue(read.rawQuery().contains("partNumber="), read.rawQuery());
+				final int part = Integer.parseInt(read.rawQuery().replaceAll(".*partNumber=(\\d+).*", "$1"));
+				assertArrayEquals(Arrays.copyOfRange(whole, (part - 1) * PAYLOAD_SIZE, part * PAYLOAD_SIZE), read.payload(),
+								"part " + part);
+				read.assertHeaderDescribesThePayload();
+			}
+		}
+	}
+
+	@Test
+	void refusedPutWithChecksumIsRepeatedWithItsOwnBytesAndTheirChecksum() throws Exception {
+		reply = TRANSFERRED;
+		try (final NodeStats node = new NodeStats(newDriver(true, S3RdmaReplyLoopbackTest::crc32cChecksum))) {
+			final Operation<DataItem> put = op(OpType.CREATE, PAYLOAD_SIZE);
+			holdTheOnlyPermit(node);
+			// Queued while no permit is free: the dispatcher waits for one before it submits.
+			assertTrue(node.driver.put(put));
+			// A submission that lost the race for the permit: its payload is copied, then refused.
+			assertFalse(node.driver.submit(put));
+			assertEquals(0, put.item().position(), "the refused attempt rewinds the item to where its copy started");
+			assertEquals(0, ((DataOperation<?>) put).countBytesDone(), "the refused attempt counts no bytes");
+			freeThePermit(node);
+
+			// The dispatcher submits it again, without preparing it again.
+			final Operation<DataItem> result = node.awaitResult();
+			// The published result may be a snapshot of the operation.
+			assertEquals(OpType.CREATE, result.type());
+			assertEquals(put.item().name(), result.item().name());
+			assertEquals(Operation.Status.SUCC, result.status());
+			final ChecksummedRead read = onlyChecksummedRead();
+			assertArrayEquals(expectedPayload("obj-CREATE", PAYLOAD_SIZE), read.payload(),
+							"the repeat sends the payload, not the bytes after it");
+			read.assertHeaderDescribesThePayload();
+		}
+	}
+
+	private static void crc32cChecksum(final Config config) {
+		config.val("storage-checksum-enabled", true);
+		config.val("storage-checksum-algorithm", "crc32c");
+	}
+
+	private ChecksummedRead onlyChecksummedRead() {
+		assertEquals(1, checksummedReads.size(), "requests: " + requests);
+		return checksummedReads.get(0);
+	}
+
+	/** The first {@code size} bytes of the item {@code name} at offset 0, read as from a fresh item. */
+	private static byte[] expectedPayload(final String name, final int size) throws IOException {
+		try (final DataInput input = DataInput.instance(
+						null, "7a42d9c483244167", new SizeInBytes("64KB"), 16, false, 0.0, true)) {
+			final var item = new DataItemImpl(name, 0, size);
+			item.dataInput(input);
+			final ByteBuffer buffer = ByteBuffer.allocate(size);
+			while (buffer.hasRemaining()) {
+				item.read(buffer);
+			}
+			return buffer.array();
+		}
+	}
+
+	private static String crc32c(final byte[] payload) {
+		final var crc = new CRC32C();
+		crc.update(payload, 0, payload.length);
+		return Base64.getEncoder().encodeToString(ByteBuffer.allocate(Integer.BYTES).putInt((int) crc.getValue()).array());
+	}
+
 	// ---------- Multipart upload ----------
 
 	@Test
@@ -2205,6 +2334,8 @@ final class S3RdmaReplyLoopbackTest {
 				clientMemory.get(payload);
 				serverReadPayload = payload;
 				serverReadSizes.add(payload.length);
+				checksummedReads.add(new ChecksummedRead(
+								query, exchange.getRequestHeaders().getFirst("x-amz-checksum-crc32c"), payload));
 			} else {
 				while (clientMemory.hasRemaining()) {
 					clientMemory.put(SERVER_GET_FILL);

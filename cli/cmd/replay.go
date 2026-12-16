@@ -509,7 +509,9 @@ func replayRMIRegistryPort(cmd *cobra.Command) (int, error) {
 // nothing else shows it. It counts steps rather than matching names, because a step the archive
 // didn't name runs under an ID the engine chose. A stop or an auto-terminate explains its own
 // missing steps, and neither a tracker that failed nor a run with no summary can say how the
-// replay ended.
+// replay ended. A replay whose engine was lost or stopped from outside exits 1 first, as spt run
+// does (lostEngineRunError). A replay whose results summary could not be produced exits 1 last,
+// so a missing step keeps its own message (summaryFailureError).
 func resolveReplayRunError(runErr error, autoTerminated bool, expectedSteps int, outcome autoResultsOutcome) error {
 	if stopErr := autoTerminateStopError(runErr, outcome); stopErr != nil {
 		return stopErr
@@ -517,18 +519,22 @@ func resolveReplayRunError(runErr error, autoTerminated bool, expectedSteps int,
 	if failure := trackedFailureError(runErr, outcome.Tracker); failure != nil {
 		return failure
 	}
-	if runErr != nil || autoTerminated || outcome.TrackerErr != nil || !outcome.SummaryRead ||
-		outcome.StepsWithResults >= expectedSteps {
+	if runErr != nil {
 		return runErr
 	}
-	if outcome.Tracker != nil && outcome.Tracker.FinalState == constants.StateStopped {
-		return runErr
+	if lost := lostEngineRunError(outcome, autoTerminated); lost != nil {
+		return lost
 	}
-	return &ExitCodeError{
-		Code: constants.ExitCodeWorkloadFailure,
-		Msg: fmt.Sprintf("only %d of the scenario's %d steps have results; the others never ran or left none, and the engine log says why",
-			outcome.StepsWithResults, expectedSteps),
+	if !autoTerminated && outcome.TrackerErr == nil && outcome.SummaryRead &&
+		outcome.StepsWithResults < expectedSteps &&
+		(outcome.Tracker == nil || outcome.Tracker.FinalState != constants.StateStopped) {
+		return &ExitCodeError{
+			Code: constants.ExitCodeWorkloadFailure,
+			Msg: fmt.Sprintf("only %d of the scenario's %d steps have results; the others never ran or left none, and the engine log says why",
+				outcome.StepsWithResults, expectedSteps),
+		}
 	}
+	return summaryFailureError(outcome, autoTerminated)
 }
 
 func waitForReplayAutoResults(

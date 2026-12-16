@@ -185,6 +185,62 @@ class StandaloneDeleteConfigurationTest {
 		assertFalse(StandaloneDeleteConfig.from(countLimited.configVal("load")).durationMode());
 	}
 
+	private static final String MARKER = "AKIAFAKEMARKER0123456789";
+
+	/** A refusal a run gives while its steps are built is named publicly, without the value given. */
+	@Test
+	void aRefusedSettingHasAPublicMessageWithoutTheValue() {
+		for (final Object time : List.of("abc", MARKER, List.of(MARKER), true)) {
+			final var config = standaloneConfig();
+			config.val("load-step-limit-time", time);
+			final var failure = assertPublic(
+							"Standalone DELETE needs load-step-limit-time as a duration, such as 30s, 5m or 1h",
+							config);
+			assertFalse(failure.getMessage().contains(MARKER), failure.getMessage());
+		}
+
+		final var shuffled = standaloneConfig();
+		shuffled.val("load-op-shuffle", true);
+		assertPublic("Standalone DELETE cannot use load-op-shuffle", shuffled);
+
+		final var missingDeadline = standaloneConfig();
+		missingDeadline.val("load-op-delete-duration", true);
+		assertPublic("Standalone DELETE duration mode requires a positive load-step-limit-time", missingDeadline);
+
+		final var requestCount = standaloneConfig();
+		requestCount.val("load-op-delete-duration", true);
+		requestCount.val("load-step-limit-time", "10s");
+		requestCount.val("load-op-limit-count", 1L);
+		assertPublic("Standalone DELETE duration mode cannot use load-op-limit-count", requestCount);
+
+		final var mismatch = standaloneConfig();
+		mismatch.val("load-step-limit-time", "10s");
+		assertPublic("Standalone DELETE with a positive load-step-limit-time requires load-op-delete-duration=true",
+						mismatch);
+
+		final var order = standaloneConfig();
+		order.val("load-op-delete-selectionOrder", MARKER);
+		assertPublic("load-op-delete-selectionOrder must be canonical", order);
+
+		for (final String bucket : List.of(MARKER, MARKER + "=x")) {
+			final var buckets = standaloneConfig();
+			buckets.val("load-op-delete-selectedBuckets", List.of(bucket));
+			final var failure = assertPublic(
+							"Invalid DELETE selected bucket metric in load-op-delete-selectedBuckets; give bucket=count",
+							buckets);
+			assertTrue(failure.getMessage().contains(MARKER), "the engine log keeps the entry");
+		}
+	}
+
+	private static IllegalConfigurationException assertPublic(final String expected, final Config config) {
+		final var failure = assertThrows(
+						IllegalConfigurationException.class,
+						() -> StandaloneDeleteConfig.from(config.configVal("load")));
+		assertEquals(expected, failure.publicMessage());
+		assertFalse(failure.publicMessage().contains(MARKER), failure.publicMessage());
+		return failure;
+	}
+
 	@Test
 	void builderFailsClosedForUnsupportedDriverAndSingleItemOutputTopologies() {
 		final var unsupportedDriver = supportedDriver();

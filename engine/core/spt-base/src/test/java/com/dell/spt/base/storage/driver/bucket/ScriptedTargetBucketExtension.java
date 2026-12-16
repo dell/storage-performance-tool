@@ -35,6 +35,8 @@ final class ScriptedTargetBucketExtension implements StorageDriverFactory, Targe
 	boolean interruptOnCheck;
 	/** Leaves its own log context behind, as the Netty helper requests do. */
 	boolean leakLogContext;
+	/** Thrown by the control client's construction, as a driver constructor that refuses a setting throws. */
+	RuntimeException openFailure;
 
 	ScriptedTargetBucketExtension check(final String bucket, final TargetBucketResponse... responses) {
 		checks.computeIfAbsent(bucket, key -> new ArrayDeque<>()).addAll(List.of(responses));
@@ -73,6 +75,9 @@ final class ScriptedTargetBucketExtension implements StorageDriverFactory, Targe
 
 	@Override
 	public TargetBucketControl openTargetBucketControl(final String stepId, final Config storageConfig) {
+		if (openFailure != null) {
+			throw openFailure;
+		}
 		opened++;
 		openedWith.add(storageConfig);
 		return new TargetBucketControl() {

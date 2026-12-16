@@ -53,7 +53,7 @@ func TestSummaryRunEnd(t *testing.T) {
 }
 
 // A write phase that the engine stopped at load.op.limit.fail.count=20 after 0.694 s of a 12 s
-// limit, as in the triage's write-puthalf-count20 run: only a run the engine ended on its own
+// limit, with every second PUT failing: only a run the engine ended on its own
 // names the stop, in the console snippet and the saved summary file.
 func TestGenerateRunSummaryNamesFailureLimitStop(t *testing.T) {
 	t.Parallel()
@@ -170,7 +170,7 @@ func TestInterruptedRunReconciledToCompletedGetsNoFailureLimitWarning(t *testing
 	}
 	discoverStepIDsFunc = func(context.Context, string, int64) ([]string, error) { return []string{stepID}, nil }
 	discoverFleetStepIDsFunc = func(context.Context, string, int64) ([]string, error) { return nil, nil }
-	newResultsFetcherFunc = func(_, outputDir string) autoResultsFetcher {
+	newResultsFetcherFunc = func(_, outputDir string, _ []string) autoResultsFetcher {
 		return &fakeFetcher{output: outputDir, onFetch: func(string, []string) error { return nil }}
 	}
 	requestShutdownAllFunc = func(context.Context, []*hostparse.HostInfo, string, time.Duration, int64, bool) error {

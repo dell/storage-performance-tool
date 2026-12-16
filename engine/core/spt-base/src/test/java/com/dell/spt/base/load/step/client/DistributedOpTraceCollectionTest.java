@@ -2,18 +2,24 @@ package com.dell.spt.base.load.step.client;
 
 import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyList;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.atLeastOnce;
 import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.inOrder;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.mockingDetails;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
+import com.dell.spt.base.concurrent.JvmExit;
+import com.dell.spt.base.concurrent.JvmExitTestSupport;
 import com.dell.spt.base.config.TestConfigBuilder;
 import com.dell.spt.base.load.step.LoadStep;
 import com.dell.spt.base.load.step.LoadStepFactory;
@@ -25,6 +31,7 @@ import com.dell.spt.base.svc.ServiceUtil;
 import com.github.akurilov.confuse.Config;
 import java.io.EOFException;
 import java.io.IOException;
+import java.lang.reflect.Method;
 import java.net.ServerSocket;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
@@ -39,6 +46,8 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.stream.Stream;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
+import org.mockito.InOrder;
+import org.mockito.invocation.Invocation;
 
 /**
  * Each engine writes one operation trace file per step id, whatever the number of the step's
@@ -56,6 +65,8 @@ class DistributedOpTraceCollectionTest {
 	private final MetricsManager metricsMgr = mock(MetricsManager.class);
 	private String originalRmiHostname;
 	private LoadStepManagerServiceImpl node;
+	/** What the other node's slice does as the entry closes it. */
+	private Runnable remoteSliceClose = () -> {};
 
 	@AfterEach
 	void cleanUp() throws Exception {
@@ -64,6 +75,7 @@ class DistributedOpTraceCollectionTest {
 				node.close();
 			}
 		} finally {
+			JvmExitTestSupport.reset();
 			ServiceUtil.shutdown();
 			if (originalRmiHostname == null) {
 				System.clearProperty(RMI_HOSTNAME);
@@ -83,6 +95,23 @@ class DistributedOpTraceCollectionTest {
 		// One read of the row and one that reaches the end, by one collector.
 		verify(worker, times(2)).readFromFile(eq(traceFile(stepId)), anyLong());
 		verify(worker, times(1)).deleteFile(traceFile(stepId));
+		final InOrder order = inOrder(worker);
+		order.verify(worker).drainLogs(anyLong());
+		order.verify(worker, times(2)).readFromFile(eq(traceFile(stepId)), anyLong());
+		order.verify(worker).deleteFile(traceFile(stepId));
+		assertDrainedBeforeAnyFileIsCollected(worker);
+	}
+
+	/** At JVM exit the shutdown hook writes the queues: the close does not ask the worker, and still collects. */
+	@Test
+	void aCloseAtJvmExitDoesNotAskTheWorkerToWriteItsQueue() throws Exception {
+		final FileManagerService worker = workerFiles(Set.of(stepId));
+		remoteSliceClose = JvmExit::markBegun;
+		run(List.of(tracedContext(), tracedContext()), null, worker);
+
+		assertTrue(JvmExit.begun());
+		verify(worker, never()).drainLogs(anyLong());
+		verify(worker, atLeastOnce()).readFromFile(eq(traceFile(stepId)), anyLong());
 	}
 
 	/** A step whose contexts run under their own ids, as the weighted step's do, collects each id once. */
@@ -98,6 +127,8 @@ class DistributedOpTraceCollectionTest {
 			verify(worker, times(2)).readFromFile(eq(traceFile(id)), anyLong());
 			verify(worker, times(1)).deleteFile(traceFile(id));
 		}
+		verify(worker, times(1)).drainLogs(anyLong());
+		assertDrainedBeforeAnyFileIsCollected(worker);
 	}
 
 	/** Each engine writes one timing metrics file per step id too, so it is fetched once, into one local copy. */
@@ -187,6 +218,10 @@ class DistributedOpTraceCollectionTest {
 		final var created = new AtomicInteger();
 		when(factory.createLocal(any(), anyList(), anyList(), any()))
 						.thenAnswer(call -> created.getAndIncrement() == 0 ? entry : remote);
+		doAnswer(call -> {
+			remoteSliceClose.run();
+			return null;
+		}).when(remote).close();
 		node = new LoadStepManagerServiceImpl(port, List.of(factory), metricsMgr);
 		node.start();
 		config.val("load-step-node-addrs", List.of(nodeAddr));
@@ -202,12 +237,23 @@ class DistributedOpTraceCollectionTest {
 		assertDoesNotThrow(client::close);
 	}
 
+	/** The worker was asked to write its queued log events before any of its files was read or deleted. */
+	private static void assertDrainedBeforeAnyFileIsCollected(final FileManagerService worker) {
+		final List<String> calls = mockingDetails(worker).getInvocations().stream()
+						.map(Invocation::getMethod)
+						.map(Method::getName)
+						.filter(name -> List.of("drainLogs", "readFromFile", "deleteFile").contains(name))
+						.toList();
+		assertTrue(!calls.isEmpty() && calls.getFirst().equals("drainLogs"), calls.toString());
+	}
+
 	/**
 	 * The other node's files: one row in the trace file and in the timing metrics file of each of
 	 * {@code tracedIds}, and no other file.
 	 */
 	private static FileManagerService workerFiles(final Set<String> tracedIds) throws Exception {
 		final FileManagerService files = mock(FileManagerService.class);
+		when(files.drainLogs(anyLong())).thenReturn(true);
 		when(files.logFileName(anyString(), anyString()))
 						.thenAnswer(call -> "/w/" + call.getArgument(1) + "/" + call.getArgument(0));
 		final Map<String, Boolean> deleted = new ConcurrentHashMap<>();

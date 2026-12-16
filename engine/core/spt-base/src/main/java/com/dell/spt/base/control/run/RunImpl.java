@@ -1,14 +1,23 @@
 package com.dell.spt.base.control.run;
 
-import com.dell.spt.base.logging.LogUtil;
-import com.dell.spt.base.logging.Loggers;
-import javax.script.ScriptEngine;
-import javax.script.ScriptException;
-import org.apache.logging.log4j.Level;
-
+import static com.dell.spt.base.Constants.KEY_STEP_ID;
 import static com.github.akurilov.commons.lang.Exceptions.throwUnchecked;
 
+import com.dell.spt.base.logging.LogUtil;
+import com.dell.spt.base.logging.Loggers;
+import java.util.Map;
+import javax.script.ScriptEngine;
+import javax.script.ScriptException;
+import org.apache.logging.log4j.CloseableThreadContext;
+import org.apache.logging.log4j.Level;
+
 public final class RunImpl implements Run {
+
+	/**
+	 * How long a failed run waits for its logged failure to be written, so that the step's
+	 * {@code errors.log} holds it once the node reports the run failed.
+	 */
+	static final long FAILURE_LOG_WAIT_MILLIS = 5_000;
 
 	private final String comment;
 	private final String scenario;
@@ -67,18 +76,22 @@ public final class RunImpl implements Run {
 			rethrowRunTerminal(e);
 			if (logEveryFailure) {
 				LogUtil.exception(Level.ERROR, e, "Scenario failed");
+				LogUtil.awaitQueuedEvents(FAILURE_LOG_WAIT_MILLIS);
 			}
 			return e;
 		} catch (final ScriptException e) {
 			final var terminalCause = RunTerminalException.find(e);
-			LogUtil.trace(
-							Loggers.ERR,
-							Level.ERROR,
-							e,
-							"\nScenario failed, line #{}, column #{}:\n{}",
-							e.getLineNumber(),
-							e.getColumnNumber(),
-							e.getMessage());
+			try (final var logCtx = stepLogContext(terminalCause)) {
+				LogUtil.trace(
+								Loggers.ERR,
+								Level.ERROR,
+								e,
+								"\nScenario failed, line #{}, column #{}:\n{}",
+								e.getLineNumber(),
+								e.getColumnNumber(),
+								e.getMessage());
+			}
+			LogUtil.awaitQueuedEvents(FAILURE_LOG_WAIT_MILLIS);
 			if (terminalCause != null) {
 				throw terminalCause;
 			}
@@ -90,8 +103,22 @@ public final class RunImpl implements Run {
 	private static void rethrowRunTerminal(final Throwable outer) {
 		final var terminalCause = RunTerminalException.find(outer);
 		if (terminalCause != null) {
-			LogUtil.exception(Level.ERROR, terminalCause, "Scenario terminal failure");
+			try (final var logCtx = stepLogContext(terminalCause)) {
+				LogUtil.exception(Level.ERROR, terminalCause, "Scenario terminal failure");
+			}
+			LogUtil.awaitQueuedEvents(FAILURE_LOG_WAIT_MILLIS);
 			throw terminalCause;
 		}
+	}
+
+	/**
+	 * The log context of the step a terminal failure names, so that it goes to that step's
+	 * {@code errors.log}; an empty context for a failure that names no step.
+	 */
+	private static CloseableThreadContext.Instance stepLogContext(final RunTerminalException terminalCause) {
+		final var stepId = terminalCause == null ? null : terminalCause.stepId();
+		return stepId == null || stepId.isBlank()
+						? CloseableThreadContext.putAll(Map.of())
+						: CloseableThreadContext.put(KEY_STEP_ID, stepId);
 	}
 }

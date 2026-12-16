@@ -2,6 +2,7 @@ package com.dell.spt.base.config;
 
 import com.github.akurilov.confuse.Config;
 import com.github.akurilov.confuse.exceptions.InvalidValuePathException;
+import com.github.akurilov.confuse.exceptions.InvalidValueTypeException;
 import java.util.Collections;
 import java.util.IdentityHashMap;
 import java.util.Set;
@@ -49,6 +50,14 @@ public final class ScenarioConfigurationException extends IllegalArgumentExcepti
 				return path != null && schema != null && ConfigUtil.isBooleanSetting(schema, path, sep)
 								? "invalid boolean value for \"" + path + "\"; give true or false"
 								: "invalid boolean value; give true or false";
+			}
+			if (cause instanceof InvalidValueTypeException invalidType) {
+				// The scenario's values are flattened to text, so name the type the setting takes, not the value's
+				final var path = ConfigUtil.resolveSchemaLeafPath(schema, invalidType.path(), sep);
+				return path == null
+								? "invalid configuration value type"
+								: path + ": expected " + ConfigUtil.schemaTypeName(
+												(Class<?>) ConfigUtil.schemaNode(schema, path, sep));
 			}
 			if (cause instanceof InvalidValuePathException invalidPath) {
 				final var path = invalidPath.path();

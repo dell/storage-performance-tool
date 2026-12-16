@@ -1,15 +1,20 @@
 package cmd
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/dell/storage-performance-tool/cli/internal/constants"
 	"github.com/dell/storage-performance-tool/cli/internal/hostparse"
+	"github.com/dell/storage-performance-tool/cli/internal/results/summary"
 	"github.com/dell/storage-performance-tool/cli/internal/scenario"
 	"github.com/spf13/cobra"
 )
@@ -566,5 +571,121 @@ func TestRMIPortRangeFlagsStayAcceptedAndRecorded(t *testing.T) {
 	}
 	if decoded.MultiHost.RMIPortStart != 21140 || decoded.MultiHost.RMIPortCount != 5 {
 		t.Fatalf("multiHost RMI range = %d+%d, want 21140+5", decoded.MultiHost.RMIPortStart, decoded.MultiHost.RMIPortCount)
+	}
+}
+
+// spt_run_params.json masks a secret key given with its value attached to -s and a credential
+// header set with --engine-override, and keeps the other values as typed.
+func TestCaptureChangedFlagsMasksAttachedShortSecretAndHeaderOverride(t *testing.T) {
+	cmd := &cobra.Command{Use: "run"}
+	cmd.Flags().StringP("secret-key", "s", "", "")
+	cmd.Flags().StringP("access-key", "a", "", "")
+	cmd.Flags().StringArray(flagEngineOverride, nil, "")
+	cmd.Flags().Int("threads", 1, "")
+	args := []string{
+		"-sTOPSECRETKEY", "-aAKIDLOCAL",
+		"--engine-override", "storage.net.http.headers={Authorization: Bearer TOPSECRET123}",
+		"--engine-override", "storage.net.http.headers.Cookie=sid=TOPSECRET123",
+		"--engine-override", "storage.driver.threads=6",
+		"--threads", "8",
+	}
+	if err := cmd.ParseFlags(args); err != nil {
+		t.Fatalf("ParseFlags: %v", err)
+	}
+
+	changed := captureChangedFlags(cmd)
+	want := map[string]string{
+		"secret-key": "TOP***",
+		"access-key": "AKI***",
+		flagEngineOverride: "storage.net.http.headers={Authorization: '***'}; " +
+			"storage.net.http.headers.Cookie=***; storage.driver.threads=6",
+		"threads": "8",
+	}
+	for name, value := range want {
+		if changed[name] != value {
+			t.Errorf("changedFlags[%s] = %q, want %q", name, changed[name], value)
+		}
+	}
+	command := strings.Join(sanitizeCommandArgs(append([]string{"spt", "run", "write"}, args...)), " ")
+	for _, secret := range []string{"TOPSECRETKEY", "AKIDLOCAL", "TOPSECRET123"} {
+		if strings.Contains(command, secret) {
+			t.Errorf("command %q holds %q", command, secret)
+		}
+	}
+	if !strings.Contains(command, "storage.driver.threads=6") {
+		t.Errorf("command %q lost a non-secret override", command)
+	}
+}
+
+// The run's known secret values reach the results fetcher, so it can mask them in errors.log, and
+// are not written to spt_run_params.json.
+func TestAutoResultsPassesRunSecretValuesToFetcher(t *testing.T) {
+	origRunTracker := newRunTrackerFunc
+	origDiscover := discoverStepIDsFunc
+	origFleetDiscover := discoverFleetStepIDsFunc
+	origFetcher := newResultsFetcherFunc
+	origSummary := generateRunSummaryFunc
+	t.Cleanup(func() {
+		newRunTrackerFunc = origRunTracker
+		discoverStepIDsFunc = origDiscover
+		discoverFleetStepIDsFunc = origFleetDiscover
+		newResultsFetcherFunc = origFetcher
+		generateRunSummaryFunc = origSummary
+	})
+	stepIDs := []string{"mt-001-20261207.000000.000-write"}
+	newRunTrackerFunc = func(string) autoResultsRunTracker { return &fakeRunTracker{} }
+	discoverFleetStepIDsFunc = func(context.Context, string, int64) ([]string, error) { return nil, nil }
+	discoverStepIDsFunc = func(context.Context, string, int64) ([]string, error) { return stepIDs, nil }
+	generateRunSummaryFunc = func(context.Context, string, io.Writer, summary.RunEnd) (*summary.RunSummary, error) {
+		return nil, nil
+	}
+	var gotValues []string
+	newResultsFetcherFunc = func(_, output string, secretValues []string) autoResultsFetcher {
+		gotValues = append([]string(nil), secretValues...)
+		return &fakeFetcher{output: output}
+	}
+
+	metadata := buildRunMetadata(runMetadataInput{
+		WorkloadType: "write",
+		Params: scenario.Params{
+			AccessKey:       "AKIDLOCAL",
+			SecretKey:       "TOPSECRETKEY",
+			EngineOverrides: []string{"storage.net.http.headers={Authorization: Bearer TOPSECRET123}", "storage.driver.threads=6"},
+		},
+		ExpectedStepIDs: stepIDs,
+	})
+	root := filepath.Join(t.TempDir(), "run")
+	metadata.ResultsRoot = root
+	done := startAutoResults(context.Background(), "http://example", "mt", filepath.Dir(root), stepIDs, false, nil, "", false, 0, "", metadata, io.Discard, io.Discard, "", nil)
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("auto-results did not complete")
+	}
+
+	want := []string{"AKIDLOCAL", "TOPSECRETKEY", "Bearer TOPSECRET123"}
+	if !slices.Equal(gotValues, want) {
+		t.Fatalf("fetcher secret values = %q, want %q", gotValues, want)
+	}
+	saved, err := os.ReadFile(filepath.Join(root, constants.ResultsMetadataFileName))
+	if err != nil {
+		t.Fatalf("read run metadata: %v", err)
+	}
+	for _, secret := range []string{"AKIDLOCAL", "TOPSECRETKEY", "TOPSECRET123"} {
+		if strings.Contains(string(saved), secret) {
+			t.Errorf("%s holds %q", constants.ResultsMetadataFileName, secret)
+		}
+	}
+}
+
+func TestCaptureEnvAppliedFlagsMasksEngineOverrideMapLiteral(t *testing.T) {
+	cmd := &cobra.Command{Use: "test"}
+	cmd.Flags().StringArray(flagEngineOverride, []string{}, "")
+	markEnvApplied(cmd, flagEngineOverride, "storage.auth={uid: AKIDX, secret: TOPSECRET}; storage.driver.threads=6")
+
+	applied := captureEnvAppliedFlags(cmd)
+	want := "storage.auth={uid: '***', secret: '***'}; storage.driver.threads=6"
+	if applied[flagEngineOverride] != want {
+		t.Fatalf("engine override stored as %q, want %q", applied[flagEngineOverride], want)
 	}
 }

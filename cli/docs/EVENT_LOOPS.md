@@ -13,6 +13,37 @@ hardware threads, and 8 at 192. Before 5.17 the divisor was 8, so 192 hardware t
 `--engine-override storage.driver.threads=N` sets the count. A NIC set sizes its loops per NIC
 instead; see [Concurrency and event loops](NETWORK_INTERFACES.md#concurrency-and-event-loops).
 
+### When to set it
+
+The divisor was chosen with 10 KiB GETs over HTTP on a client with 192 hardware threads. The
+default is likeliest to limit a run in these cases: large objects, HTTPS (TLS runs on the loops),
+and clients under 120 hardware threads, which get 4 loops.
+
+- **Each loop is one thread.** An engine's network work tops out at about one core per loop, so a
+  higher `--threads` does not raise that cap.
+- **Saturation shows in per-thread CPU.** The count and its source are in `event.loops.json` and
+  the summary's `Event loops` line, not how busy the loops are. During the step, run `top -H` on
+  the client: `ioWorker#N` (or `ioWorker-<nic>#N` with a NIC set) near 100% each, while the host
+  still has idle cores, means the loops are saturated. A host short of CPU shows less.
+- **How to choose.** Try values above the default and raise the count while throughput rises. Keep
+  the smallest count that carries the load: more loops can cost more client CPU per operation and
+  can reduce small-object throughput.
+- **Bounds on the default route.** No more loops than `--threads` per engine, and loops × engines
+  per host below the hardware threads.
+- **Bounds on a NIC set.** The setting is per NIC. Keep it at or below `ceil(--threads / NICs)`
+  per NIC, and keep (N × NICs + 2) × engines below the hardware threads; the 2 is the base group of
+  control loops. See [Concurrency and event loops](NETWORK_INTERFACES.md#concurrency-and-event-loops).
+- **Connections and loops differ.** `--threads` sets the connections per engine, and
+  `storage.driver.threads` sets the threads that serve them. For example,
+  `--threads 64 --engine-override storage.driver.threads=8` gives about 8 connections per loop.
+- **Several engines per host.** Each engine counts all the CPUs it can see, so each one sizes its
+  loops from the whole host. A container CPU limit (`--cpus` or cpuset) lowers the count.
+- **Non-Netty drivers.** `fs` and `s3-aws` do not use these loops. See the
+  [configuration reference](../../engine/core/spt-base/doc/usage/input/configuration/README.md)
+  for what the setting does there.
+- **Record the override.** Record it with the results, and compare results only at the same loop
+  count.
+
 ## Report
 
 - **Single engine:** each step writes `<step>.event.loops.json`, with or without a NIC set. See

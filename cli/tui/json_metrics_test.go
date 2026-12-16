@@ -427,7 +427,7 @@ func TestOrchestratorJSONMetricsRetrieval(t *testing.T) {
 						step.Operations.FailedCount = 2
 						step.Operations.SuccessRateLast = 75.0
 						step.Operations.FailedRateLast = 0.1
-						step.Bandwidth.BytesTotal = 26_214_400
+						step.Bandwidth.BytesTotal = int64Ptr(26_214_400)
 						step.Bandwidth.BytesRateLast = 13_107_200.0
 						step.Timing.LatencyMeanUs = 1800.0
 						step.Timing.DurationMeanUs = 2200.0
@@ -521,7 +521,7 @@ func TestJSONMetricsTimestampConversion(t *testing.T) {
 			step.Timestamp = tt.timestampMs
 			step.Operations.SuccessCount = 1
 			step.Operations.SuccessRateLast = 1.0
-			step.Bandwidth.BytesTotal = 0
+			step.Bandwidth.BytesTotal = int64Ptr(0)
 			step.Bandwidth.BytesRateLast = 0
 			step.Timing.LatencyMeanUs = 100.0
 			step.Timing.DurationMeanUs = 100.0
@@ -602,7 +602,7 @@ func TestJSONMetricsUnitConversions(t *testing.T) {
 			step.Timestamp = 1734567890123
 			step.Operations.SuccessCount = 100
 			step.Operations.SuccessRateLast = tt.opsRateLast
-			step.Bandwidth.BytesTotal = 1_000_000
+			step.Bandwidth.BytesTotal = int64Ptr(1_000_000)
 			step.Bandwidth.BytesRateLast = tt.bytesRateLast
 			step.Timing.LatencyMeanUs = tt.latencyMeanUs
 			step.Timing.DurationMeanUs = 2000.0
@@ -647,7 +647,7 @@ func TestJSONMetricsPerformanceMetricStructure(t *testing.T) {
 	step.Operations.FailedCount = 10
 	step.Operations.SuccessRateLast = 250.7
 	step.Operations.FailedRateLast = 0.3
-	step.Bandwidth.BytesTotal = 2_097_152_000
+	step.Bandwidth.BytesTotal = int64Ptr(2_097_152_000)
 	step.Bandwidth.BytesRateLast = 104_857_600.0
 	step.Timing.LatencyMeanUs = 1850.0
 	step.Timing.DurationMeanUs = 2250.0

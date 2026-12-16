@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -15,6 +16,7 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/dell/storage-performance-tool/cli/internal/constants"
@@ -173,6 +175,9 @@ type Fetcher struct {
 	RetryDelay time.Duration
 	Sleeper    func(time.Duration)
 	Artifacts  []ArtifactSpec
+	// SecretValues are the run's known secret values (its access and secret key and the
+	// credentials in its engine overrides); each fetched errors.log has them masked.
+	SecretValues []string
 }
 
 // NewFetcher constructs a Fetcher with sensible defaults.
@@ -188,8 +193,51 @@ func NewFetcher(baseURL, outputDir string) *Fetcher {
 	}
 }
 
+// ErrNoStepTotals is the fetch error of a run where no step has a metrics.total.csv.
+var ErrNoStepTotals = errors.New("failed to retrieve required metrics.total.csv for all steps")
+
+// FetchTransportError reports a step whose artifacts the engine stopped serving: its index.json
+// request failed, a required artifact failed with anything but 404, or any artifact failed with a
+// connection loss. A healthy engine answers every step's index, empty or not, and 404s a file it
+// does not have, so this means the engine was lost (for example, its container was removed) and
+// the results are incomplete.
+type FetchTransportError struct {
+	StepID   string
+	Artifact string
+	Err      error
+}
+
+func (e *FetchTransportError) Error() string {
+	return fmt.Sprintf("step %s: %s: %v", e.StepID, e.Artifact, e.Err)
+}
+
+func (e *FetchTransportError) Unwrap() error {
+	return e.Err
+}
+
+// IsFetchTransportError reports whether err holds a FetchTransportError.
+func IsFetchTransportError(err error) bool {
+	var transportErr *FetchTransportError
+	return errors.As(err, &transportErr)
+}
+
+// isConnectionLoss reports an error that means the engine stopped answering, as opposed to an
+// answer the engine gave (an HTTP error status or a short body).
+func isConnectionLoss(err error) bool {
+	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) ||
+		errors.Is(err, syscall.ECONNREFUSED) || errors.Is(err, syscall.ECONNRESET) ||
+		errors.Is(err, context.DeadlineExceeded) {
+		return true
+	}
+	var netErr net.Error
+	return errors.As(err, &netErr)
+}
+
 // FetchArtifactsForSteps fetches artifacts for the provided step IDs and writes a manifest.
-// It returns an error only if all steps fail to retrieve the required metrics.total.csv.
+// It returns ErrNoStepTotals if no step has the required metrics.total.csv, unless every step's
+// fetched config.yaml turns the metrics summary off (output.metrics.summary.persist: false), and a
+// FetchTransportError for each step whose artifacts the engine stopped serving; the manifest
+// is written either way.
 func (f *Fetcher) FetchArtifactsForSteps(ctx context.Context, stepIDs []string) (*Manifest, error) {
 	if err := os.MkdirAll(f.OutputDir, 0o750); err != nil {
 		return nil, fmt.Errorf("create results dir: %w", err)
@@ -208,13 +256,22 @@ func (f *Fetcher) FetchArtifactsForSteps(ctx context.Context, stepIDs []string) 
 			"file", constants.ResultsMetadataFileName, "error", err)
 	}
 	nicNodes := nodes.NicNodes
-	haveAnyTotals := false
+	haveAnyTotals, unexplained := false, len(stepIDs) == 0
+	var transportErrs []error
 	for _, stepID := range stepIDs {
-		sm := f.fetchStep(ctx, stepID)
+		sm, transportErr := f.fetchStep(ctx, stepID)
 		f.recordMissingNicFiles(&sm, nicNodes)
 		f.recordMissingEventLoopFiles(&sm, nodes)
 		man.Steps = append(man.Steps, sm)
-		haveAnyTotals = haveAnyTotals || hasSuccessfulGenericTotals(sm)
+		switch {
+		case hasSuccessfulGenericTotals(sm):
+			haveAnyTotals = true
+		case !f.summaryPersistDisabled(sm):
+			unexplained = true
+		}
+		if transportErr != nil {
+			transportErrs = append(transportErrs, transportErr)
+		}
 	}
 
 	if err := f.preserveIndependentManifestFields(man); err != nil {
@@ -225,10 +282,10 @@ func (f *Fetcher) FetchArtifactsForSteps(ctx context.Context, stepIDs []string) 
 		return nil, err
 	}
 
-	if !haveAnyTotals {
-		return man, fmt.Errorf("failed to retrieve required metrics.total.csv for all steps")
+	if !haveAnyTotals && unexplained {
+		transportErrs = append([]error{ErrNoStepTotals}, transportErrs...)
 	}
-	return man, nil
+	return man, errors.Join(transportErrs...)
 }
 
 func (f *Fetcher) preserveIndependentManifestFields(man *Manifest) error {
@@ -267,6 +324,21 @@ func hasSuccessfulGenericTotals(sm StepManifest) bool {
 	return false
 }
 
+// summaryPersistDisabled reports whether the step's successfully fetched config.yaml sets
+// output.metrics.summary.persist to false: such a step writes no metrics.total.csv by design. A
+// step whose config.yaml was not fetched can't be judged and reports false.
+func (f *Fetcher) summaryPersistDisabled(sm StepManifest) bool {
+	expected := sm.StepID + "." + constants.ResultsArtifactSuffixConfig
+	for _, file := range sm.Files {
+		if file.Name != expected || file.Status != fileStatusOK {
+			continue
+		}
+		content, err := os.ReadFile(filepath.Join(f.OutputDir, file.Name)) // #nosec G304 -- path is under the selected results directory
+		return err == nil && SummaryPersistDisabled(content)
+	}
+	return false
+}
+
 func (f *Fetcher) writeManifest(m *Manifest) error {
 	data, err := json.MarshalIndent(m, "", "  ")
 	if err != nil {
@@ -294,7 +366,9 @@ func (f *Fetcher) writeManifest(m *Manifest) error {
 	return nil
 }
 
-func (f *Fetcher) fetchStep(ctx context.Context, stepID string) StepManifest {
+// fetchStep fetches one step's artifacts. Its error joins a FetchTransportError for each artifact
+// the engine stopped serving; other artifact failures are recorded only in the manifest.
+func (f *Fetcher) fetchStep(ctx context.Context, stepID string) (StepManifest, error) {
 	sm := StepManifest{StepID: stepID, CompletedAt: time.Now().UTC()}
 	sm.Files = make([]FileStatus, 0, len(f.Artifacts))
 	// Try per-step index.json first to discover available artifacts
@@ -313,8 +387,12 @@ func (f *Fetcher) fetchStep(ctx context.Context, stepID string) StepManifest {
 			}
 			sm.Files = append(sm.Files, st)
 		}
-		return sm
+		if idxErr != nil {
+			return sm, &FetchTransportError{StepID: stepID, Artifact: "index.json", Err: idxErr}
+		}
+		return sm, nil
 	}
+	var transportErrs []error
 	distributed := isDistributedStepIndex(indexMap)
 	for _, a := range f.Artifacts {
 		name := fmt.Sprintf("%s.%s", stepID, a.Suffix)
@@ -351,6 +429,9 @@ func (f *Fetcher) fetchStep(ctx context.Context, stepID string) StepManifest {
 			status := fileStatusMissing
 			if !errors.Is(err, errNotFound) {
 				status = fileStatusError
+				if a.Required || isConnectionLoss(err) {
+					transportErrs = append(transportErrs, &FetchTransportError{StepID: stepID, Artifact: name, Err: err})
+				}
 			}
 			sm.Files = append(sm.Files, FileStatus{Name: name, Size: 0, Status: status, Error: err.Error()})
 			continue
@@ -364,6 +445,16 @@ func (f *Fetcher) fetchStep(ctx context.Context, stepID string) StepManifest {
 				_ = os.Remove(outPath)
 				sm.Files = append(sm.Files, FileStatus{Name: name, Size: 0, Status: fileStatusError, Error: sanitizeErr.Error()})
 				continue
+			}
+		case constants.ResultsArtifactSuffixErrors:
+			if len(f.SecretValues) > 0 {
+				var sanitizeErr error
+				size, sanitizeErr = sanitizeErrorsArtifact(outPath, f.SecretValues)
+				if sanitizeErr != nil {
+					_ = os.Remove(outPath)
+					sm.Files = append(sm.Files, FileStatus{Name: name, Size: 0, Status: fileStatusError, Error: sanitizeErr.Error()})
+					continue
+				}
 			}
 		case constants.ResultsArtifactSuffixExtResults:
 			size = normalizeResultXML(outPath, "result")
@@ -387,12 +478,15 @@ func (f *Fetcher) fetchStep(ctx context.Context, stepID string) StepManifest {
 		name := fmt.Sprintf("%s.%s", stepID, logger)
 		size, err := f.downloadOne(ctx, stepID, logger, filepath.Join(f.OutputDir, name), item.Size)
 		if err != nil {
+			if isConnectionLoss(err) {
+				transportErrs = append(transportErrs, &FetchTransportError{StepID: stepID, Artifact: name, Err: err})
+			}
 			sm.Files = append(sm.Files, FileStatus{Name: name, Status: fileStatusError, Error: err.Error()})
 			continue
 		}
 		sm.Files = append(sm.Files, FileStatus{Name: name, Size: size, Status: fileStatusOK, Modified: item.Modified, ContentType: item.ContentType})
 	}
-	return sm
+	return sm, errors.Join(transportErrs...)
 }
 
 var errNotFound = errors.New("not found")
@@ -423,6 +517,20 @@ func sanitizeConfigArtifact(filePath string) (int64, error) {
 	masked := secretmask.YAML(raw)
 	if err := os.WriteFile(filePath, masked, 0o600); err != nil {
 		return 0, fmt.Errorf("write sanitized config artifact: %w", err)
+	}
+	return int64(len(masked)), nil
+}
+
+// sanitizeErrorsArtifact masks the run's known secret values in a fetched errors.log and returns
+// its new size.
+func sanitizeErrorsArtifact(filePath string, secretValues []string) (int64, error) {
+	raw, err := os.ReadFile(filePath) // #nosec G304 -- path constructed internally from results directory
+	if err != nil {
+		return 0, fmt.Errorf("read errors artifact: %w", err)
+	}
+	masked := []byte(secretmask.KnownValues(string(raw), secretValues))
+	if err := os.WriteFile(filePath, masked, 0o600); err != nil {
+		return 0, fmt.Errorf("write sanitized errors artifact: %w", err)
 	}
 	return int64(len(masked)), nil
 }

@@ -101,4 +101,31 @@ class NettyDefaultsConfigTest {
 		CliArgUtil.parseArgs("--storage-net-interfaces=").forEach(config::val);
 		assertEquals(List.of(), NicSetConfig.interfaces(config.configVal("storage")));
 	}
+
+	@Test
+	void shippedJsseProviderIsAutoAndTheEngineCliOverridesIt() throws Exception {
+		final Map<String, Object> defaults;
+		try (final InputStream in = NettyDefaultsConfigTest.class.getResourceAsStream(DEFAULTS_RESOURCE)) {
+			defaults = new YAMLMapper().readValue(in, Map.class);
+		}
+		final var ssl = (Map<String, Object>) ((Map<String, Object>) ((Map<String, Object>) defaults.get("storage")).get("net"))
+						.get("ssl");
+		assertEquals("auto", ssl.get("jsseProvider"), "the JDK's TLS when it offers a configured PQC group, else BCJSSE");
+		assertEquals("prefer", ssl.get("pqcMode"));
+
+		final var schemas = new ArrayList<Map<String, Object>>();
+		for (final var extension : Extension.load(Thread.currentThread().getContextClassLoader())) {
+			final var provider = extension.schemaProvider();
+			if (provider != null && provider.schema() != null) {
+				schemas.add(provider.schema());
+			}
+		}
+		SchemaProvider.resolve(APP_NAME, Thread.currentThread().getContextClassLoader())
+						.stream().findFirst().ifPresent(schemas::add);
+		final var config = new BasicConfig("-", TreeUtil.reduceForest(schemas), defaults);
+		assertEquals("auto", config.stringVal("storage-net-ssl-jsseProvider"));
+		// A replayed 5.9-5.17.1 archive records BCJSSE: it still forces Bouncy Castle TLS
+		CliArgUtil.parseArgs("--storage-net-ssl-jsseProvider=BCJSSE").forEach(config::val);
+		assertEquals("BCJSSE", config.configVal("storage").configVal("net").configVal("ssl").stringVal("jsseProvider"));
+	}
 }

@@ -475,7 +475,7 @@ func TestRunCmdNicNodesFollowTheWorkersThatStartedWhenAMiddleWorkerFails(t *test
 			t.Fatalf("before the launch nicNodes follow the configured hosts, got %q", got)
 		}
 		installAutoResultsFakes(t, plannedStepIDs)
-		newResultsFetcherFunc = func(_, output string) autoResultsFetcher {
+		newResultsFetcherFunc = func(_, output string, _ []string) autoResultsFetcher {
 			fetcher := results.NewFetcher(server.URL, output)
 			fetcher.Artifacts = []results.ArtifactSpec{
 				{Loggers: []string{"metrics.FileTotal"}, Suffix: constants.ResultsArtifactSuffixMetricsTotal, Required: true},

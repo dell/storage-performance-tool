@@ -13,11 +13,13 @@ import com.dell.spt.base.buildinfo.EngineBuildInfoProvider;
 import com.dell.spt.base.control.ApiStatus;
 import com.dell.spt.base.config.ConfigFormat;
 import com.dell.spt.base.config.ConfigUtil;
+import com.dell.spt.base.config.IllegalConfigurationException;
 import com.dell.spt.base.config.InvalidBooleanValueException;
 import com.dell.spt.base.config.InvalidTextValueException;
 import com.dell.spt.base.env.Extension;
 import com.dell.spt.base.load.step.LoadStepManagerService;
 import com.dell.spt.base.load.step.ScenarioUtil;
+import com.dell.spt.base.logging.LogDrainBounds;
 import com.dell.spt.base.logging.LogUtil;
 import com.dell.spt.base.logging.Loggers;
 import com.dell.spt.base.metrics.MetricsManager;
@@ -33,9 +35,11 @@ import java.nio.file.Path;
 import java.rmi.RemoteException;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.NoSuchElementException;
+import java.util.Set;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -43,6 +47,7 @@ import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.function.BiConsumer;
+import java.util.function.LongPredicate;
 import java.util.stream.Collectors;
 import javax.script.ScriptEngine;
 import javax.servlet.ServletException;
@@ -133,7 +138,11 @@ public class RunServlet extends HttpServlet {
 			startRunUnlessBusy(config, scenario, resp);
 		} catch (final NoSuchMethodException | RuntimeException e) {
 			LogUtil.exception(Level.WARN, e, "Failed to run a scenario with the request {}", req);
-			setBadRequestResponse(resp, e);
+			setBadRequestResponse(
+							resp,
+							e,
+							aggregatedConfigWithArgs != null ? aggregatedConfigWithArgs.schema() : null,
+							aggregatedConfigWithArgs != null ? aggregatedConfigWithArgs.pathSep() : "-");
 		}
 	}
 
@@ -188,21 +197,128 @@ public class RunServlet extends HttpServlet {
 		return run == null || run.isFinished() ? null : run;
 	}
 
+	/** The 400 body for a refused value whose setting the schema does not name. */
+	static final String UNPLACED_VALUE_TYPE = "invalid configuration value type";
+
+	/** The 400 body for a refused option whose schema branch is not known. */
+	static final String UNPLACED_OPTION = "invalid configuration option";
+
+	/** The 400 body for a refused boolean value whose setting the schema does not name. */
+	static final String UNPLACED_BOOLEAN = "invalid boolean value; give true or false";
+
 	/**
-	 * Answers 400. A boolean value the engine refused is named in the body, as plain text, so the client
-	 * that posted it can say which setting to correct; the message names a boolean setting and its value,
-	 * never a secret. A defaults value refused where the setting takes text is named the same way; its
-	 * message names the setting only. Any other failure keeps the empty body it had.
+	 * Answers 400 for a failure with no schema to check its setting against; see
+	 * {@link #setBadRequestResponse(HttpServletResponse, Throwable, Map, String)}.
 	 */
 	static void setBadRequestResponse(final HttpServletResponse resp, final Throwable failure) throws IOException {
+		setBadRequestResponse(resp, failure, null, "-");
+	}
+
+	/**
+	 * Answers 400. A setting the engine refused in the posted settings is named in the body, as plain
+	 * text, so the client that posted it can say which setting to correct; see
+	 * {@link #badRequestMessage}. A refusal raised while the run's steps are built answers its vetted
+	 * public message, if it has one. Any other failure keeps the empty body it had.
+	 */
+	static void setBadRequestResponse(
+					final HttpServletResponse resp,
+					final Throwable failure,
+					final Map<String, Object> schema,
+					final String pathSep)
+					throws IOException {
 		resp.setStatus(HttpServletResponse.SC_BAD_REQUEST);
-		for (var cause = failure; cause != null; cause = cause.getCause()) {
-			if (cause instanceof InvalidBooleanValueException || cause instanceof InvalidTextValueException) {
-				resp.setContentType("text/plain; charset=UTF-8");
-				resp.getWriter().print(cause.getMessage());
-				return;
+		final var message = badRequestMessage(failure, schema, pathSep);
+		if (message != null) {
+			resp.setContentType("text/plain; charset=UTF-8");
+			resp.getWriter().print(message);
+		}
+	}
+
+	/**
+	 * The 400 body for a refused setting in the failure's causes, or {@code null} when none is refused.
+	 * The body is built from the schema's own keys, checked against the schema, and the type the setting
+	 * takes: never from a refusal's message, the refused value or a key the request gave, any of which
+	 * could carry a credential. A value of the wrong type names the setting, the type it takes and the
+	 * kind of value given ({@code storage-driver-threads: expected int, got string}); a value given for a
+	 * group of settings names the group ({@code load-op-recycle: expected map}); an unknown key names
+	 * only the schema branch it was given under. A refused text value keeps its message, which names the
+	 * setting only. A refusal that cannot be placed against the schema answers a generic message.
+	 * Failing those, a configuration refusal raised while the run's steps are built answers its
+	 * {@linkplain IllegalConfigurationException#publicMessage() public message}, which its site vetted
+	 * to hold no configured value; a refusal without one keeps the empty body.
+	 */
+	static String badRequestMessage(final Throwable failure, final Map<String, Object> schema, final String pathSep) {
+		final Set<Throwable> visited = Collections.newSetFromMap(new IdentityHashMap<>());
+		for (var cause = failure; cause != null && visited.add(cause); cause = cause.getCause()) {
+			if (cause instanceof InvalidTextValueException) {
+				return cause.getMessage();
+			}
+			if (cause instanceof InvalidBooleanValueException refused) {
+				// Only a string other than true or false is refused this way; the value is never quoted
+				final var path = refused.path();
+				return path != null && schema != null && ConfigUtil.isBooleanSetting(schema, path, pathSep)
+								? path + ": expected boolean, got string"
+								: UNPLACED_BOOLEAN;
+			}
+			if (cause instanceof InvalidValueTypeException invalidType) {
+				final var path = ConfigUtil.resolveSchemaLeafPath(schema, invalidType.path(), pathSep);
+				if (path == null) {
+					return UNPLACED_VALUE_TYPE;
+				}
+				return path + ": expected " + ConfigUtil.schemaTypeName((Class<?>) ConfigUtil.schemaNode(schema, path, pathSep))
+								+ ", got " + valueTypeName(invalidType.actualType());
+			}
+			if (cause instanceof ConfigUtil.SchemaPathException schemaPath) {
+				final var branch = schemaPath.schemaBranch();
+				if (branch == null || !(ConfigUtil.schemaNode(schema, branch, pathSep) instanceof Map<?, ?>)) {
+					return UNPLACED_OPTION;
+				}
+				return schemaPath.expectedMap()
+								? branch + ": expected map"
+								: UNPLACED_OPTION + " under \"" + branch + "\"";
+			}
+			if (cause instanceof InvalidValuePathException invalidPath) {
+				final var path = invalidPath.path();
+				final var prefix = ConfigUtil.definedPrefix(schema, path, pathSep);
+				if (prefix == null) {
+					return UNPLACED_OPTION;
+				}
+				return prefix.equals(path) && ConfigUtil.schemaNode(schema, prefix, pathSep) instanceof Map<?, ?>
+								? prefix + ": expected map"
+								: UNPLACED_OPTION + " under \"" + prefix + "\"";
 			}
 		}
+		final var refusal = IllegalConfigurationException.findPublic(failure);
+		return refusal == null ? null : refusal.publicMessage();
+	}
+
+	/** The plain name of the kind of value a request gave, as a YAML or JSON parser reads it. */
+	private static String valueTypeName(final Class<?> type) {
+		if (type == null) {
+			return "null";
+		}
+		if (type == String.class) {
+			return "string";
+		}
+		if (type == Boolean.class) {
+			return "boolean";
+		}
+		if (type == Integer.class || type == Short.class || type == Byte.class) {
+			return "int";
+		}
+		if (type == Long.class) {
+			return "long";
+		}
+		if (Number.class.isAssignableFrom(type)) {
+			return "number";
+		}
+		if (List.class.isAssignableFrom(type)) {
+			return "list";
+		}
+		if (Map.class.isAssignableFrom(type)) {
+			return "map";
+		}
+		return "another type";
 	}
 
 	@Override
@@ -363,7 +479,9 @@ public class RunServlet extends HttpServlet {
 	 * Wrapper around a Run that publishes terminal status only after the
 	 * delegate's cleanup has returned: {@code STOPPED} after a requested stop or once the JVM has begun
 	 * to exit, {@code FAILED} with a category and an engine-built message after a scenario failure,
-	 * else {@code COMPLETED}.
+	 * else {@code COMPLETED}. Before it publishes, it waits, once and within a bound, for the queued
+	 * log events, such as the copied operation traces, to reach the step's files, which a reader
+	 * fetches at the terminal status; at JVM exit the shutdown hook writes them instead.
 	 */
 	static final class StatusAwareRun implements Run {
 
@@ -376,10 +494,22 @@ public class RunServlet extends HttpServlet {
 		private final AtomicBoolean stopRequested = new AtomicBoolean();
 		private final AtomicReference<ExecutionState> executionState = new AtomicReference<>(ExecutionState.NEW);
 		private final CountDownLatch completion = new CountDownLatch(1);
+		private final LongPredicate logDrain;
+		// Only the thread that runs the delegate reads and sets it.
+		private boolean logsDrained;
 
 		StatusAwareRun(final Run delegate, final ApiStatus apiStatus) {
+			this(delegate, apiStatus, LogUtil::awaitQueuedEventsUninterruptibly);
+		}
+
+		/**
+		 * @param logDrain waits up to the given milliseconds for the queued log events to be written,
+		 *     and tells whether they were
+		 */
+		StatusAwareRun(final Run delegate, final ApiStatus apiStatus, final LongPredicate logDrain) {
 			this.delegate = delegate;
 			this.apiStatus = apiStatus;
+			this.logDrain = logDrain;
 		}
 
 		@Override
@@ -401,7 +531,11 @@ public class RunServlet extends HttpServlet {
 			try {
 				failure = runDelegate();
 			} catch (final RunTerminalException e) {
-				apiStatus.setFailed(e.stepId(), e.category(), e.getMessage());
+				try {
+					drainLogsOnce();
+				} finally {
+					apiStatus.setFailed(e.stepId(), e.category(), e.getMessage());
+				}
 				throw e;
 			} catch (final Error e) {
 				// A Java error from a call the scenario makes passes the script engine as it is
@@ -418,6 +552,7 @@ public class RunServlet extends HttpServlet {
 				}
 			} finally {
 				try {
+					drainLogsOnce();
 					// A stop's interruption reaches the scenario as a failure, so a requested stop wins. The
 					// shutdown hook stops the run with no request, and the scenario may then end normally.
 					if (stopRequested.get() || JvmExit.begun()) {
@@ -433,6 +568,33 @@ public class RunServlet extends HttpServlet {
 					executionState.set(ExecutionState.FINISHED);
 					completion.countDown();
 				}
+			}
+		}
+
+		/**
+		 * Waits for the queued log events once, before the first terminal status this run publishes:
+		 * for at most {@link LogDrainBounds#RUN_STOPPED_MILLIS} after a requested stop, else {@link
+		 * LogDrainBounds#RUN_END_MILLIS}. An interrupt does not cut the wait short: a stop interrupts
+		 * the scenario thread before it gets here. Once the JVM has begun to exit it does not wait. A
+		 * wait that runs out is warned of only while the queue has room: a log call into a full queue
+		 * would hold the end back past the bound.
+		 */
+		private void drainLogsOnce() {
+			if (logsDrained) {
+				return;
+			}
+			logsDrained = true;
+			if (JvmExit.begun()) {
+				return;
+			}
+			final long maxWaitMillis = stopRequested.get()
+							? LogDrainBounds.RUN_STOPPED_MILLIS
+							: LogDrainBounds.RUN_END_MILLIS;
+			final long start = System.nanoTime();
+			if (!logDrain.test(maxWaitMillis) && LogUtil.hasQueueHeadroom()) {
+				Loggers.ERR.warn(
+								"The run's queued log events were not written after {} ms; its end is reported, and its files may miss their last rows",
+								TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start));
 			}
 		}
 

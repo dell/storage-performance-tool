@@ -9,12 +9,14 @@ import static com.dell.spt.base.env.DateUtil.TZ_UTC;
 import com.dell.spt.base.concurrent.DaemonBase;
 import com.dell.spt.base.concurrent.JvmExit;
 import java.util.Calendar;
+import java.util.concurrent.TimeUnit;
 import org.apache.logging.log4j.Level;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 import org.apache.logging.log4j.ThreadContext;
 import org.apache.logging.log4j.core.LoggerContext;
 import org.apache.logging.log4j.core.appender.AbstractOutputStreamAppender;
+import org.apache.logging.log4j.core.async.AsyncLoggerContext;
 import org.apache.logging.log4j.core.util.datetime.DatePrinter;
 import org.apache.logging.log4j.core.util.datetime.FastDateFormat;
 
@@ -70,6 +72,128 @@ public interface LogUtil {
 					((AbstractOutputStreamAppender) appender).getManager().flush();
 				}
 			}
+		}
+	}
+
+	/**
+	 * Waits until the asynchronous loggers have written every event queued before the call, for at
+	 * most {@code timeoutMillis}. A caller that logs an event and then publishes a state from which a
+	 * reader fetches the log file calls it in between.
+	 *
+	 * @return whether the queue was seen empty in time; {@code true} at once for a synchronous
+	 *     logger context
+	 */
+	static boolean awaitQueuedEvents(final long timeoutMillis) {
+		if (!(Loggers.ERR instanceof org.apache.logging.log4j.core.Logger coreLogger)
+						|| !(coreLogger.getContext() instanceof AsyncLoggerContext asyncContext)) {
+			return true;
+		}
+		boolean written = false;
+		try {
+			final var ringBuffer = asyncContext.createRingBufferAdmin();
+			final long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMillis);
+			// The consumer gives a slot back only after it has written the event in it; another thread
+			// that keeps logging can keep the queue from emptying, which the deadline bounds
+			while (true) {
+				if (ringBuffer.getRemainingCapacity() == ringBuffer.getBufferSize()) {
+					written = true;
+					break;
+				}
+				if (System.nanoTime() - deadline >= 0) {
+					break;
+				}
+				Thread.sleep(1);
+			}
+		} catch (final InterruptedException e) {
+			Thread.currentThread().interrupt();
+		} catch (final RuntimeException e) {
+			// A context that is stopping has no queue to wait for
+		}
+		return written;
+	}
+
+	/**
+	 * Waits for the asynchronous loggers to write every queued event, for at most {@code maxWaitMillis},
+	 * and gives up once they make no progress for {@link LogDrainBounds#STALL_MILLIS}. An interrupt,
+	 * pending or arriving, does not end the wait; the thread's interrupt flag is restored before it
+	 * returns. Nothing is flushed: a file appender writes through, and flushing a blocked console
+	 * stream could hang past the bound.
+	 *
+	 * @return whether the queue was seen empty; {@code true} at once for a synchronous logger context
+	 */
+	static boolean awaitQueuedEventsUninterruptibly(final long maxWaitMillis) {
+		return awaitQueuedEventsUninterruptibly(LogDrainBounds.STALL_MILLIS, maxWaitMillis);
+	}
+
+	/**
+	 * As {@link #awaitQueuedEventsUninterruptibly(long)}, giving up after {@code stallMillis} with no
+	 * progress. Progress is a new high of the queue's free capacity: a logger that keeps logging holds
+	 * the queue near empty without emptying it, and costs the stall window, not the whole bound.
+	 */
+	static boolean awaitQueuedEventsUninterruptibly(final long stallMillis, final long maxWaitMillis) {
+		if (!(Loggers.ERR instanceof org.apache.logging.log4j.core.Logger coreLogger)
+						|| !(coreLogger.getContext() instanceof AsyncLoggerContext asyncContext)) {
+			return true;
+		}
+		boolean interrupted = Thread.interrupted();
+		boolean written = false;
+		try {
+			final var ringBuffer = asyncContext.createRingBufferAdmin();
+			final long bufferSize = ringBuffer.getBufferSize();
+			final long start = System.nanoTime();
+			final long deadline = start + TimeUnit.MILLISECONDS.toNanos(Math.max(0L, maxWaitMillis));
+			final long stallNanos = TimeUnit.MILLISECONDS.toNanos(Math.max(0L, stallMillis));
+			long lastProgress = start;
+			long highestFree = ringBuffer.getRemainingCapacity();
+			while (true) {
+				final long free = ringBuffer.getRemainingCapacity();
+				if (free == bufferSize) {
+					written = true;
+					break;
+				}
+				final long now = System.nanoTime();
+				if (free > highestFree) {
+					highestFree = free;
+					lastProgress = now;
+				}
+				if (now - deadline >= 0 || now - lastProgress >= stallNanos) {
+					break;
+				}
+				try {
+					Thread.sleep(1);
+				} catch (final InterruptedException e) {
+					interrupted = true;
+				}
+			}
+		} catch (final RuntimeException e) {
+			// A context that is stopping has no queue to wait for
+		} finally {
+			if (interrupted) {
+				Thread.currentThread().interrupt();
+			}
+		}
+		return written;
+	}
+
+	/**
+	 * Whether the asynchronous loggers' queue has at least {@link LogDrainBounds#QUEUE_HEADROOM_SLOTS}
+	 * free slots, so that a log call returns at once. It does not wait. A caller whose wait for the
+	 * queue ran out checks it before it logs so: with a full queue and a stuck consumer, the log call
+	 * would block past every bound. {@code true} for a synchronous or stopped logger context.
+	 */
+	static boolean hasQueueHeadroom() {
+		if (!(Loggers.ERR instanceof org.apache.logging.log4j.core.Logger coreLogger)
+						|| !(coreLogger.getContext() instanceof AsyncLoggerContext asyncContext)) {
+			return true;
+		}
+		try {
+			final var ringBuffer = asyncContext.createRingBufferAdmin();
+			// A stopped context reports a size of 0: it queues nothing
+			return ringBuffer.getBufferSize() == 0
+							|| ringBuffer.getRemainingCapacity() >= LogDrainBounds.QUEUE_HEADROOM_SLOTS;
+		} catch (final RuntimeException e) {
+			// A context that is stopping has no queue to block on
+			return true;
 		}
 	}
 

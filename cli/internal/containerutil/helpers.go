@@ -32,12 +32,7 @@ func IsSptLike(name, image string) bool {
 		return true
 	}
 
-	normalizedImage := strings.TrimSpace(image)
-	if normalizedImage == constants.DefaultSptImage || normalizedImage == constants.LegacyMongooseImage {
-		return true
-	}
-
-	return false
+	return strings.TrimSpace(image) == constants.DefaultSptImage
 }
 
 // AnySpt reports whether any item in a list appears to be a Spt

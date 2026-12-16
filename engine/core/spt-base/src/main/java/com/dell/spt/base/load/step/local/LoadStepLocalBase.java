@@ -32,6 +32,8 @@ import com.dell.spt.base.load.step.file.FileManager;
 import com.dell.spt.base.storage.driver.AdmissionPhase;
 import com.dell.spt.base.load.step.local.context.LoadStepContext;
 import com.dell.spt.base.load.step.local.context.LoadStepContextImpl;
+import com.dell.spt.base.concurrent.JvmExit;
+import com.dell.spt.base.logging.LogDrainBounds;
 import com.dell.spt.base.logging.LogUtil;
 import com.dell.spt.base.logging.Loggers;
 import com.dell.spt.base.metrics.MetricsManager;
@@ -1801,6 +1803,7 @@ public abstract class LoadStepLocalBase extends LoadStepBase {
 				throw failure;
 			} finally {
 				publishNicPaths();
+				drainQueuedLogEvents();
 			}
 			releaseContextCopies();
 			released = true;
@@ -1847,11 +1850,34 @@ public abstract class LoadStepLocalBase extends LoadStepBase {
 		stepContexts.clear();
 		releaseContextCopies();
 		released = true;
+		drainQueuedLogEvents();
 		if (failure instanceof IOException e) {
 			throw e;
 		}
 		if (failure instanceof RuntimeException e) {
 			throw e;
+		}
+	}
+
+	/**
+	 * Waits, briefly, for this engine's queued log events, such as the slice's last operation trace
+	 * and integrity rows, to reach their files before the close returns and the entry reads them. A
+	 * worker's close runs inside the entry's call, so the wait stays well under its RMI response
+	 * timeout; the entry then polls {@code drainLogs} for what is left. Once the JVM has begun to exit
+	 * it does not wait: the shutdown hook writes the queue within its own bound. What it found is
+	 * logged only while the queue has room, so that a full queue cannot hold the close.
+	 */
+	static void drainQueuedLogEvents() {
+		if (JvmExit.begun()) {
+			return;
+		}
+		final long start = System.nanoTime();
+		final boolean written = LogUtil.awaitQueuedEventsUninterruptibly(LogDrainBounds.SLICE_CLOSE_MILLIS);
+		if (LogUtil.hasQueueHeadroom()) {
+			Loggers.MSG.debug(
+							"The slice's close waited {} ms for the queued log events: {}",
+							TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start),
+							written ? "written" : "not all written");
 		}
 	}
 

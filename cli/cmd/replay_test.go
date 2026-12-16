@@ -211,8 +211,10 @@ func TestResolveReplayRunError(t *testing.T) {
 	}
 	stopped := ended(1)
 	stopped.Tracker = &portcheck.RunResult{FinalState: constants.StateStopped}
+	stopped.Interrupted = true
 	untracked := ended(1)
 	untracked.TrackerErr = errors.New("tracking failed")
+	untracked.Interrupted = true
 
 	cases := []struct {
 		name           string
@@ -227,8 +229,8 @@ func TestResolveReplayRunError(t *testing.T) {
 		{name: "a scenario loop runs more steps than it names", outcome: ended(5)},
 		{name: "launch error stays the cause", runErr: launchErr, outcome: ended(1), wantErr: launchErr},
 		{name: "auto-terminate explains its missing steps", autoTerminated: true, outcome: ended(1)},
-		{name: "a stop explains its missing steps", outcome: stopped},
-		{name: "a failed tracker can't judge", outcome: untracked},
+		{name: "a stop this CLI made explains its missing steps", outcome: stopped},
+		{name: "a tracker a Ctrl-C ended can't judge", outcome: untracked},
 		{name: "no summary can't judge", outcome: autoResultsOutcome{}},
 	}
 	for _, tc := range cases {
@@ -1174,7 +1176,7 @@ func TestReplayCommandReleasesLaunchersOnAuthoritativeWorkloadTerminal(t *testin
 				return []string{"replay-001-runtime-create"}, nil
 			}
 			discoverFleetStepIDsFunc = func(context.Context, string, int64) ([]string, error) { return nil, nil }
-			newResultsFetcherFunc = func(_, output string) autoResultsFetcher { return &fakeFetcher{output: output} }
+			newResultsFetcherFunc = func(_, output string, _ []string) autoResultsFetcher { return &fakeFetcher{output: output} }
 			generateRunSummaryFunc = func(context.Context, string, io.Writer, summary.RunEnd) (*summary.RunSummary, error) { return nil, nil }
 
 			// Mirror the real runners: never complete on our own, only on the

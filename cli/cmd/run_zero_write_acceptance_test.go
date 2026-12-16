@@ -135,7 +135,7 @@ func TestWriteVerifyZeroSuccessfulCreateStopsReadAndExitsOne(t *testing.T) {
 	defer metricsServer.Close()
 
 	resultsRoot := t.TempDir()
-	newResultsFetcherFunc = func(_, output string) autoResultsFetcher {
+	newResultsFetcherFunc = func(_, output string, _ []string) autoResultsFetcher {
 		return &fakeFetcher{output: output, onFetch: func(root string, stepIDs []string) error {
 			if len(stepIDs) != 1 || stepIDs[0] != createStep {
 				return errors.New("unexpected zero-write step set")
@@ -343,7 +343,7 @@ func TestReadVerifyFailedListStopsReadAndRunEExitsOne(t *testing.T) {
 		if marshalErr != nil {
 			t.Fatal(marshalErr)
 		}
-		newResultsFetcherFunc = func(_, output string) autoResultsFetcher {
+		newResultsFetcherFunc = func(_, output string, _ []string) autoResultsFetcher {
 			return &fakeFetcher{output: output, onFetch: func(root string, stepIDs []string) error {
 				fetchedStepIDs = append([]string(nil), stepIDs...)
 				if len(stepIDs) != 1 || stepIDs[0] != runtimeList {

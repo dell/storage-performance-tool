@@ -1,6 +1,7 @@
 package com.dell.spt.base.load.step.client;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -195,6 +196,37 @@ class CompositeRefusalAtClientTest {
 						new IllegalStateException("Failed", new IllegalConfigurationException("No item input available")), 1, 2);
 		assertEquals(IntegrityTerminalException.Category.EXECUTION, other.category());
 		assertEquals("engine 2 of 2 did not start; see the engine log", other.getMessage());
+	}
+
+	@Test
+	void aSliceThatRefusesASettingWithAPublicMessageReportsIt() throws Exception {
+		final var client = new TestLoadStepClient(TestConfigBuilder.config(), List.of(), List.of(), mock(MetricsManager.class));
+		final var publicRefusal = IllegalConfigurationException.publicFailure(
+						"storage.net.interfaces needs the epoll transport to bind connections to a NIC, but its native library"
+										+ " did not load on this host: /tmp/libnetty_transport_native_epoll.so: cannot open",
+						"storage.net.interfaces needs the epoll transport to bind connections to a NIC, but its native library"
+										+ " did not load on this host",
+						null);
+		final var cause = new IllegalStateException("Failed to initialize the storage driver", publicRefusal);
+
+		final var entry = client.sliceStartFailure(cause, 0, 1);
+		assertEquals(IntegrityTerminalException.Category.CONFIGURATION, entry.category());
+		assertEquals("engine 1 of 1 did not start: " + publicRefusal.publicMessage(), entry.getMessage());
+		assertEquals(client.loadStepId(), entry.stepId());
+		assertSame(cause, entry.getCause());
+
+		// As it arrives from a worker: the remote call's own wrapper around the slice's
+		final var worker = client.sliceStartFailure(new RuntimeException("remote", cause), 1, 2);
+		assertEquals("engine 2 of 2 did not start: " + publicRefusal.publicMessage(), worker.getMessage());
+
+		final var barrier = client.barrierStartFailure(cause, "entry", 0, 2);
+		assertEquals(IntegrityTerminalException.Category.CONFIGURATION, barrier.category());
+		assertEquals(
+						"Step " + client.loadStepId() + " did not start: entry: " + publicRefusal.publicMessage(),
+						barrier.getMessage());
+		for (final var failure : List.of(entry, worker, barrier)) {
+			assertFalse(failure.getMessage().contains("/tmp"), failure.getMessage());
+		}
 	}
 
 	private static IllegalConfigurationException refusal() {

@@ -4,18 +4,27 @@ import com.dell.spt.base.control.run.RunTerminalException;
 import com.dell.spt.base.integrity.IntegrityTerminalException;
 import com.dell.spt.base.load.step.LoadStep;
 import com.dell.spt.base.load.step.PreparationStatus;
+import com.dell.spt.base.logging.LogUtil;
 import com.dell.spt.base.nic.pool.ItemSizeRecording;
+import java.rmi.ConnectException;
+import java.rmi.ConnectIOException;
+import java.rmi.NoSuchObjectException;
 import java.rmi.RemoteException;
+import java.rmi.UnknownHostException;
 import java.rmi.UnmarshalException;
 import java.util.ArrayList;
+import java.util.Collections;
+import java.util.IdentityHashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.FutureTask;
 import java.util.concurrent.ThreadLocalRandom;
 import java.util.concurrent.TimeUnit;
 import java.util.function.LongSupplier;
+import org.apache.logging.log4j.Level;
 
 /**
  * The Entry Node's side of the admission barrier of a step in which any engine has a NIC set: no
@@ -27,6 +36,10 @@ final class AdmissionBarrier {
 	static final String TIMEOUT_SETTING = "load.step.preparation.timeout";
 
 	private static final String ENTRY_DISTRIBUTING = "distributing items";
+
+	private static final String UNREACHABLE = "the engine could not be reached";
+
+	private static final String SEE_THE_LOG = "see the engine log";
 
 	private record Slice(String node, LoadStep step) {}
 
@@ -107,9 +120,33 @@ final class AdmissionBarrier {
 			if (lacksTheMethods(e)) {
 				throw unsupported(node, e);
 			}
-			throw failure("Step " + stepId + " did not start: " + node + ": " + e.getMessage(), e);
+			LogUtil.exception(Level.ERROR, e, "{}: could not arm the admission barrier on {}", stepId, node);
+			throw failure("Step " + stepId + " did not start: " + node + ": " + publicCause(e), e);
 		}
 		slices.add(new Slice(node, slice));
+	}
+
+	/**
+	 * The public text for a failed call to an engine, which never quotes the exception's own text, as
+	 * an RMI exception carries the remote engine's internal error: a typed terminal failure's
+	 * message, which is public by contract, else whether the engine could not be reached, else a
+	 * pointer to the log, which has the full cause.
+	 */
+	static String publicCause(final Throwable failure) {
+		final var typed = RunTerminalException.find(failure);
+		if (typed != null) {
+			return typed.getMessage();
+		}
+		final Set<Throwable> visited = Collections.newSetFromMap(new IdentityHashMap<>());
+		for (Throwable cause = failure; cause != null && visited.add(cause); cause = cause.getCause()) {
+			if (cause instanceof ConnectException
+							|| cause instanceof ConnectIOException
+							|| cause instanceof UnknownHostException
+							|| cause instanceof NoSuchObjectException) {
+				return UNREACHABLE;
+			}
+		}
+		return SEE_THE_LOG;
 	}
 
 	/**
@@ -181,7 +218,9 @@ final class AdmissionBarrier {
 		try {
 			return slice.step().preparationStatus(id);
 		} catch (final RemoteException e) {
-			throw failure("Step " + stepId + " did not start: " + slice.node() + ": " + e.getMessage(), e);
+			LogUtil.exception(
+							Level.ERROR, e, "{}: could not get the preparation status from {}", stepId, slice.node());
+			throw failure("Step " + stepId + " did not start: " + slice.node() + ": " + publicCause(e), e);
 		}
 	}
 
@@ -196,8 +235,9 @@ final class AdmissionBarrier {
 				cause = "its preparation was fenced";
 			} catch (final Exception e) {
 				thrown = e;
+				LogUtil.exception(Level.ERROR, e, "{}: could not release admission on {}", stepId, slice.node());
 				throw failure(
-								"Step " + stepId + " stopped: admission could not be released on " + slice.node() + ": " + e.getMessage(),
+								"Step " + stepId + " stopped: admission could not be released on " + slice.node() + ": " + publicCause(e),
 								thrown);
 			}
 			throw failure("Step " + stepId + " stopped: admission could not be released on " + slice.node() + ": " + cause, null);

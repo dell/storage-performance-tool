@@ -76,8 +76,21 @@ func TestMonitorStatusRejectsTerminalStateForDifferentOwnedRun(t *testing.T) {
 }
 
 func TestMonitorStatusCompletesOnlyAfterMatchingOwnedRun(t *testing.T) {
-	for _, state := range []string{"COMPLETED", "FAILED", "STOPPED"} {
-		t.Run(state, func(t *testing.T) {
+	for _, tc := range []struct {
+		name           string
+		state          string
+		sessionManaged bool
+		wantFailure    string
+	}{
+		{name: "COMPLETED", state: constants.StateCompleted},
+		{name: "FAILED", state: constants.StateFailed, wantFailure: "Test FAILED"},
+		// Without a RunSession, a STOPPED run that this CLI did not stop was
+		// stopped from outside, so it fails.
+		{name: "STOPPED", state: constants.StateStopped, wantFailure: "Test FAILED: " + errExternalStop.Error()},
+		{name: "STOPPED session-managed", state: constants.StateStopped, sessionManaged: true},
+	} {
+		state := tc.state
+		t.Run(tc.name, func(t *testing.T) {
 			var matching atomic.Bool
 			server := httptest.NewServer(http.HandlerFunc(func(
 				writer http.ResponseWriter, request *http.Request,
@@ -99,6 +112,7 @@ func TestMonitorStatusCompletesOnlyAfterMatchingOwnedRun(t *testing.T) {
 			orchestrator.statusInterval = 5 * time.Millisecond
 			orchestrator.apiClient = NewSptAPIClient(server.URL)
 			orchestrator.apiClient.SetRunID("77")
+			orchestrator.sessionManaged = tc.sessionManaged
 			updates := make(chan *TestStatus, 16)
 			outputs := make(chan string, 4)
 			errorMessages := make(chan string, 1)
@@ -132,19 +146,22 @@ func TestMonitorStatusCompletesOnlyAfterMatchingOwnedRun(t *testing.T) {
 			case <-time.After(time.Second):
 				t.Fatalf("matching %s status did not complete the session", state)
 			}
-			if state == constants.StateFailed {
+			if tc.wantFailure != "" {
 				select {
 				case message := <-errorMessages:
-					if !strings.Contains(message, "Test FAILED") {
-						t.Fatalf("failure output = %q", message)
+					if !strings.Contains(message, tc.wantFailure) {
+						t.Fatalf("failure output = %q, want %q", message, tc.wantFailure)
 					}
 				case <-time.After(time.Second):
 					t.Fatal("matching failure produced no error")
 				}
 				if orchestrator.CompletionError() == nil {
-					t.Fatal("matching failed status did not retain a completion error")
+					t.Fatalf("matching %s status did not retain a completion error", state)
 				}
 			} else {
+				if err := orchestrator.CompletionError(); err != nil {
+					t.Fatalf("matching %s status recorded completion error %v", state, err)
+				}
 				select {
 				case output := <-outputs:
 					if output != "Test "+state {

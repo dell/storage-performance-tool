@@ -62,6 +62,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.BooleanSupplier;
 import java.util.function.Function;
@@ -88,6 +89,7 @@ final class NicSetLoopback implements AutoCloseable {
 	static final String HOSTNAME = "s3-b.example";
 	static final String BUCKET = "/bucket";
 	private static final long HOLD_SECONDS = 30;
+	private static final ThreadLocal<Runnable> REPLY_STARTED = new ThreadLocal<>();
 	private static final Pattern KEY = Pattern.compile("<Key>([^<]*)</Key>");
 
 	private static final NicInventory.Sysctls SYSCTLS = new NicInventory.Sysctls(1, 2, 2);
@@ -148,6 +150,8 @@ final class NicSetLoopback implements AutoCloseable {
 	volatile long abortDelayMillis;
 	/** Whether the stub never answers a multipart abort: it holds the request until {@link #close()}. */
 	volatile boolean abortsUnanswered;
+	/** How long the stub holds each handler after its reply, a test of the counter's end; 0 by default. */
+	volatile long lingerAfterReplyMillis;
 	private final CountDownLatch closed = new CountDownLatch(1);
 	/** The body of the replies that fail requests chosen above. */
 	volatile String failureBody = "error";
@@ -543,7 +547,7 @@ final class NicSetLoopback implements AutoCloseable {
 		}
 	}
 
-	/** The most requests from {@code source} the stub was answering at once. */
+	/** The most requests from {@code source} the stub had not yet started answering. */
 	int peakConcurrency(final String source) {
 		final var peak = peaks.get(source);
 		return peak == null ? 0 : peak.get();
@@ -557,6 +561,43 @@ final class NicSetLoopback implements AutoCloseable {
 		serverThreads.shutdownNow();
 	}
 
+	private Runnable countUntilReply(final String source) {
+		final var counting = new AtomicBoolean(true);
+		final Runnable stop = () -> {
+			if (counting.compareAndSet(true, false)) {
+				active.get(source).decrementAndGet();
+			}
+		};
+		REPLY_STARTED.set(stop);
+		return stop;
+	}
+
+	private void lingerAfterReply() {
+		if (lingerAfterReplyMillis > 0) {
+			try {
+				TimeUnit.MILLISECONDS.sleep(lingerAfterReplyMillis);
+			} catch (final InterruptedException e) {
+				Thread.currentThread().interrupt();
+			}
+		}
+	}
+
+	private static void sendReply(final HttpExchange exchange, final int status, final long length) throws IOException {
+		final var stop = REPLY_STARTED.get();
+		if (stop != null) {
+			stop.run();
+		}
+		exchange.sendResponseHeaders(status, length);
+	}
+
+	private static void dropExchange(final HttpExchange exchange) {
+		final var stop = REPLY_STARTED.get();
+		if (stop != null) {
+			stop.run();
+		}
+		exchange.close();
+	}
+
 	private void handle(final int listener, final HttpExchange exchange) throws IOException {
 		try (exchange) {
 			final var body = exchange.getRequestBody().readAllBytes();
@@ -568,21 +609,22 @@ final class NicSetLoopback implements AutoCloseable {
 							exchange.getRequestHeaders().getFirst("Range"));
 			final var concurrent = active.computeIfAbsent(source, unused -> new AtomicInteger()).incrementAndGet();
 			peaks.computeIfAbsent(source, unused -> new AtomicInteger()).accumulateAndGet(concurrent, Math::max);
+			final var stopCounting = countUntilReply(source);
 			try {
 				requests.add(request);
 				final var objectRequest = request.isObjectRequest() ? objectRequestCount.incrementAndGet() : 0;
 				if (objectRequest > 0 && dropOnListener.test(listener)) {
-					exchange.close();
+					dropExchange(exchange);
 					return;
 				}
 				if (objectRequest > 0 && dropObjectRequest.test(objectRequest)) {
-					exchange.close();
+					dropExchange(exchange);
 					return;
 				}
 				if (objectRequest > 0 && (failObjectRequest.test(objectRequest) || (failParts && request.isPart())
 								|| failRequest.test(request))) {
 					final var error = failureBody.getBytes(StandardCharsets.UTF_8);
-					exchange.sendResponseHeaders(failureStatus, error.length);
+					sendReply(exchange, failureStatus, error.length);
 					exchange.getResponseBody().write(error);
 					return;
 				}
@@ -600,14 +642,16 @@ final class NicSetLoopback implements AutoCloseable {
 				final var held = gate;
 				if (held != null && request.isObjectRequest() && holdOnListener.test(listener)
 								&& !held.await(HOLD_SECONDS, TimeUnit.SECONDS)) {
-					exchange.sendResponseHeaders(503, -1);
+					sendReply(exchange, 503, -1);
 					return;
 				}
 				answer(request, body, exchange);
 			} catch (final InterruptedException e) {
 				Thread.currentThread().interrupt();
 			} finally {
-				active.get(source).decrementAndGet();
+				lingerAfterReply();
+				stopCounting.run();
+				REPLY_STARTED.remove();
 			}
 		}
 	}
@@ -623,7 +667,7 @@ final class NicSetLoopback implements AutoCloseable {
 				// A part sent after its upload was aborted finds no upload, as on S3.
 				final var parts = uploads.get(param(query, "uploadId"));
 				if (parts == null) {
-					exchange.sendResponseHeaders(404, -1);
+					sendReply(exchange, 404, -1);
 					return;
 				}
 				parts.put(Integer.parseInt(param(query, "partNumber")), body);
@@ -633,7 +677,7 @@ final class NicSetLoopback implements AutoCloseable {
 				}
 				final var reply = partReplyBody;
 				if (reply == null) {
-					exchange.sendResponseHeaders(200, -1);
+					sendReply(exchange, 200, -1);
 				} else {
 					respond(exchange, 200, reply);
 				}
@@ -655,7 +699,7 @@ final class NicSetLoopback implements AutoCloseable {
 				objects.put(path, body);
 			}
 			exchange.getResponseHeaders().set("ETag", "\"etag-" + requests.size() + "\"");
-			exchange.sendResponseHeaders(200, -1);
+			sendReply(exchange, 200, -1);
 		}
 		case "POST" -> {
 			if ("delete".equals(query)) {
@@ -666,7 +710,7 @@ final class NicSetLoopback implements AutoCloseable {
 				peakOpenUploads.accumulateAndGet(uploads.size(), Math::max);
 				final var sentId = initiationUploadId.apply(uploadId);
 				if (sentId == null) {
-					exchange.sendResponseHeaders(200, -1);
+					sendReply(exchange, 200, -1);
 					return;
 				}
 				respond(exchange, 200, "<InitiateMultipartUploadResult><Bucket>bucket</Bucket><Key>k</Key><UploadId>"
@@ -676,7 +720,7 @@ final class NicSetLoopback implements AutoCloseable {
 			} else {
 				final var parts = uploads.remove(param(query, "uploadId"));
 				if (parts == null) {
-					exchange.sendResponseHeaders(404, -1);
+					sendReply(exchange, 404, -1);
 					return;
 				}
 				completionBodies.add(new String(body, StandardCharsets.UTF_8));
@@ -692,15 +736,15 @@ final class NicSetLoopback implements AutoCloseable {
 			} else {
 				objects.remove(path);
 			}
-			exchange.sendResponseHeaders(204, -1);
+			sendReply(exchange, 204, -1);
 		}
 		case "HEAD" -> {
 			final var object = objects.get(path);
 			if (request.isObjectRequest() && object == null) {
-				exchange.sendResponseHeaders(404, -1);
+				sendReply(exchange, 404, -1);
 			} else {
 				exchange.getResponseHeaders().set("Content-Length", String.valueOf(object == null ? 0 : object.length));
-				exchange.sendResponseHeaders(200, -1);
+				sendReply(exchange, 200, -1);
 			}
 		}
 		case "GET" -> {
@@ -715,15 +759,15 @@ final class NicSetLoopback implements AutoCloseable {
 				final var first = Integer.parseInt(bounds[0]);
 				final var last = Integer.parseInt(bounds[1]);
 				exchange.getResponseHeaders().set("Content-Range", "bytes " + first + "-" + last + "/" + size);
-				exchange.sendResponseHeaders(206, last - first + 1);
+				sendReply(exchange, 206, last - first + 1);
 				exchange.getResponseBody().write(object == null ? new byte[last - first + 1] : Arrays.copyOfRange(object, first, last + 1));
 				return;
 			}
 			final var content = object == null ? new byte[(int) size] : object;
-			exchange.sendResponseHeaders(200, content.length == 0 ? -1 : content.length);
+			sendReply(exchange, 200, content.length == 0 ? -1 : content.length);
 			exchange.getResponseBody().write(content);
 		}
-		default -> exchange.sendResponseHeaders(405, -1);
+		default -> sendReply(exchange, 405, -1);
 		}
 	}
 
@@ -751,7 +795,7 @@ final class NicSetLoopback implements AutoCloseable {
 
 	private static void respond(final HttpExchange exchange, final int status, final String xml) throws IOException {
 		final var bytes = xml.getBytes(StandardCharsets.UTF_8);
-		exchange.sendResponseHeaders(status, bytes.length);
+		sendReply(exchange, status, bytes.length);
 		exchange.getResponseBody().write(bytes);
 	}
 
@@ -764,7 +808,7 @@ final class NicSetLoopback implements AutoCloseable {
 	private static void respondInTwoChunks(final HttpExchange exchange, final String xml) throws IOException {
 		final var trimmed = xml.stripLeading();
 		final var whitespace = xml.substring(0, xml.length() - trimmed.length());
-		exchange.sendResponseHeaders(200, 0);
+		sendReply(exchange, 200, 0);
 		final var out = exchange.getResponseBody();
 		if (!whitespace.isEmpty()) {
 			out.write(whitespace.getBytes(StandardCharsets.UTF_8));

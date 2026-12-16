@@ -45,7 +45,7 @@ func TestAutoResultsSetupFailureIsArtifactOutcome(t *testing.T) {
 	discoverFleetStepIDsFunc = func(context.Context, string, int64) ([]string, error) {
 		return nil, nil
 	}
-	newResultsFetcherFunc = func(_, output string) autoResultsFetcher {
+	newResultsFetcherFunc = func(_, output string, _ []string) autoResultsFetcher {
 		return &fakeFetcher{output: output, manifest: &results.Manifest{}}
 	}
 	generateRunSummaryFunc = func(context.Context, string, io.Writer, summary.RunEnd) (*summary.RunSummary, error) { return nil, nil }
@@ -136,11 +136,12 @@ func TestResolveRunCompletionErrorLeadsADeleteFailureWithTheFailedStep(t *testin
 }
 
 // A DELETE's final check requires COMPLETED, so its tracker must not stop at "every step looks done".
-func TestAutoResultsTrackerRequiresTheEngineFinalStateOnlyForADelete(t *testing.T) {
+// Every other run but LIST waits too, for the step files the engine writes after the totals row.
+func TestAutoResultsTrackerRequiresTheEngineFinalStateForADelete(t *testing.T) {
 	for _, test := range []struct {
 		workload string
 		want     bool
-	}{{WorkloadTypeDelete, true}, {WorkloadTypeWrite, false}} {
+	}{{WorkloadTypeDelete, true}, {WorkloadTypeWrite, true}, {WorkloadTypeList, false}} {
 		t.Run(test.workload, func(t *testing.T) {
 			step := "mt-001-20260823.100000.000-x"
 			installAutoResultsFakes(t, []string{step})

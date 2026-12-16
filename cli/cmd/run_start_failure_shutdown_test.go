@@ -165,7 +165,7 @@ func installStartFailureMonitorSeams(t *testing.T, shutdownErr error) (shutdowns
 	}
 	discoverStepIDsFunc = func(context.Context, string, int64) ([]string, error) { return []string{"mt-001-write"}, nil }
 	discoverFleetStepIDsFunc = func(context.Context, string, int64) ([]string, error) { return nil, nil }
-	newResultsFetcherFunc = func(_, output string) autoResultsFetcher {
+	newResultsFetcherFunc = func(_, output string, _ []string) autoResultsFetcher {
 		return &fakeFetcher{output: output, onFetch: func(string, []string) error {
 			record("artifacts")
 			return nil

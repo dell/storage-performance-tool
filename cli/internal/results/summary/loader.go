@@ -100,6 +100,8 @@ type StepData struct {
 	// Lifecycle is the merged operation.lifecycle.csv of a MetricsSuppressed step, for the seed
 	// shortfall warning; nil for any other step or when the file is absent or unreadable.
 	Lifecycle *OperationLifecycle
+	// SavedItems is the step's items.csv when the run asked for --save-items; nil otherwise.
+	SavedItems *SavedItems
 }
 
 // StepStatus indicates ingestion completeness for a step.
@@ -328,6 +330,9 @@ func (l *Loader) Load(ctx context.Context, runDir string) (*RunData, error) {
 				step.Lifecycle = lifecycle
 			}
 		}
+		if params.ScenarioParams.SaveItems {
+			step.SavedItems = loadSavedItems(ctx, runDir, sm)
+		}
 
 		deleteArtifactsExpected := params.DeleteArtifactsVersion > 0 &&
 			contains(deleteArtifactSteps, sm.StepID)
@@ -514,18 +519,6 @@ func (l *Loader) findConfigEntry(sm *results.StepManifest) *results.FileStatus {
 	return nil
 }
 
-// metricsPersistProbe reads only output.metrics.summary.persist, so a limit value of an
-// unexpected type can't hide a seed step's suppression.
-type metricsPersistProbe struct {
-	Output struct {
-		Metrics struct {
-			Summary struct {
-				Persist *bool `yaml:"persist"`
-			} `yaml:"summary"`
-		} `yaml:"metrics"`
-	} `yaml:"output"`
-}
-
 // stepLimitsProbe reads the step's own limits for the failure-limit warning.
 type stepLimitsProbe struct {
 	Item struct {
@@ -595,13 +588,10 @@ func (l *Loader) readStepConfig(runDir string, sm *results.StepManifest) *stepCo
 	if err != nil {
 		return nil
 	}
-	config := &stepConfig{}
-	var persist metricsPersistProbe
-	if err := yaml.Unmarshal(content, &persist); err == nil {
-		config.metricsSuppressed = persist.Output.Metrics.Summary.Persist != nil && !*persist.Output.Metrics.Summary.Persist
+	return &stepConfig{
+		metricsSuppressed: results.SummaryPersistDisabled(content),
+		limits:            readStepLimits(content),
 	}
-	config.limits = readStepLimits(content)
-	return config
 }
 
 func (c *stepConfig) metricsSummaryPersistSuppressed() bool {
@@ -818,6 +808,7 @@ type ScenarioParams struct {
 	StatDistrib    int      `json:"StatDistrib"`
 	Duration       string   `json:"Duration"`
 	Cleanup        bool     `json:"Cleanup"`
+	SaveItems      bool     `json:"SaveItems"`
 	KeepScenario   bool     `json:"KeepScenario"`
 	SliceEndpoints bool     `json:"SliceEndpoints"`
 	Interfaces     []string `json:"Interfaces"`

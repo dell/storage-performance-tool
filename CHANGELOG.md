@@ -11,6 +11,66 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 - **Read objects at random** — `spt run read --random-objects` picks each read's object uniformly at random, with replacement, from the engine's share of the item list, seeded or from `--items-file` (an `items.csv` or a canonical manifest), instead of reading it in order. It is refused with `--shuffle`, on every workload but `read`, and with fewer objects than engines. **Compatibility:** `--engine-override load.op.randomItems` (or `SPT_ENGINE_OVERRIDES`), with any value, is now refused outside a `read` of an items file without `--cleanup`; use `--random-objects`. (#511)
 - **Engine option `load.op.randomItems`** — `--load-op-randomItems`, off by default, is what `--random-objects` sets; it needs recycle off. The engine refuses it with recycle, shuffle, integrity verification, non-data items, or an endless item input. With it on, the HTTP-based drivers (`s3`, `s3-rdma`, `s3-tables`, `swift` and `atmos`) log missing-object failures past the first 10 of a step at DEBUG, with a closing count. An engine image older than the CLI doesn't know the option. (#511)
 
+### Changed
+
+- **Old internal engine image no longer treated as SPT** — Port-conflict reports no longer count a container from the pre-release internal `mongoose-v5` image as an SPT container. Containers from `ghcr.io/dell/storage-performance-tool`, from any image whose name contains `spt`, or named `spt-verify*` count as before.
+- **Engine Makefile and helper scripts** — The engine `Makefile` drops its `docker-push`, `docker-build-push`, `docker-login` and `docker-setup` targets, which needed a helper script that was not shipped; `./gradlew :bundle:dockerPushImage` still pushes to the configured registry. The developer helper scripts under `cli/tools` and `engine/tools` default to placeholder hosts, endpoints and credentials, so set `HOSTS`, `S3_ENDPOINT(S)`, `S3_ACCESS_KEY` and `S3_SECRET_KEY` for your environment.
+
+## [5.17.5] - 2026-12-14
+
+### Fixed
+
+- **Distributed read shutdown** — When a large `--items-file` read reaches its time limit, the engine can record successful responses while it recovers unused items. Previously, reads could appear stuck in flight and the engine could report a step-slice timeout. (#539, PR #542)
+- **Read recycling override** — `spt run read` now honors `--engine-override load.op.recycle.mode=false` for seeded reads and `--items-file` reads. With this setting, the read step can finish early when it exhausts the input. Reads still recycle by default. (#539, PR #541)
+
+### Changed
+
+- **Go dependencies** — Updated `golang.org/x/sys` to v0.51.0, `x/net` to v0.65.0 and `x/text` to v0.45.0 for the CLI, and `x/tools` to v0.54.0 and `x/mod` to v0.44.0 for the dead-code checker. (PR #540)
+
+## [5.17.4] - 2026-12-11
+
+### Fixed
+
+- **Runs wait for the engine to finish writing their results** — Every run except LIST now waits for the engine's final state before fetching, so results files are no longer saved short or missing. Since 5.11.0. **Compatibility:** runs end up to about 1 s later, and Ctrl-C or an engine failure while the engine finishes now exits 1 instead of 0. (#535)
+- **A run whose results summary can't be produced exits 1** — `spt run`, `spt replay` and DELETE runs now exit 1 with the cause, instead of exiting 0 with it only in `spt.log`. A summary that runs out of time still exits 0. Since 5.0.1. **Compatibility:** scripts that saw exit 0 for such runs now see 1. (#536)
+- **Op traces and integrity files are complete when a run ends** — The engine writes every queued `op.trace.csv` and integrity row before reporting the run done, so these files, including distributed workers' trace rows, are no longer cut short. Since 5.0.1. **Compatibility:** on a slow log disk a step can wait up to about 10 s, then logs a WARN. (#537)
+
+## [5.17.3] - 2026-12-09
+
+### Fixed
+
+- **Distributed runs keep every node's items list and op traces** — A distributed `write --save-items`, `mixed` run with a PUT share, or run with operation tracing now waits for the entry engine to collect every node's `items.csv`, `put-remaining.csv` or `op.trace.csv` before fetching, instead of exiting 0 with the file missing or cut short; a missing or short `items.csv` gets a warning. Since 5.6.0. **Compatibility:** these runs end a few seconds later (about 10 s more with `--cleanup`), and Ctrl-C while the files are collected exits 1 instead of 0. (#531, #533)
+- **A run that loses its engine exits 1** — `spt run` and `spt replay` exit 1 with an error, instead of exiting 0 or waiting forever, when the engine stops answering or is restarted during the run or the results fetch, when the fetch finds no totals for a step that writes them or runs out of time, when the run is stopped with `DELETE /run`, or, with `--auto-results=false`, when the engine has not answered for 2 minutes; a frozen remote engine's container is removed. A standalone DELETE run keeps its exit code. **Compatibility:** such runs used to exit 0 or hang. (#519, #522, #527, #530)
+- **Stopping a run without auto-results exits 1** — With `--auto-results=false`, Ctrl-C, SIGTERM or `DELETE /run` exits 1 instead of 0 with `Benchmark completed`, a remote-host run stopped from outside ends instead of waiting forever, and the TUI no longer freezes on SIGINT or SIGTERM. **Compatibility:** a script that saw exit 0 for such a run now sees 1. (#522)
+- **A failed step stop waits for every engine** — In a run with several engines, an interrupted or failed step stop or shutdown returns only after every engine it started has returned. (#529)
+- **Configuration errors name their cause** — A setting the storage driver refuses as it is built, for example `storage.net.ssl.provider=OPENSSL`, now gives the refusal's text and saves the step's `errors.log`, and a value of the wrong type, in the run's settings or a scenario's `config(...)` or `append(...)`, names the setting and the type it takes, never the value, instead of an empty `status 400:` reason. (#523, #524)
+- **Checksums on `s3-rdma` and `s3-aws`** — With `--checksum`, `s3-rdma` PUTs and parts send the checksum of their payload, not of the bytes after it (since 5.7.1), and `s3-aws` multipart uploads with crc32c, sha1, sha256 or crc64-nvme no longer fail at CompleteMultipartUpload (since 5.9.0); `write-verify --checksum sha256` without `--part-size` no longer fails on objects above `storage.crt.minimumPartSizeBytes`. (#518, #521)
+- **Local runs leave no undeletable engine logs** — The engine's logs stay inside its container, as on remote hosts, instead of leaving files the user cannot delete in `/tmp/spt-node-logs-*`, `/tmp/spt-diagnostics-*` or `.node-home`. **Compatibility:** `.node-home` is no longer written to the results folder, so the engine's node-level logs and the step files of an engine lost before its results were fetched are no longer kept. (#520)
+- **Credentials in saved run records** — `-s<key>` and `-a<key>` values, credential headers set with `--engine-override` and credentials in an override map literal are masked in the trace log's `# Command:` line and `spt_run_params.json`, and the run's credential values are masked in each saved `errors.log`. (#526)
+- **NIC-set start failures quote no raw exception text** — A NIC-set step whose engine call fails at start now says `the engine could not be reached` or `see the engine log` instead of quoting the Java exception. Since 5.17.0. (#525)
+
+## [5.17.2] - 2026-12-06
+
+### Added
+
+- **TLS stack and group in the engine log** — The engine log names the TLS stack (`SunJSSE` or `BCJSSE`) once per step, and the `negotiated TLS` line ends with the key-exchange group and stack, for example `group=X25519MLKEM768, stack=SunJSSE`. (#513)
+
+### Changed
+
+- **TLS stack for `pqcMode=prefer` and `require`** — `storage.net.ssl.jsseProvider` now defaults to `auto`: the JDK's TLS when it offers a configured post-quantum group (as Java 25 in the image does), otherwise Bouncy Castle TLS, which now encrypts with the JDK's AES-GCM. `cli/docs/PQC_TLS.md` gives the full rules. **Compatibility:** on the image, `prefer` and `require` now run on `SunJSSE` instead of `BCJSSE`; a blank `jsseProvider` means `auto`; on a JDK with JEP 527, a pure ML-KEM group such as `MLKEM768` mixed with a hybrid group is offered only with `jsseProvider=BCJSSE`; replayed archives that record `jsseProvider: BCJSSE` keep Bouncy Castle TLS. (#512, #513)
+- **Unknown `pqcMode` refused** — An unknown `storage.net.ssl.pqcMode`, such as `hybrid`, now stops the engine at start instead of running as `off`. **Compatibility:** also with TLS disabled and in replayed archives. (#513)
+- **TLS settings that cannot start a handshake** — Under `pqcMode` `off` or `require`, a configuration that cannot write a ClientHello, such as an empty `protocols` or `ciphers` list, now stops at start instead of failing every connection. (#513)
+- **`pqcMode=off` offers no post-quantum group** — Since 5.17.0, `off` negotiated X25519MLKEM768 on the image; it now drops post-quantum groups from `namedGroups`. **Compatibility:** `off` with only post-quantum groups in `namedGroups` stops at start. (#513)
+
+### Fixed
+
+- **`pqcMode=require` enforced** — `require` now offers only post-quantum groups over TLS 1.3, so a classical or TLS 1.2 target refuses the handshake and one ERROR per step says why; a configuration that cannot offer such a group stops at start. **Compatibility:** runs that passed under `require` against such targets now fail. (#513)
+- **HTTPS CPU cost with post-quantum TLS** — Under `prefer`, `require` or `jsseProvider=BCJSSE`, the Netty drivers no longer use Bouncy Castle's pure-Java AES-GCM, which took about three times the client CPU of `pqcMode=off` at 1 MiB and limited throughput. (#512)
+- **Spaces in `namedGroups` and `protocols`** — Entries are trimmed, so a list such as `x25519, X25519MLKEM768` works as written instead of dropping the spaced entry or failing. (#512, #513)
+- **PQC TLS docs** — `cli/docs/PQC_TLS.md` and the Netty README match this release and explain how to check the negotiated group. (#514)
+- **Live view `DoneMiB`** — It now shows the bytes the engine reports, not successes times `--object-size`, so items-file reads, size ranges, range, split and multipart operations, a running local `mixed` step and cleanup deletes count correctly; since 5.17.1 it read 0 for `read --items-file` without `--object-size`. (#516)
+- **`storage.net.ssl.provider` other than `JDK` refused** — With TLS on, `OPENSSL`, `OPENSSL_REFCNT` or an unknown name now stops at start with a clear error instead of a `ClassNotFoundException`; SPT never bundled netty-tcnative. **Compatibility:** a user-supplied tcnative is no longer supported; use `JDK`. (#515)
+
 ## [5.17.1] - 2026-11-30
 
 ### Added

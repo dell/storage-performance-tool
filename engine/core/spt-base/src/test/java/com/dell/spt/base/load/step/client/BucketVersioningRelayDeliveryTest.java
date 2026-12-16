@@ -286,6 +286,8 @@ class BucketVersioningRelayDeliveryTest {
 				return (long) late.length;
 			});
 			when(impl.readFromFile(eq(file.toString()), anyLong())).thenReturn(late);
+			// Its queued log events are written: only its versioning file stalls
+			when(impl.drainLogs(anyLong())).thenReturn(true);
 			final RMIClientSocketFactory clients = (RMIClientSocketFactory & Serializable) (host, port) -> new Socket(InetAddress.getLoopbackAddress(), port);
 			final RMIServerSocketFactory servers = port -> new ServerSocket(port, 50, InetAddress.getLoopbackAddress());
 			remote = (FileManager) UnicastRemoteObject.exportObject(impl, 0, clients, servers);
