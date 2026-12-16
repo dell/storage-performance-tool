@@ -1026,11 +1026,14 @@ spt run read \
 Notes:
 - Picks are with replacement: an object can be read more than once, and in a short run some may
   not be read at all.
-- **Duration runs end late.** The engine builds reads ahead of the storage driver. When the time
-  is up, the reads it built but didn't send are marked unattempted, and that adds about a second
-  or two to a short run's elapsed time (more with byte ranges). Mean throughput over the whole
-  run is therefore a little lower than an in-order read of the same storage would show, most on
-  short runs. The reads built ahead also hold memory, one copied object each.
+- **Duration runs end late, and the engine works ahead.** The engine builds reads far ahead of
+  the storage driver, until its input queue is full (1,000,000 operations by default), each
+  holding a copied object, even when the item list is short. They take memory and client CPU
+  that an in-order read doesn't spend. When the time is up, the reads it built but didn't send
+  are marked unattempted (`unattempted` in the step's `operation.lifecycle.csv`), and that adds
+  about a second or two to a short run's elapsed time (more with byte ranges). Throughput can therefore be lower than an in-order read of the same
+  storage would show, especially on short runs or when the client is CPU-bound; the difference
+  has not been measured on qualified hardware.
 - An object whose read failed stays in the pool and can be picked again, so the failure rate is
   the storage's own.
 - A missing object is logged at WARN only for the first 10 failed reads of each engine's step;
