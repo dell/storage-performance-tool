@@ -6,6 +6,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 
 ## [Unreleased]
 
+### Changed
+
+- **Old internal engine image no longer treated as SPT** — Port-conflict reports no longer count a container from the pre-release internal `mongoose-v5` image as an SPT container. Containers from `ghcr.io/dell/storage-performance-tool`, from any image whose name contains `spt`, or named `spt-verify*` count as before.
+- **Engine Makefile and helper scripts** — The engine `Makefile` drops its `docker-push`, `docker-build-push`, `docker-login` and `docker-setup` targets, which needed a helper script that was not shipped; `./gradlew :bundle:dockerPushImage` still pushes to the configured registry. The developer helper scripts under `cli/tools` and `engine/tools` default to placeholder hosts, endpoints and credentials, so set `HOSTS`, `S3_ENDPOINT(S)`, `S3_ACCESS_KEY` and `S3_SECRET_KEY` for your environment.
+
 ## [5.17.5] - 2026-12-14
 
 ### Fixed

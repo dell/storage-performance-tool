@@ -50,14 +50,14 @@ if [ -z "$WORKER_HOSTS" ]; then
   if [ -n "${HOSTS:-}" ]; then
     WORKER_HOSTS="$HOSTS"
   else
-    WORKER_HOSTS="root@spt-test-2.cec.delllabs.net,root@spt-test-3.cec.delllabs.net,root@spt-test-4.cec.delllabs.net"
+    WORKER_HOSTS="root@spt-node-2.example,root@spt-node-3.example,root@spt-node-4.example"
   fi
 fi
 SPT_IMAGE=${SPT_IMAGE:-"ghcr.io/dell/storage-performance-tool"}
 RUN_PORT=${RUN_PORT:-9999}
 RMI_PORT=${RMI_PORT:-1099}
 
-S3_ENDPOINT=${S3_ENDPOINT:-"http://10.246.190.191:9000"}
+S3_ENDPOINT=${S3_ENDPOINT:-"http://127.0.0.1:9000"}
 S3_ACCESS_KEY=${S3_ACCESS_KEY:-""}
 S3_SECRET_KEY=${S3_SECRET_KEY:-""}
 S3_BUCKET=${S3_BUCKET:-"testwrites"}

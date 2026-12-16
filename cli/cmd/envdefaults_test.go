@@ -370,7 +370,7 @@ func TestApplyEnvDefaultsToRunFlags_RdmaFromEnv(t *testing.T) {
 	clearEnvDefaultsTestEnv(t)
 
 	t.Setenv(constants.EnvRdmaEnabled, "true")
-	t.Setenv(constants.EnvRdmaLocalIP, "10.247.128.125")
+	t.Setenv(constants.EnvRdmaLocalIP, "192.0.2.125")
 	t.Setenv(constants.EnvRdmaDevice, "mlx5_0")
 	t.Setenv(constants.EnvRdmaLogLevel, "DEBUG")
 	t.Setenv(constants.EnvRdmaThreshold, "4194304")
@@ -393,7 +393,7 @@ func TestApplyEnvDefaultsToRunFlags_RdmaFromEnv(t *testing.T) {
 	if v, _ := cmd.Flags().GetBool("use-rdma"); !v {
 		t.Fatal("use-rdma not applied from SPT_RDMA env")
 	}
-	if v, _ := cmd.Flags().GetString("rdma-local-ip"); v != "10.247.128.125" {
+	if v, _ := cmd.Flags().GetString("rdma-local-ip"); v != "192.0.2.125" {
 		t.Fatalf("rdma-local-ip not applied from env, got %q", v)
 	}
 	if v, _ := cmd.Flags().GetString("rdma-device"); v != "mlx5_0" {

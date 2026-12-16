@@ -20,7 +20,7 @@ if [ -z "${HOSTS:-}" ]; then
       HOSTS="${_p}${_w}"
     fi
   else
-    HOSTS=${HOSTS:-"root@spt-test-1.cec.delllabs.net,root@spt-test-2.cec.delllabs.net,root@spt-test-3.cec.delllabs.net,root@spt-test-4.cec.delllabs.net"}
+    HOSTS=${HOSTS:-"root@spt-node-1.example,root@spt-node-2.example,root@spt-node-3.example,root@spt-node-4.example"}
   fi
 fi
 

@@ -4,9 +4,7 @@ import java.util.Arrays;
 import java.util.concurrent.TimeUnit;
 
 /**
- * {@code SteadyTrend[%]} and {@code SteadyCV} from a window's stability series, with the
- * calibration replay's rules ({@code .scratch/steady-state-metrics/steady_replay.py},
- * {@code binned_rates}, {@code thirds_trend} and {@code cv}).
+ * {@code SteadyTrend[%]} and {@code SteadyCV} from a window's stability series.
  *
  * <p>Bins are consecutive groups of sample intervals, each wide enough to average at least
  * {@value #BIN_COMPLETIONS} completions and {@value #BIN_TURNOVERS} turnovers, so a bin's edge

@@ -42,7 +42,7 @@
 "1GiB"
 "4GiB"
 "1KB-1MB"
-# Edge forms measured against the engine in the 2026-11-15 triage.
+# Edge forms measured against the engine.
 "1kb"
 "1Kib"
 "1KIB"
@@ -4987,7 +4987,7 @@
 "5m"
 "10m"
 "1h"
-# Edge forms measured against the engine in the 2026-11-15 triage.
+# Edge forms measured against the engine.
 ""
 "5"
 "5S"
