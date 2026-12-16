@@ -25,9 +25,8 @@ import (
 const replayTerminalFailureReason = `step replay-001-create failed (execution): target bucket "b" does not exist and ` +
 	`target-bucket provisioning is disabled`
 
-// replayFailedOutcome is how the results monitor ends a replay the engine ended FAILED, as the
-// triage measured it: the failed step left a messages log, so the summary counts it, while the
-// fetch of its other artifacts failed.
+// replayFailedOutcome is how the results monitor ends a replay the engine ended FAILED: the failed
+// step left a messages log, so the summary counts it, while the fetch of its other artifacts failed.
 func replayFailedOutcome(stepsWithResults int) autoResultsOutcome {
 	return autoResultsOutcome{
 		SummaryRead:      true,

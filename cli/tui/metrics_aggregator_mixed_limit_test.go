@@ -263,8 +263,7 @@ func TestAggregateUniformLimitsUnchanged(t *testing.T) {
 		{name: "op_count, every node completed", limit: constants.LimitTypeOpCount, states: [2]int{completed, completed}, wantSignal: true, wantState: completed, wantOps: 200},
 		{name: "time, one node completed", limit: constants.LimitTypeTime, states: [2]int{completed, running}, wantSignal: true, wantState: completed, wantSec: 60},
 		{name: "time, every node running", limit: constants.LimitTypeTime, states: [2]int{running, running}, wantState: running, wantSec: 60},
-		// A uniform unlimited step still completes on the first Completed node;
-		// .scratch/unlimited-step-first-node-completion covers that separately.
+		// A uniform unlimited step still completes on the first Completed node.
 		{name: "none, one node completed", limit: constants.LimitTypeNone, states: [2]int{completed, running}, wantSignal: true, wantState: completed},
 	}
 	for _, tc := range cases {

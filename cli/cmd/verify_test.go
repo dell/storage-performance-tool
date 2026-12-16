@@ -251,8 +251,7 @@ func TestRunVerify_RejectsOutOfRangePorts(t *testing.T) {
 }
 
 // Verify takes a non-default --rmi-registry-port on any hosts, remote and several included: its
-// own test engine serves the registry there. spt run refuses one on remote hosts until
-// .scratch/distributed-run-api-port 02 lifts that.
+// own test engine serves the registry there. spt run still refuses one on remote hosts.
 func TestRunVerify_RegistryPortReachesVerifierOnAnyHosts(t *testing.T) {
 	for _, hosts := range []string{"127.0.0.1", "entry.example", "entry.example,worker.example"} {
 		t.Run(hosts, func(t *testing.T) {

@@ -53,7 +53,7 @@ func TestSummaryRunEnd(t *testing.T) {
 }
 
 // A write phase that the engine stopped at load.op.limit.fail.count=20 after 0.694 s of a 12 s
-// limit, as in the triage's write-puthalf-count20 run: only a run the engine ended on its own
+// limit, with every second PUT failing: only a run the engine ended on its own
 // names the stop, in the console snippet and the saved summary file.
 func TestGenerateRunSummaryNamesFailureLimitStop(t *testing.T) {
 	t.Parallel()

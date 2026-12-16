@@ -2,15 +2,19 @@
 
 # run spt tests locally
 
+: "${S3_ENDPOINT:=http://127.0.0.1:9000}"
+: "${S3_ACCESS_KEY:=AWS_ACCESS_KEY_ID_EXAMPLE}"
+: "${S3_SECRET_KEY:=AWS_SECRET_ACCESS_KEY_EXAMPLE}"
+
 echo "=== Run S3 Write test ==="
 echo
 
 ./spt --headless --verbose run write \
   --generate-only \
   --keep-scenario \
-  --endpoint http://10.246.190.191:9000 \
-  --access-key G54D8NZVL5VRYHE3SF8I \
-  --secret-key AoyXzJHxJKcIuS+OWRx6GadW+Y94orgxJzy+3DfA \
+  --endpoint "${S3_ENDPOINT}" \
+  --access-key "${S3_ACCESS_KEY}" \
+  --secret-key "${S3_SECRET_KEY}" \
   --bucket testwrites \
   --threads 4 \
   --object-size 1MB \

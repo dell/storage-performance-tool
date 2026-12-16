@@ -4,7 +4,7 @@
 # Useful for debugging entry-node metric drops during multi-step runs.
 #
 # Example:
-#   tools/monitor-entry-metrics.sh --host 10.247.70.241 --interval 1 \
+#   tools/monitor-entry-metrics.sh --host 192.0.2.10 --interval 1 \
 #       --output /tmp/entry-metrics.log --include-cluster
 #
 set -euo pipefail
