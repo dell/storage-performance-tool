@@ -954,7 +954,9 @@ public abstract class HttpStorageDriverBase<I extends Item, O extends Operation<
 		if (!missingObjectWarningsLimited) {
 			return true;
 		}
-		if (missingObjectWarningsLeft.getAndUpdate(left -> left > 0 ? left - 1 : 0) > 0) {
+		// Read first: once the budget is spent, a failure doesn't write the shared counter.
+		if (missingObjectWarningsLeft.get() > 0
+						&& missingObjectWarningsLeft.getAndUpdate(left -> left > 0 ? left - 1 : 0) > 0) {
 			return true;
 		}
 		missingObjectWarningsSuppressed.increment();

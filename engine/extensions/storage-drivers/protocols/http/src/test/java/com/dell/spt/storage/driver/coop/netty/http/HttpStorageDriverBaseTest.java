@@ -295,7 +295,8 @@ class HttpStorageDriverBaseTest {
 						"missing-object-count", null, null, true, org.apache.logging.log4j.core.config.Property.EMPTY_ARRAY) {
 			@Override
 			public void append(final org.apache.logging.log4j.core.LogEvent event) {
-				if (event.getMessage().getFormattedMessage().contains("more missing-object read failures")) {
+				// Another test's closing line, with its own count, can still be on its way through the async logger.
+				if (event.getMessage().getFormattedMessage().startsWith("3 more missing-object read failures")) {
 					closingLine.complete(event.toImmutable());
 				}
 			}
