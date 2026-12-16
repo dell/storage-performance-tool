@@ -147,7 +147,11 @@ class HttpStorageDriverBaseTest {
 
 	private static class TestHttpDriver extends HttpStorageDriverBase<DataItemImpl, DataOperation<DataItemImpl>> {
 		TestHttpDriver(final Config storage) throws Exception {
-			super("test-http", DataInput.instance(null, "7a42d9c483244167", new SizeInBytes("64KB"), 4, false, 0.0, true), storage.configVal("storage"), false, 1024);
+			this("test-http", storage);
+		}
+
+		TestHttpDriver(final String stepId, final Config storage) throws Exception {
+			super(stepId, DataInput.instance(null, "7a42d9c483244167", new SizeInBytes("64KB"), 4, false, 0.0, true), storage.configVal("storage"), false, 1024);
 		}
 
 		String exposeDataUriPath(final DataItemImpl item, final String src, final String dst, final OpType t) {
@@ -287,7 +291,8 @@ class HttpStorageDriverBaseTest {
 	/** Closing a limited driver logs one WARN line with the count not logged at WARN, under its step. */
 	@Test
 	void closingALimitedDriverLogsHowManyWereNotWarned() throws Exception {
-		final var driver = new TestHttpDriver(baseConfig());
+		final var stepId = "test-http-closing-count";
+		final var driver = new TestHttpDriver(stepId, baseConfig());
 		final var logger = (org.apache.logging.log4j.core.Logger) org.apache.logging.log4j.LogManager.getLogger(
 						com.dell.spt.base.logging.Loggers.ERR.getName());
 		final var closingLine = new java.util.concurrent.CompletableFuture<org.apache.logging.log4j.core.LogEvent>();
@@ -295,8 +300,9 @@ class HttpStorageDriverBaseTest {
 						"missing-object-count", null, null, true, org.apache.logging.log4j.core.config.Property.EMPTY_ARRAY) {
 			@Override
 			public void append(final org.apache.logging.log4j.core.LogEvent event) {
-				// Another test's closing line, with its own count, can still be on its way through the async logger.
-				if (event.getMessage().getFormattedMessage().startsWith("3 more missing-object read failures")) {
+				// Another test's closing line can still be on its way through the async logger.
+				if (stepId.equals(event.getContextData().<String> getValue(com.dell.spt.base.Constants.KEY_STEP_ID))
+								&& event.getMessage().getFormattedMessage().contains("more missing-object read failures")) {
 					closingLine.complete(event.toImmutable());
 				}
 			}
@@ -311,8 +317,9 @@ class HttpStorageDriverBaseTest {
 			driver.close();
 			final var event = closingLine.get(30, java.util.concurrent.TimeUnit.SECONDS);
 			assertEquals(org.apache.logging.log4j.Level.WARN, event.getLevel());
-			assertTrue(event.getMessage().getFormattedMessage().startsWith("3 more missing-object read failures"));
-			assertEquals("test-http", event.getContextData().<String> getValue(com.dell.spt.base.Constants.KEY_STEP_ID));
+			assertTrue(
+							event.getMessage().getFormattedMessage().startsWith("3 more missing-object read failures"),
+							event.getMessage()::getFormattedMessage);
 		} finally {
 			logger.removeAppender(appender);
 			appender.stop();

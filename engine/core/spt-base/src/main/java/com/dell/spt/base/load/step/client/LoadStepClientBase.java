@@ -1299,7 +1299,7 @@ public abstract class LoadStepClientBase<T extends LoadStepClient<T>>
 				if (!skipScatter && itemInput != null) {
 					final var slicer = new ItemInputFileSlicer(
 									loadStepId(), fileMgrs, configSlices, itemInput, batchSize, integrityConfig.enabled(), itemSizeRecording,
-									distributedItemCheck(config, suppliesItems));
+									distributedItemCheck(config, suppliesItems && OpType.READ.equals(opType) && !mixesOperations()));
 					itemInputFileSlicers.add(slicer);
 					Loggers.MSG.debug("{}: item input file slicer initialized", loadStepId());
 					if (!integrityConfig.enabled() && slicer.distributedItems() == 0) {
@@ -1504,11 +1504,12 @@ public abstract class LoadStepClientBase<T extends LoadStepClient<T>>
 	}
 
 	/**
-	 * The check of each item the entry node distributes, or {@code null}: a random-items step refuses an
-	 * item its engines would refuse, before any of them starts reading its share.
+	 * The check of each item the entry node distributes, or {@code null}: a random-items read refuses an
+	 * item its engines would refuse, before any of them starts reading its share. Any other step that asks
+	 * for random items is refused with its own reason when its generator is built.
 	 */
-	static Consumer<Item> distributedItemCheck(final Config config, final boolean suppliesItems) {
-		return suppliesItems && randomItemsRequested(config) ? RandomItemInput::refuseUncopyable : null;
+	static Consumer<Item> distributedItemCheck(final Config config, final boolean readsSuppliedItems) {
+		return readsSuppliedItems && randomItemsRequested(config) ? RandomItemInput::refuseUncopyable : null;
 	}
 
 	/** Whether the step asks for random items; false when the op schema predates the setting. */

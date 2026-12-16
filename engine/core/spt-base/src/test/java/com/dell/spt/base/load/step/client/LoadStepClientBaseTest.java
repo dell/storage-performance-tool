@@ -922,13 +922,13 @@ class LoadStepClientBaseTest {
 		assertTrue(LoadStepClientBase.randomItemsRequested(config));
 	}
 
-	/** A random-items step checks each item it distributes, so a refused row fails it before any engine reads. */
+	/** A random-items read checks each item it distributes, so a refused row fails it before any engine reads. */
 	@Test
-	void onlyARandomItemsStepThatSuppliesItemsChecksTheItemsItDistributes() throws Exception {
+	void onlyARandomItemsReadOfSuppliedItemsChecksTheItemsItDistributes() throws Exception {
 		final Config config = recycleCountRead(tempDir.resolve("one.csv").toString());
 		assertNull(LoadStepClientBase.distributedItemCheck(config, true), "off by default");
 		config.val("load-op-randomItems", true);
-		assertNull(LoadStepClientBase.distributedItemCheck(config, false), "a step that supplies no items");
+		assertNull(LoadStepClientBase.distributedItemCheck(config, false), "not a plain read of supplied items");
 		final var check = LoadStepClientBase.distributedItemCheck(config, true);
 		assertDoesNotThrow(() -> check.accept(new IntegrityManifestDataItem("bucket", "key", 10, null)));
 		final var failure = assertThrows(
