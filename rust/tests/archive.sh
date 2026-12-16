@@ -56,6 +56,8 @@ GIT_DIR="$scratch/.git" GIT_WORK_TREE="$scratch" GIT_INDEX_FILE="$scratch/.git/i
     SPT_BUILD_RELEASE=true SPT_BUILD_REVISION="$(echo "$expected" | tr 'a-f' 'A-F')" \
     build_cli "$scratch/linked"
 "$CARGO_TARGET_DIR/debug/spt" version | grep -Fx "commit: $expected"
+SPT_BUILD_RELEASE=true SPT_BUILD_REVISION="$revision" \
+    expect_rejection "$scratch/linked" 'release builds require a clean checkout'
 touch "$scratch/linked/untracked"
 SPT_BUILD_RELEASE=true expect_rejection "$scratch/linked" 'release builds require a clean checkout'
 rm "$scratch/linked/untracked"

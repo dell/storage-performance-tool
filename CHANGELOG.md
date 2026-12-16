@@ -8,7 +8,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 
 ### Added
 
-- **Native CLI preview** — The separate Rust build supports `spt version`, `spt --version` and `spt version --json`. The JSON includes the build target and compiled features. Source builds read the revision from the checkout even when a Git hook exports another repository’s settings. The Rust bake-off engine now reports `spt-engine` and a full source revision when known so the existing Go collector can read its version. The shipped CLI and engine are unchanged.
+- **Native CLI preview** — The separate Rust build supports `spt version`, `spt --version` and `spt version --json`. The JSON includes the build target and compiled features. The native library detects conflicting build information across Java and Rust records. Source builds read the revision from the checkout even when a Git hook exports another repository’s settings. The Rust bake-off engine now reports `spt-engine` and a full source revision when known so the existing Go collector can read its version. The shipped CLI and engine are unchanged.
 
 ## [5.17.4] - 2026-12-11
 

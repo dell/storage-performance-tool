@@ -22,12 +22,16 @@ capabilities). The product is `spt-engine`. The bake-off tool's `--version` and
 `GET /version` keep schema 1 with additive fields for the Go client. The Go client
 ignores those fields and treats a schema 2 response as unsupported.
 
-The native comparison checks product and schema before comparing version, full
-revision, development and dirty flags, target and features. As in the Go client,
-build time is recorded separately from the comparison. A known difference between
-valid native records takes precedence over missing evidence. An empty set,
-unknown revision or dirty state, invalid record or legacy schema cannot establish
-consistency. This library check does not launch or authorize a distributed run.
+The native comparison checks version, full revision, development and dirty
+flags across both schemas. It checks target and features only between native
+records. A Java record can therefore prove a mismatch even if it omits both
+fields. Only complete schema 2 records can establish consistency. Build time
+is recorded separately from the comparison.
+
+Callers must also check `EngineBuildInfo::status()` for each decoded record.
+A malformed response or an invalid supported record stops collection. An
+incomplete record can still supply evidence of a mismatch. The comparison
+itself does not authorize a distributed run.
 
 The workspace version and target come from Cargo. A Git checkout supplies the full
 revision and commit timestamp. `git archive` substitutes both into

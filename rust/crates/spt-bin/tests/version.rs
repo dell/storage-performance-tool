@@ -2,12 +2,22 @@ use spt_build_info::EngineBuildInfo;
 use std::process::{Command, Output};
 
 fn invoke(args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_spt"))
+    let cwd = std::env::temp_dir().join(format!(
+        "spt-version-{}-{:?}",
+        std::process::id(),
+        std::thread::current().id()
+    ));
+    std::fs::create_dir(&cwd).unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_spt"))
+        .current_dir(&cwd)
         .args(args)
         .env("SPT_BUILD_REVISION", "runtime-overrides-must-be-ignored")
         .env("S3_SECRET_KEY", "test-marker")
         .output()
-        .unwrap()
+        .unwrap();
+    // Removing an empty directory fails if version handling created a log or artifact.
+    std::fs::remove_dir(cwd).expect("version commands must leave the working directory empty");
+    output
 }
 
 #[test]
