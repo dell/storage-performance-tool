@@ -505,6 +505,11 @@ public class DataItemImpl extends ItemImpl implements DataItem {
 		if (mode == DataInput.DEDUPE_MODE_TARGET_RATIO) {
 			return writeTargetRatioToChannel(chanDst, maxCount);
 		}
+		return writeStampedToChannel(chanDst, maxCount);
+	}
+
+	private long writeStampedToChannel(final WritableByteChannel chanDst, final long maxCount)
+					throws IOException {
 		final ByteBuffer ringBuff = dataInput.getLayer(layerNum).asReadOnlyBuffer();
 		long doneCount = 0;
 		int n, m;
