@@ -99,10 +99,12 @@ class LoadGeneratorBuilderRandomItemsBuildTest {
 	}
 
 	private Path manifestSlice() throws Exception {
+		return manifestSlice("bucket-a,flat,10,\n" + "bucket-b,dir/nested,20,\n");
+	}
+
+	private Path manifestSlice(final String rows) throws Exception {
 		final Path manifest = dir.resolve("manifest.csv");
-		Files.writeString(manifest, "bucket,key,size,version_id\n"
-						+ "bucket-a,flat,10,\n"
-						+ "bucket-b,dir/nested,20,v1\n");
+		Files.writeString(manifest, "bucket,key,size,version_id\n" + rows);
 		@SuppressWarnings({"unchecked", "rawtypes"
 		})
 		final Input<DataItem> input = (Input) new IntegrityManifestItemInput(manifest);
@@ -189,7 +191,7 @@ class LoadGeneratorBuilderRandomItemsBuildTest {
 	}
 
 	@Test
-	void aSlicedManifestIsReadAtRandomWithEveryBucketAndVersionKept() throws Exception {
+	void aSlicedManifestIsReadAtRandomWithEveryBucketKept() throws Exception {
 		final Config config = readOf(manifestSlice());
 		randomItemsOn(config);
 		final List<Operation<DataItem>> received = new CopyOnWriteArrayList<>();
@@ -200,7 +202,7 @@ class LoadGeneratorBuilderRandomItemsBuildTest {
 		final var expected = Map.of(
 						"flat", new String[]{"bucket-a", null, "10"
 						},
-						"dir/nested", new String[]{"bucket-b", "v1", "20"
+						"dir/nested", new String[]{"bucket-b", null, "20"
 						});
 		final List<String> seen = new ArrayList<>();
 		for (final var op : received) {
@@ -212,6 +214,23 @@ class LoadGeneratorBuilderRandomItemsBuildTest {
 			seen.add(item.name());
 		}
 		assertTrue(seen.containsAll(expected.keySet()), "both rows are picked: " + seen);
+	}
+
+	/**
+	 * Through the slice the step client writes: a row whose read would address another object than
+	 * cleanup deletes is refused before any operation.
+	 */
+	@Test
+	void aSlicedManifestWithAVersionOrAnEmptyKeySegmentIsRefused() throws Exception {
+		for (final String row : List.of("bucket-b,report,20,v1\n", "bucket-b,/invoice,20,\n")) {
+			final Config config = readOf(manifestSlice("bucket-a,flat,10,\n" + row));
+			randomItemsOn(config);
+			final List<Operation<DataItem>> received = new CopyOnWriteArrayList<>();
+			final var driver = collectingDriver(received);
+			final var failure = assertThrows(RunTerminalException.class, () -> builder(config, driver).build(), row);
+			assertEquals(IntegrityTerminalException.Category.INPUT, failure.category(), row);
+			assertTrue(received.isEmpty(), row);
+		}
 	}
 
 	@Test

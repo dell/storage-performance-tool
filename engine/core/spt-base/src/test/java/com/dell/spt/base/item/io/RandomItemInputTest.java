@@ -139,7 +139,7 @@ class RandomItemInputTest {
 
 	@Test
 	void aManifestItemIsCopiedWithItsBucketVersionAndLayer() {
-		final var nested = new IntegrityManifestDataItem("bucket-a", "dir/nested~key", 123, "v~1");
+		final var nested = new IntegrityManifestDataItem("bucket-a", "dir/nested~key", 123, "");
 		final var plain = new IntegrityManifestDataItem("bucket-b", "flat", 7, null);
 		final var input = new RandomItemInput<DataItem>(listSource(List.of(nested, plain)));
 		final List<DataItem> picks = new ArrayList<>();
@@ -171,6 +171,65 @@ class RandomItemInputTest {
 		final var failure = assertThrows(
 						RunTerminalException.class, () -> new RandomItemInput<DataItem>(listSource(List.of(updated))));
 		assertTrue(failure.getMessage().contains("updated manifest item"), failure.getMessage());
+	}
+
+	/**
+	 * The request path built from a manifest key has no empty segments, so these keys would read, and
+	 * cleanup delete, another key: {@code /invoice} would address {@code invoice}.
+	 */
+	@Test
+	void aManifestKeyWithAnEmptySegmentIsRefused() {
+		for (final String key : List.of("/invoice", "dir/", "a//b")) {
+			final var row = new IntegrityManifestDataItem("bucket", key, 10, null);
+			final var fine = new IntegrityManifestDataItem("bucket", "fine", 10, null);
+			final var failure = assertThrows(
+							RunTerminalException.class, () -> new RandomItemInput<DataItem>(listSource(List.of(fine, row))));
+			assertEquals(IntegrityTerminalException.Category.INPUT, failure.category(), key);
+			assertTrue(failure.getMessage().contains("starts or ends with \"/\" or contains \"//\""), failure.getMessage());
+			assertFalse(failure.getMessage().contains(key), "the key isn't quoted: " + failure.getMessage());
+		}
+	}
+
+	/** A read would measure the current version while cleanup deletes the listed one. */
+	@Test
+	void aVersionedManifestRowIsRefused() {
+		final var current = new IntegrityManifestDataItem("bucket", "report", 10, "");
+		final var versioned = new IntegrityManifestDataItem("bucket", "report", 10, "v1");
+		final var failure = assertThrows(
+						RunTerminalException.class,
+						() -> new RandomItemInput<DataItem>(listSource(List.of(current, versioned))));
+		assertEquals(IntegrityTerminalException.Category.INPUT, failure.category());
+		assertTrue(failure.getMessage().contains("version_id"), failure.getMessage());
+	}
+
+	/** A failure to close the source is kept with a load failure, not in its place. */
+	@Test
+	void aCloseFailureDoesNotHideTheLoadFailure() {
+		final var closeFailure = new IllegalStateException("close failed");
+		final var src = new TrackingInput<DataItem>(source(lines(1) + "not-an-item\n")) {
+			@Override
+			public void close() throws Exception {
+				super.close();
+				throw closeFailure;
+			}
+		};
+		final var failure = assertThrows(RunTerminalException.class, () -> new RandomItemInput<>(src));
+		assertTrue(src.closed);
+		assertSame(closeFailure, failure.getSuppressed()[0]);
+	}
+
+	/** With nothing else failing, a close failure still fails the load. */
+	@Test
+	void aCloseFailureAloneIsThrown() {
+		final var closeFailure = new IllegalStateException("close failed");
+		final var src = new TrackingInput<DataItem>(source(lines(2))) {
+			@Override
+			public void close() throws Exception {
+				super.close();
+				throw closeFailure;
+			}
+		};
+		assertSame(closeFailure, assertThrows(IllegalStateException.class, () -> new RandomItemInput<>(src)));
 	}
 
 	@Test

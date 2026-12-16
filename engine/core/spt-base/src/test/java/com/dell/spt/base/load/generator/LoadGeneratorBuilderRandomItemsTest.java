@@ -4,6 +4,7 @@ import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -129,7 +130,7 @@ class LoadGeneratorBuilderRandomItemsTest {
 					return 0;
 				}
 				served = true;
-				buffer.add(new IntegrityManifestDataItem("bkt", "dir/key", 5, "v1"));
+				buffer.add(new IntegrityManifestDataItem("bkt", "dir/key", 5, null));
 				return 1;
 			}
 
@@ -148,7 +149,7 @@ class LoadGeneratorBuilderRandomItemsTest {
 						IntegrityManifestDataItem.class, LoadGeneratorBuilderImpl.randomItems(manifest).get());
 		assertEquals("bkt", pick.bucket());
 		assertEquals("dir/key", pick.name());
-		assertEquals("v1", pick.versionId());
+		assertNull(pick.versionId());
 	}
 
 	@Test

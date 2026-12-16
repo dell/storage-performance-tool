@@ -46,14 +46,11 @@ public final class RandomItemInput<I extends Item> implements Input<I> {
 	public RandomItemInput(final Input<I> source) {
 		this.sourceName = String.valueOf(source);
 		final List<I> loaded = new ArrayList<>();
-		try {
+		// A failure to close the source is added to a load failure rather than replacing it.
+		try (source) {
 			load(source, loaded);
-		} finally {
-			try {
-				source.close();
-			} catch (final Exception e) {
-				throwUnchecked(e);
-			}
+		} catch (final Exception e) {
+			throwUnchecked(e);
 		}
 		if (loaded.isEmpty()) {
 			// The list is dealt across the engines, so an engine can get nothing when it is shorter than their count.
@@ -74,14 +71,37 @@ public final class RandomItemInput<I extends Item> implements Input<I> {
 	 * Refuses an item that {@link #independentCopy} can't copy with all its fields: anything but a plain
 	 * data item or a manifest item that was never updated. Exact classes, so that a future subclass is
 	 * refused rather than copied as its parent, which would drop its own fields.
+	 *
+	 * <p>Also refuses a manifest row whose read could address another object than the one cleanup
+	 * deletes. The request path built from a key has no empty segments, so a key that starts or ends
+	 * with {@code /} or holds {@code //} reads and deletes another key, as the mixed load step's read
+	 * pool also refuses. A read sends a row's {@code version_id} only with versioning on, and a byte-range
+	 * read never, while a DELETE always selects it: the read would measure the current version and
+	 * cleanup delete the listed one.
 	 */
 	private static void refuseUncopyable(final Item item) {
 		final Class<?> type = item.getClass();
 		if (type == IntegrityManifestDataItem.class) {
-			if (((DataItemImpl) item).isUpdated()) {
+			final var manifestItem = (IntegrityManifestDataItem) item;
+			if (manifestItem.isUpdated()) {
 				throw new RunTerminalException(
 								IntegrityTerminalException.Category.CONFIGURATION,
 								"load-op-randomItems can't read an updated manifest item",
+								null);
+			}
+			final String key = manifestItem.name();
+			if (key.startsWith("/") || key.endsWith("/") || key.contains("//")) {
+				throw new RunTerminalException(
+								IntegrityTerminalException.Category.INPUT,
+								"a key in the items file starts or ends with \"/\" or contains \"//\", which "
+												+ "load-op-randomItems (--random-objects) does not support",
+								null);
+			}
+			if (manifestItem.versionId() != null && !manifestItem.versionId().isEmpty()) {
+				throw new RunTerminalException(
+								IntegrityTerminalException.Category.INPUT,
+								"a row in the items file has a version_id, which load-op-randomItems (--random-objects) "
+												+ "does not support; leave version_id empty to read current keys",
 								null);
 			}
 		} else if (type != DataItemImpl.class) {
