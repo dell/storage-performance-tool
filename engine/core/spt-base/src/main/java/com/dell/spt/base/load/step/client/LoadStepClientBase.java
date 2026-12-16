@@ -1509,7 +1509,7 @@ public abstract class LoadStepClientBase<T extends LoadStepClient<T>>
 	 * for random items is refused with its own reason when its generator is built.
 	 */
 	static Consumer<Item> distributedItemCheck(final Config config, final boolean readsSuppliedItems) {
-		return readsSuppliedItems && randomItemsRequested(config) ? RandomItemInput::refuseUncopyable : null;
+		return readsSuppliedItems && randomItemsRequested(config) ? RandomItemInput::refuseManifestRow : null;
 	}
 
 	/** Whether the step asks for random items; false when the op schema predates the setting. */

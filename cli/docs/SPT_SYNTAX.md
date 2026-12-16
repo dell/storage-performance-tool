@@ -1032,16 +1032,16 @@ Notes:
   that an in-order read doesn't spend. When the time is up, the reads it built but didn't send
   are marked unattempted (`unattempted` in the step's `operation.lifecycle.csv`), and that adds
   about a second to a run's elapsed time, or 3 to 4 seconds with byte ranges. Whole-run mean
-  throughput therefore understates the rate; compare the steady figures, whose window ends before
-  that tail. Throughput can also be lower than an in-order read of the same storage would show,
-  especially when the client is CPU-bound; the difference has not been measured on qualified
-  hardware.
+  throughput therefore understates the rate. In runs of more than about 20 seconds, compare the
+  steady figures, whose window ends before that tail; shorter runs show them as `n/a`. Throughput
+  can also be lower than an in-order read of the same storage would show, especially when the
+  client is CPU-bound; the difference has not been measured on qualified hardware.
 - An object whose read failed stays in the pool and can be picked again, so the failure rate is
   the storage's own. Failures therefore keep adding up, and a read of a list with missing objects
   can stop early at the engine's failure limit, `load.op.limit.fail.count` (100,000 by default,
-  split across the engines). In a distributed run the summary doesn't name that stop. Raise it
-  with `--engine-override load.op.limit.fail.count=<n>`, or take the missing objects out of the
-  list.
+  split across the engines). In a distributed run an engine stops when it reaches its share while
+  the others read on, and the summary doesn't name that stop. Raise the limit with
+  `--engine-override load.op.limit.fail.count=<n>`, or take the missing objects out of the list.
 - A missing object is logged at WARN only for the first 10 failed reads of each engine's step;
   the rest go to `errors.log` at DEBUG, and one closing line gives how many were not logged at
   WARN. The failure counts include them all. A read split into parts with `--part-size` uses one

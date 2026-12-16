@@ -78,14 +78,26 @@ public final class RandomItemInput<I extends Item> implements Input<I> {
 	 * pool also refuses. A read sends a row's {@code version_id} only with versioning on, and a byte-range
 	 * read never, while a DELETE always selects it: the read would measure the current version and
 	 * cleanup delete the listed one.
-	 *
-	 * <p>The entry node also calls it on every item it distributes, so that a refused item fails the
-	 * step before any engine starts reading its own share.
 	 */
-	public static void refuseUncopyable(final Item item) {
+	private static void refuseUncopyable(final Item item) {
 		final Class<?> type = item.getClass();
 		if (type == IntegrityManifestDataItem.class) {
-			final var manifestItem = (IntegrityManifestDataItem) item;
+			refuseManifestRow(item);
+		} else if (type != DataItemImpl.class) {
+			throw new RunTerminalException(
+							IntegrityTerminalException.Category.CONFIGURATION,
+							"load-op-randomItems reads data items only, not " + type.getSimpleName(),
+							null);
+		}
+	}
+
+	/**
+	 * Refuses a canonical manifest row that {@link #refuseUncopyable} refuses; any other item passes. The
+	 * entry node calls it on every item it distributes, so that a refused row fails the step before any
+	 * engine starts reading its own share. Other items are left to the engines' own refusals.
+	 */
+	public static void refuseManifestRow(final Item item) {
+		if (item instanceof IntegrityManifestDataItem manifestItem) {
 			if (manifestItem.isUpdated()) {
 				throw new RunTerminalException(
 								IntegrityTerminalException.Category.CONFIGURATION,
@@ -107,11 +119,6 @@ public final class RandomItemInput<I extends Item> implements Input<I> {
 												+ "does not support; leave version_id empty to read current keys",
 								null);
 			}
-		} else if (type != DataItemImpl.class) {
-			throw new RunTerminalException(
-							IntegrityTerminalException.Category.CONFIGURATION,
-							"load-op-randomItems reads data items only, not " + type.getSimpleName(),
-							null);
 		}
 	}
 

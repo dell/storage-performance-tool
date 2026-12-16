@@ -18,6 +18,7 @@ import com.dell.spt.base.item.DataItemImpl;
 import com.dell.spt.base.item.IntegrityManifestDataItem;
 import com.dell.spt.base.item.Item;
 import com.dell.spt.base.item.ItemFactoryImpl;
+import com.dell.spt.base.item.PathItemImpl;
 import com.github.akurilov.commons.io.Input;
 import java.io.ByteArrayInputStream;
 import java.io.EOFException;
@@ -127,6 +128,18 @@ class RandomItemInputTest {
 		assertEquals(IntegrityTerminalException.Category.CONFIGURATION, failure.category());
 		assertTrue(failure.getMessage().contains("reads data items only"), failure.getMessage());
 		assertTrue(src.closed);
+	}
+
+	/** The entry node's check refuses only manifest rows; any other item is left to the engines' refusals. */
+	@Test
+	void theEntryNodeCheckRefusesOnlyAManifestRow() {
+		RandomItemInput.refuseManifestRow(new PathItemImpl("/b/p"));
+		RandomItemInput.refuseManifestRow(new DataItemImpl("/b/d", 0, 10, 0));
+		RandomItemInput.refuseManifestRow(new IntegrityManifestDataItem("bucket", "key", 10, null));
+		final var failure = assertThrows(
+						RunTerminalException.class,
+						() -> RandomItemInput.refuseManifestRow(new IntegrityManifestDataItem("bucket", "a//b", 10, null)));
+		assertEquals(IntegrityTerminalException.Category.INPUT, failure.category());
 	}
 
 	@Test

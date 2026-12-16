@@ -255,7 +255,7 @@ class LoadGeneratorBuilderRandomItemsBuildTest {
 							RunTerminalException.class,
 							() -> new ItemInputFileSlicer(
 											"step", managers, List.of(shippedConfig(), shippedConfig()), input, 16, false, null,
-											RandomItemInput::refuseUncopyable));
+											RandomItemInput::refuseManifestRow));
 			assertEquals(IntegrityTerminalException.Category.INPUT, failure.category());
 			assertTrue(failure.getMessage().contains("version_id"), failure.getMessage());
 		}
