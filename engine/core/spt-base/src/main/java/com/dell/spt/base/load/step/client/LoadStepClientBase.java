@@ -42,6 +42,7 @@ import com.dell.spt.base.item.ItemFactory;
 import com.dell.spt.base.item.ItemType;
 import com.dell.spt.base.item.io.CsvItemInput;
 import com.dell.spt.base.item.io.ItemInputFactory;
+import com.dell.spt.base.item.io.RandomItemInput;
 import com.dell.spt.base.item.op.OpType;
 import com.dell.spt.base.item.op.deletion.DeleteObjectLifecycleSnapshot;
 import com.dell.spt.base.load.failure.ObjectFailureBudgetConfig;
@@ -1297,7 +1298,8 @@ public abstract class LoadStepClientBase<T extends LoadStepClient<T>>
 				}
 				if (!skipScatter && itemInput != null) {
 					final var slicer = new ItemInputFileSlicer(
-									loadStepId(), fileMgrs, configSlices, itemInput, batchSize, integrityConfig.enabled(), itemSizeRecording);
+									loadStepId(), fileMgrs, configSlices, itemInput, batchSize, integrityConfig.enabled(), itemSizeRecording,
+									distributedItemCheck(config, suppliesItems));
 					itemInputFileSlicers.add(slicer);
 					Loggers.MSG.debug("{}: item input file slicer initialized", loadStepId());
 					if (!integrityConfig.enabled() && slicer.distributedItems() == 0) {
@@ -1499,6 +1501,14 @@ public abstract class LoadStepClientBase<T extends LoadStepClient<T>>
 										+ " engines; each engine needs at least one in a step limited by count: add items, or pass"
 										+ " fewer --test-hosts",
 						null);
+	}
+
+	/**
+	 * The check of each item the entry node distributes, or {@code null}: a random-items step refuses an
+	 * item its engines would refuse, before any of them starts reading its share.
+	 */
+	static Consumer<Item> distributedItemCheck(final Config config, final boolean suppliesItems) {
+		return suppliesItems && randomItemsRequested(config) ? RandomItemInput::refuseUncopyable : null;
 	}
 
 	/** Whether the step asks for random items; false when the op schema predates the setting. */

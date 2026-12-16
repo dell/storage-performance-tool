@@ -6,6 +6,7 @@ import com.dell.spt.base.concurrent.ServiceTaskExecutor;
 import com.dell.spt.base.env.Extension;
 import com.dell.spt.base.integrity.IntegrityManifestCompletion;
 import com.dell.spt.base.integrity.IntegrityTerminalException;
+import com.dell.spt.base.item.IntegrityManifestDataItem;
 import com.dell.spt.base.item.ItemType;
 import com.dell.spt.base.load.step.DurationAwaitStatus;
 import com.dell.spt.base.load.step.LoadStep;
@@ -919,6 +920,21 @@ class LoadStepClientBaseTest {
 		assertFalse(LoadStepClientBase.randomItemsRequested(config), "off by default");
 		config.val("load-op-randomItems", true);
 		assertTrue(LoadStepClientBase.randomItemsRequested(config));
+	}
+
+	/** A random-items step checks each item it distributes, so a refused row fails it before any engine reads. */
+	@Test
+	void onlyARandomItemsStepThatSuppliesItemsChecksTheItemsItDistributes() throws Exception {
+		final Config config = recycleCountRead(tempDir.resolve("one.csv").toString());
+		assertNull(LoadStepClientBase.distributedItemCheck(config, true), "off by default");
+		config.val("load-op-randomItems", true);
+		assertNull(LoadStepClientBase.distributedItemCheck(config, false), "a step that supplies no items");
+		final var check = LoadStepClientBase.distributedItemCheck(config, true);
+		assertDoesNotThrow(() -> check.accept(new IntegrityManifestDataItem("bucket", "key", 10, null)));
+		final var failure = assertThrows(
+						RunTerminalException.class,
+						() -> check.accept(new IntegrityManifestDataItem("bucket", "key", 10, "v1")));
+		assertEquals(IntegrityTerminalException.Category.INPUT, failure.category());
 	}
 
 	@Test

@@ -30,6 +30,7 @@ import com.dell.spt.base.item.ItemType;
 import com.dell.spt.base.item.io.CsvFileItemInput;
 import com.dell.spt.base.item.io.IntegrityManifestItemInput;
 import com.dell.spt.base.item.io.ItemInputFactory;
+import com.dell.spt.base.item.io.RandomItemInput;
 import com.dell.spt.base.item.op.Operation;
 import com.dell.spt.base.load.step.client.ItemInputFileSlicer;
 import com.dell.spt.base.load.step.file.FileManager;
@@ -231,6 +232,35 @@ class LoadGeneratorBuilderRandomItemsBuildTest {
 			assertEquals(IntegrityTerminalException.Category.INPUT, failure.category(), row);
 			assertTrue(received.isEmpty(), row);
 		}
+	}
+
+	/**
+	 * On the entry node: with the check a random-items step passes, a row the engines would refuse fails
+	 * the distribution, even when it falls to the second engine, and no slice is kept. Without it, the
+	 * first engine would start reading its share before the second refused its own.
+	 */
+	@Test
+	void theEntryNodeRefusesARowBeforeAnyEngineGetsItsShare() throws Exception {
+		final Path manifest = dir.resolve("two-engines.csv");
+		Files.writeString(manifest, "bucket,key,size,version_id\n" + "bucket-a,flat,10,\n" + "bucket-b,report,20,v1\n");
+		final List<FileManager> managers = List.of(mock(FileManager.class), mock(FileManager.class));
+		for (int i = 0; i < managers.size(); i++) {
+			when(managers.get(i).newTmpFileName()).thenReturn("slice-" + i);
+		}
+		@SuppressWarnings({"unchecked", "rawtypes"
+		})
+		final Input<DataItem> input = (Input) new IntegrityManifestItemInput(manifest);
+		try (input) {
+			final var failure = assertThrows(
+							RunTerminalException.class,
+							() -> new ItemInputFileSlicer(
+											"step", managers, List.of(shippedConfig(), shippedConfig()), input, 16, false, null,
+											RandomItemInput::refuseUncopyable));
+			assertEquals(IntegrityTerminalException.Category.INPUT, failure.category());
+			assertTrue(failure.getMessage().contains("version_id"), failure.getMessage());
+		}
+		verify(managers.get(0)).deleteFile("slice-0");
+		verify(managers.get(1)).deleteFile("slice-1");
 	}
 
 	@Test

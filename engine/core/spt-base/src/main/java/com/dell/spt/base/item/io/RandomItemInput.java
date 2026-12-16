@@ -78,8 +78,11 @@ public final class RandomItemInput<I extends Item> implements Input<I> {
 	 * pool also refuses. A read sends a row's {@code version_id} only with versioning on, and a byte-range
 	 * read never, while a DELETE always selects it: the read would measure the current version and
 	 * cleanup delete the listed one.
+	 *
+	 * <p>The entry node also calls it on every item it distributes, so that a refused item fails the
+	 * step before any engine starts reading its own share.
 	 */
-	private static void refuseUncopyable(final Item item) {
+	public static void refuseUncopyable(final Item item) {
 		final Class<?> type = item.getClass();
 		if (type == IntegrityManifestDataItem.class) {
 			final var manifestItem = (IntegrityManifestDataItem) item;
