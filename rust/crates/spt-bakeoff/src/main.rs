@@ -476,12 +476,17 @@ fn run(args: Args, build_info: EngineBuildInfo) -> Result<(), String> {
                         // never falsely mark captured_end=true on truncated/misconfigured runs.
                         let final_elapsed = started.elapsed();
                         if let Ok(mut c) = steady_ctrl.lock() {
-                            c.observe_edges(final_elapsed, steady_start_secs, steady_end_secs, || {
-                                let nvcsw_now = process_voluntary_ctxt_switches();
-                                let (succ_now, _, _, _, _) = reg_ctrl.raw_totals();
-                                let elapsed_now = started.elapsed().as_secs_f64();
-                                (nvcsw_now, succ_now, elapsed_now)
-                            });
+                            c.observe_edges(
+                                final_elapsed,
+                                steady_start_secs,
+                                steady_end_secs,
+                                || {
+                                    let nvcsw_now = process_voluntary_ctxt_switches();
+                                    let (succ_now, _, _, _, _) = reg_ctrl.raw_totals();
+                                    let elapsed_now = started.elapsed().as_secs_f64();
+                                    (nvcsw_now, succ_now, elapsed_now)
+                                },
+                            );
                         }
                         stop_ctrl.store(true, Ordering::Release);
                         break;
@@ -630,7 +635,10 @@ mod tests {
         cap.observe_edges(Duration::from_secs(110), 20, 110, || (1100, 11000, 110.002));
         assert!(cap.captured_end);
         assert_eq!(cap.nvcsw_end.saturating_sub(cap.nvcsw_start), 900);
-        assert_eq!(cap.count_succ_end.saturating_sub(cap.count_succ_start), 9000);
+        assert_eq!(
+            cap.count_succ_end.saturating_sub(cap.count_succ_start),
+            9000
+        );
 
         // Subsequent ticks do not overwrite end
         cap.observe_edges(Duration::from_secs(120), 20, 110, || (9999, 99999, 120.0));
