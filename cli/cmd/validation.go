@@ -198,7 +198,8 @@ func validateReadShuffleFlags(cmd *cobra.Command, workloadType string) error {
 // validateRandomObjectsFlag accepts --random-objects only for read, where it replaces the in-order
 // read of the item list, and refuses it with --shuffle, which reorders the same reads another way,
 // whether set by the flag or by an engine override. The engine would refuse the override only when
-// the read step starts, after a seeded read has written its objects, and skip the cleanup.
+// the read step starts, after a seeded read has written its objects, and skip the cleanup. An
+// override that turns recycle on is refused too, rather than overridden on the read step unseen.
 func validateRandomObjectsFlag(cmd *cobra.Command, workloadType string) error {
 	if !cmd.Flags().Changed(flagRandomObjects) {
 		return nil
@@ -216,8 +217,10 @@ func validateRandomObjectsFlag(cmd *cobra.Command, workloadType string) error {
 	if shuffle, _ := cmd.Flags().GetBool(flagReadShuffle); shuffle {
 		return errors.New(ErrRandomObjectsWithShuffle)
 	}
-	if scenario.EngineOverridesTurnOn(engineOverrideFlag(cmd), readShuffleEngineOverridePath) {
-		return fmt.Errorf(ErrRandomObjectsShuffleOverride, readShuffleEngineOverridePath)
+	for _, path := range []string{readShuffleEngineOverridePath, readRecycleEngineOverridePath} {
+		if scenario.EngineOverridesTurnOn(engineOverrideFlag(cmd), path) {
+			return fmt.Errorf(ErrRandomObjectsOverride, path)
+		}
 	}
 	return nil
 }
@@ -226,6 +229,7 @@ const (
 	// randomItemsEngineOverridePath is the engine setting that --random-objects sets on a read step.
 	randomItemsEngineOverridePath = "load.op.randomItems"
 	readShuffleEngineOverridePath = "load.op.shuffle"
+	readRecycleEngineOverridePath = "load.op.recycle.mode"
 )
 
 // validateRandomItemsEngineOverride refuses load.op.randomItems in an engine override on every

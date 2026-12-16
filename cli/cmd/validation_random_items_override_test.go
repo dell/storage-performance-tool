@@ -77,10 +77,10 @@ func TestRandomItemsEngineOverrideIsRefused(t *testing.T) {
 	}
 }
 
-// --random-objects is refused with an engine override that turns shuffle on, in any form, before a
-// seeded read writes its objects; one that leaves shuffle off passes.
-func TestRandomObjectsRefusesAShuffleEngineOverride(t *testing.T) {
-	refusal := fmt.Sprintf(ErrRandomObjectsShuffleOverride, readShuffleEngineOverridePath)
+// --random-objects is refused with an engine override that turns shuffle or recycle on, in any form,
+// before a seeded read writes its objects; one that leaves them off passes.
+func TestRandomObjectsRefusesAShuffleOrRecycleEngineOverride(t *testing.T) {
+	refusal := fmt.Sprintf(ErrRandomObjectsOverride, readShuffleEngineOverridePath)
 	for _, test := range []struct {
 		name string
 		args []string
@@ -91,6 +91,11 @@ func TestRandomObjectsRefusesAShuffleEngineOverride(t *testing.T) {
 		{name: "the dash form", args: []string{"--engine-override", "load-op-shuffle=TRUE"}, want: refusal},
 		{name: "a map value of load.op", args: []string{"--engine-override", "load.op={shuffle: true}"}, want: refusal},
 		{name: "from SPT_ENGINE_OVERRIDES", env: "load.op.shuffle=true", want: refusal},
+		{name: "recycle on", args: []string{"--engine-override", "load.op.recycle.mode=true"},
+			want: fmt.Sprintf(ErrRandomObjectsOverride, readRecycleEngineOverridePath)},
+		{name: "recycle on through a map", args: []string{"--engine-override", "load.op.recycle={mode: true}"},
+			want: fmt.Sprintf(ErrRandomObjectsOverride, readRecycleEngineOverridePath)},
+		{name: "recycle off", args: []string{"--engine-override", "load.op.recycle.mode=false"}},
 		{name: "a later override turns it off", args: []string{
 			"--engine-override", "load.op.shuffle=true", "--engine-override", "load.op.shuffle=false"}},
 		{name: "shuffle off", args: []string{"--engine-override", "load.op.shuffle=false"}},

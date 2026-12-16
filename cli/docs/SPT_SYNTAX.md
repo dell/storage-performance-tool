@@ -1047,8 +1047,8 @@ Notes:
   image's default heap is 4 GiB (`-Xmx4g`): a 10-million-object list ran in it, and failed with
   `OutOfMemoryError` in 2 GiB. To raise it, set `SPT_JAVA_OPTS=-Xmx8g` (or more) in the
   environment of the SPT CLI.
-- Every engine needs at least one object: with fewer objects in the list than engines, the run
-  fails before any engine starts. Add objects, or pass fewer `--test-hosts`.
+- Every engine needs at least one object: with fewer objects in the list than engines, the read
+  step fails before any engine starts reading. Add objects, or pass fewer `--test-hosts`.
 - **CPU.** Picking a new object for every read costs more client CPU per operation than reading
   the list in order: recycle reuses each operation and its object, while a random read builds a
   new operation and copies the object. For most runs the storage, not the client, sets the rate.
@@ -1059,9 +1059,11 @@ Notes:
   the current version while `--cleanup` deletes the listed one), or a key that starts or ends with
   `/` or contains `//` (the request would address another key). Leave `version_id` empty to read
   current keys.
+- `--cleanup` with `--items-file` deletes every object in the file, including any the random reads
+  never picked.
 - `--engine-override load.op.randomItems` (or `SPT_ENGINE_OVERRIDES`) is refused on every workload:
   an override reaches every step of the run. Use `--random-objects`. An override that turns on
-  `load.op.shuffle` is refused with `--random-objects`.
+  `load.op.shuffle` or `load.op.recycle.mode` is refused with `--random-objects`.
 - Can't be combined with `--shuffle`, which only reorders objects within each fetched batch.
 - Not needed for `mixed`: its reads already pick objects at random.
 - Needs an engine image of the same version as the CLI or newer; an older image passed with
