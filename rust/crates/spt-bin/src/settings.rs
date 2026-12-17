@@ -133,6 +133,14 @@ pub fn limits(v: &Value, finite: Option<u64>, item_size: usize) -> Result<Limits
 }
 
 pub fn verify(v: &Value, trusted: bool) -> Result<(), String> {
+    // Cargo unifies the configuration crate's optional schema profiles when
+    // testing the whole workspace. Only dispatch drivers linked in this binary.
+    if !matches!(
+        v["storage"]["driver"]["type"].as_str(),
+        Some("dummy-mock" | "s3")
+    ) {
+        return Err("storage driver unavailable in the native single-node build".into());
+    }
     if v.pointer("/load/step/node/addrs")
         .and_then(Value::as_array)
         .is_some_and(|a| !a.is_empty())
