@@ -1,0 +1,292 @@
+use serde_json::{Value, json};
+use spt_data::{DEFAULT_SEED, Items, fnv1a_64, xor_shift};
+use std::fs::{self, File};
+use std::io::{BufWriter, Write};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+struct Input(PathBuf);
+
+impl Input {
+    fn new(data: &[u8]) -> Self {
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let path = std::env::temp_dir().join(format!(
+            "spt-items-{}-{}.csv",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        File::create_new(&path).unwrap().write_all(data).unwrap();
+        Self(path)
+    }
+
+    fn config(&self) -> Value {
+        json!({"item":{"input":{"file":self.0,"path":null},"output":{"path":"/ignored"}}})
+    }
+}
+
+impl Drop for Input {
+    fn drop(&mut self) {
+        fs::remove_file(&self.0).unwrap();
+    }
+}
+
+fn item(items: &Items, index: u64) -> (String, usize) {
+    let mut path = String::from("replaced");
+    let size = items.path(index, &mut path).unwrap();
+    (path, size)
+}
+
+fn row(items: &Items, index: u64) -> String {
+    let (path, size) = item(items, index);
+    let mut out = vec![];
+    items.write_row(&mut out, index, &path, size).unwrap();
+    String::from_utf8(out).unwrap()
+}
+
+#[test]
+fn java_random_names_offsets_and_stamps() {
+    // From ItemNameInputBuilder, SeedDataInput and DataItemImpl.read(ByteBuffer).
+    // The stamp hashes the UTF-8 name including the shard and excluding /bucket/.
+    let config = json!({"item":{
+        "type":"data","naming":{"seed":"-14739","step":5,"type":"random","prefix":"pré/","shards":73,"length":12,"radix":36},
+        "data":{"size":4109,"dedupable":false,"input":{"layer":{"size":53,"cache":1},"seed":"7a42d9c483244167","compressibility":0.0}},
+        "output":{"path":"/bucket"}}});
+    let items = Items::from_config(&config, "CREATE").unwrap();
+    assert_eq!(items.len(), None);
+    assert_eq!(
+        row(&items, 4096),
+        "/bucket/pré/s000000h/fo2y87dnpikt,1c9f055a8c8f654d,4109,0/0\n"
+    );
+    assert_eq!(
+        row(&items, 1),
+        "/bucket/pré/s000001g/dv1s9jzz00lv,19524bffe313e213,4109,0/0\n"
+    );
+    assert_eq!(
+        row(&items, 0),
+        "/bucket/pré/s0000011/6d256v99,7417a3a0bd,4109,0/0\n"
+    );
+    let mut buf = vec![];
+    let path = item(&items, 0).0;
+    let body = items.payload(0, &path, &mut buf).unwrap();
+    assert_eq!(body.len(), 4109);
+    assert_eq!(
+        &body[..40],
+        &[
+            0xc7, 0xc1, 0x47, 0x60, 0x4c, 0x83, 0xeb, 0x97, 0, 0, 0, 0x74, 0x17, 0xa3, 0xa0, 0xbd,
+            0x95, 0xe9, 0xc0, 0xd3, 0x82, 0xbd, 0xa1, 0x41, 7, 0x42, 0x79, 0xca, 3, 0x49, 0xd9,
+            0xec, 0x9e, 0x4c, 0xde, 0x5b, 0xd3, 0x7b, 0x17, 2
+        ]
+    );
+    assert_eq!(&body[4096..], &body[..13]);
+    let ptr = buf.as_ptr();
+    items.payload(1, &item(&items, 1).0, &mut buf).unwrap();
+    assert_eq!(buf.as_ptr(), ptr);
+}
+
+#[test]
+fn serial_wrap_shards_and_target_buckets() {
+    let mut config = json!({"item":{"data":{"size":"1.5KiB","input":{"layer":{"size":"4KB"}}},
+        "output":{"path":"/images/prefix/"}, "naming":{"type":"SERIAL","seed":13,"length":1,"radix":16,"shards":2,"step":1}},
+        "storage":{"targetBucket":{"count":2}}});
+    let items = Items::from_config(&config, "CREATE").unwrap();
+    assert_eq!(row(&items, 0), "/images-1/prefix/s0000000/e,e,1536,0/0\n");
+    assert_eq!(row(&items, 1), "/images-1/prefix/s0000001/f,f,1536,0/0\n");
+    assert_eq!(row(&items, 2), "/images-0/prefix/s0000000/0,0,1536,0/0\n");
+    config["storage"]["targetBucket"] = json!({"count":1,"names":["first","second"]});
+    let items = Items::from_config(&config, "CREATE").unwrap();
+    assert_eq!(item(&items, 3).0, "/first/prefix/s0000001/1");
+    assert_eq!(item(&items, 4).0, "/second/prefix/s0000000/2");
+    assert_eq!(item(&items, u64::MAX).0, "/first/prefix/s0000001/d");
+}
+
+#[test]
+fn default_ring_borrow_wrap_and_stamp_boundaries() {
+    let mut config =
+        json!({"item":{"output":{"path":"/bucket/"},"naming":{"type":"serial","seed":-1}}});
+    let items = Items::from_config(&config, "CREATE").unwrap();
+    assert_eq!(items.size(), 1024 * 1024);
+    let mut scratch = vec![];
+    let data = items.payload(0, "/bucket/0", &mut scratch).unwrap();
+    assert_eq!(&data[..8], &DEFAULT_SEED.to_be_bytes());
+    assert_eq!(scratch.capacity(), 0);
+    config["item"]["data"] =
+        json!({"size":"19B","input":{"layer":{"size":"8B"},"seed":"102030405060708"}});
+    let items = Items::from_config(&config, "CREATE").unwrap();
+    assert_eq!(
+        items.payload(6, "/bucket/6", &mut scratch).unwrap(),
+        &[7, 8, 1, 2, 3, 4, 5, 6, 7, 8, 1, 2, 3, 4, 5, 6, 7, 8, 1]
+    );
+    config["item"]["data"] = json!({"size":"8200B","dedupable":false,"input":{"compressibility":100,"layer":{"size":4096}}});
+    config["item"]["naming"]["prefix"] = json!("/bucket/sub/");
+    let items = Items::from_config(&config, "CREATE").unwrap();
+    let path = item(&items, 16).0;
+    assert_eq!(path, "/bucket/sub/g");
+    let body = items.payload(16, &path, &mut scratch).unwrap();
+    assert_eq!(&body[..8], &fnv1a_64(path.as_bytes()).to_be_bytes());
+    assert!(body[16..4096].iter().all(|&b| b == 0));
+    assert_eq!(&body[4104..4112], &4112u64.to_be_bytes());
+    assert_eq!(&body[8192..], &body[..8]);
+}
+
+#[test]
+fn create_read_delete_handoff_and_csv_normalization() {
+    let seed = Items::from_config(&json!({"item":{"output":{"path":"/images"},"naming":{"prefix":"images//","type":"serial","seed":9,"radix":10},"data":{"size":"4KiB","input":{"layer":{"size":64}}}}}),"CREATE").unwrap();
+    let mut rows = row(&seed, 0);
+    assert_eq!(rows, "/images/images//10,a,4096,0/0\n");
+    rows.push_str("/bucket/path,-1,77,0F/A00\r\n/a/d,+A,1,0/\nb/1,0,0,1/000200");
+    let file = Input::new(rows.as_bytes());
+    let mut config = file.config();
+    config["load"] = json!({"op":{"limit":{"count":1},"recycle":{"mode":true}}});
+    for op in ["READ", "DELETE", "NOOP"] {
+        let items = Items::from_config(&config, op).unwrap();
+        assert_eq!(items.len(), Some(4));
+        assert_eq!(row(&items, 3), "b/1,0,0,1/0002\n");
+        assert_eq!(row(&items, 1), "/bucket/path,7fffffffffffffff,77,f/0a\n");
+        assert_eq!(row(&items, 2), "/a/d,a,1,0/0\n");
+        assert_eq!(row(&items, 0), row(&seed, 0));
+        assert_eq!(item(&items, 1), ("/bucket/path".to_string(), 77));
+        assert!(items.path(4, &mut String::new()).is_err());
+        assert!(items.payload(0, "", &mut vec![]).is_err());
+    }
+    let empty = Input::new(b"");
+    assert!(
+        Items::from_config(&empty.config(), "READ")
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[test]
+fn shared_random_source_replays_across_shards() {
+    fn assert_sync<T: Send + Sync>() {}
+    assert_sync::<Items>();
+    let items = Items::from_config(
+        &json!({"item":{"naming":{"seed":-98123,"length":10,"radix":10}}}),
+        "NOOP",
+    )
+    .unwrap();
+    std::thread::scope(|scope| {
+        for shard in 0..4 {
+            let items = &items;
+            scope.spawn(move || {
+                let mut id = -98123i64;
+                let mut path = String::new();
+                for i in 0..9000 {
+                    id = (xor_shift(id as u64) as i64 % 10_000_000_000).abs();
+                    if i % 4 == shard {
+                        items.path(i, &mut path).unwrap();
+                        assert_eq!(path, format!("/{id}"));
+                    }
+                }
+            });
+        }
+    });
+}
+
+#[test]
+fn disk_backed_items_cover_sparse_index_and_long_rows() {
+    let file = Input::new(b"");
+    let mut out = BufWriter::new(File::create(&file.0).unwrap());
+    for i in 0..270000 {
+        writeln!(out, "/images/row-{i},{i:x},{i},0/0").unwrap();
+    }
+    let long = "x".repeat(8180);
+    writeln!(out, "/{long},0,2,0/0").unwrap();
+    write!(out, "/end,ff,3,0/0").unwrap();
+    out.flush().unwrap();
+    let items = Items::from_config(&file.config(), "READ").unwrap();
+    assert_eq!(items.len(), Some(270002));
+    std::thread::scope(|scope| {
+        for i in [0, 1, 262143, 262144, 269999] {
+            let items = &items;
+            scope.spawn(move || {
+                for _ in 0..3 {
+                    assert_eq!(item(items, i), (format!("/images/row-{i}"), i as usize));
+                    assert_eq!(item(items, 270001).0, "/end");
+                }
+            });
+        }
+    });
+    assert_eq!(item(&items, 270000).0, format!("/{long}"));
+    out.get_ref().set_len(0).unwrap();
+    assert!(items.path(0, &mut String::new()).is_err());
+}
+
+#[test]
+fn rejects_malformed_inputs_without_disclosing_file_data() {
+    for invalid in [
+        " ",
+        "secret",
+        "secret,xyz,1,0/0",
+        "secret,1,-1,0/0",
+        "secret,1,1,0",
+        "secret,1,1,0/1g",
+        "secret,1,1,0/1,extra",
+        &"x".repeat(8193),
+    ] {
+        let file = Input::new(format!("/b/key,0,1,0/0\n{invalid}\n").as_bytes());
+        let err = Items::from_config(&file.config(), "READ").err().unwrap();
+        assert!(
+            err.contains("line 2") && !err.contains("secret") && !err.contains("spt-items-"),
+            "{err}"
+        );
+    }
+    for invalid in [
+        json!({"data":{"size":"-1"}}),
+        json!({"data":{"size":"1KB-2KB"}}),
+        json!({"data":{"input":{"compressibility":101}}}),
+        json!({"data":{"input":{"seed":"not hex"}}}),
+        json!({"data":{"input":{"layer":{"size":0}}}}),
+        json!({"naming":{"shards":-1}}),
+        json!({"naming":{"radix":37}}),
+        json!({"naming":{"type":"broken"}}),
+        json!({"input":{"path":"/bucket"}}),
+    ] {
+        assert!(Items::from_config(&json!({"item":invalid}), "CREATE").is_err());
+    }
+}
+
+#[test]
+fn java_csv_create_derives_layer_and_preserves_ranges() {
+    let input = Input::new(b"obj,1c,41,5/a\n");
+    let mut config = input.config();
+    config["item"]["data"] = json!({"size":"1MB","input":{"layer":{"size":33}}});
+    config["item"]["output"] = json!({"path":"dest/"});
+    let items = Items::from_config(&config, "CREATE").unwrap();
+    assert_eq!(item(&items, 0), ("/dest/obj".to_owned(), 41));
+    assert_eq!(row(&items, 0), "dest/obj,1c,41,5/0a\n");
+    let mut scratch = vec![];
+    // Captured from CachedDataInput.getLayer(5) via DataItemImpl.read.
+    assert_eq!(
+        items.payload(0, "/dest/obj", &mut scratch).unwrap(),
+        &[
+            0x86, 0x23, 0x3a, 0xd7, 0x81, 0xc5, 0x45, 0xef, 0xcf, 0xdb, 0x30, 0x2d, 0xff, 0xf7,
+            0x56, 0x15, 0x6c, 0x57, 0x38, 0x30, 0xa6, 0xf7, 0x13, 0xd4, 0xce, 0xc2, 0x99, 0x40,
+            0x5b, 0x82, 0x73, 0xf9, 0x8a, 0x86, 0x23, 0x3a, 0xd7, 0x81, 0xc5, 0x45, 0xef
+        ]
+    );
+}
+
+#[test]
+fn fails_closed_on_output_and_unsupported_sources() {
+    let items = Items::from_config(&json!({"item":{"naming":{"type":"serial"}}}), "NOOP").unwrap();
+    assert!(items.write_row(&mut vec![], 0, "/bucket/a,b", 1).is_err());
+    let mut short = [0u8; 3];
+    assert_eq!(
+        items
+            .write_row(&mut &mut short[..], 0, "/test", 1)
+            .unwrap_err()
+            .kind(),
+        std::io::ErrorKind::WriteZero
+    );
+    assert!(Items::from_config(&json!({}), "LIST").is_err());
+    assert!(Items::from_config(&json!({"item":{"input":"file.csv"}}), "DELETE").is_err());
+    assert!(Items::from_config(&json!({"item":{"input":{"file":false}}}), "DELETE").is_err());
+    let input = Input::new(b"/bucket/sub/key,0,0,0/0\n/key,1,4,0/0\n");
+    let mut config = input.config();
+    config["item"]["input"]["path"] = json!("source");
+    assert!(Items::from_config(&config, "CREATE").is_err());
+    let items = Items::from_config(&config, "READ").unwrap();
+    assert_eq!(item(&items, 0).0, "/bucket/sub/key");
+    assert_eq!(item(&items, 1).0, "/source/key");
+}
