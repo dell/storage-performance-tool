@@ -174,3 +174,29 @@ fn rejects_startup_errors_and_stops_on_failure_limit() {
     assert!(report.totals.is_terminally_reconciled());
     assert!((4..=10).contains(&report.totals.failed));
 }
+
+#[test]
+fn exhausted_inventory_starts_the_drain_even_if_the_last_requests_stall() {
+    let probe = Arc::new(Probe {
+        stall: true,
+        ..Probe::default()
+    });
+    let start = Instant::now();
+    let report = run(
+        probe,
+        Limits {
+            count: Some(3),
+            duration: Some(Duration::from_secs(2)), // backstop for regressions
+            drain: Duration::from_millis(50),
+            ..limits()
+        },
+        &AtomicBool::new(false),
+    )
+    .unwrap();
+    assert_eq!(report.stop, Stop::Exhausted);
+    assert!(start.elapsed() < Duration::from_secs(1));
+    assert_eq!(report.totals.unresolved, 3);
+    assert_eq!(report.totals.failed, 0);
+    assert!(report.totals.is_losslessly_accounted());
+    assert!(!report.totals.is_terminally_reconciled());
+}
