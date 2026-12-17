@@ -5,6 +5,7 @@ members = [
     "crates/spt-build-info",
     "crates/spt-core",
     "crates/spt-data",
+    "crates/spt-js",
     "crates/spt-lifecycle",
     "crates/spt-metrics",
     "crates/spt-bakeoff",
