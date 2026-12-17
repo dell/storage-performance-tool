@@ -48,6 +48,12 @@ setters. The CLI converts dotted paths to dashed paths and leaves value coercion
 and expression evaluation to the engine. Whole YAML map replacements are
 outside this slice.
 
+For inventory reads, `--shuffle` randomizes selection within batches of up to
+512,000 entries. Set `--shuffle-batch-size` to a value from 1 to 1,000,000
+to change the batch size. The native engine reuses a permutation across full
+batches and recycled passes. It shuffles the last short batch separately.
+Concurrent requests may complete in a different order.
+
 ## Integration contract
 
 - Handle `-h` and `--help` with `spt_cli::help() -> String` and exit 0.

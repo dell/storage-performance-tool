@@ -150,7 +150,6 @@ pub fn verify(v: &Value, trusted: bool) -> Result<(), String> {
     for key in [
         "/item/data/verify",
         "/load/op/retry",
-        "/load/op/shuffle",
         "/output/metrics/trace/persist",
         "/output/metrics/timing/persist",
         "/load/op/delete/standalone",

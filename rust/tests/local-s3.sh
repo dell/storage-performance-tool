@@ -31,7 +31,7 @@ run_native_s3 write -n 17 --save-items --log-dir write
 items=(write/log/*/items.csv)
 [[ $(wc -l < "${items[0]}") == 17 ]]
 run_native_s3 read --items-file "${items[0]}" -n 43 --log-dir read
-run_native_s3 read --seed-objects 7 -n 15 --cleanup --read-phase-pause-seconds 1 --log-dir phases
+run_native_s3 read --seed-objects 7 -n 15 --shuffle --shuffle-batch-size 3 --cleanup --read-phase-pause-seconds 1 --log-dir phases
 if AWS_SECRET_ACCESS_KEY=invalid run_native_s3 write -n 1 --log-dir refused; then
     echo "server accepted an invalid signature" >&2
     exit 1

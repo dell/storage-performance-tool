@@ -19,6 +19,7 @@ use std::{
 
 pub struct Plan {
     pub items: Items,
+    pub shuffle: Option<crate::shuffle::Shuffle>,
     pub op: OpType,
     pub output: Option<Mutex<BufWriter<File>>>,
     pub mock_root: Option<String>,
@@ -46,6 +47,10 @@ impl Connection for Lane {
     async fn issue(&mut self, index: u64) -> Result<Sample, Failure> {
         let plan = &self.plan;
         let index = plan.items.len().map_or(index, |n| index % n);
+        let index = plan
+            .shuffle
+            .as_ref()
+            .map_or(index, |order| order.row(index));
         let size = plan
             .items
             .path(index, &mut self.path)

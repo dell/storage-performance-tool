@@ -2,6 +2,7 @@ mod artifacts;
 mod driver;
 mod scenario;
 mod settings;
+mod shuffle;
 
 use scenario::Scenario;
 use serde_json::json;

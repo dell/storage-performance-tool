@@ -107,6 +107,19 @@ impl Scenario {
         if limits.count.is_none() && limits.duration.is_none() {
             return Err("specify a count, a duration or a finite item input".into());
         }
+        let shuffle = if v["load"]["op"]["shuffle"] == true {
+            if op != OpType::Read {
+                return Err("native shuffle requires a read with an item list".into());
+            }
+            let rows = items.len().ok_or("native shuffle requires an item list")?;
+            let batch = v["load"]["batch"]["size"].as_u64().unwrap_or_default();
+            Some(crate::shuffle::Shuffle::new(
+                rows.min(limits.count.unwrap_or(rows)),
+                batch,
+            )?)
+        } else {
+            None
+        };
         let output = if let Some(file) = v["item"]["output"]["file"]
             .as_str()
             .filter(|s| !s.is_empty())
@@ -119,6 +132,7 @@ impl Scenario {
         };
         let plan = Arc::new(Plan {
             items,
+            shuffle,
             op,
             output,
             mock_root: (op == OpType::Create && v["storage"]["driver"]["type"] == "dummy-mock")

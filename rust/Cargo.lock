@@ -2460,6 +2460,7 @@ dependencies = [
 name = "spt-bin"
 version = "6.0.0-alpha.0"
 dependencies = [
+ "fastrand",
  "serde_json",
  "serde_yaml_ng",
  "spt-api",

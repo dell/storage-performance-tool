@@ -10,6 +10,7 @@ name = "spt"
 path = "src/main.rs"
 
 [dependencies]
+fastrand = "2"
 tokio.workspace = true
 serde_yaml_ng = "0.10"
 spt-config = { path = "../spt-config", default-features = false }
