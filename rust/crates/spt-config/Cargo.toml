@@ -1,0 +1,24 @@
+[package]
+name = "spt-config"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[features]
+default = ["s3-aws", "s3-tables"]
+s3-aws = []
+s3-tables = []
+rdma = []
+
+[dependencies]
+serde_json.workspace = true
+time.workspace = true
+fastrand = "2"
+spt-data = { path = "../spt-data" }
+
+[dev-dependencies]
+serde_yaml_ng = "0.10"
+
+[lints]
+workspace = true

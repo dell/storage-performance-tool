@@ -1,0 +1,104 @@
+[
+  {
+    "name": "defaults",
+    "args": [],
+    "expect": {
+      "/item/data/size": "1MB",
+      "/item/data/dedupable": true,
+      "/load/op/recycle/mode": false,
+      "/load/op/limit/count": 0,
+      "/output/metrics/quantiles": [0.25, 0.5, 0.75],
+      "/storage/driver/type": "dummy-mock",
+      "/storage/auth/version": 2,
+      "/storage/net/http/headers/Connection": "Keep-Alive",
+      "/storage/net/http/fsAccess": false,
+      "/storage/rdma/enabled": true,
+      "/storage/crt/targetThroughputGbps": 20.0,
+      "/storage/s3tables/tableName": "spt-bench",
+      "/load/op/weight": 1,
+      "/load/op/weights/get": 45,
+      "/item/output/queue/limit": 1000000
+    }
+  },
+  {
+    "name": "typed",
+    "args": [
+      "--storage-driver-concurrency=ignored", "--storage-driver-concurrency=7",
+      "--test-step-limit-count=4294967296", "--load-rate-limit=12.5",
+      "--read=ignored", "--debug", "--item-data-verify", "--output-color=FaLsE",
+      "--storage-net-node-addrs=one,two,", "--output-metrics-quantiles=0.5,0.99",
+      "--storage-net-http-headers-X-Trace-Id=left=right",
+      "--storage-net-http-uri-args-part-number=0", "--storage-object-tagging-tags-a-b=tag",
+      "--storage-net-nodeInterfaces-worker-a=eth0,eth1", "--run-comment=",
+      "--storage-auth-secret=fixture-secret", "--atmos-subtenant=fixture-token",
+      "--storage-net-http-headers-aUtHoRiZaTiOn=fixture-header"
+    ],
+    "expect": {
+      "/storage/driver/limit/concurrency": 7,
+      "/load/op/limit/count": 4294967296,
+      "/load/op/limit/rate": 12.5,
+      "/load/op/type": "read",
+      "/log/level": "debug",
+      "/item/data/verify": true,
+      "/output/color": false,
+      "/storage/net/node/addrs": ["one", "two"],
+      "/output/metrics/quantiles": ["0.5", "0.99"],
+      "/storage/net/http/headers/X-Trace-Id": "left=right",
+      "/storage/net/http/uri/args/part-number": "0",
+      "/storage/object/tagging/tags/a-b": "tag",
+      "/storage/net/nodeInterfaces/worker-a": "eth0,eth1",
+      "/run/comment": "",
+      "/storage/auth/secret": "***",
+      "/storage/auth/token": "***",
+      "/storage/net/http/headers/aUtHoRiZaTiOn": "***"
+    }
+  },
+  {
+    "name": "write",
+    "args": [
+      "--storage-driver-type=s3", "--storage-driver-limit-concurrency=4",
+      "--storage-auth-version=4", "--storage-auth-uid=fixture-user", "--storage-auth-secret=fixture-secret",
+      "--storage-net-ssl-enabled", "--storage-net-node-port=9443", "--storage-net-node-addrs=store.example.org",
+      "--item-data-dedupable=false", "--output-metrics-average-period=1s",
+      "--create", "--item-data-size=4KB", "--item-naming-prefix=part-", "--s3-output-bucket=/example-bucket",
+      "--load-op-limit-count=12", "--load-step-id=mt-001-20261216.120000.000-create"
+    ],
+    "expect": {"/load/op/type":"create", "/load/op/limit/count":12, "/storage/auth/version":4}
+  },
+  {
+    "name": "read-count",
+    "args": [
+      "--storage-driver-type=s3", "--storage-driver-limit-concurrency=4",
+      "--storage-auth-version=4", "--storage-auth-uid=fixture-user", "--storage-auth-secret=fixture-secret",
+      "--storage-net-ssl-enabled", "--storage-net-node-port=9443", "--storage-net-node-addrs=store.example.org",
+      "--item-data-dedupable=false", "--output-metrics-average-period=1s",
+      "--read", "--item-data-size=4KB", "--item-output-path=/example-bucket",
+      "--item-input-file=/work/items.csv", "--load-step-id=mt-001-20261216.120000.000-read",
+      "--storage-targetBucket-provision=false", "--load-op-limit-count=12", "--load-op-recycle-mode=true"
+    ],
+    "expect": {"/load/op/type":"read", "/load/op/limit/count":12, "/load/op/recycle/mode":true}
+  },
+  {
+    "name": "read-duration",
+    "args": [
+      "--storage-driver-type=s3", "--storage-driver-limit-concurrency=4",
+      "--storage-auth-version=4", "--storage-auth-uid=fixture-user", "--storage-auth-secret=fixture-secret",
+      "--storage-net-ssl-enabled", "--storage-net-node-port=9443", "--storage-net-node-addrs=store.example.org",
+      "--item-data-dedupable=false", "--output-metrics-average-period=1s",
+      "--read", "--item-data-size=4KB", "--item-output-path=/example-bucket",
+      "--item-input-file=/work/items.csv", "--load-step-id=mt-001-20261216.120000.000-read",
+      "--storage-targetBucket-provision=false", "--load-step-limit-time=30s", "--load-op-recycle-mode"
+    ],
+    "expect": {"/load/op/type":"read", "/load/step/limit/time":"30s", "/load/op/recycle/mode":true}
+  },
+  {"name":"missing prefix", "args":["--storage-auth-secret","fixture-secret"], "error":true},
+  {"name":"missing number", "args":["--storage-driver-threads"], "error":true},
+  {"name":"empty number", "args":["--load-op-limit-count="], "error":true},
+  {"name":"invalid boolean", "args":["--item-data-verify=yes"], "error":true},
+  {"name":"overflow", "args":["--storage-net-node-port=2147483648"], "error":true},
+  {"name":"removed alias", "args":["--storage-driver-remote"], "error":true},
+  {"name":"obsolete", "args":["--test-step-distributed"], "error":true},
+  {"name":"branch", "args":["--load-circular=true"], "error":true},
+  {"name":"unknown", "args":["--load-limit-count=3"], "error":true},
+  {"name":"missing key", "args":["--storage-net-http-headers-=fixture-secret"], "error":true}
+]

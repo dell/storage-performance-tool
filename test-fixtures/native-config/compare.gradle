@@ -1,0 +1,13 @@
+// Run from engine/ with -I ../test-fixtures/native-config/compare.gradle :core:spt-base:compareNativeConfig
+gradle.projectsEvaluated {
+    def base = gradle.rootProject.findProject(':core:spt-base')
+    if (!base) return
+    base.tasks.register('compareNativeConfig', JavaExec) {
+        dependsOn base.tasks.named('classes')
+        classpath = base.sourceSets.main.runtimeClasspath
+        def fixtures = gradle.rootProject.file('../test-fixtures/native-config')
+        mainClass.set(new File(fixtures, 'Compare.java').absolutePath)
+        workingDir base.layout.buildDirectory.get().asFile
+        args fixtures.absolutePath
+    }
+}

@@ -3,6 +3,7 @@ resolver = "3"
 members = [
     "crates/spt-bin",
     "crates/spt-build-info",
+    "crates/spt-config",
     "crates/spt-core",
     "crates/spt-engine",
     "crates/spt-data",

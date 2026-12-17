@@ -1,0 +1,8 @@
+[
+  ["%{int64:xor(42, 15)}", "37"],
+  ["%{int64:toUnsignedString(-1, 16)}", "ffffffffffffffff"],
+  ["%{int64:rotateLeft(3, 4)}", "48"],
+  ["%{math:maxInt64(3, 8)}", "8"],
+  ["%{date:format('yyyyMMdd.HHmmss.SSS').format(date:from(0))}", "19700101.000000.000"],
+  ["bucket-%{2 + 3 * 4}", "bucket-14"]
+]
