@@ -1,0 +1,305 @@
+use super::*;
+use crate::HIST_MAX_US;
+use serde_json::json;
+use std::fs;
+use std::thread;
+
+fn step(config: Value) -> StepMetrics {
+    StepMetrics::new(&config, "a<&\"'>", OpType::Read, 8, 2).unwrap()
+}
+
+fn tick(m: &StepMetrics, ms: u64, flight: u64, queued: u64) {
+    m.observe(
+        &mut m.state.lock().unwrap(),
+        Duration::from_millis(ms),
+        flight,
+        queued,
+    );
+}
+
+fn close(m: &StepMetrics, ms: u64, flight: u64) -> Value {
+    m.close(
+        &mut m.state.lock().unwrap(),
+        Duration::from_millis(ms),
+        "stop",
+        flight,
+    );
+    m.json()["steady"].take()
+}
+
+#[test]
+fn raised_warmup_floors_dips_but_still_observes_a_rising_gauge() {
+    let m = step(json!({"output":{"metrics":{"steady":{"warmup":{"turnovers":2}}}}}));
+    tick(&m, 0, 8, 0);
+    for _ in 0..8 {
+        m.record(0, true, 1, 10, 5);
+    }
+    tick(&m, 10, 1, 0); // sampled mean still 8
+    tick(&m, 100, 2, 0); // sampled mean now 5
+    for _ in 0..2 {
+        m.record(0, false, 0, 0, 0);
+    }
+    tick(&m, 110, 6, 0); // instantaneous gauge above mean
+    tick(&m, 120, 5, 0);
+    m.record(1, false, 0, 0, 0);
+    let s = close(&m, 130, 1);
+    assert_eq!(s["start_seconds"], 0.12);
+    assert_eq!(s["concurrency"]["mean"], 3.); // no new gauge samples
+    assert_eq!(s["operations"]["failed_count"], 1);
+    assert_eq!(s["status"], "short");
+    assert!(s["cv"].is_null());
+}
+
+#[test]
+fn default_warmup_uses_fresh_gauge_and_window_uses_only_new_samples() {
+    let m = step(json!({}));
+    tick(&m, 0, 8, 0);
+    m.record(0, false, 0, 0, 0);
+    tick(&m, 10, 1, 0);
+    tick(&m, 100, 2, 0);
+    tick(&m, 110, 8, 0);
+    tick(&m, 200, 4, 0);
+    for _ in 0..60 {
+        m.record(0, true, 1024, 40, 30);
+    }
+    let s = close(&m, 20_010, 0);
+    assert_eq!(s["status"], "valid");
+    assert_eq!(s["start_seconds"], 0.01);
+    assert_eq!(s["duration_seconds"], 20.);
+    assert_eq!(s["concurrency"]["mean"], 3.);
+    assert_eq!(s["turnovers"], 20.);
+    assert_eq!(s["operations"]["success_rate_mean"], 3.);
+    assert_eq!(s["bandwidth"]["bytes_rate_mean"], 3072.);
+}
+
+#[test]
+fn exhaustion_requires_two_confirmed_observations_and_excludes_drain() {
+    let m = step(json!({"output":{"metrics":{"steady":{"min":{"duration":0,"turnovers":0}}}}}));
+    m.mark_scheduling_ended();
+    m.record(0, true, 99, 1, 1);
+    tick(&m, 0, 1, 10);
+    tick(&m, 10, 1, 0);
+    tick(&m, 20, 1, 1);
+    tick(&m, 30, 1, 0);
+    assert!(m.json().get("steady").is_none());
+    m.record_with_ttfb(1, true, 17, 1025, 100, 120);
+    m.record_corrupt(0);
+    tick(&m, 40, 1, 0);
+    let s = &m.json()["steady"];
+    assert_eq!(s["cause"], "scheduling exhaustion");
+    assert_eq!(s["status"], "valid");
+    assert_eq!(s["operations"]["success_count"], 1);
+    assert_eq!(s["operations"]["failed_count"], 1);
+    assert_eq!(s["operations"]["corrupt_count"], 1);
+    assert_eq!(s["bandwidth"]["bytes_total"], 17);
+    let t = &s["timing"]["duration"];
+    assert_eq!(t["count"], 1);
+    assert_eq!(t["min_us"], 1024);
+    assert_eq!(t["max_us"], 1031);
+    assert_eq!(t["mean_us"], 1028.); // histogram midpoint, not scalar 1025
+    assert_eq!(s["timing"]["ttfb"]["mean_us"], 120.);
+    assert!(s["start_cut_acquisition_ns"].is_number());
+    assert!(s["end_cut_acquisition_ns"].is_number());
+    m.record(0, true, 5, 15, 4);
+    m.close_window("late stop", 0);
+    m.finish();
+    assert_eq!(&m.json()["steady"], s);
+    assert_eq!(m.totals(), (3, 1, 121));
+    assert_eq!(m.json()["timing"]["duration"]["mean_us"], 347.);
+}
+
+#[test]
+fn stop_before_start_never_reopens_and_empty_window_is_short() {
+    let cfg = json!({"output":{"metrics":{"steady":{"warmup":{"turnovers":0},"min":{"duration":0,"turnovers":0}}}}});
+    let m = step(cfg.clone());
+    m.tick(0, 0);
+    m.close_window("cancel", 0);
+    m.record(0, true, 1, 1, 1);
+    m.tick(0, 0);
+    let s = &m.json()["steady"];
+    assert_eq!(s["status"], "not-reached");
+    assert!(s["start_cut_acquisition_ns"].is_null());
+    assert!(s.get("operations").is_none());
+    let m = step(cfg);
+    m.record(0, true, 1, 1, 1);
+    tick(&m, 1, 8, 0);
+    assert_eq!(close(&m, 2, 8)["status"], "short");
+}
+
+#[test]
+fn timing_rules_clamp_overflow_and_omit_missing_samples() {
+    let m = step(json!({}));
+    m.record_with_ttfb(0, true, 1, 0, 50, 50);
+    m.record_with_ttfb(0, true, 2, 20, 0, 21);
+    m.record(1, true, 3, HIST_MAX_US + 5, 1025);
+    m.record(1, false, 4, 10, 10);
+    let t = &m.json()["timing"];
+    assert_eq!(m.totals(), (3, 1, 6));
+    assert_eq!(t["duration"]["count"], 2);
+    assert_eq!(t["duration"]["overflow_count"], 1);
+    assert_eq!(t["duration"]["max_us"], HIST_MAX_US);
+    assert_eq!(t["latency"]["count"], 1);
+    assert_eq!(t["latency"]["p99_us"], 1025);
+    assert!(t["ttfb"].is_null());
+}
+
+#[test]
+fn live_and_terminal_schema_and_limit_precedence() {
+    let m = step(json!({
+        "load":{"op":{"limit":{"count":3}},"step":{"limit":{"time":"2m"}}},
+        "run":{"id":123,"cluster":{"id":"cluster"}}
+    }))
+    .with_node_id("node");
+    m.record(0, true, 99, 20, 10);
+    m.record(1, false, 0, 0, 0);
+    tick(&m, 1000, 0, 0);
+    let row = m.json();
+    assert_eq!(row["limit"], json!({"type":"op_count","op_count":3}));
+    assert_eq!(row["metrics_schema"], 5);
+    assert_eq!(row["run_id"], "123");
+    assert_eq!(row["cluster_id"], "cluster");
+    assert_eq!(row["test_state"], 1);
+    assert_eq!(row["completion_percent"], 67);
+    assert_eq!(row["operations"]["success_rate_last"], 1.);
+    assert!(row.get("terminal").is_none());
+    // Keep the synthetic manager time behind the terminal clock.
+    let mut m = m;
+    m.started -= Duration::from_secs(1);
+    m.finish();
+    let terminal = m.fleet_json();
+    assert_eq!(terminal["scope"], "fleet");
+    assert_eq!(terminal["nodes_present"], json!(["node"]));
+    assert_eq!(terminal["terminal"], true);
+    assert_eq!(terminal["test_state"], 2);
+    assert_eq!(terminal["operations"]["success_rate_last"], 0.);
+    assert_eq!(terminal["overall_completion_percent"], 67);
+    assert_eq!(terminal["timestamp"], m.json()["timestamp"]);
+    assert_eq!(idle_json("node")["test_state"], 0);
+}
+
+#[test]
+fn concurrent_recorders_and_closers_reconcile_after_join() {
+    let m = step(json!({}));
+    m.record(0, true, 1, 10, 1);
+    m.tick(1, 0);
+    thread::scope(|scope| {
+        for shard in 0..2 {
+            let m = &m;
+            scope.spawn(move || {
+                for i in 0..10_000 {
+                    m.record(shard, i % 2 == 0, 1, 10, 1);
+                }
+            });
+        }
+        for cause in ["deadline", "cancel"] {
+            let m = &m;
+            scope.spawn(move || m.close_window(cause, 1));
+        }
+    });
+    let before = m.json();
+    m.finish();
+    m.finish();
+    let after = m.json();
+    assert_eq!(m.totals(), (10_001, 10_000, 10_001));
+    assert_eq!(after["timing"]["duration"]["count"], 10_001);
+    assert_eq!(before["steady"], after["steady"]);
+}
+
+fn read_row(text: &str) -> std::collections::HashMap<&str, &str> {
+    let lines = text.lines().collect::<Vec<_>>();
+    assert_eq!(lines.len(), 2);
+    let header = lines[0].split(',').collect::<Vec<_>>();
+    // The first column is the only quoted cell and contains a comma.
+    let (date, rest) = lines[1].split_once("\",").unwrap();
+    assert!(date.starts_with('"') && date.contains(','));
+    let row = std::iter::once(date)
+        .chain(rest.split(','))
+        .collect::<Vec<_>>();
+    assert_eq!(header.len(), row.len());
+    header.into_iter().zip(row).collect()
+}
+
+#[test]
+fn artifact_columns_and_xml_match_one_frozen_step() {
+    let dir = std::env::temp_dir().join(format!("spt-native-artifacts-{}", std::process::id()));
+    let m = step(json!({"item":{"data":{"size":"4KB"}}}));
+    m.record(0, true, 4096, 12, 10);
+    m.tick(1, 0);
+    m.write_periodic(&dir).unwrap();
+    m.write_periodic(&dir).unwrap();
+    m.record(1, true, 4096, 20, 15);
+    m.record(0, false, 1, 1, 1);
+    m.close_window("deadline", 1);
+    m.record(1, true, 4096, 40, 20);
+    m.write_artifacts(&dir).unwrap();
+    let read = |name: &str| fs::read_to_string(dir.join(name)).unwrap();
+    let periodic = read("metrics.csv");
+    let total = read("metrics.total.csv");
+    let steady = read("metrics.steady.total.csv");
+    let xml = read("result.xml");
+    fs::remove_dir_all(dir).unwrap();
+    assert_eq!(periodic.lines().next(), Some(crate::METRICS_CSV_HEADER));
+    assert_eq!(read_row(&periodic)["CountSucc"], "1");
+    let row = read_row(&total);
+    assert_eq!(row.len(), 43);
+    assert_eq!(row["Size"], "12288");
+    assert_eq!(row["DurationQ_0.25[us]"], "12");
+    assert_eq!(row["DurationQ_0.5[us]"], "20");
+    assert_eq!(row["LatencyQ_0.9[us]"], "20");
+    assert_eq!(row["TtfbQ_0.999[us]"], "");
+    assert!(steady.starts_with(total.lines().next().unwrap()));
+    let row = read_row(&steady);
+    assert_eq!(row.len(), 48);
+    assert_eq!(row["CountSucc"], "1");
+    assert_eq!(row["CountFail"], "1");
+    assert_eq!(row["SteadyStatus"], "short");
+    assert_eq!(row["DurationSum[s]"], "0.00002");
+    assert_eq!(row["SteadyCV"], "");
+    assert!(xml.starts_with("<result>\n<result id=\"a&lt;&amp;&quot;&apos;&gt;\""));
+    assert!(xml.contains(
+        "operation=\"READ\" threads=\"8\" RequestThreads=\"8\" clients=\"1\" error=\"1\""
+    ));
+    assert!(xml.contains("filesize=\"4KiB\""));
+    assert!(xml.contains("bw_unit=\"MiBps\""));
+    assert!(xml.ends_with("duration_max=\"40\" />\n</result>\n"));
+}
+
+#[test]
+fn not_reached_has_only_identity_and_status_and_custom_quantiles() {
+    let dir = std::env::temp_dir().join(format!("spt-native-short-{}", std::process::id()));
+    let m =
+        step(json!({"output":{"metrics":{"quantiles":["0.95",0.5,0.95],"average":{"period":0}}}}));
+    m.write_artifacts(&dir).unwrap();
+    assert!(!dir.join("metrics.csv").exists());
+    let text = fs::read_to_string(dir.join("metrics.steady.total.csv")).unwrap();
+    fs::remove_dir_all(dir).unwrap();
+    let row = read_row(&text);
+    assert_eq!(row.len(), 45);
+    assert_eq!(row["SteadyStatus"], "not-reached");
+    assert_eq!(row["DurationQ_0.95[us]"], "");
+    assert_eq!(row.values().filter(|v| !v.is_empty()).count(), 5);
+}
+
+#[test]
+fn precondition_disables_files_and_invalid_settings_fail_early() {
+    let dir = std::env::temp_dir().join(format!("spt-native-disabled-{}", std::process::id()));
+    let m = step(
+        json!({"output":{"metrics":{"average":{"persist":false},"summary":{"persist":false}}}}),
+    );
+    m.write_artifacts(&dir).unwrap();
+    assert!(!dir.exists());
+    assert_eq!(m.json()["terminal"], true);
+    for bad in [
+        json!({"steady":{"min":{"duration":"2ms"}}}),
+        json!({"steady":{"min":{"turnovers":-1}}}),
+        json!({"steady":{"warmup":{"turnovers":"NaN"}}}),
+        json!({"quantiles":[]}),
+        json!({"quantiles":[1.0]}),
+    ] {
+        assert!(Settings::read(&json!({"output":{"metrics":bad}})).is_err());
+    }
+    let s =
+        Settings::read(&json!({"output":{"metrics":{"steady":{"min":{"duration":"2.MINUTES"}}}}}))
+            .unwrap();
+    assert_eq!(s.min_duration, Duration::from_secs(120));
+}

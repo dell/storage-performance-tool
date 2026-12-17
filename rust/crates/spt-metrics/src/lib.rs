@@ -2,6 +2,8 @@
 //! SPT-compatible CSV emitters (`metrics.csv`, `metrics.total.csv`, `metrics.steady.total.csv`),
 //! and lightweight HTTP `/metrics/json` + `/status` + `/version` endpoint for 2 Hz polling.
 
+pub mod native;
+
 use axum::{Json, Router, extract::State, routing::get};
 use hdrhistogram::Histogram;
 use serde::Serialize;
