@@ -91,27 +91,11 @@ pub fn limits(v: &Value, finite: Option<u64>, item_size: usize) -> Result<Limits
         count = Some(count.map_or(n, |max| max.min(n)));
     }
     let time = &step["limit"]["time"];
-    let ms = if let Some(secs) = time.as_u64() {
-        secs.checked_mul(1000)
-            .ok_or("invalid load.step.limit.time")?
-    } else {
-        quantity(
-            time,
-            &[
-                ("", 1000),
-                ("ms", 1),
-                ("s", 1000),
-                (".seconds", 1000),
-                (".minutes", 60000),
-                (".hours", 3600000),
-                (".days", 86400000),
-                ("m", 60000),
-                ("h", 3600000),
-                ("d", 86400000),
-            ],
-            "load.step.limit.time",
-        )?
-    };
+    let duration = time
+        .as_u64()
+        .map(Duration::from_secs)
+        .or_else(|| spt_core::parse_duration(time.as_str()?))
+        .ok_or("invalid load.step.limit.time")?;
     let fails = number(&op["limit"]["fail"]["count"], "load.op.limit.fail.count")?;
     let rate = op["limit"]["rate"]
         .as_f64()
@@ -125,7 +109,7 @@ pub fn limits(v: &Value, finite: Option<u64>, item_size: usize) -> Result<Limits
         concurrency,
         shards,
         count,
-        duration: (ms != 0).then(|| Duration::from_millis(ms)),
+        duration: (!duration.is_zero()).then_some(duration),
         rate,
         fail_limit: (fails != 0).then_some(fails),
         drain: Duration::from_secs(drain),

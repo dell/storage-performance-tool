@@ -1,8 +1,23 @@
 //! Canonical SPT domain vocabulary (`CONTEXT.md`) and UTC timestamp formatters.
 
 use serde::{Deserialize, Serialize};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use time::OffsetDateTime;
+
+/// Whole-second duration formats used by the Java engine's TimeUtil.
+pub fn parse_duration(text: &str) -> Option<Duration> {
+    let (digits, unit) = text.split_at(text.bytes().take_while(u8::is_ascii_digit).count());
+    let multiplier = match unit.to_ascii_lowercase().as_str() {
+        "" | "s" | ".seconds" => 1,
+        "m" | ".minutes" => 60,
+        "h" | ".hours" => 3_600,
+        "d" | ".days" => 86_400,
+        _ => return None,
+    };
+    Some(Duration::from_secs(
+        digits.parse::<u64>().ok()?.checked_mul(multiplier)?,
+    ))
+}
 
 /// Logical workload operation type matching Java `com.dell.spt.base.item.op.OpType`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]

@@ -35,21 +35,7 @@ fn duration(value: &Value) -> Option<Duration> {
             (number(value)? * 1000.).round() as u64
         ));
     }
-    let text = value.as_str()?.trim();
-    let (digits, unit) = text.split_at(text.bytes().take_while(u8::is_ascii_digit).count());
-    if unit.eq_ignore_ascii_case("ms") {
-        return Some(Duration::from_millis(digits.parse().ok()?));
-    }
-    let multiplier = match unit.to_ascii_lowercase().as_str() {
-        "" | "s" | ".seconds" => 1,
-        "m" | ".minutes" => 60,
-        "h" | ".hours" => 3_600,
-        "d" | ".days" => 86_400,
-        _ => return None,
-    };
-    Some(Duration::from_secs(
-        digits.parse::<u64>().ok()?.checked_mul(multiplier)?,
-    ))
+    spt_core::parse_duration(value.as_str()?)
 }
 
 impl Settings {
