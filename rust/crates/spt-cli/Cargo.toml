@@ -3,11 +3,13 @@ name = "spt-cli"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+publish = false
 
 [lints]
 workspace = true
 
 [dependencies]
+spt-core = { path = "../spt-core" }
 serde_json.workspace = true
 clap.workspace = true
 dotenvy.workspace = true

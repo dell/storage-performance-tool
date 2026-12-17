@@ -18,6 +18,12 @@ pub struct ClientConfig {
 }
 
 impl ClientConfig {
+    /// One line for each distinct TLS negotiation across all clients and
+    /// reconnects using this configuration. Inspect after the step has ended.
+    pub fn tls_evidence(&self) -> Vec<String> {
+        self.endpoint.tls_evidence()
+    }
+
     pub fn client(&self) -> Client {
         Client {
             config: self.clone(),

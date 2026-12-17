@@ -39,12 +39,12 @@ fn mock_defaults_and_short_flags() {
     assert_eq!(step.overlay["item"]["data"]["size"], "1MB");
     assert_eq!(step.overlay["load"]["op"]["limit"]["count"], 100);
     let plan = run(
-        "run dummy-mock -t4 -o 1KiB -d 500ms --headless --minimal --label a/b --auto-terminate-seconds 8",
+        "run dummy-mock -t4 -o 1KiB -d 5s --headless --minimal --label a/b --auto-terminate-seconds 8",
     );
     assert!(plan.headless && plan.minimal);
     assert_eq!(plan.auto_terminate_seconds, 8);
     let overlay = &plan.steps[0].overlay;
-    assert_eq!(overlay["load"]["step"]["limit"]["time"], "500ms");
+    assert_eq!(overlay["load"]["step"]["limit"]["time"], "5s");
     assert!(overlay["load"]["op"]["limit"].is_null());
     assert!(
         overlay["load"]["step"]["id"]
@@ -170,7 +170,7 @@ fn env_and_flag_precedence() {
     let mut env = s3_env();
     env.0.insert(
         "S3_ENDPOINTS".into(),
-        "https://a.example,https://b.example".into(),
+        "https://a.example,https://a.example:443".into(),
     );
     env.0.insert("S3_BUCKETS".into(), "list".into());
     env.0.insert("THREADS".into(), "3".into());
@@ -182,7 +182,7 @@ fn env_and_flag_precedence() {
     assert_eq!(plan.warnings.len(), 1);
     assert_eq!(plan.steps[0].overlay["item"]["output"]["path"], "/list");
     for value in [
-        "--storage-net-node-addrs=a.example,b.example",
+        "--storage-net-node-addrs=a.example",
         "--storage-net-node-port=443",
         "--storage-net-ssl-enabled=true",
         "--item-naming-shards=3",
@@ -196,15 +196,15 @@ fn env_and_flag_precedence() {
     env.0.insert("THREADS".into(), "invalid".into());
     env.0
         .insert("SPT_ENGINE_OVERRIDES".into(), "invalid".into());
-    let plan = resolve("run write -b chosen --endpoint http://a.example -e http://a.example:80,http://a.example:81 -a key -s data=42 -t 8 --s3-driver netty --engine-override storage.region=us-east-1",env).unwrap();
+    let plan = resolve("run write -b chosen --endpoint http://a.example -e http://a.example:80 -a key -s data=42 -t 8 --s3-driver netty --engine-override storage.region=us-east-1",env).unwrap();
     assert_eq!(plan.steps[0].overlay["item"]["output"]["path"], "/chosen");
     assert!(
         plan.engine_args
-            .contains(&"--storage-net-node-addrs=a.example:80,a.example:81".into())
+            .contains(&"--storage-net-node-addrs=a.example".into())
     );
     assert!(
         plan.engine_args
-            .contains(&"--storage-net-node-port=0".into())
+            .contains(&"--storage-net-node-port=80".into())
     );
     assert!(
         plan.engine_args
@@ -349,17 +349,19 @@ fn process_and_dotenv_precedence() {
 
 #[test]
 fn time_units_and_config_expressions_survive_planning() {
-    for duration in ["9", "2D", "3.minutes", "1h", "250ms"] {
+    for duration in ["9", "2D", "3.minutes", "1h"] {
         let plan = run(&format!("run mock -d {duration}"));
         assert_eq!(
             plan.steps[0].overlay["load"]["step"]["limit"]["time"],
             duration
         );
     }
-    let plan = run("run write -o %{size} --engine-override item.data.input.seed=%{seed}");
-    assert_eq!(plan.steps[0].overlay["item"]["data"]["size"], "%{size}");
-    assert!(
-        plan.engine_args
-            .contains(&"--item-data-input-seed=%{seed}".into())
-    );
+    for args in [
+        "run write -o %{size}",
+        "run read -d 500ms",
+        "run read --endpoints https://a.example,https://b.example",
+        "run write -e http://a.example:80,http://a.example:81",
+    ] {
+        assert!(resolve(args, s3_env()).is_err(), "{args}");
+    }
 }

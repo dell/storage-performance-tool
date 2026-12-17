@@ -77,7 +77,7 @@ pub fn finish(step: &Step, v: &Value, id: &str, shards: usize, report: &Report) 
         "hardware_threads":std::thread::available_parallelism().map_or(1,usize::from),
         "event_loops":if contexts.is_empty(){0}else{shards},"contexts":contexts});
     serde_json::to_writer(File::create_new(dir.join("event.loops.json"))?, &events)?;
-    if let Some(evidence) = step.plan.tls.get() {
+    for evidence in step.client.iter().flat_map(|cfg| cfg.tls_evidence()) {
         let ts = spt_core::format_spt_iso8601_utc(SystemTime::now());
         let mode = v["storage"]["net"]["ssl"]["pqcMode"]
             .as_str()

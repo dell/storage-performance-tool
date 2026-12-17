@@ -94,12 +94,6 @@ impl StepMetrics {
         };
         let pct = (fraction.min(1.) * 100.).round() as u8;
         let unbounded = s.count_limit == 0 && s.time_limit == 0;
-        let completed = terminal
-            || (!unbounded
-                && stats.flight == 0
-                && done > 0
-                && done >= s.count_limit
-                && stats.sample.time.as_secs() >= s.time_limit);
         let now = SystemTime::now();
         let timestamp = if terminal {
             self.wall_time(stats.sample.time)
@@ -112,7 +106,7 @@ impl StepMetrics {
             "op_type": self.op_type.as_str(),
             "sample_ts": format!("{}Z", format_spt_iso8601_utc(now).replace(',', ".")),
             "timestamp": timestamp.duration_since(UNIX_EPOCH).unwrap_or_default().as_millis() as u64,
-            "elapsed_time_seconds": elapsed, "test_state": if completed { 2 } else { 1 },
+            "elapsed_time_seconds": elapsed, "test_state": if terminal { 2 } else { 1 },
             "completion_percent": pct, "overall_completion_percent": pct, "limit": limit,
             "unbounded": unbounded, "overall_unbounded": unbounded, "delete_detail_expected": false,
         });

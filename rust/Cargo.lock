@@ -2495,6 +2495,7 @@ dependencies = [
  "dotenvy",
  "http",
  "serde_json",
+ "spt-core",
  "time",
 ]
 

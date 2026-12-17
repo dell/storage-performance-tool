@@ -261,7 +261,9 @@ impl ClientConfig {
             .strip_prefix('[')
             .and_then(|h| h.strip_suffix(']'))
             .unwrap_or(host);
-        let endpoint = Endpoint::new(host, port, s.options()?)?;
+        let options = s.options()?;
+        let authority = host_header(host, port, options.tls.is_some(), version);
+        let endpoint = Endpoint::new(host, port, options)?;
         let normalized = host.trim_end_matches('.').to_ascii_lowercase();
         let inferred = if normalized == "s3.amazonaws.com" {
             Some("us-east-1")
@@ -292,14 +294,6 @@ impl ClientConfig {
         } else {
             String::new()
         };
-        let mut authority = if host.contains(':') {
-            format!("[{host}]")
-        } else {
-            host.into()
-        };
-        if version != 4 || !matches!(port, 80 | 443) {
-            authority.push_str(&format!(":{port}"));
-        }
         Ok(Self {
             endpoint,
             credentials: Credentials {
@@ -313,6 +307,19 @@ impl ClientConfig {
             location: location.into_bytes().into(),
         })
     }
+}
+
+fn host_header(host: &str, port: u16, tls: bool, version: i32) -> String {
+    let mut authority = if host.contains(':') {
+        format!("[{host}]")
+    } else {
+        host.into()
+    };
+    let default_port = if tls { 443 } else { 80 };
+    if version != 4 || port != default_port {
+        authority.push_str(&format!(":{port}"));
+    }
+    authority
 }
 
 #[cfg(test)]
@@ -331,11 +338,24 @@ mod tests {
     }
 
     #[test]
+    fn sigv4_omits_only_the_scheme_default_port() {
+        assert_eq!(host_header("localhost", 80, true, 4), "localhost:80");
+        assert_eq!(host_header("localhost", 443, true, 4), "localhost");
+        assert_eq!(host_header("::1", 443, false, 4), "[::1]:443");
+        assert_eq!(host_header("::1", 80, false, 4), "[::1]");
+        assert_eq!(host_header("localhost", 443, true, 2), "localhost:443");
+    }
+
+    #[test]
     fn defaults_and_region_rules() {
         let mut v = config();
         let c = ClientConfig::from_config(&v).unwrap();
         assert_eq!(c.credentials.region, "eu-west-2");
-        assert_eq!(c.credentials.host, "s3.eu-west-2.amazonaws.com");
+        assert_eq!(c.credentials.host, "s3.eu-west-2.amazonaws.com:443");
+        v["storage"]["net"]["node"]["port"] = json!(80);
+        let plain = ClientConfig::from_config(&v).unwrap();
+        assert_eq!(plain.credentials.host, "s3.eu-west-2.amazonaws.com");
+        assert!(plain.tls_evidence().is_empty());
         assert!(
             std::str::from_utf8(&c.location)
                 .unwrap()

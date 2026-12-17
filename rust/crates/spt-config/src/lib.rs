@@ -17,6 +17,7 @@ pub struct Config {
     schema: Arc<Value>,
     environment: Arc<Environment>,
     values: Value,
+    default_seed: Option<Arc<str>>,
 }
 
 impl Config {
@@ -35,12 +36,24 @@ impl Config {
         let (schema, mut values): (Value, Value) =
             serde_json::from_str(include_str!("../config.json"))
                 .map_err(|_| "invalid embedded configuration")?;
+        let default_seed = values["item"]["naming"]["seed"].as_str().map(Arc::from);
         defaults(&schema, &mut values, "", &environment)?;
         Ok(Self {
             schema: Arc::new(schema),
             environment: Arc::new(environment),
             values,
+            default_seed,
         })
+    }
+
+    /// Each step evaluates the shipped time-dependent naming seed independently.
+    /// A user-supplied seed is retained across steps for reproducible workloads.
+    pub fn for_step(&self) -> Result<Self, String> {
+        let mut step = self.clone();
+        if let Some(expr) = &self.default_seed {
+            step.values["item"]["naming"]["seed"] = resolve(SEED, expr, &self.environment)?;
+        }
+        Ok(step)
     }
 
     /// Apply one invocation atomically. Resolve duplicate names before parsing values.
@@ -55,20 +68,22 @@ impl Config {
             }
         }
         let mut next = self.values.clone();
+        let mut explicit_seed = false;
         for (name, value) in pending.into_iter().rev() {
-            self.set(&mut next, name, &Value::from(value))?;
+            self.set(&mut next, name, &Value::from(value), &mut explicit_seed)?;
         }
-        self.commit(next)
+        self.commit(next, explicit_seed)
     }
 
     /// Merge a scenario .config() object. A failed merge leaves this snapshot intact.
     pub fn merge(&mut self, overlay: &Value) -> Result<(), String> {
         let fields = overlay.as_object().ok_or("expected configuration object")?;
         let mut next = self.values.clone();
+        let mut explicit_seed = false;
         for (name, value) in fields {
-            self.set(&mut next, name, value)?;
+            self.set(&mut next, name, value, &mut explicit_seed)?;
         }
-        self.commit(next)
+        self.commit(next, explicit_seed)
     }
 
     /// Unmasked typed values for engine use only.
@@ -114,7 +129,7 @@ impl Config {
         copy
     }
 
-    fn commit(&mut self, next: Value) -> Result<(), String> {
+    fn commit(&mut self, next: Value, explicit_seed: bool) -> Result<(), String> {
         let missing = match next["storage"]["driver"]["type"].as_str() {
             Some("s3" | "dummy-mock" | "mock" | "http" | "fs") => None,
             Some("s3-rdma") => (!cfg!(feature = "rdma")).then_some("rdma"),
@@ -130,11 +145,20 @@ impl Config {
                 "storage driver unavailable in this build profile, rebuild with --features {feature}"
             ));
         }
+        if explicit_seed {
+            self.default_seed = None;
+        }
         self.values = next;
         Ok(())
     }
 
-    fn set(&self, root: &mut Value, name: &str, input: &Value) -> Result<(), String> {
+    fn set(
+        &self,
+        root: &mut Value,
+        name: &str,
+        input: &Value,
+        explicit_seed: &mut bool,
+    ) -> Result<(), String> {
         // Resolve aliases against the shipped table only. Never let input supply a
         // replacement table, which would also make diagnostics attacker-controlled.
         let aliases = self.values["aliasing"]
@@ -198,9 +222,10 @@ impl Config {
                 .as_object()
                 .ok_or_else(|| format!("{path} requires an object"))?;
             for (key, val) in fields {
-                self.set(root, &format!("{path}-{key}"), val)?;
+                self.set(root, &format!("{path}-{key}"), val, explicit_seed)?;
             }
         } else {
+            *explicit_seed |= path == SEED;
             *dst = convert(schema, &path, input, &self.environment)?;
         }
         Ok(())

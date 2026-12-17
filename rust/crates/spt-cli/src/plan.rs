@@ -201,11 +201,7 @@ impl Plan<'_> {
     }
 }
 
-// Preserve expressions for the engine's config evaluator and keep binary size spellings.
 fn check_size(size: &str) -> Result<(), String> {
-    if size.starts_with("%{") && size.ends_with('}') {
-        return Ok(());
-    }
     const ERROR: &str = "invalid --object-size. Use bytes or a binary size such as 4KiB";
     let size = size.trim();
     let end = size.bytes().take_while(u8::is_ascii_digit).count();
@@ -226,19 +222,8 @@ fn check_size(size: &str) -> Result<(), String> {
 }
 
 fn check_duration(duration: &str) -> Result<(), String> {
-    const ERROR: &str = "invalid --duration. Use a positive duration such as 30s or 5m";
-    let end = duration.bytes().take_while(u8::is_ascii_digit).count();
-    let n = duration[..end].parse::<u64>().map_err(|_| ERROR)?;
-    let factor = match duration[end..].to_ascii_lowercase().as_str() {
-        "ms" => 1,
-        "" | "s" | ".seconds" => 1000,
-        "m" | ".minutes" => 60000,
-        "h" | ".hours" => 3600000,
-        "d" | ".days" => 86400000,
-        _ => return Err(ERROR.into()),
-    };
-    if n == 0 || n.checked_mul(factor).is_none() {
-        return Err(ERROR.into());
+    match spt_core::parse_duration(duration) {
+        Some(value) if !value.is_zero() => Ok(()),
+        _ => Err("invalid --duration. Use a positive duration such as 30s or 5m".into()),
     }
-    Ok(())
 }

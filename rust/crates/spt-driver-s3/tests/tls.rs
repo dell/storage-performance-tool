@@ -2,12 +2,14 @@ use base64::{Engine, engine::general_purpose::STANDARD};
 use rustls::crypto::aws_lc_rs::{default_provider, kx_group};
 use rustls::{NamedGroup, ServerConfig, pki_types::PrivatePkcs8KeyDer, version};
 use serde_json::json;
-use spt_driver_s3::Client;
+use spt_driver_s3::{Client, ClientConfig};
 use std::io::{Seek, Write};
 use std::process::Command;
 use std::sync::Arc;
+use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpListener;
+use tokio::time::{sleep, timeout};
 use tokio_rustls::TlsAcceptor;
 
 // Run the native trust loader in an isolated process. Nothing mutates the
@@ -53,16 +55,7 @@ async fn verified_tls_and_pqc() {
             "net":{"ssl":{"enabled":true,"pqcMode":mode,"namedGroups":[group],"protocols":[protocol]}}}});
         assert!(Client::from_config(&config).is_err());
     }
-    for (mode, hybrid_server, hostname, success) in [
-        ("off", false, "localhost", true),
-        ("off", true, "localhost", false),
-        ("prefer", false, "localhost", true),
-        ("prefer", true, "localhost", true),
-        ("require", true, "localhost", true),
-        ("require", false, "localhost", false),
-        ("require", true, "127.0.0.1", false),
-        ("untrusted", true, "localhost", false),
-    ] {
+    let server = |hybrid_server| {
         let mut provider = default_provider();
         provider.kx_groups = if hybrid_server {
             vec![kx_group::X25519MLKEM768]
@@ -78,7 +71,21 @@ async fn verified_tls_and_pqc() {
                 PrivatePkcs8KeyDer::from(pair.signing_key.serialize_der()).into(),
             )
             .unwrap();
-        let acceptor = TlsAcceptor::from(Arc::new(config));
+        TlsAcceptor::from(Arc::new(config))
+    };
+    idle_reconnects_share_negotiation_evidence(server(false), server(true)).await;
+    configured_handshake_timeout().await;
+    for (mode, hybrid_server, hostname, success) in [
+        ("off", false, "localhost", true),
+        ("off", true, "localhost", false),
+        ("prefer", false, "localhost", true),
+        ("prefer", true, "localhost", true),
+        ("require", true, "localhost", true),
+        ("require", false, "localhost", false),
+        ("require", true, "127.0.0.1", false),
+        ("untrusted", true, "localhost", false),
+    ] {
+        let acceptor = server(hybrid_server);
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         let peer = tokio::spawn(async move {
@@ -142,4 +149,84 @@ async fn verified_tls_and_pqc() {
         peer.await.unwrap();
     }
     assert!(rustls::crypto::CryptoProvider::get_default().is_none());
+}
+
+async fn idle_reconnects_share_negotiation_evidence(classical: TlsAcceptor, hybrid: TlsAcceptor) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let cfg = ClientConfig::from_config(&json!({"storage":{"auth":{"uid":"example","secret":"sample","version":4},
+        "net":{"node":{"addrs":["localhost"],"port":port},"ssl":{"enabled":true,"pqcMode":"prefer"}}}})).unwrap();
+    let (retired, closed) = tokio::sync::oneshot::channel();
+    let peer = tokio::spawn(async move {
+        let mut retired = Some(retired);
+        for acceptor in [classical, hybrid.clone(), hybrid] {
+            let socket = listener.accept().await.unwrap().0;
+            let mut stream = BufReader::new(acceptor.accept(socket).await.unwrap());
+            let mut head = String::new();
+            while !head.ends_with("\r\n\r\n") {
+                assert!(stream.read_line(&mut head).await.unwrap() > 0);
+            }
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\na")
+                .await
+                .unwrap();
+            stream.flush().await.unwrap();
+            if let Some(retired) = retired.take() {
+                sleep(Duration::from_millis(10)).await;
+                stream.shutdown().await.unwrap();
+                retired.send(()).unwrap();
+            }
+        }
+    });
+    let mut client = cfg.client();
+    assert_eq!(client.request("GET", "/bucket/a", b"").await.unwrap(), 1);
+    assert!(client.tls_evidence().unwrap().contains("group=x25519,"));
+    closed.await.unwrap();
+    sleep(Duration::from_millis(10)).await;
+    assert_eq!(client.request("GET", "/bucket/b", b"").await.unwrap(), 1);
+    assert!(
+        client
+            .tls_evidence()
+            .unwrap()
+            .contains("group=X25519MLKEM768,")
+    );
+    assert_eq!(
+        cfg.clone()
+            .client()
+            .request("GET", "/bucket/c", b"")
+            .await
+            .unwrap(),
+        1
+    );
+    let evidence = cfg.tls_evidence();
+    assert_eq!(evidence.len(), 2);
+    assert!(evidence.iter().any(|line| line.contains("group=x25519,")));
+    assert!(
+        evidence
+            .iter()
+            .any(|line| line.contains("group=X25519MLKEM768,"))
+    );
+    timeout(Duration::from_secs(1), peer)
+        .await
+        .unwrap()
+        .unwrap();
+}
+
+async fn configured_handshake_timeout() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let cfg = ClientConfig::from_config(
+        &json!({"storage":{"auth":{"uid":"example","secret":"sample","version":4},
+        "net":{"node":{"addrs":["127.0.0.1"],"port":port},
+               "endpoint":{"connect":{"timeoutMilliSec":100}},
+               "ssl":{"enabled":true}}}}),
+    )
+    .unwrap();
+    // A TCP listener with no TLS responder must time out at handshake.
+    let err = timeout(Duration::from_secs(2), cfg.client().connect())
+        .await
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(err, "TLS handshake timed out");
+    assert!(cfg.tls_evidence().is_empty());
 }

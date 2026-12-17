@@ -138,3 +138,25 @@ fn protects_existing_evidence_and_refuses_missing_input() {
     );
     assert!(!home.join("log/bad/metrics.total.csv").exists());
 }
+
+#[test]
+fn unsupported_workloads_fail_before_creating_steps() {
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path();
+    for option in [
+        "--item-data-ranges-threshold=256KB",
+        "--item-output-delay=2",
+        "--load-op-limit-fail-rate=true",
+        "--load-op-output-duplicates=true",
+        "--load-op-recycle-content-update=true",
+        "--load-op-wait-finish=false",
+        "--output-metrics-threshold=2",
+    ] {
+        let result = binary(home)
+            .args(["engine", "--load-op-limit-count=1", option])
+            .output()
+            .unwrap();
+        assert!(!result.status.success(), "{option}");
+        assert!(!home.join("log").exists());
+    }
+}

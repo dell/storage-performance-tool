@@ -150,6 +150,9 @@ pub fn verify(v: &Value, trusted: bool) -> Result<(), String> {
     for key in [
         "/item/data/verify",
         "/load/op/retry",
+        "/load/op/limit/fail/rate",
+        "/load/op/output/duplicates",
+        "/load/op/recycle/content/update",
         "/output/metrics/trace/persist",
         "/output/metrics/timing/persist",
         "/load/op/delete/standalone",
@@ -157,6 +160,21 @@ pub fn verify(v: &Value, trusted: bool) -> Result<(), String> {
         if v.pointer(key) == Some(&Value::Bool(true)) {
             return Err(format!("unsupported native setting {key}"));
         }
+    }
+    for key in [
+        "/item/data/ranges/threshold",
+        "/item/output/delay",
+        "/output/metrics/threshold",
+    ] {
+        if let Some(value) = v.pointer(key)
+            && value.as_f64() != Some(0.0)
+            && value != "0"
+        {
+            return Err(format!("unsupported native setting {key}"));
+        }
+    }
+    if v["load"]["op"]["wait"]["finish"] == false {
+        return Err("native runs require load.op.wait.finish".into());
     }
     if v["storage"]["integrity"]["mode"] != "none" || v["item"]["data"]["ranges"]["random"] != 0 {
         return Err("native integrity or range operation unavailable".into());

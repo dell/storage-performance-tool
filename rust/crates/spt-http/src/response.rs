@@ -223,7 +223,8 @@ pub(super) async fn read<S: AsyncRead + Unpin>(
         status: head.status,
         bytes,
         close: head.close,
-        latency_us: first.duration_since(flushed).as_micros() as u64,
-        ttfb_us: first.duration_since(start).as_micros() as u64,
+        // Zero means missing in the timing API.
+        latency_us: first.duration_since(flushed).as_micros().max(1) as u64,
+        ttfb_us: first.duration_since(start).as_micros().max(1) as u64,
     })
 }

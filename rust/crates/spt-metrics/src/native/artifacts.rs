@@ -62,7 +62,12 @@ fn timing_cells(
 impl StepMetrics {
     fn csv_row(&self, stats: Option<&Snapshot>, steady: Option<&Steady>, periodic: bool) -> String {
         let mut cells = vec![
-            format!("\"{}\"", format_spt_iso8601_utc(SystemTime::now())),
+            format!(
+                "\"{}\"",
+                format_spt_iso8601_utc(
+                    stats.map_or_else(SystemTime::now, |s| self.wall_time(s.sample.time))
+                )
+            ),
             self.op_type.as_str().to_owned(),
             self.concurrency.to_string(),
             "1".into(),
@@ -159,7 +164,11 @@ impl StepMetrics {
             writeln!(file, "{METRICS_CSV_HEADER}")?;
         }
         writeln!(file, "{}", self.csv_row(Some(&stats), None, true))?;
-        *last = Some(now);
+        // Keep the original cadence instead of adding tick latency on every row.
+        *last = Some(last.map_or(now, |previous| {
+            let periods = (now - previous).as_secs() / period.as_secs();
+            previous + std::time::Duration::from_secs(periods * period.as_secs())
+        }));
         Ok(())
     }
 

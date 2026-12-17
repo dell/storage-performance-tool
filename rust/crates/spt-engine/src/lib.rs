@@ -157,7 +157,9 @@ async fn lane<W: Workload>(
         };
         let before = Instant::now();
         let result = client.issue(index).await;
-        let us = before.elapsed().as_micros() as u64;
+        // Zero is reserved for missing timings. Preserve successful
+        // sub-microsecond requests in the first histogram bucket.
+        let us = before.elapsed().as_micros().max(1) as u64;
         let terminal = if result.is_ok() {
             AccountedState::Accepted
         } else {

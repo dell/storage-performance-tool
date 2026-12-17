@@ -13,63 +13,128 @@ use ratatui::{
 };
 use serde_json::Value;
 use std::{
-    io::{self, IsTerminal, Write},
+    fs::File,
+    io::{self, IsTerminal, LineWriter, Write},
     path::Path,
-    sync::Mutex,
+    sync::{Arc, Mutex, mpsc},
+    thread,
+    time::Duration,
 };
 
-/// Share with the engine's metrics callback via Arc. Redirected output is always plain text.
-pub struct Display(Mutex<State>);
+const OUTPUT_TIMEOUT: Duration = Duration::from_millis(250);
+
+/// Share with the engine's metrics callback via Arc. The worker never holds
+/// the pending slot while doing I/O, even when switching display modes.
+pub struct Display {
+    pending: Arc<Mutex<Pending>>,
+    wake: mpsc::SyncSender<()>,
+}
+
+#[derive(Default)]
+struct Pending {
+    latest: Option<Sample>,
+    result: Option<(String, mpsc::Sender<()>)>,
+    finished: bool,
+}
 
 impl Display {
     pub fn new(headless: bool, minimal: bool) -> Self {
-        let interactive = !headless
-            && io::stdout().is_terminal()
-            && std::env::var("TERM").as_deref() != Ok("dumb");
-        Self(Mutex::new(State {
-            screen: if interactive {
-                Screen::open().ok()
-            } else {
-                None
-            },
-            minimal,
-            ..State::default()
-        }))
+        let pending = Arc::new(Mutex::new(Pending::default()));
+        let (wake, rx) = mpsc::sync_channel(1);
+        let worker = pending.clone();
+        // Output is best effort. Dropping the display also closes the channel.
+        let _ = thread::Builder::new()
+            .name("spt-display".into())
+            .spawn(move || {
+                let Ok(mut output) = display_output() else {
+                    return;
+                };
+                let interactive = !headless
+                    && output.get_ref().is_terminal()
+                    && std::env::var("TERM").as_deref() != Ok("dumb");
+                let mut state = State {
+                    screen: if interactive {
+                        Screen::open(output.get_ref()).ok()
+                    } else {
+                        None
+                    },
+                    minimal,
+                    ..State::default()
+                };
+                while rx.recv().is_ok() {
+                    let (sample, result) = {
+                        let mut pending = worker.lock().unwrap();
+                        (pending.latest.take(), pending.result.take())
+                    };
+                    if let Some(sample) = sample {
+                        state.draw(sample, &mut output);
+                    }
+                    if let Some((line, done)) = result {
+                        if state.screen.take().is_some() && !state.history.is_empty() {
+                            let _ = writeln!(output, "{}", state.last.line());
+                        }
+                        let _ = writeln!(output, "{line}");
+                        let _ = done.send(());
+                        break;
+                    }
+                }
+            });
+        Self { pending, wake }
     }
 
-    /// Called once per live or terminal snapshot, in time order.
+    /// Slow consumers skip intermediate samples without losing the latest one.
     pub fn update(&self, snapshot: &Value) {
-        let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        if state.finished {
-            return;
-        }
         let Some(sample) = Sample::read(snapshot) else {
             return;
         };
-        state.record(sample);
-        if let Some(mut screen) = state.screen.take() {
-            if screen.0.draw(|frame| state.render(frame)).is_ok() {
-                state.screen = Some(screen);
-                return;
-            }
-            // Recover the normal terminal before falling back to text.
-            drop(screen);
+        let mut pending = self.pending.lock().unwrap();
+        if !pending.finished {
+            pending.latest = Some(sample);
+            let _ = self.wake.try_send(());
         }
-        let _ = writeln!(io::stdout(), "{}", state.last.line());
     }
 
-    /// Restore the terminal and leave a durable result line. Late callbacks are ignored.
+    /// Leave a bounded interval for terminal restoration and the result line.
+    /// If the consumer stops reading, only the display worker can be stuck.
     pub fn finish(&self, success: bool, output: &Path) {
-        let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        if state.finished {
-            return;
+        let (done, ack) = mpsc::channel();
+        {
+            let mut pending = self.pending.lock().unwrap();
+            if pending.finished {
+                return;
+            }
+            pending.finished = true;
+            pending.result = Some((result_line(success, output), done));
         }
-        state.finished = true;
-        if state.screen.take().is_some() && !state.history.is_empty() {
-            let _ = writeln!(io::stdout(), "{}", state.last.line());
+        if !matches!(
+            self.wake.try_send(()),
+            Err(mpsc::TrySendError::Disconnected(_))
+        ) {
+            let _ = ack.recv_timeout(OUTPUT_TIMEOUT);
         }
-        let _ = writeln!(io::stdout(), "{}", result_line(success, output));
     }
+}
+
+// A blocked writer must not hold the global stdout lock or leave data in
+// Rust's process-wide buffer for the main thread to flush during exit.
+fn display_output() -> io::Result<LineWriter<File>> {
+    #[cfg(unix)]
+    let handle = std::os::fd::AsFd::as_fd(&io::stdout()).try_clone_to_owned()?;
+    #[cfg(windows)]
+    let handle = std::os::windows::io::AsHandle::as_handle(&io::stdout()).try_clone_to_owned()?;
+    Ok(LineWriter::new(File::from(handle)))
+}
+
+/// A shell may redirect stderr to the same blocked pipe as progress output.
+pub fn diagnostic(message: String) {
+    let (done, ack) = mpsc::channel();
+    let _ = thread::Builder::new()
+        .name("spt-diagnostic".into())
+        .spawn(move || {
+            let _ = writeln!(io::stderr(), "{message}");
+            let _ = done.send(());
+        });
+    let _ = ack.recv_timeout(OUTPUT_TIMEOUT);
 }
 
 fn result_line(success: bool, output: &Path) -> String {
@@ -84,12 +149,13 @@ fn result_line(success: bool, output: &Path) -> String {
 }
 
 // Leave cooked input and Ctrl-C handling with the caller. Never install process-wide hooks.
-struct Screen(Terminal<CrosstermBackend<io::Stdout>>);
+struct Screen(Terminal<CrosstermBackend<io::BufWriter<File>>>);
 
 impl Screen {
-    fn open() -> io::Result<Self> {
-        let screen = Self(Terminal::new(CrosstermBackend::new(io::stdout()))?);
-        execute!(io::stdout(), EnterAlternateScreen)?;
+    fn open(output: &File) -> io::Result<Self> {
+        let writer = io::BufWriter::new(output.try_clone()?);
+        let mut screen = Self(Terminal::new(CrosstermBackend::new(writer))?);
+        execute!(screen.0.backend_mut(), EnterAlternateScreen)?;
         Ok(screen)
     }
 }
@@ -97,7 +163,7 @@ impl Screen {
 impl Drop for Screen {
     fn drop(&mut self) {
         let _ = self.0.show_cursor();
-        let _ = execute!(io::stdout(), LeaveAlternateScreen);
+        let _ = execute!(self.0.backend_mut(), LeaveAlternateScreen);
     }
 }
 
@@ -105,12 +171,24 @@ impl Drop for Screen {
 struct State {
     screen: Option<Screen>,
     minimal: bool,
-    finished: bool,
     last: Sample,
     history: Vec<u64>,
 }
 
 impl State {
+    fn draw(&mut self, sample: Sample, output: &mut impl Write) {
+        self.record(sample);
+        if let Some(mut screen) = self.screen.take() {
+            if screen.0.draw(|frame| self.render(frame)).is_ok() {
+                self.screen = Some(screen);
+                return;
+            }
+            // Recover the normal terminal before falling back to text.
+            drop(screen);
+        }
+        let _ = writeln!(output, "{}", self.last.line());
+    }
+
     fn record(&mut self, sample: Sample) {
         const MAX_POINTS: usize = 120;
         if sample.id != self.last.id || sample.operation != self.last.operation {
@@ -295,6 +373,31 @@ mod tests {
     use super::*;
     use ratatui::backend::TestBackend;
     use serde_json::json;
+
+    #[test]
+    fn slow_display_retains_one_wakeup_and_only_the_newest_sample() {
+        let (wake, rx) = mpsc::sync_channel(1);
+        let display = Display {
+            pending: Arc::new(Mutex::new(Pending::default())),
+            wake,
+        };
+        for count in 1..=500 {
+            display.update(&json!({"count_succ":count, "count_fail":0}));
+        }
+        assert!(rx.try_recv().is_ok());
+        assert!(rx.try_recv().is_err());
+        assert_eq!(
+            display
+                .pending
+                .lock()
+                .unwrap()
+                .latest
+                .as_ref()
+                .unwrap()
+                .success,
+            500
+        );
+    }
 
     #[test]
     fn headless_output_uses_only_known_metrics() {

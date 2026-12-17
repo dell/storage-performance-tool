@@ -38,6 +38,12 @@ const ARTIFACTS: &[(&str, &str)] = &[
     ("Errors", "errors.log"),
     ("Scenario", "scenario.txt"),
     ("OpTraces", "op.trace.csv"),
+    ("engine.build.json", "engine.build.json"),
+    ("custody.json", "custody.json"),
+    (
+        "operation.lifecycle.node-000.csv",
+        "operation.lifecycle.node-000.csv",
+    ),
     ("OperationLifecycle", "operation.lifecycle.csv"),
     ("RangeRead", "range.read.csv"),
     ("NicPaths", "nic.paths.csv"),

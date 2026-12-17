@@ -1,6 +1,5 @@
 use crate::{Environment, Flags, Run};
 use http::Uri;
-use std::collections::HashSet;
 
 impl Flags {
     pub fn s3(&self, env: &Environment, run: &mut Run) -> Result<String, String> {
@@ -101,12 +100,11 @@ impl Flags {
     }
 }
 
-// Shared ports are stored separately. Mixed ports stay attached to each address.
+// Repeated copies of the same endpoint select one client target.
 fn append_nodes(raw: &[&str], out: &mut Vec<String>) -> Result<(), String> {
     const INVALID: &str =
         "invalid --endpoints. Use HTTP(S) URLs with a host and optional port only";
-    let mut nodes = vec![];
-    let mut seen = HashSet::new();
+    let mut selected = None;
     let mut secure = None;
     for endpoint in raw {
         let endpoint = endpoint.trim();
@@ -130,27 +128,15 @@ fn append_nodes(raw: &[&str], out: &mut Vec<String>) -> Result<(), String> {
             addr.port_u16().filter(|p| *p > 0).ok_or(INVALID)?
         };
         let node = (host.to_owned(), port);
-        if seen.insert(node.clone()) {
-            nodes.push(node);
+        if selected.as_ref().is_some_and(|other| other != &node) {
+            return Err("native S3 requires one distinct endpoint".into());
         }
+        selected = Some(node);
     }
     let tls = secure.ok_or(INVALID)?;
-    let mut port = nodes[0].1;
-    if nodes.iter().any(|(_, p)| *p != port) {
-        port = 0;
-    }
-    let addrs = nodes
-        .into_iter()
-        .map(|(host, p)| {
-            if port == 0 {
-                format!("{host}:{p}")
-            } else {
-                host
-            }
-        })
-        .collect::<Vec<_>>();
+    let (host, port) = selected.ok_or(INVALID)?;
     out.extend([
-        format!("--storage-net-node-addrs={}", addrs.join(",")),
+        format!("--storage-net-node-addrs={host}"),
         format!("--storage-net-node-port={port}"),
         format!("--storage-net-ssl-enabled={tls}"),
     ]);

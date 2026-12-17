@@ -51,7 +51,9 @@ impl Workload for Probe {
             fail: self.fail,
         })
     }
-    fn record(&self, _: usize, _: u64, _: Option<&Sample>) {}
+    fn record(&self, _: usize, duration: u64, _: Option<&Sample>) {
+        assert!(duration >= 1);
+    }
     fn tick(&self, _: u64, _: bool) -> Result<(), String> {
         Ok(())
     }

@@ -220,3 +220,23 @@ fn invalid_or_unbounded_expressions_fail_closed() {
         assert!(flags(&mut c, &[&format!("--item-naming-seed={seed}")]).is_err());
     }
 }
+
+#[test]
+fn step_seeds_refresh_the_default_and_preserve_explicit_choices() {
+    let mut base = Config::load().unwrap();
+    let seed = || base.for_step().unwrap().values()["item"]["naming"]["seed"].clone();
+    let first = seed();
+    std::thread::sleep(std::time::Duration::from_millis(2));
+    assert_ne!(first, seed());
+    flags(&mut base, &["--item-naming-seed=42"]).unwrap();
+    assert_eq!(
+        base.for_step().unwrap().values()["item"]["naming"]["seed"],
+        42
+    );
+    base.merge(&json!({"item":{"naming":{"seed":-100}}}))
+        .unwrap();
+    assert_eq!(
+        base.for_step().unwrap().values()["item"]["naming"]["seed"],
+        -100
+    );
+}

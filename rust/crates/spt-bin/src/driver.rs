@@ -23,7 +23,7 @@ pub struct Plan {
     pub op: OpType,
     pub output: Option<Mutex<BufWriter<File>>>,
     pub mock_root: Option<String>,
-    pub tls: OnceLock<String>,
+    pub storage_error: OnceLock<String>,
 }
 
 pub struct Step {
@@ -70,12 +70,19 @@ impl Connection for Lane {
             let bytes = client
                 .request(method, &self.path, data)
                 .await
-                .map_err(|_| Failure::Storage)?;
-            if plan.tls.get().is_none()
-                && let Some(line) = client.tls_evidence()
-            {
-                let _ = plan.tls.set(line.into());
-            }
+                .map_err(|reason| {
+                    // Only retain an HTTP status, never a raw server message, URL or object key.
+                    plan.storage_error.get_or_init(|| {
+                        reason
+                            .rsplit_once(" returned HTTP ")
+                            .and_then(|(_, code)| code.parse::<u16>().ok())
+                            .map_or_else(
+                                || "transport failure".into(),
+                                |code| format!("HTTP {code}"),
+                            )
+                    });
+                    Failure::Storage
+                })?;
             Sample {
                 bytes,
                 latency_us: client.latency_us(),
@@ -180,7 +187,7 @@ pub fn prepare(
     if v["storage"]["targetBucket"]["count"] != 1
         || v["storage"]["targetBucket"]["names"]
             .as_array()
-            .is_some_and(|a| !a.is_empty())
+            .is_some_and(|a| a.len() > 1)
     {
         return Err("native S3 requires one target bucket".into());
     }

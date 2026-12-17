@@ -5,11 +5,15 @@ mod response;
 mod tls;
 
 use rustls::pki_types::ServerName;
+use std::collections::BTreeSet;
 use std::io::{self, IoSlice};
 use std::net::SocketAddr;
+use std::pin::Pin;
+use std::sync::{Arc, Mutex};
+use std::task::{Context, Waker};
 use std::time::{Duration, Instant};
 pub use tls::Tls;
-use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::{TcpSocket, TcpStream, lookup_host};
 use tokio::time::timeout;
 
@@ -49,6 +53,7 @@ pub struct Endpoint {
     port: u16,
     name: ServerName<'static>,
     options: Options,
+    negotiations: Arc<Mutex<BTreeSet<String>>>,
 }
 
 impl Endpoint {
@@ -62,7 +67,14 @@ impl Endpoint {
             port,
             name,
             options,
+            negotiations: Arc::default(),
         })
+    }
+
+    /// Distinct negotiated parameters across all clones and reconnects.
+    /// The set grows only with the finite combinations supported by rustls.
+    pub fn tls_evidence(&self) -> Vec<String> {
+        self.negotiations.lock().unwrap().iter().cloned().collect()
     }
 
     async fn tcp(&self, addr: SocketAddr) -> io::Result<TcpStream> {
@@ -104,7 +116,7 @@ impl Endpoint {
         match &self.options.tls {
             None => Ok(Stream::Plain(tcp)),
             Some(tls) => {
-                let stream = timeout(Duration::from_secs(10), tls.connect(self.name.clone(), tcp))
+                let stream = timeout(self.options.connect, tls.connect(self.name.clone(), tcp))
                     .await
                     .map_err(|_| "TLS handshake timed out")??;
                 Ok(Stream::Tls(Box::new(stream)))
@@ -116,6 +128,7 @@ impl Endpoint {
         Connection {
             endpoint: self.clone(),
             stream: None,
+            idle_since: Instant::now(),
             evidence: None,
             buffer: vec![0; 64 * 1024],
         }
@@ -127,9 +140,25 @@ enum Stream {
     Tls(Box<tokio_rustls::client::TlsStream<TcpStream>>),
 }
 
+impl Stream {
+    // No pipelining. Before a request, EOF, errors and unsolicited application
+    // data all retire the connection. Poll through TLS to honor close_notify
+    // and process session tickets without mistaking them for an HTTP reply.
+    fn retired(&mut self) -> bool {
+        let mut cx = Context::from_waker(Waker::noop());
+        let mut byte = [0];
+        let mut buf = ReadBuf::new(&mut byte);
+        match self {
+            Self::Plain(s) => Pin::new(s).poll_read(&mut cx, &mut buf).is_ready(),
+            Self::Tls(s) => Pin::new(s.as_mut()).poll_read(&mut cx, &mut buf).is_ready(),
+        }
+    }
+}
+
 pub struct Connection {
     endpoint: Endpoint,
     stream: Option<Stream>,
+    idle_since: Instant,
     evidence: Option<String>,
     buffer: Vec<u8>,
 }
@@ -146,12 +175,27 @@ pub struct Response {
 impl Connection {
     /// Optional pre-connect outside the measurement window.
     pub async fn connect(&mut self) -> Result<(), String> {
+        // Probe once after an idle gap, e.g. while waiting for a rate permit.
+        // Back-to-back operations avoid an extra recv syscall. A close racing
+        // the write is still a failure: a sent request must never be replayed.
+        if self.idle_since.elapsed() >= Duration::from_millis(1)
+            && self.stream.as_mut().is_some_and(Stream::retired)
+        {
+            self.stream = None;
+        }
         if self.stream.is_none() {
             self.evidence = None;
             let stream = self.endpoint.open().await?;
             if let Stream::Tls(s) = &stream {
-                self.evidence = Some(tls::evidence(s.get_ref().1));
+                let line = tls::evidence(s.get_ref().1);
+                self.endpoint
+                    .negotiations
+                    .lock()
+                    .unwrap()
+                    .insert(line.clone());
+                self.evidence = Some(line);
             }
+            self.idle_since = Instant::now();
             self.stream = Some(stream);
         }
         Ok(())
@@ -173,6 +217,7 @@ impl Connection {
             Stream::Tls(s) => exchange(s.as_mut(), idle, head, body, &mut self.buffer).await,
         }?;
         if !result.close {
+            self.idle_since = Instant::now();
             self.stream = Some(stream);
         }
         Ok(result)
@@ -237,6 +282,15 @@ mod tests {
             .unwrap();
         assert_eq!(result.bytes, 4);
         peer.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn fast_responses_never_emit_the_missing_timing_sentinel() {
+        let mut raw = &b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n"[..];
+        let result = response::read(&mut raw, &mut [0; 64], IDLE, Instant::now(), false)
+            .await
+            .unwrap();
+        assert!(result.ttfb_us >= result.latency_us && result.latency_us >= 1);
     }
 
     #[tokio::test]

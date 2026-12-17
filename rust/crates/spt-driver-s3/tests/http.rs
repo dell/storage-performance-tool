@@ -233,3 +233,47 @@ async fn bucket_head_uses_status_and_ignores_representation_length() {
     assert_eq!(client.request("HEAD", "/bucket", &[]).await.unwrap(), 0);
     peer.await.unwrap();
 }
+
+#[tokio::test]
+async fn replace_idle_socket_but_never_replay_an_in_flight_write() {
+    let (listener, mut client) = setup(4, 500).await;
+    let (retired, closed) = tokio::sync::oneshot::channel();
+    let peer = tokio::spawn(async move {
+        let mut first = BufReader::new(listener.accept().await.unwrap().0);
+        assert!(request(&mut first).await.starts_with("GET /bucket/a "));
+        first
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\na")
+            .await
+            .unwrap();
+        sleep(Duration::from_millis(10)).await;
+        first.shutdown().await.unwrap();
+        retired.send(()).unwrap();
+        let mut second = BufReader::new(listener.accept().await.unwrap().0);
+        assert!(request(&mut second).await.starts_with("PUT /bucket/b "));
+        assert_eq!(second.read_u8().await.unwrap(), b'b');
+        second
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+            .await
+            .unwrap();
+        assert!(request(&mut second).await.starts_with("PUT /bucket/c "));
+        assert_eq!(second.read_u8().await.unwrap(), b'c');
+        // Simulate the server losing the response after committing a PUT.
+        drop(second);
+        let mut third = BufReader::new(listener.accept().await.unwrap().0);
+        assert!(request(&mut third).await.starts_with("GET /bucket/d "));
+        third
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\nd")
+            .await
+            .unwrap();
+    });
+    assert_eq!(client.request("GET", "/bucket/a", b"").await.unwrap(), 1);
+    closed.await.unwrap();
+    sleep(Duration::from_millis(10)).await;
+    assert_eq!(client.request("PUT", "/bucket/b", b"b").await.unwrap(), 1);
+    assert!(client.request("PUT", "/bucket/c", b"c").await.is_err());
+    assert_eq!(client.request("GET", "/bucket/d", b"").await.unwrap(), 1);
+    timeout(Duration::from_secs(1), peer)
+        .await
+        .unwrap()
+        .unwrap();
+}

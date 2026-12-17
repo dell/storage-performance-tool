@@ -14,7 +14,11 @@ at most 120 throughput samples and resets the chart when the step changes.
 
 A terminal shows live stats with a throughput chart unless `--minimal` hides
 the chart. Redirected output, `TERM=dumb`, `--headless` and terminal setup
-failures use plain text. Native headless mode prints each delivered snapshot
-with or without `--verbose`. Supply periodic snapshots, never individual
-operations. The display only reports the results path. The engine owns the
-result files.
+failures use plain text. Native headless mode prints progress with or without
+`--verbose`. Supply periodic snapshots, never individual operations.
+
+One display thread renders the latest pending snapshot. Slow readers can
+miss intermediate samples. The CLI waits up to 250 ms for terminal restoration
+and the final result line, plus up to 250 ms for a failure diagnostic.
+A blocked terminal or pipe may therefore miss the final line or screen reset.
+The engine writes the result files independently of the display.

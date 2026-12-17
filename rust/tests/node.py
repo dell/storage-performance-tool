@@ -108,6 +108,12 @@ def exercise(node, home, seconds):
                 metrics = request("/metrics/json")[0]
                 assert metrics["terminal"] and metrics["step_id"] == name
                 assert metrics["operations"]["success_count"] == data["selected"]
+                assert metrics["timing"]["duration"]["count"] == data["selected"]
+                assert metrics["timing"]["latency"]["count"] == data["selected"]
+                for artifact in ["engine.build.json", "custody.json"]:
+                    assert request(f"/logs/{name}/{artifact}") == json.loads(
+                        (folder / artifact).read_bytes()
+                    )
                 with (folder / "metrics.total.csv").open() as handle:
                     assert (
                         int(next(csv.DictReader(handle))["CountSucc"])

@@ -27,7 +27,13 @@ item list. It closes the seed inventory before the next step opens it.
 `custody.json` reports selected, attempted, accepted, failed, unattempted and
 unresolved operations. A drain timeout leaves unresolved operations visible
 and fails the run. Ctrl-C and SIGTERM request a stop. Argument errors exit 2
-and execution failures exit 1.
+and execution failures exit 1. As in v5, a step that succeeds on some requests
+and fails on others can exit 0. Inspect the failure counts before using results.
+The next step receives only successful items. A step with no successes fails.
+Explicit naming seeds stay fixed across steps. Default seeds refresh per step.
+Measured timings below one microsecond use the one-microsecond bucket.
+After at least one millisecond idle the client checks for a closed connection
+before reuse. A close racing transmission fails the request without replay.
 
 The [CLI guide](crates/spt-cli/README.md) covers S3 flags, environment settings
 and cleanup. Use a dedicated test bucket. An explicit cleanup of an existing
@@ -70,6 +76,9 @@ Python 3.10 or newer and reports anonymous memory on Linux.
 ```sh
 python3 rust/tests/differential/run.py --native rust/target/debug/spt
 rust/tests/local-s3.sh
+python3 rust/tests/faults.py rust/target/debug/spt
+python3 rust/tests/differential/s3.py rust/target/debug/spt
+python3 rust/tests/differential/cancel.py rust/target/debug/spt
 python3 rust/tests/node.py rust/target/debug/spt --seconds 300
 ```
 

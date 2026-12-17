@@ -39,7 +39,7 @@ fn main() -> ExitCode {
     match command(&args) {
         Ok(()) => ExitCode::SUCCESS,
         Err((code, message)) => {
-            eprintln!("spt: {message}");
+            spt_tui::diagnostic(format!("spt: {message}"));
             ExitCode::from(code)
         }
     }
@@ -137,8 +137,8 @@ fn run_id() -> i64 {
 
 fn local(args: &[String]) -> Outcome {
     let run = spt_cli::parse(args).map_err(argument)?;
-    for warning in &run.warnings {
-        eprintln!("Warning: {warning}");
+    if !run.warnings.is_empty() {
+        spt_tui::diagnostic(format!("Warning: {}", run.warnings.join("\nWarning: ")));
     }
     let mut base = Config::load_local().map_err(argument)?;
     base.apply_args(&run.engine_args).map_err(argument)?;

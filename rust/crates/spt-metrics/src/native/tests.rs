@@ -303,3 +303,13 @@ fn precondition_disables_files_and_invalid_settings_fail_early() {
             .unwrap();
     assert_eq!(s.min_duration, Duration::from_secs(120));
 }
+
+#[test]
+fn reaching_a_count_is_not_a_terminal_publication() {
+    let m = step(json!({"load":{"op":{"limit":{"count":1}}}}));
+    m.record(0, true, 1, 1, 1);
+    m.tick(0, 0);
+    assert_eq!(m.json()["test_state"], 1);
+    m.finish();
+    assert_eq!(m.json()["test_state"], 2);
+}

@@ -49,7 +49,7 @@ impl Scenario {
         if self.cancel.load(Relaxed) {
             return Err("run cancelled".into());
         }
-        let mut config = self.base.clone();
+        let mut config = self.base.for_step()?;
         let precondition = class == "PreconditionLoad";
         let op = match class {
             "Load" => None,
@@ -80,10 +80,12 @@ impl Scenario {
             .ok_or("invalid load.step.id")?;
         let dir = artifacts::open(&self.home, id, config.redacted())?;
         let result = self.execute_step(v, id, dir.clone(), precondition);
-        if result.is_err() {
-            let _ = fs::write(
-                dir.join("errors.log"),
-                "Step failed or was cancelled. Check the terminal operation counts.\n",
+        if result.is_err()
+            && let Ok(mut log) = File::options().append(true).open(dir.join("errors.log"))
+        {
+            let _ = writeln!(
+                log,
+                "Step failed or was cancelled. Check the terminal operation counts."
             );
         }
         result
@@ -147,7 +149,7 @@ impl Scenario {
                         format!("/{base}/")
                     }
                 }),
-            tls: OnceLock::new(),
+            storage_error: OnceLock::new(),
         });
         let client = driver::prepare(v, &plan, &self.cancel)?;
         let metrics = StepMetrics::new(v, id, op, limits.concurrency, limits.shards)
@@ -179,16 +181,21 @@ impl Scenario {
         }
         let (ok, failed, _) = step.metrics.totals();
         let mut final_row = step.metrics.json();
+        if let Some(reason) = step.plan.storage_error.get() {
+            fs::write(
+                step.directory.join("errors.log"),
+                format!("{failed} storage operations failed. First error: {reason}\n"),
+            )
+            .map_err(|_| "cannot write storage failure evidence")?;
+        }
         drop(step);
         let totals = report.totals;
         let cancelled = report.stop == Stop::Cancelled || self.cancel.load(Relaxed);
         let reconciled =
             totals.is_terminally_reconciled() && (ok, failed) == (totals.accepted, totals.failed);
-        let succeeded = report.error.is_none()
-            && reconciled
-            && failed == 0
-            && totals.unattempted == 0
-            && ok > 0;
+        // A reconciled partial result still feeds the successful inventory
+        // to subsequent phases. Qualification independently requires zero failures.
+        let succeeded = report.error.is_none() && reconciled && ok > 0;
         final_row["state"] = json!(if cancelled {
             "STOPPED"
         } else if succeeded {
@@ -206,7 +213,7 @@ impl Scenario {
         if !reconciled {
             return Err("step ended with unreconciled operations".into());
         }
-        if failed > 0 || totals.unattempted > 0 || ok == 0 {
+        if ok == 0 {
             return Err(format!("step failed ({ok} succeeded, {failed} failed)"));
         }
         Ok(())

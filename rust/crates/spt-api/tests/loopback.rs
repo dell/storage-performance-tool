@@ -365,6 +365,14 @@ async fn logs_are_registered_bounded_and_confined() {
     fs::write(step.join("metrics.total.csv"), "0123456789").unwrap();
     fs::write(step.join("items.csv"), "abc").unwrap();
     fs::write(step.join("metrics.csv"), "x".repeat(1024 * 1024 + 3)).unwrap();
+    let evidence = [
+        "engine.build.json",
+        "custody.json",
+        "operation.lifecycle.node-000.csv",
+    ];
+    for name in evidence {
+        fs::write(step.join(name), "evidence").unwrap();
+    }
     fs::write(step.join("private.txt"), "hidden").unwrap();
     fs::write(root.path().join("config.yaml"), "hidden").unwrap();
     let outside = tempfile::tempdir().unwrap();
@@ -392,7 +400,17 @@ async fn logs_are_registered_bounded_and_confined() {
     );
     let index = c.get("/logs/step-1/index.json").await.json();
     assert_eq!(index["step_id"], "step-1");
-    assert_eq!(index["items"].as_array().unwrap().len(), 3);
+    assert_eq!(index["items"].as_array().unwrap().len(), 3 + evidence.len());
+    for name in evidence {
+        assert!(
+            index["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|i| i["logger"] == name)
+        );
+        assert_eq!(c.get(&format!("/logs/step-1/{name}")).await.2, "evidence");
+    }
     let log = "/logs/step-1/metrics.FileTotal";
     let entry = index["items"]
         .as_array()

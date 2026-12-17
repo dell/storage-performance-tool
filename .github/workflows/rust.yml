@@ -51,7 +51,7 @@ jobs:
           build_native() {
             cargo build --locked --release --target "$TARGET" -p spt-bin --bin spt "$@"
             "target/$TARGET/release/spt" version --json
-            cargo test --locked --target "$TARGET" -p spt-bin --test version "$@"
+            cargo test --locked --target "$TARGET" -p spt-bin --test version --test workload "$@"
           }
           build_native
           build_native --no-default-features
@@ -88,7 +88,7 @@ jobs:
       - name: Check formatting and shell scripts
         run: |
           cargo fmt --all --check
-          shellcheck scripts/*.sh tests/archive.sh
+          shellcheck scripts/*.sh tests/archive.sh tests/local-s3.sh
       - name: Test native crates
         run: cargo test --locked --workspace --exclude spt-bakeoff
       - name: Check archive and checkout provenance
@@ -99,3 +99,18 @@ jobs:
         run: |
           cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
           cargo test --locked --workspace --all-features
+      - name: Check single-node operation, faults and Java compatibility
+        working-directory: .
+        run: |
+          cargo build --locked --manifest-path rust/Cargo.toml -p spt-bin
+          binary=rust/target/debug/spt
+          python3 rust/tests/faults.py "$binary"
+          python3 rust/tests/node.py "$binary" --seconds 30
+          rust/tests/local-s3.sh "$binary"
+          python3 -m venv "$RUNNER_TEMP/differential"
+          source "$RUNNER_TEMP/differential/bin/activate"
+          python3 -m pip install PyYAML==6.0.3
+          docker pull "$(cd rust/tests/differential && python3 -c 'import run; print(run.IMAGE)')"
+          python3 rust/tests/differential/run.py --native "$binary"
+          python3 rust/tests/differential/s3.py "$binary"
+          python3 rust/tests/differential/cancel.py "$binary"
