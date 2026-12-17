@@ -1,0 +1,88 @@
+{
+  "version": "5.17.4",
+  "revision": "f49c528d1fce3b22e1d1d8052493a4664cbff157",
+  "common": [
+    "config.yaml",
+    "engine.build.json",
+    "errors.log",
+    "event.loops.json",
+    "messages.log",
+    "operation.lifecycle.csv",
+    "operation.lifecycle.node-000.csv"
+  ],
+  "headers": {
+    "metrics.csv": "DateTimeISO8601,OpType,Concurrency,NodeCount,ConcurrencyCurr,ConcurrencyMean,CountSucc,CountFail,Size,StepDuration[s],DurationSum[s],TPAvg[op/s],TPLast[op/s],BWAvg[MiB/s],BWLast[MiB/s],DurationAvg[us],DurationMin[us],DurationLoQ[us],DurationMed[us],DurationHiQ[us],DurationMax[us],LatencyAvg[us],LatencyMin[us],LatencyLoQ[us],LatencyMed[us],LatencyHiQ[us],LatencyMax[us]",
+    "metrics.steady.total.csv": "DateTimeISO8601,OpType,Concurrency,NodeCount,ConcurrencyCurr,ConcurrencyMean,CountSucc,CountFail,CountCorrupt,Size,StepDuration[s],DurationSum[s],TPAvg[op/s],TPLast[op/s],BWAvg[MiB/s],BWLast[MiB/s],DurationAvg[us],DurationMin[us],DurationQ_0.25[us],DurationQ_0.5[us],DurationQ_0.75[us],DurationQ_0.9[us],DurationQ_0.99[us],DurationQ_0.999[us],DurationMax[us],LatencyAvg[us],LatencyMin[us],LatencyQ_0.25[us],LatencyQ_0.5[us],LatencyQ_0.75[us],LatencyQ_0.9[us],LatencyQ_0.99[us],LatencyQ_0.999[us],LatencyMax[us],TtfbAvg[us],TtfbMin[us],TtfbQ_0.25[us],TtfbQ_0.5[us],TtfbQ_0.75[us],TtfbQ_0.9[us],TtfbQ_0.99[us],TtfbQ_0.999[us],TtfbMax[us],SteadyStart[s],SteadyTurnovers,SteadyTrend[%],SteadyCV,SteadyStatus",
+    "metrics.total.csv": "DateTimeISO8601,OpType,Concurrency,NodeCount,ConcurrencyCurr,ConcurrencyMean,CountSucc,CountFail,CountCorrupt,Size,StepDuration[s],DurationSum[s],TPAvg[op/s],TPLast[op/s],BWAvg[MiB/s],BWLast[MiB/s],DurationAvg[us],DurationMin[us],DurationQ_0.25[us],DurationQ_0.5[us],DurationQ_0.75[us],DurationQ_0.9[us],DurationQ_0.99[us],DurationQ_0.999[us],DurationMax[us],LatencyAvg[us],LatencyMin[us],LatencyQ_0.25[us],LatencyQ_0.5[us],LatencyQ_0.75[us],LatencyQ_0.9[us],LatencyQ_0.99[us],LatencyQ_0.999[us],LatencyMax[us],TtfbAvg[us],TtfbMin[us],TtfbQ_0.25[us],TtfbQ_0.5[us],TtfbQ_0.75[us],TtfbQ_0.9[us],TtfbQ_0.99[us],TtfbQ_0.999[us],TtfbMax[us]",
+    "operation.lifecycle.csv": "schema_version,engine_run_id,step_id,worker_id,contexts,terminal,selected,accepted,failed,unattempted,unresolved,terminal_results,generator_buffered,driver_queued,in_flight"
+  },
+  "result_fields": "id StartDate StartTimestamp EndDate EndTimestamp operation threads RequestThreads clients error runtime filesize tps tps_unit bw bw_unit latency latency_unit latency_min latency_max duration duration_unit duration_min duration_max",
+  "steps": {
+    "write": {
+      "diff-write": {
+        "op": "create",
+        "count": 7,
+        "size": "2KB",
+        "bytes": 14336,
+        "filesize": "2KiB",
+        "items": [
+          "6,6,2048,0/0",
+          "7,7,2048,0/0",
+          "8,8,2048,0/0",
+          "9,9,2048,0/0",
+          "10,a,2048,0/0",
+          "11,b,2048,0/0",
+          "12,c,2048,0/0"
+        ]
+      }
+    },
+    "read": {
+      "diff-read": {
+        "op": "read",
+        "count": 3,
+        "size": "1KB",
+        "bytes": 3072,
+        "filesize": "1KiB"
+      }
+    },
+    "handoff": {
+      "diff-seed": {
+        "op": "create",
+        "count": 5,
+        "size": "4KB",
+        "items": [
+          "obj-6,6,4096,0/0",
+          "obj-7,7,4096,0/0",
+          "obj-8,8,4096,0/0",
+          "obj-9,9,4096,0/0",
+          "obj-10,a,4096,0/0"
+        ]
+      },
+      "diff-read": {
+        "op": "read",
+        "count": 5,
+        "size": "1KB",
+        "bytes": 20480,
+        "filesize": "1KiB"
+      }
+    }
+  },
+  "errors": {
+    "bad-count": [
+      2,
+      "invalid .*load-op-limit-count"
+    ],
+    "bad-boolean": [
+      2,
+      "invalid .*load-op-shuffle"
+    ],
+    "unknown-option": [
+      2,
+      "invalid configuration option.*load-limit-count|unknown option under load\\b"
+    ],
+    "bad-scenario": [
+      1,
+      "scenario failed|syntax|parse error"
+    ]
+  }
+}
