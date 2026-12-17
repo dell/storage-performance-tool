@@ -1,7 +1,6 @@
 # Native SPT preview
 
-This workspace contains the experimental bake-off tools and the first commands of
-the native CLI. From this directory, run the following with a recent Rust toolchain.
+This workspace contains the experimental bake-off tools and the single-node native CLI. From this directory, run the following with a recent Rust toolchain.
 
 ```sh
 cargo build --locked -p spt-bin
@@ -10,9 +9,72 @@ cargo build --locked -p spt-bin
 ./target/debug/spt version --json
 ```
 
-The two text commands print the same three lines as the Go CLI. The native binary
-has no workload drivers yet, so its feature list is empty. Use the existing CLI
-and engine to run workloads.
+The text commands print the same three lines as the Go CLI. Both build profiles
+currently include the same capabilities, `dummy-mock`, `js` and `s3`. The shipped
+Go CLI and Java engine remain available.
+
+## Run a local step
+
+```sh
+./target/debug/spt run mock -t 4 -o 4KiB -n 100 --headless
+./target/debug/spt engine --log-dir results --load-step-id=sample --load-op-limit-count=100
+./target/debug/spt run --scenario tests/differential/fixtures/handoff.js --log-dir handoff
+```
+
+Use a fresh log directory when repeating a named step. Results live under
+`<log-dir>/log/<step-id>/`. The runner refuses to overwrite an existing step or
+item list. It closes the seed inventory before the next step opens it.
+`custody.json` reports selected, attempted, accepted, failed, unattempted and
+unresolved operations. A drain timeout leaves unresolved operations visible
+and fails the run. Ctrl-C and SIGTERM request a stop. Argument errors exit 2
+and execution failures exit 1.
+
+The [CLI guide](crates/spt-cli/README.md) covers S3 flags, environment settings
+and cleanup. Use a dedicated test bucket. An explicit cleanup of an existing
+inventory deletes its objects. S3 supports a single path-style endpoint, fixed
+object sizes, signature versions 2 and 4 and verified TLS with the system roots
+or `SSL_CERT_FILE`. PQC modes are `off`, `prefer` and `require`. Choose an
+explicit inventory for reads or let the CLI seed one. Keep input files immutable
+during the run. The engine caches small lists and uses a bounded index for large
+ones. A CSV row may contain at most 8192 bytes. Multipart, ranges, integrity
+verification, storage listing, multi-host runs and optional drivers are outside
+this preview. [Configuration](crates/spt-config/README.md) documents the full
+schema and expression subset. Schema visibility alone does not imply execution
+support.
+
+Local JavaScript is **trusted code**. Use a dedicated home and only run scripts
+you trust with the selected credentials and storage. QuickJS runs linear Load,
+CreateLoad, PreconditionLoad, ReadLoad, DeleteLoad and NoopLoad steps.
+`.start()` blocks until the step finishes. Async, composite loads and general
+Java class loading are unavailable. Helpers support sleep, echo and limited
+CSV cleanup without a shell. File helpers require Unix. The 51 shipped source
+files are checked for syntax. Only the supported steps execute.
+
+## Monitor and control
+
+`spt node` listens on loopback port 9999. It accepts inline mock workloads and
+restricts script helpers, resource settings, host file access and outbound
+storage access. The standalone `engine` command starts a read-only listener
+when given `--api-port`. Set `--api-bind` to change the address. Use a fresh
+random `SPT_API_TOKEN` in the environment for authenticated access. Every
+non-loopback bind requires one. Use a protected connection such as an SSH
+tunnel. See the [REST API](crates/spt-api/README.md) for authentication,
+cancellation and artifact access.
+
+## Check compatibility
+
+From the repository root after a debug build, run the following commands.
+The Java differential and S3 tests use local Docker. The node check uses
+Python 3.10 or newer and reports anonymous memory on Linux.
+
+```sh
+python3 rust/tests/differential/run.py --native rust/target/debug/spt
+rust/tests/local-s3.sh
+python3 rust/tests/node.py rust/target/debug/spt --seconds 300
+```
+
+See [native dependencies](../docs/spec/NATIVE_DEPS.md) and the
+[Java reference cases](tests/differential/README.md) for prerequisites.
 
 ## Engine Build Identity
 

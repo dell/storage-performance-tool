@@ -37,6 +37,9 @@ fn duration(value: &Value) -> Option<Duration> {
     }
     let text = value.as_str()?.trim();
     let (digits, unit) = text.split_at(text.bytes().take_while(u8::is_ascii_digit).count());
+    if unit.eq_ignore_ascii_case("ms") {
+        return Some(Duration::from_millis(digits.parse().ok()?));
+    }
     let multiplier = match unit.to_ascii_lowercase().as_str() {
         "" | "s" | ".seconds" => 1,
         "m" | ".minutes" => 60,

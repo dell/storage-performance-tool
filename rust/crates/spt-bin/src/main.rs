@@ -1,46 +1,317 @@
-use clap::{Parser, Subcommand};
+mod artifacts;
+mod driver;
+mod scenario;
+mod settings;
+
+use scenario::Scenario;
+use serde_json::json;
+use spt_api::{ApiConfig, Server};
 use spt_build_info::EngineBuildInfo;
-use std::io::{self, Write};
-
-#[derive(Parser)]
-#[command(
-    name = "spt",
-    about = "Storage Performance Tool (native preview)",
-    disable_version_flag = true,
-    arg_required_else_help = true,
-    args_conflicts_with_subcommands = true
-)]
-struct Cli {
-    /// Print build metadata.
-    #[arg(short = 'v', long)]
-    version: bool,
-    #[command(subcommand)]
-    command: Option<Command>,
-}
-
-#[derive(Subcommand)]
-enum Command {
-    /// Print build metadata.
-    Version {
-        /// Print the native Engine Build Record as JSON.
-        #[arg(long)]
-        json: bool,
+use spt_config::Config;
+use std::{
+    env, fs,
+    net::{IpAddr, Ipv4Addr},
+    path::{Path, PathBuf},
+    process::ExitCode,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering::Relaxed},
     },
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+};
+use tokio::runtime::Runtime;
+
+const HELP: &str = "Storage Performance Tool (native preview)
+Usage: spt <command> [options]
+
+  run       Local write, read, mock or JavaScript scenario
+  engine    Run a standalone step with --key=value engine flags
+  node      Start a local REST worker
+  version   Print build metadata (also -v or --version)";
+
+fn build() -> EngineBuildInfo {
+    EngineBuildInfo::current(["dummy-mock", "js", "s3"].map(String::from).to_vec())
 }
 
-fn main() -> io::Result<()> {
-    let cli = Cli::parse();
-    // No workload drivers are linked into the preview binary yet.
-    let build = EngineBuildInfo::current(Vec::new());
-    let mut out = io::stdout().lock();
-    if matches!(cli.command, Some(Command::Version { json: true })) {
-        serde_json::to_writer(&mut out, &build)?;
-        writeln!(out)
-    } else {
-        writeln!(
-            out,
-            "spt version: {}\ncommit: {}\nbuilt: {}",
-            build.version, build.revision, build.build_time
-        )
+fn main() -> ExitCode {
+    let args = env::args().skip(1).collect::<Vec<_>>();
+    match command(&args) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err((code, message)) => {
+            eprintln!("spt: {message}");
+            ExitCode::from(code)
+        }
     }
+}
+
+type Outcome = Result<(), (u8, String)>;
+fn argument(s: String) -> (u8, String) {
+    (2, s)
+}
+fn failure(s: String) -> (u8, String) {
+    (1, s)
+}
+
+fn command(args: &[String]) -> Outcome {
+    let Some((name, rest)) = args.split_first() else {
+        return Err(argument(HELP.into()));
+    };
+    let help = rest.iter().any(|s| matches!(s.as_str(), "-h" | "--help"));
+    match name.as_str() {
+        "--version" | "-v" | "version" if rest.is_empty() => {
+            let b = build();
+            println!(
+                "spt version: {}\ncommit: {}\nbuilt: {}",
+                b.version, b.revision, b.build_time
+            );
+        }
+        "version" if rest == ["--json"] => println!("{}", json!(build())),
+        "version" if help => println!("Usage: spt version [--json]"),
+        "help" | "--help" | "-h" => println!("{HELP}"),
+        "run" if help => println!("{}", spt_cli::help()),
+        "run" => return local(args),
+        "engine" | "node" if help => println!(
+            "Usage: spt {name} [--log-dir DIR] [--api-bind IP] [--api-port PORT] [--key=value ...]\nUse --run-scenario=FILE.js or --load-op-limit-count=N for standalone execution.\nNon-loopback listeners require SPT_API_TOKEN."
+        ),
+        "engine" | "node" => return standalone(rest, name == "node"),
+        _ => return Err(argument(HELP.into())),
+    }
+    Ok(())
+}
+
+fn control() -> Result<Runtime, (u8, String)> {
+    tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()
+        .map_err(|_| failure("cannot start control runtime".into()))
+}
+
+async fn signal() {
+    #[cfg(unix)]
+    if let Ok(mut term) = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+    {
+        tokio::select! {_=term.recv()=>{},_=tokio::signal::ctrl_c()=>{}}
+        return;
+    }
+    let _ = tokio::signal::ctrl_c().await;
+}
+
+fn cancellation(rt: &Runtime, seconds: u64) -> Arc<AtomicBool> {
+    let flag = Arc::new(AtomicBool::new(false));
+    let stop = flag.clone();
+    rt.spawn(async move {
+        if seconds > 0 {
+            tokio::select! {_=signal()=>{},_=tokio::time::sleep(Duration::from_secs(seconds))=>{}}
+        } else {
+            signal().await;
+        }
+        stop.store(true, Relaxed);
+    });
+    flag
+}
+
+fn script(s: &Scenario, path: &Path) -> Result<(), String> {
+    spt_js::validate_path(path)?;
+    let metadata = path.metadata().map_err(|_| "cannot open scenario")?;
+    if !metadata.is_file() || metadata.len() > 1024 * 1024 {
+        return Err("expected a JavaScript file up to 1 MiB".into());
+    }
+    fs::create_dir_all(&s.home).map_err(|_| "cannot create scenario home")?;
+    let source = fs::read_to_string(path).map_err(|_| "cannot read JavaScript scenario")?;
+    s.script(&source)
+        .map_err(|e| format!("scenario failed ({e})"))
+}
+
+fn init(config: &mut Config, id: i64) -> Result<(), String> {
+    config.merge(&json!({"run":{"id":id,"version":env!("CARGO_PKG_VERSION")}}))
+}
+
+fn run_id() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as i64
+}
+
+fn local(args: &[String]) -> Outcome {
+    let run = spt_cli::parse(args).map_err(argument)?;
+    for warning in &run.warnings {
+        eprintln!("Warning: {warning}");
+    }
+    let mut base = Config::load_local().map_err(argument)?;
+    base.apply_args(&run.engine_args).map_err(argument)?;
+    init(&mut base, run_id()).map_err(argument)?;
+    let display = Arc::new(spt_tui::Display::new(run.headless, run.minimal));
+    let ui = display.clone();
+    let rt = control()?;
+    let scenario = Scenario {
+        base,
+        home: run.output.clone(),
+        trusted: true,
+        cancel: cancellation(&rt, run.auto_terminate_seconds),
+        publish: Arc::new(move |row| ui.update(&row)),
+    };
+    let result = (|| -> Result<(), String> {
+        if let Some(path) = &run.script {
+            return script(&scenario, path);
+        }
+        for (i, step) in run.steps.iter().enumerate() {
+            if i > 0 {
+                let start = Instant::now();
+                while start.elapsed() < Duration::from_secs(run.phase_pause_seconds) {
+                    if scenario.cancel.load(Relaxed) {
+                        return Err("run cancelled".into());
+                    }
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+            }
+            scenario.step(&step.class, &step.overlay)?;
+        }
+        if let Some(path) = run.temporary_items {
+            fs::remove_file(path).map_err(|_| "cannot remove temporary inventory")?;
+        }
+        Ok(())
+    })();
+    display.finish(result.is_ok(), &run.output);
+    result.map_err(failure)
+}
+
+struct Options {
+    home: PathBuf,
+    bind: IpAddr,
+    port: Option<u16>,
+    engine: Vec<String>,
+}
+
+fn options(args: &[String]) -> Result<Options, String> {
+    let mut home = env::var_os("SPT_LOG_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("results"));
+    let mut bind = Ipv4Addr::LOCALHOST.into();
+    let mut port = None;
+    let mut engine = vec![];
+    let mut args = args.iter();
+    while let Some(arg) = args.next() {
+        let (name, inline) = arg
+            .split_once('=')
+            .map_or((arg.as_str(), None), |(name, v)| (name, Some(v)));
+        if matches!(name, "--log-dir" | "--api-bind" | "--api-port") {
+            let value = inline
+                .or_else(|| args.next().map(String::as_str))
+                .filter(|s| !s.is_empty() && !s.starts_with("--"))
+                .ok_or("missing native option value")?;
+            match name {
+                "--log-dir" => home = PathBuf::from(value),
+                "--api-bind" => bind = value.parse().map_err(|_| "invalid --api-bind")?,
+                _ => port = Some(value.parse().map_err(|_| "invalid --api-port")?),
+            }
+        } else {
+            engine.push(arg.clone());
+        }
+    }
+    Ok(Options {
+        home,
+        bind,
+        port,
+        engine,
+    })
+}
+
+fn standalone(args: &[String], node: bool) -> Outcome {
+    let opts = options(args).map_err(argument)?;
+    let mut base = if node {
+        Config::load()
+    } else {
+        Config::load_local()
+    }
+    .map_err(argument)?;
+    if !node {
+        for (key, var) in [("uid", "S3_ACCESS_KEY"), ("secret", "S3_SECRET_KEY")] {
+            if let Ok(value) = env::var(var) {
+                base.merge(&json!({"storage":{"auth":{(key):value}}}))
+                    .map_err(argument)?;
+            }
+        }
+    }
+    base.apply_args(&opts.engine).map_err(argument)?;
+    let id = base.values()["run"]["id"]
+        .as_i64()
+        .filter(|n| *n != 0)
+        .unwrap_or_else(run_id);
+    init(&mut base, id).map_err(argument)?;
+    let mut api = ApiConfig::new(
+        build(),
+        base.schema().clone(),
+        base.redacted(),
+        opts.home.join("log"),
+    );
+    api.bind.set_ip(opts.bind);
+    if let Some(p) = opts.port {
+        api.bind.set_port(p);
+    }
+    api.bearer_token = env::var("SPT_API_TOKEN").ok();
+    let rt = control()?;
+    if node {
+        return rt.block_on(async move {
+            let server = Server::bind(api, move |request, cancel, publish| {
+                let mut config = base.clone();
+                config.merge(&request.config)?;
+                config.apply_args(&request.args)?;
+                init(&mut config, request.run_id)?;
+                let scenario = Scenario {
+                    base: config,
+                    home: opts.home.clone(),
+                    trusted: false,
+                    cancel,
+                    publish,
+                };
+                match request.scenario {
+                    Some(source) => scenario.script(&source),
+                    None => scenario.step("Load", &json!({})),
+                }
+            })
+            .await
+            .map_err(|e| failure(e.to_string()))?;
+            eprintln!(
+                "SPT node listening on {}",
+                server.local_addr().map_err(|e| failure(e.to_string()))?
+            );
+            server
+                .serve(signal())
+                .await
+                .map_err(|e| failure(e.to_string()))
+        });
+    }
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let mut listener = None;
+    let publish: spt_api::Publisher = if opts.port.is_some() {
+        let (server, publish) = rt
+            .block_on(Server::bind_metrics(api, id))
+            .map_err(|e| failure(e.to_string()))?;
+        listener = Some(rt.spawn(server.serve(async {
+            let _ = rx.await;
+        })));
+        publish
+    } else {
+        Arc::new(|_| {})
+    };
+    let scenario = Scenario {
+        base,
+        home: opts.home,
+        trusted: true,
+        cancel: cancellation(&rt, 0),
+        publish,
+    };
+    let result = match scenario.base.values()["run"]["scenario"].as_str() {
+        Some(path) if !path.is_empty() => script(&scenario, Path::new(path)),
+        _ => scenario.step("Load", &json!({})),
+    };
+    let _ = tx.send(());
+    if let Some(server) = listener {
+        rt.block_on(server)
+            .map_err(|_| failure("metrics server stopped unexpectedly".into()))?
+            .map_err(|e| failure(e.to_string()))?;
+    }
+    result.map_err(failure)
 }

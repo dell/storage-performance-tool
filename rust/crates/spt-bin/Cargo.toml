@@ -10,9 +10,24 @@ name = "spt"
 path = "src/main.rs"
 
 [dependencies]
-clap.workspace = true
+tokio.workspace = true
+serde_yaml_ng = "0.10"
+spt-config = { path = "../spt-config", default-features = false }
 serde_json.workspace = true
 spt-build-info = { path = "../spt-build-info" }
+
+spt-api = { path = "../spt-api" }
+spt-cli = { path = "../spt-cli" }
+spt-core = { path = "../spt-core" }
+spt-data = { path = "../spt-data" }
+spt-driver-s3 = { path = "../spt-driver-s3" }
+spt-engine = { path = "../spt-engine" }
+spt-js = { path = "../spt-js" }
+spt-metrics = { path = "../spt-metrics" }
+spt-tui = { path = "../spt-tui" }
+
+[dev-dependencies]
+tempfile = "3"
 
 [lints]
 workspace = true

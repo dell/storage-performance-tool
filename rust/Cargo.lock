@@ -2460,9 +2460,21 @@ dependencies = [
 name = "spt-bin"
 version = "6.0.0-alpha.0"
 dependencies = [
- "clap",
  "serde_json",
+ "serde_yaml_ng",
+ "spt-api",
  "spt-build-info",
+ "spt-cli",
+ "spt-config",
+ "spt-core",
+ "spt-data",
+ "spt-driver-s3",
+ "spt-engine",
+ "spt-js",
+ "spt-metrics",
+ "spt-tui",
+ "tempfile",
+ "tokio",
 ]
 
 [[package]]
@@ -2500,7 +2512,13 @@ dependencies = [
 name = "spt-core"
 version = "6.0.0-alpha.0"
 dependencies = [
+ "base64",
+ "hex",
  "serde",
+ "serde_json",
+ "sha2",
+ "spt-build-info",
+ "spt-data",
  "time",
 ]
 

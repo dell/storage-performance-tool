@@ -211,7 +211,7 @@ impl ScenarioRuntime for QuickJs {
                 let _ = request.reply.send(result.is_ok());
             }
             let script = worker.join().map_err(|_| "JavaScript runtime failed")?;
-            result.and(script)
+            result.and(script.map_err(|e| helpers::masked(e, config, trusted)))
         })
     }
 }

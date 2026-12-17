@@ -1,0 +1,194 @@
+"""Exercise a real native node on loopback, including cancellation and memory."""
+
+import argparse
+import csv
+import http.client
+import json
+import os
+import secrets
+import subprocess
+import tempfile
+import time
+from pathlib import Path
+
+
+def memory(pid):
+    status = Path(f"/proc/{pid}/status")
+    if not status.is_file():
+        return None
+    return int(
+        next(
+            line.split()[1]
+            for line in status.read_text().splitlines()
+            if line.startswith("RssAnon:")
+        )
+    )
+
+
+def exercise(node, home, seconds):
+    token = secrets.token_hex(32)
+    env = {
+        "PATH": os.environ["PATH"],
+        "SPT_API_TOKEN": token,
+        "S3_SECRET_KEY": "private-marker",
+    }
+    with subprocess.Popen(
+        [node, "node", "--api-port", "0", "--log-dir", home],
+        stderr=subprocess.PIPE,
+        text=True,
+        env=env,
+        cwd=home,
+    ) as worker:
+        try:
+            addr = worker.stderr.readline().strip()
+            assert addr.startswith("SPT node listening on 127.0.0.1:")
+            port = int(addr.rsplit(":", 1)[1])
+
+            def request(path, method="GET", data=None, headers=None, expected=200):
+                conn = http.client.HTTPConnection("127.0.0.1", port, timeout=4)
+                try:
+                    auth = {
+                        "Authorization": f"Bearer {token}",
+                        "Content-Type": "application/json",
+                    }
+                    conn.request(
+                        method,
+                        path,
+                        None if data is None else json.dumps(data),
+                        auth | (headers or {}),
+                    )
+                    response = conn.getresponse()
+                    raw = response.read()
+                    assert response.status == expected, (path, response.status)
+                    assert b"private-marker" not in raw and token.encode() not in raw
+                    if response.getheader("ETag"):
+                        return response.getheader("ETag")
+                    return (
+                        json.loads(raw)
+                        if raw
+                        and response.getheader("Content-Type", "").startswith(
+                            "application/json"
+                        )
+                        else raw
+                    )
+                finally:
+                    conn.close()
+
+            def wait_for(state, timeout=4):
+                until = time.monotonic() + timeout
+                while time.monotonic() < until:
+                    status = request("/status")["state"]
+                    if status == state:
+                        return
+                    assert status == "RUNNING", status
+                    time.sleep(0.02)
+                raise AssertionError(state)
+
+            def launch(name, count, lanes=4):
+                cfg = {
+                    "load": {"step": {"id": name}, "op": {"limit": {"count": count}}},
+                    "storage": {"driver": {"limit": {"concurrency": lanes}}},
+                }
+                return request(
+                    "/run",
+                    "POST",
+                    {"config": cfg, "scenario": "Load.run();"},
+                    expected=202,
+                )
+
+            def evidence(name, count=None):
+                folder = home / "log" / name
+                data = json.loads((folder / "custody.json").read_bytes())
+                assert (
+                    data["terminally_reconciled"]
+                    and data["selected"] == data["accepted"] > 0
+                )
+                if count is not None:
+                    assert data["accepted"] == count
+                metrics = request("/metrics/json")[0]
+                assert metrics["terminal"] and metrics["step_id"] == name
+                assert metrics["operations"]["success_count"] == data["selected"]
+                with (folder / "metrics.total.csv").open() as handle:
+                    assert (
+                        int(next(csv.DictReader(handle))["CountSucc"])
+                        == data["accepted"]
+                    )
+
+            request(
+                "/status", headers={"Authorization": "Bearer invalid"}, expected=401
+            )
+            wait_for("IDLE")
+            idle = memory(worker.pid)
+            if idle is not None:
+                print("Idle anonymous KiB", idle, flush=True)
+                assert idle < 50 * 1024
+            for payload in [
+                {"args": ["--item-input-file=/etc/hosts", "--load-op-limit-count=1"]},
+                {"args": ["--item-output-file=unexpected", "--load-op-limit-count=1"]},
+                {"scenario": 'spt.exec(["echo","forbidden"]);'},
+                {
+                    "scenario": 'Load.config({"storage-driver-type":"s3","load-op-limit-count":1}).run();'
+                },
+                {
+                    "scenario": 'Load.config({"load-step-id":"../outside","load-op-limit-count":1}).run();'
+                },
+            ]:
+                request("/run", "POST", payload, expected=202)
+                wait_for("FAILED")
+            assert not (home / "unexpected").exists()
+            assert not (home / "outside").exists()
+            loaded = []
+            for i, lanes in enumerate([1, 4, 64]):
+                name = f"stop-{lanes}"
+                tag = launch(name, 10**12, lanes)
+                wait_for("RUNNING")
+                request("/run", "DELETE", headers={"If-Match": "5"}, expected=404)
+                limit = time.monotonic() + (seconds if i == 2 else 1)
+                last = 0
+                while time.monotonic() < limit:
+                    time.sleep(0.3)
+                    row = request("/metrics/json")[0]
+                    measured = row["operations"]["success_count"]
+                    assert measured >= last
+                    last = measured
+                    if i == 2 and idle is not None:
+                        loaded.append(memory(worker.pid))
+                assert last > 0
+                start = time.monotonic()
+                request("/run", "DELETE", headers={"If-Match": tag})
+                wait_for("STOPPED")
+                print(
+                    "Lanes",
+                    lanes,
+                    "cancel ms",
+                    round((time.monotonic() - start) * 1000),
+                    flush=True,
+                )
+                evidence(name)
+                launch(f"restart-{lanes}", 1001, lanes)
+                wait_for("COMPLETED")
+                evidence(f"restart-{lanes}", 1001)
+            if loaded:
+                half = len(loaded) // 2
+                print(
+                    "Loaded anonymous KiB first, peak, final",
+                    loaded[0],
+                    max(loaded),
+                    loaded[-1],
+                )
+                assert max(loaded[half:]) - max(loaded[:half]) < 8 * 1024
+            request("/shutdown", "POST", expected=202)
+            assert worker.wait(timeout=5) == 0
+            assert "private-marker" not in worker.stderr.read()
+        finally:
+            if worker.poll() is None:
+                worker.kill()
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("node", type=Path)
+    parser.add_argument("--seconds", type=int, default=10)
+    args = parser.parse_args()
+    with tempfile.TemporaryDirectory() as root:
+        exercise(args.node.resolve(), Path(root), args.seconds)

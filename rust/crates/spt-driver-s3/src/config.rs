@@ -136,6 +136,19 @@ impl<'a> Storage<'a> {
                 match (name.as_str(), value.as_str()) {
                     ("Connection", Some(v)) if v.eq_ignore_ascii_case("keep-alive") => (),
                     ("Date", Some("#{date:formatNowRfc1123()}%{date:formatNowRfc1123()}")) => (),
+                    // spt-config resolves the shipped initializer. The signer
+                    // refreshes the request timestamp independently.
+                    ("Date", Some(v))
+                        if httpdate::parse_http_date(v).is_ok()
+                            || (v.len() == 28
+                                && v.is_ascii()
+                                && v.as_bytes()[6] == b' '
+                                && httpdate::parse_http_date(&format!(
+                                    "{}0{}",
+                                    &v[..5],
+                                    &v[5..]
+                                ))
+                                .is_ok()) => {}
                     ("User-Agent", Some(v))
                         if v.len() <= 512
                             && v.bytes().all(|b| b.is_ascii_graphic() || b == b' ') =>

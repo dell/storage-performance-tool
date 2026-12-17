@@ -15,6 +15,24 @@ such as comments and file paths are not scanned for secrets. The resolver never
 opens a configured file. The runtime must restrict file access at the point
 of use.
 
+## Expression environment
+
+Use `Config::load()` for requests and node startup. This is the default and
+rejects all `env:get` calls. For a trusted local invocation,
+`Config::load_local()` captures the following process variables once.
+
+```text
+CONCURRENCY_LEVEL COUNT_LIMIT ITEM_DATA_SIZE ITEM_INPUT_PATH ITEM_OUTPUT_PATH
+LOAD_STEP_ID PART_SIZE S3_BUCKET S3_PORT S3_REGION S3_SSL_ENABLED SIZE_LIMIT
+STEP_LIMIT_COUNT
+```
+
+Clones retain the same snapshot. A missing allowed variable supplies empty
+text. Other names, including credential variables, fail without disclosing
+the name or value. Values can appear in paths, headers and artifacts. Keep
+the allowed variables free of credentials. Expressions cannot mutate the
+environment or evaluate the returned text as code.
+
 ## Resolution rules
 
 * The snapshot contains 221 leaves from 12 schema/default pairs and the 47
@@ -44,19 +62,24 @@ of use.
   HTTP header values and URI arguments accept composite `%{...}` strings.
   The shipped HTTP Date resolves its initial value once. Refreshing Date
   remains the transport's responsibility.
-* Supported expressions include numeric arithmetic, quoted strings, the
-  Java `int64`, `math` and `time` functions, UTC date helpers, random paths,
-  `string:join`, `string:format`, `e`, `pi`, `lineSep`, `pathSep` and
-  `rnd.nextInt`, `nextLong` and `nextDouble`. Date patterns accept
-  `yyyy yy MM dd HH mm ss SSS`, punctuation and quoted literals.
-  String formats support `%%`, `%s`, `%d`, `%x` and simple field widths.
-  Numeric formatting and random streams can differ from the JVM.
-  Input and output are limited to 16 KiB per expression-bearing value,
-  nesting to 24 levels and argument lists to 64 elements.
-* Dynamic `${...}` and `#{...}`, self-reference, `env:get` and other
-  unsupported JUEL constructs fail explicitly in expression fields.
-  This library does not expose the process environment, start threads,
-  evaluate JavaScript, or execute per-operation expressions.
+* The [Java registry](../../../engine/core/spt-base/src/main/java/com/dell/spt/base/config/el/Language.java)
+  defines 44 functions and five built-in values. Native constant expressions
+  support each function name, subject to the environment policy above.
+  Arithmetic accepts decimal exponents, `div` and `mod`. The built-in values
+  are `e`, `pi`, `lineSep`, `pathSep` and `rnd`. Random methods include
+  `nextInt` and `nextLong` with or without a positive bound and `nextDouble`.
+* Date patterns use UTC and accept `G y M L d D E u H K k h a m s S z Z X`,
+  repeated fields, punctuation and quoted literals. String formats support
+  `%%`, `%n`, `%s`, `%S`, `%d`, `%o`, `%x`, `%X` and `%f`. Fields accept
+  argument positions, widths, left alignment or numeric zero padding.
+  Strings and fixed-point numbers also take precision. Other Java patterns,
+  the full JUEL language and arbitrary Java method calls are unsupported.
+  Numeric edge cases and random streams can differ from the JVM.
+* Input and output are limited to 16 KiB per expression-bearing value,
+  nesting to 24 levels and argument lists to 64 elements. Dynamic `${...}`
+  and `#{...}` expressions and self-reference fail explicitly apart from the
+  shipped HTTP Date initializer. Evaluation starts no threads, runs no
+  JavaScript and adds no per-operation work.
 
 ## Verification
 
@@ -67,7 +90,9 @@ cargo test --locked -p spt-config --no-default-features
 cargo test --locked -p spt-config --all-features
 ```
 
-The [resource test](tests/resources.rs) compares [config.json](config.json)
+The [expression tests](tests/expressions.rs) check the Java registry,
+deterministic results, clock and random value shapes, and environment
+isolation in a subprocess. The [resource test](tests/resources.rs) compares [config.json](config.json)
 with the live engine YAML. After a deliberate schema or defaults change,
 regenerate the snapshot with the following command and review its diff.
 

@@ -1,0 +1,214 @@
+//! One immutable plan per step, one mutable client per lane.
+use serde_json::Value;
+use spt_api::Publisher;
+use spt_core::OpType;
+use spt_data::Items;
+use spt_driver_s3::{Client, ClientConfig};
+use spt_engine::{Connection, Failure, Sample, Stop, Workload};
+use spt_metrics::native::StepMetrics;
+use std::{
+    fs::File,
+    io::BufWriter,
+    path::PathBuf,
+    sync::{
+        Arc, Mutex, OnceLock,
+        atomic::{AtomicBool, Ordering::Relaxed},
+    },
+    time::{Duration, Instant},
+};
+
+pub struct Plan {
+    pub items: Items,
+    pub op: OpType,
+    pub output: Option<Mutex<BufWriter<File>>>,
+    pub mock_root: Option<String>,
+    pub tls: OnceLock<String>,
+}
+
+pub struct Step {
+    pub plan: Arc<Plan>,
+    pub client: Option<ClientConfig>,
+    pub metrics: StepMetrics,
+    pub directory: PathBuf,
+    pub publish: Publisher,
+    pub last_publish: Mutex<Instant>,
+    pub precondition: bool,
+}
+
+pub struct Lane {
+    plan: Arc<Plan>,
+    client: Option<Client>,
+    path: String,
+    scratch: Vec<u8>,
+}
+
+impl Connection for Lane {
+    async fn issue(&mut self, index: u64) -> Result<Sample, Failure> {
+        let plan = &self.plan;
+        let index = plan.items.len().map_or(index, |n| index % n);
+        let size = plan
+            .items
+            .path(index, &mut self.path)
+            .map_err(Failure::Fatal)?;
+        let sample = if let Some(client) = &mut self.client {
+            let (method, data) = match plan.op {
+                OpType::Create => (
+                    "PUT",
+                    plan.items
+                        .payload(index, &self.path, &mut self.scratch)
+                        .map_err(Failure::Fatal)?,
+                ),
+                OpType::Read => ("GET", &[] as &[u8]),
+                OpType::Delete => ("DELETE", &[] as &[u8]),
+                _ => return Err(Failure::Fatal("unsupported operation".into())),
+            };
+            let bytes = client
+                .request(method, &self.path, data)
+                .await
+                .map_err(|_| Failure::Storage)?;
+            if plan.tls.get().is_none()
+                && let Some(line) = client.tls_evidence()
+            {
+                let _ = plan.tls.set(line.into());
+            }
+            Sample {
+                bytes,
+                latency_us: client.latency_us(),
+                first_byte_us: Some(client.ttfb_us()),
+            }
+        } else {
+            Sample {
+                bytes: if matches!(plan.op, OpType::Create | OpType::Read) {
+                    size as u64
+                } else {
+                    0
+                },
+                latency_us: 0,
+                first_byte_us: None,
+            }
+        };
+        if let Some(output) = &plan.output {
+            // Java dummy-mock returns the generated item name without the
+            // destination. S3 returns the complete object path for handoff.
+            let name = plan
+                .mock_root
+                .as_deref()
+                .and_then(|root| self.path.strip_prefix(root))
+                .unwrap_or(&self.path);
+            plan.items
+                .write_row(&mut *output.lock().unwrap(), index, name, size)
+                .map_err(|_| Failure::Fatal("cannot persist item handoff".into()))?;
+        }
+        Ok(sample)
+    }
+}
+
+impl Workload for Step {
+    type Client = Lane;
+    fn connect(&self, _: usize, _: usize) -> Result<Lane, String> {
+        Ok(Lane {
+            plan: self.plan.clone(),
+            client: self.client.as_ref().map(ClientConfig::client),
+            path: String::with_capacity(128),
+            scratch: Vec::new(),
+        })
+    }
+    fn record(&self, shard: usize, duration: u64, result: Option<&Sample>) {
+        if let Some(sample) = result {
+            if let Some(ttfb) = sample.first_byte_us {
+                self.metrics.record_with_ttfb(
+                    shard,
+                    true,
+                    sample.bytes,
+                    duration,
+                    sample.latency_us,
+                    ttfb,
+                );
+            } else {
+                self.metrics
+                    .record(shard, true, sample.bytes, duration, duration);
+            }
+        } else {
+            self.metrics.record(shard, false, 0, duration, 0);
+        }
+    }
+    fn tick(&self, in_flight: u64, exhausted: bool) -> Result<(), String> {
+        if exhausted {
+            self.metrics.mark_scheduling_ended();
+        }
+        self.metrics.tick(in_flight, 0);
+        if !self.precondition {
+            self.metrics
+                .write_periodic(&self.directory)
+                .map_err(|_| "cannot write periodic metrics")?;
+        }
+        let mut last = self.last_publish.lock().unwrap();
+        if last.elapsed() >= Duration::from_millis(500) {
+            (self.publish)(self.metrics.json());
+            *last = Instant::now();
+        }
+        Ok(())
+    }
+    fn close_window(&self, stop: Stop, in_flight: u64) {
+        let cause = match stop {
+            Stop::Exhausted => "exhausted",
+            Stop::Deadline => "time",
+            Stop::Cancelled => "cancelled",
+            Stop::Error => "error",
+            Stop::FailureLimit => "failure-limit",
+        };
+        self.metrics.close_window(cause, in_flight);
+    }
+}
+
+pub fn prepare(
+    v: &Value,
+    plan: &Plan,
+    cancel: &AtomicBool,
+) -> Result<Option<ClientConfig>, String> {
+    match v["storage"]["driver"]["type"].as_str() {
+        Some("dummy-mock") => return Ok(None),
+        Some("s3") if plan.op == OpType::Noop => return Ok(None),
+        Some("s3") => {}
+        _ => return Err("driver unavailable in the native single-node build".into()),
+    }
+    if v["storage"]["targetBucket"]["count"] != 1
+        || v["storage"]["targetBucket"]["names"]
+            .as_array()
+            .is_some_and(|a| !a.is_empty())
+    {
+        return Err("native S3 requires one target bucket".into());
+    }
+    let config = ClientConfig::from_config(v)?;
+    let mut path = String::new();
+    plan.items.path(0, &mut path)?;
+    let name = path
+        .strip_prefix('/')
+        .and_then(|p| p.split_once('/'))
+        .map(|(b, _)| b)
+        .filter(|s| !s.is_empty())
+        .ok_or("missing target bucket")?;
+    let bucket = format!("/{name}");
+    let create = plan.op == OpType::Create && v["storage"]["targetBucket"]["provision"] == true;
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|_| "cannot prepare S3")?;
+    let result=runtime.block_on(async {
+        let mut client=config.client();
+        tokio::select! {
+            result=async {
+                if !client.bucket_exists(&bucket).await? {
+                    if !create { return Err("target bucket does not exist".to_owned()); }
+                    client.request("PUT",&bucket,&[]).await?;
+                }
+                Ok(())
+            }=>result,
+            _=async {while !cancel.load(Relaxed){tokio::time::sleep(Duration::from_millis(20)).await;}}=>Err("cancelled".into()),
+            _=tokio::time::sleep(Duration::from_secs(30))=>Err("target bucket check timed out".into()),
+        }
+    });
+    runtime.shutdown_background();
+    result?;
+    Ok(Some(config))
+}

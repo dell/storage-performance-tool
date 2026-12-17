@@ -30,6 +30,30 @@ const ENV: &str = "
     LIST_OBJECT_LIMIT LIST_PAGE_SIZE LIST_PREFIX LIST_SHARDING_CHARSET
     LIST_SHARDING_MODE LIST_SHARDING_RADIX";
 
+// Protect against accidental printing of credentials available to a
+// trusted script. A script that deliberately transforms a secret is still
+// trusted code. Remote scripts never receive these values.
+pub(super) fn masked(mut text: String, config: &Value, trusted: bool) -> String {
+    if trusted {
+        for key in ["uid", "secret", "token"] {
+            if let Some(secret) = config["storage"]["auth"][key]
+                .as_str()
+                .filter(|s| !s.is_empty())
+            {
+                text = text.replace(secret, "***");
+            }
+        }
+        for key in ["S3_ACCESS_KEY", "S3_SECRET_KEY", "S3_SESSION_TOKEN"] {
+            if let Ok(secret) = std::env::var(key)
+                && !secret.is_empty()
+            {
+                text = text.replace(&secret, "***");
+            }
+        }
+    }
+    text
+}
+
 pub(super) fn install<'js>(
     ctx: &Ctx<'js>,
     host: &Object<'js>,
@@ -100,15 +124,18 @@ pub(super) fn install<'js>(
     )?;
     let output = Rc::new(Cell::new(64 * 1024));
     let remaining = output.clone();
+    let credentials = config.clone();
     host.set(
         "print",
         Function::new(ctx.clone(), move |ctx: Ctx<'_>, message: String| {
             charge(&remaining, message.len() + 1).map_err(|e| Exception::throw_type(&ctx, e))?;
+            let message = masked(message, &credentials, trusted);
             writeln!(io::stderr().lock(), "[scenario] {}", message.escape_debug())
                 .map_err(|_| Exception::throw_type(&ctx, "scenario output failed"))
         })?,
     )?;
     let home = home.to_owned();
+    let credentials = config.clone();
     host.set(
         "exec",
         Function::new(ctx.clone(), move |ctx: Ctx<'_>, json: String| {
@@ -118,7 +145,8 @@ pub(super) fn install<'js>(
                     "process and file helpers require a trusted local scenario",
                 ));
             }
-            command(&budget, &home, &json, &output).map_err(|e| Exception::throw_type(&ctx, e))
+            command(&budget, &home, &json, &output, &credentials)
+                .map_err(|e| Exception::throw_type(&ctx, e))
         })?,
     )?;
     Ok(())
@@ -171,6 +199,7 @@ fn command(
     home: &Path,
     json: &str,
     output: &Cell<usize>,
+    config: &Value,
 ) -> Result<String, &'static str> {
     budget.check()?;
     if json.len() > 16 * 1024 {
@@ -229,7 +258,7 @@ fn command(
         _ => return Err("unsupported scenario command (allowed: sleep, echo, rm -f)"),
     }
     if let Some(target) = cmd.stdout {
-        redirect(home, target, &stdout)?;
+        redirect(home, target, &masked(stdout.clone(), config, true))?;
         stdout.clear();
     }
     if let Some(target) = cmd.stderr

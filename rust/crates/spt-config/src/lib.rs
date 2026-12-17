@@ -1,6 +1,8 @@
 //! Native engine configuration. See the crate README for resolution order and EL limits.
 mod expression;
 
+use expression::Environment;
+
 use serde_json::{Value, json};
 use std::{collections::HashSet, sync::Arc};
 
@@ -8,23 +10,35 @@ const HEADERS: &str = "storage-net-http-headers";
 const QUERY: &str = "storage-net-http-uri-args";
 const SEED: &str = "item-naming-seed";
 
-/// A private snapshot for one scenario step. Cloning shares only the immutable schema.
+/// A private snapshot for one scenario step. Clones share immutable schema and expression inputs.
 /// Deliberately lacks Debug and Serialize. Use redacted() for diagnostics and artifacts.
 #[derive(Clone)]
 pub struct Config {
     schema: Arc<Value>,
+    environment: Arc<Environment>,
     values: Value,
 }
 
 impl Config {
     /// Load all embedded schemas and shipped defaults regardless of driver features.
     pub fn load() -> Result<Self, String> {
+        Self::load_with(Environment::default())
+    }
+
+    /// Trusted local runs only. Enable env:get on a snapshot of the non-secret
+    /// workload settings listed in the README. Never use this to seed a node.
+    pub fn load_local() -> Result<Self, String> {
+        Self::load_with(Environment::local())
+    }
+
+    fn load_with(environment: Environment) -> Result<Self, String> {
         let (schema, mut values): (Value, Value) =
             serde_json::from_str(include_str!("../config.json"))
                 .map_err(|_| "invalid embedded configuration")?;
-        defaults(&schema, &mut values, "")?;
+        defaults(&schema, &mut values, "", &environment)?;
         Ok(Self {
             schema: Arc::new(schema),
+            environment: Arc::new(environment),
             values,
         })
     }
@@ -165,7 +179,7 @@ impl Config {
             dst = &mut dst[part];
             let Some(tail) = tail else { break };
             if schema == "map" {
-                return map_entry(dst, &path, tail, input);
+                return map_entry(dst, &path, tail, input, &self.environment);
             }
             rest = tail;
         }
@@ -177,7 +191,7 @@ impl Config {
                 .as_object()
                 .ok_or_else(|| format!("{path} requires an object"))?
             {
-                map_entry(dst, &path, key, val)?;
+                map_entry(dst, &path, key, val, &self.environment)?;
             }
         } else if schema.is_object() {
             let fields = input
@@ -187,7 +201,7 @@ impl Config {
                 self.set(root, &format!("{path}-{key}"), val)?;
             }
         } else {
-            *dst = convert(schema, &path, input)?;
+            *dst = convert(schema, &path, input, &self.environment)?;
         }
         Ok(())
     }
@@ -201,7 +215,12 @@ fn mask(value: &mut Value) {
 
 // Shipped lists (quantiles and the alias table in particular) have native
 // element types. Only scenario lists pass through the Java text representation.
-fn defaults(schema: &Value, value: &mut Value, path: &str) -> Result<(), String> {
+fn defaults(
+    schema: &Value,
+    value: &mut Value,
+    path: &str,
+    env: &Environment,
+) -> Result<(), String> {
     if schema.is_object() {
         for (key, child) in value.as_object_mut().ok_or("expected defaults object")? {
             let next = if path.is_empty() {
@@ -209,7 +228,7 @@ fn defaults(schema: &Value, value: &mut Value, path: &str) -> Result<(), String>
             } else {
                 format!("{path}-{key}")
             };
-            defaults(schema.get(key).ok_or("unknown default")?, child, &next)?;
+            defaults(schema.get(key).ok_or("unknown default")?, child, &next, env)?;
         }
     } else if schema == "map" {
         for child in value
@@ -217,15 +236,21 @@ fn defaults(schema: &Value, value: &mut Value, path: &str) -> Result<(), String>
             .ok_or("expected defaults map")?
             .values_mut()
         {
-            *child = resolve(path, child.as_str().ok_or("expected default text")?)?;
+            *child = resolve(path, child.as_str().ok_or("expected default text")?, env)?;
         }
     } else if !value.is_null() && schema != "list" && !(schema == "any" && value.is_number()) {
-        *value = convert(schema, path, value)?;
+        *value = convert(schema, path, value, env)?;
     }
     Ok(())
 }
 
-fn map_entry(dst: &mut Value, path: &str, key: &str, input: &Value) -> Result<(), String> {
+fn map_entry(
+    dst: &mut Value,
+    path: &str,
+    key: &str,
+    input: &Value,
+    env: &Environment,
+) -> Result<(), String> {
     let invalid = || format!("invalid entry in {path}");
     if key.is_empty()
         || key.chars().any(char::is_control)
@@ -236,7 +261,7 @@ fn map_entry(dst: &mut Value, path: &str, key: &str, input: &Value) -> Result<()
     {
         return Err(invalid());
     }
-    let value = resolve(path, &text(input).ok_or_else(invalid)?)?;
+    let value = resolve(path, &text(input).ok_or_else(invalid)?, env)?;
     if path == HEADERS
         && value
             .as_str()
@@ -256,7 +281,7 @@ fn text(value: &Value) -> Option<String> {
     }
 }
 
-fn convert(schema: &Value, path: &str, input: &Value) -> Result<Value, String> {
+fn convert(schema: &Value, path: &str, input: &Value, env: &Environment) -> Result<Value, String> {
     let kind = schema.as_str().ok_or("unknown schema leaf")?;
     let invalid = || format!("invalid {kind} for {path}");
     if input.is_null() && matches!(kind, "string" | "list" | "any") {
@@ -302,17 +327,17 @@ fn convert(schema: &Value, path: &str, input: &Value) -> Result<Value, String> {
             }
             Ok(Value::Array(trimmed.split(',').map(Value::from).collect()))
         }
-        "string" | "any" => resolve(path, &s),
+        "string" | "any" => resolve(path, &s, env),
         _ => Err(invalid()),
     }
 }
 
-fn resolve(path: &str, s: &str) -> Result<Value, String> {
+fn resolve(path: &str, s: &str, env: &Environment) -> Result<Value, String> {
     if matches!(
         path,
         SEED | "item-naming-prefix" | "item-output-path" | HEADERS | QUERY
     ) {
-        return expression::resolve(s, path == SEED).map_err(|e| format!("{e} in {path}"));
+        return expression::resolve(s, path == SEED, env).map_err(|e| format!("{e} in {path}"));
     }
     Ok(Value::from(s))
 }
