@@ -1,0 +1,318 @@
+//! Native engine configuration. See the crate README for resolution order and EL limits.
+mod expression;
+
+use serde_json::{Value, json};
+use std::{collections::HashSet, sync::Arc};
+
+const HEADERS: &str = "storage-net-http-headers";
+const QUERY: &str = "storage-net-http-uri-args";
+const SEED: &str = "item-naming-seed";
+
+/// A private snapshot for one scenario step. Cloning shares only the immutable schema.
+/// Deliberately lacks Debug and Serialize. Use redacted() for diagnostics and artifacts.
+#[derive(Clone)]
+pub struct Config {
+    schema: Arc<Value>,
+    values: Value,
+}
+
+impl Config {
+    /// Load all embedded schemas and shipped defaults regardless of driver features.
+    pub fn load() -> Result<Self, String> {
+        let (schema, mut values): (Value, Value) =
+            serde_json::from_str(include_str!("../config.json"))
+                .map_err(|_| "invalid embedded configuration")?;
+        defaults(&schema, &mut values, "")?;
+        Ok(Self {
+            schema: Arc::new(schema),
+            values,
+        })
+    }
+
+    /// Apply one invocation atomically. Resolve duplicate names before parsing values.
+    pub fn apply_args(&mut self, args: &[String]) -> Result<(), String> {
+        let mut seen = HashSet::new();
+        let mut pending = Vec::new();
+        for arg in args.iter().rev() {
+            let arg = arg.strip_prefix("--").ok_or("expected --option=value")?;
+            let (name, value) = arg.split_once('=').unwrap_or((arg, "true"));
+            if seen.insert(name) {
+                pending.push((name, value));
+            }
+        }
+        let mut next = self.values.clone();
+        for (name, value) in pending.into_iter().rev() {
+            self.set(&mut next, name, &Value::from(value))?;
+        }
+        self.commit(next)
+    }
+
+    /// Merge a scenario .config() object. A failed merge leaves this snapshot intact.
+    pub fn merge(&mut self, overlay: &Value) -> Result<(), String> {
+        let fields = overlay.as_object().ok_or("expected configuration object")?;
+        let mut next = self.values.clone();
+        for (name, value) in fields {
+            self.set(&mut next, name, value)?;
+        }
+        self.commit(next)
+    }
+
+    /// Unmasked typed values for engine use only.
+    pub fn values(&self) -> &Value {
+        &self.values
+    }
+
+    /// All base and extension options, including retired drivers' settings.
+    pub fn schema(&self) -> &Value {
+        &self.schema
+    }
+
+    /// Detached, masked snapshot for reporting.
+    pub fn redacted(&self) -> Value {
+        let mut copy = self.values.clone();
+        for key in ["uid", "secret", "token"] {
+            mask(&mut copy["storage"]["auth"][key]);
+        }
+        for path in ["/storage/net/http/headers", "/storage/net/http/uri/args"] {
+            if let Some(map) = copy.pointer_mut(path).and_then(Value::as_object_mut) {
+                for (name, value) in map {
+                    if matches!(
+                        name.to_ascii_lowercase().as_str(),
+                        "authorization"
+                            | "proxy-authorization"
+                            | "cookie"
+                            | "set-cookie"
+                            | "x-amz-security-token"
+                            | "x-auth-token"
+                            | "x-api-key"
+                            | "x-amz-credential"
+                            | "x-amz-signature"
+                            | "awsaccesskeyid"
+                            | "signature"
+                            | "x-amz-server-side-encryption-customer-key"
+                            | "x-amz-copy-source-server-side-encryption-customer-key"
+                    ) {
+                        mask(value);
+                    }
+                }
+            }
+        }
+        copy
+    }
+
+    fn commit(&mut self, next: Value) -> Result<(), String> {
+        let missing = match next["storage"]["driver"]["type"].as_str() {
+            Some("s3" | "dummy-mock" | "mock" | "http" | "fs") => None,
+            Some("s3-rdma") => (!cfg!(feature = "rdma")).then_some("rdma"),
+            Some("s3-aws") => (!cfg!(feature = "s3-aws")).then_some("s3-aws"),
+            Some("s3-tables") => (!cfg!(feature = "s3-tables")).then_some("s3-tables"),
+            Some("swift" | "atmos") => {
+                return Err("retired storage driver, unavailable in native SPT".into());
+            }
+            _ => return Err("unknown storage-driver-type".into()),
+        };
+        if let Some(feature) = missing {
+            return Err(format!(
+                "storage driver unavailable in this build profile, rebuild with --features {feature}"
+            ));
+        }
+        self.values = next;
+        Ok(())
+    }
+
+    fn set(&self, root: &mut Value, name: &str, input: &Value) -> Result<(), String> {
+        // Resolve aliases against the shipped table only. Never let input supply a
+        // replacement table, which would also make diagnostics attacker-controlled.
+        let aliases = self.values["aliasing"]
+            .as_array()
+            .ok_or("missing alias table")?;
+        let fixed;
+        let (name, input) = if let Some(alias) = aliases.iter().find(|a| a["name"] == name) {
+            let target = alias["target"].as_str().ok_or_else(|| {
+                let reason = alias["reason"].as_str().unwrap_or("no longer supported");
+                format!("--{name} is unsupported. {reason}")
+            })?;
+            if let Some((key, value)) = target.split_once('=') {
+                fixed = Value::from(value);
+                (key, &fixed)
+            } else {
+                (target, input)
+            }
+        } else {
+            (name, input)
+        };
+        let mut schema = self.schema();
+        let mut dst = &mut *root;
+        let mut path = String::new();
+        let mut rest = name;
+        // Only descend through schema branches. The entire suffix of a map is
+        // one key, including any further dashes.
+        loop {
+            let (part, tail) = rest
+                .split_once('-')
+                .map_or((rest, None), |(p, t)| (p, Some(t)));
+            schema = schema.get(part).ok_or_else(|| {
+                if path.is_empty() {
+                    "unknown configuration option".into()
+                } else {
+                    format!("unknown option under {path}")
+                }
+            })?;
+            if !path.is_empty() {
+                path.push('-');
+            }
+            path.push_str(part);
+            dst = &mut dst[part];
+            let Some(tail) = tail else { break };
+            if schema == "map" {
+                return map_entry(dst, &path, tail, input);
+            }
+            rest = tail;
+        }
+        if path == "aliasing" {
+            return Err("aliasing is read-only".into());
+        }
+        if schema == "map" {
+            for (key, val) in input
+                .as_object()
+                .ok_or_else(|| format!("{path} requires an object"))?
+            {
+                map_entry(dst, &path, key, val)?;
+            }
+        } else if schema.is_object() {
+            let fields = input
+                .as_object()
+                .ok_or_else(|| format!("{path} requires an object"))?;
+            for (key, val) in fields {
+                self.set(root, &format!("{path}-{key}"), val)?;
+            }
+        } else {
+            *dst = convert(schema, &path, input)?;
+        }
+        Ok(())
+    }
+}
+
+fn mask(value: &mut Value) {
+    if !value.is_null() && value != "" {
+        *value = Value::from("***");
+    }
+}
+
+// Shipped lists (quantiles and the alias table in particular) have native
+// element types. Only scenario lists pass through the Java text representation.
+fn defaults(schema: &Value, value: &mut Value, path: &str) -> Result<(), String> {
+    if schema.is_object() {
+        for (key, child) in value.as_object_mut().ok_or("expected defaults object")? {
+            let next = if path.is_empty() {
+                key.clone()
+            } else {
+                format!("{path}-{key}")
+            };
+            defaults(schema.get(key).ok_or("unknown default")?, child, &next)?;
+        }
+    } else if schema == "map" {
+        for child in value
+            .as_object_mut()
+            .ok_or("expected defaults map")?
+            .values_mut()
+        {
+            *child = resolve(path, child.as_str().ok_or("expected default text")?)?;
+        }
+    } else if !value.is_null() && schema != "list" && !(schema == "any" && value.is_number()) {
+        *value = convert(schema, path, value)?;
+    }
+    Ok(())
+}
+
+fn map_entry(dst: &mut Value, path: &str, key: &str, input: &Value) -> Result<(), String> {
+    let invalid = || format!("invalid entry in {path}");
+    if key.is_empty()
+        || key.chars().any(char::is_control)
+        || (path == HEADERS
+            && !key
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b)))
+    {
+        return Err(invalid());
+    }
+    let value = resolve(path, &text(input).ok_or_else(invalid)?)?;
+    if path == HEADERS
+        && value
+            .as_str()
+            .is_some_and(|v| v.contains(['\r', '\n', '\0']))
+    {
+        return Err(invalid());
+    }
+    dst[key] = value;
+    Ok(())
+}
+
+fn text(value: &Value) -> Option<String> {
+    match value {
+        Value::Bool(_) | Value::Number(_) => Some(value.to_string()),
+        Value::String(s) => Some(s.clone()),
+        _ => None,
+    }
+}
+
+fn convert(schema: &Value, path: &str, input: &Value) -> Result<Value, String> {
+    let kind = schema.as_str().ok_or("unknown schema leaf")?;
+    let invalid = || format!("invalid {kind} for {path}");
+    if input.is_null() && matches!(kind, "string" | "list" | "any") {
+        return Ok(Value::Null);
+    }
+    if kind == "list"
+        && let Some(items) = input.as_array()
+    {
+        let mut out = vec![];
+        for item in items {
+            let s = if item.is_null() {
+                ":".to_string()
+            } else {
+                text(item).ok_or_else(invalid)?
+            };
+            if s.is_empty() || s.contains(',') {
+                return Err(invalid());
+            }
+            out.push(Value::String(s));
+        }
+        if out.is_empty() {
+            out.push(Value::from(""));
+        }
+        return Ok(Value::Array(out));
+    }
+    let s = text(input).ok_or_else(invalid)?;
+    match kind {
+        "int" => s.parse::<i32>().map(Value::from).map_err(|_| invalid()),
+        "long" => s.parse::<i64>().map(Value::from).map_err(|_| invalid()),
+        "double" => s
+            .parse::<f64>()
+            .ok()
+            .filter(|n| n.is_finite())
+            .map(Value::from)
+            .ok_or_else(invalid),
+        "boolean" if s.eq_ignore_ascii_case("true") => Ok(Value::Bool(true)),
+        "boolean" if s.eq_ignore_ascii_case("false") => Ok(Value::Bool(false)),
+        "list" if s.is_empty() => Ok(json!([""])),
+        "list" => {
+            let trimmed = s.trim_end_matches(',');
+            if trimmed.is_empty() {
+                return Ok(json!([]));
+            }
+            Ok(Value::Array(trimmed.split(',').map(Value::from).collect()))
+        }
+        "string" | "any" => resolve(path, &s),
+        _ => Err(invalid()),
+    }
+}
+
+fn resolve(path: &str, s: &str) -> Result<Value, String> {
+    if matches!(
+        path,
+        SEED | "item-naming-prefix" | "item-output-path" | HEADERS | QUERY
+    ) {
+        return expression::resolve(s, path == SEED).map_err(|e| format!("{e} in {path}"));
+    }
+    Ok(Value::from(s))
+}

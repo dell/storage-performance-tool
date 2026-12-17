@@ -1,0 +1,252 @@
+[
+  {
+    "name": "write",
+    "overlays": [
+      {
+        "item": {
+          "data": {
+            "dedupable": false
+          }
+        },
+        "output": {
+          "metrics": {
+            "average": {
+              "period": "1s"
+            }
+          }
+        },
+        "storage": {
+          "auth": {
+            "secret": "fixture-secret",
+            "uid": "fixture-user",
+            "version": 4
+          },
+          "driver": {
+            "limit": {
+              "concurrency": 4
+            }
+          },
+          "net": {
+            "node": {
+              "addrs": [
+                "store.example.org"
+              ],
+              "port": 9443
+            },
+            "ssl": {
+              "enabled": true
+            }
+          }
+        }
+      },
+      {
+        "item": {
+          "data": {
+            "size": "4KB"
+          },
+          "naming": {
+            "prefix": "part-"
+          },
+          "output": {
+            "path": "/example-bucket"
+          }
+        },
+        "load": {
+          "op": {
+            "limit": {
+              "count": 12
+            },
+            "type": "create"
+          },
+          "step": {
+            "id": "mt-001-20261216.120000.000-create"
+          }
+        },
+        "storage": {
+          "driver": {
+            "limit": {
+              "concurrency": 4
+            },
+            "type": "s3"
+          }
+        }
+      }
+    ]
+  },
+  {
+    "name": "read-count",
+    "overlays": [
+      {
+        "item": {
+          "data": {
+            "dedupable": false
+          }
+        },
+        "output": {
+          "metrics": {
+            "average": {
+              "period": "1s"
+            }
+          }
+        },
+        "storage": {
+          "auth": {
+            "secret": "fixture-secret",
+            "uid": "fixture-user",
+            "version": 4
+          },
+          "driver": {
+            "limit": {
+              "concurrency": 4
+            }
+          },
+          "net": {
+            "node": {
+              "addrs": [
+                "store.example.org"
+              ],
+              "port": 9443
+            },
+            "ssl": {
+              "enabled": true
+            }
+          }
+        }
+      },
+      {
+        "item": {
+          "data": {
+            "size": "4KB"
+          },
+          "output": {
+            "path": "/example-bucket"
+          }
+        },
+        "storage": {
+          "driver": {
+            "limit": {
+              "concurrency": 4
+            },
+            "type": "s3"
+          }
+        }
+      },
+      {
+        "storage": {
+          "targetBucket": {
+            "provision": false
+          }
+        }
+      },
+      {
+        "item": {
+          "input": {
+            "file": "/work/items.csv"
+          }
+        },
+        "load": {
+          "op": {
+            "limit": {
+              "count": 12
+            },
+            "recycle": {
+              "mode": true
+            },
+            "type": "read"
+          },
+          "step": {
+            "id": "mt-001-20261216.120000.000-read"
+          }
+        }
+      }
+    ]
+  },
+  {
+    "name": "read-duration",
+    "overlays": [
+      {
+        "item": {
+          "data": {
+            "dedupable": false
+          }
+        },
+        "output": {
+          "metrics": {
+            "average": {
+              "period": "1s"
+            }
+          }
+        },
+        "storage": {
+          "auth": {
+            "secret": "fixture-secret",
+            "uid": "fixture-user",
+            "version": 4
+          },
+          "driver": {
+            "limit": {
+              "concurrency": 4
+            }
+          },
+          "net": {
+            "node": {
+              "addrs": [
+                "store.example.org"
+              ],
+              "port": 9443
+            },
+            "ssl": {
+              "enabled": true
+            }
+          }
+        }
+      },
+      {
+        "item": {
+          "data": {
+            "size": "4KB"
+          },
+          "output": {
+            "path": "/example-bucket"
+          }
+        },
+        "storage": {
+          "driver": {
+            "limit": {
+              "concurrency": 4
+            },
+            "type": "s3"
+          }
+        }
+      },
+      {
+        "storage": {
+          "targetBucket": {
+            "provision": false
+          }
+        }
+      },
+      {
+        "item": {
+          "input": {
+            "file": "/work/items.csv"
+          }
+        },
+        "load": {
+          "op": {
+            "recycle": {
+              "mode": true
+            },
+            "type": "read"
+          },
+          "step": {
+            "id": "mt-001-20261216.120000.000-read",
+            "limit": {
+              "time": "30s"
+            }
+          }
+        }
+      }
+    ]
+  }
+]
