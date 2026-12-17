@@ -1,0 +1,15 @@
+[package]
+name = "spt-engine"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+libc.workspace = true
+spt-core = { path = "../spt-core" }
+spt-lifecycle = { path = "../spt-lifecycle" }
+tokio.workspace = true
+
+[lints]
+workspace = true

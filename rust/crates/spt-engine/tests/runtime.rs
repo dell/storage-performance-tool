@@ -1,0 +1,176 @@
+use spt_engine::{Connection, Failure, Limits, Sample, Stop, Workload, run};
+use std::{
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering::Relaxed},
+    },
+    time::{Duration, Instant},
+};
+
+#[derive(Default)]
+struct Probe {
+    seen: Arc<Mutex<Vec<u64>>>,
+    stop: Mutex<Vec<Stop>>,
+    stall: bool,
+    fail: bool,
+    reject: bool,
+}
+
+struct Lane {
+    seen: Arc<Mutex<Vec<u64>>>,
+    stall: bool,
+    fail: bool,
+}
+
+impl Connection for Lane {
+    async fn issue(&mut self, index: u64) -> Result<Sample, Failure> {
+        self.seen.lock().unwrap().push(index);
+        if self.stall {
+            std::future::pending::<()>().await;
+        }
+        if self.fail {
+            return Err(Failure::Storage);
+        }
+        Ok(Sample {
+            bytes: 4096,
+            latency_us: 1,
+            first_byte_us: None,
+        })
+    }
+}
+
+impl Workload for Probe {
+    type Client = Lane;
+    fn connect(&self, _: usize, _: usize) -> Result<Lane, String> {
+        if self.reject {
+            return Err("startup failure".into());
+        }
+        Ok(Lane {
+            seen: self.seen.clone(),
+            stall: self.stall,
+            fail: self.fail,
+        })
+    }
+    fn record(&self, _: usize, _: u64, _: Option<&Sample>) {}
+    fn tick(&self, _: u64, _: bool) -> Result<(), String> {
+        Ok(())
+    }
+    fn close_window(&self, s: Stop, _: u64) {
+        self.stop.lock().unwrap().push(s);
+    }
+}
+
+fn limits() -> Limits {
+    Limits {
+        concurrency: 7,
+        shards: 3,
+        count: Some(1013),
+        duration: Some(Duration::from_secs(5)),
+        rate: 0.,
+        fail_limit: None,
+        drain: Duration::from_millis(250),
+    }
+}
+
+#[test]
+fn exact_count_and_exhaustion_on_uneven_shards() {
+    for count in [1, 6, 7, 1013, 10001] {
+        let probe = Arc::new(Probe::default());
+        let report = run(
+            probe.clone(),
+            Limits {
+                count: Some(count),
+                ..limits()
+            },
+            &AtomicBool::new(false),
+        )
+        .unwrap();
+        assert_eq!(report.stop, Stop::Exhausted);
+        assert!(report.totals.is_terminally_reconciled());
+        assert_eq!(report.totals.accepted, count);
+        let mut ids = probe.seen.lock().unwrap().clone();
+        ids.sort_unstable();
+        assert_eq!(ids, (0..count).collect::<Vec<_>>());
+        assert_eq!(*probe.stop.lock().unwrap(), [Stop::Exhausted]);
+    }
+}
+
+#[test]
+fn stuck_requests_are_unresolved_not_invented_failures() {
+    let probe = Arc::new(Probe {
+        stall: true,
+        ..Probe::default()
+    });
+    let cancel = Arc::new(AtomicBool::new(false));
+    let event = cancel.clone();
+    let seen = probe.seen.clone();
+    let handle = std::thread::spawn(move || {
+        let bound = Instant::now() + Duration::from_secs(3);
+        while seen.lock().unwrap().len() < 7 && Instant::now() < bound {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        event.store(true, Relaxed);
+    });
+    let start = Instant::now();
+    let report = run(probe, limits(), &cancel).unwrap();
+    handle.join().unwrap();
+    assert!(start.elapsed() < Duration::from_secs(4));
+    assert_eq!(report.stop, Stop::Cancelled);
+    assert_eq!(report.totals.unresolved, 7);
+    assert_eq!(report.totals.failed, 0);
+    assert!(report.totals.is_losslessly_accounted());
+    assert!(!report.totals.is_terminally_reconciled());
+}
+
+#[test]
+fn stops_are_bounded_and_do_not_poison_next_run() {
+    let cancel = AtomicBool::new(true);
+    for _ in 0..3 {
+        let work = Arc::new(Probe::default());
+        let report = run(work.clone(), limits(), &cancel).unwrap();
+        assert_eq!(report.stop, Stop::Cancelled);
+        assert_eq!(report.totals.selected, 0);
+        let report = run(
+            work,
+            Limits {
+                rate: 0.01,
+                duration: Some(Duration::from_millis(130)),
+                ..limits()
+            },
+            &AtomicBool::new(false),
+        )
+        .unwrap();
+        assert_eq!(report.stop, Stop::Deadline);
+        assert_eq!(report.totals.accepted, 1);
+        assert!(report.totals.is_terminally_reconciled());
+    }
+}
+
+#[test]
+fn rejects_startup_errors_and_stops_on_failure_limit() {
+    let cancel = AtomicBool::new(false);
+    let rejected = Arc::new(Probe {
+        reject: true,
+        ..Probe::default()
+    });
+    let report = run(rejected, limits(), &cancel).unwrap();
+    assert_eq!(report.stop, Stop::Error);
+    assert!(report.error.is_some());
+    assert_eq!(report.totals.selected, 0);
+    let fail = Arc::new(Probe {
+        fail: true,
+        ..Probe::default()
+    });
+    let report = run(
+        fail,
+        Limits {
+            fail_limit: Some(4),
+            ..limits()
+        },
+        &cancel,
+    )
+    .unwrap();
+    assert_eq!(report.stop, Stop::FailureLimit);
+    assert!(report.totals.is_terminally_reconciled());
+    assert!((4..=10).contains(&report.totals.failed));
+}

@@ -1694,6 +1694,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "spt-engine"
+version = "6.0.0-alpha.0"
+dependencies = [
+ "libc",
+ "spt-core",
+ "spt-lifecycle",
+ "tokio",
+]
+
+[[package]]
 name = "spt-lifecycle"
 version = "6.0.0-alpha.0"
 dependencies = [
