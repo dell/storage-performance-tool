@@ -1,0 +1,181 @@
+// Private host bindings. Only the curated globals below are scenario API.
+(host => {
+    "use strict";
+    const { step, exec, sleep, home, env, lookup, nanoTime, print } = host;
+    const stringify = JSON.stringify;
+    const isObject = value => value !== null && typeof value === "object" && !Array.isArray(value);
+
+    function encode(value) {
+        return stringify(value, (_, v) => {
+            if (typeof v === "number" && !Number.isFinite(v) ||
+                ["function", "undefined", "symbol"].includes(typeof v)) {
+                throw new TypeError("Expected a JSON configuration value");
+            }
+            return v;
+        });
+    }
+
+    // Each .config creates an independent snapshot. Arrays replace lists and
+    // objects merge by key, including when the same base is used in two phases.
+    function merge(base, patch) {
+        if (!isObject(patch)) throw new TypeError("Expected a configuration object");
+        const result = Object.assign(Object.create(null), base);
+        for (const [key, value] of Object.entries(patch)) {
+            result[key] = isObject(value) && isObject(result[key]) ? merge(result[key], value) : value;
+        }
+        return result;
+    }
+
+    function load(name, supported, overlay = {}) {
+        function unsupported() {
+            throw new Error(name + " is unsupported by the linear scenario runtime");
+        }
+        function run() {
+            if (!supported) unsupported();
+            step(name, encode(overlay));
+        }
+        return Object.freeze({
+            config: patch => load(name, supported, merge(overlay, JSON.parse(encode(patch)))),
+            append: unsupported,
+            run,
+            start() {
+                // Linear steps block until the engine has actually finished.
+                run();
+                let closed = false;
+                return {
+                    await(timeout, unit) {
+                        if (closed) throw new Error("Load already closed");
+                        if (arguments.length && (!(timeout >= 0) || !unit)) {
+                            throw new TypeError("Expected a timeout and TimeUnit");
+                        }
+                        return true;
+                    },
+                    stop() { return this; }, // a completed load has nothing left to stop
+                    close() { closed = true; }
+                };
+            }
+        });
+    }
+    for (const name of ["Load", "PreconditionLoad", "CreateLoad", "ReadLoad", "DeleteLoad", "NoopLoad"]) {
+        globalThis[name] = load(name, true);
+    }
+    for (const name of ["PipelineLoad", "WeightedLoad", "MixedLoad", "UpdateLoad", "ListLoad",
+        "StatLoad", "ReadVerifyLoad", "ReadRandomRangeLoad", "ReadVerifyRandomRangeLoad",
+        "UpdateRandomRangeLoad"]) {
+        globalThis[name] = load(name, false);
+    }
+
+    const environment = Object.assign(Object.create(null), env);
+    Object.assign(globalThis, env);
+    const getenv = (key, fallback = null) => environment[key] ?? fallback;
+    const runCommand = (argv, options = {}) => {
+        if (!Array.isArray(argv)) throw new TypeError("Expected an argument array");
+        const stdout = exec(encode({...options, argv: argv.map(String)}));
+        return { exitCode: 0, stdout, stderr: "" };
+    };
+    globalThis.spt = { env: getenv, sleep, homeDir: () => home, exec: runCommand };
+    globalThis.config = { stringVal: name => lookup(String(name)) ?? null };
+    globalThis.print = (...args) => print(args.map(String).join(" "));
+
+    class ArrayList extends Array {
+        constructor(values = []) { super(); for (const value of values) this.push(value); }
+        static get [Symbol.species]() { return Array; }
+        add(value) { this.push(value); return true; }
+    }
+    class File {
+        constructor(path, child) { this.path = String(path) + (child === undefined ? "" : "/" + child); }
+        toString() { return this.path; }
+        getParentFile() {
+            const i = Math.max(this.path.lastIndexOf("/"), this.path.lastIndexOf("\\"));
+            return i < 0 ? null : new File(this.path.slice(0, i || 1));
+        }
+        mkdirs() { exec(encode({mkdir: this.path})); return true; }
+    }
+    class InputStreamReader {
+        constructor(text) { this.text = String(text); }
+    }
+    class BufferedReader {
+        constructor(reader) {
+            this.lines = reader.text.split(/\r\n?|\n/);
+            if (this.lines.at(-1) === "") this.lines.pop();
+            this.index = 0;
+        }
+        readLine() {
+            if (!this.lines) throw new Error("Reader closed");
+            return this.lines[this.index++] ?? null;
+        }
+        close() { this.lines = null; }
+    }
+    class ProcessBuilder {
+        constructor(...args) { this.options = {}; this.command(...args); }
+        command(...args) { this.args = Array.isArray(args[0]) ? args[0] : args; return this; }
+        directory(file) { this.options.cwd = String(file); return this; }
+        inheritIO() { return this.redirectOutput("inherit").redirectError("inherit"); }
+        redirectOutput(target) { this.options.stdout = target instanceof File ? {to:String(target)} : target; return this; }
+        redirectError(target) { this.options.stderr = target instanceof File ? {to:String(target)} : target; return this; }
+        redirectErrorStream(merge) { this.options.merge = Boolean(merge); return this; }
+        start() {
+            const result = runCommand(this.args, this.options);
+            return {
+                waitFor: () => result.exitCode,
+                getInputStream: () => result.stdout,
+                getErrorStream: () => result.stderr
+            };
+        }
+    }
+    ProcessBuilder.Redirect = {
+        INHERIT: "inherit",
+        to: file => ({to: String(file)}),
+        appendTo: file => ({appendTo: String(file)})
+    };
+
+    function integer(value, bits) {
+        const text = String(value);
+        const n = Number(text);
+        if (!/^[+-]?\d+$/.test(text) || !Number.isSafeInteger(n) ||
+            (bits === 32 && (n < -2147483648 || n > 2147483647))) {
+            throw new RangeError("Invalid or inexact Java integer");
+        }
+        return n;
+    }
+    const System = {
+        nanoTime,
+        getProperty: key => key === "user.dir" ? home : null,
+        getenv(key) {
+            const text = getenv(key);
+            return text === null ? null : {
+                length: () => text.length,
+                toString: () => text,
+                toJSON: () => text
+            };
+        }
+    };
+    const TimeUnit = {};
+    for (const [name, ms] of Object.entries({
+        NANOSECONDS: 0.000001, MICROSECONDS: 0.001, MILLISECONDS: 1, SECONDS: 1000,
+        MINUTES: 60000, HOURS: 3600000
+    })) {
+        TimeUnit[name] = { toMillis: n => Math.trunc(n * ms), sleep: n => sleep(n * ms) };
+    }
+    globalThis.java = {
+        lang: {
+            System, ProcessBuilder, Thread: {sleep},
+            Integer: {parseInt: value => integer(value, 32)},
+            Long: {parseLong: value => integer(value, 64)},
+            Boolean: {parseBoolean: value => String(value).toLowerCase() === "true"},
+            Double: {parseDouble(value) {
+                if (!String(value).trim() || !Number.isFinite(Number(String(value)))) {
+                    throw new TypeError("Invalid Java double");
+                }
+                return Number(String(value));
+            }}
+        },
+        util: {ArrayList, concurrent: {TimeUnit}},
+        io: {File, InputStreamReader, BufferedReader}
+    };
+    const ThreadContext = {get: key => key === "home_dir" ? home : null};
+    globalThis.org = {apache: {logging: {log4j: {ThreadContext}}}};
+    globalThis.Java = {type() {
+        throw new Error("Java.type is unsupported. Use spt helpers or the built-in java.* compatibility API.");
+    }};
+})

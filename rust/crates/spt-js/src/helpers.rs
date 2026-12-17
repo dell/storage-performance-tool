@@ -1,0 +1,241 @@
+//! The trusted command subset is implemented directly. No shell, executable
+//! search, child environment, process listing or inherited input is available.
+
+use super::Budget;
+
+mod files;
+use rquickjs::{Ctx, Exception, Function, Object};
+use serde::Deserialize;
+use serde_json::Value;
+use std::{
+    cell::Cell,
+    io::{self, Write},
+    path::{Path, PathBuf},
+    rc::Rc,
+    time::Instant,
+};
+
+const ENV: &str = "
+    APPEND_COUNT BASE_ITEMS_COUNT CONCURRENCY_LEVEL COUNT_LIMIT FILE_NAME
+    FIRST_STEP_COUNT_LIMIT FIRST_STEP_DURATION_LIMIT ITEMS_FILE ITEMS_FILE_0
+    ITEMS_FILE_1 ITEMS_FILE_2 ITEM_DATA_SIZE ITEM_DST_PATH ITEM_INPUT_FILE
+    ITEM_INPUT_PATH ITEM_LIST_FILE ITEM_LIST_FILE_0 ITEM_LIST_FILE_1 ITEM_OUTPUT_FILE
+    ITEM_OUTPUT_PATH ITEM_SRC_PATH LOAD_STEP_ID PART_SIZE RANDOM_BYTE_RANGE_COUNT
+    SIZE_LIMIT STEP_ID_CREATE STEP_ID_READ STEP_ID_UPDATE STEP_LIMIT_COUNT
+    UPDATE_RANDOM_RANGES_COUNT ZONE1_ADDRS ZONE2_ADDRS
+    S3_BUCKET S3_ENDPOINT S3_PORT S3_REGION S3_SSL_ENABLED S3_ACCESS_KEY
+    S3_SECRET_KEY S3_SESSION_TOKEN INTEGRITY_COUNT INTEGRITY_ITEMS_FILE
+    INTEGRITY_OBJECT_SIZE INTEGRITY_PREFIX INTEGRITY_THREADS LIST_CONCURRENCY
+    LIST_DELIMITER LIST_DURATION LIST_FETCH_METADATA LIST_INCLUDE_VERSIONS
+    LIST_OBJECT_LIMIT LIST_PAGE_SIZE LIST_PREFIX LIST_SHARDING_CHARSET
+    LIST_SHARDING_MODE LIST_SHARDING_RADIX";
+
+pub(super) fn install<'js>(
+    ctx: &Ctx<'js>,
+    host: &Object<'js>,
+    budget: Rc<Budget>,
+    home: &Path,
+    trusted: bool,
+    config: &Value,
+) -> rquickjs::Result<()> {
+    let environment = Object::new(ctx.clone())?;
+    if trusted {
+        for name in ENV.split_whitespace() {
+            if let Ok(value) = std::env::var(name) {
+                environment.set(name, value)?;
+            }
+        }
+    }
+    host.set("env", environment)?;
+    host.set(
+        "home",
+        if trusted {
+            home.to_string_lossy().into_owned()
+        } else {
+            ".".into()
+        },
+    )?;
+
+    // Do not inject the engine's configuration object into JavaScript. Node
+    // scenarios may only query non-sensitive scalar workload settings.
+    let defaults = config.clone();
+    host.set(
+        "lookup",
+        Function::new(ctx.clone(), move |name: String| {
+            if !trusted
+                && !matches!(
+                    name.as_str(),
+                    "storage-driver-type"
+                        | "storage-driver-limit-concurrency"
+                        | "load-op-type"
+                        | "load-op-limit-count"
+                        | "load-step-id"
+                        | "item-data-size"
+                        | "item-type"
+                )
+            {
+                return None;
+            }
+            let value = name.split('-').try_fold(&defaults, |v, key| v.get(key))?;
+            match value {
+                Value::String(s) => Some(s.clone()),
+                Value::Bool(_) | Value::Number(_) => Some(value.to_string()),
+                _ => None,
+            }
+        })?,
+    )?;
+    let start = Instant::now();
+    host.set(
+        "nanoTime",
+        Function::new(ctx.clone(), move || start.elapsed().as_nanos() as f64)?,
+    )?;
+    let control = budget.clone();
+    host.set(
+        "sleep",
+        Function::new(ctx.clone(), move |ctx: Ctx<'_>, ms: f64| {
+            control
+                .sleep(ms)
+                .map_err(|e| Exception::throw_type(&ctx, e))
+        })?,
+    )?;
+    let output = Rc::new(Cell::new(64 * 1024));
+    let remaining = output.clone();
+    host.set(
+        "print",
+        Function::new(ctx.clone(), move |ctx: Ctx<'_>, message: String| {
+            charge(&remaining, message.len() + 1).map_err(|e| Exception::throw_type(&ctx, e))?;
+            writeln!(io::stderr().lock(), "[scenario] {}", message.escape_debug())
+                .map_err(|_| Exception::throw_type(&ctx, "scenario output failed"))
+        })?,
+    )?;
+    let home = home.to_owned();
+    host.set(
+        "exec",
+        Function::new(ctx.clone(), move |ctx: Ctx<'_>, json: String| {
+            if !trusted {
+                return Err(Exception::throw_type(
+                    &ctx,
+                    "process and file helpers require a trusted local scenario",
+                ));
+            }
+            command(&budget, &home, &json, &output).map_err(|e| Exception::throw_type(&ctx, e))
+        })?,
+    )?;
+    Ok(())
+}
+
+fn charge(remaining: &Cell<usize>, n: usize) -> Result<(), &'static str> {
+    remaining.set(
+        remaining
+            .get()
+            .checked_sub(n)
+            .ok_or("scenario output limit exceeded")?,
+    );
+    Ok(())
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Command {
+    #[serde(default)]
+    argv: Vec<String>,
+    cwd: Option<PathBuf>,
+    mkdir: Option<PathBuf>,
+    stdout: Option<Redirect>,
+    stderr: Option<Redirect>,
+    #[serde(default)]
+    merge: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+enum Redirect {
+    Inherit,
+    To(PathBuf),
+    AppendTo(PathBuf),
+}
+
+fn redirect(home: &Path, target: Redirect, text: &str) -> Result<(), &'static str> {
+    match target {
+        Redirect::Inherit => io::stderr()
+            .lock()
+            .write_all(text.as_bytes())
+            .map_err(|_| "scenario output failed"),
+        Redirect::To(path) => files::write(home, &path, false, text),
+        Redirect::AppendTo(path) => files::write(home, &path, true, text),
+    }
+}
+
+fn command(
+    budget: &Budget,
+    home: &Path,
+    json: &str,
+    output: &Cell<usize>,
+) -> Result<String, &'static str> {
+    budget.check()?;
+    if json.len() > 16 * 1024 {
+        return Err("scenario command too long");
+    }
+    let cmd: Command =
+        serde_json::from_str(json).map_err(|_| "invalid scenario command or options")?;
+    if let Some(path) = cmd.mkdir {
+        if !cmd.argv.is_empty() {
+            return Err("cannot combine mkdir and a scenario command");
+        }
+        files::directory(home, &path, true)?;
+        return Ok(String::new());
+    }
+    // Accept only the simple shell spelling used by generated scenarios.
+    // Never pass interpolated paths to a shell.
+    let mut args: Vec<&str> = cmd.argv.iter().map(String::as_str).collect();
+    if let ["sh" | "/bin/sh", "-c", line] = args.as_slice() {
+        if line.contains([
+            ';', '|', '&', '$', '`', '<', '>', '\n', '\r', '*', '?', '\\', '"', '\'',
+        ]) {
+            return Err("unsupported shell syntax in scenario command");
+        }
+        args = line.split_whitespace().collect();
+    }
+    let mut stdout = String::new();
+    if let Some(cwd) = &cmd.cwd {
+        files::directory(home, cwd, false)?;
+    }
+    match args.as_slice() {
+        ["sleep", seconds] => budget.sleep(
+            seconds
+                .parse::<f64>()
+                .map_err(|_| "invalid sleep duration")?
+                * 1000.,
+        )?,
+        ["echo", words @ ..] => {
+            stdout = words.join(" ") + "\n";
+            charge(output, stdout.len())?;
+        }
+        ["rm", "-f", paths @ ..] if !paths.is_empty() => {
+            for path in paths {
+                budget.check()?;
+                let path = Path::new(path);
+                if path.extension().is_none_or(|ext| ext != "csv") {
+                    return Err("cleanup is restricted to scenario CSV files");
+                }
+                let path = cmd
+                    .cwd
+                    .as_deref()
+                    .unwrap_or_else(|| Path::new(""))
+                    .join(path);
+                files::remove(home, &path)?;
+            }
+        }
+        _ => return Err("unsupported scenario command (allowed: sleep, echo, rm -f)"),
+    }
+    if let Some(target) = cmd.stdout {
+        redirect(home, target, &stdout)?;
+        stdout.clear();
+    }
+    if let Some(target) = cmd.stderr
+        && !cmd.merge
+    {
+        redirect(home, target, "")?;
+    }
+    Ok(stdout)
+}
