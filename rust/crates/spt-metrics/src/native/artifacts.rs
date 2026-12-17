@@ -64,9 +64,11 @@ impl StepMetrics {
         let mut cells = vec![
             format!(
                 "\"{}\"",
-                format_spt_iso8601_utc(
-                    stats.map_or_else(SystemTime::now, |s| self.wall_time(s.sample.time))
-                )
+                format_spt_iso8601_utc(stats.map_or_else(SystemTime::now, |s| {
+                    // A steady snapshot stores the duration since the opening cut.
+                    let start = steady.and_then(|window| window.start).unwrap_or_default();
+                    self.wall_time(start + s.sample.time)
+                }))
             ),
             self.op_type.as_str().to_owned(),
             self.concurrency.to_string(),

@@ -222,7 +222,8 @@ fn read_row(text: &str) -> std::collections::HashMap<&str, &str> {
 #[test]
 fn artifact_columns_and_xml_match_one_frozen_step() {
     let dir = std::env::temp_dir().join(format!("spt-native-artifacts-{}", std::process::id()));
-    let m = step(json!({"item":{"data":{"size":"4KB"}}}));
+    let mut m = step(json!({"item":{"data":{"size":"4KB"}}}));
+    m.started -= Duration::from_secs(2);
     m.record(0, true, 4096, 12, 10);
     m.tick(1, 0);
     m.write_periodic(&dir).unwrap();
@@ -249,6 +250,12 @@ fn artifact_columns_and_xml_match_one_frozen_step() {
     assert_eq!(row["TtfbQ_0.999[us]"], "");
     assert!(steady.starts_with(total.lines().next().unwrap()));
     let row = read_row(&steady);
+    let window = m.snapshot().1.unwrap();
+    let end = window.start.unwrap() + window.stats.as_ref().unwrap().sample.time;
+    assert_eq!(
+        row["DateTimeISO8601"].trim_start_matches('"'),
+        spt_core::format_spt_iso8601_utc(m.wall_time(end))
+    );
     assert_eq!(row.len(), 48);
     assert_eq!(row["CountSucc"], "1");
     assert_eq!(row["CountFail"], "1");
