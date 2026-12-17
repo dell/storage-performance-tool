@@ -1,0 +1,101 @@
+---
+name: Native Rust
+
+'on':
+  push:
+    branches: ["main", "feat/rust-v6-*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    working-directory: rust
+    shell: bash
+
+env:
+  RUSTUP_TOOLCHAIN: stable
+
+jobs:
+  native:
+    name: spt (${{ matrix.target }})
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            target: x86_64-unknown-linux-gnu
+          - runner: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+          - runner: macos-15-intel
+            target: x86_64-apple-darwin
+          - runner: macos-15
+            target: aarch64-apple-darwin
+          - runner: windows-2025
+            target: x86_64-pc-windows-msvc
+    env:
+      TARGET: ${{ matrix.target }}
+      # Permit aws-lc-sys's bundled objects on Windows hosts without NASM.
+      AWS_LC_SYS_PREBUILT_NASM: "1"
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Install stable Rust
+        run: rustup toolchain install stable --profile minimal --no-self-update
+      - name: Build and exercise both native profiles
+        run: |
+          build_native() {
+            cargo build --locked --release --target "$TARGET" -p spt-bin --bin spt "$@"
+            "target/$TARGET/release/spt" version --json
+            cargo test --locked --target "$TARGET" -p spt-bin --test version "$@"
+          }
+          build_native
+          build_native --no-default-features
+
+  governance:
+    name: Dependency policy and offline builds
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Install stable Rust and cargo-deny
+        run: |
+          rustup toolchain install stable --profile minimal --no-self-update
+          cargo install cargo-deny --locked --version 0.22.3
+      - name: Check shipping licenses, bans and sources
+        run: scripts/check-licenses.sh
+      - name: Vendor and rebuild both profiles offline from the source archive
+        run: scripts/offline-build.sh
+
+  checks:
+    name: Rust checks and Linux bake-off
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: cli/go.mod
+          cache-dependency-path: cli/go.sum
+      - name: Install stable Rust with lint tools
+        run: rustup toolchain install stable --profile minimal --component rustfmt,clippy --no-self-update
+      - name: Check formatting and shell scripts
+        run: |
+          cargo fmt --all --check
+          shellcheck scripts/*.sh tests/archive.sh
+      - name: Test native crates
+        run: cargo test --locked --workspace --exclude spt-bakeoff
+      - name: Check archive and checkout provenance
+        run: tests/archive.sh
+      - name: Check Go collector compatibility on loopback
+        run: cargo test --locked -p spt-bakeoff --test version -- --include-ignored
+      - name: Lint and test the full Linux workspace
+        run: |
+          cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
+          cargo test --locked --workspace --all-features
