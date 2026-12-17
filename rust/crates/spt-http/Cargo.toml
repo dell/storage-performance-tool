@@ -1,0 +1,16 @@
+[package]
+name = "spt-http"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+httparse.workspace = true
+rustls.workspace = true
+rustls-native-certs = "0.8"
+tokio.workspace = true
+tokio-rustls.workspace = true
+
+[lints]
+workspace = true

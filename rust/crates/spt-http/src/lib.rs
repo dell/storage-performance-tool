@@ -1,0 +1,299 @@
+//! One sequential HTTP/1.1 connection per shard task. No executor, pool or retries.
+//! A failed or cancelled exchange always drops its socket before another request.
+
+mod response;
+mod tls;
+
+use rustls::pki_types::ServerName;
+use std::io::{self, IoSlice};
+use std::net::SocketAddr;
+use std::time::{Duration, Instant};
+pub use tls::Tls;
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
+use tokio::net::{TcpSocket, TcpStream, lookup_host};
+use tokio::time::timeout;
+
+#[derive(Clone)]
+pub struct Options {
+    pub connect: Duration,
+    pub idle: Duration,
+    pub nodelay: bool,
+    pub keepalive: bool,
+    pub reuse_address: bool,
+    pub zero_linger: bool,
+    pub receive_buffer: u32,
+    pub send_buffer: u32,
+    pub tls: Option<Tls>,
+}
+
+impl Default for Options {
+    fn default() -> Self {
+        Self {
+            connect: Duration::from_secs(30),
+            idle: Duration::from_secs(30),
+            nodelay: true,
+            keepalive: true,
+            reuse_address: true,
+            zero_linger: true,
+            receive_buffer: 0,
+            send_buffer: 0,
+            tls: None,
+        }
+    }
+}
+
+/// Logical host and port stay fixed across DNS answers and reconnects.
+#[derive(Clone)]
+pub struct Endpoint {
+    host: String,
+    port: u16,
+    name: ServerName<'static>,
+    options: Options,
+}
+
+impl Endpoint {
+    pub fn new(host: &str, port: u16, options: Options) -> Result<Self, String> {
+        let name = ServerName::try_from(host.to_owned()).map_err(|_| "invalid endpoint host")?;
+        if port == 0 || options.idle.is_zero() || options.connect.is_zero() {
+            return Err("expected a nonzero port and positive timeouts".into());
+        }
+        Ok(Self {
+            host: host.into(),
+            port,
+            name,
+            options,
+        })
+    }
+
+    async fn tcp(&self, addr: SocketAddr) -> io::Result<TcpStream> {
+        let socket = if addr.is_ipv4() {
+            TcpSocket::new_v4()?
+        } else {
+            TcpSocket::new_v6()?
+        };
+        let opts = &self.options;
+        socket.set_nodelay(opts.nodelay)?;
+        socket.set_keepalive(opts.keepalive)?;
+        socket.set_reuseaddr(opts.reuse_address)?;
+        if opts.zero_linger {
+            socket.set_zero_linger()?;
+        }
+        if opts.receive_buffer != 0 {
+            socket.set_recv_buffer_size(opts.receive_buffer)?;
+        }
+        if opts.send_buffer != 0 {
+            socket.set_send_buffer_size(opts.send_buffer)?;
+        }
+        socket.connect(addr).await
+    }
+
+    async fn open(&self) -> Result<Stream, &'static str> {
+        let tcp = timeout(self.options.connect, async {
+            let addresses = lookup_host((self.host.as_str(), self.port))
+                .await
+                .map_err(|_| "endpoint resolution failed")?;
+            for addr in addresses {
+                if let Ok(socket) = self.tcp(addr).await {
+                    return Ok(socket);
+                }
+            }
+            Err("TCP connection failed")
+        })
+        .await
+        .map_err(|_| "TCP connection timed out")??;
+        match &self.options.tls {
+            None => Ok(Stream::Plain(tcp)),
+            Some(tls) => {
+                let stream = timeout(Duration::from_secs(10), tls.connect(self.name.clone(), tcp))
+                    .await
+                    .map_err(|_| "TLS handshake timed out")??;
+                Ok(Stream::Tls(Box::new(stream)))
+            }
+        }
+    }
+
+    pub fn connection(&self) -> Connection {
+        Connection {
+            endpoint: self.clone(),
+            stream: None,
+            evidence: None,
+            buffer: vec![0; 64 * 1024],
+        }
+    }
+}
+
+enum Stream {
+    Plain(TcpStream),
+    Tls(Box<tokio_rustls::client::TlsStream<TcpStream>>),
+}
+
+pub struct Connection {
+    endpoint: Endpoint,
+    stream: Option<Stream>,
+    evidence: Option<String>,
+    buffer: Vec<u8>,
+}
+
+#[derive(Debug)]
+pub struct Response {
+    pub status: u16,
+    pub bytes: u64,
+    pub latency_us: u64,
+    pub ttfb_us: u64,
+    close: bool,
+}
+
+impl Connection {
+    /// Optional pre-connect outside the measurement window.
+    pub async fn connect(&mut self) -> Result<(), String> {
+        if self.stream.is_none() {
+            self.evidence = None;
+            let stream = self.endpoint.open().await?;
+            if let Stream::Tls(s) = &stream {
+                self.evidence = Some(tls::evidence(s.get_ref().1));
+            }
+            self.stream = Some(stream);
+        }
+        Ok(())
+    }
+
+    /// Negotiated parameters remain available after Connection: close.
+    pub fn tls_evidence(&self) -> Option<&str> {
+        self.evidence.as_deref()
+    }
+
+    /// Send one complete, caller-framed request (except CONNECT), then
+    /// consume the full response, including error bodies and chunk trailers.
+    pub async fn request(&mut self, head: &[u8], body: &[u8]) -> Result<Response, String> {
+        self.connect().await?;
+        let mut stream = self.stream.take().expect("connected");
+        let idle = self.endpoint.options.idle;
+        let result = match &mut stream {
+            Stream::Plain(s) => exchange(s, idle, head, body, &mut self.buffer).await,
+            Stream::Tls(s) => exchange(s.as_mut(), idle, head, body, &mut self.buffer).await,
+        }?;
+        if !result.close {
+            self.stream = Some(stream);
+        }
+        Ok(result)
+    }
+}
+
+async fn exchange<S: AsyncRead + AsyncWrite + Unpin>(
+    stream: &mut S,
+    idle: Duration,
+    head: &[u8],
+    body: &[u8],
+    buffer: &mut [u8],
+) -> Result<Response, &'static str> {
+    if head.is_empty() || head.len() > 64 * 1024 {
+        return Err("invalid HTTP request header size");
+    }
+    let is_head = head.starts_with(b"HEAD ");
+    let start = Instant::now();
+    // Cap each slice for Windows WSABUF and yield to Tokio on large transfers.
+    let mut head = head;
+    let mut body = body;
+    while !head.is_empty() || !body.is_empty() {
+        let chunk = &body[..body.len().min(1024 * 1024)];
+        let slices = [IoSlice::new(head), IoSlice::new(chunk)];
+        let written = timeout(
+            idle,
+            stream.write_vectored(&slices[usize::from(head.is_empty())..]),
+        )
+        .await
+        .map_err(|_| "HTTP write timed out")?
+        .map_err(|_| "HTTP write failed")?;
+        if written == 0 {
+            return Err("HTTP write made no progress");
+        }
+        body = &body[written.saturating_sub(head.len())..];
+        head = &head[written.min(head.len())..];
+    }
+    timeout(idle, stream.flush())
+        .await
+        .map_err(|_| "HTTP flush timed out")?
+        .map_err(|_| "HTTP flush failed")?;
+    response::read(stream, buffer, idle, start, is_head).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, duplex};
+    const IDLE: Duration = Duration::from_secs(1);
+
+    #[tokio::test]
+    async fn single_byte_short_writes_and_reads_preserve_boundaries() {
+        let (mut client, mut server) = duplex(1);
+        let peer = tokio::spawn(async move {
+            let mut data = [0; 8];
+            server.read_exact(&mut data).await.unwrap();
+            assert_eq!(&data, b"headbody");
+            server.write_all(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n4\r\nHTTP\r\n0\r\nX-Trailer: a\r\n\r\n").await.unwrap();
+        });
+        let result = exchange(&mut client, IDLE, b"head", b"body", &mut [0; 64])
+            .await
+            .unwrap();
+        assert_eq!(result.bytes, 4);
+        peer.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn write_failure_and_idle_write() {
+        let (mut client, server) = duplex(1);
+        assert_eq!(
+            exchange(
+                &mut client,
+                Duration::from_millis(10),
+                b"head",
+                b"body",
+                &mut [0; 64]
+            )
+            .await
+            .unwrap_err(),
+            "HTTP write timed out"
+        );
+        drop(server);
+        assert_eq!(
+            exchange(&mut client, IDLE, b"head", b"body", &mut [0; 64])
+                .await
+                .unwrap_err(),
+            "HTTP write failed"
+        );
+    }
+
+    #[tokio::test]
+    async fn refuse_ambiguous_truncated_or_oversized_framing() {
+        for fields in [
+            "Content-Length: 2\r\nContent-Length: 4\r\n\r\n1234",
+            "Content-Length: 0\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n",
+            "Content-Length: +2\r\n\r\n12",
+            "Content-Length: 1\r\n\r\n12",
+            "Transfer-Encoding: not-chunked\r\n\r\n",
+            "Transfer-Encoding: chunked\r\n\r\n1\r\n1xx0\r\n\r\n",
+            "Transfer-Encoding: chunked\r\n\r\n0\r\nX-T: unfinished",
+            "Transfer-Encoding: chunked\r\n\r\n\r\n\r\n",
+            "Transfer-Encoding: chunked\r\n\r\nfffffffffffffffff\r\n",
+            "Transfer-Encoding: chunked\r\n\r\n0\r\nConnection: close\r\n\r\n",
+            "Content-Length: 18446744073709551616\r\n\r\n",
+            "Content-Length: 12\r\n",
+            "\r\n",
+            &format!(
+                "X-Header: {}\r\nContent-Length: 0\r\n\r\n",
+                "a".repeat(1024)
+            ),
+        ] {
+            let raw = format!("HTTP/1.1 200 OK\r\n{fields}");
+            let result = response::read(
+                &mut raw.as_bytes(),
+                &mut [0; 128],
+                IDLE,
+                Instant::now(),
+                false,
+            )
+            .await;
+            assert!(result.is_err(), "accepted {fields}");
+        }
+    }
+}
