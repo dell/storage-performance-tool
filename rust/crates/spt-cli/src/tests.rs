@@ -1,0 +1,365 @@
+use super::*;
+use serde_json::json;
+
+fn args(line: &str) -> Vec<String> {
+    line.split_whitespace().map(str::to_owned).collect()
+}
+
+fn s3_env() -> Environment {
+    Environment(
+        [
+            ("S3_ENDPOINT", "https://store.example"),
+            ("S3_ACCESS_KEY", "sample-id"),
+            ("S3_SECRET_KEY", "sample-value"),
+            ("S3_BUCKET", "sample-bucket"),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.into(), v.into()))
+        .collect(),
+    )
+}
+
+fn resolve(line: &str, env: Environment) -> Result<Run, String> {
+    flags(&args(line))?.resolve(env)
+}
+
+fn run(line: &str) -> Run {
+    resolve(line, s3_env()).unwrap()
+}
+
+#[test]
+fn mock_defaults_and_short_flags() {
+    let plan = resolve("run mock", Environment::default()).unwrap();
+    let step = &plan.steps[0];
+    assert_eq!(step.class, "Load");
+    assert_eq!(
+        step.overlay["storage"]["driver"],
+        json!({"type":"dummy-mock","limit":{"concurrency":1}})
+    );
+    assert_eq!(step.overlay["item"]["data"]["size"], "1MB");
+    assert_eq!(step.overlay["load"]["op"]["limit"]["count"], 100);
+    let plan = run(
+        "run dummy-mock -t4 -o 1KiB -d 500ms --headless --minimal --label a/b --auto-terminate-seconds 8",
+    );
+    assert!(plan.headless && plan.minimal);
+    assert_eq!(plan.auto_terminate_seconds, 8);
+    let overlay = &plan.steps[0].overlay;
+    assert_eq!(overlay["load"]["step"]["limit"]["time"], "500ms");
+    assert!(overlay["load"]["op"]["limit"].is_null());
+    assert!(
+        overlay["load"]["step"]["id"]
+            .as_str()
+            .unwrap()
+            .starts_with("a_b-001-")
+    );
+    assert_eq!(overlay["storage"]["driver"]["limit"]["concurrency"], 4);
+    assert!(!plan.engine_args.iter().any(|arg| arg.contains("sample-")));
+    assert!(help().contains("--endpoints"));
+}
+
+#[test]
+fn seeded_read_reuses_exact_inventory_and_counts_past_seed() {
+    let plan = run(
+        "run read --seed-objects 2 -n 5 --cleanup --results-dir out --read-phase-pause-seconds 1 --shuffle --shuffle-batch-size 12",
+    );
+    assert_eq!(plan.phase_pause_seconds, 1);
+    assert_eq!(
+        plan.steps
+            .iter()
+            .map(|step| step.class.as_str())
+            .collect::<Vec<_>>(),
+        ["PreconditionLoad", "ReadLoad", "DeleteLoad"]
+    );
+    let seed = &plan.steps[0].overlay;
+    let read = &plan.steps[1].overlay;
+    let delete = &plan.steps[2].overlay;
+    let file = Path::new("out/log")
+        .join(seed["load"]["step"]["id"].as_str().unwrap())
+        .join("items.csv");
+    assert_eq!(seed["item"]["output"]["file"], json!(file));
+    assert_eq!(seed["load"]["op"]["limit"]["count"], 2);
+    assert_eq!(read["load"]["op"]["limit"]["count"], 5);
+    assert_eq!(read["load"]["op"]["recycle"], json!({"mode":true}));
+    assert_eq!(read["load"]["batch"]["size"], 12);
+    assert!(delete["load"]["op"]["limit"].is_null());
+    assert!(delete["load"]["op"]["recycle"].is_null());
+    for phase in [read, delete] {
+        assert_eq!(phase["item"]["input"]["file"], json!(file));
+        assert_eq!(phase["storage"]["targetBucket"]["provision"], false);
+        assert!(phase["item"]["output"]["file"].is_null());
+    }
+}
+
+#[test]
+fn reads_default_to_one_minute_and_external_items_skip_seed() {
+    let default = run("run read");
+    assert_eq!(default.steps.len(), 3);
+    assert_eq!(
+        default.steps[0].overlay["load"]["op"]["limit"]["count"],
+        2500
+    );
+    assert_eq!(
+        default.steps[1].overlay["load"]["step"]["limit"]["time"],
+        "60s"
+    );
+    let plan = run("run get -d 2m --items-file input.csv --save-items");
+    assert_eq!(plan.steps.len(), 1);
+    assert_eq!(plan.warnings.len(), 1);
+    let read = &plan.steps[0].overlay;
+    assert_eq!(read["load"]["step"]["limit"]["time"], "2m");
+    assert_eq!(read["load"]["op"]["recycle"]["mode"], true);
+    assert!(read["load"]["op"]["limit"].is_null());
+    assert_eq!(read["item"]["input"]["file"], "input.csv");
+    let cleanup = run("run read -n 2 --items-file input.csv --cleanup");
+    assert_eq!(
+        cleanup.steps[1].overlay["item"]["input"]["file"],
+        "input.csv"
+    );
+}
+
+#[test]
+fn write_prefix_and_inventory_scope() {
+    let default = run("run write");
+    assert_eq!(
+        default.steps[0].overlay["load"]["op"]["limit"]["count"],
+        1000
+    );
+    assert!(default.steps[0].overlay["item"]["output"]["file"].is_null());
+    let plan = run(
+        "run put --cleanup --prefix /my-dir/ -n 5 --prefix-shards 0 -o 8KiB --provision-target-bucket=false",
+    );
+    let write = &plan.steps[0].overlay;
+    let delete = &plan.steps[1].overlay;
+    assert_eq!(plan.phase_pause_seconds, 10);
+    assert_eq!(json!(plan.temporary_items), write["item"]["output"]["file"]);
+    assert_eq!(write["item"]["data"]["size"], "8KiB");
+    assert_eq!(write["item"]["naming"]["prefix"], "my-dir/");
+    assert_eq!(write["item"]["output"]["path"], "/sample-bucket");
+    assert_eq!(
+        write["item"]["output"]["file"],
+        delete["item"]["input"]["file"]
+    );
+    assert!(delete["item"]["naming"].is_null());
+    assert!(
+        plan.engine_args
+            .contains(&"--storage-targetBucket-provision=false".into())
+    );
+    assert!(
+        !plan
+            .engine_args
+            .iter()
+            .any(|arg| arg.starts_with("--item-naming-shards"))
+    );
+    let save = run("run write --save-items -d 3s");
+    assert!(save.steps[0].overlay["item"]["output"]["file"].is_string());
+    assert_eq!(save.steps.len(), 1);
+    assert!(
+        run("run write --cleanup --save-items")
+            .temporary_items
+            .is_none()
+    );
+    assert!(
+        run("run read --items-file input.csv --cleanup")
+            .temporary_items
+            .is_none()
+    );
+}
+
+#[test]
+fn env_and_flag_precedence() {
+    let mut env = s3_env();
+    env.0.insert(
+        "S3_ENDPOINTS".into(),
+        "https://a.example,https://b.example".into(),
+    );
+    env.0.insert("S3_BUCKETS".into(), "list".into());
+    env.0.insert("THREADS".into(), "3".into());
+    env.0.insert(
+        "SPT_ENGINE_OVERRIDES".into(),
+        "load.op.limit.rate=20; storage.driver.threads=4".into(),
+    );
+    let plan = resolve("run write", env).unwrap();
+    assert_eq!(plan.warnings.len(), 1);
+    assert_eq!(plan.steps[0].overlay["item"]["output"]["path"], "/list");
+    for value in [
+        "--storage-net-node-addrs=a.example,b.example",
+        "--storage-net-node-port=443",
+        "--storage-net-ssl-enabled=true",
+        "--item-naming-shards=3",
+        "--load-op-limit-rate=20",
+        "--storage-driver-threads=4",
+    ] {
+        assert!(plan.engine_args.iter().any(|a| a == value));
+    }
+    let mut env = s3_env();
+    env.0.insert("S3_BUCKETS".into(), "one,two".into());
+    env.0.insert("THREADS".into(), "invalid".into());
+    env.0
+        .insert("SPT_ENGINE_OVERRIDES".into(), "invalid".into());
+    let plan = resolve("run write -b chosen --endpoint http://a.example -e http://a.example:80,http://a.example:81 -a key -s data=42 -t 8 --s3-driver netty --engine-override storage.region=us-east-1",env).unwrap();
+    assert_eq!(plan.steps[0].overlay["item"]["output"]["path"], "/chosen");
+    assert!(
+        plan.engine_args
+            .contains(&"--storage-net-node-addrs=a.example:80,a.example:81".into())
+    );
+    assert!(
+        plan.engine_args
+            .contains(&"--storage-net-node-port=0".into())
+    );
+    assert!(
+        plan.engine_args
+            .contains(&"--storage-auth-secret=data=42".into())
+    );
+    assert!(!plan.steps[0].overlay.to_string().contains("data=42"));
+}
+
+#[test]
+fn reject_remote_even_when_only_one_host() {
+    for args in [
+        "run mock --test-hosts outside.example",
+        "run mock --hosts 127.0.0.1,localhost",
+        "run mock --min-hosts 2",
+        "run mock --attach-existing",
+        "run mock --engine-override load.step.node.addrs=outside.example",
+    ] {
+        assert!(resolve(args, Environment::default()).is_err());
+    }
+    for key in ["HOSTS", "WORKER_HOSTS"] {
+        let remote = || Environment([(key.into(), "outside.example".into())].into());
+        assert!(resolve("run mock", remote()).is_err());
+        assert!(resolve("run mock --test-hosts localhost", remote()).is_ok());
+    }
+}
+
+#[test]
+fn scripts_only_get_explicit_setters() {
+    let mut env = s3_env();
+    env.0.insert(
+        "SPT_ENGINE_OVERRIDES".into(),
+        "storage.auth.secret=sample-value".into(),
+    );
+    let run = resolve(
+        "run --scenario example.js --engine-override load.op.limit.count=2",
+        env,
+    )
+    .unwrap();
+    assert!(run.steps.is_empty());
+    assert_eq!(run.script, Some("example.js".into()));
+    assert_eq!(run.engine_args, ["--load-op-limit-count=2"]);
+}
+
+#[test]
+fn invalid_arguments_never_echo_values() {
+    for line in [
+        "run mock -n 1 -d 2s",
+        "run mock -t 0",
+        "run mock -d 0s",
+        "run mock -d 9w",
+        "run mock -o 9EiB",
+        "run mock --cleanup",
+        "run read --prefix private",
+        "run read --shuffle-batch-size 3",
+        "run write --s3-driver aws",
+        "run write --auth-version 3",
+        "run write --buckets a,b",
+        "run write -e http://a,https://b",
+        "run write -e http://private@host",
+        "run write -e http://host:65536",
+        "run write --engine-override private",
+        "run write --secret-key private --bad=private",
+        "run write --threads private",
+        "run mock --spt-image private",
+        "run mock --scenario private.js",
+        "run --scenario private.py",
+        "run --scenario private.groovy",
+    ] {
+        let error = resolve(line, s3_env()).err().expect(line);
+        assert!(!error.contains("private"));
+    }
+    assert!(resolve("run write", Environment::default()).is_err());
+}
+
+#[test]
+fn data_settings_and_ignored_options() {
+    let mut env = s3_env();
+    env.0
+        .insert("SPT_OBJECT_DATA_COMPRESSIBILITY".into(), "20.5".into());
+    env.0
+        .insert("SPT_OBJECT_DATA_DEDUPABLE".into(), "true".into());
+    env.0.insert("SPT_PART_SIZE".into(), "8MiB".into());
+    let plan = resolve("run read --items-file data.csv -n 5 --object-data-dedupable=false --verbose --auto-results=false",env).unwrap();
+    assert!(
+        plan.engine_args
+            .contains(&"--item-data-input-compressibility=20.5".into())
+    );
+    assert!(
+        plan.engine_args
+            .contains(&"--item-data-dedupable=false".into())
+    );
+    assert_eq!(plan.warnings.len(), 2);
+    assert!(resolve("run write --object-data-compressibility NaN", s3_env()).is_err());
+    assert!(resolve("run write --part-size 8MiB", s3_env()).is_err());
+}
+
+#[cfg(unix)]
+#[test]
+fn process_and_dotenv_precedence() {
+    // A separate process avoids changing the environment or cwd of concurrent tests.
+    use std::{env, fs, process::Command};
+    if env::var_os("SPT_CLI_TEST_CHILD").is_some() {
+        let plan = parse(&args("run write --region chosen")).unwrap();
+        assert_eq!(plan.steps[0].overlay["item"]["output"]["path"], "/local");
+        assert_eq!(
+            plan.steps[0].overlay["storage"]["driver"]["limit"]["concurrency"],
+            3
+        );
+        assert!(plan.engine_args.contains(&"--storage-region=chosen".into()));
+        assert!(
+            plan.engine_args
+                .contains(&"--storage-net-node-addrs=example.org".into())
+        );
+        assert!(env::var_os("S3_SECRET_KEY").is_none());
+        fs::write(".env", "HOSTS=outside.example\n").unwrap();
+        assert!(parse(&args("run mock")).is_err());
+        assert!(parse(&args("run mock --test-hosts 127.0.0.1")).is_ok());
+        fs::write(".env", "S3_SECRET_KEY='private\n").unwrap();
+        let err = parse(&args("run write")).err().unwrap();
+        assert!(!err.contains("private"));
+        return;
+    }
+    let home = env::temp_dir().join(format!("spt-cli-env-{}", std::process::id()));
+    let cwd = home.join("cwd");
+    fs::create_dir(&home).unwrap();
+    fs::create_dir(&cwd).unwrap();
+    fs::write(home.join(".env"),"NAME=example.org\nS3_ENDPOINT=https://${NAME}\nS3_ACCESS_KEY=sample-id\nS3_SECRET_KEY='example value'\nS3_BUCKET=home\nTHREADS=1\n").unwrap();
+    fs::write(cwd.join(".env"), "S3_BUCKET=local\nTHREADS=2\n").unwrap();
+    let status = Command::new(env::current_exe().unwrap())
+        .env_clear()
+        .env("SPT_CLI_TEST_CHILD", "1")
+        .env("HOME", &home)
+        .env("THREADS", "3")
+        .env("S3_REGION", "env")
+        .current_dir(&cwd)
+        .args(["--exact", "tests::process_and_dotenv_precedence"])
+        .status()
+        .unwrap();
+    fs::remove_dir_all(home).unwrap();
+    assert!(status.success());
+}
+
+#[test]
+fn time_units_and_config_expressions_survive_planning() {
+    for duration in ["9", "2D", "3.minutes", "1h", "250ms"] {
+        let plan = run(&format!("run mock -d {duration}"));
+        assert_eq!(
+            plan.steps[0].overlay["load"]["step"]["limit"]["time"],
+            duration
+        );
+    }
+    let plan = run("run write -o %{size} --engine-override item.data.input.seed=%{seed}");
+    assert_eq!(plan.steps[0].overlay["item"]["data"]["size"], "%{size}");
+    assert!(
+        plan.engine_args
+            .contains(&"--item-data-input-seed=%{seed}".into())
+    );
+}

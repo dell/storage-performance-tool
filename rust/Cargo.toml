@@ -2,6 +2,8 @@
 resolver = "3"
 members = [
     "crates/spt-bin",
+    "crates/spt-cli",
+    "crates/spt-tui",
     "crates/spt-build-info",
     "crates/spt-core",
     "crates/spt-data",
@@ -20,6 +22,7 @@ axum = "0.8"
 aws-lc-rs = "1"
 bytes = "1"
 clap = { version = "4", features = ["derive", "env"] }
+dotenvy = "0.15"
 foreign-types-shared = "0.1"
 hdrhistogram = "7"
 hex = "0.4"
@@ -32,6 +35,7 @@ libc = "0.2"
 monoio = "0.2"
 openssl = { version = "0.10", features = ["vendored"] }
 openssl-sys = { version = "0.9", features = ["vendored"] }
+ratatui = { version = "0.30", default-features = false, features = ["crossterm_0_29"] }
 rustls = { version = "0.23", default-features = false, features = ["aws-lc-rs", "std", "tls12"] }
 rustls-pki-types = "1"
 rustls-rustcrypto = "0.0.2-alpha"
