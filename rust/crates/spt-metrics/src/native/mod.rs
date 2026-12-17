@@ -1,0 +1,307 @@
+//! Single-node step metrics. Create at admission, share via `Arc`, and call
+//! [StepMetrics::tick] on the 10 ms manager sweep. Call [StepMetrics::close_window]
+//! **before** stopping admission or draining and [StepMetrics::finish] after
+//! workers join. Only accepted and failed logical operations enter these meters.
+//! Compare [StepMetrics::totals] with terminal custody totals at that point.
+mod artifacts;
+mod config;
+mod json;
+pub use json::idle_json;
+mod meter;
+mod steady;
+#[cfg(test)]
+mod tests;
+
+use config::Settings;
+use meter::{Counts, Shard, Timings};
+use serde_json::Value;
+use spt_core::OpType;
+use std::io;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime};
+use steady::{Cut, Sample, Steady, Window};
+
+pub struct StepMetrics {
+    settings: Settings,
+    step_id: String,
+    op_type: OpType,
+    concurrency: usize,
+    node_id: String,
+    started: Instant,
+    start_wall: SystemTime,
+    shards: Vec<Shard>,
+    state: Mutex<State>,
+    last_output: Mutex<Option<Duration>>,
+}
+
+#[derive(Default)]
+struct State {
+    window: Window,
+    gauge: Gauge,
+    rates: RateMeter,
+    terminal: Option<Arc<Snapshot>>,
+}
+
+#[derive(Default, Clone, Copy)]
+struct Gauge {
+    current: u64,
+    sum: u64,
+    count: u64,
+    last: Option<Duration>,
+}
+
+impl Gauge {
+    fn update(&mut self, now: Duration, current: u64, force: bool) {
+        self.current = current;
+        if force
+            || self
+                .last
+                .is_none_or(|last| now - last >= Duration::from_millis(100))
+        {
+            self.last = Some(now);
+            self.sum += current;
+            self.count += 1;
+        }
+    }
+
+    fn mean(self) -> f64 {
+        self.sum as f64 / self.count.max(1) as f64
+    }
+}
+
+#[derive(Default, Clone, Copy)]
+struct Rates {
+    success: f64,
+    failed: f64,
+    bytes: f64,
+}
+
+impl Rates {
+    fn over(counts: Counts, seconds: f64) -> Self {
+        if seconds == 0. {
+            return Self::default();
+        }
+        Self {
+            success: counts.success as f64 / seconds,
+            failed: counts.failed as f64 / seconds,
+            bytes: counts.bytes as f64 / seconds,
+        }
+    }
+}
+
+// Java RateMeterImpl uses one-second EWMA ticks. Sample cumulative counters
+// on the manager sweep to avoid reading a clock on every operation.
+#[derive(Default)]
+struct RateMeter {
+    second: u64,
+    previous: Counts,
+    last: Rates,
+}
+
+impl RateMeter {
+    fn update(&mut self, sample: Sample) {
+        let second = sample.time.as_secs();
+        if second <= self.second {
+            return;
+        }
+        let delta = sample.counts.since(self.previous);
+        let decay = if self.second == 0 { 0. } else { (-1_f64).exp() };
+        let missed = (-((second - self.second - 1) as f64)).exp();
+        let smooth = |old, n: u64| (decay * old + (1. - decay) * n as f64) * missed;
+        self.last = Rates {
+            success: smooth(self.last.success, delta.success),
+            failed: smooth(self.last.failed, delta.failed),
+            bytes: smooth(self.last.bytes, delta.bytes),
+        };
+        self.previous = sample.counts;
+        self.second = second;
+    }
+}
+
+struct Snapshot {
+    sample: Sample,
+    flight: u64,
+    mean_flight: f64,
+    last: Rates,
+    mean: Rates,
+    timings: Timings,
+}
+
+impl StepMetrics {
+    /// Read only the relevant settings from the merged configuration. No raw
+    /// configuration or storage credentials are retained.
+    pub fn new(
+        config: &Value,
+        step_id: &str,
+        op_type: OpType,
+        concurrency: usize,
+        shard_count: usize,
+    ) -> io::Result<Self> {
+        let settings = Settings::read(config)?;
+        let shards = (0..shard_count.max(1)).map(|_| Shard::default()).collect();
+        Ok(Self {
+            settings,
+            step_id: step_id.to_owned(),
+            op_type,
+            concurrency,
+            node_id: "localhost".into(),
+            started: Instant::now(),
+            start_wall: SystemTime::now(),
+            shards,
+            state: Mutex::default(),
+            last_output: Mutex::default(),
+        })
+    }
+
+    pub fn with_node_id(mut self, node_id: &str) -> Self {
+        self.node_id = node_id.to_owned();
+        self
+    }
+
+    /// Record exactly one logical result. Do not record retries, unattempted
+    /// or unresolved operations here. Zero means a timing was not observed.
+    #[inline]
+    pub fn record(
+        &self,
+        shard: usize,
+        success: bool,
+        bytes: u64,
+        duration_us: u64,
+        latency_us: u64,
+    ) {
+        self.record_with_ttfb(shard, success, bytes, duration_us, latency_us, 0);
+    }
+
+    #[inline]
+    pub fn record_with_ttfb(
+        &self,
+        shard: usize,
+        success: bool,
+        bytes: u64,
+        duration_us: u64,
+        latency_us: u64,
+        ttfb_us: u64,
+    ) {
+        self.shards[shard].record(success, bytes, duration_us, latency_us, ttfb_us);
+    }
+
+    /// A corrupt response is a failed operation and also increments CountCorrupt.
+    /// Call this once in place of recording an ordinary failure.
+    pub fn record_corrupt(&self, shard: usize) {
+        self.shards[shard].record_corrupt();
+    }
+
+    /// Successful operations, failed operations, and successful bytes.
+    pub fn totals(&self) -> (u64, u64, u64) {
+        let c = Counts::read(&self.shards);
+        (c.success, c.failed, c.bytes)
+    }
+
+    /// Arm at count limit or input exhaustion. Keep sweeping during drain.
+    pub fn mark_scheduling_ended(&self) {
+        self.state.lock().unwrap().window.arm();
+    }
+
+    /// Pass a fresh permits-in-use gauge and the number of logical operations
+    /// awaiting dispatch. A queue zero must be confirmed by lifecycle state.
+    pub fn tick(&self, in_flight: u64, queued: u64) {
+        let mut state = self.state.lock().unwrap();
+        self.observe(&mut state, self.started.elapsed(), in_flight, queued);
+    }
+
+    fn observe(&self, state: &mut State, now: Duration, flight: u64, queued: u64) {
+        if state.terminal.is_some() {
+            return;
+        }
+        let sample = Sample {
+            time: now,
+            counts: Counts::read(&self.shards),
+        };
+        state.gauge.update(now, flight, false);
+        state.rates.update(sample);
+        state
+            .window
+            .observe(&self.settings, sample, state.gauge, queued, || {
+                self.cut(now, state.gauge, state.rates.last)
+            });
+    }
+
+    /// First closer wins, even if warm-up was never reached. This does not
+    /// freeze the whole step, which includes later drain completions.
+    pub fn close_window(&self, cause: &str, in_flight: u64) {
+        let mut state = self.state.lock().unwrap();
+        self.close(&mut state, self.started.elapsed(), cause, in_flight);
+    }
+
+    fn close(&self, state: &mut State, now: Duration, cause: &str, flight: u64) {
+        if state.window.result.is_some() {
+            return;
+        }
+        state.gauge.current = flight;
+        state.rates.update(Sample {
+            time: now,
+            counts: Counts::read(&self.shards),
+        });
+        state.window.close(&self.settings, cause, || {
+            self.cut(now, state.gauge, state.rates.last)
+        });
+    }
+
+    fn cut(&self, time: Duration, gauge: Gauge, last: Rates) -> Cut {
+        let before = Instant::now();
+        let snapshot = self.read(time, gauge, last);
+        Cut {
+            snapshot,
+            gauge,
+            acquisition: before.elapsed(),
+        }
+    }
+
+    fn read(&self, time: Duration, gauge: Gauge, last: Rates) -> Snapshot {
+        let counts = Counts::read(&self.shards);
+        Snapshot {
+            sample: Sample { time, counts },
+            flight: gauge.current,
+            mean_flight: gauge.mean(),
+            last,
+            mean: Rates::over(counts, time.as_millis() as f64 / 1000.),
+            timings: Timings::read(&self.shards),
+        }
+    }
+
+    /// Freeze the whole step once, after all workers have settled.
+    pub fn finish(&self) {
+        let mut state = self.state.lock().unwrap();
+        if state.terminal.is_some() {
+            return;
+        }
+        let now = self.started.elapsed();
+        self.close(&mut state, now, "step finish", 0);
+        state.gauge.update(now, 0, true);
+        state.rates.update(Sample {
+            time: now,
+            counts: Counts::read(&self.shards),
+        });
+        state.terminal = Some(Arc::new(self.read(now, state.gauge, state.rates.last)));
+    }
+
+    fn wall_time(&self, elapsed: Duration) -> SystemTime {
+        self.start_wall + Duration::from_millis(elapsed.as_millis() as u64)
+    }
+
+    // The manager lock never covers live histogram reads, formatting or I/O.
+    fn snapshot(&self) -> (Arc<Snapshot>, Option<Arc<Steady>>, bool) {
+        let state = self.state.lock().unwrap();
+        let result = state.window.result.clone();
+        if let Some(snapshot) = &state.terminal {
+            return (snapshot.clone(), result, true);
+        }
+        let (gauge, last) = (state.gauge, state.rates.last);
+        drop(state);
+        (
+            Arc::new(self.read(self.started.elapsed(), gauge, last)),
+            result,
+            false,
+        )
+    }
+}

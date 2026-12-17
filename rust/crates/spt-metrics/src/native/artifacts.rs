@@ -1,0 +1,274 @@
+//! Java MetricsCsvLogMessage, MetricsTotalCsvLogMessage,
+//! MetricsSteadyTotalCsvLogMessage and ExtResultsXmlLogMessage wire formats.
+use super::{Snapshot, Steady, StepMetrics, meter::Timing};
+use crate::METRICS_CSV_HEADER;
+use spt_core::format_spt_iso8601_utc;
+use std::fs::{self, OpenOptions};
+use std::io::{self, Write};
+use std::path::Path;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+const MIB: f64 = 1_048_576.;
+const STEADY_COLUMNS: &str = "SteadyStart[s],SteadyTurnovers,SteadyTrend[%],SteadyCV,SteadyStatus";
+
+fn total_header(quantiles: &[f64]) -> String {
+    let mut header = METRICS_CSV_HEADER
+        .split_once(",DurationAvg")
+        .unwrap()
+        .0
+        .replace("CountFail,Size", "CountFail,CountCorrupt,Size");
+    for name in ["Duration", "Latency", "Ttfb"] {
+        header.push_str(&format!(",{name}Avg[us],{name}Min[us]"));
+        for q in quantiles {
+            // Double.toString switches to scientific notation below 0.001.
+            let label = if *q < 0.001 {
+                let scientific = format!("{q:E}");
+                let (mantissa, exponent) = scientific.split_once('E').unwrap();
+                let decimal = if mantissa.contains('.') { "" } else { ".0" };
+                format!("{mantissa}{decimal}E{exponent}")
+            } else {
+                q.to_string()
+            };
+            header.push_str(&format!(",{name}Q_{label}[us]"));
+        }
+        header.push_str(&format!(",{name}Max[us]"));
+    }
+    header
+}
+
+fn timing_cells(
+    cells: &mut Vec<String>,
+    t: &Timing,
+    quantiles: &[f64],
+    blank_missing: bool,
+    periodic: bool,
+) {
+    if blank_missing && t.hist.is_empty() {
+        cells.resize(cells.len() + 3 + quantiles.len(), String::new());
+        return;
+    }
+    cells.push(t.mean.to_string());
+    cells.push(t.min.to_string());
+    for &q in quantiles {
+        cells.push(if periodic || !t.hist.is_empty() {
+            t.percentile(q).to_string()
+        } else {
+            String::new()
+        });
+    }
+    cells.push(t.max.to_string());
+}
+
+impl StepMetrics {
+    fn csv_row(&self, stats: Option<&Snapshot>, steady: Option<&Steady>, periodic: bool) -> String {
+        let mut cells = vec![
+            format!("\"{}\"", format_spt_iso8601_utc(SystemTime::now())),
+            self.op_type.as_str().to_owned(),
+            self.concurrency.to_string(),
+            "1".into(),
+        ];
+        let quantiles: &[f64] = if periodic {
+            &[0.25, 0.5, 0.75]
+        } else {
+            &self.settings.quantiles
+        };
+        if let Some(stats) = stats {
+            let c = stats.sample.counts;
+            let t = &stats.timings;
+            cells.extend([
+                stats.flight.to_string(),
+                stats.mean_flight.to_string(),
+                c.success.to_string(),
+                c.failed.to_string(),
+            ]);
+            if !periodic {
+                cells.push(c.corrupt.to_string());
+            }
+            cells.extend([
+                c.bytes.to_string(),
+                (stats.sample.time.as_millis() as f64 / 1000.).to_string(),
+                if steady.is_some() && t.duration.hist.is_empty() {
+                    String::new()
+                } else {
+                    (t.duration.sum as f64 / 1_000_000.).to_string()
+                },
+                stats.mean.success.to_string(),
+                stats.last.success.to_string(),
+                (stats.mean.bytes / MIB).to_string(),
+                (stats.last.bytes / MIB).to_string(),
+            ]);
+            timing_cells(
+                &mut cells,
+                &t.duration,
+                quantiles,
+                steady.is_some(),
+                periodic,
+            );
+            timing_cells(
+                &mut cells,
+                &t.latency,
+                quantiles,
+                steady.is_some(),
+                periodic,
+            );
+            if !periodic {
+                timing_cells(&mut cells, &t.ttfb, quantiles, true, false);
+            }
+        } else {
+            // The four identity cells and status are the only populated cells.
+            cells.resize(16 + 3 * (3 + quantiles.len()), String::new());
+        }
+        if let Some(s) = steady {
+            cells.extend(
+                [
+                    s.start.map(|v| v.as_millis() as f64 / 1000.),
+                    s.turnovers,
+                    s.trend,
+                    s.cv,
+                ]
+                .map(|v| v.map(|x| x.to_string()).unwrap_or_default()),
+            );
+            cells.push(s.status.as_str().to_owned());
+        }
+        cells.join(",")
+    }
+
+    /// Call after each manager tick. Writes the first sample immediately, then
+    /// only when the configured period has elapsed. No history is buffered.
+    pub fn write_periodic(&self, step_dir: &Path) -> io::Result<()> {
+        let Some(period) = self.settings.period else {
+            return Ok(());
+        };
+        let mut last = self.last_output.lock().unwrap();
+        let now = self.started.elapsed();
+        if last.is_some_and(|previous| now - previous < period) {
+            return Ok(());
+        }
+        let (stats, _, terminal) = self.snapshot();
+        if terminal && last.is_some() {
+            return Ok(());
+        }
+        fs::create_dir_all(step_dir)?;
+        let mut file = OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(last.is_none())
+            .append(last.is_some())
+            .open(step_dir.join("metrics.csv"))?;
+        if last.is_none() {
+            writeln!(file, "{METRICS_CSV_HEADER}")?;
+        }
+        writeln!(file, "{}", self.csv_row(Some(&stats), None, true))?;
+        *last = Some(now);
+        Ok(())
+    }
+
+    /// Freeze after worker join and emit enabled files in the step directory.
+    /// A very short step may finish before its first periodic observation.
+    pub fn write_artifacts(&self, step_dir: &Path) -> io::Result<()> {
+        self.finish();
+        self.write_periodic(step_dir)?;
+        if !self.settings.summary {
+            return Ok(());
+        }
+        fs::create_dir_all(step_dir)?;
+        let (stats, steady, _) = self.snapshot();
+        let steady = steady.expect("finish closes the steady window");
+        let header = total_header(&self.settings.quantiles);
+        let total = self.csv_row(Some(&stats), None, false);
+        let window = self.csv_row(steady.stats.as_ref(), Some(&steady), false);
+        fs::write(
+            step_dir.join("metrics.total.csv"),
+            format!("{header}\n{total}\n"),
+        )?;
+        fs::write(
+            step_dir.join("metrics.steady.total.csv"),
+            format!("{header},{STEADY_COLUMNS}\n{window}\n"),
+        )?;
+        fs::write(step_dir.join("result.xml"), self.result_xml(&stats))
+    }
+
+    fn result_xml(&self, stats: &Snapshot) -> String {
+        let start = self
+            .start_wall
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis();
+        let elapsed = stats.sample.time.as_millis();
+        let date = |time| format_spt_iso8601_utc(time)[..19].replace('T', " ");
+        let lat = &stats.timings.latency;
+        let dur = &stats.timings.duration;
+        format!(
+            concat!(
+                "<result>\n<result id=\"{}\" StartDate=\"{}\" StartTimestamp=\"{}\" ",
+                "EndDate=\"{}\" EndTimestamp=\"{}\" operation=\"{}\" threads=\"{}\" ",
+                "RequestThreads=\"{}\" clients=\"1\" error=\"{}\" runtime=\"{}\" filesize=\"{}\" ",
+                "tps=\"{}\" tps_unit=\"Fileps\" bw=\"{}\" bw_unit=\"MiBps\" ",
+                "latency=\"{}\" latency_unit=\"us\" latency_min=\"{}\" latency_max=\"{}\" ",
+                "duration=\"{}\" duration_unit=\"us\" duration_min=\"{}\" duration_max=\"{}\" />\n</result>\n"
+            ),
+            escape(&self.step_id),
+            date(self.start_wall),
+            start,
+            date(self.wall_time(stats.sample.time)),
+            start + elapsed,
+            self.op_type.as_str(),
+            self.concurrency,
+            self.concurrency,
+            stats.sample.counts.failed,
+            elapsed as f64 / 1000.,
+            format_size(&self.settings.size),
+            stats.mean.success,
+            stats.mean.bytes / MIB,
+            lat.mean,
+            lat.min,
+            lat.max,
+            dur.mean,
+            dur.min,
+            dur.max,
+        )
+    }
+}
+
+fn escape(text: &str) -> String {
+    text.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&apos;")
+}
+
+fn format_size(text: &str) -> String {
+    let parts = text.split('-').map(fixed_size).collect::<Option<Vec<_>>>();
+    parts.map_or_else(|| escape(text), |p| p.join("-"))
+}
+
+fn fixed_size(text: &str) -> Option<String> {
+    const UNITS: [&str; 7] = ["B", "KiB", "MiB", "GiB", "TiB", "PiB", "EiB"];
+    let text = text.trim();
+    let (num, suffix) = text.split_at(
+        text.find(|c: char| !c.is_ascii_digit() && c != '.')
+            .unwrap_or(text.len()),
+    );
+    let suffix = suffix.trim().to_ascii_uppercase();
+    let unit = suffix.trim_end_matches('B').trim_end_matches('I');
+    let power = ["", "K", "M", "G", "T", "P", "E"]
+        .iter()
+        .position(|&u| u == unit)?;
+    let mut value = num.parse::<f64>().ok()? * 1024_f64.powi(power as i32);
+    let mut i = 0;
+    while value >= 1024. && i + 1 < UNITS.len() {
+        value /= 1024.;
+        i += 1;
+    }
+    let precision = if value.fract() == 0. {
+        0
+    } else if value < 10. {
+        3
+    } else if value < 100. {
+        2
+    } else {
+        1
+    };
+    Some(format!("{value:.precision$}{}", UNITS[i]))
+}
