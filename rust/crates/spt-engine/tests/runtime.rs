@@ -12,6 +12,7 @@ struct Probe {
     seen: Arc<Mutex<Vec<u64>>>,
     stop: Mutex<Vec<Stop>>,
     stall: bool,
+    slow: bool,
     fail: bool,
     reject: bool,
 }
@@ -19,12 +20,16 @@ struct Probe {
 struct Lane {
     seen: Arc<Mutex<Vec<u64>>>,
     stall: bool,
+    slow: bool,
     fail: bool,
 }
 
 impl Connection for Lane {
     async fn issue(&mut self, index: u64) -> Result<Sample, Failure> {
         self.seen.lock().unwrap().push(index);
+        if self.slow {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
         if self.stall {
             std::future::pending::<()>().await;
         }
@@ -48,6 +53,7 @@ impl Workload for Probe {
         Ok(Lane {
             seen: self.seen.clone(),
             stall: self.stall,
+            slow: self.slow,
             fail: self.fail,
         })
     }
@@ -178,27 +184,22 @@ fn rejects_startup_errors_and_stops_on_failure_limit() {
 }
 
 #[test]
-fn exhausted_inventory_starts_the_drain_even_if_the_last_requests_stall() {
+fn count_limit_waits_for_healthy_requests_even_with_zero_stop_drain() {
     let probe = Arc::new(Probe {
-        stall: true,
+        slow: true,
         ..Probe::default()
     });
-    let start = Instant::now();
     let report = run(
         probe,
         Limits {
             count: Some(3),
-            duration: Some(Duration::from_secs(2)), // backstop for regressions
-            drain: Duration::from_millis(50),
+            drain: Duration::ZERO,
             ..limits()
         },
         &AtomicBool::new(false),
     )
     .unwrap();
     assert_eq!(report.stop, Stop::Exhausted);
-    assert!(start.elapsed() < Duration::from_secs(1));
-    assert_eq!(report.totals.unresolved, 3);
-    assert_eq!(report.totals.failed, 0);
-    assert!(report.totals.is_losslessly_accounted());
-    assert!(!report.totals.is_terminally_reconciled());
+    assert_eq!(report.totals.accepted, 3);
+    assert!(report.totals.is_terminally_reconciled());
 }

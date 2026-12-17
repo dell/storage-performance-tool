@@ -290,8 +290,6 @@ pub fn run<W: Workload>(
     let mut total = CustodyTotals::default();
     let mut done = 0;
     let mut next_tick = Duration::from_millis(10);
-    let mut was_exhausted = false;
-    let mut drain_deadline = None;
     let stop = loop {
         let elapsed = start.elapsed();
         if state.fatal.load(Relaxed) {
@@ -304,9 +302,6 @@ pub fn run<W: Workload>(
             break Stop::FailureLimit;
         }
         if done == workers.len() {
-            break Stop::Exhausted;
-        }
-        if drain_deadline.is_some_and(|until| Instant::now() >= until) {
             break Stop::Exhausted;
         }
         if limits.duration.is_some_and(|d| elapsed >= d) {
@@ -325,22 +320,12 @@ pub fn run<W: Workload>(
                 state.fail(msg);
                 break Stop::Error;
             }
-            // Dispatch is direct. Two sweeps after the last dispatch confirm
-            // queue exhaustion and close the steady window. Keep sampling
-            // during the drain, even if the final request never completes.
-            if exhausted && was_exhausted && drain_deadline.is_none() {
-                drain_deadline = Some(Instant::now() + limits.drain);
-            }
-            was_exhausted = exhausted;
             next_tick = elapsed + Duration::from_millis(10);
         }
         let timeout = limits
             .duration
             .map_or(Duration::MAX, |d| d.saturating_sub(elapsed))
             .min(next_tick.saturating_sub(start.elapsed()));
-        let timeout = drain_deadline.map_or(timeout, |until| {
-            timeout.min(until.saturating_duration_since(Instant::now()))
-        });
         match rx.recv_timeout(timeout) {
             Ok(part) => {
                 total.add_assign(part);
@@ -355,7 +340,7 @@ pub fn run<W: Workload>(
     };
     state.work.close_window(stop, state.in_flight());
     state.stopping.store(true, Relaxed);
-    let until = drain_deadline.unwrap_or_else(|| Instant::now() + limits.drain);
+    let until = Instant::now() + limits.drain;
     while done < workers.len() {
         match rx.recv_timeout(until.saturating_duration_since(Instant::now())) {
             Ok(part) => {

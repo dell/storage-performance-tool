@@ -6,6 +6,7 @@ import os
 import subprocess
 import tempfile
 import threading
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -36,6 +37,8 @@ class Storage(BaseHTTPRequestHandler):
         data = self.rfile.read(int(self.headers["Content-Length"]))
         if self.server.idle:
             self.connection.settimeout(0.2)
+        if self.server.slow:
+            time.sleep(0.15)
         self.server.puts += 1
         if self.server.puts in self.server.fail:
             self.reply(503)
@@ -57,8 +60,11 @@ def check(binary, mode, work):
     with ThreadingHTTPServer(("127.0.0.1", 0), Storage) as server:
         server.puts = server.gets = server.deletes = 0
         server.objects = {}
+        server.slow = mode == "slow"
         server.idle = mode == "idle"
-        server.fail = {"all": set(range(1, 6)), "idle": set()}.get(mode, {2})
+        server.fail = {"all": set(range(1, 6)), "idle": set(), "slow": set()}.get(
+            mode, {2}
+        )
         thread = threading.Thread(target=server.serve_forever)
         thread.start()
         try:
@@ -76,6 +82,8 @@ def check(binary, mode, work):
                 ]
             elif mode == "limit":
                 args += ["--engine-override", "load.op.limit.fail.count=1"]
+            elif mode == "slow":
+                args += ["--engine-override", "load.op.wait.limit=0"]
             elif mode == "idle":
                 args += ["--engine-override", "load.op.limit.rate=2"]
             result = subprocess.run(
@@ -124,6 +132,7 @@ def check(binary, mode, work):
                 "limit": (0, 2, 0, 0, 1),
                 "partial": (0, 5, 8, 4, 0),
                 "idle": (0, 5, 0, 0, 5),
+                "slow": (0, 5, 0, 0, 5),
             }[mode]
         )
         files = sorted(work.glob("log/*/custody.json"))
@@ -139,8 +148,10 @@ def check(binary, mode, work):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary", type=Path)
-    parser.add_argument("--case", choices=["partial", "all", "limit", "idle"])
+    parser.add_argument("--case", choices=["partial", "all", "limit", "idle", "slow"])
     options = parser.parse_args()
-    for mode in [options.case] if options.case else ["partial", "all", "limit", "idle"]:
+    for mode in (
+        [options.case] if options.case else ["partial", "all", "limit", "idle", "slow"]
+    ):
         with tempfile.TemporaryDirectory(prefix="spt-m1-fault-") as tmp:
             check(options.binary.resolve(), mode, Path(tmp))

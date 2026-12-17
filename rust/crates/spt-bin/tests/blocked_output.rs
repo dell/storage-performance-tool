@@ -10,7 +10,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-fn blocked_run(interrupt: bool) {
+fn blocked_run(interrupt: bool, script: bool) {
     let home = tempfile::tempdir().unwrap();
     // Keep the pipe full throughout the run. Reading one byte confirms the
     // producer has started without leaving space for even one progress line.
@@ -18,12 +18,16 @@ fn blocked_run(interrupt: bool) {
     let mut fill = writer.try_clone().unwrap();
     let producer = thread::spawn(move || io::copy(&mut io::repeat(0), &mut fill));
     reader.read_exact(&mut [0]).unwrap();
-    let mut child = Command::new(env!("CARGO_BIN_EXE_spt"))
-        .current_dir(home.path())
-        .env_clear()
-        .env("HOME", home.path())
-        .env("SPT_LOG_DIR", home.path())
-        .args([
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_spt"));
+    if script {
+        fs::write(
+            home.path().join("run.js"),
+            r#"print("begin"); Load.config({"load-step-limit-time":"30s"}).run();"#,
+        )
+        .unwrap();
+        cmd.args(["run", "--scenario", "run.js", "--headless"]);
+    } else {
+        cmd.args([
             "run",
             "mock",
             "--headless",
@@ -31,7 +35,13 @@ fn blocked_run(interrupt: bool) {
             "2",
             "-d",
             if interrupt { "30s" } else { "1s" },
-        ])
+        ]);
+    }
+    let mut child = cmd
+        .current_dir(home.path())
+        .env_clear()
+        .env("HOME", home.path())
+        .env("SPT_LOG_DIR", home.path())
         .stdout(writer.try_clone().unwrap())
         .stderr(writer)
         .spawn()
@@ -81,10 +91,15 @@ fn blocked_run(interrupt: bool) {
 
 #[test]
 fn unread_pipe_cannot_extend_deadline() {
-    blocked_run(false);
+    blocked_run(false, false);
 }
 
 #[test]
 fn unread_pipe_cannot_prevent_ctrl_c() {
-    blocked_run(true);
+    blocked_run(true, false);
+}
+
+#[test]
+fn unread_script_diagnostics_cannot_prevent_ctrl_c() {
+    blocked_run(true, true);
 }

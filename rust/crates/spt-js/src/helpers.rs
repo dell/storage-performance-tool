@@ -12,7 +12,8 @@ use std::{
     io::{self, Write},
     path::{Path, PathBuf},
     rc::Rc,
-    time::Instant,
+    sync::{OnceLock, mpsc},
+    time::{Duration, Instant},
 };
 
 const ENV: &str = "
@@ -130,8 +131,8 @@ pub(super) fn install<'js>(
         Function::new(ctx.clone(), move |ctx: Ctx<'_>, message: String| {
             charge(&remaining, message.len() + 1).map_err(|e| Exception::throw_type(&ctx, e))?;
             let message = masked(message, &credentials, trusted);
-            writeln!(io::stderr().lock(), "[scenario] {}", message.escape_debug())
-                .map_err(|_| Exception::throw_type(&ctx, "scenario output failed"))
+            diagnostic(format!("[scenario] {}\n", message.escape_debug()))
+                .map_err(|reason| Exception::throw_type(&ctx, reason))
         })?,
     )?;
     let home = home.to_owned();
@@ -183,12 +184,36 @@ enum Redirect {
     AppendTo(PathBuf),
 }
 
+// One writer per process, even if successive node requests encounter a full
+// stderr pipe. A slow consumer may miss diagnostics, never file redirects.
+fn diagnostic(text: String) -> Result<(), &'static str> {
+    type Message = (String, mpsc::Sender<bool>);
+    static WRITER: OnceLock<mpsc::SyncSender<Message>> = OnceLock::new();
+    let writer = WRITER.get_or_init(|| {
+        let (tx, rx) = mpsc::sync_channel::<Message>(1);
+        let _ = std::thread::Builder::new()
+            .name("spt-script-log".into())
+            .spawn(move || {
+                for (line, ack) in rx {
+                    let _ = ack.send(io::stderr().lock().write_all(line.as_bytes()).is_ok());
+                }
+            });
+        tx
+    });
+    let (ack, status) = mpsc::channel();
+    match writer.try_send((text, ack)) {
+        Ok(()) => match status.recv_timeout(Duration::from_millis(100)) {
+            Ok(true) | Err(mpsc::RecvTimeoutError::Timeout) => Ok(()),
+            _ => Err("scenario output failed"),
+        },
+        Err(mpsc::TrySendError::Full(_)) => Ok(()),
+        Err(mpsc::TrySendError::Disconnected(_)) => Err("scenario output failed"),
+    }
+}
+
 fn redirect(home: &Path, target: Redirect, text: &str) -> Result<(), &'static str> {
     match target {
-        Redirect::Inherit => io::stderr()
-            .lock()
-            .write_all(text.as_bytes())
-            .map_err(|_| "scenario output failed"),
+        Redirect::Inherit => diagnostic(text.to_owned()),
         Redirect::To(path) => files::write(home, &path, false, text),
         Redirect::AppendTo(path) => files::write(home, &path, true, text),
     }
