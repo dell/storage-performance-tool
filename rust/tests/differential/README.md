@@ -52,3 +52,30 @@ lifecycle files for these `dummy-mock` cases. The native checks require
 `terminal=true` and full reconciliation in both files. The build identity
 schema is 1 for Java and 2 for native. The suite covers standalone mock
 behavior only. It does not qualify S3, cancellation or performance.
+
+## Signed S3 and worker cancellation
+
+From the repository root, build the binary and run both additional checks.
+Use Python 3.10 or later, PyYAML, the Go toolchain selected by the CLI module,
+curl with AWS SigV4 support and a local Docker daemon. The S3 check uses
+`chrislusf/seaweedfs:4.47`. Both use the Java image pinned in [run.py](run.py).
+
+```sh
+python3 -B rust/tests/differential/s3.py rust/target/debug/spt
+python3 -B rust/tests/differential/cancel.py rust/target/debug/spt
+```
+
+The [S3 check](s3.py) uses a Go test overlay to generate write and read
+scenarios. It supplies temporary credentials and resolves the inventory
+relative to each engine's home. Both engines use the same script, write 17
+objects and issue 43 reads. The test compares success and failure counts,
+byte totals, sorted inventory rows and independent GET payload hashes.
+It removes the first engine's objects before starting the second engine.
+The container network and published loopback port are temporary.
+
+The [cancellation check](cancel.py) starts one worker at a time on loopback.
+It posts the same multipart JavaScript workload, waits for completed
+operations, checks refusal of a mismatched ETag, cancels the active run
+and submits a fresh 12-operation step. It checks the native terminal records
+after both steps. The printed stop times include polling delay and are for
+diagnosis only.

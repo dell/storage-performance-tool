@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 # Local functional qualification. Never use the developer's credentials or buckets.
 set -euo pipefail
+unset DOCKER_CONTEXT
+export DOCKER_HOST=unix:///var/run/docker.sock
 binary=$(realpath "${1:-rust/target/debug/spt}")
 work=$(mktemp -d)
 name="spt-m1-seaweed-$$"
