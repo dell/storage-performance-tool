@@ -1,0 +1,228 @@
+//! Legacy CsvItemInput and DataItemImpl records, not integrity manifests.
+//! No header, quoting or skipped lines. Never include input text in errors.
+use std::fs::File;
+use std::io::{self, BufRead, BufReader, Read, Write};
+
+const MAX_ROW: usize = 8192;
+const CACHE_BYTES: u64 = 4 * 1024 * 1024;
+const MAX_OFFSETS: usize = 1 << 18;
+
+enum Storage {
+    Memory(Vec<u8>),
+    Disk(File),
+}
+
+/// Small hot sets stay resident. For arbitrarily large files, thin the index
+/// at each doubling and use independent positioned reads, with no shared seek
+/// cursor. Keep the input immutable until all shards have finished.
+pub(crate) struct Manifest {
+    storage: Storage,
+    offsets: Vec<u64>,
+    stride: u64,
+    count: u64,
+}
+
+impl Manifest {
+    pub(crate) fn open(path: &str) -> Result<Self, String> {
+        let file =
+            File::open(path).map_err(|e| format!("cannot open items file ({})", e.kind()))?;
+        let meta = file.metadata().map_err(|_| "cannot inspect items file")?;
+        if !meta.is_file() {
+            return Err("items file must be a regular file".into());
+        }
+        let mut reader = BufReader::with_capacity(64 * 1024, file);
+        let mut cached = if meta.len() <= CACHE_BYTES {
+            Some(Vec::with_capacity(meta.len() as usize))
+        } else {
+            None
+        };
+        let mut offsets = Vec::new();
+        let mut stride = 1u64;
+        let mut count = 0u64;
+        let mut pos = 0u64;
+        let mut line = Vec::new();
+        loop {
+            line.clear();
+            let n = reader
+                .by_ref()
+                .take(MAX_ROW as u64 + 1)
+                .read_until(b'\n', &mut line)
+                .map_err(|_| format!("cannot read items file line {}", count + 1))?;
+            if n == 0 {
+                break;
+            }
+            if n > MAX_ROW {
+                return Err(format!(
+                    "items file line {} exceeds {MAX_ROW} bytes",
+                    count + 1
+                ));
+            }
+            Row::parse(&line, count)?;
+            if count.is_multiple_of(stride) {
+                if offsets.len() == MAX_OFFSETS {
+                    for i in 0..MAX_OFFSETS / 2 {
+                        offsets[i] = offsets[i * 2];
+                    }
+                    offsets.truncate(MAX_OFFSETS / 2);
+                    stride *= 2;
+                }
+                offsets.push(pos);
+            }
+            pos += n as u64;
+            if pos > meta.len() {
+                return Err("items file changed during preparation".into());
+            }
+            if let Some(bytes) = &mut cached {
+                bytes.extend_from_slice(&line);
+            }
+            count += 1;
+        }
+        if pos != meta.len() {
+            return Err("items file changed during preparation".into());
+        }
+        let storage = match cached {
+            Some(bytes) => Storage::Memory(bytes),
+            None => Storage::Disk(reader.into_inner()),
+        };
+        Ok(Self {
+            storage,
+            offsets,
+            stride,
+            count,
+        })
+    }
+
+    pub(crate) fn len(&self) -> u64 {
+        self.count
+    }
+
+    pub(crate) fn with_row<T>(
+        &self,
+        index: u64,
+        f: impl FnOnce(Row<'_>) -> T,
+    ) -> Result<T, String> {
+        if index >= self.count {
+            return Err("items file index out of range".into());
+        }
+        let pos = self.offsets[(index / self.stride) as usize];
+        let mut skip = index % self.stride;
+        match &self.storage {
+            Storage::Memory(bytes) => {
+                let line = bytes[pos as usize..]
+                    .split(|b| *b == b'\n')
+                    .nth(skip as usize)
+                    .ok_or("missing items file row")?;
+                Ok(f(Row::parse(line, index)?))
+            }
+            Storage::Disk(file) => {
+                let mut buf = [0; MAX_ROW];
+                let mut offset = pos;
+                let mut used = 0;
+                loop {
+                    let n = read_at(file, &mut buf[used..], offset)
+                        .map_err(|_| format!("cannot read items file line {}", index + 1))?;
+                    offset += n as u64;
+                    used += n;
+                    let mut start = 0;
+                    for (i, b) in buf[..used].iter().enumerate() {
+                        if *b == b'\n' {
+                            if skip == 0 {
+                                return Ok(f(Row::parse(&buf[start..i], index)?));
+                            }
+                            skip -= 1;
+                            start = i + 1;
+                        }
+                    }
+                    if n == 0 {
+                        if skip != 0 || start == used {
+                            return Err("items file truncated".into());
+                        }
+                        return Ok(f(Row::parse(&buf[start..used], index)?));
+                    }
+                    buf.copy_within(start..used, 0);
+                    used -= start;
+                }
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+fn read_at(file: &File, buf: &mut [u8], offset: u64) -> io::Result<usize> {
+    use std::os::unix::fs::FileExt;
+    file.read_at(buf, offset)
+}
+#[cfg(windows)]
+fn read_at(file: &File, buf: &mut [u8], offset: u64) -> io::Result<usize> {
+    use std::os::windows::fs::FileExt;
+    file.seek_read(buf, offset)
+}
+
+pub(crate) struct Row<'a> {
+    pub name: &'a str,
+    pub offset: u64,
+    pub size: usize,
+    pub layer: i32,
+    mask: &'a str,
+}
+
+impl<'a> Row<'a> {
+    fn parse(bytes: &'a [u8], index: u64) -> Result<Self, String> {
+        let invalid = || format!("items file line {} is not a valid item", index + 1);
+        let line = std::str::from_utf8(bytes)
+            .map_err(|_| invalid())?
+            .trim_end_matches(['\r', '\n']);
+        if line.trim().is_empty() {
+            return Err(format!("items file line {} is blank", index + 1));
+        }
+        let mut fields = line.splitn(4, ',');
+        let name = fields.next().ok_or_else(invalid)?;
+        if name.is_empty() || name.contains(['\r', '\n']) {
+            return Err(invalid());
+        }
+        let offset = i64::from_str_radix(fields.next().ok_or_else(invalid)?, 16)
+            .map_err(|_| invalid())? as u64
+            & i64::MAX as u64;
+        let size = fields
+            .next()
+            .ok_or_else(invalid)?
+            .parse::<i64>()
+            .map_err(|_| invalid())?;
+        let size = usize::try_from(size).map_err(|_| invalid())?;
+        let (layer, mask) = fields
+            .next()
+            .and_then(|s| s.split_once('/'))
+            .ok_or_else(invalid)?;
+        let layer = i32::from_str_radix(layer, 16).map_err(|_| invalid())?;
+        if !mask.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(invalid());
+        }
+        Ok(Self {
+            name,
+            offset,
+            size,
+            layer,
+            mask,
+        })
+    }
+
+    pub(crate) fn write(&self, out: &mut impl Write, path: &str, size: usize) -> io::Result<()> {
+        write!(out, "{path},{:x},{size},{:x}/", self.offset, self.layer)?;
+        // Java Hex.decodeHex pads odd strings on the left. BitSet.toByteArray
+        // removes trailing zero bytes (little endian), not leading zeroes.
+        let mut mask = self.mask;
+        while let Some(shorter) = mask.strip_suffix("00") {
+            mask = shorter;
+        }
+        if mask.is_empty() || mask == "0" {
+            return writeln!(out, "0");
+        }
+        if mask.len() % 2 == 1 {
+            out.write_all(b"0")?;
+        }
+        for b in mask.bytes() {
+            out.write_all(&[b.to_ascii_lowercase()])?;
+        }
+        writeln!(out)
+    }
+}

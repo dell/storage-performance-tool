@@ -1,8 +1,13 @@
 //! Deterministic SPT payload generation bit-for-bit compatible with Java `SeedDataInput` / `DataInput`.
 
+mod items;
+mod manifest;
+mod naming;
+
+pub use items::Items;
 use thiserror::Error;
 
-/// Default SPT hex seed (`defaults.yaml`: `item.data.input.layer.seed: 7a42d9c483244167`).
+/// Default SPT hex seed (`defaults.yaml`: `item.data.input.seed: 7a42d9c483244167`).
 pub const DEFAULT_SEED: u64 = 0x7a42_d9c4_8324_4167;
 /// Default ring buffer layer size (`4 MiB`).
 pub const DEFAULT_LAYER_SIZE: usize = 4 * 1024 * 1024;
@@ -30,8 +35,12 @@ pub const fn xor_shift(mut x: u64) -> u64 {
 #[inline]
 pub fn fnv1a_64(bytes: &[u8]) -> u64 {
     const OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
+    fnv1a_continue(OFFSET_BASIS, bytes)
+}
+
+#[inline]
+fn fnv1a_continue(mut hash: u64, bytes: &[u8]) -> u64 {
     const PRIME: u64 = 0x0000_0100_0000_01b3;
-    let mut hash = OFFSET_BASIS;
     for &b in bytes {
         hash ^= b as u64;
         hash = hash.wrapping_mul(PRIME);
