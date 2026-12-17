@@ -1,0 +1,15 @@
+[package]
+name = "spt-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+serde_json.workspace = true
+clap.workspace = true
+dotenvy.workspace = true
+http.workspace = true
+time.workspace = true

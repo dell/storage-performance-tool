@@ -1,0 +1,93 @@
+# Local run plans
+
+`spt-cli` turns arguments into a local run plan. The binary supplies the engine,
+scenario runtime, cancellation, result files and exit status. This library never
+starts a worker, mutates the environment or writes a scenario to disk.
+
+## Examples for the unified binary
+
+```sh
+spt run mock -t 4 -o 4KiB -n 100 --headless
+spt run write -b bench -e https://store.example -t 4 -o 1MiB -n 50 --save-items
+spt run read -b bench --endpoint https://store.example --seed-objects 50 -d 30s --cleanup
+spt run read -b bench --endpoint https://store.example --items-file saved.csv -n 20
+spt run --scenario trusted.js --engine-override load.op.limit.count=10
+```
+
+Provide `S3_ACCESS_KEY` and `S3_SECRET_KEY` for generated S3 runs. Their
+`-a` and `-s` flag equivalents expose credentials in process listings.
+Use `spt run --help` for the option list. `put`, `get` and `dummy-mock`
+are aliases for `write`, `read` and `mock`.
+
+Flags take precedence over the process environment, then the current
+directory's `.env`, then the home directory's `.env`, then defaults.
+A malformed or unreadable file stops the run. An unset file is optional.
+
+| Setting | Environment | Default |
+| --- | --- | --- |
+| Endpoints | `S3_ENDPOINTS`, then `S3_ENDPOINT` | Required for S3 |
+| Bucket | `S3_BUCKETS`, then `S3_BUCKET` | Required for S3 |
+| Signing | `S3_REGION`, `S3_AUTH_VERSION` | Engine region, version 4 |
+| Driver | `SPT_S3_DRIVER`, `SPT_RDMA` | Core S3, RDMA off |
+| Parallel clients | `THREADS` | 1 |
+| Payload | `SPT_OBJECT_DATA_COMPRESSIBILITY`, `SPT_OBJECT_DATA_DEDUPABLE` | 0%, true |
+| Engine setters | `SPT_ENGINE_OVERRIDES` | None |
+| Local host | `HOSTS`, `WORKER_HOSTS` | Loopback |
+| Native home | `SPT_LOG_DIR` | `./results/<label>-<UTC timestamp>` |
+
+`--bucket` or `--bucket-count 1` suppresses `S3_BUCKETS`. A single
+`--buckets` entry overrides both bucket variables. This profile rejects
+multiple target buckets, nonlocal workers, Docker options, unsupported drivers,
+multipart uploads and mock pipeline cleanup. `--test-hosts localhost` explicitly
+selects local execution even with remote host defaults. A remote **S3 endpoint**
+is independent of this worker restriction.
+
+Use one `--engine-override path=value` per setting or separate environment
+entries with semicolons or newlines. These are scalar or comma-list engine
+setters. The CLI converts dotted paths to dashed paths and leaves value coercion
+and expression evaluation to the engine. Whole YAML map replacements are
+outside this slice.
+
+## Integration contract
+
+- Handle `-h` and `--help` with `spt_cli::help() -> String` and exit 0.
+  Call `spt_cli::parse(args: &[String]) -> Result<Run, String>` with `run`
+  as the first element. Print the returned diagnostic on error and exit
+  `EXIT_ARGUMENT` (2). Report run or script failures with `EXIT_FAILURE` (1),
+  and success with `EXIT_SUCCESS` (0).
+- Emit `Run.warnings: Vec<String>` once. Pass `engine_args: Vec<String>` to the
+  in-process configuration parser as `--key=value` strings, then apply each
+  step to a fresh copy of those defaults. **Never print, archive, or forward
+  these arguments to a subprocess.** They can contain credentials. Redact
+  engine diagnostics and effective configuration before publishing them.
+- Use `output: PathBuf` as `home_dir`. An explicit `--log-dir` or
+  `--results-dir` chooses that exact directory. Each `Step` in `steps: Vec<Step>`
+  has a `class: String` and a nested `overlay: serde_json::Value`. Run steps in
+  order, closing the inventory before starting the next phase. Read
+  `phase_pause_seconds: u64` between phases and honor
+  `auto_terminate_seconds: u64` (zero disables the deadline). Stop on
+  cancellation or failure.
+- If `script: Option<PathBuf>` is present, run the trusted JS file in place of
+  generated steps. A script gets only explicit engine setters from this parser.
+  The runtime controls file access, process access and script-visible globals.
+- Pass `headless: bool` and `minimal: bool` to
+  [spt-tui](../spt-tui/README.md). The native engine writes results directly.
+  `--auto-results=false` warns and leaves those files in place.
+
+## Phases
+
+Generated objects default to `1MB` (binary). Without a limit, write creates
+1,000 objects and mock creates 100. A seeded read creates 2,500 objects by
+default. With neither limit a seeded read runs for 60 seconds and cleans up
+unless explicitly disabled. An external inventory skips the seed and defaults
+to retaining the objects. **Passing `--cleanup` with `--items-file` requests
+deletion of the supplied inventory**, even if the read count is smaller.
+
+The inventory path is `<home_dir>/log/<create-or-seed-id>/items.csv`.
+A seed uses `PreconditionLoad`. Both timed and counted `ReadLoad` steps set
+`load.op.recycle.mode` as in the v5.17.4 templates. Only the requested limit
+is set. A final `DeleteLoad` consumes the original list without recycling.
+Existing-object phases disable bucket provisioning. When `temporary_items: Option<PathBuf>`
+is set for a write with cleanup and no `--save-items`, remove that inventory
+after successful cleanup and before indexing. This field never identifies an
+external file or seed inventory.

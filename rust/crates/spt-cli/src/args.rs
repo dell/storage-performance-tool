@@ -1,0 +1,252 @@
+use clap::{Parser, ValueEnum};
+use std::{
+    collections::HashMap,
+    env,
+    fs::File,
+    io::ErrorKind,
+    path::{Path, PathBuf},
+};
+
+#[derive(Clone, Copy, PartialEq, ValueEnum)]
+pub(super) enum Workload {
+    #[value(alias = "put")]
+    Write,
+    #[value(alias = "get")]
+    Read,
+    #[value(alias = "dummy-mock")]
+    Mock,
+}
+
+#[derive(Parser)]
+#[command(
+    name = "spt run",
+    bin_name = "spt run",
+    about = "Run a local benchmark. S3 runs require endpoints, credentials and a bucket.",
+    args_override_self = true
+)]
+pub(super) struct Flags {
+    #[arg(required_unless_present = "scenario")]
+    pub workload: Option<Workload>,
+    /// Execute a trusted JavaScript scenario instead of generating phases.
+    #[arg(long, aliases=["run-scenario","scenario-file","test-scenario-file"], conflicts_with_all=[
+        "workload", "threads", "object_count", "object_size", "object_data_compressibility",
+        "object_data_dedupable", "duration", "seed_objects", "items_file", "cleanup", "save_items",
+        "prefix", "prefix_shards", "endpoints", "access_key", "secret_key", "bucket", "buckets",
+        "bucket_count", "region", "auth_version", "s3_driver", "use_rdma", "provision_target_bucket",
+        "read_phase_pause_seconds", "shuffle", "shuffle_batch_size", "part_size", "read_items_file"
+    ])]
+    pub scenario: Option<PathBuf>,
+    /// S3 HTTP(S) URLs, comma-separated or repeated (S3_ENDPOINTS or S3_ENDPOINT).
+    #[arg(short = 'e', long, visible_alias = "endpoint", value_delimiter = ',')]
+    pub endpoints: Vec<String>,
+    /// Prefer S3_ACCESS_KEY to avoid exposing credentials in the process list.
+    #[arg(short = 'a', long)]
+    pub access_key: Option<String>,
+    /// Prefer S3_SECRET_KEY to avoid exposing credentials in the process list.
+    #[arg(short = 's', long)]
+    pub secret_key: Option<String>,
+    /// Target bucket (S3_BUCKET).
+    #[arg(short = 'b', long)]
+    pub bucket: Option<String>,
+    /// Single entry only in this profile (S3_BUCKETS).
+    #[arg(long, conflicts_with_all=["bucket","bucket_count"], value_delimiter=',')]
+    pub buckets: Vec<String>,
+    #[arg(long)]
+    pub bucket_count: Option<u32>,
+    /// Generated write key prefix, including any trailing slash.
+    #[arg(long)]
+    pub prefix: Option<String>,
+    /// Prefix directories (-1 for concurrency, 0 disables).
+    #[arg(long, allow_negative_numbers=true, default_value_t=-1)]
+    pub prefix_shards: i32,
+    #[arg(long)]
+    pub region: Option<String>,
+    #[arg(long)]
+    pub auth_version: Option<u8>,
+    /// Native core S3 driver (default or netty).
+    #[arg(long)]
+    pub s3_driver: Option<String>,
+    #[arg(long, action=clap::ArgAction::Set, num_args=0..=1, require_equals=true, default_missing_value="true")]
+    pub use_rdma: Option<bool>,
+    /// Check existing buckets only when false.
+    #[arg(long, action=clap::ArgAction::Set, num_args=0..=1, require_equals=true, default_missing_value="true", default_value="true")]
+    pub provision_target_bucket: bool,
+    /// Parallel clients (THREADS, default 1).
+    #[arg(short = 't', long, alias = "concurrency")]
+    pub threads: Option<u32>,
+    /// Binary size, e.g. 4KiB or 1MB.
+    #[arg(short = 'o', long, alias = "size", default_value = "1MB")]
+    pub object_size: String,
+    /// Percentage of compressible data (0 to 100).
+    #[arg(long)]
+    pub object_data_compressibility: Option<f64>,
+    /// Set false to resist deduplication.
+    #[arg(long, action=clap::ArgAction::Set, num_args=0..=1, require_equals=true, default_missing_value="true")]
+    pub object_data_dedupable: Option<bool>,
+    #[arg(long, hide = true)]
+    pub part_size: Option<String>,
+    #[arg(long, hide = true)]
+    pub read_items_file: Option<PathBuf>,
+    /// Operation count, mutually exclusive with duration.
+    #[arg(short = 'n', long, alias = "count", default_value_t = 0)]
+    pub object_count: u64,
+    /// Time limit, e.g. 30s or 5m.
+    #[arg(short = 'd', long)]
+    pub duration: Option<String>,
+    /// Objects to create before a read (default 2500).
+    #[arg(long)]
+    pub seed_objects: Option<u64>,
+    /// Use this items.csv instead of seeding a read.
+    #[arg(long)]
+    pub items_file: Option<PathBuf>,
+    /// Save a write inventory under the create step.
+    #[arg(long, action=clap::ArgAction::Set, num_args=0..=1, require_equals=true, default_missing_value="true", default_value="false")]
+    pub save_items: bool,
+    /// Delete objects in the inventory after the run, including supplied items.
+    #[arg(long, action=clap::ArgAction::Set, num_args=0..=1, require_equals=true, default_missing_value="true")]
+    pub cleanup: Option<bool>,
+    #[arg(long)]
+    pub read_phase_pause_seconds: Option<u64>,
+    #[arg(long)]
+    pub shuffle: bool,
+    #[arg(long)]
+    pub shuffle_batch_size: Option<u32>,
+    /// Repeatable engine setting, path=value.
+    #[arg(long)]
+    pub engine_override: Vec<String>,
+    /// Single loopback host only.
+    #[arg(long, alias = "hosts")]
+    pub test_hosts: Option<String>,
+    #[arg(long, default_value_t = 0)]
+    pub min_hosts: u32,
+    #[arg(long, hide = true)]
+    pub attach_existing: bool,
+    #[arg(long, default_value_t = 0)]
+    pub auto_terminate_seconds: u64,
+    /// Root containing log/<step-id>/ (default ./results/<label>-<timestamp>).
+    #[arg(long, conflicts_with = "log_dir", alias = "output")]
+    pub results_dir: Option<PathBuf>,
+    #[arg(long)]
+    pub log_dir: Option<PathBuf>,
+    #[arg(long, default_value = "mt")]
+    pub label: String,
+    /// Use line-oriented metrics even on a terminal.
+    #[arg(long, action=clap::ArgAction::Set, num_args=0..=1, require_equals=true, default_missing_value="true", default_value="false")]
+    pub headless: bool,
+    /// Show live text metrics (already enabled in native headless mode).
+    #[arg(long)]
+    pub verbose: bool,
+    #[arg(long, action=clap::ArgAction::Set, num_args=0..=1, require_equals=true, default_missing_value="true", default_value="true")]
+    pub auto_results: bool,
+    /// Hide the throughput graph.
+    #[arg(long)]
+    pub minimal: bool,
+    #[arg(long, hide = true)]
+    pub spt_image: Option<String>,
+    #[arg(long, hide=true, action=clap::ArgAction::Set, num_args=0..=1, require_equals=true, default_missing_value="true")]
+    pub skip_image_pull: Option<bool>,
+    #[arg(long, hide = true)]
+    pub network_mode: Option<String>,
+}
+
+#[derive(Default)]
+pub(super) struct Environment(pub HashMap<String, String>);
+
+impl Environment {
+    pub fn load() -> Result<Self, String> {
+        let mut env = Self::default();
+        if let Some(home) = env::home_dir() {
+            env.read(&home.join(".env"))?;
+        }
+        env.read(Path::new(".env"))?;
+        for (key, value) in env::vars_os() {
+            if let Ok(key) = key.into_string() {
+                env.0.insert(key, value.to_string_lossy().into_owned());
+            }
+        }
+        Ok(env)
+    }
+
+    pub fn read(&mut self, path: &Path) -> Result<(), String> {
+        let file = match File::open(path) {
+            Ok(file) => file,
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
+            Err(_) => return Err("cannot open .env".into()),
+        };
+        for pair in dotenvy::from_read_iter(file) {
+            let (key, value) = pair.map_err(|_| "invalid .env entry")?;
+            self.0.insert(key, value);
+        }
+        Ok(())
+    }
+
+    pub fn get(&self, key: &str) -> Option<&str> {
+        self.0.get(key).map(|s| s.trim()).filter(|s| !s.is_empty())
+    }
+
+    pub fn parse<T: std::str::FromStr>(
+        &self,
+        key: &str,
+        needed: bool,
+    ) -> Result<Option<T>, String> {
+        self.get(key)
+            .filter(|_| needed)
+            .map(|s| s.parse().map_err(|_| format!("invalid {key}")))
+            .transpose()
+    }
+
+    pub fn require_local(&self, flags: &Flags) -> Result<(), String> {
+        let local = |host: &str| {
+            matches!(
+                host.trim().to_ascii_lowercase().as_str(),
+                "localhost" | "127.0.0.1" | "::1" | "[::1]"
+            )
+        };
+        let remote = match &flags.test_hosts {
+            Some(host) => !local(host),
+            None => ["HOSTS", "WORKER_HOSTS"]
+                .iter()
+                .filter_map(|key| self.get(key))
+                .any(|host| !local(host)),
+        };
+        if remote || flags.attach_existing || flags.min_hosts > 1 {
+            return Err("remote and multi-host runs are unavailable in the local profile. Check --test-hosts, HOSTS and WORKER_HOSTS".into());
+        }
+        Ok(())
+    }
+}
+
+pub fn overrides(values: &[String]) -> Result<Vec<String>, String> {
+    values
+        .iter()
+        .map(|raw| {
+            let (path, value) = raw
+                .split_once('=')
+                .ok_or("expected --engine-override path=value")?;
+            let path = path.trim().replace('.', "-");
+            if path
+                .split('-')
+                .any(|s| s.is_empty() || !s.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'))
+            {
+                return Err("invalid engine override path".into());
+            }
+            if matches!(
+                path.as_str(),
+                "run-node"
+                    | "load-step-node-addrs"
+                    | "storage-driver-addrs"
+                    | "storage-driver-remote"
+                    | "run-scenario"
+                    | "test-scenario-file"
+                    | "test-step-distributed"
+                    | "storage-targetBucket-count"
+                    | "storage-targetBucket-names"
+            ) {
+                return Err(
+                    "engine overrides cannot select workers, scenarios or bucket sets".into(),
+                );
+            }
+            Ok(format!("--{path}={value}"))
+        })
+        .collect()
+}

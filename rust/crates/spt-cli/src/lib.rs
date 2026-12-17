@@ -1,0 +1,222 @@
+//! Parse a local run without starting an engine or mutating the process environment.
+mod args;
+mod plan;
+mod storage;
+
+use args::{Environment, Flags, Workload};
+use clap::{CommandFactory, Parser};
+use serde_json::Value;
+use std::path::{Path, PathBuf};
+
+pub const EXIT_SUCCESS: u8 = 0;
+pub const EXIT_FAILURE: u8 = 1;
+pub const EXIT_ARGUMENT: u8 = 2;
+
+// Intentionally no Debug/Serialize. In particular, engine_args carries credentials.
+pub struct Run {
+    /// Native home_dir. The engine writes log/<step-id>/ below this directory.
+    pub output: PathBuf,
+    pub steps: Vec<Step>,
+    /// Private config setters. Pass in process only, before merging the step overlays.
+    pub engine_args: Vec<String>,
+    pub script: Option<PathBuf>,
+    /// Private write inventory to remove after successful cleanup, before indexing.
+    pub temporary_items: Option<PathBuf>,
+    pub headless: bool,
+    pub minimal: bool,
+    pub warnings: Vec<String>,
+    pub phase_pause_seconds: u64,
+    pub auto_terminate_seconds: u64,
+}
+
+pub struct Step {
+    pub class: String,
+    pub overlay: Value,
+}
+
+pub fn help() -> String {
+    Flags::command().render_long_help().to_string()
+}
+
+/// Takes argv after the executable name, including "run". Handle help before parsing.
+/// Errors are safe to print and indicate an argument error (exit 2).
+pub fn parse(args: &[String]) -> Result<Run, String> {
+    let flags = flags(args)?;
+    flags.resolve(Environment::load()?)
+}
+
+fn flags(args: &[String]) -> Result<Flags, String> {
+    if args.first().map(String::as_str) != Some("run") {
+        return Err("expected spt run write, read, mock or --scenario FILE.js".into());
+    }
+    // Clap errors can quote unknown flags, values and positional arguments.
+    Flags::try_parse_from(args).map_err(|err| {
+        let arg = err
+            .get(clap::error::ContextKind::InvalidArg)
+            .map(ToString::to_string);
+        if let Some(name) = arg.as_deref().and_then(|s| s.split_whitespace().next())
+            && Flags::command()
+                .get_arguments()
+                .any(|a| a.get_long() == name.strip_prefix("--") && a.get_long().is_some())
+        {
+            return format!("invalid or missing value for {name}, see spt run --help");
+        }
+        "invalid run arguments, see spt run --help".into()
+    })
+}
+
+impl Flags {
+    fn resolve(mut self, env: Environment) -> Result<Run, String> {
+        if self.spt_image.is_some() || self.skip_image_pull.is_some() || self.network_mode.is_some()
+        {
+            return Err(
+                "SPT v6 runs natively. Remove --spt-image, --skip-image-pull and --network-mode"
+                    .into(),
+            );
+        }
+        env.require_local(&self)?;
+        let now = time::OffsetDateTime::now_utc();
+        let stamp = format!(
+            "{:04}{:02}{:02}.{:02}{:02}{:02}.{:03}",
+            now.year(),
+            u8::from(now.month()),
+            now.day(),
+            now.hour(),
+            now.minute(),
+            now.second(),
+            now.millisecond()
+        );
+        let label = match self.label.trim() {
+            "" => "mt".to_owned(),
+            s => s
+                .chars()
+                .take(64)
+                .map(|c| {
+                    if c.is_ascii_alphanumeric() || "._-".contains(c) {
+                        c
+                    } else {
+                        '_'
+                    }
+                })
+                .collect(),
+        };
+        let output = self
+            .log_dir
+            .take()
+            .or(self.results_dir.take())
+            .or_else(|| env.get("SPT_LOG_DIR").map(PathBuf::from))
+            .unwrap_or_else(|| Path::new("./results").join(format!("{label}-{stamp}")));
+        if output.as_os_str().is_empty() {
+            return Err("empty results directory".into());
+        }
+        let mut run = Run {
+            output,
+            steps: vec![],
+            engine_args: vec![],
+            script: self.scenario.take(),
+            temporary_items: None,
+            headless: self.headless,
+            minimal: self.minimal,
+            warnings: vec![],
+            phase_pause_seconds: 0,
+            auto_terminate_seconds: self.auto_terminate_seconds,
+        };
+        if !self.auto_results {
+            run.warnings.push(
+                "native runs always write results locally, ignoring --auto-results=false".into(),
+            );
+        }
+        if let Some(path) = &run.script {
+            if path
+                .extension()
+                .is_none_or(|ext| !ext.eq_ignore_ascii_case("js"))
+            {
+                return Err(
+                    "only JavaScript (.js) scenarios are supported. Convert Groovy or Python to JS"
+                        .into(),
+                );
+            }
+            // No implicit S3 credentials or environment overrides for arbitrary scripts.
+            run.engine_args = args::overrides(&self.engine_override)?;
+            return Ok(run);
+        }
+        let workload = self
+            .workload
+            .ok_or("expected write, read, mock or --scenario FILE.js")?;
+        let threads = self
+            .threads
+            .or(env.parse("THREADS", self.threads.is_none())?)
+            .unwrap_or(1);
+        if !(1..=i32::MAX as u32).contains(&threads) {
+            return Err("--threads must be a positive 32-bit integer".into());
+        }
+        run.engine_args
+            .push("--output-metrics-average-period=1s".into());
+        let bucket = if workload == Workload::Mock {
+            None
+        } else {
+            Some(self.s3(&env, &mut run)?)
+        };
+        self.data_settings(&env, workload, &mut run)?;
+        if self.engine_override.is_empty()
+            && let Some(raw) = env.get("SPT_ENGINE_OVERRIDES")
+        {
+            self.engine_override = raw
+                .split([';', '\r', '\n'])
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .collect();
+        }
+        run.engine_args
+            .extend(args::overrides(&self.engine_override)?);
+        self.plan(&mut run, workload, bucket, threads, &label, &stamp)?;
+        Ok(run)
+    }
+
+    fn data_settings(
+        &self,
+        env: &Environment,
+        workload: Workload,
+        run: &mut Run,
+    ) -> Result<(), String> {
+        if self.read_items_file.is_some() {
+            run.warnings
+                .push("ignoring --read-items-file outside mixed. Use --items-file for read".into());
+        }
+        if self
+            .part_size
+            .as_deref()
+            .or(env.get("SPT_PART_SIZE"))
+            .is_some_and(|s| !s.is_empty())
+        {
+            if workload == Workload::Read && self.items_file.is_some() {
+                run.warnings
+                    .push("ignoring part size for read --items-file".into());
+            } else if workload != Workload::Mock {
+                return Err("multipart uploads are unavailable in this build. Remove --part-size or SPT_PART_SIZE".into());
+            }
+        }
+        if let Some(percent) = self.object_data_compressibility.or(env.parse(
+            "SPT_OBJECT_DATA_COMPRESSIBILITY",
+            self.object_data_compressibility.is_none(),
+        )?) {
+            if !(0.0..=100.0).contains(&percent) {
+                return Err("--object-data-compressibility must be between 0 and 100".into());
+            }
+            run.engine_args
+                .push(format!("--item-data-input-compressibility={percent}"));
+        }
+        if let Some(dedupable) = self.object_data_dedupable.or(env.parse(
+            "SPT_OBJECT_DATA_DEDUPABLE",
+            self.object_data_dedupable.is_none(),
+        )?) {
+            run.engine_args
+                .push(format!("--item-data-dedupable={dedupable}"));
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests;

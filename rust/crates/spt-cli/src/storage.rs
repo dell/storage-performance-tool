@@ -1,0 +1,158 @@
+use crate::{Environment, Flags, Run};
+use http::Uri;
+use std::collections::HashSet;
+
+impl Flags {
+    pub fn s3(&self, env: &Environment, run: &mut Run) -> Result<String, String> {
+        let driver = self
+            .s3_driver
+            .as_deref()
+            .or(env.get("SPT_S3_DRIVER"))
+            .unwrap_or("default");
+        let rdma = self
+            .use_rdma
+            .or(env.parse("SPT_RDMA", self.use_rdma.is_none())?)
+            .unwrap_or(false);
+        if rdma
+            || !matches!(
+                driver.to_ascii_lowercase().as_str(),
+                "default" | "netty" | "s3"
+            )
+        {
+            return Err("this native profile only supports the core S3 driver (--s3-driver default or netty). AWS SDK and RDMA drivers require a different build".into());
+        }
+        let bucket = self.bucket_name(env, &mut run.warnings)?;
+        let endpoints: Vec<_> = if self.endpoints.is_empty() {
+            env.get("S3_ENDPOINTS")
+                .or(env.get("S3_ENDPOINT"))
+                .ok_or("missing --endpoints or S3_ENDPOINTS")?
+                .split(',')
+                .collect()
+        } else {
+            self.endpoints.iter().map(String::as_str).collect()
+        };
+        append_nodes(&endpoints, &mut run.engine_args)?;
+        let uid = self
+            .access_key
+            .as_deref()
+            .or(env.get("S3_ACCESS_KEY"))
+            .filter(|v| !v.is_empty())
+            .ok_or("missing --access-key or S3_ACCESS_KEY")?;
+        let secret = self
+            .secret_key
+            .as_deref()
+            .or(env.get("S3_SECRET_KEY"))
+            .filter(|v| !v.is_empty())
+            .ok_or("missing --secret-key or S3_SECRET_KEY")?;
+        let version = self
+            .auth_version
+            .or(env.parse("S3_AUTH_VERSION", self.auth_version.is_none())?)
+            .unwrap_or(4);
+        if !matches!(version, 2 | 4) {
+            return Err("--auth-version must be 2 or 4".into());
+        }
+        run.engine_args.extend([
+            format!("--storage-auth-uid={uid}"),
+            format!("--storage-auth-secret={secret}"),
+            format!("--storage-auth-version={version}"),
+            format!(
+                "--storage-targetBucket-provision={}",
+                self.provision_target_bucket
+            ),
+        ]);
+        if let Some(region) = self.region.as_deref().or(env.get("S3_REGION")) {
+            run.engine_args.push(format!("--storage-region={region}"));
+        }
+        Ok(bucket)
+    }
+
+    fn bucket_name(&self, env: &Environment, warnings: &mut Vec<String>) -> Result<String, String> {
+        let mut buckets = self.buckets.iter().map(String::as_str).collect::<Vec<_>>();
+        if buckets.is_empty()
+            && self.bucket.is_none()
+            && self.bucket_count.is_none()
+            && let Some(csv) = env.get("S3_BUCKETS")
+        {
+            if env.get("S3_BUCKET").is_some() {
+                warnings.push("using S3_BUCKETS, ignoring S3_BUCKET".into());
+            }
+            buckets.extend(csv.split(','));
+        }
+        if buckets.len() > 1 || self.bucket_count.is_some_and(|n| n != 1) {
+            return Err("this build supports one target bucket. Set --bucket explicitly to override S3_BUCKETS".into());
+        }
+        let bucket = buckets
+            .first()
+            .copied()
+            .or(self.bucket.as_deref())
+            .or(env.get("S3_BUCKET"))
+            .unwrap_or_default()
+            .trim()
+            .trim_start_matches('/');
+        if bucket.is_empty()
+            || matches!(bucket, "." | "..")
+            || !bucket
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b".-_".contains(&b))
+        {
+            return Err("missing or invalid --bucket or S3_BUCKET".into());
+        }
+        Ok(bucket.into())
+    }
+}
+
+// Shared ports are stored separately. Mixed ports stay attached to each address.
+fn append_nodes(raw: &[&str], out: &mut Vec<String>) -> Result<(), String> {
+    const INVALID: &str =
+        "invalid --endpoints. Use HTTP(S) URLs with a host and optional port only";
+    let mut nodes = vec![];
+    let mut seen = HashSet::new();
+    let mut secure = None;
+    for endpoint in raw {
+        let endpoint = endpoint.trim();
+        let uri = endpoint.parse::<Uri>().map_err(|_| INVALID)?;
+        let tls = match uri.scheme_str() {
+            Some("https") => true,
+            Some("http") => false,
+            _ => return Err(INVALID.into()),
+        };
+        if secure.replace(tls).is_some_and(|old| old != tls) {
+            return Err("all endpoints must use the same scheme".into());
+        }
+        let addr = uri.authority().ok_or(INVALID)?;
+        let host = addr.host();
+        if host.is_empty() || endpoint.contains(['@', '#', '?']) || uri.path() != "/" {
+            return Err(INVALID.into());
+        }
+        let port = if host == addr.as_str() {
+            if tls { 443 } else { 80 }
+        } else {
+            addr.port_u16().filter(|p| *p > 0).ok_or(INVALID)?
+        };
+        let node = (host.to_owned(), port);
+        if seen.insert(node.clone()) {
+            nodes.push(node);
+        }
+    }
+    let tls = secure.ok_or(INVALID)?;
+    let mut port = nodes[0].1;
+    if nodes.iter().any(|(_, p)| *p != port) {
+        port = 0;
+    }
+    let addrs = nodes
+        .into_iter()
+        .map(|(host, p)| {
+            if port == 0 {
+                format!("{host}:{p}")
+            } else {
+                host
+            }
+        })
+        .collect::<Vec<_>>();
+    out.extend([
+        format!("--storage-net-node-addrs={}", addrs.join(",")),
+        format!("--storage-net-node-port={port}"),
+        format!("--storage-net-ssl-enabled={tls}"),
+    ]);
+    Ok(())
+}
