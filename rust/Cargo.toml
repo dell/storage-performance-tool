@@ -1,6 +1,8 @@
 [workspace]
 resolver = "3"
 members = [
+    "crates/spt-driver-s3",
+    "crates/spt-http",
     "crates/spt-bin",
     "crates/spt-build-info",
     "crates/spt-config",

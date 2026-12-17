@@ -1,0 +1,24 @@
+[package]
+name = "spt-driver-s3"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+aws-lc-rs.workspace = true
+base64 = "0.22"
+hex.workspace = true
+httpdate = "1"
+serde_json.workspace = true
+spt-core = { path = "../spt-core" }
+spt-http = { path = "../spt-http" }
+
+[dev-dependencies]
+rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs"] }
+rustls.workspace = true
+tokio-rustls.workspace = true
+tokio.workspace = true
+
+[lints]
+workspace = true
