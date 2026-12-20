@@ -551,6 +551,43 @@ public class S3StorageDriver<I extends Item, O extends Operation<I>>
 		}
 	}
 
+	/**
+	 * A signing thread's SigV4 state: its HMAC, kept initialized with the signing key it last used,
+	 * and the {@code x-amz-date} of the second it last signed in. Signing keys are derived once per
+	 * secret and date and never changed, so the same array means the same key. Getting and keying a
+	 * new HMAC, and formatting the date, for every request cost the single dispatch thread a large
+	 * share of its time.
+	 */
+	static final class SigV4ThreadState {
+		private Mac mac;
+		private byte[] macKey;
+		private long dateSecond = Long.MIN_VALUE;
+		private String date;
+
+		byte[] sign(final String data, final byte[] key) throws NoSuchAlgorithmException, InvalidKeyException {
+			if (mac == null) {
+				mac = Mac.getInstance(S3Api.SIGN_V4_METHOD);
+			}
+			if (key != macKey) {
+				macKey = null;
+				mac.init(new SecretKeySpec(key, "RawBytes"));
+				macKey = key;
+			}
+			return mac.doFinal(data.getBytes(UTF_8));
+		}
+
+		String amazonDate(final Instant now) {
+			final var second = now.getEpochSecond();
+			if (second != dateSecond) {
+				date = DateUtil.formatAmazon(now);
+				dateSecond = second;
+			}
+			return date;
+		}
+	}
+
+	private static final ThreadLocal<SigV4ThreadState> SIGV4_THREAD_STATE = ThreadLocal.withInitial(SigV4ThreadState::new);
+
 	private static byte[] HmacSHA256(String data, byte[] key) throws NoSuchAlgorithmException, InvalidKeyException {
 		Mac mac = Mac.getInstance(S3Api.SIGN_V4_METHOD);
 		mac.init(new SecretKeySpec(key, "RawBytes"));
@@ -3326,9 +3363,9 @@ public class S3StorageDriver<I extends Item, O extends Operation<I>>
 				}
 
 				// Set signing timestamp using SigV4 header
-				final Instant now = Instant.now();
+				final var sigV4 = SIGV4_THREAD_STATE.get();
 				httpHeaders.remove(HttpHeaderNames.DATE);
-				httpHeaders.set(S3Api.AMZ_DATE_HEADER, DateUtil.formatAmazon(now));
+				httpHeaders.set(S3Api.AMZ_DATE_HEADER, sigV4.amazonDate(Instant.now()));
 
 				// Set payload header
 				final String contentLengthHeader = httpHeaders.get(HttpHeaderNames.CONTENT_LENGTH);
@@ -3362,7 +3399,7 @@ public class S3StorageDriver<I extends Item, O extends Operation<I>>
 				if (Loggers.MSG.isTraceEnabled()) {
 					Loggers.MSG.trace("SigV4 stringToSign={}", stringToSign);
 				}
-				final var sigData = HmacSHA256(stringToSign, signingKey);
+				final var sigData = sigV4.sign(stringToSign, signingKey);
 				// 240 is an educated guess based on how v4 auth header looks generally
 				StringBuilder sb = new StringBuilder(240);
 				sb.append(S3Api.AUTH_V4_PREFIX)
