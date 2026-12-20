@@ -64,6 +64,10 @@ impl Payload {
         Ok(&self.file)
     }
 
+    pub(super) fn platform(&self) -> Platform {
+        self.platform
+    }
+
     pub fn sha256(&self) -> String {
         hex::encode(self.digest)
     }

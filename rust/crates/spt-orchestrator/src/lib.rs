@@ -2,6 +2,8 @@
 //! The caller authenticates the release source and the remote host.
 mod payload;
 mod release;
+mod staging;
+pub use staging::{SshHost, StagedWorker, WorkerImage};
 
 pub use payload::{MatchedPayload, Payload};
 use spt_build_info::is_valid_semver;
