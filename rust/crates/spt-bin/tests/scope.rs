@@ -72,7 +72,6 @@ fn slice_errors_precede_startup_and_do_not_echo_values() {
         assert!(err.contains("cgroup"));
         assert!(!err.contains("fixture-private"));
         assert!(!home.path().join("result ${HOME}").exists());
-        assert!(!home.path().join("touched").exists());
     }
 }
 

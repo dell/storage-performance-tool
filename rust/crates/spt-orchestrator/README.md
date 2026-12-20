@@ -117,11 +117,19 @@ the worker. A dropped handle alone supplies no proof of cleanup.
 The native Linux x86-64 and arm64 binary accepts the launcher's private
 `node --worker-session` invocation. The only optional argument is
 `--cgroup-slice NAME.slice`, which places the worker before key exchange.
-The SSH launcher currently uses the default placement. Workers require a
-complete schema 2 build record. The lease lasts 15 seconds and the drain
-allowance is 30 seconds. Cancellation with a clean drain exits 0. Setup
-failure, launch pipe loss, opening timeout and lease expiry exit 1.
-Invalid arguments exit 2.
+Use `StagedWorker::launch_with_slice` with a validated system slice name
+to request placement for the remote process. The launcher sends the name
+on the lifetime pipe. The worker rechecks the name and its actual cgroup
+before replying with the digest. A failure stops launch before key
+exchange. Plain `launch` keeps the worker in the SSH session's cgroup.
+Neither path moves the controller or grants the worker extra permissions.
+See [Linux system slices](../../README.md#isolate-an-engine-or-node-in-a-linux-system-slice)
+for requirements.
+
+Workers require a complete schema 2 build record. The lease lasts 15
+seconds and the drain allowance is 30 seconds. Cancellation with a clean
+drain exits 0. Setup failure, launch pipe loss, opening timeout and lease
+expiry exit 1. Invalid arguments exit 2.
 
 Both the native worker and the [Linux canary](examples/ssh_launch.rs) run
 an idle callback. Remote CLI orchestration, release download and workload
@@ -133,8 +141,10 @@ From the Rust workspace run `cargo test --locked -p spt-orchestrator`.
 On Linux x86-64 or arm64, `cargo test --locked -p spt-bin --test worker_session`
 exercises the native binary with util-linux `setsid` and GNU coreutils.
 The full lease timeout and real system scope tests are opt-in.
+The SSH canary checks the exact slice argument with a fixture worker.
+It never requests scope privileges for the SSH server.
 On Linux the default tests exercise the staging protocol locally using
-the shell, GNU coreutils and executable `/tmp`. One opt-in test checks
+the shell, util-linux, GNU coreutils and executable `/tmp`. One opt-in test checks
 timeout cleanup with `/usr/bin/sftp` and a local transport stub. The
 other needs `rustc`, OpenSSH clients, keygen, `/usr/sbin/sshd` and a writable, non-executable
 `/run/lock`. It creates a loopback server with temporary keys and an

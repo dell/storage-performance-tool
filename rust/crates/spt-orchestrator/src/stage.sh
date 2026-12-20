@@ -91,9 +91,9 @@ printf 'ready\n'
 IFS= read -r action || exit 1
 case "$action" in
     release) exit 0 ;;
-    launch)
-        cd /
-        exec setsid --wait /proc/self/fd/3 node --worker-session
-        ;;
+    launch) set -- ;;
+    "launch "*) set -- "--cgroup-slice=${action#launch }" ;;
     *) exit 1 ;;
 esac
+cd /
+exec setsid --wait /proc/self/fd/3 node --worker-session "$@"

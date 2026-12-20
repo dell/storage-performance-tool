@@ -6,6 +6,24 @@ use serde::{Deserialize, Serialize};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use time::OffsetDateTime;
 
+/// The controller and the native process accept the same bounded systemd
+/// unit name. This also excludes whitespace and launch protocol delimiters.
+pub fn validate_system_slice(name: &str) -> Result<(), &'static str> {
+    let stem = name.strip_suffix(".slice").unwrap_or_default();
+    if name.len() > 255
+        || stem.split('-').any(|part| {
+            part.is_empty()
+                || !part.as_bytes()[0].is_ascii_alphanumeric()
+                || !part
+                    .bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || b"_.".contains(&c))
+        })
+    {
+        return Err("invalid --cgroup-slice, expected a system slice name such as engines.slice");
+    }
+    Ok(())
+}
+
 /// Whole-second duration formats used by the Java engine's TimeUtil.
 pub fn parse_duration(text: &str) -> Option<Duration> {
     let (digits, unit) = text.split_at(text.bytes().take_while(u8::is_ascii_digit).count());

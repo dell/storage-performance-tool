@@ -7,20 +7,7 @@ pub struct Slice(String);
 impl Slice {
     pub fn parse(name: &str) -> Result<Self, &'static str> {
         let slice = Self(name.to_owned());
-        let stem = slice.0.strip_suffix(".slice").unwrap_or_default();
-        if slice.0.len() > 255
-            || stem.split('-').any(|part| {
-                part.is_empty()
-                    || !part.as_bytes()[0].is_ascii_alphanumeric()
-                    || !part
-                        .bytes()
-                        .all(|c| c.is_ascii_alphanumeric() || b"_.".contains(&c))
-            })
-        {
-            return Err(
-                "invalid --cgroup-slice, expected a system slice name such as engines.slice",
-            );
-        }
+        spt_core::validate_system_slice(&slice.0)?;
         Ok(slice)
     }
 

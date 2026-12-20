@@ -12,16 +12,27 @@ impl StagedWorker {
     /// Consume the verified descriptor exactly once. The caller is responsible
     /// for heartbeats and must drop the whole session on ambiguous failure.
     pub async fn launch(self, entry: &EngineBuildInfo) -> Result<RemoteWorker> {
+        self.launch_with_slice(entry, None).await
+    }
+
+    /// Request placement only on the remote worker. Its digest reply must
+    /// follow successful placement, before the controller sends the key.
+    pub async fn launch_with_slice(
+        self,
+        entry: &EngineBuildInfo,
+        slice: Option<&str>,
+    ) -> Result<RemoteWorker> {
+        let action = launch_action(slice)?;
         if assess_native(&[entry.clone(), self.build.clone()]) != Consistency::Consistent {
             return Err("incompatible worker build before launch");
         }
-        timeout(STARTUP, self.start(entry))
+        timeout(STARTUP, self.start(entry, &action))
             .await
             .map_err(|_| "worker launch timed out")?
     }
 
-    async fn start(mut self, entry: &EngineBuildInfo) -> Result<RemoteWorker> {
-        self.channel.send(b"launch\n").await?;
+    async fn start(mut self, entry: &EngineBuildInfo, action: &str) -> Result<RemoteWorker> {
+        self.channel.send(action.as_bytes()).await?;
         // Wait until the executable owns stdin. The shell must never see
         // or buffer any bytes belonging to the launch credential.
         if self.channel.line(64).await? != self.digest {
@@ -43,6 +54,16 @@ impl StagedWorker {
             process: self.channel,
             _forward: forward.child,
         })
+    }
+}
+
+fn launch_action(slice: Option<&str>) -> Result<String> {
+    match slice {
+        None => Ok("launch\n".into()),
+        Some(name) => {
+            spt_core::validate_system_slice(name)?;
+            Ok(format!("launch {name}\n"))
+        }
     }
 }
 
@@ -205,4 +226,28 @@ fn contact_is_bounded_and_never_controls_the_destination() {
     let contact = parse_contact("65535 01fe").unwrap();
     assert_eq!(contact.port, 65535);
     assert_eq!(contact.certificate_der, [1, 254]);
+}
+
+#[test]
+fn placement_is_one_bounded_launch_line() {
+    assert_eq!(launch_action(None).unwrap(), "launch\n");
+    assert_eq!(
+        launch_action(Some("io-test.slice")).unwrap(),
+        "launch io-test.slice\n"
+    );
+    for invalid in [
+        "",
+        "-.slice",
+        "_io.slice",
+        "a-.slice",
+        "a b.slice",
+        "a\nb.slice",
+        "a\rb.slice",
+        "a/b.slice",
+        "a$HOME.slice",
+        "--help",
+        &format!("{}.slice", "a".repeat(250)),
+    ] {
+        assert!(launch_action(Some(invalid)).is_err());
+    }
 }

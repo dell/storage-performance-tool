@@ -33,6 +33,7 @@ impl Fixture {
             "sh",
             "sha256sum",
             "stat",
+            "setsid",
         ] {
             symlink(Path::new("/usr/bin").join(name), bin.join(name)).unwrap();
         }
@@ -191,10 +192,25 @@ exec /usr/bin/rmdir "$@"
 }
 
 #[tokio::test]
-async fn local_channel_uses_verified_descriptor_and_releases_cleanly() {
+async fn local_channel_uses_verified_descriptor_for_release_and_launch() {
+    for (action, expected) in [
+        ("release", &[][..]),
+        ("launch", &["node", "--worker-session"]),
+        (
+            "launch bench-io.slice",
+            &["node", "--worker-session", "--cgroup-slice=bench-io.slice"],
+        ),
+    ] {
+        local_channel(action, expected).await;
+    }
+}
+
+async fn local_channel(action: &str, expected: &[&str]) {
     use aws_lc_rs::digest::{SHA256, digest};
     let fixture = Fixture::new();
-    let source = b"#!/bin/sh\n[ \"$*\" = 'version --json' ] || exit 1\necho verified\n";
+    let source = br#"#!/bin/sh
+if [ "$*" = 'version --json' ]; then echo verified; else printf '%s\n' "$@"; fi
+"#;
     let hash = hex::encode(digest(&SHA256, source));
     let mut command = tokio::process::Command::new("/bin/sh");
     command
@@ -219,7 +235,13 @@ async fn local_channel_uses_verified_descriptor_and_releases_cleanly() {
         channel.send(b"version\n").await.unwrap();
         assert_eq!(channel.line(16).await.unwrap(), "verified");
         assert_eq!(channel.line(16).await.unwrap(), "ready");
-        channel.send(b"release\n").await.unwrap();
+        channel
+            .send(format!("{action}\n").as_bytes())
+            .await
+            .unwrap();
+        for arg in expected {
+            assert_eq!(channel.line(256).await.unwrap(), *arg);
+        }
         channel.finish().await.unwrap();
     })
     .await

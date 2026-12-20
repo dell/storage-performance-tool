@@ -18,6 +18,11 @@ async fn main() {
         println!("{}", serde_json::json!(canary::build()));
     } else if args == ["node", "--worker-session"] {
         canary::worker().await;
+    } else if args == ["node", "--worker-session", "--cgroup-slice=bench-io.slice"] {
+        // Observe the exact argv without requesting real placement from sshd.
+        let home = std::path::PathBuf::from(env::var_os("HOME").unwrap());
+        std::fs::File::create_new(home.join("events/slice-received")).unwrap();
+        canary::worker().await;
     } else {
         assert!(args.is_empty());
         canary::controller().await;
@@ -150,7 +155,12 @@ mod canary {
             let uploaded = host.stage(&image, dest).await.unwrap();
             assert!(!uploaded.preinstalled());
             assert!(fs::read_dir(&stage).unwrap().next().is_none());
-            let mut session = uploaded.launch(&build()).await.unwrap();
+            let mut session = uploaded
+                .launch_with_slice(&build(), Some("bench-io.slice"))
+                .await
+                .unwrap();
+            fs::remove_file(events.join("slice-received"))
+                .expect("missing slice on uploaded worker");
             assert_eq!(session.build(), &build());
             assert_eq!(session.lease(), LEASE);
             for _ in 0..4 {
@@ -162,6 +172,14 @@ mod canary {
             println!("uploaded worker heartbeats, cancellation and exit confirmed");
 
             fs::copy(exe, &installed).unwrap();
+            let staged = host.stage(&image, dest).await.unwrap();
+            assert!(
+                staged
+                    .launch_with_slice(&build(), Some("bench.slice\nlaunch"))
+                    .await
+                    .is_err()
+            );
+            assert!(fs::read_dir(&events).unwrap().next().is_none());
             let staged = host.stage(&image, dest).await.unwrap();
             let mut wrong = build();
             wrong.features.clear();

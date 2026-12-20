@@ -10,6 +10,7 @@ aws-lc-rs.workspace = true
 flate2 = "1"
 hex.workspace = true
 serde_json.workspace = true
+spt-core = { path = "../spt-core" }
 spt-cluster = { path = "../spt-cluster" }
 spt-build-info = { path = "../spt-build-info" }
 tempfile = "3"
