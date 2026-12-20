@@ -60,6 +60,7 @@ import java.util.concurrent.atomic.LongAdder;
 import java.util.concurrent.locks.Lock;
 import java.util.concurrent.locks.LockSupport;
 import java.util.concurrent.locks.ReentrantLock;
+import java.util.concurrent.locks.ReentrantReadWriteLock;
 import org.apache.logging.log4j.Level;
 import org.apache.logging.log4j.ThreadContext;
 
@@ -106,6 +107,8 @@ public class LoadGeneratorImpl<I extends Item, O extends Operation<I>> extends T
 	private final Lock inputLock = new ReentrantLock();
 	private final int batchSize;
 	private final long countLimit;
+	/** The most recycled reads {@link #pollReads} takes under one hold of the admission lock. */
+	static final int RECYCLED_READS_PER_LOCK = 64;
 	private final boolean fileRead;
 	// Swapped under admissionLock at file-read recovery. The dry check reads it without the lock.
 	private volatile Queue<O> recycleQueue;
@@ -162,7 +165,13 @@ public class LoadGeneratorImpl<I extends Item, O extends Operation<I>> extends T
 	private volatile boolean admissionDeadlineSet;
 	private final AtomicBoolean assemblerFinished = new AtomicBoolean(false);
 	private final Lock assemblyLock = new ReentrantLock();
-	private final Lock admissionLock = new ReentrantLock();
+	// Every completing event loop recycles under the shared side, as do the generator's polls of
+	// recycled reads and its admission checks; those only touch concurrent structures and need only
+	// that no exclusive section (admission close, recovery, swaps) runs meanwhile. Every other
+	// section takes the exclusive side, as it took the single lock before.
+	private final ReentrantReadWriteLock admissionRwLock = new ReentrantReadWriteLock();
+	private final Lock admissionLock = admissionRwLock.writeLock();
+	private final Lock recycleLock = admissionRwLock.readLock();
 	private final long standaloneDeleteInputIdentityCount;
 	private final Set<IdentityKey<O>> bufferedOperations = ConcurrentHashMap.newKeySet();
 	private volatile OperationLifecycleTracker<O> operationLifecycle = OperationLifecycleTracker.disabled();
@@ -355,7 +364,17 @@ public class LoadGeneratorImpl<I extends Item, O extends Operation<I>> extends T
 						// when ops return quickly from the server.
 						var spins = 0;
 						while (n < limit) {
-							recycledOp = fileRead ? pollRead() : recycleQueue.poll();
+							if (fileRead) {
+								final var polled = pollReads(opBuff, limit - n);
+								if (polled > 0) {
+									n += polled;
+									spins = 0;
+									continue;
+								}
+								recycledOp = null;
+							} else {
+								recycledOp = recycleQueue.poll();
+							}
 							if (recycledOp != null) {
 								opBuff.add(recycledOp);
 								n++;
@@ -749,11 +768,11 @@ public class LoadGeneratorImpl<I extends Item, O extends Operation<I>> extends T
 	}
 
 	private boolean isAdmissionOpen() {
-		admissionLock.lock();
+		recycleLock.lock();
 		try {
 			return admissionAllowedLocked();
 		} finally {
-			admissionLock.unlock();
+			recycleLock.unlock();
 		}
 	}
 
@@ -1037,22 +1056,35 @@ public class LoadGeneratorImpl<I extends Item, O extends Operation<I>> extends T
 		return aggregateUnattemptedItemsCounter.sum();
 	}
 
-	/** A poll and the next admission must be indivisible with respect to recovery. */
-	private O pollRead() {
-		if (recycleQueue.isEmpty()) {
-			return null;
+	/**
+	 * A poll and the next admission must be indivisible with respect to recovery, which takes the
+	 * exclusive side of the admission lock. Moves up to {@code maxCount} recycled reads, at most
+	 * {@link #RECYCLED_READS_PER_LOCK}, into {@code opBuff} under one hold of the lock's shared side,
+	 * which every completing event loop takes in {@link #recycle}. Taking the lock once per
+	 * operation left this thread, the only one feeding the driver, parked behind the event loops
+	 * for much of the run.
+	 */
+	private int pollReads(final CircularBuffer<O> opBuff, final int maxCount) {
+		if (maxCount <= 0 || recycleQueue.isEmpty()) {
+			return 0;
 		}
-		admissionLock.lock();
+		final var limit = Math.min(maxCount, RECYCLED_READS_PER_LOCK);
+		var polled = 0;
+		recycleLock.lock();
 		try {
-			final O op = recycleQueue.poll();
-			if (op != null && isDeferredRead(op)) {
-				operationLifecycle.generatorBuffered(op);
-				bufferedOperations.add(identityKey(op));
+			O op;
+			while (polled < limit && (op = recycleQueue.poll()) != null) {
+				if (isDeferredRead(op)) {
+					operationLifecycle.generatorBuffered(op);
+					bufferedOperations.add(identityKey(op));
+				}
+				opBuff.add(op);
+				polled++;
 			}
-			return op;
 		} finally {
-			admissionLock.unlock();
+			recycleLock.unlock();
 		}
+		return polled;
 	}
 
 	private boolean isDeferredRead(final O op) {
@@ -1062,7 +1094,7 @@ public class LoadGeneratorImpl<I extends Item, O extends Operation<I>> extends T
 
 	@Override
 	public final void recycle(final O op) {
-		admissionLock.lock();
+		recycleLock.lock();
 		try {
 			if (!admissionAllowedLocked()) {
 				operationLifecycle.unattempted(op);
@@ -1085,7 +1117,7 @@ public class LoadGeneratorImpl<I extends Item, O extends Operation<I>> extends T
 				Loggers.ERR.warn("{}: recycle queue exceeded configured capacity ({})", name, recycleQueueCapacity);
 			}
 		} finally {
-			admissionLock.unlock();
+			recycleLock.unlock();
 		}
 	}
 

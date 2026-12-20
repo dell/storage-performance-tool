@@ -190,6 +190,84 @@ class LoadGeneratorImplRecycleTest {
 		}
 	}
 
+	@Test
+	void fileReadTakesMoreRecycledReadsThanOneLockHoldInOrder() throws Exception {
+		final var tracker = new OperationLifecycleTracker<DataOperation<DataItem>>();
+		final FileInput<DataItem> file = mock(FileInput.class);
+		final int count = 2 * LoadGeneratorImpl.RECYCLED_READS_PER_LOCK + 5;
+		try (var reads = new LoadGeneratorImpl<>(file, opsBuilder, List.of(), output, 4 * count, 0, 4 * count, true, false)) {
+			reads.operationLifecycle(tracker);
+			final var results = new ArrayList<DataOperation<DataItem>>();
+			for (int i = 0; i < count; i++) {
+				final var original = newOp("read-" + i);
+				assertTrue(tracker.dispatched(original));
+				original.status(Operation.Status.SUCC);
+				assertTrue(tracker.completionStarted(original));
+				final var result = (DataOperation<DataItem>) original.result();
+				reads.recycle(result);
+				assertTrue(tracker.terminal(original));
+				results.add(result);
+			}
+			reads.doWork(); // EOF
+			reads.doWork();
+			assertEquals(results, output.received, "every recycled read, in recycle order, over several lock holds");
+			for (final var result : results) {
+				assertEquals(OperationLifecycleState.GENERATOR_BUFFERED, result.lifecycle().state());
+			}
+			assertTrue(reads.isNothingToRecycle());
+		}
+	}
+
+	@Test
+	void concurrentReadRecyclersLoseAndRepeatNothing() throws Exception {
+		final var tracker = new OperationLifecycleTracker<DataOperation<DataItem>>();
+		final FileInput<DataItem> file = mock(FileInput.class);
+		final int threads = 8;
+		final int perThread = 500;
+		// doWork() runs on this thread only, so the collecting output needs no synchronization
+		final var received = output.received;
+		try (var reads = new LoadGeneratorImpl<>(file, opsBuilder, List.of(), output, 256, 0, threads * perThread, true, false)) {
+			reads.operationLifecycle(tracker);
+			reads.doWork(); // EOF
+			final var results = new CopyOnWriteArrayList<DataOperation<DataItem>>();
+			final var start = new CountDownLatch(1);
+			try (var executor = java.util.concurrent.Executors.newFixedThreadPool(threads)) {
+				final var recyclers = new ArrayList<java.util.concurrent.Future<?>>();
+				for (int t = 0; t < threads; t++) {
+					final int thread = t;
+					recyclers.add(executor.submit(() -> {
+						start.await();
+						for (int i = 0; i < perThread; i++) {
+							final var original = newOp("read-" + thread + "-" + i);
+							assertTrue(tracker.dispatched(original));
+							original.status(Operation.Status.SUCC);
+							assertTrue(tracker.completionStarted(original));
+							final var result = (DataOperation<DataItem>) original.result();
+							results.add(result);
+							reads.recycle(result);
+						}
+						return null;
+					}));
+				}
+				start.countDown();
+				final long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
+				while (received.size() < threads * perThread && System.nanoTime() < deadline) {
+					reads.doWork();
+				}
+				for (final var recycler : recyclers) {
+					recycler.get(5, TimeUnit.SECONDS);
+				}
+			}
+			assertEquals(threads * perThread, received.size());
+			final var unique = java.util.Collections.newSetFromMap(
+							new java.util.IdentityHashMap<DataOperation<DataItem>, Boolean>());
+			unique.addAll(received);
+			assertEquals(threads * perThread, unique.size(), "no recycled read is sent twice");
+			assertTrue(unique.containsAll(results), "every recycled read is sent");
+			assertTrue(reads.isNothingToRecycle());
+		}
+	}
+
 	/**
 	 * Exhaust item input, then recycle one op, then call doWork() again.
 	 * The recycled op should appear in the output via the single-op path.
