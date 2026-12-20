@@ -7,7 +7,9 @@ reuse. The CLI does not yet launch remote workers.
    `Platform::from_uname`. The supported machines are x86-64 and Arm64.
 2. For a matching Linux build, call `Payload::current` with the running
    binary's own Engine Build Information. It reads `/proc/self/exe` and
-   keeps that file open. Otherwise, use `Platform::release_name` to select
+   keeps that file open. A source archive build with unknown dirty state
+   cannot supply a complete record for self-staging. For a different
+   controller platform, use `Platform::release_name` to select
    the exact gzip asset for the required version and architecture.
 3. Supply the trusted release's `SHA256SUMS` and archive to
    `Payload::release`. The caller must authenticate the release source
@@ -17,6 +19,7 @@ reuse. The CLI does not yet launch remote workers.
    header check verifies the platform. The OS loader still determines
    whether the executable can run.
 4. Use `Payload::reader` for transfers. Each call rewinds the same file.
+   Finish one transfer before reusing that payload for another.
    Obtain the remote executable's SHA-256 independently and pass its
    64 hex digits to `Payload::match_digest`. Check the exact file that
    will run before issuing even a version command. Use an owned, private

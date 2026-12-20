@@ -23,8 +23,11 @@ pub struct Payload {
 impl Payload {
     /// Only for the single native binary on a compatible Linux controller.
     pub fn current(platform: Platform, build: EngineBuildInfo) -> Result<Self, &'static str> {
-        if !cfg!(target_os = "linux") || !complete(&build, platform) {
-            return Err("incompatible controller executable");
+        if !complete(&build) {
+            return Err("self-staging requires a complete native controller build record");
+        }
+        if !cfg!(target_os = "linux") || !platform.accepts(&build.target) {
+            return Err("controller executable does not match the Linux worker platform");
         }
         let file = File::open("/proc/self/exe").map_err(|_| "cannot open controller executable")?;
         Self::read(platform, Source::Running(build), file)
@@ -101,10 +104,8 @@ fn hash(file: &mut File, platform: Platform) -> Result<[u8; 32], &'static str> {
         .expect("SHA-256 is 32 bytes"))
 }
 
-fn complete(build: &EngineBuildInfo, platform: Platform) -> bool {
-    build.schema_version == 2
-        && build.status() == RecordStatus::Complete
-        && platform.accepts(&build.target)
+fn complete(build: &EngineBuildInfo) -> bool {
+    build.schema_version == 2 && build.status() == RecordStatus::Complete
 }
 
 /// A digest match for one probe. A later transfer or launch needs a fresh probe.
@@ -119,7 +120,7 @@ impl MatchedPayload<'_> {
         }
         let build: EngineBuildInfo =
             serde_json::from_slice(output).map_err(|_| "invalid worker version output")?;
-        if !complete(&build, self.0.platform) {
+        if !complete(&build) || !self.0.platform.accepts(&build.target) {
             return Err("incomplete or incompatible worker build");
         }
         let matches = match &self.0.source {

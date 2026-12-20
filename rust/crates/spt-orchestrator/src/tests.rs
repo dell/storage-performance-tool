@@ -84,6 +84,12 @@ fn exact_unique_checksum_required_before_decoding() {
     let valid = format!("{hash} *{ASSET}\r\n");
     let run = |sums: &str| Payload::release(LinuxAmd64, VERSION, sums, &archive);
     assert!(run(&valid).is_ok());
+    let spaced = format!("{hash}\u{00a0}*{ASSET}\n");
+    assert_eq!(
+        run(&format!("{valid}{spaced}")).err(),
+        Some("ambiguous worker archive checksum")
+    );
+    assert!(run(&spaced).is_ok());
     assert!(run(&format!("{hash} {ASSET}.extra\n{valid}")).is_ok());
     for bad in [
         String::new(),
@@ -98,6 +104,32 @@ fn exact_unique_checksum_required_before_decoding() {
     assert_eq!(
         Payload::release(LinuxAmd64, VERSION, &valid, b"not a gzip").err(),
         Some("worker archive checksum mismatch")
+    );
+}
+
+#[test]
+fn archive_and_checksum_input_caps_are_inclusive() {
+    const MIB: usize = 1024 * 1024;
+    let archive = gzip(&elf(62));
+    let mut sums = format!("{}  {ASSET}\n", sha(&archive));
+    sums.push_str(&"\n".repeat(MIB - sums.len()));
+    assert!(Payload::release(LinuxAmd64, VERSION, &sums, &archive).is_ok());
+    sums.push('\n');
+    assert_eq!(
+        Payload::release(LinuxAmd64, VERSION, &sums, &archive).err(),
+        Some("worker release asset too large")
+    );
+
+    // At the compressed limit proceed to checksum validation. One more byte
+    // must be refused before hashing or attempting to decode the archive.
+    let bytes = vec![0; 100 * MIB + 1];
+    assert_eq!(
+        Payload::release(LinuxAmd64, VERSION, "", &bytes[..100 * MIB]).err(),
+        Some("missing worker archive checksum")
+    );
+    assert_eq!(
+        Payload::release(LinuxAmd64, VERSION, "", &bytes).err(),
+        Some("worker release asset too large")
     );
 }
 
@@ -199,7 +231,16 @@ fn current_executable_and_expected_build_must_both_match() {
         development: true,
         ..build()
     };
-    assert!(Payload::current(other, record.clone()).is_err());
+    assert_eq!(
+        Payload::current(other, record.clone()).err(),
+        Some("controller executable does not match the Linux worker platform")
+    );
+    let mut archived = record.clone();
+    archived.source_dirty = None;
+    assert_eq!(
+        Payload::current(platform, archived).err(),
+        Some("self-staging requires a complete native controller build record")
+    );
     let candidate = Payload::current(platform, record.clone()).unwrap();
     let digest = candidate.sha256();
     let verify = |r: &EngineBuildInfo| {

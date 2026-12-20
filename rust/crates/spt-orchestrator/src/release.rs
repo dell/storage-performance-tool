@@ -7,12 +7,14 @@ use std::{
 
 // Match the Go updater's compressed and extracted size limits.
 const MAX_COMPRESSED: usize = 100 * 1024 * 1024;
+const MAX_CHECKSUMS: usize = 1024 * 1024;
 const MAX_EXECUTABLE: u64 = 250 * 1024 * 1024;
 
 fn checksum(sums: &str, asset: &str) -> Result<[u8; 32], &'static str> {
     let mut found = None;
     for line in sums.lines() {
-        let mut fields = line.split_ascii_whitespace();
+        // Match Go's strings.Fields so Unicode separators cannot hide a duplicate.
+        let mut fields = line.split_whitespace();
         let (Some(sum), Some(name)) = (fields.next(), fields.next()) else {
             continue;
         };
@@ -30,10 +32,11 @@ fn checksum(sums: &str, asset: &str) -> Result<[u8; 32], &'static str> {
 }
 
 pub(super) fn extract(asset: &str, sums: &str, archive: &[u8]) -> Result<File, &'static str> {
-    if archive.len() > MAX_COMPRESSED || sums.len() > 1024 * 1024 {
+    if archive.len() > MAX_COMPRESSED || sums.len() > MAX_CHECKSUMS {
         return Err("worker release asset too large");
     }
-    if digest(&SHA256, archive).as_ref() != checksum(sums, asset)? {
+    let expected = checksum(sums, asset)?;
+    if digest(&SHA256, archive).as_ref() != expected {
         return Err("worker archive checksum mismatch");
     }
     let mut file = tempfile::tempfile().map_err(|_| "cannot create temporary worker file")?;
