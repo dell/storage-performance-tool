@@ -100,25 +100,34 @@ pub struct ByteProgress {
 struct ProgressGuard {
     bytes: u64,
     completed: u64,
-    stalled_since: Option<Duration>,
+    stalled_since: Option<(Duration, u64)>,
+    confirm: bool,
 }
 
 impl ProgressGuard {
-    // With no independent bound, a stream of empty or failed responses
-    // must not run forever. Only evaluate the timeout on a new completion.
-    // Slow transfers and rate-limited waits alone cannot trigger it.
-    fn stalled(&mut self, sample: ByteProgress, now: Duration) -> bool {
+    // Do not mistake two isolated failures or one torn snapshot for a
+    // stream of completions. Wait for more than one full set of lanes
+    // after the first observation, then check bytes again on the next sweep.
+    fn stalled(&mut self, sample: ByteProgress, now: Duration, lanes: usize) -> bool {
         if sample.bytes != self.bytes {
-            self.bytes = sample.bytes;
-            self.completed = sample.completed;
-            self.stalled_since = None;
+            *self = Self {
+                bytes: sample.bytes,
+                completed: sample.completed,
+                ..Self::default()
+            };
             return false;
+        }
+        if self.confirm {
+            return true;
         }
         if self.completed == sample.completed {
             return false;
         }
         self.completed = sample.completed;
-        now - *self.stalled_since.get_or_insert(now) >= Duration::from_secs(30)
+        let (start, first) = *self.stalled_since.get_or_insert((now, sample.completed));
+        self.confirm = now - start >= Duration::from_secs(30)
+            && sample.completed.saturating_sub(first) > lanes as u64;
+        false
     }
 }
 
@@ -364,7 +373,7 @@ pub fn run<W: Workload>(
                 }
                 if limits.count.is_none()
                     && limits.duration.is_none()
-                    && progress.stalled(sample, elapsed)
+                    && progress.stalled(sample, elapsed, limits.concurrency)
                 {
                     // A measured stop condition does not imply lost custody.
                     break Stop::NoByteProgress;
@@ -446,6 +455,7 @@ mod tests {
                     completed,
                 },
                 Duration::from_secs(at),
+                1,
             )
         };
         assert!(!stalled(1, 0, 1));
@@ -453,6 +463,13 @@ mod tests {
         assert!(!stalled(2, 100, 40));
         assert!(!stalled(3, 100, 41));
         assert!(!stalled(4, 100, 70));
-        assert!(stalled(5, 100, 71));
+        assert!(!stalled(5, 100, 71));
+        // A byte increase on the confirmation sweep cancels the stop.
+        assert!(!stalled(5, 120, 72));
+        assert!(!stalled(6, 120, 73));
+        assert!(!stalled(7, 120, 110));
+        assert!(!stalled(7, 120, 111));
+        assert!(!stalled(8, 120, 112));
+        assert!(stalled(8, 120, 113));
     }
 }

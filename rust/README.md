@@ -148,9 +148,13 @@ including actual GET response sizes. The manager checks the counters on its
 and requests already in flight, can carry the total past the limit. Use
 `load.op.limit.count` for a strict operation cap. A finite input, a count
 or a deadline can end the step first. Bodyless steps require one of those
-other bounds. If size is the only bound and completions continue without
-adding bytes for 30 seconds, the step fails on the next such completion.
-The stop reason is `NoByteProgress`. A slow request alone cannot trigger
+other bounds.
+
+With only a byte limit, the engine checks for repeated empty or failed
+operations. After the first observation, it waits for at least 30 seconds
+and more additional completions than the configured concurrency. If the
+next sweep still shows no byte progress, it fails the step and records
+`NoByteProgress`. A slow request alone cannot trigger
 the guard, but failures or empty responses on another lane can. For slow
 transfers or widely spaced attempts, add a count or time limit to disable
 this guard. At a size stop, outstanding requests have `load.op.wait.limit`

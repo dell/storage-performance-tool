@@ -111,6 +111,26 @@ fn empty_recycled_manifest_fails_but_remains_reconciled() {
     assert!(error.contains("without byte progress"));
     assert_eq!(rx.try_iter().last().unwrap()["state"], "FAILED");
     let result = custody(&s);
+    let dir = s.home.join("log/bytes");
+    assert!(
+        fs::read_to_string(dir.join("errors.log"))
+            .unwrap()
+            .contains(&error)
+    );
+    for name in [
+        "operation.lifecycle.csv",
+        "operation.lifecycle.node-000.csv",
+    ] {
+        let evidence = fs::read_to_string(dir.join(name)).unwrap();
+        let mut rows = evidence.lines();
+        let col = rows
+            .next()
+            .unwrap()
+            .split(',')
+            .position(|x| x == "terminal")
+            .unwrap();
+        assert_eq!(rows.next().unwrap().split(',').nth(col), Some("true"));
+    }
     assert_eq!(result["stop"], "NoByteProgress");
     assert_eq!(result["unresolved"], 0);
 }

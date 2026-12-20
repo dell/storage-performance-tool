@@ -365,6 +365,15 @@ impl PreparedStep {
             )
             .map_err(|_| "cannot write storage failure evidence")?;
         }
+        const NO_PROGRESS: &str =
+            "size-limited step completed operations without byte progress for 30 seconds";
+        if report.stop == Stop::NoByteProgress {
+            File::options()
+                .append(true)
+                .open(step.directory.join("errors.log"))
+                .and_then(|mut log| writeln!(log, "{NO_PROGRESS}"))
+                .map_err(|_| "cannot write byte progress failure evidence")?;
+        }
         drop(step);
         let totals = report.totals;
         let cancelled = report.stop == Stop::Cancelled || cancel.load(Relaxed);
@@ -392,10 +401,7 @@ impl PreparedStep {
             return Err("step ended with unreconciled operations".into());
         }
         if stalled {
-            return Err(
-                "size-limited step completed operations without byte progress for 30 seconds"
-                    .into(),
-            );
+            return Err(NO_PROGRESS.into());
         }
         if ok == 0 {
             return Err(format!("step failed ({ok} succeeded, {failed} failed)"));
