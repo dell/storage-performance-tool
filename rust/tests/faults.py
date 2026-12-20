@@ -59,6 +59,13 @@ class Storage(BaseHTTPRequestHandler):
 
     def do_GET(self):
         self.server.gets += 1
+        if self.server.mode == "bytes":
+            # Declared size is 1 KiB. Neither a 503 nor its payload counts.
+            if self.server.gets == 2:
+                self.reply(503, b"x" * 4096)
+            else:
+                self.reply(200, b"x" * (256 if self.server.gets == 1 else 512))
+            return
         self.reply(200, self.server.objects[self.path])
 
     def do_DELETE(self):
@@ -94,6 +101,20 @@ def check(binary, mode, work):
                     "--cleanup",
                     "--read-phase-pause-seconds",
                     "1",
+                ]
+            elif mode == "bytes":
+                inventory = work / "items.csv"
+                inventory.write_text("/fixture/a,0,1024,0/0\n")
+                args = [
+                    "read",
+                    "--items-file",
+                    inventory,
+                    "-n",
+                    "10",
+                    "--engine-override",
+                    "load.step.limit.size=1KiB",
+                    "--engine-override",
+                    "load.op.limit.rate=4",
                 ]
             elif mode == "limit":
                 args += ["--engine-override", "load.op.limit.fail.count=1"]
@@ -146,6 +167,7 @@ def check(binary, mode, work):
             actual
             == {
                 "all": (1, 5, 0, 0, 0),
+                "bytes": (0, 0, 4, 0, 0),
                 "forbidden": (0, 5, 0, 0, 3),
                 "timeout": (0, 5, 0, 0, 4),
                 "limit": (0, 2, 0, 0, 1),
@@ -164,6 +186,11 @@ def check(binary, mode, work):
             counts = json.loads(path.read_text())
             assert counts["terminally_reconciled"]
             assert counts["selected"] == counts["accepted"] + counts["failed"]
+            if mode == "bytes":
+                assert counts["stop"] == "ByteLimit"
+                assert counts["accepted"] == 3
+                total = path.with_name("metrics.total.csv").read_text()
+                assert ",3,1,0,1280," in total
             failed = counts["failed"]
             failures += failed
             errors = path.with_name("errors.log").read_text()
@@ -183,7 +210,7 @@ def check(binary, mode, work):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary", type=Path)
-    modes = ["partial", "all", "limit", "idle", "slow", "forbidden", "timeout"]
+    modes = ["partial", "all", "limit", "idle", "slow", "forbidden", "timeout", "bytes"]
     parser.add_argument("--case", choices=modes)
     options = parser.parse_args()
     for mode in [options.case] if options.case else modes:

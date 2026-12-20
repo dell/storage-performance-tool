@@ -33,7 +33,7 @@ pub fn byte_limit(v: &Value) -> Result<u64, String> {
         .ok_or_else(|| "invalid load.step.limit.size".to_owned())
 }
 
-pub fn limits(v: &Value, finite: Option<u64>, item_size: usize) -> Result<Limits, String> {
+pub fn limits(v: &Value, finite: Option<u64>) -> Result<Limits, String> {
     let op = &v["load"]["op"];
     let step = &v["load"]["step"];
     let driver = &v["storage"]["driver"];
@@ -57,14 +57,6 @@ pub fn limits(v: &Value, finite: Option<u64>, item_size: usize) -> Result<Limits
     if op["recycle"]["mode"] != true
         && let Some(n) = finite
     {
-        count = Some(count.map_or(n, |max| max.min(n)));
-    }
-    let bytes = byte_limit(v)?;
-    if bytes > 0 {
-        if item_size == 0 || finite.is_some() {
-            return Err("size limit requires fixed-size generated items".into());
-        }
-        let n = bytes.div_ceil(item_size as u64);
         count = Some(count.map_or(n, |max| max.min(n)));
     }
     let time = &step["limit"]["time"];

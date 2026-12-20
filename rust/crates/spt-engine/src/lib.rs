@@ -56,6 +56,7 @@ impl Limits {
 pub enum Stop {
     Exhausted,
     Deadline,
+    ByteLimit,
     FailureLimit,
     Cancelled,
     Error,
@@ -85,12 +86,51 @@ pub trait Connection {
     fn issue(&mut self, index: u64) -> impl Future<Output = Result<Sample, Failure>>;
 }
 
+/// One control-thread observation of successful payload bytes and all
+/// completed operations. The latter includes zero-byte and failed operations.
+#[derive(Clone, Copy, Debug)]
+pub struct ByteProgress {
+    pub limit: u64,
+    pub bytes: u64,
+    pub completed: u64,
+}
+
+#[derive(Default)]
+struct ProgressGuard {
+    bytes: u64,
+    completed: u64,
+    stalled_since: Option<Duration>,
+}
+
+impl ProgressGuard {
+    // With no independent bound, a stream of empty or failed responses
+    // must not run forever. Only evaluate the timeout on a new completion.
+    // Slow transfers and rate-limited waits alone cannot trigger it.
+    fn stalled(&mut self, sample: ByteProgress, now: Duration) -> bool {
+        if sample.bytes != self.bytes {
+            self.bytes = sample.bytes;
+            self.completed = sample.completed;
+            self.stalled_since = None;
+            return false;
+        }
+        if self.completed == sample.completed {
+            return false;
+        }
+        self.completed = sample.completed;
+        now - *self.stalled_since.get_or_insert(now) >= Duration::from_secs(30)
+    }
+}
+
 /// Worker callbacks are monomorphized. The controller alone samples and
 /// closes the window. A connection may hold thread-local, non-Send state.
 pub trait Workload: Send + Sync + 'static {
     type Client: Connection;
     fn connect(&self, shard: usize, lane: usize) -> Result<Self::Client, String>;
     fn record(&self, shard: usize, duration_us: u64, sample: Option<&Sample>);
+    /// Consult existing counters only for workloads with a byte limit.
+    fn byte_progress(&self) -> Option<ByteProgress> {
+        None
+    }
     fn tick(&self, in_flight: u64, exhausted: bool) -> Result<(), String>;
     fn close_window(&self, stop: Stop, in_flight: u64);
 }
@@ -297,6 +337,7 @@ pub fn run<W: Workload>(
     drop(tx);
     let mut total = CustodyTotals::default();
     let mut done = 0;
+    let mut progress = ProgressGuard::default();
     let mut next_tick = Duration::from_millis(10);
     let stop = loop {
         let elapsed = start.elapsed();
@@ -316,6 +357,18 @@ pub fn run<W: Workload>(
             break Stop::Deadline;
         }
         if elapsed >= next_tick {
+            if let Some(sample) = state.work.byte_progress() {
+                if sample.bytes >= sample.limit {
+                    break Stop::ByteLimit;
+                }
+                if limits.count.is_none()
+                    && limits.duration.is_none()
+                    && progress.stalled(sample, elapsed)
+                {
+                    state.fail("size-limited step completed operations without byte progress for 30 seconds".into());
+                    break Stop::Error;
+                }
+            }
             let exhausted = limits.count.is_some_and(|n| {
                 state
                     .gauges
@@ -375,4 +428,30 @@ pub fn run<W: Workload>(
         totals: total,
         error,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn guard_requires_completed_work_and_resets_on_progress() {
+        let mut guard = ProgressGuard::default();
+        let mut stalled = |completed, bytes, at| {
+            guard.stalled(
+                ByteProgress {
+                    limit: 1024,
+                    bytes,
+                    completed,
+                },
+                Duration::from_secs(at),
+            )
+        };
+        assert!(!stalled(1, 0, 1));
+        assert!(!stalled(1, 0, 35));
+        assert!(!stalled(2, 100, 40));
+        assert!(!stalled(3, 100, 41));
+        assert!(!stalled(4, 100, 70));
+        assert!(stalled(5, 100, 71));
+    }
 }

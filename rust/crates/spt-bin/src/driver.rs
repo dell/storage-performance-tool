@@ -30,6 +30,7 @@ pub struct Step {
     pub plan: Arc<Plan>,
     pub client: Option<ClientConfig>,
     pub metrics: StepMetrics,
+    pub byte_limit: Option<u64>,
     pub directory: PathBuf,
     pub publish: Publisher,
     pub last_publish: Mutex<Instant>,
@@ -135,6 +136,15 @@ impl Workload for Step {
             self.metrics.record(shard, false, 0, duration, 0);
         }
     }
+    fn byte_progress(&self) -> Option<spt_engine::ByteProgress> {
+        let limit = self.byte_limit?;
+        let (ok, failed, bytes) = self.metrics.totals();
+        Some(spt_engine::ByteProgress {
+            limit,
+            bytes,
+            completed: ok + failed,
+        })
+    }
     fn tick(&self, in_flight: u64, exhausted: bool) -> Result<(), String> {
         if exhausted {
             self.metrics.mark_scheduling_ended();
@@ -156,6 +166,7 @@ impl Workload for Step {
         let cause = match stop {
             Stop::Exhausted => "exhausted",
             Stop::Deadline => "time",
+            Stop::ByteLimit => "size",
             Stop::Cancelled => "cancelled",
             Stop::Error => "error",
             Stop::FailureLimit => "failure-limit",

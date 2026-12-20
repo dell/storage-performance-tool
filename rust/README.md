@@ -134,6 +134,18 @@ fractional bytes and preserves exact integers up to the signed 64-bit limit.
 A positive value below one byte is invalid because zero disables a size
 limit. A literal zero remains valid.
 
+`load.step.limit.size` counts payload bytes from successful operations,
+including actual GET response sizes. The manager checks the counters on its
+10 ms sweep. Work admitted between samples or while the manager is delayed,
+and requests already in flight, can carry the total past the limit. Use
+`load.op.limit.count` for a strict operation cap. A finite input, a count
+or a deadline can end the step first. Bodyless steps require one of those
+other bounds. If size is the only bound and completions continue without
+adding bytes for 30 seconds, the step fails on the next such completion.
+Waiting on a slow request alone does not trip this guard. Schema 5 progress
+still describes count or time, as in Java. Inspect the transferred bytes
+and the stop reason in the results for size-limited runs.
+
 Snapshots mask credential keys recursively, including HTTP headers and
 query arguments. API responses also hide scenario values. Local JavaScript
 diagnostics and redirects mask verbatim credential values from the starting

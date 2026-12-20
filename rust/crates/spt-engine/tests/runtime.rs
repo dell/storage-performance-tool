@@ -2,7 +2,7 @@ use spt_engine::{Connection, Failure, Limits, Sample, Stop, Workload, run};
 use std::{
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, Ordering::Relaxed},
+        atomic::{AtomicBool, AtomicU64, Ordering::Relaxed},
     },
     time::{Duration, Instant},
 };
@@ -15,6 +15,8 @@ struct Probe {
     slow: bool,
     fail: bool,
     reject: bool,
+    byte_limit: Option<u64>,
+    bytes: AtomicU64,
 }
 
 struct Lane {
@@ -57,7 +59,19 @@ impl Workload for Probe {
             fail: self.fail,
         })
     }
-    fn record(&self, _: usize, duration: u64, _: Option<&Sample>) {
+    fn byte_progress(&self) -> Option<spt_engine::ByteProgress> {
+        let limit = self.byte_limit?;
+        let bytes = self.bytes.load(Relaxed);
+        Some(spt_engine::ByteProgress {
+            limit,
+            bytes,
+            completed: bytes / 4096,
+        })
+    }
+    fn record(&self, _: usize, duration: u64, sample: Option<&Sample>) {
+        if let Some(s) = sample {
+            self.bytes.fetch_add(s.bytes, Relaxed);
+        }
         assert!(duration >= 1);
     }
     fn tick(&self, _: u64, _: bool) -> Result<(), String> {
@@ -107,6 +121,7 @@ fn exact_count_and_exhaustion_on_uneven_shards() {
 fn stuck_requests_are_unresolved_not_invented_failures() {
     let probe = Arc::new(Probe {
         stall: true,
+        byte_limit: Some(4096),
         ..Probe::default()
     });
     let cancel = Arc::new(AtomicBool::new(false));
@@ -240,4 +255,31 @@ fn preflight_and_runtime_share_limit_checks() {
     };
     one.validate().unwrap();
     assert_eq!(one.shards, 1);
+}
+
+#[test]
+fn threshold_closes_admission_and_reconciles_in_flight_work() {
+    let probe = Arc::new(Probe {
+        byte_limit: Some(4096),
+        slow: true,
+        ..Probe::default()
+    });
+    let report = run(
+        probe.clone(),
+        Limits {
+            count: None,
+            ..limits()
+        },
+        &AtomicBool::new(false),
+    )
+    .unwrap();
+    assert_eq!(report.stop, Stop::ByteLimit);
+    assert_eq!(*probe.stop.lock().unwrap(), [Stop::ByteLimit]);
+    assert!(report.totals.is_terminally_reconciled());
+    assert!(report.totals.accepted >= 1);
+    assert_eq!(report.totals.accepted * 4096, probe.bytes.load(Relaxed));
+    assert_eq!(
+        report.totals.accepted,
+        probe.seen.lock().unwrap().len() as u64
+    );
 }

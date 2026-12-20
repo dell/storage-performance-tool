@@ -54,6 +54,7 @@ pub struct PreparedStep {
     target: Option<driver::Target>,
     output: Option<PathBuf>,
     limits: spt_engine::Limits,
+    byte_limit: Option<u64>,
     metrics: MetricsConfig,
     precondition: bool,
 }
@@ -128,14 +129,25 @@ impl Scenario {
             ItemError::Configuration(s) => StepError::Configuration(s),
             ItemError::Inventory(s) => StepError::Execution(s),
         })?;
-        let limits = settings::limits(v, items.len(), items.size())?;
+        let limits = settings::limits(v, items.len())?;
+        let bytes = settings::byte_limit(v)?;
+        let byte_limit = (bytes > 0).then_some(bytes);
         if op == OpType::Delete
             && (items.len().is_none() || v["load"]["op"]["recycle"]["mode"] == true)
         {
             return Err("cleanup requires a finite item list without recycling".into());
         }
         if limits.count.is_none() && limits.duration.is_none() {
-            return Err("specify a count, a duration or a finite item input".into());
+            if byte_limit.is_none() {
+                return Err("specify a count, duration, size limit or finite item input".into());
+            }
+            // A real GET measures its response, independently of the nominal size.
+            let generated_empty = items.len().is_none()
+                && items.size() == 0
+                && (op == OpType::Create || v["storage"]["driver"]["type"] == "dummy-mock");
+            if matches!(op, OpType::Noop | OpType::Delete) || generated_empty {
+                return Err("a bodyless step needs a count, duration or finite item input".into());
+            }
         }
         let shuffle = if v["load"]["op"]["shuffle"] == true {
             if op != OpType::Read {
@@ -182,6 +194,7 @@ impl Scenario {
             target,
             output,
             limits,
+            byte_limit,
             metrics,
             precondition,
         })
@@ -219,6 +232,7 @@ impl PreparedStep {
             output,
             target,
             limits,
+            byte_limit,
             metrics,
             precondition,
             ..
@@ -233,6 +247,7 @@ impl PreparedStep {
         let step = Arc::new(Step {
             plan: Arc::new(plan),
             client,
+            byte_limit,
             metrics,
             directory,
             publish: publish.clone(),
