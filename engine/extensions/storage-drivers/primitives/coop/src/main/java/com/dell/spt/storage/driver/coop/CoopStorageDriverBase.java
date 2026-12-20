@@ -52,6 +52,13 @@ public abstract class CoopStorageDriverBase<I extends Item, O extends Operation<
 	static final int MAX_PART_RETRIES = 3;
 	static final String CHILD_OP_ENQUEUE_TIMEOUT_MILLIS_PROPERTY = "spt.mpu.child.enqueue.timeout.millis";
 	static final long DEFAULT_CHILD_OP_ENQUEUE_TIMEOUT_MILLIS = 30_000L;
+	/** The most operations {@link #put(List, int, int)} queues under one hold of the admission lock. */
+	static final int OPS_QUEUED_PER_LOCK = 64;
+	/**
+	 * How many times a completing event loop retries a busy admission lock before it leaves the
+	 * next operation to the dispatcher.
+	 */
+	static final int DIRECT_DISPATCH_LOCK_SPINS = 64;
 	/** Completion-driven direct dispatch; set to false to use dispatcher scheduling. */
 	static final String DIRECT_DISPATCH_PROPERTY = "spt.dispatch.direct";
 	private static final String KEY_FINALIZATION_ENQUEUED = "sptFinalizationEnqueued";
@@ -179,22 +186,37 @@ public abstract class CoopStorageDriverBase<I extends Item, O extends Operation<
 		var i = from;
 		try {
 			while (i < to && isStarted()) {
-				if (inOpQueue.remainingCapacity() == 0) {
+				// Prepare a run of operations outside the lock, then queue the run under one hold:
+				// the lock is shared with every event loop's direct dispatch, and one hold per
+				// operation left the generator parked behind them for much of the run.
+				final int end = Math.min(to, i + Math.min(inOpQueue.remainingCapacity(), OPS_QUEUED_PER_LOCK));
+				if (end <= i) {
 					break;
 				}
-				final O nextOp = ops.get(i);
-				if (!prepare(nextOp)) {
-					break;
-				}
-				admissionLock.lock();
+				var prepared = i;
+				Throwable prepareFailure = null;
 				try {
-					if (admissionOpen && offerIncomingOperation(nextOp)) {
-						i++;
-					} else {
-						break;
+					while (prepared < end && prepare(ops.get(prepared))) {
+						prepared++;
 					}
-				} finally {
-					admissionLock.unlock();
+				} catch (final Throwable t) {
+					prepareFailure = t;
+				}
+				if (prepared > i) {
+					admissionLock.lock();
+					try {
+						while (i < prepared && admissionOpen && offerIncomingOperation(ops.get(i))) {
+							i++;
+						}
+					} finally {
+						admissionLock.unlock();
+					}
+				}
+				if (prepareFailure != null && i == prepared) {
+					throwUnchecked(prepareFailure);
+				}
+				if (i < end) {
+					break;
 				}
 			}
 		} catch (final Throwable t) {
@@ -431,10 +453,16 @@ public abstract class CoopStorageDriverBase<I extends Item, O extends Operation<
 	 * {@code DISPATCHED}; the caller owns starting its transport or completing it as failed.
 	 */
 	protected final O pollForDirectDispatch() {
-		if (admissionLock == null || !isStarted() || dispatcherBacklog() > 0) {
+		// The unlocked checks only skip the lock when there is nothing to take; the locked checks decide.
+		if (admissionLock == null || !isStarted() || dispatcherBacklog() > 0
+						|| inOpQueue.isEmpty() || !childOpQueue.isEmpty()) {
 			return null;
 		}
-		admissionLock.lock();
+		// An event loop never parks here: a held lock means the generator or another loop is
+		// queueing or taking work, and the dispatcher, which drains in batches, takes this one.
+		if (!tryAdmissionLockBriefly()) {
+			return null;
+		}
 		try {
 			if (!admissionOpen || !childOpQueue.isEmpty()) {
 				return null;
@@ -462,6 +490,20 @@ public abstract class CoopStorageDriverBase<I extends Item, O extends Operation<
 	@Override
 	public final CompositeResults compositeResults() {
 		return CompositeResults.IN_PARTS;
+	}
+
+	/**
+	 * Takes the admission lock if it frees within a few spins. Holders keep it for a short claim or
+	 * queue run, so a brief spin usually gets it; an event loop never parks on it.
+	 */
+	private boolean tryAdmissionLockBriefly() {
+		for (var spins = 0; spins < DIRECT_DISPATCH_LOCK_SPINS; spins++) {
+			if (admissionLock.tryLock()) {
+				return true;
+			}
+			Thread.onSpinWait();
+		}
+		return admissionLock.tryLock();
 	}
 
 	/** Plain operations only: composite and partial work keeps the dispatcher's MPU accounting. */
