@@ -188,8 +188,9 @@ const (
 // Read-ahead bound of a --random-objects read step: its load.batch.size and its
 // storage.driver.limit.queue.input, per engine. The random input never ends, so without them the
 // engine builds reads until its 1,000,000-operation driver queue is full. While the queue is full
-// the generator's back-off parks for up to 1 ms, so the queue holds twice the reads that --threads
-// complete in 1 ms at a 125 µs response time.
+// the generator's back-off parks for up to 1 ms, so the driver can idle only when one engine
+// completes more reads in 1 ms than the queue holds: over 1,024,000 reads/s at the minimum, however
+// fast the storage answers.
 const (
 	RandomObjectsReadAheadPerThread = 16
 	RandomObjectsReadAheadMin       = 1024
