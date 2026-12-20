@@ -341,7 +341,7 @@ fn automatic_random_seeds_are_distinct_and_frozen_before_dispatch() {
 
 #[test]
 fn resolved_default_random_slices_generate_distinct_create_paths() {
-    let base = config(&[
+    let mut base = config(&[
         "--load-step-id=keys",
         "--load-step-node-addrs=one,two",
         "--load-op-limit-count=9",
@@ -349,7 +349,14 @@ fn resolved_default_random_slices_generate_distinct_create_paths() {
         "--item-data-size=1KiB",
         "--item-output-path=/bucket",
     ]);
-    let plan = LinearPlan::new(&base).unwrap();
+    assert_distinct_create_paths(&base);
+    base.merge(&json!({"item":{"naming":{"type":null}}}))
+        .unwrap();
+    assert_distinct_create_paths(&base);
+}
+
+fn assert_distinct_create_paths(base: &Config) {
+    let plan = LinearPlan::new(base).unwrap();
     let mut paths = std::collections::HashSet::new();
     for i in 0..3 {
         let slice = plan.slice(i).unwrap();
@@ -443,5 +450,27 @@ fn entry_override_is_distinct_from_a_worker_named_entry() {
             LinearPlan::new(&base).err(),
             Some("expected worker hostname or IPv4 address with optional port")
         );
+    }
+}
+
+#[test]
+fn a_single_blank_endpoint_is_left_to_the_driver() {
+    for workers in [None, Some("--load-step-node-addrs=one")] {
+        let mut flags = vec![
+            "--load-step-id=mock",
+            "--storage-driver-type=dummy-mock",
+            "--storage-net-node-slice=true",
+            "--storage-net-node-addrs=",
+        ];
+        flags.extend(workers);
+        let base = config(&flags);
+        let plan = LinearPlan::new(&base).unwrap();
+        for i in 0..plan.participants().len() {
+            let slice = plan.slice(i).unwrap();
+            assert_eq!(
+                slice.values()["storage"]["net"]["node"]["addrs"],
+                json!([""])
+            );
+        }
     }
 }

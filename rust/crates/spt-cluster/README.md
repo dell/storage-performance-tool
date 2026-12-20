@@ -35,10 +35,17 @@ Java ceiling split would disable the limit on a participant. For example,
 a failure limit of four on three participants would yield 2, 2 and 0.
 The planner refuses that split. Limits of three and five remain valid.
 
-Explicit random seeds retain Java's value on every participant. Repeated seeds
-can therefore generate the same names. For default random naming the
-planner derives distinct nonzero seeds from the resolved step seed and
-writes them into the slices. Preparing a slice again keeps that seed.
+With the default seed, the planner gives each participant a distinct
+nonzero random seed. This also applies when a scenario sets the naming
+type to `null`, which the native generator treats as random. Preparing a
+slice again keeps its seed.
+
+An explicit literal seed gives every participant the same value in Java
+and Rust. For an explicit seed expression such as `%{time:nanos()}`, Java
+evaluates the expression on each participant. Native configuration
+evaluates it once and shares the result. Both kinds of explicit seed can
+produce identical object paths across native participants. Leave the seed
+unset for independent random sequences.
 
 This is an internal planning library. The executable continues to reject
 distributed runs. Before dispatch, the coordinator must validate each

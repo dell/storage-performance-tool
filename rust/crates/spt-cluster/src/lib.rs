@@ -72,11 +72,9 @@ impl<'a> LinearPlan<'a> {
             return Err("invalid per-participant operation rate");
         }
         let naming = &v["item"]["naming"];
-        let serial = if n > 1
-            && naming["type"]
-                .as_str()
-                .is_some_and(|s| s.eq_ignore_ascii_case("serial"))
-        {
+        // The native item generator treats a null naming type as random.
+        let naming_type = naming["type"].as_str().unwrap_or("random");
+        let serial = if n > 1 && naming_type.eq_ignore_ascii_case("serial") {
             let seed = naming["seed"].as_i64().ok_or("invalid serial seed")?;
             let step = naming["step"].as_i64().ok_or("invalid serial step")?;
             let stride = step
@@ -93,9 +91,7 @@ impl<'a> LinearPlan<'a> {
         // it before serialization. A repeated slice request must be stable.
         let random_start = if n > 1
             && base.uses_default_naming_seed()
-            && naming["type"]
-                .as_str()
-                .is_some_and(|s| s.eq_ignore_ascii_case("random"))
+            && naming_type.eq_ignore_ascii_case("random")
         {
             let seed = naming["seed"]
                 .as_i64()
@@ -110,16 +106,16 @@ impl<'a> LinearPlan<'a> {
             let addrs = endpoints["addrs"]
                 .as_array()
                 .ok_or("invalid storage endpoints")?;
-            if addrs.is_empty()
-                || addrs.iter().any(|addr| {
-                    addr.as_str()
-                        .is_none_or(|s| s.trim().is_empty() || s.contains(','))
-                })
-            {
-                return Err("invalid storage endpoints");
-            }
+            // Java leaves a single endpoint untouched, including the blank
+            // placeholder accepted by drivers that do not need an endpoint.
             let mut m = addrs.len();
             if m > 1 {
+                if addrs.iter().any(|addr| {
+                    addr.as_str()
+                        .is_none_or(|s| s.trim().is_empty() || s.contains(','))
+                }) {
+                    return Err("invalid storage endpoints");
+                }
                 groups = nodes.names.len();
                 while m != 0 {
                     (groups, m) = (m, groups % m);
