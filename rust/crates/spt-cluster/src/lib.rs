@@ -1,0 +1,209 @@
+//! Entry Node configuration slicing for linear steps. No I/O or dispatch.
+//! A slice contains private engine settings. Only log Config::redacted().
+mod nodes;
+
+use nodes::Nodes;
+use serde_json::json;
+use spt_config::Config;
+
+/// An immutable plan over the resolved step. Keep only one copy of the
+/// source tree, even when every worker shares every storage endpoint.
+pub struct LinearPlan<'a> {
+    base: &'a Config,
+    nodes: Nodes,
+    count: Split,
+    failures: Split,
+    bytes: Split,
+    rate: f64,
+    serial: Option<(i64, i32)>,
+    groups: usize,
+}
+
+impl<'a> LinearPlan<'a> {
+    /// Call after resolving the step id and overlays, before worker startup.
+    /// The caller still validates each participant's driver and runtime limits.
+    pub fn new(base: &'a Config) -> Result<Self, &'static str> {
+        let v = base.values();
+        let mut nodes = Nodes::parse(v)?;
+        let op = &v["load"]["op"];
+        if op["delete"]["standalone"] == true {
+            return Err("standalone DELETE needs its own distribution plan");
+        }
+        let limit = &op["limit"];
+        let total = limit["count"].as_u64().ok_or("invalid operation count")?;
+        let exact = v["storage"]["integrity"]["output"]["requireExactCount"] == true;
+        if exact
+            && !v["storage"]["integrity"]["mode"]
+                .as_str()
+                .is_some_and(|mode| mode.eq_ignore_ascii_case("metadata"))
+        {
+            return Err("exact output requires metadata integrity mode");
+        }
+        if exact && total > 0 && total < nodes.names.len() as u64 {
+            nodes.names.truncate(total as usize);
+        }
+        let n = nodes.names.len() as u64;
+        if total > 0 && total < n {
+            return Err("operation count is below the Engine Participant count");
+        }
+        let count = Split::new(total, n, exact || empty_tail(total, n));
+        let failures = limit["fail"]["count"]
+            .as_u64()
+            .ok_or("invalid failure limit")?;
+        let size = &v["load"]["step"]["limit"]["size"];
+        let bytes = size
+            .as_u64()
+            .or_else(|| spt_core::size::parse_engine(size.as_str()?))
+            .ok_or("invalid step size limit")?;
+        // Zero means disabled. Never turn a safety bound off for just the tail.
+        if empty_tail(failures, n) || empty_tail(bytes, n) {
+            return Err("failure or size limit would leave a participant unbounded");
+        }
+        let rate = limit["rate"].as_f64().ok_or("invalid operation rate")?;
+        if rate < 0. || (rate > 0. && rate / n as f64 == 0.) {
+            return Err("invalid per-participant operation rate");
+        }
+        let naming = &v["item"]["naming"];
+        let serial = if n > 1
+            && naming["type"]
+                .as_str()
+                .is_some_and(|s| s.eq_ignore_ascii_case("serial"))
+        {
+            let seed = naming["seed"].as_i64().ok_or("invalid serial seed")?;
+            let step = naming["step"].as_i64().ok_or("invalid serial step")?;
+            let stride = step
+                .checked_mul(n as i64)
+                .and_then(|s| i32::try_from(s).ok())
+                .filter(|s| *s != 0)
+                .ok_or("invalid distributed serial stride")?;
+            Some((seed, stride))
+        } else {
+            None
+        };
+        let endpoints = &v["storage"]["net"]["node"];
+        let mut groups = 1;
+        if endpoints["slice"] == true {
+            let mut m = endpoints["addrs"]
+                .as_array()
+                .ok_or("invalid storage endpoints")?
+                .len();
+            if m > 1 {
+                groups = nodes.names.len();
+                while m != 0 {
+                    (groups, m) = (m, groups % m);
+                }
+            }
+        }
+        Ok(Self {
+            base,
+            nodes,
+            count,
+            failures: Split::new(failures, n, false),
+            bytes: Split::new(bytes, n, false),
+            rate: rate / n as f64,
+            serial,
+            groups,
+        })
+    }
+
+    /// Entry Node first, followed by participating workers in configured order.
+    pub fn participants(&self) -> &[String] {
+        &self.nodes.names
+    }
+
+    /// Materialize a single private slice. Do not send until the entire plan
+    /// has passed preflight and the worker session has been authenticated.
+    pub fn slice(&self, index: usize) -> Result<Config, String> {
+        let name = self
+            .participants()
+            .get(index)
+            .ok_or("invalid participant index")?;
+        let mut slice = self
+            .base
+            .for_participant(self.nodes.overrides.get(name).unwrap_or(&self.nodes.step));
+        let n = self.participants().len();
+        let mut changes = json!({});
+        if index == 0 {
+            changes["output-metrics-average-period"] = json!("0s");
+        }
+        if n > 1 {
+            changes["load-op-limit-count"] = json!(self.count.at(index));
+            changes["load-op-limit-fail-count"] = json!(self.failures.at(index));
+            changes["load-op-limit-rate"] = json!(self.rate);
+            if self.bytes.total > 0 {
+                changes["load-step-limit-size"] = json!(self.bytes.at(index));
+            }
+            if let Some((seed, stride)) = self.serial {
+                let offset = (i64::from(stride) / n as i64) * index as i64;
+                changes["item-naming-step"] = json!(stride);
+                changes["item-naming-seed"] = json!(seed.wrapping_add(offset));
+            }
+            if self.groups > 1 {
+                let endpoints = self.base.values()["storage"]["net"]["node"]["addrs"]
+                    .as_array()
+                    .ok_or("invalid storage endpoints")?;
+                let width = endpoints.len() / self.groups;
+                let start = index / (n / self.groups) * width;
+                changes["storage-net-node-addrs"] = json!(&endpoints[start..start + width]);
+            }
+        }
+        slice.merge(&changes)?;
+        Ok(slice)
+    }
+}
+
+fn empty_tail(total: u64, n: u64) -> bool {
+    total > 0 && (n - 1) * total.div_ceil(n) >= total
+}
+
+// Java's ceiling split keeps the original shares whenever every slice
+// gets work. For exact output or an empty tail the first r slices get q+1.
+struct Split {
+    total: u64,
+    share: u64,
+    extra: u64,
+}
+
+impl Split {
+    fn new(total: u64, n: u64, balanced: bool) -> Self {
+        if balanced {
+            Self {
+                total,
+                share: total / n,
+                extra: total % n,
+            }
+        } else {
+            Self {
+                total,
+                share: total.div_ceil(n),
+                extra: 0,
+            }
+        }
+    }
+    fn at(&self, index: usize) -> u64 {
+        let i = index as u64;
+        if self.extra != 0 {
+            self.share + u64::from(i < self.extra)
+        } else {
+            self.share.min(self.total - self.share * i)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn splits_conserve_totals_without_disabled_slices() {
+        for n in 1..=32 {
+            for total in (n..=500).chain([i64::MAX as u64, (1u64 << 53) + 1]) {
+                for balanced in [true, empty_tail(total, n)] {
+                    let split = Split::new(total, n, balanced);
+                    let parts = (0..n).map(|i| split.at(i as usize));
+                    assert!(parts.clone().all(|v| v > 0));
+                    assert_eq!(parts.sum::<u64>(), total);
+                }
+            }
+        }
+    }
+}

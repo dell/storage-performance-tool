@@ -24,3 +24,13 @@ with the engine's composite expression builder. The Rust test uses the same
 cases, expressions and [scenario overlays](scenarios.json). These checks
 exercise configuration only. CLI exits and workload execution require the
 integrated binary.
+
+## Linear step slices
+
+The same Gradle task runs [slices.json](slices.json) against the Java
+Entry Node's participant selection and configuration slicing methods.
+The Java client stays dormant. No RMI or storage driver starts.
+Run `(cd rust && cargo test --locked -p spt-cluster)` for the Rust side.
+Each expected path lists its values in participant order, Entry Node first.
+The cases cover a ceiling split, a balanced fallback, an exact-output
+prefix, exact-output balancing and an ordinary count too small to share.

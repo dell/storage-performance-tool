@@ -1,0 +1,53 @@
+[
+  {
+    "name": "serial, ceiling, endpoints and host overrides",
+    "args": [
+      "--run-id=42", "--load-step-id=write", "--load-step-node-addrs=one,two:2000",
+      "--load-op-limit-count=10", "--load-op-limit-fail-count=8", "--load-op-limit-rate=10.5",
+      "--load-step-limit-size=1KiB", "--item-naming-type=serial", "--item-naming-seed=7", "--item-naming-step=3",
+      "--storage-net-node-addrs=a,b,c,d,e,f", "--storage-net-node-slice=true",
+      "--storage-net-interfaces=auto", "--storage-net-nodeInterfaces-entry=none",
+      "--storage-net-nodeInterfaces-one:1099=eth0,eth1"
+    ],
+    "expect": {
+      "/load/op/limit/count":[4,4,2], "/load/op/limit/fail/count":[3,3,2],
+      "/load/op/limit/rate":[3.5,3.5,3.5], "/load/step/limit/size":[342,342,340],
+      "/item/naming/seed":[7,10,13], "/item/naming/step":[9,9,9],
+      "/storage/net/node/addrs":[["a","b"],["c","d"],["e","f"]],
+      "/storage/net/interfaces":[[],["eth0","eth1"],["auto"]],
+      "/output/metrics/average/period":["0s","10s","10s"],
+      "/run/id":[42,42,42], "/load/step/id":["write","write","write"]
+    }
+  },
+  {
+    "name": "avoid unlimited last worker and keep endpoints together by default",
+    "args": ["--load-step-node-addrs=one,two", "--load-op-limit-count=4", "--storage-net-node-addrs=a,b,c"],
+    "expect": {
+      "/load/op/limit/count":[2,1,1], "/storage/net/node/addrs":[["a","b","c"],["a","b","c"],["a","b","c"]]
+    }
+  },
+  {
+    "name": "exact output activates only a prefix",
+    "args": [
+      "--load-step-node-addrs=one,two,three", "--load-op-limit-count=2",
+      "--storage-integrity-mode=metadata", "--storage-integrity-output-requireExactCount=true",
+      "--storage-net-nodeInterfaces-two=auto", "--storage-net-nodeInterfaces-one=eth0",
+      "--storage-net-node-addrs=a,b,c", "--storage-net-node-slice=true"
+    ],
+    "expect": {
+      "/load/op/limit/count":[1,1], "/storage/net/interfaces":[[],["eth0"]],
+      "/storage/net/node/addrs":[["a","b","c"],["a","b","c"]]
+    }
+  },
+  {
+    "name": "exact output balances an otherwise valid ceiling split",
+    "args": ["--load-step-node-addrs=one,two", "--load-op-limit-count=10",
+      "--storage-integrity-mode=metadata", "--storage-integrity-output-requireExactCount=true"],
+    "expect": {"/load/op/limit/count":[4,3,3]}
+  },
+  {
+    "name": "ordinary count below participant count",
+    "args": ["--load-step-node-addrs=one,two", "--load-op-limit-count=2"],
+    "error": true
+  }
+]

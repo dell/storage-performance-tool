@@ -56,6 +56,18 @@ impl Config {
         Ok(step)
     }
 
+    /// Copy a resolved linear step for one Engine Participant. These are true
+    /// empty collections. Ordinary CLI setters merge maps and interpret an
+    /// empty list as a single blank entry, which would enable recursion.
+    pub fn for_participant(&self, interfaces: &[String]) -> Self {
+        let mut slice = self.clone();
+        slice.values["load"]["step"]["node"]["addrs"] = json!([]);
+        let net = &mut slice.values["storage"]["net"];
+        net["nodeInterfaces"] = json!({});
+        net["interfaces"] = json!(interfaces);
+        slice
+    }
+
     /// Apply one invocation atomically. Resolve duplicate names before parsing values.
     pub fn apply_args(&mut self, args: &[String]) -> Result<(), String> {
         let mut seen = HashSet::new();

@@ -57,6 +57,49 @@ class Compare {
         };
     }
 
+    // Exercise the actual Entry Node methods without starting RMI or a driver.
+    // These methods have package visibility in the engine.
+    static void checkSlices(Path here, Config defaults) throws Exception {
+        var type = com.dell.spt.base.load.step.client.LoadStepClientBase.class;
+        var configured = type.getDeclaredMethod("remoteNodeAddrs", Config.class);
+        var participants = type.getDeclaredMethod("participatingRemoteNodeAddrs", Config.class, List.class);
+        var slice = type.getDeclaredMethod("sliceConfig", Config.class, int.class, List.class, boolean.class, boolean.class);
+        for (var method : List.of(configured, participants, slice)) method.setAccessible(true);
+        var cases = JSON.readTree(here.resolve("slices.json").toFile());
+        try (var metrics = new com.dell.spt.base.metrics.MetricsManagerImpl(
+                com.dell.spt.base.concurrent.ServiceTaskExecutor.VT_EXECUTOR);
+             var client = new com.dell.spt.base.load.step.linear.LinearLoadStepClient(defaults, List.of(), null, metrics)) {
+            for (var test : cases) {
+                var name = test.get("name").asText();
+                var step = ConfigUtil.copyOf(defaults);
+                set(step, CliArgUtil.parseArgs(JSON.treeToValue(test.get("args"), String[].class)), Map.of());
+                var nodes = (List<?>) participants.invoke(null, step, configured.invoke(client, step));
+                var exact = step.boolVal("storage-integrity-output-requireExactCount");
+                List<?> slices;
+                try {
+                    slices = (List<?>) slice.invoke(client, step, nodes.size() + 1, nodes, exact, true);
+                } catch (java.lang.reflect.InvocationTargetException e) {
+                    if (test.path("error").asBoolean() && e.getCause() instanceof com.dell.spt.base.control.run.RunTerminalException) continue;
+                    throw e;
+                }
+                if (test.path("error").asBoolean()) throw new AssertionError("accepted " + name);
+                for (var entry : test.get("expect").properties()) {
+                    if (entry.getValue().size() != slices.size()) throw new AssertionError(name + " participation");
+                    for (int i = 0; i < slices.size(); i++) {
+                        var config = (Config) slices.get(i);
+                        if (!config.listVal("load-step-node-addrs").isEmpty()
+                                || !config.mapVal("storage-net-nodeInterfaces").isEmpty())
+                            throw new AssertionError(name + " recursive distribution");
+                        var actual = masked(config).at(entry.getKey());
+                        if (!entry.getValue().get(i).toString().equals(actual.toString()))
+                            throw new AssertionError(name + " mismatch at " + entry.getKey() + " slice " + i + " got " + actual);
+                    }
+                }
+            }
+        }
+        System.out.println("Java slice cases passed: " + cases.size());
+    }
+
     public static void main(String[] args) throws Exception {
         var here = Path.of(args[0]);
         var defaults = load(here.resolve("../../engine").normalize());
@@ -107,6 +150,7 @@ class Compare {
                 if (!test.get(1).asText().equals(input.get())) throw new AssertionError("EL result mismatch for " + test.get(0));
             }
         }
+        checkSlices(here, defaults);
         System.out.println("Java configuration cases passed: " + cases.size());
     }
 }

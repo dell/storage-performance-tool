@@ -6,6 +6,7 @@ members = [
     "crates/spt-http",
     "crates/spt-bin",
     "crates/spt-cli",
+    "crates/spt-cluster",
     "crates/spt-tui",
     "crates/spt-build-info",
     "crates/spt-config",

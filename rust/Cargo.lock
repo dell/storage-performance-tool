@@ -2519,6 +2519,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "spt-cluster"
+version = "6.0.0-alpha.0"
+dependencies = [
+ "serde_json",
+ "spt-bin",
+ "spt-config",
+ "spt-core",
+ "tempfile",
+]
+
+[[package]]
 name = "spt-config"
 version = "6.0.0-alpha.0"
 dependencies = [

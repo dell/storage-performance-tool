@@ -1,0 +1,18 @@
+[package]
+name = "spt-cluster"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+serde_json.workspace = true
+spt-config = { path = "../spt-config", default-features = false }
+spt-core = { path = "../spt-core" }
+
+[dev-dependencies]
+spt-bin = { path = "../spt-bin" }
+tempfile = "3"
+
+[lints]
+workspace = true

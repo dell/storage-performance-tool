@@ -1,0 +1,42 @@
+# Linear step distribution
+
+`LinearPlan::new` takes a resolved step configuration on the Entry Node.
+It validates the split and keeps a reference to the original configuration.
+Use `participants()` for the ordered identities and `slice(index)` to
+materialize one private configuration at a time. Keep credentials out of
+diagnostics by using `Config::redacted()`.
+
+The Entry Node participates first and disables its local periodic output.
+Every participant keeps the original concurrency, time limit and run ID.
+Worker addresses include a port. Hostnames are compared in lowercase.
+The planner accepts IPv4 addresses and hostnames, including an optional
+port, and the CLI's comma-separated Host Overrides. It resolves overrides
+before dropping the node list and override map. Storage endpoints stay
+together unless slicing is enabled. In that case the greatest common
+divisor of the endpoint and participant counts sets the number of groups.
+
+For example, 10 operations across three participants give 4, 4 and 2.
+Four operations give 2, 1 and 1 because a zero count would disable the
+limit. Ordinary counts below the participant count fail. Metadata steps
+requiring exact output use a balanced split and may use a shorter prefix
+of participants. The planner supports these settings independently of
+the driver's ability to run the workload.
+
+The planner uses integer arithmetic for counts, including values above
+2^53. It refuses ambiguous worker identities, a zero or overflowing
+distributed serial stride, and positive failure or byte limits whose
+Java ceiling split would disable the limit on a participant. Explicit
+random seeds retain Java's value on every participant. Repeated seeds
+can therefore generate the same names. The default random seed still
+refreshes when the local runner prepares the step.
+
+This is an internal planning library. The executable continues to reject
+distributed runs. Before dispatch, the coordinator must validate each
+slice's driver settings, distribute inventories and apply worker access
+controls. This crate does no remote I/O and grants no file, endpoint or
+device access. Standalone DELETE and composite steps need separate plans.
+
+Run `cargo test --locked -p spt-cluster` from the Rust workspace. The
+[shared Java checks](../../../test-fixtures/native-config/README.md)
+exercise the corresponding v5 methods. The in-process test runs three
+mock steps independently and checks their item lists and terminal counts.
