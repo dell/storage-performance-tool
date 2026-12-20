@@ -644,9 +644,6 @@ ReadLoad
 {{if .ReadShuffle}}            "batch": {
                 "size": {{.ReadShuffleBatchSize}}
             },
-{{end}}{{if .ReadRandomBatchSize}}            "batch": {
-                "size": {{.ReadRandomBatchSize}}
-            },
 {{end}}            "op": {
                 "type": "read",{{if .RangePolicy}}
                 "read": {"range": {{.RangePolicy}}},{{end}}{{if .ReadShuffle}}
@@ -807,9 +804,6 @@ ReadLoad
 {{if .ReadShuffle}}            "batch": {
                 "size": {{.ReadShuffleBatchSize}}
             },
-{{end}}{{if .ReadRandomBatchSize}}            "batch": {
-                "size": {{.ReadRandomBatchSize}}
-            },
 {{end}}            "op": {
                 "type": "read",{{if .RangePolicy}}
                 "read": {"range": {{.RangePolicy}}},{{end}}{{if .ReadShuffle}}
@@ -963,9 +957,6 @@ ReadLoad
 {{if .ReadShuffle}}            "batch": {
                 "size": {{.ReadShuffleBatchSize}}
             },
-{{end}}{{if .ReadRandomBatchSize}}            "batch": {
-                "size": {{.ReadRandomBatchSize}}
-            },
 {{end}}            "op": {
                 "type": "read",{{if .RangePolicy}}
                 "read": {"range": {{.RangePolicy}}},{{end}}{{if .ReadShuffle}}
@@ -1094,9 +1085,6 @@ ReadLoad
 {{end}}        "load": {
 {{if .ReadShuffle}}            "batch": {
                 "size": {{.ReadShuffleBatchSize}}
-            },
-{{end}}{{if .ReadRandomBatchSize}}            "batch": {
-                "size": {{.ReadRandomBatchSize}}
             },
 {{end}}            "op": {
                 "type": "read",{{if .RangePolicy}}
@@ -1234,9 +1222,6 @@ ReadLoad
 {{if .ReadShuffle}}            "batch": {
                 "size": {{.ReadShuffleBatchSize}}
             },
-{{end}}{{if .ReadRandomBatchSize}}            "batch": {
-                "size": {{.ReadRandomBatchSize}}
-            },
 {{end}}            "op": {
                 "type": "read",{{if .RangePolicy}}
                 "read": {"range": {{.RangePolicy}}},{{end}}{{if .ReadShuffle}}
@@ -1364,9 +1349,6 @@ ReadLoad
 {{if .ReadShuffle}}            "batch": {
                 "size": {{.ReadShuffleBatchSize}}
             },
-{{end}}{{if .ReadRandomBatchSize}}            "batch": {
-                "size": {{.ReadRandomBatchSize}}
-            },
 {{end}}            "op": {
                 "type": "read",{{if .RangePolicy}}
                 "read": {"range": {{.RangePolicy}}},{{end}}{{if .ReadShuffle}}
@@ -1465,9 +1447,6 @@ ReadLoad
 {{if .ReadShuffle}}            "batch": {
                 "size": {{.ReadShuffleBatchSize}}
             },
-{{end}}{{if .ReadRandomBatchSize}}            "batch": {
-                "size": {{.ReadRandomBatchSize}}
-            },
 {{end}}            "op": {
                 "type": "read",{{if .RangePolicy}}
                 "read": {"range": {{.RangePolicy}}},{{end}}{{if .ReadShuffle}}
@@ -1565,9 +1544,6 @@ ReadLoad
 {{end}}        "load": {
 {{if .ReadShuffle}}            "batch": {
                 "size": {{.ReadShuffleBatchSize}}
-            },
-{{end}}{{if .ReadRandomBatchSize}}            "batch": {
-                "size": {{.ReadRandomBatchSize}}
             },
 {{end}}            "op": {
                 "type": "read",{{if .RangePolicy}}
@@ -1690,9 +1666,6 @@ ReadLoad
 {{end}}        "load": {
 {{if .ReadShuffle}}            "batch": {
                 "size": {{.ReadShuffleBatchSize}}
-            },
-{{end}}{{if .ReadRandomBatchSize}}            "batch": {
-                "size": {{.ReadRandomBatchSize}}
             },
 {{end}}            "op": {
                 "type": "read",{{if .RangePolicy}}

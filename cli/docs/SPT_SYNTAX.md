@@ -1027,15 +1027,23 @@ Notes:
 - Picks are with replacement: an object can be read more than once, and in a short run some may
   not be read at all.
 - **How far the engine works ahead.** The random pool never runs out, so the read step bounds
-  how many reads each engine builds before the storage driver sends them: its `load.batch.size`
-  and its driver input queue, `storage.driver.limit.queue.input`, are each 16 × `--threads`, at
-  least 1,024 and at most 32,768. Each built read holds a copied object. An engine override of
-  either path (`--engine-override` or `SPT_ENGINE_OVERRIDES`) keeps its own value for that path;
-  with the engine defaults the step would build reads until a 1,000,000-operation queue was full,
-  costing memory and client CPU and ending a timed run seconds late. When the time is up, the
-  reads built but not sent, at most about twice the bound, are marked unattempted (`unattempted`
-  in the step's `operation.lifecycle.csv`). Throughput can still differ from an in-order read of
-  the same storage; the difference has not been measured on qualified hardware.
+  how many reads each engine builds before the storage driver sends them: its driver input
+  queue, `storage.driver.limit.queue.input`, is 16 × `--threads`, at least 1,024 and at most
+  32,768. Each built read holds a copied object. With the engine default, the step would build
+  reads until a 1,000,000-operation queue was full, costing memory and client CPU and ending a
+  timed run seconds late. When the time is up, the reads built but not sent are marked
+  unattempted (`unattempted` in the step's `operation.lifecycle.csv`): up to the bound plus
+  `load.batch.size` (32,768 by default), or plus twice `load.batch.size` on drivers that queue a
+  batch of their own, such as `--s3-driver aws` and `--s3-driver rdma`. The bound doesn't apply,
+  and the step works ahead as far as the engine default allows, in two cases:
+  - an engine override of `storage.driver.limit.queue.input` (`--engine-override` or
+    `SPT_ENGINE_OVERRIDES`), whose value the step keeps;
+  - a read that splits objects into one range GET per part: a seeded read with `--part-size`, or
+    any read with an engine override of `item.data.ranges.threshold`. The driver queues an
+    object's parts in a queue of the same size, so a small queue would stall such reads.
+
+  Throughput can still differ from an in-order read of the same storage; the difference has not
+  been measured on qualified hardware.
 - An object whose read failed stays in the pool and can be picked again, so the failure rate is
   the storage's own. Failures therefore keep adding up, and a read of a list with missing objects
   can stop early at the engine's failure limit, `load.op.limit.fail.count` (100,000 by default,

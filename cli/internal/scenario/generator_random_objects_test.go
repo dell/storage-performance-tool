@@ -111,40 +111,54 @@ func TestGenerateReadScenario_NoRandomObjectsByDefault(t *testing.T) {
 	}
 }
 
-// stepReadAhead returns a step config's load.batch.size and storage.driver.limit.queue.input, nil when unset.
-func stepReadAhead(config map[string]any) (batch, queue any) {
-	load, _ := config["load"].(map[string]any)
-	batchConfig, _ := load["batch"].(map[string]any)
+// stepQueueInput returns a step config's storage.driver.limit.queue.input, nil when unset.
+func stepQueueInput(config map[string]any) any {
 	storage, _ := config["storage"].(map[string]any)
 	driver, _ := storage["driver"].(map[string]any)
 	limit, _ := driver["limit"].(map[string]any)
-	queueConfig, _ := limit["queue"].(map[string]any)
-	return batchConfig["size"], queueConfig["input"]
+	queue, _ := limit["queue"].(map[string]any)
+	return queue["input"]
 }
 
-// assertReadAhead checks that the read step, and no other step, sets the given batch size and driver
-// input queue; nil means the step leaves that path to the engine defaults.
-func assertReadAhead(t *testing.T, script string, wantBatch, wantQueue any) {
+// assertQueueInput checks that the one read step sets the given driver input queue (nil: it leaves
+// the engine default), that no other step sets one, and that the script sets it nowhere else, such
+// as in sharedConfig. No step may set a batch size; shuffle, which sets one, is not used here.
+func assertQueueInput(t *testing.T, script string, want any) {
 	t.Helper()
+	reads := 0
 	for _, config := range readStepConfigs(t, script) {
 		op := stepOp(config)
 		if op == nil {
 			continue
 		}
-		batch, queue := stepReadAhead(config)
+		if load, _ := config["load"].(map[string]any); load["batch"] != nil {
+			t.Fatalf("a %v step must keep the engine's batch size, got %v", op["type"], load["batch"])
+		}
+		queue := stepQueueInput(config)
 		if op["type"] != "read" {
-			if batch != nil || queue != nil {
-				t.Fatalf("a %v step must keep the engine's batch size and driver queue, got %v and %v", op["type"], batch, queue)
+			if queue != nil {
+				t.Fatalf("a %v step must keep the engine's driver queue, got %v", op["type"], queue)
 			}
 			continue
 		}
-		if batch != wantBatch || queue != wantQueue {
-			t.Fatalf("read step batch size %v and driver input queue %v, want %v and %v", batch, queue, wantBatch, wantQueue)
+		reads++
+		if queue != want {
+			t.Fatalf("read step driver input queue %v, want %v", queue, want)
 		}
+	}
+	if reads != 1 {
+		t.Fatalf("found %d read steps, want 1", reads)
+	}
+	wantQueues := 0
+	if want != nil {
+		wantQueues = 1
+	}
+	if count := strings.Count(script, `"queue"`); count != wantQueues {
+		t.Fatalf("the script sets a driver queue %d times, want %d\n%s", count, wantQueues, script)
 	}
 }
 
-func TestGenerateReadScenario_RandomObjectsBoundsTheReadAheadInEveryReadTemplate(t *testing.T) {
+func TestGenerateReadScenario_RandomObjectsBoundsTheQueueInEveryReadTemplate(t *testing.T) {
 	for name, params := range randomObjectsCases() {
 		t.Run(name, func(t *testing.T) {
 			params.ReadRandomObjects = true
@@ -152,49 +166,72 @@ func TestGenerateReadScenario_RandomObjectsBoundsTheReadAheadInEveryReadTemplate
 			if err != nil {
 				t.Fatalf("GenerateReadScenario() unexpected error: %v", err)
 			}
-			assertReadAhead(t, got, float64(1024), float64(1024))
+			assertQueueInput(t, got, float64(1024))
 		})
 	}
 }
 
-func TestGenerateReadScenario_NoReadAheadBoundWithoutRandomObjects(t *testing.T) {
+func TestGenerateReadScenario_NoQueueBoundWithoutRandomObjects(t *testing.T) {
 	for name, params := range randomObjectsCases() {
 		t.Run(name, func(t *testing.T) {
 			got, err := GenerateReadScenario(params)
 			if err != nil {
 				t.Fatalf("GenerateReadScenario() unexpected error: %v", err)
 			}
-			if strings.Contains(got, `"queue"`) {
-				t.Fatalf("expected a read without --random-objects to keep the engine's driver queue\nGot:\n%s", got)
-			}
-			assertReadAhead(t, got, nil, nil)
+			assertQueueInput(t, got, nil)
 		})
 	}
 }
 
-func TestRandomObjectsReadAheadFollowsThreads(t *testing.T) {
+func TestRandomObjectsQueueInputFollowsThreads(t *testing.T) {
 	for threads, want := range map[int]int{1: 1024, 64: 1024, 100: 1600, 1024: 16384, 2048: 32768, 5000: 32768} {
-		batch, queue := randomObjectsReadAhead(Params{ReadRandomObjects: true, Threads: threads})
-		if batch != want || queue != want {
-			t.Errorf("threads %d: batch size %d and driver input queue %d, want %d", threads, batch, queue, want)
+		if got := randomObjectsQueueInput(Params{ReadRandomObjects: true, Threads: threads}); got != want {
+			t.Errorf("threads %d: driver input queue %d, want %d", threads, got, want)
 		}
 	}
-	if batch, queue := randomObjectsReadAhead(Params{Threads: 64}); batch != 0 || queue != 0 {
-		t.Errorf("without --random-objects: batch size %d and driver input queue %d, want neither", batch, queue)
+	if got := randomObjectsQueueInput(Params{Threads: 64}); got != 0 {
+		t.Errorf("without --random-objects: driver input queue %d, want none", got)
 	}
 }
 
-func TestGenerateReadScenario_RandomObjectsKeepsAnOverriddenReadAheadSetting(t *testing.T) {
+func TestGenerateReadScenario_RandomObjectsKeepsTheQueueForSplitReads(t *testing.T) {
 	cases := map[string]struct {
-		overrides            []string
-		wantBatch, wantQueue any
+		params    string
+		partSize  string
+		overrides []string
+		want      any
 	}{
-		"batch size":            {[]string{"load.batch.size=77"}, nil, float64(1024)},
-		"batch map":             {[]string{"load.batch={size: 77}"}, nil, float64(1024)},
-		"driver queue":          {[]string{"storage.driver.limit.queue.input=5000"}, float64(1024), nil},
-		"driver queue, dashed":  {[]string{"storage-driver-limit-queue-input=5000"}, float64(1024), nil},
-		"both":                  {[]string{"load.batch.size=77", "storage.driver.limit.queue.input=5000"}, nil, nil},
-		"an unrelated override": {[]string{"storage.driver.threads=6"}, float64(1024), float64(1024)},
+		"seeded read with --part-size":               {"seeded no cleanup duration", "5MiB", nil, nil},
+		"seeded count read with --part-size":         {"seeded cleanup count", "5MiB", nil, nil},
+		"items file ignores --part-size":             {"file no cleanup duration", "5MiB", nil, float64(1024)},
+		"items file with a split threshold override": {"file no cleanup duration", "", []string{"item.data.ranges.threshold=5MiB"}, nil},
+		"seeded read with a ranges map override":     {"seeded default", "", []string{"item.data.ranges={threshold: 5MiB}"}, nil},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			params := randomObjectsCases()[tc.params]
+			params.ReadRandomObjects = true
+			params.PartSize = tc.partSize
+			params.EngineOverrides = tc.overrides
+			got, err := GenerateReadScenario(params)
+			if err != nil {
+				t.Fatalf("GenerateReadScenario() unexpected error: %v", err)
+			}
+			assertQueueInput(t, got, tc.want)
+		})
+	}
+}
+
+func TestGenerateReadScenario_RandomObjectsKeepsAnOverriddenQueue(t *testing.T) {
+	cases := map[string]struct {
+		overrides []string
+		want      any
+	}{
+		"path":                  {[]string{"storage.driver.limit.queue.input=5000"}, nil},
+		"dashed":                {[]string{"storage-driver-limit-queue-input=5000"}, nil},
+		"map":                   {[]string{"storage.driver.limit={queue: {input: 5000}}"}, nil},
+		"a batch size override": {[]string{"load.batch.size=77"}, float64(1024)},
+		"an unrelated override": {[]string{"storage.driver.threads=6"}, float64(1024)},
 	}
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
@@ -205,7 +242,7 @@ func TestGenerateReadScenario_RandomObjectsKeepsAnOverriddenReadAheadSetting(t *
 			if err != nil {
 				t.Fatalf("GenerateReadScenario() unexpected error: %v", err)
 			}
-			assertReadAhead(t, got, tc.wantBatch, tc.wantQueue)
+			assertQueueInput(t, got, tc.want)
 		})
 	}
 }

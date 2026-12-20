@@ -102,7 +102,6 @@ const (
 	templateKeyReadShuffle          = "ReadShuffle"
 	templateKeyReadShuffleBatchSize = "ReadShuffleBatchSize"
 	templateKeyReadRandomObjects    = "ReadRandomObjects"
-	templateKeyReadRandomBatchSize  = "ReadRandomBatchSize"
 	templateKeyReadRandomQueueInput = "ReadRandomQueueInput"
 	templateKeyReadPhasePause       = "ReadPhasePauseSeconds"
 
