@@ -1026,16 +1026,16 @@ spt run read \
 Notes:
 - Picks are with replacement: an object can be read more than once, and in a short run some may
   not be read at all.
-- **Duration runs end late, and the engine works ahead.** The engine builds reads far ahead of
-  the storage driver, until its input queue is full (1,000,000 operations by default), each
-  holding a copied object, even when the item list is short. They take memory and client CPU
-  that an in-order read doesn't spend. When the time is up, the reads it built but didn't send
-  are marked unattempted (`unattempted` in the step's `operation.lifecycle.csv`), and that adds
-  about a second to a run's elapsed time, or 3 to 4 seconds with byte ranges. Whole-run mean
-  throughput therefore understates the rate. In runs of more than about 20 seconds, compare the
-  steady figures, whose window ends before that tail; shorter runs show them as `n/a`. Throughput
-  can also be lower than an in-order read of the same storage would show, especially when the
-  client is CPU-bound; the difference has not been measured on qualified hardware.
+- **How far the engine works ahead.** The random pool never runs out, so the read step bounds
+  how many reads each engine builds before the storage driver sends them: its `load.batch.size`
+  and its driver input queue, `storage.driver.limit.queue.input`, are each 16 × `--threads`, at
+  least 1,024 and at most 32,768. Each built read holds a copied object. An engine override of
+  either path (`--engine-override` or `SPT_ENGINE_OVERRIDES`) keeps its own value for that path;
+  with the engine defaults the step would build reads until a 1,000,000-operation queue was full,
+  costing memory and client CPU and ending a timed run seconds late. When the time is up, the
+  reads built but not sent, at most about twice the bound, are marked unattempted (`unattempted`
+  in the step's `operation.lifecycle.csv`). Throughput can still differ from an in-order read of
+  the same storage; the difference has not been measured on qualified hardware.
 - An object whose read failed stays in the pool and can be picked again, so the failure rate is
   the storage's own. Failures therefore keep adding up, and a read of a list with missing objects
   can stop early at the engine's failure limit, `load.op.limit.fail.count` (100,000 by default,

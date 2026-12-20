@@ -133,6 +133,25 @@ func readRecycleMode(overrides []string) bool {
 	}
 }
 
+// randomObjectsReadAhead returns the load.batch.size and storage.driver.limit.queue.input that a
+// --random-objects read step sets, each 0 when the step leaves it to the engine defaults: always
+// without --random-objects, and for a path an engine override sets, which the step's own value
+// would otherwise hide.
+func randomObjectsReadAhead(params Params) (batchSize, queueInput int) {
+	if !params.ReadRandomObjects {
+		return 0, 0
+	}
+	bound := min(max(constants.RandomObjectsReadAheadPerThread*params.Threads,
+		constants.RandomObjectsReadAheadMin), constants.RandomObjectsReadAheadMax)
+	if engineOverrideValue(params.EngineOverrides, "load", "batch", "size") == nil {
+		batchSize = bound
+	}
+	if engineOverrideValue(params.EngineOverrides, "storage", "driver", "limit", "queue", "input") == nil {
+		queueInput = bound
+	}
+	return batchSize, queueInput
+}
+
 // GenerateReadScenario creates a read benchmark scenario with seed, read, and optional cleanup phases.
 func GenerateReadScenario(params Params) (string, error) {
 	policy, err := ParseRangePolicy(params)
@@ -168,6 +187,7 @@ func GenerateReadScenario(params Params) (string, error) {
 			readShuffleBatchSize = constants.ReadShuffleMaxBatchSize
 		}
 	}
+	readRandomBatchSize, readRandomQueueInput := randomObjectsReadAhead(params)
 	readPhasePauseSeconds := params.ReadPhasePauseSeconds
 	if readPhasePauseSeconds <= 0 {
 		readPhasePauseSeconds = DefaultReadPhasePauseSeconds
@@ -195,6 +215,8 @@ func GenerateReadScenario(params Params) (string, error) {
 		templateKeyReadShuffle:          params.ReadShuffle,
 		templateKeyReadShuffleBatchSize: readShuffleBatchSize,
 		templateKeyReadRandomObjects:    params.ReadRandomObjects,
+		templateKeyReadRandomBatchSize:  readRandomBatchSize,
+		templateKeyReadRandomQueueInput: readRandomQueueInput,
 		templateKeyReadPhasePause:       readPhasePauseSeconds,
 		// Step IDs: seed=1, read=2, delete=3 (read-from-file: read=1, delete=2)
 		templateKeyStepIDSeed:   formatStepID(params.Label, 1, ts, stepOpSeed),

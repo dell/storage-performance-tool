@@ -631,9 +631,21 @@ ReadLoad
                 "file": itemsFile
             }
         },
-        "load": {
+{{if .ReadRandomQueueInput}}        "storage": {
+            "driver": {
+                "limit": {
+                    "queue": {
+                        "input": {{.ReadRandomQueueInput}}
+                    }
+                }
+            }
+        },
+{{end}}        "load": {
 {{if .ReadShuffle}}            "batch": {
                 "size": {{.ReadShuffleBatchSize}}
+            },
+{{end}}{{if .ReadRandomBatchSize}}            "batch": {
+                "size": {{.ReadRandomBatchSize}}
             },
 {{end}}            "op": {
                 "type": "read",{{if .RangePolicy}}
@@ -782,9 +794,21 @@ ReadLoad
                 "file": itemsFile
             }
         },
-        "load": {
+{{if .ReadRandomQueueInput}}        "storage": {
+            "driver": {
+                "limit": {
+                    "queue": {
+                        "input": {{.ReadRandomQueueInput}}
+                    }
+                }
+            }
+        },
+{{end}}        "load": {
 {{if .ReadShuffle}}            "batch": {
                 "size": {{.ReadShuffleBatchSize}}
+            },
+{{end}}{{if .ReadRandomBatchSize}}            "batch": {
+                "size": {{.ReadRandomBatchSize}}
             },
 {{end}}            "op": {
                 "type": "read",{{if .RangePolicy}}
@@ -926,9 +950,21 @@ ReadLoad
                 "file": itemsFile
             }
         },
-        "load": {
+{{if .ReadRandomQueueInput}}        "storage": {
+            "driver": {
+                "limit": {
+                    "queue": {
+                        "input": {{.ReadRandomQueueInput}}
+                    }
+                }
+            }
+        },
+{{end}}        "load": {
 {{if .ReadShuffle}}            "batch": {
                 "size": {{.ReadShuffleBatchSize}}
+            },
+{{end}}{{if .ReadRandomBatchSize}}            "batch": {
+                "size": {{.ReadRandomBatchSize}}
             },
 {{end}}            "op": {
                 "type": "read",{{if .RangePolicy}}
@@ -1046,9 +1082,21 @@ ReadLoad
                 "file": itemsFile
             }
         },
-        "load": {
+{{if .ReadRandomQueueInput}}        "storage": {
+            "driver": {
+                "limit": {
+                    "queue": {
+                        "input": {{.ReadRandomQueueInput}}
+                    }
+                }
+            }
+        },
+{{end}}        "load": {
 {{if .ReadShuffle}}            "batch": {
                 "size": {{.ReadShuffleBatchSize}}
+            },
+{{end}}{{if .ReadRandomBatchSize}}            "batch": {
+                "size": {{.ReadRandomBatchSize}}
             },
 {{end}}            "op": {
                 "type": "read",{{if .RangePolicy}}
@@ -1173,9 +1221,21 @@ ReadLoad
                 "file": itemsFile
             }
         },
-        "load": {
+{{if .ReadRandomQueueInput}}        "storage": {
+            "driver": {
+                "limit": {
+                    "queue": {
+                        "input": {{.ReadRandomQueueInput}}
+                    }
+                }
+            }
+        },
+{{end}}        "load": {
 {{if .ReadShuffle}}            "batch": {
                 "size": {{.ReadShuffleBatchSize}}
+            },
+{{end}}{{if .ReadRandomBatchSize}}            "batch": {
+                "size": {{.ReadRandomBatchSize}}
             },
 {{end}}            "op": {
                 "type": "read",{{if .RangePolicy}}
@@ -1291,9 +1351,21 @@ ReadLoad
                 "file": itemsFile
             }
         },
-        "load": {
+{{if .ReadRandomQueueInput}}        "storage": {
+            "driver": {
+                "limit": {
+                    "queue": {
+                        "input": {{.ReadRandomQueueInput}}
+                    }
+                }
+            }
+        },
+{{end}}        "load": {
 {{if .ReadShuffle}}            "batch": {
                 "size": {{.ReadShuffleBatchSize}}
+            },
+{{end}}{{if .ReadRandomBatchSize}}            "batch": {
+                "size": {{.ReadRandomBatchSize}}
             },
 {{end}}            "op": {
                 "type": "read",{{if .RangePolicy}}
@@ -1380,9 +1452,21 @@ ReadLoad
                 "file": itemsFile
             }
         },
-        "load": {
+{{if .ReadRandomQueueInput}}        "storage": {
+            "driver": {
+                "limit": {
+                    "queue": {
+                        "input": {{.ReadRandomQueueInput}}
+                    }
+                }
+            }
+        },
+{{end}}        "load": {
 {{if .ReadShuffle}}            "batch": {
                 "size": {{.ReadShuffleBatchSize}}
+            },
+{{end}}{{if .ReadRandomBatchSize}}            "batch": {
+                "size": {{.ReadRandomBatchSize}}
             },
 {{end}}            "op": {
                 "type": "read",{{if .RangePolicy}}
@@ -1469,9 +1553,21 @@ ReadLoad
                 "file": itemsFile
             }
         },
-        "load": {
+{{if .ReadRandomQueueInput}}        "storage": {
+            "driver": {
+                "limit": {
+                    "queue": {
+                        "input": {{.ReadRandomQueueInput}}
+                    }
+                }
+            }
+        },
+{{end}}        "load": {
 {{if .ReadShuffle}}            "batch": {
                 "size": {{.ReadShuffleBatchSize}}
+            },
+{{end}}{{if .ReadRandomBatchSize}}            "batch": {
+                "size": {{.ReadRandomBatchSize}}
             },
 {{end}}            "op": {
                 "type": "read",{{if .RangePolicy}}
@@ -1582,9 +1678,21 @@ ReadLoad
                 "file": itemsFile
             }
         },
-        "load": {
+{{if .ReadRandomQueueInput}}        "storage": {
+            "driver": {
+                "limit": {
+                    "queue": {
+                        "input": {{.ReadRandomQueueInput}}
+                    }
+                }
+            }
+        },
+{{end}}        "load": {
 {{if .ReadShuffle}}            "batch": {
                 "size": {{.ReadShuffleBatchSize}}
+            },
+{{end}}{{if .ReadRandomBatchSize}}            "batch": {
+                "size": {{.ReadRandomBatchSize}}
             },
 {{end}}            "op": {
                 "type": "read",{{if .RangePolicy}}
