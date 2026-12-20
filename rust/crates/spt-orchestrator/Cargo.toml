@@ -1,0 +1,17 @@
+[package]
+name = "spt-orchestrator"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+aws-lc-rs.workspace = true
+flate2 = "1"
+hex.workspace = true
+serde_json.workspace = true
+spt-build-info = { path = "../spt-build-info" }
+tempfile = "3"
+
+[lints]
+workspace = true

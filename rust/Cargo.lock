@@ -2771,6 +2771,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "spt-orchestrator"
+version = "6.0.0-alpha.0"
+dependencies = [
+ "aws-lc-rs",
+ "flate2",
+ "hex",
+ "serde_json",
+ "spt-build-info",
+ "tempfile",
+]
+
+[[package]]
 name = "spt-tui"
 version = "6.0.0-alpha.0"
 dependencies = [
