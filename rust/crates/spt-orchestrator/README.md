@@ -11,6 +11,8 @@ reuse. The CLI does not yet launch remote workers.
    cannot supply a complete record for self-staging. For a different
    controller platform, use `Platform::release_name` to select
    the exact gzip asset for the required version and architecture.
+   As in the Go updater, omit the tag's leading `v`. Release versions
+   exclude `+build` metadata and prereleases start with a letter or digit.
 3. Supply the trusted release's `SHA256SUMS` and archive to
    `Payload::release`. The caller must authenticate the release source
    and cap downloads before buffering them. The library accepts at most

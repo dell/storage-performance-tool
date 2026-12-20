@@ -20,7 +20,7 @@ fn sha(data: &[u8]) -> String {
     hex::encode(digest(&SHA256, data))
 }
 
-fn elf(machine: u8) -> Vec<u8> {
+pub(super) fn elf(machine: u8) -> Vec<u8> {
     let mut bytes = vec![0; 128];
     bytes[..7].copy_from_slice(b"\x7fELF\x02\x01\x01");
     bytes[16] = 3;
@@ -74,7 +74,13 @@ fn platforms_select_exact_linux_assets() {
     ] {
         assert!(Platform::from_uname(host).is_err());
     }
-    assert!(LinuxAmd64.release_name("../../bad").is_err());
+    for invalid in ["../../bad", "6.0.0+local", "6.0.0-rc.1+build", "6.0.0--rc"] {
+        assert!(LinuxAmd64.release_name(invalid).is_err(), "{invalid}");
+    }
+    assert_eq!(
+        LinuxAmd64.release_name("6.0.0-rc-1").unwrap(),
+        "spt-6.0.0-rc-1-linux-amd64.gz"
+    );
 }
 
 #[test]

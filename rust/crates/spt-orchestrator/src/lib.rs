@@ -24,7 +24,15 @@ impl Platform {
     }
 
     pub fn release_name(self, version: &str) -> Result<String, &'static str> {
-        if !is_valid_semver(version) || version.len() > 200 {
+        // The Go updater excludes build metadata and requires a prerelease
+        // to begin with an alphanumeric character. Engine records allow more.
+        if version.len() > 200
+            || !is_valid_semver(version)
+            || version.contains('+')
+            || version
+                .split_once('-')
+                .is_some_and(|(_, pre)| pre.starts_with('-'))
+        {
             return Err("invalid worker release version");
         }
         let arch = match self {
