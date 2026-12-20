@@ -7,9 +7,9 @@ use serde_json::{Value, json};
 use spt_api::Publisher;
 use spt_config::Config;
 use spt_core::OpType;
-use spt_data::Items;
+use spt_data::{ItemError, Items};
 use spt_engine::Stop;
-use spt_metrics::native::StepMetrics;
+use spt_metrics::native::MetricsConfig;
 use std::{
     fs::{self, File},
     io::{BufWriter, Write},
@@ -20,6 +20,43 @@ use std::{
     },
     time::{Instant, SystemTime, UNIX_EPOCH},
 };
+
+#[derive(Debug)]
+pub enum StepError {
+    Configuration(String),
+    Execution(String),
+}
+
+impl From<String> for StepError {
+    fn from(msg: String) -> Self {
+        Self::Configuration(msg)
+    }
+}
+impl From<&str> for StepError {
+    fn from(msg: &str) -> Self {
+        Self::Configuration(msg.into())
+    }
+}
+
+impl StepError {
+    pub fn message(self) -> String {
+        match self {
+            Self::Configuration(s) | Self::Execution(s) => s,
+        }
+    }
+}
+
+pub struct PreparedStep {
+    id: String,
+    home: PathBuf,
+    redacted: Value,
+    plan: Plan,
+    target: Option<driver::Target>,
+    output: Option<PathBuf>,
+    limits: spt_engine::Limits,
+    metrics: MetricsConfig,
+    precondition: bool,
+}
 
 pub struct Scenario {
     pub base: Config,
@@ -46,8 +83,14 @@ impl Scenario {
         )
     }
     pub fn step(&self, class: &str, overlay: &Value) -> Result<(), String> {
+        self.prepare(class, overlay)
+            .map_err(StepError::message)?
+            .execute(&self.cancel, &self.publish)
+    }
+
+    pub fn prepare(&self, class: &str, overlay: &Value) -> Result<PreparedStep, StepError> {
         if self.cancel.load(Relaxed) {
-            return Err("run cancelled".into());
+            return Err(StepError::Execution("run cancelled".into()));
         }
         let mut config = self.base.for_step()?;
         let precondition = class == "PreconditionLoad";
@@ -78,28 +121,13 @@ impl Scenario {
         let id = v["load"]["step"]["id"]
             .as_str()
             .ok_or("invalid load.step.id")?;
-        let dir = artifacts::open(&self.home, id, config.redacted())?;
-        let result = self.execute_step(v, id, dir.clone(), precondition);
-        if result.is_err()
-            && let Ok(mut log) = File::options().append(true).open(dir.join("errors.log"))
-        {
-            let _ = writeln!(
-                log,
-                "Step failed or was cancelled. Check the terminal operation counts."
-            );
-        }
-        result
-    }
-
-    fn execute_step(
-        &self,
-        v: &Value,
-        id: &str,
-        directory: PathBuf,
-        precondition: bool,
-    ) -> Result<(), String> {
+        artifacts::validate_id(id)?;
+        let metrics = MetricsConfig::parse(v).map_err(|e| e.to_string())?;
         let op = settings::operation(v)?;
-        let items = Items::from_config(v, op.as_str())?;
+        let items = Items::prepare(v, op.as_str()).map_err(|e| match e {
+            ItemError::Configuration(s) => StepError::Configuration(s),
+            ItemError::Inventory(s) => StepError::Execution(s),
+        })?;
         let limits = settings::limits(v, items.len(), items.size())?;
         if op == OpType::Delete
             && (items.len().is_none() || v["load"]["op"]["recycle"]["mode"] == true)
@@ -122,21 +150,16 @@ impl Scenario {
         } else {
             None
         };
-        let output = if let Some(file) = v["item"]["output"]["file"]
+        let output = v["item"]["output"]["file"]
             .as_str()
             .filter(|s| !s.is_empty())
-        {
-            Some(Mutex::new(BufWriter::new(
-                File::create_new(file).map_err(|_| "cannot create fresh item output")?,
-            )))
-        } else {
-            None
-        };
-        let plan = Arc::new(Plan {
+            .map(PathBuf::from);
+        let target = driver::Target::from_config(v, &items, op)?;
+        let plan = Plan {
             items,
             shuffle,
             op,
-            output,
+            output: None,
             mock_root: (op == OpType::Create && v["storage"]["driver"]["type"] == "dummy-mock")
                 .then(|| {
                     let base = v["item"]["output"]["path"]
@@ -150,20 +173,73 @@ impl Scenario {
                     }
                 }),
             storage_error: OnceLock::new(),
-        });
-        let client = driver::prepare(v, &plan, &self.cancel)?;
-        let metrics = StepMetrics::new(v, id, op, limits.concurrency, limits.shards)
-            .map_err(|_| "invalid step metrics configuration")?;
-        let step = Arc::new(Step {
+        };
+        Ok(PreparedStep {
+            id: id.to_owned(),
+            home: self.home.clone(),
+            redacted: config.redacted(),
             plan,
+            target,
+            output,
+            limits,
+            metrics,
+            precondition,
+        })
+    }
+}
+
+impl PreparedStep {
+    pub fn execute(self, cancel: &AtomicBool, publish: &Publisher) -> Result<(), String> {
+        if cancel.load(Relaxed) {
+            return Err("run cancelled".into());
+        }
+        let dir = artifacts::open(&self.home, &self.id, &self.redacted)?;
+        let result = self.run(dir.clone(), cancel, publish);
+        if result.is_err()
+            && let Ok(mut log) = File::options().append(true).open(dir.join("errors.log"))
+        {
+            let _ = writeln!(
+                log,
+                "Step failed or was cancelled. Check the terminal operation counts."
+            );
+        }
+        result
+    }
+
+    fn run(
+        self,
+        directory: PathBuf,
+        cancel: &AtomicBool,
+        publish: &Publisher,
+    ) -> Result<(), String> {
+        let Self {
+            id,
+            redacted,
+            mut plan,
+            output,
+            target,
+            limits,
+            metrics,
+            precondition,
+            ..
+        } = self;
+        if let Some(file) = output {
+            plan.output = Some(Mutex::new(BufWriter::new(
+                File::create_new(file).map_err(|_| "cannot create fresh item output")?,
+            )));
+        }
+        let client = target.map(|t| t.connect(cancel)).transpose()?;
+        let metrics = metrics.start(&id, plan.op, limits.concurrency, limits.shards);
+        let step = Arc::new(Step {
+            plan: Arc::new(plan),
             client,
             metrics,
             directory,
-            publish: self.publish.clone(),
+            publish: publish.clone(),
             last_publish: Mutex::new(Instant::now()),
             precondition,
         });
-        let report = spt_engine::run(step.clone(), limits, &self.cancel)?;
+        let report = spt_engine::run(step.clone(), limits, cancel)?;
         step.metrics.finish();
         let flushed = step
             .plan
@@ -171,7 +247,7 @@ impl Scenario {
             .as_ref()
             .map(|out| out.lock().unwrap().flush())
             .transpose();
-        artifacts::finish(&step, v, id, limits.shards, &report)
+        artifacts::finish(&step, &redacted, &id, limits.shards, &report)
             .map_err(|_| "cannot write terminal evidence")?;
         flushed.map_err(|_| "cannot flush item handoff")?;
         if !precondition {
@@ -190,7 +266,7 @@ impl Scenario {
         }
         drop(step);
         let totals = report.totals;
-        let cancelled = report.stop == Stop::Cancelled || self.cancel.load(Relaxed);
+        let cancelled = report.stop == Stop::Cancelled || cancel.load(Relaxed);
         let reconciled =
             totals.is_terminally_reconciled() && (ok, failed) == (totals.accepted, totals.failed);
         // A reconciled partial result still feeds the successful inventory
@@ -203,7 +279,7 @@ impl Scenario {
         } else {
             "FAILED"
         });
-        (self.publish)(final_row);
+        publish(final_row);
         if let Some(msg) = report.error {
             return Err(msg);
         }

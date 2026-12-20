@@ -290,3 +290,17 @@ fn fails_closed_on_output_and_unsupported_sources() {
     assert_eq!(item(&items, 0).0, "/bucket/sub/key");
     assert_eq!(item(&items, 1).0, "/source/key");
 }
+
+#[test]
+fn fixed_sizes_reject_truncation_to_zero_and_overflow() {
+    for bad in ["0.1B", "8EiB", "1.2.3B", "-1k", "1 KiB"] {
+        let config = json!({"item":{"data":{"size":bad}}});
+        assert!(Items::from_config(&config, "READ").is_err(), "{bad}");
+    }
+    let config = json!({"item":{"data":{"size":"1.1KiB"}}});
+    assert_eq!(Items::from_config(&config, "READ").unwrap().size(), 1126);
+    let config = json!({"item":{"data":{"size":"0"}}});
+    assert_eq!(Items::from_config(&config, "READ").unwrap().size(), 0);
+    let config = json!({"item":{"data":{"input":{"layer":{"size":"0.1B"}}}}});
+    assert!(Items::from_config(&config, "CREATE").is_err());
+}

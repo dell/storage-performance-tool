@@ -7,6 +7,7 @@ mod signing;
 
 use serde_json::Value;
 use signing::{Credentials, Signer};
+use std::fmt;
 use std::sync::Arc;
 use std::time::SystemTime;
 
@@ -47,6 +48,26 @@ pub struct Client {
     head: String,
 }
 
+/// Safe to retain in step results, without a path, response body or credentials.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RequestError {
+    /// A complete response with an unexpected status for this operation.
+    Http(u16),
+    /// No complete response, including local request validation failures.
+    Transport,
+}
+
+impl fmt::Display for RequestError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Http(status) => write!(f, "HTTP {status}"),
+            Self::Transport => f.write_str("transport failure"),
+        }
+    }
+}
+
+impl std::error::Error for RequestError {}
+
 impl Client {
     pub fn from_config(config: &Value) -> Result<Self, String> {
         Ok(ClientConfig::from_config(config)?.client())
@@ -85,12 +106,35 @@ impl Client {
     /// only, excluding HTTP framing, error bodies and bucket setup XML.
     pub async fn request(&mut self, method: &str, path: &str, body: &[u8]) -> Result<u64, String> {
         let response = self.send(method, path, body).await?;
+        Self::transferred(method, body, response)
+            .map_err(|err| format!("S3 {method} returned {err}"))
+    }
+
+    /// Like [`Self::request`], with a bounded failure category for operation accounting.
+    pub async fn request_typed(
+        &mut self,
+        method: &str,
+        path: &str,
+        body: &[u8],
+    ) -> Result<u64, RequestError> {
+        match self.send(method, path, body).await {
+            Ok(response) => Self::transferred(method, body, response),
+            Err(_) => Err(RequestError::Transport),
+        }
+    }
+
+    #[inline(always)]
+    fn transferred(
+        method: &str,
+        body: &[u8],
+        response: spt_http::Response,
+    ) -> Result<u64, RequestError> {
         match (method, response.status) {
             ("HEAD", 200) => Ok(0),
             ("GET", 200) => Ok(response.bytes),
             ("PUT", 200 | 201 | 204) => Ok(body.len() as u64),
             ("DELETE", 200 | 204) => Ok(0),
-            _ => Err(format!("S3 {method} returned HTTP {}", response.status)),
+            _ => Err(RequestError::Http(response.status)),
         }
     }
 

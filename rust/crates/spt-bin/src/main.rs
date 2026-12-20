@@ -1,13 +1,6 @@
-mod artifacts;
-mod driver;
-mod scenario;
-mod settings;
-mod shuffle;
-
-use scenario::Scenario;
 use serde_json::json;
 use spt_api::{ApiConfig, Server};
-use spt_build_info::EngineBuildInfo;
+use spt_bin::{Scenario, StepError, build, validate_sizes};
 use spt_config::Config;
 use std::{
     env, fs,
@@ -30,10 +23,6 @@ Usage: spt <command> [options]
   node      Start a local REST worker
   version   Print build metadata (also -v or --version)";
 
-fn build() -> EngineBuildInfo {
-    EngineBuildInfo::current(["dummy-mock", "js", "s3"].map(String::from).to_vec())
-}
-
 fn main() -> ExitCode {
     let args = env::args().skip(1).collect::<Vec<_>>();
     match command(&args) {
@@ -51,6 +40,13 @@ fn argument(s: String) -> (u8, String) {
 }
 fn failure(s: String) -> (u8, String) {
     (1, s)
+}
+
+fn step_error(error: StepError) -> (u8, String) {
+    match error {
+        StepError::Configuration(s) => argument(s),
+        StepError::Execution(s) => failure(s),
+    }
 }
 
 fn command(args: &[String]) -> Outcome {
@@ -118,7 +114,6 @@ fn script(s: &Scenario, path: &Path) -> Result<(), String> {
     if !metadata.is_file() || metadata.len() > 1024 * 1024 {
         return Err("expected a JavaScript file up to 1 MiB".into());
     }
-    fs::create_dir_all(&s.home).map_err(|_| "cannot create scenario home")?;
     let source = fs::read_to_string(path).map_err(|_| "cannot read JavaScript scenario")?;
     s.script(&source)
         .map_err(|e| format!("scenario failed ({e})"))
@@ -142,6 +137,7 @@ fn local(args: &[String]) -> Outcome {
     }
     let mut base = Config::load_local().map_err(argument)?;
     base.apply_args(&run.engine_args).map_err(argument)?;
+    validate_sizes(&base).map_err(argument)?;
     init(&mut base, run_id()).map_err(argument)?;
     let display = Arc::new(spt_tui::Display::new(run.headless, run.minimal));
     let ui = display.clone();
@@ -153,29 +149,34 @@ fn local(args: &[String]) -> Outcome {
         cancel: cancellation(&rt, run.auto_terminate_seconds),
         publish: Arc::new(move |row| ui.update(&row)),
     };
-    let result = (|| -> Result<(), String> {
+    let result = (|| -> Outcome {
         if let Some(path) = &run.script {
-            return script(&scenario, path);
+            return script(&scenario, path).map_err(failure);
         }
         for (i, step) in run.steps.iter().enumerate() {
             if i > 0 {
                 let start = Instant::now();
                 while start.elapsed() < Duration::from_secs(run.phase_pause_seconds) {
                     if scenario.cancel.load(Relaxed) {
-                        return Err("run cancelled".into());
+                        return Err(failure("run cancelled".into()));
                     }
                     std::thread::sleep(Duration::from_millis(20));
                 }
             }
-            scenario.step(&step.class, &step.overlay)?;
+            scenario
+                .prepare(&step.class, &step.overlay)
+                .map_err(step_error)?
+                .execute(&scenario.cancel, &scenario.publish)
+                .map_err(failure)?;
         }
         if let Some(path) = run.temporary_items {
-            fs::remove_file(path).map_err(|_| "cannot remove temporary inventory")?;
+            fs::remove_file(path)
+                .map_err(|_| failure("cannot remove temporary inventory".into()))?;
         }
         Ok(())
     })();
     display.finish(result.is_ok(), &run.output);
-    result.map_err(failure)
+    result
 }
 
 struct Options {
@@ -236,6 +237,7 @@ fn standalone(args: &[String], node: bool) -> Outcome {
         }
     }
     base.apply_args(&opts.engine).map_err(argument)?;
+    validate_sizes(&base).map_err(argument)?;
     let id = base.values()["run"]["id"]
         .as_i64()
         .filter(|n| *n != 0)
@@ -284,29 +286,40 @@ fn standalone(args: &[String], node: bool) -> Outcome {
                 .map_err(|e| failure(e.to_string()))
         });
     }
+    let mut scenario = Scenario {
+        base,
+        home: opts.home,
+        trusted: true,
+        cancel: cancellation(&rt, 0),
+        publish: Arc::new(|_| {}),
+    };
+    let path = scenario.base.values()["run"]["scenario"]
+        .as_str()
+        .filter(|s| !s.is_empty());
+    enum Source<'a> {
+        Script(&'a Path),
+        Step(Box<spt_bin::PreparedStep>),
+    }
+    let prepared = match path {
+        Some(path) => Source::Script(Path::new(path)),
+        None => Source::Step(Box::new(
+            scenario.prepare("Load", &json!({})).map_err(step_error)?,
+        )),
+    };
     let (tx, rx) = tokio::sync::oneshot::channel();
     let mut listener = None;
-    let publish: spt_api::Publisher = if opts.port.is_some() {
+    if opts.port.is_some() {
         let (server, publish) = rt
             .block_on(Server::bind_metrics(api, id))
             .map_err(|e| failure(e.to_string()))?;
         listener = Some(rt.spawn(server.serve(async {
             let _ = rx.await;
         })));
-        publish
-    } else {
-        Arc::new(|_| {})
-    };
-    let scenario = Scenario {
-        base,
-        home: opts.home,
-        trusted: true,
-        cancel: cancellation(&rt, 0),
-        publish,
-    };
-    let result = match scenario.base.values()["run"]["scenario"].as_str() {
-        Some(path) if !path.is_empty() => script(&scenario, Path::new(path)),
-        _ => scenario.step("Load", &json!({})),
+        scenario.publish = publish;
+    }
+    let result = match prepared {
+        Source::Step(step) => step.execute(&scenario.cancel, &scenario.publish),
+        Source::Script(path) => script(&scenario, path),
     };
     let _ = tx.send(());
     if let Some(server) = listener {

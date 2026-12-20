@@ -4,7 +4,7 @@ mod items;
 mod manifest;
 mod naming;
 
-pub use items::Items;
+pub use items::{ItemError, Items};
 use thiserror::Error;
 
 /// Default SPT hex seed (`defaults.yaml`: `item.data.input.seed: 7a42d9c483244167`).

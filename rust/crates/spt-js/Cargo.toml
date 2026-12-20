@@ -9,6 +9,7 @@ publish = false
 rquickjs = "0.15"
 serde.workspace = true
 serde_json.workspace = true
+spt-core = { path = "../spt-core" }
 
 [target.'cfg(unix)'.dependencies]
 rustix = { version = "1", features = ["fs"] }

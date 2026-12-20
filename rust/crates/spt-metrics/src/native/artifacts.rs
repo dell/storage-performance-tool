@@ -256,17 +256,7 @@ fn format_size(text: &str) -> String {
 
 fn fixed_size(text: &str) -> Option<String> {
     const UNITS: [&str; 7] = ["B", "KiB", "MiB", "GiB", "TiB", "PiB", "EiB"];
-    let text = text.trim();
-    let (num, suffix) = text.split_at(
-        text.find(|c: char| !c.is_ascii_digit() && c != '.')
-            .unwrap_or(text.len()),
-    );
-    let suffix = suffix.trim().to_ascii_uppercase();
-    let unit = suffix.trim_end_matches('B').trim_end_matches('I');
-    let power = ["", "K", "M", "G", "T", "P", "E"]
-        .iter()
-        .position(|&u| u == unit)?;
-    let mut value = num.parse::<f64>().ok()? * 1024_f64.powi(power as i32);
+    let mut value = spt_core::size::parse_engine(text)? as f64;
     let mut i = 0;
     while value >= 1024. && i + 1 < UNITS.len() {
         value /= 1024.;
@@ -282,4 +272,17 @@ fn fixed_size(text: &str) -> Option<String> {
         1
     };
     Some(format!("{value:.precision$}{}", UNITS[i]))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::format_size;
+
+    #[test]
+    fn xml_labels_follow_effective_whole_bytes() {
+        assert_eq!(format_size("1.9B"), "1B");
+        assert_eq!(format_size("1023.999B"), "1023B");
+        assert_eq!(format_size(".5K-1.5MB"), "512B-1.500MiB");
+        assert_eq!(format_size("<invalid>"), "&lt;invalid&gt;");
+    }
 }

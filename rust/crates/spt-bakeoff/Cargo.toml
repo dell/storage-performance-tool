@@ -9,10 +9,6 @@ publish = false
 name = "spt-bakeoff"
 path = "src/main.rs"
 
-[[bin]]
-name = "spt-bakeoff-stub"
-path = "src/bin/stub.rs"
-
 [features]
 default = ["io_uring", "openssl_tls"]
 io_uring = ["dep:monoio"]
@@ -45,7 +41,7 @@ spt-build-info = { path = "../spt-build-info" }
 spt-core = { path = "../spt-core" }
 spt-data = { path = "../spt-data" }
 spt-lifecycle = { path = "../spt-lifecycle" }
-spt-metrics = { path = "../spt-metrics" }
+spt-metrics = { path = "../spt-metrics", features = ["bakeoff"] }
 thiserror.workspace = true
 tokio.workspace = true
 tokio-openssl = { workspace = true, optional = true }

@@ -127,6 +127,38 @@ struct Snapshot {
     timings: Timings,
 }
 
+/// Parsed before output or provisioning. Start the measurement clock only
+/// after the driver is ready, just before admission.
+pub struct MetricsConfig(Settings);
+
+impl MetricsConfig {
+    pub fn parse(config: &Value) -> io::Result<Self> {
+        Settings::read(config).map(Self)
+    }
+
+    pub fn start(
+        self,
+        step_id: &str,
+        op_type: OpType,
+        concurrency: usize,
+        shard_count: usize,
+    ) -> StepMetrics {
+        let shards = (0..shard_count.max(1)).map(|_| Shard::default()).collect();
+        StepMetrics {
+            settings: self.0,
+            step_id: step_id.to_owned(),
+            op_type,
+            concurrency,
+            node_id: "localhost".into(),
+            started: Instant::now(),
+            start_wall: SystemTime::now(),
+            shards,
+            state: Mutex::default(),
+            last_output: Mutex::default(),
+        }
+    }
+}
+
 impl StepMetrics {
     /// Read only the relevant settings from the merged configuration. No raw
     /// configuration or storage credentials are retained.
@@ -137,20 +169,7 @@ impl StepMetrics {
         concurrency: usize,
         shard_count: usize,
     ) -> io::Result<Self> {
-        let settings = Settings::read(config)?;
-        let shards = (0..shard_count.max(1)).map(|_| Shard::default()).collect();
-        Ok(Self {
-            settings,
-            step_id: step_id.to_owned(),
-            op_type,
-            concurrency,
-            node_id: "localhost".into(),
-            started: Instant::now(),
-            start_wall: SystemTime::now(),
-            shards,
-            state: Mutex::default(),
-            last_output: Mutex::default(),
-        })
+        Ok(MetricsConfig::parse(config)?.start(step_id, op_type, concurrency, shard_count))
     }
 
     pub fn with_node_id(mut self, node_id: &str) -> Self {

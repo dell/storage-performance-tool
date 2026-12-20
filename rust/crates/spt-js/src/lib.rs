@@ -25,6 +25,7 @@ use std::{
 const MAX_SOURCE: usize = 1024 * 1024;
 const SCRIPT_TIME: Duration = Duration::from_secs(5);
 const MAX_STEPS: usize = 10_000;
+const MAX_DIAGNOSTIC: usize = 2048;
 
 type Step<'a> = dyn FnMut(String, Value) -> Result<(), String> + 'a;
 
@@ -174,7 +175,9 @@ impl ScenarioRuntime for QuickJs {
                     (qjs::JS_EVAL_TYPE_GLOBAL | qjs::JS_EVAL_FLAG_COMPILE_ONLY) as _,
                 );
                 if qjs::JS_IsException(compiled) {
-                    return Err(diagnostic(&ctx, rquickjs::Error::Exception));
+                    let mut error = diagnostic(&ctx, rquickjs::Error::Exception);
+                    error.truncate(error.floor_char_boundary(MAX_DIAGNOSTIC));
+                    return Err(error);
                 }
                 qjs::JS_FreeValue(raw, compiled);
             }
@@ -211,7 +214,11 @@ impl ScenarioRuntime for QuickJs {
                 let _ = request.reply.send(result.is_ok());
             }
             let script = worker.join().map_err(|_| "JavaScript runtime failed")?;
-            result.and(script.map_err(|e| helpers::masked(e, config, trusted)))
+            // Mask before truncating so a credential spanning the cut cannot
+            // leak a prefix. Host errors never flow back to JavaScript.
+            result.and(script).map_err(|error| {
+                helpers::Secrets::new(config, trusted).scrub(error, MAX_DIAGNOSTIC)
+            })
         })
     }
 }
@@ -334,9 +341,7 @@ fn diagnostic(ctx: &Ctx<'_>, error: rquickjs::Error) -> String {
             .unwrap_or_else(|| "uncaught JavaScript value".into()),
         error => error.to_string(),
     };
-    let mut message = format!("JavaScript scenario failed: {detail}");
-    message.truncate(message.floor_char_boundary(2048));
-    message
+    format!("JavaScript scenario failed: {detail}")
 }
 
 #[cfg(test)]

@@ -76,7 +76,7 @@ def docker(*args, check=True):
     )
 
 
-def java(work, args):
+def java(work, args, image=IMAGE):
     name = "spt-differential-" + uuid.uuid4().hex
     try:
         docker(
@@ -92,7 +92,7 @@ def java(work, args):
             "SPT_LOG_DIR=/tmp/out",
             "-e",
             "SPT_JAVA_OPTS=-Xms64m -Xmx512m -XX:-AlwaysPreTouch -XX:ActiveProcessorCount=2",
-            IMAGE,
+            image,
             *args,
         )
         for script in work.glob("*.js"):

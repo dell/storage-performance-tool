@@ -365,3 +365,19 @@ fn time_units_and_config_expressions_survive_planning() {
         assert!(resolve(args, s3_env()).is_err(), "{args}");
     }
 }
+
+#[test]
+fn cli_object_size_is_integer_only_and_normalizes_unit_spacing() {
+    let mut argv = args("run mock -o");
+    argv.push(" 4 KiB ".to_string());
+    let plan = flags(&argv)
+        .unwrap()
+        .resolve(Environment::default())
+        .unwrap();
+    assert_eq!(plan.steps[0].overlay["item"]["data"]["size"], "4KiB");
+    for size in ["1.5MB", "8EiB", "4Q", "1 0K"] {
+        *argv.last_mut().unwrap() = size.into();
+        let result = flags(&argv).unwrap().resolve(Environment::default());
+        assert!(result.is_err_and(|e| e.contains("--object-size")));
+    }
+}

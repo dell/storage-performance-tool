@@ -99,33 +99,7 @@ impl Config {
     /// Detached, masked snapshot for reporting.
     pub fn redacted(&self) -> Value {
         let mut copy = self.values.clone();
-        for key in ["uid", "secret", "token"] {
-            mask(&mut copy["storage"]["auth"][key]);
-        }
-        for path in ["/storage/net/http/headers", "/storage/net/http/uri/args"] {
-            if let Some(map) = copy.pointer_mut(path).and_then(Value::as_object_mut) {
-                for (name, value) in map {
-                    if matches!(
-                        name.to_ascii_lowercase().as_str(),
-                        "authorization"
-                            | "proxy-authorization"
-                            | "cookie"
-                            | "set-cookie"
-                            | "x-amz-security-token"
-                            | "x-auth-token"
-                            | "x-api-key"
-                            | "x-amz-credential"
-                            | "x-amz-signature"
-                            | "awsaccesskeyid"
-                            | "signature"
-                            | "x-amz-server-side-encryption-customer-key"
-                            | "x-amz-copy-source-server-side-encryption-customer-key"
-                    ) {
-                        mask(value);
-                    }
-                }
-            }
-        }
+        spt_core::redaction::mask_credentials(&mut copy);
         copy
     }
 
@@ -229,12 +203,6 @@ impl Config {
             *dst = convert(schema, &path, input, &self.environment)?;
         }
         Ok(())
-    }
-}
-
-fn mask(value: &mut Value) {
-    if !value.is_null() && value != "" {
-        *value = Value::from("***");
     }
 }
 

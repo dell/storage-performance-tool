@@ -119,6 +119,45 @@ state is `null`. Build-time inputs are never read again at runtime.
   and a known timestamp. A Cargo release profile alone still produces a
   development record. Archives cannot prove a clean checkout.
 
+## Step validation and diagnostics
+
+The runner checks the final step settings before creating logs, opening an
+output inventory or contacting a bucket. It may read a local input inventory
+during preparation. A later invalid step does not undo an earlier step.
+Direct argument errors exit 2. An unreadable inventory, runtime error or bad
+overlay inside a scenario exits 1.
+
+The CLI accepts integer binary sizes such as `4 KiB`. Engine arguments
+`--item-data-size` and `--load-step-limit-size` accept contiguous sizes such
+as `4k`, `4KiB` or `1.5MB`. Units are powers of 1024. The engine truncates
+fractional bytes and preserves exact integers up to the signed 64-bit limit.
+A positive value below one byte is invalid because zero disables a size
+limit. A literal zero remains valid.
+
+Snapshots mask credential keys recursively, including HTTP headers and
+query arguments. API responses also hide scenario values. Local JavaScript
+diagnostics and redirects mask verbatim credential values from the starting
+configuration and supported S3 environment variables. Trusted scripts can
+still transform values or supply literals of their own. Script output may be
+dropped if stderr stalls. Keep the result files for an authoritative record.
+Storage failures retain the first HTTP status or transport category without
+including the request path or server message.
+
+## Runtime and benchmark tools
+
+The private `spt-bin` library target owns step preparation, the driver and
+artifact finalization. Its executable owns signals, listeners and terminal
+output. `spt-engine` owns scheduling and custody through `Workload` and
+`Connection`. The runner closes results before publishing a terminal row.
+The API and display consume schema 5 rows produced by `StepMetrics`.
+
+Build the Linux test target with `cargo build --locked -p spt-bakeoff-stub`.
+Its binary name and options are unchanged. The legacy transport experiment
+remains in `spt-bakeoff`, which enables the optional `spt-metrics/bakeoff`
+router for its schema 1 collector probe. Neither package is required to
+build the native CLI. Check out the original revision to reproduce past
+experiments with their original build commands and lockfile.
+
 ## Checks
 
 ```sh

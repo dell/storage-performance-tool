@@ -2413,6 +2413,8 @@ dependencies = [
  "serde_json",
  "serde_yaml_ng",
  "spt-build-info",
+ "spt-core",
+ "spt-metrics",
  "subtle",
  "tempfile",
  "time",
@@ -2453,6 +2455,23 @@ dependencies = [
  "thiserror",
  "tokio",
  "tokio-openssl",
+ "tokio-rustls",
+]
+
+[[package]]
+name = "spt-bakeoff-stub"
+version = "6.0.0-alpha.0"
+dependencies = [
+ "axum",
+ "clap",
+ "httparse",
+ "libc",
+ "rustls",
+ "rustls-pki-types",
+ "serde",
+ "serde_json",
+ "spt-data",
+ "tokio",
  "tokio-rustls",
 ]
 
@@ -2506,6 +2525,7 @@ dependencies = [
  "fastrand",
  "serde_json",
  "serde_yaml_ng",
+ "spt-core",
  "spt-data",
  "time",
 ]
@@ -2529,6 +2549,7 @@ name = "spt-data"
 version = "6.0.0-alpha.0"
 dependencies = [
  "serde_json",
+ "spt-core",
  "thiserror",
 ]
 
@@ -2578,6 +2599,7 @@ dependencies = [
  "rustix",
  "serde",
  "serde_json",
+ "spt-core",
 ]
 
 [[package]]
@@ -2598,7 +2620,6 @@ dependencies = [
  "serde_json",
  "spt-build-info",
  "spt-core",
- "tokio",
 ]
 
 [[package]]
@@ -2607,6 +2628,8 @@ version = "6.0.0-alpha.0"
 dependencies = [
  "ratatui",
  "serde_json",
+ "spt-core",
+ "spt-metrics",
 ]
 
 [[package]]

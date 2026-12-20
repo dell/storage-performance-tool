@@ -10,7 +10,7 @@ use std::{
 
 const HEADER: &str = "schema_version,engine_run_id,step_id,worker_id,contexts,terminal,selected,accepted,failed,unattempted,unresolved,terminal_results,generator_buffered,driver_queued,in_flight";
 
-pub fn open(home: &Path, id: &str, redacted: Value) -> Result<PathBuf, String> {
+pub fn validate_id(id: &str) -> Result<(), String> {
     if id.is_empty()
         || id.len() > 180
         || id.starts_with('.')
@@ -21,6 +21,10 @@ pub fn open(home: &Path, id: &str, redacted: Value) -> Result<PathBuf, String> {
     {
         return Err("invalid load.step.id".into());
     }
+    Ok(())
+}
+
+pub fn open(home: &Path, id: &str, redacted: &Value) -> Result<PathBuf, String> {
     let root = home.join("log");
     fs::create_dir_all(&root).map_err(|_| "cannot create log root")?;
     if root.is_symlink() {
@@ -32,7 +36,7 @@ pub fn open(home: &Path, id: &str, redacted: Value) -> Result<PathBuf, String> {
         for name in ["errors.log", "messages.log"] {
             File::create_new(dir.join(name))?;
         }
-        serde_yaml_ng::to_writer(File::create_new(dir.join("config.yaml"))?, &redacted)
+        serde_yaml_ng::to_writer(File::create_new(dir.join("config.yaml"))?, redacted)
             .map_err(io::Error::other)?;
         serde_json::to_writer_pretty(
             File::create_new(dir.join("engine.build.json"))?,

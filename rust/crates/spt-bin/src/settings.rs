@@ -25,23 +25,12 @@ fn number(v: &Value, key: &str) -> Result<u64, String> {
         .ok_or_else(|| format!("{key} requires a non-negative integer"))
 }
 
-fn quantity(v: &Value, units: &[(&str, u64)], key: &str) -> Result<u64, String> {
-    if let Some(n) = v.as_u64() {
-        return Ok(n);
-    }
-    let text = v.as_str().unwrap_or("").trim().to_ascii_lowercase();
-    let (num, unit) = text.split_at(
-        text.find(|c: char| !c.is_ascii_digit())
-            .unwrap_or(text.len()),
-    );
-    let scale = units
-        .iter()
-        .find(|(s, _)| *s == unit.trim())
-        .map(|(_, scale)| *scale);
-    num.parse::<u64>()
-        .ok()
-        .and_then(|n| n.checked_mul(scale?))
-        .ok_or_else(|| format!("invalid {key}"))
+pub fn byte_limit(v: &Value) -> Result<u64, String> {
+    let size = &v["load"]["step"]["limit"]["size"];
+    size.as_i64()
+        .and_then(|n| u64::try_from(n).ok())
+        .or_else(|| spt_core::size::parse_engine(size.as_str()?))
+        .ok_or_else(|| "invalid load.step.limit.size".to_owned())
 }
 
 pub fn limits(v: &Value, finite: Option<u64>, item_size: usize) -> Result<Limits, String> {
@@ -59,8 +48,7 @@ pub fn limits(v: &Value, finite: Option<u64>, item_size: usize) -> Result<Limits
             .min(4)
     } else {
         threads
-    }
-    .min(concurrency);
+    };
     let cap = number(&op["limit"]["count"], "load.op.limit.count")?;
     let mut count = (cap != 0).then_some(cap);
     if finite == Some(0) {
@@ -71,18 +59,7 @@ pub fn limits(v: &Value, finite: Option<u64>, item_size: usize) -> Result<Limits
     {
         count = Some(count.map_or(n, |max| max.min(n)));
     }
-    let bytes = quantity(
-        &step["limit"]["size"],
-        &[
-            ("", 1),
-            ("b", 1),
-            ("kb", 1 << 10),
-            ("mb", 1 << 20),
-            ("gb", 1 << 30),
-            ("tb", 1 << 40),
-        ],
-        "load.step.limit.size",
-    )?;
+    let bytes = byte_limit(v)?;
     if bytes > 0 {
         if item_size == 0 || finite.is_some() {
             return Err("size limit requires fixed-size generated items".into());
@@ -102,10 +79,7 @@ pub fn limits(v: &Value, finite: Option<u64>, item_size: usize) -> Result<Limits
         .filter(|n| *n >= 0.0 && n.is_finite())
         .ok_or("invalid load.op.limit.rate")?;
     let drain = number(&op["wait"]["limit"], "load.op.wait.limit")?;
-    if !(1..=65536).contains(&concurrency) || !(1..=256).contains(&shards) || drain > 86400 {
-        return Err("invalid native concurrency, thread or drain limit".into());
-    }
-    Ok(Limits {
+    let mut limits = Limits {
         concurrency,
         shards,
         count,
@@ -113,7 +87,9 @@ pub fn limits(v: &Value, finite: Option<u64>, item_size: usize) -> Result<Limits
         rate,
         fail_limit: (fails != 0).then_some(fails),
         drain: Duration::from_secs(drain),
-    })
+    };
+    limits.validate()?;
+    Ok(limits)
 }
 
 pub fn verify(v: &Value, trusted: bool) -> Result<(), String> {

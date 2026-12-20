@@ -32,8 +32,9 @@ fn config(root: &TempDir) -> ApiConfig {
         EngineBuildInfo::current(vec!["mock".to_owned()]),
         json!({"storage":{"auth":{"secret":"string"}}}),
         json!({"storage":{"auth":{"uid":"hidden","token":"hidden","secret":"hidden"},
-            "net":{"http":{"headers":{"AUTHORIZATION":"hidden","cookie":"hidden"}}}},
-            "run":{"cluster":{"id":"sample"}}}),
+            "net":{"http":{"headers":{"AUTHORIZATION":"hidden","cookie":"hidden","X-API-Key":"hidden","set-cookie":"hidden"}}}},
+            "run":{"cluster":{"id":"sample"},"sCeNaRiO":"hidden"},
+            "nested":[{"x-AMZ-Credential":"hidden","X-Amz-Signature":"hidden","Password":"hidden"}]}),
         root.path(),
     );
     assert_eq!(config.bind.to_string(), "127.0.0.1:9999");
@@ -204,6 +205,9 @@ async fn startup_contract_and_bad_submissions_are_private() {
     let config = c.call("GET", "/config", &accept, "").await;
     assert!(!config.2.contains("hidden"));
     assert_eq!(config.json()["storage"]["auth"]["secret"], "***");
+    assert_eq!(config.json()["run"]["sCeNaRiO"], "***");
+    assert_eq!(config.json()["nested"][0]["X-Amz-Signature"], "***");
+    assert_eq!(config.json()["run"]["cluster"]["id"], "sample");
     let yaml: Value = serde_yaml_ng::from_str(&c.get("/config").await.2).unwrap();
     assert_eq!(config.json(), yaml);
     assert_eq!(
@@ -550,4 +554,34 @@ async fn aborting_the_listener_still_cancels_the_blocking_worker() {
     server.abort();
     assert!(server.await.unwrap_err().is_cancelled());
     assert_eq!(timeout(WAIT, rx.recv()).await.unwrap(), Some("stopped"));
+}
+
+#[tokio::test]
+async fn native_samples_keep_counts_and_terminal_state() {
+    let root = tempfile::tempdir().unwrap();
+    let (server, publish) = Server::bind_metrics(config(&root), 19).await.unwrap();
+    let c = Client(server.local_addr().unwrap());
+    let (send, shutdown) = tokio::sync::oneshot::channel();
+    let task = tokio::spawn(server.serve(async { shutdown.await.unwrap() }));
+    let m = spt_metrics::native::StepMetrics::new(&json!({}), "read", spt_core::OpType::Read, 1, 1)
+        .unwrap();
+    m.record(0, true, 512, 20, 5);
+    publish(m.json());
+    let sample = c.get("/metrics/json").await.json();
+    assert_eq!(sample[0]["test_state"], 1);
+    assert_eq!(sample[0]["metrics_schema"], 5);
+    assert_eq!(sample[0]["operations"]["success_count"], 1);
+    publish(json!({"step_id":"incomplete"}));
+    assert_eq!(c.get("/metrics/json").await.json()[0]["test_state"], 1);
+    m.record(0, false, 123, 20, 5);
+    m.finish();
+    publish(m.json());
+    let sample = c.get("/metrics/json").await.json();
+    assert_eq!(sample[0]["test_state"], 2);
+    assert_eq!(sample[0]["terminal"], true);
+    assert_eq!(sample[0]["operations"]["failed_count"], 1);
+    assert_eq!(sample[0]["bandwidth"]["bytes_total"], 512);
+    assert_eq!(c.get("/status").await.json()["state"], "COMPLETED");
+    send.send(()).unwrap();
+    timeout(WAIT, task).await.unwrap().unwrap().unwrap();
 }

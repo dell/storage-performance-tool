@@ -48,7 +48,10 @@ impl Flags {
         if let Some(limit) = &self.duration {
             check_duration(limit)?;
         }
-        check_size(&self.object_size)?;
+        spt_core::size::parse_cli(&self.object_size)
+            .ok_or("invalid --object-size. Use bytes or a binary size such as 4KiB")?;
+        // The CLI accepts spaces around the unit. Engine syntax is contiguous.
+        let object_size: String = self.object_size.split_whitespace().collect();
         let from_file = read && self.items_file.is_some();
         if self.items_file.is_some() && !read {
             run.warnings
@@ -72,7 +75,7 @@ impl Flags {
         }
         let mut shared = json!({
             "storage":{"driver":{"type": if mock {"dummy-mock"} else {"s3"}, "limit":{"concurrency":threads}}},
-            "item":{"data":{"size":self.object_size}}
+            "item":{"data":{"size":object_size}}
         });
         if let Some(bucket) = bucket {
             shared["item"]["output"]["path"] = json!(format!("/{bucket}"));
@@ -199,26 +202,6 @@ impl Plan<'_> {
         step["item"]["input"]["file"] = json!(path);
         step
     }
-}
-
-fn check_size(size: &str) -> Result<(), String> {
-    const ERROR: &str = "invalid --object-size. Use bytes or a binary size such as 4KiB";
-    let size = size.trim();
-    let end = size.bytes().take_while(u8::is_ascii_digit).count();
-    let n = size[..end].parse::<i64>().map_err(|_| ERROR)?;
-    let unit = size[end..].trim().to_ascii_uppercase();
-    let power = match unit.as_str() {
-        "" | "B" => 0,
-        "K" | "KB" | "KIB" => 1,
-        "M" | "MB" | "MIB" => 2,
-        "G" | "GB" | "GIB" => 3,
-        "T" | "TB" | "TIB" => 4,
-        "P" | "PB" | "PIB" => 5,
-        "E" | "EB" | "EIB" => 6,
-        _ => return Err(ERROR.into()),
-    };
-    n.checked_mul(1024_i64.pow(power)).ok_or(ERROR)?;
-    Ok(())
 }
 
 fn check_duration(duration: &str) -> Result<(), String> {

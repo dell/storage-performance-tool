@@ -203,3 +203,41 @@ fn count_limit_waits_for_healthy_requests_even_with_zero_stop_drain() {
     assert_eq!(report.totals.accepted, 3);
     assert!(report.totals.is_terminally_reconciled());
 }
+
+#[test]
+fn preflight_and_runtime_share_limit_checks() {
+    let defaults = limits();
+    for mut invalid in [
+        Limits {
+            count: Some(0),
+            ..defaults
+        },
+        Limits {
+            rate: f64::NAN,
+            ..defaults
+        },
+        Limits {
+            shards: 257,
+            ..defaults
+        },
+        Limits {
+            concurrency: 0,
+            ..defaults
+        },
+        Limits {
+            drain: Duration::from_secs(86401),
+            ..defaults
+        },
+    ] {
+        assert_eq!(
+            invalid.validate().unwrap_err(),
+            run(Arc::new(Probe::default()), invalid, &AtomicBool::new(false)).unwrap_err()
+        );
+    }
+    let mut one = Limits {
+        concurrency: 1,
+        ..defaults
+    };
+    one.validate().unwrap();
+    assert_eq!(one.shards, 1);
+}

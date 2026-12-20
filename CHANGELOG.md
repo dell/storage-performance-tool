@@ -12,6 +12,16 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 - **Native run compatibility** — Each step gets a new default naming seed. An explicit seed stays fixed. A partial failure leaves successful objects available for later phases and cleanup. A step with no successes fails. The client reconnects after detecting an idle close and records each distinct TLS negotiation. Stalled progress output no longer delays a stop, and timings below one microsecond count in the first histogram bucket.
 - **Native CLI preview** — The separate Rust build supports `spt version`, `spt --version` and `spt version --json`. The JSON includes the build target and compiled features. The native library detects conflicting build information across Java and Rust records. Source builds read the revision from the checkout even when a Git hook exports another repository’s settings. The Rust bake-off engine now reports `spt-engine` and a full source revision when known so the existing Go collector can read its version. The shipped CLI and engine are unchanged.
 
+### Fixed
+
+- **Native credential masking** — Step files, API responses and trusted script diagnostics now cover credential headers and query parameters consistently. Scripts can still transform or supply their own values.
+- **Native step validation** — Invalid direct settings exit 2 before the step creates output or contacts S3. Engine size arguments accept binary suffixes and fractional sizes such as `1.5MiB`. Positive values below one byte are rejected to prevent silently disabling a limit. Script and runtime failures exit 1.
+- **Native storage diagnostics** — The first storage failure retains its HTTP status or transport category without parsing error text.
+
+### Changed
+
+- **Benchmark tooling** — Build the standalone Linux test target with `cargo build --locked -p spt-bakeoff-stub` from the Rust workspace. The test executable keeps its name and options.
+
 ## [5.17.4] - 2026-12-11
 
 ### Fixed

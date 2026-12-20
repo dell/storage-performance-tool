@@ -28,6 +28,11 @@ fn relative<'a>(home: &Path, path: &'a Path) -> Result<&'a Path, &'static str> {
 #[cfg(unix)]
 fn walk(home: &Path, path: &Path, create: bool) -> Result<File, Errno> {
     let flags = OFlags::DIRECTORY | OFlags::CLOEXEC | OFlags::NOFOLLOW;
+    // Keep the scenario home lazy. Reject invalid load overlays without
+    // leaving an empty output tree. Only trusted helpers reach this code.
+    if !home.exists() {
+        std::fs::create_dir_all(home).map_err(|_| Errno::ACCESS)?;
+    }
     let mut dir = fs::open(home, flags, Mode::empty())?;
     for name in path.iter() {
         if create

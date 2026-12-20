@@ -41,7 +41,18 @@ class Storage(BaseHTTPRequestHandler):
             time.sleep(0.15)
         self.server.puts += 1
         if self.server.puts in self.server.fail:
-            self.reply(503)
+            if self.server.mode == "timeout":
+                # Wait for the client to time out and retire this connection.
+                self.connection.settimeout(10)
+                self.close_connection = True
+                self.connection.recv(1)
+                return
+            status = (
+                403
+                if self.server.mode == "forbidden" and self.server.puts == 1
+                else 503
+            )
+            self.reply(status, b"private-response returned HTTP 401")
         else:
             self.server.objects[self.path] = data
             self.reply(200)
@@ -60,11 +71,15 @@ def check(binary, mode, work):
     with ThreadingHTTPServer(("127.0.0.1", 0), Storage) as server:
         server.puts = server.gets = server.deletes = 0
         server.objects = {}
+        server.mode = mode
         server.slow = mode == "slow"
         server.idle = mode == "idle"
-        server.fail = {"all": set(range(1, 6)), "idle": set(), "slow": set()}.get(
-            mode, {2}
-        )
+        server.fail = {
+            "all": set(range(1, 6)),
+            "forbidden": {1, 2},
+            "idle": set(),
+            "slow": set(),
+        }.get(mode, {2})
         thread = threading.Thread(target=server.serve_forever)
         thread.start()
         try:
@@ -86,6 +101,8 @@ def check(binary, mode, work):
                 args += ["--engine-override", "load.op.wait.limit=0"]
             elif mode == "idle":
                 args += ["--engine-override", "load.op.limit.rate=2"]
+            elif mode == "timeout":
+                args += ["--engine-override", "storage.net.timeoutMilliSec=500"]
             result = subprocess.run(
                 [
                     binary,
@@ -129,6 +146,8 @@ def check(binary, mode, work):
             actual
             == {
                 "all": (1, 5, 0, 0, 0),
+                "forbidden": (0, 5, 0, 0, 3),
+                "timeout": (0, 5, 0, 0, 4),
                 "limit": (0, 2, 0, 0, 1),
                 "partial": (0, 5, 8, 4, 0),
                 "idle": (0, 5, 0, 0, 5),
@@ -137,21 +156,36 @@ def check(binary, mode, work):
         )
         files = sorted(work.glob("log/*/custody.json"))
         assert len(files) == (3 if mode == "partial" else 1)
+        failures = 0
+        reason = {"forbidden": "HTTP 403", "timeout": "transport failure"}.get(
+            mode, "HTTP 503"
+        )
         for path in files:
             counts = json.loads(path.read_text())
             assert counts["terminally_reconciled"]
             assert counts["selected"] == counts["accepted"] + counts["failed"]
-        if server.fail:
-            assert "503" in files[0].with_name("errors.log").read_text()
+            failed = counts["failed"]
+            failures += failed
+            errors = path.with_name("errors.log").read_text()
+            if failed:
+                assert (
+                    errors.splitlines()[0]
+                    == f"{failed} storage operations failed. First error: {reason}"
+                )
+            else:
+                assert not errors
+            output = result.stdout + result.stderr + errors.encode()
+            for marker in (b"private-response", b"unpublished-test-key", b"/fixture/"):
+                assert marker not in output
+        assert failures == len(server.fail)
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary", type=Path)
-    parser.add_argument("--case", choices=["partial", "all", "limit", "idle", "slow"])
+    modes = ["partial", "all", "limit", "idle", "slow", "forbidden", "timeout"]
+    parser.add_argument("--case", choices=modes)
     options = parser.parse_args()
-    for mode in (
-        [options.case] if options.case else ["partial", "all", "limit", "idle", "slow"]
-    ):
+    for mode in [options.case] if options.case else modes:
         with tempfile.TemporaryDirectory(prefix="spt-m1-fault-") as tmp:
             check(options.binary.resolve(), mode, Path(tmp))

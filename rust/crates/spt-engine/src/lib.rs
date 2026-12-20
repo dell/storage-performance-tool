@@ -33,6 +33,25 @@ pub struct Limits {
     pub drain: Duration,
 }
 
+impl Limits {
+    /// Normalize and check the same bounds at preflight and at engine admission.
+    pub fn validate(&mut self) -> Result<(), String> {
+        if self.concurrency == 0
+            || self.concurrency > 65536
+            || self.shards == 0
+            || self.shards > 256
+            || !self.rate.is_finite()
+            || self.rate < 0.0
+            || self.count == Some(0)
+            || self.drain > Duration::from_secs(86400)
+        {
+            return Err("invalid concurrency, worker, count, rate or drain limit".into());
+        }
+        self.shards = self.shards.min(self.concurrency);
+        Ok(())
+    }
+}
+
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
 pub enum Stop {
     Exhausted,
@@ -227,18 +246,7 @@ pub fn run<W: Workload>(
     mut limits: Limits,
     cancel: &AtomicBool,
 ) -> Result<Report, String> {
-    if limits.concurrency == 0
-        || limits.concurrency > 65536
-        || limits.shards == 0
-        || limits.shards > 256
-        || !limits.rate.is_finite()
-        || limits.rate < 0.0
-        || limits.count == Some(0)
-        || limits.drain > Duration::from_secs(86400)
-    {
-        return Err("invalid concurrency, worker, count, rate or drain limit".into());
-    }
-    limits.shards = limits.shards.min(limits.concurrency);
+    limits.validate()?;
     let state = Arc::new(State {
         work,
         limits,

@@ -21,10 +21,34 @@ enum Source {
     File(Manifest),
 }
 
+/// Keep bad settings distinct from a failing or malformed inventory.
+#[derive(Debug, thiserror::Error)]
+pub enum ItemError {
+    #[error("{0}")]
+    Configuration(String),
+    #[error("{0}")]
+    Inventory(String),
+}
+
+impl From<String> for ItemError {
+    fn from(s: String) -> Self {
+        Self::Configuration(s)
+    }
+}
+impl From<&str> for ItemError {
+    fn from(s: &str) -> Self {
+        Self::Configuration(s.to_owned())
+    }
+}
+
 impl Items {
     /// Takes the merged engine configuration after expression evaluation and
     /// file access checks. The caller owns count limits, recycling and output.
     pub fn from_config(config: &Value, op: &str) -> Result<Self, String> {
+        Self::prepare(config, op).map_err(|e| e.to_string())
+    }
+
+    pub fn prepare(config: &Value, op: &str) -> Result<Self, ItemError> {
         if !matches!(op, "CREATE" | "READ" | "DELETE" | "NOOP") {
             return Err("unsupported data operation".into());
         }
@@ -48,7 +72,7 @@ impl Items {
                 .pointer(section)
                 .is_some_and(|value| !value.is_object())
             {
-                return Err(format!("expected object at {section}"));
+                return Err(format!("expected object at {section}").into());
             }
         }
         let item = &config["item"];
@@ -77,7 +101,7 @@ impl Items {
             if paths.len() > 1 {
                 return Err("multiple target buckets require generated items".into());
             }
-            Source::File(Manifest::open(file)?)
+            Source::File(Manifest::open(file).map_err(ItemError::Inventory)?)
         };
         let ring = if create {
             Some(payload_ring(data)?)
@@ -330,24 +354,7 @@ pub(crate) fn integer(v: &Value, default: i64) -> Result<i64, String> {
 fn fixed_size(v: &Value, default: usize) -> Option<usize> {
     match v {
         Value::Null => Some(default),
-        Value::String(s) => {
-            let split = s
-                .find(|c: char| !c.is_ascii_digit() && c != '.')
-                .unwrap_or(s.len());
-            let (number, suffix) = s.split_at(split);
-            let power = match suffix.to_ascii_lowercase().as_str() {
-                "" | "b" => 0,
-                "k" | "kb" | "kib" => 1,
-                "m" | "mb" | "mib" => 2,
-                "g" | "gb" | "gib" => 3,
-                "t" | "tb" | "tib" => 4,
-                "p" | "pb" | "pib" => 5,
-                "e" | "eb" | "eib" => 6,
-                _ => return None,
-            };
-            let bytes = number.parse::<f64>().ok()? * (1u64 << (power * 10)) as f64;
-            (bytes < (1u64 << 63) as f64).then_some(bytes as usize)
-        }
+        Value::String(s) => usize::try_from(spt_core::size::parse_engine(s)?).ok(),
         _ => usize::try_from(v.as_i64()?).ok(),
     }
 }

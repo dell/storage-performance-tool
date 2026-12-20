@@ -495,4 +495,25 @@ mod tests {
         state.record(Sample::default());
         assert_eq!(state.history, [0]);
     }
+
+    #[test]
+    fn native_samples_and_partial_rows() {
+        let m =
+            spt_metrics::native::StepMetrics::new(&json!({}), "read", spt_core::OpType::Read, 1, 1)
+                .unwrap();
+        assert!(Sample::read(&json!({"step_id":"read"})).is_none());
+        m.record(0, true, 512, 20, 5);
+        let live = m.json();
+        assert_eq!(live["metrics_schema"], 5);
+        assert_eq!(Sample::read(&live).unwrap().success, 1);
+        m.record(0, false, 123, 20, 5);
+        m.finish();
+        let terminal = m.json();
+        assert_eq!(terminal["test_state"], 2);
+        let sample = Sample::read(&terminal).unwrap();
+        assert_eq!(
+            (sample.success, sample.fail, sample.bytes, sample.active),
+            (1, 1, 512, 0)
+        );
+    }
 }

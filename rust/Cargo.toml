@@ -16,6 +16,7 @@ members = [
     "crates/spt-lifecycle",
     "crates/spt-metrics",
     "crates/spt-bakeoff",
+    "crates/spt-bakeoff-stub",
 ]
 
 [workspace.package]

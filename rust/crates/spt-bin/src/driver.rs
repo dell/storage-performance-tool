@@ -3,7 +3,7 @@ use serde_json::Value;
 use spt_api::Publisher;
 use spt_core::OpType;
 use spt_data::Items;
-use spt_driver_s3::{Client, ClientConfig};
+use spt_driver_s3::{Client, ClientConfig, RequestError};
 use spt_engine::{Connection, Failure, Sample, Stop, Workload};
 use spt_metrics::native::StepMetrics;
 use std::{
@@ -23,7 +23,7 @@ pub struct Plan {
     pub op: OpType,
     pub output: Option<Mutex<BufWriter<File>>>,
     pub mock_root: Option<String>,
-    pub storage_error: OnceLock<String>,
+    pub storage_error: OnceLock<RequestError>,
 }
 
 pub struct Step {
@@ -68,19 +68,10 @@ impl Connection for Lane {
                 _ => return Err(Failure::Fatal("unsupported operation".into())),
             };
             let bytes = client
-                .request(method, &self.path, data)
+                .request_typed(method, &self.path, data)
                 .await
                 .map_err(|reason| {
-                    // Only retain an HTTP status, never a raw server message, URL or object key.
-                    plan.storage_error.get_or_init(|| {
-                        reason
-                            .rsplit_once(" returned HTTP ")
-                            .and_then(|(_, code)| code.parse::<u16>().ok())
-                            .map_or_else(
-                                || "transport failure".into(),
-                                |code| format!("HTTP {code}"),
-                            )
-                    });
+                    plan.storage_error.get_or_init(|| reason);
                     Failure::Storage
                 })?;
             Sample {
@@ -173,54 +164,75 @@ impl Workload for Step {
     }
 }
 
-pub fn prepare(
-    v: &Value,
-    plan: &Plan,
-    cancel: &AtomicBool,
-) -> Result<Option<ClientConfig>, String> {
-    match v["storage"]["driver"]["type"].as_str() {
-        Some("dummy-mock") => return Ok(None),
-        Some("s3") if plan.op == OpType::Noop => return Ok(None),
-        Some("s3") => {}
-        _ => return Err("driver unavailable in the native single-node build".into()),
-    }
-    if v["storage"]["targetBucket"]["count"] != 1
-        || v["storage"]["targetBucket"]["names"]
-            .as_array()
-            .is_some_and(|a| a.len() > 1)
-    {
-        return Err("native S3 requires one target bucket".into());
-    }
-    let config = ClientConfig::from_config(v)?;
-    let mut path = String::new();
-    plan.items.path(0, &mut path)?;
-    let name = path
-        .strip_prefix('/')
-        .and_then(|p| p.split_once('/'))
-        .map(|(b, _)| b)
-        .filter(|s| !s.is_empty())
-        .ok_or("missing target bucket")?;
-    let bucket = format!("/{name}");
-    let create = plan.op == OpType::Create && v["storage"]["targetBucket"]["provision"] == true;
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .map_err(|_| "cannot prepare S3")?;
-    let result=runtime.block_on(async {
-        let mut client=config.client();
-        tokio::select! {
-            result=async {
-                if !client.bucket_exists(&bucket).await? {
-                    if !create { return Err("target bucket does not exist".to_owned()); }
-                    client.request("PUT",&bucket,&[]).await?;
-                }
-                Ok(())
-            }=>result,
-            _=async {while !cancel.load(Relaxed){tokio::time::sleep(Duration::from_millis(20)).await;}}=>Err("cancelled".into()),
-            _=tokio::time::sleep(Duration::from_secs(30))=>Err("target bucket check timed out".into()),
+pub struct Target {
+    config: ClientConfig,
+    bucket: String,
+    create: bool,
+}
+
+impl Target {
+    pub fn from_config(v: &Value, items: &Items, op: OpType) -> Result<Option<Self>, String> {
+        match v["storage"]["driver"]["type"].as_str() {
+            Some("dummy-mock") => return Ok(None),
+            Some("s3") if op == OpType::Noop => return Ok(None),
+            Some("s3") => {}
+            _ => return Err("driver unavailable in the native single-node build".into()),
         }
-    });
-    runtime.shutdown_background();
-    result?;
-    Ok(Some(config))
+        if v["storage"]["targetBucket"]["count"] != 1
+            || v["storage"]["targetBucket"]["names"]
+                .as_array()
+                .is_some_and(|a| a.len() > 1)
+        {
+            return Err("native S3 requires one target bucket".into());
+        }
+        let config = ClientConfig::from_config(v)?;
+        let mut path = String::new();
+        items.path(0, &mut path)?;
+        let name = path
+            .strip_prefix('/')
+            .and_then(|p| p.split_once('/'))
+            .map(|(b, _)| b)
+            .filter(|s| !s.is_empty())
+            .ok_or("missing target bucket")?;
+        let bucket = format!("/{name}");
+        let create = op == OpType::Create && v["storage"]["targetBucket"]["provision"] == true;
+        Ok(Some(Self {
+            config,
+            bucket,
+            create,
+        }))
+    }
+
+    pub fn connect(self, cancel: &AtomicBool) -> Result<ClientConfig, String> {
+        let Self {
+            config,
+            bucket,
+            create,
+        } = self;
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(|_| "cannot prepare S3")?;
+        let result = runtime.block_on(async {
+            let mut client = config.client();
+            tokio::select! {
+                result = async {
+                    if !client.bucket_exists(&bucket).await? {
+                        if !create { return Err("target bucket does not exist".to_owned()); }
+                        client.request("PUT", &bucket, &[]).await?;
+                    }
+                    Ok(())
+                } => result,
+                _ = async {
+                    while !cancel.load(Relaxed) {
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                    }
+                } => Err("cancelled".into()),
+                _ = tokio::time::sleep(Duration::from_secs(30)) => Err("target bucket check timed out".into()),
+            }
+        });
+        runtime.shutdown_background();
+        result?;
+        Ok(config)
+    }
 }

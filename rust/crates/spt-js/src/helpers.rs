@@ -7,6 +7,7 @@ mod files;
 use rquickjs::{Ctx, Exception, Function, Object};
 use serde::Deserialize;
 use serde_json::Value;
+use spt_core::redaction::{MASK, is_credential};
 use std::{
     cell::Cell,
     io::{self, Write},
@@ -34,25 +35,71 @@ const ENV: &str = "
 // Protect against accidental printing of credentials available to a
 // trusted script. A script that deliberately transforms a secret is still
 // trusted code. Remote scripts never receive these values.
-pub(super) fn masked(mut text: String, config: &Value, trusted: bool) -> String {
-    if trusted {
-        for key in ["uid", "secret", "token"] {
-            if let Some(secret) = config["storage"]["auth"][key]
-                .as_str()
-                .filter(|s| !s.is_empty())
-            {
-                text = text.replace(secret, "***");
+#[derive(Default)]
+pub(super) struct Secrets(Vec<String>);
+
+impl Secrets {
+    pub(super) fn new(config: &Value, trusted: bool) -> Self {
+        let mut values = Self::default();
+        if trusted {
+            values.collect(config, false);
+            for key in ["S3_ACCESS_KEY", "S3_SECRET_KEY", "S3_SESSION_TOKEN"] {
+                if let Ok(value) = std::env::var(key)
+                    && !value.is_empty()
+                {
+                    values.0.push(value);
+                }
             }
+            values.0.sort_unstable();
+            values.0.dedup();
         }
-        for key in ["S3_ACCESS_KEY", "S3_SECRET_KEY", "S3_SESSION_TOKEN"] {
-            if let Ok(secret) = std::env::var(key)
-                && !secret.is_empty()
-            {
-                text = text.replace(&secret, "***");
+        values
+    }
+
+    fn collect(&mut self, value: &Value, sensitive: bool) {
+        match value {
+            Value::Object(fields) => {
+                for (key, child) in fields {
+                    self.collect(child, sensitive || is_credential(key));
+                }
             }
+            Value::Array(list) => {
+                for child in list {
+                    self.collect(child, sensitive);
+                }
+            }
+            Value::String(text) if sensitive && !text.is_empty() => self.0.push(text.clone()),
+            Value::Bool(_) | Value::Number(_) if sensitive => self.0.push(value.to_string()),
+            _ => {}
         }
     }
-    text
+
+    // Match on the original text. Replacing one credential first can expose
+    // the tail of another when one contains the other or they overlap.
+    pub(super) fn scrub(&self, text: String, limit: usize) -> String {
+        let mut out = String::new();
+        let mut hidden_until = 0;
+        for (i, c) in text.char_indices() {
+            // Check complete matches starting in the visible input, but
+            // never scan a huge exception past its diagnostic budget.
+            if i >= limit || out.len() >= limit {
+                break;
+            }
+            let already_hidden = i < hidden_until;
+            for secret in &self.0 {
+                if text[i..].starts_with(secret) {
+                    hidden_until = hidden_until.max(i + secret.len());
+                }
+            }
+            if i >= hidden_until {
+                out.push(c);
+            } else if !already_hidden {
+                out.push_str(MASK);
+            }
+        }
+        out.truncate(out.floor_char_boundary(limit.min(out.len())));
+        out
+    }
 }
 
 pub(super) fn install<'js>(
@@ -125,18 +172,18 @@ pub(super) fn install<'js>(
     )?;
     let output = Rc::new(Cell::new(64 * 1024));
     let remaining = output.clone();
-    let credentials = config.clone();
+    let secrets = Rc::new(Secrets::new(config, trusted));
+    let credentials = secrets.clone();
     host.set(
         "print",
         Function::new(ctx.clone(), move |ctx: Ctx<'_>, message: String| {
             charge(&remaining, message.len() + 1).map_err(|e| Exception::throw_type(&ctx, e))?;
-            let message = masked(message, &credentials, trusted);
+            let message = credentials.scrub(message, usize::MAX);
             diagnostic(format!("[scenario] {}\n", message.escape_debug()))
                 .map_err(|reason| Exception::throw_type(&ctx, reason))
         })?,
     )?;
     let home = home.to_owned();
-    let credentials = config.clone();
     host.set(
         "exec",
         Function::new(ctx.clone(), move |ctx: Ctx<'_>, json: String| {
@@ -146,7 +193,7 @@ pub(super) fn install<'js>(
                     "process and file helpers require a trusted local scenario",
                 ));
             }
-            command(&budget, &home, &json, &output, &credentials)
+            command(&budget, &home, &json, &output, &secrets)
                 .map_err(|e| Exception::throw_type(&ctx, e))
         })?,
     )?;
@@ -224,7 +271,7 @@ fn command(
     home: &Path,
     json: &str,
     output: &Cell<usize>,
-    config: &Value,
+    secrets: &Secrets,
 ) -> Result<String, &'static str> {
     budget.check()?;
     if json.len() > 16 * 1024 {
@@ -283,8 +330,8 @@ fn command(
         _ => return Err("unsupported scenario command (allowed: sleep, echo, rm -f)"),
     }
     if let Some(target) = cmd.stdout {
-        redirect(home, target, &masked(stdout.clone(), config, true))?;
-        stdout.clear();
+        let safe = secrets.scrub(std::mem::take(&mut stdout), usize::MAX);
+        redirect(home, target, &safe)?;
     }
     if let Some(target) = cmd.stderr
         && !cmd.merge
@@ -292,4 +339,31 @@ fn command(
         redirect(home, target, "")?;
     }
     Ok(stdout)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn masks_the_union_of_overlapping_values_before_truncation() {
+        let mut secrets = Secrets::default();
+        secrets.collect(
+            &json!({
+                "uid":"abc",
+                "nested":[{"X-API-Key":"abcXYZ","password":"XYZmore","cookie":null}],
+                "token":"",
+                "visible":"keep"
+            }),
+            false,
+        );
+        assert_eq!(
+            secrets.scrub("keep abcXYZmore!".into(), usize::MAX),
+            "keep ***!"
+        );
+        assert_eq!(secrets.scrub("keep abcXYZmore!".into(), 9), "keep ***");
+        assert_eq!(secrets.scrub("keep abcXYZmore!".into(), 7), "keep **");
+        assert_eq!(secrets.scrub("éé".into(), 3), "é");
+    }
 }

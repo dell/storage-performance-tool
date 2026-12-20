@@ -1,5 +1,7 @@
 //! Canonical SPT domain vocabulary (`CONTEXT.md`) and UTC timestamp formatters.
 
+pub mod redaction;
+
 use serde::{Deserialize, Serialize};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use time::OffsetDateTime;
@@ -149,6 +151,8 @@ fn write_4digits(dst: &mut [u8], val: u32) {
     dst[2] = b'0' + ((val / 10) % 10) as u8;
     dst[3] = b'0' + (val % 10) as u8;
 }
+
+pub mod size;
 
 #[cfg(test)]
 mod tests {

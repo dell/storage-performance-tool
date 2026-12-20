@@ -1,5 +1,5 @@
 use serde_json::json;
-use spt_driver_s3::{Client, ClientConfig};
+use spt_driver_s3::{Client, ClientConfig, RequestError};
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
@@ -112,6 +112,35 @@ async fn signed_reuse_drains_every_body_and_counts_only_payload() {
         0
     );
     assert_eq!(client.request("GET", "/bucket/obj", b"").await.unwrap(), 4);
+    peer.await.unwrap();
+}
+
+#[tokio::test]
+async fn typed_failure_uses_response_status_and_drains_the_error_body() {
+    let (listener, mut client) = setup(4, 1000).await;
+    let peer = tokio::spawn(async move {
+        let mut stream = BufReader::new(listener.accept().await.unwrap().0);
+        for reply in [
+            "403 returned HTTP 503\r\nContent-Length: 7\r\n\r\nprivate",
+            "503 returned HTTP 403\r\nContent-Length: 7\r\n\r\nprivate",
+            "200 OK\r\nContent-Length: 1\r\n\r\nx",
+        ] {
+            request(&mut stream).await;
+            stream
+                .write_all(format!("HTTP/1.1 {reply}").as_bytes())
+                .await
+                .unwrap();
+        }
+    });
+    for status in [403, 503] {
+        let error = client
+            .request_typed("GET", "/bucket/private", b"")
+            .await
+            .unwrap_err();
+        assert_eq!(error, RequestError::Http(status));
+        assert_eq!(error.to_string(), format!("HTTP {status}"));
+    }
+    assert_eq!(client.request_typed("GET", "/bucket/a", b"").await, Ok(1));
     peer.await.unwrap();
 }
 
@@ -270,7 +299,10 @@ async fn replace_idle_socket_but_never_replay_an_in_flight_write() {
     closed.await.unwrap();
     sleep(Duration::from_millis(10)).await;
     assert_eq!(client.request("PUT", "/bucket/b", b"b").await.unwrap(), 1);
-    assert!(client.request("PUT", "/bucket/c", b"c").await.is_err());
+    assert_eq!(
+        client.request_typed("PUT", "/bucket/c", b"c").await,
+        Err(RequestError::Transport)
+    );
     assert_eq!(client.request("GET", "/bucket/d", b"").await.unwrap(), 1);
     timeout(Duration::from_secs(1), peer)
         .await

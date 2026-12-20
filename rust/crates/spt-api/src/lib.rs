@@ -17,6 +17,7 @@ use hyper::server::conn::http1;
 use hyper_util::{rt::TokioIo, service::TowerToHyperService};
 use serde_json::{Value, json};
 use spt_build_info::EngineBuildInfo;
+use spt_core::redaction::mask_api_response as redact;
 use std::{
     io,
     net::{Ipv4Addr, SocketAddr},
@@ -358,36 +359,5 @@ fn config_response(headers: HeaderMap, value: &Value) -> Response {
     match serde_yaml_ng::to_string(value) {
         Ok(body) => ([(header::CONTENT_TYPE, "application/yaml")], body).into_response(),
         Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
-    }
-}
-
-// Defense in depth for Java credential leaves, including mixed-case HTTP headers.
-fn redact(value: &mut Value) {
-    match value {
-        Value::Object(map) => {
-            for (key, v) in map {
-                if matches!(
-                    key.to_ascii_lowercase().as_str(),
-                    "uid"
-                        | "secret"
-                        | "token"
-                        | "password"
-                        | "authorization"
-                        | "proxy-authorization"
-                        | "cookie"
-                        | "x-amz-security-token"
-                        | "x-auth-token"
-                        | "scenario"
-                ) {
-                    if !v.is_null() && v != "" {
-                        *v = json!("***");
-                    }
-                } else {
-                    redact(v);
-                }
-            }
-        }
-        Value::Array(list) => list.iter_mut().for_each(redact),
-        _ => (),
     }
 }

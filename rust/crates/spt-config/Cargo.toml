@@ -13,6 +13,7 @@ rdma = []
 
 [dependencies]
 serde_json.workspace = true
+spt-core = { path = "../spt-core" }
 time.workspace = true
 fastrand = "2"
 spt-data = { path = "../spt-data" }
