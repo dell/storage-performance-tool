@@ -89,3 +89,28 @@ fn byte_only_create_stops_and_drains_even_with_multiple_shards() {
     assert_eq!(result["stop"], "ByteLimit");
     assert!(result["accepted"].as_u64().unwrap() >= 4);
 }
+
+#[test]
+#[ignore = "runs the real 30-second no-progress guard"]
+fn empty_recycled_manifest_fails_but_remains_reconciled() {
+    let (_home, mut s) = fixture();
+    let (tx, rx) = std::sync::mpsc::channel();
+    s.publish = Arc::new(move |row| tx.send(row).unwrap());
+    let csv = s.home.join("items.csv");
+    fs::write(&csv, "empty,0,0,0/0\n").unwrap();
+    let error = s
+        .step(
+            "ReadLoad",
+            &json!({
+                "item-input-file":csv,
+                "load-op-recycle-mode":true,
+                "load-op-limit-rate":4,
+            }),
+        )
+        .unwrap_err();
+    assert!(error.contains("without byte progress"));
+    assert_eq!(rx.try_iter().last().unwrap()["state"], "FAILED");
+    let result = custody(&s);
+    assert_eq!(result["stop"], "NoByteProgress");
+    assert_eq!(result["unresolved"], 0);
+}

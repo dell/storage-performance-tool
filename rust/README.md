@@ -75,8 +75,10 @@ Python 3.10 or newer and reports anonymous memory on Linux.
 
 ```sh
 python3 rust/tests/differential/run.py --native rust/target/debug/spt
+python3 rust/tests/differential/sizes.py rust/target/debug/spt
 rust/tests/local-s3.sh
 python3 rust/tests/faults.py rust/target/debug/spt
+cargo test --locked --manifest-path rust/Cargo.toml -p spt-bin --test byte_limits -- --include-ignored
 python3 rust/tests/differential/s3.py rust/target/debug/spt
 python3 rust/tests/differential/cancel.py rust/target/debug/spt
 python3 rust/tests/node.py rust/target/debug/spt --seconds 300
@@ -142,9 +144,14 @@ and requests already in flight, can carry the total past the limit. Use
 or a deadline can end the step first. Bodyless steps require one of those
 other bounds. If size is the only bound and completions continue without
 adding bytes for 30 seconds, the step fails on the next such completion.
-Waiting on a slow request alone does not trip this guard. Schema 5 progress
-still describes count or time, as in Java. Inspect the transferred bytes
-and the stop reason in the results for size-limited runs.
+The stop reason is `NoByteProgress`. A slow request alone cannot trigger
+the guard, but failures or empty responses on another lane can. For slow
+transfers or widely spaced attempts, add a count or time limit to disable
+this guard. At a size stop, outstanding requests have `load.op.wait.limit`
+seconds (default 30) to finish. Any unresolved request fails the step.
+Allow enough drain time for the largest transfer. Schema 5 progress still
+describes count or time, as in Java. Inspect the transferred bytes and
+the stop reason in the results for size-limited runs.
 
 Snapshots mask credential keys recursively, including HTTP headers and
 query arguments. API responses also hide scenario values. Local JavaScript

@@ -57,6 +57,7 @@ pub enum Stop {
     Exhausted,
     Deadline,
     ByteLimit,
+    NoByteProgress,
     FailureLimit,
     Cancelled,
     Error,
@@ -365,8 +366,8 @@ pub fn run<W: Workload>(
                     && limits.duration.is_none()
                     && progress.stalled(sample, elapsed)
                 {
-                    state.fail("size-limited step completed operations without byte progress for 30 seconds".into());
-                    break Stop::Error;
+                    // A measured stop condition does not imply lost custody.
+                    break Stop::NoByteProgress;
                 }
             }
             let exhausted = limits.count.is_some_and(|n| {

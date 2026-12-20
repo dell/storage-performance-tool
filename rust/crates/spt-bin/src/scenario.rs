@@ -286,7 +286,8 @@ impl PreparedStep {
             totals.is_terminally_reconciled() && (ok, failed) == (totals.accepted, totals.failed);
         // A reconciled partial result still feeds the successful inventory
         // to subsequent phases. Qualification independently requires zero failures.
-        let succeeded = report.error.is_none() && reconciled && ok > 0;
+        let stalled = report.stop == Stop::NoByteProgress;
+        let succeeded = !stalled && report.error.is_none() && reconciled && ok > 0;
         final_row["state"] = json!(if cancelled {
             "STOPPED"
         } else if succeeded {
@@ -303,6 +304,12 @@ impl PreparedStep {
         }
         if !reconciled {
             return Err("step ended with unreconciled operations".into());
+        }
+        if stalled {
+            return Err(
+                "size-limited step completed operations without byte progress for 30 seconds"
+                    .into(),
+            );
         }
         if ok == 0 {
             return Err(format!("step failed ({ok} succeeded, {failed} failed)"));

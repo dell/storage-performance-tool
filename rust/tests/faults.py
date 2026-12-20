@@ -1,6 +1,7 @@
 """Loopback S3 fault cases without credentials or external storage."""
 
 import argparse
+import csv
 import json
 import os
 import subprocess
@@ -167,7 +168,7 @@ def check(binary, mode, work):
             actual
             == {
                 "all": (1, 5, 0, 0, 0),
-                "bytes": (0, 0, 4, 0, 0),
+                "bytes": (0, 0, server.gets, 0, 0),
                 "forbidden": (0, 5, 0, 0, 3),
                 "timeout": (0, 5, 0, 0, 4),
                 "limit": (0, 2, 0, 0, 1),
@@ -188,9 +189,16 @@ def check(binary, mode, work):
             assert counts["selected"] == counts["accepted"] + counts["failed"]
             if mode == "bytes":
                 assert counts["stop"] == "ByteLimit"
-                assert counts["accepted"] == 3
-                total = path.with_name("metrics.total.csv").read_text()
-                assert ",3,1,0,1280," in total
+                # Only the fourth request can cross 1 KiB. A delayed
+                # control sweep can allow additional requests to finish.
+                assert 4 <= server.gets < 10
+                accepted = server.gets - 1
+                assert counts["accepted"] == accepted
+                with path.with_name("metrics.total.csv").open(newline="") as stream:
+                    total = next(csv.DictReader(stream))
+                assert int(total["CountSucc"]) == accepted
+                assert int(total["CountFail"]) == 1
+                assert int(total["Size"]) == 256 + 512 * (accepted - 1)
             failed = counts["failed"]
             failures += failed
             errors = path.with_name("errors.log").read_text()

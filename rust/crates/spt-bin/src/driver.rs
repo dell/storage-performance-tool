@@ -167,6 +167,7 @@ impl Workload for Step {
             Stop::Exhausted => "exhausted",
             Stop::Deadline => "time",
             Stop::ByteLimit => "size",
+            Stop::NoByteProgress => "no-byte-progress",
             Stop::Cancelled => "cancelled",
             Stop::Error => "error",
             Stop::FailureLimit => "failure-limit",

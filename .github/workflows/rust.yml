@@ -91,6 +91,9 @@ jobs:
           shellcheck scripts/*.sh tests/archive.sh tests/local-s3.sh
       - name: Test native crates
         run: cargo test --locked --workspace --exclude spt-bakeoff
+      - name: Check the 30-second byte progress timeout and terminal counts
+        timeout-minutes: 3
+        run: cargo test --locked -p spt-bin --test byte_limits -- --ignored
       - name: Check archive and checkout provenance
         run: tests/archive.sh
       - name: Check Go collector compatibility on loopback
