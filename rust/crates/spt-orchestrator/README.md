@@ -42,8 +42,9 @@ Use trusted local OpenSSH clients (`ssh` and `sftp`), configuration and
 known hosts. Pass `host` or `user@host` and optionally an absolute SSH
 configuration file to `SshHost::new`. Use a host alias for a custom port.
 Both channels require batch authentication and strict host key checks.
-The remote account needs a POSIX shell, Linux procfs, GNU coreutils and
-an SFTP subsystem with the same filesystem view. The SSH account, its
+The remote account needs a POSIX shell, Linux procfs, GNU coreutils,
+`setsid --wait` from util-linux and an SFTP subsystem with the same
+filesystem view. The SSH account, its
 PATH, preinstalled files and the staging parent must be trusted. Holding
 an open descriptor protects against pathname replacement. It cannot
 prevent another writer from modifying the same inode in place.

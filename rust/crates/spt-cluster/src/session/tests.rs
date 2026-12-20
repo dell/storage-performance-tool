@@ -508,3 +508,28 @@ async fn forwarded_session_uses_only_the_supplied_stream_and_launch_certificate(
     control.cancel().await.unwrap();
     stopped(&probe, exit, Stop::Cancelled).await;
 }
+
+#[tokio::test]
+async fn losing_the_forward_after_admission_closes_the_session_without_direct_fallback() {
+    let (pipe, key, worker, contact) = bind(LONG).await;
+    let (probe, exit) = launch(worker);
+    let address = (Ipv4Addr::LOCALHOST, contact.port);
+    let socket = TcpStream::connect(address)
+        .await
+        .unwrap()
+        .into_std()
+        .unwrap();
+    let stream = TcpStream::from_std(socket.try_clone().unwrap()).unwrap();
+    let mut control = Controller::open_over(&contact, key, &build(), stream)
+        .await
+        .unwrap();
+    control.heartbeat().await.unwrap();
+
+    // Break only the forwarded connection. Direct TCP is still available.
+    socket.shutdown(std::net::Shutdown::Both).unwrap();
+    assert!(control.heartbeat().await.is_err());
+    assert_eq!(control.heartbeat().await, Err("worker session closed"));
+    drop(TcpStream::connect(address).await.unwrap());
+    drop(pipe);
+    stopped(&probe, exit, Stop::PipeClosed).await;
+}
