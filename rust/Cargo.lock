@@ -2777,6 +2777,7 @@ dependencies = [
  "aws-lc-rs",
  "flate2",
  "hex",
+ "rustix",
  "serde_json",
  "spt-build-info",
  "tempfile",

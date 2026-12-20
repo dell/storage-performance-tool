@@ -149,6 +149,25 @@ exec /usr/bin/rm "$@"
 }
 
 #[test]
+fn cleanup_leaves_the_directory_before_removing_it() {
+    let fixture = Fixture::new();
+    fixture.install(
+        "rmdir",
+        r#"#!/bin/sh
+if /usr/bin/test . -ef "$2"; then exit 1; fi
+exec /usr/bin/rmdir "$@"
+"#,
+        0o700,
+    );
+    assert!(
+        fixture
+            .prepare(fixture.home.path(), "")
+            .starts_with("upload ")
+    );
+    assert_eq!(fs::read_dir(&fixture.cache).unwrap().count(), 0);
+}
+
+#[test]
 fn late_upload_after_unlink_is_removed_without_recursive_cleanup() {
     let fixture = Fixture::new();
     fixture.install(
@@ -156,7 +175,7 @@ fn late_upload_after_unlink_is_removed_without_recursive_cleanup() {
         r#"#!/bin/sh
 if [ ! -f "$HOME/late" ]; then
     : > "$HOME/late"
-    : > upload
+    : > "$2/upload"
 fi
 exec /usr/bin/rmdir "$@"
 "#,
@@ -177,18 +196,16 @@ async fn local_channel_uses_verified_descriptor_and_releases_cleanly() {
     let fixture = Fixture::new();
     let source = b"#!/bin/sh\n[ \"$*\" = 'version --json' ] || exit 1\necho verified\n";
     let hash = hex::encode(digest(&SHA256, source));
-    let child = tokio::process::Command::new("/bin/sh")
+    let mut command = tokio::process::Command::new("/bin/sh");
+    command
         .env_clear()
         .env("HOME", fixture.home.path())
         .env("PATH", &fixture.bin)
         .args(["-c", SCRIPT, "stage", &hash, ""])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .kill_on_drop(true)
-        .spawn()
-        .unwrap();
-    let mut channel = Channel::from_child(child).unwrap();
+        .stderr(Stdio::null());
+    let mut channel = Channel::spawn(&mut command).unwrap();
     timeout(Duration::from_secs(10), async {
         assert!(channel.line(128).await.unwrap().starts_with("Linux "));
         channel.send(b"prepare\n").await.unwrap();
@@ -207,4 +224,44 @@ async fn local_channel_uses_verified_descriptor_and_releases_cleanly() {
     })
     .await
     .unwrap();
+}
+
+#[tokio::test]
+async fn cancellation_stops_helpers_without_touching_another_channel() {
+    async fn start() -> Channel {
+        let mut command = tokio::process::Command::new("/bin/sh");
+        command
+            .env_clear()
+            .args(["-c", "/bin/sleep 5 & echo ready; wait"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        let mut channel = Channel::spawn(&mut command).unwrap();
+        assert_eq!(channel.line(16).await.unwrap(), "ready");
+        channel
+    }
+    // The background helper inherits stdout. EOF proves both writers exited.
+    let mut first = start().await;
+    let mut second = start().await;
+    drop(first.child);
+    assert_eq!(
+        timeout(Duration::from_secs(2), first.output.read(&mut [0]))
+            .await
+            .expect("helper survived cancellation")
+            .unwrap(),
+        0
+    );
+    assert!(
+        timeout(Duration::from_millis(50), second.output.read(&mut [0]))
+            .await
+            .is_err()
+    );
+    drop(second.child);
+    assert_eq!(
+        timeout(Duration::from_secs(2), second.output.read(&mut [0]))
+            .await
+            .unwrap()
+            .unwrap(),
+        0
+    );
 }

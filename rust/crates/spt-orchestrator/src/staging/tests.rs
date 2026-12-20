@@ -227,3 +227,43 @@ async fn loopback_staging() {
     assert_eq!(fs::read_to_string(stage.join("keep")).unwrap(), "sentinel");
     sshd.kill().await.unwrap();
 }
+
+#[tokio::test]
+#[ignore = "Linux OpenSSH sftp client with a local transport stub"]
+async fn sftp_timeout_stops_the_transport_helper() {
+    let root = tempfile::tempdir_in("/tmp").unwrap();
+    let helper = root.path().join("transport");
+    fs::write(&helper, "#!/bin/sh\necho ready >&2\nexec /bin/sleep 10\n").unwrap();
+    fs::set_permissions(&helper, fs::Permissions::from_mode(0o700)).unwrap();
+    // Use a real sftp parent but no server, network or SSH configuration.
+    let mut command = Command::new("/usr/bin/sftp");
+    command
+        .env_clear()
+        .current_dir(root.path())
+        .arg("-S")
+        .arg(&helper)
+        .args(["-F", "/dev/null", "-b", "-", "--", "fixture"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped());
+    let mut process = ClientProcess::spawn(&mut command).unwrap();
+    let mut output = BufReader::new(process.0.stderr.take().unwrap());
+    let mut line = String::new();
+    timeout(Duration::from_secs(3), output.read_line(&mut line))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(line, "ready\n");
+    assert!(
+        timeout(Duration::from_millis(50), async move {
+            process.check_exit("unexpected sftp failure").await
+        })
+        .await
+        .is_err()
+    );
+    // Both the transport helper and its parent hold the write end.
+    timeout(Duration::from_secs(2), output.read_to_end(&mut Vec::new()))
+        .await
+        .expect("sftp transport still holds stderr after timeout")
+        .unwrap();
+}

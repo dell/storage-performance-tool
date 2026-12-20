@@ -14,5 +14,8 @@ spt-build-info = { path = "../spt-build-info" }
 tempfile = "3"
 tokio = { workspace = true, features = ["process"] }
 
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1", features = ["process"] }
+
 [lints]
 workspace = true

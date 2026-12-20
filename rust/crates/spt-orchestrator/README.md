@@ -61,10 +61,18 @@ absolute Linux paths containing ASCII letters, digits, spaces, dots,
 underscores, slashes and hyphens. Parent traversal is refused.
 
 Each transfer uses a new private directory. The script opens the upload,
-unlinks it, removes the directory and hashes and executes the held file.
-The directory is also cleaned up on EOF during transfer. The controller
-allows five minutes for staging. A remote wait for upload confirmation
-expires after 310 seconds even on a partition. Abrupt loss of the remote
+unlinks it, leaves and removes the directory, then hashes and executes
+the held file. On EOF during transfer, cleanup retries once if the
+upload appears while the directory is being removed. It leaves any
+unexpected files alone.
+
+The controller allows five minutes for staging. On Unix each SSH and
+SFTP invocation has its own process group. Cancellation and timeout
+stop the group, including helpers that remain in it. On Windows only
+direct child termination is implemented. The remote upload wait expires
+after 310 seconds even on a partition. A signal sent to the remote
+shell alone can be deferred until that wait ends or stdin closes.
+Abrupt loss of the remote
 shell or host can still leave files. If the controller dies before
 `WorkerImage` is dropped, its local temporary copy can also remain.
 Call `StagedWorker::release` to
@@ -73,12 +81,13 @@ step dispatch remain separate work.
 
 From the Rust workspace run `cargo test --locked -p spt-orchestrator`.
 On Linux the default tests exercise the staging protocol locally using
-the shell, GNU coreutils and executable `/tmp`. The opt-in test also needs
-`rustc`, OpenSSH clients, keygen, `/usr/sbin/sshd` and a writable, non-executable
+the shell, GNU coreutils and executable `/tmp`. One opt-in test checks
+timeout cleanup with `/usr/bin/sftp` and a local transport stub. The
+other needs `rustc`, OpenSSH clients, keygen, `/usr/sbin/sshd` and a writable, non-executable
 `/run/lock`. It creates a loopback server with temporary keys and an
 isolated configuration. It checks concurrent uploads, cancellation,
 noexec fallback, preinstalled reuse and refusal of changed bytes.
 
 ```sh
-cargo test --locked -p spt-orchestrator loopback_staging -- --ignored
+cargo test --locked -p spt-orchestrator -- --include-ignored
 ```

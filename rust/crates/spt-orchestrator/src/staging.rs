@@ -15,11 +15,40 @@ const PROBE_TIMEOUT: Duration = Duration::from_secs(15);
 const SCRIPT: &str = include_str!("stage.sh");
 const SSH_FAILURE: &str = "check SSH connectivity, host key and authentication";
 
-async fn check_exit(child: &mut Child, failure: &'static str) -> Result<()> {
-    match child.wait().await {
-        Ok(status) if status.success() => Ok(()),
-        Ok(status) if status.code() == Some(255) => Err(SSH_FAILURE),
-        _ => Err(failure),
+// OpenSSH may fork helpers (notably sftp's ssh subprocess). Keep the
+// process group scoped to this invocation, including during async waits.
+struct ClientProcess(Child);
+
+impl ClientProcess {
+    fn spawn(command: &mut Command) -> io::Result<Self> {
+        #[cfg(unix)]
+        command.process_group(0);
+        command.kill_on_drop(true).spawn().map(Self)
+    }
+
+    async fn check_exit(&mut self, failure: &'static str) -> Result<()> {
+        match self.0.wait().await {
+            Ok(status) if status.success() => Ok(()),
+            Ok(status) if status.code() == Some(255) => Err(SSH_FAILURE),
+            _ => Err(failure),
+        }
+    }
+}
+
+#[cfg(unix)]
+impl Drop for ClientProcess {
+    fn drop(&mut self) {
+        use rustix::process::{Pid, Signal, kill_process_group};
+
+        // Child::id becomes None once reaped. Never retain or signal
+        // a numeric group ID past that point, when it could be reused.
+        if let Some(id) = self.0.id()
+            && id > 1
+            && let Ok(raw) = i32::try_from(id)
+            && let Some(group) = Pid::from_raw(raw)
+        {
+            let _ = kill_process_group(group, Signal::KILL);
+        }
     }
 }
 
@@ -76,20 +105,17 @@ impl SshHost {
         ] {
             cmd.arg("-o").arg(option);
         }
-        cmd.kill_on_drop(true)
-            .stdin(Stdio::piped())
+        cmd.stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
         cmd
     }
 
     fn ssh(&self, command: &str) -> Result<Channel> {
-        let child = self
-            .command("ssh")
-            .args(["-T", "--", &self.destination, command])
-            .spawn()
-            .map_err(|_| "cannot start SSH client")?;
-        Channel::from_child(child)
+        Channel::spawn(
+            self.command("ssh")
+                .args(["-T", "--", &self.destination, command]),
+        )
     }
 
     pub async fn platform(&self) -> Result<Platform> {
@@ -118,19 +144,19 @@ impl SshHost {
         if self.slow {
             command.args(["-l", "1024"]);
         }
-        let mut child = command
+        command
             .args(["-b", "-", "--", &self.destination])
             .current_dir(image.local.path())
-            .stdout(Stdio::null())
-            .spawn()
-            .map_err(|_| "cannot start SFTP client")?;
-        let mut input = child.stdin.take().ok_or("missing SFTP input")?;
+            .stdout(Stdio::null());
+        let mut child =
+            ClientProcess::spawn(&mut command).map_err(|_| "cannot start SFTP client")?;
+        let mut input = child.0.stdin.take().ok_or("missing SFTP input")?;
         input
             .write_all(format!("put payload \"{dir}/upload\"\n").as_bytes())
             .await
             .map_err(|_| "cannot send SFTP batch")?;
         drop(input);
-        check_exit(&mut child, "worker SFTP upload failed").await
+        child.check_exit("worker SFTP upload failed").await
     }
 
     /// Dropping the future closes both children. The remote shell owns cleanup on EOF.
@@ -207,16 +233,17 @@ fn safe_path(path: &str) -> bool {
 }
 
 struct Channel {
-    child: Child,
+    child: ClientProcess,
     input: ChildStdin,
     output: BufReader<ChildStdout>,
 }
 
 impl Channel {
-    fn from_child(mut child: Child) -> Result<Self> {
+    fn spawn(command: &mut Command) -> Result<Self> {
+        let mut child = ClientProcess::spawn(command).map_err(|_| "cannot start SSH client")?;
         Ok(Channel {
-            input: child.stdin.take().ok_or("missing SSH input")?,
-            output: BufReader::new(child.stdout.take().ok_or("missing SSH output")?),
+            input: child.0.stdin.take().ok_or("missing SSH input")?,
+            output: BufReader::new(child.0.stdout.take().ok_or("missing SSH output")?),
             child,
         })
     }
@@ -233,7 +260,7 @@ impl Channel {
             // on a command that only closed its output stream.
             timeout(
                 Duration::from_secs(1),
-                check_exit(&mut self.child, "worker SSH command failed"),
+                self.child.check_exit("worker SSH command failed"),
             )
             .await
             .map_err(|_| "worker SSH command stopped responding")??;
@@ -257,7 +284,7 @@ impl Channel {
         if self.output.read(&mut [0]).await.ok() != Some(0) {
             return Err("unexpected worker SSH output");
         }
-        check_exit(&mut self.child, "worker SSH command failed").await
+        self.child.check_exit("worker SSH command failed").await
     }
 }
 

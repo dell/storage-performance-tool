@@ -9,18 +9,22 @@ dir=
 
 cleanup() {
     [ -n "$dir" ] || return 0
-    # Only unlink our own names in the directory we entered. Never follow
-    # a replaced parent or recursively remove unexpected contents.
-    # The single SFTP put can create upload between rm and rmdir on EOF.
-    # Retry just those two owned names, never any other entry.
-    rm -f -- probe upload || return 1
-    /usr/bin/test . -ef "$dir" || return 1
-    if ! rmdir -- "$dir" 2>/dev/null; then
-        rm -f -- upload || return 1
-        /usr/bin/test . -ef "$dir" || return 1
-        rmdir -- "$dir" || return 1
-    fi
+    # Leave before rmdir. Disarm EXIT cleanup before changing directories
+    # so no later trap can unlink relative names in the wrong directory.
+    target=$dir
     dir=
+    identity=$(stat -Lc '%d:%i' .) || return 1
+    for attempt in 1 2; do
+        /usr/bin/test . -ef "$target" || return 1
+        rm -f -- probe upload || return 1
+        cd / || return 1
+        if rmdir -- "$target" 2>/dev/null; then return 0; fi
+        # One SFTP put can create upload between rm and rmdir on EOF.
+        # Re-enter only the same directory. Never remove other entries.
+        [ "$attempt" = 1 ] || return 1
+        cd -P -- "$target" || return 1
+        [ "$(stat -Lc '%d:%i' .)" = "$identity" ] || return 1
+    done
 }
 
 prepare() {
@@ -77,7 +81,6 @@ else
     chmod 500 upload
     exec 3< upload
     cleanup
-    cd /
     matches || { printf 'mismatch\n'; exit 1; }
 fi
 
