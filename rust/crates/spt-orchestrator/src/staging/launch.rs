@@ -94,9 +94,9 @@ impl RemoteWorker {
     }
 }
 
-/// Entry point for a dedicated Linux worker process. No other code may
-/// read stdin or write stdout. The launcher must have established a new
-/// session and must supply pipes without a pseudo-terminal.
+/// Entry point for a dedicated Linux worker process. The launcher must
+/// establish a new session with exclusive pipes and no pseudo-terminal.
+/// Redirects all three process-wide standard streams before admission.
 #[cfg(target_os = "linux")]
 pub async fn serve_session<F, Fut>(
     build: EngineBuildInfo,
@@ -110,6 +110,7 @@ where
 {
     use crate::{Payload, Platform};
     use rustix::process::{getpgrp, getpid, getsid};
+    use rustix::stdio::{dup2_stderr, dup2_stdin, dup2_stdout};
     use spt_cluster::session::Worker;
     use std::{io, os::fd::AsFd};
     use tokio::{
@@ -130,6 +131,18 @@ where
         .try_clone_to_owned()
         .and_then(Sender::from_owned_fd)
         .map_err(|_| "worker requires a reply pipe")?;
+    // The private duplicates are close-on-exec. Leave no other copies
+    // for a child to read, write or hold open past worker shutdown.
+    let null = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open("/dev/null")
+        .map_err(|_| "cannot open worker null device")?;
+    dup2_stdin(&null)
+        .and_then(|()| dup2_stdout(&null))
+        .and_then(|()| dup2_stderr(&null))
+        .map_err(|_| "cannot isolate worker streams")?;
+    drop(null);
     let platform = match std::env::consts::ARCH {
         "x86_64" => Platform::LinuxAmd64,
         "aarch64" => Platform::LinuxArm64,

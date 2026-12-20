@@ -23,7 +23,7 @@ const RPC_TIMEOUT: Duration = Duration::from_secs(5);
 const AUTH: &str = "authorization";
 
 /// Only the authenticated launch channel can supply a trusted certificate.
-/// When forwarding, replace the port with the controller's loopback port.
+/// For SSH forwarding, use the worker port to open the supplied stream.
 pub struct Contact {
     pub port: u16,
     pub certificate_der: Vec<u8>,

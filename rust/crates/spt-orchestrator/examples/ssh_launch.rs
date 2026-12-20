@@ -51,6 +51,30 @@ mod canary {
         };
         record("start");
         let result = serve_session(build(), LEASE, WAIT, move |cancel| async move {
+            // Neither accidental output nor an exec'd helper may reach the
+            // launch channel. Check both the standard and private descriptors.
+            println!("fixture worker output");
+            eprintln!("fixture worker diagnostic");
+            assert!(
+                tokio::process::Command::new("/bin/sh")
+                    .kill_on_drop(true)
+                    .args([
+                        "-c",
+                        r#"
+                        for fd in 0 1 2; do
+                            test "/proc/self/fd/$fd" -ef /dev/null || exit 1
+                        done
+                        for fd in /proc/self/fd/*; do
+                            if test -p "$fd"; then exit 1; fi
+                        done
+                    "#
+                    ])
+                    .status()
+                    .await
+                    .unwrap()
+                    .success()
+            );
+            assert_eq!(std::env::current_dir().unwrap(), Path::new("/"));
             while !cancel.load(Ordering::Acquire) {
                 sleep(Duration::from_millis(5)).await;
             }

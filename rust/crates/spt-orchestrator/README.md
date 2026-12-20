@@ -80,20 +80,31 @@ Call `StagedWorker::release` to confirm SSH exit without launching.
 
 `StagedWorker::launch` consumes a staged worker. It checks the Entry
 Node's build against the worker, then uses `setsid --wait` to execute
-the verified descriptor in a dedicated Linux session. The worker calls
-`serve_session` with exclusive use of its stdin and stdout pipes. It
-checks the session and process group, then hashes its running executable.
+the verified descriptor in a dedicated Linux session. Both installed
+and uploaded workers start in `/` with umask `0077`. Use absolute paths
+for worker output.
+
+The worker calls `serve_session` with exclusive use of its stdin and
+stdout pipes. It checks the session and process group and takes private
+copies of the pipes that close on exec. It redirects all three standard
+streams to `/dev/null` for the rest of that process, so a child cannot
+hold the SSH channel open or interfere with the protocol. The worker
+then hashes its running executable.
 The controller compares that digest before sending a fresh launch key
 through stdin. The shell never reads the key.
 
-The worker returns its loopback port and ephemeral certificate on stdout.
+The worker returns its loopback port and ephemeral certificate through
+the private reply pipe.
 A second SSH client forwards a single stream with `ssh -W` to that port
 on the same destination. This requires permission for local forwarding
 to the worker's IPv4 loopback address. The controller opens no listening
 port. The [session protocol](../spt-cluster/README.md#worker-session)
 still verifies TLS, the key and both build records. The controller allows
 30 seconds for launch. The tunnel and handshake must fit the worker's
-five-second opening deadline once it binds.
+five-second opening deadline once it binds. After TCP accept, TLS and
+the first authenticated request have one second or half a lease,
+whichever is shorter. Use a stable target for both SSH connections and
+allow the launch channel to remain idle throughout the session.
 
 Send heartbeats well within `RemoteWorker::lease()`. On a failed or
 interrupted command, drop the handle to close both channels. For a
@@ -124,9 +135,10 @@ cargo test --locked -p spt-orchestrator -- --include-ignored
 Run the launch canary from a Linux Git checkout with the same OpenSSH
 prerequisites, `setsid` and an executable `/tmp`. It runs a private
 loopback server with forwarding disabled, then another allowing TCP
-forwarding only to loopback. It covers denied forwarding, changed
-executables, concurrent sessions, controller loss, heartbeat expiry and
-clean and failed worker exits.
+forwarding only to loopback. It checks child descriptor isolation,
+accidental output, denied forwarding, changed executables, concurrent
+sessions, controller loss, heartbeat expiry and clean and failed worker
+exits.
 
 ```sh
 cargo run --locked -p spt-orchestrator --example ssh_launch
