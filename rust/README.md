@@ -67,6 +67,38 @@ non-loopback bind requires one. Use a protected connection such as an SSH
 tunnel. See the [REST API](crates/spt-api/README.md) for authentication,
 cancellation and artifact access.
 
+## Isolate an engine or node in a Linux system slice
+
+By default the native process stays in its caller's cgroup. Use
+`--cgroup-slice` on `engine` or `node` to account for the process separately
+from the controller. Start the controller outside the requested slice.
+
+```sh
+./target/debug/spt engine --cgroup-slice engines.slice --storage-driver-type=dummy-mock --load-op-limit-count=100
+./target/debug/spt node --cgroup-slice engines.slice --api-port 9999
+```
+
+This option requires Linux with cgroup v2, procfs, `/usr/bin/systemd-run`
+and permission to create a transient scope in the system manager.
+SPT never invokes sudo or falls back to a user scope. Synchronous
+`systemd-run --scope` preserves the process ID, standard streams and exit
+status. SPT checks its actual slice before opening a listener or starting
+work. Placement failure exits 1. Use a configured slice for repeatable
+accounting. Systemd may create a missing slice and leave it active after
+the transient scope exits. SPT never stops a parent slice.
+
+Use a system slice name ending in `.slice`, up to 255 bytes. Each
+hyphen-separated component must start with an ASCII letter or digit and
+may also contain underscores and dots. For example, `bench-io.slice`
+belongs under `bench.slice`. Malformed or duplicate options exit 2.
+The flag applies only to standalone native commands. The local `run`
+command continues to execute in process.
+
+With scope creation permission, run the optional [placement test](crates/spt-bin/tests/scope.rs)
+from the Rust workspace with `cargo test --locked -p spt-bin --test scope -- --ignored`.
+It starts a short mock step and a loopback node in separate transient
+scopes and checks that the test process stays outside their slice.
+
 ## Check compatibility
 
 From the repository root after a debug build, run the following commands.

@@ -27,6 +27,9 @@ spt-js = { path = "../spt-js" }
 spt-metrics = { path = "../spt-metrics" }
 spt-tui = { path = "../spt-tui" }
 
+[target.'cfg(target_os = "linux")'.dependencies]
+rustix = "1"
+
 [dev-dependencies]
 tempfile = "3"
 

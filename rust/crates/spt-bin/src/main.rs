@@ -1,3 +1,5 @@
+mod scope;
+
 use serde_json::json;
 use spt_api::{ApiConfig, Server};
 use spt_bin::{Scenario, StepError, build, validate_sizes};
@@ -68,7 +70,7 @@ fn command(args: &[String]) -> Outcome {
         "run" if help => println!("{}", spt_cli::help()),
         "run" => return local(args),
         "engine" | "node" if help => println!(
-            "Usage: spt {name} [--log-dir DIR] [--api-bind IP] [--api-port PORT] [--key=value ...]\nUse --run-scenario=FILE.js or --load-op-limit-count=N for standalone execution.\nNon-loopback listeners require SPT_API_TOKEN."
+            "Usage: spt {name} [--log-dir DIR] [--api-bind IP] [--api-port PORT] [--cgroup-slice NAME.slice] [--key=value ...]\nUse --run-scenario=FILE.js or --load-op-limit-count=N for standalone execution.\nNon-loopback listeners require SPT_API_TOKEN.\n--cgroup-slice requires Linux cgroup v2 and permission to create a system scope."
         ),
         "engine" | "node" => return standalone(rest, name == "node"),
         _ => return Err(argument(HELP.into())),
@@ -198,6 +200,7 @@ fn local(args: &[String]) -> Outcome {
 }
 
 struct Options {
+    slice: Option<scope::Slice>,
     home: PathBuf,
     bind: IpAddr,
     port: Option<u16>,
@@ -210,18 +213,28 @@ fn options(args: &[String]) -> Result<Options, String> {
         .unwrap_or_else(|| PathBuf::from("results"));
     let mut bind = Ipv4Addr::LOCALHOST.into();
     let mut port = None;
+    let mut slice = None;
     let mut engine = vec![];
     let mut args = args.iter();
     while let Some(arg) = args.next() {
         let (name, inline) = arg
             .split_once('=')
             .map_or((arg.as_str(), None), |(name, v)| (name, Some(v)));
-        if matches!(name, "--log-dir" | "--api-bind" | "--api-port") {
+        if matches!(
+            name,
+            "--log-dir" | "--api-bind" | "--api-port" | "--cgroup-slice"
+        ) {
             let value = inline
                 .or_else(|| args.next().map(String::as_str))
                 .filter(|s| !s.is_empty() && !s.starts_with("--"))
                 .ok_or("missing native option value")?;
             match name {
+                "--cgroup-slice" => {
+                    if slice.is_some() {
+                        return Err("duplicate --cgroup-slice".into());
+                    }
+                    slice = Some(scope::Slice::parse(value)?);
+                }
                 "--log-dir" => home = PathBuf::from(value),
                 "--api-bind" => bind = value.parse().map_err(|_| "invalid --api-bind")?,
                 _ => port = Some(value.parse().map_err(|_| "invalid --api-port")?),
@@ -231,6 +244,7 @@ fn options(args: &[String]) -> Result<Options, String> {
         }
     }
     Ok(Options {
+        slice,
         home,
         bind,
         port,
@@ -239,7 +253,11 @@ fn options(args: &[String]) -> Result<Options, String> {
 }
 
 fn standalone(args: &[String], node: bool) -> Outcome {
-    let opts = options(args).map_err(argument)?;
+    let scoped = args.first().is_some_and(|arg| arg == scope::REENTRY);
+    let opts = options(&args[usize::from(scoped)..]).map_err(argument)?;
+    if scoped && opts.slice.is_none() {
+        return Err(argument("missing --cgroup-slice".into()));
+    }
     let mut base = if node {
         Config::load()
     } else {
@@ -256,6 +274,11 @@ fn standalone(args: &[String], node: bool) -> Outcome {
     }
     base.apply_args(&opts.engine).map_err(argument)?;
     validate_sizes(&base).map_err(argument)?;
+    if let Some(slice) = opts.slice {
+        slice
+            .enter(scoped)
+            .map_err(|message| failure(message.into()))?;
+    }
     let id = base.values()["run"]["id"]
         .as_i64()
         .filter(|n| *n != 0)
