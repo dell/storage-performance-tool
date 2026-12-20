@@ -2526,6 +2526,7 @@ dependencies = [
  "spt-bin",
  "spt-config",
  "spt-core",
+ "spt-data",
  "tempfile",
 ]
 

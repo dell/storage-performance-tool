@@ -18,10 +18,7 @@ impl Nodes {
             .ok_or("invalid load.step.node.port")?;
         let mut names = vec![ENTRY.to_owned()];
         let mut unique = HashSet::new();
-        for raw in node["addrs"]
-            .as_array()
-            .ok_or("invalid load.step.node.addrs")?
-        {
+        for raw in optional_list(&node["addrs"], "invalid load.step.node.addrs")? {
             let addr = address(raw.as_str().ok_or("invalid worker address")?, port)?;
             if !unique.insert(addr.clone()) {
                 return Err("duplicate worker address");
@@ -29,9 +26,7 @@ impl Nodes {
             names.push(addr);
         }
         let net = &values["storage"]["net"];
-        let entries = net["interfaces"]
-            .as_array()
-            .ok_or("invalid storage.net.interfaces")?;
+        let entries = optional_list(&net["interfaces"], "invalid storage.net.interfaces")?;
         let mut step = Vec::new();
         for entry in entries {
             step.push(entry.as_str().ok_or("invalid storage.net.interfaces")?);
@@ -48,6 +43,8 @@ impl Nodes {
         {
             let name = if key == ENTRY {
                 key.clone()
+            } else if key.eq_ignore_ascii_case(ENTRY) {
+                return Err("use entry for the Entry Node or an explicit worker port");
             } else {
                 address(key, port)?
             };
@@ -74,6 +71,15 @@ impl Nodes {
     }
 }
 
+// In a scenario overlay, null explicitly clears an inherited list.
+fn optional_list<'a>(value: &'a Value, error: &'static str) -> Result<&'a [Value], &'static str> {
+    match value {
+        Value::Null => Ok(&[]),
+        Value::Array(entries) => Ok(entries),
+        _ => Err(error),
+    }
+}
+
 // Worker identity only. No DNS or connection attempts during slicing.
 fn address(raw: &str, default: u64) -> Result<String, &'static str> {
     let (host, port) = match raw.split_once(':') {
@@ -86,7 +92,10 @@ fn address(raw: &str, default: u64) -> Result<String, &'static str> {
             port.parse::<u16>().map_err(|_| "invalid worker port")? as u64,
         ),
     };
-    if host.is_empty()
+    let labels = host.strip_suffix('.').unwrap_or(host);
+    if labels
+        .split('.')
+        .any(|label| !label.bytes().any(|b| b.is_ascii_alphanumeric()))
         || port == 0
         || !host
             .bytes()

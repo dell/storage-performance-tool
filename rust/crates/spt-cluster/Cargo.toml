@@ -11,6 +11,7 @@ spt-config = { path = "../spt-config", default-features = false }
 spt-core = { path = "../spt-core" }
 
 [dev-dependencies]
+spt-data = { path = "../spt-data" }
 spt-bin = { path = "../spt-bin" }
 tempfile = "3"
 

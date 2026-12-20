@@ -338,3 +338,110 @@ fn automatic_random_seeds_are_distinct_and_frozen_before_dispatch() {
         );
     }
 }
+
+#[test]
+fn resolved_default_random_slices_generate_distinct_create_paths() {
+    let base = config(&[
+        "--load-step-id=keys",
+        "--load-step-node-addrs=one,two",
+        "--load-op-limit-count=9",
+        "--item-data-input-layer-size=4KiB",
+        "--item-data-size=1KiB",
+        "--item-output-path=/bucket",
+    ]);
+    let plan = LinearPlan::new(&base).unwrap();
+    let mut paths = std::collections::HashSet::new();
+    for i in 0..3 {
+        let slice = plan.slice(i).unwrap();
+        // Round-trip only the resolved settings. No private seed expression
+        // or call to Config::for_step can change the worker's naming inputs.
+        let wire = serde_json::to_vec(slice.values()).unwrap();
+        let values: Value = serde_json::from_slice(&wire).unwrap();
+        let items = spt_data::Items::from_config(&values, "CREATE").unwrap();
+        let count = values["load"]["op"]["limit"]["count"].as_u64().unwrap();
+        for index in 0..count {
+            let mut path = String::new();
+            items.path(index, &mut path).unwrap();
+            assert!(
+                paths.insert(path),
+                "repeated object path on participant {i}"
+            );
+        }
+    }
+    assert_eq!(paths.len(), 9);
+}
+
+#[test]
+fn null_overlays_clear_inherited_interfaces_and_workers() {
+    let mut base = config(&[
+        "--load-step-id=clear",
+        "--load-step-node-addrs=one,two",
+        "--storage-net-interfaces=eth0",
+    ]);
+    base.merge(&json!({"storage":{"net":{"interfaces":null}}}))
+        .unwrap();
+    let plan = LinearPlan::new(&base).unwrap();
+    assert_eq!(plan.participants().len(), 3);
+    assert_eq!(
+        plan.slice(1).unwrap().values()["storage"]["net"]["interfaces"],
+        json!([])
+    );
+    base.merge(&json!({"load":{"step":{"node":{"addrs":null}}}}))
+        .unwrap();
+    let cleared = LinearPlan::new(&base).unwrap();
+    assert_eq!(cleared.participants(), ["entry"]);
+    assert_eq!(
+        cleared.slice(0).unwrap().values()["load"]["step"]["node"]["addrs"],
+        json!([])
+    );
+}
+
+#[test]
+fn metadata_mode_uses_java_whitespace_and_case_rules() {
+    let base = config(&[
+        "--load-step-id=exact",
+        "--load-step-node-addrs=one,two",
+        "--load-op-limit-count=2",
+        "--storage-integrity-mode= MeTaDaTa ",
+        "--storage-integrity-output-requireExactCount=true",
+    ]);
+    assert_eq!(
+        LinearPlan::new(&base).unwrap().participants(),
+        ["entry", "one:1099"]
+    );
+}
+
+#[test]
+fn entry_override_is_distinct_from_a_worker_named_entry() {
+    let mut base = config(&[
+        "--load-step-id=work",
+        "--load-step-node-addrs=entry",
+        "--storage-net-nodeInterfaces-entry=none",
+        "--storage-net-nodeInterfaces-ENTRY:1099=eth0",
+    ]);
+    let plan = LinearPlan::new(&base).unwrap();
+    assert_eq!(
+        plan.slice(0).unwrap().values()["storage"]["net"]["interfaces"],
+        json!([])
+    );
+    assert_eq!(
+        plan.slice(1).unwrap().values()["storage"]["net"]["interfaces"],
+        json!(["eth0"])
+    );
+    base.apply_args(&["--storage-net-nodeInterfaces-ENTRY=eth1".into()])
+        .unwrap();
+    assert_eq!(
+        LinearPlan::new(&base).err(),
+        Some("use entry for the Entry Node or an explicit worker port")
+    );
+    for invalid in ["..", "___", "-.-", "one..two"] {
+        let base = config(&[
+            "--load-step-id=work",
+            &format!("--load-step-node-addrs={invalid}"),
+        ]);
+        assert_eq!(
+            LinearPlan::new(&base).err(),
+            Some("expected worker hostname or IPv4 address with optional port")
+        );
+    }
+}

@@ -36,7 +36,7 @@ impl<'a> LinearPlan<'a> {
         if exact
             && !v["storage"]["integrity"]["mode"]
                 .as_str()
-                .is_some_and(|mode| mode.eq_ignore_ascii_case("metadata"))
+                .is_some_and(|mode| mode.trim().eq_ignore_ascii_case("metadata"))
         {
             return Err("exact output requires metadata integrity mode");
         }
@@ -111,9 +111,10 @@ impl<'a> LinearPlan<'a> {
                 .as_array()
                 .ok_or("invalid storage endpoints")?;
             if addrs.is_empty()
-                || addrs
-                    .iter()
-                    .any(|addr| addr.as_str().is_none_or(|s| s.trim().is_empty()))
+                || addrs.iter().any(|addr| {
+                    addr.as_str()
+                        .is_none_or(|s| s.trim().is_empty() || s.contains(','))
+                })
             {
                 return Err("invalid storage endpoints");
             }

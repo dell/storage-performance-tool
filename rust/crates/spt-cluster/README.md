@@ -13,7 +13,10 @@ The Entry Node participates first and disables its local periodic output.
 Every participant keeps the original concurrency, time limit and run ID.
 Worker addresses include a port. Hostnames are compared in lowercase.
 The planner accepts IPv4 addresses and hostnames, including an optional
-port, and the CLI's comma-separated Host Overrides. It resolves overrides
+port, and the CLI's comma-separated Host Overrides. Use lowercase `entry`
+for the Entry Node and an explicit port for a worker named `entry`.
+A scenario can clear inherited `load.step.node.addrs` or
+`storage.net.interfaces` with `null`. The planner resolves overrides
 before dropping the node list and override map. Storage endpoints stay
 together unless slicing is enabled. In that case the greatest common
 divisor of the endpoint and participant counts sets the number of groups.
