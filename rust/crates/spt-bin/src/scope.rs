@@ -35,7 +35,12 @@ impl Slice {
         else {
             return false;
         };
-        let mut parts = path.split('/');
+        // systemd escapes reserved cgroup names independently at each
+        // level, e.g. _io.slice/io-test.slice. A literal leading underscore
+        // is doubled, so decode exactly one, regardless of controller set.
+        let mut parts = path
+            .split('/')
+            .map(|part| part.strip_prefix('_').unwrap_or(part));
         for (end, _) in self.0.match_indices('-') {
             if parts.next().and_then(|s| s.strip_suffix(".slice")) != Some(&self.0[..end]) {
                 return false;
@@ -100,6 +105,36 @@ impl Slice {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn checks_each_escaped_slice_component() {
+        for (name, path) in [
+            ("io.slice", "_io.slice"),
+            ("io-test.slice", "_io.slice/io-test.slice"),
+            ("io.foo-test.slice", "_io.foo.slice/_io.foo-test.slice"),
+            ("bpf-firewall.slice", "bpf.slice/_bpf-firewall.slice"),
+            ("bench_io.slice", "bench_io.slice"),
+        ] {
+            let slice = Slice::parse(name).unwrap();
+            assert!(
+                slice.contains_scope(&format!("0::/{path}/run-1.scope")),
+                "{name}"
+            );
+        }
+        let slice = Slice::parse("io-test.slice").unwrap();
+        for wrong in [
+            "__io.slice/io-test.slice",
+            "_io.slice/__io-test.slice",
+            "_cpu.slice/io-test.slice",
+            "_io.slice/io-test2.slice",
+            "user.slice/_io.slice/io-test.slice",
+        ] {
+            assert!(
+                !slice.contains_scope(&format!("0::/{wrong}/run-1.scope")),
+                "{wrong}"
+            );
+        }
+    }
 
     #[test]
     fn requires_exact_system_hierarchy_and_a_scope() {

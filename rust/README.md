@@ -90,9 +90,15 @@ the transient scope exits. SPT never stops a parent slice.
 Use a system slice name ending in `.slice`, up to 255 bytes. Each
 hyphen-separated component must start with an ASCII letter or digit and
 may also contain underscores and dots. For example, `bench-io.slice`
-belongs under `bench.slice`. Malformed or duplicate options exit 2.
+belongs under `bench.slice`. Use the unit name even when systemd escapes
+it in the cgroup path, as in `io.slice` and `/_io.slice`.
+Malformed or duplicate options exit 2.
 The flag applies only to standalone native commands. The local `run`
 command continues to execute in process.
+
+For monitoring, follow the PID or the scope. SPT starts the same
+executable through an open file descriptor, so the kernel process name
+(`comm`) can be the descriptor number.
 
 With scope creation permission, run the optional [placement test](crates/spt-bin/tests/scope.rs)
 from the Rust workspace with `cargo test --locked -p spt-bin --test scope -- --ignored`.
