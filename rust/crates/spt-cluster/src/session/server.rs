@@ -24,7 +24,7 @@ use super::rpc::{Action, Service};
 use super::wire::Welcome;
 use super::{Contact, LaunchKey, PROTOCOL, RPC_TIMEOUT, encode, valid_lease};
 
-const MAX_CONNECTIONS: usize = 16;
+pub(super) const MAX_CONNECTIONS: usize = 16;
 const CLOSE_TIMEOUT: Duration = Duration::from_millis(300);
 
 // A reset in the listener backlog is independent of an established

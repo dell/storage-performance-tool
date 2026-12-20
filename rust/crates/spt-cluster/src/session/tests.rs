@@ -399,19 +399,13 @@ async fn over_limit_message_is_rejected_before_start() {
     stopped(&probe, exit, Stop::Cancelled).await;
 }
 
-#[tokio::test]
-async fn idle_connections_cannot_consume_the_entire_open_deadline() {
+async fn check_admission_with_idle_peers<T>(connect: impl AsyncFn(&Contact) -> T) {
     let (_pipe, key, worker, contact) = bind(LONG).await;
     let (probe, exit) = launch(worker);
-    let mut sockets = Vec::new();
-    let mut channels = Vec::new();
-    for _ in 0..8 {
-        sockets.push(
-            TcpStream::connect((Ipv4Addr::LOCALHOST, contact.port))
-                .await
-                .unwrap(),
-        );
-        channels.push(client::connect(&contact).await.unwrap());
+    // Fill every slot with the same kind of peer so each deadline is tested independently.
+    let mut peers = Vec::with_capacity(server::MAX_CONNECTIONS);
+    for _ in 0..server::MAX_CONNECTIONS {
+        peers.push(connect(&contact).await);
     }
     let controller = timeout(
         Duration::from_secs(4),
@@ -420,8 +414,24 @@ async fn idle_connections_cannot_consume_the_entire_open_deadline() {
     .await
     .expect("idle connections prevented admission")
     .unwrap();
+    drop(peers);
     controller.cancel().await.unwrap();
     stopped(&probe, exit, Stop::Cancelled).await;
+}
+
+#[tokio::test]
+async fn idle_tcp_connections_cannot_consume_the_entire_open_deadline() {
+    check_admission_with_idle_peers(async |contact| {
+        TcpStream::connect((Ipv4Addr::LOCALHOST, contact.port))
+            .await
+            .unwrap()
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn idle_tls_connections_cannot_consume_the_entire_open_deadline() {
+    check_admission_with_idle_peers(async |contact| client::connect(contact).await.unwrap()).await;
 }
 
 #[tokio::test]
