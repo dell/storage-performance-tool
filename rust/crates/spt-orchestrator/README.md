@@ -48,11 +48,15 @@ PATH, preinstalled files and the staging parent must be trusted. Holding
 an open descriptor protects against pathname replacement. It cannot
 prevent another writer from modifying the same inode in place.
 
-The remote [staging script](src/stage.sh) checks an executable `spt` on
-PATH. When its bytes differ or it is absent, the script probes an
-explicit staging parent, or tries the existing `~/.cache` and then
-`/tmp` by default. It runs a copy of `/bin/true` to detect `noexec`.
-An explicit directory must already exist and permit execution. Use
+The remote [staging script](src/stage.sh) checks a readable, executable
+`spt` on PATH. If no installation matches, the script probes the supplied
+staging directory. Without an explicit directory, it tries the existing
+`~/.cache` and falls back to `/tmp` if the cache path or filesystem is
+unsuitable. It runs a copy of `/bin/true` to detect `noexec` and checks
+that unlinking the open probe leaves no directory link. Some NFS mounts
+retain a hidden link until the last close.
+
+An explicit directory must already exist and pass both checks. Use
 absolute Linux paths containing ASCII letters, digits, spaces, dots,
 underscores, slashes and hyphens. Parent traversal is refused.
 
@@ -61,13 +65,16 @@ unlinks it, removes the directory and hashes and executes the held file.
 The directory is also cleaned up on EOF during transfer. The controller
 allows five minutes for staging. A remote wait for upload confirmation
 expires after 310 seconds even on a partition. Abrupt loss of the remote
-shell or host can still leave files. Call `StagedWorker::release` to
+shell or host can still leave files. If the controller dies before
+`WorkerImage` is dropped, its local temporary copy can also remain.
+Call `StagedWorker::release` to
 confirm SSH exit. The CLI, release downloader, process group launch and
 step dispatch remain separate work.
 
 From the Rust workspace run `cargo test --locked -p spt-orchestrator`.
-On Linux the opt-in test also needs `rustc`, OpenSSH clients, keygen,
-`/usr/sbin/sshd`, executable `/tmp` and a writable, non-executable
+On Linux the default tests exercise the staging protocol locally using
+the shell, GNU coreutils and executable `/tmp`. The opt-in test also needs
+`rustc`, OpenSSH clients, keygen, `/usr/sbin/sshd` and a writable, non-executable
 `/run/lock`. It creates a loopback server with temporary keys and an
 isolated configuration. It checks concurrent uploads, cancellation,
 noexec fallback, preinstalled reuse and refusal of changed bytes.

@@ -1,3 +1,4 @@
 /testdata/integrity/completion-v1/**/*.csv text eol=lf
 /testdata/integrity/completion-v1/**/*.json text eol=lf
 /rust/crates/spt-build-info/archive.txt export-subst
+/rust/crates/spt-orchestrator/src/stage.sh text eol=lf

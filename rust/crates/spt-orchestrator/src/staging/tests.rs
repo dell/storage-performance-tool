@@ -82,7 +82,7 @@ Subsystem sftp internal-sftp
     }
     assert!(dir.join("pid").exists());
     // No trust on first use.
-    assert!(host.platform().await.is_err());
+    assert_eq!(host.platform().await.err(), Some(SSH_FAILURE));
     fs::write(
         dir.join("known"),
         format!(

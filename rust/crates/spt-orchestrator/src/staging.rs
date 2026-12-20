@@ -13,6 +13,15 @@ type Result<T> = std::result::Result<T, &'static str>;
 const STAGE_TIMEOUT: Duration = Duration::from_secs(300);
 const PROBE_TIMEOUT: Duration = Duration::from_secs(15);
 const SCRIPT: &str = include_str!("stage.sh");
+const SSH_FAILURE: &str = "check SSH connectivity, host key and authentication";
+
+async fn check_exit(child: &mut Child, failure: &'static str) -> Result<()> {
+    match child.wait().await {
+        Ok(status) if status.success() => Ok(()),
+        Ok(status) if status.code() == Some(255) => Err(SSH_FAILURE),
+        _ => Err(failure),
+    }
+}
 
 /// The optional configuration is a trusted local OpenSSH file, never remote input.
 pub struct SshHost {
@@ -75,16 +84,12 @@ impl SshHost {
     }
 
     fn ssh(&self, command: &str) -> Result<Channel> {
-        let mut child = self
+        let child = self
             .command("ssh")
             .args(["-T", "--", &self.destination, command])
             .spawn()
             .map_err(|_| "cannot start SSH client")?;
-        Ok(Channel {
-            input: child.stdin.take().ok_or("missing SSH input")?,
-            output: BufReader::new(child.stdout.take().ok_or("missing SSH output")?),
-            child,
-        })
+        Channel::from_child(child)
     }
 
     pub async fn platform(&self) -> Result<Platform> {
@@ -125,10 +130,7 @@ impl SshHost {
             .await
             .map_err(|_| "cannot send SFTP batch")?;
         drop(input);
-        if !child.wait().await.is_ok_and(|status| status.success()) {
-            return Err("worker SFTP upload failed");
-        }
-        Ok(())
+        check_exit(&mut child, "worker SFTP upload failed").await
     }
 
     /// Dropping the future closes both children. The remote shell owns cleanup on EOF.
@@ -211,6 +213,14 @@ struct Channel {
 }
 
 impl Channel {
+    fn from_child(mut child: Child) -> Result<Self> {
+        Ok(Channel {
+            input: child.stdin.take().ok_or("missing SSH input")?,
+            output: BufReader::new(child.stdout.take().ok_or("missing SSH output")?),
+            child,
+        })
+    }
+
     async fn line(&mut self, limit: usize) -> Result<String> {
         let mut bytes = Vec::new();
         (&mut self.output)
@@ -218,8 +228,19 @@ impl Channel {
             .read_until(b'\n', &mut bytes)
             .await
             .map_err(|_| "cannot read SSH reply")?;
+        if bytes.is_empty() {
+            // SSH closes stdout just before exit. Do not block indefinitely
+            // on a command that only closed its output stream.
+            timeout(
+                Duration::from_secs(1),
+                check_exit(&mut self.child, "worker SSH command failed"),
+            )
+            .await
+            .map_err(|_| "worker SSH command stopped responding")??;
+            return Err("missing SSH reply");
+        }
         if bytes.pop() != Some(b'\n') {
-            return Err("missing or oversized SSH reply");
+            return Err("incomplete or oversized SSH reply");
         }
         String::from_utf8(bytes).map_err(|_| "invalid SSH reply")
     }
@@ -233,12 +254,10 @@ impl Channel {
 
     async fn finish(mut self) -> Result<()> {
         drop(self.input);
-        if self.output.read(&mut [0]).await.ok() != Some(0)
-            || !self.child.wait().await.is_ok_and(|s| s.success())
-        {
-            return Err("worker SSH command failed");
+        if self.output.read(&mut [0]).await.ok() != Some(0) {
+            return Err("unexpected worker SSH output");
         }
-        Ok(())
+        check_exit(&mut self.child, "worker SSH command failed").await
     }
 }
 
@@ -328,3 +347,6 @@ fn reject_options_and_unsafe_shell_or_batch_input() {
 
 #[cfg(all(test, target_os = "linux"))]
 mod tests;
+
+#[cfg(all(test, target_os = "linux"))]
+mod protocol_tests;

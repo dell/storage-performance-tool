@@ -11,21 +11,35 @@ cleanup() {
     [ -n "$dir" ] || return 0
     # Only unlink our own names in the directory we entered. Never follow
     # a replaced parent or recursively remove unexpected contents.
+    # The single SFTP put can create upload between rm and rmdir on EOF.
+    # Retry just those two owned names, never any other entry.
     rm -f -- probe upload || return 1
     /usr/bin/test . -ef "$dir" || return 1
-    rmdir -- "$dir" || return 1
+    if ! rmdir -- "$dir" 2>/dev/null; then
+        rm -f -- upload || return 1
+        /usr/bin/test . -ef "$dir" || return 1
+        rmdir -- "$dir" || return 1
+    fi
     dir=
 }
 
 prepare() {
     root=$1
     case "$root" in /*) ;; *) return 1 ;; esac
+    # HOME can contain characters outside the controller's safe_path grammar.
+    case "$root/" in *[!a-zA-Z0-9/._\ -]*|*/../*) return 1 ;; esac
     made=$(mktemp -d -- "$root/.spt-worker.XXXXXXXXXXXX") || return 1
     cd -P -- "$made" || { rmdir -- "$made"; return 1; }
     dir=$made
     if cp /bin/true probe && chmod 500 probe && ./probe </dev/null; then
-        rm -- probe
-        return 0
+        # The upload must disappear while its descriptor is still open.
+        # Some NFS clients retain a hidden link until the final close.
+        exec 4< probe
+        if rm -- probe && [ "$(stat -Lc %h /proc/self/fd/4)" = 0 ]; then
+            exec 4<&-
+            return 0
+        fi
+        exec 4<&-
     fi
     cleanup || exit 1
     return 1
@@ -37,13 +51,13 @@ matches() {
 }
 
 trap 'cleanup || exit 1' EXIT
-trap 'exit 1' HUP INT TERM
+trap 'exit 1' HUP INT TERM PIPE
 uname -sm
 IFS= read -r action && [ "$action" = prepare ] || exit 1
 candidate=$(command -v spt || true)
 case "$candidate" in /*) ;; *) candidate= ;; esac
 installed=false
-if [ -f "$candidate" ] && [ -x "$candidate" ]; then
+if [ -f "$candidate" ] && [ -x "$candidate" ] && [ -r "$candidate" ]; then
     exec 3< "$candidate"
     if matches; then installed=true; else exec 3<&-; fi
 fi
@@ -53,7 +67,7 @@ else
     if [ -n "$override" ]; then
         prepare "$override" || { printf 'unavailable\n'; exit 1; }
     else
-        prepare "$HOME/.cache" || prepare /tmp || { printf 'unavailable\n'; exit 1; }
+        { [ -n "${HOME:-}" ] && prepare "$HOME/.cache"; } || prepare /tmp || { printf 'unavailable\n'; exit 1; }
     fi
     printf 'upload %s\n' "$dir"
     # Bound abandoned staging even when a partition prevents stdin EOF.
