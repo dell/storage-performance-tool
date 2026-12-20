@@ -26,6 +26,16 @@ the synthetic scenarios into a uniquely named container and removes it after
 each case. Native runs with a temporary home and a minimal environment.
 The runner discards raw logs and reports only the failing check.
 
+## Fixed size arguments
+
+With Go installed and the v5.17.5 image pinned in [sizes.py](sizes.py)
+cached locally, run `python3 rust/tests/differential/sizes.py rust/target/debug/spt`.
+The test uses a temporary Go overlay to call the shipped command’s
+`validateEngineFormatFlags`. It checks native flag acceptance and measured
+bytes for fixed sizes, including fractional units. It also tests engine
+flags directly against Java. The preview rejects ranges, overflow and
+positive sizes that truncate to zero, even if the Go flag check accepts them.
+
 ## What the reference covers
 
 - Seven serial writes exercise `%{int64:xor(6,3)}` as the naming seed. The

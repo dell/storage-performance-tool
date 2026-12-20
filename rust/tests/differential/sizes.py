@@ -1,4 +1,4 @@
-"""Check native size arguments against Go sizeparse and the v5.17.5 engine."""
+"""Check native size arguments against the Go run command and the v5.17.5 engine."""
 
 import argparse
 import csv
@@ -46,11 +46,25 @@ def native(binary, args, expected):
 
 
 def cli(binary):
-    cases = ["0", "4k", " 4 KiB ", "2MB", "1.5MB", "1 0K", "-1", "8EiB", "4Q"]
+    cases = {
+        "0": 0,
+        "4k": 4096,
+        " 4KiB ": 4096,
+        "4 KiB": -1,
+        "2MB": 2097152,
+        "1.5MB": 1572864,
+        ".5K": 512,
+        "5.MB": 5242880,
+        "1 0K": -1,
+        "-1": -1,
+        "4Q": -1,
+    }
+    # The Go command defers range support, overflow and truncation to Java.
+    unsupported = ["8EiB", "0.1B", "1KB-1MB"]
     with tempfile.TemporaryDirectory(prefix="spt-size-go-") as tmp:
         overlay = Path(tmp) / "overlay.json"
         results = Path(tmp) / "sizes.json"
-        target = CLI / "internal/sizeparse/native_sizes_test.go"
+        target = CLI / "cmd/native_sizes_test.go"
         fixture = run.ROOT / "fixtures/sizes_test.go"
         overlay.write_text(json.dumps({"Replace": {str(target): str(fixture)}}))
         subprocess.run(
@@ -60,21 +74,31 @@ def cli(binary):
                 "-count=1",
                 "-overlay",
                 overlay,
-                "./internal/sizeparse",
+                "./cmd",
                 "-run",
                 "^TestRustSizes$",
             ],
             cwd=CLI,
             env=dict(
-                os.environ, SPT_SIZE_CASES=json.dumps(cases), SPT_SIZE_OUT=str(results)
+                os.environ,
+                SPT_SIZE_CASES=json.dumps(list(cases) + unsupported),
+                SPT_SIZE_OUT=str(results),
             ),
-            timeout=60,
+            timeout=180,
             check=True,
         )
         sizes = json.loads(results.read_text())
-    for size in cases:
-        native(binary, ["run", "mock", "-n", "1", f"--object-size={size}"], sizes[size])
-    print(f"Passed {len(cases)} CLI size cases")
+    for size, allowed in sizes.items():
+        expected = cases.get(size, -1)
+        run.require(
+            allowed == (expected >= 0 or size in unsupported),
+            f"Go flag mismatch for {size!r}",
+        )
+        native(binary, ["run", "mock", "-n", "1", f"--object-size={size}"], expected)
+    run.require(
+        sizes.keys() == cases.keys() | set(unsupported), "missing Go size verdict"
+    )
+    print(f"Passed {len(sizes)} CLI size cases")
 
 
 def engine(binary):

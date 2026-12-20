@@ -33,7 +33,7 @@ pub fn byte_limit(v: &Value) -> Result<u64, String> {
         .ok_or_else(|| "invalid load.step.limit.size".to_owned())
 }
 
-pub fn limits(v: &Value, finite: Option<u64>) -> Result<Limits, String> {
+pub fn limits(v: &Value) -> Result<Limits, String> {
     let op = &v["load"]["op"];
     let step = &v["load"]["step"];
     let driver = &v["storage"]["driver"];
@@ -50,15 +50,7 @@ pub fn limits(v: &Value, finite: Option<u64>) -> Result<Limits, String> {
         threads
     };
     let cap = number(&op["limit"]["count"], "load.op.limit.count")?;
-    let mut count = (cap != 0).then_some(cap);
-    if finite == Some(0) {
-        return Err("empty item input".into());
-    }
-    if op["recycle"]["mode"] != true
-        && let Some(n) = finite
-    {
-        count = Some(count.map_or(n, |max| max.min(n)));
-    }
+    let count = (cap != 0).then_some(cap);
     let time = &step["limit"]["time"];
     let duration = time
         .as_u64()

@@ -7,7 +7,7 @@ mod scenario;
 mod settings;
 mod shuffle;
 
-pub use scenario::{PreparedStep, Scenario, StepError};
+pub use scenario::{PreparedStep, Scenario, StepError, ValidatedStep};
 use spt_build_info::EngineBuildInfo;
 use spt_config::Config;
 
@@ -20,11 +20,5 @@ pub fn build() -> EngineBuildInfo {
 pub fn validate_sizes(config: &Config) -> Result<(), String> {
     let v = config.values();
     settings::byte_limit(v)?;
-    if v["item"]["data"]["size"]
-        .as_str()
-        .is_some_and(|s| spt_core::size::parse_engine(s).is_none())
-    {
-        return Err("invalid fixed item.data.size".into());
-    }
-    Ok(())
+    spt_data::ItemPlan::validate_sizes(v)
 }

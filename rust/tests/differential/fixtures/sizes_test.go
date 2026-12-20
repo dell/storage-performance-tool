@@ -1,10 +1,12 @@
-// Injected into the Go sizeparse package with go test -overlay.
-package sizeparse
+// Injected into the shipped Go CLI with go test -overlay.
+package cmd
 
 import (
 	"encoding/json"
 	"os"
 	"testing"
+
+	"github.com/dell/storage-performance-tool/cli/internal/scenario"
 )
 
 func TestRustSizes(t *testing.T) {
@@ -12,13 +14,10 @@ func TestRustSizes(t *testing.T) {
 	if err := json.Unmarshal([]byte(os.Getenv("SPT_SIZE_CASES")), &sizes); err != nil {
 		t.Fatal(err)
 	}
-	results := make(map[string]int64)
+	results := make(map[string]bool)
 	for _, s := range sizes {
-		n, err := Parse(s)
-		if err != nil {
-			n = -1
-		}
-		results[s] = n
+		params := scenario.Params{WorkloadType: WorkloadTypeWrite, ObjectSize: s}
+		results[s] = validateEngineFormatFlags(params, "") == nil
 	}
 	data, err := json.Marshal(results)
 	if err != nil {

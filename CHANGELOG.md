@@ -15,7 +15,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 ### Fixed
 
 - **Native credential masking** — Step files, API responses and trusted script diagnostics now cover credential headers and query parameters consistently. Scripts can still transform or supply their own values.
-- **Native step validation** — Invalid direct settings exit 2 before the step creates output or contacts S3. Engine size arguments accept binary suffixes and fractional sizes such as `1.5MiB`. Positive values below one byte are rejected to prevent silently disabling a limit. Script and runtime failures exit 1.
+- **Native step validation** — The CLI checks every generated phase before contacting S3 or creating results. Bad arguments, including driver thread counts above 256, exit 2. The CLI and engine accept contiguous fractional sizes such as `1.5MiB`. Positive values below one byte are rejected to prevent silently disabling a limit. Empty inventories, script and runtime failures exit 1. The engine checks named scripts before opening its metrics listener.
 - **Native step byte limits** — Size limits now use successful payload bytes, including actual GET sizes and inventory reads. Sampling and drain can take the total past the threshold. A bodyless step requires an independent stop condition. With only a byte limit, continued completions without payload for 30 seconds fail the step and preserve terminal operation counts.
 - **Native storage diagnostics** — The first storage failure retains its HTTP status or transport category without parsing error text.
 
