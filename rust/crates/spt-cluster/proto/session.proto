@@ -1,0 +1,25 @@
+syntax = "proto3";
+package spt.cluster.v1;
+
+// One authenticated session per worker launch. Credentials travel only
+// in protected request metadata. The open response is not a work order.
+service Worker {
+  rpc Open(OpenRequest) returns (Welcome);
+  rpc Heartbeat(Command) returns (Ack);
+  rpc Cancel(Command) returns (Ack);
+}
+
+message OpenRequest {
+  uint32 protocol = 1;
+  bytes entry_build_json = 2;
+}
+
+message Welcome {
+  uint32 protocol = 1;
+  bytes worker_build_json = 2;
+  uint64 lease_millis = 3;
+}
+
+// Starts at one. Heartbeat and Cancel share the same sequence.
+message Command { uint64 sequence = 1; }
+message Ack { uint64 sequence = 1; }

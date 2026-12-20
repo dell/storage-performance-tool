@@ -47,13 +47,55 @@ evaluates it once and shares the result. Both kinds of explicit seed can
 produce identical object paths across native participants. Leave the seed
 unset for independent random sequences.
 
-This is an internal planning library. The executable continues to reject
+This is an internal library. The executable continues to reject
 distributed runs. Before dispatch, the coordinator must validate each
 slice's driver settings, distribute inventories and apply worker access
-controls. This crate does no remote I/O and grants no file, endpoint or
+controls. The planner grants no file, endpoint or
 device access. Standalone DELETE and composite steps need separate plans.
 
 Run `cargo test --locked -p spt-cluster` from the Rust workspace. The
 [shared Java checks](../../../test-fixtures/native-config/README.md)
 exercise the corresponding v5 methods. The in-process test runs three
 mock steps independently and checks their item lists and terminal counts.
+
+## Worker session
+
+The internal [session service](proto/session.proto) controls a single
+worker lifetime. It has no method to submit work. Run it on the control
+runtime, separate from the I/O shards.
+
+1. The launcher calls `LaunchKey::send` on a private pipe to the worker.
+   Keep the writer open for the entire session. Any further data, read
+   error or EOF stops the worker. Never put the key in arguments or logs.
+2. `Worker::bind` reads 32 bytes and listens on an ephemeral IPv4 loopback
+   port. Return its `Contact` over the trusted launch channel. The
+   controller trusts the launch certificate alone. With a secure tunnel,
+   substitute its local port and retain the original certificate.
+3. Start `Worker::serve` and call `Controller::open`. The service requires
+   TLS 1.3 with HTTP/2 and a per-launch bearer credential on every RPC.
+   Both ends check protocol version 1 and complete, consistent native
+   schema 2 build records. The launcher must check binary SHA-256
+   separately. A matching build record alone cannot establish file identity.
+4. Send heartbeats well within the lease returned by `Controller::lease`.
+   Heartbeats and cancellation share a strictly increasing sequence
+   starting at one, without gaps. After an ambiguous failure, close the
+   launch pipe. Only a new launch can start another session.
+5. `Controller::cancel` acknowledges the request. Wait for worker exit to
+   confirm drain. The session callback must yield, watch its cancellation
+   flag and finish cleanup within the supplied drain time. A timed-out
+   callback reports an error. The process launcher remains responsible
+   for terminating blocking work that ignores cancellation.
+
+Key exchange and session opening each have a five-second timeout. The
+worker accepts whole-millisecond leases from 100 ms to five minutes and
+a drain limit of up to one day. It admits at most 16 connections including
+TLS handshakes, eight concurrent HTTP/2 streams per connection, 16 queued
+commands and 16 KiB per message. Connection shutdown runs alongside drain
+and allows up to 300 ms for pending replies.
+
+Normal builds consume [checked-in Rust bindings](src/session/wire.rs)
+and work offline with cached dependencies. After editing the protocol,
+run [proto/generate.sh](proto/generate.sh) from this directory with
+`protoc`, Cargo and rustfmt installed. Review and commit the regenerated
+file. Run `cargo test --locked -p spt-cluster` to exercise real loopback
+TLS and gRPC without a separate daemon.

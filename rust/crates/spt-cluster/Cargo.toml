@@ -6,6 +6,19 @@ license.workspace = true
 publish = false
 
 [dependencies]
+aws-lc-rs.workspace = true
+hex.workspace = true
+hyper = { workspace = true, features = ["server", "http2"] }
+hyper-util = { workspace = true, features = ["service"] }
+prost = "0.14"
+rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs"] }
+rustls.workspace = true
+spt-build-info = { path = "../spt-build-info" }
+subtle = "2"
+tokio.workspace = true
+tokio-rustls.workspace = true
+tonic = { version = "0.14", default-features = false, features = ["transport", "codegen", "tls-aws-lc"] }
+tonic-prost = "0.14"
 serde_json.workspace = true
 spt-config = { path = "../spt-config", default-features = false }
 spt-core = { path = "../spt-core" }

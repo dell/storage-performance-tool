@@ -1,6 +1,7 @@
-//! Entry Node configuration slicing for linear steps. No I/O or dispatch.
+//! Entry Node configuration slicing and authenticated worker sessions.
 //! A slice contains private engine settings. Only log Config::redacted().
 mod nodes;
+pub mod session;
 
 use nodes::Nodes;
 use serde_json::json;

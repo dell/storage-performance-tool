@@ -1,0 +1,220 @@
+use std::{
+    net::Ipv4Addr,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
+};
+
+use rustls::pki_types::PrivatePkcs8KeyDer;
+use spt_build_info::EngineBuildInfo;
+use tokio::{
+    io::{AsyncRead, AsyncReadExt},
+    net::TcpListener,
+    sync::{mpsc, watch},
+    task::JoinSet,
+    time::{Instant, sleep_until, timeout},
+};
+use tokio_rustls::TlsAcceptor;
+use tonic::Status;
+
+use super::rpc::{Action, Service};
+use super::wire::Welcome;
+use super::{Contact, LaunchKey, PROTOCOL, RPC_TIMEOUT, encode, valid_lease};
+
+const MAX_CONNECTIONS: usize = 16;
+const CLOSE_TIMEOUT: Duration = Duration::from_millis(300);
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum Stop {
+    Cancelled,
+    PipeClosed,
+    LeaseExpired,
+    OpenTimeout,
+}
+
+/// Dropping the supervisor must also signal any independently running step.
+struct Cancellation(Arc<AtomicBool>);
+
+impl Drop for Cancellation {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Release);
+    }
+}
+
+pub struct Worker<P> {
+    pipe: P,
+    listener: TcpListener,
+    tls: TlsAcceptor,
+    key: LaunchKey,
+    build: EngineBuildInfo,
+    welcome: Welcome,
+    lease: Duration,
+    open_deadline: Instant,
+}
+
+impl<P: AsyncRead + Unpin> Worker<P> {
+    /// Read exactly one launch key. The rest of the pipe is a lifetime signal.
+    pub async fn bind(
+        mut pipe: P,
+        build: EngineBuildInfo,
+        lease: Duration,
+    ) -> Result<(Self, Contact), &'static str> {
+        if !valid_lease(lease) {
+            return Err("invalid worker lease");
+        }
+        let welcome = Welcome {
+            protocol: PROTOCOL,
+            worker_build_json: encode(&build)?,
+            lease_millis: lease.as_millis() as u64,
+        };
+        let mut bytes = [0; 32];
+        timeout(RPC_TIMEOUT, pipe.read_exact(&mut bytes))
+            .await
+            .map_err(|_| "worker key read timed out")?
+            .map_err(|_| "worker key read failed")?;
+        if bytes == [0; 32] {
+            return Err("invalid launch key");
+        }
+
+        let pair = rcgen::generate_simple_self_signed(vec!["localhost".into()])
+            .map_err(|_| "worker certificate generation failed")?;
+        let key = PrivatePkcs8KeyDer::from(pair.signing_key.serialize_der());
+        let mut config = rustls::ServerConfig::builder_with_provider(
+            rustls::crypto::aws_lc_rs::default_provider().into(),
+        )
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .map_err(|_| "worker TLS unavailable")?
+        .with_no_client_auth()
+        .with_single_cert(vec![pair.cert.der().clone()], key.into())
+        .map_err(|_| "worker TLS configuration failed")?;
+        config.alpn_protocols = vec![b"h2".to_vec()];
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .map_err(|_| "worker bind failed")?;
+        let contact = Contact {
+            port: listener
+                .local_addr()
+                .map_err(|_| "worker address unavailable")?
+                .port(),
+            certificate_der: pair.cert.der().to_vec(),
+        };
+        let worker = Self {
+            pipe,
+            listener,
+            tls: TlsAcceptor::from(Arc::new(config)),
+            key: LaunchKey::from_bytes(&bytes),
+            build,
+            welcome,
+            lease,
+            open_deadline: Instant::now() + RPC_TIMEOUT,
+        };
+        Ok((worker, contact))
+    }
+
+    /// Run one session callback after admission. It must yield and return on
+    /// cancellation. Run synchronous engine work outside the control runtime.
+    pub async fn serve<F, Fut>(mut self, drain: Duration, on_open: F) -> Result<Stop, &'static str>
+    where
+        F: FnOnce(Arc<AtomicBool>) -> Fut + Send + 'static,
+        Fut: Future<Output = ()> + Send + 'static,
+    {
+        if drain > Duration::from_secs(86400) {
+            return Err("invalid worker drain");
+        }
+        let (events, mut rx) = mpsc::channel(MAX_CONNECTIONS);
+        let service = Arc::new(Service {
+            key: self.key,
+            build: self.build,
+            welcome: self.welcome,
+            events,
+        });
+        let (shutdown, closed) = watch::channel(false);
+        let mut connections = JoinSet::new();
+        let mut runner = JoinSet::new();
+        let cancel = Cancellation(Arc::new(AtomicBool::new(false)));
+        let mut callback = Some(on_open);
+        let mut sequence = 0_u64;
+        let mut deadline = self.open_deadline;
+        let mut byte = [0];
+        // Only this loop can admit a session or move the deadline. Give
+        // the watchdogs priority even when the command queue is full.
+        let result = loop {
+            let expired = if callback.is_some() {
+                Stop::OpenTimeout
+            } else {
+                Stop::LeaseExpired
+            };
+            tokio::select! {
+                biased;
+                _ = sleep_until(deadline) => break Ok(expired),
+                _ = self.pipe.read(&mut byte) => break Ok(Stop::PipeClosed),
+                Some(_) = runner.join_next() => break Err("worker callback exited before cancellation"),
+                Some((action, reply)) = rx.recv() => {
+                    let now = Instant::now();
+                    if now >= deadline {
+                        break Ok(expired);
+                    }
+                    if reply.is_closed() {
+                        continue;
+                    }
+                    match action {
+                        Action::Open if callback.is_some() => {
+                            let start = callback.take().unwrap();
+                            let flag = cancel.0.clone();
+                            runner.spawn(async move { start(flag).await });
+                            deadline = now + self.lease;
+                        }
+                        Action::Heartbeat(n) | Action::Cancel(n)
+                            if callback.is_none() && sequence.checked_add(1) == Some(n) => {
+                            if matches!(action, Action::Cancel(_)) {
+                                let _ = reply.send(Ok(()));
+                                break Ok(Stop::Cancelled);
+                            }
+                            sequence = n;
+                            deadline = now + self.lease;
+                        }
+                        _ => {
+                            let _ = reply.send(Err(Status::failed_precondition("unexpected worker command")));
+                            continue;
+                        }
+                    }
+                    let _ = reply.send(Ok(()));
+                }
+                Some(_) = connections.join_next() => (),
+                incoming = self.listener.accept(), if connections.len() < MAX_CONNECTIONS => {
+                    let Ok((socket, _)) = incoming else { break Err("worker accept failed") };
+                    connections.spawn(service.clone().serve(socket, self.tls.clone(), closed.clone()));
+                }
+            }
+        };
+        drop(rx);
+        drop(self.listener);
+        drop(cancel);
+        shutdown.send_replace(true);
+        // Give the Cancel reply a chance to flush, without letting a stalled
+        // stream extend the runner's drain deadline.
+        let (_, drained) = tokio::join!(
+            async {
+                let _ = timeout(CLOSE_TIMEOUT, async {
+                    while connections.join_next().await.is_some() {}
+                })
+                .await;
+                connections.shutdown().await;
+            },
+            async {
+                let result = timeout(drain, runner.join_next()).await;
+                if result.is_err() {
+                    runner.abort_all();
+                }
+                result
+            },
+        );
+        match drained {
+            Err(_) => Err("worker drain timed out"),
+            Ok(Some(Err(_))) => Err("worker callback failed"),
+            _ => result,
+        }
+    }
+}
