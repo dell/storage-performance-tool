@@ -1,7 +1,10 @@
 # Linear step distribution
 
 `LinearPlan::new` takes a resolved step configuration on the Entry Node.
-It validates the split and keeps a reference to the original configuration.
+Call `Config::for_step()` once on the Entry Node and apply the step overlays
+and a shared step ID before planning. Multiple participants require a
+nonblank ID. The planner validates the split and keeps a reference to
+the original configuration.
 Use `participants()` for the ordered identities and `slice(index)` to
 materialize one private configuration at a time. Keep credentials out of
 diagnostics by using `Config::redacted()`.
@@ -25,10 +28,14 @@ the driver's ability to run the workload.
 The planner uses integer arithmetic for counts, including values above
 2^53. It refuses ambiguous worker identities, a zero or overflowing
 distributed serial stride, and positive failure or byte limits whose
-Java ceiling split would disable the limit on a participant. Explicit
-random seeds retain Java's value on every participant. Repeated seeds
-can therefore generate the same names. The default random seed still
-refreshes when the local runner prepares the step.
+Java ceiling split would disable the limit on a participant. For example,
+a failure limit of four on three participants would yield 2, 2 and 0.
+The planner refuses that split. Limits of three and five remain valid.
+
+Explicit random seeds retain Java's value on every participant. Repeated seeds
+can therefore generate the same names. For default random naming the
+planner derives distinct nonzero seeds from the resolved step seed and
+writes them into the slices. Preparing a slice again keeps that seed.
 
 This is an internal planning library. The executable continues to reject
 distributed runs. Before dispatch, the coordinator must validate each

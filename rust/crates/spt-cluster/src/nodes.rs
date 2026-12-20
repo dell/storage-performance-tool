@@ -78,6 +78,9 @@ impl Nodes {
 fn address(raw: &str, default: u64) -> Result<String, &'static str> {
     let (host, port) = match raw.split_once(':') {
         None => (raw, default),
+        Some((_, port)) if !port.bytes().all(|b| b.is_ascii_digit()) => {
+            return Err("invalid worker port");
+        }
         Some((host, port)) => (
             host,
             port.parse::<u16>().map_err(|_| "invalid worker port")? as u64,

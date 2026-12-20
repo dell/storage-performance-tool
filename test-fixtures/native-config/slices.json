@@ -21,7 +21,7 @@
   },
   {
     "name": "avoid unlimited last worker and keep endpoints together by default",
-    "args": ["--load-step-node-addrs=one,two", "--load-op-limit-count=4", "--storage-net-node-addrs=a,b,c"],
+    "args": ["--load-step-id=work", "--load-step-node-addrs=one,two", "--load-op-limit-count=4", "--storage-net-node-addrs=a,b,c"],
     "expect": {
       "/load/op/limit/count":[2,1,1], "/storage/net/node/addrs":[["a","b","c"],["a","b","c"],["a","b","c"]]
     }
@@ -29,7 +29,7 @@
   {
     "name": "exact output activates only a prefix",
     "args": [
-      "--load-step-node-addrs=one,two,three", "--load-op-limit-count=2",
+      "--load-step-id=work", "--load-step-node-addrs=one,two,three", "--load-op-limit-count=2",
       "--storage-integrity-mode=metadata", "--storage-integrity-output-requireExactCount=true",
       "--storage-net-nodeInterfaces-two=auto", "--storage-net-nodeInterfaces-one=eth0",
       "--storage-net-node-addrs=a,b,c", "--storage-net-node-slice=true"
@@ -41,13 +41,19 @@
   },
   {
     "name": "exact output balances an otherwise valid ceiling split",
-    "args": ["--load-step-node-addrs=one,two", "--load-op-limit-count=10",
+    "args": ["--load-step-id=work", "--load-step-node-addrs=one,two", "--load-op-limit-count=10",
       "--storage-integrity-mode=metadata", "--storage-integrity-output-requireExactCount=true"],
     "expect": {"/load/op/limit/count":[4,3,3]}
   },
   {
+    "name": "negative serial stride",
+    "args": ["--load-step-id=descending", "--load-step-node-addrs=one,two",
+      "--item-naming-type=serial", "--item-naming-seed=100", "--item-naming-step=-2"],
+    "expect": {"/item/naming/seed":[100,98,96], "/item/naming/step":[-6,-6,-6]}
+  },
+  {
     "name": "ordinary count below participant count",
-    "args": ["--load-step-node-addrs=one,two", "--load-op-limit-count=2"],
+    "args": ["--load-step-id=work", "--load-step-node-addrs=one,two", "--load-op-limit-count=2"],
     "error": true
   }
 ]

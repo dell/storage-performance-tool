@@ -32,7 +32,10 @@ fn java_linear_slices() {
         let before = base.redacted();
         let plan = LinearPlan::new(&base);
         if case["error"] == true {
-            assert!(plan.is_err());
+            assert_eq!(
+                plan.err(),
+                Some("operation count is below the Engine Participant count")
+            );
             continue;
         }
         let plan = plan.unwrap();
@@ -83,6 +86,7 @@ fn default_step_and_single_participant_preserve_identity() {
 #[test]
 fn normalizes_ports_and_groups_endpoints_in_order() {
     let base = config(&[
+        "--load-step-id=work",
         "--load-step-node-port=3000",
         "--load-step-node-addrs=ONE,two:7777,three",
         "--storage-net-interfaces=eth0",
@@ -118,48 +122,93 @@ fn normalizes_ports_and_groups_endpoints_in_order() {
 
 #[test]
 fn rejects_ambiguous_or_unsafe_inputs_without_echoing_values() {
-    for flags in [
-        vec!["--load-step-node-addrs=one:0"],
-        vec!["--load-step-node-addrs=one,ONE:1099"],
-        vec!["--load-step-node-addrs=one,two:65536"],
-        vec!["--load-step-node-addrs=one,,two"],
-        vec!["--load-step-node-addrs=http://synthetic"],
-        vec!["--load-step-node-port=-1"],
-        vec!["--storage-net-nodeInterfaces-synthetic=eth0"],
-        vec![
-            "--storage-net-nodeInterfaces-one=none",
-            "--storage-net-nodeInterfaces-one:1099=eth0",
-        ],
-        vec!["--storage-net-nodeInterfaces-one=auto,eth0"],
-        vec!["--storage-net-nodeInterfaces-one=none,eth0"],
-        vec!["--storage-net-nodeInterfaces-entry=eth0,"],
-        vec!["--storage-net-interfaces=eth0,eth0"],
-        vec!["--storage-net-interfaces=none"],
-        vec!["--storage-net-interfaces=AUTO"],
-        vec!["--storage-net-interfaces=::1"],
-        vec![
-            "--storage-integrity-mode=metadata",
-            "--storage-integrity-output-requireExactCount=true",
-            "--load-op-limit-count=1",
-            "--storage-net-nodeInterfaces-two=none,eth0",
-        ],
-        vec!["--storage-integrity-output-requireExactCount=true"],
-        vec!["--load-op-limit-fail-count=4"],
-        vec!["--load-step-limit-size=1B"],
-        vec!["--load-step-limit-size=bad"],
-        vec!["--load-op-limit-count=-1"],
-        vec!["--load-op-limit-rate=-1"],
-        vec!["--load-op-limit-rate=5e-324"],
-        vec!["--item-naming-type=serial", "--item-naming-step=2147483647"],
-        vec!["--item-naming-type=serial", "--item-naming-step=0"],
-        vec!["--load-op-delete-standalone=true"],
-    ] {
-        let mut base = config(&["--load-step-node-addrs=one,two"]);
+    let cases: &[(&[&str], &str)] = &[
+        (
+            &["--load-step-node-addrs=one:0"],
+            "expected worker hostname",
+        ),
+        (&["--load-step-node-addrs=one:+80"], "invalid worker port"),
+        (
+            &["--load-step-node-addrs=one,ONE:1099"],
+            "duplicate worker address",
+        ),
+        (
+            &["--load-step-node-addrs=one,two:65536"],
+            "invalid worker port",
+        ),
+        (
+            &["--load-step-node-addrs=one,,two"],
+            "expected worker hostname",
+        ),
+        (
+            &["--load-step-node-addrs=http://synthetic"],
+            "invalid worker port",
+        ),
+        (&["--load-step-node-port=-1"], "invalid load.step.node.port"),
+        (
+            &["--storage-net-nodeInterfaces-synthetic=eth0"],
+            "unconfigured worker",
+        ),
+        (
+            &[
+                "--storage-net-nodeInterfaces-one=none",
+                "--storage-net-nodeInterfaces-one:1099=eth0",
+            ],
+            "duplicate Host Override",
+        ),
+        (
+            &["--storage-net-nodeInterfaces-one=auto,eth0"],
+            "NIC Set entry",
+        ),
+        (
+            &["--storage-net-nodeInterfaces-one=none,eth0"],
+            "NIC Set entry",
+        ),
+        (
+            &["--storage-net-nodeInterfaces-entry=eth0,"],
+            "NIC Set entry",
+        ),
+        (&["--storage-net-interfaces=eth0,eth0"], "NIC Set entry"),
+        (&["--storage-net-interfaces=none"], "NIC Set entry"),
+        (&["--storage-net-interfaces=AUTO"], "NIC Set entry"),
+        (&["--storage-net-interfaces=::1"], "NIC Set entry"),
+        (
+            &[
+                "--storage-integrity-mode=metadata",
+                "--storage-integrity-output-requireExactCount=true",
+                "--load-op-limit-count=1",
+                "--storage-net-nodeInterfaces-two=none,eth0",
+            ],
+            "NIC Set entry",
+        ),
+        (
+            &["--storage-integrity-output-requireExactCount=true"],
+            "metadata integrity mode",
+        ),
+        (&["--load-op-limit-fail-count=4"], "unbounded"),
+        (&["--load-step-limit-size=1B"], "unbounded"),
+        (&["--load-step-limit-size=bad"], "invalid step size"),
+        (&["--load-op-limit-count=-1"], "invalid operation count"),
+        (&["--load-op-limit-rate=-1"], "operation rate"),
+        (&["--load-op-limit-rate=5e-324"], "operation rate"),
+        (
+            &["--item-naming-type=serial", "--item-naming-step=2147483647"],
+            "serial stride",
+        ),
+        (
+            &["--item-naming-type=serial", "--item-naming-step=0"],
+            "serial stride",
+        ),
+        (&["--load-op-delete-standalone=true"], "standalone DELETE"),
+    ];
+    for &(flags, expected) in cases {
+        let mut base = config(&["--load-step-id=work", "--load-step-node-addrs=one,two"]);
         base.apply_args(&flags.iter().map(|s| s.to_string()).collect::<Vec<_>>())
             .unwrap();
         let Err(error) = LinearPlan::new(&base) else {
             panic!("accepted {flags:?}")
         };
+        assert!(error.contains(expected), "{flags:?}: {error}");
         assert!(!error.contains("synthetic"));
     }
 }
@@ -217,6 +266,7 @@ fn three_real_mock_steps_conserve_count_and_distinct_serial_names() {
 #[test]
 fn disabled_interfaces_and_serial_seed_wrap() {
     let base = config(&[
+        "--load-step-id=work",
         "--load-step-node-addrs=one",
         "--storage-net-interfaces=",
         "--item-naming-type=serial",
@@ -229,4 +279,62 @@ fn disabled_interfaces_and_serial_seed_wrap() {
         worker.for_step().unwrap().values()["item"]["naming"]["seed"],
         i64::MIN
     );
+}
+
+#[test]
+fn distributed_identity_and_endpoints_are_checked_before_any_slice() {
+    for id in [Value::Null, json!(""), json!(" ")] {
+        let mut base = config(&["--load-step-node-addrs=one,two"]);
+        base.merge(&json!({"load-step-id":id})).unwrap();
+        assert_eq!(
+            LinearPlan::new(&base).err(),
+            Some("resolve load.step.id before distribution")
+        );
+    }
+    let base = config(&[
+        "--load-step-id=work",
+        "--load-step-node-addrs=one,two",
+        "--storage-net-node-slice=true",
+        "--storage-net-node-addrs=a,,b",
+    ]);
+    assert_eq!(
+        LinearPlan::new(&base).err(),
+        Some("invalid storage endpoints")
+    );
+}
+
+#[test]
+fn automatic_random_seeds_are_distinct_and_frozen_before_dispatch() {
+    let mut base = config(&[
+        "--load-step-node-addrs=one,two",
+        "--load-step-id=work",
+        "--load-step-idAutoGenerated=true",
+    ]);
+    let plan = LinearPlan::new(&base).unwrap();
+    let mut seeds = std::collections::HashSet::new();
+    for index in 0..3 {
+        let slice = plan.slice(index).unwrap();
+        let v = slice.values();
+        assert_eq!(v["load"]["step"]["id"], "work");
+        assert_eq!(v["load"]["step"]["idAutoGenerated"], false);
+        let seed = v["item"]["naming"]["seed"].as_i64().unwrap();
+        assert_ne!(seed, 0);
+        assert!(seeds.insert(seed));
+        assert_eq!(
+            plan.slice(index).unwrap().values()["item"]["naming"]["seed"],
+            seed
+        );
+        assert_eq!(
+            slice.for_step().unwrap().values()["item"]["naming"]["seed"],
+            seed
+        );
+    }
+    base.merge(&json!({"item-naming-seed":125})).unwrap();
+    let explicit = LinearPlan::new(&base).unwrap();
+    for index in 0..3 {
+        assert_eq!(
+            explicit.slice(index).unwrap().values()["item"]["naming"]["seed"],
+            125
+        );
+    }
 }

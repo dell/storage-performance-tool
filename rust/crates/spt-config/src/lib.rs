@@ -56,6 +56,11 @@ impl Config {
         Ok(step)
     }
 
+    /// Explicit seeds stay fixed, including values supplied by an expression.
+    pub fn uses_default_naming_seed(&self) -> bool {
+        self.default_seed.is_some()
+    }
+
     /// Copy a resolved linear step for one Engine Participant. These are true
     /// empty collections. Ordinary CLI setters merge maps and interpret an
     /// empty list as a single blank entry, which would enable recursion.

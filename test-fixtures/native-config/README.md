@@ -33,4 +33,5 @@ The Java client stays dormant. No RMI or storage driver starts.
 Run `(cd rust && cargo test --locked -p spt-cluster)` for the Rust side.
 Each expected path lists its values in participant order, Entry Node first.
 The cases cover a ceiling split, a balanced fallback, an exact-output
-prefix, exact-output balancing and an ordinary count too small to share.
+prefix, exact-output balancing, a negative serial stride and an ordinary
+count too small to share.
