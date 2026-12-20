@@ -25,16 +25,27 @@ impl Slice {
     }
 
     #[cfg(any(target_os = "linux", test))]
-    fn contains_scope(&self, membership: &str) -> bool {
+    fn check_placement(&self, membership: &str, scoped: bool) -> Result<(), &'static str> {
+        // Hybrid hosts can show a matching v2 scope while CPU or memory
+        // belongs to another hierarchy. Reject them even before systemd-run.
+        let mut lines = membership.lines();
+        let (Some(path), None) = (
+            lines.next().and_then(|s| s.strip_prefix("0::/")),
+            lines.next(),
+        ) else {
+            return Err("--cgroup-slice requires unified cgroup v2");
+        };
+        if scoped && !self.contains_scope(path) {
+            return Err("process is outside the requested cgroup v2 system slice");
+        }
+        Ok(())
+    }
+
+    #[cfg(any(target_os = "linux", test))]
+    fn contains_scope(&self, path: &str) -> bool {
         // A system slice a-b.slice is nested under a.slice. Checking just
         // the last component could mistake a user-manager scope for one
         // charged to the requested system slice.
-        let Some(path) = membership
-            .lines()
-            .find_map(|line| line.strip_prefix("0::/"))
-        else {
-            return false;
-        };
         // systemd escapes reserved cgroup names independently at each
         // level, e.g. _io.slice/io-test.slice. A literal leading underscore
         // is doubled, so decode exactly one, regardless of controller set.
@@ -47,13 +58,16 @@ impl Slice {
             }
         }
         parts.next() == Some(&self.0)
-            && parts.next().is_some_and(|s| s.ends_with(".scope"))
+            && parts
+                .next()
+                .and_then(|s| s.strip_suffix(".scope"))
+                .is_some_and(|name| !name.is_empty())
             && parts.next().is_none()
     }
 
     #[cfg(not(target_os = "linux"))]
     pub fn enter(self, _: bool) -> Result<(), &'static str> {
-        Err("--cgroup-slice requires Linux with systemd and cgroup v2")
+        Err("--cgroup-slice requires Linux with systemd and unified cgroup v2")
     }
 
     #[cfg(target_os = "linux")]
@@ -65,13 +79,11 @@ impl Slice {
             process::Command,
         };
 
+        let membership =
+            fs::read_to_string("/proc/self/cgroup").map_err(|_| "cannot read cgroup membership")?;
+        self.check_placement(&membership, scoped)?;
         if scoped {
-            let membership = fs::read_to_string("/proc/self/cgroup")
-                .map_err(|_| "cannot read cgroup membership")?;
-            return self
-                .contains_scope(&membership)
-                .then_some(())
-                .ok_or("process is outside the requested cgroup v2 system slice");
+            return Ok(());
         }
 
         // Scope mode execs in place, preserving stdin, the caller's signal
@@ -117,7 +129,7 @@ mod tests {
         ] {
             let slice = Slice::parse(name).unwrap();
             assert!(
-                slice.contains_scope(&format!("0::/{path}/run-1.scope")),
+                slice.contains_scope(&format!("{path}/run-1.scope")),
                 "{name}"
             );
         }
@@ -130,24 +142,54 @@ mod tests {
             "user.slice/_io.slice/io-test.slice",
         ] {
             assert!(
-                !slice.contains_scope(&format!("0::/{wrong}/run-1.scope")),
+                !slice.contains_scope(&format!("{wrong}/run-1.scope")),
                 "{wrong}"
             );
         }
     }
 
     #[test]
+    fn only_unified_v2_can_request_or_confirm_placement() {
+        let slice = Slice::parse("io.slice").unwrap();
+        let entry = "0::/_io.slice/run-1.scope\n";
+        assert!(slice.check_placement("0::/\n", false).is_ok());
+        assert!(slice.check_placement("0::/", true).is_err());
+        for scoped in [false, true] {
+            assert!(slice.check_placement(entry, scoped).is_ok());
+            for invalid in [
+                "",
+                "0::relative",
+                "1:cpu:/other",
+                &format!("1:cpu:/other\n{entry}"),
+                &format!("{entry}10:memory:/\n"),
+                &format!("{entry}0::/other"),
+            ] {
+                assert!(slice.check_placement(invalid, scoped).is_err(), "{invalid}");
+            }
+        }
+    }
+
+    #[test]
+    fn checks_slice_name_structure_and_unit_length() {
+        assert!(Slice::parse(&format!("{}.slice", "a".repeat(249))).is_ok());
+        assert!(Slice::parse(&format!("{}.slice", "a".repeat(250))).is_err());
+        for invalid in ["-.slice", ".slice", "_a.slice", "a-.slice"] {
+            assert!(Slice::parse(invalid).is_err());
+        }
+    }
+
+    #[test]
     fn requires_exact_system_hierarchy_and_a_scope() {
         let slice = Slice::parse("bench-io-test.slice").unwrap();
-        assert!(slice.contains_scope(
-            "1:cpu:/other\n0::/bench.slice/bench-io.slice/bench-io-test.slice/run-123.scope\n"
-        ));
+        assert!(
+            slice.contains_scope("bench.slice/bench-io.slice/bench-io-test.slice/run-123.scope")
+        );
         for wrong in [
-            "1:cpu:/bench.slice/bench-io.slice/bench-io-test.slice/test.scope",
-            "0::/bench-io-test.slice/test.scope",
-            "0::/user.slice/bench.slice/bench-io.slice/bench-io-test.slice/test.scope",
-            "0::/bench.slice/bench-io.slice/bench-io-test.slice/test.service",
-            "0::/bench.slice/bench-io.slice/bench-io-test.slice/test.scope/child",
+            "bench-io-test.slice/test.scope",
+            "user.slice/bench.slice/bench-io.slice/bench-io-test.slice/test.scope",
+            "bench.slice/bench-io.slice/bench-io-test.slice/.scope",
+            "bench.slice/bench-io.slice/bench-io-test.slice/test.service",
+            "bench.slice/bench-io.slice/bench-io-test.slice/test.scope/child",
         ] {
             assert!(!slice.contains_scope(wrong));
         }

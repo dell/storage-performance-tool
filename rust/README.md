@@ -78,9 +78,11 @@ from the controller. Start the controller outside the requested slice.
 ./target/debug/spt node --cgroup-slice engines.slice --api-port 9999
 ```
 
-This option requires Linux with cgroup v2, procfs, `/usr/bin/systemd-run`
+This option requires Linux with unified cgroup v2, procfs, `/usr/bin/systemd-run`
 and permission to create a transient scope in the system manager.
-SPT never invokes sudo or falls back to a user scope. Synchronous
+SPT rejects hybrid v1/v2 membership before requesting a scope because
+resource controllers can be split across hierarchies. It never invokes
+sudo or falls back to a user scope. Synchronous
 `systemd-run --scope` preserves the process ID, standard streams and exit
 status. SPT checks its actual slice before opening a listener or starting
 work. Placement failure exits 1. Use a configured slice for repeatable

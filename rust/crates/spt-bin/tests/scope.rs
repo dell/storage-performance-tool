@@ -1,12 +1,12 @@
 //! Command-level checks for optional systemd scope placement.
-use std::{path::Path, process::Command};
+use std::{net::TcpListener, path::Path, process::Command};
 
 fn binary(home: &Path, command: &str) -> Command {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_spt"));
     cmd.current_dir(home)
         .env_clear()
         .env("HOME", home)
-        .env("SPT_LOG_DIR", home.join("result $HOME"))
+        .env("SPT_LOG_DIR", home.join("result ${HOME}"))
         .arg(command);
     #[cfg(windows)]
     if let Some(root) = std::env::var_os("SystemRoot") {
@@ -18,8 +18,22 @@ fn binary(home: &Path, command: &str) -> Command {
 #[test]
 fn slice_errors_precede_startup_and_do_not_echo_values() {
     let home = tempfile::tempdir().unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    std::fs::write(
+        home.path().join("side.js"),
+        "spt.exec(['echo', 'x'], {stdout:{to:'touched'}})",
+    )
+    .unwrap();
+    let local = binary(home.path(), "run")
+        .args(["mock", "-n", "1", "--cgroup-slice", "synthetic.slice"])
+        .output()
+        .unwrap();
+    assert_eq!(local.status.code(), Some(2));
     for mode in ["engine", "node"] {
         for invalid in [
+            vec!["--spt-check-scope"],
+            vec!["--cgroup-slice=synthetic.slice", "--spt-check-scope"],
             vec!["--cgroup-slice"],
             vec!["--cgroup-slice="],
             vec!["--cgroup-slice", "a.slice", "--cgroup-slice=a.slice"],
@@ -41,16 +55,24 @@ fn slice_errors_precede_startup_and_do_not_echo_values() {
         assert!(String::from_utf8_lossy(&help.stdout).contains("--cgroup-slice"));
         // Simulate a placement command that returned without moving the process.
         let run = binary(home.path(), mode)
+            .env("S3_SECRET_KEY", "fixture-private-env")
+            .env("SPT_API_TOKEN", "fixture-private-token")
             .args([
                 "--spt-check-scope",
                 "--cgroup-slice=synthetic-not-placed.slice",
+                "--storage-auth-secret=fixture-private-arg",
+                "--run-scenario=side.js",
+                &format!("--api-port={port}"),
             ])
             .output()
             .unwrap();
         assert_eq!(run.status.code(), Some(1));
         assert!(run.stdout.is_empty());
-        assert!(String::from_utf8_lossy(&run.stderr).contains("cgroup"));
-        assert!(!home.path().join("result $HOME").exists());
+        let err = String::from_utf8_lossy(&run.stderr);
+        assert!(err.contains("cgroup"));
+        assert!(!err.contains("fixture-private"));
+        assert!(!home.path().join("result ${HOME}").exists());
+        assert!(!home.path().join("touched").exists());
     }
 }
 
@@ -85,11 +107,11 @@ fn real_scope_keeps_the_caller_out_and_preserves_exit_and_signals() {
     for mode in ["engine", "node"] {
         let home = tempfile::tempdir().unwrap();
         let mut cmd = binary(home.path(), mode);
-        let results = home.path().join("result $HOME/log");
+        let results = home.path().join("result ${HOME}/log");
         if mode == "engine" {
             cmd.arg(format!("--cgroup-slice={name}")).args([
                 "--log-dir",
-                "result $HOME",
+                "result ${HOME}",
                 "--storage-driver-type=dummy-mock",
                 "--load-step-id=placed",
                 "--load-op-limit-rate=10",
