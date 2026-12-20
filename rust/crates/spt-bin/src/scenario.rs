@@ -7,7 +7,7 @@ use serde_json::{Value, json};
 use spt_api::Publisher;
 use spt_config::Config;
 use spt_core::OpType;
-use spt_data::{ItemError, Items};
+use spt_data::{ItemError, ItemPlan};
 use spt_engine::Stop;
 use spt_metrics::native::MetricsConfig;
 use std::{
@@ -44,6 +44,33 @@ impl StepError {
             Self::Configuration(s) | Self::Execution(s) => s,
         }
     }
+}
+
+impl From<ItemError> for StepError {
+    fn from(error: ItemError) -> Self {
+        match error {
+            ItemError::Configuration(s) => Self::Configuration(s),
+            ItemError::Inventory(s) => Self::Execution(s),
+        }
+    }
+}
+
+/// All static checks have passed. Opening a generated inventory must wait
+/// until its producing step has closed the file.
+pub struct ValidatedStep {
+    id: String,
+    home: PathBuf,
+    redacted: Value,
+    items: ItemPlan,
+    op: OpType,
+    recycle: bool,
+    batch: Option<u64>,
+    mock_root: Option<String>,
+    target: Option<driver::TargetSettings>,
+    output: Option<PathBuf>,
+    limits: spt_engine::Limits,
+    metrics: MetricsConfig,
+    precondition: bool,
 }
 
 pub struct PreparedStep {
@@ -89,6 +116,10 @@ impl Scenario {
     }
 
     pub fn prepare(&self, class: &str, overlay: &Value) -> Result<PreparedStep, StepError> {
+        self.validate(class, overlay)?.prepare()
+    }
+
+    pub fn validate(&self, class: &str, overlay: &Value) -> Result<ValidatedStep, StepError> {
         if self.cancel.load(Relaxed) {
             return Err(StepError::Execution("run cancelled".into()));
         }
@@ -124,29 +155,23 @@ impl Scenario {
         artifacts::validate_id(id)?;
         let metrics = MetricsConfig::parse(v).map_err(|e| e.to_string())?;
         let op = settings::operation(v)?;
-        let items = Items::prepare(v, op.as_str()).map_err(|e| match e {
-            ItemError::Configuration(s) => StepError::Configuration(s),
-            ItemError::Inventory(s) => StepError::Execution(s),
-        })?;
-        let limits = settings::limits(v, items.len(), items.size())?;
-        if op == OpType::Delete
-            && (items.len().is_none() || v["load"]["op"]["recycle"]["mode"] == true)
-        {
+        let items = ItemPlan::parse(v, op.as_str())?;
+        let inventory = items.has_inventory();
+        let recycle = v["load"]["op"]["recycle"]["mode"] == true;
+        let limits = settings::limits(v, inventory, items.size())?;
+        if op == OpType::Delete && (!inventory || recycle) {
             return Err("cleanup requires a finite item list without recycling".into());
         }
-        if limits.count.is_none() && limits.duration.is_none() {
+        if limits.count.is_none() && limits.duration.is_none() && (!inventory || recycle) {
             return Err("specify a count, a duration or a finite item input".into());
         }
-        let shuffle = if v["load"]["op"]["shuffle"] == true {
-            if op != OpType::Read {
+        let batch = if v["load"]["op"]["shuffle"] == true {
+            if op != OpType::Read || !inventory {
                 return Err("native shuffle requires a read with an item list".into());
             }
-            let rows = items.len().ok_or("native shuffle requires an item list")?;
             let batch = v["load"]["batch"]["size"].as_u64().unwrap_or_default();
-            Some(crate::shuffle::Shuffle::new(
-                rows.min(limits.count.unwrap_or(rows)),
-                batch,
-            )?)
+            crate::shuffle::Shuffle::validate(batch)?;
+            Some(batch)
         } else {
             None
         };
@@ -154,30 +179,88 @@ impl Scenario {
             .as_str()
             .filter(|s| !s.is_empty())
             .map(PathBuf::from);
-        let target = driver::Target::from_config(v, &items, op)?;
+        let target = driver::TargetSettings::from_config(v, op)?;
+        let mock_root = (op == OpType::Create && v["storage"]["driver"]["type"] == "dummy-mock")
+            .then(|| {
+                let base = v["item"]["output"]["path"]
+                    .as_str()
+                    .unwrap_or("")
+                    .trim_matches('/');
+                if base.is_empty() {
+                    "/".into()
+                } else {
+                    format!("/{base}/")
+                }
+            });
+        Ok(ValidatedStep {
+            id: id.to_owned(),
+            home: self.home.clone(),
+            redacted: config.redacted(),
+            items,
+            op,
+            recycle,
+            batch,
+            mock_root,
+            target,
+            output,
+            limits,
+            metrics,
+            precondition,
+        })
+    }
+}
+
+impl ValidatedStep {
+    pub fn prepare(self) -> Result<PreparedStep, StepError> {
+        let Self {
+            id,
+            home,
+            redacted,
+            items,
+            op,
+            recycle,
+            batch,
+            mock_root,
+            target,
+            output,
+            mut limits,
+            metrics,
+            precondition,
+        } = self;
+        let inventory = items.has_inventory();
+        let items = items.open()?;
+        if items.is_empty() {
+            return Err(StepError::Execution("empty item input".into()));
+        }
+        if !recycle && let Some(rows) = items.len() {
+            limits.count = Some(limits.count.map_or(rows, |cap| cap.min(rows)));
+        }
+        let shuffle = match (batch, items.len()) {
+            (Some(batch), Some(rows)) => Some(crate::shuffle::Shuffle::new(
+                rows.min(limits.count.unwrap_or(rows)),
+                batch,
+            )?),
+            _ => None,
+        };
+        let target = target.map(|t| t.resolve(&items)).transpose().map_err(|e| {
+            if inventory {
+                StepError::Execution(e)
+            } else {
+                StepError::Configuration(e)
+            }
+        })?;
         let plan = Plan {
             items,
             shuffle,
             op,
             output: None,
-            mock_root: (op == OpType::Create && v["storage"]["driver"]["type"] == "dummy-mock")
-                .then(|| {
-                    let base = v["item"]["output"]["path"]
-                        .as_str()
-                        .unwrap_or("")
-                        .trim_matches('/');
-                    if base.is_empty() {
-                        "/".into()
-                    } else {
-                        format!("/{base}/")
-                    }
-                }),
+            mock_root,
             storage_error: OnceLock::new(),
         };
         Ok(PreparedStep {
-            id: id.to_owned(),
-            home: self.home.clone(),
-            redacted: config.redacted(),
+            id,
+            home,
+            redacted,
             plan,
             target,
             output,

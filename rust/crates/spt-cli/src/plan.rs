@@ -50,8 +50,7 @@ impl Flags {
         }
         spt_core::size::parse_cli(&self.object_size)
             .ok_or("invalid --object-size. Use bytes or a binary size such as 4KiB")?;
-        // The CLI accepts spaces around the unit. Engine syntax is contiguous.
-        let object_size: String = self.object_size.split_whitespace().collect();
+        let object_size = self.object_size.trim();
         let from_file = read && self.items_file.is_some();
         if self.items_file.is_some() && !read {
             run.warnings

@@ -160,3 +160,115 @@ fn runner_checks_final_overlay_and_publishes_after_closing_files() {
     assert_eq!(row["operations"]["success_count"], 3);
     assert_eq!(row["bandwidth"]["bytes_total"], 4608);
 }
+
+#[test]
+fn invalid_cleanup_cannot_leave_seed_objects_or_results() {
+    let root = tempfile::tempdir().unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    for workload in ["read", "write"] {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_spt"));
+        command
+            .current_dir(root.path())
+            .env("S3_ACCESS_KEY", "fixture")
+            .env("S3_SECRET_KEY", "fixture")
+            .args([
+                "run",
+                workload,
+                "--cleanup",
+                "-n",
+                "1",
+                "--headless",
+                "-b",
+                "fixture",
+                "-e",
+                &endpoint,
+                "--engine-override",
+                "load.op.recycle.mode=true",
+                "--engine-override",
+                "storage.net.timeoutMilliSec=250",
+                "--log-dir",
+                "out",
+            ]);
+        if workload == "read" {
+            command.args(["--seed-objects", "1", "--read-phase-pause-seconds", "1"]);
+        }
+        let result = command.output().unwrap();
+        let err = String::from_utf8_lossy(&result.stderr);
+        assert_eq!(result.status.code(), Some(2), "{workload}: {err}");
+        assert!(err.contains("cleanup requires"), "{workload}: {err}");
+        assert!(result.stdout.is_empty());
+        assert!(!root.path().join("out").exists());
+        assert_eq!(
+            listener.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+    }
+}
+
+#[test]
+fn invalid_settings_win_over_missing_inventory_and_scripts_precede_binding() {
+    let root = tempfile::tempdir().unwrap();
+    fs::write(root.path().join("empty.csv"), "").unwrap();
+    fs::write(root.path().join("syntax.js"), "Load.(").unwrap();
+    fs::write(
+        root.path().join("side.js"),
+        "spt.exec(['echo', 'x'], {stdout:{to:'touched'}})",
+    )
+    .unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    for (args, code, message) in [
+        (
+            &["--read", "--item-input-file=empty.csv"][..],
+            1,
+            "empty item input",
+        ),
+        (
+            &[
+                "--read",
+                "--item-input-file=missing.csv",
+                "--load-op-wait-limit=90000",
+            ],
+            2,
+            "invalid concurrency",
+        ),
+        (
+            &[
+                "--read",
+                "--item-input-file=missing.csv",
+                "--storage-driver-type=s3",
+                "--storage-auth-version=99",
+            ],
+            2,
+            "storage.auth",
+        ),
+        (&["--run-scenario=missing.js"], 1, "cannot open scenario"),
+        (&["--run-scenario=bad.groovy"], 2, "Unsupported"),
+        (&["--run-scenario=syntax.js"], 1, "syntax error"),
+        (
+            &[
+                "--run-scenario=side.js",
+                "--item-data-input-layer-size=0.1B",
+            ],
+            2,
+            "layer.size",
+        ),
+    ] {
+        let result = Command::new(env!("CARGO_BIN_EXE_spt"))
+            .current_dir(root.path())
+            .arg("engine")
+            .arg(format!(
+                "--api-port={}",
+                listener.local_addr().unwrap().port()
+            ))
+            .args(["--log-dir", "out"])
+            .args(args)
+            .output()
+            .unwrap();
+        let err = String::from_utf8_lossy(&result.stderr);
+        assert_eq!(result.status.code(), Some(code), "{args:?}: {err}");
+        assert!(err.contains(message), "{args:?}: {err}");
+        assert!(!root.path().join("out").exists());
+    }
+}

@@ -108,14 +108,23 @@ fn cancellation(rt: &Runtime, seconds: u64) -> Arc<AtomicBool> {
     flag
 }
 
-fn script(s: &Scenario, path: &Path) -> Result<(), String> {
-    spt_js::validate_path(path)?;
-    let metadata = path.metadata().map_err(|_| "cannot open scenario")?;
+fn read_script(path: &Path) -> Result<String, (u8, String)> {
+    spt_js::validate_path(path).map_err(argument)?;
+    let metadata = path
+        .metadata()
+        .map_err(|_| failure("cannot open scenario".into()))?;
     if !metadata.is_file() || metadata.len() > 1024 * 1024 {
-        return Err("expected a JavaScript file up to 1 MiB".into());
+        return Err(failure("expected a JavaScript file up to 1 MiB".into()));
     }
-    let source = fs::read_to_string(path).map_err(|_| "cannot read JavaScript scenario")?;
-    s.script(&source)
+    let source =
+        fs::read_to_string(path).map_err(|_| failure("cannot read JavaScript scenario".into()))?;
+    spt_js::validate(&source)
+        .map_err(|_| failure("JavaScript scenario failed (syntax error)".into()))?;
+    Ok(source)
+}
+
+fn script(s: &Scenario, source: &str) -> Result<(), String> {
+    s.script(source)
         .map_err(|e| format!("scenario failed ({e})"))
 }
 
@@ -139,21 +148,31 @@ fn local(args: &[String]) -> Outcome {
     base.apply_args(&run.engine_args).map_err(argument)?;
     validate_sizes(&base).map_err(argument)?;
     init(&mut base, run_id()).map_err(argument)?;
-    let display = Arc::new(spt_tui::Display::new(run.headless, run.minimal));
-    let ui = display.clone();
+    let source = run.script.as_deref().map(read_script).transpose()?;
     let rt = control()?;
-    let scenario = Scenario {
+    let mut scenario = Scenario {
         base,
         home: run.output.clone(),
         trusted: true,
         cancel: cancellation(&rt, run.auto_terminate_seconds),
-        publish: Arc::new(move |row| ui.update(&row)),
+        publish: Arc::new(|_| {}),
     };
+    // Never create seed objects for a statically invalid read or cleanup.
+    // JavaScript supplies steps dynamically and is validated at each callback.
+    let steps = run
+        .steps
+        .iter()
+        .map(|step| scenario.validate(&step.class, &step.overlay))
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(step_error)?;
+    let display = Arc::new(spt_tui::Display::new(run.headless, run.minimal));
+    let ui = display.clone();
+    scenario.publish = Arc::new(move |row| ui.update(&row));
     let result = (|| -> Outcome {
-        if let Some(path) = &run.script {
-            return script(&scenario, path).map_err(failure);
+        if let Some(source) = source {
+            return script(&scenario, &source).map_err(failure);
         }
-        for (i, step) in run.steps.iter().enumerate() {
+        for (i, step) in steps.into_iter().enumerate() {
             if i > 0 {
                 let start = Instant::now();
                 while start.elapsed() < Duration::from_secs(run.phase_pause_seconds) {
@@ -163,8 +182,7 @@ fn local(args: &[String]) -> Outcome {
                     std::thread::sleep(Duration::from_millis(20));
                 }
             }
-            scenario
-                .prepare(&step.class, &step.overlay)
+            step.prepare()
                 .map_err(step_error)?
                 .execute(&scenario.cancel, &scenario.publish)
                 .map_err(failure)?;
@@ -296,12 +314,12 @@ fn standalone(args: &[String], node: bool) -> Outcome {
     let path = scenario.base.values()["run"]["scenario"]
         .as_str()
         .filter(|s| !s.is_empty());
-    enum Source<'a> {
-        Script(&'a Path),
+    enum Source {
+        Script(String),
         Step(Box<spt_bin::PreparedStep>),
     }
     let prepared = match path {
-        Some(path) => Source::Script(Path::new(path)),
+        Some(path) => Source::Script(read_script(Path::new(path))?),
         None => Source::Step(Box::new(
             scenario.prepare("Load", &json!({})).map_err(step_error)?,
         )),
@@ -319,7 +337,7 @@ fn standalone(args: &[String], node: bool) -> Outcome {
     }
     let result = match prepared {
         Source::Step(step) => step.execute(&scenario.cancel, &scenario.publish),
-        Source::Script(path) => script(&scenario, path),
+        Source::Script(source) => script(&scenario, &source),
     };
     let _ = tx.send(());
     if let Some(server) = listener {

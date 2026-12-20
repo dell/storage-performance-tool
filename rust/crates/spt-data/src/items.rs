@@ -49,6 +49,42 @@ impl Items {
     }
 
     pub fn prepare(config: &Value, op: &str) -> Result<Self, ItemError> {
+        ItemPlan::parse(config, op)?.open()
+    }
+}
+
+enum Input {
+    Generated(Naming),
+    File(String),
+}
+
+struct Payload {
+    seed: u64,
+    size: usize,
+    compressibility: f64,
+    dedupable: bool,
+}
+
+/// Static settings for one phase. Its input may be produced by an earlier phase.
+pub struct ItemPlan {
+    source: Input,
+    size: usize,
+    paths: Vec<String>,
+    ring: Option<Payload>,
+}
+
+impl ItemPlan {
+    /// Validate explicit base sizes before a script can have side effects.
+    pub fn validate_sizes(config: &Value) -> Result<(), String> {
+        let data = &config["item"]["data"];
+        fixed_size(&data["size"], 1024 * 1024).ok_or("invalid fixed item.data.size")?;
+        let layer = fixed_size(&data["input"]["layer"]["size"], DEFAULT_LAYER_SIZE)
+            .ok_or("invalid item.data.input.layer.size")?;
+        SeedRingBuffer::validate(layer, 0.0)
+            .map_err(|_| "invalid item.data.input.layer.size".into())
+    }
+
+    pub fn parse(config: &Value, op: &str) -> Result<Self, ItemError> {
         if !matches!(op, "CREATE" | "READ" | "DELETE" | "NOOP") {
             return Err("unsupported data operation".into());
         }
@@ -96,15 +132,15 @@ impl Items {
             vec![path.to_owned()]
         };
         let source = if file.is_empty() {
-            Source::Generated(Naming::new(&item["naming"])?)
+            Input::Generated(Naming::new(&item["naming"])?)
         } else {
             if paths.len() > 1 {
                 return Err("multiple target buckets require generated items".into());
             }
-            Source::File(Manifest::open(file).map_err(ItemError::Inventory)?)
+            Input::File(file.to_owned())
         };
         let ring = if create {
-            Some(payload_ring(data)?)
+            Some(payload_settings(data)?)
         } else {
             None
         };
@@ -116,6 +152,34 @@ impl Items {
         })
     }
 
+    pub fn has_inventory(&self) -> bool {
+        matches!(self.source, Input::File(_))
+    }
+
+    pub fn size(&self) -> usize {
+        self.size
+    }
+
+    pub fn open(self) -> Result<Items, ItemError> {
+        let source = match self.source {
+            Input::Generated(names) => Source::Generated(names),
+            Input::File(file) => Source::File(Manifest::open(&file).map_err(ItemError::Inventory)?),
+        };
+        let ring = self
+            .ring
+            .map(|p| SeedRingBuffer::new(p.seed, p.size, p.compressibility, p.dedupable))
+            .transpose()
+            .map_err(|e| e.to_string())?;
+        Ok(Items {
+            source,
+            size: self.size,
+            paths: self.paths,
+            ring,
+        })
+    }
+}
+
+impl Items {
     /// A finite source returns its row count, even for an empty file.
     pub fn len(&self) -> Option<u64> {
         match &self.source {
@@ -303,7 +367,7 @@ pub(crate) fn join(buf: &mut String, base: &str, name: &str) {
     }
 }
 
-fn payload_ring(data: &Value) -> Result<SeedRingBuffer, String> {
+fn payload_settings(data: &Value) -> Result<Payload, String> {
     let input = &data["input"];
     let layer = &input["layer"];
     let size = fixed_size(&layer["size"], DEFAULT_LAYER_SIZE)
@@ -331,7 +395,13 @@ fn payload_ring(data: &Value) -> Result<SeedRingBuffer, String> {
     if !setting(&input["file"], "")?.is_empty() {
         return Err("external item.data.input.file payloads are unsupported".into());
     }
-    SeedRingBuffer::new(seed, size, compressibility, dedupable).map_err(|e| e.to_string())
+    SeedRingBuffer::validate(size, compressibility).map_err(|e| e.to_string())?;
+    Ok(Payload {
+        seed,
+        size,
+        compressibility,
+        dedupable,
+    })
 }
 
 pub(crate) fn setting<'a>(v: &'a Value, default: &'a str) -> Result<&'a str, String> {

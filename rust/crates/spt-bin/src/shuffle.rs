@@ -7,9 +7,17 @@ pub struct Shuffle {
 }
 
 impl Shuffle {
-    pub fn new(rows: u64, batch: u64) -> Result<Self, String> {
-        if rows == 0 || !(1..=1_000_000).contains(&batch) {
+    pub fn validate(batch: u64) -> Result<(), String> {
+        if !(1..=1_000_000).contains(&batch) {
             return Err("shuffle requires input and load.batch.size from 1 to 1000000".into());
+        }
+        Ok(())
+    }
+
+    pub fn new(rows: u64, batch: u64) -> Result<Self, String> {
+        Self::validate(batch)?;
+        if rows == 0 {
+            return Err("shuffle requires nonempty input".into());
         }
         let permutation = |len: u64| {
             let mut indices: Vec<_> = (0..len as u32).collect();

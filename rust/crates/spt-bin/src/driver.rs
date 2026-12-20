@@ -170,8 +170,13 @@ pub struct Target {
     create: bool,
 }
 
-impl Target {
-    pub fn from_config(v: &Value, items: &Items, op: OpType) -> Result<Option<Self>, String> {
+pub struct TargetSettings {
+    config: ClientConfig,
+    create: bool,
+}
+
+impl TargetSettings {
+    pub fn from_config(v: &Value, op: OpType) -> Result<Option<Self>, String> {
         match v["storage"]["driver"]["type"].as_str() {
             Some("dummy-mock") => return Ok(None),
             Some("s3") if op == OpType::Noop => return Ok(None),
@@ -186,6 +191,11 @@ impl Target {
             return Err("native S3 requires one target bucket".into());
         }
         let config = ClientConfig::from_config(v)?;
+        let create = op == OpType::Create && v["storage"]["targetBucket"]["provision"] == true;
+        Ok(Some(Self { config, create }))
+    }
+
+    pub fn resolve(self, items: &Items) -> Result<Target, String> {
         let mut path = String::new();
         items.path(0, &mut path)?;
         let name = path
@@ -195,14 +205,15 @@ impl Target {
             .filter(|s| !s.is_empty())
             .ok_or("missing target bucket")?;
         let bucket = format!("/{name}");
-        let create = op == OpType::Create && v["storage"]["targetBucket"]["provision"] == true;
-        Ok(Some(Self {
-            config,
+        Ok(Target {
+            config: self.config,
             bucket,
-            create,
-        }))
+            create: self.create,
+        })
     }
+}
 
+impl Target {
     pub fn connect(self, cancel: &AtomicBool) -> Result<ClientConfig, String> {
         let Self {
             config,

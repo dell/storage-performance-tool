@@ -121,21 +121,29 @@ state is `null`. Build-time inputs are never read again at runtime.
 
 ## Step validation and diagnostics
 
-The runner checks the final step settings before creating logs, opening an
-output inventory or contacting a bucket. It may read a local input inventory
-during preparation. A later invalid step does not undo an earlier step.
-Direct argument errors exit 2. An unreadable inventory, runtime error or bad
-overlay inside a scenario exits 1.
+The CLI validates every generated phase before starting the first one.
+It opens each input inventory when the corresponding phase begins, so a
+read can use the seed phase’s output. The engine reads and compiles a named
+script before opening its metrics listener. JavaScript supplies steps at
+runtime. Each step is checked before creating its files or contacting S3,
+and a later error does not undo an earlier step. Direct argument errors exit
+2. Empty, missing or malformed inventories and script execution errors exit
+1. Explicit driver thread counts above 256 are rejected before concurrency
+can cap the worker count.
 
-The CLI accepts integer binary sizes such as `4 KiB`. Engine arguments
-`--item-data-size` and `--load-step-limit-size` accept contiguous sizes such
-as `4k`, `4KiB` or `1.5MB`. Units are powers of 1024. The engine truncates
-fractional bytes and preserves exact integers up to the signed 64-bit limit.
-A positive value below one byte is invalid because zero disables a size
-limit. A literal zero remains valid.
+The CLI’s `--object-size` and the engine’s `--item-data-size` and
+`--load-step-limit-size` accept contiguous fixed sizes such as `4k`, `4KiB`,
+`.5K` or `1.5MB`. The CLI trims surrounding whitespace. Internal spaces
+such as `4 KiB` are invalid. Units are powers of 1024. Native parsing
+truncates fractional bytes and preserves exact integers up to the signed
+64-bit limit. Unlike Java, it rejects overflow instead of saturating, and
+rejects positive values below one byte to avoid disabling a limit. A
+literal zero remains valid. Size ranges are outside the preview.
 
 Snapshots mask credential keys recursively, including HTTP headers and
-query arguments. API responses also hide scenario values. Local JavaScript
+query arguments. Matching uses the [listed names](crates/spt-core/src/redaction.rs)
+without regard to case. Custom headers or parameters under other names
+can be visible in output. API responses also hide scenario values. Local JavaScript
 diagnostics and redirects mask verbatim credential values from the starting
 configuration and supported S3 environment variables. Trusted scripts can
 still transform values or supply literals of their own. Script output may be

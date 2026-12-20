@@ -4,7 +4,7 @@ mod items;
 mod manifest;
 mod naming;
 
-pub use items::{ItemError, Items};
+pub use items::{ItemError, ItemPlan, Items};
 use thiserror::Error;
 
 /// Default SPT hex seed (`defaults.yaml`: `item.data.input.seed: 7a42d9c483244167`).
@@ -63,13 +63,7 @@ impl SeedRingBuffer {
         compressibility: f64,
         dedupable: bool,
     ) -> Result<Self, DataError> {
-        if !compressibility.is_finite() || !(0.0..=100.0).contains(&compressibility) {
-            return Err(DataError::InvalidCompressibility(compressibility));
-        }
-        if layer_size == 0 || layer_size > i32::MAX as usize {
-            return Err(DataError::InvalidLayerSize(layer_size));
-        }
-
+        Self::validate(layer_size, compressibility)?;
         let mut buf = vec![0u8; layer_size];
         generate_data(&mut buf, seed, compressibility);
         Ok(Self {
@@ -77,6 +71,16 @@ impl SeedRingBuffer {
             compressibility,
             dedupable,
         })
+    }
+
+    fn validate(layer_size: usize, compressibility: f64) -> Result<(), DataError> {
+        if !compressibility.is_finite() || !(0.0..=100.0).contains(&compressibility) {
+            return Err(DataError::InvalidCompressibility(compressibility));
+        }
+        if layer_size == 0 || layer_size > i32::MAX as usize {
+            return Err(DataError::InvalidLayerSize(layer_size));
+        }
+        Ok(())
     }
 
     pub fn default_ring() -> Self {

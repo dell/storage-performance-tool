@@ -1,14 +1,8 @@
 //! Binary byte counts shared by the CLI, engine and result writers.
 
-/// The Go CLI accepts unsigned decimal integers and allows space before the unit.
+/// The Go run command trims the argument before checking engine syntax.
 pub fn parse_cli(text: &str) -> Option<u64> {
-    let text = text.trim();
-    let (digits, unit) = text.split_at(text.bytes().take_while(u8::is_ascii_digit).count());
-    let bytes = digits
-        .parse::<u64>()
-        .ok()?
-        .checked_mul(scale(unit.trim_start())?)?;
-    (bytes <= i64::MAX as u64).then_some(bytes)
+    parse_engine(text.trim())
 }
 
 /// Fixed sizes in Java BinarySizeFormat syntax. Fractional bytes truncate.
@@ -114,7 +108,7 @@ mod tests {
             ("9007199254740993.9B", 9007199254740993),
         ] {
             assert_eq!(parse_engine(value), Some(expected), "{value}");
-            assert_eq!(parse_cli(value), None, "{value}");
+            assert_eq!(parse_cli(value), Some(expected), "{value}");
         }
         for invalid in [
             ".",
@@ -131,9 +125,11 @@ mod tests {
     }
 
     #[test]
-    fn only_cli_accepts_whitespace() {
-        for text in [" 4KB ", "4 KiB", "4\tK"] {
-            assert_eq!(parse_cli(text), Some(4096));
+    fn only_cli_trims_outer_whitespace() {
+        assert_eq!(parse_cli(" 4KB "), Some(4096));
+        assert_eq!(parse_engine(" 4KB "), None);
+        for text in ["4 KiB", "4\tK"] {
+            assert_eq!(parse_cli(text), None);
             assert_eq!(parse_engine(text), None);
         }
     }
