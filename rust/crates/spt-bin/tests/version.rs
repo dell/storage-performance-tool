@@ -26,10 +26,14 @@ fn version_forms_share_one_build() {
     assert!(output.status.success());
     assert!(output.stderr.is_empty());
     let record: EngineBuildInfo = serde_json::from_slice(&output.stdout).unwrap();
-    assert_eq!(
-        record,
-        EngineBuildInfo::current(["dummy-mock", "js", "s3"].map(String::from).to_vec())
-    );
+    let mut features = vec!["dummy-mock".into(), "js".into(), "s3".into()];
+    if cfg!(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    )) {
+        features.push("worker-session".into());
+    }
+    assert_eq!(record, EngineBuildInfo::current(features));
     assert_eq!(record.schema_version, 2);
     let expected = format!(
         "spt version: {}\ncommit: {}\nbuilt: {}\n",

@@ -12,7 +12,17 @@ use spt_build_info::EngineBuildInfo;
 use spt_config::Config;
 
 pub fn build() -> EngineBuildInfo {
-    EngineBuildInfo::current(["dummy-mock", "js", "s3"].map(String::from).to_vec())
+    let features = [
+        "dummy-mock",
+        "js",
+        "s3",
+        #[cfg(all(
+            target_os = "linux",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        ))]
+        "worker-session",
+    ];
+    EngineBuildInfo::current(features.map(String::from).to_vec())
 }
 
 /// A script can replace the base step, so only validate explicit size options

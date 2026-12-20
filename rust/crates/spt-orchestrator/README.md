@@ -85,8 +85,8 @@ the verified descriptor in a dedicated Linux session. Both installed
 and uploaded workers start in `/` with umask `0077`. Use absolute paths
 for worker output.
 
-The worker calls `serve_session` with exclusive use of its stdin and
-stdout pipes. It checks the session and process group and takes private
+The worker calls `serve_session` with a read-only stdin pipe and a write-only
+stdout pipe. It checks the session and process group and takes private
 copies of the pipes that close on exec. It redirects all three standard
 streams to `/dev/null` for the rest of that process, so a child cannot
 hold the SSH channel open or interfere with the protocol. The worker
@@ -114,13 +114,25 @@ that allows for drain. Success requires both an acknowledgement and a
 clean SSH process exit. Lease expiry and pipe loss independently stop
 the worker. A dropped handle alone supplies no proof of cleanup.
 
-The [Linux canary](examples/ssh_launch.rs) implements both ends with an
-idle callback. The shipping CLI, cgroup placement, release download and
-workload dispatch remain separate work.
+The native Linux x86-64 and arm64 binary accepts the launcher's private
+`node --worker-session` invocation. The only optional argument is
+`--cgroup-slice NAME.slice`, which places the worker before key exchange.
+The SSH launcher currently uses the default placement. Workers require a
+complete schema 2 build record. The lease lasts 15 seconds and the drain
+allowance is 30 seconds. Cancellation with a clean drain exits 0. Setup
+failure, launch pipe loss, opening timeout and lease expiry exit 1.
+Invalid arguments exit 2.
+
+Both the native worker and the [Linux canary](examples/ssh_launch.rs) run
+an idle callback. Remote CLI orchestration, release download and workload
+dispatch remain separate work.
 
 ## Tests
 
 From the Rust workspace run `cargo test --locked -p spt-orchestrator`.
+On Linux x86-64 or arm64, `cargo test --locked -p spt-bin --test worker_session`
+exercises the native binary with util-linux `setsid` and GNU coreutils.
+The full lease timeout and real system scope tests are opt-in.
 On Linux the default tests exercise the staging protocol locally using
 the shell, GNU coreutils and executable `/tmp`. One opt-in test checks
 timeout cleanup with `/usr/bin/sftp` and a local transport stub. The

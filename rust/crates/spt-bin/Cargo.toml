@@ -30,8 +30,13 @@ spt-tui = { path = "../spt-tui" }
 [target.'cfg(target_os = "linux")'.dependencies]
 rustix = "1"
 
+[target.'cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))'.dependencies]
+spt-cluster = { path = "../spt-cluster" }
+spt-orchestrator = { path = "../spt-orchestrator" }
+
 [dev-dependencies]
 tempfile = "3"
+hex.workspace = true
 
 [lints]
 workspace = true

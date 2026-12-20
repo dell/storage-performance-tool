@@ -109,6 +109,7 @@ where
     Fut: Future<Output = ()> + Send + 'static,
 {
     use crate::{Payload, Platform};
+    use rustix::fs::{OFlags, fcntl_getfl};
     use rustix::process::{getpgrp, getpid, getsid};
     use rustix::stdio::{dup2_stderr, dup2_stdin, dup2_stdout};
     use spt_cluster::session::Worker;
@@ -120,6 +121,12 @@ where
 
     if getpid() != getpgrp() || getsid(None).ok() != Some(getpid()) {
         return Err("worker requires a dedicated session");
+    }
+    // A read-write FIFO would keep its own writer alive, masking launch EOF.
+    if !fcntl_getfl(io::stdin()).is_ok_and(|f| f & OFlags::RWMODE == OFlags::RDONLY)
+        || !fcntl_getfl(io::stdout()).is_ok_and(|f| f & OFlags::RWMODE == OFlags::WRONLY)
+    {
+        return Err("worker requires one-way launch and reply pipes");
     }
     let input = io::stdin()
         .as_fd()

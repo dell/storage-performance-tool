@@ -10,8 +10,13 @@ cargo build --locked -p spt-bin
 ```
 
 The text commands print the same three lines as the Go CLI. Both build profiles
-currently include the same capabilities, `dummy-mock`, `js` and `s3`. The shipped
-Go CLI and Java engine remain available.
+include `dummy-mock`, `js` and `s3`. On Linux x86-64 and arm64 they also report
+`worker-session`. The shipped Go CLI and Java engine remain available.
+
+The [worker launcher](crates/spt-orchestrator/README.md#launch-a-worker-session)
+reserves `spt node --worker-session` for private control over one-way pipes
+and authenticated RPCs. It supports heartbeat and cancellation only.
+It cannot run workloads or serve the REST API. Use plain `spt node` for REST.
 
 ## Run a local step
 

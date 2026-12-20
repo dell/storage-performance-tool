@@ -1,4 +1,5 @@
 mod scope;
+mod worker;
 
 use serde_json::json;
 use spt_api::{ApiConfig, Server};
@@ -254,7 +255,16 @@ fn options(args: &[String]) -> Result<Options, String> {
 
 fn standalone(args: &[String], node: bool) -> Outcome {
     let scoped = args.first().is_some_and(|arg| arg == scope::REENTRY);
-    let opts = options(&args[usize::from(scoped)..]).map_err(argument)?;
+    let args = &args[usize::from(scoped)..];
+    if let [flag, rest @ ..] = args
+        && flag == "--worker-session"
+    {
+        if !node {
+            return Err(argument("--worker-session requires node".into()));
+        }
+        return worker::start(rest, scoped);
+    }
+    let opts = options(args).map_err(argument)?;
     if scoped && opts.slice.is_none() {
         return Err(argument("missing --cgroup-slice".into()));
     }
