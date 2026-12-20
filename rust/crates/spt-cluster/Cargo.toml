@@ -17,6 +17,7 @@ spt-build-info = { path = "../spt-build-info" }
 subtle = "2"
 tokio.workspace = true
 tokio-rustls.workspace = true
+tower = { version = "0.5", features = ["util"] }
 tonic = { version = "0.14", default-features = false, features = ["transport", "codegen", "tls-aws-lc"] }
 tonic-prost = "0.14"
 serde_json.workspace = true

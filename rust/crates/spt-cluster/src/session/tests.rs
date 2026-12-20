@@ -474,3 +474,37 @@ async fn interrupted_pipe_read_does_not_stop_the_worker() {
     controller.cancel().await.unwrap();
     assert_eq!(exit.await.unwrap(), Ok(Stop::Cancelled));
 }
+
+#[tokio::test]
+async fn forwarded_session_uses_only_the_supplied_stream_and_launch_certificate() {
+    let (old_pipe, _, old_worker, old_contact) = bind(LONG).await;
+    let (_, old_exit) = launch(old_worker);
+    drop(old_pipe);
+    assert_eq!(old_exit.await.unwrap(), Ok(Stop::PipeClosed));
+
+    let (_pipe, key, worker, mut contact) = bind(LONG).await;
+    let (probe, exit) = launch(worker);
+    let address = (Ipv4Addr::LOCALHOST, contact.port);
+    let impostor = Contact {
+        port: contact.port,
+        certificate_der: old_contact.certificate_der,
+    };
+    let invalid = LaunchKey(key.0.clone());
+    let stream = TcpStream::connect(address).await.unwrap();
+    assert!(
+        Controller::open_over(&impostor, invalid, &build(), stream)
+            .await
+            .is_err()
+    );
+    assert!(!probe.started.load(Ordering::Acquire));
+
+    let stream = TcpStream::connect(address).await.unwrap();
+    // A direct TCP fallback to this port would fail.
+    contact.port = 0;
+    let mut control = Controller::open_over(&contact, key, &build(), stream)
+        .await
+        .unwrap();
+    control.heartbeat().await.unwrap();
+    control.cancel().await.unwrap();
+    stopped(&probe, exit, Stop::Cancelled).await;
+}

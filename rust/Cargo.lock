@@ -2664,6 +2664,7 @@ dependencies = [
  "tokio-rustls",
  "tonic",
  "tonic-prost",
+ "tower",
 ]
 
 [[package]]
@@ -2780,6 +2781,7 @@ dependencies = [
  "rustix",
  "serde_json",
  "spt-build-info",
+ "spt-cluster",
  "tempfile",
  "tokio",
 ]

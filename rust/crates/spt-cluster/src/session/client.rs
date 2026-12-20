@@ -1,8 +1,12 @@
-use std::time::Duration;
+use std::{io, time::Duration};
 
+use hyper_util::rt::TokioIo;
 use rustls::{RootCertStore, pki_types::CertificateDer};
 use spt_build_info::EngineBuildInfo;
-use tokio::time::timeout;
+use tokio::{
+    io::{AsyncRead, AsyncWrite},
+    time::timeout,
+};
 use tonic::{
     Request,
     transport::{Channel, ClientTlsConfig, Endpoint},
@@ -13,7 +17,7 @@ use super::{
     AUTH, Contact, LaunchKey, MESSAGE_LIMIT, PROTOCOL, RPC_TIMEOUT, check_peer, encode, valid_lease,
 };
 
-pub(super) async fn connect(contact: &Contact) -> Result<WorkerClient<Channel>, &'static str> {
+fn endpoint(contact: &Contact) -> Result<Endpoint, &'static str> {
     let mut roots = RootCertStore::empty();
     roots
         .add(CertificateDer::from(contact.certificate_der.clone()))
@@ -27,7 +31,17 @@ pub(super) async fn connect(contact: &Contact) -> Result<WorkerClient<Channel>, 
         .map_err(|_| "worker TLS configuration failed")?
         .connect_timeout(RPC_TIMEOUT)
         .timeout(RPC_TIMEOUT);
-    let channel = timeout(RPC_TIMEOUT, endpoint.connect())
+    Ok(endpoint)
+}
+
+pub(super) async fn connect(contact: &Contact) -> Result<WorkerClient<Channel>, &'static str> {
+    client(endpoint(contact)?.connect()).await
+}
+
+async fn client(
+    future: impl Future<Output = Result<Channel, tonic::transport::Error>>,
+) -> Result<WorkerClient<Channel>, &'static str> {
+    let channel = timeout(RPC_TIMEOUT, future)
         .await
         .map_err(|_| "worker connection timed out")?
         .map_err(|_| "worker connection failed")?;
@@ -59,11 +73,41 @@ impl Controller {
         key: LaunchKey,
         entry: &EngineBuildInfo,
     ) -> Result<Self, &'static str> {
+        let request = encode(entry)?;
+        Self::admit(connect(contact).await?, key, entry, request).await
+    }
+
+    /// Authenticate over a single preconnected transport (for example ssh -W).
+    /// Never reconnect via a TCP fallback or reuse the launch credential.
+    pub async fn open_over(
+        contact: &Contact,
+        key: LaunchKey,
+        entry: &EngineBuildInfo,
+        stream: impl AsyncRead + AsyncWrite + Send + Unpin + 'static,
+    ) -> Result<Self, &'static str> {
+        let request = encode(entry)?;
+        let mut stream = Some(TokioIo::new(stream));
+        let connector = tower::service_fn(move |_| {
+            std::future::ready(
+                stream
+                    .take()
+                    .ok_or_else(|| io::Error::from(io::ErrorKind::NotConnected)),
+            )
+        });
+        let channel = client(endpoint(contact)?.connect_with_connector(connector)).await?;
+        Self::admit(channel, key, entry, request).await
+    }
+
+    async fn admit(
+        mut client: WorkerClient<Channel>,
+        key: LaunchKey,
+        entry: &EngineBuildInfo,
+        entry_build_json: Vec<u8>,
+    ) -> Result<Self, &'static str> {
         let request = key.authorize(OpenRequest {
             protocol: PROTOCOL,
-            entry_build_json: encode(entry)?,
+            entry_build_json,
         });
-        let mut client = connect(contact).await?;
         let reply = timeout(RPC_TIMEOUT, client.open(request))
             .await
             .map_err(|_| "worker handshake timed out")?

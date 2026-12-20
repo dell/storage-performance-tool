@@ -72,12 +72,41 @@ stop the group, including helpers that remain in it. On Windows only
 direct child termination is implemented. The remote upload wait expires
 after 310 seconds even on a partition. A signal sent to the remote
 shell alone can be deferred until that wait ends or stdin closes.
-Abrupt loss of the remote
-shell or host can still leave files. If the controller dies before
+Abrupt loss of the remote shell or host can still leave files. If the controller dies before
 `WorkerImage` is dropped, its local temporary copy can also remain.
-Call `StagedWorker::release` to
-confirm SSH exit. The CLI, release downloader, process group launch and
-step dispatch remain separate work.
+Call `StagedWorker::release` to confirm SSH exit without launching.
+
+## Launch a worker session
+
+`StagedWorker::launch` consumes a staged worker. It checks the Entry
+Node's build against the worker, then uses `setsid --wait` to execute
+the verified descriptor in a dedicated Linux session. The worker calls
+`serve_session` with exclusive use of its stdin and stdout pipes. It
+checks the session and process group, then hashes its running executable.
+The controller compares that digest before sending a fresh launch key
+through stdin. The shell never reads the key.
+
+The worker returns its loopback port and ephemeral certificate on stdout.
+A second SSH client forwards a single stream with `ssh -W` to that port
+on the same destination. This requires permission for local forwarding
+to the worker's IPv4 loopback address. The controller opens no listening
+port. The [session protocol](../spt-cluster/README.md#worker-session)
+still verifies TLS, the key and both build records. The controller allows
+30 seconds for launch. The tunnel and handshake must fit the worker's
+five-second opening deadline once it binds.
+
+Send heartbeats well within `RemoteWorker::lease()`. On a failed or
+interrupted command, drop the handle to close both channels. For a
+confirmed shutdown, call `RemoteWorker::cancel` with an exit timeout
+that allows for drain. Success requires both an acknowledgement and a
+clean SSH process exit. Lease expiry and pipe loss independently stop
+the worker. A dropped handle alone supplies no proof of cleanup.
+
+The [Linux canary](examples/ssh_launch.rs) implements both ends with an
+idle callback. The shipping CLI, cgroup placement, release download and
+workload dispatch remain separate work.
+
+## Tests
 
 From the Rust workspace run `cargo test --locked -p spt-orchestrator`.
 On Linux the default tests exercise the staging protocol locally using
@@ -90,4 +119,15 @@ noexec fallback, preinstalled reuse and refusal of changed bytes.
 
 ```sh
 cargo test --locked -p spt-orchestrator -- --include-ignored
+```
+
+Run the launch canary from a Linux Git checkout with the same OpenSSH
+prerequisites, `setsid` and an executable `/tmp`. It runs a private
+loopback server with forwarding disabled, then another allowing TCP
+forwarding only to loopback. It covers denied forwarding, changed
+executables, concurrent sessions, controller loss, heartbeat expiry and
+clean and failed worker exits.
+
+```sh
+cargo run --locked -p spt-orchestrator --example ssh_launch
 ```

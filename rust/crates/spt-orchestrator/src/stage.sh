@@ -88,4 +88,9 @@ printf '%s\n' "${sum%% *}"
 IFS= read -r action && [ "$action" = version ] || exit 1
 timeout 5 /proc/self/fd/3 version --json </dev/null
 printf 'ready\n'
-IFS= read -r action && [ "$action" = release ] || exit 1
+IFS= read -r action || exit 1
+case "$action" in
+    release) exit 0 ;;
+    launch) exec setsid --wait /proc/self/fd/3 node --worker-session ;;
+    *) exit 1 ;;
+esac

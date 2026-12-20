@@ -9,6 +9,11 @@ use tokio::{
     time::timeout,
 };
 
+mod launch;
+pub use launch::RemoteWorker;
+#[cfg(target_os = "linux")]
+pub use launch::serve_session;
+
 type Result<T> = std::result::Result<T, &'static str>;
 const STAGE_TIMEOUT: Duration = Duration::from_secs(300);
 const PROBE_TIMEOUT: Duration = Duration::from_secs(15);
@@ -53,6 +58,7 @@ impl Drop for ClientProcess {
 }
 
 /// The optional configuration is a trusted local OpenSSH file, never remote input.
+#[derive(Clone)]
 pub struct SshHost {
     destination: String,
     config: Option<PathBuf>,
@@ -214,6 +220,8 @@ impl SshHost {
             return Err("unexpected worker version output");
         }
         Ok(StagedWorker {
+            host: self.clone(),
+            digest: image.payload.sha256(),
             channel,
             build,
             installed,
@@ -316,6 +324,8 @@ impl WorkerImage {
 /// The remote process holds the verified executable open, with no staging
 /// path left to reopen. A new staging attempt requires fresh verification.
 pub struct StagedWorker {
+    host: SshHost,
+    digest: String,
     channel: Channel,
     build: EngineBuildInfo,
     installed: bool,

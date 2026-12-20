@@ -3,7 +3,9 @@
 mod payload;
 mod release;
 mod staging;
-pub use staging::{SshHost, StagedWorker, WorkerImage};
+#[cfg(target_os = "linux")]
+pub use staging::serve_session;
+pub use staging::{RemoteWorker, SshHost, StagedWorker, WorkerImage};
 
 pub use payload::{MatchedPayload, Payload};
 use spt_build_info::is_valid_semver;

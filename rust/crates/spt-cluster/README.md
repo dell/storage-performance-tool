@@ -70,8 +70,9 @@ runtime, separate from the I/O shards.
    the worker. Never put the key in arguments or logs.
 2. `Worker::bind` reads 32 bytes and listens on an ephemeral IPv4 loopback
    port. Return its `Contact` over the trusted launch channel. The
-   controller trusts the launch certificate alone. With a secure tunnel,
-   substitute its local port and retain the original certificate.
+   controller trusts the launch certificate alone. For a preconnected
+   tunnel, pass its stream and the original contact to
+   `Controller::open_over`. It cannot reconnect or fall back to direct TCP.
 3. Start `Worker::serve` and call `Controller::open`. The worker enforces
    TLS 1.3 with HTTP/2 and a per-launch bearer credential on every RPC.
    The client uses rustls defaults with the pinned launch certificate.
