@@ -398,3 +398,69 @@ async fn over_limit_message_is_rejected_before_start() {
         .unwrap();
     stopped(&probe, exit, Stop::Cancelled).await;
 }
+
+#[tokio::test]
+async fn idle_connections_cannot_consume_the_entire_open_deadline() {
+    let (_pipe, key, worker, contact) = bind(LONG).await;
+    let (probe, exit) = launch(worker);
+    let mut sockets = Vec::new();
+    let mut channels = Vec::new();
+    for _ in 0..8 {
+        sockets.push(
+            TcpStream::connect((Ipv4Addr::LOCALHOST, contact.port))
+                .await
+                .unwrap(),
+        );
+        channels.push(client::connect(&contact).await.unwrap());
+    }
+    let controller = timeout(
+        Duration::from_secs(4),
+        Controller::open(&contact, key, &build()),
+    )
+    .await
+    .expect("idle connections prevented admission")
+    .unwrap();
+    controller.cancel().await.unwrap();
+    stopped(&probe, exit, Stop::Cancelled).await;
+}
+
+#[tokio::test]
+async fn interrupted_pipe_read_does_not_stop_the_worker() {
+    use std::{
+        io,
+        pin::Pin,
+        task::{Context, Poll},
+    };
+    use tokio::io::{AsyncRead, ReadBuf};
+    struct InterruptOnce(Option<[u8; 32]>, bool);
+    impl AsyncRead for InterruptOnce {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+            out: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            if let Some(key) = self.0.take() {
+                out.put_slice(&key);
+                return Poll::Ready(Ok(()));
+            }
+            if !self.1 {
+                self.1 = true;
+                return Poll::Ready(Err(io::ErrorKind::Interrupted.into()));
+            }
+            Poll::Pending
+        }
+    }
+    let key = LaunchKey::from_bytes(&[42; 32]);
+    let (worker, contact) = Worker::bind(InterruptOnce(Some([42; 32]), false), build(), LONG)
+        .await
+        .unwrap();
+    let exit = tokio::spawn(worker.serve(Duration::from_secs(1), |stop| async move {
+        while !stop.load(Ordering::Acquire) {
+            sleep(Duration::from_millis(1)).await;
+        }
+    }));
+    let mut controller = Controller::open(&contact, key, &build()).await.unwrap();
+    controller.heartbeat().await.unwrap();
+    controller.cancel().await.unwrap();
+    assert_eq!(exit.await.unwrap(), Ok(Stop::Cancelled));
+}

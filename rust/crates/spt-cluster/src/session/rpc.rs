@@ -1,4 +1,4 @@
-use std::sync::Arc;
+use std::{sync::Arc, time::Duration};
 
 use hyper_util::{
     rt::{TokioExecutor, TokioIo},
@@ -9,7 +9,7 @@ use subtle::ConstantTimeEq;
 use tokio::{
     net::TcpStream,
     sync::{mpsc, oneshot, watch},
-    time::timeout,
+    time::{Instant, sleep_until, timeout_at},
 };
 use tokio_rustls::TlsAcceptor;
 use tonic::{Request, Response, Status, service::interceptor::InterceptedService};
@@ -18,7 +18,7 @@ use super::wire::{
     Ack, Command, OpenRequest, Welcome,
     worker_server::{Worker, WorkerServer},
 };
-use super::{AUTH, LaunchKey, MESSAGE_LIMIT, RPC_TIMEOUT, check_peer};
+use super::{AUTH, LaunchKey, MESSAGE_LIMIT, check_peer};
 
 pub(super) enum Action {
     Open,
@@ -62,9 +62,13 @@ impl Service {
         tls: TlsAcceptor,
         mut closed: watch::Receiver<bool>,
     ) {
+        // TLS and the first authenticated request share one short budget.
+        // Completing TLS or sending HTTP/2 pings cannot hold a slot open.
+        let lease = Duration::from_millis(self.welcome.lease_millis);
+        let first = Instant::now() + Duration::from_secs(1).min(lease / 2);
         let stream = tokio::select! {
             _ = closed.wait_for(|stop| *stop) => return,
-            result = timeout(RPC_TIMEOUT, tls.accept(socket)) => match result {
+            result = timeout_at(first, tls.accept(socket)) => match result {
                 Ok(Ok(stream)) if stream.get_ref().1.alpn_protocol() == Some(b"h2") => stream,
                 _ => return,
             },
@@ -72,15 +76,28 @@ impl Service {
         let worker = WorkerServer::from_arc(self.clone())
             .max_decoding_message_size(MESSAGE_LIMIT)
             .max_encoding_message_size(MESSAGE_LIMIT);
-        let service = InterceptedService::new(worker, move |req| self.authenticate(req));
+        // This timer only reclaims idle connections. The supervisor alone
+        // decides whether a command is fresh enough to renew the session.
+        let (activity, mut idle) = watch::channel(first);
+        let service = InterceptedService::new(worker, move |req| {
+            let authenticated = self.authenticate(req)?;
+            activity.send_replace(Instant::now() + lease);
+            Ok(authenticated)
+        });
         let conn = hyper::server::conn::http2::Builder::new(TokioExecutor::new())
             .max_concurrent_streams(8)
             .max_header_list_size(8192)
             .serve_connection(TokioIo::new(stream), TowerToHyperService::new(service));
         tokio::pin!(conn);
-        tokio::select! {
-            _ = &mut conn => return,
-            _ = closed.wait_for(|stop| *stop) => (),
+        loop {
+            let deadline = *idle.borrow_and_update();
+            tokio::select! {
+                biased;
+                _ = closed.wait_for(|stop| *stop) => break,
+                result = idle.changed() => if result.is_err() { return; },
+                _ = sleep_until(deadline) => return,
+                _ = &mut conn => return,
+            }
         }
         conn.as_mut().graceful_shutdown();
         let _ = conn.await;

@@ -1,4 +1,5 @@
 use std::{
+    io,
     net::Ipv4Addr,
     sync::{
         Arc,
@@ -25,6 +26,26 @@ use super::{Contact, LaunchKey, PROTOCOL, RPC_TIMEOUT, encode, valid_lease};
 
 const MAX_CONNECTIONS: usize = 16;
 const CLOSE_TIMEOUT: Duration = Duration::from_millis(300);
+
+// A reset in the listener backlog is independent of an established
+// session. Back off even on resource exhaustion, while the outer select
+// continues to service the pipe, commands and both watchdogs.
+async fn accept_next<T, F: Future<Output = io::Result<T>>>(mut accept: impl FnMut() -> F) -> T {
+    loop {
+        match accept().await {
+            Ok(connection) => return connection,
+            Err(error) => {
+                let delay = match error.kind() {
+                    io::ErrorKind::ConnectionAborted
+                    | io::ErrorKind::ConnectionReset
+                    | io::ErrorKind::Interrupted => 1,
+                    _ => 100,
+                };
+                tokio::time::sleep(Duration::from_millis(delay)).await;
+            }
+        }
+    }
+}
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Stop {
@@ -149,7 +170,13 @@ impl<P: AsyncRead + Unpin> Worker<P> {
             tokio::select! {
                 biased;
                 _ = sleep_until(deadline) => break Ok(expired),
-                _ = self.pipe.read(&mut byte) => break Ok(Stop::PipeClosed),
+                read = self.pipe.read(&mut byte) => {
+                    if read.is_err_and(|error| error.kind() == io::ErrorKind::Interrupted) {
+                        tokio::task::yield_now().await;
+                        continue;
+                    }
+                    break Ok(Stop::PipeClosed);
+                }
                 Some(_) = runner.join_next() => break Err("worker callback exited before cancellation"),
                 Some((action, reply)) = rx.recv() => {
                     let now = Instant::now();
@@ -183,8 +210,7 @@ impl<P: AsyncRead + Unpin> Worker<P> {
                     let _ = reply.send(Ok(()));
                 }
                 Some(_) = connections.join_next() => (),
-                incoming = self.listener.accept(), if connections.len() < MAX_CONNECTIONS => {
-                    let Ok((socket, _)) = incoming else { break Err("worker accept failed") };
+                (socket, _) = accept_next(|| self.listener.accept()), if connections.len() < MAX_CONNECTIONS => {
                     connections.spawn(service.clone().serve(socket, self.tls.clone(), closed.clone()));
                 }
             }
@@ -217,4 +243,19 @@ impl<P: AsyncRead + Unpin> Worker<P> {
             _ => result,
         }
     }
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn accepting_a_new_peer_recovers_from_transient_errors() {
+    use io::ErrorKind::{ConnectionAborted, ConnectionReset, Interrupted, Other};
+    let mut attempts = [ConnectionAborted, ConnectionReset, Interrupted, Other].into_iter();
+    let socket = accept_next(|| {
+        std::future::ready(match attempts.next() {
+            Some(kind) => Err(kind.into()),
+            None => Ok(42),
+        })
+    })
+    .await;
+    assert_eq!(socket, 42);
 }

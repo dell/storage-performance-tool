@@ -65,14 +65,16 @@ worker lifetime. It has no method to submit work. Run it on the control
 runtime, separate from the I/O shards.
 
 1. The launcher calls `LaunchKey::send` on a private pipe to the worker.
-   Keep the writer open for the entire session. Any further data, read
-   error or EOF stops the worker. Never put the key in arguments or logs.
+   Keep the writer open for the entire session. The worker retries
+   interrupted reads. Any further data, other read error or EOF stops
+   the worker. Never put the key in arguments or logs.
 2. `Worker::bind` reads 32 bytes and listens on an ephemeral IPv4 loopback
    port. Return its `Contact` over the trusted launch channel. The
    controller trusts the launch certificate alone. With a secure tunnel,
    substitute its local port and retain the original certificate.
-3. Start `Worker::serve` and call `Controller::open`. The service requires
+3. Start `Worker::serve` and call `Controller::open`. The worker enforces
    TLS 1.3 with HTTP/2 and a per-launch bearer credential on every RPC.
+   The client uses rustls defaults with the pinned launch certificate.
    Both ends check protocol version 1 and complete, consistent native
    schema 2 build records. The launcher must check binary SHA-256
    separately. A matching build record alone cannot establish file identity.
@@ -90,7 +92,13 @@ Key exchange and session opening each have a five-second timeout. The
 worker accepts whole-millisecond leases from 100 ms to five minutes and
 a drain limit of up to one day. It admits at most 16 connections including
 TLS handshakes, eight concurrent HTTP/2 streams per connection, 16 queued
-commands and 16 KiB per message. Connection shutdown runs alongside drain
+commands and 16 KiB per message. A new connection has one second or half
+the lease, whichever is shorter, to finish TLS and present an authenticated
+RPC. An idle connection closes after one lease. Only a valid handshake or
+a fresh heartbeat extends the session. The listener retries transient
+errors while established sessions remain active.
+
+Connection shutdown runs alongside drain
 and allows up to 300 ms for pending replies.
 
 Normal builds consume [checked-in Rust bindings](src/session/wire.rs)
