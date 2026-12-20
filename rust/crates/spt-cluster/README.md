@@ -96,7 +96,11 @@ commands and 16 KiB per message. A new connection has one second or half
 the lease, whichever is shorter, to finish TLS and present an authenticated
 RPC. An idle connection closes after one lease. Only a valid handshake or
 a fresh heartbeat extends the session. The listener retries transient
-errors while established sessions remain active.
+errors while established sessions remain active. A persistent listener
+failure can appear as an opening timeout. Idle timeouts recover slots
+from stalled connections, but a local process continually opening new
+connections can still prevent admission. The worker exits without
+starting work if the controller cannot open the session in time.
 
 Connection shutdown runs alongside drain
 and allows up to 300 ms for pending replies.
