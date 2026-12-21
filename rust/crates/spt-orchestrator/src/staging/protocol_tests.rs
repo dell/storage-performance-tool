@@ -200,12 +200,23 @@ async fn local_channel_uses_verified_descriptor_for_release_and_launch() {
             "launch bench-io.slice",
             &["node", "--worker-session", "--cgroup-slice=bench-io.slice"],
         ),
+        // Even a malformed name must reach the worker as one literal argument.
+        (
+            "launch $HOME *.slice",
+            &["node", "--worker-session", "--cgroup-slice=$HOME *.slice"],
+        ),
     ] {
-        local_channel(action, expected).await;
+        local_channel(action, expected).await.unwrap();
+    }
+    for action in ["launchx", "launch\tbench.slice", "release extra"] {
+        assert_eq!(
+            local_channel(action, &[]).await,
+            Err("worker SSH command failed")
+        );
     }
 }
 
-async fn local_channel(action: &str, expected: &[&str]) {
+async fn local_channel(action: &str, expected: &[&str]) -> Result<()> {
     use aws_lc_rs::digest::{SHA256, digest};
     let fixture = Fixture::new();
     let source = br#"#!/bin/sh
@@ -242,10 +253,56 @@ if [ "$*" = 'version --json' ]; then echo verified; else printf '%s\n' "$@"; fi
         for arg in expected {
             assert_eq!(channel.line(256).await.unwrap(), *arg);
         }
-        channel.finish().await.unwrap();
+        channel.finish().await
     })
     .await
-    .unwrap();
+    .unwrap()
+}
+
+#[tokio::test]
+async fn failed_placement_or_wrong_digest_receives_no_launch_key() {
+    use tokio::process::Command;
+
+    for (reply, expected) in [
+        ("exit 1", "worker SSH command failed"),
+        ("echo mismatch", "running worker executable digest mismatch"),
+    ] {
+        let mut channel = Channel::spawn(
+            Command::new("/bin/sh")
+                .env_clear()
+                .args(["-c", reply])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped()),
+        )
+        .unwrap();
+        // Keep a separate reader alive through EOF. A failed worker closing
+        // its own stdin could otherwise hide an early key write behind EPIPE.
+        let mut capture = Command::new("/bin/cat")
+            .env_clear()
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        channel.input = capture.stdin.take().unwrap();
+        let build = crate::tests::build();
+        let worker = StagedWorker {
+            host: SshHost::new("fixture", None).unwrap(),
+            digest: "0".repeat(64),
+            channel,
+            build: build.clone(),
+            installed: false,
+        };
+        let result = worker.launch_with_slice(&build, Some("bench.slice")).await;
+        assert_eq!(result.err(), Some(expected));
+        let input = timeout(Duration::from_secs(5), capture.wait_with_output())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(input.status.success());
+        // Never include unexpected credential bytes in assertion output.
+        assert!(input.stdout == b"launch bench.slice\n");
+    }
 }
 
 #[tokio::test]

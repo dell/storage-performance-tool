@@ -178,6 +178,26 @@ mod tests {
     use std::time::Duration;
 
     #[test]
+    fn system_slice_names_enforce_length_and_component_syntax() {
+        assert!(validate_system_slice(&format!("{}.slice", "a".repeat(249))).is_ok());
+        assert!(validate_system_slice("bench_1-io.v2.slice").is_ok());
+        for invalid in [
+            &format!("{}.slice", "a".repeat(250)),
+            "-.slice",
+            ".slice",
+            "_a.slice",
+            "a-.slice",
+            "a--b.slice",
+            "a-.b.slice",
+            "a\nb.slice",
+            "a b.slice",
+            "a/b.slice",
+        ] {
+            assert!(validate_system_slice(invalid).is_err());
+        }
+    }
+
+    #[test]
     fn formats_iso8601_with_comma_millis() {
         let ts = UNIX_EPOCH + Duration::from_millis(1_700_000_000_123);
         let s = format_spt_iso8601_utc(ts);

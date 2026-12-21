@@ -28,7 +28,7 @@ pub(super) fn elf(machine: u8) -> Vec<u8> {
     bytes
 }
 
-fn build() -> EngineBuildInfo {
+pub(super) fn build() -> EngineBuildInfo {
     EngineBuildInfo {
         schema_version: 2,
         product: "spt-engine".into(),
