@@ -6,6 +6,8 @@ import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 import com.dell.spt.base.data.DataInput;
@@ -287,6 +289,48 @@ final class SplitReadWindowTest {
 
 		assertEquals(0, heldSlots());
 		assertEquals(8, driver.childOpQueue.size(), "every range is queued at once, as before the window");
+	}
+
+	/** Split-read-window re-review, Finding 1: a read left waiting held all its ranges in the deferred queue. */
+	@Test
+	void aReadLeftWaitingBuildsNoRanges() throws Exception {
+		useDriver();
+		assertTrue(admit(composite(OpType.READ, "holder", 8)));
+		final CompositeOperation<Item> waiting = mock(CompositeOperation.class);
+		when(waiting.type()).thenReturn(OpType.READ);
+
+		assertFalse(base().tryAcquireMpuObjectPermit(op(waiting)));
+
+		verify(waiting, never()).subOperations();
+	}
+
+	@Test
+	void aReadLeftWaitingForAnObjectPermitBuildsNoRanges() throws Exception {
+		final var cfg = config(64);
+		when(cfg.intVal("driver-limit-multipart-objects")).thenReturn(1);
+		use(new CoopStorageDriverMock<>("split-read-window", dataInput, cfg, false, 1));
+		assertTrue(admit(composite(OpType.READ, "holder", 8)));
+		final CompositeOperation<Item> waiting = mock(CompositeOperation.class);
+		when(waiting.type()).thenReturn(OpType.READ);
+
+		assertFalse(base().tryAcquireMpuObjectPermit(op(waiting)));
+
+		verify(waiting, never()).subOperations();
+	}
+
+	/** Split-read-window re-review, Finding 2: a read with no window took the window an upload derived. */
+	@Test
+	void aReadWithNoWindowIgnoresTheUploadWindow() throws Exception {
+		final var cfg = config(64);
+		when(cfg.configVal("driver").configVal("limit").intVal("concurrency")).thenReturn(0);
+		use(new CoopStorageDriverMock<>("split-read-window", dataInput, cfg, false, 1));
+		assertTrue(admit(composite(OpType.CREATE, "upload", 2)));
+		final var read = composite(OpType.READ, "unbounded", 8);
+		assertTrue(admit(read));
+
+		initialPass(read, Operation.Status.SUCC);
+
+		assertEquals(8, driver.childOpQueue.size(), "not the upload's 2-part window");
 	}
 
 	@Test

@@ -448,16 +448,19 @@ final class ChildEnqueueFailureTest {
 	}
 
 	/**
-	 * A read windowed by {@code mpuMaxParts} to 2 ranges, with a 1-slot queue: range 1 is queued and
-	 * range 2 times out, so range 4, not started yet, is settled with it and range 3 is never sent.
+	 * A read windowed by the configured part limit to 2 ranges, with a 1-slot queue: range 1 is queued
+	 * and range 2 times out, so range 4, not started yet, is settled with it and range 3 is never sent.
 	 * Range 1's success then finalizes the read, counted once with {@code FAIL_TIMEOUT}.
 	 */
 	@Test
 	void aWindowedRangeReadWhoseRangeTimesOutSettlesTheRangesNotStarted() throws Exception {
-		driver(1);
-		final var maxParts = CoopStorageDriverBase.class.getDeclaredField("mpuMaxParts");
-		maxParts.setAccessible(true);
-		maxParts.setInt(driver, 2);
+		final Config cfg = CompositeReadFailureDriverTest.cfg();
+		when(cfg.intVal("driver-limit-queue-input")).thenReturn(1);
+		when(cfg.intVal("driver-limit-multipart-parts")).thenReturn(2);
+		driver = new Driver(dataInput, cfg);
+		final Output<Operation<Item>> out = mock(Output.class);
+		when(out.put(any(Operation.class))).thenAnswer(invocation -> results.add(invocation.getArgument(0)));
+		driver.operationResultOutput(out);
 		final var read = composite(OpType.READ, 4);
 		final var ranges = (List<PartialDataOperationImpl<DataItem>>) (List<?>) read.subOperations();
 		initiate(read);

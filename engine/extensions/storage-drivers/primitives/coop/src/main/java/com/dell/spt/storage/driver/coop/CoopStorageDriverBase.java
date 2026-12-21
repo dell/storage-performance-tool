@@ -732,12 +732,18 @@ public abstract class CoopStorageDriverBase<I extends Item, O extends Operation<
 		} else {
 			partLimit = concurrency;
 		}
-		final int window = Math.max(1, Math.min(read.subOperations().size(), partLimit));
+		// The read's ranges are built only once it has a place: a read left waiting holds none of them.
+		final int window;
 		if (configuredMpuObjectLimit > 0) {
 			if (!mpuObjectThrottle.tryAcquire()) {
 				return false;
 			}
+			window = readWindowParts(read, partLimit);
 		} else {
+			if (readRangeSlots.get() >= concurrency) {
+				return false;
+			}
+			window = readWindowParts(read, partLimit);
 			int held;
 			do {
 				held = readRangeSlots.get();
@@ -752,13 +758,21 @@ public abstract class CoopStorageDriverBase<I extends Item, O extends Operation<
 		return true;
 	}
 
-	/** The ranges or parts a composite's initial pass queues: an admitted read's own window. */
+	private static int readWindowParts(final CompositeOperation<?> read, final int partLimit) {
+		return Math.max(1, Math.min(read.subOperations().size(), partLimit));
+	}
+
+	/**
+	 * The ranges or parts a composite's initial pass queues: an admitted read's own window. A read
+	 * with no window never takes the window an upload derived.
+	 */
 	private int initialPassParts(final CompositeOperation<?> parentOp) {
 		if (OpType.READ.equals(parentOp.type())) {
 			final String window = parentOp.get(KEY_READ_WINDOW_PARTS);
 			if (window != null) {
 				return Integer.parseInt(window);
 			}
+			return configuredMpuPartLimit > 0 ? configuredMpuPartLimit : Integer.MAX_VALUE;
 		}
 		return mpuMaxParts > 0 ? mpuMaxParts : Integer.MAX_VALUE;
 	}
@@ -799,16 +813,18 @@ public abstract class CoopStorageDriverBase<I extends Item, O extends Operation<
 			if (!Boolean.parseBoolean(parentOp.get(KEY_READ_WINDOW_PERMIT))) {
 				return;
 			}
+			final String window;
 			synchronized (parentOp) {
 				if (!Boolean.parseBoolean(parentOp.get(KEY_READ_WINDOW_PERMIT))) {
 					return;
 				}
 				parentOp.put(KEY_READ_WINDOW_PERMIT, Boolean.FALSE.toString());
+				window = parentOp.get(KEY_READ_WINDOW_PARTS);
 			}
 			if (configuredMpuObjectLimit > 0) {
 				mpuObjectThrottle.release();
 			} else {
-				readRangeSlots.addAndGet(-Integer.parseInt(parentOp.get(KEY_READ_WINDOW_PARTS)));
+				readRangeSlots.addAndGet(-Integer.parseInt(window));
 			}
 			signalDispatch();
 			return;
