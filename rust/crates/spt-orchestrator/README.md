@@ -3,6 +3,14 @@
 This internal library checks a Linux worker executable before staging or
 reuse. The CLI does not yet launch remote workers.
 
+The Linux worker uses the default library build. The `ssh` feature
+enables the controller and its OpenSSH subprocesses for standalone
+testing. Keep it out of the shipping binary. Tokio's `process` feature
+adds a shared orphan queue check to every I/O runtime park, including
+the engine shards. Tests also enable this feature for their child
+processes. Build the executable separately with
+`cargo build --locked -p spt-bin` for engine measurements.
+
 1. Use `SshHost::platform` to authenticate the host and parse `uname -sm`.
    The supported machines are x86-64 and Arm64.
 2. For a matching Linux build, call `Payload::current` with the running
@@ -166,5 +174,5 @@ sessions, controller loss, heartbeat expiry and clean and failed worker
 exits.
 
 ```sh
-cargo run --locked -p spt-orchestrator --example ssh_launch
+cargo run --locked -p spt-orchestrator --features ssh --example ssh_launch
 ```

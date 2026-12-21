@@ -32,7 +32,10 @@ rustix = "1"
 
 [target.'cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))'.dependencies]
 spt-cluster = { path = "../spt-cluster" }
-spt-orchestrator = { path = "../spt-orchestrator" }
+spt-orchestrator = { path = "../spt-orchestrator", default-features = false }
+
+[target.'cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))'.dev-dependencies]
+tokio = { workspace = true, features = ["process"] }
 
 [dev-dependencies]
 tempfile = "3"

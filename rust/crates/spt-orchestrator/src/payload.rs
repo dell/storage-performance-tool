@@ -64,6 +64,7 @@ impl Payload {
         Ok(&self.file)
     }
 
+    #[cfg(any(test, feature = "ssh"))]
     pub(super) fn platform(&self) -> Platform {
         self.platform
     }

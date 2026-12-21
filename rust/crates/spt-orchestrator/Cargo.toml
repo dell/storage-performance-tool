@@ -5,6 +5,15 @@ edition.workspace = true
 license.workspace = true
 publish = false
 
+[features]
+# Tokio's process driver checks a global orphan queue on every I/O park.
+# Only the SSH controller needs child processes.
+ssh = ["tokio/process"]
+
+[[example]]
+name = "ssh_launch"
+required-features = ["ssh"]
+
 [dependencies]
 aws-lc-rs.workspace = true
 flate2 = "1"
@@ -14,6 +23,9 @@ spt-core = { path = "../spt-core" }
 spt-cluster = { path = "../spt-cluster" }
 spt-build-info = { path = "../spt-build-info" }
 tempfile = "3"
+tokio.workspace = true
+
+[dev-dependencies]
 tokio = { workspace = true, features = ["process"] }
 
 [target.'cfg(unix)'.dependencies]

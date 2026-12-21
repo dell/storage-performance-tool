@@ -1,5 +1,5 @@
 //! Stage on a control runtime. Each attempt owns its own SSH child and remote directory.
-use crate::{Payload, Platform};
+use crate::{Payload, Platform, launch::Result};
 use spt_build_info::EngineBuildInfo;
 use std::{fs::File, io, path::PathBuf, process::Stdio, time::Duration};
 use tempfile::TempDir;
@@ -11,10 +11,7 @@ use tokio::{
 
 mod launch;
 pub use launch::RemoteWorker;
-#[cfg(target_os = "linux")]
-pub use launch::{check_worker_session, serve_session};
 
-type Result<T> = std::result::Result<T, &'static str>;
 const STAGE_TIMEOUT: Duration = Duration::from_secs(300);
 const PROBE_TIMEOUT: Duration = Duration::from_secs(15);
 const SCRIPT: &str = include_str!("stage.sh");

@@ -2,10 +2,21 @@
 //! The caller authenticates the release source and the remote host.
 mod payload;
 mod release;
+#[cfg(any(test, feature = "ssh"))]
 mod staging;
+#[cfg(any(test, feature = "ssh"))]
 pub use staging::{RemoteWorker, SshHost, StagedWorker, WorkerImage};
 #[cfg(target_os = "linux")]
-pub use staging::{check_worker_session, serve_session};
+mod worker;
+#[cfg(target_os = "linux")]
+pub use worker::{check_worker_session, serve_session};
+
+#[cfg(any(test, feature = "ssh", target_os = "linux"))]
+mod launch {
+    pub(super) type Result<T> = std::result::Result<T, &'static str>;
+    pub(super) const STARTUP: std::time::Duration = std::time::Duration::from_secs(30);
+    pub(super) const CONTACT_LIMIT: usize = 8192;
+}
 
 pub use payload::{MatchedPayload, Payload};
 use spt_build_info::is_valid_semver;
