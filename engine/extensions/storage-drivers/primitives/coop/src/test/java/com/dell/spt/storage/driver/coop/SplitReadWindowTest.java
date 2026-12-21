@@ -33,12 +33,14 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 
 /**
- * A split read is admitted by the multipart window, as an upload is: it takes an object permit
- * before its initial pass, queues one part window of ranges, and queues its next range as each one
- * ends. It gives its permit back once it has queued its last range and one more of its ranges has
- * ended, not when its last range ends, so the next read's ranges are queued while its own last
- * ranges are in flight. Unless the test says otherwise, the driver is not started: the test crosses
- * dispatch and completes requests itself, in a set order.
+ * A split read is admitted by a window before its initial pass. Each read's part window is its
+ * range count, at most {@code --threads}; it queues that many ranges at once and its next range as
+ * each one ends. With no multipart object limit, a read holds as many range slots as its window, and
+ * reads are admitted while fewer than {@code --threads} slots are held. A read gives its place back
+ * once it has queued its last range and one more of its ranges has ended, not when its last range
+ * ends, so the next read's ranges are queued while its own last ranges are in flight. Unless the test
+ * says otherwise, the driver is not started: the test crosses dispatch and completes requests itself,
+ * in a set order.
  */
 @SuppressWarnings("unchecked")
 @Timeout(60)
@@ -102,8 +104,9 @@ final class SplitReadWindowTest {
 		return driver;
 	}
 
-	private int freePermits() {
-		return driver.mpuObjectThrottle.availablePermits();
+	/** The range slots admitted split reads hold. */
+	private int heldSlots() {
+		return base().readRangeSlots.get();
 	}
 
 	/** The composite's initial pass, which sends no request for a read, ends with {@code status}. */
@@ -143,15 +146,22 @@ final class SplitReadWindowTest {
 		assertTrue(driver.handleCompleted(op(range)));
 	}
 
+	/** A read no larger than its window, admitted and passed: its first ended range frees its place. */
+	private void runUntilPlaceFreed(final CompositeDataOperationImpl<DataItem> read) throws InterruptedException {
+		final var ranges = initialPass(read, Operation.Status.SUCC);
+		dispatchQueued(ranges, 0, ranges.size());
+		complete(read, ranges.get(0), Operation.Status.SUCC);
+	}
+
 	@Test
-	void aSplitReadTakesAnObjectPermitAndQueuesOnePartWindow() throws Exception {
+	void aSplitReadHoldsOneSlotPerRangeOfItsWindowAndQueuesItsWindow() throws Exception {
 		useDriver();
 		final var read = composite(OpType.READ, "first", 8);
 		final var next = composite(OpType.READ, "next", 8);
 
 		assertTrue(admit(read));
-		assertEquals(0, freePermits(), "8-range reads at 4 threads: one read in progress");
-		assertFalse(admit(next), "the next read waits for the window");
+		assertEquals(CONCURRENCY, heldSlots(), "an 8-range read at 4 threads has a window of 4");
+		assertFalse(admit(next), "the next read waits for a free slot");
 
 		initialPass(read, Operation.Status.SUCC);
 
@@ -159,7 +169,7 @@ final class SplitReadWindowTest {
 	}
 
 	@Test
-	void theReadGivesItsPermitBackAtTheFirstEndedRangeAfterItsLastRangeIsQueued() throws Exception {
+	void theReadGivesItsPlaceBackAtTheFirstEndedRangeAfterItsLastRangeIsQueued() throws Exception {
 		useDriver();
 		final var read = composite(OpType.READ, "early", 8);
 		assertTrue(admit(read));
@@ -171,11 +181,11 @@ final class SplitReadWindowTest {
 			assertEquals(1, driver.childOpQueue.size(), "each ended range queues the next");
 			dispatch(ranges.get(4 + i));
 		}
-		assertEquals(0, freePermits(), "every range is queued, and none has ended since");
+		assertEquals(CONCURRENCY, heldSlots(), "every range is queued, and none has ended since");
 
 		complete(read, ranges.get(4), Operation.Status.SUCC);
 
-		assertEquals(1, freePermits(), "the read's last ranges are in flight; the next read may start");
+		assertEquals(0, heldSlots(), "the read's last ranges are in flight; the next read may start");
 		final var next = composite(OpType.READ, "next", 8);
 		assertTrue(admit(next));
 
@@ -187,26 +197,83 @@ final class SplitReadWindowTest {
 		assertTrue(driver.handleCompleted(op(read)));
 
 		assertEquals(OperationLifecycleState.TERMINAL, driver.operationLifecycle().stateOf(op(read)));
-		assertEquals(0, freePermits(), "the read gave its permit back once; the next read holds it");
+		assertEquals(CONCURRENCY, heldSlots(), "the read gave its place back once; the next read holds its slots");
 	}
 
 	@Test
-	void aReadNoLargerThanItsWindowGivesItsPermitBackAtItsFirstEndedRange() throws Exception {
+	void aReadNoLargerThanItsWindowGivesItsPlaceBackAtItsFirstEndedRange() throws Exception {
 		useDriver();
 		final var read = composite(OpType.READ, "small", 3);
 		assertTrue(admit(read));
-		assertEquals(1, freePermits(), "3-range reads at 4 threads: two reads in progress");
+		assertEquals(3, heldSlots());
 		final var ranges = initialPass(read, Operation.Status.SUCC);
 		assertEquals(3, driver.childOpQueue.size());
 		dispatchQueued(ranges, 0, 3);
 
 		complete(read, ranges.get(0), Operation.Status.SUCC);
 
-		assertEquals(2, freePermits());
+		assertEquals(0, heldSlots());
 	}
 
 	@Test
-	void aRangeOutOfRetriesAlsoGivesThePermitBack() throws Exception {
+	void readsAreAdmittedWhileFewerSlotsThanThreadsAreHeld() throws Exception {
+		useDriver();
+		final var first = composite(OpType.READ, "first", 3);
+		final var second = composite(OpType.READ, "second", 3);
+
+		assertTrue(admit(first));
+		assertTrue(admit(second), "3 of 4 slots held: the next read is admitted, with its whole window");
+		assertEquals(6, heldSlots());
+		assertFalse(admit(composite(OpType.READ, "third", 3)));
+	}
+
+	/** Split-read-window review, Finding 2: the first read sized the window of every read after it. */
+	@Test
+	void aLargeReadDoesNotSizeTheWindowOfTheSmallReadsAfterIt() throws Exception {
+		useDriver();
+		final var large = composite(OpType.READ, "large", 4);
+		assertTrue(admit(large));
+		runUntilPlaceFreed(large);
+
+		final var small1 = composite(OpType.READ, "small-1", 2);
+		final var small2 = composite(OpType.READ, "small-2", 2);
+		assertTrue(admit(small1));
+		assertTrue(admit(small2), "two 2-range reads fill the 4 threads");
+		assertFalse(admit(composite(OpType.READ, "small-3", 2)));
+		initialPass(small1, Operation.Status.SUCC);
+		initialPass(small2, Operation.Status.SUCC);
+		assertEquals(4, driver.childOpQueue.size(), () -> "both small reads' ranges are queued: " + driver.childOpQueue);
+	}
+
+	@Test
+	void aSmallReadDoesNotShrinkTheWindowOfALargeReadAfterIt() throws Exception {
+		useDriver();
+		assertTrue(admit(composite(OpType.READ, "small", 1)));
+		final var large = composite(OpType.READ, "large", 8);
+		assertTrue(admit(large));
+
+		initialPass(large, Operation.Status.SUCC);
+
+		assertEquals(CONCURRENCY, driver.childOpQueue.size(), "the large read queues its own window of 4");
+	}
+
+	@Test
+	void aConfiguredObjectLimitAdmitsReadsByObject() throws Exception {
+		final var cfg = config(64);
+		when(cfg.intVal("driver-limit-multipart-objects")).thenReturn(2);
+		use(new CoopStorageDriverMock<>("split-read-window", dataInput, cfg, false, 1));
+		final var read = composite(OpType.READ, "first", 8);
+
+		assertTrue(admit(read));
+		assertTrue(admit(composite(OpType.READ, "second", 8)));
+		assertFalse(admit(composite(OpType.READ, "third", 8)), "two objects at a time");
+		assertEquals(0, heldSlots(), "no range slots with an object limit");
+		initialPass(read, Operation.Status.SUCC);
+		assertEquals(2, driver.childOpQueue.size(), "4 threads over 2 objects: a window of 2");
+	}
+
+	@Test
+	void aRangeOutOfRetriesAlsoGivesThePlaceBack() throws Exception {
 		useDriver();
 		final var read = composite(OpType.READ, "failing", 3);
 		assertTrue(admit(read));
@@ -214,48 +281,44 @@ final class SplitReadWindowTest {
 		dispatchQueued(ranges, 0, 3);
 		for (var retry = 0; retry < CoopStorageDriverBase.MAX_PART_RETRIES; retry++) {
 			complete(read, ranges.get(0), Operation.Status.FAIL_IO);
-			assertEquals(1, freePermits(), "a range that is retried is queued again and keeps the permit");
+			assertEquals(3, heldSlots(), "a range that is retried is queued again and keeps the place");
 			dispatch(ranges.get(0));
 		}
 
 		complete(read, ranges.get(0), Operation.Status.FAIL_IO);
 
-		assertEquals(2, freePermits());
+		assertEquals(0, heldSlots());
 	}
 
 	@Test
-	void aFailedInitialPassGivesThePermitBack() throws Exception {
+	void aFailedInitialPassGivesThePlaceBack() throws Exception {
 		useDriver();
 		final var read = composite(OpType.READ, "refused", 8);
 		assertTrue(admit(read));
 
 		initialPass(read, Operation.Status.FAIL_IO);
 
-		assertEquals(1, freePermits());
+		assertEquals(0, heldSlots());
 		assertTrue(driver.childOpQueue.isEmpty(), () -> "queued: " + driver.childOpQueue);
 	}
 
 	@Test
-	void aReadThatTookNoPermitGivesNoneBack() throws Exception {
+	void aReadThatTookNoPlaceGivesNoneBack() throws Exception {
 		useDriver();
-		final var holder = composite(OpType.READ, "holder", 8);
-		assertTrue(admit(holder));
+		assertTrue(admit(composite(OpType.READ, "holder", 8)));
 		final var read = composite(OpType.READ, "unadmitted", 8);
 		final var ranges = initialPass(read, Operation.Status.SUCC);
-		dispatchQueued(ranges, 0, 4);
+		dispatchQueued(ranges, 0, 8);
 
 		for (var i = 0; i < 8; i++) {
 			complete(read, ranges.get(i), Operation.Status.SUCC);
-			if (i < 4) {
-				dispatch(ranges.get(4 + i));
-			}
 		}
 
-		assertEquals(0, freePermits(), "only the holder's permit is taken, and it is not given back");
+		assertEquals(CONCURRENCY, heldSlots(), "only the holder's slots are taken, and they are not given back");
 	}
 
 	@Test
-	void theStopGivesBackThePermitOfAReadItLeavesUnresolvedOnce() throws Exception {
+	void theStopGivesBackThePlaceOfAReadItLeavesUnresolvedOnce() throws Exception {
 		useDriver();
 		final var read = composite(OpType.READ, "stopped", 8);
 		assertTrue(admit(read));
@@ -266,10 +329,54 @@ final class SplitReadWindowTest {
 		assertEquals(List.of(ranges.get(2), ranges.get(3)), driver.recoverQueuedOperations());
 
 		assertEquals(OperationLifecycleState.UNRESOLVED, driver.operationLifecycle().stateOf(op(read)));
-		assertEquals(1, freePermits());
+		assertEquals(0, heldSlots());
 		complete(read, ranges.get(0), Operation.Status.SUCC);
 		complete(read, ranges.get(1), Operation.Status.SUCC);
-		assertEquals(1, freePermits(), "the permit came back once");
+		assertEquals(0, heldSlots(), "the place came back once");
+	}
+
+	/** Split-read-window review, Finding 1: the stop takes back every queued range before any is sent. */
+	@Test
+	void theStopGivesBackThePlaceOfAReadWithNoRangeSent() throws Exception {
+		useDriver();
+		final var read = composite(OpType.READ, "unsent", 8);
+		assertTrue(admit(read));
+		final var ranges = initialPass(read, Operation.Status.SUCC);
+		driver.closeAdmission();
+
+		assertEquals(ranges.subList(0, 4), driver.recoverQueuedOperations());
+
+		assertEquals(OperationLifecycleState.UNATTEMPTED, driver.operationLifecycle().stateOf(op(read)));
+		assertEquals(0, heldSlots());
+	}
+
+	/** Split-read-window review, Finding 1: an admitted read the stop takes back before its initial pass. */
+	@Test
+	void theStopGivesBackThePlaceOfAReadBeforeItsInitialPass() throws Exception {
+		useDriver();
+		final var read = composite(OpType.READ, "admitted", 8);
+		assertTrue(admit(read));
+		assertTrue(driver.operationLifecycle().driverQueued(op(read)));
+		driver.closeAdmission();
+
+		assertEquals(List.of(op(read)), driver.recoverQueuedOperations());
+
+		assertEquals(0, heldSlots());
+	}
+
+	/** Split-read-window review, Finding 1: a worker refuses a read's initial pass after the stop. */
+	@Test
+	void aRefusedInitialPassGivesThePlaceBack() throws Exception {
+		useDriver();
+		final var read = composite(OpType.READ, "refused", 8);
+		assertTrue(admit(read));
+		assertTrue(driver.operationLifecycle().driverQueued(op(read)));
+		driver.closeAdmission();
+
+		driver.settleRefusedDispatch(op(read));
+		driver.settleRefusedDispatch(op(read));
+
+		assertEquals(0, heldSlots(), "given back once");
 	}
 
 	@Test
@@ -287,13 +394,14 @@ final class SplitReadWindowTest {
 		for (var i = 4; i < 8; i++) {
 			complete(upload, parts.get(i), Operation.Status.SUCC);
 		}
-		assertEquals(0, freePermits(), "every part has ended, and the completion is still to be sent");
+		assertEquals(0, driver.mpuObjectThrottle.availablePermits(), "every part has ended, and the completion is still to be sent");
 
 		dispatch(upload);
 		upload.status(Operation.Status.SUCC);
 		assertTrue(driver.handleCompleted(op(upload)));
 
-		assertEquals(1, freePermits());
+		assertEquals(1, driver.mpuObjectThrottle.availablePermits());
+		assertEquals(0, heldSlots(), "an upload takes no range slots");
 	}
 
 	@Test
@@ -380,9 +488,9 @@ final class SplitReadWindowTest {
 		assertEquals(0, deferredEnqueues.get(), "no range waited for room in the child queue");
 		assertTrue(maxQueued.get() <= 2 * CONCURRENCY, () -> "child queue reached " + maxQueued.get());
 		final long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
-		while (freePermits() != 1 && System.nanoTime() < deadline) {
+		while (heldSlots() != 0 && System.nanoTime() < deadline) {
 			TimeUnit.MILLISECONDS.sleep(10);
 		}
-		assertEquals(1, freePermits(), "every permit came back");
+		assertEquals(0, heldSlots(), "every slot came back");
 	}
 }

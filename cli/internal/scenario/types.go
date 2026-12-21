@@ -26,8 +26,8 @@ type Params struct {
 	Threads           int
 	ObjectSize        string
 	PartSize          string // Multipart upload part size (e.g. "64MB"); empty = single PUT
-	MpuObjects        int    // Max concurrent multipart objects in flight (0 = unlimited)
-	MpuParts          int    // Max concurrent parts in flight per multipart object (0 = unlimited)
+	MpuObjects        int    // Max concurrent multipart uploads or split reads in flight (0 = derived from --threads)
+	MpuParts          int    // Max concurrent parts or ranges in flight per multipart upload or split read (0 = derived from --threads)
 	ObjectCount       int
 	Duration          string
 	AuthVersion       int

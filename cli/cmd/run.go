@@ -3061,8 +3061,8 @@ func init() {
 
 	// Multipart Upload Options
 	runCmd.Flags().String("part-size", "", "Enable multipart upload with the given part size (e.g., 5MiB, 64MiB, 256MiB; legacy MB also accepted)")
-	runCmd.Flags().Int("mpu-concurrent-objects", 0, "Max concurrent multipart objects in flight (0 = unlimited)")
-	runCmd.Flags().Int("mpu-concurrent-parts", 0, "Max concurrent parts in flight per multipart object (0 = unlimited)")
+	runCmd.Flags().Int("mpu-concurrent-objects", 0, "Max concurrent multipart uploads or split reads in flight (0 = derived from --threads)")
+	runCmd.Flags().Int("mpu-concurrent-parts", 0, "Max concurrent parts or ranges in flight per multipart upload or split read (0 = derived from --threads)")
 
 	// Test Behavior Options
 	runCmd.Flags().Int("seed-objects", constants.DefaultSeedObjectCount, "Number of objects to pre-create for read benchmarks and duration-based standalone DELETE")

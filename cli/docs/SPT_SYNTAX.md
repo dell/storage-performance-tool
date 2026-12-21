@@ -936,11 +936,11 @@ When `--part-size` is set, each object goes through a four-phase lifecycle:
 
 **Concurrency Controls:**
 
-- By default, the engine derives a window from `--threads`: each object gets up to `--threads` parts in flight, and enough objects are in flight together to fill `--threads`. For example, at 64 threads, objects of 32 parts are uploaded 2 at a time, and objects of 4 parts 16 at a time.
-- Use `--mpu-concurrent-objects N` to restrict how many top-level objects can be in the "in-flight" uploading state simultaneously.
-- Use `--mpu-concurrent-parts N` to restrict how many parts of a *single* object can be uploading simultaneously (creating a sliding window of parts).
+- By default, the engine derives a window from `--threads`: each object gets up to `--threads` parts in flight, and enough objects are in flight together to fill `--threads`. For example, at 64 threads, objects of 32 parts are uploaded 2 at a time, and objects of 4 parts 16 at a time. For uploads, the first object's part count sets this window for the whole step.
+- Use `--mpu-concurrent-objects N` to restrict how many uploads or split reads are in flight at once.
+- Use `--mpu-concurrent-parts N` to restrict how many parts or ranges of a *single* object are in flight at once (creating a sliding window of parts).
 - These limits operate *within* the global `--threads` limit and are useful for preventing connection pool exhaustion or excessive memory pressure when testing with high concurrency.
-- A split read (see the notes below) uses the same window, with one difference: the next object starts once the previous one has queued its last range and one more of its ranges has ended, not when its last range ends, so threads are not left idle while an object's last ranges finish.
+- A split read (see the notes below) gets the same kind of window, with two differences. Each read's window is sized from its own range count, so in a read of mixed object sizes a large object doesn't limit the small ones after it. And the next object starts once the previous one has queued its last range and one more of its ranges has ended, not when its last range ends, so threads are not left idle while an object's last ranges finish.
 
 **Checksums:**
 
