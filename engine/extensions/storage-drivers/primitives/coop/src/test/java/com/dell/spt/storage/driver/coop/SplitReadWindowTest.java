@@ -270,8 +270,18 @@ final class SplitReadWindowTest {
 		assertTrue(admit(composite(OpType.READ, "second", 8)));
 		assertFalse(admit(composite(OpType.READ, "third", 8)), "two objects at a time");
 		assertEquals(0, heldSlots(), "no range slots with an object limit");
-		initialPass(read, Operation.Status.SUCC);
+		final var ranges = initialPass(read, Operation.Status.SUCC);
 		assertEquals(2, driver.childOpQueue.size(), "4 threads over 2 objects: a window of 2");
+		dispatchQueued(ranges, 0, 2);
+		for (var i = 0; i < 6; i++) {
+			complete(read, ranges.get(i), Operation.Status.SUCC);
+			dispatch(ranges.get(2 + i));
+		}
+		assertEquals(0, driver.mpuObjectThrottle.availablePermits());
+
+		complete(read, ranges.get(6), Operation.Status.SUCC);
+
+		assertEquals(1, driver.mpuObjectThrottle.availablePermits(), "the read gave its object permit back");
 	}
 
 	@Test
@@ -289,6 +299,24 @@ final class SplitReadWindowTest {
 
 		assertEquals(0, heldSlots());
 		assertEquals(8, driver.childOpQueue.size(), "every range is queued at once, as before the window");
+	}
+
+	/** Split-read-window re-review (Fable), Nit 5: past the dispatch deadline the read cannot go on. */
+	@Test
+	void aReadRefusedItsClaimPastTheDispatchDeadlineGivesThePlaceBack() throws Exception {
+		useDriver();
+		final var read = composite(OpType.READ, "late", 8);
+		assertTrue(admit(read));
+		assertTrue(driver.operationLifecycle().driverQueued(op(read)));
+		read.reset();
+		assertTrue(driver.claimDispatchOwnership(op(read)));
+		driver.operationLifecycle().enforceDispatchDeadline(System.nanoTime() - 1);
+
+		read.status(Operation.Status.SUCC);
+		driver.handleCompleted(op(read));
+
+		assertTrue(driver.childOpQueue.isEmpty(), () -> "queued: " + driver.childOpQueue);
+		assertEquals(0, heldSlots());
 	}
 
 	/** Split-read-window re-review, Finding 1: a read left waiting held all its ranges in the deferred queue. */
