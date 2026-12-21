@@ -273,6 +273,34 @@ final class SplitReadWindowTest {
 	}
 
 	@Test
+	void unlimitedConcurrencySetsNoReadWindow() throws Exception {
+		final var cfg = config(64);
+		when(cfg.configVal("driver").configVal("limit").intVal("concurrency")).thenReturn(0);
+		use(new CoopStorageDriverMock<>("split-read-window", dataInput, cfg, false, 1));
+		final var read = composite(OpType.READ, "unbounded", 8);
+
+		assertTrue(admit(read));
+		for (var i = 0; i < 8; i++) {
+			assertTrue(admit(composite(OpType.READ, "more-" + i, 8)));
+		}
+		initialPass(read, Operation.Status.SUCC);
+
+		assertEquals(0, heldSlots());
+		assertEquals(8, driver.childOpQueue.size(), "every range is queued at once, as before the window");
+	}
+
+	@Test
+	void readsAndUploadsKeepSeparateWindows() throws Exception {
+		useDriver();
+		assertTrue(admit(composite(OpType.READ, "read", 8)));
+
+		assertTrue(admit(composite(OpType.CREATE, "upload", 8)), "a read holds no upload permit");
+		assertFalse(admit(composite(OpType.CREATE, "upload-2", 8)), "the first upload sizes the upload window: 1 object");
+		assertEquals(CONCURRENCY, heldSlots(), "an upload takes no range slots");
+		assertFalse(admit(composite(OpType.READ, "read-2", 8)));
+	}
+
+	@Test
 	void aRangeOutOfRetriesAlsoGivesThePlaceBack() throws Exception {
 		useDriver();
 		final var read = composite(OpType.READ, "failing", 3);

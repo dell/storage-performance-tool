@@ -719,6 +719,10 @@ public abstract class CoopStorageDriverBase<I extends Item, O extends Operation<
 	 * upload window.
 	 */
 	private boolean tryAcquireReadWindow(final CompositeOperation<?> read) {
+		if (configuredMpuObjectLimit <= 0 && concurrencyLimit <= 0) {
+			// Unlimited concurrency sets no window to derive one from: reads stay unbounded, as before.
+			return true;
+		}
 		final int concurrency = effectiveMpuSchedulingConcurrency();
 		final int partLimit;
 		if (configuredMpuPartLimit > 0) {

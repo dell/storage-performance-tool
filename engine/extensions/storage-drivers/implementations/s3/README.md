@@ -652,9 +652,11 @@ Each multipart upload proceeds through four phases:
 
 #### 4.4.3. Concurrency Limits
 
-The maximum concurrency of multipart uploads can be restricted at the storage driver level via the `storage-driver-limit-multipart` configuration:
-- `storage-driver-limit-multipart-objects`: Restricts how many top-level multipart objects can be active simultaneously (0 = unlimited).
-- `storage-driver-limit-multipart-parts`: Restricts how many parts of a *single* object can be uploading simultaneously, creating a sliding window of parts (0 = unlimited).
+The maximum concurrency of multipart uploads and split reads can be restricted at the storage driver level via the `storage-driver-limit-multipart` configuration:
+- `storage-driver-limit-multipart-objects`: Restricts how many multipart uploads can be active, or split reads being started, simultaneously (0 = derived from the concurrency limit).
+- `storage-driver-limit-multipart-parts`: Restricts how many parts or ranges of a *single* object can be in flight simultaneously, creating a sliding window of parts (0 = derived from the concurrency limit).
+
+With both at 0 and a non-zero concurrency limit, the window is derived from it: for uploads, from the first object's part count; for each split read, from its own range count. With the concurrency limit at 0 (unlimited), uploads derive it from the I/O worker count, and split reads have no window.
 
 These limits operate *within* the global `storage-driver-limit-concurrency` pool and are useful for preventing connection pool exhaustion when testing with high concurrency.
 
