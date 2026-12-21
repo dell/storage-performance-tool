@@ -70,7 +70,7 @@ fn command(args: &[String]) -> Outcome {
         "help" | "--help" | "-h" => println!("{HELP}"),
         "run" if help => println!("{}", spt_cli::help()),
         "run" => return local(args),
-        "engine" | "node" if help => println!(
+        "engine" | "node" if help && !rest.iter().any(|s| s == "--worker-session") => println!(
             "Usage: spt {name} [--log-dir DIR] [--api-bind IP] [--api-port PORT] [--cgroup-slice NAME.slice] [--key=value ...]\nUse --run-scenario=FILE.js or --load-op-limit-count=N for standalone execution.\nNon-loopback listeners require SPT_API_TOKEN.\n--cgroup-slice requires Linux with unified cgroup v2 and permission to create a system scope."
         ),
         "engine" | "node" => return standalone(rest, name == "node"),

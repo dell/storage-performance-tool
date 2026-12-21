@@ -85,8 +85,10 @@ the verified descriptor in a dedicated Linux session. Both installed
 and uploaded workers start in `/` with umask `0077`. Use absolute paths
 for worker output.
 
-The worker calls `serve_session` with a read-only stdin pipe and a write-only
-stdout pipe. It checks the session and process group and takes private
+Reserve stdout for the protocol from process start. The worker requires
+a read-only stdin pipe and a separate write-only stdout pipe. Before
+requesting a system slice it checks the session, process group, pipes
+and build identity. `serve_session` checks them again and takes private
 copies of the pipes that close on exec. It redirects all three standard
 streams to `/dev/null` for the rest of that process, so a child cannot
 hold the SSH channel open or interfere with the protocol. The worker

@@ -115,8 +115,49 @@ impl RemoteWorker {
     }
 }
 
+/// Check the worker without reading the key, changing process state or
+/// requesting placement. Recheck the actual process after any re-exec.
+#[cfg(target_os = "linux")]
+pub fn check_worker_session(build: &EngineBuildInfo) -> Result<crate::Platform> {
+    use crate::Platform;
+    use rustix::fs::{FileType, OFlags, fcntl_getfl, fstat};
+    use rustix::process::{getpgrp, getpid, getsid};
+    use std::{io, os::fd::AsFd};
+
+    let platform = match std::env::consts::ARCH {
+        "x86_64" => Platform::LinuxAmd64,
+        "aarch64" => Platform::LinuxArm64,
+        _ => return Err("unsupported worker platform"),
+    };
+    if getpid() != getpgrp() || getsid(None).ok() != Some(getpid()) {
+        return Err("worker requires a dedicated session");
+    }
+    // A read-write FIFO or the same pipe on both ends masks launch EOF.
+    fn pipe(fd: impl AsFd, mode: OFlags) -> Result<rustix::fs::Stat> {
+        const INVALID: &str = "worker requires one-way launch and reply pipes";
+        let flags = fcntl_getfl(&fd).map_err(|_| INVALID)?;
+        let stat = fstat(fd).map_err(|_| INVALID)?;
+        if flags & (OFlags::RWMODE | OFlags::PATH) != mode
+            || FileType::from_raw_mode(stat.st_mode) != FileType::Fifo
+        {
+            return Err(INVALID);
+        }
+        Ok(stat)
+    }
+    let input = pipe(io::stdin(), OFlags::RDONLY)?;
+    let output = pipe(io::stdout(), OFlags::WRONLY)?;
+    if (input.st_dev, input.st_ino) == (output.st_dev, output.st_ino) {
+        return Err("worker requires separate launch and reply pipes");
+    }
+    if !crate::payload::complete(build) || !platform.accepts(&build.target) {
+        return Err("worker requires a complete native build for this platform");
+    }
+    Ok(platform)
+}
+
 /// Entry point for a dedicated Linux worker process. The launcher must
 /// establish a new session with exclusive pipes and no pseudo-terminal.
+/// Reserve stdout for the protocol from process start, including before this call.
 /// Redirects all three process-wide standard streams before admission.
 #[cfg(target_os = "linux")]
 pub async fn serve_session<F, Fut>(
@@ -129,9 +170,7 @@ where
     F: FnOnce(std::sync::Arc<std::sync::atomic::AtomicBool>) -> Fut + Send + 'static,
     Fut: Future<Output = ()> + Send + 'static,
 {
-    use crate::{Payload, Platform};
-    use rustix::fs::{OFlags, fcntl_getfl};
-    use rustix::process::{getpgrp, getpid, getsid};
+    use crate::Payload;
     use rustix::stdio::{dup2_stderr, dup2_stdin, dup2_stdout};
     use spt_cluster::session::Worker;
     use std::{io, os::fd::AsFd};
@@ -140,15 +179,7 @@ where
         net::unix::pipe::{Receiver, Sender},
     };
 
-    if getpid() != getpgrp() || getsid(None).ok() != Some(getpid()) {
-        return Err("worker requires a dedicated session");
-    }
-    // A read-write FIFO would keep its own writer alive, masking launch EOF.
-    if !fcntl_getfl(io::stdin()).is_ok_and(|f| f & OFlags::RWMODE == OFlags::RDONLY)
-        || !fcntl_getfl(io::stdout()).is_ok_and(|f| f & OFlags::RWMODE == OFlags::WRONLY)
-    {
-        return Err("worker requires one-way launch and reply pipes");
-    }
+    let platform = check_worker_session(&build)?;
     let input = io::stdin()
         .as_fd()
         .try_clone_to_owned()
@@ -171,11 +202,6 @@ where
         .and_then(|()| dup2_stderr(&null))
         .map_err(|_| "cannot isolate worker streams")?;
     drop(null);
-    let platform = match std::env::consts::ARCH {
-        "x86_64" => Platform::LinuxAmd64,
-        "aarch64" => Platform::LinuxArm64,
-        _ => return Err("unsupported worker platform"),
-    };
     let actual = build.clone();
     let digest =
         tokio::task::spawn_blocking(move || Payload::current(platform, actual).map(|p| p.sha256()))

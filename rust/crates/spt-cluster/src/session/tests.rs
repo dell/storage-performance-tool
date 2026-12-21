@@ -514,19 +514,31 @@ async fn losing_the_forward_after_admission_closes_the_session_without_direct_fa
     let (pipe, key, worker, contact) = bind(LONG).await;
     let (probe, exit) = launch(worker);
     let address = (Ipv4Addr::LOCALHOST, contact.port);
-    let socket = TcpStream::connect(address)
-        .await
-        .unwrap()
-        .into_std()
-        .unwrap();
-    let stream = TcpStream::from_std(socket.try_clone().unwrap()).unwrap();
-    let mut control = Controller::open_over(&contact, key, &build(), stream)
-        .await
-        .unwrap();
-    control.heartbeat().await.unwrap();
+    let mut socket = TcpStream::connect(address).await.unwrap();
+    let (stream, mut forward) = duplex(8192);
+    let mut control = tokio::select! {
+        result = async {
+            let mut control = Controller::open_over(&contact, key, &build(), stream).await.unwrap();
+            control.heartbeat().await.unwrap();
+            control
+        } => result,
+        _ = tokio::io::copy_bidirectional(&mut forward, &mut socket) => panic!("forward ended during admission"),
+    };
 
-    // Break only the forwarded connection. Direct TCP is still available.
-    socket.shutdown(std::net::Shutdown::Both).unwrap();
+    // Stop the forward, then wait for HTTP/2 to drop its end of the stream.
+    // An immediate heartbeat could fail on the old socket even if the
+    // connector would subsequently reconnect over direct TCP.
+    drop(socket);
+    timeout(Duration::from_secs(3), async {
+        tokio::io::AsyncWriteExt::shutdown(&mut forward)
+            .await
+            .unwrap();
+        tokio::io::copy(&mut forward, &mut tokio::io::sink())
+            .await
+            .unwrap();
+    })
+    .await
+    .expect("client did not close the broken forward");
     assert!(control.heartbeat().await.is_err());
     assert_eq!(control.heartbeat().await, Err("worker session closed"));
     drop(TcpStream::connect(address).await.unwrap());

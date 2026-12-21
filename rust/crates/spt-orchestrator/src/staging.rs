@@ -12,7 +12,7 @@ use tokio::{
 mod launch;
 pub use launch::RemoteWorker;
 #[cfg(target_os = "linux")]
-pub use launch::serve_session;
+pub use launch::{check_worker_session, serve_session};
 
 type Result<T> = std::result::Result<T, &'static str>;
 const STAGE_TIMEOUT: Duration = Duration::from_secs(300);

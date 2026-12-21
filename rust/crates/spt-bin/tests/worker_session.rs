@@ -34,6 +34,9 @@ async fn private_mode_rejects_other_routes_before_startup() {
     let home = tempfile::tempdir().unwrap();
     for args in [
         &["engine", "--worker-session"][..],
+        &["engine", "--worker-session", "--help"],
+        &["node", "--worker-session", "--help"],
+        &["node", "--worker-session", "--cgroup-slice", "-h"],
         &["node", "--api-port=0", "--worker-session"],
         &["node", "--worker-session", "--api-port=0"],
         &["node", "--worker-session", "--log-dir", "results"],
@@ -100,6 +103,33 @@ async fn read_write_fifo_cannot_mask_launch_pipe_loss() {
     assert!(String::from_utf8_lossy(&output.stderr).contains("one-way"));
 }
 
+#[tokio::test]
+async fn invalid_pipes_fail_before_placement() {
+    let home = tempfile::tempdir().unwrap();
+    let mut cmd = launcher(home.path());
+    cmd.arg("--cgroup-slice=system.slice")
+        .env("DBUS_SYSTEM_BUS_ADDRESS", "unix:path=/dev/null")
+        .stdin(Stdio::null());
+    let output = timeout(WAIT, cmd.output()).await.unwrap().unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    assert!(output.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("one-way"));
+}
+
+#[tokio::test]
+async fn launch_pipe_cannot_double_as_the_reply_pipe() {
+    let home = tempfile::tempdir().unwrap();
+    let (reader, writer) = std::io::pipe().unwrap();
+    let mut cmd = launcher(home.path());
+    cmd.stdin(reader).stdout(writer);
+    let output = timeout(WAIT, cmd.spawn().unwrap().wait_with_output())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("separate"));
+}
+
 #[derive(Clone, Copy)]
 enum End {
     Cancel,
@@ -131,8 +161,14 @@ async fn exercise(end: End, slice: Option<&str>) {
     let hash = Command::new("sha256sum").arg(SPT).output().await.unwrap();
     assert!(hash.status.success());
     assert_eq!(digest.unwrap().as_bytes(), &hash.stdout[..64]);
+    // By the digest reply the launcher must own private descriptors only.
+    let pid = child.id().unwrap();
+    for fd in 0..=2 {
+        let target = fs::read_link(format!("/proc/{pid}/fd/{fd}")).unwrap();
+        assert_eq!(target, Path::new("/dev/null"));
+    }
     if let Some(name) = slice {
-        let path = fs::read_to_string(format!("/proc/{}/cgroup", child.id().unwrap())).unwrap();
+        let path = fs::read_to_string(format!("/proc/{pid}/cgroup")).unwrap();
         assert!(path.starts_with(&format!("0::/{name}/")) && path.trim_end().ends_with(".scope"));
     }
     if matches!(end, End::InvalidKey) {

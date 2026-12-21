@@ -108,7 +108,7 @@ fn hash(file: &mut impl Read, platform: Platform) -> Result<[u8; 32], &'static s
         .expect("SHA-256 is 32 bytes"))
 }
 
-fn complete(build: &EngineBuildInfo) -> bool {
+pub(super) fn complete(build: &EngineBuildInfo) -> bool {
     build.schema_version == 2 && build.status() == RecordStatus::Complete
 }
 
