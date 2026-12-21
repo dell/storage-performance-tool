@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/dell/storage-performance-tool/cli/internal/constants"
+	"github.com/dell/storage-performance-tool/cli/internal/sizeparse"
 	"github.com/dell/storage-performance-tool/cli/internal/workload"
 )
 
@@ -138,13 +139,18 @@ func readRecycleMode(overrides []string) bool {
 // engine override sets it (the step's own value would hide the override), and when the read splits
 // objects into range GETs. The coop driver sizes its queue of those range GETs from the same setting,
 // and a split read queues all of an object's ranges at once, so a small queue stalls and times out
-// split reads.
+// split reads. A threshold override counts as splitting unless it parses as zero, which the engine
+// reads as no splitting.
 func randomObjectsQueueInput(params Params) int {
 	if !params.ReadRandomObjects ||
 		engineOverrideValue(params.EngineOverrides, "storage", "driver", "limit", "queue", "input") != nil ||
-		(params.PartSize != "" && params.ItemsFile == "") ||
-		engineOverrideValue(params.EngineOverrides, "item", "data", "ranges", "threshold") != nil {
+		(params.PartSize != "" && params.ItemsFile == "") {
 		return 0
+	}
+	if threshold := engineOverrideValue(params.EngineOverrides, "item", "data", "ranges", "threshold"); threshold != nil {
+		if n, err := sizeparse.Parse(fmt.Sprint(threshold)); err != nil || n != 0 {
+			return 0
+		}
 	}
 	return min(max(constants.RandomObjectsReadAheadPerThread*params.Threads,
 		constants.RandomObjectsReadAheadMin), constants.RandomObjectsReadAheadMax)

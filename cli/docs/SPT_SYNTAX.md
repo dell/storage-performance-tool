@@ -1032,15 +1032,16 @@ Notes:
   32,768. Each built read holds a copied object. With the engine default, the step would build
   reads until a 1,000,000-operation queue was full, costing memory and client CPU and ending a
   timed run seconds late. When the time is up, the reads built but not sent are marked
-  unattempted (`unattempted` in the step's `operation.lifecycle.csv`): up to the bound plus
+  unattempted (`unattempted` in the step's `operation.lifecycle.csv`): about the bound plus
   `load.batch.size` (32,768 by default), or plus twice `load.batch.size` on drivers that queue a
-  batch of their own, such as `--s3-driver aws` and `--s3-driver rdma`. The bound doesn't apply,
-  and the step works ahead as far as the engine default allows, in two cases:
+  batch of their own, such as `--s3-driver aws` and `--s3-driver rdma`. The bound doesn't apply
+  in two cases:
   - an engine override of `storage.driver.limit.queue.input` (`--engine-override` or
-    `SPT_ENGINE_OVERRIDES`), whose value the step keeps;
+    `SPT_ENGINE_OVERRIDES`): the step works ahead as far as your value allows;
   - a read that splits objects into one range GET per part: a seeded read with `--part-size`, or
-    any read with an engine override of `item.data.ranges.threshold`. The driver queues an
-    object's parts in a queue of the same size, so a small queue would stall such reads.
+    any read with a non-zero engine override of `item.data.ranges.threshold`. The driver queues
+    an object's parts in a queue of the same size, so a small queue would stall such reads, and
+    the step works ahead as far as the engine default allows.
 
   Throughput can still differ from an in-order read of the same storage; the difference has not
   been measured on qualified hardware.

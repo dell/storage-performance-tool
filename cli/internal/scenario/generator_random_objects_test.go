@@ -156,6 +156,9 @@ func assertQueueInput(t *testing.T, script string, want any) {
 	if count := strings.Count(script, `"queue"`); count != wantQueues {
 		t.Fatalf("the script sets a driver queue %d times, want %d\n%s", count, wantQueues, script)
 	}
+	if strings.Contains(script, `"batch"`) {
+		t.Fatalf("the script sets a batch size\n%s", script)
+	}
 }
 
 func TestGenerateReadScenario_RandomObjectsBoundsTheQueueInEveryReadTemplate(t *testing.T) {
@@ -206,6 +209,10 @@ func TestGenerateReadScenario_RandomObjectsKeepsTheQueueForSplitReads(t *testing
 		"items file ignores --part-size":             {"file no cleanup duration", "5MiB", nil, float64(1024)},
 		"items file with a split threshold override": {"file no cleanup duration", "", []string{"item.data.ranges.threshold=5MiB"}, nil},
 		"seeded read with a ranges map override":     {"seeded default", "", []string{"item.data.ranges={threshold: 5MiB}"}, nil},
+		"dashed threshold override":                  {"file no cleanup duration", "", []string{"item-data-ranges-threshold=5MiB"}, nil},
+		"unparseable threshold override":             {"file no cleanup duration", "", []string{"item.data.ranges.threshold=lots"}, nil},
+		"zero threshold override does not split":     {"file no cleanup duration", "", []string{"item.data.ranges.threshold=0"}, float64(1024)},
+		"zero threshold with a unit does not split":  {"seeded default", "", []string{"item.data.ranges.threshold=0B"}, float64(1024)},
 	}
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
