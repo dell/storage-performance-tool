@@ -117,8 +117,8 @@ objects have been removed; those entries therefore no longer refer to readable o
 | `--threads` | `-t` | `1` | Concurrent in-flight operations (connections) per engine; does not change Netty event-loop threads (override with `--engine-override storage.driver.threads=N`; see [Event Loops](EVENT_LOOPS.md#when-to-set-it)) |
 | `--object-size` | `-o` | `""` | Size of each generated object (e.g., `1MiB`, `256KiB`, `4GiB`; legacy `MB`, `KB`, and `GB` remain accepted as 1024-based aliases). Seeded DELETE resolves an omitted value explicitly to `1KiB`; ignored for `list` and manifest DELETE. `read --items-file` takes each object's size from the file: with this flag omitted, the summary shows the measured average, such as `64.00 KiB avg`, or `—` for a partial READ (`--range-size`) or a READ with no successes, and with it, the summary shows the given value |
 | `--part-size` | | `""` | Enable multipart upload with the given part size (e.g., `5MiB`, `64MiB`, `256MiB`; legacy `MB` remains accepted as a 1024-based alias). Applies to `write`, the CREATE phase of `write-verify`, and both phases of a seeded `read`, whose read phase splits each larger object into parallel range GETs ([notes](#multipart-upload-write)) |
-| `--mpu-concurrent-objects` | | `0` | Max concurrent multipart objects in flight (`0` = unlimited). Requires `--part-size` |
-| `--mpu-concurrent-parts` | | `0` | Max concurrent parts in flight per multipart object (`0` = unlimited). Requires `--part-size` |
+| `--mpu-concurrent-objects` | | `0` | Max concurrent multipart uploads or split reads in flight (`0` = derived from `--threads`). Requires `--part-size` |
+| `--mpu-concurrent-parts` | | `0` | Max concurrent parts or ranges in flight per multipart upload or split read (`0` = derived from `--threads`). Requires `--part-size` |
 | `--object-count` | `-n` | `0` | Fixed number of objects to process. Seeded DELETE creates and selects exactly this many global identities (`0` resolves to 2,500 in finite default mode). With `read-verify --versions=all`, caps canonical version identities rather than distinct keys. In manifest or existing-prefix DELETE, it caps the globally sorted, de-duplicated object selection rather than DELETE requests (`0` means all discovered identities) |
 | `--duration` | `-d` | `""` | Fixed time duration (e.g., `5m`, `1h`). Standalone DELETE requires enough finite live inventory to remain schedulable for the full interval |
 | `--prefix-shards` | | `-1` | Prefix directories for generated write, write-verify, mixed, and seeded-read object keys. `-1` derives the count from aggregate configured concurrency, `0` disables sharding, and a positive value selects an exact count |
@@ -936,10 +936,11 @@ When `--part-size` is set, each object goes through a four-phase lifecycle:
 
 **Concurrency Controls:**
 
-- By default, all parts from all active multipart objects compete freely for the global `--threads` pool.
+- By default, the engine derives a window from `--threads`: each object gets up to `--threads` parts in flight, and enough objects are in flight together to fill `--threads`. For example, at 64 threads, objects of 32 parts are uploaded 2 at a time, and objects of 4 parts 16 at a time.
 - Use `--mpu-concurrent-objects N` to restrict how many top-level objects can be in the "in-flight" uploading state simultaneously.
 - Use `--mpu-concurrent-parts N` to restrict how many parts of a *single* object can be uploading simultaneously (creating a sliding window of parts).
 - These limits operate *within* the global `--threads` limit and are useful for preventing connection pool exhaustion or excessive memory pressure when testing with high concurrency.
+- A split read (see the notes below) uses the same window, with one difference: the next object starts once the previous one has queued its last range and one more of its ranges has ended, not when its last range ends, so threads are not left idle while an object's last ranges finish.
 
 **Checksums:**
 

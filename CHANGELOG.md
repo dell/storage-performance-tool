@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 
 ## [Unreleased]
 
+### Fixed
+
+- **Split reads with a small driver queue** — A read that splits each object into range GETs (`--part-size` on a seeded `read`, or an `--engine-override` of `item.data.ranges.threshold`) no longer fails ranges with `FAIL_TIMEOUT` after 30 s when `storage.driver.limit.queue.input` is small. Split reads now share the multipart window with uploads: a few objects are read at a time, each with a window of ranges, and the next object starts once the previous one has queued its last range and one more of its ranges has ended. This also removes the read-ahead of up to about 1,000,000 queued ranges, and the out-of-memory error with many ranges per object. **Compatibility:** a split read's latency no longer includes its wait behind other objects' ranges, so it is lower for the same workload, and `--mpu-concurrent-objects` now also limits split reads.
+
 ### Changed
 
 - **Old internal engine image no longer treated as SPT** — Port-conflict reports no longer count a container from the pre-release internal `mongoose-v5` image as an SPT container. Containers from `ghcr.io/dell/storage-performance-tool`, from any image whose name contains `spt`, or named `spt-verify*` count as before.

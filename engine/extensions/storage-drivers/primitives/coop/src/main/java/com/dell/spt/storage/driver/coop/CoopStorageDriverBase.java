@@ -57,6 +57,8 @@ public abstract class CoopStorageDriverBase<I extends Item, O extends Operation<
 	private static final String KEY_FINALIZATION_ENQUEUED = "sptFinalizationEnqueued";
 	/** The upload ID a multipart driver records on the upload once its initiation is answered. */
 	private static final String KEY_UPLOAD_ID = "uploadId";
+	/** On a split read: "true" while it holds an object permit of the window, "false" once given back. */
+	private static final String KEY_READ_WINDOW_PERMIT = "sptReadWindowPermit";
 
 	protected final Semaphore concurrencyThrottle;
 	protected volatile Semaphore mpuObjectThrottle;
@@ -676,9 +678,18 @@ public abstract class CoopStorageDriverBase<I extends Item, O extends Operation<
 	protected abstract int submit(final List<O> ops)
 					throws IllegalStateException;
 
+	/**
+	 * Whether {@code op}, taken from the input queue, starts a composite that the multipart window
+	 * admits: an upload not yet initiated, or a split read, whose initial pass would queue its ranges.
+	 * A split read's finalization, when a driver queues it, comes through the child queue, which the
+	 * window does not see.
+	 */
 	boolean isMpuInit(final O op) {
-		if (op instanceof CompositeOperation compositeOp && OpType.CREATE.equals(op.type())) {
-			return !compositeOp.allSubOperationsDone() && compositeOp.get("uploadId") == null && !OpType.NOOP.equals(op.type());
+		if (op instanceof CompositeOperation compositeOp) {
+			if (OpType.CREATE.equals(op.type())) {
+				return !compositeOp.allSubOperationsDone() && compositeOp.get("uploadId") == null;
+			}
+			return OpType.READ.equals(op.type()) && !compositeOp.allSubOperationsDone();
 		}
 		return false;
 	}
@@ -688,7 +699,18 @@ public abstract class CoopStorageDriverBase<I extends Item, O extends Operation<
 			return true;
 		}
 		ensureMpuScheduling(op);
-		return mpuObjectThrottle == null || mpuObjectThrottle.tryAcquire();
+		final var throttle = mpuObjectThrottle;
+		if (throttle == null) {
+			return true;
+		}
+		if (!throttle.tryAcquire()) {
+			return false;
+		}
+		if (OpType.READ.equals(op.type())) {
+			// Recorded so that only a read that took a permit gives one back, once.
+			((CompositeOperation<?>) op).put(KEY_READ_WINDOW_PERMIT, Boolean.TRUE.toString());
+		}
+		return true;
 	}
 
 	void releaseMpuObjectPermit() {
@@ -699,23 +721,36 @@ public abstract class CoopStorageDriverBase<I extends Item, O extends Operation<
 	}
 
 	private void safeReleaseMpuObjectPermit(final O op) {
-		if (OpType.CREATE.equals(op.type())) {
-			final CompositeOperation<?> parentOp;
-			if (op instanceof PartialOperation) {
-				parentOp = ((PartialOperation<?>) op).parent();
-			} else if (op instanceof CompositeOperation) {
-				parentOp = (CompositeOperation<?>) op;
-			} else {
-				return;
-			}
-			synchronized (parentOp) {
-				if (parentOp.get("permitReleased") == null) {
-					parentOp.put("permitReleased", "true");
-					if (mpuObjectThrottle != null) {
-						mpuObjectThrottle.release();
-						signalDispatch();
-					}
+		final boolean upload = OpType.CREATE.equals(op.type());
+		if (!upload && !OpType.READ.equals(op.type())) {
+			return;
+		}
+		final CompositeOperation<?> parentOp;
+		if (op instanceof PartialOperation) {
+			parentOp = ((PartialOperation<?>) op).parent();
+		} else if (op instanceof CompositeOperation) {
+			parentOp = (CompositeOperation<?>) op;
+		} else {
+			return;
+		}
+		if (parentOp == null) {
+			return;
+		}
+		synchronized (parentOp) {
+			if (upload) {
+				if (parentOp.get("permitReleased") != null) {
+					return;
 				}
+				parentOp.put("permitReleased", "true");
+			} else {
+				if (!Boolean.parseBoolean(parentOp.get(KEY_READ_WINDOW_PERMIT))) {
+					return;
+				}
+				parentOp.put(KEY_READ_WINDOW_PERMIT, Boolean.FALSE.toString());
+			}
+			if (mpuObjectThrottle != null) {
+				mpuObjectThrottle.release();
+				signalDispatch();
 			}
 		}
 	}
@@ -1434,6 +1469,12 @@ public abstract class CoopStorageDriverBase<I extends Item, O extends Operation<
 				enqueueFinalization = shouldEnqueueFinalization(parentOp);
 			}
 			enqueueChildOperations(nextChildOps, op, childFailureContext);
+			if (nextChildOps.isEmpty() && OpType.READ.equals(op.type())) {
+				// Every range of the split read is queued and one more has ended: the read gives its
+				// window place to the next one now, not when its last range ends, so the threads its
+				// ranges free up find the next read's ranges queued.
+				safeReleaseMpuObjectPermit(op);
+			}
 			if (enqueueFinalization) {
 				// Execute once again to finalize the composite operation, for example
 				// completing the multipart upload. The finalization gate prevents
