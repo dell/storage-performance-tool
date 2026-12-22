@@ -141,6 +141,7 @@ impl SshHost {
             .write_all(format!("put payload \"{dir}/upload\"\n").as_bytes())
             .await
             .map_err(|_| "cannot send SFTP batch")?;
+        input.flush().await.map_err(|_| "cannot send SFTP batch")?;
         drop(input);
         child.check_exit("worker SFTP upload failed").await
     }
@@ -256,6 +257,10 @@ impl Channel {
         self.input
             .write_all(command)
             .await
+            .map_err(|_| "worker channel closed")?;
+        self.input
+            .flush()
+            .await
             .map_err(|_| "worker channel closed")
     }
 
@@ -278,6 +283,7 @@ pub struct WorkerImage {
 impl WorkerImage {
     pub fn new(mut payload: Payload) -> Result<Self> {
         let mut builder = tempfile::Builder::new();
+        builder.prefix("spt-worker-");
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;

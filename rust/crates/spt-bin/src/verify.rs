@@ -35,23 +35,5 @@ pub fn run(args: &[String]) -> Outcome {
 
 type Probe = Result<&'static str, &'static str>;
 
-#[cfg(not(all(
-    target_os = "linux",
-    any(target_arch = "x86_64", target_arch = "aarch64")
-)))]
-fn probe(_: &Verify) -> Result<Vec<Probe>, (u8, String)> {
-    Err(failure(
-        "native verification requires Linux x86-64 or arm64".into(),
-    ))
-}
-
-#[cfg(all(
-    target_os = "linux",
-    any(target_arch = "x86_64", target_arch = "aarch64")
-))]
-mod linux;
-#[cfg(all(
-    target_os = "linux",
-    any(target_arch = "x86_64", target_arch = "aarch64")
-))]
-use linux::probe;
+mod controller;
+use controller::probe;

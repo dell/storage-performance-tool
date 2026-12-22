@@ -64,11 +64,7 @@ impl Payload {
         Ok(&self.file)
     }
 
-    #[cfg(any(
-        test,
-        feature = "ssh",
-        all(target_os = "linux", feature = "linux-controller")
-    ))]
+    #[cfg(any(test, feature = "controller"))]
     pub(super) fn platform(&self) -> Platform {
         self.platform
     }

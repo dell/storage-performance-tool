@@ -7,14 +7,12 @@ platforms. Each remote check reads the platform from the staging channel
 before authorizing an upload. A local check starts `/proc/self/exe` in a
 dedicated session and checks its digest before sending the key.
 
-The `linux-controller` feature uses standard child processes and async
-Unix pipes. It checks for exit during teardown and reaps cancelled
-children off the control runtime. The `ssh` feature enables the standalone
-example and the experimental controller on other platforms.
-Keep it out of the shipping binary. Tokio's `process` feature
-adds a shared orphan queue check to every I/O runtime park, including
-the engine shards. Tests also enable this feature for their child
-processes. Build the executable separately with
+The `controller` feature uses standard child processes, nonblocking
+Unix pipes and a blocking pool for Windows pipe handles. The `ssh`
+feature also enables the standalone example. Tests and examples use
+Tokio's `process` feature. Keep that feature out of shipping binaries
+because it adds a shared orphan queue check to every Unix I/O runtime
+park, including the engine shards. Build the executable separately with
 `cargo build --locked -p spt-bin` for engine measurements.
 
 1. Use `SshHost::platform` to authenticate the host and parse `uname -sm`.
@@ -63,8 +61,11 @@ Linux ELF architecture. The OS loader still checks executability. Callers
 providing their own bytes to `Payload::release` must authenticate the
 checksum list and bound downloads themselves.
 
-The preview `spt verify` command currently uses only the running Linux
-executable. The download API is internal.
+For remote-only verification, a release controller selects the first
+reachable Linux platform in the host list and checks all participants
+against one executable. On a different controller platform the first
+digest-verified staged build supplies the Linux reference. A local
+participant or a development controller always requires self-staging.
 
 ## Stage over OpenSSH
 
@@ -99,8 +100,13 @@ unexpected files alone.
 
 The controller allows five minutes for staging. On Unix each SSH and
 SFTP invocation has its own process group. Cancellation and timeout
-stop the group, including helpers that remain in it. On Windows only
-direct child termination is implemented. The remote upload wait expires
+stop the group, including helpers that remain in it. On Windows the controller
+creates each child suspended and assigns it to a private job before
+resuming it. Closing the job stops the client and its descendants.
+Windows builds require Rust 1.100 or later for the main thread handle.
+If the controller cannot create or assign the job, launch fails.
+
+The remote upload wait expires
 after 310 seconds even on a partition. A signal sent to the remote
 shell alone can be deferred until that wait ends or stdin closes.
 Abrupt loss of the remote shell or host can still leave files. If the controller dies before
@@ -164,7 +170,7 @@ drain exits 0. Setup failure, launch pipe loss, opening timeout and lease
 expiry exit 1. Invalid arguments exit 2.
 
 Both the native worker and the [Linux canary](examples/ssh_launch.rs) run
-an idle callback. Release downloads and workload dispatch remain separate work.
+an idle callback. Workload dispatch remains separate work.
 
 ## Tests
 

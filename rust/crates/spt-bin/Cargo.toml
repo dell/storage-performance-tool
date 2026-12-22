@@ -25,15 +25,15 @@ spt-data = { path = "../spt-data" }
 spt-driver-s3 = { path = "../spt-driver-s3" }
 spt-engine = { path = "../spt-engine" }
 spt-js = { path = "../spt-js" }
+spt-orchestrator = { path = "../spt-orchestrator", features = ["controller"] }
 spt-metrics = { path = "../spt-metrics" }
 spt-tui = { path = "../spt-tui" }
 
-[target.'cfg(target_os = "linux")'.dependencies]
-rustix = "1"
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1", features = ["process"] }
 
 [target.'cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))'.dependencies]
 spt-cluster = { path = "../spt-cluster" }
-spt-orchestrator = { path = "../spt-orchestrator", features = ["linux-controller"] }
 
 [target.'cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))'.dev-dependencies]
 tokio = { workspace = true, features = ["process"] }

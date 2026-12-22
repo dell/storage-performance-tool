@@ -90,8 +90,24 @@ A remote-only list starts no local worker. Duplicate host names and
 equivalent IP literals count as argument errors. Distinct SSH aliases
 are separate destinations and may refer to the same physical host.
 
-Use a Linux x86-64 or arm64 binary with complete build information and
-matching worker platforms. Configure trusted host keys, batch login, SFTP
+Workers require Linux x86-64 or arm64. Use a controller with complete
+build information. Development builds and lists with a local worker
+require a matching Linux controller. For remote-only verification a
+release controller chooses the first reachable supported platform in
+host order. Every worker must match that platform and executable.
+
+A matching Linux controller stages its running executable. A macOS,
+Windows or other supported release controller targeting a different
+platform downloads the Linux archive for its exact release over HTTPS.
+This requires the native Linux assets and `SHA256SUMS` on GitHub. The
+preview has no published native assets yet. Windows controllers require
+Rust 1.100 or later to build. The controller caches verified archives in
+`spt/workers` under the user's cache root (`XDG_CACHE_HOME` or `~/.cache`
+on Linux, `~/Library/Caches` on macOS, `LOCALAPPDATA` on Windows).
+A cache hit still requires a fresh checksum list. Cache write failures
+do not prevent verification.
+
+Configure trusted host keys, batch login, SFTP
 and forwarding to the worker's loopback address. For custom ports use
 SSH aliases or pass an absolute path to a trusted file with `--ssh-config`.
 The launcher checks a preinstalled executable by SHA-256 and uploads

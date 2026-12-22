@@ -8,7 +8,7 @@ use std::{collections::HashSet, net::IpAddr, path::PathBuf};
     bin_name = "spt verify",
     args_override_self = true,
     about = "Start, authenticate and stop native Linux workers without running a workload.",
-    after_help = "Requires matching Linux x86-64 or arm64 builds. Remote hosts use OpenSSH and SFTP with strict host key checks. This checks private worker sessions only. NIC and RDMA checks are unavailable."
+    after_help = "Workers require Linux x86-64 or arm64. For a different controller platform, use a release build and a remote-only host list. This downloads a verified Linux release over HTTPS. Remote hosts use OpenSSH and SFTP with strict host key checks. This checks private worker sessions only. NIC and RDMA checks are unavailable."
 )]
 struct Flags {
     /// Comma-separated [user@]host list (HOSTS, or local 127.0.0.1).

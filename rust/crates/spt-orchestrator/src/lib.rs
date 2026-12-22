@@ -2,24 +2,16 @@
 //! The caller authenticates the release source and the remote host.
 mod payload;
 mod release;
-#[cfg(any(
-    test,
-    feature = "ssh",
-    all(target_os = "linux", feature = "linux-controller")
-))]
+#[cfg(any(test, feature = "controller"))]
 mod staging;
-#[cfg(any(
-    test,
-    feature = "ssh",
-    all(target_os = "linux", feature = "linux-controller")
-))]
+#[cfg(any(test, feature = "controller"))]
 pub use staging::{RemoteWorker, SshHost, StagedWorker, WorkerImage, validate_stage_dir};
 #[cfg(target_os = "linux")]
 mod worker;
 #[cfg(target_os = "linux")]
 pub use worker::{check_worker_session, serve_session};
 
-#[cfg(any(test, feature = "ssh", target_os = "linux"))]
+#[cfg(any(test, feature = "controller", target_os = "linux"))]
 mod launch {
     pub(super) type Result<T> = std::result::Result<T, &'static str>;
     pub(super) const STARTUP: std::time::Duration = std::time::Duration::from_secs(30);

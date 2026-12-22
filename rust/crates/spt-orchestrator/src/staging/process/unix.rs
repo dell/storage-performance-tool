@@ -22,6 +22,7 @@ impl ClientProcess {
             .map(|child| Self(Some(child)))
     }
 
+    #[cfg(target_os = "linux")]
     pub(in crate::staging) fn session(command: &mut Command) -> io::Result<Self> {
         // SAFETY: between fork and exec only call the async-signal-safe
         // setsid syscall and return its errno. No locks or allocation.
@@ -49,7 +50,7 @@ impl ClientProcess {
         ChildStdout::from_owned_fd(output.into()).map_err(|_| "cannot open child output")
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, target_os = "linux"))]
     pub(in crate::staging) fn stderr(&mut self) -> io::Result<ChildStdout> {
         ChildStdout::from_owned_fd(self.0.as_mut().unwrap().stderr.take().unwrap().into())
     }
