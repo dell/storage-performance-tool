@@ -33,6 +33,14 @@ fn version_forms_share_one_build() {
     )) {
         features.push("worker-session".into());
     }
+    if cfg!(all(
+        feature = "rdma",
+        target_os = "linux",
+        target_env = "gnu",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    )) {
+        features.push("rdma-preflight".into());
+    }
     assert_eq!(record, EngineBuildInfo::current(features));
     assert_eq!(record.schema_version, 2);
     let expected = format!(

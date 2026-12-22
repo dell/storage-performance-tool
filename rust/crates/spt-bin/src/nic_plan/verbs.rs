@@ -15,6 +15,7 @@ use std::{
 #[derive(serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct Access {
+    runtime: bool,
     memlock_bytes: u64,
     denied: Vec<String>,
 }
@@ -33,7 +34,20 @@ pub(super) fn check(plan: &Plan, inventory: &Inventory) -> Access {
         })
         .cloned()
         .collect();
+    #[cfg(all(
+        feature = "rdma",
+        target_env = "gnu",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    let runtime = spt_driver_rdma::Runtime::load().is_ok();
+    #[cfg(not(all(
+        feature = "rdma",
+        target_env = "gnu",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    )))]
+    let runtime = false;
     Access {
+        runtime,
         memlock_bytes: getrlimit(Resource::Memlock).current.unwrap_or(u64::MAX),
         denied,
     }

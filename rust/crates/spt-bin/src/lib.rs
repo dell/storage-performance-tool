@@ -22,6 +22,13 @@ pub fn build() -> EngineBuildInfo {
         "js",
         "s3",
         #[cfg(all(
+            feature = "rdma",
+            target_os = "linux",
+            target_env = "gnu",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        ))]
+        "rdma-preflight",
+        #[cfg(all(
             target_os = "linux",
             any(target_arch = "x86_64", target_arch = "aarch64")
         ))]

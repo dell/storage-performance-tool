@@ -9,6 +9,13 @@ publish = false
 name = "spt"
 path = "src/main.rs"
 
+[features]
+default = ["rdma"]
+rdma = ["dep:spt-driver-rdma"]
+
+[target.'cfg(all(target_os = "linux", target_env = "gnu", any(target_arch = "x86_64", target_arch = "aarch64")))'.dependencies]
+spt-driver-rdma = { path = "../spt-driver-rdma", optional = true }
+
 [dependencies]
 base64 = "0.22"
 fastrand = "2"

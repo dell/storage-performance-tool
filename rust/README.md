@@ -11,7 +11,10 @@ cargo build --locked -p spt-bin
 
 The text commands print the same three lines as the Go CLI. Both build profiles
 include `dummy-mock`, `js` and `s3`. On Linux x86-64 and arm64 they also report
-`worker-session`. The shipped Go CLI and Java engine remain available.
+`worker-session`. On Linux glibc, the default build also includes
+[`rdma-preflight`](crates/spt-driver-rdma/README.md). Build `spt-bin`
+with `--no-default-features` to omit the RDMA runtime. The shipped Go
+CLI and Java engine remain available.
 
 The [worker launcher](crates/spt-orchestrator/README.md#launch-a-worker-session)
 reserves `spt node --worker-session` for private control over one-way pipes
@@ -300,7 +303,8 @@ before relying on an estimate. Without sizes or files, verification
 reports capacity only. `--rdma-buffer-pool=false` skips sizing.
 
 Add `--use-rdma` to check RDMA attachment, the selected Linux uverbs
-devices and the worker's soft locked-memory limit. This option implies
+devices, versioned runtime libraries and the worker's soft locked-memory
+limit. This option implies
 `--capacity`. The worker briefly opens the matching character devices
 for read and write. Insufficient locked memory for the estimated buffers
 or denied access fails verification. `--rdma-pool-shortfall=warn`

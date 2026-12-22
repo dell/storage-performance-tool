@@ -23,6 +23,8 @@ pub(super) struct Memory {
 #[derive(serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct Access {
+    #[serde(default)]
+    runtime: bool,
     memlock_bytes: u64,
     denied: Vec<String>,
 }
@@ -83,6 +85,9 @@ impl Preview {
             capacity.mem_total_bytes,budget.bytes,budget.source,budget.reserve_bytes,budget.budget_bytes
         ).unwrap();
         if let Some(check) = &access {
+            if !check.runtime {
+                writeln!(out,"  FAIL RDMA runtime unavailable. Use a Linux glibc build with rdma support and compatible libibverbs, libmlx5 and librdmacm.").unwrap();
+            }
             let limit = if check.memlock_bytes == u64::MAX {
                 "unlimited".into()
             } else {
@@ -98,7 +103,9 @@ impl Preview {
                 .unwrap();
             }
         }
-        let mut passed = access.as_ref().is_none_or(|check| check.denied.is_empty());
+        let mut passed = access
+            .as_ref()
+            .is_none_or(|check| check.runtime && check.denied.is_empty());
         let (Some(request), Some(names)) = (&self.workload, layout) else {
             return Ok(passed);
         };
@@ -278,6 +285,7 @@ mod tests {
         let names = ["lo".to_string()];
         let check = |bytes, denied| {
             let access = Access {
+                runtime: true,
                 memlock_bytes: bytes,
                 denied,
             };

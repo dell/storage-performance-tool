@@ -1,0 +1,207 @@
+//! One account shared by all NICs until the last mapping has been unmapped.
+use spt_nic::pool::{Budget, mapping_bytes};
+use std::{
+    ptr::NonNull,
+    sync::{
+        Arc, Mutex, Weak,
+        atomic::{AtomicU64, Ordering::Relaxed},
+    },
+};
+
+type Result<T> = std::result::Result<T, &'static str>;
+
+#[derive(Clone, Copy, Debug)]
+pub enum Pages {
+    Transparent,
+    Huge2MiB,
+    Huge1GiB,
+}
+
+impl Pages {
+    pub fn size(self) -> u64 {
+        match self {
+            Self::Transparent => rustix::param::page_size() as u64,
+            Self::Huge2MiB => 2 << 20,
+            Self::Huge1GiB => 1 << 30,
+        }
+    }
+}
+
+struct Counter {
+    limit: u64,
+    used: AtomicU64,
+}
+
+impl Counter {
+    fn new(limit: u64) -> Self {
+        Self {
+            limit,
+            used: AtomicU64::new(0),
+        }
+    }
+    fn charge(&self, bytes: u64) -> Result<()> {
+        self.used
+            .try_update(Relaxed, Relaxed, |used| {
+                used.checked_add(bytes).filter(|n| *n <= self.limit)
+            })
+            .map(|_| ())
+            .map_err(|_| "RDMA mapped-byte ceiling exceeded")
+    }
+    fn refund(&self, bytes: u64) {
+        self.used.fetch_sub(bytes, Relaxed);
+    }
+}
+
+struct Account {
+    total: Counter,
+    budget: Budget,
+    memlock: u64,
+    pages: Pages,
+}
+
+pub struct Engine(Arc<Account>);
+static ACTIVE: Mutex<Weak<Account>> = Mutex::new(Weak::new());
+
+impl Engine {
+    /// Recheck capacity in the final worker scope. A second independent
+    /// process budget must never coexist with a live pool or mapping.
+    pub fn open(requested: Option<u64>, pages: Pages) -> Result<Self> {
+        let mut active = ACTIVE
+            .lock()
+            .map_err(|_| "RDMA process budget unavailable")?;
+        if active.upgrade().is_some() {
+            return Err("RDMA process budget already active");
+        }
+        let budget = spt_nic::linux::capacity()?.budget(requested)?;
+        let memlock = rustix::process::getrlimit(rustix::process::Resource::Memlock)
+            .current
+            .unwrap_or(u64::MAX);
+        let engine = Self::new(budget, memlock, pages);
+        *active = Arc::downgrade(&engine.0);
+        Ok(engine)
+    }
+
+    pub(crate) fn new(budget: Budget, memlock: u64, pages: Pages) -> Self {
+        Self(Arc::new(Account {
+            total: Counter::new(memlock.min(budget.budget_bytes)),
+            budget,
+            memlock,
+            pages,
+        }))
+    }
+    pub fn budget(&self) -> Budget {
+        self.0.budget
+    }
+    pub fn mapped(&self) -> u64 {
+        self.0.total.used.load(Relaxed)
+    }
+    pub fn pages(&self) -> Pages {
+        self.0.pages
+    }
+    pub fn memlock(&self) -> u64 {
+        self.0.memlock
+    }
+    pub(crate) fn pool(&self, bytes: u64) -> Pool {
+        Pool {
+            account: self.0.clone(),
+            local: Arc::new(Counter::new(bytes)),
+        }
+    }
+}
+
+#[derive(Clone)]
+pub(crate) struct Pool {
+    account: Arc<Account>,
+    local: Arc<Counter>,
+}
+
+struct Charge {
+    pool: Pool,
+    bytes: u64,
+}
+
+impl Drop for Charge {
+    fn drop(&mut self) {
+        self.pool.local.refund(self.bytes);
+        self.pool.account.total.refund(self.bytes);
+    }
+}
+
+impl Pool {
+    pub(crate) fn owns(&self, mapping: &Mapping) -> bool {
+        Arc::ptr_eq(&self.local, &mapping.charge.as_ref().unwrap().pool.local)
+    }
+    pub(crate) fn map(&self, size: u64) -> Result<Mapping> {
+        let pages = self.account.pages;
+        let bytes = mapping_bytes(size, pages.size())?;
+        if bytes > isize::MAX as u64 {
+            return Err("invalid RDMA mapping size");
+        }
+        self.local.charge(bytes)?;
+        if let Err(error) = self.account.total.charge(bytes) {
+            self.local.refund(bytes);
+            return Err(error);
+        }
+        let charge = Charge {
+            pool: self.clone(),
+            bytes,
+        };
+        let flags = libc::MAP_ANONYMOUS
+            | libc::MAP_PRIVATE
+            | match pages {
+                Pages::Transparent => 0,
+                Pages::Huge2MiB => libc::MAP_HUGETLB | libc::MAP_HUGE_2MB,
+                Pages::Huge1GiB => libc::MAP_HUGETLB | libc::MAP_HUGE_1GB,
+            };
+        // SAFETY: anonymous private allocation, no fixed address, nonzero
+        // length rounded to the requested mapping granularity.
+        let raw = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                bytes as usize,
+                libc::PROT_READ | libc::PROT_WRITE,
+                flags,
+                -1,
+                0,
+            )
+        };
+        if raw == libc::MAP_FAILED {
+            return Err("RDMA mapping failed, check available memory and provisioned huge pages");
+        }
+        let Some(address) = NonNull::new(raw) else {
+            // SAFETY: mmap returned a mapping at address zero.
+            unsafe {
+                libc::munmap(raw, bytes as usize);
+            }
+            return Err("RDMA mapping returned a null address");
+        };
+        if matches!(pages, Pages::Transparent) {
+            // SAFETY: this mapping is still privately owned. The kernel
+            // may decline the hint. Explicit huge pages never fall back.
+            unsafe {
+                libc::madvise(raw, bytes as usize, libc::MADV_HUGEPAGE);
+            }
+        }
+        Ok(Mapping {
+            address,
+            charge: Some(charge),
+        })
+    }
+}
+
+pub(crate) struct Mapping {
+    pub(crate) address: NonNull<libc::c_void>,
+    charge: Option<Charge>,
+}
+
+impl Drop for Mapping {
+    fn drop(&mut self) {
+        let charge = self.charge.take().unwrap();
+        // SAFETY: the registration owner drops this only after deregister.
+        // No user has a live borrow. The length is the original mapped size.
+        if unsafe { libc::munmap(self.address.as_ptr(), charge.bytes as usize) } != 0 {
+            // Never refund pages that may still be mapped.
+            std::mem::forget(charge)
+        }
+    }
+}

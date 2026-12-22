@@ -1,0 +1,221 @@
+use super::*;
+use spt_nic::pool::{Capacity, Kind, Operation, Sizes, Step, Workload};
+use std::cell::Cell;
+
+const MIB: u64 = 1 << 20;
+#[derive(Default)]
+struct Fixture {
+    registered: Cell<u64>,
+    released: Cell<u64>,
+    fail_at: u64,
+}
+
+impl Registrar for Fixture {
+    fn register(&self, mapping: &Mapping, _size: usize) -> Result<NonNull<c_void>> {
+        let n = self.registered.get() + 1;
+        if n == self.fail_at {
+            return Err("fixture registration failure");
+        }
+        self.registered.set(n);
+        // The stand-in MR handle is the mapping address itself.
+        Ok(mapping.address)
+    }
+    unsafe fn deregister(&self, pointer: NonNull<c_void>) -> bool {
+        // SAFETY: deregister must run before unmap. Have the kernel check
+        // the first page without dereferencing a possibly stale pointer.
+        let mut state = 0;
+        assert_eq!(unsafe { libc::mincore(pointer.as_ptr(), 1, &mut state) }, 0);
+        self.released.set(self.released.get() + 1);
+        true
+    }
+}
+
+fn engine(bytes: u64, memlock: u64) -> Engine {
+    let budget = Capacity {
+        mem_total_bytes: 32 * MIB,
+        cgroup_limit_bytes: None,
+    }
+    .budget(Some(bytes))
+    .unwrap();
+    Engine::new(budget, memlock, Pages::Transparent)
+}
+
+fn request() -> Request {
+    let driver = || Workload {
+        concurrency: 3,
+        threshold_bytes: 1,
+        multipart_objects: 0,
+        multipart_parts: 0,
+        operations: vec![Operation {
+            kind: Kind::Create,
+            part_bytes: 0,
+            ranged: false,
+            sizes: Sizes {
+                range: Some([1, MIB]),
+                ..Default::default()
+            },
+        }],
+    };
+    Request {
+        steps: vec![Step {
+            id: "work".into(),
+            drivers: vec![driver(), driver()],
+        }],
+    }
+}
+
+fn prepare(
+    engine: &Engine,
+    fixture: &Rc<Fixture>,
+    warn: bool,
+    stop: impl Fn() -> bool,
+) -> Result<Prepared> {
+    engine.prepare_with(
+        &request(),
+        0,
+        &["a".into(), "b".into()],
+        &[fixture.clone(), fixture.clone()],
+        warn,
+        stop,
+    )
+}
+
+#[test]
+fn registration_failure_and_stop_roll_back_every_nic() {
+    for fail_at in 1..=6 {
+        let engine = engine(8 * MIB, 6 * MIB);
+        let fixture = Rc::new(Fixture {
+            fail_at,
+            ..Default::default()
+        });
+        assert!(prepare(&engine, &fixture, false, || false).is_err());
+        assert_eq!(fixture.registered.get(), fail_at - 1);
+        assert_eq!(fixture.released.get(), fail_at - 1);
+        assert_eq!(engine.mapped(), 0);
+    }
+    for after in 0..=6 {
+        let engine = engine(8 * MIB, 6 * MIB);
+        let fixture = Rc::new(Fixture::default());
+        assert!(
+            prepare(&engine, &fixture, false, || fixture.registered.get()
+                >= after)
+            .is_err()
+        );
+        assert_eq!(fixture.registered.get(), after);
+        assert_eq!(fixture.released.get(), after);
+        assert_eq!(engine.mapped(), 0);
+    }
+}
+
+#[test]
+fn live_lease_retains_registration_and_budget_across_pool_shutdown() {
+    let engine = engine(8 * MIB, 8 * MIB);
+    let fixture = Rc::new(Fixture::default());
+    let mut step = prepare(&engine, &fixture, false, || false).unwrap();
+    assert_eq!(engine.mapped(), 6 * MIB);
+    let pool = &mut step.drivers[0][0];
+    let lease = pool.take(18).unwrap();
+    assert!(pool.take(2 * MIB).is_err());
+    pool.recycle(lease).unwrap();
+    let mut lease = pool.take(MIB).unwrap();
+    lease.fill(&[42; 64]).unwrap();
+    assert!(lease.fill(&vec![0; MIB as usize + 1]).is_err());
+    assert_eq!(fixture.registered.get(), 6);
+    drop(step);
+    assert_eq!(fixture.released.get(), 5);
+    assert_eq!(engine.mapped(), MIB);
+    lease.close().unwrap();
+    assert_eq!(fixture.released.get(), 6);
+    assert_eq!(engine.mapped(), 0);
+}
+
+#[test]
+fn memlock_is_mandatory_and_warn_never_lifts_either_limit() {
+    let fixture = Rc::new(Fixture::default());
+    assert!(prepare(&engine(8 * MIB, 6 * MIB - 1), &fixture, true, || false).is_err());
+    let engine = engine(6 * MIB, 8 * MIB);
+    assert!(prepare(&engine, &fixture, false, || false).is_err());
+    assert_eq!(fixture.registered.get(), 0);
+    let mut step = prepare(&engine, &fixture, true, || false).unwrap();
+    assert!(step.shortfall);
+    assert!(engine.mapped() <= 6 * MIB);
+    let lease = step.drivers[0][0].take(4).unwrap();
+    assert!(step.drivers[1][0].recycle(lease).is_err());
+    drop(step);
+    assert_eq!(engine.mapped(), 0);
+}
+
+#[test]
+fn one_process_ceiling_survives_a_dropped_engine_handle() {
+    let engine = Engine::open(Some(4096), Pages::Transparent).unwrap();
+    let pool = engine.pool(4096);
+    drop(engine);
+    assert!(Engine::open(Some(4096), Pages::Transparent).is_err());
+    drop(pool);
+    Engine::open(Some(4096), Pages::Transparent).unwrap();
+}
+
+#[test]
+fn concurrent_charge_is_page_rounded_until_unmap() {
+    use std::sync::Barrier;
+    let page = Pages::Transparent.size();
+    let engine = engine(2 * page, u64::MAX);
+    let barrier = Barrier::new(5);
+    std::thread::scope(|scope| {
+        for _ in 0..4 {
+            let pool = engine.pool(page);
+            let barrier = &barrier;
+            scope.spawn(move || {
+                let mapping = pool.map(1);
+                barrier.wait();
+                barrier.wait();
+                drop(mapping);
+            });
+        }
+        barrier.wait();
+        assert_eq!(engine.mapped(), page * 2);
+        barrier.wait();
+    });
+    assert_eq!(engine.mapped(), 0);
+}
+
+#[test]
+#[ignore = "requires an unprovisioned 2 MiB hugetlb pool"]
+fn unprovisioned_huge_pages_never_fall_back_and_restore_charges() {
+    let base = std::path::Path::new("/sys/kernel/mm/hugepages/hugepages-2048kB");
+    for name in ["nr_hugepages", "nr_overcommit_hugepages"] {
+        assert_eq!(
+            std::fs::read_to_string(base.join(name)).unwrap().trim(),
+            "0"
+        );
+    }
+    let budget = Capacity {
+        mem_total_bytes: 32 * MIB,
+        cgroup_limit_bytes: None,
+    }
+    .budget(Some(4 * MIB))
+    .unwrap();
+    let engine = Engine::new(budget, 4 * MIB, Pages::Huge2MiB);
+    let pool = engine.pool(2 * MIB);
+    for _ in 0..2 {
+        let Err(reason) = pool.map(1) else {
+            panic!("mapped unprovisioned huge pages")
+        };
+        assert!(reason.contains("mapping failed"));
+        assert_eq!(engine.mapped(), 0);
+    }
+}
+
+#[test]
+fn dropping_a_concurrent_driver_refunds_only_its_own_mappings() {
+    let engine = engine(8 * MIB, 16 * MIB);
+    let fixture = Rc::new(Fixture::default());
+    let mut step = prepare(&engine, &fixture, false, || false).unwrap();
+    drop(step.drivers.pop());
+    assert_eq!(engine.mapped(), 3 * MIB);
+    // The first driver's registrations still count when preparing again.
+    assert!(prepare(&engine, &fixture, false, || false).is_err());
+    assert_eq!(engine.mapped(), 3 * MIB);
+    drop(step);
+    assert_eq!(engine.mapped(), 0);
+}
