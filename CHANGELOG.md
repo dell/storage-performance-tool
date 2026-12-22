@@ -23,6 +23,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 
 ### Fixed
 
+- **Native fleet listeners** — The entry metrics endpoint now returns an idle sample when only peers have measurements. A later script error preserves the last completed step’s state. Invalid direct step options fail before the metrics listener binds, and fleet nodes check inline script syntax before contacting workers.
+
 - **Native S3 bucket validation** — Local and distributed steps now reject generated keys without a fixed bucket before contacting storage. Previously, a sharded workload with an empty output path could write to buckets named after its shards.
 
 - **Native failure limit** — The preview now stops when failures exceed a positive `--load-op-limit-fail-count`, matching the Java engine. Previously it stopped one failure early.

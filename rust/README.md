@@ -143,7 +143,9 @@ REST callers cannot pick hosts, pass scripts by filename or run S3
 workloads. Use a trusted CLI for storage access.
 
 On a distributed run, `GET /metrics/json` shows the Entry Node's own
-measurements. Use `GET /metrics/fleet/json` or its alias
+measurements. When only peers have reported, the entry endpoint returns
+one idle sample with an empty run ID. `spt status` and `GET /metrics` also
+show the entry only. Use `GET /metrics/fleet/json` or its alias
 `GET /metrics/cluster/json` for the combined sample. A missing contributor
 sets `partial` and prevents a terminal claim. Before the first fleet
 sample both fleet endpoints return HTTP 404.

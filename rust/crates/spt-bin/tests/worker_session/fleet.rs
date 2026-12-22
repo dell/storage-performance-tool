@@ -20,14 +20,42 @@ impl Session for Worker {
         &mut self.control
     }
 
-    async fn close(mut self, _: Duration) -> Result<(), &'static str> {
-        self.control.cancel().await?;
-        if self.child.wait().await.unwrap().success() {
+    async fn close(mut self, budget: Duration) -> Result<(), &'static str> {
+        // A lost control session still owns a running process. Give it EOF
+        // and time to remove its workspace before kill_on_drop can fire.
+        let acknowledged = self.control.cancel().await;
+        drop(self.child.stdin.take());
+        let status = timeout(budget, self.child.wait())
+            .await
+            .map_err(|_| "worker exit timed out")?
+            .map_err(|_| "worker wait failed")?;
+        acknowledged?;
+        if status.success() {
             Ok(())
         } else {
             Err("unclean worker exit")
         }
     }
+}
+
+fn private_session(pid: u32) -> std::path::PathBuf {
+    let items = fs::read_dir(format!("/proc/{pid}/fd"))
+        .unwrap()
+        .filter_map(|entry| fs::read_link(entry.ok()?.path()).ok())
+        .find(|path| path.ends_with("items.csv"))
+        .unwrap();
+    let root = items.parent().unwrap();
+    assert!(root.starts_with("/tmp"));
+    let session = root.parent().unwrap();
+    assert!(
+        session
+            .file_name()
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .starts_with("spt-session-")
+    );
+    session.to_owned()
 }
 
 async fn launch(home: &Path) -> Worker {
@@ -257,28 +285,9 @@ async fn stalled_put_allows_cancel_to_drain_and_remove_private_files() {
         let mut worker = launch(home.path()).await;
         let _pending = stalled_put(&mut worker, None).await;
         let pid = worker.child.id().unwrap();
-        let items = fs::read_dir(format!("/proc/{pid}/fd"))
-            .unwrap()
-            .filter_map(|entry| fs::read_link(entry.ok()?.path()).ok())
-            .find(|path| path.ends_with("items.csv"))
-            .unwrap();
-        let root = items.parent().unwrap();
-        assert!(root.starts_with("/tmp"));
-        let session = root.parent().unwrap();
-        assert!(
-            session
-                .file_name()
-                .unwrap()
-                .to_str()
-                .unwrap()
-                .starts_with("spt-session-")
-        );
+        let session = private_session(pid);
         let exit = worker.close(Duration::from_secs(40)).await;
         assert!(!session.exists());
-        assert!(
-            !root.exists(),
-            "step directory survived {exit:?} at {root:?}"
-        );
         exit.unwrap();
     })
     .await
@@ -666,6 +675,9 @@ async fn losing_a_running_worker_is_a_failure_even_when_the_survivor_halts() {
         let home = tempfile::tempdir().unwrap();
         let first = launch(home.path()).await;
         let mut second = launch(home.path()).await;
+        let pid = second.child.id().unwrap();
+        let session = Arc::new(Mutex::new(None));
+        let captured = session.clone();
         let pipe = Mutex::new(second.child.stdin.take());
         let mut fleet = Fleet::new(vec![Member::new(first), Member::new(second)]);
         let cancel = Arc::new(AtomicBool::new(false));
@@ -674,14 +686,19 @@ async fn losing_a_running_worker_is_a_failure_even_when_the_survivor_halts() {
         let publish: spt_api::Publisher = Arc::new(move |row| {
             // Wait for a live measurement from both workers before cutting the pipe.
             if row["partial"] == false {
-                drop(pipe.lock().unwrap().take());
+                let mut input = pipe.lock().unwrap();
+                if input.is_some() {
+                    *captured.lock().unwrap() = Some(private_session(pid));
+                    drop(input.take());
+                }
             }
             *sink.lock().unwrap() = Some(row);
         });
         let mut config = sample("create", 1000).config;
         config
             .merge(&serde_json::json!({
-                "load-step-node-addrs":["second"], "load-op-limit-rate":10
+                "load-step-node-addrs":["second"], "load-op-limit-rate":10,
+                "item-output-file":home.path().join("survivors.csv")
             }))
             .unwrap();
         let plan = DistributedStep::validate(&config, home.path(), false).unwrap();
@@ -700,6 +717,8 @@ async fn losing_a_running_worker_is_a_failure_even_when_the_survivor_halts() {
             "incomplete worker evidence"
         );
         assert!(fleet.close().await.is_err());
+        let path = session.lock().unwrap().take().unwrap();
+        assert!(!path.exists(), "lost worker left {path:?}");
         let row = last.lock().unwrap().take().unwrap();
         assert_eq!(row["partial"], true);
         assert!(row.get("terminal").is_none());

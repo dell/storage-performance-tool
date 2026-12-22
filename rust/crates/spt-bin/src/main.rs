@@ -372,6 +372,10 @@ fn standalone(args: &[String], node: bool) -> Outcome {
                     scenario
                         .check_submission(&scenario.base)
                         .map_err(StepError::message)?;
+                    if let Some(source) = request.scenario.as_deref() {
+                        spt_js::validate(source)
+                            .map_err(|_| "JavaScript scenario failed (syntax error)")?;
+                    }
                     return distributed::dispatch(
                         &tokio::runtime::Handle::current(),
                         &scenario,
@@ -408,15 +412,23 @@ fn standalone(args: &[String], node: bool) -> Outcome {
     let path = scenario.base.values()["run"]["scenario"]
         .as_str()
         .filter(|s| !s.is_empty());
-    enum Source {
-        Fleet(spt_cli::verify::Verify, Option<String>),
+    enum Source<'a> {
+        Fleet(
+            spt_cli::verify::Verify,
+            Option<String>,
+            distributed::Preflight<'a>,
+        ),
         Script(String),
         Step(Box<spt_bin::PreparedStep>),
     }
+    let resolved;
     let prepared = if let Some(workers) = opts.fleet {
+        let source = path.map(|path| read_script(Path::new(path))).transpose()?;
+        resolved = distributed::resolve_steps(&scenario, None, &workers, source.as_deref())?;
         Source::Fleet(
             workers,
-            path.map(|path| read_script(Path::new(path))).transpose()?,
+            source,
+            distributed::preflight(&resolved, &scenario)?,
         )
     } else {
         match path {
@@ -438,8 +450,8 @@ fn standalone(args: &[String], node: bool) -> Outcome {
         scenario.publish = publish;
     }
     let result = match prepared {
-        Source::Fleet(workers, source) => {
-            distributed::dispatch(rt.handle(), &scenario, None, &workers, source.as_deref())
+        Source::Fleet(workers, source, validated) => {
+            validated.dispatch(rt.handle(), &scenario, None, &workers, source.as_deref())
         }
         Source::Step(step) => step
             .execute(&scenario.cancel, &scenario.publish)

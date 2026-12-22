@@ -103,6 +103,18 @@ fn rejects_invalid_direct_options_before_binding_or_persisting() {
             "{option}: {}",
             String::from_utf8_lossy(&result.stderr)
         );
+        if cfg!(all(
+            target_os = "linux",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        )) {
+            let fleet = command.arg("--test-hosts=localhost").output().unwrap();
+            assert_eq!(
+                fleet.status.code(),
+                Some(2),
+                "{option}: {}",
+                String::from_utf8_lossy(&fleet.stderr)
+            );
+        }
         assert!(fs::read_dir(root.path()).unwrap().next().is_none());
     }
     assert_eq!(

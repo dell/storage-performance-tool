@@ -71,6 +71,16 @@ pub fn dispatch(
     options: &Verify,
     source: Option<&str>,
 ) -> Outcome {
+    let resolved = resolve_steps(scenario, run, options, source)?;
+    preflight(&resolved, scenario)?.dispatch(rt, scenario, run, options, source)
+}
+
+pub fn resolve_steps(
+    scenario: &Scenario,
+    run: Option<&Run>,
+    options: &Verify,
+    source: Option<&str>,
+) -> Result<Vec<(Config, bool)>, (u8, String)> {
     // Resolve generated phases exactly once. With a flexible minimum,
     // validate the unsliced steps now, then plan the admitted subset.
     let fixed = options.minimum == options.hosts.len();
@@ -92,49 +102,78 @@ pub fn dispatch(
     } else {
         vec![resolve(scenario, &peers, "Load", &json!({})).map_err(step_error)?]
     };
-    let prepared = plans(&resolved, scenario)?;
-    let results = rt.block_on(controller::launch(options, &scenario.cancel))?;
-    let mut members = Vec::new();
-    let mut names = Vec::new();
-    let mut reference = None;
-    for (host, result) in options.hosts.iter().zip(results) {
-        match result {
-            Ok(admitted) => {
-                reference.get_or_insert(admitted.build);
-                members.push(admitted.member);
-                names.push(host.address.as_str());
-            }
-            Err(reason) => {
-                spt_tui::diagnostic(format!("Worker {} unavailable: {reason}", host.label))
+    Ok(resolved)
+}
+
+pub struct Preflight<'a> {
+    resolved: &'a [(Config, bool)],
+    prepared: Vec<DistributedStep<'a>>,
+}
+
+pub fn preflight<'a>(
+    resolved: &'a [(Config, bool)],
+    scenario: &Scenario,
+) -> Result<Preflight<'a>, (u8, String)> {
+    Ok(Preflight {
+        resolved,
+        prepared: plans(resolved, scenario)?,
+    })
+}
+
+impl Preflight<'_> {
+    pub fn dispatch(
+        self,
+        rt: &tokio::runtime::Handle,
+        scenario: &Scenario,
+        run: Option<&Run>,
+        options: &Verify,
+        source: Option<&str>,
+    ) -> Outcome {
+        let Self { resolved, prepared } = self;
+        let fixed = options.minimum == options.hosts.len();
+        let results = rt.block_on(controller::launch(options, &scenario.cancel))?;
+        let mut members = Vec::new();
+        let mut names = Vec::new();
+        let mut reference = None;
+        for (host, result) in options.hosts.iter().zip(results) {
+            match result {
+                Ok(admitted) => {
+                    reference.get_or_insert(admitted.build);
+                    members.push(admitted.member);
+                    names.push(host.address.as_str());
+                }
+                Err(reason) => {
+                    spt_tui::diagnostic(format!("Worker {} unavailable: {reason}", host.label))
+                }
             }
         }
-    }
-    let mut fleet = Fleet::new(members);
-    let result = if names.len() < options.minimum {
-        Err(failure("too few workers admitted".into()))
-    } else {
-        // The first admitted engine is the Entry Node, including on remote-only runs.
-        let mut execution = Execution {
-            rt,
-            scenario,
-            fleet: &mut fleet,
-            build: reference.as_ref().unwrap(),
-            peers: &names[1..],
-            monitor: run.is_none(),
-        };
-        if !fixed && names.len() > 1 {
-            execution
-                .replan(&resolved)
-                .and_then(|steps| execution.phases(run, source, plans(&steps, scenario)?))
+        let mut fleet = Fleet::new(members);
+        let result = if names.len() < options.minimum {
+            Err(failure("too few workers admitted".into()))
         } else {
-            execution.phases(run, source, prepared)
+            // The first admitted engine is the Entry Node, including on remote-only runs.
+            let mut execution = Execution {
+                rt,
+                scenario,
+                fleet: &mut fleet,
+                build: reference.as_ref().unwrap(),
+                peers: &names[1..],
+                monitor: run.is_none(),
+            };
+            if !fixed && names.len() > 1 {
+                execution
+                    .replan(resolved)
+                    .and_then(|steps| execution.phases(run, source, plans(&steps, scenario)?))
+            } else {
+                execution.phases(run, source, prepared)
+            }
+        };
+        let closed = rt.block_on(fleet.close()).map_err(|e| failure(e.into()));
+        if result.is_err() && closed.is_err() {
+            spt_tui::diagnostic("Worker shutdown could not be confirmed.".to_owned());
         }
-    };
-    let closed = rt.block_on(fleet.close()).map_err(|e| failure(e.into()));
-    if result.is_err() && closed.is_err() {
-        spt_tui::diagnostic("Worker shutdown could not be confirmed.".to_owned());
+        result.and(closed)
     }
-    result.and(closed)
 }
 
 struct Execution<'a> {

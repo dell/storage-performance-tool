@@ -378,6 +378,11 @@ impl PreparedStep {
         });
         let report = spt_engine::run(step.clone(), limits, cancel)?;
         step.metrics.finish();
+        if let Some((_, progress)) = &measurement
+            && let Some(cut) = step.metrics.progress()
+        {
+            progress.publish(cut);
+        }
         let flushed = step
             .plan
             .output
@@ -392,11 +397,8 @@ impl PreparedStep {
                 .write_artifacts(&step.directory)
                 .map_err(|_| "cannot write step results")?;
         }
-        if let Some((file, progress)) = measurement {
+        if let Some((file, _)) = measurement {
             step.metrics.export(file)?;
-            if let Some(cut) = step.metrics.progress() {
-                progress.publish(cut);
-            }
         }
         let (ok, failed, _) = step.metrics.totals();
         let mut final_row = step.metrics.json();

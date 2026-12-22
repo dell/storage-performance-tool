@@ -660,3 +660,39 @@ async fn fleet_aliases_keep_coverage_separate_from_the_entry_and_reset_between_r
     }
     c.close(server).await;
 }
+
+#[tokio::test]
+async fn fleet_without_entry_keeps_idle_node_metrics() {
+    let root = tempfile::tempdir().unwrap();
+    let (c, server) = start(config(&root), move |_, _, publish| {
+        publish(json!({"scope":"fleet","step_id":"cleanup","terminal":true,
+            "count_succ":8,"test_state":2,"state":"COMPLETED"}));
+        // A later step can fail before publishing anything.
+        Err("next step rejected".into())
+    })
+    .await;
+    assert_eq!(c.call("POST", "/run", &[], "").await.0, 202);
+    c.state("FAILED").await;
+    for path in ["/metrics/json", "/metrics/json?verbose=1"] {
+        let data = c.get(path).await.json();
+        assert_eq!(data.as_array().unwrap().len(), 1);
+        assert_eq!(data[0]["role"], "entry");
+        assert_eq!(data[0]["test_state"], 0);
+        assert_eq!(data[0]["run_id"], "");
+        assert_eq!(data[0]["op_type"], "none");
+        assert_eq!(data[0]["operations"]["success_count"], 0);
+        assert!(data[0].get("terminal").is_none());
+    }
+    assert!(!c.get("/metrics").await.2.is_empty());
+    for path in [
+        "/metrics/fleet/json?verbose=1",
+        "/metrics/cluster/json?verbose=true",
+    ] {
+        let data = c.get(path).await.json();
+        assert_eq!(data[0]["operations"]["success_count"], 8);
+        assert_eq!(data[0]["state"], "COMPLETED");
+        assert_eq!(data[0]["diag_local_contexts"], 0);
+        assert_eq!(data[0]["diag_distributed_contexts"], 0);
+    }
+    c.close(server).await;
+}

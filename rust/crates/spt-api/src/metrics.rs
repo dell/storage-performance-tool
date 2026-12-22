@@ -92,11 +92,29 @@ pub(crate) fn snapshot(value: Value, identity: &Value, id: i64) -> Vec<Value> {
 }
 
 fn rows(node: &Shared, slot: &crate::run::Slot) -> Vec<Value> {
-    let rows = slot.rows.clone();
-    if rows.is_empty() && slot.fleet.is_empty() {
-        snapshot(json!({}), &node.identity, 0)
-    } else {
-        rows
+    if !slot.rows.is_empty() {
+        return slot.rows.clone();
+    }
+    // An idle or absent entry contributes no measurement. Keep the v5
+    // non-empty idle sample without copying peer counts or terminal state.
+    let mut idle = snapshot(json!({}), &node.identity, 0);
+    if !slot.fleet.is_empty() {
+        idle[0]["role"] = json!("entry");
+    }
+    idle
+}
+
+fn diagnostics(rows: &mut [Value], slot: &crate::run::Slot, query: &HashMap<String, String>) {
+    if query
+        .get("verbose")
+        .is_some_and(|s| s == "1" || s.eq_ignore_ascii_case("true"))
+    {
+        let distributed = slot.fleet.iter().filter(|r| r["test_state"] == 1).count();
+        let local = slot.rows.iter().filter(|r| r["test_state"] == 1).count();
+        for row in rows {
+            row["diag_distributed_contexts"] = json!(distributed);
+            row["diag_local_contexts"] = json!(local);
+        }
     }
 }
 
@@ -106,28 +124,22 @@ pub(crate) async fn node(
 ) -> Json<Vec<Value>> {
     let slot = node.run.lock().unwrap();
     let mut rows = rows(&node, &slot);
-    if query
-        .get("verbose")
-        .is_some_and(|s| s == "1" || s.eq_ignore_ascii_case("true"))
-    {
-        let distributed = slot.fleet.iter().filter(|r| r["test_state"] == 1).count();
-        let local = rows.iter().filter(|r| r["test_state"] == 1).count();
-        for row in &mut rows {
-            row["diag_distributed_contexts"] = json!(distributed);
-            row["diag_local_contexts"] = json!(local);
-        }
-    }
+    diagnostics(&mut rows, &slot, &query);
     Json(rows)
 }
 
 // Java FleetMetricsHandler returns 404 when there are no distributed contexts.
-pub(crate) async fn fleet(State(node): State<Shared>) -> Result<Json<Vec<Value>>, StatusCode> {
-    let rows = node.run.lock().unwrap().fleet.clone();
-    if rows.is_empty() {
-        Err(StatusCode::NOT_FOUND)
-    } else {
-        Ok(Json(rows))
+pub(crate) async fn fleet(
+    State(node): State<Shared>,
+    Query(query): Query<HashMap<String, String>>,
+) -> Result<Json<Vec<Value>>, StatusCode> {
+    let slot = node.run.lock().unwrap();
+    if slot.fleet.is_empty() {
+        return Err(StatusCode::NOT_FOUND);
     }
+    let mut rows = slot.fleet.clone();
+    diagnostics(&mut rows, &slot, &query);
+    Ok(Json(rows))
 }
 
 pub(crate) async fn prometheus(State(node): State<Shared>) -> impl IntoResponse {

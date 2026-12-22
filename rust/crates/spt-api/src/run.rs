@@ -179,22 +179,37 @@ impl Slot {
             self.status["message"] = json!("scenario failed");
             json!("FAILED")
         };
-        // Only verified receipts can close a fleet row. Mark an
-        // interrupted observation incomplete without promoting its counts.
-        for row in &mut self.fleet {
-            if row["terminal"] != true {
-                row["partial"] = json!(true);
+        if self.fleet.is_empty() {
+            for row in &mut self.rows {
+                row["terminal"] = json!(true);
                 row["test_state"] = json!(2);
+                if row.get("state").is_some() {
+                    row["state"] = self.status["state"].clone();
+                }
+            }
+            return;
+        }
+        // A later script error changes the run status, never the state of
+        // a completed step. An interrupted live cut has no terminal receipt.
+        for row in self.fleet.iter_mut().chain(&mut self.rows) {
+            if row["terminal"] == true || row["test_state"] == 2 && row.get("state").is_some() {
+                continue;
             }
             row["state"] = self.status["state"].clone();
-        }
-        for row in &mut self.rows {
-            if self.fleet.is_empty() {
-                row["terminal"] = json!(true);
-            }
             row["test_state"] = json!(2);
-            if row.get("state").is_some() {
-                row["state"] = self.status["state"].clone();
+            row["partial"] = json!(true);
+            for (section, field) in [
+                ("concurrency", "current"),
+                ("operations", "success_rate_last"),
+                ("operations", "failed_rate_last"),
+                ("bandwidth", "bytes_rate_last"),
+            ] {
+                if let Some(value) = row[section].get_mut(field) {
+                    *value = json!(0);
+                }
+            }
+            if row["scope"] == "fleet" {
+                row["contributors_present"] = json!([]);
             }
         }
     }

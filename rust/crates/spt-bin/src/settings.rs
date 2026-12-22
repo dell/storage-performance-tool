@@ -151,7 +151,7 @@ pub fn verify(v: &Value, trusted: bool) -> Result<(), String> {
         if v["item"]["data"]["input"]["layer"]["size"] != "4MB"
             || v["storage"]["driver"]["limit"]["concurrency"]
                 .as_u64()
-                .is_none_or(|n| n > 4096)
+                .is_none_or(|n| !(1..=4096).contains(&n))
             || v["storage"]["driver"]["threads"]
                 .as_u64()
                 .is_none_or(|n| n > 32)

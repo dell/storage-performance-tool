@@ -26,7 +26,7 @@ def memory(pid):
     )
 
 
-def exercise(node, home, seconds, fleet=False):
+def exercise(node, home, seconds, fleet=False, preflight=False):
     token = secrets.token_hex(32)
     env = {
         "PATH": os.environ["PATH"],
@@ -35,7 +35,13 @@ def exercise(node, home, seconds, fleet=False):
     }
     args = [node, "node", "--api-port", "0", "--log-dir", home]
     if fleet:
-        args.extend(["--test-hosts", "localhost"])
+        args.extend(["--test-hosts", "test-worker" if preflight else "localhost"])
+    if preflight:
+        # Never use the real SSH client. A valid control confirms the stub runs.
+        ssh = home / "ssh"
+        ssh.write_text('#!/bin/sh\necho contacted > "${0%/*}/contacted"\nexit 1\n')
+        ssh.chmod(0o700)
+        env["HOME"] = env["PATH"] = str(home)
     with subprocess.Popen(
         args,
         stderr=subprocess.PIPE,
@@ -159,6 +165,22 @@ def exercise(node, home, seconds, fleet=False):
                 "/status", headers={"Authorization": "Bearer invalid"}, expected=401
             )
             wait_for("IDLE")
+            if preflight:
+                for payload in [
+                    {"scenario": "Load.("},
+                    {"scenario": "Load.run();", "config": {
+                        "storage": {"driver": {"limit": {"concurrency": 0}}}
+                    }},
+                ]:
+                    request("/run", "POST", payload, expected=202)
+                    wait_for("FAILED")
+                    assert not (home / "contacted").exists()
+                request("/run", "POST", {"scenario": "Load.run();"}, expected=202)
+                wait_for("FAILED", timeout=15)
+                assert (home / "contacted").exists()
+                request("/shutdown", "POST", expected=202)
+                assert worker.wait(timeout=5) == 0
+                return
             check_status("IDLE")
             idle = memory(worker.pid)
             if idle is not None:
@@ -262,6 +284,8 @@ if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as root:
         exercise(args.node.resolve(), Path(root), args.seconds)
     if sys.platform == "linux":
+        with tempfile.TemporaryDirectory() as root:
+            exercise(args.node.resolve(), Path(root), 0, fleet=True, preflight=True)
         with tempfile.TemporaryDirectory() as root:
             home = Path(root)
             node = args.node.resolve()
