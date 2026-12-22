@@ -44,9 +44,11 @@ For RANDOM naming, an explicit literal gives every participant the same
 seed. With an explicit expression such as `%{time:nanos()}`, Java evaluates
 it at each generator. The native planner evaluates it once per participant
 on the Entry Node and stores the results for the lifetime of the plan.
-Only resolved numbers go into slices. A constant expression or a clock
-that returns the same value twice can still produce identical object
-paths. Omit the seed for independent random sequences. An explicit
+Only resolved numbers go into slices. For generated CREATE steps, the
+fleet rejects duplicate random seeds before transferring settings. A
+literal, a constant expression or multiple evaluations within one clock
+tick can give identical sequences. This is common with millisecond
+timestamps. Different seeds do not guarantee unique object names. Omit the seed for independent random sequences. An explicit
 `null` seed is rejected for distributed RANDOM naming because each
 generator would choose a new number on every restart. SERIAL
 naming uses a single resolved base with a participant offset and stride.
@@ -100,7 +102,7 @@ shards. Only an explicit step handler can accept work.
 3. Start `Worker::serve` and call `Controller::open`. The worker enforces
    TLS 1.3 with HTTP/2 and a per-launch bearer credential on every RPC.
    The client uses rustls defaults with the pinned launch certificate.
-   Both ends check protocol version 2 and complete, consistent native
+   Both ends check protocol version 3 and complete, consistent native
    schema 2 build records. The launcher must check binary SHA-256
    separately. A matching build record alone cannot establish file identity.
 4. Send heartbeats well within the lease returned by `Controller::lease`.
@@ -169,6 +171,30 @@ required files, a failed transfer or an unconfirmed participant as
 incomplete evidence. Never retry an interrupted exchange on the session.
 The coordinator must check custody and contributor identity before merging
 results. No request carries a host output path.
+
+### Fleet coordination
+
+Wrap each authenticated session in a [Member](src/fleet.rs) immediately
+after launch. It sends heartbeats at one third of the lease while idle.
+The controller runs the members in plan order, with separate step numbers
+for each session. A shorter prefix can run an exact-count step while
+the remaining sessions stay alive.
+
+`Fleet::run` waits for every preparation vote, then polls all participants
+again before sending any start. A rejected vote closes the sessions.
+Start commands run concurrently. Losing a participant after the final
+vote can still leave other engines running. On loss or operator stop,
+the controller requests cooperative step drain on each running peer.
+This keeps the evidence channel open for up to 35 seconds of drain.
+An error in a contributor slot means its evidence is unavailable.
+A failed step can still return verified files. The caller checks the
+terminal counts before combining files or starting the next phase.
+
+Preparation and evidence retrieval each allow 30 minutes. Per worker,
+the item list and periodic samples each allow 64 GiB. Other files each
+allow 16 MiB. Provide temporary storage on both ends for the active step.
+Call `Fleet::close` even after errors to confirm shutdown of surviving
+workers. Dropping an in-flight run abandons its sessions.
 
 Normal builds consume [checked-in Rust bindings](src/session/wire.rs)
 and work offline with cached dependencies. After editing the protocol,

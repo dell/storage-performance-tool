@@ -476,3 +476,6 @@ async fn storage(client: &mut Controller) {
     assert!(!errors.contains("private-marker"));
     client.release(1).await.unwrap();
 }
+
+#[path = "worker_session/fleet.rs"]
+mod fleet;

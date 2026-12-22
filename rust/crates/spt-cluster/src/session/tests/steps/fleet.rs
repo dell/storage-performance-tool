@@ -1,0 +1,195 @@
+use super::*;
+use crate::fleet::{Fleet, Member, Session};
+
+struct Live(Controller, Exit);
+
+impl Session for Live {
+    fn control(&mut self) -> &mut Controller {
+        &mut self.0
+    }
+
+    async fn close(self) -> Result<(), &'static str> {
+        self.0.cancel().await?;
+        match self.1.await.unwrap() {
+            Ok(Stop::Cancelled) => Ok(()),
+            _ => Err("unexpected exit"),
+        }
+    }
+}
+
+async fn pair() -> (Fleet<Live>, Vec<DuplexStream>, [Arc<Counters>; 2]) {
+    let mut members = Vec::new();
+    let mut pipes = Vec::new();
+    let counts = [Arc::new(Counters::default()), Arc::new(Counters::default())];
+    for state in &counts {
+        let (pipe, client, exit) = session(Duration::from_millis(800), state.clone()).await;
+        pipes.push(pipe);
+        members.push(Member::new(Live(client, exit)));
+    }
+    (Fleet::new(members), pipes, counts)
+}
+
+fn flag() -> Arc<AtomicBool> {
+    Arc::new(AtomicBool::new(false))
+}
+
+async fn wait_both(counts: &[Arc<Counters>], counter: impl Fn(&Counters) -> &AtomicUsize) {
+    timeout(LONG, async {
+        while counts
+            .iter()
+            .any(|c| counter(c).load(Ordering::Acquire) == 0)
+        {
+            sleep(Duration::from_millis(2)).await;
+        }
+    })
+    .await
+    .unwrap()
+}
+
+#[tokio::test]
+async fn preparation_failure_or_early_loss_never_admits_a_peer() {
+    for lost in [false, true] {
+        let (mut fleet, mut pipes, counts) = pair().await;
+        let mut second = input(false);
+        if lost {
+            drop(pipes.pop());
+        } else {
+            second.precondition = true;
+        }
+        assert!(
+            timeout(LONG, fleet.run(vec![input(false), second], flag()))
+                .await
+                .unwrap()
+                .is_err()
+        );
+        assert!(fleet.run(vec![input(false)], flag()).await.is_err());
+        assert!(fleet.close().await.is_err());
+        for state in counts {
+            assert_eq!(state.started.load(Ordering::Acquire), 0);
+        }
+    }
+}
+
+#[tokio::test]
+async fn lost_session_stops_peer_and_preserves_only_its_evidence() {
+    let (mut fleet, mut pipes, counts) = pair().await;
+    for c in &counts {
+        c.wait.store(true, Ordering::Release);
+    }
+    let (report, ()) = tokio::join!(
+        timeout(LONG, fleet.run(vec![input(false), input(false)], flag())),
+        async {
+            wait_both(&counts, |c| &c.started).await;
+            drop(pipes.pop());
+        }
+    );
+    let mut report = report.unwrap().unwrap();
+    assert!(report.pop().unwrap().is_err());
+    let peer = report.pop().unwrap().unwrap();
+    assert!(!peer.success);
+    assert!(peer.files.contains_key(&Artifact::Items));
+    assert!(fleet.close().await.is_err());
+    wait_both(&counts, |c| &c.drained).await;
+}
+
+#[tokio::test]
+async fn idle_leases_prefix_steps_and_halt_preserve_sequence() {
+    let (mut fleet, _pipes, counts) = pair().await;
+    sleep(Duration::from_millis(1100)).await;
+    let first = fleet.run(vec![input(false)], flag()).await.unwrap();
+    assert!(first[0].as_ref().unwrap().success);
+    for c in &counts {
+        c.wait.store(true, Ordering::Release);
+    }
+    let cancel = flag();
+    let (result, ()) = tokio::join!(
+        timeout(
+            LONG,
+            fleet.run(vec![input(true), input(false)], cancel.clone())
+        ),
+        async {
+            wait_both(&counts, |c| &c.started).await;
+            timeout(LONG, async {
+                while counts[0].started.load(Ordering::Acquire) < 2 {
+                    sleep(Duration::from_millis(2)).await;
+                }
+            })
+            .await
+            .unwrap();
+            cancel.store(true, Ordering::Release);
+        }
+    );
+    assert!(
+        result
+            .unwrap()
+            .unwrap()
+            .into_iter()
+            .all(|e| !e.unwrap().success)
+    );
+    for c in &counts {
+        c.wait.store(false, Ordering::Release);
+    }
+    let result = fleet
+        .run(vec![input(false), input(false)], flag())
+        .await
+        .unwrap();
+    assert!(result.into_iter().all(|e| e.unwrap().success));
+    fleet.close().await.unwrap();
+    assert_eq!(counts[0].drained.load(Ordering::Acquire), 3);
+    assert_eq!(counts[1].drained.load(Ordering::Acquire), 2);
+}
+
+#[tokio::test]
+async fn overlapping_random_create_is_refused_before_transfer() {
+    let (mut fleet, _pipes, counts) = pair().await;
+    let mut inputs = vec![input(false), input(false)];
+    for step in &mut inputs {
+        step.config
+            .merge(&json!({"load-op-type":"create", "item-naming-type":"random"}))
+            .unwrap();
+    }
+    assert_eq!(
+        fleet.run(inputs, flag()).await.err(),
+        Some("distributed CREATE requires distinct random naming seeds")
+    );
+    fleet.close().await.unwrap();
+    for c in counts {
+        assert_eq!(c.preparing.load(Ordering::Acquire), 0);
+    }
+}
+
+#[tokio::test]
+async fn participant_lost_while_another_prepares_invalidates_its_vote() {
+    let first = Arc::new(Counters::default());
+    let second = Arc::new(Counters::default());
+    let (pipe, client, exit) = session(LONG, first.clone()).await;
+    let fast = Member::new(Live(client, exit));
+    let (_keep, key, worker, contact) = bind(LONG).await;
+    let probe = second.clone();
+    let (release, wait) = std::sync::mpsc::channel();
+    let wait = std::sync::Mutex::new(wait);
+    let exit = tokio::spawn(worker.serve_with_steps(LONG, move |_, steps| {
+        steps.run(0, move |_, _| {
+            probe.preparing.fetch_add(1, Ordering::SeqCst);
+            wait.lock().unwrap().recv_timeout(LONG).unwrap();
+            Some(Work(probe.clone()))
+        })
+    }));
+    let control = Controller::open(&contact, key, &build()).await.unwrap();
+    let mut fleet = Fleet::new(vec![fast, Member::new(Live(control, exit))]);
+    let counts = [first, second];
+    let (result, ()) = tokio::join!(
+        timeout(LONG, fleet.run(vec![input(false), input(false)], flag())),
+        async {
+            wait_both(&counts, |c| &c.preparing).await;
+            sleep(Duration::from_millis(150)).await;
+            drop(pipe);
+            sleep(Duration::from_millis(100)).await;
+            release.send(()).unwrap();
+        }
+    );
+    assert!(result.unwrap().is_err());
+    for c in counts {
+        assert_eq!(c.started.load(Ordering::Acquire), 0);
+    }
+}

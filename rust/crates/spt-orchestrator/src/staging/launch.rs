@@ -233,3 +233,13 @@ fn placement_is_one_bounded_launch_line() {
         assert!(launch_action(Some(invalid)).is_err());
     }
 }
+
+impl spt_cluster::fleet::Session for RemoteWorker {
+    fn control(&mut self) -> &mut Controller {
+        self.controller()
+    }
+
+    async fn close(self) -> Result<()> {
+        self.cancel(Duration::from_secs(35)).await
+    }
+}

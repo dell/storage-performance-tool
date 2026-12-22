@@ -20,7 +20,7 @@ use tonic::metadata::{Ascii, MetadataValue};
 pub use client::Controller;
 pub use server::{Stop, Worker};
 
-const PROTOCOL: u32 = 2;
+const PROTOCOL: u32 = 3;
 const MESSAGE_LIMIT: usize = 16 * 1024;
 const RPC_TIMEOUT: Duration = Duration::from_secs(5);
 const AUTH: &str = "authorization";

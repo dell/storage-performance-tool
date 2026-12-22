@@ -484,3 +484,5 @@ async fn duplicate_start_stops_the_session_and_drains_once() {
     assert_eq!(state.started.load(Ordering::Acquire), 1);
     assert_eq!(state.drained.load(Ordering::Acquire), 1);
 }
+
+mod fleet;

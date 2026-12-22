@@ -1,0 +1,306 @@
+//! One ordered controller per admitted worker. No workload commands are
+//! retried. Losing a session poisons the fleet, including between steps.
+use crate::session::{Artifact, Controller, Phase, StepInput};
+use std::{
+    collections::{BTreeMap, HashSet},
+    fs::File,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
+};
+use tokio::{
+    sync::Mutex,
+    task::JoinSet,
+    time::{Instant, sleep, timeout},
+};
+
+type Result<T> = std::result::Result<T, &'static str>;
+const TRANSFER: Duration = Duration::from_secs(1800);
+const POLL: Duration = Duration::from_millis(50);
+const STOP: Duration = Duration::from_secs(35);
+const LOST: &str = "worker session lost";
+
+/// Own both the command stream and the lifetime channel. A successful
+/// shutdown must confirm process exit as well as acknowledgement.
+pub trait Session: Send + 'static {
+    fn control(&mut self) -> &mut Controller;
+    fn close(self) -> impl Future<Output = Result<()>> + Send;
+}
+
+/// Start renewing the lease as soon as this participant joins, even if
+/// other hosts are still uploading. Taking the session waits for an in-flight
+/// heartbeat, so two commands can never reserve the same sequence.
+pub struct Member<S> {
+    session: Arc<Mutex<Option<S>>>,
+    // Dropping the owner cancels the heartbeat task too.
+    _heartbeat: JoinSet<()>,
+    ordinal: u64,
+}
+
+impl<S: Session> Member<S> {
+    pub fn new(mut worker: S) -> Self {
+        let interval = worker.control().lease() / 3;
+        let session = Arc::new(Mutex::new(Some(worker)));
+        let idle = session.clone();
+        let mut task = JoinSet::new();
+        task.spawn(async move {
+            loop {
+                sleep(interval).await;
+                // Every command renews the same lease. Only idle sessions
+                // need heartbeats, never interrupt a sequence in use.
+                if let Ok(mut guard) = idle.try_lock() {
+                    let Some(worker) = guard.as_mut() else { break };
+                    if worker.control().heartbeat().await.is_err() {
+                        guard.take();
+                        break;
+                    }
+                }
+            }
+        });
+        Self {
+            session,
+            _heartbeat: task,
+            ordinal: 1,
+        }
+    }
+
+    async fn close(self) -> Result<()> {
+        let worker = self.session.lock().await.take().ok_or(LOST)?;
+        worker.close().await
+    }
+}
+
+pub struct Fleet<S> {
+    members: Vec<Member<S>>,
+    closed: bool,
+}
+
+/// The vector position is the contributor identity. Preserve an explicit
+/// error for every missing result. The caller validates custody and metrics.
+pub struct Evidence {
+    pub success: bool,
+    pub files: BTreeMap<Artifact, File>,
+}
+
+fn validate(inputs: &[StepInput]) -> Result<()> {
+    let mut seeds = HashSet::new();
+    for input in inputs {
+        input
+            .config
+            .check_participant()
+            .map_err(|_| "invalid step input")?;
+        let v = input.config.values();
+        let naming = &v["item"]["naming"];
+        if input.inventory.is_none()
+            && v["load"]["op"]["type"]
+                .as_str()
+                .is_some_and(|op| op.eq_ignore_ascii_case("create"))
+            && naming["type"]
+                .as_str()
+                .unwrap_or("random")
+                .eq_ignore_ascii_case("random")
+            && !seeds.insert(naming["seed"].as_i64().ok_or("invalid random seed")?)
+        {
+            return Err("distributed CREATE requires distinct random naming seeds");
+        }
+    }
+    Ok(())
+}
+
+impl<S: Session> Fleet<S> {
+    pub fn new(members: Vec<Member<S>>) -> Self {
+        Self {
+            members,
+            closed: false,
+        }
+    }
+
+    /// A step may use a shorter prefix for exact-count workloads. Ordinals
+    /// advance only on the sessions that actually participate.
+    pub async fn run(
+        &mut self,
+        inputs: Vec<StepInput>,
+        cancel: Arc<AtomicBool>,
+    ) -> Result<Vec<Result<Evidence>>> {
+        if self.closed || inputs.is_empty() || inputs.len() > self.members.len() {
+            return Err("invalid or closed worker fleet");
+        }
+        validate(&inputs)?;
+        let n = inputs.len();
+        // If the caller abandons this future, dropping the task set closes
+        // every active session. A subsequent call cannot reuse its ordinals.
+        self.closed = true;
+        let mut members = std::mem::take(&mut self.members);
+        let ready = tokio::select! {
+            biased;
+            _ = cancelled(&cancel) => Err("worker preparation cancelled"),
+            result = timeout(TRANSFER, prepare(&members[..n], inputs)) => {
+                result.unwrap_or(Err("worker preparation timed out"))
+            }
+        };
+        if ready.is_err() || cancel.load(Ordering::Acquire) {
+            // Close prepared sessions explicitly. Dropping a local worker
+            // would kill it before it could remove its private directory.
+            let _ = shutdown(members).await;
+            return ready.and(Err("worker preparation cancelled"));
+        }
+
+        let lost = Arc::new(AtomicBool::new(false));
+        let mut tasks = JoinSet::new();
+        for (index, member) in members[..n].iter().enumerate() {
+            let cancel = cancel.clone();
+            let lost = lost.clone();
+            let ordinal = member.ordinal;
+            let session = member.session.clone();
+            tasks.spawn(async move {
+                let mut guard = session.lock().await;
+                let result = match guard.as_mut() {
+                    Some(worker) => execute(worker.control(), ordinal, &cancel, &lost).await,
+                    None => Err(LOST),
+                };
+                if result.is_err() {
+                    lost.store(true, Ordering::Release);
+                }
+                (index, result)
+            });
+        }
+        let mut receipts: Vec<_> = (0..n).map(|_| Err(LOST)).collect();
+        while let Some(outcome) = tasks.join_next().await {
+            match outcome {
+                Ok((index, result)) => receipts[index] = result,
+                Err(_) => lost.store(true, Ordering::Release),
+            }
+        }
+        self.closed = receipts.iter().any(Result::is_err);
+        if !self.closed {
+            for member in &mut members[..n] {
+                member.ordinal = member
+                    .ordinal
+                    .checked_add(1)
+                    .ok_or("worker step overflow")?;
+            }
+        }
+        self.members = members;
+        Ok(receipts)
+    }
+
+    /// Attempt shutdown on every survivor, even after a broken session.
+    pub async fn close(self) -> Result<()> {
+        shutdown(self.members).await?;
+        if self.closed { Err(LOST) } else { Ok(()) }
+    }
+}
+
+async fn shutdown<S: Session>(members: Vec<Member<S>>) -> Result<()> {
+    let mut tasks = JoinSet::new();
+    for member in members {
+        tasks.spawn(member.close());
+    }
+    let mut result = Ok(());
+    while let Some(outcome) = tasks.join_next().await {
+        if !matches!(outcome, Ok(Ok(()))) {
+            result = Err("worker shutdown unconfirmed");
+        }
+    }
+    result
+}
+
+async fn cancelled(flag: &AtomicBool) {
+    while !flag.load(Ordering::Acquire) {
+        sleep(POLL).await;
+    }
+}
+
+async fn prepare<S: Session>(members: &[Member<S>], inputs: Vec<StepInput>) -> Result<()> {
+    let mut tasks = JoinSet::new();
+    for (member, input) in members.iter().zip(inputs) {
+        let ordinal = member.ordinal;
+        let session = member.session.clone();
+        tasks.spawn(async move {
+            let mut guard = session.lock().await;
+            let control = guard.as_mut().ok_or(LOST)?.control();
+            control.prepare(ordinal, input).await?;
+            loop {
+                match control.poll(ordinal).await? {
+                    Phase::Prepared => return Ok(()),
+                    Phase::Preparing => sleep(POLL.min(control.lease() / 3)).await,
+                    _ => return Err("worker rejected step preparation"),
+                }
+            }
+        });
+    }
+    while let Some(outcome) = tasks.join_next().await {
+        outcome.map_err(|_| LOST)??;
+    }
+    // Early votes can be stale after slow peers finish. Require a fresh
+    // response from every session before sending any Start command.
+    for member in members {
+        let ordinal = member.ordinal;
+        let session = member.session.clone();
+        tasks.spawn(async move {
+            let mut guard = session.lock().await;
+            let control = guard.as_mut().ok_or(LOST)?.control();
+            if control.poll(ordinal).await? != Phase::Prepared {
+                return Err("worker no longer prepared");
+            }
+            Ok(())
+        });
+    }
+    while let Some(outcome) = tasks.join_next().await {
+        outcome.map_err(|_| LOST)??;
+    }
+    Ok(())
+}
+
+async fn execute(
+    control: &mut Controller,
+    step: u64,
+    cancel: &AtomicBool,
+    lost: &AtomicBool,
+) -> Result<Evidence> {
+    if cancel.load(Ordering::Acquire) || lost.load(Ordering::Acquire) {
+        return Err("worker start cancelled");
+    }
+    control.start(step).await?;
+    let mut deadline = None;
+    let success = loop {
+        if deadline.is_none() && (cancel.load(Ordering::Acquire) || lost.load(Ordering::Acquire)) {
+            control.halt(step).await?;
+            deadline = Some(Instant::now() + STOP);
+        }
+        if deadline.is_some_and(|end| Instant::now() >= end) {
+            return Err("worker step drain timed out");
+        }
+        match control.poll(step).await? {
+            Phase::Running => sleep(POLL.min(control.lease() / 3)).await,
+            Phase::Succeeded => break true,
+            Phase::Failed => break false,
+            _ => return Err("unexpected worker execution phase"),
+        }
+    };
+    let files = timeout(TRANSFER, collect(control, step))
+        .await
+        .map_err(|_| "worker evidence transfer timed out")??;
+    control.release(step).await?;
+    Ok(Evidence { success, files })
+}
+
+async fn collect(control: &mut Controller, step: u64) -> Result<BTreeMap<Artifact, File>> {
+    use Artifact::*;
+    let mut files = BTreeMap::new();
+    for kind in [
+        Custody, Terminal, Build, Lifecycle, EventLoops, Errors, Messages, Total, Steady, Periodic,
+        Result, Items,
+    ] {
+        let limit = match kind {
+            Items | Periodic => 64u64 << 30,
+            _ => 16u64 << 20,
+        };
+        if let Some(file) = control.fetch(step, kind, limit).await? {
+            files.insert(kind, file);
+        }
+    }
+    Ok(files)
+}

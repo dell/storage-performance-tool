@@ -38,6 +38,8 @@ message StepRequest {
     Empty start = 7;
     Empty release = 8;
     Fetch fetch = 9;
+    // Request cooperative step drain without closing the evidence channel.
+    Empty halt = 10;
   }
 }
 

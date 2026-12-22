@@ -170,6 +170,14 @@ impl Controller {
             .await
     }
 
+    /// Request step drain while retaining the session for evidence collection.
+    pub async fn halt(&mut self, step: u64) -> Result<(), &'static str> {
+        match self.step(step, Action::Halt(Empty {})).await? {
+            Phase::Running | Phase::Succeeded | Phase::Failed => Ok(()),
+            _ => Err("unexpected worker stop phase"),
+        }
+    }
+
     pub async fn release(&mut self, step: u64) -> Result<(), &'static str> {
         self.expect_phase(step, Action::Release(Empty {}), Phase::Released)
             .await

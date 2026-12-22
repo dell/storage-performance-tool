@@ -42,7 +42,7 @@ enum State<T> {
     Receiving(Box<Transfer>),
     Preparing(JoinHandle<Option<T>>),
     Prepared(T),
-    Running(JoinHandle<Option<Finished>>),
+    Running(JoinHandle<Option<Finished>>, Arc<AtomicBool>),
     Finished(Box<Finished>),
     Rejected,
 }
@@ -119,7 +119,8 @@ impl Steps {
             State::Preparing(task) => {
                 join(task);
             }
-            State::Running(task) => {
+            State::Running(task, halt) => {
+                halt.store(true, Ordering::Release);
                 join(task);
             }
             _ => (),
@@ -181,8 +182,8 @@ impl<T: Prepared> State<T> {
                         *self = Self::Prepared(step);
                     }
                 }
-                Self::Running(task) if task.is_finished() => {
-                    let Self::Running(task) = std::mem::replace(self, Self::Rejected) else {
+                Self::Running(task, _) if task.is_finished() => {
+                    let Self::Running(task, _) = std::mem::replace(self, Self::Rejected) else {
                         unreachable!()
                     };
                     if let Some(files) = join(task) {
@@ -197,12 +198,20 @@ impl<T: Prepared> State<T> {
                     unreachable!()
                 };
                 let stop = stop.clone();
+                let halt = Arc::new(AtomicBool::new(false));
+                let flag = halt.clone();
                 *self = Self::Running(
                     Builder::new()
-                        .spawn(move || (!stop.load(Ordering::Acquire)).then(|| step.execute(&stop)))
+                        .spawn(move || (!stop.load(Ordering::Acquire)).then(|| step.execute(&flag)))
                         .ok()?,
+                    halt,
                 );
             }
+            Action::Halt(_) => match self {
+                Self::Running(_, halt) => halt.store(true, Ordering::Release),
+                Self::Finished(_) => (),
+                _ => return None,
+            },
             Action::Fetch(fetch) => {
                 let Self::Finished(files) = self else {
                     return None;
@@ -219,7 +228,7 @@ impl<T: Prepared> State<T> {
             Self::Receiving(_) => Phase::Receiving,
             Self::Preparing(_) => Phase::Preparing,
             Self::Prepared(_) => Phase::Prepared,
-            Self::Running(_) => Phase::Running,
+            Self::Running(..) => Phase::Running,
             Self::Finished(files) if files.success => Phase::Succeeded,
             Self::Finished(_) | Self::Rejected => Phase::Failed,
         };
