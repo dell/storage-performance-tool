@@ -88,7 +88,9 @@ pub struct Contribution {
 
 /// Registration class used both for admission and actual pool allocation.
 pub fn registration_size(bytes: u64) -> Result<u64> {
-    if !(1..=MAX_CLASS).contains(&bytes) {
+    // Threshold zero admits an empty object. Its token describes zero
+    // bytes, but the registration still uses the minimum pool class.
+    if bytes > MAX_CLASS {
         return Err("invalid RDMA buffer size");
     }
     Ok(class(bytes))

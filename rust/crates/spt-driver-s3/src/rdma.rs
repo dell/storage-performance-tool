@@ -46,7 +46,7 @@ impl Token {
         number: u32,
         gid: u128,
     ) -> Option<Self> {
-        if bytes == 0 || number > 0xff_ffff {
+        if number > 0xff_ffff {
             return None;
         }
         let value =

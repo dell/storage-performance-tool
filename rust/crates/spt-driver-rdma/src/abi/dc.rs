@@ -245,6 +245,8 @@ impl Target {
     /// A verification probe must release the queues and the domain.
     pub fn close(self: Rc<Self>) -> Result<()> {
         if Rc::strong_count(&self) != 1 || Rc::strong_count(&self.domain) != 1 {
+            drop(self);
+            crate::healthy()?;
             return Err("RDMA target still in use");
         }
         drop(self);
@@ -281,7 +283,7 @@ impl Target {
     fn offer(self: &Rc<Self>, lease: RdmaLease, bytes: u32, op: Operation) -> Result<Transfer> {
         let region = lease.0.as_ref().unwrap();
         let owner: Rc<dyn crate::Registrar> = self.domain();
-        if !Rc::ptr_eq(&region.owner, &owner) || bytes == 0 || bytes as usize > region.length {
+        if !Rc::ptr_eq(&region.owner, &owner) || bytes as usize > region.length {
             return Err("invalid RDMA target or transfer length");
         }
         // SAFETY: this region was registered by our domain and remains

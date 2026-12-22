@@ -137,8 +137,7 @@ unsafe extern "C" fn destroy_cq(_: Ptr) -> c_int {
     0
 }
 unsafe extern "C" fn release(_: Ptr) -> c_int {
-    event('p');
-    0
+    i32::from(event('p'))
 }
 unsafe extern "C" fn close(_: Ptr) -> c_int {
     event('d');
@@ -385,6 +384,52 @@ fn failed_deregistration_blocks_an_existing_target() {
         target.domain.runtime.domain("fixture").err(),
         Some(crate::QUARANTINED)
     );
+}
+
+#[test]
+fn pool_close_reports_final_domain_failure() {
+    if !crate::tests::isolated() {
+        return;
+    }
+    let engine = crate::tests::engine(4 << 20, 4 << 20);
+    let pool = crate::NicPool {
+        nic: "fixture".into(),
+        owner: domain(),
+        pool: engine.pool(1 << 20),
+        idle: Vec::new(),
+    };
+    FAIL.set('p');
+    assert_eq!(pool.close(), Err(crate::QUARANTINED));
+    assert_eq!(EVENTS.take(), "p");
+}
+
+#[test]
+fn busy_domain_does_not_mask_target_teardown_failure() {
+    if !crate::tests::isolated() {
+        return;
+    }
+    let owner = domain();
+    let target = Rc::new(Target::create(owner.clone(), &plan(), 42).unwrap());
+    FAIL.set('q');
+    assert_eq!(target.close(), Err(crate::QUARANTINED));
+    assert_eq!(EVENTS.take(), "PGCSQIRq");
+}
+
+#[test]
+fn rejection_reports_foreign_lease_cleanup_failure() {
+    if !crate::tests::isolated() {
+        return;
+    }
+    let engine = crate::tests::engine(4 << 20, 4 << 20);
+    let mut pool = crate::NicPool {
+        nic: "fixture".into(),
+        owner: domain(),
+        pool: engine.pool(1 << 20),
+        idle: Vec::new(),
+    };
+    let lease = RdmaLease::register(&pool.pool, domain(), 64).unwrap();
+    FAIL.set('m');
+    assert_eq!(pool.recycle(lease), Err(crate::QUARANTINED));
 }
 
 mod admission;

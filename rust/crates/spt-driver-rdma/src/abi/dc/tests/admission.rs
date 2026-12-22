@@ -22,6 +22,8 @@ async fn all_selected_devices_precede_prewarm_and_roll_back_on_stop() {
     let mut request = crate::tests::request();
     for driver in &mut request.steps[0].drivers {
         driver.concurrency = 4;
+        driver.threshold_bytes = 0;
+        driver.operations[0].sizes.range = Some([0, 64]);
     }
     let step = |inventory| Admission {
         inventory,
@@ -81,18 +83,26 @@ async fn all_selected_devices_precede_prewarm_and_roll_back_on_stop() {
     .unwrap();
     let server = tokio::spawn(async move {
         let mut peer = BufReader::new(listener.accept().await.unwrap().0);
-        for verb in ["PUT", "GET"] {
+        for (verb, bytes) in [("PUT", 64), ("GET", 64), ("PUT", 0), ("GET", 0)] {
             let mut head = String::new();
             while !head.ends_with("\r\n\r\n") {
                 assert_ne!(peer.read_line(&mut head).await.unwrap(), 0);
             }
             assert!(head.starts_with(&format!("{verb} /bucket/key ")));
-            assert!(head.contains(":00000040:12345678:0007:001234:"));
-            peer.write_all(b"HTTP/1.1 200 OK\r\nx-amz-rdma-reply: 200\r\nx-amz-rdma-bytes-transferred: 64\r\nContent-Length: 0\r\n\r\n").await.unwrap();
+            assert!(head.contains(&format!(":{bytes:08x}:12345678:0007:001234:")));
+            let reply = format!(
+                "HTTP/1.1 200 OK\r\nx-amz-rdma-reply: 200\r\nx-amz-rdma-bytes-transferred: {bytes}\r\nContent-Length: 0\r\n\r\n"
+            );
+            peer.write_all(reply.as_bytes()).await.unwrap();
         }
     });
     client.connect().await.unwrap();
-    for (driver, nic, request) in [(0, 2, put), (1, 0, get)] {
+    for (driver, nic, bytes, request) in [
+        (0, 2, 64, put),
+        (1, 0, 64, get),
+        (0, 0, 0, ready.put(0, 0, &[]).unwrap()),
+        (1, 2, 0, ready.get(1, 2, 0).unwrap()),
+    ] {
         let (receipt, finished) = request
             .send(&mut client, "/bucket/key", Policy::default())
             .await
@@ -100,7 +110,7 @@ async fn all_selected_devices_precede_prewarm_and_roll_back_on_stop() {
         assert_eq!(
             receipt,
             Receipt::Transferred {
-                bytes: 64,
+                bytes,
                 assumed: false
             }
         );

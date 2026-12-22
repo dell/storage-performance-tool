@@ -192,6 +192,7 @@ impl Pool {
             // SAFETY: mmap returned a mapping at address zero.
             if unsafe { libc::munmap(raw, bytes as usize) } != 0 {
                 charge.quarantine();
+                return Err(super::QUARANTINED);
             }
             return Err("RDMA mapping returned a null address");
         };

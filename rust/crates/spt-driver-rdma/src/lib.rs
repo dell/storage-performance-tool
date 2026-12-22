@@ -57,7 +57,14 @@ impl RdmaLease {
     fn register(pool: &Pool, owner: Rc<dyn Registrar>, size: u64) -> Result<Self> {
         let mapping = pool.map(size)?;
         let length = size as usize;
-        let mr = owner.register(&mapping, length)?;
+        let mr = match owner.register(&mapping, length) {
+            Ok(mr) => mr,
+            Err(error) => {
+                drop((mapping, owner));
+                healthy()?;
+                return Err(error);
+            }
+        };
         Ok(Self(Some(Region {
             owner,
             mapping,
@@ -152,17 +159,17 @@ impl NicPool {
         healthy()?;
         let region = lease.0.as_ref().unwrap();
         if !Rc::ptr_eq(&region.owner, &self.owner) || !self.pool.owns(&region.mapping) {
+            lease.close()?;
             return Err("foreign RDMA lease");
         }
         self.idle.push(lease);
         Ok(())
     }
     pub fn close(self) -> Result<()> {
-        let mut result = Ok(());
-        for lease in self.idle {
-            result = result.and(lease.close());
-        }
-        result
+        // The pool may hold the final domain reference. All drop failures
+        // quarantine the worker, including failed deregistration of idle MRs.
+        drop(self);
+        healthy()
     }
 }
 
