@@ -87,7 +87,12 @@ impl Execution<'_> {
         let cancel = &self.scenario.cancel;
         let (inputs, collection) = plan.prepare(self.build, cancel)?;
         let started = SystemTime::now();
-        let receipts = self.rt.block_on(self.fleet.run(inputs, cancel.clone()))?;
+        let receipts = self.rt.block_on(collection.observe(
+            self.fleet,
+            inputs,
+            cancel.clone(),
+            &self.scenario.publish,
+        ))?;
         collection.finish(
             receipts,
             started,

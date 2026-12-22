@@ -110,6 +110,9 @@ pub struct StepReply {
     pub phase: i32,
     #[prost(message, optional, tag = "4")]
     pub part: ::core::option::Option<Part>,
+    /// Poll only. The most recent provisional histogram cut, consumed once.
+    #[prost(bytes = "vec", tag = "5")]
+    pub progress: ::prost::alloc::vec::Vec<u8>,
 }
 #[allow(clippy::all)]
 #[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]

@@ -1,6 +1,7 @@
 use serde_json::Value;
 use std::{io, time::Duration};
 
+#[derive(Clone)]
 pub(super) struct Settings {
     pub warmup: f64,
     pub min_turnovers: f64,

@@ -150,6 +150,39 @@ pub struct Collection {
     precondition: bool,
 }
 
+impl Collection {
+    /// Poll the coalesced cuts outside the worker RPC tasks. Results and
+    /// terminal publication always come from independently checked files.
+    pub async fn observe<S: spt_cluster::fleet::Session>(
+        &self,
+        fleet: &mut spt_cluster::fleet::Fleet<S>,
+        inputs: Vec<StepInput>,
+        cancel: Arc<AtomicBool>,
+        publish: &Publisher,
+    ) -> Result<Vec<Result<Evidence, &'static str>>, &'static str> {
+        let nodes: Vec<_> = self.slots.iter().map(|(name, _)| name.clone()).collect();
+        let metrics = self
+            .metrics
+            .clone()
+            .start(&self.id, self.op, self.concurrency, 1)
+            .with_node_id(&nodes[0]);
+        let (run, updates) = fleet.observed(inputs, cancel);
+        tokio::pin!(run);
+        loop {
+            tokio::select! {
+                biased;
+                result = &mut run => return result,
+                _ = tokio::time::sleep(std::time::Duration::from_millis(500)) => {
+                    let cuts: Vec<_> = updates.iter().map(|rx| rx.borrow().clone()).collect();
+                    if let Some(row) = metrics.live_fleet(&nodes, &cuts) {
+                        publish(row);
+                    }
+                }
+            }
+        }
+    }
+}
+
 fn persist(path: &Path, data: &Value) -> io::Result<()> {
     let file = File::create_new(path)?;
     serde_json::to_writer(file, data).map_err(io::Error::other)

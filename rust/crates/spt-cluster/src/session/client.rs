@@ -46,7 +46,7 @@ async fn client(
         .map_err(|_| "worker connection timed out")?
         .map_err(|_| "worker connection failed")?;
     Ok(WorkerClient::new(channel)
-        .max_decoding_message_size(MESSAGE_LIMIT)
+        .max_decoding_message_size(super::REPLY_LIMIT)
         .max_encoding_message_size(MESSAGE_LIMIT))
 }
 
@@ -195,6 +195,7 @@ impl Controller {
         action: super::wire::step_request::Action,
     ) -> Result<super::wire::StepReply, &'static str> {
         let sequence = self.reserve()?;
+        let poll = matches!(action, super::wire::step_request::Action::Poll(_));
         let request = self.key.authorize(super::wire::StepRequest {
             sequence,
             step,
@@ -206,6 +207,16 @@ impl Controller {
             .map_err(|_| "worker step command failed")?
             .into_inner();
         let phase = reply.phase();
+        if !reply.progress.is_empty()
+            && (!poll
+                || reply.progress.len() as u64 > spt_core::WORKER_STATISTICS_LIMIT
+                || !matches!(
+                    phase,
+                    super::Phase::Running | super::Phase::Succeeded | super::Phase::Failed
+                ))
+        {
+            return Err("unexpected worker progress");
+        }
         if reply.sequence != sequence || reply.step != step || phase == super::Phase::Unspecified {
             return Err("wrong worker step acknowledgement");
         }

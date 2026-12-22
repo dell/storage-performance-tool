@@ -132,6 +132,7 @@ struct Snapshot {
 
 /// Parsed before output or provisioning. Start the measurement clock only
 /// after the driver is ready, just before admission.
+#[derive(Clone)]
 pub struct MetricsConfig(Settings);
 
 impl MetricsConfig {

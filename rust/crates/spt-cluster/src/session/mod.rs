@@ -4,7 +4,7 @@ mod rpc;
 mod server;
 mod steps;
 pub(crate) use steps::engine_drain;
-pub use steps::{Finished, Prepared, StepInput, Steps};
+pub use steps::{Finished, Prepared, Progress, StepInput, Steps};
 pub use wire::{Artifact, Phase};
 #[cfg(test)]
 mod tests;
@@ -26,8 +26,9 @@ pub use server::{Stop, Worker};
 pub const BASE_DRAIN: Duration = Duration::from_secs(30);
 pub const IDLE_EXIT_TIMEOUT: Duration = Duration::from_secs(BASE_DRAIN.as_secs() + 5);
 
-const PROTOCOL: u32 = 4;
+const PROTOCOL: u32 = 5;
 const MESSAGE_LIMIT: usize = 16 * 1024;
+const REPLY_LIMIT: usize = MESSAGE_LIMIT + spt_core::WORKER_STATISTICS_LIMIT as usize;
 pub(crate) const RPC_TIMEOUT: Duration = Duration::from_secs(5);
 const AUTH: &str = "authorization";
 

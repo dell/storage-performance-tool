@@ -101,7 +101,7 @@ shards. Only an explicit step handler can accept work.
 3. Start `Worker::serve` and call `Controller::open`. The worker enforces
    TLS 1.3 with HTTP/2 and a per-launch bearer credential on every RPC.
    The client uses rustls defaults with the pinned launch certificate.
-   Both ends check protocol version 4 and complete, consistent native
+   Both ends check protocol version 5 and complete, consistent native
    schema 2 build records. The launcher must check binary SHA-256
    separately. A matching build record alone cannot establish file identity.
 4. Send heartbeats well within the lease returned by `Controller::lease`.
@@ -118,7 +118,8 @@ Key exchange and session opening each have a five-second timeout. The
 worker accepts whole-millisecond leases from 100 ms to five minutes and
 a drain limit of up to one day. It admits at most 16 connections including
 TLS handshakes, eight concurrent HTTP/2 streams per connection, 16 queued
-commands and 16 KiB per message. A new connection has one second or half
+commands and 16 KiB per request. Replies allow another 1 MiB for a
+provisional measurement on a step poll. A new connection has one second or half
 the lease, whichever is shorter, to finish TLS and present an authenticated
 RPC. An idle connection closes after one lease. A successful open, fresh heartbeat or
 newly queued step command extends the session. The listener retries transient
@@ -181,6 +182,19 @@ incomplete evidence. Never retry an interrupted exchange on the session.
 The coordinator must check custody and contributor identity before merging
 results. No request carries a host output path.
 
+### Live progress
+
+`Fleet::observed` supplies one receiver per participant for the current
+step. The worker manager samples at most every 500 ms during execution
+and sends final counts after drain. Each poll takes the most recent
+available sample. Neither side queues a history. Losing a session
+clears its sample. The controller combines histogram buckets under
+the planner's node labels. Missing or invalid samples leave the row
+partial. An idle slice has no live sample.
+
+Counters and timings can cross a cut at different instants. These
+observations never establish terminal custody or produce summary files.
+
 ### Terminal metrics
 
 An active participant exports a private `Statistics` file after drain.
@@ -192,7 +206,9 @@ choose the layout or the size of a decompression buffer.
 Use [Measurement::read](../spt-metrics/src/native/merge.rs) with the
 participant's accepted and failed operation counts. Pass the results
 to `MetricsConfig::aggregate` in plan order, with the Entry Node first.
-It checks the run, step and operation. Supply `Idle` only for a verified
+It checks the run, step and operation. The controller derives each
+worker's mean rates from its counts and elapsed time and applies the
+configured steady thresholds to each worker before combining windows. Supply `Idle` only for a verified
 empty participant and `Missing` for a lost or unusable result.
 
 The aggregate sums counts and rates and computes percentiles from the

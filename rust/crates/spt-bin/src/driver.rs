@@ -32,6 +32,7 @@ pub struct Step {
     pub metrics: StepMetrics,
     pub directory: PathBuf,
     pub publish: Publisher,
+    pub progress: Option<spt_cluster::session::Progress>,
     pub last_publish: Mutex<Instant>,
     pub precondition: bool,
 }
@@ -147,7 +148,13 @@ impl Workload for Step {
         }
         let mut last = self.last_publish.lock().unwrap();
         if last.elapsed() >= Duration::from_millis(500) {
-            (self.publish)(self.metrics.json());
+            if let Some(progress) = &self.progress {
+                if let Some(cut) = self.metrics.progress() {
+                    progress.publish(cut);
+                }
+            } else {
+                (self.publish)(self.metrics.json());
+            }
             *last = Instant::now();
         }
         Ok(())

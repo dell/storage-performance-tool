@@ -503,3 +503,53 @@ async fn over_budget_artifact_closes_the_session_before_another_command() {
         Ok(Stop::PipeClosed)
     );
 }
+
+#[tokio::test]
+async fn poll_consumes_only_the_latest_bounded_cut_for_this_ordinal() {
+    struct Reporter(Progress);
+    impl Prepared for Reporter {
+        fn progress(&self) -> Option<Progress> {
+            Some(self.0.clone())
+        }
+        fn execute(self, stop: &AtomicBool) -> Finished {
+            while !stop.load(Ordering::Acquire) {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            Finished::new(false)
+        }
+    }
+    let (pipe, key, worker, contact) = bind(LONG).await;
+    let sample = Progress::default();
+    let sink = sample.clone();
+    let exit = tokio::spawn(worker.serve_with_steps(LONG, move |_, steps| {
+        let old = std::sync::Mutex::new(Some(sink));
+        steps.run(0, move |_, _| {
+            Some(Reporter(old.lock().unwrap().take().unwrap_or_default()))
+        })
+    }));
+    let mut client = Controller::open(&contact, key, &build()).await.unwrap();
+    for step in 1..=2 {
+        client.prepare(step, input(false)).await.unwrap();
+        until(&mut client, step, Phase::Prepared).await;
+        client.start(step).await.unwrap();
+        let cap = spt_core::WORKER_STATISTICS_LIMIT as usize;
+        sample.publish(vec![1]);
+        sample.publish(vec![7; cap]);
+        sample.publish(vec![9; cap + 1]);
+        let (phase, data) = client.poll_progress(step).await.unwrap();
+        assert_eq!(phase, Phase::Running);
+        if step == 1 {
+            assert_eq!(data.len(), cap);
+            assert!(data.iter().all(|&b| b == 7));
+        } else {
+            assert!(data.is_empty());
+        }
+        assert!(client.poll_progress(step).await.unwrap().1.is_empty());
+        client.halt(step).await.unwrap();
+        until(&mut client, step, Phase::Failed).await;
+        client.release(step).await.unwrap();
+    }
+    client.cancel().await.unwrap();
+    assert_eq!(exit.await.unwrap(), Ok(Stop::Cancelled));
+    drop(pipe);
+}

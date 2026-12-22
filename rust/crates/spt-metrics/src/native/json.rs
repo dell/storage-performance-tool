@@ -76,6 +76,15 @@ impl StepMetrics {
     /// One node row. The HTTP responder wraps rows in an array.
     pub fn json(&self) -> Value {
         let (stats, steady, terminal) = self.snapshot();
+        self.render(&stats, steady.as_deref(), terminal)
+    }
+
+    pub(super) fn render(
+        &self,
+        stats: &Snapshot,
+        steady: Option<&Steady>,
+        terminal: bool,
+    ) -> Value {
         let s = &self.settings;
         let elapsed = seconds(stats.sample.time);
         let done = stats.sample.counts.done();
@@ -113,9 +122,9 @@ impl StepMetrics {
         if !s.cluster_id.trim().is_empty() {
             row["cluster_id"] = json!(s.cluster_id);
         }
-        add_metrics(&mut row, &stats, terminal);
+        add_metrics(&mut row, stats, terminal);
         if let Some(steady) = steady {
-            row["steady"] = steady_json(&steady);
+            row["steady"] = steady_json(steady);
         }
         if terminal {
             row["terminal"] = json!(true);

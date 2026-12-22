@@ -182,3 +182,76 @@ fn overflow_cannot_wrap_to_a_plausible_smaller_total() {
         Some(OVERFLOW)
     );
 }
+
+#[test]
+fn recompute_rates_and_window_quality_before_combining_workers() {
+    let mut wire: Value = serde_json::from_slice(&measurement(2, 11)).unwrap();
+    wire["total"]["sample"]["time"] = json!(Duration::from_micros(2_500_999));
+    wire["total"]["mean"]["success"] = json!(1e300);
+    let window = &mut wire["steady"];
+    window["status"] = json!(Status::Valid);
+    window["turnovers"] = json!(1e300);
+    window["stats"]["sample"]["time"] = json!(Duration::from_micros(500));
+    window["start"] = json!(Duration::from_millis(1));
+    window["stats"]["mean"]["success"] = json!(1e300);
+    let bytes = serde_json::to_vec(&wire).unwrap();
+    let worker = Measurement::read(bytes.as_slice(), 4, 0).unwrap();
+    let fleet = aggregate(vec![("first", Contribution::Measured(worker))]).unwrap();
+    let (total, steady, _) = fleet.metrics.snapshot();
+    assert_eq!(total.mean.success, 4. / 2.5);
+    let steady = steady.unwrap();
+    assert_eq!(steady.status, Status::Short);
+    assert_eq!(steady.turnovers, Some(2.));
+    assert_eq!(steady.stats.as_ref().unwrap().mean.success, 4000.);
+}
+
+#[test]
+fn a_cut_may_split_a_corrupt_failure_but_the_total_must_reconcile() {
+    let mut wire: Value = serde_json::from_slice(&measurement(2, 10)).unwrap();
+    let read = |wire: &Value| Measurement::read(serde_json::to_vec(wire).unwrap().as_slice(), 4, 1);
+    wire["total"]["sample"]["counts"]["failed"] = json!(1);
+    wire["total"]["sample"]["counts"]["corrupt"] = json!(1);
+    wire["steady"]["stats"]["sample"]["counts"]["corrupt"] = json!(1);
+    assert!(read(&wire).is_ok());
+    wire["steady"]["stats"]["sample"]["counts"]["corrupt"] = json!(2);
+    assert!(read(&wire).is_err());
+    wire["total"]["sample"]["counts"]["corrupt"] = json!(2);
+    assert!(read(&wire).is_err());
+}
+
+#[test]
+fn progress_merges_histograms_without_claiming_terminal_coverage() {
+    let engine = |name| StepMetrics::new(&json!({}), name, OpType::Read, 1, 1).unwrap();
+    let first = engine("read");
+    let second = engine("read");
+    let monitor = engine("read");
+    for _ in 0..500 {
+        first.record(0, true, 100, 10, 10);
+    }
+    second.record(0, true, 1, 1000, 1000);
+    second.finish();
+    let nodes = ["entry".to_owned(), "second".to_owned()];
+    let cuts = [
+        first.progress().map(Arc::from),
+        second.progress().map(Arc::from),
+    ];
+    let row = monitor.live_fleet(&nodes, &cuts).unwrap();
+    assert_eq!(row["operations"]["success_count"], 501);
+    assert_eq!(row["timing"]["duration"]["p99_us"], 10);
+    assert_eq!(row["bandwidth"]["bytes_total"], 50001);
+    assert_eq!(row["partial"], false);
+    assert_eq!(row["test_state"], 1);
+    assert!(row.get("terminal").is_none());
+    assert!(row.get("steady").is_none());
+    for bad in [
+        None,
+        Some(Arc::from([0u8])),
+        engine("old").progress().map(Arc::from),
+    ] {
+        let partial = monitor.live_fleet(&nodes, &[bad, cuts[1].clone()]).unwrap();
+        assert_eq!(partial["partial"], true);
+        assert_eq!(partial["contributors_present"], json!(["second"]));
+        assert_eq!(partial["operations"]["success_count"], 1);
+    }
+    assert!(monitor.live_fleet(&nodes, &[None, None]).is_none());
+}

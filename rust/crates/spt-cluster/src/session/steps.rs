@@ -27,12 +27,33 @@ pub struct StepInput {
     pub precondition: bool,
 }
 
+/// One replaceable, provisional cut for a single step. Polling never
+/// blocks the engine on a slow controller and consumes each cut once.
+#[derive(Clone, Default)]
+pub struct Progress(Arc<std::sync::Mutex<Vec<u8>>>);
+
+impl Progress {
+    pub fn publish(&self, bytes: Vec<u8>) {
+        if bytes.len() as u64 <= spt_core::WORKER_STATISTICS_LIMIT {
+            *self.0.lock().unwrap() = bytes;
+        }
+    }
+
+    fn take(&self) -> Vec<u8> {
+        std::mem::take(&mut *self.0.lock().unwrap())
+    }
+}
+
 /// Running a prepared step consumes it. Implementations must observe stop
 /// during both preparation and execution, and return only after drain.
 pub trait Prepared: Send + 'static {
     /// Whole seconds the engine can spend resolving in-flight operations.
     /// Steps without an engine use the supervisor's original deadline.
     fn operation_wait(&self) -> Option<u64> {
+        None
+    }
+
+    fn progress(&self) -> Option<Progress> {
         None
     }
 
@@ -104,12 +125,19 @@ impl Steps {
         prepare: Arc<impl Fn(StepInput, &AtomicBool) -> Option<T> + Send + Sync + 'static>,
     ) {
         let mut ordinal = 1u64;
-        let mut state = State::Empty;
+        let mut state: State<T> = State::Empty;
+        let mut progress = None;
         while let Some((request, reply)) = self.requests.blocking_recv() {
             if self.stop.load(Ordering::Acquire) || reply.is_closed() {
                 break;
             }
             let step = request.step;
+            let poll = matches!(request.action, Some(Action::Poll(_)));
+            if matches!(request.action, Some(Action::Start(_)))
+                && let State::Prepared(step) = &state
+            {
+                progress = step.progress();
+            }
             let phase = if step == ordinal {
                 request
                     .action
@@ -134,6 +162,7 @@ impl Steps {
                     .store(engine_drain(wait).as_secs(), Ordering::Release);
             }
             if phase == Phase::Released {
+                progress = None;
                 self.drain_seconds.store(0, Ordering::Release);
                 let Some(next) = ordinal.checked_add(1) else {
                     break;
@@ -145,6 +174,11 @@ impl Steps {
                 step,
                 phase: phase.into(),
                 part,
+                progress: if poll {
+                    progress.as_ref().map(Progress::take).unwrap_or_default()
+                } else {
+                    Vec::new()
+                },
             }));
         }
         // Wake the supervisor before joining a possibly blocked step.

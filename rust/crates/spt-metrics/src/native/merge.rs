@@ -1,5 +1,6 @@
-//! Terminal measurements for authenticated, ordered contributors. All
-//! histogram work happens after the engine has frozen its final cuts.
+//! Measurements for authenticated, ordered contributors. Provisional
+//! snapshots do not participate in receipt validation or terminal output.
+mod live;
 use super::{MetricsConfig, Rates, Snapshot, Steady, StepMetrics, meter::Timing};
 use crate::{HIST_MAX_US, HIST_MIN_US, HIST_SIGFIG};
 use hdrhistogram::Histogram;
@@ -119,7 +120,8 @@ impl Timing {
             high += u128::from(value.min(self.max)) * count;
         }
         self.mean = self.sum as f64 / n.max(1) as f64;
-        if self.overflow > self.hist.count_at(HIST_MAX_US)
+        if (self.overflow > 0 && self.max != HIST_MAX_US)
+            || self.overflow > self.hist.count_at(HIST_MAX_US)
             || self.min > self.max
             || self.max > HIST_MAX_US
             || (n == 0 && (self.max != 0 || self.sum != 0))
@@ -173,7 +175,8 @@ impl Snapshot {
     fn validate(&mut self, window: bool) -> Result<()> {
         let c = self.sample.counts;
         if c.success.checked_add(c.failed).is_none()
-            || c.corrupt > c.failed
+            // A live cut can split the separate failure and corruption increments.
+            || (!window && c.corrupt > c.failed)
             || self.sample.time.as_nanos() > u64::MAX as u128
             || self.mean_flight < 0.
             || [self.last, self.mean]
@@ -182,6 +185,16 @@ impl Snapshot {
         {
             return Err(INVALID);
         }
+        // Whole-step rates use millisecond resolution. A steady cut uses
+        // the full duration, as on the recording worker.
+        self.mean = Rates::over(
+            c,
+            if window {
+                self.sample.time.as_secs_f64()
+            } else {
+                self.sample.time.as_millis() as f64 / 1000.
+            },
+        );
         for t in [
             &mut self.timings.duration,
             &mut self.timings.latency,
@@ -249,6 +262,7 @@ impl Steady {
         match (self.status, &mut self.stats) {
             (Status::NotReached, None)
                 if self.start.is_none()
+                    && self.start_cost.is_none()
                     && self.turnovers.is_none()
                     && self.cv.is_none()
                     && self.trend.is_none() =>
@@ -257,6 +271,7 @@ impl Steady {
             }
             (Status::Valid | Status::Short, Some(stats))
                 if self.start.is_some()
+                    && self.start_cost.is_some()
                     && self.turnovers.is_some_and(|n| n >= 0.)
                     && self.cv.is_none_or(|n| n >= 0.) =>
             {
@@ -400,7 +415,7 @@ impl MetricsConfig {
             {
                 return Err("invalid worker identity");
             }
-            let record = match input {
+            let mut record = match input {
                 Contribution::Missing => continue,
                 Contribution::Idle => {
                     present.push(name);
@@ -416,6 +431,11 @@ impl MetricsConfig {
                 return Err("wrong worker measurement identity");
             }
             present.push(name);
+            if let Some(stats) = &record.steady.stats {
+                let (status, turnovers) = stats.classify(&self.0);
+                record.steady.status = status;
+                record.steady.turnovers = Some(turnovers);
+            }
             if !causes.contains(&record.steady.cause) {
                 causes.push(record.steady.cause.clone());
             }
@@ -470,18 +490,7 @@ impl MetricsConfig {
 
 impl FleetMetrics {
     pub fn json(&self) -> Value {
-        let mut row = self.metrics.json();
-        row["scope"] = json!("fleet");
-        row["role"] = json!("aggregate");
-        row["nodes_count"] = json!(self.nodes.len());
-        row["nodes_present"] = json!(self.nodes);
-        row["contributors_present"] = json!(self.present);
-        let partial = self.present.len() != self.nodes.len();
-        row["partial"] = json!(partial);
-        if partial {
-            row.as_object_mut().unwrap().remove("terminal");
-        }
-        row
+        coverage(self.metrics.json(), &self.nodes, &self.present)
     }
 
     /// The legacy summary files cannot express incomplete coverage.
@@ -491,6 +500,20 @@ impl FleetMetrics {
         }
         self.metrics.write_summary(dir, self.nodes.len())
     }
+}
+
+fn coverage(mut row: Value, nodes: &[String], present: &[String]) -> Value {
+    row["scope"] = json!("fleet");
+    row["role"] = json!("aggregate");
+    row["nodes_count"] = json!(nodes.len());
+    row["nodes_present"] = json!(nodes);
+    row["contributors_present"] = json!(present);
+    let partial = present.len() != nodes.len();
+    row["partial"] = json!(partial);
+    if partial {
+        row.as_object_mut().unwrap().remove("terminal");
+    }
+    row
 }
 
 #[cfg(test)]

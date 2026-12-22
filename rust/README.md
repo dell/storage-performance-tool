@@ -104,8 +104,10 @@ item rows for recovery. A partial list can omit objects. The controller
 withholds complete summaries when a receipt is missing or inconsistent.
 See [step collection](crates/spt-cluster/README.md#collecting-a-distributed-step).
 
-This route currently reports terminal samples only. Distributed REST
-submission and live fleet monitoring are still pending. The standalone
+Live progress combines the latest samples from responding workers.
+Totals can change as workers join the sample or drop out. Only the
+verified step results establish final counts. Distributed REST
+submission is still pending. The standalone
 `engine` and REST `node` commands continue to run a single engine.
 
 ## Monitor and control

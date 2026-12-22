@@ -64,6 +64,8 @@ message StepReply {
   uint64 step = 2;
   Phase phase = 3;
   Part part = 4;
+  // Poll only. The most recent provisional histogram cut, consumed once.
+  bytes progress = 5;
 }
 enum Phase {
   UNSPECIFIED = 0;

@@ -32,6 +32,24 @@ pub(super) struct Steady {
     pub stats: Option<Snapshot>,
 }
 
+impl Snapshot {
+    pub(super) fn classify(&self, settings: &Settings) -> (SteadyWindowStatus, f64) {
+        let done = self.sample.counts.done();
+        let turnovers = done as f64 / self.mean_flight.max(1.);
+        let elapsed = self.sample.time;
+        let status = if done > 0
+            && !elapsed.is_zero()
+            && elapsed >= settings.min_duration
+            && turnovers >= settings.min_turnovers
+        {
+            SteadyWindowStatus::Valid
+        } else {
+            SteadyWindowStatus::Short
+        };
+        (status, turnovers)
+    }
+}
+
 impl Window {
     pub fn arm(&mut self) {
         self.armed = true;
@@ -102,23 +120,13 @@ impl Window {
             } else {
                 (end.gauge.current as f64 + start.gauge.current as f64) / 2.
             };
-            let done = stats.sample.counts.done();
-            let turnovers = done as f64 / stats.mean_flight.max(1.);
-            let elapsed = stats.sample.time;
-            result.status = if done > 0
-                && !elapsed.is_zero()
-                && elapsed >= settings.min_duration
-                && turnovers >= settings.min_turnovers
-            {
-                SteadyWindowStatus::Valid
-            } else {
-                SteadyWindowStatus::Short
-            };
+            let (status, turnovers) = stats.classify(settings);
+            result.status = status;
             result.start = Some(first.time);
             result.start_cost = Some(start.acquisition);
             result.turnovers = Some(turnovers);
             (result.trend, result.cv) = self.series.indicators(turnovers);
-            stats.mean = super::Rates::over(stats.sample.counts, elapsed.as_secs_f64());
+            stats.mean = super::Rates::over(stats.sample.counts, stats.sample.time.as_secs_f64());
             result.stats = Some(stats);
         }
         self.series = Series::default();

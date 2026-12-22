@@ -11,11 +11,14 @@ use std::{
     time::Duration,
 };
 use tokio::{
-    sync::Mutex,
+    sync::{Mutex, watch},
     task::JoinSet,
     time::{Instant, sleep, timeout},
 };
 
+/// One coalescing channel per ordinal and participant. A failed session
+/// clears its cut. A completed participant retains its final counts.
+pub type Sample = Option<Arc<[u8]>>;
 type Result<T> = std::result::Result<T, &'static str>;
 const TRANSFER: Duration = Duration::from_secs(1800);
 const POLL: Duration = Duration::from_millis(50);
@@ -136,6 +139,29 @@ impl<S: Session> Fleet<S> {
         inputs: Vec<StepInput>,
         cancel: Arc<AtomicBool>,
     ) -> Result<Vec<Result<Evidence>>> {
+        self.observed(inputs, cancel).0.await
+    }
+
+    /// The returned future owns admission through release, just like run.
+    /// Keep driving it even after requesting a cooperative stop.
+    pub fn observed(
+        &mut self,
+        inputs: Vec<StepInput>,
+        cancel: Arc<AtomicBool>,
+    ) -> (
+        impl Future<Output = Result<Vec<Result<Evidence>>>> + '_,
+        Vec<watch::Receiver<Sample>>,
+    ) {
+        let (senders, receivers) = (0..inputs.len()).map(|_| watch::channel(None)).unzip();
+        (self.dispatch(inputs, cancel, senders), receivers)
+    }
+
+    async fn dispatch(
+        &mut self,
+        inputs: Vec<StepInput>,
+        cancel: Arc<AtomicBool>,
+        progress: Vec<watch::Sender<Sample>>,
+    ) -> Result<Vec<Result<Evidence>>> {
         if self.closed || inputs.is_empty() || inputs.len() > self.members.len() {
             return Err("invalid or closed worker fleet");
         }
@@ -156,7 +182,7 @@ impl<S: Session> Fleet<S> {
 
         let lost = Arc::new(AtomicBool::new(false));
         let mut tasks = JoinSet::new();
-        for (index, member) in members[..n].iter().enumerate() {
+        for (index, (member, tx)) in members[..n].iter().zip(progress).enumerate() {
             let budget = budgets[index];
             let cancel = cancel.clone();
             let lost = lost.clone();
@@ -166,11 +192,12 @@ impl<S: Session> Fleet<S> {
                 let mut guard = session.lock().await;
                 let result = match guard.as_mut() {
                     Some(worker) => {
-                        execute(worker.control(), ordinal, &cancel, &lost, budget).await
+                        execute(worker.control(), ordinal, &cancel, &lost, budget, &tx).await
                     }
                     None => Err(LOST),
                 };
                 if result.is_err() {
+                    tx.send_replace(None);
                     lost.store(true, Ordering::Release);
                     // Never renew a lost or drain-timed-out session while
                     // survivors are still collecting their evidence.
@@ -319,6 +346,7 @@ async fn execute(
     cancel: &AtomicBool,
     lost: &AtomicBool,
     budget: Duration,
+    tx: &watch::Sender<Sample>,
 ) -> Result<Evidence> {
     if cancel.load(Ordering::Acquire) || lost.load(Ordering::Acquire) {
         return Err("worker start cancelled");
@@ -333,7 +361,11 @@ async fn execute(
         if deadline.is_some_and(|end| Instant::now() >= end) {
             return Err("worker step drain timed out");
         }
-        match control.poll(step).await? {
+        let (phase, sample) = control.poll_progress(step).await?;
+        if !sample.is_empty() && !tx.is_closed() {
+            tx.send_replace(Some(sample.into()));
+        }
+        match phase {
             Phase::Running => sleep(POLL.min(control.lease() / 3)).await,
             Phase::Succeeded => break true,
             Phase::Failed => break false,

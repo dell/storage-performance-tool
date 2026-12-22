@@ -76,7 +76,7 @@ impl Service {
         };
         let worker = WorkerServer::from_arc(self.clone())
             .max_decoding_message_size(MESSAGE_LIMIT)
-            .max_encoding_message_size(MESSAGE_LIMIT);
+            .max_encoding_message_size(super::REPLY_LIMIT);
         // This timer only reclaims idle connections. The supervisor alone
         // decides whether a command is fresh enough to renew the session.
         let (activity, mut idle) = watch::channel(first);

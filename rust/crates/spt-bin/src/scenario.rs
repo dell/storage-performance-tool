@@ -310,7 +310,7 @@ impl PreparedStep {
         self,
         cancel: &AtomicBool,
         publish: &Publisher,
-        measurement: Option<&mut File>,
+        measurement: Option<(&mut File, spt_cluster::session::Progress)>,
     ) -> Result<(), String> {
         if cancel.load(Relaxed) {
             return Err("run cancelled".into());
@@ -333,7 +333,7 @@ impl PreparedStep {
         directory: PathBuf,
         cancel: &AtomicBool,
         publish: &Publisher,
-        measurement: Option<&mut File>,
+        measurement: Option<(&mut File, spt_cluster::session::Progress)>,
     ) -> Result<(), String> {
         let Self {
             id,
@@ -359,6 +359,7 @@ impl PreparedStep {
             metrics,
             directory,
             publish: publish.clone(),
+            progress: measurement.as_ref().map(|(_, progress)| progress.clone()),
             last_publish: Mutex::new(Instant::now()),
             precondition,
         });
@@ -378,8 +379,11 @@ impl PreparedStep {
                 .write_artifacts(&step.directory)
                 .map_err(|_| "cannot write step results")?;
         }
-        if let Some(file) = measurement {
+        if let Some((file, progress)) = measurement {
             step.metrics.export(file)?;
+            if let Some(cut) = step.metrics.progress() {
+                progress.publish(cut);
+            }
         }
         let (ok, failed, _) = step.metrics.totals();
         let mut final_row = step.metrics.json();

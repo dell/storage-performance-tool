@@ -1,6 +1,6 @@
 //! Dedicated authenticated worker entry point. No scenario or CLI parsing.
 use super::{PreparedStep, ValidatedStep, settings};
-use spt_cluster::session::{Artifact, Finished, Prepared, StepInput};
+use spt_cluster::session::{Artifact, Finished, Prepared, Progress, StepInput};
 use std::{
     fs::File,
     io::Write,
@@ -17,6 +17,7 @@ pub struct Participant {
     step: Option<PreparedStep>,
     root: TempDir,
     output: bool,
+    progress: Progress,
 }
 
 /// Validate the same settings as a local step, without consulting a profile
@@ -58,10 +59,15 @@ pub fn prepare(input: StepInput, stop: &AtomicBool, workspace: &Path) -> Option<
         step,
         root,
         output: input.output,
+        progress: Progress::default(),
     })
 }
 
 impl Prepared for Participant {
+    fn progress(&self) -> Option<Progress> {
+        Some(self.progress.clone())
+    }
+
     fn operation_wait(&self) -> Option<u64> {
         self.step.as_ref().map(|step| step.limits.drain.as_secs())
     }
@@ -73,7 +79,12 @@ impl Prepared for Participant {
 
 impl Participant {
     fn run(self, stop: &AtomicBool) -> Option<Finished> {
-        let Self { step, root, output } = self;
+        let Self {
+            step,
+            root,
+            output,
+            progress,
+        } = self;
         let Some(step) = step else {
             let mut finished = Finished::new(true);
             if output {
@@ -96,7 +107,8 @@ impl Participant {
         let row = last.clone();
         let publish: spt_api::Publisher = Arc::new(move |value| *row.lock().unwrap() = Some(value));
         let mut statistics = tempfile::tempfile().ok()?;
-        let outcome = step.execute_with_measurement(stop, &publish, Some(&mut statistics));
+        let outcome =
+            step.execute_with_measurement(stop, &publish, Some((&mut statistics, progress)));
         let success = outcome.is_ok();
         // Only expose known local diagnoses. Storage errors and peer text
         // may contain private data and must never be copied verbatim.

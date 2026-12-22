@@ -562,3 +562,53 @@ async fn verified_receipts_preserve_unresolved_custody_on_halt() {
     .await
     .unwrap()
 }
+
+#[tokio::test]
+async fn progress_precedes_verified_receipts_on_real_workers() {
+    use spt_bin::distributed::DistributedStep;
+    use std::{sync::Mutex, time::SystemTime};
+    if spt_bin::build().status() != RecordStatus::Complete {
+        return;
+    }
+    timeout(Duration::from_secs(30), async {
+        let home = tempfile::tempdir().unwrap();
+        let mut fleet = Fleet::new(vec![
+            Member::new(launch(home.path()).await),
+            Member::new(launch(home.path()).await),
+        ]);
+        let cancel = Arc::new(AtomicBool::new(false));
+        let rows = Arc::new(Mutex::new(Vec::new()));
+        let sink = rows.clone();
+        let publish: spt_api::Publisher = Arc::new(move |row| sink.lock().unwrap().push(row));
+        let mut config = sample("create", 24).config;
+        config
+            .merge(&serde_json::json!({
+                "load-step-node-addrs":["second"], "load-op-limit-rate":8
+            }))
+            .unwrap();
+        let plan = DistributedStep::validate(&config, home.path(), false).unwrap();
+        let (inputs, collection) = plan.prepare(&spt_bin::build(), &cancel).unwrap();
+        let start = SystemTime::now();
+        let receipts = collection
+            .observe(&mut fleet, inputs, cancel, &publish)
+            .await
+            .unwrap();
+        collection.finish(receipts, start, &publish, false).unwrap();
+        fleet.close().await.unwrap();
+        let seen = rows.lock().unwrap();
+        let (last, live) = seen.split_last().unwrap();
+        assert_eq!(last["terminal"], true);
+        assert_eq!(last["operations"]["success_count"], 24);
+        assert!(live.iter().any(|row| row["partial"] == false
+            && (1..24).contains(&row["operations"]["success_count"].as_u64().unwrap())));
+        for row in live {
+            assert!(row.get("terminal").is_none());
+            assert_eq!(row["nodes_count"], 2);
+            assert_eq!(row["step_id"], "create");
+            assert_eq!(row["scope"], "fleet");
+            assert!(!row.to_string().contains("private-marker"));
+        }
+    })
+    .await
+    .unwrap();
+}

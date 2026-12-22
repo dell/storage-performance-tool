@@ -178,7 +178,16 @@ impl Controller {
     }
 
     pub async fn poll(&mut self, step: u64) -> Result<Phase, &'static str> {
-        self.step(step, Action::Poll(Empty {})).await
+        Ok(self.poll_progress(step).await?.0)
+    }
+
+    pub async fn poll_progress(&mut self, step: u64) -> Result<(Phase, Vec<u8>), &'static str> {
+        let reply = self.exchange(step, Action::Poll(Empty {})).await?;
+        if reply.part.is_some() {
+            return Err("unexpected worker artifact");
+        }
+        self.accept_part(reply.sequence);
+        Ok((reply.phase(), reply.progress))
     }
 
     pub async fn start(&mut self, step: u64) -> Result<(), &'static str> {
