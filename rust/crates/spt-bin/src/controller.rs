@@ -2,7 +2,10 @@
 use super::{argument, failure};
 use spt_build_info::{EngineBuildInfo, RecordStatus};
 use spt_cli::verify::Verify;
-use spt_cluster::fleet::Member;
+use spt_cluster::{
+    fleet::Member,
+    session::{Controller, InspectNics},
+};
 use spt_orchestrator::{Payload, Platform, RemoteWorker, SshHost, WorkerImage};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::{
@@ -32,19 +35,55 @@ fn destinations(options: &Verify) -> std::result::Result<Vec<Option<SshHost>>, (
     Ok(hosts)
 }
 
-pub(super) fn probe(
-    options: &Verify,
-) -> std::result::Result<Vec<Result<&'static str>>, (u8, String)> {
+pub(super) struct Probe {
+    pub source: &'static str,
+    pub passed: bool,
+    pub details: String,
+}
+
+pub(super) fn probe(options: &Verify) -> std::result::Result<Vec<Result<Probe>>, (u8, String)> {
     let hosts = destinations(options)?;
+    let preview = &options.preview;
+    let requests = Arc::new(
+        preview
+            .interfaces
+            .iter()
+            .enumerate()
+            .map(|(index, interfaces)| {
+                let endpoints = if interfaces.is_empty() {
+                    vec![]
+                } else if preview.slice {
+                    spt_cluster::endpoint_slice(&preview.endpoints, hosts.len(), index).to_vec()
+                } else {
+                    preview.endpoints.clone()
+                };
+                let request = InspectNics {
+                    interfaces: interfaces.clone(),
+                    endpoints,
+                    rdma: false,
+                };
+                Controller::check_inspection(&request).map_err(|e| argument(e.into()))?;
+                Ok(request)
+            })
+            .collect::<std::result::Result<Vec<_>, (u8, String)>>()?,
+    );
+    let threads = preview.threads;
     let runtime = crate::control()?;
     let results = runtime.block_on(async {
         let mut tasks = JoinSet::new();
         let result = tokio::select! {
             biased;
             _ = crate::signal() => Err("verification interrupted"),
-            outcome = admit(options, hosts, &mut tasks, |worker, source| async move {
-                worker.close_idle().await?;
-                Ok(source)
+            outcome = admit(options, hosts, &mut tasks, move |index,mut worker, source| {
+                let request=requests[index].clone();
+                async move {
+                    let build=worker.build().clone();
+                    let reply=worker.controller().inspect_nics(request.clone()).await;
+                    let closed=worker.close_idle().await;
+                    let bytes=reply?;
+                    closed?;
+                    super::verify::describe(source,&build,&request,&bytes,threads)
+                }
             }) => outcome,
         };
         // Process owners schedule reaping on drop. Finish cancellation
@@ -148,7 +187,7 @@ pub(super) async fn launch(
     let result = tokio::select! {
         biased;
         _ = stop => Err("worker launch interrupted"),
-        result = admit(options, hosts, &mut tasks, |worker, _| async move {
+        result = admit(options, hosts, &mut tasks, |_,worker, _| async move {
             Ok(Admitted {
                 build: worker.build().clone(),
                 member: Member::new(worker),
@@ -163,7 +202,7 @@ async fn admit<T: Send + 'static, F: Future<Output = Result<T>> + Send + 'static
     options: &Verify,
     hosts: Vec<Option<SshHost>>,
     tasks: &mut JoinSet<(usize, Result<T>)>,
-    finish: impl Fn(RemoteWorker, &'static str) -> F + Send + Copy + 'static,
+    finish: impl Fn(usize, RemoteWorker, &'static str) -> F + Send + Clone + 'static,
 ) -> Result<Vec<Result<T>>> {
     let controller = crate::build();
     if controller.status() != RecordStatus::Complete {
@@ -210,11 +249,12 @@ async fn admit<T: Send + 'static, F: Future<Output = Result<T>> + Send + 'static
                 break;
             };
             let image = image.clone();
+            let finish = finish.clone();
             let slice = options.slice.clone();
             let dir = options.directory.clone();
             tasks.spawn(async move {
                 let result = match start(host, &image, dir.as_deref(), slice.as_deref()).await {
-                    Ok((worker, source)) => finish(worker, source).await,
+                    Ok((worker, source)) => finish(index, worker, source).await,
                     Err(e) => Err(e),
                 };
                 (index, result)

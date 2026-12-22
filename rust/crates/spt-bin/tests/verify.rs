@@ -70,6 +70,21 @@ async fn refused_without_provenance(dir: &Path, cmd: &mut Command) -> bool {
         String::from_utf8_lossy(&output.stderr).contains("complete native controller build record")
     );
     assert!(check(output, 1).is_empty());
+    let excessive = "x".repeat(17_000);
+    assert!(
+        run(
+            verify(dir).args([
+                "--test-hosts=first",
+                "-e",
+                "http://127.0.0.1",
+                "--interfaces",
+                &excessive
+            ]),
+            2
+        )
+        .await
+        .is_empty()
+    );
     assert!(!dir.join("contacted").exists());
     true
 }
@@ -96,6 +111,30 @@ async fn invalid_lists_and_options_fail_before_any_launch() {
         &["--test-hosts=first", "--ssh-config=relative"],
         &["--test-hosts=first", "--use-rdma"],
         &["--test-hosts=first", "--interfaces=auto"],
+        &[
+            "--test-hosts=first",
+            "--interfaces=none",
+            "-e",
+            "http://127.0.0.1",
+        ],
+        &["--test-hosts=first", "--host-interfaces=absent=none"],
+        &[
+            "--test-hosts=first",
+            "--host-interfaces=first=none",
+            "--host-interfaces=user@FIRST=none",
+        ],
+        &[
+            "--test-hosts=first",
+            "--interfaces=auto,lo",
+            "-e",
+            "http://127.0.0.1",
+        ],
+        &[
+            "--test-hosts=first",
+            "--interfaces=lo",
+            "-e",
+            "http://user:private-marker@127.0.0.1",
+        ],
         &["--test-hosts=first", "--force-cleanup"],
     ] {
         assert!(run(verify(dir).args(flags), 2).await.is_empty());
@@ -119,6 +158,29 @@ async fn local_verification_needs_no_ssh_and_creates_no_results() {
     }
     let output = run(&mut verify(dir), 0).await;
     assert!(output.contains("[local] 127.0.0.1: PASS (current executable)"));
+    assert!(output.contains("NIC lo "));
+    assert!(!output.contains("Endpoint "));
+    let paths = run(
+        verify(dir)
+            .env(
+                "S3_ENDPOINTS",
+                "http://127.0.0.010:9000,http://127.0.0.1:9001",
+            )
+            .env("SPT_INTERFACES", "auto")
+            .env("SPT_HOST_INTERFACES", "localhost=127.0.0.01")
+            .arg("-t3"),
+        0,
+    )
+    .await;
+    assert!(paths.contains("Endpoint 127.0.0.010:9000  IPv4 127.0.0.10"));
+    assert!(paths.contains("Selected lo  source 127.0.0.1  permits 3"));
+    assert_eq!(paths.matches("Path lo ->").count(), 2);
+    let refusal = run(
+        verify(dir).args(["--interfaces=absent_nic_test", "-e", "http://127.0.0.1"]),
+        1,
+    )
+    .await;
+    assert!(refusal.contains("FAIL entry_unresolved"));
     let alias = run(verify(dir).arg("--test-hosts=user@LocalHost."), 0).await;
     assert!(alias.contains("[local] user@LocalHost.: PASS"));
     assert_eq!(fs::read_dir(dir).unwrap().count(), 0);
@@ -235,6 +297,20 @@ async fn loopback_verify_uploads_and_reuses_workers() {
     let output = run(&mut command("fixture"), 0).await;
     assert!(output.contains("[ssh] fixture: PASS (uploaded)"));
     assert!(!output.contains("[local]"));
+    let split = run(
+        command("second,fixture").args([
+            "--interfaces=127.0.0.1",
+            "--host-interfaces=second=none",
+            "--slice-endpoints",
+            "-e",
+            "http://127.0.0.1:9000,http://127.0.0.1:9001",
+        ]),
+        0,
+    )
+    .await;
+    assert_eq!(split.matches("NIC lo ").count(), 2);
+    assert!(!split.contains(":9000"));
+    assert!(split.contains("Path lo -> 127.0.0.1:9001"));
     let output = run(&mut command("second,fixture"), 0).await;
     assert_eq!(output.matches("PASS (uploaded)").count(), 2);
     assert_eq!(fs::read_dir(&stage).unwrap().count(), 0);

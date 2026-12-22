@@ -30,7 +30,7 @@ spt-orchestrator = { path = "../spt-orchestrator", features = ["controller"] }
 spt-metrics = { path = "../spt-metrics" }
 spt-tui = { path = "../spt-tui" }
 
-[target.'cfg(target_os = "linux")'.dependencies]
+serde.workspace = true
 spt-nic = { path = "../spt-nic" }
 
 [target.'cfg(unix)'.dependencies]

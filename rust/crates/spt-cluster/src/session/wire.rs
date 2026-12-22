@@ -39,7 +39,10 @@ pub struct StepRequest {
     pub sequence: u64,
     #[prost(uint64, tag = "2")]
     pub step: u64,
-    #[prost(oneof = "step_request::Action", tags = "3, 4, 5, 6, 7, 8, 9, 10, 11")]
+    #[prost(
+        oneof = "step_request::Action",
+        tags = "3, 4, 5, 6, 7, 8, 9, 10, 11, 12"
+    )]
     pub action: ::core::option::Option<step_request::Action>,
 }
 /// Nested message and enum types in `StepRequest`.
@@ -67,7 +70,20 @@ pub mod step_request {
         /// One target check per participant, after validation and before Start.
         #[prost(message, tag = "11")]
         Setup(super::Setup),
+        /// Exclusive alternative to a workload on a fresh session.
+        #[prost(message, tag = "12")]
+        InspectNics(super::InspectNics),
     }
+}
+#[allow(clippy::all)]
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct InspectNics {
+    #[prost(string, repeated, tag = "1")]
+    pub interfaces: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
+    #[prost(string, repeated, tag = "2")]
+    pub endpoints: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
+    #[prost(bool, tag = "3")]
+    pub rdma: bool,
 }
 #[allow(clippy::all)]
 #[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
@@ -122,6 +138,9 @@ pub struct StepReply {
     /// Poll only. The most recent provisional histogram cut, consumed once.
     #[prost(bytes = "vec", tag = "5")]
     pub progress: ::prost::alloc::vec::Vec<u8>,
+    /// InspectNics only. A bounded nic-plan-v1 document.
+    #[prost(bytes = "vec", tag = "6")]
+    pub nic_report: ::prost::alloc::vec::Vec<u8>,
 }
 #[allow(clippy::all)]
 #[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
@@ -159,6 +178,7 @@ pub enum Phase {
     Succeeded = 5,
     Failed = 6,
     Released = 7,
+    Inspected = 8,
 }
 impl Phase {
     /// String value of the enum field names used in the ProtoBuf definition.
@@ -175,6 +195,7 @@ impl Phase {
             Self::Succeeded => "SUCCEEDED",
             Self::Failed => "FAILED",
             Self::Released => "RELEASED",
+            Self::Inspected => "INSPECTED",
         }
     }
     /// Creates an enum from field names used in the ProtoBuf definition.
@@ -188,6 +209,7 @@ impl Phase {
             "SUCCEEDED" => Some(Self::Succeeded),
             "FAILED" => Some(Self::Failed),
             "RELEASED" => Some(Self::Released),
+            "INSPECTED" => Some(Self::Inspected),
             _ => None,
         }
     }

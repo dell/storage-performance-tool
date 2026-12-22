@@ -1,6 +1,8 @@
 //! Validate all verification requests before the controller opens any channel.
 use super::{args::Environment, hosts};
+mod nics;
 use clap::{CommandFactory, Parser};
+pub use nics::Preview;
 use std::{collections::HashSet, net::IpAddr, path::PathBuf};
 
 #[derive(Parser)]
@@ -8,11 +10,13 @@ use std::{collections::HashSet, net::IpAddr, path::PathBuf};
     bin_name = "spt verify",
     args_override_self = true,
     about = "Start, authenticate and stop native Linux workers without running a workload.",
-    after_help = "Workers require Linux x86-64 or arm64. For a different controller platform, use a release build and a remote-only host list. This downloads a verified Linux release over HTTPS. Remote hosts use OpenSSH and SFTP with strict host key checks. This checks private worker sessions only. NIC and RDMA checks are unavailable."
+    after_help = "Workers require Linux x86-64 or arm64. For a different controller platform, use a release build and a remote-only host list. This downloads a verified Linux release over HTTPS. Remote hosts use OpenSSH and SFTP with strict host key checks. This checks private worker sessions only. Each worker reports its NICs. Use --interfaces and --endpoints for IPv4 path checks. No storage workload or RDMA operation runs."
 )]
 struct Flags {
     #[command(flatten)]
     workers: WorkerFlags,
+    #[command(flatten)]
+    nics: nics::Options,
 }
 
 #[derive(clap::Args, Default)]
@@ -40,6 +44,7 @@ pub fn help() -> String {
 
 pub struct Verify {
     pub hosts: Vec<Destination>,
+    pub preview: Preview,
     pub minimum: usize,
     pub directory: Option<String>,
     pub config: Option<PathBuf>,
@@ -55,7 +60,12 @@ pub struct Destination {
 /// Standalone listeners only trust destinations fixed on the process
 /// command line. Profiles and request arguments cannot enable a fleet.
 pub fn explicit(args: &[String]) -> Result<Verify, String> {
-    let flags = Flags::try_parse_from(args).map_err(|_| "invalid worker options")?;
+    #[derive(Parser)]
+    struct Explicit {
+        #[command(flatten)]
+        workers: WorkerFlags,
+    }
+    let flags = Explicit::try_parse_from(args).map_err(|_| "invalid worker options")?;
     if flags
         .workers
         .test_hosts
@@ -71,15 +81,40 @@ pub fn parse(args: &[String]) -> Result<Verify, String> {
     let flags = Flags::try_parse_from(args)
         .map_err(|_| "invalid verify arguments, see spt verify --help")?;
     let env = Environment::load()?;
-    if env.get("SPT_INTERFACES").is_some()
-        || env.get("SPT_HOST_INTERFACES").is_some()
-        || env
-            .get("SPT_RDMA")
-            .is_some_and(|v| !matches!(v.to_ascii_lowercase().as_str(), "f" | "0" | "false"))
+    if env
+        .get("SPT_RDMA")
+        .is_some_and(|v| !matches!(v.to_ascii_lowercase().as_str(), "f" | "0" | "false"))
     {
-        return Err("native verify does not yet support NIC or RDMA checks".into());
+        return Err("native verify does not yet support RDMA checks".into());
     }
-    resolve(flags.workers, &env)
+    let mut options = resolve(flags.workers, &env)?;
+    options.preview = flags.nics.resolve(&env, &options.hosts)?;
+    Ok(options)
+}
+
+fn normalize(host: &str) -> (String, bool) {
+    // Use the same DNS spelling for the route and the duplicate key.
+    // Status deliberately has a stricter bearer-token policy.
+    let address = host.trim_end_matches('.');
+    let ip = address.parse::<IpAddr>().ok();
+    // Preserve the v5 IPv4 route. Other 127/8 addresses can identify
+    // different sshd instances on the same machine.
+    let local = address.eq_ignore_ascii_case("localhost")
+        || matches!(
+            ip,
+            Some(
+                IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)
+                    | IpAddr::V6(std::net::Ipv6Addr::LOCALHOST)
+            )
+        );
+    let name = if local {
+        "127.0.0.1".to_string()
+    } else if let Some(ip) = ip {
+        ip.to_string()
+    } else {
+        address.to_ascii_lowercase()
+    };
+    (name, local)
 }
 
 pub(super) fn resolve(flags: WorkerFlags, env: &Environment) -> Result<Verify, String> {
@@ -104,27 +139,7 @@ pub(super) fn resolve(flags: WorkerFlags, env: &Environment) -> Result<Verify, S
     let mut hosts = Vec::new();
     let mut seen = HashSet::new();
     for host in hosts::parse(list)? {
-        // Use the same DNS spelling for the route and the duplicate key.
-        // Status deliberately has a stricter bearer-token policy.
-        let address = host.address.trim_end_matches('.');
-        let ip = address.parse::<IpAddr>().ok();
-        // Preserve the v5 IPv4 route. Other 127/8 addresses can identify
-        // different sshd instances on the same machine.
-        let local = address.eq_ignore_ascii_case("localhost")
-            || matches!(
-                ip,
-                Some(
-                    IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)
-                        | IpAddr::V6(std::net::Ipv6Addr::LOCALHOST)
-                )
-            );
-        let name = if local {
-            "127.0.0.1".to_string()
-        } else if let Some(ip) = ip {
-            ip.to_string()
-        } else {
-            address.to_ascii_lowercase()
-        };
+        let (name, local) = normalize(&host.address);
         if !seen.insert(name.clone()) {
             return Err("duplicate worker host".into());
         }
@@ -140,6 +155,7 @@ pub(super) fn resolve(flags: WorkerFlags, env: &Environment) -> Result<Verify, S
         _ => return Err("--min-hosts exceeds the number of hosts".into()),
     };
     Ok(Verify {
+        preview: Preview::default(),
         hosts,
         minimum,
         directory: flags.worker_stage_dir,

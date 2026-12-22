@@ -2,6 +2,8 @@
 use super::{Outcome, argument, controller::probe, failure};
 
 use std::io::{self, Write};
+mod report;
+pub(super) use report::describe;
 
 pub fn run(args: &[String]) -> Outcome {
     let options = spt_cli::verify::parse(args).map_err(argument)?;
@@ -12,9 +14,15 @@ pub fn run(args: &[String]) -> Outcome {
         let route = if host.local { "local" } else { "ssh" };
         let label = &host.label;
         match result {
-            Ok(source) => {
-                passed += 1;
-                report.push_str(&format!("[{route}] {label}: PASS ({source})\n"));
+            Ok(probe) => {
+                let status = if probe.passed {
+                    passed += 1;
+                    "PASS"
+                } else {
+                    "FAIL"
+                };
+                report.push_str(&format!("[{route}] {label}: {status} ({})\n", probe.source));
+                report.push_str(&probe.details);
             }
             Err(reason) => report.push_str(&format!("[{route}] {label}: FAIL ({reason})\n")),
         }

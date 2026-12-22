@@ -102,9 +102,23 @@ impl Flags {
 
 // Repeated copies of the same endpoint select one client target.
 fn append_nodes(raw: &[&str], out: &mut Vec<String>) -> Result<(), String> {
+    let (tls, nodes) = parse_nodes(raw)?;
+    let [(host, port)] = nodes.as_slice() else {
+        return Err("native S3 requires one distinct endpoint".into());
+    };
+    out.extend([
+        format!("--storage-net-node-addrs={host}"),
+        format!("--storage-net-node-port={port}"),
+        format!("--storage-net-ssl-enabled={tls}"),
+    ]);
+    Ok(())
+}
+
+pub(super) fn parse_nodes(raw: &[&str]) -> Result<(bool, Vec<(String, u16)>), String> {
     const INVALID: &str =
         "invalid --endpoints. Use HTTP(S) URLs with a host and optional port only";
-    let mut selected = None;
+    let mut nodes = Vec::new();
+    let mut seen = std::collections::HashSet::new();
     let mut secure = None;
     for endpoint in raw {
         let endpoint = endpoint.trim();
@@ -128,17 +142,9 @@ fn append_nodes(raw: &[&str], out: &mut Vec<String>) -> Result<(), String> {
             addr.port_u16().filter(|p| *p > 0).ok_or(INVALID)?
         };
         let node = (host.to_owned(), port);
-        if selected.as_ref().is_some_and(|other| other != &node) {
-            return Err("native S3 requires one distinct endpoint".into());
+        if seen.insert(node.clone()) {
+            nodes.push(node);
         }
-        selected = Some(node);
     }
-    let tls = secure.ok_or(INVALID)?;
-    let (host, port) = selected.ok_or(INVALID)?;
-    out.extend([
-        format!("--storage-net-node-addrs={host}"),
-        format!("--storage-net-node-port={port}"),
-        format!("--storage-net-ssl-enabled={tls}"),
-    ]);
-    Ok(())
+    Ok((secure.ok_or(INVALID)?, nodes))
 }

@@ -42,9 +42,16 @@ message StepRequest {
     Empty halt = 10;
     // One target check per participant, after validation and before Start.
     Setup setup = 11;
+    // Exclusive alternative to a workload on a fresh session.
+    InspectNics inspect_nics = 12;
   }
 }
 
+message InspectNics {
+  repeated string interfaces = 1;
+  repeated string endpoints = 2;
+  bool rdma = 3;
+}
 message Empty {}
 message Setup { bool provision = 1; }
 message Begin {
@@ -69,6 +76,8 @@ message StepReply {
   Part part = 4;
   // Poll only. The most recent provisional histogram cut, consumed once.
   bytes progress = 5;
+  // InspectNics only. A bounded nic-plan-v1 document.
+  bytes nic_report = 6;
 }
 enum Phase {
   UNSPECIFIED = 0;
@@ -79,6 +88,7 @@ enum Phase {
   SUCCEEDED = 5;
   FAILED = 6;
   RELEASED = 7;
+  INSPECTED = 8;
 }
 
 // An artifact is selected by type only. A final chunk includes the digest

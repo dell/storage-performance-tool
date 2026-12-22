@@ -128,6 +128,29 @@ pub struct Path {
     pub endpoint: String,
 }
 
+// v5 parses four decimal octets before consulting the resolver. Some
+// libc resolvers would otherwise interpret leading zeroes as octal.
+fn ipv4(text: &str) -> Option<Ipv4Addr> {
+    let mut parts = text.split('.');
+    let mut bytes = [0u8; 4];
+    for octet in &mut bytes {
+        let part = parts.next()?;
+        if part.len() > 3 || !part.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        *octet = part.parse().ok()?;
+    }
+    parts.next().is_none().then(|| Ipv4Addr::from(bytes))
+}
+
+#[test]
+fn padded_octets_are_decimal() {
+    assert_eq!(ipv4("127.0.0.010"), Some(Ipv4Addr::new(127, 0, 0, 10)));
+    for bad in ["127.0", "1.2.3.4.5", "256.0.0.0", "1.2.3.+4"] {
+        assert!(ipv4(bad).is_none());
+    }
+}
+
 struct Candidate<'a> {
     nic: &'a Nic,
     prefix: Option<Prefix>,
@@ -254,7 +277,7 @@ impl Plan {
             let address = if host.is_empty() || host.contains(':') {
                 None
             } else {
-                host.parse().ok().or_else(|| resolve(host))
+                ipv4(host).or_else(|| resolve(host))
             };
             if let Some(addr) = address {
                 let first = by_address.entry((addr, port)).or_insert(e);
@@ -316,7 +339,13 @@ impl Plan {
                 ));
             }
         }
-        for name in &self.nic_set {
+        let mut seen = HashSet::new();
+        for name in self
+            .groups
+            .iter()
+            .flat_map(|g| &g.nics)
+            .filter(|name| seen.insert(*name))
+        {
             let groups = self.groups.iter().filter(|g| g.nics.contains(name)).count();
             if groups > 1 {
                 self.warnings.push(

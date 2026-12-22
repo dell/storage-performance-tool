@@ -203,7 +203,7 @@ impl Plan {
             return Err(Finding::new("entry_ipv6", "NIC sets are IPv4 only")
                 .fix("name the NIC or its IPv4 address"));
         }
-        let ip = entry.parse::<Ipv4Addr>().ok();
+        let ip = ipv4(entry);
         let matches: Vec<_> = if let Some(ip) = ip {
             inv.nics
                 .iter()
@@ -278,9 +278,13 @@ impl Plan {
         if let Some(prefix) = prefix {
             match gid(inv, nic, prefix, self.rdma) {
                 Ok(index) => candidate.gid = index,
-                Err(r) => self
-                    .failures
-                    .push(Finding::new(r.code, r.text).nic(&nic.name)),
+                Err(r) => self.failures.push(
+                    Finding::new(
+                        r.code,
+                        format!("{} ({}): {}", nic.name, prefix.address, r.text),
+                    )
+                    .nic(&nic.name),
+                ),
             }
             for e in &self.endpoints {
                 if let Some(addr) = e.address
@@ -325,8 +329,11 @@ impl Plan {
         for c in &chosen {
             let name = &c.nic.name;
             if !c.nic.up {
-                self.failures
-                    .push(Finding::new("nic_down", format!("{name} is down")).nic(name))
+                self.failures.push(
+                    Finding::new("nic_down", format!("{name} is down"))
+                        .nic(name)
+                        .fix("bring the interface up or remove it from the list"),
+                )
             }
             if c.prefix.is_some() && c.serves.is_empty() {
                 self.failures.push(
@@ -334,7 +341,8 @@ impl Plan {
                         "nic_serves_no_endpoint",
                         format!("{name} reaches none of the endpoints"),
                     )
-                    .nic(name),
+                    .nic(name)
+                    .fix("remove it from the list, or add a route through it"),
                 )
             }
         }

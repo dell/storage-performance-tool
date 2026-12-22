@@ -15,6 +15,18 @@ pub(super) fn bits(mask: Ipv4Addr) -> Option<u8> {
     (mask.leading_ones() + mask.trailing_zeros() == 32).then_some(mask.leading_ones() as u8)
 }
 
+// Linux gives getifaddrs the address label (e.g. eth0:1). The parent
+// owns that address and participates in shared-subnet checks.
+fn device(label: &str) -> &str {
+    label.split_once(':').map_or(label, |(name, _)| name)
+}
+
+#[test]
+fn labelled_addresses_belong_to_the_parent() {
+    assert_eq!(device("eth3:1"), "eth3");
+    assert_eq!(device("vlan.4"), "vlan.4");
+}
+
 pub(super) fn read() -> io::Result<HashMap<String, Vec<Prefix>>> {
     let mut head = ptr::null_mut();
     // SAFETY: head is writable. Only traverse a successful result.
@@ -37,12 +49,10 @@ pub(super) fn read() -> io::Result<HashMap<String, Vec<Prefix>>> {
                 if i32::from(addr.sa_family) != libc::AF_INET {
                     return None;
                 }
-                Some(Ipv4Addr::from(
-                    (*p.cast::<libc::sockaddr_in>())
-                        .sin_addr
-                        .s_addr
-                        .to_ne_bytes(),
-                ))
+                // Read only the address field, without assuming sockaddr_in
+                // alignment for a buffer returned as sockaddr.
+                let field = ptr::addr_of!((*p.cast::<libc::sockaddr_in>()).sin_addr.s_addr);
+                Some(Ipv4Addr::from(field.read_unaligned().to_ne_bytes()))
             }
         };
         let Some(address) = ipv4(item.ifa_addr) else {
@@ -56,7 +66,7 @@ pub(super) fn read() -> io::Result<HashMap<String, Vec<Prefix>>> {
             .to_str()
             .map_err(|_| io::ErrorKind::InvalidData)?;
         by_name
-            .entry(name.to_owned())
+            .entry(device(name).to_owned())
             .or_default()
             .push(Prefix::new(address, length).unwrap());
     }

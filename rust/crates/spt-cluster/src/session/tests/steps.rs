@@ -81,6 +81,39 @@ async fn session(lease: Duration, state: Arc<Counters>) -> (DuplexStream, Contro
     (pipe, client, exit)
 }
 
+#[tokio::test]
+async fn inspection_is_bounded_and_excludes_workload_admission() {
+    for repeat in [true, false] {
+        let (_pipe, key, worker, contact) = bind(LONG).await;
+        let exit = tokio::spawn(worker.serve_with_steps(LONG, |_, steps| {
+            steps
+                .with_inspector(|input| Some(input.interfaces.first()?.as_bytes().to_vec()))
+                .run(0, |_, _| -> Option<Work> {
+                    panic!("unexpected preparation")
+                })
+        }));
+        let mut client = Controller::open(&contact, key, &build()).await.unwrap();
+        let mut request = InspectNics {
+            interfaces: vec!["lo".into()],
+            ..Default::default()
+        };
+        request.endpoints.push("x".repeat(MESSAGE_LIMIT));
+        assert_eq!(
+            client.inspect_nics(request.clone()).await.unwrap_err(),
+            "worker NIC request too large"
+        );
+        request.endpoints.clear();
+        assert_eq!(client.inspect_nics(request.clone()).await.unwrap(), b"lo");
+        client.heartbeat().await.unwrap();
+        if repeat {
+            assert!(client.inspect_nics(request).await.is_err());
+        } else {
+            assert!(client.prepare(1, input(false)).await.is_err());
+        }
+        assert!(timeout(LONG, exit).await.unwrap().unwrap().is_err());
+    }
+}
+
 async fn until(client: &mut Controller, step: u64, phase: Phase) {
     timeout(LONG, async {
         loop {

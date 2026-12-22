@@ -74,7 +74,10 @@ pub(crate) fn engine_drain(seconds: u64) -> Duration {
     Duration::from_secs(seconds.min(86400) + 5)
 }
 
+type Inspector = fn(super::InspectNics) -> Option<Vec<u8>>;
+
 pub struct Steps {
+    inspector: Option<Inspector>,
     drain_seconds: Arc<AtomicU64>,
     requests: mpsc::Receiver<Call>,
     stop: Arc<AtomicBool>,
@@ -102,10 +105,18 @@ impl Steps {
         drain_seconds: Arc<AtomicU64>,
     ) -> Self {
         Self {
+            inspector: None,
             requests,
             stop,
             drain_seconds,
         }
+    }
+
+    /// Allow a single read-only inventory request instead of a workload.
+    /// Runs on the dispatch thread so a stalled lookup cannot stall the lease.
+    pub fn with_inspector(mut self, inspector: Inspector) -> Self {
+        self.inspector = Some(inspector);
+        self
     }
 
     /// Serve until the session ends, including the time between steps.
@@ -133,6 +144,7 @@ impl Steps {
         budget: u64,
         prepare: Arc<impl Fn(StepInput, &AtomicBool) -> Option<T> + Send + Sync + 'static>,
     ) {
+        let mut inspected = false;
         let mut ordinal = 1u64;
         let mut state: State<T> = State::Empty;
         let mut progress = None;
@@ -147,12 +159,24 @@ impl Steps {
             {
                 progress = step.progress();
             }
-            let phase = if step == ordinal {
-                request
-                    .action
-                    .and_then(|action| state.apply(action, budget, &self.stop, &prepare))
-            } else {
-                None
+            let mut nic_report = Vec::new();
+            let phase = match request.action {
+                Some(Action::InspectNics(input))
+                    if !inspected && step == 1 && ordinal == 1 && matches!(state, State::Empty) =>
+                {
+                    inspected = true;
+                    self.inspector
+                        .and_then(|inspect| inspect(input))
+                        .filter(|data| (1..=super::NIC_REPORT_LIMIT).contains(&data.len()))
+                        .map(|data| {
+                            nic_report = data;
+                            (Phase::Inspected, None)
+                        })
+                }
+                Some(action) if !inspected && step == ordinal => {
+                    state.apply(action, budget, &self.stop, &prepare)
+                }
+                _ => None,
             };
             let Some((phase, part)) = phase else {
                 let _ = reply.send(Err(Status::failed_precondition(
@@ -182,6 +206,7 @@ impl Steps {
                 sequence: request.sequence,
                 step,
                 phase: phase.into(),
+                nic_report,
                 part,
                 progress: if poll {
                     progress.as_ref().map(Progress::take).unwrap_or_default()

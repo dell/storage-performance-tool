@@ -2,7 +2,9 @@
 
 [`spt verify`](../../README.md#verify-native-worker-sessions) uses the same
 host syntax as `status`. It validates the complete list, minimum count and
-worker slice before the controller starts any workers. Empty host flags
+worker slice before the controller starts any workers. Verification
+also resolves `--interfaces`, host overrides and endpoint URLs locally.
+The worker receives only its own selection and endpoint group. Empty host flags
 fall back to `HOSTS` for verification. For `engine` and `node` a
 fleet requires an explicit, nonempty startup `--test-hosts`. See
 [Monitor and control](../../README.md#monitor-and-control).

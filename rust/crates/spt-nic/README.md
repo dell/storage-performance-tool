@@ -5,6 +5,10 @@ relationships and RDMA identifiers from sysfs, and gateway routes and
 ARP and reverse-path settings from procfs. Unreadable optional values
 remain unknown. The reader follows VLANs to their lower port and uses
 the physical function and device port for PCI virtual functions.
+Labelled IPv4 addresses belong to the parent interface. Four decimal
+octets with leading zeroes retain their decimal values. The local
+`nic-plan` command and the worker in `spt verify` use this same reader
+and planner.
 
 The planner accepts an inventory and a resolver. It retains the IPv4
 address of each endpoint and reports ambiguity if a named NIC has more

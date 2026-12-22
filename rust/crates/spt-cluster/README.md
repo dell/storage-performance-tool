@@ -101,7 +101,7 @@ shards. Only an explicit step handler can accept work.
 3. Start `Worker::serve` and call `Controller::open`. The worker enforces
    TLS 1.3 with HTTP/2 and a per-launch bearer credential on every RPC.
    The client uses rustls defaults with the pinned launch certificate.
-   Both ends check protocol version 7 and complete, consistent native
+   Both ends check protocol version 8 and complete, consistent native
    schema 2 build records. The launcher must check binary SHA-256
    separately. A matching build record alone cannot establish file identity.
 4. Send heartbeats well within the lease returned by `Controller::lease`.
@@ -113,6 +113,13 @@ shards. Only an explicit step handler can accept work.
    flag and finish cleanup within the supplied drain time. A timed-out
    callback reports an error. The process launcher remains responsible
    for terminating blocking work that ignores cancellation.
+
+A fresh verification session can request one NIC inventory or plan via
+`Controller::inspect_nics`. The request shares the authenticated command
+sequence. The controller checks the 16 KiB frame budget before launch.
+The worker inspects its own host on the dispatcher thread and returns
+at most 1 MiB of nic-plan-v1 JSON. Only heartbeat and cancellation remain
+available after inspection. Workload sessions cannot switch to inspection.
 
 Key exchange and session opening each have a five-second timeout. The
 worker accepts whole-millisecond leases from 100 ms to five minutes and

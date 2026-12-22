@@ -55,7 +55,9 @@ fn fake_sysfs_links_ports_routes_and_gids() {
     put(&port, "gid_attrs/ndevs/3", "eth2");
     let mut addresses = HashMap::new();
     addresses.insert("eth2".to_string(), vec!["192.0.2.11/24".parse().unwrap()]);
-    let inv = snapshot(root, addresses).unwrap();
+    let linked = root.join("alias");
+    symlink(root, &linked).unwrap();
+    let inv = snapshot(&linked, addresses).unwrap();
     assert_eq!(inv.nics.len(), 4);
     let [bond, physical, member, vlan] = inv.nics.as_slice() else {
         panic!()

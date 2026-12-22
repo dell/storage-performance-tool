@@ -176,6 +176,29 @@ impl Controller {
 }
 
 impl Controller {
+    /// Reject unencodable requests before staging any workers.
+    pub fn check_inspection(input: &super::InspectNics) -> Result<(), &'static str> {
+        use prost::Message;
+        // Reserve room for the sequence, ordinal and action framing.
+        if input.encoded_len() > super::MESSAGE_LIMIT - 32 {
+            return Err("worker NIC request too large");
+        }
+        Ok(())
+    }
+
+    /// Inspect a fresh worker once. Only heartbeat and cancel remain valid.
+    pub async fn inspect_nics(
+        &mut self,
+        input: super::InspectNics,
+    ) -> Result<Vec<u8>, &'static str> {
+        Self::check_inspection(&input)?;
+        let reply = self
+            .exchange(1, super::wire::step_request::Action::InspectNics(input))
+            .await?;
+        self.sequence = reply.sequence;
+        Ok(reply.nic_report)
+    }
+
     pub(super) async fn step(
         &mut self,
         step: u64,
@@ -195,6 +218,7 @@ impl Controller {
         action: super::wire::step_request::Action,
     ) -> Result<super::wire::StepReply, &'static str> {
         let sequence = self.reserve()?;
+        let inspect = matches!(action, super::wire::step_request::Action::InspectNics(_));
         let poll = matches!(action, super::wire::step_request::Action::Poll(_));
         let request = self.key.authorize(super::wire::StepRequest {
             sequence,
@@ -207,6 +231,13 @@ impl Controller {
             .map_err(|_| "worker step command failed")?
             .into_inner();
         let phase = reply.phase();
+        if inspect != (phase == super::Phase::Inspected)
+            || inspect == reply.nic_report.is_empty()
+            || reply.nic_report.len() > super::NIC_REPORT_LIMIT
+            || inspect && reply.part.is_some()
+        {
+            return Err("unexpected worker NIC report");
+        }
         if !reply.progress.is_empty()
             && (!poll
                 || reply.progress.len() as u64 > spt_core::WORKER_STATISTICS_LIMIT

@@ -2605,6 +2605,7 @@ dependencies = [
  "fastrand",
  "hex",
  "rustix",
+ "serde",
  "serde_json",
  "serde_yaml_ng",
  "spt-api",

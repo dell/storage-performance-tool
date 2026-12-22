@@ -206,9 +206,37 @@ or interruption, and 2 means invalid arguments.
 
 This probe runs no storage requests. It uses private ephemeral ports and
 does not check REST ports, Docker or RMI. Use `spt status` to inspect
-existing REST nodes. NIC planning and RDMA requests, including
-`SPT_INTERFACES`, `SPT_HOST_INTERFACES` and enabled `SPT_RDMA`, are rejected
-until those checks are available.
+existing REST nodes. Each worker reports its interfaces, IPv4 prefixes,
+link state, speed, MTU and available RDMA device information. An unknown
+capability is unverified. RDMA verification and enabled `SPT_RDMA` remain
+unsupported.
+
+To preview IPv4 paths, provide endpoint URLs and an interface selection.
+The first command checks the local loopback path. The second assigns
+one endpoint to each worker.
+
+```sh
+spt verify --interfaces 127.0.0.1 -e http://127.0.0.1:9000
+spt verify --test-hosts client1,client2 --interfaces auto --host-interfaces client2=eth2 \
+  --slice-endpoints -e http://192.0.2.100:9000,http://192.0.2.101:9000 -t 8
+```
+
+Use `--interfaces auto` or a comma-separated list of names, source IPv4
+addresses or RDMA device names. Repeat `--host-interfaces HOST=LIST` to
+replace the list on individual hosts. Use `HOST=none` for inventory only.
+Their defaults are `SPT_INTERFACES` and `SPT_HOST_INTERFACES` (separate
+hosts with semicolons). `--endpoints` defaults to `S3_ENDPOINTS` or
+`S3_ENDPOINT`. Only the host and port are sent for each endpoint.
+
+Without slicing, all selected hosts plan all distinct endpoints. With
+slicing, the greatest common divisor of the host and endpoint counts
+determines the number of equal groups. Hosts and endpoints keep their
+input order. An unavailable host still occupies its original position.
+A plan failure counts against the minimum. Warnings do not. The preview
+divides `--threads` (default 1) among selected NICs in order, assigning
+any remainder to the first NICs. Zero or fewer permits than NICs selects
+a shared limit. Planning checks configuration and routes. It cannot
+establish that a storage service is reachable.
 
 ### Inspect Linux network paths
 

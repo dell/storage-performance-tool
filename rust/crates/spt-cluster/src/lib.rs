@@ -20,7 +20,20 @@ pub struct LinearPlan<'a> {
     rate: f64,
     serial: Option<(i64, i32)>,
     random_seeds: Vec<i64>,
-    groups: usize,
+    slice_endpoints: bool,
+}
+
+/// Use the same contiguous endpoint groups for planning and verification.
+/// With coprime counts every participant sees the entire list.
+pub fn endpoint_slice<T>(endpoints: &[T], participants: usize, index: usize) -> &[T] {
+    assert!(index < participants);
+    let (mut groups, mut m) = (participants, endpoints.len());
+    while m != 0 {
+        (groups, m) = (m, groups % m);
+    }
+    let width = endpoints.len() / groups;
+    let start = index / (participants / groups) * width;
+    &endpoints[start..start + width]
 }
 
 impl<'a> LinearPlan<'a> {
@@ -113,25 +126,21 @@ impl<'a> LinearPlan<'a> {
             }
         }
         let endpoints = &v["storage"]["net"]["node"];
-        let mut groups = 1;
+        let mut slice_endpoints = false;
         if endpoints["slice"] == true {
             let addrs = endpoints["addrs"]
                 .as_array()
                 .ok_or("invalid storage endpoints")?;
             // Java leaves a single endpoint untouched, including the blank
             // placeholder accepted by drivers that do not need an endpoint.
-            let mut m = addrs.len();
-            if m > 1 {
+            if addrs.len() > 1 {
                 if addrs.iter().any(|addr| {
                     addr.as_str()
                         .is_none_or(|s| s.trim().is_empty() || s.contains(','))
                 }) {
                     return Err("invalid storage endpoints");
                 }
-                groups = nodes.names.len();
-                while m != 0 {
-                    (groups, m) = (m, groups % m);
-                }
+                slice_endpoints = true;
             }
         }
         Ok(Self {
@@ -143,7 +152,7 @@ impl<'a> LinearPlan<'a> {
             rate: rate / n as f64,
             serial,
             random_seeds,
-            groups,
+            slice_endpoints,
         })
     }
 
@@ -182,13 +191,14 @@ impl<'a> LinearPlan<'a> {
             } else if let Some(seed) = self.random_seeds.get(index) {
                 changes["item-naming-seed"] = json!(seed);
             }
-            if self.groups > 1 {
+            if self.slice_endpoints {
                 let endpoints = self.base.values()["storage"]["net"]["node"]["addrs"]
                     .as_array()
                     .ok_or("invalid storage endpoints")?;
-                let width = endpoints.len() / self.groups;
-                let start = index / (n / self.groups) * width;
-                changes["storage-net-node-addrs"] = json!(&endpoints[start..start + width]);
+                let part = endpoint_slice(endpoints, n, index);
+                if part.len() != endpoints.len() {
+                    changes["storage-net-node-addrs"] = json!(part);
+                }
             }
         }
         slice.merge(&changes)?;

@@ -186,6 +186,7 @@ fn interface(root: &Path, name: String) -> io::Result<Nic> {
     if let Some(device) = device {
         rdma_device = names(&device.join("infiniband"))?.into_iter().next();
         let devices = root.join("sys/devices");
+        let devices = devices.canonicalize().unwrap_or(devices);
         numa_node = device
             .ancestors()
             .take_while(|d| d.starts_with(&devices))
