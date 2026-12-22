@@ -1,4 +1,6 @@
 use super::{Outcome, argument};
+#[cfg(target_os = "linux")]
+mod verbs;
 
 pub fn run(args: &[String]) -> Outcome {
     let options = spt_cli::nic_plan::parse(args).map_err(argument)?;
@@ -53,14 +55,12 @@ fn inspect(options: spt_cli::nic_plan::Options, request: Option<Request>) -> Res
             interfaces,
             endpoints: options.endpoints,
             rdma: options.rdma,
+            capacity: options.capacity || options.rdma_pool_budget.is_some(),
         },
         options.pretty,
         request.as_ref(),
-        if options.capacity || options.rdma_pool_budget.is_some() {
-            Some(spt_nic::linux::capacity()?.budget(options.rdma_pool_budget)?)
-        } else {
-            None
-        },
+        options.rdma_pool_budget,
+        false,
     )?;
     std::io::stdout()
         .lock()
@@ -78,7 +78,7 @@ pub(super) fn worker(input: spt_cluster::session::InspectNics) -> Option<Vec<u8>
     std::thread::Builder::new()
         .name("spt-inspect".into())
         .spawn(move || {
-            let _ = send.send(encode(input, false, None, None));
+            let _ = send.send(encode(input, false, None, None, true));
         })
         .ok()?;
     receive
@@ -92,10 +92,15 @@ fn encode(
     options: spt_cluster::session::InspectNics,
     pretty: bool,
     request: Option<&Request>,
-    capacity: Option<spt_nic::pool::Budget>,
+    requested: Option<u64>,
+    worker: bool,
 ) -> Result<Vec<u8>, String> {
     use spt_nic::{Engine, linux, plan, report};
     use std::net::ToSocketAddrs;
+    let capacity = options
+        .capacity
+        .then(|| linux::capacity()?.budget(requested))
+        .transpose()?;
     let inventory = linux::inventory().map_err(|_| "cannot read Linux network inventory")?;
     let host = linux::hostname();
     let selection = (!options.interfaces.is_empty()).then(|| {
@@ -128,6 +133,10 @@ fn encode(
         #[serde(skip_serializing_if = "Option::is_none")]
         capacity: Option<spt_nic::pool::Budget>,
         #[serde(skip_serializing_if = "Option::is_none")]
+        page_size_bytes: Option<u64>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        access: Option<verbs::Access>,
+        #[serde(skip_serializing_if = "Option::is_none")]
         pool_demand: Option<&'a spt_nic::pool::Demand>,
         #[serde(skip_serializing_if = "Option::is_none")]
         pool_shortfalls: Option<Vec<spt_nic::pool::Shortfall<'a>>>,
@@ -141,6 +150,11 @@ fn encode(
     let report = Inspection {
         nic: report(engine, host.as_deref(), &inventory, selection.as_ref()),
         capacity,
+        access: selection
+            .as_ref()
+            .filter(|plan| worker && options.capacity && plan.rdma && plan.ok)
+            .map(|plan| verbs::check(plan, &inventory)),
+        page_size_bytes: capacity.map(|_| rustix::param::page_size() as u64),
         pool_demand: demand.as_ref(),
         pool_shortfalls: demand.as_ref().zip(capacity).map(|(d, b)| d.shortfalls(b)),
     };

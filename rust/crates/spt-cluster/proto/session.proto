@@ -51,6 +51,7 @@ message InspectNics {
   repeated string interfaces = 1;
   repeated string endpoints = 2;
   bool rdma = 3;
+  bool capacity = 4;
 }
 message Empty {}
 message Setup { bool provision = 1; }

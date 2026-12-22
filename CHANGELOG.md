@@ -8,6 +8,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 
 ### Added
 
+- **Native worker pool checks** — `spt verify --capacity` reports memory and estimates per-NIC and process demand for a supplied workload. `--use-rdma` checks selected device access and the worker's memory-lock limit. No data transfer or registration runs. See [pool sizing](rust/README.md#estimate-rdma-pool-demand).
+
 - **Native NIC pool estimates** — On Linux, use `spt nic-plan --capacity` to see how much memory a NIC pool may use. Add `--pool-request` to a successful interface plan to estimate demand and `--rdma-pool-budget` to check a specific ceiling. The command allocates no RDMA buffers. See [pool sizing](rust/README.md#estimate-rdma-pool-demand).
 
 - **Native NIC planning** — On Linux, `spt nic-plan` prints the local network inventory as JSON. Add `--interfaces` and repeated `--endpoint` options to inspect IPv4 paths, shared ports and host settings. The optional RDMA checks cover device attachment and RoCE v2 identifiers. See [NIC planning](rust/README.md#inspect-linux-network-paths).

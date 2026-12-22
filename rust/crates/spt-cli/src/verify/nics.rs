@@ -26,6 +26,7 @@ pub struct Preview {
     pub endpoints: Vec<String>,
     pub slice: bool,
     pub threads: u32,
+    pub pools: super::Pools,
 }
 
 fn entries(list: &str) -> Result<Vec<String>, String> {
@@ -93,8 +94,16 @@ impl Options {
                 return Err("duplicate interface override host".into());
             }
         }
+        let interfaces: Vec<_> = hosts
+            .iter()
+            .map(|h| {
+                overrides
+                    .remove(&h.address)
+                    .unwrap_or_else(|| common.clone())
+            })
+            .collect();
         let mut endpoints = vec![];
-        if !common.is_empty() || overrides.values().any(|v| !v.is_empty()) {
+        if interfaces.iter().any(|v| !v.is_empty()) {
             let raw = if self.endpoints.is_empty() {
                 env.get("S3_ENDPOINTS")
                     .or(env.get("S3_ENDPOINT"))
@@ -114,15 +123,8 @@ impl Options {
                 endpoints.push(format!("{host}:{port}"));
             }
         }
-        let interfaces = hosts
-            .iter()
-            .map(|h| {
-                overrides
-                    .remove(&h.address)
-                    .unwrap_or_else(|| common.clone())
-            })
-            .collect();
         Ok(Preview {
+            pools: Default::default(),
             interfaces,
             endpoints,
             slice: self.slice_endpoints,

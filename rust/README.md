@@ -208,8 +208,8 @@ This probe runs no storage requests. It uses private ephemeral ports and
 does not check REST ports, Docker or RMI. Use `spt status` to inspect
 existing REST nodes. Each worker reports its interfaces, IPv4 prefixes,
 link state, speed, MTU and available RDMA device information. An unknown
-capability is unverified. RDMA verification and enabled `SPT_RDMA` remain
-unsupported.
+capability is unverified. With a NIC Set, `--use-rdma` or `SPT_RDMA=true`
+also requests device and memory checks. See [pool sizing](#estimate-rdma-pool-demand).
 
 To preview IPv4 paths, provide endpoint URLs and an interface selection.
 The first command checks the local loopback path. The second assigns
@@ -282,7 +282,33 @@ Use `--rdma-pool-budget SIZE` to try a positive override. This leaves
 4 GiB for other uses, or half of effective memory on a host below 8 GiB.
 The budget is a ceiling. Other processes may still consume that memory.
 
-To check a workload, pass a base64 JSON request with the planned
+Use `spt verify --capacity` to inspect the selected workers. Add a NIC
+Set, endpoints and workload sizes to estimate the memory needed on each
+worker. This loopback example requires no RDMA device or storage service.
+
+```sh
+spt verify --capacity --interfaces lo -e http://127.0.0.1:9000 -t 4 \
+  --workload read --object-size 4MiB --rdma-pool-budget 32MiB
+```
+
+Use `--workload write` (the default), `read`, `mixed` or `delete`. For
+existing objects, supply `--items-file` for reads and deletes or
+`--read-items-file` for mixed workloads. The controller scans the file
+once with a five-second budget. Workers receive no file paths or rows.
+A missing or malformed input leaves demand unknown. Check warnings
+before relying on an estimate. Without sizes or files, verification
+reports capacity only. `--rdma-buffer-pool=false` skips sizing.
+
+Add `--use-rdma` to check RDMA attachment, the selected Linux uverbs
+devices and the worker's soft locked-memory limit. This option implies
+`--capacity`. The worker briefly opens the matching character devices
+for read and write. Insufficient locked memory for the estimated buffers
+or denied access fails verification. `--rdma-pool-shortfall=warn`
+changes only the pool shortfall verdict. The default is `fail`.
+Neither setting raises a budget or changes host limits. A pass cannot
+establish that memory registration or an RDMA transfer will succeed.
+
+To check a workload locally, pass a base64 JSON request with the planned
 interfaces and endpoints. This example uses the
 [shared multipart fixture](../test-fixtures/pool-demand/multipart-seed-request.json)
 from the Rust workspace directory. The loopback plan needs no storage service.

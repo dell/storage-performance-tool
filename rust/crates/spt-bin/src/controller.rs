@@ -60,7 +60,8 @@ pub(super) fn probe(options: &Verify) -> std::result::Result<Vec<Result<Probe>>,
                 let request = InspectNics {
                     interfaces: interfaces.clone(),
                     endpoints,
-                    rdma: false,
+                    rdma: preview.pools.rdma() && !interfaces.is_empty(),
+                    capacity: preview.pools.requested(),
                 };
                 Controller::check_inspection(&request).map_err(|e| argument(e.into()))?;
                 Ok(request)
@@ -68,6 +69,7 @@ pub(super) fn probe(options: &Verify) -> std::result::Result<Vec<Result<Probe>>,
             .collect::<std::result::Result<Vec<_>, (u8, String)>>()?,
     );
     let threads = preview.threads;
+    let pools = Arc::new(super::verify::pools::Preview::new(&preview.pools, threads));
     let runtime = crate::control()?;
     let results = runtime.block_on(async {
         let mut tasks = JoinSet::new();
@@ -76,13 +78,14 @@ pub(super) fn probe(options: &Verify) -> std::result::Result<Vec<Result<Probe>>,
             _ = crate::signal() => Err("verification interrupted"),
             outcome = admit(options, hosts, &mut tasks, move |index,mut worker, source| {
                 let request=requests[index].clone();
+                let pools=pools.clone();
                 async move {
                     let build=worker.build().clone();
                     let reply=worker.controller().inspect_nics(request.clone()).await;
                     let closed=worker.close_idle().await;
                     let bytes=reply?;
                     closed?;
-                    super::verify::describe(source,&build,&request,&bytes,threads)
+                    super::verify::describe(source,&build,&request,&bytes,threads,&pools)
                 }
             }) => outcome,
         };

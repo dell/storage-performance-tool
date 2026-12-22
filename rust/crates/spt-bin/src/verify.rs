@@ -2,6 +2,7 @@
 use super::{Outcome, argument, controller::probe, failure};
 
 use std::io::{self, Write};
+pub(super) mod pools;
 mod report;
 pub(super) use report::describe;
 

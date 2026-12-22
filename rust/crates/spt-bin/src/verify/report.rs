@@ -16,6 +16,10 @@ struct Report {
     engine: Engine,
     inventory: Inventory,
     plan: Option<Plan>,
+    capacity: Option<super::pools::Memory>,
+    #[serde(rename = "pageSizeBytes")]
+    page_size: Option<u64>,
+    access: Option<super::pools::Access>,
 }
 #[derive(Deserialize)]
 struct Engine {
@@ -79,9 +83,10 @@ pub(crate) fn describe(
     request: &InspectNics,
     bytes: &[u8],
     threads: u32,
+    pools: &super::pools::Preview,
 ) -> Result<Probe, &'static str> {
     if bytes == spt_cluster::session::NIC_REPORT_UNAVAILABLE {
-        let passed = request.interfaces.is_empty() && !request.rdma;
+        let passed = request.interfaces.is_empty() && !request.rdma && !request.capacity;
         let level = if passed { "WARNING" } else { "FAIL" };
         return Ok(Probe {
             source,
@@ -136,6 +141,23 @@ pub(crate) fn describe(
         .unwrap();
     }
     let mut passed = true;
+    if request.capacity {
+        let layout = report
+            .plan
+            .as_ref()
+            .filter(|p| p.ok)
+            .map(|p| p.nic_set.as_slice());
+        if report.access.is_some() != (request.rdma && layout.is_some()) {
+            return Err(BAD);
+        }
+        passed = pools.render(
+            report.capacity.ok_or(BAD)?,
+            report.page_size.ok_or(BAD)?,
+            layout,
+            report.access,
+            &mut out,
+        )?;
+    }
     if let Some(plan) = report.plan {
         if plan.interfaces != request.interfaces
             || plan.rdma != request.rdma
@@ -148,7 +170,7 @@ pub(crate) fn describe(
         {
             return Err(BAD);
         }
-        passed = plan.ok;
+        passed &= plan.ok;
         for choice in &plan.nics {
             if !choice.used
                 && let Some(reason) = &choice.reason
@@ -187,7 +209,7 @@ pub(crate) fn describe(
             )
             .unwrap();
         }
-        if passed {
+        if plan.ok {
             let n = plan.nic_set.len() as u32;
             if n == 0
                 || plan.groups.is_empty()
@@ -268,6 +290,7 @@ fn fixture_shares_and_worker_report_validation() {
     let request = InspectNics {
         interfaces: vec!["auto".into()],
         rdma: true,
+        capacity: false,
         endpoints: doc["plan"]["endpoints"]
             .as_array()
             .unwrap()
@@ -282,6 +305,7 @@ fn fixture_shares_and_worker_report_validation() {
             &request,
             &serde_json::to_vec(value).unwrap(),
             threads,
+            &Default::default(),
         )
     };
     let unavailable = |r: &InspectNics| {
@@ -291,12 +315,23 @@ fn fixture_shares_and_worker_report_validation() {
             r,
             spt_cluster::session::NIC_REPORT_UNAVAILABLE,
             6,
+            &Default::default(),
         )
         .unwrap()
     };
     assert!(unavailable(&InspectNics::default()).passed);
     assert!(!unavailable(&request).passed);
-    assert!(describe("test", &build, &InspectNics::default(), b"{}", 6).is_err());
+    assert!(
+        describe(
+            "test",
+            &build,
+            &InspectNics::default(),
+            b"{}",
+            6,
+            &Default::default()
+        )
+        .is_err()
+    );
     let split = check(&doc, 6).unwrap();
     assert!(split.passed);
     assert_eq!(split.details.matches("permits 2").count(), 2);

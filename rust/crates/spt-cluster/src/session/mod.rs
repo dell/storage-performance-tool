@@ -26,7 +26,7 @@ pub use server::{Stop, Worker};
 pub const BASE_DRAIN: Duration = Duration::from_secs(30);
 pub const IDLE_EXIT_TIMEOUT: Duration = Duration::from_secs(BASE_DRAIN.as_secs() + 5);
 
-const PROTOCOL: u32 = 8;
+const PROTOCOL: u32 = 10;
 /// An explicit negative reply from a worker with an inspector. It is
 /// informational only for a listing, never sufficient for plan admission.
 pub const NIC_REPORT_UNAVAILABLE: &[u8] = b"null";

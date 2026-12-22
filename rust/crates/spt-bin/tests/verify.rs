@@ -110,6 +110,14 @@ async fn invalid_lists_and_options_fail_before_any_launch() {
         ],
         &["--test-hosts=first", "--ssh-config=relative"],
         &["--test-hosts=first", "--use-rdma"],
+        &["--test-hosts=first", "--rdma-pool-budget=0"],
+        &["--test-hosts=first", "--capacity", "--object-size=1MiB"],
+        &[
+            "--test-hosts=first",
+            "--capacity",
+            "--object-size=4MiB-1MiB",
+        ],
+        &["--test-hosts=first", "--rdma-pool-shortfall=ignore"],
         &["--test-hosts=first", "--interfaces=auto"],
         &[
             "--test-hosts=first",
@@ -322,6 +330,8 @@ async fn loopback_verify_uploads_and_reuses_workers() {
     assert!(!output.contains("[local]"));
     let split = run(
         command("second,fixture").args([
+            "--capacity",
+            "--object-size=1MiB",
             "--interfaces=127.0.0.1",
             "--host-interfaces=second=none",
             "--slice-endpoints",
@@ -332,6 +342,8 @@ async fn loopback_verify_uploads_and_reuses_workers() {
     )
     .await;
     assert_eq!(split.matches("NIC lo ").count(), 2);
+    assert_eq!(split.matches("Memory (bytes)").count(), 2);
+    assert_eq!(split.matches("Pool demand (bytes)").count(), 1);
     assert!(!split.contains(":9000"));
     assert!(split.contains("Path lo -> 127.0.0.1:9001"));
     let output = run(&mut command("second,fixture"), 0).await;
@@ -540,4 +552,87 @@ async fn standalone_worker_options_require_an_explicit_host_list() {
     }
     assert!(!dir.join("contacted").exists());
     assert!(!dir.join("results").exists());
+}
+
+#[tokio::test]
+async fn capacity_checks_the_worker_and_sizes_inputs_only_on_the_controller() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path();
+    if refused_without_provenance(dir, &mut verify(dir)).await {
+        return;
+    }
+    let output = run(verify(dir).arg("--capacity"), 0).await;
+    let inventory = run(
+        verify(dir)
+            .env("SPT_INTERFACES", "lo")
+            .arg("--host-interfaces=localhost=none"),
+        0,
+    )
+    .await;
+    assert!(inventory.contains("NIC lo ") && !inventory.contains("Selected lo"));
+    assert!(output.contains("Memory (bytes)") && !output.contains("Pool demand"));
+    let args = [
+        "--capacity",
+        "--interfaces=lo",
+        "-e",
+        "http://127.0.0.1:9000",
+        "-t4",
+        "--rdma-pool-budget=1MiB",
+    ];
+    let sizing = || {
+        let mut cmd = verify(dir);
+        cmd.args(args);
+        cmd
+    };
+    let output = run(sizing().arg("--object-size=4MiB"), 1).await;
+    assert!(output.contains("required budget 16777216"), "{output}");
+    assert!(output.contains("FAIL pool shortfall for create on lo"));
+    assert!(output.contains("FAIL pool shortfall for create on process"));
+    let output = run(
+        sizing().args(["--object-size=4MiB", "--rdma-pool-shortfall=warn"]),
+        0,
+    )
+    .await;
+    assert!(output.contains("WARNING pool shortfall"));
+    assert!(output.contains("pool budget 1048576"));
+    let output = run(sizing().args(["--object-size=4KiB", "--workload=read"]), 0).await;
+    assert!(output.contains("Step seed  planned 0"));
+    assert!(output.contains("Step read  planned 0"));
+    fs::write(dir.join("private-marker"), "key,0,4194304,0/0\n").unwrap();
+    let output = run(
+        sizing().args(["--items-file=private-marker", "--workload=read"]),
+        1,
+    )
+    .await;
+    assert!(output.contains("Step read  planned 16777216") && !output.contains("Step seed"));
+    fs::write(dir.join("private-marker"), "private-marker,0,bad,0/0\n").unwrap();
+    let output = run(
+        sizing().args([
+            "--read-items-file=private-marker",
+            "--workload=mixed",
+            "--object-size=4MiB",
+        ]),
+        1,
+    )
+    .await;
+    assert!(output.contains("WARNING unknown demand"));
+    assert!(output.contains("Step mixed  planned 16777216  pre-warm 0"));
+    let output = run(
+        sizing().args(["--rdma-buffer-pool=false", "--object-size=4MiB"]),
+        0,
+    )
+    .await;
+    assert!(!output.contains("Pool demand"));
+    let output = run(
+        verify(dir).args([
+            "--rdma-pool-budget=1EiB",
+            "--rdma-pool-shortfall=warn",
+            "--interfaces=lo",
+            "-e",
+            "http://127.0.0.1",
+        ]),
+        1,
+    )
+    .await;
+    assert!(output.contains("non-pool reserve"));
 }

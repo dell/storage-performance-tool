@@ -84,6 +84,8 @@ pub struct InspectNics {
     pub endpoints: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
     #[prost(bool, tag = "3")]
     pub rdma: bool,
+    #[prost(bool, tag = "4")]
+    pub capacity: bool,
 }
 #[allow(clippy::all)]
 #[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]

@@ -1,0 +1,117 @@
+use super::Environment;
+use crate::nic_plan::pool_budget;
+use std::path::PathBuf;
+
+#[derive(Clone, Copy, clap::ValueEnum, Default)]
+pub enum Workload {
+    #[default]
+    Write,
+    Read,
+    Mixed,
+    Delete,
+}
+
+#[derive(clap::Args, Default)]
+pub struct Pools {
+    /// Read worker memory and preview NIC pool charges without accessing storage.
+    #[arg(long)]
+    pub capacity: bool,
+    /// Check RDMA device attachment as well as the IPv4 plan.
+    #[arg(long,action=clap::ArgAction::Set,num_args=0..=1,require_equals=true,default_missing_value="true")]
+    pub use_rdma: Option<bool>,
+    /// Check a positive pool budget against each selected worker's capacity.
+    #[arg(long,value_name="SIZE",value_parser=pool_budget)]
+    pub rdma_pool_budget: Option<u64>,
+    /// Report a shortfall as fail (default) or warn. Neither raises the budget.
+    #[arg(long,value_parser=["warn","fail"])]
+    pub rdma_pool_shortfall: Option<String>,
+    /// Workload for the pool estimate.
+    #[arg(long, value_enum)]
+    pub workload: Option<Workload>,
+    /// Fixed object size or range for generated operations.
+    #[arg(long, value_parser=size_range)]
+    pub object_size: Option<[u64; 2]>,
+    /// Multipart transfer size.
+    #[arg(long,value_parser=pool_budget)]
+    pub part_size: Option<u64>,
+    #[arg(long)]
+    pub mpu_concurrent_objects: Option<u32>,
+    #[arg(long)]
+    pub mpu_concurrent_parts: Option<u32>,
+    /// Item sizes for a read or delete workload. Read only on the controller.
+    #[arg(long)]
+    pub items_file: Option<PathBuf>,
+    /// Read-side item sizes for a mixed workload. Read only on the controller.
+    #[arg(long)]
+    pub read_items_file: Option<PathBuf>,
+    /// Minimum transfer size for RDMA (default 1 MiB).
+    #[arg(long,value_parser=pool_budget)]
+    pub rdma_threshold: Option<u64>,
+    #[arg(long,action=clap::ArgAction::Set,num_args=0..=1,require_equals=true,default_missing_value="true")]
+    pub rdma_buffer_pool: Option<bool>,
+}
+
+fn size_range(value: &str) -> Result<[u64; 2], &'static str> {
+    let (lo, hi) = value.split_once('-').unwrap_or((value, value));
+    let range = [pool_budget(lo)?, pool_budget(hi)?];
+    if range[0] > range[1] || range[1] > i64::MAX as u64 {
+        return Err("invalid size range");
+    }
+    Ok(range)
+}
+
+impl Pools {
+    pub fn rdma(&self) -> bool {
+        self.use_rdma == Some(true)
+    }
+    pub fn requested(&self) -> bool {
+        self.capacity || self.rdma_pool_budget.is_some() || self.rdma()
+    }
+    pub(super) fn resolve(&mut self, env: &Environment, selection: bool) -> Result<(), String> {
+        if self.use_rdma.is_none() {
+            self.use_rdma = match env
+                .get("SPT_RDMA")
+                .map(|s| s.to_ascii_lowercase())
+                .as_deref()
+            {
+                Some("true" | "1" | "t") => Some(true),
+                Some("false" | "0" | "f") | None => Some(false),
+                _ => return Err("invalid SPT_RDMA".into()),
+            };
+        }
+        if self.rdma() && !selection {
+            return Err("--use-rdma needs a NIC Set".into());
+        }
+        let sizing = self.object_size.is_some()
+            || self.read_items_file.is_some()
+            || self.items_file.is_some();
+        let tuning = self.workload.is_some()
+            || self.part_size.is_some()
+            || self.mpu_concurrent_objects.is_some()
+            || self.mpu_concurrent_parts.is_some()
+            || self.rdma_threshold.is_some()
+            || self.rdma_pool_shortfall.is_some()
+            || self.rdma_buffer_pool.is_some();
+        if (sizing || tuning) && (!selection || !self.requested()) {
+            return Err("pool preview needs a NIC Set and --capacity or --use-rdma".into());
+        }
+        if self.items_file.is_some()
+            && !matches!(self.workload, Some(Workload::Read | Workload::Delete))
+            || self.read_items_file.is_some() && !matches!(self.workload, Some(Workload::Mixed))
+        {
+            return Err("item file does not match the preview workload".into());
+        }
+        if self.requested() {
+            let mode = self
+                .rdma_pool_shortfall
+                .as_deref()
+                .or(env.get("RDMA_POOL_SHORTFALL"))
+                .unwrap_or("fail");
+            if !matches!(mode, "fail" | "warn") {
+                return Err("invalid RDMA pool shortfall policy".into());
+            }
+            self.rdma_pool_shortfall = Some(mode.to_owned());
+        }
+        Ok(())
+    }
+}

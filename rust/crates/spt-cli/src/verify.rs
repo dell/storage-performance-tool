@@ -1,8 +1,10 @@
 //! Validate all verification requests before the controller opens any channel.
 use super::{args::Environment, hosts};
 mod nics;
+mod pools;
 use clap::{CommandFactory, Parser};
 pub use nics::Preview;
+pub use pools::{Pools, Workload};
 use std::{collections::HashSet, net::IpAddr, path::PathBuf};
 
 #[derive(Parser)]
@@ -17,6 +19,8 @@ struct Flags {
     workers: WorkerFlags,
     #[command(flatten)]
     nics: nics::Options,
+    #[command(flatten)]
+    pools: Pools,
 }
 
 #[derive(clap::Args, Default)]
@@ -44,7 +48,7 @@ pub fn help() -> String {
 
 pub struct Verify {
     pub hosts: Vec<Destination>,
-    pub preview: Preview,
+    pub preview: Box<Preview>,
     pub minimum: usize,
     pub directory: Option<String>,
     pub config: Option<PathBuf>,
@@ -81,14 +85,18 @@ pub fn parse(args: &[String]) -> Result<Verify, String> {
     let flags = Flags::try_parse_from(args)
         .map_err(|_| "invalid verify arguments, see spt verify --help")?;
     let env = Environment::load()?;
-    if env
-        .get("SPT_RDMA")
-        .is_some_and(|v| !matches!(v.to_ascii_lowercase().as_str(), "f" | "0" | "false"))
-    {
-        return Err("native verify does not yet support RDMA checks".into());
-    }
     let mut options = resolve(flags.workers, &env)?;
-    options.preview = flags.nics.resolve(&env, &options.hosts)?;
+    *options.preview = flags.nics.resolve(&env, &options.hosts)?;
+    let mut pools = flags.pools;
+    pools.resolve(
+        &env,
+        options
+            .preview
+            .interfaces
+            .iter()
+            .any(|list| !list.is_empty()),
+    )?;
+    options.preview.pools = pools;
     Ok(options)
 }
 
@@ -155,7 +163,7 @@ pub(super) fn resolve(flags: WorkerFlags, env: &Environment) -> Result<Verify, S
         _ => return Err("--min-hosts exceeds the number of hosts".into()),
     };
     Ok(Verify {
-        preview: Preview::default(),
+        preview: Box::default(),
         hosts,
         minimum,
         directory: flags.worker_stage_dir,

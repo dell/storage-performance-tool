@@ -4,7 +4,9 @@
 host syntax as `status`. It validates the complete list, minimum count and
 worker slice before the controller starts any workers. Verification
 also resolves `--interfaces`, host overrides and endpoint URLs locally.
-The worker receives only its own selection and endpoint group. Empty host flags
+The worker receives its selection, endpoint group and requested checks.
+For [pool estimates](../../README.md#estimate-rdma-pool-demand), item paths
+and summaries stay on the controller. Empty host flags
 fall back to `HOSTS` for verification. For `engine` and `node` a
 fleet requires an explicit, nonempty startup `--test-hosts`. See
 [Monitor and control](../../README.md#monitor-and-control).
