@@ -2783,13 +2783,20 @@ dependencies = [
  "aws-lc-rs",
  "flate2",
  "hex",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "rcgen",
  "rustix",
+ "rustls",
+ "rustls-native-certs",
  "serde_json",
  "spt-build-info",
  "spt-cluster",
  "spt-core",
  "tempfile",
  "tokio",
+ "tokio-rustls",
 ]
 
 [[package]]

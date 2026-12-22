@@ -22,18 +22,12 @@ processes. Build the executable separately with
 2. For a matching Linux build, call `Payload::current` with the running
    binary's own Engine Build Information. It reads `/proc/self/exe` and
    keeps that file open. A source archive build with unknown dirty state
-   cannot supply a complete record for self-staging. For a different
-   controller platform, use `Platform::release_name` to select
-   the exact gzip asset for the required version and architecture.
-   As in the Go updater, omit the tag's leading `v`. Release versions
-   exclude `+build` metadata and prereleases start with a letter or digit.
-3. Supply the trusted release's `SHA256SUMS` and archive to
-   `Payload::release`. The caller must authenticate the release source
-   and cap downloads before buffering them. The library accepts at most
-   1 MiB of checksums, 100 MiB of compressed data and 250 MiB of decoded
-   data. It requires one matching checksum and one gzip member. The ELF
-   header check verifies the platform. The OS loader still determines
-   whether the executable can run.
+   cannot supply a complete record for self-staging.
+3. For another platform, a controller with a complete release record can
+   call `Payload::download`. It selects the Linux gzip asset for that
+   exact version from the project's GitHub release. As in the Go updater,
+   omit the tag's leading `v` from the version. Release versions exclude
+   `+build` metadata and prereleases start with a letter or digit.
 4. Call `WorkerImage::new` once per payload on a blocking thread. It
    creates a private upload copy. Budget local disk space for one extra
    executable, including when checking preinstalled binaries. Concurrent
@@ -49,6 +43,28 @@ The [asset names](../../../cli/internal/update/artifact.go) and
 [extraction bounds](../../../cli/internal/update/archive.go) follow the
 Go updater. The archive checksum and the executable digest cover
 different bytes. A version match alone cannot establish either digest.
+
+## Download a Linux release
+
+The library fetches `SHA256SUMS` on each call, even on a cache hit.
+It uses direct HTTPS with native trust roots and no credentials. It
+allows up to four redirects per asset among `github.com`,
+`release-assets.githubusercontent.com` and `objects.githubusercontent.com`.
+The call has a shared 180-second deadline. Limits are 1 MiB for checksums,
+100 MiB for the gzip archive and 250 MiB for the decoded executable.
+
+Pass an existing private directory by absolute path to enable the optional
+cache. The archive name is its expected SHA-256 in hex followed by `.gz`.
+A miss or invalid entry triggers a download. Cache writes are best effort
+and never replace an existing path. Delete a corrupt entry to allow it
+to be cached again. Each use goes through `Payload::release`, which
+requires a unique matching checksum, a single gzip member and the expected
+Linux ELF architecture. The OS loader still checks executability. Callers
+providing their own bytes to `Payload::release` must authenticate the
+checksum list and bound downloads themselves.
+
+The preview `spt verify` command currently uses only the running Linux
+executable. The download API is internal.
 
 ## Stage over OpenSSH
 

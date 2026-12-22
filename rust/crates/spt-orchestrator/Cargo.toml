@@ -20,6 +20,12 @@ required-features = ["ssh"]
 aws-lc-rs.workspace = true
 flate2 = "1"
 hex.workspace = true
+http-body-util.workspace = true
+hyper.workspace = true
+hyper-util.workspace = true
+rustls.workspace = true
+rustls-native-certs = "0.8"
+tokio-rustls.workspace = true
 serde_json.workspace = true
 spt-core = { path = "../spt-core" }
 spt-cluster = { path = "../spt-cluster" }
@@ -28,6 +34,7 @@ tempfile = "3"
 tokio.workspace = true
 
 [dev-dependencies]
+rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs"] }
 tokio = { workspace = true, features = ["process"] }
 
 [target.'cfg(unix)'.dependencies]

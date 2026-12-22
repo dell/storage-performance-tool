@@ -1,3 +1,5 @@
+mod download;
+
 use aws_lc_rs::digest::{SHA256, digest};
 use flate2::bufread::GzDecoder;
 use std::{
