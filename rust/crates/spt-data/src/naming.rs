@@ -131,6 +131,10 @@ impl Naming {
         &paths[((id / self.shards.max(1)) % paths.len() as u64) as usize]
     }
 
+    pub(crate) fn prefix(&self) -> &str {
+        &self.prefix
+    }
+
     pub(crate) fn path(&self, index: u64, paths: &[String], buf: &mut String) {
         let id = self.id(index);
         join(buf, self.base(id, paths), &self.prefix);

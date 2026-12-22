@@ -21,6 +21,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 
 ### Fixed
 
+- **Native S3 bucket validation** — Local and distributed steps now reject generated keys without a fixed bucket before contacting storage. Previously, a sharded workload with an empty output path could write to buckets named after its shards.
+
 - **Native failure limit** — The preview now stops when failures exceed a positive `--load-op-limit-fail-count`, matching the Java engine. Previously it stopped one failure early.
 - **Native credential masking** — Step files, API responses and trusted script diagnostics now cover credential headers and query parameters consistently. Scripts can still transform or supply their own values.
 - **Native step validation** — The CLI checks every generated phase before contacting S3 or creating results. Bad arguments, including driver thread counts above 256, exit 2. The CLI and engine accept contiguous fractional sizes such as `1.5MiB`. Positive values below one byte are rejected to prevent silently disabling a limit. Empty inventories, script and runtime failures exit 1. The engine checks named scripts before opening its metrics listener.

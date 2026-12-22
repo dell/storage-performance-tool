@@ -63,15 +63,9 @@ impl<'a> DistributedStep<'a> {
             let checked =
                 ValidatedStep::resolved(&slice, home.to_owned(), true, precondition, None)?;
             concurrency = checked.limits.concurrency;
-            if checked.target.is_some() {
-                if source.is_none() {
-                    let mut path = String::new();
-                    checked.items.preview_path(None, &mut path)?;
-                    driver::bucket_name(&path)?;
-                } else if i == 0 {
-                    // Input paths are shared by every slice.
-                    inventory_target = Some(checked.items);
-                }
+            if checked.target.is_some() && source.is_some() && i == 0 {
+                // Input paths are shared by every slice.
+                inventory_target = Some(checked.items);
             }
             slice.merge(
                 &json!({"item-input-file":null,"item-output-file":null,"run-scenario":null}),

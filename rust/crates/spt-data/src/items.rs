@@ -190,11 +190,12 @@ impl ItemPlan {
     }
 
     /// Resolve a path during preflight without opening a payload ring or
-    /// consulting a host file. For a generated source preview the first item.
+    /// consulting a host file. For generated names include only the fixed
+    /// prefix so a shard directory cannot masquerade as a bucket.
     pub fn preview_path(&self, row: Option<(u64, &[u8])>, buf: &mut String) -> Result<(), String> {
         buf.clear();
         match (&self.source, row) {
-            (Input::Generated(names), None) => names.path(0, &self.paths, buf),
+            (Input::Generated(names), None) => join(buf, &self.paths[0], names.prefix()),
             (Input::File(_), Some((index, bytes))) => {
                 let row = crate::manifest::Row::parse(bytes, index)?;
                 file_path(buf, &self.paths, self.ring.is_some(), row.name);

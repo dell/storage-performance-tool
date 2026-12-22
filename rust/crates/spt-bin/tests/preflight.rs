@@ -12,6 +12,60 @@ use std::{
 };
 
 #[test]
+fn generated_shard_cannot_supply_an_s3_bucket() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    for fleet in [false, true] {
+        if fleet
+            && !cfg!(all(
+                target_os = "linux",
+                any(target_arch = "x86_64", target_arch = "aarch64")
+            ))
+        {
+            continue;
+        }
+        let root = tempfile::tempdir().unwrap();
+        fs::write(root.path().join("work.js"), "CreateLoad.run();").unwrap();
+        let mut command = Command::new(env!("CARGO_BIN_EXE_spt"));
+        command
+            .current_dir(root.path())
+            .env_clear()
+            .env("HOME", root.path())
+            .env("S3_SECRET_KEY", "test-fixture")
+            .args([
+                "engine",
+                "--storage-driver-type=s3",
+                "--storage-auth-uid=fixture",
+                "--storage-net-node-addrs=127.0.0.1",
+                "--item-output-path=",
+                "--item-naming-shards=4",
+                "--load-op-limit-count=6",
+                "--load-op-type=create",
+            ])
+            .arg(format!(
+                "--storage-net-node-port={}",
+                listener.local_addr().unwrap().port()
+            ));
+        if fleet {
+            command.arg("--test-hosts=localhost");
+        } else {
+            command.arg("--run-scenario=work.js");
+        }
+        let output = command.output().unwrap();
+        let err = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            !output.status.success() && err.contains("missing target bucket"),
+            "{err}"
+        );
+        assert_eq!(
+            listener.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+        assert!(!root.path().join("results/log").exists());
+    }
+}
+
+#[test]
 fn rejects_invalid_direct_options_before_binding_or_persisting() {
     let root = tempfile::tempdir().unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();

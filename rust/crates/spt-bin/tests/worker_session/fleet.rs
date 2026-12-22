@@ -730,6 +730,17 @@ async fn bad_fleet_inputs_fail_before_artifacts_or_transfer() {
     s3.merge(&json!({"item-output-path":"","item-output-file":file}))
         .unwrap();
     assert!(DistributedStep::validate(&s3, home.path(), false).is_err());
+    let mut sharded = s3.clone();
+    sharded.merge(&json!({"item-naming-shards":4})).unwrap();
+    assert!(DistributedStep::validate(&sharded, home.path(), false).is_err());
+    sharded
+        .merge(&json!({"item-naming-prefix":"bucket/key-"}))
+        .unwrap();
+    DistributedStep::validate(&sharded, home.path(), false).unwrap();
+    sharded
+        .merge(&json!({"item-naming-prefix":"","item-output-path":"/bucket"}))
+        .unwrap();
+    DistributedStep::validate(&sharded, home.path(), false).unwrap();
     let source = home.path().join("source.csv");
     fs::write(&source, "/bucket/valid,0,1024,0/0\nbucketless,0,1024,0/0\n").unwrap();
     s3.merge(&json!({"load-op-type":"read","item-input-file":source,"item-input-path":""}))

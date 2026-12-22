@@ -208,6 +208,11 @@ impl ValidatedStep {
             .filter(|s| !s.is_empty())
             .map(PathBuf::from);
         let target = driver::TargetSettings::from_config(v, op)?;
+        if target.is_some() && !inventory {
+            let mut prefix = String::new();
+            items.preview_path(None, &mut prefix)?;
+            driver::bucket_name(&prefix)?;
+        }
         let mock_root = (op == OpType::Create && v["storage"]["driver"]["type"] == "dummy-mock")
             .then(|| {
                 let base = v["item"]["output"]["path"]
