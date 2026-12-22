@@ -208,6 +208,35 @@ existing REST nodes. NIC planning and RDMA requests, including
 `SPT_INTERFACES`, `SPT_HOST_INTERFACES` and enabled `SPT_RDMA`, are rejected
 until those checks are available.
 
+### Inspect Linux network paths
+
+Run `spt nic-plan` on the Linux host that will issue storage requests.
+The first command lists its interfaces. The next two show how the
+planner would pair them with the endpoints assigned to that host.
+
+```sh
+spt nic-plan --pretty
+spt nic-plan --interfaces auto --endpoint 192.0.2.100:9000 --pretty
+spt nic-plan --interfaces eth2,eth10 --endpoint 192.0.2.100:9000 --endpoint 192.0.2.101:9000
+```
+
+Use `auto` for on-link discovery or list interface names, local IPv4
+addresses or RDMA device names in preference order. For an explicit
+list the planner also considers IPv4 gateway routes. Each endpoint
+hostname is resolved during planning. The command makes no storage
+requests, changes no network settings and reads no SPT profiles.
+
+Exit 0 means the JSON report was written. When you request a plan,
+check `plan.ok`, `plan.failures` and `plan.warnings` before using its
+paths. Exit 2 indicates invalid arguments and 1 a command failure.
+The report contains host and network details. Review it before sharing.
+
+`--rdma` checks device attachment, port state and RoCE v2 GIDs.
+DC support and active MTU remain unknown until a native device probe
+is available. This preview only reports a plan. Worker verification,
+socket binding and RDMA workloads do not use the plan yet. See the
+[selection rules](crates/spt-nic/README.md).
+
 ### Check node status
 
 ```sh

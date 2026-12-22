@@ -1,6 +1,7 @@
 //! Parse runs, status queries and verification requests without starting an engine or mutating the process environment.
 mod args;
 mod hosts;
+pub mod nic_plan;
 mod plan;
 pub mod status;
 mod storage;

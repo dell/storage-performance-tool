@@ -1,5 +1,6 @@
 mod controller;
 mod distributed;
+mod nic_plan;
 mod scope;
 mod status;
 mod verify;
@@ -29,6 +30,7 @@ Usage: spt <command> [options]
   engine    Run a step with --key=value engine flags and optional workers
   node      Start a REST listener with optional workers
   verify    Verify local or remote native worker sessions
+  nic-plan  Inspect Linux network interfaces and plan IPv4 paths
   status    Show REST node readiness, run state and recent metrics
   version   Print build metadata (also -v or --version)";
 
@@ -78,6 +80,8 @@ fn command(args: &[String]) -> Outcome {
         "run" => return workload(args),
         "verify" if help => println!("{}", spt_cli::verify::help()),
         "verify" => return verify::run(args),
+        "nic-plan" if help => println!("{}", spt_cli::nic_plan::help()),
+        "nic-plan" => return nic_plan::run(args),
         "status" if help => println!("{}", spt_cli::status::help()),
         "status" => return status::run(args),
         "engine" | "node" if help && !rest.iter().any(|s| s == "--worker-session") => println!(

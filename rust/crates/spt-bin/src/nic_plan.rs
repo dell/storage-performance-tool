@@ -1,0 +1,54 @@
+use super::{Outcome, argument};
+
+pub fn run(args: &[String]) -> Outcome {
+    let options = spt_cli::nic_plan::parse(args).map_err(argument)?;
+    inspect(options).map_err(super::failure)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn inspect(_: spt_cli::nic_plan::Options) -> Result<(), String> {
+    Err("nic-plan requires a Linux host".into())
+}
+
+#[cfg(target_os = "linux")]
+fn inspect(options: spt_cli::nic_plan::Options) -> Result<(), String> {
+    use spt_nic::{Engine, linux, plan, report};
+    use std::{io::Write, net::ToSocketAddrs};
+    let inventory = linux::inventory().map_err(|_| "cannot read Linux network inventory")?;
+    let host = linux::hostname();
+    let selection = options.interfaces.map(|list| {
+        let interfaces = list.split(',').map(str::to_owned).collect::<Vec<_>>();
+        plan(
+            &inventory,
+            &interfaces,
+            &options.endpoints,
+            options.rdma,
+            |host| {
+                (host, 0)
+                    .to_socket_addrs()
+                    .ok()?
+                    .find_map(|address| match address.ip() {
+                        std::net::IpAddr::V4(ip) => Some(ip),
+                        _ => None,
+                    })
+            },
+        )
+    });
+    let build = spt_bin::build();
+    let engine = Engine {
+        version: &build.version,
+        revision: &build.revision,
+    };
+    let report = report(engine, host.as_deref(), &inventory, selection.as_ref());
+    let mut json = if options.pretty {
+        serde_json::to_vec_pretty(&report)
+    } else {
+        serde_json::to_vec(&report)
+    }
+    .map_err(|_| "cannot encode NIC report")?;
+    json.push(b'\n');
+    std::io::stdout()
+        .lock()
+        .write_all(&json)
+        .map_err(|_| "cannot write NIC report".into())
+}

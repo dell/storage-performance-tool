@@ -30,6 +30,9 @@ spt-orchestrator = { path = "../spt-orchestrator", features = ["controller"] }
 spt-metrics = { path = "../spt-metrics" }
 spt-tui = { path = "../spt-tui" }
 
+[target.'cfg(target_os = "linux")'.dependencies]
+spt-nic = { path = "../spt-nic" }
+
 [target.'cfg(unix)'.dependencies]
 rustix = { version = "1", features = ["process"] }
 

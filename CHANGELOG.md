@@ -8,6 +8,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 
 ### Added
 
+- **Native NIC planning** — On Linux, `spt nic-plan` prints the local network inventory as JSON. Add `--interfaces` and repeated `--endpoint` options to inspect IPv4 paths, shared ports and host settings. The optional RDMA checks cover device attachment and RoCE v2 identifiers. See [NIC planning](rust/README.md#inspect-linux-network-paths).
+
 - **Native distributed runs** — Use `spt run --test-hosts` or `HOSTS` with trusted Linux workers for mock, S3 write, read, cleanup and linear JavaScript steps. The controller stages workers over OpenSSH, splits input rows, reports live fleet progress and collects terminal metrics and successful item lists. Missing evidence fails the run and withholds complete totals. Workers can receive S3 credentials. Check your profiles or use `--test-hosts localhost` for local execution. Only the Entry Node can provision the bucket. Each active worker checks access before object requests start. A creation conflict triggers one existence check. See [distributed runs](rust/README.md#run-a-distributed-step).
 
 - **Native fleet monitoring** — Start `spt node` or `spt engine` with `--test-hosts` to select a fixed worker list. REST submissions remain limited to inline mock workloads. Read entry metrics at `/metrics/json` and combined metrics at `/metrics/fleet/json` or `/metrics/cluster/json`. Partial fleet results carry no terminal claim. The step log index includes available per-worker evidence.
