@@ -18,6 +18,7 @@ spt-config = { path = "../spt-config", default-features = false }
 serde_json.workspace = true
 spt-build-info = { path = "../spt-build-info" }
 
+spt-cluster = { path = "../spt-cluster" }
 spt-api = { path = "../spt-api" }
 spt-cli = { path = "../spt-cli" }
 spt-core = { path = "../spt-core" }
@@ -33,7 +34,6 @@ spt-tui = { path = "../spt-tui" }
 rustix = { version = "1", features = ["process"] }
 
 [target.'cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))'.dependencies]
-spt-cluster = { path = "../spt-cluster" }
 tempfile = "3"
 
 [target.'cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))'.dev-dependencies]

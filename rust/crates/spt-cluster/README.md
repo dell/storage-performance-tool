@@ -236,6 +236,26 @@ workers. Set the cancellation flag and await the run to preserve evidence.
 Dropping an in-flight run abandons its sessions. Keep blocking disk work
 off the control runtime so idle workers continue to receive heartbeats.
 
+### Collecting a distributed step
+
+The controller's [distributed step](../spt-bin/src/scenario/distributed.rs)
+validates all slices before opening the input. It strips the script and
+inventory paths from the private settings and reserves a fresh output
+file. The step directory records the authenticated engine build.
+
+Collection checks each active slot's engine, run, step and operation
+against the plan. The lifecycle row, custody counts, terminal metrics,
+histograms and successful item count must agree. A planned empty slice
+needs an explicit idle receipt with zero counts. The controller writes
+per-node evidence using the slot number and appends verified item lists
+in participant order. After an interrupted step, check the custody file
+for unresolved operations before using the list for cleanup.
+
+If any slot is missing or invalid, the step fails. Verified peers retain
+their evidence and successful item rows. The controller withholds the
+combined custody and lifecycle files and the legacy totals. An early
+setup failure can still leave a per-node error log.
+
 Normal builds consume [checked-in Rust bindings](src/session/wire.rs)
 and work offline with cached dependencies. After editing the protocol,
 run [proto/generate.sh](proto/generate.sh) from this directory with

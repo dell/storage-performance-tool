@@ -302,6 +302,21 @@ impl Steady {
 pub struct Measurement(Box<Record<Snapshot, Steady>>);
 
 impl Measurement {
+    /// Cross-check the frozen record before accepting any other files from this slot.
+    pub fn check_terminal(&self, row: &Value) -> Result<()> {
+        let record = &self.0;
+        let counts = record.total.sample.counts;
+        if row["run_id"] != record.run
+            || row["step_id"] != record.step
+            || row["op_type"] != record.op.as_str()
+            || row["operations"]["corrupt_count"] != counts.corrupt
+            || row["bandwidth"]["bytes_total"] != counts.bytes
+        {
+            return Err(INVALID);
+        }
+        Ok(())
+    }
+
     pub fn read(source: impl Read, accepted: u64, failed: u64) -> Result<Self> {
         let mut bytes = Vec::new();
         source

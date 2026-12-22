@@ -8,9 +8,18 @@ use std::{
     time::SystemTime,
 };
 
-const HEADER: &str = "schema_version,engine_run_id,step_id,worker_id,contexts,terminal,selected,accepted,failed,unattempted,unresolved,terminal_results,generator_buffered,driver_queued,in_flight";
+pub(crate) const HEADER: &str = "schema_version,engine_run_id,step_id,worker_id,contexts,terminal,selected,accepted,failed,unattempted,unresolved,terminal_results,generator_buffered,driver_queued,in_flight";
 
 pub fn open(home: &Path, id: &str, redacted: &Value) -> Result<PathBuf, String> {
+    open_for_engine(home, id, redacted, &crate::build())
+}
+
+pub fn open_for_engine(
+    home: &Path,
+    id: &str,
+    redacted: &Value,
+    build: &spt_build_info::EngineBuildInfo,
+) -> Result<PathBuf, String> {
     let root = home.join("log");
     fs::create_dir_all(&root).map_err(|_| "cannot create log root")?;
     if root.is_symlink() {
@@ -24,10 +33,7 @@ pub fn open(home: &Path, id: &str, redacted: &Value) -> Result<PathBuf, String> 
         }
         serde_yaml_ng::to_writer(File::create_new(dir.join("config.yaml"))?, redacted)
             .map_err(io::Error::other)?;
-        serde_json::to_writer_pretty(
-            File::create_new(dir.join("engine.build.json"))?,
-            &crate::build(),
-        )?;
+        serde_json::to_writer_pretty(File::create_new(dir.join("engine.build.json"))?, build)?;
         Ok(())
     };
     create().map_err(|_| "cannot save step configuration")?;

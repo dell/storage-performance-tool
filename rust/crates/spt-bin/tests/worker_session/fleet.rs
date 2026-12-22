@@ -355,3 +355,210 @@ async fn halt_keeps_evidence_past_the_default_exit_timeout() {
     .await
     .unwrap();
 }
+
+#[tokio::test]
+async fn verified_receipts_create_complete_or_partial_results_in_plan_order() {
+    use spt_bin::distributed::DistributedStep;
+    use std::sync::Mutex;
+    use std::time::SystemTime;
+    if spt_bin::build().status() != RecordStatus::Complete {
+        return;
+    }
+    timeout(Duration::from_secs(30), async {
+        let home = tempfile::tempdir().unwrap();
+        let mut members = Vec::new();
+        for _ in 0..3 {
+            members.push(Member::new(launch(home.path()).await));
+        }
+        let mut fleet = Fleet::new(members);
+        let cancel = Arc::new(AtomicBool::new(false));
+        let published = Arc::new(Mutex::new(Vec::new()));
+        let sink = published.clone();
+        let publish: spt_api::Publisher = Arc::new(move |row| sink.lock().unwrap().push(row));
+        let items = home.path().join("items.csv");
+        for test in [
+            "all",
+            "idle",
+            "missing",
+            "all-lost",
+            "bad-count",
+            "bad-build",
+            "bad-measurement",
+            "bad-events",
+            "bad-lifecycle",
+            "short-list",
+            "cleanup",
+        ] {
+            let (op, n) = match test {
+                "idle" => ("read", 0),
+                "cleanup" => ("delete", 0),
+                _ => ("create", 31),
+            };
+            let mut config = sample(op, n).config;
+            config
+                .merge(
+                    &serde_json::json!({"load-step-node-addrs":["second","third"],
+                "load-step-id":test,"run-scenario":"private.js"}),
+                )
+                .unwrap();
+            let dest = home.path().join(format!("{test}.csv"));
+            if op == "create" {
+                config
+                    .merge(&serde_json::json!({"item-output-file":dest}))
+                    .unwrap();
+            } else {
+                if test == "idle" {
+                    let rows = fs::read_to_string(home.path().join("all.csv")).unwrap();
+                    fs::write(&items, format!("{}\n", rows.lines().next().unwrap())).unwrap();
+                } else {
+                    fs::write(&items, "").unwrap();
+                }
+                config
+                    .merge(&serde_json::json!({"item-input-file":items}))
+                    .unwrap();
+            }
+            let plan = DistributedStep::validate(&config, home.path(), false).unwrap();
+            let (inputs, collection) = plan.prepare(&spt_bin::build(), &cancel).unwrap();
+            for input in &inputs {
+                let wire = String::from_utf8(input.config.encode_participant().unwrap()).unwrap();
+                assert!(!wire.contains(home.path().to_str().unwrap()));
+                assert!(!wire.contains("private.js"));
+            }
+            let started = SystemTime::now();
+            let mut results = fleet.run(inputs, cancel.clone()).await.unwrap();
+            let good = matches!(test, "all" | "idle" | "cleanup");
+            if !good {
+                if test == "all-lost" {
+                    results.fill_with(|| Err("lost"));
+                } else if test == "missing" {
+                    results[1] = Err("lost");
+                } else {
+                    let evidence = results[1].as_mut().unwrap();
+                    let key = match test {
+                        "bad-build" => Artifact::Build,
+                        "short-list" => Artifact::Items,
+                        "bad-measurement" => Artifact::Statistics,
+                        "bad-events" => Artifact::EventLoops,
+                        "bad-lifecycle" => Artifact::Lifecycle,
+                        _ => Artifact::Custody,
+                    };
+                    let mut file = tempfile::tempfile().unwrap();
+                    if matches!(
+                        test,
+                        "bad-count" | "bad-measurement" | "bad-events" | "bad-build"
+                    ) {
+                        let mut row: serde_json::Value =
+                            serde_json::from_reader(evidence.files.remove(&key).unwrap()).unwrap();
+                        match test {
+                            "bad-measurement" => row["step"] = serde_json::json!("other"),
+                            "bad-events" => row["hardware_threads"] = serde_json::json!(0),
+                            "bad-build" => {
+                                row["build_time"] = serde_json::json!("2000-01-01T00:00:00Z")
+                            }
+                            _ => row["selected"] = serde_json::json!(u64::MAX),
+                        }
+                        serde_json::to_writer(&mut file, &row).unwrap();
+                        file.rewind().unwrap();
+                    }
+                    evidence.files.insert(key, file);
+                }
+            }
+            let outcome = collection.finish(results, started, &publish, false);
+            assert_eq!(outcome.is_ok(), good, "{test}: {outcome:?}");
+            let dir = home.path().join("log").join(test);
+            if test == "all-lost" {
+                assert!(published.lock().unwrap().is_empty());
+                assert!(!dir.join("custody.json").exists());
+                assert!(!dir.join("metrics.total.csv").exists());
+                assert_eq!(fs::metadata(dest).unwrap().len(), 0);
+                continue;
+            }
+            let row = published.lock().unwrap().pop().unwrap();
+            assert_eq!(row["partial"], !good);
+            assert_eq!(row.get("terminal").is_some(), good);
+            assert_eq!(dir.join("operation.lifecycle.csv").exists(), good);
+            assert_eq!(dir.join("custody.json").exists(), good);
+            assert_eq!(dir.join("metrics.total.csv").exists(), good);
+            assert_eq!(dir.join("operation.lifecycle.node-001.csv").exists(), good);
+            assert!(
+                !fs::read_to_string(dir.join("config.yaml"))
+                    .unwrap()
+                    .contains("private-marker")
+            );
+            if good {
+                let counts: serde_json::Value =
+                    serde_json::from_reader(fs::File::open(dir.join("custody.json")).unwrap())
+                        .unwrap();
+                assert_eq!(counts["terminally_reconciled"], true);
+                let rows = fs::read_to_string(dir.join("operation.lifecycle.csv")).unwrap();
+                assert_eq!(rows.lines().count(), 4);
+                for (i, row) in rows.lines().skip(1).enumerate() {
+                    assert_eq!(row.split(',').nth(3).unwrap(), i.to_string());
+                }
+                let total = match test {
+                    "all" => 31,
+                    "idle" => 1,
+                    _ => 0,
+                };
+                assert_eq!(counts["accepted"], total);
+                assert_eq!(row["operations"]["success_count"], total);
+            }
+            if op == "create" {
+                assert_eq!(
+                    fs::read_to_string(dest).unwrap().lines().count(),
+                    if good { 31 } else { 20 }
+                );
+            }
+        }
+        fleet.close().await.unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn verified_receipts_preserve_unresolved_custody_on_halt() {
+    use spt_bin::distributed::DistributedStep;
+    use std::time::SystemTime;
+    if spt_bin::build().status() != RecordStatus::Complete {
+        return;
+    }
+    timeout(WAIT, async {
+        let home = tempfile::tempdir().unwrap();
+        let mut fleet = Fleet::new(vec![Member::new(launch(home.path()).await)]);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut base = s3_input(&listener).config;
+        let dest = home.path().join("handoff.csv");
+        base.merge(&serde_json::json!({"load-op-wait-limit":1,"item-output-file":dest}))
+            .unwrap();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let plan = DistributedStep::validate(&base, home.path(), false).unwrap();
+        let (inputs, collection) = plan.prepare(&spt_bin::build(), &cancel).unwrap();
+        let started = SystemTime::now();
+        let (slots, _socket) = tokio::join!(fleet.run(inputs, cancel.clone()), async {
+            let pending = hold_put(&listener).await;
+            cancel.store(true, std::sync::atomic::Ordering::Release);
+            pending
+        });
+        let publish: spt_api::Publisher = Arc::new(|row| {
+            assert_eq!(row["state"], "STOPPED");
+            assert_eq!(row["partial"], false);
+        });
+        assert_eq!(
+            collection
+                .finish(slots.unwrap(), started, &publish, true)
+                .unwrap_err(),
+            "run cancelled"
+        );
+        let dir = home.path().join("log/create");
+        let counts: serde_json::Value =
+            serde_json::from_reader(fs::File::open(dir.join("custody.json")).unwrap()).unwrap();
+        assert_eq!(counts["unresolved"], 1);
+        assert_eq!(counts["terminally_reconciled"], false);
+        assert_eq!(fs::metadata(dest).unwrap().len(), 0);
+        assert!(dir.join("event.loops.node-000.json").is_file());
+        fleet.close().await.unwrap();
+    })
+    .await
+    .unwrap()
+}

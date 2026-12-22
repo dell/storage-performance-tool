@@ -1,4 +1,4 @@
-//! In-process single-node runner. Process options, listeners, signals and the
+//! Single-node runner and distributed step planning and collection. Process options, listeners, signals and the
 //! terminal belong to the executable. The caller supplies cancellation and a
 //! metrics sink. A prepared step owns its validated inputs and runs once.
 mod artifacts;
@@ -12,7 +12,7 @@ mod shuffle;
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
 pub use scenario::participant;
-pub use scenario::{PreparedStep, Scenario, StepError, ValidatedStep};
+pub use scenario::{PreparedStep, Scenario, StepError, ValidatedStep, distributed};
 use spt_build_info::EngineBuildInfo;
 use spt_config::Config;
 
