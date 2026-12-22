@@ -18,7 +18,7 @@ import socket
 import subprocess
 import tempfile
 import time
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from pathlib import Path
 
 
@@ -364,7 +364,7 @@ def exercise(binary, home, env, opts, server):
     with child(args, home, env, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as node:
         api = Api(node, token, secret)
         api.check_restart("initial", node, server, binary)
-        for fault in ("cancel", "partition", "entry", "controller"):
+        for fault in ("cancel", "partition", "stall", "entry", "controller"):
             step = f"{fault}-{secrets.token_hex(10)}"
             tag = api.start(step, slow=True)
             with running_children(node, server, binary, step) as (worker, forward):
@@ -376,8 +376,22 @@ def exercise(binary, home, env, opts, server):
                     api.finish(step, "STOPPED")
                 else:
                     victim = worker if fault == "entry" else forward
-                    signal.pidfd_send_signal(victim, signal.SIGTERM)
-                    api.finish(step, "FAILED", missing=0 if fault == "entry" else 1)
+                    if fault == "stall":
+                        # Keep the launch pipe open and the forwarding socket
+                        # connected. Only the worker RPC stops making progress.
+                        try:
+                            signal.pidfd_send_signal(forward, signal.SIGSTOP)
+                            assert not select.select([forward], [], [], 1)[0]
+                            assert api.request("/status")["state"] == "RUNNING"
+                            assert len(workers(server, binary)) == 2
+                            api.finish(step, "FAILED", missing=1)
+                            assert select.select([forward], [], [], 2)[0], "stalled SSH client left alive"
+                        finally:
+                            with suppress(ProcessLookupError):
+                                signal.pidfd_send_signal(forward, signal.SIGCONT)
+                    else:
+                        signal.pidfd_send_signal(victim, signal.SIGTERM)
+                        api.finish(step, "FAILED", missing=0 if fault == "entry" else 1)
                     assert not (home / "out/log" / step / "metrics.total.csv").exists()
                     if fault == "entry":
                         assert api.request("/metrics/json")[0]["test_state"] == 0

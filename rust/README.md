@@ -420,10 +420,11 @@ For a three-worker recovery check, use Linux with pidfds, Python 3.10
 or newer, and the OpenSSH client and server installed. Run the script
 as a separate process. It acts as a Linux child subreaper to collect
 detached workers and starts a private loopback listener with disposable
-keys. It interrupts an
-upload, cancels work, disconnects a forwarding process, stops the
-local worker and kills its own controller. It checks surviving receipts,
-process exit, cleanup and the next run after each fault.
+keys. It interrupts an upload, cancels work, disconnects an SSH forwarder,
+pauses a forwarder until a worker request times out, stops the local
+worker and kills its own controller. The pause leaves the launch pipe
+open. The script checks surviving receipts, process exit, cleanup and
+the next run after each fault.
 
 ```sh
 cargo build --manifest-path rust/Cargo.toml --release --locked -p spt-bin
