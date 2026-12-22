@@ -262,7 +262,10 @@ if [ "$*" = 'version --json' ]; then echo verified; else printf '%s\n' "$@"; fi
 #[tokio::test]
 async fn failed_placement_or_wrong_digest_receives_no_launch_key() {
     for (reply, expected) in [
-        ("exit 1", "worker SSH command failed"),
+        (
+            "exit 1",
+            "remote worker startup failed, check system slice permissions and unified cgroup v2",
+        ),
         ("echo mismatch", "running worker executable digest mismatch"),
     ] {
         let mut channel = Channel::spawn(

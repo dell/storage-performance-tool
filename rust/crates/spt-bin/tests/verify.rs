@@ -83,6 +83,9 @@ async fn invalid_lists_and_options_fail_before_any_launch() {
         &["--test-hosts=first,private-marker:1"][..],
         &["--test-hosts=first,other@FIRST."],
         &["--test-hosts=first,localhost,127.0.0.1"],
+        &["--test-hosts=first,localhost,LOCALHOST"],
+        &["--test-hosts=first,127.0.0.1,user@LocalHost."],
+        &["--test-hosts=first,[::1],localhost."],
         &["--test-hosts=first", "--min-hosts=2"],
         &["--test-hosts=first", "--min-hosts=-1"],
         &["--test-hosts=first", "--cgroup-slice=bad\nprivate-marker"],
@@ -116,6 +119,8 @@ async fn local_verification_needs_no_ssh_and_creates_no_results() {
     }
     let output = run(&mut verify(dir), 0).await;
     assert!(output.contains("[local] 127.0.0.1: PASS (current executable)"));
+    let alias = run(verify(dir).arg("--test-hosts=user@LocalHost."), 0).await;
+    assert!(alias.contains("[local] user@LocalHost.: PASS"));
     assert_eq!(fs::read_dir(dir).unwrap().count(), 0);
 }
 
@@ -143,6 +148,8 @@ async fn host_precedence_order_minimum_and_sanitized_failures() {
         mixed.find("[ssh] second: FAIL").unwrap() < mixed.find("[local] localhost: PASS").unwrap()
     );
     assert!(mixed.contains("1/2 passed, 1 required"));
+    let username = run(verify(dir).arg("--test-hosts=_@fixture"), 1).await;
+    assert!(username.contains("[ssh] _@fixture: FAIL (check SSH connectivity"));
     let overridden = run(
         verify(dir)
             .env("HOSTS", "localhost")

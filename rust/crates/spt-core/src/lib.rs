@@ -9,6 +9,25 @@ use serde::{Deserialize, Serialize};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use time::OffsetDateTime;
 
+/// Check a Linux staging directory before host contact, on every controller OS.
+pub fn validate_stage_dir(directory: Option<&str>) -> Result<(), &'static str> {
+    if directory.is_some_and(|dir| !safe_path(dir)) {
+        return Err("worker staging requires a safe absolute Linux directory");
+    }
+    Ok(())
+}
+
+// Paths cross the remote shell and the SFTP batch parser. Deliberately exclude
+// expansions, quoting characters, control bytes, globs and parent traversal.
+fn safe_path(path: &str) -> bool {
+    path.starts_with('/')
+        && path.len() <= 4096
+        && !path.split('/').any(|p| p == "..")
+        && path
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"/._- ".contains(&b))
+}
+
 /// The controller and the native process accept the same bounded systemd
 /// unit name. This also excludes whitespace and launch protocol delimiters.
 pub fn validate_system_slice(name: &str) -> Result<(), &'static str> {

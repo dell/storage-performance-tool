@@ -8,6 +8,7 @@ use tokio::{
     time::timeout,
 };
 
+pub use spt_core::validate_stage_dir;
 mod launch;
 pub use launch::RemoteWorker;
 
@@ -30,9 +31,10 @@ pub struct SshHost {
 
 impl SshHost {
     pub fn new(destination: &str, config: Option<PathBuf>) -> Result<Self> {
-        let valid = |part: &str| {
+        let valid = |part: &str, username: bool| {
             !part.starts_with('-')
-                && part.bytes().any(|b| b.is_ascii_alphanumeric())
+                && ((username && part.starts_with('_'))
+                    || part.bytes().any(|b| b.is_ascii_alphanumeric()))
                 && part
                     .bytes()
                     .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
@@ -44,8 +46,8 @@ impl SshHost {
             .and_then(|v| v.strip_suffix(']'))
             .unwrap_or(name);
         if destination.len() > 512
-            || user.is_some_and(|u| !valid(u))
-            || (!valid(name) && ip.parse::<std::net::IpAddr>().is_err())
+            || user.is_some_and(|u| !valid(u, true))
+            || (!valid(name, false) && ip.parse::<std::net::IpAddr>().is_err())
             || config.as_ref().is_some_and(|p| !p.is_absolute())
         {
             return Err("invalid SSH destination or configuration path");
@@ -115,7 +117,7 @@ impl SshHost {
 
     async fn upload(&self, image: &WorkerImage, dir: &str) -> Result<()> {
         // Use a fixed local basename. No local path is interpolated in the batch language.
-        if !safe_path(dir)
+        if validate_stage_dir(Some(dir)).is_err()
             || !dir
                 .rsplit('/')
                 .next()
@@ -164,7 +166,7 @@ impl SshHost {
         );
         let mut channel = self.ssh(&command)?;
         if Platform::from_uname(&channel.line(128).await?)? != image.payload.platform() {
-            return Err("worker platform changed before staging");
+            return Err("worker platform does not match the selected executable");
         }
         channel.send(b"prepare\n").await?;
         let request = channel.line(4096).await?;
@@ -205,24 +207,6 @@ impl SshHost {
     }
 }
 
-pub fn validate_stage_dir(directory: Option<&str>) -> Result<()> {
-    if directory.is_some_and(|dir| !safe_path(dir)) {
-        return Err("worker staging requires a safe absolute Linux directory");
-    }
-    Ok(())
-}
-
-// Paths cross the remote shell and the SFTP batch parser. Deliberately exclude
-// expansions, quoting characters, control bytes, globs and parent traversal.
-fn safe_path(path: &str) -> bool {
-    path.starts_with('/')
-        && path.len() <= 4096
-        && !path.split('/').any(|p| p == "..")
-        && path
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b"/._- ".contains(&b))
-}
-
 struct Channel {
     child: ClientProcess,
     input: ChildStdin,
@@ -244,6 +228,10 @@ impl Channel {
     }
 
     async fn line(&mut self, limit: usize) -> Result<String> {
+        self.reply(limit, "worker SSH command failed").await
+    }
+
+    async fn reply(&mut self, limit: usize, failure: &'static str) -> Result<String> {
         let mut bytes = Vec::new();
         (&mut self.output)
             .take(limit as u64 + 1)
@@ -253,12 +241,9 @@ impl Channel {
         if bytes.is_empty() {
             // SSH closes stdout just before exit. Do not block indefinitely
             // on a command that only closed its output stream.
-            timeout(
-                Duration::from_secs(1),
-                self.child.check_exit("worker SSH command failed"),
-            )
-            .await
-            .map_err(|_| "worker SSH command stopped responding")??;
+            timeout(Duration::from_secs(1), self.child.check_exit(failure))
+                .await
+                .map_err(|_| "worker SSH command stopped responding")??;
             return Err("missing SSH reply");
         }
         if bytes.pop() != Some(b'\n') {
@@ -369,9 +354,9 @@ fn reject_options_and_unsafe_shell_or_batch_input() {
         "/tmp/$HOME",
         "/tmp/\\",
     ] {
-        assert!(!safe_path(bad));
+        assert!(validate_stage_dir(Some(bad)).is_err());
     }
-    assert!(safe_path("/tmp/worker binaries/.spt-worker.abc"));
+    assert!(validate_stage_dir(Some("/tmp/worker binaries/.spt-worker.abc")).is_ok());
 }
 
 #[cfg(all(test, target_os = "linux"))]

@@ -24,14 +24,27 @@ impl StagedWorker {
         if assess_native(&[entry.clone(), self.build.clone()]) != Consistency::Consistent {
             return Err("incompatible worker build before launch");
         }
-        timeout(STARTUP, self.start(entry, &action))
+        let failure = if slice.is_some() {
+            "remote worker startup failed, check system slice permissions and unified cgroup v2"
+        } else {
+            "remote worker startup failed, check worker prerequisites"
+        };
+        timeout(STARTUP, self.start(entry, &action, failure))
             .await
             .map_err(|_| "worker launch timed out")?
     }
 
-    async fn start(mut self, entry: &EngineBuildInfo, action: &str) -> Result<RemoteWorker> {
+    async fn start(
+        mut self,
+        entry: &EngineBuildInfo,
+        action: &str,
+        failure: &'static str,
+    ) -> Result<RemoteWorker> {
         self.channel.send(action.as_bytes()).await?;
-        let (key, contact) = self.channel.authenticate_launch(&self.digest).await?;
+        let (key, contact) = self
+            .channel
+            .authenticate_launch(&self.digest, failure)
+            .await?;
         let forward = Channel::spawn(self.host.command("ssh").args([
             "-T",
             "-W",
@@ -44,16 +57,20 @@ impl StagedWorker {
         Ok(RemoteWorker {
             control,
             process: self.channel,
-            _forward: Some(forward.child),
+            forward: Some(forward.child),
         })
     }
 }
 
 impl Channel {
-    async fn authenticate_launch(&mut self, digest: &str) -> Result<(LaunchKey, Contact)> {
+    async fn authenticate_launch(
+        &mut self,
+        digest: &str,
+        failure: &'static str,
+    ) -> Result<(LaunchKey, Contact)> {
         // Wait until the executable owns stdin. The shell must never see
         // or buffer any bytes belonging to the launch credential.
-        if self.line(64).await? != digest {
+        if self.reply(64, failure).await? != digest {
             return Err("running worker executable digest mismatch");
         }
         let key = LaunchKey::send(&mut self.input).await?;
@@ -93,7 +110,7 @@ fn parse_contact(line: &str) -> Result<Contact> {
 pub struct RemoteWorker {
     control: Controller,
     process: Channel,
-    _forward: Option<ClientProcess>,
+    forward: Option<ClientProcess>,
 }
 
 impl RemoteWorker {
@@ -116,15 +133,16 @@ impl RemoteWorker {
             ClientProcess::session(&mut command).map_err(|_| "cannot start local worker")?;
         let mut process = Channel::from_child(child)?;
         timeout(STARTUP, async {
+            const START_FAILED: &str = "local worker startup failed, check placement and build";
             let (key, contact) = process
-                .authenticate_launch(digest)
+                .authenticate_launch(digest, START_FAILED)
                 .await
-                .map_err(|_| "local worker startup failed, check placement and build")?;
+                .map_err(|_| START_FAILED)?;
             let control = Controller::open(&contact, key, entry).await?;
             Ok(Self {
                 control,
                 process,
-                _forward: None,
+                forward: None,
             })
         })
         .await
@@ -148,9 +166,14 @@ impl RemoteWorker {
             return Err("invalid worker exit timeout");
         }
         self.control.cancel().await?;
-        timeout(exit_timeout, self.process.finish())
+        let result = timeout(exit_timeout, self.process.finish())
             .await
-            .map_err(|_| "worker exit timed out")?
+            .map_err(|_| "worker exit timed out")?;
+        if self.forward.is_none() {
+            result.map_err(|_| "local worker did not exit cleanly")
+        } else {
+            result
+        }
     }
 }
 

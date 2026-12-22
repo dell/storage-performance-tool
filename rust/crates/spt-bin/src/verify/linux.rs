@@ -1,12 +1,11 @@
 use super::{Probe, Verify, argument, failure};
-use spt_orchestrator::{Payload, Platform, RemoteWorker, SshHost, WorkerImage, validate_stage_dir};
+use spt_orchestrator::{Payload, Platform, RemoteWorker, SshHost, WorkerImage};
 use std::{sync::Arc, time::Duration};
 use tokio::task::JoinSet;
 
 const PARALLEL: usize = 4;
 
 pub(super) fn probe(options: &Verify) -> Result<Vec<Probe>, (u8, String)> {
-    validate_stage_dir(options.directory.as_deref()).map_err(|e| argument(e.into()))?;
     let hosts = options
         .hosts
         .iter()

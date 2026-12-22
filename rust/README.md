@@ -83,7 +83,8 @@ cancellation and artifact access.
 Use a trusted working directory and host list. With an omitted or empty
 `--test-hosts`, verify reads `HOSTS` from the process, then the current
 directory's `.env`, then the home profile, defaulting to `127.0.0.1`.
-`localhost`, `127.0.0.1` and `::1` run a separate local process under the
+`localhost` (case insensitive, with an optional trailing dot), `127.0.0.1`
+and `::1` run a separate local process under the
 current account, even with a user prefix. Other destinations use SSH.
 A remote-only list starts no local worker. Duplicate host names and
 equivalent IP literals count as argument errors. Distinct SSH aliases

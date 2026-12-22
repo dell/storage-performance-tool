@@ -48,6 +48,7 @@ pub struct Destination {
 pub fn parse(args: &[String]) -> Result<Verify, String> {
     let flags = Flags::try_parse_from(args)
         .map_err(|_| "invalid verify arguments, see spt verify --help")?;
+    spt_core::validate_stage_dir(flags.worker_stage_dir.as_deref())?;
     if let Some(slice) = &flags.cgroup_slice {
         spt_core::validate_system_slice(slice)?;
     }
@@ -77,22 +78,26 @@ pub fn parse(args: &[String]) -> Result<Verify, String> {
     let mut hosts = Vec::new();
     let mut seen = HashSet::new();
     for host in hosts::parse(list)? {
-        let ip = host.address.parse::<IpAddr>().ok();
+        // Use the same DNS spelling for the route and the duplicate key.
+        // Status deliberately has a stricter bearer-token policy.
+        let address = host.address.trim_end_matches('.');
+        let ip = address.parse::<IpAddr>().ok();
         // Preserve the v5 IPv4 route. Other 127/8 addresses can identify
         // different sshd instances on the same machine.
-        let local = matches!(
-            ip,
-            Some(
-                IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)
-                    | IpAddr::V6(std::net::Ipv6Addr::LOCALHOST)
-            )
-        );
+        let local = address.eq_ignore_ascii_case("localhost")
+            || matches!(
+                ip,
+                Some(
+                    IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)
+                        | IpAddr::V6(std::net::Ipv6Addr::LOCALHOST)
+                )
+            );
         let name = if local {
             "127.0.0.1".to_string()
         } else if let Some(ip) = ip {
             ip.to_string()
         } else {
-            host.address.trim_end_matches('.').to_ascii_lowercase()
+            address.to_ascii_lowercase()
         };
         if !seen.insert(name) {
             return Err("duplicate verification host".into());
@@ -114,4 +119,16 @@ pub fn parse(args: &[String]) -> Result<Verify, String> {
         config: flags.ssh_config,
         slice: flags.cgroup_slice,
     })
+}
+
+#[test]
+fn stage_directory_is_validated_before_platform_selection() {
+    let args = [
+        "verify".to_owned(),
+        "--worker-stage-dir=../unsafe".to_owned(),
+    ];
+    assert_eq!(
+        parse(&args).err().as_deref(),
+        Some("worker staging requires a safe absolute Linux directory")
+    );
 }
