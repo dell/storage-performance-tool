@@ -161,6 +161,17 @@ fn reject_inconsistent_summary_and_arithmetic_overflow() {
         let req = demand(json!([{"id":"invalid","drivers":[{"concurrency":1,"operations":[op]}]}]));
         assert!(req.estimate(&names, 4096).is_err());
     }
+    let ignored = json!({"kind":"other","sizes":{"listed":{"complete":false,"reason":"READ_FAILED","source":"items.csv","bounds":[],"items":0}}});
+    let req =
+        demand(json!([{"id":"skipped","drivers":[{"concurrency":1,"operations":[ignored]}]}]));
+    let mut report = req.estimate(&names, 4096).unwrap();
+    assert!(report.steps[0].drivers[0].operations[0].source.is_empty());
+    report.steps[0].drivers[0].nics.clear();
+    let host = Capacity {
+        mem_total_bytes: 1 << 30,
+        cgroup_limit_bytes: None,
+    };
+    assert!(report.shortfalls(host.budget(None).unwrap()).is_empty());
     let req = demand(json!([{"id":"overflow","drivers":[driver(2)]}]));
     assert!(req.estimate(&names, 1 << 63).is_err());
     assert!(req.estimate(&[], 4096).is_err());

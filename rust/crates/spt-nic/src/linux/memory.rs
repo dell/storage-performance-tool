@@ -79,6 +79,16 @@ fn locate(
     legacy: bool,
 ) -> Result<(std::path::PathBuf, std::path::PathBuf, bool), &'static str> {
     let member = relative(member)?;
+    // A mount stacked on the same target hides its parent. The parent
+    // ID identifies the lower view regardless of mountinfo line order.
+    let hidden: HashSet<_> = mounts
+        .lines()
+        .filter_map(|line| {
+            let mut fields = line.split_ascii_whitespace();
+            let parent = fields.nth(1)?;
+            Some((parent, fields.nth(2)?))
+        })
+        .collect();
     let mut best = None;
     for line in mounts.lines() {
         let (left, right) = line.split_once(" - ").ok_or(BAD_LIMIT)?;
@@ -87,7 +97,7 @@ fn locate(
         if legacy {
             if kind != "cgroup"
                 || !fields
-                    .nth(1)
+                    .next_back()
                     .is_some_and(|options| options.split(',').any(|s| s == "memory"))
             {
                 continue;
@@ -102,12 +112,19 @@ fn locate(
                 .replace(r"\012", "\n")
                 .replace(r"\134", "\\")
         };
-        let base = unescape(fields.nth(3).ok_or(BAD_LIMIT)?);
-        let base = relative(&base)?;
+        let id = fields.next().ok_or(BAD_LIMIT)?;
+        let base = unescape(fields.nth(2).ok_or(BAD_LIMIT)?);
+        let target = fields.next().ok_or(BAD_LIMIT)?;
+        if hidden.contains(&(id, target)) {
+            continue;
+        }
+        // The kernel can also report host mounts above the namespace
+        // root as /.. or /../.. . Never join these into a local path.
+        let Ok(base) = relative(&base) else { continue };
         let Ok(group) = member.strip_prefix(base) else {
             continue;
         };
-        let target = unescape(fields.next().ok_or(BAD_LIMIT)?);
+        let target = unescape(target);
         let mount = root.join(relative(&target)?);
         // Prefer the view with the most visible ancestors.
         let depth = base.components().count();
@@ -198,6 +215,42 @@ mod tests {
         assert_eq!(read(r), Err(BAD_LIMIT));
         put(r, "proc/meminfo", "MemTotal: 18446744073709551615 kB");
         assert_eq!(read(r), Err(BAD_RAM));
+    }
+
+    #[test]
+    fn only_visible_namespace_mounts_supply_capacity() {
+        let tmp = tempfile::tempdir().unwrap();
+        let r = tmp.path();
+        put(r, "proc/meminfo", "MemTotal: 4096 kB\n");
+        put(r, "proc/self/cgroup", "0::/worker");
+        put(r, "cg/worker/memory.max", "1024");
+        put(r, "cg/memory.max", "2048");
+        let outside = "5 2 0:1 /../.. /host/cg ro - cgroup2 cgroup rw";
+        let visible = "6 2 0:1 / /cg ro - cgroup2 cgroup rw";
+        put(r, "proc/self/mountinfo", outside);
+        assert_eq!(read(r), Err(BAD_LIMIT));
+        for text in [
+            format!("{outside}\n{visible}"),
+            format!("{visible}\n{outside}"),
+        ] {
+            put(r, "proc/self/mountinfo", &text);
+            assert_eq!(read(r).unwrap().cgroup_limit_bytes, Some(1024));
+        }
+        // A mount stacked on top of /cg hides the old membership root.
+        let upper = "7 6 0:1 /worker /cg ro - cgroup2 cgroup rw";
+        for text in [format!("{upper}\n{visible}"), format!("{visible}\n{upper}")] {
+            put(r, "proc/self/mountinfo", &text);
+            assert_eq!(read(r).unwrap().cgroup_limit_bytes, Some(2048));
+        }
+        put(r, "proc/self/cgroup", "4:memory:/one");
+        put(
+            r,
+            "proc/self/mountinfo",
+            "8 2 0:2 /one /memory ro - cgroup  rw,memory",
+        );
+        put(r, "memory/memory.stat", "hierarchical_memory_limit 512");
+        put(r, "memory/memory.limit_in_bytes", "1024");
+        assert_eq!(read(r).unwrap().cgroup_limit_bytes, Some(512));
     }
 
     #[test]
