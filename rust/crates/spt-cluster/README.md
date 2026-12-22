@@ -40,12 +40,16 @@ nonzero random seed. This also applies when a scenario sets the naming
 type to `null`, which the native generator treats as random. Preparing a
 slice again keeps its seed.
 
-An explicit literal seed gives every participant the same value in Java
-and Rust. For an explicit seed expression such as `%{time:nanos()}`, Java
-evaluates the expression on each participant. Native configuration
-evaluates it once and shares the result. Both kinds of explicit seed can
-produce identical object paths across native participants. Leave the seed
-unset for independent random sequences.
+For RANDOM naming, an explicit literal gives every participant the same
+seed. With an explicit expression such as `%{time:nanos()}`, Java evaluates
+it at each generator. The native planner evaluates it once per participant
+on the Entry Node and stores the results for the lifetime of the plan.
+Only resolved numbers go into slices. A constant expression or a clock
+that returns the same value twice can still produce identical object
+paths. Omit the seed for independent random sequences. An explicit
+`null` seed is rejected for distributed RANDOM naming because each
+generator would choose a new number on every restart. SERIAL
+naming uses a single resolved base with a participant offset and stride.
 
 This is an internal library. The executable continues to reject
 distributed runs. Before dispatch, the coordinator must validate each

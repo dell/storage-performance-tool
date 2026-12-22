@@ -177,6 +177,14 @@ fn local_environment_is_explicit_and_isolated() {
     step.merge(&overlay).unwrap();
     assert_eq!(step.values()["item"]["output"]["path"], "/fixture");
     assert_eq!(step.values()["item"]["naming"]["seed"], 43);
+    assert_eq!(step.evaluate_explicit_seed().unwrap(), Some(43));
+    let mut participant = step.for_participant(&[]);
+    assert_eq!(participant.evaluate_explicit_seed().unwrap(), None);
+    assert_eq!(
+        participant.for_step().unwrap().values()["item"]["naming"]["seed"],
+        43
+    );
+    assert!(participant.merge(&overlay).is_err());
     let mut node = Config::load().unwrap();
     assert!(node.merge(&overlay).is_err());
     assert!(

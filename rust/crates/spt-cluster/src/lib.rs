@@ -17,7 +17,7 @@ pub struct LinearPlan<'a> {
     bytes: Split,
     rate: f64,
     serial: Option<(i64, i32)>,
-    random_start: Option<i64>,
+    random_seeds: Vec<i64>,
     groups: usize,
 }
 
@@ -87,20 +87,29 @@ impl<'a> LinearPlan<'a> {
         } else {
             None
         };
-        // The wire carries resolved values, without Config's private expression.
-        // Reserve one distinct nonzero xorShift seed per participant and freeze
-        // it before serialization. A repeated slice request must be stable.
-        let random_start = if n > 1
-            && base.uses_default_naming_seed()
-            && naming_type.eq_ignore_ascii_case("random")
-        {
-            let seed = naming["seed"]
-                .as_i64()
-                .ok_or("invalid default naming seed")?;
-            Some(1 + seed.rem_euclid(i64::MAX - n as i64 + 1))
-        } else {
-            None
-        };
+        // Preserve the input semantics of each generator while sending only
+        // resolved numeric seeds. Materializing a slice must be repeatable.
+        let mut random_seeds = Vec::new();
+        if n > 1 && naming_type.eq_ignore_ascii_case("random") {
+            // A null seed asks the local generator to choose a new number
+            // each time it opens. That is not a replayable distributed plan.
+            let seed = naming["seed"].as_i64().ok_or("invalid random seed")?;
+            if base.uses_default_naming_seed() {
+                let first = 1 + seed.rem_euclid(i64::MAX - n as i64 + 1);
+                random_seeds.extend((0..n as i64).map(|i| first + i));
+            } else {
+                for _ in 0..n {
+                    let Some(seed) = base
+                        .evaluate_explicit_seed()
+                        .map_err(|_| "invalid participant naming seed")?
+                    else {
+                        // A literal remains unchanged in the base configuration.
+                        break;
+                    };
+                    random_seeds.push(seed);
+                }
+            }
+        }
         let endpoints = &v["storage"]["net"]["node"];
         let mut groups = 1;
         if endpoints["slice"] == true {
@@ -131,7 +140,7 @@ impl<'a> LinearPlan<'a> {
             bytes: Split::new(bytes, n, false),
             rate: rate / n as f64,
             serial,
-            random_start,
+            random_seeds,
             groups,
         })
     }
@@ -168,8 +177,8 @@ impl<'a> LinearPlan<'a> {
                 let offset = (i64::from(stride) / n as i64) * index as i64;
                 changes["item-naming-step"] = json!(stride);
                 changes["item-naming-seed"] = json!(seed.wrapping_add(offset));
-            } else if let Some(first) = self.random_start {
-                changes["item-naming-seed"] = json!(first + index as i64);
+            } else if let Some(seed) = self.random_seeds.get(index) {
+                changes["item-naming-seed"] = json!(seed);
             }
             if self.groups > 1 {
                 let endpoints = self.base.values()["storage"]["net"]["node"]["addrs"]

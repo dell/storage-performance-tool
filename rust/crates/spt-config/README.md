@@ -58,7 +58,11 @@ environment or evaluate the returned text as code.
   key after its final path separator, including dashes. Header names must
   be HTTP tokens. Nested or null map entries fail before reporting.
 * Only initialization expressions are evaluated. Naming seeds take an
-  integer or a single integer expression. Naming prefixes, output paths,
+  integer or a single integer expression. Local steps keep an explicitly
+  resolved seed. The [distributed planner](../spt-cluster/README.md)
+  re-evaluates explicit RANDOM expressions per generator using the original
+  environment snapshot. Participant copies retain neither that snapshot nor
+  the seed expression. Naming prefixes, output paths,
   HTTP header values and URI arguments accept composite `%{...}` strings.
   The shipped HTTP Date resolves its initial value once. Refreshing Date
   remains the transport's responsibility.

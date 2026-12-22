@@ -340,7 +340,7 @@ fn automatic_random_seeds_are_distinct_and_frozen_before_dispatch() {
 }
 
 #[test]
-fn resolved_default_random_slices_generate_distinct_create_paths() {
+fn resolved_random_slices_generate_distinct_create_paths() {
     let mut base = config(&[
         "--load-step-id=keys",
         "--load-step-node-addrs=one,two",
@@ -353,6 +353,68 @@ fn resolved_default_random_slices_generate_distinct_create_paths() {
     base.merge(&json!({"item":{"naming":{"type":null}}}))
         .unwrap();
     assert_distinct_create_paths(&base);
+    base.apply_args(&["--item-naming-offset=%{time:nanos()}".into()])
+        .unwrap();
+    assert_distinct_create_paths(&base.for_step().unwrap());
+    base.merge(&json!({"item":{"naming":{"type":"random","seed":"%{rnd.nextLong()}"}}}))
+        .unwrap();
+    assert_distinct_create_paths(&base);
+}
+
+#[test]
+fn explicit_seeds_follow_the_last_successful_overlay() {
+    let mut base = config(&[
+        "--load-step-id=keys",
+        "--load-step-node-addrs=one,two",
+        "--item-naming-seed=%{time:nanos()}",
+    ]);
+    base.merge(&json!({"item-naming-seed":"%{int64:xor(6,3)}"}))
+        .unwrap();
+    assert!(
+        base.merge(&json!({"item-naming-offset":88, "storage-driver-type":"unknown"}))
+            .is_err()
+    );
+    assert_eq!(base.evaluate_explicit_seed().unwrap(), Some(5));
+    let check = |base: &Config, expected: i64| {
+        let plan = LinearPlan::new(base).unwrap();
+        for i in 0..3 {
+            let slice = plan.slice(i).unwrap();
+            assert_eq!(slice.values()["item"]["naming"]["seed"], expected);
+            assert_eq!(slice.evaluate_explicit_seed().unwrap(), None);
+        }
+    };
+    check(&base, 5);
+    base.apply_args(&[
+        "--item-naming-seed=%{time:nanos()}".into(),
+        "--item-naming-offset=13".into(),
+    ])
+    .unwrap();
+    assert_eq!(base.evaluate_explicit_seed().unwrap(), None);
+    check(&base, 13);
+    base.merge(&json!({"item":{"naming":{"seed":-100}}}))
+        .unwrap();
+    check(&base, -100);
+    base.merge(&json!({"item-naming-seed":null})).unwrap();
+    assert_eq!(LinearPlan::new(&base).err(), Some("invalid random seed"));
+}
+
+#[test]
+fn serial_and_single_participant_keep_the_resolved_expression() {
+    let mut base = config(&["--load-step-id=keys", "--item-naming-seed=%{time:nanos()}"]);
+    let seed = base.values()["item"]["naming"]["seed"].as_i64().unwrap();
+    let single = LinearPlan::new(&base).unwrap().slice(0).unwrap();
+    assert_eq!(
+        single.for_step().unwrap().values()["item"]["naming"]["seed"],
+        seed
+    );
+    base.merge(&json!({"load-step-node-addrs":["one","two"],"item-naming-type":"SERIAL", "item-naming-step":2})).unwrap();
+    let plan = LinearPlan::new(&base).unwrap();
+    for i in 0..3 {
+        let slice = plan.slice(i).unwrap();
+        let naming = &slice.values()["item"]["naming"];
+        assert_eq!(naming["seed"], seed + 2 * i as i64);
+        assert_eq!(naming["step"], 6);
+    }
 }
 
 fn assert_distinct_create_paths(base: &Config) {
@@ -364,6 +426,10 @@ fn assert_distinct_create_paths(base: &Config) {
         // or call to Config::for_step can change the worker's naming inputs.
         let wire = serde_json::to_vec(slice.values()).unwrap();
         let values: Value = serde_json::from_slice(&wire).unwrap();
+        assert!(values["item"]["naming"]["seed"].is_i64());
+        assert_eq!(values, *plan.slice(i).unwrap().values());
+        assert_eq!(values, *slice.for_step().unwrap().values());
+        assert_eq!(slice.evaluate_explicit_seed().unwrap(), None);
         let items = spt_data::Items::from_config(&values, "CREATE").unwrap();
         let count = values["load"]["op"]["limit"]["count"].as_u64().unwrap();
         for index in 0..count {
