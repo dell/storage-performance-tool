@@ -3,6 +3,7 @@ use super::{args::Environment, hosts};
 mod nics;
 use clap::{CommandFactory, Parser};
 pub use nics::Preview;
+pub(crate) use nics::entries as interface_entries;
 use std::{collections::HashSet, net::IpAddr, path::PathBuf};
 
 #[derive(Parser)]

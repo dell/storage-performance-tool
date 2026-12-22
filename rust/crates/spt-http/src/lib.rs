@@ -67,6 +67,10 @@ pub struct Endpoint {
 }
 
 impl Endpoint {
+    pub fn port(&self) -> u16 {
+        self.port
+    }
+
     pub fn new(host: &str, port: u16, options: Options) -> Result<Self, String> {
         let name = ServerName::try_from(host.to_owned()).map_err(|_| "invalid endpoint host")?;
         if port == 0 || options.idle.is_zero() || options.connect.is_zero() {
@@ -205,8 +209,9 @@ pub struct Response {
 }
 
 impl Connection {
-    /// Optional pre-connect outside the measurement window.
-    pub async fn connect(&mut self) -> Result<(), String> {
+    /// Check the existing stream without starting a new connect.
+    #[inline]
+    pub fn try_reuse(&mut self) -> bool {
         // Probe once after an idle gap, e.g. while waiting for a rate permit.
         // Back-to-back operations avoid an extra recv syscall. A close racing
         // the write is still a failure: a sent request must never be replayed.
@@ -215,7 +220,12 @@ impl Connection {
         {
             self.stream = None;
         }
-        if self.stream.is_none() {
+        self.stream.is_some()
+    }
+
+    /// Optional pre-connect outside the measurement window.
+    pub async fn connect(&mut self) -> Result<(), String> {
+        if !self.try_reuse() {
             self.evidence = None;
             let stream = self.endpoint.open().await?;
             if let Stream::Tls(s) = &stream {

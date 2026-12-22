@@ -16,6 +16,10 @@ pub struct Items {
     ring: Option<SeedRingBuffer>,
 }
 
+/// A prepared CREATE body. Keep the lane's scratch unchanged until the
+/// request has consumed it. Contiguous unstamped data stays in the ring.
+pub struct PreparedPayload(Option<(usize, usize)>);
+
 enum Source {
     Generated(Naming),
     File(Manifest),
@@ -269,12 +273,35 @@ impl Items {
     /// Returns a slice of the shared ring when possible. Wrapped or stamped
     /// bodies use the caller's reusable operation buffer. Pass the unescaped
     /// path returned by `path`, before HTTP encoding.
+    #[inline]
     pub fn payload<'a>(
         &'a self,
         index: u64,
         path: &str,
         scratch: &'a mut Vec<u8>,
     ) -> Result<&'a [u8], String> {
+        let prepared = self.prepare_payload(index, path, scratch)?;
+        Ok(self.payload_bytes(prepared, scratch))
+    }
+
+    #[inline]
+    pub fn payload_bytes<'a>(&'a self, body: PreparedPayload, scratch: &'a [u8]) -> &'a [u8] {
+        match body.0 {
+            Some((start, size)) => self
+                .ring
+                .as_ref()
+                .expect("CREATE ring")
+                .slice_at(start, size),
+            None => scratch,
+        }
+    }
+
+    pub fn prepare_payload(
+        &self,
+        index: u64,
+        path: &str,
+        scratch: &mut Vec<u8>,
+    ) -> Result<PreparedPayload, String> {
         let ring = self.ring.as_ref().ok_or("payload requires CREATE")?;
         let (offset, size, layer, stamp) = match &self.source {
             Source::Generated(names) => {
@@ -294,7 +321,7 @@ impl Items {
         let start = (offset % ring.len() as u64) as usize;
         let first = ring.slice_at(start, size);
         if layer == 0 && stamp.is_none() && first.len() == size {
-            return Ok(first);
+            return Ok(PreparedPayload(Some((start, size))));
         }
         scratch.clear();
         let reserve = if layer == 0 {
@@ -338,7 +365,7 @@ impl Items {
                 chunk[..n].copy_from_slice(&bytes[..n]);
             }
         }
-        Ok(scratch)
+        Ok(PreparedPayload(None))
     }
 
     /// Write one successful operation in the legacy, headerless Java DATA

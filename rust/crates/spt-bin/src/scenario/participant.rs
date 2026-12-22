@@ -27,6 +27,9 @@ pub fn prepare(input: StepInput, stop: &AtomicBool, workspace: &Path) -> Option<
         return None;
     }
     let config = input.config;
+    if crate::driver::paths::requested(config.values()) {
+        return None;
+    }
     config.check_participant().ok()?;
     settings::verify(config.values(), true).ok()?;
     let op = settings::operation(config.values()).ok()?;

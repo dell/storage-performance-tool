@@ -1,6 +1,7 @@
 """Loopback S3 fault cases without credentials or external storage."""
 
 import argparse
+import csv
 import json
 import os
 import subprocess
@@ -78,7 +79,32 @@ class Storage(BaseHTTPRequestHandler):
         self.reply(204)
 
 
-def check(binary, mode, work):
+def check_paths(directory, counts):
+    with (directory / "nic.paths.csv").open(newline="") as f:
+        rows = list(csv.DictReader(f))
+    assert [r["row"] for r in rows] == ["path", "nic", "none", "end"]
+    assert all(len(row) == 32 and row["schema_version"] == "2" for row in rows)
+    path, nic, none, end = rows
+    assert path["interface"] == nic["interface"] == "lo"
+    assert path["ipv4"] == path["endpoint_ip"] == "127.0.0.1"
+    assert path["permit_share"] == "1"
+    assert end["complete"] == ("true" if counts else "false")
+    assert not end["missing_contexts"]
+    assert all(not row["rdma_succeeded"] and not row["pool_hits"] for row in rows)
+    assert nic["attempts"] == none["attempts"] == "0"
+    for key in ("attempts", "succeeded", "failed", "interrupted", "unresolved", "bytes"):
+        assert end[key] == path[key]
+    if counts:
+        assert int(end["attempts"]) == counts["selected"]
+        assert int(end["succeeded"]) == counts["accepted"]
+        for key in ("failed", "unresolved"):
+            assert int(end[key]) == counts[key]
+        assert int(end["interrupted"]) == counts["unattempted"]
+    else:
+        assert end["attempts"] == "0"
+
+
+def check(binary, mode, work, bound):
     with ThreadingHTTPServer(("127.0.0.1", 0), Storage) as server:
         server.puts = server.gets = server.deletes = 0
         server.objects = {}
@@ -119,6 +145,8 @@ def check(binary, mode, work):
                 args += ["--engine-override", "load.op.limit.rate=2"]
             elif mode == "timeout":
                 args += ["--engine-override", "storage.net.timeoutMilliSec=500"]
+            if bound:
+                args += ["--interfaces", "lo"]
             result = subprocess.run(
                 [
                     binary,
@@ -174,10 +202,14 @@ def check(binary, mode, work):
             }[mode]
         )
         files = sorted(work.glob("log/*/custody.json"))
+        if not bound:
+            assert not list(work.glob("log/*/nic.paths.csv"))
         if mode in ("created-elsewhere", "still-missing"):
             assert (server.checks, server.provisions) == (2, 1)
             if mode == "still-missing":
                 assert not files
+                if bound:
+                    check_paths(next(work.glob("log/*/errors.log")).parent, None)
                 return
         assert len(files) == (3 if mode == "partial" else 1)
         failures = 0
@@ -186,6 +218,8 @@ def check(binary, mode, work):
         )
         for path in files:
             counts = json.loads(path.read_text())
+            if bound:
+                check_paths(path.parent, counts)
             assert counts["terminally_reconciled"]
             assert counts["selected"] == counts["accepted"] + counts["failed"]
             failed = counts["failed"]
@@ -214,7 +248,8 @@ if __name__ == "__main__":
     modes = ["partial", "all", "at-limit", "limit", "idle", "slow", "forbidden", "timeout"]
     modes += ["created-elsewhere", "still-missing"]
     parser.add_argument("--case", choices=modes)
+    parser.add_argument("--bound", action="store_true", help="Use the Linux loopback NIC Set")
     options = parser.parse_args()
     for mode in [options.case] if options.case else modes:
         with tempfile.TemporaryDirectory(prefix="spt-m1-fault-") as tmp:
-            check(options.binary.resolve(), mode, Path(tmp))
+            check(options.binary.resolve(), mode, Path(tmp), options.bound)

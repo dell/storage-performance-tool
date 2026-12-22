@@ -8,6 +8,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 
 ### Added
 
+- **Native local S3 paths** — On Linux, `spt run write` and `spt run read` accept `--interfaces` or `SPT_INTERFACES`. A NIC Set binds object requests to selected IPv4 sources and devices, keeps endpoint addresses fixed for each step, and records per-path attempts in `nic.paths.csv`. Bucket checks use the kernel route. See [local S3 binding](rust/README.md#bind-a-local-s3-workload).
+
 - **Native NIC planning** — On Linux, `spt nic-plan` prints the local network inventory as JSON. Add `--interfaces` and repeated `--endpoint` options to inspect IPv4 paths, shared ports and host settings. The optional RDMA checks cover device attachment and RoCE v2 identifiers. See [NIC planning](rust/README.md#inspect-linux-network-paths).
 
 - **Native distributed runs** — Use `spt run --test-hosts` or `HOSTS` with trusted Linux workers for mock, S3 write, read, cleanup and linear JavaScript steps. The controller stages workers over OpenSSH, splits input rows, reports live fleet progress and collects terminal metrics and successful item lists. Missing evidence fails the run and withholds complete totals. Workers can receive S3 credentials. Check your profiles or use `--test-hosts localhost` for local execution. Only the Entry Node can provision the bucket. Each active worker checks access before object requests start. A creation conflict triggers one existence check. See [distributed runs](rust/README.md#run-a-distributed-step).

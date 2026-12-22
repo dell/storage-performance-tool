@@ -2,7 +2,7 @@
 //! including reconnects. Admission probes both binds without contacting storage.
 use super::{Endpoint, TcpSocket};
 use socket2::SockRef;
-use std::{io, net::Ipv4Addr, sync::Arc};
+use std::{io, net::Ipv4Addr, os::fd::AsRawFd, sync::Arc};
 
 pub(super) struct Binding {
     device: Box<str>,
@@ -13,11 +13,36 @@ pub(super) struct Binding {
 impl Binding {
     pub(super) fn apply(&self, socket: &TcpSocket) -> io::Result<()> {
         SockRef::from(socket).bind_device(Some(self.device.as_bytes()))?;
+        // Reserve a port only once the destination is known. Otherwise
+        // independent endpoint pairs exhaust the same source-port range.
+        let enabled: libc::c_int = 1;
+        // SAFETY: the socket remains borrowed and the option is a live
+        // c_int of exactly the supplied length throughout setsockopt.
+        let status = unsafe {
+            libc::setsockopt(
+                socket.as_raw_fd(),
+                libc::IPPROTO_IP,
+                libc::IP_BIND_ADDRESS_NO_PORT,
+                std::ptr::from_ref(&enabled).cast(),
+                size_of_val(&enabled) as libc::socklen_t,
+            )
+        };
+        if status != 0 {
+            return Err(io::Error::last_os_error());
+        }
         socket.bind((self.source, 0).into())
     }
 }
 
 impl Endpoint {
+    /// Pin the bucket-control destination while retaining kernel routing,
+    /// the original TLS identity and negotiation log.
+    pub fn control_ipv4(mut self, remote: Ipv4Addr) -> Self {
+        // The lookup input is now a numeric literal. TLS uses self.name.
+        self.host = remote.to_string();
+        self
+    }
+
     /// Pin the TCP destination. Keep the original hostname for TLS verification.
     pub fn bind_ipv4(
         mut self,
@@ -26,7 +51,8 @@ impl Endpoint {
         remote: Ipv4Addr,
     ) -> Result<Self, String> {
         // Linux truncates a too-long device name and treats an empty name as unbind.
-        if device.is_empty()
+        if self.host.parse::<std::net::Ipv6Addr>().is_ok()
+            || device.is_empty()
             || device.len() >= 16
             || device.contains('\0')
             || source.is_unspecified()
@@ -62,6 +88,12 @@ mod tests {
     fn admission_rejects_invalid_or_unavailable_routes() {
         let local = Ipv4Addr::LOCALHOST;
         let endpoint = Endpoint::new("localhost", 9000, Options::default()).unwrap();
+        assert!(
+            Endpoint::new("::1", 80, Options::default())
+                .unwrap()
+                .bind_ipv4("lo", local, local)
+                .is_err()
+        );
         for name in [
             "",
             "lo\0ignored",
@@ -96,6 +128,9 @@ mod tests {
         .unwrap()
         .bind_ipv4("lo", source, local)
         .unwrap();
+        let probe = TcpSocket::new_v4().unwrap();
+        endpoint.binding.as_ref().unwrap().apply(&probe).unwrap();
+        assert_eq!(probe.local_addr().unwrap().port(), 0);
         for _ in 0..2 {
             let Stream::Plain(stream) = endpoint.open().await.unwrap() else {
                 panic!()

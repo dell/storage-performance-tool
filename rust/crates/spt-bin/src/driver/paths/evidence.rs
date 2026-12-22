@@ -1,0 +1,153 @@
+use super::*;
+use std::io::{self, Write};
+use std::path::Path;
+
+const HEADER: &str = "schema_version,engine_run_id,step_id,worker_id,context_index,row,interface,ipv4,rdma_device,rdma_port,gid_index,numa_node,shared_port,permit_share,endpoint,endpoint_ip,endpoint_port,attempts,succeeded,failed,interrupted,unresolved,bytes,complete,missing_contexts,rdma_succeeded,http_succeeded,pool_created,pool_hits,pool_exhausted,pool_unpooled,pool_prewarmed";
+
+#[derive(Default)]
+pub(super) struct Counts {
+    pub succeeded: u64,
+    pub failed: u64,
+    pub interrupted: u64,
+    pub unresolved: u64,
+    pub bytes: u64,
+}
+
+impl Counts {
+    pub(super) fn add(&mut self, other: &Self) {
+        self.succeeded += other.succeeded;
+        self.failed += other.failed;
+        self.interrupted += other.interrupted;
+        self.unresolved += other.unresolved;
+        self.bytes += other.bytes;
+    }
+
+    fn attempts(&self) -> u64 {
+        self.succeeded + self.failed + self.interrupted + self.unresolved
+    }
+
+    fn matches(&self, report: &spt_engine::Report, bytes: u64) -> bool {
+        let c = report.totals;
+        // A queued generation can be stopped before the prepare future's
+        // first poll. It has no NIC permit and therefore no Request Attempt.
+        self.succeeded == c.accepted
+            && self.failed == c.failed
+            && self.bytes == bytes
+            && self.unresolved == c.unresolved
+            && self.interrupted <= c.unattempted
+            && self.attempts() <= c.selected
+    }
+}
+
+struct Csv<'a> {
+    out: BufWriter<File>,
+    run: i64,
+    id: &'a str,
+}
+
+impl Csv<'_> {
+    fn row(
+        &mut self,
+        nic: Option<&Nic>,
+        path: Option<&Route>,
+        counts: &Counts,
+        end: Option<bool>,
+    ) -> io::Result<()> {
+        let mut fields = [const { String::new() }; 32];
+        fields[0] = "2".into();
+        fields[1] = self.run.to_string();
+        fields[2] = self.id.to_owned();
+        fields[3] = "0".into();
+        if let Some(complete) = end {
+            fields[5] = "end".into();
+            fields[23] = complete.to_string();
+        } else {
+            fields[4] = "0".into();
+            fields[5] = if path.is_some() {
+                "path"
+            } else if nic.is_some() {
+                "nic"
+            } else {
+                "none"
+            }
+            .into();
+        }
+        if let Some(nic) = nic {
+            fields[6] = nic.name.clone();
+            fields[7] = nic.source.to_string();
+            fields[11] = nic.numa.map(|n| n.to_string()).unwrap_or_default();
+            fields[12] = nic.port.clone().unwrap_or_default();
+            fields[13] = nic.share.map_or_else(|| "shared".into(), |s| s.to_string());
+        }
+        if let Some(path) = path {
+            fields[14] = path.endpoint.clone();
+            fields[15] = path.address.to_string();
+            fields[16] = path.client.port().to_string();
+        }
+        for (field, value) in fields[17..23].iter_mut().zip([
+            counts.attempts(),
+            counts.succeeded,
+            counts.failed,
+            counts.interrupted,
+            counts.unresolved,
+            counts.bytes,
+        ]) {
+            *field = value.to_string();
+        }
+        for field in &mut fields {
+            if field.contains([',', '"', '\r', '\n']) {
+                *field = format!("\"{}\"", field.replace('"', "\"\""));
+            }
+        }
+        writeln!(self.out, "{}", fields.join(","))
+    }
+}
+
+impl Paths {
+    pub(crate) fn clients(&self) -> impl Iterator<Item = &ClientConfig> {
+        self.routes.iter().map(|r| &r.client)
+    }
+
+    pub(crate) fn write(
+        &self,
+        dir: &Path,
+        run: i64,
+        id: &str,
+        terminal: Option<(&spt_engine::Report, u64)>,
+    ) -> io::Result<()> {
+        let mut csv = Csv {
+            out: BufWriter::new(File::create_new(dir.join("nic.paths.csv"))?),
+            run,
+            id,
+        };
+        writeln!(csv.out, "{HEADER}")?;
+        let mut total = Counts::default();
+        for nic in &self.nics {
+            for path in &self.routes[nic.first..nic.first + nic.count] {
+                let counts = path.totals.lock().unwrap();
+                csv.row(Some(nic), Some(path), &counts, None)?;
+                total.add(&counts);
+            }
+        }
+        for nic in &self.nics {
+            csv.row(Some(nic), None, &Counts::default(), None)?;
+        }
+        csv.row(None, None, &Counts::default(), None)?;
+        let complete = terminal.is_some_and(|(report, bytes)| total.matches(report, bytes));
+        csv.row(None, None, &total, Some(complete))?;
+        csv.out.flush()?;
+        let mut messages = File::options()
+            .append(true)
+            .open(dir.join("messages.log"))?;
+        writeln!(messages, "NIC paths recorded in nic.paths.csv")?;
+        for code in &self.warnings {
+            writeln!(messages, "NIC plan warning: {code}")?;
+        }
+        if !complete && terminal.is_some() {
+            return Err(io::Error::other(
+                "NIC paths disagree with operation custody",
+            ));
+        }
+        Ok(())
+    }
+}

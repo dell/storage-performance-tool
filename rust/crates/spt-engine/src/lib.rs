@@ -114,6 +114,9 @@ pub trait Workload: Send + Sync + 'static {
 #[repr(align(128))]
 #[derive(Default)]
 struct Gauge {
+    // Only this shard and the manager ever contend. Ordinary lanes never
+    // take the guard. Keep it in the shard's existing padded cache line.
+    admission: std::sync::Mutex<()>,
     active: AtomicU64,
     dispatched: AtomicU64,
 }
@@ -156,7 +159,16 @@ async fn lane<W: Workload>(
     start: Instant,
 ) {
     let mut batch = 0u8;
-    let mut closing = state.admission.as_ref().map(watch::Sender::subscribe);
+    // Register at most one waiter per lane, only if preparation blocks.
+    // The receiver must subscribe before the first admission check.
+    let mut receiver = state.admission.as_ref().map(watch::Sender::subscribe);
+    let mut closing = std::pin::pin!(async {
+        let _ = receiver
+            .as_mut()
+            .expect("deferred admission")
+            .changed()
+            .await;
+    });
     while !state.stopping.load(Relaxed) && !state.fatal.load(Relaxed) && !state.limit_reached() {
         let index = state.next.fetch_add(1, Relaxed);
         if state.limits.count.is_some_and(|n| index >= n) {
@@ -179,8 +191,12 @@ async fn lane<W: Workload>(
             break;
         }
         let (handle, prepared) = if W::Client::DEFER_CLAIM {
-            let closing = closing.as_mut().expect("deferred admission");
+            let gauge = &state.gauges[shard];
             let handle = {
+                let _gate = gauge.admission.lock().unwrap();
+                if state.stopping.load(Relaxed) {
+                    break;
+                }
                 let mut tracker = slab.borrow_mut();
                 let h = tracker.admit_generated().expect("one slot per lane");
                 assert!(tracker.mark_driver_queued(h));
@@ -188,26 +204,25 @@ async fn lane<W: Workload>(
             };
             let prepared = tokio::select! {
                 biased;
-                _=closing.wait_for(|closed| *closed)=>break,
                 ready=client.prepare(index)=>ready,
+                _=&mut closing=>break,
             };
-            // watch::Ref holds the read lock through this generation-checked
-            // claim. Closing the gate takes the corresponding write lock.
-            // Release the lock before signing or entering any async write.
+            // Fence the generation and in-flight publication together.
+            // Never hold the guard over payload work, signing or I/O.
             {
-                let closed = closing.borrow();
-                if *closed {
+                let _gate = gauge.admission.lock().unwrap();
+                if state.stopping.load(Relaxed) {
                     break;
                 }
                 assert!(slab.borrow_mut().mark_dispatched(handle));
+                // Publish the claim before stop can take its in-flight cut.
+                // Only this shard writes these counters.
+                gauge.active.store(gauge.active.load(Relaxed) + 1, Relaxed);
+                gauge
+                    .dispatched
+                    .store(gauge.dispatched.load(Relaxed) + 1, Relaxed);
             }
             client.claimed();
-            // Each shard has only one writer. Queued slots are not active.
-            let gauge = &state.gauges[shard];
-            gauge.active.store(gauge.active.load(Relaxed) + 1, Relaxed);
-            gauge
-                .dispatched
-                .store(gauge.dispatched.load(Relaxed) + 1, Relaxed);
             (handle, prepared)
         } else {
             let mut tracker = slab.borrow_mut();
@@ -403,11 +418,22 @@ pub fn run<W: Workload>(
             Err(mpsc::RecvTimeoutError::Timeout) => {}
         }
     };
-    if let Some(gate) = &state.admission {
-        gate.send_replace(true);
+    if let Some(wake) = &state.admission {
+        // Keep the steady cut before admission closes. A lane finishing
+        // during the cut cannot admit a fresh operation or claim a wait.
+        let guards: Vec<_> = state
+            .gauges
+            .iter()
+            .map(|g| g.admission.lock().unwrap())
+            .collect();
+        state.work.close_window(stop, state.in_flight());
+        state.stopping.store(true, Relaxed);
+        drop(guards);
+        wake.send_replace(true);
+    } else {
+        state.work.close_window(stop, state.in_flight());
+        state.stopping.store(true, Relaxed);
     }
-    state.work.close_window(stop, state.in_flight());
-    state.stopping.store(true, Relaxed);
     let until = Instant::now() + limits.drain;
     while done < workers.len() {
         match rx.recv_timeout(until.saturating_duration_since(Instant::now())) {

@@ -285,13 +285,16 @@ impl ValidatedStep {
             )?),
             _ => None,
         };
-        let target = target.map(|t| t.resolve(&items)).transpose().map_err(|e| {
-            if inventory {
-                StepError::Execution(e)
-            } else {
-                StepError::Configuration(e)
-            }
-        })?;
+        let target = target
+            .map(|t| t.resolve(&items, &mut limits))
+            .transpose()
+            .map_err(|e| {
+                if inventory {
+                    StepError::Execution(e)
+                } else {
+                    StepError::Configuration(e)
+                }
+            })?;
         let plan = Plan {
             items,
             shuffle,
@@ -329,7 +332,18 @@ impl PreparedStep {
             return Err("run cancelled".into());
         }
         let dir = artifacts::open(&self.home, &self.id, &self.redacted)?;
+        let paths = self.target.as_ref().and_then(|target| target.paths.clone());
+        let run = self.redacted["run"]["id"].as_i64();
+        let id = self.id.clone();
         let result = self.run(dir.clone(), cancel, publish, measurement);
+        if result.is_err()
+            && let (Some(paths), Some(run)) = (paths, run)
+            && !dir.join("nic.paths.csv").exists()
+        {
+            paths
+                .write(&dir, run, &id, None)
+                .map_err(|_| "cannot write NIC path evidence")?;
+        }
         if result.is_err()
             && let Ok(mut log) = File::options().append(true).open(dir.join("errors.log"))
         {
@@ -364,11 +378,13 @@ impl PreparedStep {
                 File::create_new(file).map_err(|_| "cannot create fresh item output")?,
             )));
         }
+        let paths = target.as_ref().and_then(|target| target.paths.clone());
         let client = target.map(|t| t.connect(cancel)).transpose()?;
         let metrics = metrics.start(&id, plan.op, limits.concurrency, limits.shards);
         let step = Arc::new(Step {
             plan: Arc::new(plan),
             client,
+            paths: paths.clone(),
             metrics,
             directory,
             publish: publish.clone(),
@@ -376,7 +392,16 @@ impl PreparedStep {
             last_publish: Mutex::new(Instant::now()),
             precondition,
         });
-        let report = spt_engine::run(step.clone(), limits, cancel)?;
+        let report = if let Some(paths) = paths {
+            let work = driver::paths::Work {
+                step: step.clone(),
+                paths,
+                shards: limits.shards,
+            };
+            spt_engine::run(Arc::new(work), limits, cancel)?
+        } else {
+            spt_engine::run(step.clone(), limits, cancel)?
+        };
         step.metrics.finish();
         if let Some((_, progress)) = &measurement
             && let Some(cut) = step.metrics.progress()

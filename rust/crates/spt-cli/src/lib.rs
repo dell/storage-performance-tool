@@ -179,6 +179,9 @@ impl Flags {
         }
         run.engine_args
             .push("--output-metrics-average-period=1s".into());
+        if workload == Workload::Mock && self.interfaces.is_some() {
+            return Err("--interfaces requires an S3 workload".into());
+        }
         let bucket = if workload == Workload::Mock {
             None
         } else {
@@ -195,8 +198,18 @@ impl Flags {
                 .map(str::to_owned)
                 .collect();
         }
-        run.engine_args
-            .extend(args::overrides(&self.engine_override)?);
+        let overrides = args::overrides(&self.engine_override)?;
+        if run
+            .engine_args
+            .iter()
+            .any(|arg| arg.starts_with("--storage-net-interfaces="))
+            && overrides
+                .iter()
+                .any(|arg| arg.starts_with("--storage-net-interfaces="))
+        {
+            return Err("choose either --interfaces or the storage.net.interfaces override".into());
+        }
+        run.engine_args.extend(overrides);
         self.plan(&mut run, workload, bucket, threads, &label, &stamp)?;
         Ok(run)
     }

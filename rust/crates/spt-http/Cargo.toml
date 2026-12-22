@@ -15,6 +15,7 @@ tokio-rustls.workspace = true
 # Use the same socket2 release as Tokio. The older workspace version
 # belongs to the bake-off harness.
 [target.'cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))'.dependencies]
+libc.workspace = true
 socket2 = { version = "0.6", features = ["all"] }
 
 [lints]

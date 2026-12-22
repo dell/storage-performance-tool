@@ -19,6 +19,20 @@ pub struct ClientConfig {
 }
 
 impl ClientConfig {
+    pub fn port(&self) -> u16 {
+        self.endpoint.port()
+    }
+
+    /// Use the resolved endpoint for administrative requests without selecting a NIC.
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    pub fn control_ipv4(mut self, remote: std::net::Ipv4Addr) -> Self {
+        self.endpoint = self.endpoint.control_ipv4(remote);
+        self
+    }
+
     /// Freeze the physical route without changing the signing authority or TLS name.
     #[cfg(all(
         target_os = "linux",
@@ -86,6 +100,10 @@ impl std::error::Error for RequestError {}
 impl Client {
     pub fn from_config(config: &Value) -> Result<Self, String> {
         Ok(ClientConfig::from_config(config)?.client())
+    }
+
+    pub fn try_reuse(&mut self) -> bool {
+        self.connection.try_reuse()
     }
 
     pub async fn connect(&mut self) -> Result<(), String> {

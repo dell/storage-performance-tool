@@ -39,7 +39,6 @@ pub(super) fn worker(input: spt_cluster::session::InspectNics) -> Option<Vec<u8>
 #[cfg(target_os = "linux")]
 fn encode(options: spt_cluster::session::InspectNics, pretty: bool) -> Result<Vec<u8>, String> {
     use spt_nic::{Engine, linux, plan, report};
-    use std::net::ToSocketAddrs;
     let inventory = linux::inventory().map_err(|_| "cannot read Linux network inventory")?;
     let host = linux::hostname();
     let selection = (!options.interfaces.is_empty()).then(|| {
@@ -48,15 +47,7 @@ fn encode(options: spt_cluster::session::InspectNics, pretty: bool) -> Result<Ve
             &options.interfaces,
             &options.endpoints,
             options.rdma,
-            |host| {
-                (host, 0)
-                    .to_socket_addrs()
-                    .ok()?
-                    .find_map(|address| match address.ip() {
-                        std::net::IpAddr::V4(ip) => Some(ip),
-                        _ => None,
-                    })
-            },
+            linux::resolve_ipv4,
         )
     });
     let build = spt_bin::build();

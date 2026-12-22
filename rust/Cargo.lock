@@ -2741,6 +2741,7 @@ name = "spt-http"
 version = "6.0.0-alpha.0"
 dependencies = [
  "httparse",
+ "libc",
  "rustls",
  "rustls-native-certs",
  "socket2 0.6.7",

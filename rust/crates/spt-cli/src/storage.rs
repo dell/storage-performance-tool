@@ -30,7 +30,33 @@ impl Flags {
         } else {
             self.endpoints.iter().map(String::as_str).collect()
         };
-        append_nodes(&endpoints, &mut run.engine_args)?;
+        if env.get("SPT_HOST_INTERFACES").is_some() {
+            return Err("Host Overrides require distributed NIC admission".into());
+        }
+        let interfaces = self
+            .interfaces
+            .as_deref()
+            .or(env.get("SPT_INTERFACES"))
+            .filter(|list| !list.trim().is_empty())
+            .map(crate::verify::interface_entries)
+            .transpose()?;
+        if let Some(entries) = interfaces {
+            if run.fleet.is_some() {
+                return Err("distributed NIC Sets require the NIC admission barrier".into());
+            }
+            let (tls, nodes) = parse_nodes(&endpoints)?;
+            let addresses = nodes
+                .into_iter()
+                .map(|(name, port)| format!("{name}:{port}"))
+                .collect::<Vec<_>>();
+            run.engine_args.extend([
+                format!("--storage-net-interfaces={}", entries.join(",")),
+                format!("--storage-net-node-addrs={}", addresses.join(",")),
+                format!("--storage-net-ssl-enabled={tls}"),
+            ]);
+        } else {
+            append_nodes(&endpoints, &mut run.engine_args)?;
+        }
         let uid = self
             .access_key
             .as_deref()

@@ -48,7 +48,7 @@ before reuse. A close racing transmission fails the request without replay.
 
 The [CLI guide](crates/spt-cli/README.md) covers S3 flags, environment settings
 and cleanup. Use a dedicated test bucket. An explicit cleanup of an existing
-inventory deletes its objects. S3 supports a single path-style endpoint, fixed
+inventory deletes its objects. By default S3 uses one path-style endpoint. It supports fixed
 object sizes, signature versions 2 and 4 and verified TLS with the system roots
 or `SSL_CERT_FILE`. PQC modes are `off`, `prefer` and `require`. Choose an
 explicit inventory for reads or let the CLI seed one. Keep input files immutable
@@ -263,9 +263,46 @@ The report contains host and network details. Review it before sharing.
 
 `--rdma` checks device attachment, port state and RoCE v2 GIDs.
 DC support and active MTU remain unknown until a native device probe
-is available. This preview only reports a plan. Worker verification,
-socket binding and RDMA workloads do not use the plan yet. See the
-[selection rules](crates/spt-nic/README.md).
+is available. Worker verification and local S3 workloads use the same
+IPv4 [selection rules](crates/spt-nic/README.md).
+
+### Bind a local S3 workload
+
+On a Linux x86-64 or arm64 build, use `--interfaces` with `spt run write`
+or `spt run read`. For example, with credentials and a test bucket configured,
+preview the paths, then run a small write.
+
+```sh
+spt verify --interfaces eth2,eth3 -e http://192.0.2.100:9000 -t 8
+spt run write --interfaces eth2,eth3 -e http://192.0.2.100:9000 -t 8 -n 100
+```
+
+Use `auto`, names or IPv4 addresses. An explicit empty list clears
+`SPT_INTERFACES`. For a standalone engine or trusted script use
+`storage.net.interfaces`. A NIC Set can serve multiple endpoints. Each
+step resolves the endpoints and probes device and source binding before
+bucket setup. Bucket administration uses the first endpoint on the kernel
+route. Object connections bind the selected interface and source, including
+on reconnect. The original endpoint name still identifies the host for TLS
+and signing. A failed connection never falls back to an unbound socket.
+
+The concurrency limit is split in selection order. When fewer permits
+than interfaces are available, permits rotate among interfaces. Explicit
+driver threads apply per NIC up to the available lanes, with a process
+limit of 256 I/O threads. Connection failures start a per-path back-off
+of 100 ms that doubles up to five seconds. Refused attempts count as
+failures. Requests are never retried.
+
+Inspect `nic.paths.csv` in the step directory for schema 2 path and NIC
+rows, followed by a `none` row and an `end` record. The four outcomes
+sum to the number of attempts. An interruption precedes the dispatch
+claim. An unresolved attempt was claimed and lacked a result at drain.
+Check the end record and `custody.json` before using results. Bucket
+control requests are excluded. Ordinary runs produce no path file.
+
+This checkpoint supports in-process S3 only. Distributed NIC Sets, host
+overrides on workloads and RDMA workloads remain unavailable. Hardware
+qualification on arm64 and performance qualification are pending.
 
 ### Check node status
 

@@ -12,6 +12,17 @@ mod rdma;
 #[cfg(test)]
 mod tests;
 
+pub fn resolve_ipv4(host: &str) -> Option<std::net::Ipv4Addr> {
+    use std::net::{IpAddr, ToSocketAddrs};
+    (host, 0)
+        .to_socket_addrs()
+        .ok()?
+        .find_map(|address| match address.ip() {
+            IpAddr::V4(ip) => Some(ip),
+            _ => None,
+        })
+}
+
 pub fn inventory() -> io::Result<Inventory> {
     snapshot(Path::new("/"), addresses::read()?)
 }

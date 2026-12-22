@@ -22,6 +22,8 @@ enum Mode {
     Refused,
     Healthy,
     Late,
+    LateFailure,
+    Cut,
 }
 struct Work(Mode, Arc<Calls>);
 struct Client(Mode, Arc<Calls>);
@@ -32,7 +34,7 @@ impl Connection for Client {
         self.1.queued.fetch_add(1, SeqCst);
         match self.0 {
             Mode::Connecting => std::future::pending().await,
-            Mode::Late => {
+            Mode::Late | Mode::LateFailure => {
                 // Simulate preparation returning ready on the same poll,
                 // after stop won the race with the dispatch claim.
                 let until = std::time::Instant::now() + Duration::from_secs(3);
@@ -40,7 +42,11 @@ impl Connection for Client {
                     assert!(std::time::Instant::now() < until);
                     std::thread::sleep(Duration::from_millis(1));
                 }
-                Ok(())
+                if matches!(self.0, Mode::LateFailure) {
+                    Err(Failure::Storage)
+                } else {
+                    Ok(())
+                }
             }
             Mode::Refused => Err(Failure::Storage),
             _ => Ok(()),
@@ -51,6 +57,11 @@ impl Connection for Client {
     }
     async fn issue(&mut self, _: u64) -> Result<Sample, Failure> {
         self.1.issued.fetch_add(1, SeqCst);
+        if matches!(self.0, Mode::Cut) {
+            while !self.1.closed.load(SeqCst) {
+                tokio::task::yield_now().await;
+            }
+        }
         if matches!(self.0, Mode::Writing) {
             std::future::pending::<()>().await;
         }
@@ -73,7 +84,11 @@ impl Workload for Work {
     fn record(&self, _: usize, _: u64, _: Option<&Sample>) {}
     fn close_window(&self, _: Stop, active: u64) {
         self.1.closed.store(true, SeqCst);
-        if matches!(self.0, Mode::Connecting | Mode::Late) {
+        if matches!(self.0, Mode::Cut) {
+            assert!(active > 0);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        if matches!(self.0, Mode::Connecting | Mode::Late | Mode::LateFailure) {
             assert_eq!(active, 0);
         }
     }
@@ -96,10 +111,13 @@ fn exercise(mode: Mode) -> (spt_engine::Report, Arc<Calls>) {
         drain: Duration::from_millis(250),
     };
     let report = std::thread::scope(|scope| {
-        if matches!(mode, Mode::Connecting | Mode::Late | Mode::Writing) {
+        if matches!(
+            mode,
+            Mode::Connecting | Mode::Late | Mode::LateFailure | Mode::Writing | Mode::Cut
+        ) {
             scope.spawn(|| {
                 let until = std::time::Instant::now() + Duration::from_secs(2);
-                let started = if matches!(mode, Mode::Writing) {
+                let started = if matches!(mode, Mode::Writing | Mode::Cut) {
                     &calls.issued
                 } else {
                     &calls.queued
@@ -120,7 +138,7 @@ fn exercise(mode: Mode) -> (spt_engine::Report, Arc<Calls>) {
 
 #[test]
 fn waiting_and_late_preparation_cannot_write_after_stop() {
-    for mode in [Mode::Connecting, Mode::Late] {
+    for mode in [Mode::Connecting, Mode::Late, Mode::LateFailure] {
         let (r, c) = exercise(mode);
         assert_eq!(r.stop, Stop::Cancelled);
         assert!(r.totals.selected > 0);
@@ -150,4 +168,13 @@ fn setup_failure_is_claimed_but_never_written() {
             if matches!(mode, Mode::Refused) { 31 } else { 0 }
         );
     }
+}
+
+#[test]
+fn finishing_during_the_end_cut_does_not_generate_phantom_work() {
+    let (r, c) = exercise(Mode::Cut);
+    assert_eq!(r.stop, Stop::Cancelled);
+    assert_eq!(r.totals.selected, c.queued.load(SeqCst) as u64);
+    assert_eq!(r.totals.accepted, c.issued.load(SeqCst) as u64);
+    assert!(r.totals.accepted > 0);
 }

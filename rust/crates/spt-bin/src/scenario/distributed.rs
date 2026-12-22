@@ -60,6 +60,9 @@ impl<'a> DistributedStep<'a> {
         let mut concurrency = 0;
         for i in 0..plan.participants().len() {
             let mut slice = plan.slice(i)?;
+            if crate::driver::paths::requested(slice.values()) {
+                return Err("distributed NIC Sets require the NIC admission barrier".into());
+            }
             let checked =
                 ValidatedStep::resolved(&slice, home.to_owned(), true, precondition, None)?;
             concurrency = checked.limits.concurrency;

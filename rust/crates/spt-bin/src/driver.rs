@@ -1,4 +1,5 @@
 //! One immutable plan per step, one mutable client per lane.
+pub(crate) mod paths;
 use serde_json::Value;
 use spt_api::Publisher;
 use spt_core::OpType;
@@ -29,6 +30,7 @@ pub struct Plan {
 pub struct Step {
     pub plan: Arc<Plan>,
     pub client: Option<ClientConfig>,
+    pub paths: Option<Arc<paths::Paths>>,
     pub metrics: StepMetrics,
     pub directory: PathBuf,
     pub publish: Publisher,
@@ -172,14 +174,20 @@ impl Workload for Step {
 }
 
 pub struct Target {
+    pub paths: Option<Arc<paths::Paths>>,
     config: ClientConfig,
     bucket: String,
     checked: bool,
     create: bool,
 }
 
+enum Route {
+    Default(ClientConfig),
+    Planned(paths::Selection),
+}
+
 pub struct TargetSettings {
-    config: ClientConfig,
+    route: Route,
     create: bool,
 }
 
@@ -193,6 +201,10 @@ pub(crate) fn bucket_name(path: &str) -> Result<&str, &'static str> {
 
 impl TargetSettings {
     pub fn from_config(v: &Value, op: OpType) -> Result<Option<Self>, String> {
+        let selected = paths::requested(v);
+        if selected && (v["storage"]["driver"]["type"] != "s3" || op == OpType::Noop) {
+            return Err("NIC Sets require an S3 object workload".into());
+        }
         match v["storage"]["driver"]["type"].as_str() {
             Some("dummy-mock") => return Ok(None),
             Some("s3") if op == OpType::Noop => return Ok(None),
@@ -206,18 +218,30 @@ impl TargetSettings {
         {
             return Err("native S3 requires one target bucket".into());
         }
-        let config = ClientConfig::from_config(v)?;
+        let route = if selected {
+            Route::Planned(paths::Selection::parse(v)?)
+        } else {
+            Route::Default(ClientConfig::from_config(v)?)
+        };
         let create = op == OpType::Create && v["storage"]["targetBucket"]["provision"] == true;
-        Ok(Some(Self { config, create }))
+        Ok(Some(Self { route, create }))
     }
 
-    pub fn resolve(self, items: &Items) -> Result<Target, String> {
+    pub fn resolve(self, items: &Items, limits: &mut spt_engine::Limits) -> Result<Target, String> {
         let mut path = String::new();
         items.path(0, &mut path)?;
         let name = bucket_name(&path)?;
         let bucket = format!("/{name}");
+        let (config, paths) = match self.route {
+            Route::Default(config) => (config, None),
+            Route::Planned(selection) => {
+                let (control, paths) = selection.resolve(limits)?;
+                (control, Some(paths))
+            }
+        };
         Ok(Target {
-            config: self.config,
+            paths,
+            config,
             bucket,
             checked: false,
             create: self.create,

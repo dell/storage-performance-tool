@@ -73,7 +73,12 @@ async fn verified_tls_and_pqc() {
             .unwrap();
         TlsAcceptor::from(Arc::new(config))
     };
-    idle_reconnects_share_negotiation_evidence(server(false), server(true)).await;
+    idle_reconnects_share_negotiation_evidence(server(false), server(true), false).await;
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    idle_reconnects_share_negotiation_evidence(server(false), server(true), true).await;
     configured_handshake_timeout().await;
     for (mode, hybrid_server, hostname, success) in [
         ("off", false, "localhost", true),
@@ -151,7 +156,11 @@ async fn verified_tls_and_pqc() {
     assert!(rustls::crypto::CryptoProvider::get_default().is_none());
 }
 
-async fn idle_reconnects_share_negotiation_evidence(classical: TlsAcceptor, hybrid: TlsAcceptor) {
+async fn idle_reconnects_share_negotiation_evidence(
+    classical: TlsAcceptor,
+    hybrid: TlsAcceptor,
+    bound: bool,
+) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
     let cfg = ClientConfig::from_config(&json!({"storage":{"auth":{"uid":"example","secret":"sample","version":4},
@@ -160,26 +169,27 @@ async fn idle_reconnects_share_negotiation_evidence(classical: TlsAcceptor, hybr
         target_os = "linux",
         any(target_arch = "x86_64", target_arch = "aarch64")
     ))]
-    let cfg = cfg
-        .bind_ipv4(
+    let cfg = if bound {
+        cfg.bind_ipv4(
             "lo",
             std::net::Ipv4Addr::new(127, 0, 0, 2),
             std::net::Ipv4Addr::LOCALHOST,
         )
-        .unwrap();
+        .unwrap()
+    } else {
+        cfg
+    };
     let (retired, closed) = tokio::sync::oneshot::channel();
     let peer = tokio::spawn(async move {
         let mut retired = Some(retired);
         for acceptor in [classical, hybrid.clone(), hybrid] {
             let socket = listener.accept().await.unwrap().0;
-            #[cfg(all(
-                target_os = "linux",
-                any(target_arch = "x86_64", target_arch = "aarch64")
-            ))]
-            assert_eq!(
-                socket.peer_addr().unwrap().ip(),
-                std::net::Ipv4Addr::new(127, 0, 0, 2)
-            );
+            if bound {
+                assert_eq!(
+                    socket.peer_addr().unwrap().ip(),
+                    std::net::Ipv4Addr::new(127, 0, 0, 2)
+                );
+            }
             let mut stream = BufReader::new(acceptor.accept(socket).await.unwrap());
             assert_eq!(
                 stream.get_ref().get_ref().1.server_name(),

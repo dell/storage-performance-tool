@@ -28,7 +28,7 @@ pub struct Preview {
     pub threads: u32,
 }
 
-fn entries(list: &str) -> Result<Vec<String>, String> {
+pub(crate) fn entries(list: &str) -> Result<Vec<String>, String> {
     let mut result = vec![];
     for entry in list.split(',').map(str::trim) {
         if entry.is_empty()

@@ -401,3 +401,32 @@ fn cli_object_size_uses_engine_fractions_and_trims_only_outer_whitespace() {
         assert!(result.is_err_and(|e| e.contains("--object-size")));
     }
 }
+
+#[test]
+fn local_nic_settings_keep_ports_and_clear_the_profile() {
+    let mut env = s3_env();
+    env.0.insert("SPT_INTERFACES".into(), "auto".into());
+    let preview = resolve("run write -n 8 -e http://a,http://b:9001,http://a", env).unwrap();
+    assert!(
+        preview
+            .engine_args
+            .contains(&"--storage-net-node-addrs=a:80,b:9001".into())
+    );
+    assert!(
+        preview
+            .engine_args
+            .contains(&"--storage-net-interfaces=auto".into())
+    );
+    let mut env = s3_env();
+    env.0.insert("SPT_INTERFACES".into(), "lo".into());
+    let plain = resolve("run write -n 4 --interfaces=", env).unwrap();
+    assert!(!plain.engine_args.iter().any(|s| s.contains("interfaces")));
+    for bad in [
+        "run mock --interfaces lo",
+        "run write --interfaces lo --engine-override storage.net.interfaces=",
+        "run write --interfaces auto,lo",
+        "run write --interfaces lo --test-hosts host",
+    ] {
+        assert!(resolve(bad, s3_env()).is_err());
+    }
+}

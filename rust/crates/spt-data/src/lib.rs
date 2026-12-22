@@ -4,7 +4,7 @@ mod items;
 mod manifest;
 mod naming;
 
-pub use items::{ItemError, ItemPlan, Items};
+pub use items::{ItemError, ItemPlan, Items, PreparedPayload};
 pub use manifest::visit_inventory;
 use thiserror::Error;
 
