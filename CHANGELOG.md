@@ -8,6 +8,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 
 ### Added
 
+- **Native NIC pool estimates** — On Linux, use `spt nic-plan --capacity` to see how much memory a NIC pool may use. Add `--pool-request` to a successful interface plan to estimate demand and `--rdma-pool-budget` to check a specific ceiling. The command allocates no RDMA buffers. See [pool sizing](rust/README.md#estimate-rdma-pool-demand).
+
 - **Native NIC planning** — On Linux, `spt nic-plan` prints the local network inventory as JSON. Add `--interfaces` and repeated `--endpoint` options to inspect IPv4 paths, shared ports and host settings. The optional RDMA checks cover device attachment and RoCE v2 identifiers. See [NIC planning](rust/README.md#inspect-linux-network-paths).
 
 - **Native distributed runs** — Use `spt run --test-hosts` or `HOSTS` with trusted Linux workers for mock, S3 write, read, cleanup and linear JavaScript steps. The controller stages workers over OpenSSH, splits input rows, reports live fleet progress and collects terminal metrics and successful item lists. Missing evidence fails the run and withholds complete totals. Workers can receive S3 credentials. Check your profiles or use `--test-hosts localhost` for local execution. Only the Entry Node can provision the bucket. Each active worker checks access before object requests start. A creation conflict triggers one existence check. See [distributed runs](rust/README.md#run-a-distributed-step).

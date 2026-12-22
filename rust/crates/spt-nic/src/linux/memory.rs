@@ -1,0 +1,165 @@
+//! Read physical and cgroup memory from the worker's own namespace.
+//! Do not fall back to host RAM when an applicable limit is unreadable.
+use super::*;
+use crate::pool::Capacity;
+
+pub fn capacity() -> Result<Capacity, &'static str> {
+    read(Path::new("/"))
+}
+
+const BAD_RAM: &str = "cannot determine physical memory";
+const BAD_LIMIT: &str = "cannot determine cgroup memory limit";
+
+fn read(root: &Path) -> Result<Capacity, &'static str> {
+    let info = fs::read_to_string(root.join("proc/meminfo")).map_err(|_| BAD_RAM)?;
+    let line = info
+        .lines()
+        .find_map(|s| s.strip_prefix("MemTotal:"))
+        .ok_or(BAD_RAM)?;
+    let mut words = line.split_whitespace();
+    let mem_total_bytes = words
+        .next()
+        .and_then(|s| s.parse::<u64>().ok())
+        .and_then(|kb| kb.checked_mul(1024))
+        .filter(|n| *n > 0)
+        .ok_or(BAD_RAM)?;
+    if words.next() != Some("kB") || words.next().is_some() {
+        return Err(BAD_RAM);
+    }
+    let membership = fs::read_to_string(root.join("proc/self/cgroup")).map_err(|_| BAD_LIMIT)?;
+    let mount = root.join("sys/fs/cgroup");
+    let mut unified = None;
+    let mut legacy = None;
+    for line in membership.lines() {
+        let mut fields = line.splitn(3, ':');
+        let id = fields.next().ok_or(BAD_LIMIT)?;
+        let controllers = fields.next().ok_or(BAD_LIMIT)?;
+        let path = fields.next().ok_or(BAD_LIMIT)?;
+        if id == "0" && controllers.is_empty() {
+            unified = Some(path);
+        } else if controllers.split(',').any(|s| s == "memory") {
+            legacy = Some(path);
+        }
+    }
+    // Hybrid hierarchies can still put memory on v1. The leaf's
+    // hierarchical limit also covers ancestors outside a v1 mount.
+    let cgroup_limit_bytes = if let Some(path) = legacy {
+        let dir = mount.join("memory").join(relative(path)?);
+        let stat = fs::read_to_string(dir.join("memory.stat")).map_err(|_| BAD_LIMIT)?;
+        let inherited = stat
+            .lines()
+            .find_map(|s| s.strip_prefix("hierarchical_memory_limit "))
+            .and_then(|s| s.trim().parse::<u64>().ok())
+            .ok_or(BAD_LIMIT)?;
+        let own = fs::read_to_string(dir.join("memory.limit_in_bytes"))
+            .map_err(|_| BAD_LIMIT)?
+            .trim()
+            .parse::<u64>()
+            .map_err(|_| BAD_LIMIT)?;
+        let value = inherited.min(own);
+        (value < 1 << 60).then_some(value)
+    } else {
+        v2(&mount, relative(unified.ok_or(BAD_LIMIT)?)?)?
+    };
+    Ok(Capacity {
+        mem_total_bytes,
+        cgroup_limit_bytes,
+    })
+}
+
+fn relative(path: &str) -> Result<&Path, &'static str> {
+    let path = Path::new(path.strip_prefix('/').ok_or(BAD_LIMIT)?);
+    if path
+        .components()
+        .all(|c| matches!(c, std::path::Component::Normal(_)))
+    {
+        Ok(path)
+    } else {
+        Err(BAD_LIMIT)
+    }
+}
+
+fn v2(mount: &Path, group: &Path) -> Result<Option<u64>, &'static str> {
+    let mut lowest = None;
+    for path in group.ancestors() {
+        let dir = mount.join(path);
+        let text = match fs::read_to_string(dir.join("memory.max")) {
+            Ok(t) => t,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                // The global root lacks memory.max. A child without the
+                // memory controller inherits its parent's limit.
+                let controllers =
+                    fs::read_to_string(dir.join("cgroup.controllers")).map_err(|_| BAD_LIMIT)?;
+                if path.parent().is_some() && controllers.split_whitespace().any(|s| s == "memory")
+                {
+                    return Err(BAD_LIMIT);
+                }
+                continue;
+            }
+            Err(_) => return Err(BAD_LIMIT),
+        };
+        if text.trim() != "max" {
+            let bytes = text.trim().parse::<u64>().map_err(|_| BAD_LIMIT)?;
+            lowest = Some(lowest.map_or(bytes, |n: u64| n.min(bytes)));
+        }
+    }
+    Ok(lowest)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn put(root: &Path, name: &str, text: &str) {
+        let path = root.join(name);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, text).unwrap();
+    }
+
+    #[test]
+    fn include_visible_ancestors_and_refuse_partial_reads() {
+        let tmp = tempfile::tempdir().unwrap();
+        let r = tmp.path();
+        put(r, "proc/meminfo", "MemTotal: 65536 kB\n");
+        put(r, "proc/self/cgroup", "0::/outer/inner\n");
+        put(r, "sys/fs/cgroup/cgroup.controllers", "memory cpu");
+        put(r, "sys/fs/cgroup/outer/inner/memory.max", "max");
+        assert_eq!(read(r), Err(BAD_LIMIT));
+        put(r, "sys/fs/cgroup/outer/memory.max", "1048576");
+        let cap = read(r).unwrap();
+        assert_eq!(cap.mem_total_bytes, 64 << 20);
+        assert_eq!(cap.cgroup_limit_bytes, Some(1 << 20));
+        put(r, "sys/fs/cgroup/outer/inner/memory.max", "2097152");
+        assert_eq!(read(r), Ok(cap));
+        put(r, "sys/fs/cgroup/outer/memory.max", "max");
+        assert_eq!(read(r).unwrap().cgroup_limit_bytes, Some(2 << 20));
+        put(r, "sys/fs/cgroup/outer/inner/memory.max", "max");
+        assert_eq!(read(r).unwrap().cgroup_limit_bytes, None);
+        put(r, "sys/fs/cgroup/outer/memory.max", "bad");
+        assert_eq!(read(r), Err(BAD_LIMIT));
+        put(r, "proc/self/cgroup", "0::/../hidden\n");
+        assert_eq!(read(r), Err(BAD_LIMIT));
+        put(r, "proc/meminfo", "MemTotal: 18446744073709551615 kB");
+        assert_eq!(read(r), Err(BAD_RAM));
+    }
+
+    #[test]
+    fn hybrid_uses_legacy_memory_hierarchy() {
+        let tmp = tempfile::tempdir().unwrap();
+        let r = tmp.path();
+        put(r, "proc/meminfo", "MemTotal: 65536 kB\n");
+        put(r, "proc/self/cgroup", "0::/\n4:memory:/leaf\n");
+        put(
+            r,
+            "sys/fs/cgroup/memory/leaf/memory.limit_in_bytes",
+            "9223372036854771712",
+        );
+        assert_eq!(read(r), Err(BAD_LIMIT));
+        put(
+            r,
+            "sys/fs/cgroup/memory/leaf/memory.stat",
+            "hierarchical_memory_limit 4096",
+        );
+        assert_eq!(read(r).unwrap().cgroup_limit_bytes, Some(4096));
+    }
+}

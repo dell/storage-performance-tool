@@ -7,11 +7,13 @@ publish = false
 
 [dependencies]
 serde.workspace = true
+spt-data = { path = "../spt-data" }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 libc.workspace = true
 
 [dev-dependencies]
+base64 = "0.22"
 tempfile = "3"
 serde_json.workspace = true
 

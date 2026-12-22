@@ -270,6 +270,36 @@ is available. Worker verification uses the same IPv4 planner.
 The preview does not bind sockets or run RDMA workloads. See the
 [selection rules](crates/spt-nic/README.md).
 
+### Estimate RDMA pool demand
+
+On Linux, `spt nic-plan --capacity` reports physical RAM, the smallest
+visible cgroup memory limit and the proposed pool budget. Run the
+command in the same cgroup as the intended engine. The default is half
+the smaller of RAM and the cgroup limit. A limit of `-1` means unlimited.
+The command fails if it cannot read a required limit.
+
+Use `--rdma-pool-budget SIZE` to try a positive override. This leaves
+4 GiB for other uses, or half of effective memory on a host below 8 GiB.
+The budget is a ceiling. Other processes may still consume that memory.
+
+To check a workload, pass a base64 JSON request with the planned
+interfaces and endpoints. This example uses the
+[shared multipart fixture](../test-fixtures/pool-demand/multipart-seed-request.json)
+from the Rust workspace directory. The loopback plan needs no storage service.
+
+```sh
+request=$(base64 -w0 ../test-fixtures/pool-demand/multipart-seed-request.json)
+spt nic-plan --interfaces lo --endpoint 127.0.0.1:9000 --capacity \
+  --pool-request "$request" --pretty
+```
+
+Check `plan.ok` first. Only a successful plan includes `poolDemand`.
+For this fixture, the seed step needs 96 buffers of 64 MiB, or 6 GiB.
+Inspect `poolDemand.steps[].unknown` even if `poolShortfalls` is empty.
+The shortfalls list is present when both capacity and demand are available.
+This inspection does not reserve memory, register buffers or test RDMA hardware.
+See the [calculation rules](crates/spt-nic/README.md#pool-demand).
+
 ### Check node status
 
 ```sh

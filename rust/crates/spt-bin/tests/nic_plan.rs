@@ -24,6 +24,9 @@ fn nic_plan_checks_arguments_before_inspection() {
         &["--endpoint=local:65536"],
         &["--endpoint=https://user:secret@host"],
         &["--test-hosts=localhost"],
+        &["--rdma-pool-budget=0"],
+        &["--pool-request=secret", "--interfaces=lo"],
+        &["--pool-request=e30="],
     ] {
         let out = run(args);
         assert_eq!(out.status.code(), Some(2));
@@ -78,4 +81,30 @@ fn inventory_needs_linux() {
     let out = run(&[]);
     assert_eq!(out.status.code(), Some(1));
     assert!(out.stdout.is_empty());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn size_pool_request_on_a_successful_plan_only() {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    let request = STANDARD.encode(include_bytes!(
+        "../../../../test-fixtures/pool-demand/multipart-seed-request.json"
+    ));
+    for (nic, ok) in [("127.0.0.1", true), ("missing-nic", false)] {
+        let out = run(&[
+            "--interfaces",
+            nic,
+            "--endpoint=127.0.0.1:9000",
+            "--pool-request",
+            &request,
+        ]);
+        assert!(out.status.success());
+        let report: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(report["plan"]["ok"], ok);
+        assert_eq!(report.get("poolDemand").is_some(), ok);
+        if ok {
+            assert_eq!(report["poolDemand"]["peakBytes"], 6_u64 << 30);
+            assert_eq!(report["poolDemand"]["steps"][3]["partial"], true);
+        }
+    }
 }

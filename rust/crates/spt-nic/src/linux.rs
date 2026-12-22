@@ -8,7 +8,9 @@ use std::{
     path::Path,
 };
 mod addresses;
+mod memory;
 mod rdma;
+pub use memory::capacity;
 #[cfg(test)]
 mod tests;
 

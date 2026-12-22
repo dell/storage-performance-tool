@@ -5,6 +5,7 @@ mod inventory;
 #[cfg(target_os = "linux")]
 pub mod linux;
 mod plan;
+pub mod pool;
 
 pub use inventory::*;
 pub use plan::{Endpoint, Finding, Group, Path, Plan, PlannedNic, plan};

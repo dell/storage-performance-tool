@@ -32,3 +32,28 @@ DC support and active MTU unknown. No test here establishes RDMA
 hardware qualification.
 
 See the [command examples](../../README.md#inspect-linux-network-paths).
+
+## Pool demand
+
+The [request fixture](../../../test-fixtures/pool-demand/multipart-seed-request.json)
+shows how to describe sequential steps, concurrent drivers and their
+operations. A request carries size ranges or compact item summaries.
+Keep credentials and private file contents out of requests. A report
+includes the supplied step IDs, source labels and failure details.
+
+The scanner retains bounds by power of two. A malformed record,
+changed length, cancellation or expired scan discards the bounds.
+For multipart writes, the part size caps the buffer size. Ranged
+reads and transfers above the largest eligible class use no pool.
+Known transfers use classes from 1 MiB to 1 GiB. Unknown operations
+leave other contributions intact and prevent pre-warming that driver.
+
+The estimate rounds each mapping to whole system pages. Each driver
+splits the process budget equally between its NICs and the process
+checks their combined charges across all concurrent drivers.
+`peakBytes` is the largest sum across sequential steps.
+`requiredBudgetBytes` also accounts for an uneven split of permits.
+The [Java response](../../../test-fixtures/pool-demand/multipart-seed-response.json)
+is the reference for operations, classes, counts, bytes and pre-warm
+eligibility. Native budgets omit the JVM direct-memory multiplier,
+floor and headroom. The planner performs no allocation or registration.

@@ -2,16 +2,47 @@ use super::{Outcome, argument};
 
 pub fn run(args: &[String]) -> Outcome {
     let options = spt_cli::nic_plan::parse(args).map_err(argument)?;
-    inspect(options).map_err(super::failure)
+    let request = options
+        .pool_request
+        .as_deref()
+        .map(decode_request)
+        .transpose()
+        .map_err(argument)?;
+    inspect(options, request).map_err(super::failure)
+}
+
+use spt_nic::pool::Request;
+
+fn decode_request(text: &str) -> Result<Request, String> {
+    use base64::{
+        Engine,
+        engine::general_purpose::{STANDARD, STANDARD_NO_PAD},
+    };
+    const BAD: &str = "invalid --pool-request, expected base64 workload JSON";
+    let text = text.trim();
+    if text.len() > 128 * 1024 {
+        return Err(BAD.to_owned());
+    }
+    let bytes = STANDARD
+        .decode(text)
+        .or_else(|_| STANDARD_NO_PAD.decode(text))
+        .map_err(|_| BAD)?;
+    let request: Request = serde_json::from_slice(&bytes).map_err(|_| BAD)?;
+    // Invalid size descriptions are usage errors even when the host
+    // has no eligible NICs. No host access is needed for this check.
+    request
+        .estimate(&["preview".into()], 4096)
+        .map_err(|_| BAD)?;
+    Ok(request)
 }
 
 #[cfg(not(target_os = "linux"))]
-fn inspect(_: spt_cli::nic_plan::Options) -> Result<(), String> {
+fn inspect(_: spt_cli::nic_plan::Options, _: Option<Request>) -> Result<(), String> {
     Err("nic-plan requires a Linux host".into())
 }
 
 #[cfg(target_os = "linux")]
-fn inspect(options: spt_cli::nic_plan::Options) -> Result<(), String> {
+fn inspect(options: spt_cli::nic_plan::Options, request: Option<Request>) -> Result<(), String> {
     use std::io::Write;
     let interfaces = options
         .interfaces
@@ -24,6 +55,12 @@ fn inspect(options: spt_cli::nic_plan::Options) -> Result<(), String> {
             rdma: options.rdma,
         },
         options.pretty,
+        request.as_ref(),
+        if options.capacity || options.rdma_pool_budget.is_some() {
+            Some(spt_nic::linux::capacity()?.budget(options.rdma_pool_budget)?)
+        } else {
+            None
+        },
     )?;
     std::io::stdout()
         .lock()
@@ -41,7 +78,7 @@ pub(super) fn worker(input: spt_cluster::session::InspectNics) -> Option<Vec<u8>
     std::thread::Builder::new()
         .name("spt-inspect".into())
         .spawn(move || {
-            let _ = send.send(encode(input, false));
+            let _ = send.send(encode(input, false, None, None));
         })
         .ok()?;
     receive
@@ -51,7 +88,12 @@ pub(super) fn worker(input: spt_cluster::session::InspectNics) -> Option<Vec<u8>
 }
 
 #[cfg(target_os = "linux")]
-fn encode(options: spt_cluster::session::InspectNics, pretty: bool) -> Result<Vec<u8>, String> {
+fn encode(
+    options: spt_cluster::session::InspectNics,
+    pretty: bool,
+    request: Option<&Request>,
+    capacity: Option<spt_nic::pool::Budget>,
+) -> Result<Vec<u8>, String> {
     use spt_nic::{Engine, linux, plan, report};
     use std::net::ToSocketAddrs;
     let inventory = linux::inventory().map_err(|_| "cannot read Linux network inventory")?;
@@ -78,7 +120,30 @@ fn encode(options: spt_cluster::session::InspectNics, pretty: bool) -> Result<Ve
         version: &build.version,
         revision: &build.revision,
     };
-    let report = report(engine, host.as_deref(), &inventory, selection.as_ref());
+    #[derive(serde::Serialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Inspection<'a> {
+        #[serde(flatten)]
+        nic: spt_nic::Report<'a>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        capacity: Option<spt_nic::pool::Budget>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        pool_demand: Option<&'a spt_nic::pool::Demand>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        pool_shortfalls: Option<Vec<spt_nic::pool::Shortfall<'a>>>,
+    }
+    let demand = match (request, selection.as_ref().filter(|p| p.ok)) {
+        (Some(req), Some(plan)) => {
+            Some(req.estimate(&plan.nic_set, rustix::param::page_size() as u64)?)
+        }
+        _ => None,
+    };
+    let report = Inspection {
+        nic: report(engine, host.as_deref(), &inventory, selection.as_ref()),
+        capacity,
+        pool_demand: demand.as_ref(),
+        pool_shortfalls: demand.as_ref().zip(capacity).map(|(d, b)| d.shortfalls(b)),
+    };
     let mut json = if pretty {
         serde_json::to_vec_pretty(&report)
     } else {

@@ -16,9 +16,24 @@ pub struct Options {
     /// Check RDMA attachment and RoCE v2 GIDs. DC support and active MTU remain unknown.
     #[arg(long)]
     pub rdma: bool,
+    /// Inspect physical memory, cgroup limits and the native pool budget.
+    #[arg(long)]
+    pub capacity: bool,
+    /// Estimate RDMA buffer demand for a base64-encoded workload on the planned NICs.
+    #[arg(long, value_name = "BASE64", requires = "interfaces")]
+    pub pool_request: Option<String>,
+    /// Check a positive pool budget against available capacity. Implies --capacity.
+    #[arg(long,value_name="SIZE",value_parser=pool_budget)]
+    pub rdma_pool_budget: Option<u64>,
     /// Indent the JSON report.
     #[arg(long)]
     pub pretty: bool,
+}
+
+pub fn pool_budget(text: &str) -> Result<u64, &'static str> {
+    spt_core::size::parse_cli(text)
+        .filter(|b| *b > 0)
+        .ok_or("invalid NIC pool budget")
 }
 
 pub fn help() -> String {

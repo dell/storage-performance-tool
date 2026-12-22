@@ -3,7 +3,7 @@
 use std::fs::File;
 use std::io::{self, BufRead, BufReader, Read, Seek, Write};
 
-const MAX_ROW: usize = 8192;
+pub const MAX_ROW: usize = 8192;
 const CACHE_BYTES: u64 = 4 * 1024 * 1024;
 const MAX_OFFSETS: usize = 1 << 18;
 
@@ -25,6 +25,11 @@ fn read_row(reader: &mut impl BufRead, line: &mut Vec<u8>, count: u64) -> Result
     }
     Row::parse(line, count)?;
     Ok(n)
+}
+
+/// Read the listed size under the same validation as workload preparation.
+pub fn item_size(row: &[u8]) -> Option<u64> {
+    Row::parse(row, 0).ok().map(|r| r.size as u64)
 }
 
 /// Visit validated legacy rows in file order, preserving their original
