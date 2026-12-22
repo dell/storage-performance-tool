@@ -43,7 +43,7 @@ struct Route {
 pub(crate) fn requested(v: &Value) -> bool {
     v["storage"]["net"]["interfaces"]
         .as_array()
-        .is_some_and(|a| !a.is_empty() && !(a.len() == 1 && a[0] == ""))
+        .is_some_and(|a| !spt_core::empty_interface_list(a))
 }
 
 impl Selection {

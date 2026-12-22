@@ -10,6 +10,7 @@ pub(super) struct Backoff {
     delay: Duration,
     until: Option<Instant>,
     trial: bool,
+    waiting: Option<tokio::sync::watch::Sender<()>>,
 }
 
 impl Backoff {
@@ -36,16 +37,51 @@ impl Backoff {
         }
         self.trial = false;
         self.epoch += 1;
+        if let Some(signal) = self.waiting.take() {
+            signal.send_replace(());
+        }
     }
 }
 
-pub(super) async fn acquire(client: &mut spt_driver_s3::Client, gate: &Mutex<Backoff>) -> bool {
-    if client.try_reuse() {
-        return true;
+pub(super) enum Wait {
+    Deadline(Instant),
+    Trial(tokio::sync::watch::Receiver<()>),
+}
+
+impl Wait {
+    pub(super) async fn ready(self) {
+        match self {
+            Self::Deadline(at) => tokio::time::sleep_until(at.into()).await,
+            Self::Trial(mut signal) => {
+                let _ = signal.changed().await;
+            }
+        }
     }
-    let Some(epoch) = gate.lock().unwrap().begin(Instant::now()) else {
-        return false;
-    };
+}
+
+impl Backoff {
+    pub(super) fn reserve(&mut self) -> Result<u64, Wait> {
+        if let Some(epoch) = self.begin(Instant::now()) {
+            return Ok(epoch);
+        }
+        if self.trial {
+            // Subscribe while the gate is held, so even an immediate
+            // completion of the trial cannot strand a waiting lane.
+            let signal = self
+                .waiting
+                .get_or_insert_with(|| tokio::sync::watch::channel(()).0);
+            Err(Wait::Trial(signal.subscribe()))
+        } else {
+            Err(Wait::Deadline(self.until.expect("active back-off")))
+        }
+    }
+}
+
+pub(super) async fn connect(
+    client: &mut spt_driver_s3::Client,
+    gate: &Mutex<Backoff>,
+    epoch: u64,
+) -> bool {
     // Cancellation only drops this future when the entire step stops.
     let connected = client.connect().await.is_ok();
     gate.lock()

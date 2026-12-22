@@ -190,7 +190,7 @@ async fn lane<W: Workload>(
         if state.stopping.load(Relaxed) {
             break;
         }
-        let (handle, prepared) = if W::Client::DEFER_CLAIM {
+        let (handle, prepared, before) = if W::Client::DEFER_CLAIM {
             let gauge = &state.gauges[shard];
             let handle = {
                 let _gate = gauge.admission.lock().unwrap();
@@ -202,6 +202,7 @@ async fn lane<W: Workload>(
                 assert!(tracker.mark_driver_queued(h));
                 h
             };
+            let before = Instant::now();
             let prepared = tokio::select! {
                 biased;
                 ready=client.prepare(index)=>ready,
@@ -223,7 +224,7 @@ async fn lane<W: Workload>(
                     .store(gauge.dispatched.load(Relaxed) + 1, Relaxed);
             }
             client.claimed();
-            (handle, prepared)
+            (handle, prepared, before)
         } else {
             let mut tracker = slab.borrow_mut();
             let h = tracker.admit_generated().expect("one slot per lane");
@@ -234,9 +235,8 @@ async fn lane<W: Workload>(
             state.gauges[shard]
                 .dispatched
                 .store(tracker.totals().selected, Relaxed);
-            (h, Ok(()))
+            (h, Ok(()), Instant::now())
         };
-        let before = Instant::now();
         let result = match prepared {
             Ok(()) => client.issue(index).await,
             Err(error) => Err(error),

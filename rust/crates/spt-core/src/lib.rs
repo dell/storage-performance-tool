@@ -14,6 +14,11 @@ use serde::{Deserialize, Serialize};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use time::OffsetDateTime;
 
+/// Empty CLI lists and JavaScript list clears can both arrive as [""].
+pub fn empty_interface_list(entries: &[serde_json::Value]) -> bool {
+    entries.is_empty() || matches!(entries, [serde_json::Value::String(s)] if s.trim().is_empty())
+}
+
 /// Check a Linux staging directory before host contact, on every controller OS.
 pub fn validate_stage_dir(directory: Option<&str>) -> Result<(), &'static str> {
     if directory.is_some_and(|dir| !safe_path(dir)) {

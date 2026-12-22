@@ -280,8 +280,7 @@ impl Items {
         path: &str,
         scratch: &'a mut Vec<u8>,
     ) -> Result<&'a [u8], String> {
-        let prepared = self.prepare_payload(index, path, scratch)?;
-        Ok(self.payload_bytes(prepared, scratch))
+        Ok(self.build_payload(index, path, scratch)?.0)
     }
 
     #[inline]
@@ -302,6 +301,18 @@ impl Items {
         path: &str,
         scratch: &mut Vec<u8>,
     ) -> Result<PreparedPayload, String> {
+        Ok(self.build_payload(index, path, scratch)?.1)
+    }
+
+    // Return both the immediately usable slice and its deferred
+    // descriptor. Each caller keeps only the representation it needs.
+    #[inline]
+    fn build_payload<'a>(
+        &'a self,
+        index: u64,
+        path: &str,
+        scratch: &'a mut Vec<u8>,
+    ) -> Result<(&'a [u8], PreparedPayload), String> {
         let ring = self.ring.as_ref().ok_or("payload requires CREATE")?;
         let (offset, size, layer, stamp) = match &self.source {
             Source::Generated(names) => {
@@ -321,7 +332,7 @@ impl Items {
         let start = (offset % ring.len() as u64) as usize;
         let first = ring.slice_at(start, size);
         if layer == 0 && stamp.is_none() && first.len() == size {
-            return Ok(PreparedPayload(Some((start, size))));
+            return Ok((first, PreparedPayload(Some((start, size)))));
         }
         scratch.clear();
         let reserve = if layer == 0 {
@@ -365,7 +376,7 @@ impl Items {
                 chunk[..n].copy_from_slice(&bytes[..n]);
             }
         }
-        Ok(PreparedPayload(None))
+        Ok((scratch, PreparedPayload(None)))
     }
 
     /// Write one successful operation in the legacy, headerless Java DATA
