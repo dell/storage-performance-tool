@@ -164,7 +164,7 @@ async fn sftp_timeout_stops_the_transport_helper() {
         .stdout(Stdio::null())
         .stderr(Stdio::piped());
     let mut process = ClientProcess::spawn(&mut command).unwrap();
-    let mut output = BufReader::new(process.0.stderr.take().unwrap());
+    let mut output = BufReader::new(process.stderr().unwrap());
     let mut line = String::new();
     timeout(Duration::from_secs(3), output.read_line(&mut line))
         .await

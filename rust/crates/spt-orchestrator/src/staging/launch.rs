@@ -31,13 +31,7 @@ impl StagedWorker {
 
     async fn start(mut self, entry: &EngineBuildInfo, action: &str) -> Result<RemoteWorker> {
         self.channel.send(action.as_bytes()).await?;
-        // Wait until the executable owns stdin. The shell must never see
-        // or buffer any bytes belonging to the launch credential.
-        if self.channel.line(64).await? != self.digest {
-            return Err("running worker executable digest mismatch");
-        }
-        let key = LaunchKey::send(&mut self.channel.input).await?;
-        let contact = parse_contact(&self.channel.line(CONTACT_LIMIT).await?)?;
+        let (key, contact) = self.channel.authenticate_launch(&self.digest).await?;
         let forward = Channel::spawn(self.host.command("ssh").args([
             "-T",
             "-W",
@@ -50,8 +44,21 @@ impl StagedWorker {
         Ok(RemoteWorker {
             control,
             process: self.channel,
-            _forward: forward.child,
+            _forward: Some(forward.child),
         })
+    }
+}
+
+impl Channel {
+    async fn authenticate_launch(&mut self, digest: &str) -> Result<(LaunchKey, Contact)> {
+        // Wait until the executable owns stdin. The shell must never see
+        // or buffer any bytes belonging to the launch credential.
+        if self.line(64).await? != digest {
+            return Err("running worker executable digest mismatch");
+        }
+        let key = LaunchKey::send(&mut self.input).await?;
+        let contact = parse_contact(&self.line(CONTACT_LIMIT).await?)?;
+        Ok((key, contact))
     }
 }
 
@@ -81,15 +88,49 @@ fn parse_contact(line: &str) -> Result<Contact> {
     })
 }
 
-/// Dropping the handle closes both SSH channels. Only cancel confirms
+/// Dropping the handle closes the worker channels. Only cancel confirms
 /// that the worker acknowledged the stop, drained and exited successfully.
 pub struct RemoteWorker {
     control: Controller,
     process: Channel,
-    _forward: ClientProcess,
+    _forward: Option<ClientProcess>,
 }
 
 impl RemoteWorker {
+    /// Launch a separate worker from the running controller inode, without
+    /// resolving a pathname on PATH or involving the local SSH server.
+    #[cfg(target_os = "linux")]
+    pub async fn local(entry: &EngineBuildInfo, digest: &str, slice: Option<&str>) -> Result<Self> {
+        use super::{Command, Stdio};
+        let mut command = Command::new("/proc/self/exe");
+        command
+            .args(["node", "--worker-session"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        if let Some(name) = slice {
+            spt_core::validate_system_slice(name)?;
+            command.arg(format!("--cgroup-slice={name}"));
+        }
+        let child =
+            ClientProcess::session(&mut command).map_err(|_| "cannot start local worker")?;
+        let mut process = Channel::from_child(child)?;
+        timeout(STARTUP, async {
+            let (key, contact) = process
+                .authenticate_launch(digest)
+                .await
+                .map_err(|_| "local worker startup failed, check placement and build")?;
+            let control = Controller::open(&contact, key, entry).await?;
+            Ok(Self {
+                control,
+                process,
+                _forward: None,
+            })
+        })
+        .await
+        .map_err(|_| "local worker launch timed out")?
+    }
+
     pub fn build(&self) -> &EngineBuildInfo {
         self.control.build()
     }

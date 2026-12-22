@@ -223,7 +223,7 @@ async fn local_channel(action: &str, expected: &[&str]) -> Result<()> {
 if [ "$*" = 'version --json' ]; then echo verified; else printf '%s\n' "$@"; fi
 "#;
     let hash = hex::encode(digest(&SHA256, source));
-    let mut command = tokio::process::Command::new("/bin/sh");
+    let mut command = Command::new("/bin/sh");
     command
         .env_clear()
         .env("HOME", fixture.home.path())
@@ -261,8 +261,6 @@ if [ "$*" = 'version --json' ]; then echo verified; else printf '%s\n' "$@"; fi
 
 #[tokio::test]
 async fn failed_placement_or_wrong_digest_receives_no_launch_key() {
-    use tokio::process::Command;
-
     for (reply, expected) in [
         ("exit 1", "worker SSH command failed"),
         ("echo mismatch", "running worker executable digest mismatch"),
@@ -277,14 +275,8 @@ async fn failed_placement_or_wrong_digest_receives_no_launch_key() {
         .unwrap();
         // Keep a separate reader alive through EOF. A failed worker closing
         // its own stdin could otherwise hide an early key write behind EPIPE.
-        let mut capture = Command::new("/bin/cat")
-            .env_clear()
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .kill_on_drop(true)
-            .spawn()
-            .unwrap();
-        channel.input = capture.stdin.take().unwrap();
+        let (input, mut capture) = tokio::net::unix::pipe::pipe().unwrap();
+        channel.input = input;
         let build = crate::tests::build();
         let worker = StagedWorker {
             host: SshHost::new("fixture", None).unwrap(),
@@ -295,20 +287,20 @@ async fn failed_placement_or_wrong_digest_receives_no_launch_key() {
         };
         let result = worker.launch_with_slice(&build, Some("bench.slice")).await;
         assert_eq!(result.err(), Some(expected));
-        let input = timeout(Duration::from_secs(5), capture.wait_with_output())
+        let mut input = Vec::new();
+        timeout(Duration::from_secs(5), capture.read_to_end(&mut input))
             .await
             .unwrap()
             .unwrap();
-        assert!(input.status.success());
         // Never include unexpected credential bytes in assertion output.
-        assert!(input.stdout == b"launch bench.slice\n");
+        assert!(input == b"launch bench.slice\n");
     }
 }
 
 #[tokio::test]
 async fn cancellation_stops_helpers_without_touching_another_channel() {
     async fn start() -> Channel {
-        let mut command = tokio::process::Command::new("/bin/sh");
+        let mut command = Command::new("/bin/sh");
         command
             .env_clear()
             .args(["-c", "/bin/sleep 5 & echo ready; wait"])

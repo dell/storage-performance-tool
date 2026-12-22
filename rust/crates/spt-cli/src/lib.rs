@@ -1,8 +1,10 @@
-//! Parse local runs and status queries without starting an engine or mutating the process environment.
+//! Parse runs, status queries and verification requests without starting an engine or mutating the process environment.
 mod args;
+mod hosts;
 mod plan;
 pub mod status;
 mod storage;
+pub mod verify;
 
 use args::{Environment, Flags, Workload};
 use clap::{CommandFactory, Parser};

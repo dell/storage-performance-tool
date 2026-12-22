@@ -1,0 +1,117 @@
+//! Validate all verification requests before the controller opens any channel.
+use super::{args::Environment, hosts};
+use clap::{CommandFactory, Parser};
+use std::{collections::HashSet, net::IpAddr, path::PathBuf};
+
+#[derive(Parser)]
+#[command(
+    bin_name = "spt verify",
+    args_override_self = true,
+    about = "Start, authenticate and stop native Linux workers without running a workload.",
+    after_help = "Requires matching Linux x86-64 or arm64 builds. Remote hosts use OpenSSH and SFTP with strict host key checks. This checks private worker sessions only. NIC and RDMA checks are unavailable."
+)]
+struct Flags {
+    /// Comma-separated [user@]host list (HOSTS, or local 127.0.0.1).
+    #[arg(long, value_name = "LIST")]
+    test_hosts: Option<String>,
+    /// Minimum number of successful workers. Zero requires every worker.
+    #[arg(long, default_value_t = 0, value_name = "N")]
+    min_hosts: usize,
+    /// Absolute executable directory for remote uploads.
+    #[arg(long, value_name = "DIR")]
+    worker_stage_dir: Option<String>,
+    /// Absolute path to a trusted local OpenSSH configuration file.
+    #[arg(long, value_name = "FILE")]
+    ssh_config: Option<PathBuf>,
+    /// Request a system slice for each worker. Requires unified cgroup v2.
+    #[arg(long, value_name = "NAME.slice")]
+    cgroup_slice: Option<String>,
+}
+
+pub fn help() -> String {
+    Flags::command().render_long_help().to_string()
+}
+
+pub struct Verify {
+    pub hosts: Vec<Destination>,
+    pub minimum: usize,
+    pub directory: Option<String>,
+    pub config: Option<PathBuf>,
+    pub slice: Option<String>,
+}
+
+pub struct Destination {
+    pub label: String,
+    pub local: bool,
+}
+
+pub fn parse(args: &[String]) -> Result<Verify, String> {
+    let flags = Flags::try_parse_from(args)
+        .map_err(|_| "invalid verify arguments, see spt verify --help")?;
+    if let Some(slice) = &flags.cgroup_slice {
+        spt_core::validate_system_slice(slice)?;
+    }
+    if flags
+        .ssh_config
+        .as_ref()
+        .is_some_and(|path| !path.is_absolute())
+    {
+        return Err("--ssh-config requires an absolute path".into());
+    }
+    let env = Environment::load()?;
+    if env.get("SPT_INTERFACES").is_some()
+        || env.get("SPT_HOST_INTERFACES").is_some()
+        || env
+            .get("SPT_RDMA")
+            .is_some_and(|v| !matches!(v.to_ascii_lowercase().as_str(), "f" | "0" | "false"))
+    {
+        return Err("native verify does not yet support NIC or RDMA checks".into());
+    }
+    let list = flags
+        .test_hosts
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| env.get("HOSTS"))
+        .unwrap_or("");
+    let mut hosts = Vec::new();
+    let mut seen = HashSet::new();
+    for host in hosts::parse(list)? {
+        let ip = host.address.parse::<IpAddr>().ok();
+        // Preserve the v5 IPv4 route. Other 127/8 addresses can identify
+        // different sshd instances on the same machine.
+        let local = matches!(
+            ip,
+            Some(
+                IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)
+                    | IpAddr::V6(std::net::Ipv6Addr::LOCALHOST)
+            )
+        );
+        let name = if local {
+            "127.0.0.1".to_string()
+        } else if let Some(ip) = ip {
+            ip.to_string()
+        } else {
+            host.address.trim_end_matches('.').to_ascii_lowercase()
+        };
+        if !seen.insert(name) {
+            return Err("duplicate verification host".into());
+        }
+        hosts.push(Destination {
+            label: host.label,
+            local,
+        });
+    }
+    let minimum = match flags.min_hosts {
+        0 => hosts.len(),
+        n if n <= hosts.len() => n,
+        _ => return Err("--min-hosts exceeds the number of hosts".into()),
+    };
+    Ok(Verify {
+        hosts,
+        minimum,
+        directory: flags.worker_stage_dir,
+        config: flags.ssh_config,
+        slice: flags.cgroup_slice,
+    })
+}

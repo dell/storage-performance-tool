@@ -2,10 +2,18 @@
 //! The caller authenticates the release source and the remote host.
 mod payload;
 mod release;
-#[cfg(any(test, feature = "ssh"))]
+#[cfg(any(
+    test,
+    feature = "ssh",
+    all(target_os = "linux", feature = "linux-controller")
+))]
 mod staging;
-#[cfg(any(test, feature = "ssh"))]
-pub use staging::{RemoteWorker, SshHost, StagedWorker, WorkerImage};
+#[cfg(any(
+    test,
+    feature = "ssh",
+    all(target_os = "linux", feature = "linux-controller")
+))]
+pub use staging::{RemoteWorker, SshHost, StagedWorker, WorkerImage, validate_stage_dir};
 #[cfg(target_os = "linux")]
 mod worker;
 #[cfg(target_os = "linux")]
@@ -28,6 +36,15 @@ pub enum Platform {
 }
 
 impl Platform {
+    #[cfg(target_os = "linux")]
+    pub fn current() -> Result<Self, &'static str> {
+        match std::env::consts::ARCH {
+            "x86_64" => Ok(Self::LinuxAmd64),
+            "aarch64" => Ok(Self::LinuxArm64),
+            _ => Err("unsupported worker platform"),
+        }
+    }
+
     /// Parse the OS and machine from a single uname -sm probe.
     pub fn from_uname(output: &str) -> Result<Self, &'static str> {
         let mut fields = output.split_ascii_whitespace();

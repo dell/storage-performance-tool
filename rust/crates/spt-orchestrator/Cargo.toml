@@ -7,7 +7,9 @@ publish = false
 
 [features]
 # Tokio's process driver checks a global orphan queue on every I/O park.
-# Only the SSH controller needs child processes.
+# Linux uses owned pipes for subprocesses. Other platforms still need
+# the opt-in Tokio process implementation for controller experiments.
+linux-controller = []
 ssh = ["tokio/process"]
 
 [[example]]

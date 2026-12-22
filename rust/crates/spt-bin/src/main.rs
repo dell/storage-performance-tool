@@ -1,5 +1,6 @@
 mod scope;
 mod status;
+mod verify;
 mod worker;
 
 use serde_json::json;
@@ -25,6 +26,7 @@ Usage: spt <command> [options]
   run       Local write, read, mock or JavaScript scenario
   engine    Run a standalone step with --key=value engine flags
   node      Start a local REST worker
+  verify    Verify local or remote native worker sessions
   status    Show REST node readiness, run state and recent metrics
   version   Print build metadata (also -v or --version)";
 
@@ -72,6 +74,8 @@ fn command(args: &[String]) -> Outcome {
         "help" | "--help" | "-h" => println!("{HELP}"),
         "run" if help => println!("{}", spt_cli::help()),
         "run" => return local(args),
+        "verify" if help => println!("{}", spt_cli::verify::help()),
+        "verify" => return verify::run(args),
         "status" if help => println!("{}", spt_cli::status::help()),
         "status" => return status::run(args),
         "engine" | "node" if help && !rest.iter().any(|s| s == "--worker-session") => println!(

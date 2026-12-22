@@ -1,11 +1,17 @@
 # Native worker verification and staging
 
 This internal library checks a Linux worker executable before staging or
-reuse. The CLI does not yet launch remote workers.
+reuse. [Native verification](../../README.md#verify-native-worker-sessions)
+uses the same executable for the controller and workers on matching Linux
+platforms. Each remote check reads the platform from the staging channel
+before authorizing an upload. A local check starts `/proc/self/exe` in a
+dedicated session and checks its digest before sending the key.
 
-The Linux worker uses the default library build. The `ssh` feature
-enables the controller and its OpenSSH subprocesses for standalone
-testing. Keep it out of the shipping binary. Tokio's `process` feature
+The `linux-controller` feature uses standard child processes and async
+Unix pipes. It checks for exit during teardown and reaps cancelled
+children off the control runtime. The `ssh` feature enables the standalone
+example and the experimental controller on other platforms.
+Keep it out of the shipping binary. Tokio's `process` feature
 adds a shared orphan queue check to every I/O runtime park, including
 the engine shards. Tests also enable this feature for their child
 processes. Build the executable separately with
@@ -142,8 +148,7 @@ drain exits 0. Setup failure, launch pipe loss, opening timeout and lease
 expiry exit 1. Invalid arguments exit 2.
 
 Both the native worker and the [Linux canary](examples/ssh_launch.rs) run
-an idle callback. Remote CLI orchestration, release download and workload
-dispatch remain separate work.
+an idle callback. Release downloads and workload dispatch remain separate work.
 
 ## Tests
 
@@ -151,6 +156,9 @@ From the Rust workspace run `cargo test --locked -p spt-orchestrator`.
 On Linux x86-64 or arm64, `cargo test --locked -p spt-bin --test worker_session`
 exercises the native binary with util-linux `setsid` and GNU coreutils.
 The full lease timeout and real system scope tests are opt-in.
+Run `cargo test --locked -p spt-bin --test verify -- --include-ignored`
+to include real upload, concurrent launches and installed worker reuse
+with a disposable loopback sshd, keys and configuration.
 The SSH canary checks the exact slice argument with a fixture worker.
 It never requests scope privileges for the SSH server.
 On Linux the default tests exercise the staging protocol locally using

@@ -5,7 +5,6 @@ use std::{fs::File, io, path::PathBuf, process::Stdio, time::Duration};
 use tempfile::TempDir;
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
-    process::{Child, ChildStdin, ChildStdout, Command},
     time::timeout,
 };
 
@@ -17,42 +16,8 @@ const PROBE_TIMEOUT: Duration = Duration::from_secs(15);
 const SCRIPT: &str = include_str!("stage.sh");
 const SSH_FAILURE: &str = "check SSH connectivity, host key and authentication";
 
-// OpenSSH may fork helpers (notably sftp's ssh subprocess). Keep the
-// process group scoped to this invocation, including during async waits.
-struct ClientProcess(Child);
-
-impl ClientProcess {
-    fn spawn(command: &mut Command) -> io::Result<Self> {
-        #[cfg(unix)]
-        command.process_group(0);
-        command.kill_on_drop(true).spawn().map(Self)
-    }
-
-    async fn check_exit(&mut self, failure: &'static str) -> Result<()> {
-        match self.0.wait().await {
-            Ok(status) if status.success() => Ok(()),
-            Ok(status) if status.code() == Some(255) => Err(SSH_FAILURE),
-            _ => Err(failure),
-        }
-    }
-}
-
-#[cfg(unix)]
-impl Drop for ClientProcess {
-    fn drop(&mut self) {
-        use rustix::process::{Pid, Signal, kill_process_group};
-
-        // Child::id becomes None once reaped. Never retain or signal
-        // a numeric group ID past that point, when it could be reused.
-        if let Some(id) = self.0.id()
-            && id > 1
-            && let Ok(raw) = i32::try_from(id)
-            && let Some(group) = Pid::from_raw(raw)
-        {
-            let _ = kill_process_group(group, Signal::KILL);
-        }
-    }
-}
+mod process;
+use process::{ChildStdin, ChildStdout, ClientProcess, Command};
 
 /// The optional configuration is a trusted local OpenSSH file, never remote input.
 #[derive(Clone)]
@@ -73,15 +38,20 @@ impl SshHost {
                     .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
         };
         let (user, host) = destination.split_once('@').unzip();
+        let name = host.unwrap_or(destination);
+        let ip = name
+            .strip_prefix('[')
+            .and_then(|v| v.strip_suffix(']'))
+            .unwrap_or(name);
         if destination.len() > 512
             || user.is_some_and(|u| !valid(u))
-            || !valid(host.unwrap_or(destination))
+            || (!valid(name) && ip.parse::<std::net::IpAddr>().is_err())
             || config.as_ref().is_some_and(|p| !p.is_absolute())
         {
             return Err("invalid SSH destination or configuration path");
         }
         Ok(Self {
-            destination: destination.to_owned(),
+            destination: user.map_or_else(|| ip.to_owned(), |user| format!("{user}@{ip}")),
             config,
             #[cfg(test)]
             slow: false,
@@ -132,6 +102,17 @@ impl SshHost {
         .map_err(|_| "worker platform probe timed out")?
     }
 
+    fn sftp_destination(&self) -> String {
+        let mut destination = self.destination.clone();
+        // SFTP interprets a colon as a path separator unless IPv6 is bracketed.
+        if destination.contains(':') {
+            let start = destination.find('@').map_or(0, |i| i + 1);
+            destination.insert(start, '[');
+            destination.push(']');
+        }
+        destination
+    }
+
     async fn upload(&self, image: &WorkerImage, dir: &str) -> Result<()> {
         // Use a fixed local basename. No local path is interpolated in the batch language.
         if !safe_path(dir)
@@ -148,12 +129,12 @@ impl SshHost {
             command.args(["-l", "1024"]);
         }
         command
-            .args(["-b", "-", "--", &self.destination])
+            .args(["-b", "-", "--", &self.sftp_destination()])
             .current_dir(image.local.path())
             .stdout(Stdio::null());
         let mut child =
             ClientProcess::spawn(&mut command).map_err(|_| "cannot start SFTP client")?;
-        let mut input = child.0.stdin.take().ok_or("missing SFTP input")?;
+        let mut input = child.input()?;
         input
             .write_all(format!("put payload \"{dir}/upload\"\n").as_bytes())
             .await
@@ -168,9 +149,7 @@ impl SshHost {
         image: &WorkerImage,
         directory: Option<&str>,
     ) -> Result<StagedWorker> {
-        if directory.is_some_and(|dir| !safe_path(dir)) {
-            return Err("worker staging requires a safe absolute Linux directory");
-        }
+        validate_stage_dir(directory)?;
         timeout(STAGE_TIMEOUT, self.transfer(image, directory.unwrap_or("")))
             .await
             .map_err(|_| "worker staging timed out")?
@@ -226,6 +205,13 @@ impl SshHost {
     }
 }
 
+pub fn validate_stage_dir(directory: Option<&str>) -> Result<()> {
+    if directory.is_some_and(|dir| !safe_path(dir)) {
+        return Err("worker staging requires a safe absolute Linux directory");
+    }
+    Ok(())
+}
+
 // Paths cross the remote shell and the SFTP batch parser. Deliberately exclude
 // expansions, quoting characters, control bytes, globs and parent traversal.
 fn safe_path(path: &str) -> bool {
@@ -245,10 +231,14 @@ struct Channel {
 
 impl Channel {
     fn spawn(command: &mut Command) -> Result<Self> {
-        let mut child = ClientProcess::spawn(command).map_err(|_| "cannot start SSH client")?;
+        let child = ClientProcess::spawn(command).map_err(|_| "cannot start SSH client")?;
+        Self::from_child(child)
+    }
+
+    fn from_child(mut child: ClientProcess) -> Result<Self> {
         Ok(Channel {
-            input: child.0.stdin.take().ok_or("missing SSH input")?,
-            output: BufReader::new(child.0.stdout.take().ok_or("missing SSH output")?),
+            input: child.input()?,
+            output: BufReader::new(child.output()?),
             child,
         })
     }
@@ -360,6 +350,11 @@ fn reject_options_and_unsafe_shell_or_batch_input() {
         "a;ls",
     ] {
         assert!(SshHost::new(bad, None).is_err());
+    }
+    for label in ["user@[2001:db8::1]", "user@2001:db8::1"] {
+        let host = SshHost::new(label, None).unwrap();
+        assert_eq!(host.destination, "user@2001:db8::1");
+        assert_eq!(host.sftp_destination(), "user@[2001:db8::1]");
     }
     assert!(SshHost::new("user@host-1.example", None).is_ok());
     assert!(SshHost::new("host", Some("relative".into())).is_err());

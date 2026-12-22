@@ -1,6 +1,6 @@
 # Native SPT preview
 
-This workspace contains the experimental bake-off tools and the single-node native CLI. From this directory, run the following with a recent Rust toolchain.
+This workspace contains the experimental bake-off tools and the native CLI preview. From this directory, run the following with a recent Rust toolchain.
 
 ```sh
 cargo build --locked -p spt-bin
@@ -71,6 +71,46 @@ random `SPT_API_TOKEN` in the environment for authenticated access. Every
 non-loopback bind requires one. Use a protected connection such as an SSH
 tunnel. See the [REST API](crates/spt-api/README.md) for authentication,
 cancellation and artifact access.
+
+### Verify native worker sessions
+
+```sh
+./target/debug/spt verify --test-hosts localhost
+./target/debug/spt verify --test-hosts alice@entry.example,alice@worker.example
+./target/debug/spt verify --test-hosts worker.example --worker-stage-dir "/var/tmp/worker files"
+```
+
+Use a trusted working directory and host list. With an omitted or empty
+`--test-hosts`, verify reads `HOSTS` from the process, then the current
+directory's `.env`, then the home profile, defaulting to `127.0.0.1`.
+`localhost`, `127.0.0.1` and `::1` run a separate local process under the
+current account, even with a user prefix. Other destinations use SSH.
+A remote-only list starts no local worker. Duplicate host names and
+equivalent IP literals count as argument errors. Distinct SSH aliases
+are separate destinations and may refer to the same physical host.
+
+Use a Linux x86-64 or arm64 binary with complete build information and
+matching worker platforms. Configure trusted host keys, batch login, SFTP
+and forwarding to the worker's loopback address. For custom ports use
+SSH aliases or pass an absolute path to a trusted file with `--ssh-config`.
+The launcher checks a preinstalled executable by SHA-256 and uploads
+a private copy if necessary. See [worker staging](crates/spt-orchestrator/README.md)
+for remote requirements and directory selection. Use
+[`--cgroup-slice`](#isolate-an-engine-or-node-in-a-linux-system-slice)
+to place the workers while keeping the controller in its original cgroup.
+
+A pass requires the running digest, authenticated build identity, a heartbeat,
+acknowledged cancellation and clean process exit. Up to four checks run at
+once. Results appear in host order. The default and `--min-hosts 0` require
+all destinations to pass. A positive minimum allows partial success and
+still reports failed hosts. Exit 0 means the minimum passed, 1 means failure
+or interruption, and 2 means invalid arguments.
+
+This probe runs no storage requests. It uses private ephemeral ports and
+does not check REST ports, Docker or RMI. Use `spt status` to inspect
+existing REST nodes. NIC planning and RDMA requests, including
+`SPT_INTERFACES`, `SPT_HOST_INTERFACES` and enabled `SPT_RDMA`, are rejected
+until those checks are available.
 
 ### Check node status
 

@@ -7,16 +7,11 @@ use tokio::time::timeout;
 /// Check the worker without reading the key, changing process state or
 /// requesting placement. Recheck the actual process after any re-exec.
 pub fn check_worker_session(build: &EngineBuildInfo) -> Result<crate::Platform> {
-    use crate::Platform;
     use rustix::fs::{FileType, OFlags, fcntl_getfl, fstat};
     use rustix::process::{getpgrp, getpid, getsid};
     use std::{io, os::fd::AsFd};
 
-    let platform = match std::env::consts::ARCH {
-        "x86_64" => Platform::LinuxAmd64,
-        "aarch64" => Platform::LinuxArm64,
-        _ => return Err("unsupported worker platform"),
-    };
+    let platform = crate::Platform::current()?;
     if getpid() != getpgrp() || getsid(None).ok() != Some(getpid()) {
         return Err("worker requires a dedicated session");
     }
