@@ -355,7 +355,19 @@ fn resolved_random_slices_generate_distinct_create_paths() {
     assert_distinct_create_paths(&base);
     base.apply_args(&["--item-naming-offset=%{time:nanos()}".into()])
         .unwrap();
-    assert_distinct_create_paths(&base.for_step().unwrap());
+    // A coarse clock can repeat. Slicing must freeze the resolved number
+    // even when that happens.
+    let step = base.for_step().unwrap();
+    let plan = LinearPlan::new(&step).unwrap();
+    for i in 0..3 {
+        let slice = plan.slice(i).unwrap();
+        let seed = &slice.values()["item"]["naming"]["seed"];
+        assert!(seed.is_i64());
+        assert_eq!(
+            seed,
+            &plan.slice(i).unwrap().values()["item"]["naming"]["seed"]
+        );
+    }
     base.merge(&json!({"item":{"naming":{"type":"random","seed":"%{rnd.nextLong()}"}}}))
         .unwrap();
     assert_distinct_create_paths(&base);

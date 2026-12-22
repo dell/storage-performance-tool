@@ -77,6 +77,8 @@ def check(binary, mode, work):
         server.fail = {
             "all": set(range(1, 6)),
             "forbidden": {1, 2},
+            "at-limit": {2},
+            "limit": {2, 3},
             "idle": set(),
             "slow": set(),
         }.get(mode, {2})
@@ -95,7 +97,7 @@ def check(binary, mode, work):
                     "--read-phase-pause-seconds",
                     "1",
                 ]
-            elif mode == "limit":
+            elif mode in ("at-limit", "limit"):
                 args += ["--engine-override", "load.op.limit.fail.count=1"]
             elif mode == "slow":
                 args += ["--engine-override", "load.op.wait.limit=0"]
@@ -148,7 +150,8 @@ def check(binary, mode, work):
                 "all": (1, 5, 0, 0, 0),
                 "forbidden": (0, 5, 0, 0, 3),
                 "timeout": (0, 5, 0, 0, 4),
-                "limit": (0, 2, 0, 0, 1),
+                "at-limit": (0, 5, 0, 0, 4),
+                "limit": (0, 3, 0, 0, 1),
                 "partial": (0, 5, 8, 4, 0),
                 "idle": (0, 5, 0, 0, 5),
                 "slow": (0, 5, 0, 0, 5),
@@ -165,6 +168,10 @@ def check(binary, mode, work):
             assert counts["terminally_reconciled"]
             assert counts["selected"] == counts["accepted"] + counts["failed"]
             failed = counts["failed"]
+            if mode in ("at-limit", "limit"):
+                assert counts["stop"] == (
+                    "FailureLimit" if mode == "limit" else "Exhausted"
+                )
             failures += failed
             errors = path.with_name("errors.log").read_text()
             if failed:
@@ -183,7 +190,7 @@ def check(binary, mode, work):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary", type=Path)
-    modes = ["partial", "all", "limit", "idle", "slow", "forbidden", "timeout"]
+    modes = ["partial", "all", "at-limit", "limit", "idle", "slow", "forbidden", "timeout"]
     parser.add_argument("--case", choices=modes)
     options = parser.parse_args()
     for mode in [options.case] if options.case else modes:
