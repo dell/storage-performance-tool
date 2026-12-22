@@ -3,7 +3,7 @@ use std::{
     net::Ipv4Addr,
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::Duration,
 };
@@ -149,6 +149,8 @@ impl<P: AsyncRead + Unpin> Worker<P> {
 
     /// Only a worker with a step handler may accept work. Never await the
     /// handler inside the supervisor, even during slow inventory transfers.
+    /// The handler must retain Steps until shutdown. A prepared engine may
+    /// extend the base drain deadline to cover its operation wait.
     pub async fn serve_with_steps<F, Fut>(
         self,
         drain: Duration,
@@ -203,6 +205,7 @@ impl<P: AsyncRead + Unpin> Worker<P> {
         let mut runner = JoinSet::new();
         let cancel = Cancellation(Arc::new(AtomicBool::new(false)));
         let (steps, requests) = mpsc::channel(1);
+        let step_drain = Arc::new(AtomicU64::new(0));
         let mut callback = Some((on_open, requests));
         let mut sequence = 0_u64;
         let mut deadline = self.open_deadline;
@@ -240,7 +243,8 @@ impl<P: AsyncRead + Unpin> Worker<P> {
                         Action::Open if callback.is_some() => {
                             let (start, requests) = callback.take().unwrap();
                             let flag = cancel.0.clone();
-                            runner.spawn(async move { start(flag.clone(), super::Steps::new(requests, flag)).await });
+                            let handler = super::Steps::new(requests, flag.clone(), step_drain.clone());
+                            runner.spawn(async move { start(flag, handler).await });
                             deadline = now + self.lease;
                         }
                         Action::Step(call) if callback.is_none()
@@ -279,6 +283,7 @@ impl<P: AsyncRead + Unpin> Worker<P> {
         drop(self.listener);
         drop(cancel);
         drop(steps);
+        let drain = drain.max(Duration::from_secs(step_drain.load(Ordering::Acquire)));
         shutdown.send_replace(true);
         // Give the Cancel reply a chance to flush, without letting a stalled
         // stream extend the runner's drain deadline.

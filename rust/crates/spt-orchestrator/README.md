@@ -172,18 +172,22 @@ See [Linux system slices](../../README.md#isolate-an-engine-or-node-in-a-linux-s
 for requirements.
 
 Workers require a complete schema 2 build record. The lease lasts 15
-seconds and the drain allowance is 30 seconds. Cancellation with a clean
+seconds. Shutdown allows 30 seconds or the admitted engine's
+`load.op.wait.limit` plus five seconds, whichever is longer. The extra
+time covers stop detection and cleanup. Cancellation with a clean
 drain exits 0. Setup failure, launch pipe loss, opening timeout and lease
 expiry exit 1. Invalid arguments exit 2.
 
 A trusted launcher can access the [step protocol](../spt-cluster/README.md#step-admission)
 through `RemoteWorker::controller`. Local launches use `/` and a minimal
 environment with the system bus override preserved for placement. Native
-workers set umask `0077` and use a private directory in `/tmp` for each
-step. The incoming inventory limit is 64 GiB per step. Provide sufficient
+workers set umask `0077` and create private step directories under a
+session directory in `/tmp`. The supervisor removes that directory even
+when a step times out. The incoming inventory limit is 64 GiB per step. Provide sufficient
 space for the inventory, output and log files. A hard kill or host crash
-can leave temporary files. SIGINT and SIGTERM request cancellation and
-allow up to 30 seconds for drain. Neither signal confirms completion.
+can leave temporary files. SIGINT and SIGTERM request the same bounded
+drain. The first shutdown trigger determines the exit reason. Neither
+signal confirms completion.
 
 Worker settings can include S3 credentials. Send them only to trusted
 hosts. The worker does not load CLI profiles or evaluate JavaScript.
@@ -197,7 +201,7 @@ explicit admission. The [Linux canary](examples/ssh_launch.rs) and
 From the Rust workspace run `cargo test --locked -p spt-orchestrator`.
 On Linux x86-64 or arm64, `cargo test --locked -p spt-bin --test worker_session`
 exercises the native binary with util-linux `setsid` and GNU coreutils.
-The full lease timeout and real system scope tests are opt-in.
+The full lease timeout, stalled PUT shutdown and real system scope tests are opt-in.
 Run `cargo test --locked -p spt-bin --test verify -- --include-ignored`
 to include real upload, concurrent launches and installed worker reuse
 with a disposable loopback sshd, keys and configuration.

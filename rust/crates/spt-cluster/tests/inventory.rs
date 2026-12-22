@@ -181,3 +181,18 @@ fn transfer_fails_closed_on_gaps_replays_corruption_and_conflicting_paths() {
         .unwrap();
     assert!(shard.prepare(&config, OpType::Read).is_err());
 }
+
+#[test]
+fn stop_while_indexing_precedes_the_next_row() {
+    let file = source(b"/bucket/first,a,1,0/0\ninvalid\n");
+    let mut calls = 0;
+    let result =
+        spt_data::ItemPlan::from_inventory(plan_config().values(), "READ", file, 2, || {
+            calls += 1;
+            calls == 2
+        });
+    assert_eq!(
+        result.err().unwrap().to_string(),
+        "inventory preparation cancelled"
+    );
+}

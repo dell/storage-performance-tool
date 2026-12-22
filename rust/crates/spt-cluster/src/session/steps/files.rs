@@ -175,11 +175,13 @@ impl Controller {
                 {
                     return Err(INVALID);
                 }
+                self.accept_part(reply.sequence);
                 return Ok(None);
             }
             let next = tokio::task::spawn_blocking(move || Copy::append(copy, part))
                 .await
                 .map_err(|_| "artifact copy stopped")??;
+            self.accept_part(reply.sequence);
             if next.offset == next.size {
                 return Ok(Some(next.file));
             }

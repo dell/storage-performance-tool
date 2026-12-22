@@ -207,7 +207,7 @@ async fn probe_one(
         }
     };
     worker.heartbeat().await?;
-    worker.cancel(Duration::from_secs(35)).await?;
+    worker.close_idle().await?;
     Ok(source)
 }
 

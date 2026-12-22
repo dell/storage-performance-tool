@@ -19,8 +19,17 @@ use tokio::{
 type Result<T> = std::result::Result<T, &'static str>;
 const TRANSFER: Duration = Duration::from_secs(1800);
 const POLL: Duration = Duration::from_millis(50);
-const STOP: Duration = Duration::from_secs(35);
 const LOST: &str = "worker session lost";
+
+// Leave time for the stop acknowledgement and the final status poll.
+fn stop_budget(input: &StepInput) -> Duration {
+    let value = &input.config.values()["load"]["op"]["wait"]["limit"];
+    let wait = value
+        .as_u64()
+        .or_else(|| value.as_str()?.parse().ok())
+        .unwrap_or_default();
+    crate::session::engine_drain(wait).max(crate::session::BASE_DRAIN) + Duration::from_secs(5)
+}
 
 /// Own both the command stream and the lifetime channel. A successful
 /// shutdown must confirm process exit as well as acknowledgement.
@@ -129,6 +138,7 @@ impl<S: Session> Fleet<S> {
         }
         validate(&inputs)?;
         let n = inputs.len();
+        let budgets = inputs.iter().map(stop_budget).collect::<Vec<_>>();
         // If the caller abandons this future, dropping the task set closes
         // every active session. A subsequent call cannot reuse its ordinals.
         self.closed = true;
@@ -150,6 +160,7 @@ impl<S: Session> Fleet<S> {
         let lost = Arc::new(AtomicBool::new(false));
         let mut tasks = JoinSet::new();
         for (index, member) in members[..n].iter().enumerate() {
+            let budget = budgets[index];
             let cancel = cancel.clone();
             let lost = lost.clone();
             let ordinal = member.ordinal;
@@ -157,7 +168,9 @@ impl<S: Session> Fleet<S> {
             tasks.spawn(async move {
                 let mut guard = session.lock().await;
                 let result = match guard.as_mut() {
-                    Some(worker) => execute(worker.control(), ordinal, &cancel, &lost).await,
+                    Some(worker) => {
+                        execute(worker.control(), ordinal, &cancel, &lost, budget).await
+                    }
                     None => Err(LOST),
                 };
                 if result.is_err() {
@@ -259,6 +272,7 @@ async fn execute(
     step: u64,
     cancel: &AtomicBool,
     lost: &AtomicBool,
+    budget: Duration,
 ) -> Result<Evidence> {
     if cancel.load(Ordering::Acquire) || lost.load(Ordering::Acquire) {
         return Err("worker start cancelled");
@@ -268,7 +282,7 @@ async fn execute(
     let success = loop {
         if deadline.is_none() && (cancel.load(Ordering::Acquire) || lost.load(Ordering::Acquire)) {
             control.halt(step).await?;
-            deadline = Some(Instant::now() + STOP);
+            deadline = Some(Instant::now() + budget);
         }
         if deadline.is_some_and(|end| Instant::now() >= end) {
             return Err("worker step drain timed out");

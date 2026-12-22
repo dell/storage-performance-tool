@@ -486,3 +486,20 @@ async fn duplicate_start_stops_the_session_and_drains_once() {
 }
 
 mod fleet;
+
+#[tokio::test]
+async fn over_budget_artifact_closes_the_session_before_another_command() {
+    let (pipe, mut client, exit) = session(LONG, Arc::new(Counters::default())).await;
+    client.prepare(1, input(false)).await.unwrap();
+    until(&mut client, 1, Phase::Prepared).await;
+    client.start(1).await.unwrap();
+    until(&mut client, 1, Phase::Succeeded).await;
+    assert!(client.fetch(1, Artifact::Items, 10).await.is_err());
+    assert_eq!(client.heartbeat().await, Err("worker session closed"));
+    assert_eq!(client.release(1).await, Err("worker session closed"));
+    drop(pipe);
+    assert_eq!(
+        timeout(LONG, exit).await.unwrap().unwrap(),
+        Ok(Stop::PipeClosed)
+    );
+}

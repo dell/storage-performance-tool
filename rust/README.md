@@ -116,7 +116,10 @@ do not prevent verification.
 Configure trusted host keys, batch login, SFTP
 and forwarding to the worker's loopback address. For custom ports use
 SSH aliases or pass an absolute path to a trusted file with `--ssh-config`.
-The launcher checks a preinstalled executable by SHA-256 and uploads
+The second SSH login, TLS handshake and authenticated session opening
+must finish within five seconds of the worker binding its listener. If
+a connection fails after staging, check forwarding permissions and login
+latency. The launcher checks a preinstalled executable by SHA-256 and uploads
 a private copy if necessary. See [worker staging](crates/spt-orchestrator/README.md)
 for remote requirements and directory selection. Use
 [`--cgroup-slice`](#isolate-an-engine-or-node-in-a-linux-system-slice)

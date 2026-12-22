@@ -74,10 +74,13 @@ impl Manifest {
     pub(crate) fn open(path: &str) -> Result<Self, String> {
         let file =
             File::open(path).map_err(|e| format!("cannot open items file ({})", e.kind()))?;
-        Self::from_file(file)
+        Self::from_file(file, || false)
     }
 
-    pub(crate) fn from_file(file: File) -> Result<Self, String> {
+    pub(crate) fn from_file(
+        file: File,
+        mut cancelled: impl FnMut() -> bool,
+    ) -> Result<Self, String> {
         let meta = file.metadata().map_err(|_| "cannot inspect items file")?;
         if !meta.is_file() {
             return Err("items file must be a regular file".into());
@@ -94,6 +97,9 @@ impl Manifest {
         let mut pos = 0u64;
         let mut line = Vec::new();
         loop {
+            if cancelled() {
+                return Err("inventory preparation cancelled".into());
+            }
             let n = read_row(&mut reader, &mut line, count)?;
             if n == 0 {
                 break;

@@ -3,6 +3,7 @@ mod client;
 mod rpc;
 mod server;
 mod steps;
+pub(crate) use steps::engine_drain;
 pub use steps::{Finished, Prepared, StepInput, Steps};
 pub use wire::{Artifact, Phase};
 #[cfg(test)]
@@ -19,6 +20,11 @@ use tonic::metadata::{Ascii, MetadataValue};
 
 pub use client::Controller;
 pub use server::{Stop, Worker};
+
+/// Idle shutdown and preparation use this deadline. Engine steps can
+/// extend it to cover validated operation waits.
+pub const BASE_DRAIN: Duration = Duration::from_secs(30);
+pub const IDLE_EXIT_TIMEOUT: Duration = Duration::from_secs(BASE_DRAIN.as_secs() + 5);
 
 const PROTOCOL: u32 = 3;
 const MESSAGE_LIMIT: usize = 16 * 1024;

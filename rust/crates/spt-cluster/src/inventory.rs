@@ -44,11 +44,22 @@ impl Inventory {
         config: &spt_config::Config,
         op: spt_core::OpType,
     ) -> Result<ItemPlan, spt_data::ItemError> {
+        self.prepare_until(config, op, &AtomicBool::new(false))
+    }
+
+    /// Index the received file cooperatively, including disk-backed shards.
+    pub fn prepare_until(
+        self,
+        config: &spt_config::Config,
+        op: spt_core::OpType,
+        stop: &AtomicBool,
+    ) -> Result<ItemPlan, spt_data::ItemError> {
         ItemPlan::from_inventory(
             config.values(),
             op.as_str(),
             self.file,
             self.description.rows,
+            || stop.load(Ordering::Acquire),
         )
     }
 }

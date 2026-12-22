@@ -173,6 +173,11 @@ impl RemoteWorker {
         self.control.heartbeat().await
     }
 
+    /// A liveness probe or a released step needs only the base exit budget.
+    pub async fn close_idle(self) -> Result<()> {
+        self.cancel(spt_cluster::session::IDLE_EXIT_TIMEOUT).await
+    }
+
     pub async fn cancel(self, exit_timeout: Duration) -> Result<()> {
         if exit_timeout.is_zero() || exit_timeout > Duration::from_secs(86400 + 30) {
             return Err("invalid worker exit timeout");
@@ -240,6 +245,6 @@ impl spt_cluster::fleet::Session for RemoteWorker {
     }
 
     async fn close(self) -> Result<()> {
-        self.cancel(Duration::from_secs(35)).await
+        self.close_idle().await
     }
 }

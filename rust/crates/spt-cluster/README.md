@@ -154,7 +154,8 @@ and runs separately from the watchdogs. Step numbers start at one.
 4. Poll for completion. Release a finished step before preparing the
    next one. A phase alone does not establish terminal custody.
    Cancellation, pipe loss and expiry stop the whole session. The
-   handler waits for preparation or execution to drain. Handler panics
+   handler waits for preparation or execution to drain. It checks
+   cancellation between inventory rows while indexing the received file. Handler panics
    end the session, even during cancellation. Dispatch runs outside
    Tokio’s blocking pool so an unresponsive step cannot hold runtime
    shutdown open. After a drain timeout the dedicated process must
@@ -166,6 +167,10 @@ and runs separately from the watchdogs. Step numbers start at one.
 `Artifact` type before release. The client supplies a byte budget. Both
 ends use consecutive offsets, an exact length and a final SHA-256 digest.
 The client receives a rewound private file only after verification.
+Exceeding the budget, failing a local copy or rejecting the digest
+closes the command sequence, even after a valid RPC acknowledgement.
+An idle slice returns reconciled zero custody with stop reason `Idle`
+and an empty item list if requested. It has no engine metrics or logs.
 A missing optional file is distinct from an empty file. Treat missing
 required files, a failed transfer or an unconfirmed participant as
 incomplete evidence. Never retry an interrupted exchange on the session.
@@ -185,7 +190,9 @@ again before sending any start. A rejected vote closes the sessions.
 Start commands run concurrently. Losing a participant after the final
 vote can still leave other engines running. On loss or operator stop,
 the controller requests cooperative step drain on each running peer.
-This keeps the evidence channel open for up to 35 seconds of drain.
+The controller waits for the larger of 35 seconds and
+`load.op.wait.limit` plus ten seconds before declaring a drain timeout.
+This covers engine shutdown, cleanup and a final poll.
 An error in a contributor slot means its evidence is unavailable.
 A failed step can still return verified files. The caller checks the
 terminal counts before combining files or starting the next phase.

@@ -3,6 +3,9 @@ use super::{PreparedStep, ValidatedStep, settings};
 use spt_cluster::session::{Artifact, Finished, Prepared, StepInput};
 use std::{
     fs::File,
+    io::Write,
+    os::unix::fs::PermissionsExt,
+    path::Path,
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
@@ -18,7 +21,7 @@ pub struct Participant {
 
 /// Validate the same settings as a local step, without consulting a profile
 /// or evaluating an expression. Only the process chooses the result paths.
-pub fn prepare(input: StepInput, stop: &AtomicBool) -> Option<Participant> {
+pub fn prepare(input: StepInput, stop: &AtomicBool, workspace: &Path) -> Option<Participant> {
     if stop.load(Ordering::Acquire) {
         return None;
     }
@@ -28,12 +31,13 @@ pub fn prepare(input: StepInput, stop: &AtomicBool) -> Option<Participant> {
     let op = settings::operation(config.values()).ok()?;
     let inventory = input
         .inventory
-        .map(|data| data.prepare(&config, op))
+        .map(|data| data.prepare_until(&config, op, stop))
         .transpose()
         .ok()?;
     let root = tempfile::Builder::new()
         .prefix("spt-step-")
-        .tempdir_in("/tmp")
+        .permissions(std::fs::Permissions::from_mode(0o700))
+        .tempdir_in(workspace)
         .ok()?;
     let mut validated = ValidatedStep::resolved(
         &config,
@@ -58,6 +62,10 @@ pub fn prepare(input: StepInput, stop: &AtomicBool) -> Option<Participant> {
 }
 
 impl Prepared for Participant {
+    fn operation_wait(&self) -> Option<u64> {
+        self.step.as_ref().map(|step| step.limits.drain.as_secs())
+    }
+
     fn execute(self, stop: &AtomicBool) -> Finished {
         self.run(stop).unwrap_or_else(|| Finished::new(false))
     }
@@ -87,7 +95,23 @@ impl Participant {
         let last = Arc::new(Mutex::new(None));
         let row = last.clone();
         let publish: spt_api::Publisher = Arc::new(move |value| *row.lock().unwrap() = Some(value));
-        let success = step.execute(stop, &publish).is_ok();
+        let outcome = step.execute(stop, &publish);
+        let success = outcome.is_ok();
+        // Only expose known local diagnoses. Storage errors and peer text
+        // may contain private data and must never be copied verbatim.
+        let reason = match outcome.as_ref().err().map(String::as_str) {
+            Some("target bucket does not exist") => Some("Target bucket does not exist."),
+            Some("target bucket check timed out") => Some("Target bucket check timed out."),
+            Some("cannot create fresh item output") => Some("Cannot create worker item output."),
+            _ => None,
+        };
+        if let Some(reason) = reason {
+            let mut errors = File::options()
+                .append(true)
+                .open(directory.join("errors.log"))
+                .ok()?;
+            writeln!(errors, "{reason}").ok()?;
+        }
         let mut result = Finished::new(success);
         if let Some(row) = last.lock().unwrap().take()
             && matches!(
@@ -124,12 +148,11 @@ impl Participant {
             }
         }
         if output {
-            result
-                .attach(
-                    Artifact::Items,
-                    File::open(root.path().join("items.csv")).ok()?,
-                )
-                .ok()?;
+            match File::open(root.path().join("items.csv")) {
+                Ok(file) => result.attach(Artifact::Items, file).ok()?,
+                Err(e) if !success && e.kind() == std::io::ErrorKind::NotFound => (),
+                Err(_) => return None,
+            }
         }
         // Unlink names before returning. Only the registered descriptors survive.
         root.close().ok()?;

@@ -5,10 +5,11 @@ mod transfer;
 pub use files::Finished;
 
 use super::wire::{Phase, StepReply, StepRequest, step_request::Action};
+use std::time::Duration;
 use std::{
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     thread::{Builder, JoinHandle},
 };
@@ -29,10 +30,22 @@ pub struct StepInput {
 /// Running a prepared step consumes it. Implementations must observe stop
 /// during both preparation and execution, and return only after drain.
 pub trait Prepared: Send + 'static {
+    /// Whole seconds the engine can spend resolving in-flight operations.
+    /// Steps without an engine use the supervisor's original deadline.
+    fn operation_wait(&self) -> Option<u64> {
+        None
+    }
+
     fn execute(self, stop: &AtomicBool) -> Finished;
 }
 
+// Allow time to observe the stop, join shards and close terminal files.
+pub(crate) fn engine_drain(seconds: u64) -> Duration {
+    Duration::from_secs(seconds.min(86400) + 5)
+}
+
 pub struct Steps {
+    drain_seconds: Arc<AtomicU64>,
     requests: mpsc::Receiver<Call>,
     stop: Arc<AtomicBool>,
 }
@@ -48,8 +61,16 @@ enum State<T> {
 }
 
 impl Steps {
-    pub(super) fn new(requests: mpsc::Receiver<Call>, stop: Arc<AtomicBool>) -> Self {
-        Self { requests, stop }
+    pub(super) fn new(
+        requests: mpsc::Receiver<Call>,
+        stop: Arc<AtomicBool>,
+        drain_seconds: Arc<AtomicU64>,
+    ) -> Self {
+        Self {
+            requests,
+            stop,
+            drain_seconds,
+        }
     }
 
     /// Serve until the session ends, including the time between steps.
@@ -99,7 +120,16 @@ impl Steps {
                 self.stop.store(true, Ordering::Release);
                 break;
             };
+            // Publish before acknowledging preparation. A stop racing
+            // Start must allow for the engine wait. Release clears it.
+            if let State::Prepared(step) = &state
+                && let Some(wait) = step.operation_wait()
+            {
+                self.drain_seconds
+                    .store(engine_drain(wait).as_secs(), Ordering::Release);
+            }
             if phase == Phase::Released {
+                self.drain_seconds.store(0, Ordering::Release);
                 let Some(next) = ordinal.checked_add(1) else {
                     break;
                 };

@@ -96,11 +96,12 @@ impl ItemPlan {
         op: &str,
         mut file: std::fs::File,
         expected_rows: u64,
+        cancelled: impl FnMut() -> bool,
     ) -> Result<Self, ItemError> {
         use std::io::Seek;
         file.rewind()
             .map_err(|_| ItemError::Inventory("cannot rewind received inventory".into()))?;
-        let inventory = Manifest::from_file(file).map_err(ItemError::Inventory)?;
+        let inventory = Manifest::from_file(file, cancelled).map_err(ItemError::Inventory)?;
         if inventory.len() != expected_rows {
             return Err(ItemError::Inventory(
                 "received inventory row count mismatch".into(),

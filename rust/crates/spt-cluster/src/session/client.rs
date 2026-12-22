@@ -185,6 +185,7 @@ impl Controller {
         if reply.part.is_some() {
             return Err("unexpected worker artifact");
         }
+        self.sequence = reply.sequence;
         Ok(reply.phase())
     }
 
@@ -208,7 +209,12 @@ impl Controller {
         if reply.sequence != sequence || reply.step != step || phase == super::Phase::Unspecified {
             return Err("wrong worker step acknowledgement");
         }
-        self.sequence = sequence;
+        // Keep the reservation poisoned through validation and local artifact
+        // I/O. Only the caller knows when it is safe to advance again.
         Ok(reply)
+    }
+
+    pub(super) fn accept_part(&mut self, sequence: u64) {
+        self.sequence = sequence;
     }
 }
