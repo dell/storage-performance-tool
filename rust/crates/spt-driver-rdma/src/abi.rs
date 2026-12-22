@@ -119,7 +119,9 @@ impl Runtime {
         let Some(pd) = NonNull::new(pd) else {
             // SAFETY: allocation failed and the context has no children.
             unsafe {
-                (self.close)(context.as_ptr());
+                if (self.close)(context.as_ptr()) != 0 {
+                    std::mem::forget(self.clone());
+                }
             }
             return Err("cannot allocate RDMA protection domain");
         };
@@ -143,8 +145,11 @@ impl Drop for Domain {
         // SAFETY: regions borrow this domain. All registrations must
         // have ended before releasing the domain and device in that order.
         unsafe {
-            if (self.runtime.release)(self.pd.as_ptr()) == 0 {
-                (self.runtime.close)(self.context.as_ptr());
+            if (self.runtime.release)(self.pd.as_ptr()) != 0
+                || (self.runtime.close)(self.context.as_ptr()) != 0
+            {
+                // A live provider handle can still use code from these libraries.
+                std::mem::forget(self.runtime.clone());
             }
         }
     }

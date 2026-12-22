@@ -10,8 +10,10 @@ mod memory;
 pub use abi::{Domain, Runtime};
 pub use memory::{Engine, Pages};
 use memory::{Mapping, Pool};
-use spt_nic::pool::{Request, StepDemand};
+use spt_nic::pool::{Request, State, StepDemand, registration_size};
 use std::{ffi::c_void, ptr::NonNull, rc::Rc};
+
+const QUARANTINED: &str = "RDMA cleanup failed, restart worker";
 
 type Result<T> = std::result::Result<T, &'static str>;
 
@@ -82,8 +84,9 @@ impl RdmaLease {
         if !unsafe { region.owner.deregister(region.mr) } {
             // Never unmap or refund an MR the kernel may still use.
             // Quarantine it until worker exit, retaining its context too.
+            region.mapping.quarantine();
             std::mem::forget(region);
-            return Err("RDMA deregistration failed, restart worker");
+            return Err(QUARANTINED);
         }
         Ok(())
     }
@@ -103,11 +106,14 @@ pub struct NicPool {
 
 impl NicPool {
     pub fn take(&mut self, bytes: u64) -> Result<RdmaLease> {
-        if bytes == 0 {
-            return Err("invalid RDMA buffer size");
-        }
+        self.pool.check()?;
+        let bytes = registration_size(bytes)?;
         if let Some(i) = self.idle.iter().position(|r| r.capacity() as u64 >= bytes) {
             return Ok(self.idle.swap_remove(i));
+        }
+        // A smaller idle class must not strand the bytes for a larger one.
+        while !self.idle.is_empty() && !self.pool.fits(bytes)? {
+            self.idle.pop().unwrap().close()?;
         }
         RdmaLease::register(&self.pool, self.owner.clone(), bytes)
     }
@@ -131,6 +137,47 @@ impl NicPool {
 pub struct Prepared {
     pub drivers: Vec<Vec<NicPool>>,
     pub shortfall: bool,
+}
+
+/// Allocate per-NIC limits. Every driver in a step uses the same NIC Set.
+/// Under pressure, satisfy small requests first and split the rest equally.
+/// Once all known needs fit, divide spare capacity among unknown contributors.
+fn shares(step: &StepDemand, available: u64, nics: usize) -> Vec<u64> {
+    let mut free = available / nics as u64;
+    let mut shares = vec![0; step.drivers.len()];
+    let mut known = Vec::new();
+    let mut unknown = Vec::new();
+    for (i, driver) in step.drivers.iter().enumerate() {
+        let need = driver
+            .nics
+            .iter()
+            .map(|nic| nic.need_bytes)
+            .max()
+            .unwrap_or(0);
+        if need != 0 {
+            known.push((need, i));
+        }
+        if driver
+            .operations
+            .iter()
+            .any(|op| op.demand == State::Unknown)
+        {
+            unknown.push(i);
+        }
+    }
+    known.sort_unstable();
+    for (position, &(need, i)) in known.iter().enumerate() {
+        let share = need.min(free / (known.len() - position) as u64);
+        shares[i] = share;
+        free -= share;
+    }
+    if !unknown.is_empty() {
+        let extra = free / unknown.len() as u64;
+        for i in unknown {
+            shares[i] += extra;
+        }
+    }
+    shares
 }
 
 impl Engine {
@@ -161,7 +208,8 @@ impl Engine {
         warn: bool,
         stop: impl Fn() -> bool,
     ) -> Result<Prepared> {
-        if names.len() != domains.len() {
+        self.check()?;
+        if names.is_empty() || names.len() != domains.len() {
             return Err("RDMA domains do not match NIC plan");
         }
         let report = request.estimate(names, self.pages().size())?;
@@ -172,14 +220,21 @@ impl Engine {
             .flat_map(|driver| &driver.nics)
             .map(|n| n.need_bytes)
             .sum::<u64>();
-        if needed > self.memlock() {
+        let live = self.mapped();
+        if needed > self.memlock().saturating_sub(live) {
             return Err("insufficient RLIMIT_MEMLOCK for RDMA buffers");
         }
-        let shortfall = step.pools_need_bytes > self.budget().budget_bytes;
+        let available = self.budget().budget_bytes.saturating_sub(live);
+        let shortfall = step.pools_need_bytes > available;
         if shortfall && !warn {
             return Err("RDMA pool shortfall");
         }
-        self.warm(step, domains, shortfall, stop)
+        let limits = shares(step, available, names.len());
+        let prepared = self.warm(step, domains, shortfall, limits, stop);
+        // An error may have dropped partially prepared pools. A failed
+        // deregistration during rollback takes precedence over that error.
+        self.check()?;
+        prepared
     }
 
     fn warm(
@@ -187,26 +242,11 @@ impl Engine {
         step: &StepDemand,
         domains: &[Rc<dyn Registrar>],
         shortfall: bool,
+        limits: Vec<u64>,
         stop: impl Fn() -> bool,
     ) -> Result<Prepared> {
         let mut drivers = Vec::new();
-        let mut remaining = self.budget().budget_bytes;
-        // Preserve room for operations of unknown size without consuming
-        // the known reservations of another concurrent driver.
-        let extra = remaining
-            .saturating_sub(step.pools_need_bytes)
-            .checked_div(step.drivers.len() as u64)
-            .unwrap_or(0);
-        for driver in &step.drivers {
-            let n = driver.nics.len() as u64;
-            let need = driver
-                .nics
-                .iter()
-                .map(|nic| nic.need_bytes)
-                .max()
-                .unwrap_or(0);
-            let share = (need + extra / n).min(remaining / n);
-            remaining -= share * n;
+        for (driver, share) in step.drivers.iter().zip(limits) {
             let mut pools = Vec::new();
             for (nic, owner) in driver.nics.iter().zip(domains) {
                 if stop() {

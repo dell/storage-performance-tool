@@ -8,6 +8,7 @@ struct Fixture {
     registered: Cell<u64>,
     released: Cell<u64>,
     fail_at: u64,
+    fail_release: bool,
 }
 
 impl Registrar for Fixture {
@@ -26,7 +27,7 @@ impl Registrar for Fixture {
         let mut state = 0;
         assert_eq!(unsafe { libc::mincore(pointer.as_ptr(), 1, &mut state) }, 0);
         self.released.set(self.released.get() + 1);
-        true
+        !self.fail_release
     }
 }
 
@@ -218,4 +219,124 @@ fn dropping_a_concurrent_driver_refunds_only_its_own_mappings() {
     assert_eq!(engine.mapped(), 3 * MIB);
     drop(step);
     assert_eq!(engine.mapped(), 0);
+}
+
+#[test]
+fn tight_budget_shares_pre_warm_across_concurrent_drivers() {
+    let account = engine(4 * MIB, 8 * MIB);
+    let fixture = Rc::new(Fixture::default());
+    let mut step = prepare(&account, &fixture, true, || false).unwrap();
+    assert!(step.shortfall);
+    assert_eq!(account.mapped(), 4 * MIB);
+    for driver in &mut step.drivers {
+        for pool in driver {
+            assert_eq!(pool.take(MIB).unwrap().capacity(), MIB as usize);
+        }
+    }
+}
+
+#[test]
+fn late_sizes_get_slack_without_displacing_known_demand() {
+    let account = engine(6 * MIB, 8 * MIB);
+    let fixture = Rc::new(Fixture::default());
+    let mut plan = request();
+    plan.steps[0].drivers[1].operations[0].sizes = Sizes {
+        unknown: Some("late inventory".into()),
+        ..Default::default()
+    };
+    let mut step = account
+        .prepare_with(
+            &plan,
+            0,
+            &["a".into(), "b".into()],
+            &[fixture.clone(), fixture],
+            false,
+            || false,
+        )
+        .unwrap();
+    assert_eq!(account.mapped(), 3 * MIB);
+    let _late = step.drivers[1][0].take(MIB).unwrap();
+    let _other = step.drivers[1][1].take(MIB).unwrap();
+}
+
+#[test]
+fn outstanding_mappings_reduce_admission_and_pre_warm_room() {
+    let fixture = Rc::new(Fixture::default());
+    let account = engine(8 * MIB, 8 * MIB);
+    let _held = account.pool(3 * MIB).map(3 * MIB).unwrap();
+    let mut plan = request();
+    for driver in &mut plan.steps[0].drivers {
+        driver.concurrency = 1;
+        driver.operations[0].sizes.range = Some([1, 2 * MIB]);
+    }
+    let run = |warn| {
+        account.prepare_with(
+            &plan,
+            0,
+            &["a".into(), "b".into()],
+            &[fixture.clone(), fixture.clone()],
+            warn,
+            || false,
+        )
+    };
+    assert_eq!(
+        run(false).err(),
+        Some("insufficient RLIMIT_MEMLOCK for RDMA buffers")
+    );
+    assert_eq!(
+        run(true).err(),
+        Some("insufficient RLIMIT_MEMLOCK for RDMA buffers")
+    );
+    let account = engine(8 * MIB, 12 * MIB);
+    let _held = account.pool(3 * MIB).map(3 * MIB).unwrap();
+    assert_eq!(
+        prepare(&account, &fixture, false, || false).err(),
+        Some("RDMA pool shortfall")
+    );
+    let step = prepare(&account, &fixture, true, || false).unwrap();
+    assert!(step.shortfall);
+    assert_eq!(account.mapped(), 7 * MIB);
+}
+
+#[test]
+fn larger_size_class_can_replace_an_idle_registration() {
+    let account = engine(2 * MIB, 2 * MIB);
+    let fixture = Rc::new(Fixture::default());
+    let mut plan = request();
+    plan.steps[0].drivers.truncate(1);
+    let driver = &mut plan.steps[0].drivers[0];
+    driver.concurrency = 1;
+    driver.operations[0].sizes.range = Some([1, 2 * MIB]);
+    let domains: [Rc<dyn Registrar>; 1] = [fixture.clone()];
+    let mut step = account
+        .prepare_with(&plan, 0, &["a".into()], &domains, false, || false)
+        .unwrap();
+    let pool = &mut step.drivers[0][0];
+    let small = pool.take(1).unwrap();
+    assert_eq!(small.capacity(), MIB as usize);
+    pool.recycle(small).unwrap();
+    let large = pool.take(MIB + 1).unwrap();
+    assert_eq!(fixture.released.get(), 1);
+    assert_eq!(large.capacity(), 2 * MIB as usize);
+    assert_eq!(account.mapped(), 2 * MIB);
+}
+
+#[test]
+fn rollback_reports_quarantine_before_registration_failure() {
+    let account = engine(8 * MIB, 8 * MIB);
+    let fixture = Rc::new(Fixture {
+        fail_at: 3,
+        fail_release: true,
+        ..Default::default()
+    });
+    assert_eq!(
+        prepare(&account, &fixture, false, || false).err(),
+        Some("RDMA cleanup failed, restart worker")
+    );
+    assert_eq!(fixture.released.get(), 2);
+    assert_eq!(account.mapped(), 2 * MIB);
+    assert_eq!(
+        prepare(&account, &fixture, false, || false).err(),
+        Some("RDMA cleanup failed, restart worker")
+    );
 }

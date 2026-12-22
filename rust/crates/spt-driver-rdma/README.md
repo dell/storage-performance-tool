@@ -18,7 +18,11 @@ resolution alone cannot establish device or transport compatibility.
 One engine account covers the worker process. Preparation recomputes
 [pool demand](../spt-nic/README.md#pool-demand) with the selected page
 size, then checks locked memory and the per-driver allocations. Each
-pool has a separate limit. Warnings do not raise any limit. Anonymous
+pool has a separate limit. Outstanding mappings reduce both available
+memory and locked-memory headroom. When the budget falls short in
+warning mode, smaller requests are satisfied first and remaining drivers
+split the balance equally. When known needs fit, unknown contributions
+share the spare capacity. Warnings do not raise any limit. Anonymous
 mappings use a transparent huge-page hint by default. Explicit 2 MiB or
 1 GiB pages require prior provisioning. The allocator changes no host
 settings and does not fall back to smaller pages.
@@ -28,8 +32,10 @@ context and runtime. An exclusive lease keeps these alive when a pool
 closes. Return a lease only to its original pool, after the device has
 stopped using it. Call `close` to check deregistration explicitly.
 A failed deregistration retains the registration, memory and charge
-until worker exit. Restart the worker in that case. An unsuccessful
-unmap also retains its charge.
+until worker exit. An unsuccessful unmap also retains its charge.
+Either failure blocks further admission and buffer acquisition until
+worker restart. Each buffer uses a power-of-two class from 1 MiB to
+1 GiB. Larger requests can evict idle smaller registrations.
 
 ## Checks
 

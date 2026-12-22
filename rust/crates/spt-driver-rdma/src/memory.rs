@@ -4,7 +4,7 @@ use std::{
     ptr::NonNull,
     sync::{
         Arc, Mutex, Weak,
-        atomic::{AtomicU64, Ordering::Relaxed},
+        atomic::{AtomicBool, AtomicU64, Ordering::Relaxed},
     },
 };
 
@@ -54,9 +54,20 @@ impl Counter {
 
 struct Account {
     total: Counter,
+    quarantined: AtomicBool,
     budget: Budget,
     memlock: u64,
     pages: Pages,
+}
+
+impl Account {
+    pub(crate) fn check(&self) -> Result<()> {
+        if self.quarantined.load(std::sync::atomic::Ordering::Acquire) {
+            Err(super::QUARANTINED)
+        } else {
+            Ok(())
+        }
+    }
 }
 
 pub struct Engine(Arc<Account>);
@@ -83,6 +94,7 @@ impl Engine {
 
     pub(crate) fn new(budget: Budget, memlock: u64, pages: Pages) -> Self {
         Self(Arc::new(Account {
+            quarantined: AtomicBool::new(false),
             total: Counter::new(memlock.min(budget.budget_bytes)),
             budget,
             memlock,
@@ -91,6 +103,9 @@ impl Engine {
     }
     pub fn budget(&self) -> Budget {
         self.0.budget
+    }
+    pub(crate) fn check(&self) -> Result<()> {
+        self.0.check()
     }
     pub fn mapped(&self) -> u64 {
         self.0.total.used.load(Relaxed)
@@ -120,6 +135,16 @@ struct Charge {
     bytes: u64,
 }
 
+impl Charge {
+    fn quarantine(self) {
+        self.pool
+            .account
+            .quarantined
+            .store(true, std::sync::atomic::Ordering::Release);
+        std::mem::forget(self);
+    }
+}
+
 impl Drop for Charge {
     fn drop(&mut self) {
         self.pool.local.refund(self.bytes);
@@ -128,10 +153,19 @@ impl Drop for Charge {
 }
 
 impl Pool {
+    pub(crate) fn check(&self) -> Result<()> {
+        self.account.check()
+    }
+    pub(crate) fn fits(&self, bytes: u64) -> Result<bool> {
+        let charge = mapping_bytes(bytes, self.account.pages.size())?;
+        let free = |counter: &Counter| counter.limit - counter.used.load(Relaxed);
+        Ok(charge <= free(&self.local).min(free(&self.account.total)))
+    }
     pub(crate) fn owns(&self, mapping: &Mapping) -> bool {
         Arc::ptr_eq(&self.local, &mapping.charge.as_ref().unwrap().pool.local)
     }
     pub(crate) fn map(&self, size: u64) -> Result<Mapping> {
+        self.check()?;
         let pages = self.account.pages;
         let bytes = mapping_bytes(size, pages.size())?;
         if bytes > isize::MAX as u64 {
@@ -170,8 +204,8 @@ impl Pool {
         }
         let Some(address) = NonNull::new(raw) else {
             // SAFETY: mmap returned a mapping at address zero.
-            unsafe {
-                libc::munmap(raw, bytes as usize);
+            if unsafe { libc::munmap(raw, bytes as usize) } != 0 {
+                charge.quarantine();
             }
             return Err("RDMA mapping returned a null address");
         };
@@ -194,6 +228,18 @@ pub(crate) struct Mapping {
     charge: Option<Charge>,
 }
 
+impl Mapping {
+    pub(crate) fn quarantine(&self) {
+        self.charge
+            .as_ref()
+            .unwrap()
+            .pool
+            .account
+            .quarantined
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
+}
+
 impl Drop for Mapping {
     fn drop(&mut self) {
         let charge = self.charge.take().unwrap();
@@ -201,7 +247,7 @@ impl Drop for Mapping {
         // No user has a live borrow. The length is the original mapped size.
         if unsafe { libc::munmap(self.address.as_ptr(), charge.bytes as usize) } != 0 {
             // Never refund pages that may still be mapped.
-            std::mem::forget(charge)
+            charge.quarantine();
         }
     }
 }

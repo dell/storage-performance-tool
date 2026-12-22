@@ -303,6 +303,18 @@ mod tests {
         assert!(!pass && out.contains("RLIMIT_MEMLOCK"));
         let (pass, out) = check(u64::MAX, vec!["fixture".into()]);
         assert!(!pass && out.contains("/dev/infiniband"));
+        let mut out = String::new();
+        let missing = Access {
+            runtime: false,
+            memlock_bytes: u64::MAX,
+            denied: vec![],
+        };
+        assert!(
+            !preview
+                .render(memory(), 4096, Some(&names), Some(missing), &mut out)
+                .unwrap()
+        );
+        assert!(out.contains("FAIL RDMA runtime unavailable"));
         let mut bad = memory();
         bad.budget_bytes += 1;
         assert!(

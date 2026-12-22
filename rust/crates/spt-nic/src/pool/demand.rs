@@ -86,6 +86,14 @@ pub struct Contribution {
     count_limit: u64,
 }
 
+/// Registration class used both for admission and actual pool allocation.
+pub fn registration_size(bytes: u64) -> Result<u64> {
+    if !(1..=MAX_CLASS).contains(&bytes) {
+        return Err("invalid RDMA buffer size");
+    }
+    Ok(class(bytes))
+}
+
 fn class(size: u64) -> u64 {
     size.max(MIN_CLASS).next_power_of_two()
 }
