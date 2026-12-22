@@ -1,5 +1,7 @@
 //! Linux glibc rdma-core ABI. Use the exported compatibility functions,
 //! never a provider's private dispatch table or a header-only wrapper.
+mod dc;
+pub use dc::{Target, Transfer};
 use std::rc::Rc;
 use std::{
     ffi::{CStr, c_char, c_int, c_void},
@@ -41,7 +43,12 @@ type Create = unsafe extern "C" fn(Ptr) -> Ptr;
 type Destroy = unsafe extern "C" fn(Ptr) -> c_int;
 type Register = unsafe extern "C" fn(Ptr, Ptr, usize, c_int) -> Ptr;
 
+// IBV_ACCESS_LOCAL_WRITE | REMOTE_WRITE | REMOTE_READ.
+const ACCESS: u32 = 1 | 2 | 4;
+
 pub struct Runtime {
+    failed_cleanup: std::cell::Cell<bool>,
+    api: dc::Api,
     list: List,
     free_list: FreeList,
     name: Name,
@@ -60,16 +67,17 @@ impl Runtime {
         let verbs = Library::open(c"libibverbs.so.1")?;
         let mlx = Library::open(c"libmlx5.so.1")?;
         let cm = Library::open(c"librdmacm.so.1")?;
-        mlx.symbol(c"mlx5dv_create_qp", c"MLX5_1.3")?;
+        let api = dc::Api::load(&verbs, &mlx)?;
         cm.symbol(c"rdma_create_event_channel", c"RDMACM_1.0")?;
         let symbol = |name| verbs.symbol(name, c"IBVERBS_1.1");
-        symbol(c"ibv_query_port")?;
         // SAFETY: these are the IBVERBS_1.1 prototypes in verbs.h,
         // with opaque struct pointers represented by pointers to void.
         // The supported platforms use the POSIX dlsym function-pointer ABI.
         unsafe {
             use std::mem::transmute;
             Ok(Self {
+                failed_cleanup: std::cell::Cell::new(false),
+                api,
                 list: transmute::<Ptr, List>(symbol(c"ibv_get_device_list")?.as_ptr()),
                 free_list: transmute::<Ptr, FreeList>(symbol(c"ibv_free_device_list")?.as_ptr()),
                 name: transmute::<Ptr, Name>(symbol(c"ibv_get_device_name")?.as_ptr()),
@@ -86,6 +94,9 @@ impl Runtime {
 
     /// Only open the device selected by this worker's NIC plan.
     pub fn domain(self: &Rc<Self>, device: &str) -> Result<Domain> {
+        if self.failed_cleanup.get() {
+            return Err(crate::QUARANTINED);
+        }
         let mut count = 0;
         // SAFETY: count is writable. A non-null result owns count devices
         // until free_list. The opened context holds its own reference.
@@ -104,7 +115,9 @@ impl Runtime {
                 }
                 let name = (self.name)(entry);
                 if !name.is_null() && CStr::from_ptr(name).to_bytes() == device.as_bytes() {
-                    context = NonNull::new((self.open)(entry));
+                    if (self.api.supported)(entry) {
+                        context = NonNull::new((self.open)(entry));
+                    }
                     break;
                 }
             }
@@ -120,6 +133,7 @@ impl Runtime {
             // SAFETY: allocation failed and the context has no children.
             unsafe {
                 if (self.close)(context.as_ptr()) != 0 {
+                    self.failed_cleanup.set(true);
                     std::mem::forget(self.clone());
                 }
             }
@@ -149,6 +163,7 @@ impl Drop for Domain {
                 || (self.runtime.close)(self.context.as_ptr()) != 0
             {
                 // A live provider handle can still use code from these libraries.
+                self.runtime.failed_cleanup.set(true);
                 std::mem::forget(self.runtime.clone());
             }
         }
@@ -157,12 +172,15 @@ impl Drop for Domain {
 
 impl super::Registrar for Domain {
     fn register(&self, mapping: &super::memory::Mapping, size: usize) -> Result<NonNull<c_void>> {
-        // IBV_ACCESS_LOCAL_WRITE | REMOTE_WRITE | REMOTE_READ.
-        const ACCESS: c_int = 1 | 2 | 4;
         // SAFETY: the caller owns a mapping of at least size bytes and
         // retains it and the protection domain until deregistration.
         let mr = unsafe {
-            (self.runtime.register)(self.pd.as_ptr(), mapping.address.as_ptr(), size, ACCESS)
+            (self.runtime.register)(
+                self.pd.as_ptr(),
+                mapping.address.as_ptr(),
+                size,
+                ACCESS as c_int,
+            )
         };
         NonNull::new(mr).ok_or("RDMA memory registration failed")
     }

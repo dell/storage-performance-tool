@@ -8,7 +8,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 
 ### Added
 
-- **Native RDMA preflight** — The default Linux glibc build reports `rdma-preflight` and checks the required rdma-core libraries on selected RDMA workers during verification. Other commands do not require the libraries. See the [native RDMA runtime](rust/crates/spt-driver-rdma/README.md).
+- **Native RDMA preflight** — The default Linux glibc build reports `rdma-preflight` and checks the required rdma-core libraries on selected RDMA workers during verification. `spt verify --use-rdma` tests local DC target creation and reports the active MTU on success. Other commands do not require the libraries. See the [native RDMA runtime](rust/crates/spt-driver-rdma/README.md).
 
 - **Native worker pool checks** — `spt verify --capacity` reports memory and estimates per-NIC and process demand for a supplied workload. Size ranges may start at zero or include a numeric bias. A comma on a fixed size is rejected. Use `--rdma-threshold=0` to include small objects. Inventory-only hosts in a NIC plan skip the pool override. `--use-rdma` checks selected device access and the worker's memory-lock limit. No data transfer or registration runs. See [pool sizing](rust/README.md#estimate-rdma-pool-demand).
 

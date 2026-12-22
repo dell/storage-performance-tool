@@ -8,10 +8,17 @@ runtime inspection support. The CLI does not yet dispatch RDMA workloads.
 On an eligible worker, [verification](../../README.md#estimate-rdma-pool-demand)
 with `--use-rdma` checks for `libibverbs.so.1`, `libmlx5.so.1` and
 `librdmacm.so.1` through the system dynamic loader. It resolves the
-required exports under IBVERBS_1.1, MLX5_1.3 and RDMACM_1.0. This
-includes the exported `ibv_reg_mr` and `ibv_query_port` functions.
+required exports under IBVERBS_1.1, IBVERBS_1.11, MLX5_1.3, MLX5_1.8
+and RDMACM_1.0. These include the exported `ibv_reg_mr`,
+`ibv_query_port`, `_ibv_query_gid_ex` and `mlx5dv_create_qp` functions.
 The binary has no link-time dependency on those libraries. Symbol
 resolution alone cannot establish device or transport compatibility.
+
+The worker rechecks the selected mlx5 port 1 RoCE v2 GID against the
+live interface index and IPv4 address. Verification creates a local
+DC target, transitions it to ready-to-receive, reports the active MTU
+and tears the queues down in reverse order. It registers no workload
+buffers and sends no requests to the storage service.
 
 ## Pool lifetime
 
@@ -43,6 +50,13 @@ Run from the Rust workspace on Linux glibc.
 
 ```sh
 cargo test --locked -p spt-driver-rdma
+```
+
+To compare the FFI field offsets and constants with installed Linux
+rdma-core development headers, also run the following check.
+
+```sh
+cc -std=gnu11 -Wall -Werror -fsyntax-only crates/spt-driver-rdma/tests/abi.c
 ```
 
 Two additional tests are opt-in. Run

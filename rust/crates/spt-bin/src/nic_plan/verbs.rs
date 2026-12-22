@@ -1,6 +1,6 @@
 //! Check the selected Linux uverbs nodes using the worker's own permissions.
-//! Open and close only the mapped character device. No verbs calls, memory
-//! registrations, resource-limit changes or connections are made here.
+//! Verify DC target creation on each planned route, without registering
+//! buffers, changing limits or connecting to a storage endpoint.
 use rustix::{
     fs::{OFlags, major, minor},
     process::{Resource, getrlimit},
@@ -20,37 +20,85 @@ pub(super) struct Access {
     denied: Vec<String>,
 }
 
-pub(super) fn check(plan: &Plan, inventory: &Inventory) -> Access {
-    let denied = plan
-        .nic_set
-        .iter()
-        .filter(|name| {
-            !inventory
-                .nics
-                .iter()
-                .find(|nic| nic.name == name.as_str())
-                .and_then(|nic| inventory.device(nic))
-                .is_some_and(|device| accessible(Path::new("/"), &device.name))
-        })
-        .cloned()
-        .collect();
+pub(super) fn check(plan: &Plan, inventory: &mut Inventory) -> Access {
     #[cfg(all(
         feature = "rdma",
         target_env = "gnu",
         any(target_arch = "x86_64", target_arch = "aarch64")
     ))]
-    let runtime = spt_driver_rdma::Runtime::load().is_ok();
-    #[cfg(not(all(
-        feature = "rdma",
-        target_env = "gnu",
-        any(target_arch = "x86_64", target_arch = "aarch64")
-    )))]
-    let runtime = false;
+    if let Ok(runtime) = spt_driver_rdma::Runtime::load() {
+        let runtime = std::rc::Rc::new(runtime);
+        let denied = probe(plan, inventory, |nic, gid| {
+            if !accessible(Path::new("/"), &gid.device) {
+                return None;
+            }
+            let target = runtime.target(nic, gid).ok()?;
+            let mtu = target.active_mtu();
+            target.close().ok()?;
+            Some(mtu)
+        });
+        return Access {
+            runtime: true,
+            memlock_bytes: getrlimit(Resource::Memlock).current.unwrap_or(u64::MAX),
+            denied,
+        };
+    }
+    // A minimal build can still diagnose device permissions.
+    let denied = probe(plan, inventory, |_, gid| {
+        accessible(Path::new("/"), &gid.device).then_some(0)
+    });
     Access {
-        runtime,
+        runtime: false,
         memlock_bytes: getrlimit(Resource::Memlock).current.unwrap_or(u64::MAX),
         denied,
     }
+}
+
+// Resolve only the GID selected by this plan. Report capabilities on a
+// successful live probe, leaving unmeasured devices unknown.
+fn probe(
+    plan: &Plan,
+    inventory: &mut Inventory,
+    mut open: impl FnMut(&str, &spt_nic::Gid) -> Option<u32>,
+) -> Vec<String> {
+    let mut denied = Vec::new();
+    for name in &plan.nic_set {
+        let selected = plan
+            .nics
+            .iter()
+            .find(|choice| &choice.name == name && choice.used);
+        let route = inventory
+            .nics
+            .iter()
+            .find(|nic| &nic.name == name)
+            .and_then(|nic| {
+                let choice = selected?;
+                let device = inventory.device(nic)?;
+                nic.gids.iter().find(|gid| {
+                    gid.device == device.name
+                        && gid.roce_v2
+                        && gid.port == 1
+                        && Some(gid.index) == choice.gid_index
+                        && Some(gid.address) == choice.address
+                })
+            });
+        let Some((device, mtu)) =
+            route.and_then(|gid| open(name, gid).map(|mtu| (&gid.device, mtu)))
+        else {
+            denied.push(name.clone());
+            continue;
+        };
+        if mtu != 0
+            && let Some(dev) = inventory
+                .rdma_devices
+                .iter_mut()
+                .find(|d| &d.name == device)
+        {
+            dev.dc_supported = Some(true);
+            dev.active_mtu = Some(mtu);
+        }
+    }
+    denied
 }
 
 fn accessible(root: &Path, device: &str) -> bool {
@@ -103,4 +151,44 @@ fn ordinary_files_and_missing_devices_are_not_uverbs_access() {
     fs::create_dir_all(path.join("dev/infiniband")).unwrap();
     fs::write(path.join("dev/infiniband/uverbs0"), "").unwrap();
     assert!(!accessible(path, "fixture"));
+}
+
+#[test]
+fn probe_checks_selected_gid_and_reports_only_observed_devices() {
+    let document: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../../../test-fixtures/nic-plan/sc26-auto-rdma.json"
+    ))
+    .unwrap();
+    let mut inventory: Inventory = serde_json::from_value(document["inventory"].clone()).unwrap();
+    for dev in &mut inventory.rdma_devices {
+        dev.dc_supported = None;
+        dev.active_mtu = None;
+    }
+    let plan = spt_nic::plan(
+        &inventory,
+        &["auto".into()],
+        &["192.0.2.101:9000".into()],
+        true,
+        |_| None,
+    );
+    assert!(plan.ok && plan.nic_set.len() > 1);
+    let denied = probe(&plan, &mut inventory, |name, gid| {
+        assert_eq!(gid.port, 1);
+        assert!(gid.roce_v2);
+        (name != plan.nic_set[0]).then_some(4096)
+    });
+    assert_eq!(denied, plan.nic_set[..1]);
+    for name in &plan.nic_set {
+        let nic = inventory.nics.iter().find(|nic| &nic.name == name).unwrap();
+        let device = inventory.device(nic).unwrap();
+        assert_eq!(
+            device.active_mtu,
+            (name != &plan.nic_set[0]).then_some(4096)
+        );
+    }
+    inventory.nics.iter_mut().for_each(|nic| nic.gids.clear());
+    assert_eq!(
+        probe(&plan, &mut inventory, |_, _| panic!("unexpected fallback")),
+        plan.nic_set
+    );
 }

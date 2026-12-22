@@ -268,8 +268,8 @@ paths. Exit 2 indicates invalid arguments and 1 a command failure.
 The report contains host and network details. Review it before sharing.
 
 `--rdma` checks device attachment, port state and RoCE v2 GIDs.
-DC support and active MTU remain unknown until a native device probe
-is available. Worker verification uses the same IPv4 planner.
+Local inspection leaves DC support and active MTU unknown. Worker
+verification with `--use-rdma` also probes the selected devices.
 The preview does not bind sockets or run RDMA workloads. See the
 [selection rules](crates/spt-nic/README.md).
 
@@ -311,8 +311,10 @@ Add `--use-rdma` to check RDMA attachment, the selected Linux uverbs
 devices, versioned runtime libraries and the worker's soft locked-memory
 limit. This option implies
 `--capacity`. The worker briefly opens the matching character devices
-for read and write. Insufficient locked memory for the estimated buffers
-or denied access fails verification. `--rdma-pool-shortfall=warn`
+for read and write, checks the selected address and creates a temporary
+DC target on mlx5 port 1. It reports the active MTU on success. Denied
+access, a failed target probe or insufficient locked memory for the
+estimated buffers fails verification. `--rdma-pool-shortfall=warn`
 changes only the pool shortfall verdict. The default is `fail`.
 Neither setting raises a budget or changes host limits. A pass cannot
 establish that memory registration or an RDMA transfer will succeed.

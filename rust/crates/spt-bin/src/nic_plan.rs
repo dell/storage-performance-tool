@@ -101,7 +101,7 @@ fn encode(
         .capacity
         .then(|| linux::capacity()?.budget(requested))
         .transpose()?;
-    let inventory = linux::inventory().map_err(|_| "cannot read Linux network inventory")?;
+    let mut inventory = linux::inventory().map_err(|_| "cannot read Linux network inventory")?;
     let host = linux::hostname();
     let selection = (!options.interfaces.is_empty()).then(|| {
         plan(
@@ -147,13 +147,14 @@ fn encode(
         }
         _ => None,
     };
+    let access = selection
+        .as_ref()
+        .filter(|plan| worker && options.capacity && plan.rdma && plan.ok)
+        .map(|plan| verbs::check(plan, &mut inventory));
     let report = Inspection {
         nic: report(engine, host.as_deref(), &inventory, selection.as_ref()),
         capacity,
-        access: selection
-            .as_ref()
-            .filter(|plan| worker && options.capacity && plan.rdma && plan.ok)
-            .map(|plan| verbs::check(plan, &inventory)),
+        access,
         page_size_bytes: capacity.map(|_| rustix::param::page_size() as u64),
         pool_demand: demand.as_ref(),
         pool_shortfalls: demand.as_ref().zip(capacity).map(|(d, b)| d.shortfalls(b)),

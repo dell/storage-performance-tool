@@ -7,7 +7,7 @@
 mod abi;
 mod memory;
 
-pub use abi::{Domain, Runtime};
+pub use abi::{Domain, Runtime, Target, Transfer};
 pub use memory::{Engine, Pages};
 use memory::{Mapping, Pool};
 use spt_nic::pool::{Request, State, StepDemand, registration_size};

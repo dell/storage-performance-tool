@@ -97,7 +97,7 @@ impl Preview {
             for nic in &check.denied {
                 writeln!(
                     out,
-                    "  FAIL no usable /dev/infiniband device for {}. Check worker permissions.",
+                    "  FAIL cannot open the selected RDMA path for {}. Check /dev/infiniband permissions, DC support and the RoCE v2 address.",
                     nic.escape_default()
                 )
                 .unwrap();
