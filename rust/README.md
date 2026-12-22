@@ -72,6 +72,33 @@ non-loopback bind requires one. Use a protected connection such as an SSH
 tunnel. See the [REST API](crates/spt-api/README.md) for authentication,
 cancellation and artifact access.
 
+### Check node status
+
+```sh
+./target/debug/spt status
+./target/debug/spt status --test-hosts entry.example,worker.example --api-port 9999
+./target/debug/spt status --test-hosts localhost --api-port 19099 --use-api-token
+```
+
+`status` reads readiness, health, run state and the first metrics row in host
+order. It uses `--test-hosts`, then `HOSTS` from the process, current directory
+`.env` or home `.env`, then `127.0.0.1`. An empty `--test-hosts=` selects
+that default. Host entries accept DNS names, IPv4 or IPv6 addresses and an
+optional `user@` prefix used only in the display. The default port is 9999.
+
+The command makes direct HTTP requests without redirects, proxies or SSH.
+Only use `--use-api-token` with a trusted local node or an existing protected
+tunnel to a remote node. This option reads `SPT_API_TOKEN` from the process
+environment only and requires every destination to be a literal loopback
+address or `localhost`. Without the option no token is sent.
+
+Each request has three seconds and a 1 MiB response limit. All hosts share
+a five-second deadline. A readiness probe failure gives exit 1 after all
+hosts are reported. HTTP 503 reports a starting or stopping node and counts
+as a successful probe. A missing run (HTTP 404) appears as idle. Other
+health, run or metrics failures produce warnings. Invalid arguments exit 2
+before any probe.
+
 ## Isolate an engine or node in a Linux system slice
 
 By default the native process stays in its caller's cgroup. Use

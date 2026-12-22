@@ -1,5 +1,6 @@
 #![doc = include_str!("../README.md")]
 mod directory;
+pub mod inspect;
 mod logs;
 mod metrics;
 mod run;
@@ -43,6 +44,14 @@ pub struct ApiConfig {
     pub log_root: PathBuf,
 }
 
+fn valid_token(token: &str) -> bool {
+    let raw = token.trim_end_matches('=');
+    !raw.is_empty()
+        && raw
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || b"-._~+/".contains(&c))
+}
+
 impl ApiConfig {
     pub fn new(
         version: EngineBuildInfo,
@@ -51,7 +60,7 @@ impl ApiConfig {
         log_root: impl Into<PathBuf>,
     ) -> Self {
         Self {
-            bind: (Ipv4Addr::LOCALHOST, 9999).into(),
+            bind: (Ipv4Addr::LOCALHOST, spt_core::DEFAULT_API_PORT).into(),
             bearer_token: None,
             version,
             schema,
@@ -63,13 +72,7 @@ impl ApiConfig {
     fn validate_auth(&self) -> io::Result<()> {
         let valid = match &self.bearer_token {
             None => self.bind.ip().is_loopback(),
-            Some(token) => {
-                let raw = token.trim_end_matches('=');
-                !raw.is_empty()
-                    && raw
-                        .bytes()
-                        .all(|c| c.is_ascii_alphanumeric() || b"-._~+/".contains(&c))
-            }
+            Some(token) => valid_token(token),
         };
         if !valid {
             return Err(io::Error::new(

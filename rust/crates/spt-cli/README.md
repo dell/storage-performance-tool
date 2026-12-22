@@ -1,4 +1,10 @@
-# Local run plans
+# Native CLI plans
+
+For read-only monitoring, `spt status` accepts multiple hosts and uses
+`HOSTS` alone for its host default. See [Check node status](../../README.md#check-node-status)
+for the port, authentication and exit codes.
+
+## Local run plans
 
 `spt-cli` turns arguments into a local run plan. The binary supplies the engine,
 scenario runtime, cancellation, result files and exit status. This library never

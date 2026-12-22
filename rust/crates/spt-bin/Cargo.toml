@@ -12,6 +12,7 @@ path = "src/main.rs"
 [dependencies]
 fastrand = "2"
 tokio.workspace = true
+time = { workspace = true, features = ["parsing"] }
 serde_yaml_ng = "0.10"
 spt-config = { path = "../spt-config", default-features = false }
 serde_json.workspace = true

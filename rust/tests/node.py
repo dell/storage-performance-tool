@@ -74,6 +74,26 @@ def exercise(node, home, seconds):
                 finally:
                     conn.close()
 
+            def check_status(state):
+                report = subprocess.run(
+                    [node, "status", "--api-port", str(port), "--use-api-token"],
+                    cwd=home,
+                    env={**env, "HOME": str(home), "USERPROFILE": str(home)},
+                    capture_output=True,
+                    check=True,
+                    encoding="utf-8",
+                    timeout=8,
+                )
+                assert not report.stderr
+                assert (
+                    token not in report.stdout and "private-marker" not in report.stdout
+                )
+                assert "[worker] 127.0.0.1: READY" in report.stdout
+                assert f"run: state={state}" in report.stdout
+                assert (
+                    "metrics: state=" in report.stdout and "warn:" not in report.stdout
+                )
+
             def wait_for(state, timeout=4):
                 until = time.monotonic() + timeout
                 while time.monotonic() < until:
@@ -124,6 +144,7 @@ def exercise(node, home, seconds):
                 "/status", headers={"Authorization": "Bearer invalid"}, expected=401
             )
             wait_for("IDLE")
+            check_status("IDLE")
             idle = memory(worker.pid)
             if idle is not None:
                 print("Idle anonymous KiB", idle, flush=True)
@@ -160,6 +181,7 @@ def exercise(node, home, seconds):
                     if i == 2 and idle is not None:
                         loaded.append(memory(worker.pid))
                 assert last > 0
+                check_status("RUNNING")
                 start = time.monotonic()
                 request("/run", "DELETE", headers={"If-Match": tag})
                 wait_for("STOPPED")
@@ -173,6 +195,7 @@ def exercise(node, home, seconds):
                 evidence(name)
                 launch(f"restart-{lanes}", 1001, lanes)
                 wait_for("COMPLETED")
+                check_status("COMPLETED")
                 evidence(f"restart-{lanes}", 1001)
             if loaded:
                 half = len(loaded) // 2

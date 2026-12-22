@@ -1,4 +1,5 @@
 mod scope;
+mod status;
 mod worker;
 
 use serde_json::json;
@@ -24,6 +25,7 @@ Usage: spt <command> [options]
   run       Local write, read, mock or JavaScript scenario
   engine    Run a standalone step with --key=value engine flags
   node      Start a local REST worker
+  status    Show REST node readiness, run state and recent metrics
   version   Print build metadata (also -v or --version)";
 
 fn main() -> ExitCode {
@@ -70,6 +72,8 @@ fn command(args: &[String]) -> Outcome {
         "help" | "--help" | "-h" => println!("{HELP}"),
         "run" if help => println!("{}", spt_cli::help()),
         "run" => return local(args),
+        "status" if help => println!("{}", spt_cli::status::help()),
+        "status" => return status::run(args),
         "engine" | "node" if help && !rest.iter().any(|s| s == "--worker-session") => println!(
             "Usage: spt {name} [--log-dir DIR] [--api-bind IP] [--api-port PORT] [--cgroup-slice NAME.slice] [--key=value ...]\nUse --run-scenario=FILE.js or --load-op-limit-count=N for standalone execution.\nNon-loopback listeners require SPT_API_TOKEN.\n--cgroup-slice requires Linux with unified cgroup v2 and permission to create a system scope."
         ),

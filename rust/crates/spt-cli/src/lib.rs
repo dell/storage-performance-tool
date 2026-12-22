@@ -1,6 +1,7 @@
-//! Parse a local run without starting an engine or mutating the process environment.
+//! Parse local runs and status queries without starting an engine or mutating the process environment.
 mod args;
 mod plan;
+pub mod status;
 mod storage;
 
 use args::{Environment, Flags, Workload};

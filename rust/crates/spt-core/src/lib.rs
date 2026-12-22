@@ -2,6 +2,9 @@
 
 pub mod redaction;
 
+/// Default REST port shared by node listeners and controller commands.
+pub const DEFAULT_API_PORT: u16 = 9999;
+
 use serde::{Deserialize, Serialize};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use time::OffsetDateTime;
