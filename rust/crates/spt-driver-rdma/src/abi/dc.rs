@@ -4,6 +4,10 @@ mod layout;
 use super::{Destroy, Domain, Library, Ptr, Result, Runtime};
 use crate::RdmaLease;
 use layout::{Entry, Mlx, Modify, Port, Queue, Receive};
+use spt_driver_s3::{
+    Client,
+    rdma::{Error, Operation, Policy, Receipt, Token},
+};
 use spt_nic::Gid;
 use std::{
     ffi::{CString, c_int},
@@ -248,9 +252,18 @@ impl Target {
         128 << self.route.mtu
     }
 
-    /// Consume the lease before disclosing the token. Dropping a transfer
-    /// without a receipt retires the registration instead of reusing it.
-    pub fn offer(self: &Rc<Self>, lease: RdmaLease, bytes: u32) -> Result<Transfer> {
+    /// Fill exactly the bytes proposed for a PUT, even on a reused lease.
+    pub fn put(self: &Rc<Self>, mut lease: RdmaLease, payload: &[u8]) -> Result<Transfer> {
+        let bytes = u32::try_from(payload.len()).map_err(|_| "RDMA payload too large")?;
+        lease.fill(payload)?;
+        self.offer(lease, bytes, Operation::Put)
+    }
+
+    pub fn get(self: &Rc<Self>, lease: RdmaLease, bytes: u32) -> Result<Transfer> {
+        self.offer(lease, bytes, Operation::Get)
+    }
+
+    fn offer(self: &Rc<Self>, lease: RdmaLease, bytes: u32, op: Operation) -> Result<Transfer> {
         let region = lease.0.as_ref().unwrap();
         let owner: Rc<dyn crate::Registrar> = self.domain();
         if !Rc::ptr_eq(&region.owner, &owner) || bytes == 0 || bytes as usize > region.length {
@@ -270,12 +283,13 @@ impl Target {
         let lid = self.route.lid;
         let number = self.number;
         let gid = u128::from_be_bytes(self.route.gid);
-        let token =
-            format!("{address:016x}:{bytes:08x}:{rkey:08x}:{lid:04x}:{number:06x}:1:{gid:032x}");
+        let token = Token::new(address as u64, bytes, rkey, lid, number, gid)
+            .ok_or("invalid RDMA token fields")?;
         Ok(Transfer {
             lease,
             _target: self.clone(),
             token,
+            op,
         })
     }
 }
@@ -305,21 +319,36 @@ impl Drop for Target {
 pub struct Transfer {
     lease: RdmaLease,
     _target: Rc<Target>,
-    token: String,
+    token: Token,
+    op: Operation,
 }
 
 impl Transfer {
-    pub fn token(&self) -> &str {
-        &self.token
+    /// Keep the registration and target alive until the entire HTTP reply
+    /// is consumed. Cancellation and all errors retire the registration.
+    /// No safe method recycles a buffer based on a peer's assertion alone.
+    pub async fn send(
+        self,
+        client: &mut Client,
+        path: &str,
+        policy: Policy,
+    ) -> std::result::Result<(Receipt, Completed), Error> {
+        let receipt = client.propose(self.op, path, &self.token, policy).await?;
+        Ok((receipt, Completed(self)))
     }
+}
 
+/// A consumed proposal cannot be sent a second time.
+pub struct Completed(Transfer);
+
+impl Completed {
     /// Return the lease only on a confirmed transfer.
     ///
     /// # Safety
     /// The caller must have established that the remote operation is complete
     /// and the peer cannot initiate another access using the token.
     pub unsafe fn confirmed(self) -> RdmaLease {
-        self.lease
+        self.0.lease
     }
 }
 

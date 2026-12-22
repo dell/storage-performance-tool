@@ -9,6 +9,11 @@ publish = false
 libc.workspace = true
 rustix = { version = "1", features = ["param", "process"] }
 spt-nic = { path = "../spt-nic" }
+spt-driver-s3 = { path = "../spt-driver-s3", features = ["rdma"] }
+
+[dev-dependencies]
+serde_json.workspace = true
+tokio.workspace = true
 
 [lints]
 workspace = true

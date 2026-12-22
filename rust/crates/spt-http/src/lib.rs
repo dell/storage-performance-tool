@@ -210,11 +210,25 @@ impl Connection {
     /// consume the full response, including error bodies and chunk trailers.
     pub async fn request(&mut self, head: &[u8], body: &[u8]) -> Result<Response, String> {
         self.connect().await?;
-        let mut stream = self.stream.take().expect("connected");
+        self.request_connected_with_headers(head, body, |_, _| {})
+            .await
+    }
+
+    /// Send on an already acquired connection, without a reconnect.
+    /// Visit the final response's header fields without copying them. A
+    /// callback can see fields before a framing or I/O error, so use its
+    /// results only after the entire response has succeeded.
+    pub async fn request_connected_with_headers(
+        &mut self,
+        head: &[u8],
+        body: &[u8],
+        visit: impl FnMut(&str, &[u8]),
+    ) -> Result<Response, String> {
+        let mut stream = self.stream.take().ok_or("HTTP connection not acquired")?;
         let idle = self.endpoint.options.idle;
         let result = match &mut stream {
-            Stream::Plain(s) => exchange(s, idle, head, body, &mut self.buffer).await,
-            Stream::Tls(s) => exchange(s.as_mut(), idle, head, body, &mut self.buffer).await,
+            Stream::Plain(s) => exchange(s, idle, head, body, &mut self.buffer, visit).await,
+            Stream::Tls(s) => exchange(s.as_mut(), idle, head, body, &mut self.buffer, visit).await,
         }?;
         if !result.close {
             self.idle_since = Instant::now();
@@ -230,6 +244,7 @@ async fn exchange<S: AsyncRead + AsyncWrite + Unpin>(
     head: &[u8],
     body: &[u8],
     buffer: &mut [u8],
+    visit: impl FnMut(&str, &[u8]),
 ) -> Result<Response, &'static str> {
     if head.is_empty() || head.len() > 64 * 1024 {
         return Err("invalid HTTP request header size");
@@ -259,7 +274,7 @@ async fn exchange<S: AsyncRead + AsyncWrite + Unpin>(
         .await
         .map_err(|_| "HTTP flush timed out")?
         .map_err(|_| "HTTP flush failed")?;
-    response::read(stream, buffer, idle, start, is_head).await
+    response::read(stream, buffer, idle, start, is_head, visit).await
 }
 
 #[cfg(test)]
@@ -277,7 +292,7 @@ mod tests {
             assert_eq!(&data, b"headbody");
             server.write_all(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n4\r\nHTTP\r\n0\r\nX-Trailer: a\r\n\r\n").await.unwrap();
         });
-        let result = exchange(&mut client, IDLE, b"head", b"body", &mut [0; 64])
+        let result = exchange(&mut client, IDLE, b"head", b"body", &mut [0; 64], |_, _| {})
             .await
             .unwrap();
         assert_eq!(result.bytes, 4);
@@ -287,9 +302,16 @@ mod tests {
     #[tokio::test]
     async fn fast_responses_never_emit_the_missing_timing_sentinel() {
         let mut raw = &b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n"[..];
-        let result = response::read(&mut raw, &mut [0; 64], IDLE, Instant::now(), false)
-            .await
-            .unwrap();
+        let result = response::read(
+            &mut raw,
+            &mut [0; 64],
+            IDLE,
+            Instant::now(),
+            false,
+            |_, _| {},
+        )
+        .await
+        .unwrap();
         assert!(result.ttfb_us >= result.latency_us && result.latency_us >= 1);
     }
 
@@ -302,7 +324,8 @@ mod tests {
                 Duration::from_millis(10),
                 b"head",
                 b"body",
-                &mut [0; 64]
+                &mut [0; 64],
+                |_, _| {}
             )
             .await
             .unwrap_err(),
@@ -310,7 +333,7 @@ mod tests {
         );
         drop(server);
         assert_eq!(
-            exchange(&mut client, IDLE, b"head", b"body", &mut [0; 64])
+            exchange(&mut client, IDLE, b"head", b"body", &mut [0; 64], |_, _| {})
                 .await
                 .unwrap_err(),
             "HTTP write failed"
@@ -345,6 +368,7 @@ mod tests {
                 IDLE,
                 Instant::now(),
                 false,
+                |_, _| {},
             )
             .await;
             assert!(result.is_err(), "accepted {fields}");

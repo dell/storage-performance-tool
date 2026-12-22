@@ -2717,7 +2717,10 @@ version = "6.0.0-alpha.0"
 dependencies = [
  "libc",
  "rustix",
+ "serde_json",
+ "spt-driver-s3",
  "spt-nic",
+ "tokio",
 ]
 
 [[package]]

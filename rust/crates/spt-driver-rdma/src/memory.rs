@@ -156,10 +156,10 @@ impl Pool {
     pub(crate) fn check(&self) -> Result<()> {
         self.account.check()
     }
-    pub(crate) fn fits(&self, bytes: u64) -> Result<bool> {
+    pub(crate) fn deficit(&self, bytes: u64) -> Result<u64> {
         let charge = mapping_bytes(bytes, self.account.pages.size())?;
         let free = |counter: &Counter| counter.limit - counter.used.load(Relaxed);
-        Ok(charge <= free(&self.local).min(free(&self.account.total)))
+        Ok(charge.saturating_sub(free(&self.local).min(free(&self.account.total))))
     }
     pub(crate) fn owns(&self, mapping: &Mapping) -> bool {
         Arc::ptr_eq(&self.local, &mapping.charge.as_ref().unwrap().pool.local)
@@ -229,6 +229,10 @@ pub(crate) struct Mapping {
 }
 
 impl Mapping {
+    pub(crate) fn charged(&self) -> u64 {
+        self.charge.as_ref().unwrap().bytes
+    }
+
     pub(crate) fn quarantine(&self) {
         self.charge
             .as_ref()

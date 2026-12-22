@@ -42,14 +42,31 @@ A failed deregistration retains the registration, memory and charge
 until worker exit. An unsuccessful unmap also retains its charge.
 Either failure blocks further admission and buffer acquisition until
 worker restart. Each buffer uses a power-of-two class from 1 MiB to
-1 GiB. Larger requests can evict idle smaller registrations.
+1 GiB. A larger request can evict smaller idle registrations if the
+released pages would leave enough room for the new mapping.
+
+## S3 transfer protocol
+
+The internal driver uses a preconnected S3 client for a whole-object
+GET or PUT. It signs the remote memory token with the request and sends
+no HTTP payload. The caller keeps ownership of the connection and must
+select a trusted storage service. Never log a token. It grants access
+to registered memory.
+
+An accepted reply must have an empty HTTP body. A GET also needs an
+exact byte count unless the caller explicitly enables legacy assumed
+counts. A declined PUT fails. With fallback enabled, a declined GET
+counts the HTTP body separately. No request is replayed. A cancelled
+or failed exchange retires its registration. A successful exchange
+returns a consumed proposal. Reuse requires the caller to establish
+that all remote access has ended.
 
 ## Checks
 
 Run from the Rust workspace on Linux glibc.
 
 ```sh
-cargo test --locked -p spt-driver-rdma
+cargo test --locked -p spt-driver-rdma -p spt-driver-s3 --features spt-driver-s3/rdma
 ```
 
 To compare the FFI field offsets and constants with installed Linux

@@ -1,7 +1,7 @@
 //! Linux glibc rdma-core ABI. Use the exported compatibility functions,
 //! never a provider's private dispatch table or a header-only wrapper.
 mod dc;
-pub use dc::{Target, Transfer};
+pub use dc::{Completed, Target, Transfer};
 use std::rc::Rc;
 use std::{
     ffi::{CStr, c_char, c_int, c_void},

@@ -314,9 +314,17 @@ fn larger_size_class_can_replace_an_idle_registration() {
     let pool = &mut step.drivers[0][0];
     let small = pool.take(1).unwrap();
     assert_eq!(small.capacity(), MIB as usize);
+    let active = pool.take(1).unwrap();
     pool.recycle(small).unwrap();
+    assert!(pool.take(MIB + 1).is_err());
+    assert!(pool.take(4 * MIB).is_err());
+    assert_eq!(fixture.released.get(), 0);
+    let reused = pool.take(1).unwrap();
+    assert_eq!(fixture.registered.get(), 2);
+    pool.recycle(reused).unwrap();
+    drop(active);
     let large = pool.take(MIB + 1).unwrap();
-    assert_eq!(fixture.released.get(), 1);
+    assert_eq!(fixture.released.get(), 2);
     assert_eq!(large.capacity(), 2 * MIB as usize);
     assert_eq!(account.mapped(), 2 * MIB);
 }

@@ -7,7 +7,7 @@
 mod abi;
 mod memory;
 
-pub use abi::{Domain, Runtime, Target, Transfer};
+pub use abi::{Completed, Domain, Runtime, Target, Transfer};
 pub use memory::{Engine, Pages};
 use memory::{Mapping, Pool};
 use spt_nic::pool::{Request, State, StepDemand, registration_size};
@@ -111,9 +111,21 @@ impl NicPool {
         if let Some(i) = self.idle.iter().position(|r| r.capacity() as u64 >= bytes) {
             return Ok(self.idle.swap_remove(i));
         }
-        // A smaller idle class must not strand the bytes for a larger one.
-        while !self.idle.is_empty() && !self.pool.fits(bytes)? {
-            self.idle.pop().unwrap().close()?;
+        // Plan eviction using actual page charges. If even all idle regions
+        // cannot cover the deficit, keep them registered for smaller calls.
+        if !self.idle.is_empty() {
+            let mut deficit = self.pool.deficit(bytes)?;
+            let mut keep = self.idle.len();
+            while deficit > 0 {
+                keep = keep
+                    .checked_sub(1)
+                    .ok_or("RDMA mapped-byte ceiling exceeded")?;
+                let region = self.idle[keep].0.as_ref().unwrap();
+                deficit = deficit.saturating_sub(region.mapping.charged());
+            }
+            while self.idle.len() > keep {
+                self.idle.pop().unwrap().close()?;
+            }
         }
         RdmaLease::register(&self.pool, self.owner.clone(), bytes)
     }

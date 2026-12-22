@@ -3,6 +3,8 @@
 //! session state. Each client owns a single sequential HTTP connection.
 
 mod config;
+#[cfg(feature = "rdma")]
+pub mod rdma;
 mod signing;
 
 use serde_json::Value;
@@ -144,6 +146,32 @@ impl Client {
         path: &str,
         body: &[u8],
     ) -> Result<spt_http::Response, String> {
+        let bucket = self.prepare_path(method, path, body)?;
+        let payload = if bucket && method == "PUT" {
+            &self.config.location
+        } else {
+            body
+        };
+        self.signer.headers(
+            &self.config.credentials,
+            method,
+            &self.path,
+            payload.len(),
+            SystemTime::now(),
+            &mut self.head,
+        );
+        let response = self
+            .connection
+            .request(self.head.as_bytes(), payload)
+            .await?;
+        self.latency_us = response.latency_us;
+        self.ttfb_us = response.ttfb_us;
+        Ok(response)
+    }
+
+    /// Validate and encode once, returning whether this names the bucket itself.
+    #[inline]
+    fn prepare_path(&mut self, method: &str, path: &str, body: &[u8]) -> Result<bool, String> {
         self.latency_us = 0;
         self.ttfb_us = 0;
         let target = path.strip_prefix('/').ok_or("expected /bucket/key")?;
@@ -169,26 +197,7 @@ impl Client {
             return Err("expected an S3 object PUT, GET, DELETE or bucket HEAD/PUT".into());
         }
         encode(path, &mut self.path);
-        let payload = if key.is_none() && method == "PUT" {
-            &self.config.location
-        } else {
-            body
-        };
-        self.signer.headers(
-            &self.config.credentials,
-            method,
-            &self.path,
-            payload.len(),
-            SystemTime::now(),
-            &mut self.head,
-        );
-        let response = self
-            .connection
-            .request(self.head.as_bytes(), payload)
-            .await?;
-        self.latency_us = response.latency_us;
-        self.ttfb_us = response.ttfb_us;
-        Ok(response)
+        Ok(key.is_none())
     }
 }
 

@@ -265,13 +265,11 @@ fn offer_owns_registration_and_target_until_completion_or_abandonment() {
     for confirm in [false, true] {
         let target = Rc::new(Target::create(domain(), &plan(), 42).unwrap());
         assert_eq!(target.active_mtu(), 4096);
-        let mut lease =
-            RdmaLease::register(&engine.pool(1 << 20), target.domain(), 1 << 20).unwrap();
-        lease.fill(&[42; 64]).unwrap();
+        let lease = RdmaLease::register(&engine.pool(1 << 20), target.domain(), 1 << 20).unwrap();
         let address = lease.0.as_ref().unwrap().mapping.address.as_ptr() as usize;
-        let transfer = target.offer(lease, 64).unwrap();
+        let transfer = target.put(lease, &[42; 64]).unwrap();
         assert_eq!(
-            transfer.token(),
+            transfer.token.as_str(),
             format!(
                 "{address:016x}:00000040:12345678:0007:001234:1:00000000000000000000ffffc0000207"
             )
@@ -280,7 +278,7 @@ fn offer_owns_registration_and_target_until_completion_or_abandonment() {
         assert_eq!(EVENTS.take(), "PGCSQIRM");
         if confirm {
             // SAFETY: this provider does not perform a DMA operation.
-            let lease = unsafe { transfer.confirmed() };
+            let lease = unsafe { Completed(transfer).confirmed() };
             assert_eq!(EVENTS.take(), "qsc");
             assert_eq!(engine.mapped(), 1 << 20);
             lease.close().unwrap();
@@ -290,5 +288,66 @@ fn offer_owns_registration_and_target_until_completion_or_abandonment() {
             assert_eq!(EVENTS.take(), "mqscpd");
         }
         assert_eq!(engine.mapped(), 0);
+    }
+}
+
+#[tokio::test]
+async fn registration_survives_until_final_http_receipt_or_cancellation() {
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+    use tokio::net::TcpListener;
+    use tokio::time::{Duration, timeout};
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut client = Client::from_config(&serde_json::json!({"storage":{
+        "net":{"node":{"addrs":["127.0.0.1"],"port":listener.local_addr().unwrap().port()}},
+        "auth":{"version":4,"uid":"example","secret":"sample"}
+    }}))
+    .unwrap();
+    let budget = Capacity {
+        mem_total_bytes: 8 << 20,
+        cgroup_limit_bytes: None,
+    }
+    .budget(None)
+    .unwrap();
+    let engine = Engine::new(budget, u64::MAX, Pages::Transparent);
+    for cancel in [false, true] {
+        client.connect().await.unwrap();
+        let mut peer = BufReader::new(listener.accept().await.unwrap().0);
+        let target = Rc::new(Target::create(domain(), &plan(), 42).unwrap());
+        let lease = RdmaLease::register(&engine.pool(1 << 20), target.domain(), 1 << 20).unwrap();
+        let transfer = target.get(lease, 64).unwrap();
+        drop(target);
+        assert_eq!(EVENTS.take(), "PGCSQIRM");
+        let mut request = Box::pin(transfer.send(&mut client, "/bucket/key", Policy::default()));
+        timeout(Duration::from_secs(3), async {
+            tokio::select! {
+                _ = &mut request => panic!("request ended without a reply"),
+                _ = async {
+                    let mut head = String::new();
+                    while !head.ends_with("\r\n\r\n") {
+                        assert_ne!(peer.read_line(&mut head).await.unwrap(), 0);
+                    }
+                    assert!(head.contains(":00000040:12345678:0007:001234:"));
+                } => {}
+            }
+            assert!(EVENTS.take().is_empty());
+            assert_eq!(engine.mapped(), 1 << 20);
+            if cancel {
+                drop(request);
+            } else {
+                peer.write_all(b"HTTP/1.1 200 OK\r\nConnection: close\r\nx-amz-rdma-reply: 200\r\nx-amz-rdma-bytes-transferred: 64\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n").await.unwrap();
+                let (receipt, transfer) = request.await.unwrap();
+                assert_eq!(receipt, Receipt::Transferred {bytes:64, assumed:false});
+                assert!(EVENTS.take().is_empty());
+                drop(transfer);
+            }
+            // The S3 socket may use zero linger.
+            match peer.read(&mut [0]).await {
+                Ok(0) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::ConnectionReset => {}
+                _ => panic!("socket remained open or sent unexpected data"),
+            }
+        }).await.unwrap();
+        assert_eq!(engine.mapped(), 0);
+        assert_eq!(EVENTS.take(), "mqscpd");
     }
 }

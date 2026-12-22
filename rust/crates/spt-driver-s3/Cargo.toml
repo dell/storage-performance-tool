@@ -5,6 +5,9 @@ edition.workspace = true
 license.workspace = true
 publish = false
 
+[features]
+rdma = []
+
 [dependencies]
 aws-lc-rs.workspace = true
 base64 = "0.22"
