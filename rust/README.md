@@ -416,6 +416,17 @@ python3 rust/tests/differential/cancel.py rust/target/debug/spt
 python3 rust/tests/node.py rust/target/debug/spt --seconds 300
 ```
 
+For a three-worker recovery check, use Linux with pidfds, Python 3.10
+or newer, and the OpenSSH client and server installed. The test starts
+a private loopback listener with disposable keys. It interrupts an
+upload, cancels work, disconnects a forwarding process, stops the
+local worker and kills its own controller. It checks surviving receipts,
+process exit, cleanup and the next run after each fault.
+
+```sh
+python3 rust/tests/cluster_recovery.py rust/target/release/spt
+```
+
 See [native dependencies](../docs/spec/NATIVE_DEPS.md) and the
 [Java reference cases](tests/differential/README.md) for prerequisites.
 
