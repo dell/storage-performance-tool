@@ -29,6 +29,7 @@ pub struct Limits {
     pub count: Option<u64>,
     pub duration: Option<Duration>,
     pub rate: f64,
+    /// Number of failures permitted before the next failure requests a stop.
     pub fail_limit: Option<u64>,
     pub drain: Duration,
 }
@@ -129,7 +130,7 @@ impl<W> State<W> {
     fn limit_reached(&self) -> bool {
         self.limits
             .fail_limit
-            .is_some_and(|limit| self.failures.load(Relaxed) >= limit)
+            .is_some_and(|limit| self.failures.load(Relaxed) > limit)
     }
 }
 

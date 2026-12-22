@@ -34,7 +34,10 @@ unresolved operations. A drain timeout leaves unresolved operations visible
 and fails the run. Ctrl-C and SIGTERM request a stop. Argument errors exit 2
 and execution failures exit 1. As in v5, a step that succeeds on some requests
 and fails on others can exit 0. Inspect the failure counts before using results.
-The next step receives only successful items. A step with no successes fails.
+A positive `--load-op-limit-fail-count=N` allows N failures and requests a
+stop on the next failure. Already running requests may still finish. Zero
+disables the limit. The next step receives only successful items. A step
+with no successes fails.
 Explicit naming seeds stay fixed across steps. Default seeds refresh per step.
 Measured timings below one microsecond use the one-microsecond bucket.
 After at least one millisecond idle the client checks for a closed connection

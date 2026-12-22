@@ -180,7 +180,41 @@ fn rejects_startup_errors_and_stops_on_failure_limit() {
     .unwrap();
     assert_eq!(report.stop, Stop::FailureLimit);
     assert!(report.totals.is_terminally_reconciled());
-    assert!((4..=10).contains(&report.totals.failed));
+    assert!((5..=11).contains(&report.totals.failed));
+}
+
+#[test]
+fn failure_budget_allows_the_last_failure_and_stops_on_the_next() {
+    // A single lane removes in-flight overshoot from the threshold check.
+    for (count, limit, failed, stop) in [
+        (4, Some(4), 4, Stop::Exhausted),
+        (5, Some(4), 5, Stop::FailureLimit),
+        (9, Some(4), 5, Stop::FailureLimit),
+        (9, Some(u64::MAX), 9, Stop::Exhausted),
+        (9, None, 9, Stop::Exhausted),
+    ] {
+        let probe = Arc::new(Probe {
+            fail: true,
+            ..Probe::default()
+        });
+        let report = run(
+            probe,
+            Limits {
+                concurrency: 1,
+                shards: 1,
+                count: Some(count),
+                fail_limit: limit,
+                ..limits()
+            },
+            &AtomicBool::new(false),
+        )
+        .unwrap();
+        assert_eq!(report.stop, stop, "limit {limit:?}, count {count}");
+        assert_eq!(report.totals.selected, failed);
+        assert_eq!(report.totals.accepted, 0);
+        assert_eq!(report.totals.failed, failed);
+        assert!(report.totals.is_terminally_reconciled());
+    }
 }
 
 #[test]
