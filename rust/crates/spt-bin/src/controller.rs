@@ -70,6 +70,8 @@ pub(super) fn probe(options: &Verify) -> std::result::Result<Vec<Result<Probe>>,
     );
     let threads = preview.threads;
     let pools = Arc::new(super::verify::pools::Preview::new(&preview.pools, threads));
+    let inventory = Arc::new(super::verify::pools::Preview::default());
+    let has_policy = preview.has_interface_policy;
     let runtime = crate::control()?;
     let results = runtime.block_on(async {
         let mut tasks = JoinSet::new();
@@ -78,7 +80,11 @@ pub(super) fn probe(options: &Verify) -> std::result::Result<Vec<Result<Probe>>,
             _ = crate::signal() => Err("verification interrupted"),
             outcome = admit(options, hosts, &mut tasks, move |index,mut worker, source| {
                 let request=requests[index].clone();
-                let pools=pools.clone();
+                let pools = if has_policy && request.interfaces.is_empty() {
+                    inventory.clone()
+                } else {
+                    pools.clone()
+                };
                 async move {
                     let build=worker.build().clone();
                     let reply=worker.controller().inspect_nics(request.clone()).await;

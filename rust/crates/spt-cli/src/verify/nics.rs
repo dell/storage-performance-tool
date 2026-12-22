@@ -23,6 +23,8 @@ pub(super) struct Options {
 #[derive(Default)]
 pub struct Preview {
     pub interfaces: Vec<Vec<String>>,
+    /// Even a policy that opts out every host differs from a plain budget probe.
+    pub has_interface_policy: bool,
     pub endpoints: Vec<String>,
     pub slice: bool,
     pub threads: u32,
@@ -94,6 +96,7 @@ impl Options {
                 return Err("duplicate interface override host".into());
             }
         }
+        let has_interface_policy = !common.is_empty() || !overrides.is_empty();
         let interfaces: Vec<_> = hosts
             .iter()
             .map(|h| {
@@ -125,6 +128,7 @@ impl Options {
         }
         Ok(Preview {
             pools: Default::default(),
+            has_interface_policy,
             interfaces,
             endpoints,
             slice: self.slice_endpoints,

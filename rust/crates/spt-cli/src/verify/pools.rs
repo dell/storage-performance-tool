@@ -44,16 +44,23 @@ pub struct Pools {
     /// Read-side item sizes for a mixed workload. Read only on the controller.
     #[arg(long)]
     pub read_items_file: Option<PathBuf>,
-    /// Minimum transfer size for RDMA (default 1 MiB).
-    #[arg(long,value_parser=pool_budget)]
+    /// Minimum transfer size for RDMA (default 1 MiB, 0 includes every size).
+    #[arg(long, value_parser = threshold)]
     pub rdma_threshold: Option<u64>,
     #[arg(long,action=clap::ArgAction::Set,num_args=0..=1,require_equals=true,default_missing_value="true")]
     pub rdma_buffer_pool: Option<bool>,
 }
 
+fn threshold(value: &str) -> Result<u64, &'static str> {
+    spt_core::size::parse_cli(value).ok_or("invalid RDMA threshold")
+}
+
 fn size_range(value: &str) -> Result<[u64; 2], &'static str> {
-    let (lo, hi) = value.split_once('-').unwrap_or((value, value));
-    let range = [pool_budget(lo)?, pool_budget(hi)?];
+    // Distribution bias changes the frequency of each size, not the bounds.
+    let bounds = value.split_once(',').map_or(value, |(bounds, _)| bounds);
+    let (lo, hi) = bounds.split_once('-').unwrap_or((bounds, bounds));
+    let size = |s| spt_core::size::parse_cli(s).ok_or("invalid object size");
+    let range = [size(lo)?, size(hi)?];
     if range[0] > range[1] || range[1] > i64::MAX as u64 {
         return Err("invalid size range");
     }

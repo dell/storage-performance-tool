@@ -584,6 +584,31 @@ async fn capacity_checks_the_worker_and_sizes_inputs_only_on_the_controller() {
         cmd.args(args);
         cmd
     };
+    let output = run(
+        verify(dir).args([
+            "--test-hosts=localhost",
+            "--host-interfaces=localhost=none",
+            "--capacity",
+            "--rdma-pool-budget=1EiB",
+        ]),
+        0,
+    )
+    .await;
+    assert!(output.contains("Memory (bytes)") && !output.contains("Pool demand"));
+    let output = run(verify(dir).arg("--rdma-pool-budget=1EiB"), 1).await;
+    assert!(output.contains("non-pool reserve"));
+    for range in ["0-4MiB", "1MiB-4MiB,2"] {
+        let output = run(sizing().args(["--object-size", range]), 1).await;
+        assert!(output.contains("required budget 16777216"), "{output}");
+    }
+    let output = run(sizing().arg("--object-size=512KiB"), 0).await;
+    assert!(output.contains("Step create  planned 0"));
+    let output = run(
+        sizing().args(["--object-size=512KiB", "--rdma-threshold=0"]),
+        1,
+    )
+    .await;
+    assert!(output.contains("required budget 4194304"), "{output}");
     let output = run(sizing().arg("--object-size=4MiB"), 1).await;
     assert!(output.contains("required budget 16777216"), "{output}");
     assert!(output.contains("FAIL pool shortfall for create on lo"));
