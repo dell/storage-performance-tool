@@ -18,6 +18,8 @@ pub(crate) struct Paths {
     nics: Vec<Nic>,
     routes: Vec<Route>,
     next_nic: AtomicUsize,
+    failing: AtomicUsize,
+    throttled: bool,
     warnings: Vec<&'static str>,
 }
 
@@ -181,6 +183,8 @@ impl Selection {
                 nics,
                 routes,
                 next_nic: AtomicUsize::new(0),
+                failing: AtomicUsize::new(0),
+                throttled: limits.rate > 0.0,
                 warnings: plan.warnings.iter().map(|f| f.code).collect(),
             }),
         ))

@@ -290,8 +290,11 @@ The concurrency limit is split in selection order. When fewer permits
 than interfaces are available, permits rotate among interfaces. Explicit
 driver threads apply per NIC up to the available lanes, with a process
 limit of 256 I/O threads. Connection failures start a per-path back-off
-of 100 ms that doubles up to five seconds. Refused attempts count as
-failures. Requests are never retried.
+of 100 ms that doubles up to five seconds. Lanes can use another eligible
+path within their permit share. Waiting for a path reserves no item and
+adds no time to operation duration. When every path is failing, lanes
+continue making connections so the failure limit still works. Each
+refused attempt counts once. Requests are never retried.
 
 Inspect `nic.paths.csv` in the step directory for schema 2 path and NIC
 rows, followed by a `none` row and an `end` record. The four outcomes

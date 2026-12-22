@@ -87,6 +87,12 @@ pub trait Connection {
     /// hooks are compiled out of the ordinary driver loop.
     const DEFER_CLAIM: bool = false;
 
+    /// Check route availability before reserving an item or starting its
+    /// duration clock. A reservation can be dropped without an attempt.
+    fn try_acquire(&mut self) -> bool {
+        true
+    }
+
     /// May wait for preparation and a connection. Must not send the request.
     fn prepare(&mut self, _index: u64) -> impl Future<Output = Result<(), Failure>> {
         std::future::ready(Ok(()))
@@ -170,6 +176,19 @@ async fn lane<W: Workload>(
             .await;
     });
     while !state.stopping.load(Relaxed) && !state.fatal.load(Relaxed) && !state.limit_reached() {
+        if W::Client::DEFER_CLAIM && !client.try_acquire() {
+            // Other lanes can still consume the remaining count. Recheck
+            // the entire share and stop conditions at the manager cadence.
+            if state
+                .limits
+                .count
+                .is_some_and(|n| state.next.load(Relaxed) >= n)
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            continue;
+        }
         let index = state.next.fetch_add(1, Relaxed);
         if state.limits.count.is_some_and(|n| index >= n) {
             break;

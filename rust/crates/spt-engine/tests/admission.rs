@@ -10,6 +10,8 @@ use std::{
 #[derive(Default)]
 struct Calls {
     closed: AtomicBool,
+    polls: AtomicUsize,
+    duration_us: AtomicUsize,
     queued: AtomicUsize,
     claimed: AtomicUsize,
     issued: AtomicUsize,
@@ -17,6 +19,7 @@ struct Calls {
 }
 #[derive(Clone, Copy)]
 enum Mode {
+    Waiting,
     Connecting,
     Writing,
     Refused,
@@ -30,6 +33,9 @@ struct Client(Mode, Arc<Calls>);
 
 impl Connection for Client {
     const DEFER_CLAIM: bool = true;
+    fn try_acquire(&mut self) -> bool {
+        !matches!(self.0, Mode::Waiting) || self.1.polls.fetch_add(1, SeqCst) >= 5
+    }
     async fn prepare(&mut self, _: u64) -> Result<(), Failure> {
         self.1.queued.fetch_add(1, SeqCst);
         match self.0 {
@@ -81,7 +87,9 @@ impl Workload for Work {
     fn connect(&self, _: usize, _: usize) -> Result<Client, String> {
         Ok(Client(self.0, self.1.clone()))
     }
-    fn record(&self, _: usize, _: u64, _: Option<&Sample>) {}
+    fn record(&self, _: usize, us: u64, _: Option<&Sample>) {
+        self.1.duration_us.fetch_add(us as usize, SeqCst);
+    }
     fn close_window(&self, _: Stop, active: u64) {
         self.1.closed.store(true, SeqCst);
         if matches!(self.0, Mode::Cut) {
@@ -177,4 +185,28 @@ fn finishing_during_the_end_cut_does_not_generate_phantom_work() {
     assert_eq!(r.totals.selected, c.queued.load(SeqCst) as u64);
     assert_eq!(r.totals.accepted, c.issued.load(SeqCst) as u64);
     assert!(r.totals.accepted > 0);
+}
+
+#[test]
+fn wait_for_a_route_precedes_item_selection_and_the_duration_clock() {
+    let calls = Arc::new(Calls::default());
+    let start = std::time::Instant::now();
+    let report = run(
+        Arc::new(Work(Mode::Waiting, calls.clone())),
+        Limits {
+            concurrency: 1,
+            shards: 1,
+            count: Some(1),
+            duration: Some(Duration::from_secs(3)),
+            rate: 0.,
+            fail_limit: None,
+            drain: Duration::from_secs(1),
+        },
+        &AtomicBool::new(false),
+    )
+    .unwrap();
+    assert_eq!(report.totals.selected, 1);
+    assert_eq!(calls.queued.load(SeqCst), 1);
+    assert_eq!(calls.issued.load(SeqCst), 1);
+    assert!(start.elapsed().as_micros() >= calls.duration_us.load(SeqCst) as u128 + 40_000);
 }

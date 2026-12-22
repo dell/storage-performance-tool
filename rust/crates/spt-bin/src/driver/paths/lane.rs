@@ -14,6 +14,7 @@ pub(crate) struct Lane {
     turn: usize,
     slots: Vec<Slot>,
     active: usize,
+    epoch: Option<u64>,
     pending: Option<Attempt>,
     index: u64,
     size: usize,
@@ -67,6 +68,7 @@ impl Lane {
             turn: 0,
             slots: Vec::new(),
             active: 0,
+            epoch: None,
             pending: None,
             index: 0,
             size: 0,
@@ -76,40 +78,23 @@ impl Lane {
         }
     }
 
-    // A closed gate is not an attempt. Look for another eligible path
-    // within this share before waiting. Never move a selected attempt.
-    async fn select(&mut self) -> Option<u64> {
-        let mut skipped = 0;
-        loop {
-            let route = self.paths.choose(self.ordinal, &mut self.turn);
-            let cached = self.slots.iter().position(|s| s.route == route);
-            let epoch = if cached.is_some_and(|i| self.slots[i].client.try_reuse()) {
-                None
-            } else {
-                let reservation = self.paths.routes[route].gate.lock().unwrap().reserve();
-                match reservation {
-                    Ok(epoch) => Some(epoch),
-                    Err(wait) => {
-                        let n = self.paths.nics.len();
-                        let nic = &self.paths.nics[self.ordinal % n];
-                        let candidates = match nic.share {
-                            Some(share) => {
-                                (nic.count - (self.ordinal / n) % nic.count).div_ceil(share)
-                            }
-                            None => self.paths.routes.len(),
-                        };
-                        skipped += 1;
-                        if skipped >= candidates {
-                            wait.ready().await;
-                            skipped = 0;
-                        }
-                        continue;
-                    }
-                }
+    fn reserve(&mut self, route: usize) -> bool {
+        let cached = self.slots.iter().position(|slot| slot.route == route);
+        self.epoch = if cached.is_some_and(|i| self.slots[i].client.try_reuse()) {
+            None
+        } else {
+            let Some(epoch) = self.paths.routes[route]
+                .gate
+                .lock()
+                .unwrap()
+                .reserve(&self.paths.failing, self.paths.routes.len())
+            else {
+                return false;
             };
-            self.activate(route, cached);
-            return epoch;
-        }
+            Some(epoch)
+        };
+        self.activate(route, cached);
+        true
     }
 
     fn activate(&mut self, route: usize, cached: Option<usize>) {
@@ -127,15 +112,32 @@ impl Lane {
             });
             self.slots.len() - 1
         });
-        self.pending = Some(Attempt::Queued);
     }
 }
 
 impl Connection for Lane {
     const DEFER_CLAIM: bool = true;
 
+    fn try_acquire(&mut self) -> bool {
+        let preferred = self.paths.choose(self.ordinal, &mut self.turn);
+        if self.reserve(preferred) {
+            return true;
+        }
+        // An unavailable preference must not pin an item to a closed
+        // gate. Exhaust this NIC's paths (all paths in shared mode)
+        // exactly once. No attempt has been selected yet.
+        let nic = &self.paths.nics[self.ordinal % self.paths.nics.len()];
+        let (first, count) = if nic.share.is_some() {
+            (nic.first, nic.count)
+        } else {
+            (0, self.paths.routes.len())
+        };
+        (1..count).any(|offset| self.reserve(first + (preferred - first + offset) % count))
+    }
+
     async fn prepare(&mut self, index: u64) -> Result<(), Failure> {
-        let epoch = self.select().await;
+        self.pending = Some(Attempt::Queued);
+        let mut epoch = self.epoch.take();
         let plan = &self.plan;
         let index = plan.items.len().map_or(index, |n| index % n);
         self.index = plan
@@ -154,8 +156,14 @@ impl Connection for Lane {
             );
         }
         let slot = &mut self.slots[self.active];
+        let gate = &self.paths.routes[slot.route].gate;
+        // A reserved keep-alive socket can retire during a rate wait.
+        // Reconnect on this same path before making the dispatch claim.
+        if self.paths.throttled && epoch.is_none() && !slot.client.try_reuse() {
+            epoch = Some(gate.lock().unwrap().epoch());
+        }
         if let Some(epoch) = epoch
-            && !backoff::connect(&mut slot.client, &self.paths.routes[slot.route].gate, epoch).await
+            && !backoff::connect(&mut slot.client, gate, &self.paths.failing, epoch).await
         {
             plan.storage_error.get_or_init(|| RequestError::Transport);
             return Err(Failure::Storage);
@@ -259,6 +267,8 @@ mod tests {
             nics,
             routes: Vec::new(),
             next_nic: AtomicUsize::new(0),
+            failing: AtomicUsize::new(0),
+            throttled: false,
             warnings: Vec::new(),
         }
     }

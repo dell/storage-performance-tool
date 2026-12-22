@@ -29,7 +29,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 
 - **Native item lists** — On Unix, a named pipe supplied as an item file now fails the regular-file check immediately, even when no writer has opened it.
 
-- **Native bound S3 requests** — Clearing the interface list restores the kernel route. A connection in back-off no longer consumes the failure budget while waiting. Another eligible path within the same permit share can accept new work. The driver counts a failed connection attempt once and never retries an object request.
+- **Native bound S3 requests** — Clearing the interface list restores the kernel route. Lanes check every eligible path within their permit share before waiting. A wait reserves no item and adds nothing to measured operation duration. When all paths fail, real connection attempts continue to count toward the failure limit. The driver never retries an object request.
 
 - **Native fleet listeners** — The entry metrics endpoint now returns an idle sample when only peers have measurements. A later script error preserves the last completed step’s state. Invalid direct step options fail before the metrics listener binds, and fleet nodes check inline script syntax before contacting workers.
 
