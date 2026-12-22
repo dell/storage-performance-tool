@@ -60,7 +60,7 @@ fn timing_cells(
 }
 
 impl StepMetrics {
-    fn csv_row(
+    pub(super) fn csv_row(
         &self,
         stats: Option<&Snapshot>,
         steady: Option<&Steady>,

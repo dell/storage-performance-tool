@@ -163,8 +163,21 @@ impl<S: Session> Fleet<S> {
         impl Future<Output = Result<Execution>> + '_,
         Vec<watch::Receiver<Sample>>,
     ) {
+        self.observed_at(inputs, cancel, None)
+    }
+
+    /// Expose the same post-preparation clock as Execution to a live observer.
+    pub fn observed_at<'a>(
+        &'a mut self,
+        inputs: Vec<StepInput>,
+        cancel: Arc<AtomicBool>,
+        start: Option<&'a std::sync::OnceLock<std::time::SystemTime>>,
+    ) -> (
+        impl Future<Output = Result<Execution>> + 'a,
+        Vec<watch::Receiver<Sample>>,
+    ) {
         let (senders, receivers) = (0..inputs.len()).map(|_| watch::channel(None)).unzip();
-        (self.dispatch(inputs, cancel, senders), receivers)
+        (self.dispatch(inputs, cancel, senders, start), receivers)
     }
 
     async fn dispatch(
@@ -172,6 +185,7 @@ impl<S: Session> Fleet<S> {
         inputs: Vec<StepInput>,
         cancel: Arc<AtomicBool>,
         progress: Vec<watch::Sender<Sample>>,
+        start: Option<&std::sync::OnceLock<std::time::SystemTime>>,
     ) -> Result<Execution> {
         if self.closed || inputs.is_empty() || inputs.len() > self.members.len() {
             return Err("invalid or closed worker fleet");
@@ -193,6 +207,9 @@ impl<S: Session> Fleet<S> {
         }
 
         let started = std::time::SystemTime::now();
+        if let Some(clock) = start {
+            let _ = clock.set(started);
+        }
         let lost = Arc::new(AtomicBool::new(false));
         let mut tasks = JoinSet::new();
         for (index, (member, tx)) in members[..n].iter().zip(progress).enumerate() {

@@ -115,6 +115,12 @@ Live progress combines the latest samples from responding workers.
 Totals can change as workers join the sample or drop out. Only the
 verified step results establish final counts.
 
+With periodic output enabled, a distributed step publishes `metrics.csv`
+after the controller checks all receipts. Each row combines the latest
+samples from all participants at the configured interval. Partial
+observations leave gaps. A step with no complete observation gets one
+verified final row. Preconditioning steps omit this file.
+
 ## Monitor and control
 
 `spt node` listens on loopback port 9999. It accepts inline mock workloads and
