@@ -373,11 +373,25 @@ async fn logs_are_registered_bounded_and_confined() {
         "engine.build.json",
         "custody.json",
         "operation.lifecycle.node-000.csv",
+        "operation.lifecycle.node-001.csv",
+        "custody.node-002.json",
+        "metrics.steady.total.node-017.csv",
+        "errors.node-1024.log",
     ];
     for name in evidence {
         fs::write(step.join(name), "evidence").unwrap();
     }
-    fs::write(step.join("private.txt"), "hidden").unwrap();
+    for name in [
+        "private.txt",
+        "custody.node-002.csv",
+        "private.node-001.json",
+        "custody.node-02.json",
+        "custody.node-0002.json",
+        "custody.node-+02.json",
+    ] {
+        fs::write(step.join(name), "hidden").unwrap();
+    }
+    fs::hard_link(step.join("private.txt"), step.join("custody.node-003.json")).unwrap();
     fs::write(root.path().join("config.yaml"), "hidden").unwrap();
     let outside = tempfile::tempdir().unwrap();
     fs::write(outside.path().join("config.yaml"), "hidden").unwrap();
@@ -390,6 +404,11 @@ async fn logs_are_registered_bounded_and_confined() {
     {
         use std::os::unix::fs::symlink;
         symlink(outside.path(), root.path().join("elsewhere")).unwrap();
+        symlink(
+            outside.path().join("config.yaml"),
+            step.join("custody.node-004.json"),
+        )
+        .unwrap();
         symlink(outside.path().join("config.yaml"), step.join("config.yaml")).unwrap();
     }
     #[cfg(target_os = "linux")]
@@ -451,6 +470,13 @@ async fn logs_are_registered_bounded_and_confined() {
     assert_eq!(page.1["content-range"], "bytes 0-1048575/1048579");
     for path in [
         "/logs/step-1/private.txt",
+        "/logs/step-1/private.node-001.json",
+        "/logs/step-1/custody.node-003.json",
+        "/logs/step-1/custody.node-004.json",
+        "/logs/step-1/custody.node-002.csv",
+        "/logs/step-1/custody.node-0002.json",
+        "/logs/step-1/custody.node-02.json",
+        "/logs/step-1/custody.node-+02.json",
         "/logs/../Config",
         "/logs/./Config",
         "/logs/%2e%2e/Config",
@@ -584,4 +610,53 @@ async fn native_samples_keep_counts_and_terminal_state() {
     assert_eq!(c.get("/status").await.json()["state"], "COMPLETED");
     send.send(()).unwrap();
     timeout(WAIT, task).await.unwrap().unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn fleet_aliases_keep_coverage_separate_from_the_entry_and_reset_between_runs() {
+    let root = tempfile::tempdir().unwrap();
+    let runs = AtomicUsize::new(0);
+    let (c, server) = start(config(&root), move |_, _, publish| {
+        let n = runs.fetch_add(1, Ordering::Relaxed);
+        let mut entry = json!({"step_id":"read","count_succ":3});
+        if n == 0 {
+            entry["terminal"] = json!(true);
+        }
+        if n == 2 {
+            publish(entry);
+        } else {
+            publish(
+                json!([entry, {"step_id":"read","scope":"fleet","count_succ":8,
+                "role":"entry","partial":n==1,"terminal":true,"test_state":2}]),
+            );
+        }
+        if n == 1 { Err("lost".into()) } else { Ok(()) }
+    })
+    .await;
+    for (i, state) in ["COMPLETED", "FAILED", "COMPLETED"].into_iter().enumerate() {
+        let accepted = c.call("POST", "/run", &[], "").await;
+        assert_eq!(accepted.0, 202);
+        c.state(state).await;
+        let node = c.get("/metrics/json").await.json();
+        assert_eq!(node.as_array().unwrap().len(), 1);
+        assert_eq!(node[0]["operations"]["success_count"], 3);
+        assert_eq!(node[0].get("terminal").is_some(), i != 1);
+        for path in ["/metrics/fleet/json", "/metrics/cluster/json"] {
+            let reply = c.get(path).await;
+            if i == 2 {
+                assert_eq!(reply.0, 404);
+                continue;
+            }
+            assert_eq!(reply.0, 200);
+            let rows = reply.json();
+            assert_eq!(rows.as_array().unwrap().len(), 1);
+            assert_eq!(rows[0]["operations"]["success_count"], 8);
+            assert_eq!(rows[0]["role"], "aggregate");
+            assert_eq!(rows[0]["scope"], "fleet");
+            assert_eq!(rows[0]["run_id"], node[0]["run_id"]);
+            assert_eq!(rows[0]["partial"], i == 1);
+            assert_eq!(rows[0].get("terminal").is_some(), i == 0);
+        }
+    }
+    c.close(server).await;
 }

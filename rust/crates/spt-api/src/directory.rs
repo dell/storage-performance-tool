@@ -26,6 +26,16 @@ impl Directory {
         })
     }
 
+    pub fn visit(&self, mut visit: impl FnMut(&str)) -> io::Result<()> {
+        let dir = rustix::fs::Dir::read_from(&self._handle)?;
+        for entry in dir {
+            if let Ok(name) = entry?.file_name().to_str() {
+                visit(name);
+            }
+        }
+        Ok(())
+    }
+
     pub fn artifact(&self, name: &str) -> Option<File> {
         use rustix::fs::{Mode, OFlags, openat};
         use std::os::unix::fs::MetadataExt;
@@ -77,6 +87,15 @@ mod windows {
 
         pub fn step(&self, step: &str) -> io::Result<Self> {
             Self::root(&self.path.join(step))
+        }
+
+        pub fn visit(&self, mut visit: impl FnMut(&str)) -> io::Result<()> {
+            for entry in std::fs::read_dir(&self.path)? {
+                if let Some(name) = entry?.file_name().to_str() {
+                    visit(name);
+                }
+            }
+            Ok(())
         }
 
         pub fn artifact(&self, name: &str) -> Option<File> {

@@ -26,8 +26,8 @@ const HELP: &str = "Storage Performance Tool (native preview)
 Usage: spt <command> [options]
 
   run       Local or distributed write, read, mock or JavaScript scenario
-  engine    Run a standalone step with --key=value engine flags
-  node      Start a local REST worker
+  engine    Run a step with --key=value engine flags and optional workers
+  node      Start a REST listener with optional workers
   verify    Verify local or remote native worker sessions
   status    Show REST node readiness, run state and recent metrics
   version   Print build metadata (also -v or --version)";
@@ -81,7 +81,7 @@ fn command(args: &[String]) -> Outcome {
         "status" if help => println!("{}", spt_cli::status::help()),
         "status" => return status::run(args),
         "engine" | "node" if help && !rest.iter().any(|s| s == "--worker-session") => println!(
-            "Usage: spt {name} [--log-dir DIR] [--api-bind IP] [--api-port PORT] [--cgroup-slice NAME.slice] [--key=value ...]\nUse --run-scenario=FILE.js or --load-op-limit-count=N for standalone execution.\nNon-loopback listeners require SPT_API_TOKEN.\n--cgroup-slice requires Linux with unified cgroup v2 and permission to create a system scope."
+            "Usage: spt {name} [--log-dir DIR] [--api-bind IP] [--api-port PORT] [--test-hosts LIST] [--cgroup-slice NAME.slice] [--key=value ...]\nUse --run-scenario=FILE.js or --load-op-limit-count=N for standalone execution.\nWith explicit --test-hosts, use --ssh-config FILE, --worker-stage-dir DIR, --min-hosts N or --cgroup-slice NAME.slice for workers. Node submissions support inline mock scenarios only.\nNon-loopback listeners require SPT_API_TOKEN.\n--cgroup-slice requires Linux with unified cgroup v2 and permission to create a system scope."
         ),
         "engine" | "node" => return standalone(rest, name == "node"),
         _ => return Err(argument(HELP.into())),
@@ -223,6 +223,7 @@ fn remove_temporary_items(run: &spt_cli::Run) -> Outcome {
 
 struct Options {
     slice: Option<scope::Slice>,
+    fleet: Option<spt_cli::verify::Verify>,
     home: PathBuf,
     bind: IpAddr,
     port: Option<u16>,
@@ -236,6 +237,7 @@ fn options(args: &[String]) -> Result<Options, String> {
     let mut bind = Ipv4Addr::LOCALHOST.into();
     let mut port = None;
     let mut slice = None;
+    let mut workers = vec!["workers".to_owned()];
     let mut engine = vec![];
     let mut args = args.iter();
     while let Some(arg) = args.next() {
@@ -244,7 +246,14 @@ fn options(args: &[String]) -> Result<Options, String> {
             .map_or((arg.as_str(), None), |(name, v)| (name, Some(v)));
         if matches!(
             name,
-            "--log-dir" | "--api-bind" | "--api-port" | "--cgroup-slice"
+            "--log-dir"
+                | "--api-bind"
+                | "--api-port"
+                | "--cgroup-slice"
+                | "--test-hosts"
+                | "--ssh-config"
+                | "--min-hosts"
+                | "--worker-stage-dir"
         ) {
             let value = inline
                 .or_else(|| args.next().map(String::as_str))
@@ -255,7 +264,10 @@ fn options(args: &[String]) -> Result<Options, String> {
                     if slice.is_some() {
                         return Err("duplicate --cgroup-slice".into());
                     }
-                    slice = Some(scope::Slice::parse(value)?);
+                    slice = Some(value);
+                }
+                "--test-hosts" | "--ssh-config" | "--min-hosts" | "--worker-stage-dir" => {
+                    workers.push(format!("{name}={value}"));
                 }
                 "--log-dir" => home = PathBuf::from(value),
                 "--api-bind" => bind = value.parse().map_err(|_| "invalid --api-bind")?,
@@ -265,8 +277,17 @@ fn options(args: &[String]) -> Result<Options, String> {
             engine.push(arg.clone());
         }
     }
+    let fleet = if workers.len() > 1 {
+        if let Some(name) = slice.take() {
+            workers.push(format!("--cgroup-slice={name}"));
+        }
+        Some(spt_cli::verify::explicit(&workers)?)
+    } else {
+        None
+    };
     Ok(Options {
-        slice,
+        fleet,
+        slice: slice.map(scope::Slice::parse).transpose()?,
         home,
         bind,
         port,
@@ -341,6 +362,21 @@ fn standalone(args: &[String], node: bool) -> Outcome {
                     cancel,
                     publish,
                 };
+                if let Some(workers) = &opts.fleet {
+                    // Reject disallowed base settings before opening any worker channel.
+                    // The final overlay is checked again for every script step.
+                    scenario
+                        .check_submission(&scenario.base)
+                        .map_err(StepError::message)?;
+                    return distributed::dispatch(
+                        &tokio::runtime::Handle::current(),
+                        &scenario,
+                        None,
+                        workers,
+                        request.scenario.as_deref(),
+                    )
+                    .map_err(|(_, e)| e);
+                }
                 match request.scenario {
                     Some(source) => scenario.script(&source),
                     None => scenario.step("Load", &json!({})),
@@ -369,14 +405,22 @@ fn standalone(args: &[String], node: bool) -> Outcome {
         .as_str()
         .filter(|s| !s.is_empty());
     enum Source {
+        Fleet(spt_cli::verify::Verify, Option<String>),
         Script(String),
         Step(Box<spt_bin::PreparedStep>),
     }
-    let prepared = match path {
-        Some(path) => Source::Script(read_script(Path::new(path))?),
-        None => Source::Step(Box::new(
-            scenario.prepare("Load", &json!({})).map_err(step_error)?,
-        )),
+    let prepared = if let Some(workers) = opts.fleet {
+        Source::Fleet(
+            workers,
+            path.map(|path| read_script(Path::new(path))).transpose()?,
+        )
+    } else {
+        match path {
+            Some(path) => Source::Script(read_script(Path::new(path))?),
+            None => Source::Step(Box::new(
+                scenario.prepare("Load", &json!({})).map_err(step_error)?,
+            )),
+        }
     };
     let (tx, rx) = tokio::sync::oneshot::channel();
     let mut listener = None;
@@ -390,8 +434,13 @@ fn standalone(args: &[String], node: bool) -> Outcome {
         scenario.publish = publish;
     }
     let result = match prepared {
-        Source::Step(step) => step.execute(&scenario.cancel, &scenario.publish),
-        Source::Script(source) => script(&scenario, &source),
+        Source::Fleet(workers, source) => {
+            distributed::dispatch(rt.handle(), &scenario, None, &workers, source.as_deref())
+        }
+        Source::Step(step) => step
+            .execute(&scenario.cancel, &scenario.publish)
+            .map_err(failure),
+        Source::Script(source) => script(&scenario, &source).map_err(failure),
     };
     let _ = tx.send(());
     if let Some(server) = listener {
@@ -399,5 +448,5 @@ fn standalone(args: &[String], node: bool) -> Outcome {
             .map_err(|_| failure("metrics server stopped unexpectedly".into()))?
             .map_err(|e| failure(e.to_string()))?;
     }
-    result.map_err(failure)
+    result
 }

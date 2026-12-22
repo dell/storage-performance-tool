@@ -94,6 +94,14 @@ pub struct Scenario {
 }
 
 impl Scenario {
+    /// Check request policy before adding the administrator's worker list.
+    pub fn check_submission(&self, config: &Config) -> Result<(), StepError> {
+        if !self.trusted {
+            settings::verify(config.values(), false)?;
+        }
+        Ok(())
+    }
+
     pub fn script(&self, source: &str) -> Result<(), String> {
         let config = if self.trusted {
             self.base.values().clone()

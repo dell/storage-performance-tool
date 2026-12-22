@@ -1,6 +1,8 @@
 //! Canonical SPT domain vocabulary (`CONTEXT.md`) and UTC timestamp formatters.
 
 pub mod redaction;
+mod worker_file;
+pub use worker_file::WorkerFile;
 
 /// Default REST port shared by node listeners and controller commands.
 pub const DEFAULT_API_PORT: u16 = 9999;

@@ -3,7 +3,9 @@
 [`spt verify`](../../README.md#verify-native-worker-sessions) uses the same
 host syntax as `status`. It validates the complete list, minimum count and
 worker slice before the controller starts any workers. Empty host flags
-fall back to `HOSTS` for verification.
+fall back to `HOSTS` for verification. For `engine` and `node` a
+fleet requires an explicit, nonempty startup `--test-hosts`. See
+[Monitor and control](../../README.md#monitor-and-control).
 
 For read-only monitoring, `spt status` accepts multiple hosts and uses
 `HOSTS` alone for its host default. See [Check node status](../../README.md#check-node-status)

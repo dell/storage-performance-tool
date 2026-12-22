@@ -7,6 +7,7 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use serde_json::json;
+use spt_core::WorkerFile;
 use std::fs::File;
 use std::{
     collections::BTreeMap,
@@ -18,7 +19,7 @@ const MISSING: StatusCode = StatusCode::NOT_FOUND;
 const RANGE_ERROR: StatusCode = StatusCode::RANGE_NOT_SATISFIABLE;
 
 // Only publish registered engine artifacts. Both the logger and the filename
-// may be requested, but only the static filename ever reaches the filesystem.
+// may be requested. Worker filenames are reconstructed from the registry.
 const ARTIFACTS: &[(&str, &str)] = &[
     ("metrics.File", "metrics.csv"),
     ("metrics.FileTotal", "metrics.total.csv"),
@@ -163,8 +164,19 @@ pub(crate) async fn fetch(
         }
         let dir = node.logs.step(step).map_err(|_| MISSING)?;
         if name == "index.json" {
+            let mut workers = std::collections::BTreeSet::new();
+            dir.visit(|name| {
+                if let Some(file) = WorkerFile::registered(name)
+                    && !ARTIFACTS.iter().any(|(_, fixed)| *fixed == file)
+                {
+                    workers.insert(file);
+                }
+            })
+            .map_err(|_| MISSING)?;
             let items: Vec<_> = ARTIFACTS
                 .iter()
+                .copied()
+                .chain(workers.iter().map(|file| (file.as_str(), file.as_str())))
                 .filter_map(|(logger, file)| {
                     let (_, size, modified) = open(&dir, file)?;
                     Some(json!({
@@ -175,9 +187,12 @@ pub(crate) async fn fetch(
                 .collect();
             return Ok(Json(json!({"step_id":step,"items":items})).into_response());
         }
-        let (_, file) = ARTIFACTS
+        let worker_file = WorkerFile::registered(name);
+        let file = ARTIFACTS
             .iter()
             .find(|(logger, file)| name == *logger || name == *file)
+            .map(|(_, file)| *file)
+            .or(worker_file.as_deref())
             .ok_or(MISSING)?;
         let (mut input, size, modified) = open(&dir, file).ok_or(MISSING)?;
         let mut response = if method == Method::HEAD {

@@ -1,0 +1,57 @@
+/// Result files retained separately for each admitted worker. Only names
+/// produced by this list may be retrieved through the REST log directory.
+#[derive(Clone, Copy)]
+pub enum WorkerFile {
+    Custody,
+    Lifecycle,
+    EventLoops,
+    Errors,
+    Messages,
+    Total,
+    Steady,
+    Periodic,
+    Result,
+}
+
+impl WorkerFile {
+    fn parts(self) -> (&'static str, &'static str) {
+        match self {
+            Self::Custody => ("custody", "json"),
+            Self::Lifecycle => ("operation.lifecycle", "csv"),
+            Self::EventLoops => ("event.loops", "json"),
+            Self::Errors => ("errors", "log"),
+            Self::Messages => ("messages", "log"),
+            Self::Total => ("metrics.total", "csv"),
+            Self::Steady => ("metrics.steady.total", "csv"),
+            Self::Periodic => ("metrics", "csv"),
+            Self::Result => ("result", "xml"),
+        }
+    }
+
+    pub fn name(self, index: usize) -> String {
+        let (stem, ext) = self.parts();
+        format!("{stem}.node-{index:03}.{ext}")
+    }
+
+    /// Reconstruct the canonical name, including the minimum three digits.
+    pub fn registered(name: &str) -> Option<String> {
+        let (stem, suffix) = name.split_once(".node-")?;
+        let (digits, ext) = suffix.split_once('.')?;
+        let index = digits.parse().ok()?;
+        let kind = [
+            Self::Custody,
+            Self::Lifecycle,
+            Self::EventLoops,
+            Self::Errors,
+            Self::Messages,
+            Self::Total,
+            Self::Steady,
+            Self::Periodic,
+            Self::Result,
+        ]
+        .into_iter()
+        .find(|kind| kind.parts() == (stem, ext))?;
+        let canonical = kind.name(index);
+        (name == canonical).then_some(canonical)
+    }
+}

@@ -1,16 +1,27 @@
 use super::*;
 
+// Report completion separately from verified terminal measurements.
+// A finished peer still contributes counts while its peers run.
+#[derive(Serialize, Deserialize)]
+struct Progress<S> {
+    run: String,
+    step: String,
+    op: OpType,
+    total: S,
+    finished: bool,
+}
+
 impl StepMetrics {
     /// The worker manager takes a provisional cut at display cadence.
     /// Concurrent bucket and counter reads can straddle an operation.
     pub fn progress(&self) -> Option<Vec<u8>> {
-        let (stats, _, _) = self.snapshot();
-        let cut = Record {
+        let (stats, _, finished) = self.snapshot();
+        let cut = Progress {
             run: self.settings.run_id.clone(),
             step: self.step_id.clone(),
             op: self.op_type,
             total: &*stats,
-            steady: (),
+            finished,
         };
         serde_json::to_vec(&cut)
             .ok()
@@ -21,7 +32,7 @@ impl StepMetrics {
         if bytes.len() as u64 > WORKER_STATISTICS_LIMIT {
             return None;
         }
-        let record: Record<Snapshot, ()> = serde_json::from_slice(bytes).ok()?;
+        let record: Progress<Snapshot> = serde_json::from_slice(bytes).ok()?;
         let mut stats = record.total;
         let c = stats.sample.counts;
         if record.run != self.settings.run_id
@@ -36,18 +47,30 @@ impl StepMetrics {
         {
             return None;
         }
+        stats.mean = Rates::over(c, stats.sample.time.as_millis() as f64 / 1000.);
+        if record.finished {
+            stats.last = Rates::default();
+        }
         // Do not use the stricter post-join checks on a concurrent cut.
         for t in [
             &mut stats.timings.duration,
             &mut stats.timings.latency,
             &mut stats.timings.ttfb,
         ] {
-            if t.max > HIST_MAX_US || t.min > t.max {
+            if t.max > HIST_MAX_US
+                || t.min > t.max
+                || (t.hist.is_empty() && (t.sum != 0 || t.max != 0))
+            {
                 return None;
             }
             t.mean = t.sum as f64 / t.hist.len().max(1) as f64;
         }
         Some(stats)
+    }
+
+    /// Render one contributor with its own limits and controller identity.
+    pub fn live_node(&self, cut: &[u8]) -> Option<Value> {
+        Some(self.render(&self.decode_progress(cut)?, None, false))
     }
 
     /// Render an observation only. Never release files or mark a step

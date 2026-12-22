@@ -14,6 +14,7 @@ fn resolve(
     overlay: &serde_json::Value,
 ) -> Result<(Config, bool), StepError> {
     let (mut config, precondition) = scenario.resolve(class, overlay)?;
+    scenario.check_submission(&config)?;
     let workers = &config.values()["load"]["step"]["node"]["addrs"];
     if !workers.is_null() && !workers.as_array().is_some_and(Vec::is_empty) {
         return Err("use --test-hosts to select workers outside the scenario".into());
@@ -43,6 +44,33 @@ pub fn run(
     options: &Verify,
     source: Option<&str>,
 ) -> Outcome {
+    let display = Arc::new(std::sync::OnceLock::new());
+    let ui = display.clone();
+    let (headless, minimal) = (run.headless, run.minimal);
+    scenario.publish = Arc::new(move |row| {
+        ui.get_or_init(|| spt_tui::Display::new(headless, minimal))
+            .update(&row);
+    });
+    let result = dispatch(rt.handle(), scenario, Some(run), options, source)
+        .and_then(|()| remove_temporary_items(run));
+    if result.is_ok()
+        || display.get().is_some()
+        || (!matches!(result, Err((2, _))) && run.output.join("log").is_dir())
+    {
+        display
+            .get_or_init(|| spt_tui::Display::new(headless, minimal))
+            .finish(result.is_ok(), &run.output);
+    }
+    result
+}
+
+pub fn dispatch(
+    rt: &tokio::runtime::Handle,
+    scenario: &Scenario,
+    run: Option<&Run>,
+    options: &Verify,
+    source: Option<&str>,
+) -> Outcome {
     // Resolve generated phases exactly once. With a flexible minimum,
     // validate the unsliced steps now, then plan the admitted subset.
     let fixed = options.minimum == options.hosts.len();
@@ -53,12 +81,17 @@ pub fn run(
         .filter(|_| fixed)
         .map(|host| host.address.as_str())
         .collect();
-    let resolved = run
-        .steps
-        .iter()
-        .map(|step| resolve(scenario, &peers, &step.class, &step.overlay))
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(step_error)?;
+    let resolved = if source.is_some() {
+        Vec::new()
+    } else if let Some(run) = run {
+        run.steps
+            .iter()
+            .map(|step| resolve(scenario, &peers, &step.class, &step.overlay))
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(step_error)?
+    } else {
+        vec![resolve(scenario, &peers, "Load", &json!({})).map_err(step_error)?]
+    };
     let prepared = plans(&resolved, scenario)?;
     let results = rt.block_on(controller::launch(options, &scenario.cancel))?;
     let mut members = Vec::new();
@@ -77,13 +110,6 @@ pub fn run(
         }
     }
     let mut fleet = Fleet::new(members);
-    let display = Arc::new(std::sync::OnceLock::new());
-    let ui = display.clone();
-    let (headless, minimal) = (run.headless, run.minimal);
-    scenario.publish = Arc::new(move |row| {
-        ui.get_or_init(|| spt_tui::Display::new(headless, minimal))
-            .update(&row);
-    });
     let result = if names.len() < options.minimum {
         Err(failure("too few workers admitted".into()))
     } else {
@@ -94,6 +120,7 @@ pub fn run(
             fleet: &mut fleet,
             build: reference.as_ref().unwrap(),
             peers: &names[1..],
+            monitor: run.is_none(),
         };
         if !fixed && names.len() > 1 {
             execution
@@ -107,22 +134,12 @@ pub fn run(
     if result.is_err() && closed.is_err() {
         spt_tui::diagnostic("Worker shutdown could not be confirmed.".to_owned());
     }
-    let result = result
-        .and(closed)
-        .and_then(|()| remove_temporary_items(run));
-    if result.is_ok()
-        || display.get().is_some()
-        || (!matches!(result, Err((2, _))) && run.output.join("log").is_dir())
-    {
-        display
-            .get_or_init(|| spt_tui::Display::new(headless, minimal))
-            .finish(result.is_ok(), &run.output);
-    }
-    result
+    result.and(closed)
 }
 
 struct Execution<'a> {
-    rt: &'a Runtime,
+    rt: &'a tokio::runtime::Handle,
+    monitor: bool,
     scenario: &'a Scenario,
     fleet: &'a mut Fleet<RemoteWorker>,
     build: &'a EngineBuildInfo,
@@ -132,7 +149,10 @@ struct Execution<'a> {
 impl Execution<'_> {
     fn execute(&mut self, plan: DistributedStep<'_>) -> Result<(), String> {
         let cancel = &self.scenario.cancel;
-        let (inputs, collection) = plan.prepare(self.build, cancel)?;
+        let (inputs, mut collection) = plan.prepare(self.build, cancel)?;
+        if self.monitor {
+            collection.include_entry(&inputs[0])?;
+        }
         let execution = self.rt.block_on(collection.observe(
             self.fleet,
             inputs,
@@ -159,17 +179,24 @@ impl Execution<'_> {
 
     fn phases(
         &mut self,
-        run: &Run,
+        run: Option<&Run>,
         source: Option<&str>,
         prepared: Vec<DistributedStep<'_>>,
     ) -> Outcome {
         let scenario = self.scenario;
         if let Some(source) = source {
+            let redacted;
+            let config = if scenario.trusted {
+                scenario.base.values()
+            } else {
+                redacted = scenario.base.redacted();
+                &redacted
+            };
             return spt_js::execute(
                 source,
-                scenario.base.values(),
+                config,
                 &scenario.home,
-                true,
+                scenario.trusted,
                 scenario.cancel.clone(),
                 |class, overlay| {
                     let (config, precondition) = resolve(scenario, self.peers, &class, &overlay)
@@ -182,7 +209,11 @@ impl Execution<'_> {
             .map_err(|e| failure(format!("scenario failed ({e})")));
         }
         for (i, plan) in prepared.into_iter().enumerate() {
-            pause(&scenario.cancel, i, run.phase_pause_seconds)?;
+            pause(
+                &scenario.cancel,
+                i,
+                run.map_or(0, |r| r.phase_pause_seconds),
+            )?;
             self.execute(plan).map_err(failure)?;
         }
         Ok(())

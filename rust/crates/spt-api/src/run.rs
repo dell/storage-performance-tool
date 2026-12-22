@@ -101,6 +101,7 @@ pub(crate) struct Slot {
     last_generated: i64,
     status: Value,
     pub rows: Vec<Value>,
+    pub fleet: Vec<Value>,
 }
 
 impl Slot {
@@ -112,6 +113,7 @@ impl Slot {
             last_generated: 0,
             status: json!({"state":"IDLE", "since":timestamp()}),
             rows: vec![],
+            fleet: vec![],
         }
     }
 
@@ -120,6 +122,7 @@ impl Slot {
         self.active = Some(cancel.clone());
         self.id = id;
         self.rows.clear();
+        self.fleet.clear();
         self.status = json!({"state":"RUNNING", "since":timestamp(), "run_id":id});
         if !step.is_empty() {
             self.status["step_id"] = json!(step);
@@ -152,7 +155,7 @@ impl Slot {
                         slot.status["since"] = json!(timestamp());
                     }
                 }
-                slot.rows = rows;
+                (slot.fleet, slot.rows) = rows.into_iter().partition(|row| row["scope"] == "fleet");
             }
         });
         (cancel, publish)
@@ -176,8 +179,19 @@ impl Slot {
             self.status["message"] = json!("scenario failed");
             json!("FAILED")
         };
+        // Only verified receipts can close a fleet row. Mark an
+        // interrupted observation incomplete without promoting its counts.
+        for row in &mut self.fleet {
+            if row["terminal"] != true {
+                row["partial"] = json!(true);
+                row["test_state"] = json!(2);
+            }
+            row["state"] = self.status["state"].clone();
+        }
         for row in &mut self.rows {
-            row["terminal"] = json!(true);
+            if self.fleet.is_empty() {
+                row["terminal"] = json!(true);
+            }
             row["test_state"] = json!(2);
             if row.get("state").is_some() {
                 row["state"] = self.status["state"].clone();

@@ -20,12 +20,21 @@ pub(crate) fn snapshot(value: Value, identity: &Value, id: i64) -> Vec<Value> {
         .filter_map(|mut row| {
             redact(&mut row);
             let obj = row.as_object_mut()?;
+            let fleet = obj.get("scope").is_some_and(|scope| scope == "fleet");
             obj.extend(identity.as_object()?.clone());
             obj.insert("metrics_schema".into(), json!(5));
-            obj.insert(
-                "role".into(),
-                json!(if id == 0 { "worker" } else { "entry" }),
-            );
+            if fleet {
+                obj.insert("scope".into(), json!("fleet"));
+                obj.insert("role".into(), json!("aggregate"));
+                if obj.get("partial").is_some_and(|partial| partial == true) {
+                    obj.remove("terminal");
+                }
+            } else {
+                obj.insert(
+                    "role".into(),
+                    json!(if id == 0 { "worker" } else { "entry" }),
+                );
+            }
             obj.insert(
                 "run_id".into(),
                 json!(if id == 0 {
@@ -82,9 +91,9 @@ pub(crate) fn snapshot(value: Value, identity: &Value, id: i64) -> Vec<Value> {
         .collect()
 }
 
-fn rows(node: &Shared) -> Vec<Value> {
-    let rows = node.run.lock().unwrap().rows.clone();
-    if rows.is_empty() {
+fn rows(node: &Shared, slot: &crate::run::Slot) -> Vec<Value> {
+    let rows = slot.rows.clone();
+    if rows.is_empty() && slot.fleet.is_empty() {
         snapshot(json!({}), &node.identity, 0)
     } else {
         rows
@@ -95,14 +104,16 @@ pub(crate) async fn node(
     State(node): State<Shared>,
     Query(query): Query<HashMap<String, String>>,
 ) -> Json<Vec<Value>> {
-    let mut rows = rows(&node);
+    let slot = node.run.lock().unwrap();
+    let mut rows = rows(&node, &slot);
     if query
         .get("verbose")
         .is_some_and(|s| s == "1" || s.eq_ignore_ascii_case("true"))
     {
+        let distributed = slot.fleet.iter().filter(|r| r["test_state"] == 1).count();
         let local = rows.iter().filter(|r| r["test_state"] == 1).count();
         for row in &mut rows {
-            row["diag_distributed_contexts"] = json!(0);
+            row["diag_distributed_contexts"] = json!(distributed);
             row["diag_local_contexts"] = json!(local);
         }
     }
@@ -110,13 +121,19 @@ pub(crate) async fn node(
 }
 
 // Java FleetMetricsHandler returns 404 when there are no distributed contexts.
-pub(crate) async fn no_fleet() -> StatusCode {
-    StatusCode::NOT_FOUND
+pub(crate) async fn fleet(State(node): State<Shared>) -> Result<Json<Vec<Value>>, StatusCode> {
+    let rows = node.run.lock().unwrap().fleet.clone();
+    if rows.is_empty() {
+        Err(StatusCode::NOT_FOUND)
+    } else {
+        Ok(Json(rows))
+    }
 }
 
 pub(crate) async fn prometheus(State(node): State<Shared>) -> impl IntoResponse {
     let mut body = String::new();
-    for row in rows(&node) {
+    let current = rows(&node, &node.run.lock().unwrap());
+    for row in current {
         let label = |key: &str| {
             row[key]
                 .as_str()

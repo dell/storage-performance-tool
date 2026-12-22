@@ -101,7 +101,7 @@ shards. Only an explicit step handler can accept work.
 3. Start `Worker::serve` and call `Controller::open`. The worker enforces
    TLS 1.3 with HTTP/2 and a per-launch bearer credential on every RPC.
    The client uses rustls defaults with the pinned launch certificate.
-   Both ends check protocol version 6 and complete, consistent native
+   Both ends check protocol version 7 and complete, consistent native
    schema 2 build records. The launcher must check binary SHA-256
    separately. A matching build record alone cannot establish file identity.
 4. Send heartbeats well within the lease returned by `Controller::lease`.
@@ -189,7 +189,9 @@ results. No request carries a host output path.
 
 `Fleet::observed` supplies one receiver per participant for the current
 step. The worker manager samples at most every 500 ms during execution
-and sends final counts after drain. Each poll takes the most recent
+and marks its last sample finished after drain. That sample still adds
+to counts while other workers run. Its current rate is zero.
+Each poll takes the most recent
 available sample. Neither side queues a history. Losing a session
 clears its sample. The controller combines histogram buckets under
 the planner's node labels. Missing or invalid samples leave the row

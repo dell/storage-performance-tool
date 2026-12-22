@@ -1,4 +1,4 @@
-# Single-node REST API
+# Native REST API
 
 Run the listener on a Tokio control-plane runtime with I/O and timers enabled.
 The application supplies the engine, build record, merged schema, **already
@@ -45,6 +45,12 @@ Java metrics blocks or the native fields `step_id`, `op_type`, `count_succ`,
 `count_fail`, `bytes`, `elapsed_s` and `concurrency_curr`. Each update replaces
 the previous snapshot. Updates from old workers are ignored.
 
+Publish a fleet sample with `scope` set to `"fleet"` alongside the entry sample in
+the same array. The server keeps them separate and labels the combined
+sample with the `aggregate` role. The two fleet URLs read the same snapshot.
+A partial row cannot be terminal. Ending a run without verified results
+marks the last fleet observation partial. Starting a run clears both views.
+
 For a locally managed engine, use
 `let (server, publish) = Server::bind_metrics(cfg, run_id).await?;` and pass a
 shutdown future to `server.serve(...)`. This mode omits `/run` and `/shutdown`.
@@ -83,10 +89,16 @@ connections, each with a 60-second lifetime. For HTTP-only shutdown pass
 | `GET /health`, `GET /ready` | Node identity and probe state. Readiness returns 503 during shutdown. |
 | `GET /config`, `GET /config/schema` | Startup values or schema as YAML. Request JSON with `Accept: application/json` or `text/json`. |
 | `GET /metrics`, `GET /metrics/json?verbose=1` | Prometheus text for core counters and gauges, or a JSON array of node rows. Verbose diagnostics are optional. |
-| `GET /metrics/fleet/json`, `GET /metrics/cluster/json` | Both return 404 on a single node without distributed contexts. |
+| `GET /metrics/fleet/json`, `GET /metrics/cluster/json` | The same JSON array of aggregate rows. Both return 404 when no fleet sample is available. |
 | `GET /logs/`, `GET /logs/<step>/index.json` | Registry of logger names to filenames, or available files with href, size, modification date and content type. |
 | `GET /logs/<step>/<logger-or-filename>` | Registered regular file. HEAD returns full size. One byte range per request. Pages up to 1 MiB, 206 with Content-Range for partial reads, 416 for invalid ranges. Missing or unsafe files give 404. |
 | `POST /shutdown` | 202 with `{"accepted":true}`. |
+
+The step index also lists worker files such as `custody.node-001.json`.
+The number is the zero-based slot in the admitted fleet, padded to at
+least three digits. Use these files to inspect survivors when a failed
+step has no aggregate custody record. Only registered worker artifacts
+are available. The server skips symbolic links and multiply linked files.
 
 The Java submission format is multipart/form-data with optional `scenario`
 and `defaults` parts. Defaults accept JSON or YAML mappings. Use JSON for

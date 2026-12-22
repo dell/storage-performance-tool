@@ -12,6 +12,7 @@ use spt_cluster::{
     fleet::Evidence,
     session::{Artifact, StepInput},
 };
+use spt_core::WorkerFile;
 use spt_metrics::native::Contribution;
 use std::{io, path::Path};
 
@@ -161,6 +162,7 @@ impl<'a> DistributedStep<'a> {
         let collection = Collection {
             build: build.clone(),
             slots,
+            entry: None,
             dir,
             run: self.run,
             id: self.id,
@@ -177,6 +179,7 @@ impl<'a> DistributedStep<'a> {
 pub struct Collection {
     build: EngineBuildInfo,
     slots: Vec<(String, bool)>,
+    entry: Option<spt_metrics::native::StepMetrics>,
     dir: PathBuf,
     run: i64,
     id: String,
@@ -188,6 +191,16 @@ pub struct Collection {
 }
 
 impl Collection {
+    /// The REST listener publishes the entry's own share separately.
+    pub fn include_entry(&mut self, input: &StepInput) -> Result<(), String> {
+        self.entry = Some(
+            MetricsConfig::parse(input.config.values())
+                .map_err(|e| e.to_string())?
+                .start(&self.id, self.op, self.concurrency, 1),
+        );
+        Ok(())
+    }
+
     /// Poll the coalesced cuts outside the worker RPC tasks. Results and
     /// terminal publication always come from independently checked files.
     pub async fn observe<S: spt_cluster::fleet::Session>(
@@ -212,11 +225,19 @@ impl Collection {
                 _ = tokio::time::sleep(std::time::Duration::from_millis(500)) => {
                     let cuts: Vec<_> = updates.iter().map(|rx| rx.borrow().clone()).collect();
                     if let Some(row) = metrics.live_fleet(&nodes, &cuts) {
-                        publish(row);
+                        let entry = self.entry.as_ref().and_then(|m| m.live_node(cuts[0].as_deref()?));
+                        publish(pair(entry, row));
                     }
                 }
             }
         }
+    }
+}
+
+fn pair(entry: Option<Value>, fleet: Value) -> Value {
+    match entry {
+        Some(node) => Value::Array(vec![node, fleet]),
+        None => fleet,
     }
 }
 
@@ -226,20 +247,20 @@ fn persist(path: &Path, data: &Value) -> io::Result<()> {
 }
 
 fn copy_files(dir: &Path, i: usize, evidence: &mut Evidence, valid: bool) -> io::Result<()> {
-    for (kind, stem, ext) in [
-        (Artifact::Errors, "errors", "log"),
-        (Artifact::Messages, "messages", "log"),
-        (Artifact::Total, "metrics.total", "csv"),
-        (Artifact::Steady, "metrics.steady.total", "csv"),
-        (Artifact::Periodic, "metrics", "csv"),
-        (Artifact::Result, "result", "xml"),
+    for (kind, file_name) in [
+        (Artifact::Errors, WorkerFile::Errors),
+        (Artifact::Messages, WorkerFile::Messages),
+        (Artifact::Total, WorkerFile::Total),
+        (Artifact::Steady, WorkerFile::Steady),
+        (Artifact::Periodic, WorkerFile::Periodic),
+        (Artifact::Result, WorkerFile::Result),
     ] {
         // Even an early setup failure can have a safe worker diagnosis.
         if !valid && kind != Artifact::Errors {
             continue;
         }
         if let Some(mut file) = evidence.files.remove(&kind) {
-            let mut out = File::create_new(dir.join(format!("{stem}.node-{i:03}.{ext}")))?;
+            let mut out = File::create_new(dir.join(file_name.name(i)))?;
             io::copy(&mut file, &mut out)?;
         }
     }
@@ -268,6 +289,7 @@ impl Collection {
         let Self {
             build,
             slots: planned,
+            mut entry,
             dir,
             run,
             id,
@@ -288,6 +310,7 @@ impl Collection {
         let mut terminal = true;
         let mut stopped = cancelled;
         let mut cause: Option<String> = None;
+        let mut entry_row = None;
         let mut lifecycle = format!("{}\n", artifacts::HEADER);
         for (i, ((name, idle), slot)) in planned.into_iter().zip(slots).enumerate() {
             let expected = Expected {
@@ -314,7 +337,7 @@ impl Collection {
             } else {
                 Err(failure)
             };
-            let receipt = match result {
+            let mut receipt = match result {
                 Ok(receipt) => receipt,
                 Err(reason) => {
                     writeln!(errors, "Worker {i}: {reason}.")?;
@@ -326,17 +349,14 @@ impl Collection {
             let row = receipt.lifecycle(run, &id, i);
             lifecycle.push_str(&row);
             fs::write(
-                dir.join(format!("operation.lifecycle.node-{i:03}.csv")),
+                dir.join(WorkerFile::Lifecycle.name(i)),
                 format!("{}\n{row}", artifacts::HEADER),
             )?;
             if let Some(mut events) = receipt.events {
                 events["worker_id"] = json!(i.to_string());
-                persist(&dir.join(format!("event.loops.node-{i:03}.json")), &events)?;
+                persist(&dir.join(WorkerFile::EventLoops.name(i)), &events)?;
             }
-            persist(
-                &dir.join(format!("custody.node-{i:03}.json")),
-                &receipt.custody,
-            )?;
+            persist(&dir.join(WorkerFile::Custody.name(i)), &receipt.custody)?;
             let reason = receipt.custody["stop"].as_str().unwrap();
             if !idle {
                 if cause.as_ref().is_some_and(|prior| prior != reason) {
@@ -358,6 +378,14 @@ impl Collection {
                     return Ok(Err("missing worker inventory".into()));
                 };
                 io::copy(&mut file, out)?;
+            }
+            if i == 0
+                && let Some(engine) = &mut entry
+                && let Contribution::Measured(m) = &mut receipt.measurement
+            {
+                let mut row = m.node_json(engine, started);
+                row["state"] = json!(receipt.state);
+                entry_row = Some(row);
             }
             inputs.push((name, receipt.measurement));
         }
@@ -389,7 +417,7 @@ impl Collection {
                 metrics.write_artifacts(&dir)?;
             }
         }
-        publish(row);
+        publish(pair(entry_row, row));
         if ok {
             Ok(Ok(()))
         } else {

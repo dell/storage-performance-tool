@@ -113,9 +113,7 @@ See [step collection](crates/spt-cluster/README.md#collecting-a-distributed-step
 
 Live progress combines the latest samples from responding workers.
 Totals can change as workers join the sample or drop out. Only the
-verified step results establish final counts. Distributed REST
-submission is still pending. The standalone
-`engine` and REST `node` commands continue to run a single engine.
+verified step results establish final counts.
 
 ## Monitor and control
 
@@ -127,6 +125,28 @@ random `SPT_API_TOKEN` in the environment for authenticated access. Every
 non-loopback bind requires one. Use a protected connection such as an SSH
 tunnel. See the [REST API](crates/spt-api/README.md) for authentication,
 cancellation and artifact access.
+
+To enable a fleet on either command, specify the workers at startup.
+
+```sh
+./target/debug/spt node --test-hosts localhost,alice@worker.example
+./target/debug/spt engine --test-hosts localhost --load-op-limit-count=50 --log-dir results
+```
+
+Only an explicit, nonempty `--test-hosts` selects workers for these two
+commands. They ignore `HOSTS` for this purpose. Even a single listed
+local worker runs in its own process. You can combine the host list with
+`--min-hosts`, `--worker-stage-dir`, `--ssh-config` and `--cgroup-slice`.
+With a host list, the slice applies to the workers. Otherwise it applies
+to the standalone process. Each submitted run opens fresh sessions.
+REST callers cannot pick hosts, pass scripts by filename or run S3
+workloads. Use a trusted CLI for storage access.
+
+On a distributed run, `GET /metrics/json` shows the Entry Node's own
+measurements. Use `GET /metrics/fleet/json` or its alias
+`GET /metrics/cluster/json` for the combined sample. A missing contributor
+sets `partial` and prevents a terminal claim. Before the first fleet
+sample both fleet endpoints return HTTP 404.
 
 ### Verify native worker sessions
 
@@ -245,8 +265,8 @@ may also contain underscores and dots. For example, `bench-io.slice`
 belongs under `bench.slice`. Use the unit name even when systemd escapes
 it in the cgroup path, as in `io.slice` and `/_io.slice`.
 Malformed or duplicate options exit 2.
-With `run` and `verify`, the controller stays outside the requested
-slice. Each worker enters the slice on its own host. This includes a
+With `run`, `verify`, or a host list on `engine` or `node`, the controller
+stays outside the requested slice. Each worker enters the slice on its own host. This includes a
 local worker launched for a placed run.
 
 For monitoring, follow the PID or the scope. SPT starts the same

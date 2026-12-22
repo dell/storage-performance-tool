@@ -52,6 +52,21 @@ pub struct Destination {
     pub local: bool,
 }
 
+/// Standalone listeners only trust destinations fixed on the process
+/// command line. Profiles and request arguments cannot enable a fleet.
+pub fn explicit(args: &[String]) -> Result<Verify, String> {
+    let flags = Flags::try_parse_from(args).map_err(|_| "invalid worker options")?;
+    if flags
+        .workers
+        .test_hosts
+        .as_deref()
+        .is_none_or(|v| v.trim().is_empty())
+    {
+        return Err("specify --test-hosts for worker options".into());
+    }
+    resolve(flags.workers, &Environment::default())
+}
+
 pub fn parse(args: &[String]) -> Result<Verify, String> {
     let flags = Flags::try_parse_from(args)
         .map_err(|_| "invalid verify arguments, see spt verify --help")?;

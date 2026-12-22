@@ -405,3 +405,40 @@ async fn loopback_distributed_workloads_reuse_admitted_sessions() {
     assert_eq!(fs::read_dir(&stage).unwrap().count(), 0);
     server.kill().await.unwrap();
 }
+
+#[tokio::test]
+async fn standalone_worker_options_require_an_explicit_host_list() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path();
+    stub(dir, "echo contacted > contacted; exit 1");
+    fs::write(dir.join(".env"), "HOSTS=from-profile\n").unwrap();
+    for command in ["node", "engine"] {
+        for flags in [
+            &["--min-hosts=1"][..],
+            &["--ssh-config=/no-such-config"],
+            &["--worker-stage-dir=/tmp"],
+            &["--test-hosts="],
+            &["--test-hosts=   "],
+            &["--test-hosts=first", "--min-hosts=2"],
+            &["--test-hosts=first", "--cgroup-slice=bad.private-marker"],
+            &[
+                "--spt-check-scope",
+                "--test-hosts=first",
+                "--cgroup-slice=bench.slice",
+            ],
+        ] {
+            let mut cmd = Command::new(SPT);
+            cmd.env_clear()
+                .current_dir(dir)
+                .env("HOME", dir)
+                .env("HOSTS", "from-environment")
+                .env("PATH", dir)
+                .kill_on_drop(true)
+                .arg(command)
+                .args(flags);
+            assert!(run(&mut cmd, 2).await.is_empty());
+        }
+    }
+    assert!(!dir.join("contacted").exists());
+    assert!(!dir.join("results").exists());
+}

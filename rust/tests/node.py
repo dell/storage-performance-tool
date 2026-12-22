@@ -7,6 +7,7 @@ import json
 import os
 import secrets
 import subprocess
+import sys
 import tempfile
 import time
 from pathlib import Path
@@ -25,15 +26,18 @@ def memory(pid):
     )
 
 
-def exercise(node, home, seconds):
+def exercise(node, home, seconds, fleet=False):
     token = secrets.token_hex(32)
     env = {
         "PATH": os.environ["PATH"],
         "SPT_API_TOKEN": token,
         "S3_SECRET_KEY": "private-marker",
     }
+    args = [node, "node", "--api-port", "0", "--log-dir", home]
+    if fleet:
+        args.extend(["--test-hosts", "localhost"])
     with subprocess.Popen(
-        [node, "node", "--api-port", "0", "--log-dir", home],
+        args,
         stderr=subprocess.PIPE,
         text=True,
         env=env,
@@ -130,6 +134,17 @@ def exercise(node, home, seconds):
                 assert metrics["operations"]["success_count"] == data["selected"]
                 assert metrics["timing"]["duration"]["count"] == data["selected"]
                 assert metrics["timing"]["latency"]["count"] == data["selected"]
+                if fleet:
+                    receipt = request(f"/logs/{name}/custody.node-000.json")
+                    assert receipt["accepted"] == data["accepted"]
+                    for path in ["/metrics/fleet/json", "/metrics/cluster/json"]:
+                        aggregate = request(path)[0]
+                        assert aggregate["scope"] == "fleet"
+                        assert aggregate["role"] == "aggregate"
+                        assert aggregate["terminal"] and not aggregate["partial"]
+                        assert aggregate["operations"] == metrics["operations"]
+                        assert aggregate["run_id"] == metrics["run_id"]
+                        assert aggregate["step_id"] == name
                 for artifact in ["engine.build.json", "custody.json"]:
                     assert request(f"/logs/{name}/{artifact}") == json.loads(
                         (folder / artifact).read_bytes()
@@ -164,6 +179,31 @@ def exercise(node, home, seconds):
                 wait_for("FAILED")
             assert not (home / "unexpected").exists()
             assert not (home / "outside").exists()
+            request("/metrics/fleet/json", expected=404)
+            if fleet:
+                tag = launch("fleet-stop", 10**12)
+                until = time.monotonic() + 15
+                while time.monotonic() < until:
+                    row = request("/metrics/json")[0]
+                    if row.get("step_id") == "fleet-stop" and row["operations"]["success_count"]:
+                        break
+                    time.sleep(0.05)
+                else:
+                    raise AssertionError("no live worker sample")
+                sample = request("/metrics/fleet/json")[0]
+                assert "terminal" not in sample and not sample["partial"]
+                assert request("/metrics/json?verbose=1")[0]["diag_distributed_contexts"] == 1
+                request("/run", "DELETE", headers={"If-Match": tag})
+                wait_for("STOPPED", 15)
+                evidence("fleet-stop")
+                launch("fleet-restart", 17)
+                wait_for("COMPLETED", 15)
+                evidence("fleet-restart", 17)
+                request("/shutdown", "POST", expected=202)
+                assert worker.wait(timeout=5) == 0
+                assert "private-marker" not in worker.stderr.read()
+                print("Worker progress, cancellation, restart and fleet evidence passed")
+                return
             loaded = []
             for i, lanes in enumerate([1, 4, 64]):
                 name = f"stop-{lanes}"
@@ -221,3 +261,23 @@ if __name__ == "__main__":
     args = parser.parse_args()
     with tempfile.TemporaryDirectory() as root:
         exercise(args.node.resolve(), Path(root), args.seconds)
+    if sys.platform == "linux":
+        with tempfile.TemporaryDirectory() as root:
+            home = Path(root)
+            node = args.node.resolve()
+            exercise(node, home, args.seconds, fleet=True)
+            result = subprocess.run(
+                [
+                    node, "engine", "--test-hosts", "localhost", "--log-dir", home,
+                    "--storage-driver-type=dummy-mock", "--load-step-id=trusted",
+                    "--load-op-limit-count=11",
+                ],
+                cwd=home,
+                env={"PATH": os.environ["PATH"], "HOME": root, "HOSTS": "invalid,,"},
+                check=True,
+                capture_output=True,
+                timeout=20,
+            )
+            trusted = home / "log" / "trusted"
+            assert not result.stdout
+            assert json.loads((trusted / "custody.node-000.json").read_bytes())["accepted"] == 11

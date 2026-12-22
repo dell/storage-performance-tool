@@ -223,12 +223,20 @@ fn a_cut_may_split_a_corrupt_failure_but_the_total_must_reconcile() {
 fn progress_merges_histograms_without_claiming_terminal_coverage() {
     let engine = |name| StepMetrics::new(&json!({}), name, OpType::Read, 1, 1).unwrap();
     let first = engine("read");
-    let second = engine("read");
+    let mut second = engine("read");
+    second.started -= Duration::from_secs(1);
     let monitor = engine("read");
     for _ in 0..500 {
         first.record(0, true, 100, 10, 10);
     }
     second.record(0, true, 1, 1000, 1000);
+    second.tick(1, 0);
+    assert!(
+        second.json()["operations"]["success_rate_last"]
+            .as_f64()
+            .unwrap()
+            > 0.
+    );
     second.finish();
     let nodes = ["entry".to_owned(), "second".to_owned()];
     let cuts = [
@@ -237,6 +245,18 @@ fn progress_merges_histograms_without_claiming_terminal_coverage() {
     ];
     let row = monitor.live_fleet(&nodes, &cuts).unwrap();
     assert_eq!(row["operations"]["success_count"], 501);
+    assert_eq!(row["operations"]["success_rate_last"], 0.);
+    assert_eq!(row["bandwidth"]["bytes_rate_last"], 0.);
+    let retained = monitor.live_node(cuts[1].as_deref().unwrap()).unwrap();
+    assert_eq!(retained["operations"]["success_rate_last"], 0.);
+    assert_eq!(retained["operations"]["success_count"], 1);
+    let mut invalid: Value = serde_json::from_slice(cuts[1].as_deref().unwrap()).unwrap();
+    invalid["total"]["timings"]["ttfb"]["sum"] = json!(500);
+    assert!(
+        monitor
+            .live_node(&serde_json::to_vec(&invalid).unwrap())
+            .is_none()
+    );
     assert_eq!(row["timing"]["duration"]["p99_us"], 10);
     assert_eq!(row["bandwidth"]["bytes_total"], 50001);
     assert_eq!(row["partial"], false);

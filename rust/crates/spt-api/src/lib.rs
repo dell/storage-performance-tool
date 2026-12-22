@@ -181,8 +181,8 @@ impl Server {
             )
             .route("/metrics", get(metrics::prometheus))
             .route("/metrics/json", get(metrics::node))
-            .route("/metrics/fleet/json", get(metrics::no_fleet))
-            .route("/metrics/cluster/json", get(metrics::no_fleet))
+            .route("/metrics/fleet/json", get(metrics::fleet))
+            .route("/metrics/cluster/json", get(metrics::fleet))
             .route("/logs", get(logs::names))
             .route("/logs/", get(logs::names))
             .route("/logs/{step}/{name}", get(logs::fetch));

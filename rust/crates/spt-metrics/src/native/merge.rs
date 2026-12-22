@@ -317,6 +317,12 @@ impl Steady {
 pub struct Measurement(Box<Record<Snapshot, Steady>>);
 
 impl Measurement {
+    pub fn node_json(&mut self, metrics: &mut StepMetrics, started: SystemTime) -> Value {
+        metrics.start_wall = started;
+        self.0.grade(&metrics.settings);
+        metrics.render(&self.0.total, Some(&self.0.steady), true)
+    }
+
     /// Cross-check the frozen record before accepting any other files from this slot.
     pub fn check_terminal(&self, row: &Value) -> Result<()> {
         let record = &self.0;
@@ -392,6 +398,16 @@ pub struct FleetMetrics {
     present: Vec<String>,
 }
 
+impl Record<Snapshot, Steady> {
+    fn grade(&mut self, settings: &super::Settings) {
+        if let Some(stats) = &self.steady.stats {
+            let (status, turnovers) = stats.classify(settings);
+            self.steady.status = status;
+            self.steady.turnovers = Some(turnovers);
+        }
+    }
+}
+
 impl MetricsConfig {
     /// Combine contributors in plan order, using controller labels and time.
     pub fn aggregate(
@@ -431,11 +447,7 @@ impl MetricsConfig {
                 return Err("wrong worker measurement identity");
             }
             present.push(name);
-            if let Some(stats) = &record.steady.stats {
-                let (status, turnovers) = stats.classify(&self.0);
-                record.steady.status = status;
-                record.steady.turnovers = Some(turnovers);
-            }
+            record.grade(&self.0);
             if !causes.contains(&record.steady.cause) {
                 causes.push(record.steady.cause.clone());
             }
