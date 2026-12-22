@@ -45,14 +45,21 @@ different bytes. A version match alone cannot establish either digest.
 ## Download a Linux release
 
 The library fetches `SHA256SUMS` on each call, even on a cache hit.
-It uses direct HTTPS with native trust roots and no credentials. It
-allows up to four redirects per asset among `github.com`,
+It uses direct HTTPS without credentials. The process environment's
+`SSL_CERT_FILE` or `SSL_CERT_DIR` overrides the platform trust store.
+Use trusted paths. The downloader accepts up to four redirects per asset
+with exact HTTPS authorities among `github.com`,
 `release-assets.githubusercontent.com` and `objects.githubusercontent.com`.
 The call has a shared 180-second deadline. Limits are 1 MiB for checksums,
 100 MiB for the gzip archive and 250 MiB for the decoded executable.
 
 Pass an existing private directory by absolute path to enable the optional
-cache. The archive name is its expected SHA-256 in hex followed by `.gz`.
+cache. Relative paths disable caching. There is no automatic eviction.
+A local decode or cache write already in progress can finish after the
+caller cancels or times out. Abrupt termination may leave a temporary
+file. Only verified archives under their final names are reused.
+
+The archive name is its expected SHA-256 in hex followed by `.gz`.
 A miss or invalid entry triggers a download. Cache writes are best effort
 and never replace an existing path. Delete a corrupt entry to allow it
 to be cached again. Each use goes through `Payload::release`, which

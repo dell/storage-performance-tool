@@ -1,5 +1,6 @@
 //! Binary selection and verification for native Linux workers.
-//! The caller authenticates the release source and the remote host.
+//! The downloader authenticates GitHub. Callers supplying archives directly
+//! must authenticate the checksum list. SSH requires trusted host keys.
 mod payload;
 mod release;
 #[cfg(any(test, feature = "controller"))]

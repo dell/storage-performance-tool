@@ -29,11 +29,12 @@ impl Payload {
         if !complete(controller) || controller.development {
             return Err("worker download requires a complete release controller build");
         }
+        let asset = platform.release_name(&controller.version)?;
         timeout(DOWNLOAD_TIMEOUT, async {
             let client = spawn_blocking(Client::native)
                 .await
                 .map_err(|_| "cannot load TLS roots")??;
-            acquire(&client, platform, &controller.version, cache).await
+            acquire(&client, platform, &controller.version, &asset, cache).await
         })
         .await
         .map_err(|_| "worker release download timed out")?
@@ -44,15 +45,15 @@ async fn acquire(
     client: &Client,
     platform: Platform,
     version: &str,
+    asset: &str,
     cache: Option<PathBuf>,
 ) -> Result<Payload> {
-    let asset = platform.release_name(version)?;
     let base = format!("{ORIGIN}/v{version}");
     let sums = client
         .get(&format!("{base}/SHA256SUMS"), MAX_CHECKSUMS)
         .await?;
     let sums = String::from_utf8(sums).map_err(|_| "invalid release checksum list")?;
-    let expected = checksum(&sums, &asset)?;
+    let expected = checksum(&sums, asset)?;
     let version = version.to_owned();
     let path = cache
         .filter(|dir| dir.is_absolute())
@@ -100,7 +101,8 @@ fn read_cache(path: &Path) -> Option<Vec<u8>> {
         options.custom_flags((OFlags::NOFOLLOW | OFlags::NONBLOCK).bits() as i32);
     }
     let file = options.open(path).ok()?;
-    if !file.metadata().ok()?.is_file() {
+    let opened = file.metadata().ok()?;
+    if !opened.is_file() || opened.len() > MAX_COMPRESSED as u64 {
         return None;
     }
     let mut data = Vec::new();
@@ -111,8 +113,14 @@ fn read_cache(path: &Path) -> Option<Vec<u8>> {
 }
 
 fn save_cache(path: &Path, archive: &[u8]) -> std::io::Result<()> {
+    // Avoid writing a second full archive for a stale entry. Publication
+    // still uses no-clobber semantics if a writer races this check.
+    if path.symlink_metadata().is_ok() {
+        return Err(std::io::ErrorKind::AlreadyExists.into());
+    }
     let mut file = tempfile::NamedTempFile::new_in(path.parent().expect("cache directory"))?;
     file.write_all(archive)?;
+    file.as_file().sync_all()?;
     file.persist_noclobber(path)?;
     Ok(())
 }

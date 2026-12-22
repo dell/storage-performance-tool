@@ -95,7 +95,7 @@ fn checksums(data: &[u8]) -> String {
 async fn fetch(client: &Client, dir: &Path) -> Result<Payload> {
     timeout(
         Duration::from_secs(10),
-        acquire(client, PLATFORM, VERSION, Some(dir.to_owned())),
+        acquire(client, PLATFORM, VERSION, ASSET, Some(dir.to_owned())),
     )
     .await
     .unwrap()
@@ -271,6 +271,12 @@ async fn redirect_loops_stop_and_a_dropped_request_closes_the_socket() {
 #[tokio::test]
 async fn development_and_incomplete_builds_cannot_authorize_downloads() {
     let mut controller = build();
+    controller.version = "6.0.0+local".into();
+    assert_eq!(
+        Payload::download(PLATFORM, &controller, None).await.err(),
+        Some("invalid worker release version")
+    );
+    controller.version = VERSION.into();
     controller.development = true;
     assert_eq!(
         Payload::download(PLATFORM, &controller, None).await.err(),
