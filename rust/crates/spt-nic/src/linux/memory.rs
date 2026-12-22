@@ -27,7 +27,7 @@ fn read(root: &Path) -> Result<Capacity, &'static str> {
         return Err(BAD_RAM);
     }
     let membership = fs::read_to_string(root.join("proc/self/cgroup")).map_err(|_| BAD_LIMIT)?;
-    let mount = root.join("sys/fs/cgroup");
+    let mounts = fs::read_to_string(root.join("proc/self/mountinfo")).map_err(|_| BAD_LIMIT)?;
     let mut unified = None;
     let mut legacy = None;
     for line in membership.lines() {
@@ -44,7 +44,8 @@ fn read(root: &Path) -> Result<Capacity, &'static str> {
     // Hybrid hierarchies can still put memory on v1. The leaf's
     // hierarchical limit also covers ancestors outside a v1 mount.
     let cgroup_limit_bytes = if let Some(path) = legacy {
-        let dir = mount.join("memory").join(relative(path)?);
+        let (mount, group, _) = locate(root, &mounts, path, true)?;
+        let dir = mount.join(group);
         let stat = fs::read_to_string(dir.join("memory.stat")).map_err(|_| BAD_LIMIT)?;
         let inherited = stat
             .lines()
@@ -59,12 +60,62 @@ fn read(root: &Path) -> Result<Capacity, &'static str> {
         let value = inherited.min(own);
         (value < 1 << 60).then_some(value)
     } else {
-        v2(&mount, relative(unified.ok_or(BAD_LIMIT)?)?)?
+        let (mount, group, global) = locate(root, &mounts, unified.ok_or(BAD_LIMIT)?, false)?;
+        v2(&mount, &group, global)?
     };
     Ok(Capacity {
         mem_total_bytes,
         cgroup_limit_bytes,
     })
+}
+
+// Membership and mount roots are in the same cgroup namespace. A
+// container may bind only its own subtree. Never substitute a host root
+// limit when the worker's membership is outside the visible hierarchy.
+fn locate(
+    root: &Path,
+    mounts: &str,
+    member: &str,
+    legacy: bool,
+) -> Result<(std::path::PathBuf, std::path::PathBuf, bool), &'static str> {
+    let member = relative(member)?;
+    let mut best = None;
+    for line in mounts.lines() {
+        let (left, right) = line.split_once(" - ").ok_or(BAD_LIMIT)?;
+        let mut fields = right.split_ascii_whitespace();
+        let kind = fields.next().ok_or(BAD_LIMIT)?;
+        if legacy {
+            if kind != "cgroup"
+                || !fields
+                    .nth(1)
+                    .is_some_and(|options| options.split(',').any(|s| s == "memory"))
+            {
+                continue;
+            }
+        } else if kind != "cgroup2" {
+            continue;
+        }
+        let mut fields = left.split_ascii_whitespace();
+        let unescape = |s: &str| {
+            s.replace(r"\040", " ")
+                .replace(r"\011", "\t")
+                .replace(r"\012", "\n")
+                .replace(r"\134", "\\")
+        };
+        let base = unescape(fields.nth(3).ok_or(BAD_LIMIT)?);
+        let base = relative(&base)?;
+        let Ok(group) = member.strip_prefix(base) else {
+            continue;
+        };
+        let target = unescape(fields.next().ok_or(BAD_LIMIT)?);
+        let mount = root.join(relative(&target)?);
+        // Prefer the view with the most visible ancestors.
+        let depth = base.components().count();
+        if best.as_ref().is_none_or(|(old, _)| depth < *old) {
+            best = Some((depth, (mount, group.to_owned(), depth == 0)));
+        }
+    }
+    best.map(|(_, location)| location).ok_or(BAD_LIMIT)
 }
 
 fn relative(path: &str) -> Result<&Path, &'static str> {
@@ -79,7 +130,7 @@ fn relative(path: &str) -> Result<&Path, &'static str> {
     }
 }
 
-fn v2(mount: &Path, group: &Path) -> Result<Option<u64>, &'static str> {
+fn v2(mount: &Path, group: &Path, global: bool) -> Result<Option<u64>, &'static str> {
     let mut lowest = None;
     for path in group.ancestors() {
         let dir = mount.join(path);
@@ -90,7 +141,8 @@ fn v2(mount: &Path, group: &Path) -> Result<Option<u64>, &'static str> {
                 // memory controller inherits its parent's limit.
                 let controllers =
                     fs::read_to_string(dir.join("cgroup.controllers")).map_err(|_| BAD_LIMIT)?;
-                if path.parent().is_some() && controllers.split_whitespace().any(|s| s == "memory")
+                if (path.parent().is_some() || !global)
+                    && controllers.split_whitespace().any(|s| s == "memory")
                 {
                     return Err(BAD_LIMIT);
                 }
@@ -121,6 +173,11 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let r = tmp.path();
         put(r, "proc/meminfo", "MemTotal: 65536 kB\n");
+        put(
+            r,
+            "proc/self/mountinfo",
+            "1 2 0:1 / /sys/fs/cgroup ro - cgroup2 cgroup rw",
+        );
         put(r, "proc/self/cgroup", "0::/outer/inner\n");
         put(r, "sys/fs/cgroup/cgroup.controllers", "memory cpu");
         put(r, "sys/fs/cgroup/outer/inner/memory.max", "max");
@@ -144,10 +201,50 @@ mod tests {
     }
 
     #[test]
+    fn mounted_subtrees_respect_the_membership_boundary() {
+        let tmp = tempfile::tempdir().unwrap();
+        let r = tmp.path();
+        put(r, "proc/meminfo", "MemTotal: 16777216 kB\n");
+        put(r, "proc/self/cgroup", "4:cpu,memory:/docker/abc\n");
+        put(
+            r,
+            "proc/self/mountinfo",
+            r"1 2 0:1 /docker/abc /cg\040memory ro - cgroup cgroup rw,cpu,memory",
+        );
+        put(r, "cg memory/memory.limit_in_bytes", "8589934592");
+        put(
+            r,
+            "cg memory/memory.stat",
+            "hierarchical_memory_limit 8589934592",
+        );
+        assert_eq!(read(r).unwrap().cgroup_limit_bytes, Some(8 << 30));
+        put(r, "proc/self/cgroup", "4:cpu,memory:/docker/abcd\n");
+        assert_eq!(read(r), Err(BAD_LIMIT));
+        put(r, "proc/self/cgroup", "0::/docker/abc/worker\n");
+        put(
+            r,
+            "proc/self/mountinfo",
+            "1 2 0:1 /docker/abc /cg ro shared:3 - cgroup2 cgroup rw",
+        );
+        put(r, "cg/worker/memory.max", "max");
+        put(r, "cg/cgroup.controllers", "memory cpu");
+        assert_eq!(read(r), Err(BAD_LIMIT));
+        put(r, "cg/memory.max", "4194304");
+        assert_eq!(read(r).unwrap().cgroup_limit_bytes, Some(4194304));
+        put(r, "proc/self/cgroup", "0::/other\n");
+        assert_eq!(read(r), Err(BAD_LIMIT));
+    }
+
+    #[test]
     fn hybrid_uses_legacy_memory_hierarchy() {
         let tmp = tempfile::tempdir().unwrap();
         let r = tmp.path();
         put(r, "proc/meminfo", "MemTotal: 65536 kB\n");
+        put(
+            r,
+            "proc/self/mountinfo",
+            "1 2 0:1 / /sys/fs/cgroup/memory ro - cgroup cgroup rw,memory",
+        );
         put(r, "proc/self/cgroup", "0::/\n4:memory:/leaf\n");
         put(
             r,

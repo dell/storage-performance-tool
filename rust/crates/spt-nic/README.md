@@ -48,11 +48,13 @@ reads and transfers above the largest eligible class use no pool.
 Known transfers use classes from 1 MiB to 1 GiB. Unknown operations
 leave other contributions intact and prevent pre-warming that driver.
 
-The estimate rounds each mapping to whole system pages. Each driver
-splits the process budget equally between its NICs and the process
-checks their combined charges across all concurrent drivers.
-`peakBytes` is the largest sum across sequential steps.
-`requiredBudgetBytes` also accounts for an uneven split of permits.
+The estimate rounds each mapping to whole system pages. `peakBytes`
+reports the largest sum of buffer sizes in any step. Each driver divides
+its allocation equally among its NICs. Multiply the largest NIC charge
+by the number of NICs, then sum those allocations across concurrent
+drivers to get `poolsNeedBytes`. The largest such sum across sequential
+steps gives `requiredBudgetBytes`. Two drivers each needing 2 MiB on
+one NIC and 1 MiB on another need an 8 MiB budget for 6 MiB of buffers.
 The [Java response](../../../test-fixtures/pool-demand/multipart-seed-response.json)
 is the reference for operations, classes, counts, bytes and pre-warm
 eligibility. Native budgets omit the JVM direct-memory multiplier,

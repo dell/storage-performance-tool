@@ -106,18 +106,25 @@ impl Operation {
             reason: None,
             count_limit: u64::MAX,
         };
-        if self.kind == Kind::Other || (self.kind == Kind::Read && self.ranged) {
-            return Ok(row);
-        }
         let sizes = &self.sizes;
+        let skipped = self.kind == Kind::Other || (self.kind == Kind::Read && self.ranged);
         let bounds = match (&sizes.range, &sizes.listed, &sizes.unknown) {
             (Some(range), None, None) => {
+                if range[0] > range[1] || range[1] > i64::MAX as u64 {
+                    return Err("invalid NIC pool size range");
+                }
                 row.source = sizes.source.clone();
                 std::slice::from_ref(range)
             }
             (None, Some(summary), None) => {
                 row.source = summary.source.clone();
                 if !summary.complete {
+                    if summary.reason.is_none() || !summary.bounds.is_empty() {
+                        return Err("invalid incomplete NIC pool item summary");
+                    }
+                    if skipped {
+                        return Ok(row);
+                    }
                     row.demand = State::Unknown;
                     row.reason = Some(summary.why());
                     return Ok(row);
@@ -125,6 +132,9 @@ impl Operation {
                 summary.checked_bounds()?
             }
             (None, None, reason) => {
+                if skipped {
+                    return Ok(row);
+                }
                 row.demand = State::Unknown;
                 row.reason = Some(
                     reason
@@ -135,13 +145,14 @@ impl Operation {
             }
             _ => return Err("conflicting NIC pool size sources"),
         };
+        if skipped {
+            row.source.clear();
+            return Ok(row);
+        }
         let part = self.part_bytes;
         let mut lo = u64::MAX;
         let mut hi = 0;
         for &[mut low, mut high] in bounds {
-            if low > high || high > i64::MAX as u64 {
-                return Err("invalid NIC pool size range");
-            }
             // A read larger than one part takes the HTTP route. A PUT
             // needs room for a whole part even when its tail is short.
             if part > 0 {
@@ -337,6 +348,7 @@ impl Request {
         let mut remaining = 65536usize;
         for step in &self.steps {
             let mut total = 0u64;
+            let mut required = 0u64;
             let mut resident = 0u64;
             let mut unknown = vec![];
             let mut drivers = vec![];
@@ -352,23 +364,25 @@ impl Request {
                     }
                 }
                 known |= row.demand == State::Known;
+                // A driver splits its allocation equally. Reserve enough
+                // for its largest NIC on each NIC, then add concurrent drivers.
+                let mut largest = 0;
                 for nic in &row.nics {
                     total = total.checked_add(nic.need_bytes).ok_or(OVERFLOW)?;
                     if row.prewarm {
                         resident = resident.checked_add(nic.need_bytes).ok_or(OVERFLOW)?;
                     }
-                    let equal = nic
-                        .need_bytes
-                        .checked_mul(names.len() as u64)
-                        .ok_or(OVERFLOW)?;
-                    report.required_budget_bytes = report.required_budget_bytes.max(equal);
+                    largest = largest.max(nic.need_bytes);
                 }
+                let allocation = largest.checked_mul(names.len() as u64).ok_or(OVERFLOW)?;
+                required = required.checked_add(allocation).ok_or(OVERFLOW)?;
                 drivers.push(row);
             }
             report.peak_bytes = report.peak_bytes.max(total);
+            report.required_budget_bytes = report.required_budget_bytes.max(required);
             report.steps.push(StepDemand {
                 id: step.id.clone(),
-                pools_need_bytes: total,
+                pools_need_bytes: required,
                 prewarm_resident_bytes: resident,
                 known,
                 partial: known && !unknown.is_empty(),
@@ -376,7 +390,6 @@ impl Request {
                 drivers,
             });
         }
-        report.required_budget_bytes = report.required_budget_bytes.max(report.peak_bytes);
         Ok(report)
     }
 }
@@ -387,7 +400,9 @@ impl Demand {
         let budget_bytes = budget.budget_bytes;
         for step in &self.steps {
             for (index, driver) in step.drivers.iter().enumerate() {
-                let share = budget_bytes / driver.nics.len() as u64;
+                let Some(share) = budget_bytes.checked_div(driver.nics.len() as u64) else {
+                    continue;
+                };
                 for nic in &driver.nics {
                     if nic.need_bytes > share {
                         issues.push(Shortfall {

@@ -88,11 +88,9 @@ impl Summary {
             millis: 0,
         };
         let result = summary.read(file, &mut stopped);
-        summary.reason = if stopped() {
-            Some(Reason::BudgetExpired)
-        } else {
-            result.err()
-        };
+        summary.reason = result
+            .err()
+            .or_else(|| stopped().then_some(Reason::BudgetExpired));
         summary.complete = summary.reason.is_none();
         if !summary.complete {
             summary.bounds.clear();

@@ -79,11 +79,12 @@ fn page_rounded_shortfalls_for_uneven_and_concurrent_drivers() {
         cgroup_limit_bytes: None,
     };
     let issues = report.shortfalls(cap.budget(Some(6 * MIB)).unwrap());
-    assert_eq!(issues.len(), 2);
+    assert_eq!(issues.len(), 3);
     assert_eq!(issues[0].nic, Some("a"));
     assert_eq!(issues[0].need_bytes, 4 * MIB);
     assert_eq!(issues[0].budget_bytes, 3 * MIB);
-    assert_eq!(issues[1].step, "parallel");
+    assert_eq!(issues[1].step, "uneven");
+    assert_eq!(issues[2].step, "parallel");
     assert_eq!(issues[1].driver, None);
     assert_eq!(issues[1].need_bytes, 8 * MIB);
     assert!(
@@ -96,6 +97,22 @@ fn page_rounded_shortfalls_for_uneven_and_concurrent_drivers() {
         .unwrap();
     assert_eq!(report.peak_bytes, 3 * MIB);
     assert_eq!(report.required_budget_bytes, 4 * MIB);
+    assert_eq!(report.steps[0].pools_need_bytes, 4 * MIB);
+    let report = demand(json!([{"id":"two","drivers":[driver(3),driver(3)]}]))
+        .estimate(&names, 4096)
+        .unwrap();
+    assert_eq!(report.peak_bytes, 6 * MIB);
+    assert_eq!(report.required_budget_bytes, 8 * MIB);
+    assert_eq!(report.steps[0].prewarm_resident_bytes, 6 * MIB);
+    let issues = report.shortfalls(cap.budget(Some(6 * MIB)).unwrap());
+    assert_eq!(issues.len(), 1);
+    assert_eq!(issues[0].nic, None);
+    assert_eq!(issues[0].need_bytes, 8 * MIB);
+    assert!(
+        report
+            .shortfalls(cap.budget(Some(8 * MIB)).unwrap())
+            .is_empty()
+    );
 }
 
 #[test]
@@ -135,6 +152,15 @@ fn reject_inconsistent_summary_and_arithmetic_overflow() {
             .estimate(&names, 4096)
             .is_err()
     );
+    for op in [
+        json!({"kind":"read","ranged":true,"sizes":{"range":[10,5]}}),
+        json!({"kind":"other","sizes":{"range":[10,5]}}),
+        json!({"kind":"read","sizes":{"listed":{"complete":false,"bounds":[],"items":0}}}),
+        json!({"kind":"read","sizes":{"listed":{"complete":false,"reason":"READ_FAILED","bounds":[[10,5]],"items":1}}}),
+    ] {
+        let req = demand(json!([{"id":"invalid","drivers":[{"concurrency":1,"operations":[op]}]}]));
+        assert!(req.estimate(&names, 4096).is_err());
+    }
     let req = demand(json!([{"id":"overflow","drivers":[driver(2)]}]));
     assert!(req.estimate(&names, 1 << 63).is_err());
     assert!(req.estimate(&[], 4096).is_err());

@@ -25,6 +25,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 
 ### Fixed
 
+- **Native NIC pool estimates** — Capacity checks follow Linux cgroup mounts, including container subtrees and combined v1 controllers. Concurrent drivers now each get enough room for an equal split across NICs. Invalid size bounds and incomplete summaries without a reason are rejected.
+
 - **Native NIC verification** — Permit previews honor `THREADS` unless `--threads` overrides it. Host overrides accept line breaks and empty separators. An empty `--interfaces` clears a profile selection. The preview explains why it skipped each unused interface. An unavailable inventory warns on a listing and fails a requested plan.
 
 - **Native fleet listeners** — The entry metrics endpoint now returns an idle sample when only peers have measurements. A later script error preserves the last completed step’s state. Invalid direct step options fail before the metrics listener binds, and fleet nodes check inline script syntax before contacting workers.
