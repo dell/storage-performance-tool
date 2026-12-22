@@ -1,6 +1,8 @@
 //! One ordered step at a time per worker. Only the session supervisor can
 //! enqueue calls. The transfer, preparation and engine never run on it.
+mod files;
 mod transfer;
+pub use files::Finished;
 
 use super::wire::{Phase, StepReply, StepRequest, step_request::Action};
 use std::{
@@ -27,7 +29,7 @@ pub struct StepInput {
 /// Running a prepared step consumes it. Implementations must observe stop
 /// during both preparation and execution, and return only after drain.
 pub trait Prepared: Send + 'static {
-    fn execute(self, stop: &AtomicBool) -> bool;
+    fn execute(self, stop: &AtomicBool) -> Finished;
 }
 
 pub struct Steps {
@@ -40,8 +42,8 @@ enum State<T> {
     Receiving(Box<Transfer>),
     Preparing(JoinHandle<Option<T>>),
     Prepared(T),
-    Running(JoinHandle<bool>),
-    Finished(bool),
+    Running(JoinHandle<Option<Finished>>),
+    Finished(Box<Finished>),
     Rejected,
 }
 
@@ -85,7 +87,7 @@ impl Steps {
             } else {
                 None
             };
-            let Some(phase) = phase else {
+            let Some((phase, part)) = phase else {
                 let _ = reply.send(Err(Status::failed_precondition(
                     "unexpected worker step command",
                 )));
@@ -103,6 +105,7 @@ impl Steps {
                 sequence: request.sequence,
                 step,
                 phase: phase.into(),
+                part,
             }));
         }
         self.stop.store(true, Ordering::Release);
@@ -125,7 +128,8 @@ impl<T: Prepared> State<T> {
         budget: u64,
         stop: &Arc<AtomicBool>,
         prepare: &Arc<impl Fn(StepInput, &AtomicBool) -> Option<T> + Send + Sync + 'static>,
-    ) -> Option<Phase> {
+    ) -> Option<(Phase, Option<super::wire::Part>)> {
+        let mut part = None;
         match action {
             Action::Begin(begin) if matches!(self, Self::Empty) => {
                 *self = Self::Receiving(Box::new(Transfer::new(begin, budget)?));
@@ -167,7 +171,9 @@ impl<T: Prepared> State<T> {
                     let Self::Running(task) = std::mem::replace(self, Self::Rejected) else {
                         unreachable!()
                     };
-                    *self = Self::Finished(task.join().unwrap_or(false));
+                    if let Ok(Some(files)) = task.join() {
+                        *self = Self::Finished(Box::new(files));
+                    }
                 }
                 Self::Empty | Self::Receiving(_) => return None,
                 _ => (),
@@ -179,23 +185,30 @@ impl<T: Prepared> State<T> {
                 let stop = stop.clone();
                 *self = Self::Running(
                     Builder::new()
-                        .spawn(move || !stop.load(Ordering::Acquire) && step.execute(&stop))
+                        .spawn(move || (!stop.load(Ordering::Acquire)).then(|| step.execute(&stop)))
                         .ok()?,
                 );
+            }
+            Action::Fetch(fetch) => {
+                let Self::Finished(files) = self else {
+                    return None;
+                };
+                part = Some(files.read(fetch)?);
             }
             Action::Release(_) if matches!(self, Self::Finished(_)) => {
                 *self = Self::Empty;
             }
             _ => return None,
         }
-        Some(match self {
+        let phase = match self {
             Self::Empty => Phase::Released,
             Self::Receiving(_) => Phase::Receiving,
             Self::Preparing(_) => Phase::Preparing,
             Self::Prepared(_) => Phase::Prepared,
             Self::Running(_) => Phase::Running,
-            Self::Finished(true) => Phase::Succeeded,
-            Self::Finished(false) | Self::Rejected => Phase::Failed,
-        })
+            Self::Finished(files) if files.success => Phase::Succeeded,
+            Self::Finished(_) | Self::Rejected => Phase::Failed,
+        };
+        Some((phase, part))
     }
 }

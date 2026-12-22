@@ -3,8 +3,8 @@ mod client;
 mod rpc;
 mod server;
 mod steps;
-pub use steps::{Prepared, StepInput, Steps};
-pub use wire::Phase;
+pub use steps::{Finished, Prepared, StepInput, Steps};
+pub use wire::{Artifact, Phase};
 #[cfg(test)]
 mod tests;
 mod wire;

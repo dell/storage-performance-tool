@@ -49,7 +49,9 @@ pub async fn serve_session<F, Fut>(
     on_open: F,
 ) -> Result<spt_cluster::session::Stop>
 where
-    F: FnOnce(std::sync::Arc<std::sync::atomic::AtomicBool>) -> Fut + Send + 'static,
+    F: FnOnce(std::sync::Arc<std::sync::atomic::AtomicBool>, spt_cluster::session::Steps) -> Fut
+        + Send
+        + 'static,
     Fut: Future<Output = ()> + Send + 'static,
 {
     use crate::Payload;
@@ -112,5 +114,5 @@ where
     })
     .await
     .map_err(|_| "worker startup timed out")??;
-    worker.serve(drain, on_open).await
+    worker.serve_with_steps(drain, on_open).await
 }

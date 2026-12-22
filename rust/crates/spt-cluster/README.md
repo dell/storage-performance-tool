@@ -58,8 +58,8 @@ regular file on the Entry Node. It validates each bounded row and writes
 the original bytes to private temporary files in round-robin order. Row
 zero belongs to the Entry Node. The index continues across buffer
 boundaries. Memory for transfer is bounded by one writer buffer per
-participant and one input buffer. Allow local disk space for a copy of
-the inventory. An empty file fails except for cleanup DELETE. Count-only
+participant and one input buffer. Allow temporary storage for a copy of
+the inventory. A memory-backed temporary directory uses RAM for the files. An empty file fails except for cleanup DELETE. Count-only
 recycling requires at least one row per participant. A finite pass or
 timed run can leave a participant idle.
 
@@ -154,8 +154,17 @@ and runs separately from the watchdogs. Step numbers start at one.
    Cancellation, pipe loss and expiry stop the whole session. The
    handler waits for preparation or execution to drain.
 
-The executable still uses the liveness-only interface. Engine dispatch
-and result collection require separate integration.
+### Terminal files
+
+`Controller::fetch` reads a finished step's registered file by
+`Artifact` type before release. The client supplies a byte budget. Both
+ends use consecutive offsets, an exact length and a final SHA-256 digest.
+The client receives a rewound private file only after verification.
+A missing optional file is distinct from an empty file. Treat missing
+required files, a failed transfer or an unconfirmed participant as
+incomplete evidence. Never retry an interrupted exchange on the session.
+The coordinator must check custody and contributor identity before merging
+results. No request carries a host output path.
 
 Normal builds consume [checked-in Rust bindings](src/session/wire.rs)
 and work offline with cached dependencies. After editing the protocol,

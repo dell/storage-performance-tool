@@ -15,8 +15,11 @@ include `dummy-mock`, `js` and `s3`. On Linux x86-64 and arm64 they also report
 
 The [worker launcher](crates/spt-orchestrator/README.md#launch-a-worker-session)
 reserves `spt node --worker-session` for private control over one-way pipes
-and authenticated RPCs. It supports heartbeat and cancellation only.
-It cannot run workloads or serve the REST API. Use plain `spt node` for REST.
+and authenticated RPCs. The private protocol supports preparing and
+starting individual native steps and fetching their terminal files.
+Only trusted launchers may send work. A worker can contact configured
+S3 endpoints. It accepts no scripts or controller-supplied host paths.
+Use plain `spt node` for REST. Public distributed runs are still pending.
 
 ## Run a local step
 

@@ -121,6 +121,13 @@ impl RemoteWorker {
         use super::{Command, Stdio};
         let mut command = Command::new("/proc/self/exe");
         command
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .current_dir("/");
+        if let Some(bus) = std::env::var_os("DBUS_SYSTEM_BUS_ADDRESS") {
+            command.env("DBUS_SYSTEM_BUS_ADDRESS", bus);
+        }
+        command
             .args(["node", "--worker-session"])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -151,6 +158,11 @@ impl RemoteWorker {
 
     pub fn build(&self) -> &EngineBuildInfo {
         self.control.build()
+    }
+
+    /// Use the same authenticated sequence for work and heartbeats.
+    pub fn controller(&mut self) -> &mut Controller {
+        &mut self.control
     }
 
     pub fn lease(&self) -> Duration {

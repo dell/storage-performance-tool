@@ -37,6 +37,7 @@ message StepRequest {
     Empty poll = 6;
     Empty start = 7;
     Empty release = 8;
+    Fetch fetch = 9;
   }
 }
 
@@ -60,6 +61,7 @@ message StepReply {
   uint64 sequence = 1;
   uint64 step = 2;
   Phase phase = 3;
+  Part part = 4;
 }
 enum Phase {
   UNSPECIFIED = 0;
@@ -70,4 +72,34 @@ enum Phase {
   SUCCEEDED = 5;
   FAILED = 6;
   RELEASED = 7;
+}
+
+// An artifact is selected by type only. A final chunk includes the digest
+// over all the returned bytes, including the empty file.
+enum Artifact {
+  UNKNOWN = 0;
+  CUSTODY = 1;
+  ITEMS = 2;
+  LIFECYCLE = 3;
+  EVENT_LOOPS = 4;
+  BUILD = 5;
+  ERRORS = 6;
+  MESSAGES = 7;
+  TOTAL = 8;
+  STEADY = 9;
+  PERIODIC = 10;
+  RESULT = 11;
+  TERMINAL = 12;
+}
+message Fetch {
+  Artifact artifact = 1;
+  uint64 offset = 2;
+}
+message Part {
+  Artifact artifact = 1;
+  uint64 offset = 2;
+  uint64 size = 3;
+  bytes data = 4;
+  bytes sha256 = 5;
+  bool absent = 6;
 }

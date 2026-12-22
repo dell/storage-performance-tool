@@ -7,6 +7,11 @@ mod scenario;
 mod settings;
 mod shuffle;
 
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+pub use scenario::participant;
 pub use scenario::{PreparedStep, Scenario, StepError, ValidatedStep};
 use spt_build_info::EngineBuildInfo;
 use spt_config::Config;

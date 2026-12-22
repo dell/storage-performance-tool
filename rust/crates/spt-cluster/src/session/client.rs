@@ -181,6 +181,18 @@ impl Controller {
         step: u64,
         action: super::wire::step_request::Action,
     ) -> Result<super::Phase, &'static str> {
+        let reply = self.exchange(step, action).await?;
+        if reply.part.is_some() {
+            return Err("unexpected worker artifact");
+        }
+        Ok(reply.phase())
+    }
+
+    pub(super) async fn exchange(
+        &mut self,
+        step: u64,
+        action: super::wire::step_request::Action,
+    ) -> Result<super::wire::StepReply, &'static str> {
         let sequence = self.reserve()?;
         let request = self.key.authorize(super::wire::StepRequest {
             sequence,
@@ -197,6 +209,6 @@ impl Controller {
             return Err("wrong worker step acknowledgement");
         }
         self.sequence = sequence;
-        Ok(phase)
+        Ok(reply)
     }
 }

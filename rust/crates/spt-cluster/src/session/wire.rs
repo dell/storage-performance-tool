@@ -39,7 +39,7 @@ pub struct StepRequest {
     pub sequence: u64,
     #[prost(uint64, tag = "2")]
     pub step: u64,
-    #[prost(oneof = "step_request::Action", tags = "3, 4, 5, 6, 7, 8")]
+    #[prost(oneof = "step_request::Action", tags = "3, 4, 5, 6, 7, 8, 9")]
     pub action: ::core::option::Option<step_request::Action>,
 }
 /// Nested message and enum types in `StepRequest`.
@@ -59,6 +59,8 @@ pub mod step_request {
         Start(super::Empty),
         #[prost(message, tag = "8")]
         Release(super::Empty),
+        #[prost(message, tag = "9")]
+        Fetch(super::Fetch),
     }
 }
 #[allow(clippy::all)]
@@ -95,7 +97,7 @@ pub struct Chunk {
     pub data: ::prost::alloc::vec::Vec<u8>,
 }
 #[allow(clippy::all)]
-#[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct StepReply {
     #[prost(uint64, tag = "1")]
     pub sequence: u64,
@@ -103,6 +105,32 @@ pub struct StepReply {
     pub step: u64,
     #[prost(enumeration = "Phase", tag = "3")]
     pub phase: i32,
+    #[prost(message, optional, tag = "4")]
+    pub part: ::core::option::Option<Part>,
+}
+#[allow(clippy::all)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct Fetch {
+    #[prost(enumeration = "Artifact", tag = "1")]
+    pub artifact: i32,
+    #[prost(uint64, tag = "2")]
+    pub offset: u64,
+}
+#[allow(clippy::all)]
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct Part {
+    #[prost(enumeration = "Artifact", tag = "1")]
+    pub artifact: i32,
+    #[prost(uint64, tag = "2")]
+    pub offset: u64,
+    #[prost(uint64, tag = "3")]
+    pub size: u64,
+    #[prost(bytes = "vec", tag = "4")]
+    pub data: ::prost::alloc::vec::Vec<u8>,
+    #[prost(bytes = "vec", tag = "5")]
+    pub sha256: ::prost::alloc::vec::Vec<u8>,
+    #[prost(bool, tag = "6")]
+    pub absent: bool,
 }
 #[allow(clippy::all)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
@@ -145,6 +173,68 @@ impl Phase {
             "SUCCEEDED" => Some(Self::Succeeded),
             "FAILED" => Some(Self::Failed),
             "RELEASED" => Some(Self::Released),
+            _ => None,
+        }
+    }
+}
+/// An artifact is selected by type only. A final chunk includes the digest
+/// over all the returned bytes, including the empty file.
+#[allow(clippy::all)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
+#[repr(i32)]
+pub enum Artifact {
+    Unknown = 0,
+    Custody = 1,
+    Items = 2,
+    Lifecycle = 3,
+    EventLoops = 4,
+    Build = 5,
+    Errors = 6,
+    Messages = 7,
+    Total = 8,
+    Steady = 9,
+    Periodic = 10,
+    Result = 11,
+    Terminal = 12,
+}
+impl Artifact {
+    /// String value of the enum field names used in the ProtoBuf definition.
+    ///
+    /// The values are not transformed in any way and thus are considered stable
+    /// (if the ProtoBuf definition does not change) and safe for programmatic use.
+    pub fn as_str_name(&self) -> &'static str {
+        match self {
+            Self::Unknown => "UNKNOWN",
+            Self::Custody => "CUSTODY",
+            Self::Items => "ITEMS",
+            Self::Lifecycle => "LIFECYCLE",
+            Self::EventLoops => "EVENT_LOOPS",
+            Self::Build => "BUILD",
+            Self::Errors => "ERRORS",
+            Self::Messages => "MESSAGES",
+            Self::Total => "TOTAL",
+            Self::Steady => "STEADY",
+            Self::Periodic => "PERIODIC",
+            Self::Result => "RESULT",
+            Self::Terminal => "TERMINAL",
+        }
+    }
+    /// Creates an enum from field names used in the ProtoBuf definition.
+    pub fn from_str_name(value: &str) -> ::core::option::Option<Self> {
+        match value {
+            "UNKNOWN" => Some(Self::Unknown),
+            "CUSTODY" => Some(Self::Custody),
+            "ITEMS" => Some(Self::Items),
+            "LIFECYCLE" => Some(Self::Lifecycle),
+            "EVENT_LOOPS" => Some(Self::EventLoops),
+            "BUILD" => Some(Self::Build),
+            "ERRORS" => Some(Self::Errors),
+            "MESSAGES" => Some(Self::Messages),
+            "TOTAL" => Some(Self::Total),
+            "STEADY" => Some(Self::Steady),
+            "PERIODIC" => Some(Self::Periodic),
+            "RESULT" => Some(Self::Result),
+            "TERMINAL" => Some(Self::Terminal),
             _ => None,
         }
     }

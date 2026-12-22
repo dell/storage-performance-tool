@@ -34,6 +34,7 @@ rustix = { version = "1", features = ["process"] }
 
 [target.'cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))'.dependencies]
 spt-cluster = { path = "../spt-cluster" }
+tempfile = "3"
 
 [target.'cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))'.dev-dependencies]
 tokio = { workspace = true, features = ["process"] }

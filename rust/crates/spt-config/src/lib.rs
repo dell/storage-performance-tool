@@ -8,6 +8,21 @@ use expression::Environment;
 use serde_json::{Value, json};
 use std::{collections::HashSet, sync::Arc};
 
+/// A step id is one portable directory component under the result root.
+pub fn validate_step_id(id: &str) -> Result<(), String> {
+    if id.is_empty()
+        || id.len() > 180
+        || id.starts_with('.')
+        || id.ends_with('.')
+        || !id
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || b"_.-".contains(&c))
+    {
+        return Err("invalid load.step.id".into());
+    }
+    Ok(())
+}
+
 const HEADERS: &str = "storage-net-http-headers";
 const QUERY: &str = "storage-net-http-uri-args";
 const SEED: &str = "item-naming-seed";

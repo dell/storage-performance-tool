@@ -176,8 +176,21 @@ seconds and the drain allowance is 30 seconds. Cancellation with a clean
 drain exits 0. Setup failure, launch pipe loss, opening timeout and lease
 expiry exit 1. Invalid arguments exit 2.
 
-Both the native worker and the [Linux canary](examples/ssh_launch.rs) run
-an idle callback. Workload dispatch remains separate work.
+A trusted launcher can access the [step protocol](../spt-cluster/README.md#step-admission)
+through `RemoteWorker::controller`. Local launches use `/` and a minimal
+environment with the system bus override preserved for placement. Native
+workers set umask `0077` and use a private directory in `/tmp` for each
+step. The incoming inventory limit is 64 GiB per step. Provide sufficient
+space for the inventory, output and log files. A hard kill or host crash
+can leave temporary files. SIGINT and SIGTERM request cancellation and
+allow up to 30 seconds for drain. Neither signal confirms completion.
+
+Worker settings can include S3 credentials. Send them only to trusted
+hosts. The worker does not load CLI profiles or evaluate JavaScript.
+It validates received inventory rows and driver settings before voting
+to start. The first storage request, including a bucket check, follows
+explicit admission. The [Linux canary](examples/ssh_launch.rs) and
+`spt verify` exercise session liveness without issuing work.
 
 ## Tests
 

@@ -55,7 +55,7 @@ mod canary {
             fs::File::create_new(dir.join(format!("{pid}-{name}"))).unwrap();
         };
         record("start");
-        let result = serve_session(build(), LEASE, WAIT, move |cancel| async move {
+        let result = serve_session(build(), LEASE, WAIT, move |cancel, _| async move {
             // Neither accidental output nor an exec'd helper may reach the
             // launch channel. Check both the standard and private descriptors.
             println!("fixture worker output");

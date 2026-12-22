@@ -32,8 +32,9 @@ fn serve(_: Option<Slice>, _: bool) -> Outcome {
 ))]
 fn serve(slice: Option<Slice>, scoped: bool) -> Outcome {
     use spt_cluster::session::Stop;
-    use std::{sync::atomic::Ordering, time::Duration};
+    use std::time::Duration;
 
+    const INVENTORY_BYTES: u64 = 64 * 1024 * 1024 * 1024;
     const LEASE: Duration = Duration::from_secs(15);
     const DRAIN: Duration = Duration::from_secs(30);
     let build = super::build();
@@ -41,17 +42,25 @@ fn serve(slice: Option<Slice>, scoped: bool) -> Outcome {
         spt_orchestrator::check_worker_session(&build).map_err(|e| failure(e.into()))?;
         slice.enter(scoped).map_err(|e| failure(e.into()))?;
     }
-    let result = super::control()?.block_on(spt_orchestrator::serve_session(
-        build,
-        LEASE,
-        DRAIN,
-        |stop| async move {
-            // The control session owns admission. There are no step RPCs yet.
-            while !stop.load(Ordering::Acquire) {
-                tokio::time::sleep(Duration::from_millis(50)).await;
-            }
-        },
-    ));
+    // Set a private mask before the first worker thread or file is created.
+    rustix::process::umask(rustix::fs::Mode::from_raw_mode(0o077));
+    let runtime = super::control()?;
+    let result = runtime.block_on(async {
+        tokio::select! {
+            biased;
+            _ = super::signal() => None,
+            outcome = spt_orchestrator::serve_session(build, LEASE, DRAIN, |_, steps| {
+                steps.run(INVENTORY_BYTES, spt_bin::participant::prepare)
+            }) => Some(outcome),
+        }
+    });
+    // Dropping the supervisor signals the engine. Also bound shutdown when
+    // a signal interrupts an active step or a blocking task misses drain.
+    let Some(result) = result else {
+        runtime.shutdown_timeout(DRAIN);
+        return Err(failure("worker interrupted".into()));
+    };
+    runtime.shutdown_background();
     let reason = match result {
         Ok(Stop::Cancelled) => return Ok(()),
         Ok(Stop::LeaseExpired) => "worker lease expired",

@@ -43,13 +43,20 @@ struct Counters {
 struct Work(Arc<Counters>);
 
 impl Prepared for Work {
-    fn execute(self, stop: &AtomicBool) -> bool {
+    fn execute(self, stop: &AtomicBool) -> Finished {
         self.0.started.fetch_add(1, Ordering::SeqCst);
         while self.0.wait.load(Ordering::Acquire) && !stop.load(Ordering::Acquire) {
             std::thread::sleep(Duration::from_millis(1));
         }
         self.0.drained.fetch_add(1, Ordering::SeqCst);
-        !stop.load(Ordering::Acquire)
+        let mut result = Finished::new(!stop.load(Ordering::Acquire));
+        let mut file = tempfile::tempfile().unwrap();
+        file.write_all(&vec![12; CHUNK_BYTES * 2 + 1]).unwrap();
+        result.attach(Artifact::Items, file).unwrap();
+        result
+            .attach(Artifact::Errors, tempfile::tempfile().unwrap())
+            .unwrap();
+        result
     }
 }
 
@@ -296,4 +303,36 @@ async fn invalid_transfers_never_reach_preparation() {
         let _ = timeout(LONG, exit).await.unwrap().unwrap();
         assert_eq!(state.preparing.load(Ordering::Acquire), 0);
     }
+}
+
+#[tokio::test]
+async fn only_finished_steps_return_complete_typed_artifacts() {
+    use std::io::Read;
+    let (_pipe, mut client, exit) = session(LONG, Arc::new(Counters::default())).await;
+    client.prepare(1, input(false)).await.unwrap();
+    until(&mut client, 1, Phase::Prepared).await;
+    client.start(1).await.unwrap();
+    until(&mut client, 1, Phase::Succeeded).await;
+    assert!(
+        client
+            .fetch(1, Artifact::Messages, 100)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let file = client.fetch(1, Artifact::Errors, 0).await.unwrap().unwrap();
+    assert_eq!(file.metadata().unwrap().len(), 0);
+    let n = CHUNK_BYTES * 2 + 1;
+    let mut file = client
+        .fetch(1, Artifact::Items, n as u64)
+        .await
+        .unwrap()
+        .unwrap();
+    client.release(1).await.unwrap();
+    assert!(client.fetch(1, Artifact::Items, n as u64).await.is_err());
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes).unwrap();
+    assert_eq!(bytes, vec![12; n]);
+    drop(_pipe);
+    let _ = timeout(LONG, exit).await.unwrap().unwrap();
 }

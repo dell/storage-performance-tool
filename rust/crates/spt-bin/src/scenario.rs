@@ -147,15 +147,30 @@ impl Scenario {
                 .as_nanos();
             config.merge(&json!({"load":{"step":{"id":format!("step-{ns}")}}}))?;
         }
+        ValidatedStep::resolved(&config, self.home.clone(), self.trusted, precondition, None)
+    }
+}
+
+impl ValidatedStep {
+    fn resolved(
+        config: &Config,
+        home: PathBuf,
+        trusted: bool,
+        precondition: bool,
+        received: Option<ItemPlan>,
+    ) -> Result<Self, StepError> {
         let v = config.values();
-        settings::verify(v, self.trusted)?;
+        settings::verify(v, trusted)?;
         let id = v["load"]["step"]["id"]
             .as_str()
             .ok_or("invalid load.step.id")?;
-        artifacts::validate_id(id)?;
+        spt_config::validate_step_id(id)?;
         let metrics = MetricsConfig::parse(v).map_err(|e| e.to_string())?;
         let op = settings::operation(v)?;
-        let items = ItemPlan::parse(v, op.as_str())?;
+        let items = match received {
+            Some(items) => items,
+            None => ItemPlan::parse(v, op.as_str())?,
+        };
         let inventory = items.has_inventory();
         let recycle = v["load"]["op"]["recycle"]["mode"] == true;
         let limits = settings::limits(v, inventory, items.size())?;
@@ -194,7 +209,7 @@ impl Scenario {
             });
         Ok(ValidatedStep {
             id: id.to_owned(),
-            home: self.home.clone(),
+            home,
             redacted: config.redacted(),
             items,
             op,
@@ -212,6 +227,13 @@ impl Scenario {
 
 impl ValidatedStep {
     pub fn prepare(self) -> Result<PreparedStep, StepError> {
+        self.open(false)?
+            .ok_or_else(|| StepError::Execution("empty item input".into()))
+    }
+
+    // A worker with an empty finite slice or timed input participates in the
+    // barrier but never opens a lane. Standalone empty files remain errors.
+    fn open(self, participant: bool) -> Result<Option<PreparedStep>, StepError> {
         let Self {
             id,
             home,
@@ -230,7 +252,10 @@ impl ValidatedStep {
         let inventory = items.has_inventory();
         let items = items.open()?;
         if items.is_empty() {
-            return Err(StepError::Execution("empty item input".into()));
+            if participant && recycle && limits.duration.is_none() {
+                return Err("count-only recycling requires an item per participant".into());
+            }
+            return Ok(None);
         }
         if !recycle && let Some(rows) = items.len() {
             limits.count = Some(limits.count.map_or(rows, |cap| cap.min(rows)));
@@ -257,7 +282,7 @@ impl ValidatedStep {
             mock_root,
             storage_error: OnceLock::new(),
         };
-        Ok(PreparedStep {
+        Ok(Some(PreparedStep {
             id,
             home,
             redacted,
@@ -267,7 +292,7 @@ impl ValidatedStep {
             limits,
             metrics,
             precondition,
-        })
+        }))
     }
 }
 
@@ -378,3 +403,9 @@ impl PreparedStep {
         Ok(())
     }
 }
+
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+pub mod participant;

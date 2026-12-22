@@ -8,10 +8,15 @@ pub const LIMIT: usize = 1024 * 1024;
 const INVALID: &str = "invalid resolved participant configuration";
 
 impl Config {
+    /// Reject host paths, recursion and unresolved identifiers before admission.
+    pub fn check_participant(&self) -> Result<(), String> {
+        check_scope(&self.values)
+    }
+
     /// Serialize a prepared participant, after replacing inventory paths with
     /// transfer descriptors. The bytes may contain credentials.
     pub fn encode_participant(&self) -> Result<Vec<u8>, String> {
-        check_scope(&self.values)?;
+        self.check_participant()?;
         let mut values = self.values.clone();
         values.as_object_mut().ok_or(INVALID)?.remove("aliasing");
         let bytes = serde_json::to_vec(&values).map_err(|_| INVALID)?;
@@ -74,7 +79,7 @@ fn check_scope(v: &Value) -> Result<(), String> {
         || !v["item"]["naming"]["seed"].is_i64()
         || v["load"]["step"]["id"]
             .as_str()
-            .is_none_or(|s| s.trim().is_empty())
+            .is_none_or(|s| super::validate_step_id(s).is_err())
     {
         return Err(INVALID.into());
     }
@@ -177,6 +182,8 @@ mod tests {
         for (path, replacement) in [
             ("/run/scenario", json!("private-marker")),
             ("/run/node", json!(true)),
+            ("/load/step/id", json!("../../private-marker")),
+            ("/load/step/id", json!("a\nb")),
             ("/item/input/file", json!("/private-marker")),
             ("/item/output/file", json!("/private-marker")),
             ("/item/data/input/file", json!("/private-marker")),
