@@ -244,3 +244,140 @@ async fn loopback_verify_uploads_and_reuses_workers() {
     assert!(output.contains("[local] localhost: PASS"));
     server.kill().await.unwrap();
 }
+
+fn workload(dir: &Path, hosts: &str, output: &str) -> Command {
+    let mut command = Command::new(SPT);
+    command
+        .env_clear()
+        .current_dir(dir)
+        .env("HOME", dir)
+        .env("TMPDIR", dir)
+        .env("PATH", dir)
+        .env("S3_SECRET_KEY", "private-marker")
+        .args([
+            "run",
+            "--headless",
+            "--test-hosts",
+            hosts,
+            "--log-dir",
+            output,
+        ])
+        .kill_on_drop(true);
+    command
+}
+
+#[tokio::test]
+async fn only_admitted_hosts_receive_work_and_run_requires_its_minimum() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path();
+    stub(dir, "echo contacted >> contacted; exit 1");
+    let run_mock = |hosts: &str, name: &str| {
+        let mut command = workload(dir, hosts, name);
+        command.args(["mock", "-n", "7"]);
+        command
+    };
+    run(&mut run_mock("first,first", "bad"), 2).await;
+    assert!(!dir.join("contacted").exists());
+    if refused_without_provenance(dir, &mut run_mock("first", "incomplete")).await {
+        return;
+    }
+    run(&mut run_mock("first,localhost", "failed"), 1).await;
+    assert!(!dir.join("failed").exists());
+    run(
+        run_mock("first,localhost", "passed").arg("--min-hosts=1"),
+        0,
+    )
+    .await;
+    let step = fs::read_dir(dir.join("passed/log"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let custody: serde_json::Value =
+        serde_json::from_slice(&fs::read(step.join("custody.json")).unwrap()).unwrap();
+    assert_eq!(custody["accepted"], 7);
+    assert!(step.join("custody.node-000.json").exists());
+    assert!(!step.join("custody.node-001.json").exists());
+    fs::write(
+        dir.join("extra.js"),
+        r#"Load.config({"load-step-node-addrs":["second"],"load-op-limit-count":1}).run();"#,
+    )
+    .unwrap();
+    run(
+        workload(dir, "first,localhost", "script").args([
+            "--min-hosts=1",
+            "--scenario",
+            "extra.js",
+        ]),
+        1,
+    )
+    .await;
+    assert!(!dir.join("script").exists());
+    assert_eq!(
+        fs::read_to_string(dir.join("contacted"))
+            .unwrap()
+            .lines()
+            .count(),
+        3
+    );
+}
+
+#[tokio::test]
+#[ignore = "isolated Linux OpenSSH server, ssh-keygen and SFTP"]
+async fn loopback_distributed_workloads_reuse_admitted_sessions() {
+    let root = tempfile::tempdir_in("/tmp").unwrap();
+    let dir = root.path();
+    if refused_without_provenance(dir, workload(dir, "fixture", "archive").arg("mock")).await {
+        return;
+    }
+    let (mut server, port) = sshd::server(dir, true).await;
+    sshd::pin(dir, port);
+    let config = dir.join("config");
+    let settings = fs::read_to_string(&config)
+        .unwrap()
+        .replace("Host fixture\n", "Host fixture second\n");
+    fs::write(&config, settings).unwrap();
+    let stage = dir.join("uploads");
+    fs::create_dir(&stage).unwrap();
+    let command = |hosts: &str, output: &str| {
+        let mut cmd = workload(dir, hosts, output);
+        cmd.env("PATH", "/usr/bin:/bin")
+            .arg("--ssh-config")
+            .arg(&config)
+            .arg("--worker-stage-dir")
+            .arg(&stage);
+        cmd
+    };
+    run(command("fixture", "one").args(["mock", "-n", "3"]), 0).await;
+    assert_eq!(fs::read_dir(&stage).unwrap().count(), 0);
+    std::os::unix::fs::symlink(SPT, dir.join("bin/spt")).unwrap();
+    fs::write(
+        dir.join("handoff.js"),
+        include_str!("../../../tests/differential/fixtures/handoff.js"),
+    )
+    .unwrap();
+    run(
+        command("fixture,localhost,second", "many").args([
+            "--scenario",
+            "handoff.js",
+            "--engine-override",
+            "storage.driver.type=dummy-mock",
+        ]),
+        0,
+    )
+    .await;
+    for id in ["diff-seed", "diff-read"] {
+        let step = dir.join("many/log").join(id);
+        let read = |i: usize| {
+            let file = fs::File::open(step.join(format!("custody.node-{i:03}.json"))).unwrap();
+            let row: serde_json::Value = serde_json::from_reader(file).unwrap();
+            row["accepted"].as_u64().unwrap()
+        };
+        assert_eq!([read(0), read(1), read(2)], [2, 2, 1]);
+    }
+    let items = fs::read_to_string(dir.join("many/log/diff-seed/items.csv")).unwrap();
+    assert_eq!(items.lines().count(), 5);
+    assert_eq!(fs::read_dir(&stage).unwrap().count(), 0);
+    server.kill().await.unwrap();
+}

@@ -31,10 +31,21 @@ class Storage(BaseHTTPRequestHandler):
         self.wfile.write(data)
 
     def do_HEAD(self):
+        if self.server.mode in ("created-elsewhere", "still-missing"):
+            self.server.checks += 1
+            if self.server.checks == 1 or self.server.mode == "still-missing":
+                self.reply(404)
+                return
         self.reply(200)
 
     def do_PUT(self):
         data = self.rfile.read(int(self.headers["Content-Length"]))
+        if self.path == "/fixture" and self.server.mode in (
+            "created-elsewhere", "still-missing"
+        ):
+            self.server.provisions += 1
+            self.reply(409)
+            return
         if self.server.idle:
             self.connection.settimeout(0.2)
         if self.server.slow:
@@ -71,6 +82,7 @@ def check(binary, mode, work):
     with ThreadingHTTPServer(("127.0.0.1", 0), Storage) as server:
         server.puts = server.gets = server.deletes = 0
         server.objects = {}
+        server.checks = server.provisions = 0
         server.mode = mode
         server.slow = mode == "slow"
         server.idle = mode == "idle"
@@ -79,6 +91,8 @@ def check(binary, mode, work):
             "forbidden": {1, 2},
             "at-limit": {2},
             "limit": {2, 3},
+            "created-elsewhere": set(),
+            "still-missing": set(),
             "idle": set(),
             "slow": set(),
         }.get(mode, {2})
@@ -153,11 +167,18 @@ def check(binary, mode, work):
                 "at-limit": (0, 5, 0, 0, 4),
                 "limit": (0, 3, 0, 0, 1),
                 "partial": (0, 5, 8, 4, 0),
+                "created-elsewhere": (0, 5, 0, 0, 5),
+                "still-missing": (1, 0, 0, 0, 0),
                 "idle": (0, 5, 0, 0, 5),
                 "slow": (0, 5, 0, 0, 5),
             }[mode]
         )
         files = sorted(work.glob("log/*/custody.json"))
+        if mode in ("created-elsewhere", "still-missing"):
+            assert (server.checks, server.provisions) == (2, 1)
+            if mode == "still-missing":
+                assert not files
+                return
         assert len(files) == (3 if mode == "partial" else 1)
         failures = 0
         reason = {"forbidden": "HTTP 403", "timeout": "transport failure"}.get(
@@ -191,6 +212,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary", type=Path)
     modes = ["partial", "all", "at-limit", "limit", "idle", "slow", "forbidden", "timeout"]
+    modes += ["created-elsewhere", "still-missing"]
     parser.add_argument("--case", choices=modes)
     options = parser.parse_args()
     for mode in [options.case] if options.case else modes:

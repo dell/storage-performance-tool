@@ -1,3 +1,5 @@
+mod controller;
+mod distributed;
 mod scope;
 mod status;
 mod verify;
@@ -23,7 +25,7 @@ use tokio::runtime::Runtime;
 const HELP: &str = "Storage Performance Tool (native preview)
 Usage: spt <command> [options]
 
-  run       Local write, read, mock or JavaScript scenario
+  run       Local or distributed write, read, mock or JavaScript scenario
   engine    Run a standalone step with --key=value engine flags
   node      Start a local REST worker
   verify    Verify local or remote native worker sessions
@@ -73,7 +75,7 @@ fn command(args: &[String]) -> Outcome {
         "version" if help => println!("Usage: spt version [--json]"),
         "help" | "--help" | "-h" => println!("{HELP}"),
         "run" if help => println!("{}", spt_cli::help()),
-        "run" => return local(args),
+        "run" => return workload(args),
         "verify" if help => println!("{}", spt_cli::verify::help()),
         "verify" => return verify::run(args),
         "status" if help => println!("{}", spt_cli::status::help()),
@@ -150,7 +152,7 @@ fn run_id() -> i64 {
         .as_millis() as i64
 }
 
-fn local(args: &[String]) -> Outcome {
+fn workload(args: &[String]) -> Outcome {
     let run = spt_cli::parse(args).map_err(argument)?;
     if !run.warnings.is_empty() {
         spt_tui::diagnostic(format!("Warning: {}", run.warnings.join("\nWarning: ")));
@@ -168,6 +170,11 @@ fn local(args: &[String]) -> Outcome {
         cancel: cancellation(&rt, run.auto_terminate_seconds),
         publish: Arc::new(|_| {}),
     };
+    if let Some(options) = &run.fleet {
+        let result = distributed::run(&rt, &mut scenario, &run, options, source.as_deref());
+        rt.shutdown_timeout(Duration::from_secs(3));
+        return result;
+    }
     // Never create seed objects for a statically invalid read or cleanup.
     // JavaScript supplies steps dynamically and is validated at each callback.
     let steps = run
@@ -184,28 +191,34 @@ fn local(args: &[String]) -> Outcome {
             return script(&scenario, &source).map_err(failure);
         }
         for (i, step) in steps.into_iter().enumerate() {
-            if i > 0 {
-                let start = Instant::now();
-                while start.elapsed() < Duration::from_secs(run.phase_pause_seconds) {
-                    if scenario.cancel.load(Relaxed) {
-                        return Err(failure("run cancelled".into()));
-                    }
-                    std::thread::sleep(Duration::from_millis(20));
-                }
-            }
+            pause(&scenario.cancel, i, run.phase_pause_seconds)?;
             step.prepare()
                 .map_err(step_error)?
                 .execute(&scenario.cancel, &scenario.publish)
                 .map_err(failure)?;
         }
-        if let Some(path) = run.temporary_items {
-            fs::remove_file(path)
-                .map_err(|_| failure("cannot remove temporary inventory".into()))?;
-        }
-        Ok(())
+        remove_temporary_items(&run)
     })();
     display.finish(result.is_ok(), &run.output);
     result
+}
+
+fn pause(cancel: &AtomicBool, phase: usize, seconds: u64) -> Outcome {
+    let start = Instant::now();
+    while phase > 0 && start.elapsed() < Duration::from_secs(seconds) {
+        if cancel.load(Relaxed) {
+            return Err(failure("run cancelled".into()));
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    Ok(())
+}
+
+fn remove_temporary_items(run: &spt_cli::Run) -> Outcome {
+    if let Some(path) = &run.temporary_items {
+        fs::remove_file(path).map_err(|_| failure("cannot remove temporary inventory".into()))?;
+    }
+    Ok(())
 }
 
 struct Options {

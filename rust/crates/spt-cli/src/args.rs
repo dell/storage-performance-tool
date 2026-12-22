@@ -21,7 +21,7 @@ pub(super) enum Workload {
 #[command(
     name = "spt run",
     bin_name = "spt run",
-    about = "Run a local benchmark. S3 runs require endpoints, credentials and a bucket.",
+    about = "Run a local or distributed benchmark. S3 runs require endpoints, credentials and a bucket.",
     args_override_self = true
 )]
 pub(super) struct Flags {
@@ -114,11 +114,8 @@ pub(super) struct Flags {
     /// Repeatable engine setting, path=value.
     #[arg(long)]
     pub engine_override: Vec<String>,
-    /// Single loopback host only.
-    #[arg(long, alias = "hosts")]
-    pub test_hosts: Option<String>,
-    #[arg(long, default_value_t = 0)]
-    pub min_hosts: u32,
+    #[command(flatten)]
+    pub workers: super::verify::WorkerFlags,
     #[arg(long, hide = true)]
     pub attach_existing: bool,
     #[arg(long, default_value_t = 0)]
@@ -193,26 +190,6 @@ impl Environment {
             .filter(|_| needed)
             .map(|s| s.parse().map_err(|_| format!("invalid {key}")))
             .transpose()
-    }
-
-    pub fn require_local(&self, flags: &Flags) -> Result<(), String> {
-        let local = |host: &str| {
-            matches!(
-                host.trim().to_ascii_lowercase().as_str(),
-                "localhost" | "127.0.0.1" | "::1" | "[::1]"
-            )
-        };
-        let remote = match &flags.test_hosts {
-            Some(host) => !local(host),
-            None => ["HOSTS", "WORKER_HOSTS"]
-                .iter()
-                .filter_map(|key| self.get(key))
-                .any(|host| !local(host)),
-        };
-        if remote || flags.attach_existing || flags.min_hosts > 1 {
-            return Err("remote and multi-host runs are unavailable in the local profile. Check --test-hosts, HOSTS and WORKER_HOSTS".into());
-        }
-        Ok(())
     }
 }
 

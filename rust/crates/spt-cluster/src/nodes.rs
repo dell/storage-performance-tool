@@ -82,6 +82,9 @@ fn optional_list<'a>(value: &'a Value, error: &'static str) -> Result<&'a [Value
 
 // Worker identity only. No DNS or connection attempts during slicing.
 fn address(raw: &str, default: u64) -> Result<String, &'static str> {
+    if let Ok(ip) = raw.parse::<std::net::Ipv6Addr>() {
+        return Ok(format!("[{ip}]:{default}"));
+    }
     let (host, port) = match raw.split_once(':') {
         None => (raw, default),
         Some((_, port)) if !port.bytes().all(|b| b.is_ascii_digit()) => {

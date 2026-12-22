@@ -26,10 +26,11 @@ fn slice_errors_precede_startup_and_do_not_echo_values() {
     )
     .unwrap();
     let local = binary(home.path(), "run")
-        .args(["mock", "-n", "1", "--cgroup-slice", "synthetic.slice"])
+        .args(["mock", "-n", "1", "--cgroup-slice", "synthetic.service"])
         .output()
         .unwrap();
     assert_eq!(local.status.code(), Some(2));
+    assert!(!String::from_utf8_lossy(&local.stderr).contains("synthetic"));
     for mode in ["engine", "node"] {
         for invalid in [
             vec!["--spt-check-scope"],

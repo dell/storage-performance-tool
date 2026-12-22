@@ -552,3 +552,12 @@ fn a_single_blank_endpoint_is_left_to_the_driver() {
         }
     }
 }
+
+#[test]
+fn ipv6_participant_names_keep_the_port_separate() {
+    let base = config(&["--load-step-id=work", "--load-step-node-addrs=2001:db8::1"]);
+    assert_eq!(
+        LinearPlan::new(&base).unwrap().participants(),
+        ["entry", "[2001:db8::1]:1099"]
+    );
+}

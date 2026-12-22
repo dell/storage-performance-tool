@@ -214,9 +214,12 @@ fn env_and_flag_precedence() {
 }
 
 #[test]
-fn reject_remote_even_when_only_one_host() {
+fn select_worker_sessions_only_for_remote_multi_host_or_placed_runs() {
     for args in [
-        "run mock --test-hosts outside.example",
+        "run mock --test-hosts --bad",
+        "run mock --test-hosts host --worker-stage-dir relative",
+        "run mock --test-hosts host --ssh-config relative",
+        "run mock --cgroup-slice bad",
         "run mock --hosts 127.0.0.1,localhost",
         "run mock --min-hosts 2",
         "run mock --attach-existing",
@@ -224,11 +227,25 @@ fn reject_remote_even_when_only_one_host() {
     ] {
         assert!(resolve(args, Environment::default()).is_err());
     }
-    for key in ["HOSTS", "WORKER_HOSTS"] {
-        let remote = || Environment([(key.into(), "outside.example".into())].into());
-        assert!(resolve("run mock", remote()).is_err());
-        assert!(resolve("run mock --test-hosts localhost", remote()).is_ok());
-    }
+    let hosts = || Environment([("HOSTS".into(), "a@outside.example,localhost".into())].into());
+    let fleet = resolve("run mock --min-hosts 1", hosts())
+        .unwrap()
+        .fleet
+        .unwrap();
+    assert_eq!(fleet.hosts[0].address, "outside.example");
+    assert_eq!(fleet.hosts[0].label, "a@outside.example");
+    assert!(fleet.hosts[1].local);
+    assert_eq!(fleet.minimum, 1);
+    assert!(run("run mock --test-hosts outside.example").fleet.is_some());
+    assert!(run("run mock --cgroup-slice bench.slice").fleet.is_some());
+    assert!(
+        resolve("run mock --test-hosts localhost", hosts())
+            .unwrap()
+            .fleet
+            .is_none()
+    );
+    let legacy = Environment([("WORKER_HOSTS".into(), "outside.example".into())].into());
+    assert!(resolve("run mock", legacy).is_err());
 }
 
 #[test]
@@ -320,7 +337,10 @@ fn process_and_dotenv_precedence() {
         );
         assert!(env::var_os("S3_SECRET_KEY").is_none());
         fs::write(".env", "HOSTS=outside.example\n").unwrap();
-        assert!(parse(&args("run mock")).is_err());
+        assert_eq!(
+            parse(&args("run mock")).unwrap().fleet.unwrap().hosts[0].address,
+            "outside.example"
+        );
         assert!(parse(&args("run mock --test-hosts 127.0.0.1")).is_ok());
         fs::write(".env", "S3_SECRET_KEY='private\n").unwrap();
         let err = parse(&args("run write")).err().unwrap();

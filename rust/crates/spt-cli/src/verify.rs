@@ -11,9 +11,15 @@ use std::{collections::HashSet, net::IpAddr, path::PathBuf};
     after_help = "Workers require Linux x86-64 or arm64. For a different controller platform, use a release build and a remote-only host list. This downloads a verified Linux release over HTTPS. Remote hosts use OpenSSH and SFTP with strict host key checks. This checks private worker sessions only. NIC and RDMA checks are unavailable."
 )]
 struct Flags {
+    #[command(flatten)]
+    workers: WorkerFlags,
+}
+
+#[derive(clap::Args, Default)]
+pub(super) struct WorkerFlags {
     /// Comma-separated [user@]host list (HOSTS, or local 127.0.0.1).
-    #[arg(long, value_name = "LIST")]
-    test_hosts: Option<String>,
+    #[arg(long, alias = "hosts", value_name = "LIST")]
+    pub(super) test_hosts: Option<String>,
     /// Minimum number of successful workers. Zero requires every worker.
     #[arg(long, default_value_t = 0, value_name = "N")]
     min_hosts: usize,
@@ -41,6 +47,7 @@ pub struct Verify {
 }
 
 pub struct Destination {
+    pub address: String,
     pub label: String,
     pub local: bool,
 }
@@ -48,6 +55,19 @@ pub struct Destination {
 pub fn parse(args: &[String]) -> Result<Verify, String> {
     let flags = Flags::try_parse_from(args)
         .map_err(|_| "invalid verify arguments, see spt verify --help")?;
+    let env = Environment::load()?;
+    if env.get("SPT_INTERFACES").is_some()
+        || env.get("SPT_HOST_INTERFACES").is_some()
+        || env
+            .get("SPT_RDMA")
+            .is_some_and(|v| !matches!(v.to_ascii_lowercase().as_str(), "f" | "0" | "false"))
+    {
+        return Err("native verify does not yet support NIC or RDMA checks".into());
+    }
+    resolve(flags.workers, &env)
+}
+
+pub(super) fn resolve(flags: WorkerFlags, env: &Environment) -> Result<Verify, String> {
     spt_core::validate_stage_dir(flags.worker_stage_dir.as_deref())?;
     if let Some(slice) = &flags.cgroup_slice {
         spt_core::validate_system_slice(slice)?;
@@ -58,15 +78,6 @@ pub fn parse(args: &[String]) -> Result<Verify, String> {
         .is_some_and(|path| !path.is_absolute())
     {
         return Err("--ssh-config requires an absolute path".into());
-    }
-    let env = Environment::load()?;
-    if env.get("SPT_INTERFACES").is_some()
-        || env.get("SPT_HOST_INTERFACES").is_some()
-        || env
-            .get("SPT_RDMA")
-            .is_some_and(|v| !matches!(v.to_ascii_lowercase().as_str(), "f" | "0" | "false"))
-    {
-        return Err("native verify does not yet support NIC or RDMA checks".into());
     }
     let list = flags
         .test_hosts
@@ -99,11 +110,12 @@ pub fn parse(args: &[String]) -> Result<Verify, String> {
         } else {
             address.to_ascii_lowercase()
         };
-        if !seen.insert(name) {
-            return Err("duplicate verification host".into());
+        if !seen.insert(name.clone()) {
+            return Err("duplicate worker host".into());
         }
         hosts.push(Destination {
             label: host.label,
+            address: name,
             local,
         });
     }

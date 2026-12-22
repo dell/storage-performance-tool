@@ -120,6 +120,11 @@ impl Scenario {
     }
 
     pub fn validate(&self, class: &str, overlay: &Value) -> Result<ValidatedStep, StepError> {
+        let (config, precondition) = self.resolve(class, overlay)?;
+        ValidatedStep::resolved(&config, self.home.clone(), self.trusted, precondition, None)
+    }
+
+    pub fn resolve(&self, class: &str, overlay: &Value) -> Result<(Config, bool), StepError> {
         if self.cancel.load(Relaxed) {
             return Err(StepError::Execution("run cancelled".into()));
         }
@@ -147,7 +152,7 @@ impl Scenario {
                 .as_nanos();
             config.merge(&json!({"load":{"step":{"id":format!("step-{ns}")}}}))?;
         }
-        ValidatedStep::resolved(&config, self.home.clone(), self.trusted, precondition, None)
+        Ok((config, precondition))
     }
 }
 

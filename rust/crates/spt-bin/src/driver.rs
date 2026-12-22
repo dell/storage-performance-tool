@@ -230,7 +230,13 @@ impl Target {
                 result = async {
                     if !client.bucket_exists(&bucket).await? {
                         if !create { return Err("target bucket does not exist".to_owned()); }
-                        client.request("PUT", &bucket, &[]).await?;
+                        // Another admitted worker may have created the same
+                        // bucket after our HEAD. Never replay the PUT.
+                        if let Err(error) = client.request_typed("PUT", &bucket, &[]).await
+                            && (error != RequestError::Http(409) || !client.bucket_exists(&bucket).await?)
+                        {
+                            return Err(format!("S3 PUT returned {error}"));
+                        }
                     }
                     Ok(())
                 } => result,

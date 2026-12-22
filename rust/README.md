@@ -19,7 +19,7 @@ and authenticated RPCs. The private protocol supports preparing and
 starting individual native steps and fetching their terminal files.
 Only trusted launchers may send work. A worker can contact configured
 S3 endpoints. It accepts no scripts or controller-supplied host paths.
-Use plain `spt node` for REST. Public distributed runs are still pending.
+Use plain `spt node` for REST.
 
 ## Run a local step
 
@@ -54,7 +54,7 @@ or `SSL_CERT_FILE`. PQC modes are `off`, `prefer` and `require`. Choose an
 explicit inventory for reads or let the CLI seed one. Keep input files immutable
 during the run. The engine caches small lists and uses a bounded index for large
 ones. A CSV row may contain at most 8192 bytes. Multipart, ranges, integrity
-verification, storage listing, multi-host runs and optional drivers are outside
+verification, storage listing and optional drivers are outside
 this preview. [Configuration](crates/spt-config/README.md) documents the full
 schema and expression subset. Schema visibility alone does not imply execution
 support.
@@ -66,6 +66,47 @@ CreateLoad, PreconditionLoad, ReadLoad, DeleteLoad and NoopLoad steps.
 Java class loading are unavailable. Helpers support sleep, echo and limited
 CSV cleanup without a shell. File helpers require Unix. The 51 shipped source
 files are checked for syntax. Only the supported steps execute.
+
+## Run a distributed step
+
+Verify the same trusted Linux hosts before issuing a workload.
+
+```sh
+./target/debug/spt verify --test-hosts entry.example,worker.example
+./target/debug/spt run mock --test-hosts entry.example,worker.example -n 101 --headless
+```
+
+For `write`, `read`, `mock` and trusted linear JavaScript scenarios,
+`--test-hosts` and `HOSTS` follow the [verification rules](#verify-native-worker-sessions).
+**Check your working directory and profiles before a run. Each admitted
+worker receives the resolved step settings, including S3 credentials.**
+Use `--test-hosts localhost` to override remote defaults. A single local
+run stays in process unless you request a system slice. Otherwise the
+controller starts separate workers. You can use `--ssh-config`,
+`--worker-stage-dir` and `--cgroup-slice` as with verification.
+
+By default all hosts must join. A positive `--min-hosts` allows initial
+failures. The first admitted host in input order is the Entry Node.
+After admission the set stays fixed. A lost participant fails the run
+even if enough other workers remain. Concurrency applies to each worker.
+The controller splits counts and rates, distributes input rows in round-robin
+order and joins successful item lists in worker order. A counted recycling
+read needs at least one input row per participant. Omit the naming seed
+for independent random names. Explicit RANDOM expressions are evaluated
+once per participant for each distributed step. Duplicate RANDOM seeds
+for generated creates fail before workload admission.
+
+Scripts, profiles, inventory paths and result directories stay on the
+controller. Select workers outside the script. Terminal metrics combine
+the workers' histogram samples. An idle slice contributes zero and has
+no steady window. After a loss, use the remaining per-node files and
+item rows for recovery. A partial list can omit objects. The controller
+withholds complete summaries when a receipt is missing or inconsistent.
+See [step collection](crates/spt-cluster/README.md#collecting-a-distributed-step).
+
+This route currently reports terminal samples only. Distributed REST
+submission and live fleet monitoring are still pending. The standalone
+`engine` and REST `node` commands continue to run a single engine.
 
 ## Monitor and control
 

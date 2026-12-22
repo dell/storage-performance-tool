@@ -17,6 +17,7 @@ pub const EXIT_ARGUMENT: u8 = 2;
 
 // Intentionally no Debug/Serialize. In particular, engine_args carries credentials.
 pub struct Run {
+    pub fleet: Option<verify::Verify>,
     /// Native home_dir. The engine writes log/<step-id>/ below this directory.
     pub output: PathBuf,
     pub steps: Vec<Step>,
@@ -77,7 +78,28 @@ impl Flags {
                     .into(),
             );
         }
-        env.require_local(&self)?;
+        if self.attach_existing {
+            return Err("native workers require a private launch, remove --attach-existing".into());
+        }
+        if self
+            .workers
+            .test_hosts
+            .as_deref()
+            .is_none_or(|v| v.trim().is_empty())
+            && env.get("WORKER_HOSTS").is_some_and(|v| {
+                !matches!(
+                    v.to_ascii_lowercase().as_str(),
+                    "localhost" | "127.0.0.1" | "::1" | "[::1]"
+                )
+            })
+        {
+            return Err(
+                "use --test-hosts to select workers explicitly instead of WORKER_HOSTS".into(),
+            );
+        }
+        let workers = verify::resolve(std::mem::take(&mut self.workers), &env)?;
+        let local = workers.hosts.len() == 1 && workers.hosts[0].local && workers.slice.is_none();
+        let fleet = (!local).then_some(workers);
         let now = time::OffsetDateTime::now_utc();
         let stamp = format!(
             "{:04}{:02}{:02}.{:02}{:02}{:02}.{:03}",
@@ -113,6 +135,7 @@ impl Flags {
             return Err("empty results directory".into());
         }
         let mut run = Run {
+            fleet,
             output,
             steps: vec![],
             engine_args: vec![],

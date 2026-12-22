@@ -1,6 +1,10 @@
-use super::{Probe, Verify, argument, failure};
+//! Shared staged worker admission for verification and distributed runs.
+use super::{argument, failure};
 use spt_build_info::{EngineBuildInfo, RecordStatus};
-use spt_orchestrator::{Payload, Platform, SshHost, WorkerImage};
+use spt_cli::verify::Verify;
+use spt_cluster::fleet::Member;
+use spt_orchestrator::{Payload, Platform, RemoteWorker, SshHost, WorkerImage};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::{
     sync::{Arc, OnceLock},
     time::Duration,
@@ -11,7 +15,7 @@ mod cache;
 const PARALLEL: usize = 4;
 type Result<T> = std::result::Result<T, &'static str>;
 
-pub(super) fn probe(options: &Verify) -> std::result::Result<Vec<Probe>, (u8, String)> {
+fn destinations(options: &Verify) -> std::result::Result<Vec<Option<SshHost>>, (u8, String)> {
     let hosts = options
         .hosts
         .iter()
@@ -25,13 +29,23 @@ pub(super) fn probe(options: &Verify) -> std::result::Result<Vec<Probe>, (u8, St
             }
         })
         .collect::<std::result::Result<Vec<_>, _>>()?;
+    Ok(hosts)
+}
+
+pub(super) fn probe(
+    options: &Verify,
+) -> std::result::Result<Vec<Result<&'static str>>, (u8, String)> {
+    let hosts = destinations(options)?;
     let runtime = crate::control()?;
     let results = runtime.block_on(async {
         let mut tasks = JoinSet::new();
         let result = tokio::select! {
             biased;
             _ = crate::signal() => Err("verification interrupted"),
-            outcome = probe_all(options, hosts, &mut tasks) => outcome,
+            outcome = admit(options, hosts, &mut tasks, |worker, source| async move {
+                worker.close_idle().await?;
+                Ok(source)
+            }) => outcome,
         };
         // Process owners schedule reaping on drop. Finish cancellation
         // while the runtime can still accept that work.
@@ -61,10 +75,10 @@ fn fixed_platform(
     development: bool,
 ) -> Result<Option<Platform>> {
     if needs_local && local.is_none() {
-        return Err("local verification requires Linux x86-64 or arm64");
+        return Err("local worker launch requires Linux x86-64 or arm64");
     }
     if development && local.is_none() {
-        return Err("remote verification from this platform requires a release controller");
+        return Err("remote worker launch from this platform requires a release controller");
     }
     Ok(if needs_local || development {
         local
@@ -115,19 +129,55 @@ impl Image {
     }
 }
 
-async fn probe_all(
+pub struct Admitted {
+    pub member: Member<RemoteWorker>,
+    pub build: EngineBuildInfo,
+}
+
+pub(super) async fn launch(
+    options: &Verify,
+    cancelled: &AtomicBool,
+) -> std::result::Result<Vec<Result<Admitted>>, (u8, String)> {
+    let hosts = destinations(options)?;
+    let mut tasks = JoinSet::new();
+    let stop = async {
+        while !cancelled.load(Ordering::Relaxed) {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    let result = tokio::select! {
+        biased;
+        _ = stop => Err("worker launch interrupted"),
+        result = admit(options, hosts, &mut tasks, |worker, _| async move {
+            Ok(Admitted {
+                build: worker.build().clone(),
+                member: Member::new(worker),
+            })
+        }) => result,
+    };
+    tasks.shutdown().await;
+    result.map_err(|e| failure(e.into()))
+}
+
+async fn admit<T: Send + 'static, F: Future<Output = Result<T>> + Send + 'static>(
     options: &Verify,
     hosts: Vec<Option<SshHost>>,
-    tasks: &mut JoinSet<(usize, Probe)>,
-) -> Result<Vec<Probe>> {
+    tasks: &mut JoinSet<(usize, Result<T>)>,
+    finish: impl Fn(RemoteWorker, &'static str) -> F + Send + Copy + 'static,
+) -> Result<Vec<Result<T>>> {
     let controller = crate::build();
     if controller.status() != RecordStatus::Complete {
-        return Err("verification requires a complete native controller build record");
+        return Err("worker launch requires a complete native controller build record");
     }
     let local = hosts.iter().any(Option::is_none);
     let remote = hosts.iter().any(Option::is_some);
     let mut pending = hosts.into_iter().enumerate().peekable();
-    let mut results = vec![Err("worker probe did not finish"); options.hosts.len()];
+    let mut results = Vec::from_iter(
+        options
+            .hosts
+            .iter()
+            .map(|_| Err("worker admission did not finish")),
+    );
     let platform =
         if let Some(platform) = fixed_platform(local_platform(), local, controller.development)? {
             platform
@@ -163,7 +213,10 @@ async fn probe_all(
             let slice = options.slice.clone();
             let dir = options.directory.clone();
             tasks.spawn(async move {
-                let result = probe_one(host, &image, dir.as_deref(), slice.as_deref()).await;
+                let result = match start(host, &image, dir.as_deref(), slice.as_deref()).await {
+                    Ok((worker, source)) => finish(worker, source).await,
+                    Err(e) => Err(e),
+                };
                 (index, result)
             });
         }
@@ -176,12 +229,12 @@ async fn probe_all(
     Ok(results)
 }
 
-async fn probe_one(
+async fn start(
     host: Option<SshHost>,
     image: &Image,
     dir: Option<&str>,
     slice: Option<&str>,
-) -> Probe {
+) -> Result<(RemoteWorker, &'static str)> {
     let (mut worker, source) = if let Some(host) = host {
         let upload = image.upload.as_ref().ok_or("missing worker image")?;
         let staged = host.stage(upload, dir).await?;
@@ -206,9 +259,11 @@ async fn probe_one(
             )
         }
     };
-    worker.heartbeat().await?;
-    worker.close_idle().await?;
-    Ok(source)
+    if let Err(error) = worker.heartbeat().await {
+        let _ = worker.close_idle().await;
+        return Err(error);
+    }
+    Ok((worker, source))
 }
 
 #[cfg(test)]

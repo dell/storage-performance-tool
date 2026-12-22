@@ -1,6 +1,6 @@
 //! Native admission probe. No REST listener, step dispatch or storage requests.
-use super::{Outcome, argument, failure};
-use spt_cli::verify::Verify;
+use super::{Outcome, argument, controller::probe, failure};
+
 use std::io::{self, Write};
 
 pub fn run(args: &[String]) -> Outcome {
@@ -32,8 +32,3 @@ pub fn run(args: &[String]) -> Outcome {
     }
     Ok(())
 }
-
-type Probe = Result<&'static str, &'static str>;
-
-mod controller;
-use controller::probe;

@@ -12,8 +12,8 @@ diagnostics by using `Config::redacted()`.
 The Entry Node participates first and disables its local periodic output.
 Every participant keeps the original concurrency, time limit and run ID.
 Worker addresses include a port. Hostnames are compared in lowercase.
-The planner accepts IPv4 addresses and hostnames, including an optional
-port, and the CLI's comma-separated Host Overrides. Use lowercase `entry`
+The planner accepts IPv4 addresses and hostnames with an optional
+port, bare IPv6 addresses and the CLI's comma-separated Host Overrides. Use lowercase `entry`
 for the Entry Node and an explicit port for a worker named `entry`.
 A scenario can clear inherited `load.step.node.addrs` or
 `storage.net.interfaces` with `null`. The planner resolves overrides
@@ -73,9 +73,8 @@ It checks the length and digest at completion. Before admission,
 descriptor. The controller must remove its input filename from the
 participant configuration. A received inventory cannot name a host file.
 
-This is an internal library. The executable continues to reject
-distributed runs. Before dispatch, the coordinator must validate each
-slice's driver settings, distribute inventories and apply worker access
+The [native controller](../../README.md#run-a-distributed-step) validates each
+slice's driver settings, distributes inventories and applies worker access
 controls. The planner grants no file, endpoint or
 device access. Standalone DELETE and composite steps need separate plans.
 

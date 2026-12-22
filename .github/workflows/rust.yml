@@ -56,7 +56,7 @@ jobs:
           build_native
           build_native --no-default-features
           cargo test --locked --target "$TARGET" -p spt-orchestrator --features controller --lib staging::process
-          cargo test --locked --target "$TARGET" -p spt-bin --bin spt verify::controller
+          cargo test --locked --target "$TARGET" -p spt-bin --bin spt controller::
 
   governance:
     name: Dependency policy and offline builds

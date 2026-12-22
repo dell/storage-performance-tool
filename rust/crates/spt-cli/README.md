@@ -9,9 +9,9 @@ For read-only monitoring, `spt status` accepts multiple hosts and uses
 `HOSTS` alone for its host default. See [Check node status](../../README.md#check-node-status)
 for the port, authentication and exit codes.
 
-## Local run plans
+## Run plans
 
-`spt-cli` turns arguments into a local run plan. The binary supplies the engine,
+`spt-cli` turns arguments into a run plan. The binary supplies the engine,
 scenario runtime, cancellation, result files and exit status. This library never
 starts a worker, mutates the environment or writes a scenario to disk.
 
@@ -43,15 +43,18 @@ A malformed or unreadable file stops the run. An unset file is optional.
 | Parallel clients | `THREADS` | 1 |
 | Payload | `SPT_OBJECT_DATA_COMPRESSIBILITY`, `SPT_OBJECT_DATA_DEDUPABLE` | 0%, true |
 | Engine setters | `SPT_ENGINE_OVERRIDES` | None |
-| Local host | `HOSTS`, `WORKER_HOSTS` | Loopback |
+| Worker list | `HOSTS` | Loopback |
 | Native home | `SPT_LOG_DIR` | `./results/<label>-<UTC timestamp>` |
 
 `--bucket` or `--bucket-count 1` suppresses `S3_BUCKETS`. A single
 `--buckets` entry overrides both bucket variables. This profile rejects
-multiple target buckets, nonlocal workers, Docker options, unsupported drivers,
+multiple target buckets, Docker options, unsupported drivers,
 multipart uploads and mock pipeline cleanup. `--test-hosts localhost` explicitly
-selects local execution even with remote host defaults. A remote **S3 endpoint**
-is independent of this worker restriction.
+selects local execution even with remote host defaults. Use `--test-hosts` to override a
+legacy remote `WORKER_HOSTS` setting. Select only trusted workers. See
+[distributed runs](../../README.md#run-a-distributed-step) for how the
+controller passes settings and collects results. `Run::fleet` is absent
+for an unplaced single local run.
 
 Use one `--engine-override path=value` per setting or separate environment
 entries with semicolons or newlines. These are scalar or comma-list engine
