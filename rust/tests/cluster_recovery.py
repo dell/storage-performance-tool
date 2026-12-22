@@ -289,7 +289,7 @@ class Api:
             f"--load-op-limit-count={300 if slow else 17}",
             "--storage-driver-limit-concurrency=2",
         ]
-        args += ["--load-op-limit-rate=9", "--storage-auth-secret=" + self.secret]
+        args += [f"--load-op-limit-rate={9 if slow else 3}", "--storage-auth-secret=" + self.secret]
         tag = self.request("/run", "POST", {"args": args, "scenario": "Load.run();"}, expected=202)
         assert tag
         def live():
