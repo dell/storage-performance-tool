@@ -4,7 +4,7 @@ use std::{
     ptr::NonNull,
     sync::{
         Arc, Mutex, Weak,
-        atomic::{AtomicBool, AtomicU64, Ordering::Relaxed},
+        atomic::{AtomicU64, Ordering::Relaxed},
     },
 };
 
@@ -54,20 +54,9 @@ impl Counter {
 
 struct Account {
     total: Counter,
-    quarantined: AtomicBool,
     budget: Budget,
     memlock: u64,
     pages: Pages,
-}
-
-impl Account {
-    pub(crate) fn check(&self) -> Result<()> {
-        if self.quarantined.load(std::sync::atomic::Ordering::Acquire) {
-            Err(super::QUARANTINED)
-        } else {
-            Ok(())
-        }
-    }
 }
 
 pub struct Engine(Arc<Account>);
@@ -77,6 +66,7 @@ impl Engine {
     /// Recheck capacity in the final worker scope. A second independent
     /// process budget must never coexist with a live pool or mapping.
     pub fn open(requested: Option<u64>, pages: Pages) -> Result<Self> {
+        super::healthy()?;
         let mut active = ACTIVE
             .lock()
             .map_err(|_| "RDMA process budget unavailable")?;
@@ -94,7 +84,6 @@ impl Engine {
 
     pub(crate) fn new(budget: Budget, memlock: u64, pages: Pages) -> Self {
         Self(Arc::new(Account {
-            quarantined: AtomicBool::new(false),
             total: Counter::new(memlock.min(budget.budget_bytes)),
             budget,
             memlock,
@@ -105,7 +94,7 @@ impl Engine {
         self.0.budget
     }
     pub(crate) fn check(&self) -> Result<()> {
-        self.0.check()
+        super::healthy()
     }
     pub fn mapped(&self) -> u64 {
         self.0.total.used.load(Relaxed)
@@ -137,10 +126,7 @@ struct Charge {
 
 impl Charge {
     fn quarantine(self) {
-        self.pool
-            .account
-            .quarantined
-            .store(true, std::sync::atomic::Ordering::Release);
+        super::quarantine();
         std::mem::forget(self);
     }
 }
@@ -154,7 +140,7 @@ impl Drop for Charge {
 
 impl Pool {
     pub(crate) fn check(&self) -> Result<()> {
-        self.account.check()
+        super::healthy()
     }
     pub(crate) fn deficit(&self, bytes: u64) -> Result<u64> {
         let charge = mapping_bytes(bytes, self.account.pages.size())?;
@@ -231,16 +217,6 @@ pub(crate) struct Mapping {
 impl Mapping {
     pub(crate) fn charged(&self) -> u64 {
         self.charge.as_ref().unwrap().bytes
-    }
-
-    pub(crate) fn quarantine(&self) {
-        self.charge
-            .as_ref()
-            .unwrap()
-            .pool
-            .account
-            .quarantined
-            .store(true, std::sync::atomic::Ordering::Release);
     }
 }
 

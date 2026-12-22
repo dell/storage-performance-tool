@@ -72,26 +72,46 @@ impl Plan {
                         .fix("set the bond's xmit_hash_policy to layer3+4"),
                 );
             }
-            if self.rdma
-                && let Some(device) = inv.device(nic)
+            self.check_device(inv, nic);
+        }
+    }
+
+    /// Refresh only capability warnings after a live probe. Preserve the
+    /// selected routes and the original DNS results.
+    pub fn refresh_devices(&mut self, inv: &Inventory) {
+        if !self.rdma {
+            return;
+        }
+        self.warnings
+            .retain(|w| !matches!(w.code, "roce_mtu_low" | "rdma_dc_unknown"));
+        for index in 0..self.nic_set.len() {
+            if let Some(nic) = inv.nics.iter().find(|nic| nic.name == self.nic_set[index]) {
+                self.check_device(inv, nic);
+            }
+        }
+    }
+
+    fn check_device(&mut self, inv: &Inventory, nic: &Nic) {
+        let name = &nic.name;
+        if self.rdma
+            && let Some(device) = inv.device(nic)
+        {
+            if let Some(mtu) = device.active_mtu
+                && mtu < 4096
             {
-                if let Some(mtu) = device.active_mtu
-                    && mtu < 4096
-                {
-                    let text = format!("{name} ({}) has RoCE active MTU {mtu}", device.name);
-                    let fix = "raise the port MTU so the RoCE active MTU is 4096, on the client and the servers";
-                    self.warnings
-                        .push(Finding::new("roce_mtu_low", text).nic(name).fix(fix));
-                }
-                if device.driver.as_deref() == Some("mlx5_core") && device.dc_supported.is_none() {
-                    self.warnings.push(
-                        Finding::new(
-                            "rdma_dc_unknown",
-                            format!("DC support for {name} ({}) is unknown", device.name),
-                        )
-                        .nic(name),
-                    );
-                }
+                let text = format!("{name} ({}) has RoCE active MTU {mtu}", device.name);
+                let fix = "raise the port MTU so the RoCE active MTU is 4096, on the client and the servers";
+                self.warnings
+                    .push(Finding::new("roce_mtu_low", text).nic(name).fix(fix));
+            }
+            if device.driver.as_deref() == Some("mlx5_core") && device.dc_supported.is_none() {
+                self.warnings.push(
+                    Finding::new(
+                        "rdma_dc_unknown",
+                        format!("DC support for {name} ({}) is unknown", device.name),
+                    )
+                    .nic(name),
+                );
             }
         }
     }

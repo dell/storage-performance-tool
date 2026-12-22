@@ -40,8 +40,9 @@ closes. Return a lease only to its original pool, after the device has
 stopped using it. Call `close` to check deregistration explicitly.
 A failed deregistration retains the registration, memory and charge
 until worker exit. An unsuccessful unmap also retains its charge.
-Either failure blocks further admission and buffer acquisition until
-worker restart. Each buffer uses a power-of-two class from 1 MiB to
+A failed queue, domain or device teardown also retains the dependencies
+that the provider may still use. Any such cleanup failure blocks new
+RDMA work across the process until worker restart. Each buffer uses a power-of-two class from 1 MiB to
 1 GiB. A larger request can evict smaller idle registrations if the
 released pages would leave enough room for the new mapping.
 

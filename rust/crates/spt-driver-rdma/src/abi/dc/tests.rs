@@ -102,7 +102,8 @@ unsafe extern "C" fn modify(qp: Ptr, attr: *mut Modify, mask: c_int) -> c_int {
             && attr.address.hops == 64
             && attr.min_rnr == 12
             && mask == 33153
-            && !event('R') =>
+            && !event('R')
+            && FAIL.get() != '!' =>
         {
             // SAFETY: qp points to our live 160-byte allocation.
             unsafe { qp.byte_add(52).cast::<u32>().write(0x1234) };
@@ -120,14 +121,12 @@ unsafe extern "C" fn register(_: Ptr, _: Ptr, _: usize, _: c_int) -> Ptr {
 unsafe extern "C" fn deregister(mr: Ptr) -> c_int {
     // SAFETY: only called once for the object returned by register.
     unsafe { drop(Box::from_raw(mr.cast::<[u32; 12]>())) };
-    event('m');
-    0
+    i32::from(event('m'))
 }
 unsafe extern "C" fn destroy_qp(qp: Ptr) -> c_int {
     // SAFETY: only called once for the object returned by qp.
     unsafe { drop(Box::from_raw(qp.cast::<[u32; 40]>())) };
-    event('q');
-    0
+    i32::from(event('q') || FAIL.get() == '!')
 }
 unsafe extern "C" fn destroy_srq(_: Ptr) -> c_int {
     event('s');
@@ -173,7 +172,6 @@ fn plan() -> Gid {
 
 fn domain() -> Rc<Domain> {
     let runtime = Rc::new(Runtime {
-        failed_cleanup: std::cell::Cell::new(false),
         api: Api {
             supported,
             query_port: port,
@@ -350,4 +348,41 @@ async fn registration_survives_until_final_http_receipt_or_cancellation() {
         assert_eq!(engine.mapped(), 0);
         assert_eq!(EVENTS.take(), "mqscpd");
     }
+}
+
+#[test]
+fn failed_queue_rollback_fences_sibling_registrations() {
+    if !crate::tests::isolated() {
+        return;
+    }
+    let sibling = domain();
+    let engine = crate::tests::engine(4 << 20, 4 << 20);
+    let pool = engine.pool(2 << 20);
+    FAIL.set('!');
+    let failure = Target::create(domain(), &plan(), 42);
+    assert_eq!(failure.err(), Some(crate::QUARANTINED));
+    assert_eq!(
+        RdmaLease::register(&pool, sibling, 64).err(),
+        Some(crate::QUARANTINED)
+    );
+}
+
+#[test]
+fn failed_deregistration_blocks_an_existing_target() {
+    if !crate::tests::isolated() {
+        return;
+    }
+    let engine = crate::tests::engine(4 << 20, 4 << 20);
+    let target = Rc::new(Target::create(domain(), &plan(), 42).unwrap());
+    let pool = engine.pool(2 << 20);
+    let a = RdmaLease::register(&pool, target.domain(), 64).unwrap();
+    let b = RdmaLease::register(&pool, target.domain(), 64).unwrap();
+    FAIL.set('m');
+    assert_eq!(target.get(a, 65).err(), Some(crate::QUARANTINED));
+    FAIL.set(' ');
+    assert_eq!(target.get(b, 64).err(), Some(crate::QUARANTINED));
+    assert_eq!(
+        target.domain.runtime.domain("fixture").err(),
+        Some(crate::QUARANTINED)
+    );
 }

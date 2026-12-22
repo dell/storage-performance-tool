@@ -23,6 +23,7 @@ pub enum Receipt {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error {
+    Quarantined,
     InvalidPath,
     Transport,
     Http(u16),

@@ -141,6 +141,9 @@ impl Runtime {
         let name = CString::new(nic).map_err(|_| "invalid RDMA interface name")?;
         // SAFETY: the interface name is a NUL-terminated string.
         let index = unsafe { libc::if_nametoindex(name.as_ptr()) };
+        if index == 0 || !gid.roce_v2 || gid.port != u32::from(PORT) || gid.index > u8::MAX.into() {
+            return Err("expected a selected RoCE v2 port 1 GID");
+        }
         let domain = Rc::new(self.domain(&gid.device)?);
         Target::create(domain, gid, index).map(Rc::new)
     }
@@ -148,6 +151,14 @@ impl Runtime {
 
 impl Target {
     fn create(domain: Rc<Domain>, gid: &Gid, interface: u32) -> Result<Self> {
+        crate::healthy()?;
+        let result = Self::build(domain, gid, interface);
+        // Rollback can fail after a transition error.
+        crate::healthy()?;
+        result
+    }
+
+    fn build(domain: Rc<Domain>, gid: &Gid, interface: u32) -> Result<Self> {
         let route = domain.route(gid, interface)?;
         let mut target = Self {
             domain,
@@ -236,12 +247,8 @@ impl Target {
         if Rc::strong_count(&self) != 1 || Rc::strong_count(&self.domain) != 1 {
             return Err("RDMA target still in use");
         }
-        let runtime = self.domain.runtime.clone();
         drop(self);
-        if runtime.failed_cleanup.get() {
-            return Err(crate::QUARANTINED);
-        }
-        Ok(())
+        crate::healthy()
     }
 
     pub fn domain(&self) -> Rc<Domain> {
@@ -254,13 +261,21 @@ impl Target {
 
     /// Fill exactly the bytes proposed for a PUT, even on a reused lease.
     pub fn put(self: &Rc<Self>, mut lease: RdmaLease, payload: &[u8]) -> Result<Transfer> {
-        let bytes = u32::try_from(payload.len()).map_err(|_| "RDMA payload too large")?;
-        lease.fill(payload)?;
-        self.offer(lease, bytes, Operation::Put)
+        crate::healthy()?;
+        let result = (|| {
+            let bytes = u32::try_from(payload.len()).map_err(|_| "RDMA payload too large")?;
+            lease.fill(payload)?;
+            self.offer(lease, bytes, Operation::Put)
+        })();
+        crate::healthy()?;
+        result
     }
 
     pub fn get(self: &Rc<Self>, lease: RdmaLease, bytes: u32) -> Result<Transfer> {
-        self.offer(lease, bytes, Operation::Get)
+        crate::healthy()?;
+        let result = self.offer(lease, bytes, Operation::Get);
+        crate::healthy()?;
+        result
     }
 
     fn offer(self: &Rc<Self>, lease: RdmaLease, bytes: u32, op: Operation) -> Result<Transfer> {
@@ -306,7 +321,7 @@ impl Drop for Target {
                 // SAFETY: handles are taken once in reverse dependency order.
                 if unsafe { destroy(handle.as_ptr()) } != 0 {
                     // The provider can still refer to the remaining children.
-                    self.domain.runtime.failed_cleanup.set(true);
+                    crate::quarantine();
                     std::mem::forget(self.domain.clone());
                     break;
                 }
@@ -333,8 +348,15 @@ impl Transfer {
         path: &str,
         policy: Policy,
     ) -> std::result::Result<(Receipt, Completed), Error> {
-        let receipt = client.propose(self.op, path, &self.token, policy).await?;
-        Ok((receipt, Completed(self)))
+        crate::healthy().map_err(|_| Error::Quarantined)?;
+        match client.propose(self.op, path, &self.token, policy).await {
+            Ok(receipt) => Ok((receipt, Completed(self))),
+            Err(error) => {
+                drop(self);
+                crate::healthy().map_err(|_| Error::Quarantined)?;
+                Err(error)
+            }
+        }
     }
 }
 

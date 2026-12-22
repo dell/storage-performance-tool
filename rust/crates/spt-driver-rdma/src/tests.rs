@@ -31,7 +31,7 @@ impl Registrar for Fixture {
     }
 }
 
-fn engine(bytes: u64, memlock: u64) -> Engine {
+pub(crate) fn engine(bytes: u64, memlock: u64) -> Engine {
     let budget = Capacity {
         mem_total_bytes: 32 * MIB,
         cgroup_limit_bytes: None,
@@ -331,6 +331,9 @@ fn larger_size_class_can_replace_an_idle_registration() {
 
 #[test]
 fn rollback_reports_quarantine_before_registration_failure() {
+    if !crate::tests::isolated() {
+        return;
+    }
     let account = engine(8 * MIB, 8 * MIB);
     let fixture = Rc::new(Fixture {
         fail_at: 3,
@@ -347,4 +350,26 @@ fn rollback_reports_quarantine_before_registration_failure() {
         prepare(&account, &fixture, false, || false).err(),
         Some("RDMA cleanup failed, restart worker")
     );
+}
+
+// Quarantine lasts for the process lifetime. Exercise real production
+// state in a fresh copy of this test executable, even under parallel tests.
+pub(crate) fn isolated() -> bool {
+    const FLAG: &str = "SPT_TEST_QUARANTINE";
+    let thread = std::thread::current();
+    let name = thread.name().unwrap();
+    if std::env::var(FLAG).as_deref() == Ok(name) {
+        return true;
+    }
+    let result = std::process::Command::new(std::env::current_exe().unwrap())
+        .env_clear()
+        .env(FLAG, name)
+        .args(["--exact", name])
+        .output()
+        .unwrap();
+    assert!(
+        result.status.success() && String::from_utf8_lossy(&result.stdout).contains("1 passed"),
+        "{result:?}"
+    );
+    false
 }

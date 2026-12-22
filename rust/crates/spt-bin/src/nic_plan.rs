@@ -103,7 +103,7 @@ fn encode(
         .transpose()?;
     let mut inventory = linux::inventory().map_err(|_| "cannot read Linux network inventory")?;
     let host = linux::hostname();
-    let selection = (!options.interfaces.is_empty()).then(|| {
+    let mut selection = (!options.interfaces.is_empty()).then(|| {
         plan(
             &inventory,
             &options.interfaces,
@@ -148,7 +148,7 @@ fn encode(
         _ => None,
     };
     let access = selection
-        .as_ref()
+        .as_mut()
         .filter(|plan| worker && options.capacity && plan.rdma && plan.ok)
         .map(|plan| verbs::check(plan, &mut inventory));
     let report = Inspection {

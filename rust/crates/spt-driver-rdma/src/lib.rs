@@ -15,6 +15,22 @@ use std::{ffi::c_void, ptr::NonNull, rc::Rc};
 
 const QUARANTINED: &str = "RDMA cleanup failed, restart worker";
 
+// A leaked provider dependency or mapping survives all engine handles.
+// Never reload the runtime or admit another step in a compromised worker.
+static FAILED_CLEANUP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn quarantine() {
+    FAILED_CLEANUP.store(true, std::sync::atomic::Ordering::Release);
+}
+
+fn healthy() -> Result<()> {
+    if FAILED_CLEANUP.load(std::sync::atomic::Ordering::Acquire) {
+        Err(QUARANTINED)
+    } else {
+        Ok(())
+    }
+}
+
 type Result<T> = std::result::Result<T, &'static str>;
 
 // Private so safe clients cannot manufacture a foreign registration.
@@ -84,11 +100,12 @@ impl RdmaLease {
         if !unsafe { region.owner.deregister(region.mr) } {
             // Never unmap or refund an MR the kernel may still use.
             // Quarantine it until worker exit, retaining its context too.
-            region.mapping.quarantine();
+            quarantine();
             std::mem::forget(region);
             return Err(QUARANTINED);
         }
-        Ok(())
+        drop(region);
+        healthy()
     }
 }
 impl Drop for RdmaLease {
@@ -130,6 +147,7 @@ impl NicPool {
         RdmaLease::register(&self.pool, self.owner.clone(), bytes)
     }
     pub fn recycle(&mut self, lease: RdmaLease) -> Result<()> {
+        healthy()?;
         let region = lease.0.as_ref().unwrap();
         if !Rc::ptr_eq(&region.owner, &self.owner) || !self.pool.owns(&region.mapping) {
             return Err("foreign RDMA lease");

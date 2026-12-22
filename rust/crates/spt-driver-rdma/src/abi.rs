@@ -47,7 +47,6 @@ type Register = unsafe extern "C" fn(Ptr, Ptr, usize, c_int) -> Ptr;
 const ACCESS: u32 = 1 | 2 | 4;
 
 pub struct Runtime {
-    failed_cleanup: std::cell::Cell<bool>,
     api: dc::Api,
     list: List,
     free_list: FreeList,
@@ -64,6 +63,7 @@ pub struct Runtime {
 impl Runtime {
     /// Resolve the complete required symbol set before opening a device.
     pub fn load() -> Result<Self> {
+        crate::healthy()?;
         let verbs = Library::open(c"libibverbs.so.1")?;
         let mlx = Library::open(c"libmlx5.so.1")?;
         let cm = Library::open(c"librdmacm.so.1")?;
@@ -76,7 +76,6 @@ impl Runtime {
         unsafe {
             use std::mem::transmute;
             Ok(Self {
-                failed_cleanup: std::cell::Cell::new(false),
                 api,
                 list: transmute::<Ptr, List>(symbol(c"ibv_get_device_list")?.as_ptr()),
                 free_list: transmute::<Ptr, FreeList>(symbol(c"ibv_free_device_list")?.as_ptr()),
@@ -94,9 +93,7 @@ impl Runtime {
 
     /// Only open the device selected by this worker's NIC plan.
     pub fn domain(self: &Rc<Self>, device: &str) -> Result<Domain> {
-        if self.failed_cleanup.get() {
-            return Err(crate::QUARANTINED);
-        }
+        crate::healthy()?;
         let mut count = 0;
         // SAFETY: count is writable. A non-null result owns count devices
         // until free_list. The opened context holds its own reference.
@@ -133,8 +130,9 @@ impl Runtime {
             // SAFETY: allocation failed and the context has no children.
             unsafe {
                 if (self.close)(context.as_ptr()) != 0 {
-                    self.failed_cleanup.set(true);
+                    crate::quarantine();
                     std::mem::forget(self.clone());
+                    return Err(crate::QUARANTINED);
                 }
             }
             return Err("cannot allocate RDMA protection domain");
@@ -163,7 +161,7 @@ impl Drop for Domain {
                 || (self.runtime.close)(self.context.as_ptr()) != 0
             {
                 // A live provider handle can still use code from these libraries.
-                self.runtime.failed_cleanup.set(true);
+                crate::quarantine();
                 std::mem::forget(self.runtime.clone());
             }
         }
@@ -172,6 +170,7 @@ impl Drop for Domain {
 
 impl super::Registrar for Domain {
     fn register(&self, mapping: &super::memory::Mapping, size: usize) -> Result<NonNull<c_void>> {
+        crate::healthy()?;
         // SAFETY: the caller owns a mapping of at least size bytes and
         // retains it and the protection domain until deregistration.
         let mr = unsafe {

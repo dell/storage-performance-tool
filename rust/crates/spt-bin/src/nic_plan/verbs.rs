@@ -20,7 +20,7 @@ pub(super) struct Access {
     denied: Vec<String>,
 }
 
-pub(super) fn check(plan: &Plan, inventory: &mut Inventory) -> Access {
+pub(super) fn check(plan: &mut Plan, inventory: &mut Inventory) -> Access {
     #[cfg(all(
         feature = "rdma",
         target_env = "gnu",
@@ -57,7 +57,7 @@ pub(super) fn check(plan: &Plan, inventory: &mut Inventory) -> Access {
 // Resolve only the GID selected by this plan. Report capabilities on a
 // successful live probe, leaving unmeasured devices unknown.
 fn probe(
-    plan: &Plan,
+    plan: &mut Plan,
     inventory: &mut Inventory,
     mut open: impl FnMut(&str, &spt_nic::Gid) -> Option<u32>,
 ) -> Vec<String> {
@@ -98,6 +98,7 @@ fn probe(
             dev.active_mtu = Some(mtu);
         }
     }
+    plan.refresh_devices(inventory);
     denied
 }
 
@@ -164,7 +165,7 @@ fn probe_checks_selected_gid_and_reports_only_observed_devices() {
         dev.dc_supported = None;
         dev.active_mtu = None;
     }
-    let plan = spt_nic::plan(
+    let mut plan = spt_nic::plan(
         &inventory,
         &["auto".into()],
         &["192.0.2.101:9000".into()],
@@ -172,23 +173,40 @@ fn probe_checks_selected_gid_and_reports_only_observed_devices() {
         |_| None,
     );
     assert!(plan.ok && plan.nic_set.len() > 1);
-    let denied = probe(&plan, &mut inventory, |name, gid| {
+    let first = plan.nic_set[0].clone();
+    let denied = probe(&mut plan, &mut inventory, |name, gid| {
         assert_eq!(gid.port, 1);
         assert!(gid.roce_v2);
-        (name != plan.nic_set[0]).then_some(4096)
+        (name != first).then_some(2048)
     });
     assert_eq!(denied, plan.nic_set[..1]);
+    assert_eq!(
+        plan.warnings
+            .iter()
+            .filter(|w| w.code == "rdma_dc_unknown")
+            .count(),
+        1
+    );
+    assert_eq!(
+        plan.warnings
+            .iter()
+            .filter(|w| w.code == "roce_mtu_low")
+            .count(),
+        plan.nic_set.len() - 1
+    );
     for name in &plan.nic_set {
         let nic = inventory.nics.iter().find(|nic| &nic.name == name).unwrap();
         let device = inventory.device(nic).unwrap();
         assert_eq!(
             device.active_mtu,
-            (name != &plan.nic_set[0]).then_some(4096)
+            (name != &plan.nic_set[0]).then_some(2048)
         );
     }
     inventory.nics.iter_mut().for_each(|nic| nic.gids.clear());
     assert_eq!(
-        probe(&plan, &mut inventory, |_, _| panic!("unexpected fallback")),
+        probe(&mut plan, &mut inventory, |_, _| panic!(
+            "unexpected fallback"
+        )),
         plan.nic_set
     );
 }
