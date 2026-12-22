@@ -27,6 +27,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 
 ### Fixed
 
+- **Native distributed metrics** — The controller now saves fleet samples in `metrics.csv` when periodic output is enabled and all worker receipts validate. It skips partial observations and uses a verified final sample if no complete live sample was available.
+
 - **Native item lists** — On Unix, a named pipe supplied as an item file now fails the regular-file check immediately, even when no writer has opened it.
 
 - **Native bound S3 requests** — Clearing the interface list restores the kernel route. Lanes check every eligible path within their permit share before waiting. A wait reserves no item and adds nothing to measured operation duration. When all paths fail, real connection attempts continue to count toward the failure limit. The driver never retries an object request.

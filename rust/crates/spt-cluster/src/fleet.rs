@@ -188,8 +188,25 @@ impl<S: Session> Fleet<S> {
         impl Future<Output = Result<Execution>> + '_,
         Vec<watch::Receiver<Sample>>,
     ) {
+        self.observed_at(inputs, cancel, deadline, None)
+    }
+
+    /// Expose the same post-preparation clock as Execution to a live observer.
+    pub fn observed_at<'a>(
+        &'a mut self,
+        inputs: Vec<StepInput>,
+        cancel: Arc<AtomicBool>,
+        deadline: Option<std::time::Instant>,
+        start: Option<&'a std::sync::OnceLock<std::time::SystemTime>>,
+    ) -> (
+        impl Future<Output = Result<Execution>> + 'a,
+        Vec<watch::Receiver<Sample>>,
+    ) {
         let (senders, receivers) = (0..inputs.len()).map(|_| watch::channel(None)).unzip();
-        (self.dispatch(inputs, cancel, senders, deadline), receivers)
+        (
+            self.dispatch(inputs, cancel, senders, deadline, start),
+            receivers,
+        )
     }
 
     async fn dispatch(
@@ -198,6 +215,7 @@ impl<S: Session> Fleet<S> {
         cancel: Arc<AtomicBool>,
         progress: Vec<watch::Sender<Sample>>,
         deadline: Option<std::time::Instant>,
+        start: Option<&std::sync::OnceLock<std::time::SystemTime>>,
     ) -> Result<Execution> {
         if self.closed || inputs.is_empty() || inputs.len() > self.members.len() {
             return Err("invalid or closed worker fleet");
@@ -206,11 +224,11 @@ impl<S: Session> Fleet<S> {
         // Low-level callers can bypass controller scatter. In that case
         // apply the same limit starting here, never extending a supplied cutoff.
         let mut deadline = deadline;
-        let start = std::time::Instant::now();
+        let preparation_start = std::time::Instant::now();
         for input in &inputs {
             let values = input.config.values();
             if !crate::step_interfaces(values)?.is_empty() {
-                let end = start
+                let end = preparation_start
                     .checked_add(preparation_timeout(values)?)
                     .ok_or("invalid preparation timeout")?;
                 deadline = Some(deadline.map_or(end, |current| current.min(end)));
@@ -241,6 +259,9 @@ impl<S: Session> Fleet<S> {
         }
 
         let started = std::time::SystemTime::now();
+        if let Some(clock) = start {
+            let _ = clock.set(started);
+        }
         let lost = Arc::new(AtomicBool::new(false));
         let mut tasks = JoinSet::new();
         for (index, (member, tx)) in members[..n].iter().zip(progress).enumerate() {

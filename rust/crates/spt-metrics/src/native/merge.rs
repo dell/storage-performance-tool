@@ -505,6 +505,18 @@ impl FleetMetrics {
         coverage(self.metrics.json(), &self.nodes, &self.present)
     }
 
+    /// One verified sample for a short step with no complete live cut.
+    pub fn periodic_fallback(&self) -> Option<String> {
+        if self.present.len() != self.nodes.len() || self.metrics.settings.period.is_none() {
+            return None;
+        }
+        let (stats, _, _) = self.metrics.snapshot();
+        Some(
+            self.metrics
+                .csv_row(Some(&stats), None, true, self.nodes.len()),
+        )
+    }
+
     /// The legacy summary files cannot express incomplete coverage.
     pub fn write_artifacts(&self, dir: &std::path::Path) -> std::io::Result<()> {
         if self.present.len() != self.nodes.len() {

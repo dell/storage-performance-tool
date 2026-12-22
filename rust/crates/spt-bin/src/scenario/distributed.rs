@@ -194,6 +194,7 @@ impl<'a> DistributedStep<'a> {
             build: build.clone(),
             slots,
             entry: None,
+            series: None,
             dir,
             run: self.run,
             id: self.id,
@@ -213,6 +214,7 @@ pub struct Collection {
     build: EngineBuildInfo,
     slots: Vec<(String, bool)>,
     entry: Option<spt_metrics::native::StepMetrics>,
+    series: Option<io::Result<File>>,
     dir: PathBuf,
     run: i64,
     id: String,
@@ -255,19 +257,20 @@ impl Collection {
     /// Poll the coalesced cuts outside the worker RPC tasks. Results and
     /// terminal publication always come from independently checked files.
     pub async fn observe<S: spt_cluster::fleet::Session>(
-        &self,
+        &mut self,
         fleet: &mut spt_cluster::fleet::Fleet<S>,
         inputs: Vec<StepInput>,
         cancel: Arc<AtomicBool>,
         publish: &Publisher,
     ) -> Result<spt_cluster::fleet::Execution, &'static str> {
         let nodes: Vec<_> = self.slots.iter().map(|(name, _)| name.clone()).collect();
-        let metrics = self
+        let mut metrics = self
             .metrics
             .clone()
             .start(&self.id, self.op, self.concurrency, 1)
             .with_node_id(&nodes[0]);
-        let (run, updates) = fleet.observed_until(inputs, cancel, self.deadline);
+        let start = OnceLock::new();
+        let (run, updates) = fleet.observed_at(inputs, cancel, self.deadline, Some(&start));
         tokio::pin!(run);
         loop {
             tokio::select! {
@@ -279,14 +282,40 @@ impl Collection {
                     return result;
                 },
                 _ = tokio::time::sleep(std::time::Duration::from_millis(500)) => {
+                    let Some(&started) = start.get() else { continue };
                     let cuts: Vec<_> = updates.iter().map(|rx| rx.borrow().clone()).collect();
-                    if let Some(row) = metrics.live_fleet(&nodes, &cuts) {
+                    if let Some((row, periodic)) = metrics.observe_fleet(&nodes, &cuts, started) {
                         let entry = self.entry.as_ref().and_then(|m| m.live_node(cuts[0].as_deref()?));
                         publish(pair(entry, row));
+                        if !self.precondition && let Some(line) = periodic {
+                            self.record(line).await;
+                        }
                     }
                 }
             }
         }
+    }
+
+    // Keep the series private until receipt validation. An I/O failure must
+    // never abandon the fleet future or skip collection of survivor evidence.
+    async fn record(&mut self, line: String) {
+        if matches!(self.series, Some(Err(_))) {
+            return;
+        }
+        let previous = self.series.take();
+        let dir = self.dir.clone();
+        self.series = Some(
+            tokio::task::spawn_blocking(move || {
+                let mut file = match previous {
+                    Some(result) => result?,
+                    None => tempfile::tempfile_in(dir)?,
+                };
+                writeln!(file, "{line}")?;
+                Ok(file)
+            })
+            .await
+            .unwrap_or_else(|error| Err(io::Error::other(error))),
+        );
     }
 }
 
@@ -348,6 +377,7 @@ impl Collection {
             deadline: _,
             paths,
             mut entry,
+            series,
             dir,
             run,
             id,
@@ -481,6 +511,19 @@ impl Collection {
             fs::write(dir.join("operation.lifecycle.csv"), lifecycle)?;
             if !precondition {
                 metrics.write_artifacts(&dir)?;
+                let open = || -> io::Result<File> {
+                    let mut file = File::create_new(dir.join("metrics.csv"))?;
+                    writeln!(file, "{}", spt_metrics::METRICS_CSV_HEADER)?;
+                    Ok(file)
+                };
+                if let Some(recorded) = series {
+                    use io::Seek;
+                    let mut file = recorded?;
+                    file.rewind()?;
+                    io::copy(&mut file, &mut open()?)?;
+                } else if let Some(row) = metrics.periodic_fallback() {
+                    writeln!(open()?, "{row}")?;
+                }
             }
         }
         publish(pair(entry_row, row));

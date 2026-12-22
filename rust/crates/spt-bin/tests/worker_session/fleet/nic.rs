@@ -17,7 +17,7 @@ async fn expired_bucket_setup_closes_the_session_and_marks_missing_paths() {
             .unwrap();
         let mut fleet = Fleet::new(vec![Member::new(launch(home.path()).await)]);
         let cancel = Arc::new(AtomicBool::new(false));
-        let (inputs, collection) = DistributedStep::validate(&config, home.path(), false)
+        let (inputs, mut collection) = DistributedStep::validate(&config, home.path(), false)
             .unwrap()
             .prepare(&spt_bin::build(), &cancel)
             .unwrap();
@@ -74,7 +74,7 @@ async fn idle_cleanup_still_checks_each_selected_interface() {
                 .unwrap();
             let cancel = Arc::new(AtomicBool::new(false));
             let publish: spt_api::Publisher = Arc::new(|_| {});
-            let (inputs, collection) = DistributedStep::validate(&config, home.path(), false)
+            let (inputs, mut collection) = DistributedStep::validate(&config, home.path(), false)
                 .unwrap()
                 .prepare(&spt_bin::build(), &cancel)
                 .unwrap();

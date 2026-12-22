@@ -76,6 +76,51 @@ impl StepMetrics {
     /// Render an observation only. Never release files or mark a step
     /// complete on the strength of these replaceable samples.
     pub fn live_fleet(&self, nodes: &[String], cuts: &[Option<Arc<[u8]>>]) -> Option<Value> {
+        let (stats, present) = self.combine_progress(nodes, cuts)?;
+        Some(coverage(self.render(&stats, None, false), nodes, &present))
+    }
+
+    /// Render the REST observation and any due full-coverage CSV row from
+    /// exactly the same snapshots. Never fill observation gaps with repeats.
+    pub fn observe_fleet(
+        &mut self,
+        nodes: &[String],
+        cuts: &[Option<Arc<[u8]>>],
+        started: SystemTime,
+    ) -> Option<(Value, Option<String>)> {
+        self.start_wall = started;
+        let (stats, present) = self.combine_progress(nodes, cuts)?;
+        let json = coverage(self.render(&stats, None, false), nodes, &present);
+        let row = if present.len() == nodes.len() {
+            self.fleet_periodic(&stats, nodes.len())
+        } else {
+            None
+        };
+        Some((json, row))
+    }
+
+    fn fleet_periodic(&mut self, stats: &Snapshot, nodes: usize) -> Option<String> {
+        let period = self.settings.period?;
+        let now = stats.sample.time;
+        let last = self.last_output.get_mut().unwrap();
+        *last = Some(match *last {
+            Some(previous) => {
+                let periods = now.checked_sub(previous)?.as_secs() / period.as_secs();
+                if periods == 0 {
+                    return None;
+                }
+                previous + Duration::from_secs(periods * period.as_secs())
+            }
+            None => now,
+        });
+        Some(self.csv_row(Some(stats), None, true, nodes))
+    }
+
+    fn combine_progress(
+        &self,
+        nodes: &[String],
+        cuts: &[Option<Arc<[u8]>>],
+    ) -> Option<(Snapshot, Vec<String>)> {
         if cuts.len() != nodes.len() {
             return None;
         }
@@ -92,10 +137,6 @@ impl StepMetrics {
             }
             present.push(node.clone());
         }
-        Some(coverage(
-            self.render(&combined?, None, false),
-            nodes,
-            &present,
-        ))
+        Some((combined?, present))
     }
 }

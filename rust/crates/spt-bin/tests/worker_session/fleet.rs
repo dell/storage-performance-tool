@@ -592,11 +592,12 @@ async fn progress_precedes_verified_receipts_on_real_workers() {
         let mut config = sample("create", 24).config;
         config
             .merge(&serde_json::json!({
-                "load-step-node-addrs":["second"], "load-op-limit-rate":8
+                "load-step-node-addrs":["second"], "load-op-limit-rate":8,
+                "output-metrics-average-period":"1s"
             }))
             .unwrap();
         let plan = DistributedStep::validate(&config, home.path(), false).unwrap();
-        let (inputs, collection) = plan.prepare(&spt_bin::build(), &cancel).unwrap();
+        let (inputs, mut collection) = plan.prepare(&spt_bin::build(), &cancel).unwrap();
 
         let execution = collection
             .observe(&mut fleet, inputs, cancel, &publish)
@@ -610,6 +611,30 @@ async fn progress_precedes_verified_receipts_on_real_workers() {
         let (last, live) = seen.split_last().unwrap();
         assert_eq!(last["terminal"], true);
         assert_eq!(last["operations"]["success_count"], 24);
+        let dir = home.path().join("log/create");
+        assert!(!dir.join("metrics.node-000.csv").exists());
+        assert!(dir.join("metrics.node-001.csv").exists());
+        let text = fs::read_to_string(dir.join("metrics.csv")).unwrap();
+        let mut rows = text.lines();
+        assert_eq!(rows.next(), Some(spt_metrics::METRICS_CSV_HEADER));
+        let mut previous = 0.;
+        for line in rows {
+            let (_, fields) = line.split_once("\",").unwrap();
+            let cells: Vec<_> = fields.split(',').collect();
+            assert_eq!(cells.len(), 26);
+            assert_eq!(&cells[..3], &["CREATE", "1", "2"]);
+            let count = cells[5].parse::<u64>().unwrap();
+            assert!(
+                live.iter()
+                    .any(|row| row["partial"] == false
+                        && row["operations"]["success_count"] == count)
+            );
+            assert_eq!(cells[7].parse::<u64>().unwrap(), count * 1024);
+            let elapsed = cells[8].parse::<f64>().unwrap();
+            assert!(elapsed > previous);
+            previous = elapsed;
+        }
+        assert!(previous > 0.);
         assert!(live.iter().any(|row| row["partial"] == false
             && (1..24).contains(&row["operations"]["success_count"].as_u64().unwrap())));
         for row in live {
@@ -702,7 +727,7 @@ async fn losing_a_running_worker_is_a_failure_even_when_the_survivor_halts() {
             }))
             .unwrap();
         let plan = DistributedStep::validate(&config, home.path(), false).unwrap();
-        let (inputs, collection) = plan.prepare(&spt_bin::build(), &cancel).unwrap();
+        let (inputs, mut collection) = plan.prepare(&spt_bin::build(), &cancel).unwrap();
 
         let execution = collection
             .observe(&mut fleet, inputs, cancel, &publish)
@@ -728,6 +753,7 @@ async fn losing_a_running_worker_is_a_failure_even_when_the_survivor_halts() {
                 .exists()
         );
         assert!(!home.path().join("log/create/custody.json").exists());
+        assert!(!home.path().join("log/create/metrics.csv").exists());
         assert_eq!(row["state"], "FAILED");
     })
     .await

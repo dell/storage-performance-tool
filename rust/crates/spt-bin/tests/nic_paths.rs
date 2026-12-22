@@ -272,6 +272,19 @@ async fn loopback_mixed_routes_slice_and_collect_bound_worker_paths() {
         .unwrap()
         .unwrap()
         .path();
+    // Even a step that ends before the first poll must retain a fleet
+    // sample alongside the bound participant's verified path evidence.
+    let mut periodic = csv::Reader::from_path(step.join("metrics.csv")).unwrap();
+    let mut samples = 0;
+    for row in periodic.deserialize::<std::collections::HashMap<String, String>>() {
+        let row = row.unwrap();
+        assert_eq!(row["OpType"], "CREATE");
+        assert_eq!(row["NodeCount"], "2");
+        assert_eq!(row["CountFail"], "0");
+        assert!(row["CountSucc"].parse::<u64>().unwrap() <= 6);
+        samples += 1;
+    }
+    assert!(samples > 0);
     assert!(!step.join("nic.paths.node-000.csv").exists());
     let rows = fs::read_to_string(step.join("nic.paths.node-001.csv")).unwrap();
     assert!(rows.contains(&format!(",{second},127.0.0.1,")));

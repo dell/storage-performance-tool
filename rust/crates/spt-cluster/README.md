@@ -207,6 +207,15 @@ partial. An idle slice has no live sample.
 Counters and timings can cross a cut at different instants. These
 observations never establish terminal custody or produce summary files.
 
+The controller records full observations at the configured average
+period. It uses the dispatch clock and the longest elapsed time in each
+observation. A private temporary file holds the rows until receipt
+validation succeeds. Missing receipts suppress the fleet `metrics.csv`.
+If no complete live observation arrived, a verified final row supplies
+the sample. A zero period, disabled average persistence or a
+preconditioning step suppresses this output. The entry slice still
+disables its own periodic file.
+
 ### Terminal metrics
 
 An active participant exports a private `Statistics` file after drain.

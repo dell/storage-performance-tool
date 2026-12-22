@@ -86,6 +86,8 @@ fn verified_idle_and_missing_have_different_coverage() {
         ("lost", Contribution::Missing),
     ])
     .unwrap();
+    assert!(partial.periodic_fallback().is_none());
+    assert!(result.periodic_fallback().unwrap().contains(",READ,2,2,"));
     let row = partial.json();
     assert!(row.get("terminal").is_none());
     assert_eq!(row["partial"], true);
@@ -274,4 +276,42 @@ fn progress_merges_histograms_without_claiming_terminal_coverage() {
         assert_eq!(partial["operations"]["success_count"], 1);
     }
     assert!(monitor.live_fleet(&nodes, &[None, None]).is_none());
+}
+
+#[test]
+fn periodic_rows_use_dispatch_time_and_only_complete_new_cuts() {
+    let monitor = |period, persist| {
+        StepMetrics::new(
+            &json!({"output":{"metrics":{"average":{"period":period,"persist":persist}}}}),
+            "read",
+            OpType::Read,
+            2,
+            1,
+        )
+        .unwrap()
+    };
+    let mut live = monitor(2, true);
+    let worker = monitor(0, false);
+    worker.record(0, true, 100, 10, 10);
+    let mut wire: Value = serde_json::from_slice(&worker.progress().unwrap()).unwrap();
+    let nodes = ["entry".into(), "second".into()];
+    let mut observe = |monitor: &mut StepMetrics, seconds, complete: bool| {
+        wire["total"]["sample"]["time"] = json!({"secs":seconds,"nanos":0});
+        let cut: Arc<[u8]> = serde_json::to_vec(&wire).unwrap().into();
+        let cuts = [Some(cut.clone()), complete.then_some(cut)];
+        monitor
+            .observe_fleet(&nodes, &cuts, SystemTime::UNIX_EPOCH)
+            .unwrap()
+            .1
+    };
+    assert!(observe(&mut live, 1, false).is_none());
+    let first = observe(&mut live, 1, true).unwrap();
+    assert!(first.starts_with("\"1970-01-01T00:00:01,000\",READ,2,2,"));
+    assert!(observe(&mut live, 1, true).is_none());
+    assert!(observe(&mut live, 2, true).is_none());
+    assert!(observe(&mut live, 3, false).is_none());
+    assert!(observe(&mut live, 3, true).is_some());
+    assert!(observe(&mut live, 2, true).is_none());
+    assert!(observe(&mut monitor(0, true), 3, true).is_none());
+    assert!(observe(&mut monitor(1, false), 3, true).is_none());
 }
