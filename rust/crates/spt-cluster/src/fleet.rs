@@ -351,10 +351,11 @@ async fn collect(control: &mut Controller, step: u64) -> Result<BTreeMap<Artifac
     use Artifact::*;
     let mut files = BTreeMap::new();
     for kind in [
-        Custody, Terminal, Build, Lifecycle, EventLoops, Errors, Messages, Total, Steady, Periodic,
-        Result, Items,
+        Custody, Statistics, Terminal, Build, Lifecycle, EventLoops, Errors, Messages, Total,
+        Steady, Periodic, Result, Items,
     ] {
         let limit = match kind {
+            Statistics => spt_core::WORKER_STATISTICS_LIMIT,
             Items | Periodic => 64u64 << 30,
             _ => 16u64 << 20,
         };

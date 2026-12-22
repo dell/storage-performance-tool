@@ -92,6 +92,7 @@ enum Artifact {
   PERIODIC = 10;
   RESULT = 11;
   TERMINAL = 12;
+  STATISTICS = 13;
 }
 message Fetch {
   Artifact artifact = 1;

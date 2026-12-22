@@ -5,6 +5,9 @@ pub mod redaction;
 /// Default REST port shared by node listeners and controller commands.
 pub const DEFAULT_API_PORT: u16 = 9999;
 
+/// Maximum size of one private terminal statistics file, in bytes.
+pub const WORKER_STATISTICS_LIMIT: u64 = 1 << 20;
+
 use serde::{Deserialize, Serialize};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use time::OffsetDateTime;

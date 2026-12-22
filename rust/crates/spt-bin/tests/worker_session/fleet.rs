@@ -87,7 +87,9 @@ async fn three_workers_exchange_real_item_lists_and_reconcile_uneven_counts() {
                     precondition: false,
                 })
                 .collect();
+            let started = std::time::SystemTime::now();
             let results = fleet.run(inputs, cancel.clone()).await.unwrap();
+            let mut contributions = Vec::new();
             assert_eq!(results.len(), 3);
             for (index, result) in results.into_iter().enumerate() {
                 let mut receipt = result.unwrap();
@@ -102,6 +104,16 @@ async fn three_workers_exchange_real_item_lists_and_reconcile_uneven_counts() {
                 };
                 assert_eq!(counts["accepted"], share[index]);
                 assert_eq!(counts["terminally_reconciled"], true);
+                let measurement = spt_metrics::native::Measurement::read(
+                    receipt.files.remove(&Artifact::Statistics).unwrap(),
+                    counts["accepted"].as_u64().unwrap(),
+                    counts["failed"].as_u64().unwrap(),
+                )
+                .unwrap();
+                contributions.push((
+                    plan.participants()[index].clone(),
+                    spt_metrics::native::Contribution::Measured(measurement),
+                ));
                 let row: serde_json::Value =
                     serde_json::from_reader(receipt.files.remove(&Artifact::Terminal).unwrap())
                         .unwrap();
@@ -120,6 +132,23 @@ async fn three_workers_exchange_real_item_lists_and_reconcile_uneven_counts() {
                     handoff.write_all(rows.as_bytes()).unwrap();
                 }
             }
+            let op = match operation {
+                "create" => spt_core::OpType::Create,
+                "read" => spt_core::OpType::Read,
+                _ => spt_core::OpType::Delete,
+            };
+            let metrics = spt_metrics::native::MetricsConfig::parse(base.values())
+                .unwrap()
+                .aggregate(operation, op, 1, started, contributions)
+                .unwrap();
+            let row = metrics.json();
+            assert_eq!(
+                row["contributors_present"],
+                serde_json::json!(plan.participants())
+            );
+            assert_eq!(row["operations"]["success_count"], 3001);
+            assert_eq!(row["partial"], false);
+            assert_eq!(row["terminal"], true);
             assert_eq!(paths.len(), 3001);
         }
         fleet.close().await.unwrap();

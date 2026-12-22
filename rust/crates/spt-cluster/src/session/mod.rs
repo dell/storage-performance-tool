@@ -26,7 +26,7 @@ pub use server::{Stop, Worker};
 pub const BASE_DRAIN: Duration = Duration::from_secs(30);
 pub const IDLE_EXIT_TIMEOUT: Duration = Duration::from_secs(BASE_DRAIN.as_secs() + 5);
 
-const PROTOCOL: u32 = 3;
+const PROTOCOL: u32 = 4;
 const MESSAGE_LIMIT: usize = 16 * 1024;
 pub(crate) const RPC_TIMEOUT: Duration = Duration::from_secs(5);
 const AUTH: &str = "authorization";

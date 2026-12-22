@@ -1,0 +1,482 @@
+//! Terminal measurements for authenticated, ordered contributors. All
+//! histogram work happens after the engine has frozen its final cuts.
+use super::{MetricsConfig, Rates, Snapshot, Steady, StepMetrics, meter::Timing};
+use crate::{HIST_MAX_US, HIST_MIN_US, HIST_SIGFIG};
+use hdrhistogram::Histogram;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use spt_core::{OpType, SteadyWindowStatus as Status, WORKER_STATISTICS_LIMIT};
+use std::{
+    collections::HashSet,
+    io::{Read, Write},
+    sync::Arc,
+    time::{Duration, SystemTime},
+};
+
+type Result<T> = std::result::Result<T, &'static str>;
+const INVALID: &str = "invalid worker measurement";
+const OVERFLOW: &str = "fleet measurement overflow";
+
+// Do not accept histogram geometry or a decompressor allocation from a
+// peer. Only occupied buckets, in order, with the shared fixed geometry.
+pub(super) mod buckets {
+    use super::*;
+    use serde::{Deserializer, Serializer, de::Error};
+
+    pub fn serialize<S: Serializer>(
+        hist: &Histogram<u64>,
+        serializer: S,
+    ) -> std::result::Result<S::Ok, S::Error> {
+        serializer.collect_seq(hist.iter_recorded().map(|bin| {
+            (
+                hist.lowest_equivalent(bin.value_iterated_to()),
+                bin.count_at_value(),
+            )
+        }))
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(
+        decoder: D,
+    ) -> std::result::Result<Histogram<u64>, D::Error> {
+        let mut hist = Histogram::new_with_bounds(HIST_MIN_US, HIST_MAX_US, HIST_SIGFIG).unwrap();
+        let mut previous = 0;
+        for (value, count) in Vec::<(u64, u64)>::deserialize(decoder)? {
+            if count == 0
+                || value <= previous
+                || value > HIST_MAX_US
+                || value != hist.lowest_equivalent(value)
+                || hist.len().checked_add(count).is_none()
+            {
+                return Err(D::Error::custom(INVALID));
+            }
+            hist.record_n(value, count).map_err(D::Error::custom)?;
+            previous = value;
+        }
+        Ok(hist)
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+struct Record<S, T> {
+    run: String,
+    step: String,
+    op: OpType,
+    total: S,
+    steady: T,
+}
+
+impl StepMetrics {
+    /// Export the frozen histogram populations, including the cut difference.
+    pub fn export(&self, mut writer: impl Write) -> Result<()> {
+        let (stats, steady, terminal) = self.snapshot();
+        if !terminal {
+            return Err("step metrics still active");
+        }
+        let bytes = serde_json::to_vec(&Record {
+            run: self.settings.run_id.clone(),
+            step: self.step_id.clone(),
+            op: self.op_type,
+            total: &*stats,
+            steady: steady.as_deref().ok_or(INVALID)?,
+        })
+        .map_err(|_| "cannot export worker measurement")?;
+        if bytes.len() as u64 > WORKER_STATISTICS_LIMIT {
+            return Err(INVALID);
+        }
+        writer
+            .write_all(&bytes)
+            .map_err(|_| "cannot write worker measurement")
+    }
+}
+
+fn add(a: &mut u64, b: u64) -> Result<()> {
+    *a = a.checked_add(b).ok_or(OVERFLOW)?;
+    Ok(())
+}
+
+fn sum(a: &mut f64, b: f64) -> Result<()> {
+    *a += b;
+    if !a.is_finite() {
+        return Err(OVERFLOW);
+    }
+    Ok(())
+}
+
+impl Timing {
+    fn validate(&mut self, window: bool) -> Result<()> {
+        let n = self.hist.len();
+        if window {
+            // As in Timing::subtract, the window is completely defined
+            // by its histogram, even if an operation straddled a cut.
+            self.refresh_from_population();
+            return Ok(());
+        }
+        let (mut low, mut high) = (0u128, 0u128);
+        for bin in self.hist.iter_recorded() {
+            let value = bin.value_iterated_to();
+            let count = u128::from(bin.count_at_value());
+            low += u128::from(self.hist.lowest_equivalent(value).max(self.min)) * count;
+            high += u128::from(value.min(self.max)) * count;
+        }
+        self.mean = self.sum as f64 / n.max(1) as f64;
+        if self.overflow > self.hist.count_at(HIST_MAX_US)
+            || self.min > self.max
+            || self.max > HIST_MAX_US
+            || (n == 0 && (self.max != 0 || self.sum != 0))
+            || (n > 0
+                && (self.hist.min() != self.hist.lowest_equivalent(self.min)
+                    || self.hist.max() != self.hist.highest_equivalent(self.max)))
+            || (self.sum as u128) < low
+            || self.sum as u128 > high
+        {
+            return Err(INVALID);
+        }
+        Ok(())
+    }
+
+    fn subset_of(&self, total: &Self) -> bool {
+        self.hist
+            .iter_recorded()
+            .all(|bin| bin.count_at_value() <= total.hist.count_at(bin.value_iterated_to()))
+    }
+
+    fn combine(&mut self, other: &Self) -> Result<()> {
+        if !other.hist.is_empty() {
+            self.min = if self.hist.is_empty() {
+                other.min
+            } else {
+                self.min.min(other.min)
+            };
+            self.max = self.max.max(other.max);
+        }
+        add(&mut self.sum, other.sum)?;
+        add(&mut self.overflow, other.overflow)?;
+        self.hist
+            .len()
+            .checked_add(other.hist.len())
+            .ok_or(OVERFLOW)?;
+        self.hist.add(&other.hist).map_err(|_| INVALID)?;
+        self.mean = self.sum as f64 / self.hist.len().max(1) as f64;
+        Ok(())
+    }
+}
+
+impl Rates {
+    fn combine(&mut self, other: Self) -> Result<()> {
+        sum(&mut self.success, other.success)?;
+        sum(&mut self.failed, other.failed)?;
+        sum(&mut self.bytes, other.bytes)
+    }
+}
+
+impl Snapshot {
+    fn validate(&mut self, window: bool) -> Result<()> {
+        let c = self.sample.counts;
+        if c.success.checked_add(c.failed).is_none()
+            || c.corrupt > c.failed
+            || self.sample.time.as_nanos() > u64::MAX as u128
+            || self.mean_flight < 0.
+            || [self.last, self.mean]
+                .iter()
+                .any(|r| r.success < 0. || r.failed < 0. || r.bytes < 0.)
+        {
+            return Err(INVALID);
+        }
+        for t in [
+            &mut self.timings.duration,
+            &mut self.timings.latency,
+            &mut self.timings.ttfb,
+        ] {
+            t.validate(window)?;
+        }
+        Ok(())
+    }
+
+    fn combine(&mut self, other: &Self, window: bool) -> Result<()> {
+        let c = &mut self.sample.counts;
+        let b = other.sample.counts;
+        add(&mut c.success, b.success)?;
+        add(&mut c.failed, b.failed)?;
+        c.success.checked_add(c.failed).ok_or(OVERFLOW)?;
+        add(&mut c.corrupt, b.corrupt)?;
+        add(&mut c.bytes, b.bytes)?;
+        let elapsed = &mut self.sample.time;
+        *elapsed = if window {
+            (*elapsed).min(other.sample.time)
+        } else {
+            (*elapsed).max(other.sample.time)
+        };
+        add(&mut self.flight, other.flight)?;
+        sum(&mut self.mean_flight, other.mean_flight)?;
+        self.mean.combine(other.mean)?;
+        self.last.combine(other.last)?;
+        self.timings.duration.combine(&other.timings.duration)?;
+        self.timings.latency.combine(&other.timings.latency)?;
+        self.timings.ttfb.combine(&other.timings.ttfb)?;
+        if window {
+            self.timings.duration.refresh_from_population();
+            self.timings.latency.refresh_from_population();
+            self.timings.ttfb.refresh_from_population();
+        }
+        Ok(())
+    }
+}
+
+fn worst(a: Option<f64>, b: Option<f64>) -> Option<f64> {
+    a.zip(b)
+        .map(|(a, b)| if a.abs() >= b.abs() { a } else { b })
+}
+
+impl Steady {
+    fn validate(&mut self) -> Result<()> {
+        if !matches!(
+            self.cause.as_str(),
+            "exhausted"
+                | "time"
+                | "cancelled"
+                | "error"
+                | "failure-limit"
+                | "scheduling exhaustion"
+                | "step finish"
+                | "deadline"
+        ) || [self.start, self.start_cost, Some(self.end_cost)]
+            .into_iter()
+            .flatten()
+            .any(|t| t.as_nanos() > u64::MAX as u128)
+        {
+            return Err(INVALID);
+        }
+        match (self.status, &mut self.stats) {
+            (Status::NotReached, None)
+                if self.start.is_none()
+                    && self.turnovers.is_none()
+                    && self.cv.is_none()
+                    && self.trend.is_none() =>
+            {
+                Ok(())
+            }
+            (Status::Valid | Status::Short, Some(stats))
+                if self.start.is_some()
+                    && self.turnovers.is_some_and(|n| n >= 0.)
+                    && self.cv.is_none_or(|n| n >= 0.) =>
+            {
+                stats.validate(true)
+            }
+            _ => Err(INVALID),
+        }
+    }
+
+    fn clear(&mut self, status: Status) {
+        self.status = status;
+        self.start = None;
+        self.turnovers = None;
+        self.cv = None;
+        self.trend = None;
+        self.stats = None;
+    }
+
+    fn combine(&mut self, other: &Self) -> Result<()> {
+        self.start_cost = self.start_cost.max(other.start_cost);
+        self.end_cost = self.end_cost.max(other.end_cost);
+        match (&mut self.stats, &other.stats) {
+            (Some(a), Some(b)) => {
+                if other.status == Status::Short {
+                    self.status = Status::Short;
+                }
+                self.start = self.start.max(other.start);
+                self.turnovers = self.turnovers.zip(other.turnovers).map(|(a, b)| a.min(b));
+                self.cv = worst(self.cv, other.cv);
+                self.trend = worst(self.trend, other.trend);
+                a.combine(b, true)
+            }
+            _ => {
+                self.clear(Status::NotReached);
+                Ok(())
+            }
+        }
+    }
+}
+
+/// Decode against the plan identity and independent custody counters.
+/// Slot names come from the authenticated launch order, never the wire.
+pub struct Measurement(Box<Record<Snapshot, Steady>>);
+
+impl Measurement {
+    pub fn read(source: impl Read, accepted: u64, failed: u64) -> Result<Self> {
+        let mut bytes = Vec::new();
+        source
+            .take(WORKER_STATISTICS_LIMIT + 1)
+            .read_to_end(&mut bytes)
+            .map_err(|_| INVALID)?;
+        if bytes.len() as u64 > WORKER_STATISTICS_LIMIT {
+            return Err(INVALID);
+        }
+        let mut record: Record<Snapshot, Steady> =
+            serde_json::from_slice(&bytes).map_err(|_| INVALID)?;
+        let c = record.total.sample.counts;
+        if (c.success, c.failed) != (accepted, failed) {
+            return Err(INVALID);
+        }
+        record.total.validate(false)?;
+        record.steady.validate()?;
+        let timing = &record.total.timings;
+        if timing.duration.hist.len() > c.success
+            || timing.latency.hist.len() > timing.duration.hist.len()
+            || timing.ttfb.hist.len() > timing.duration.hist.len()
+            || record.total.flight != 0
+        {
+            return Err(INVALID);
+        }
+        // Concurrent cut acquisition can put a timing and its count on
+        // opposite sides of a cut. Compare each population to its own total.
+        if let Some(stats) = &record.steady.stats {
+            let subset = stats.sample.counts;
+            if subset.success > c.success
+                || subset.failed > c.failed
+                || subset.bytes > c.bytes
+                || subset.corrupt > c.corrupt
+                || record.steady.start.unwrap_or_default() + stats.sample.time
+                    > record.total.sample.time
+                || !stats.timings.duration.subset_of(&timing.duration)
+                || !stats.timings.latency.subset_of(&timing.latency)
+                || !stats.timings.ttfb.subset_of(&timing.ttfb)
+            {
+                return Err(INVALID);
+            }
+        }
+        Ok(Self(Box::new(record)))
+    }
+}
+
+/// One slot per planned participant. Idle requires verified zero custody.
+pub enum Contribution {
+    Measured(Measurement),
+    Idle,
+    Missing,
+}
+
+/// A frozen view, without any live recording API.
+pub struct FleetMetrics {
+    metrics: StepMetrics,
+    nodes: Vec<String>,
+    present: Vec<String>,
+}
+
+impl MetricsConfig {
+    /// Combine contributors in plan order, using controller labels and time.
+    pub fn aggregate(
+        self,
+        step: &str,
+        op: OpType,
+        concurrency: usize,
+        started: SystemTime,
+        inputs: Vec<(String, Contribution)>,
+    ) -> Result<FleetMetrics> {
+        let nodes: Vec<_> = inputs.iter().map(|(name, _)| name.clone()).collect();
+        let mut names = HashSet::new();
+        let mut present = Vec::new();
+        let mut causes = Vec::new();
+        let mut idle = false;
+        let mut combined: Option<Box<Record<Snapshot, Steady>>> = None;
+        for (name, input) in inputs {
+            if name.trim().is_empty()
+                || name.chars().any(char::is_control)
+                || !names.insert(name.clone())
+            {
+                return Err("invalid worker identity");
+            }
+            let record = match input {
+                Contribution::Missing => continue,
+                Contribution::Idle => {
+                    present.push(name);
+                    if !idle {
+                        causes.push("idle".to_owned());
+                    }
+                    idle = true;
+                    continue;
+                }
+                Contribution::Measured(Measurement(record)) => record,
+            };
+            if record.run != self.0.run_id || record.step != step || record.op != op {
+                return Err("wrong worker measurement identity");
+            }
+            present.push(name);
+            if !causes.contains(&record.steady.cause) {
+                causes.push(record.steady.cause.clone());
+            }
+            if let Some(aggregate) = &mut combined {
+                aggregate.total.combine(&record.total, false)?;
+                aggregate.steady.combine(&record.steady)?;
+            } else {
+                combined = Some(record);
+            }
+        }
+        if present.is_empty() {
+            return Err("no worker measurements");
+        }
+        let mut metrics = self.start(step, op, concurrency, 1).with_node_id(&nodes[0]);
+        metrics.start_wall = started;
+        let (total, mut steady) = if let Some(record) = combined {
+            (record.total, record.steady)
+        } else {
+            // Only verified idle participants can reach this branch.
+            (
+                metrics.read(Duration::ZERO, Default::default(), Default::default()),
+                Steady {
+                    status: Status::NotReached,
+                    cause: String::new(),
+                    start: None,
+                    start_cost: None,
+                    end_cost: Duration::ZERO,
+                    turnovers: None,
+                    trend: None,
+                    cv: None,
+                    stats: None,
+                },
+            )
+        };
+        if idle {
+            steady.clear(Status::NotReached);
+        }
+        if present.len() != nodes.len() {
+            steady.clear(Status::Incomplete);
+        }
+        steady.cause = causes.join(", ");
+        let state = metrics.state.get_mut().unwrap();
+        state.terminal = Some(Arc::new(total));
+        state.window.result = Some(Arc::new(steady));
+        Ok(FleetMetrics {
+            metrics,
+            nodes,
+            present,
+        })
+    }
+}
+
+impl FleetMetrics {
+    pub fn json(&self) -> Value {
+        let mut row = self.metrics.json();
+        row["scope"] = json!("fleet");
+        row["role"] = json!("aggregate");
+        row["nodes_count"] = json!(self.nodes.len());
+        row["nodes_present"] = json!(self.nodes);
+        row["contributors_present"] = json!(self.present);
+        let partial = self.present.len() != self.nodes.len();
+        row["partial"] = json!(partial);
+        if partial {
+            row.as_object_mut().unwrap().remove("terminal");
+        }
+        row
+    }
+
+    /// The legacy summary files cannot express incomplete coverage.
+    pub fn write_artifacts(&self, dir: &std::path::Path) -> std::io::Result<()> {
+        if self.present.len() != self.nodes.len() {
+            return Err(std::io::Error::other("incomplete fleet measurements"));
+        }
+        self.metrics.write_summary(dir, self.nodes.len())
+    }
+}
+
+#[cfg(test)]
+mod tests;

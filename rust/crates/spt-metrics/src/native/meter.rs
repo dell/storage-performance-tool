@@ -99,7 +99,7 @@ impl Meter {
     }
 }
 
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Default, serde::Serialize, serde::Deserialize)]
 pub(super) struct Counts {
     pub success: u64,
     pub failed: u64,
@@ -133,11 +133,14 @@ impl Counts {
     }
 }
 
+#[derive(serde::Serialize, serde::Deserialize)]
 pub(super) struct Timing {
+    #[serde(with = "super::merge::buckets")]
     pub hist: Histogram<u64>,
     pub sum: u64,
     pub min: u64,
     pub max: u64,
+    #[serde(skip)]
     pub mean: f64,
     pub overflow: u64,
 }
@@ -190,6 +193,10 @@ impl Timing {
         self.hist
             .subtract(&start.hist)
             .expect("monotone bucket counts");
+        self.refresh_from_population();
+    }
+
+    pub(super) fn refresh_from_population(&mut self) {
         self.min = self.hist.min();
         self.max = self.hist.max();
         self.mean = self.hist.mean();
@@ -198,6 +205,7 @@ impl Timing {
     }
 }
 
+#[derive(serde::Serialize, serde::Deserialize)]
 pub(super) struct Timings {
     pub duration: Timing,
     pub latency: Timing,

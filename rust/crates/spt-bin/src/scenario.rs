@@ -298,11 +298,20 @@ impl ValidatedStep {
 
 impl PreparedStep {
     pub fn execute(self, cancel: &AtomicBool, publish: &Publisher) -> Result<(), String> {
+        self.execute_with_measurement(cancel, publish, None)
+    }
+
+    fn execute_with_measurement(
+        self,
+        cancel: &AtomicBool,
+        publish: &Publisher,
+        measurement: Option<&mut File>,
+    ) -> Result<(), String> {
         if cancel.load(Relaxed) {
             return Err("run cancelled".into());
         }
         let dir = artifacts::open(&self.home, &self.id, &self.redacted)?;
-        let result = self.run(dir.clone(), cancel, publish);
+        let result = self.run(dir.clone(), cancel, publish, measurement);
         if result.is_err()
             && let Ok(mut log) = File::options().append(true).open(dir.join("errors.log"))
         {
@@ -319,6 +328,7 @@ impl PreparedStep {
         directory: PathBuf,
         cancel: &AtomicBool,
         publish: &Publisher,
+        measurement: Option<&mut File>,
     ) -> Result<(), String> {
         let Self {
             id,
@@ -362,6 +372,9 @@ impl PreparedStep {
             step.metrics
                 .write_artifacts(&step.directory)
                 .map_err(|_| "cannot write step results")?;
+        }
+        if let Some(file) = measurement {
+            step.metrics.export(file)?;
         }
         let (ok, failed, _) = step.metrics.totals();
         let mut final_row = step.metrics.json();

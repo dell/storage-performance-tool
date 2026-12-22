@@ -7,7 +7,9 @@ mod artifacts;
 mod config;
 mod json;
 pub use json::idle_json;
+mod merge;
 mod meter;
+pub use merge::{Contribution, FleetMetrics, Measurement};
 mod steady;
 #[cfg(test)]
 mod tests;
@@ -69,7 +71,7 @@ impl Gauge {
     }
 }
 
-#[derive(Default, Clone, Copy)]
+#[derive(Default, Clone, Copy, serde::Serialize, serde::Deserialize)]
 struct Rates {
     success: f64,
     failed: f64,
@@ -118,6 +120,7 @@ impl RateMeter {
     }
 }
 
+#[derive(serde::Serialize, serde::Deserialize)]
 struct Snapshot {
     sample: Sample,
     flight: u64,

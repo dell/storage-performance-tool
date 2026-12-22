@@ -60,7 +60,13 @@ fn timing_cells(
 }
 
 impl StepMetrics {
-    fn csv_row(&self, stats: Option<&Snapshot>, steady: Option<&Steady>, periodic: bool) -> String {
+    fn csv_row(
+        &self,
+        stats: Option<&Snapshot>,
+        steady: Option<&Steady>,
+        periodic: bool,
+        nodes: usize,
+    ) -> String {
         let mut cells = vec![
             format!(
                 "\"{}\"",
@@ -72,7 +78,7 @@ impl StepMetrics {
             ),
             self.op_type.as_str().to_owned(),
             self.concurrency.to_string(),
-            "1".into(),
+            nodes.to_string(),
         ];
         let quantiles: &[f64] = if periodic {
             &[0.25, 0.5, 0.75]
@@ -165,7 +171,7 @@ impl StepMetrics {
         if last.is_none() {
             writeln!(file, "{METRICS_CSV_HEADER}")?;
         }
-        writeln!(file, "{}", self.csv_row(Some(&stats), None, true))?;
+        writeln!(file, "{}", self.csv_row(Some(&stats), None, true, 1))?;
         // Keep the original cadence instead of adding tick latency on every row.
         *last = Some(last.map_or(now, |previous| {
             let periods = (now - previous).as_secs() / period.as_secs();
@@ -179,6 +185,10 @@ impl StepMetrics {
     pub fn write_artifacts(&self, step_dir: &Path) -> io::Result<()> {
         self.finish();
         self.write_periodic(step_dir)?;
+        self.write_summary(step_dir, 1)
+    }
+
+    pub(super) fn write_summary(&self, step_dir: &Path, nodes: usize) -> io::Result<()> {
         if !self.settings.summary {
             return Ok(());
         }
@@ -186,8 +196,8 @@ impl StepMetrics {
         let (stats, steady, _) = self.snapshot();
         let steady = steady.expect("finish closes the steady window");
         let header = total_header(&self.settings.quantiles);
-        let total = self.csv_row(Some(&stats), None, false);
-        let window = self.csv_row(steady.stats.as_ref(), Some(&steady), false);
+        let total = self.csv_row(Some(&stats), None, false, nodes);
+        let window = self.csv_row(steady.stats.as_ref(), Some(&steady), false, nodes);
         fs::write(
             step_dir.join("metrics.total.csv"),
             format!("{header}\n{total}\n"),
@@ -196,10 +206,10 @@ impl StepMetrics {
             step_dir.join("metrics.steady.total.csv"),
             format!("{header},{STEADY_COLUMNS}\n{window}\n"),
         )?;
-        fs::write(step_dir.join("result.xml"), self.result_xml(&stats))
+        fs::write(step_dir.join("result.xml"), self.result_xml(&stats, nodes))
     }
 
-    fn result_xml(&self, stats: &Snapshot) -> String {
+    fn result_xml(&self, stats: &Snapshot, nodes: usize) -> String {
         let start = self
             .start_wall
             .duration_since(UNIX_EPOCH)
@@ -213,7 +223,7 @@ impl StepMetrics {
             concat!(
                 "<result>\n<result id=\"{}\" StartDate=\"{}\" StartTimestamp=\"{}\" ",
                 "EndDate=\"{}\" EndTimestamp=\"{}\" operation=\"{}\" threads=\"{}\" ",
-                "RequestThreads=\"{}\" clients=\"1\" error=\"{}\" runtime=\"{}\" filesize=\"{}\" ",
+                "RequestThreads=\"{}\" clients=\"{}\" error=\"{}\" runtime=\"{}\" filesize=\"{}\" ",
                 "tps=\"{}\" tps_unit=\"Fileps\" bw=\"{}\" bw_unit=\"MiBps\" ",
                 "latency=\"{}\" latency_unit=\"us\" latency_min=\"{}\" latency_max=\"{}\" ",
                 "duration=\"{}\" duration_unit=\"us\" duration_min=\"{}\" duration_max=\"{}\" />\n</result>\n"
@@ -226,6 +236,7 @@ impl StepMetrics {
             self.op_type.as_str(),
             self.concurrency,
             self.concurrency,
+            nodes,
             stats.sample.counts.failed,
             elapsed as f64 / 1000.,
             format_size(&self.settings.size),

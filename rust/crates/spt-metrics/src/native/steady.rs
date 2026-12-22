@@ -19,6 +19,7 @@ pub(super) struct Cut {
     pub acquisition: Duration,
 }
 
+#[derive(serde::Serialize, serde::Deserialize)]
 pub(super) struct Steady {
     pub status: SteadyWindowStatus,
     pub cause: String,
@@ -132,7 +133,7 @@ impl Window {
     }
 }
 
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Default, serde::Serialize, serde::Deserialize)]
 pub(super) struct Sample {
     pub time: Duration,
     pub counts: Counts,

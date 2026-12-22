@@ -102,7 +102,7 @@ shards. Only an explicit step handler can accept work.
 3. Start `Worker::serve` and call `Controller::open`. The worker enforces
    TLS 1.3 with HTTP/2 and a per-launch bearer credential on every RPC.
    The client uses rustls defaults with the pinned launch certificate.
-   Both ends check protocol version 3 and complete, consistent native
+   Both ends check protocol version 4 and complete, consistent native
    schema 2 build records. The launcher must check binary SHA-256
    separately. A matching build record alone cannot establish file identity.
 4. Send heartbeats well within the lease returned by `Controller::lease`.
@@ -182,6 +182,28 @@ incomplete evidence. Never retry an interrupted exchange on the session.
 The coordinator must check custody and contributor identity before merging
 results. No request carries a host output path.
 
+### Terminal metrics
+
+An active participant exports a private `Statistics` file after drain.
+It contains counts, rates, whole-step timings and the steady window.
+A timing distribution carries occupied buckets in increasing order.
+The reader uses the engine's fixed histogram layout. A peer cannot
+choose the layout or the size of a decompression buffer.
+
+Use [Measurement::read](../spt-metrics/src/native/merge.rs) with the
+participant's accepted and failed operation counts. Pass the results
+to `MetricsConfig::aggregate` in plan order, with the Entry Node first.
+It checks the run, step and operation. Supply `Idle` only for a verified
+empty participant and `Missing` for a lost or unusable result.
+
+The aggregate sums counts and rates and computes percentiles from the
+combined histogram. The steady result uses the shortest window, latest
+start, least turnovers and worst status across contributors.
+`nodes_present` lists the planned nodes. `contributors_present` lists
+only the slots with evidence. A missing contributor sets `partial`,
+removes the terminal assertion and prevents publication of complete
+CSV and XML summaries. An entirely missing fleet has no metrics row.
+
 ### Fleet coordination
 
 Wrap each authenticated session in a [Member](src/fleet.rs) immediately
@@ -206,7 +228,8 @@ A failed step can still return verified files. The caller checks the
 terminal counts before combining files or starting the next phase.
 
 Preparation and evidence retrieval each allow 30 minutes. Per worker,
-the item list and periodic samples each allow 64 GiB. Other files each
+the item list and periodic samples each allow 64 GiB. Statistics use
+at most 1 MiB. Other files each
 allow 16 MiB. Provide temporary storage on both ends for the active step.
 Call `Fleet::close` even after errors to confirm shutdown of surviving
 workers. Set the cancellation flag and await the run to preserve evidence.

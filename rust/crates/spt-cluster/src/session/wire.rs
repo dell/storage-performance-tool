@@ -199,6 +199,7 @@ pub enum Artifact {
     Periodic = 10,
     Result = 11,
     Terminal = 12,
+    Statistics = 13,
 }
 impl Artifact {
     /// String value of the enum field names used in the ProtoBuf definition.
@@ -220,6 +221,7 @@ impl Artifact {
             Self::Periodic => "PERIODIC",
             Self::Result => "RESULT",
             Self::Terminal => "TERMINAL",
+            Self::Statistics => "STATISTICS",
         }
     }
     /// Creates an enum from field names used in the ProtoBuf definition.
@@ -238,6 +240,7 @@ impl Artifact {
             "PERIODIC" => Some(Self::Periodic),
             "RESULT" => Some(Self::Result),
             "TERMINAL" => Some(Self::Terminal),
+            "STATISTICS" => Some(Self::Statistics),
             _ => None,
         }
     }

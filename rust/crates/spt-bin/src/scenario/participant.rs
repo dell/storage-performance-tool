@@ -95,7 +95,8 @@ impl Participant {
         let last = Arc::new(Mutex::new(None));
         let row = last.clone();
         let publish: spt_api::Publisher = Arc::new(move |value| *row.lock().unwrap() = Some(value));
-        let outcome = step.execute(stop, &publish);
+        let mut statistics = tempfile::tempfile().ok()?;
+        let outcome = step.execute_with_measurement(stop, &publish, Some(&mut statistics));
         let success = outcome.is_ok();
         // Only expose known local diagnoses. Storage errors and peer text
         // may contain private data and must never be copied verbatim.
@@ -113,6 +114,9 @@ impl Participant {
             writeln!(errors, "{reason}").ok()?;
         }
         let mut result = Finished::new(success);
+        if statistics.metadata().ok()?.len() > 0 {
+            result.attach(Artifact::Statistics, statistics).ok()?;
+        }
         if let Some(row) = last.lock().unwrap().take()
             && matches!(
                 row["state"].as_str(),
