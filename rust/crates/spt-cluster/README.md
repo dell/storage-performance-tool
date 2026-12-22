@@ -101,7 +101,7 @@ shards. Only an explicit step handler can accept work.
 3. Start `Worker::serve` and call `Controller::open`. The worker enforces
    TLS 1.3 with HTTP/2 and a per-launch bearer credential on every RPC.
    The client uses rustls defaults with the pinned launch certificate.
-   Both ends check protocol version 5 and complete, consistent native
+   Both ends check protocol version 6 and complete, consistent native
    schema 2 build records. The launcher must check binary SHA-256
    separately. A matching build record alone cannot establish file identity.
 4. Send heartbeats well within the lease returned by `Controller::lease`.
@@ -149,8 +149,11 @@ and runs separately from the watchdogs. Step numbers start at one.
 2. Poll each participant until it reports `Prepared`. During slow
    validation, polls and heartbeats continue to renew the lease. A
    rejected preparation requires a fresh session.
-3. Only after every participant has prepared can the coordinator send
-   `start` to each. Each worker consumes its prepared step once. A
+3. For S3, the coordinator calls `setup` on the Entry Node after all
+   participants prepare. Only this worker can provision the bucket.
+   After it succeeds, the others check access without provisioning.
+   All participants must report `Prepared` again before the coordinator
+   sends `start` to each. Each worker consumes its prepared step once. A
    coordinator that loses a reply must stop the fleet. It cannot assume
    a worker is idle or claim terminal counts for it.
 4. Poll for completion. To stop a running step while retaining its
@@ -232,7 +235,9 @@ again and checks idle members before sending any start. A rejected vote,
 timeout or cancellation stops new preparation commands. The coordinator
 allows each pending request to finish within its RPC timeout, then closes
 every session. Failure to confirm shutdown is an error.
-Start commands run concurrently. Losing a participant after the final
+The aggregate start timestamp is captured after the final vote, just
+before the concurrent Start commands. Inventory transfer and bucket
+checks are outside the reported execution interval. Losing a participant after the final
 vote can still leave other engines running. On loss or operator stop,
 the controller requests cooperative step drain on each running peer.
 The controller waits for the larger of 35 seconds and

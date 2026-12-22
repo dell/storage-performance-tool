@@ -53,6 +53,15 @@ pub trait Prepared: Send + 'static {
         None
     }
 
+    /// Optional setup after the fleet validates all inputs. Only the
+    /// first participant may provision a missing target.
+    fn setup(self, _provision: bool, _stop: &AtomicBool) -> Option<Self>
+    where
+        Self: Sized,
+    {
+        Some(self)
+    }
+
     fn progress(&self) -> Option<Progress> {
         None
     }
@@ -74,8 +83,8 @@ pub struct Steps {
 enum State<T> {
     Empty,
     Receiving(Box<Transfer>),
-    Preparing(JoinHandle<Option<T>>),
-    Prepared(T),
+    Preparing(JoinHandle<Option<T>>, bool),
+    Prepared(T, bool),
     Running(JoinHandle<Option<Finished>>, Arc<AtomicBool>),
     Finished(Box<Finished>),
     Rejected,
@@ -134,7 +143,7 @@ impl Steps {
             let step = request.step;
             let poll = matches!(request.action, Some(Action::Poll(_)));
             if matches!(request.action, Some(Action::Start(_)))
-                && let State::Prepared(step) = &state
+                && let State::Prepared(step, _) = &state
             {
                 progress = step.progress();
             }
@@ -155,7 +164,7 @@ impl Steps {
             };
             // Publish before acknowledging preparation. A stop racing
             // Start must allow for the engine wait. Release clears it.
-            if let State::Prepared(step) = &state
+            if let State::Prepared(step, _) = &state
                 && let Some(wait) = step.operation_wait()
             {
                 self.drain_seconds
@@ -185,7 +194,7 @@ impl Steps {
         drop(self.requests);
         self.stop.store(true, Ordering::Release);
         match state {
-            State::Preparing(task) => {
+            State::Preparing(task, _) => {
                 join(task);
             }
             State::Running(task, halt) => {
@@ -240,15 +249,34 @@ impl<T: Prepared> State<T> {
                             prepare(input, &stop)
                         })
                         .ok()?,
+                    false,
+                );
+            }
+            Action::Setup(setup) if matches!(self, Self::Prepared(_, false)) => {
+                let Self::Prepared(step, false) = std::mem::replace(self, Self::Rejected) else {
+                    return None;
+                };
+                let stop = stop.clone();
+                *self = Self::Preparing(
+                    Builder::new()
+                        .spawn(move || {
+                            if stop.load(Ordering::Acquire) {
+                                return None;
+                            }
+                            step.setup(setup.provision, &stop)
+                        })
+                        .ok()?,
+                    true,
                 );
             }
             Action::Poll(_) => match self {
-                Self::Preparing(task) if task.is_finished() => {
-                    let Self::Preparing(task) = std::mem::replace(self, Self::Rejected) else {
+                Self::Preparing(task, _) if task.is_finished() => {
+                    let Self::Preparing(task, checked) = std::mem::replace(self, Self::Rejected)
+                    else {
                         unreachable!()
                     };
                     if let Some(step) = join(task) {
-                        *self = Self::Prepared(step);
+                        *self = Self::Prepared(step, checked);
                     }
                 }
                 Self::Running(task, _) if task.is_finished() => {
@@ -262,8 +290,8 @@ impl<T: Prepared> State<T> {
                 Self::Empty | Self::Receiving(_) => return None,
                 _ => (),
             },
-            Action::Start(_) if matches!(self, Self::Prepared(_)) => {
-                let Self::Prepared(step) = std::mem::replace(self, Self::Rejected) else {
+            Action::Start(_) if matches!(self, Self::Prepared(..)) => {
+                let Self::Prepared(step, _) = std::mem::replace(self, Self::Rejected) else {
                     unreachable!()
                 };
                 let stop = stop.clone();
@@ -295,8 +323,8 @@ impl<T: Prepared> State<T> {
         let phase = match self {
             Self::Empty => Phase::Released,
             Self::Receiving(_) => Phase::Receiving,
-            Self::Preparing(_) => Phase::Preparing,
-            Self::Prepared(_) => Phase::Prepared,
+            Self::Preparing(..) => Phase::Preparing,
+            Self::Prepared(..) => Phase::Prepared,
             Self::Running(..) => Phase::Running,
             Self::Finished(files) if files.success => Phase::Succeeded,
             Self::Finished(_) | Self::Rejected => Phase::Failed,

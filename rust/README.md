@@ -96,6 +96,13 @@ for independent random names. Explicit RANDOM expressions are evaluated
 once per participant for each distributed step. Duplicate RANDOM seeds
 for generated creates fail before workload admission.
 
+For S3, use one bucket per step. The Entry Node checks the bucket and
+can create it when provisioning is enabled. Other active workers then
+check access. All checks must pass before the first object request.
+Inventory transfer and bucket checks precede the aggregate start time.
+Install any private CA in each worker's trust store. The controller
+does not forward `SSL_CERT_FILE` or `SSL_CERT_DIR` to worker processes.
+
 Scripts, profiles, inventory paths and result directories stay on the
 controller. Select workers outside the script. Terminal metrics combine
 the workers' histogram samples. An idle slice contributes zero and has
@@ -238,8 +245,9 @@ may also contain underscores and dots. For example, `bench-io.slice`
 belongs under `bench.slice`. Use the unit name even when systemd escapes
 it in the cgroup path, as in `io.slice` and `/_io.slice`.
 Malformed or duplicate options exit 2.
-The flag applies only to standalone native commands. The local `run`
-command continues to execute in process.
+With `run` and `verify`, the controller stays outside the requested
+slice. Each worker enters the slice on its own host. This includes a
+local worker launched for a placed run.
 
 For monitoring, follow the PID or the scope. SPT starts the same
 executable through an open file descriptor, so the kernel process name

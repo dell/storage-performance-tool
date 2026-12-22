@@ -111,6 +111,16 @@ impl LinearPlan<'_> {
     /// Scatter once, independent of reader batch size. No participant receives
     /// any data until the entire source and all local writes have succeeded.
     pub fn scatter(&self, source: File, cancel: &AtomicBool) -> Result<Vec<Inventory>, String> {
+        self.scatter_checked(source, cancel, |_, _| Ok(()))
+    }
+
+    /// Apply storage-specific checks to each validated row before copying it.
+    pub fn scatter_checked(
+        &self,
+        source: File,
+        cancel: &AtomicBool,
+        mut validate: impl FnMut(u64, &[u8]) -> Result<(), String>,
+    ) -> Result<Vec<Inventory>, String> {
         let check = || {
             if cancel.load(Ordering::Acquire) {
                 Err("inventory preparation cancelled".to_string())
@@ -127,6 +137,7 @@ impl LinearPlan<'_> {
             .collect::<Result<Vec<_>, _>>()?;
         let rows = spt_data::visit_inventory(source, |index, row| {
             check()?;
+            validate(index, row)?;
             let shard = &mut files[(index % n as u64) as usize];
             shard.write(row)?;
             shard.rows += 1;

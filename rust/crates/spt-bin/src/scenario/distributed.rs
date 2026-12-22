@@ -19,6 +19,7 @@ pub struct DistributedStep<'a> {
     plan: LinearPlan<'a>,
     inputs: Vec<StepInput>,
     source: Option<PathBuf>,
+    inventory_target: Option<ItemPlan>,
     home: PathBuf,
     id: String,
     run: i64,
@@ -53,6 +54,7 @@ impl<'a> DistributedStep<'a> {
         };
         let source = path("input");
         let output = path("output");
+        let mut inventory_target = None;
         let mut inputs = Vec::new();
         let mut concurrency = 0;
         for i in 0..plan.participants().len() {
@@ -60,6 +62,16 @@ impl<'a> DistributedStep<'a> {
             let checked =
                 ValidatedStep::resolved(&slice, home.to_owned(), true, precondition, None)?;
             concurrency = checked.limits.concurrency;
+            if checked.target.is_some() {
+                if source.is_none() {
+                    let mut path = String::new();
+                    checked.items.preview_path(None, &mut path)?;
+                    driver::bucket_name(&path)?;
+                } else if i == 0 {
+                    // Input paths are shared by every slice.
+                    inventory_target = Some(checked.items);
+                }
+            }
             slice.merge(
                 &json!({"item-input-file":null,"item-output-file":null,"run-scenario":null}),
             )?;
@@ -71,7 +83,11 @@ impl<'a> DistributedStep<'a> {
                 precondition,
             });
         }
+        if source.is_none() {
+            spt_cluster::fleet::validate(&inputs)?;
+        }
         Ok(Self {
+            inventory_target,
             plan,
             inputs,
             source,
@@ -92,9 +108,30 @@ impl<'a> DistributedStep<'a> {
         build: &EngineBuildInfo,
         cancel: &AtomicBool,
     ) -> Result<(Vec<StepInput>, Collection), String> {
+        if build.schema_version != 2 || build.status() != spt_build_info::RecordStatus::Complete {
+            return Err("incomplete worker build identity".into());
+        }
+        if self
+            .output
+            .as_ref()
+            .is_some_and(|p| p.symlink_metadata().is_ok())
+        {
+            return Err("cannot create fresh item output".into());
+        }
         if let Some(source) = self.source {
             let file = File::open(source).map_err(|_| "cannot open controller inventory")?;
-            let shards = self.plan.scatter(file, cancel)?;
+            let mut path = String::new();
+            let mut bucket = None;
+            let shards = self.plan.scatter_checked(file, cancel, |index, row| {
+                if let Some(items) = &self.inventory_target {
+                    items.preview_path(Some((index, row)), &mut path)?;
+                    let name = driver::bucket_name(&path)?;
+                    if bucket.get_or_insert_with(|| name.to_owned()) != name {
+                        return Err("native S3 requires one target bucket".into());
+                    }
+                }
+                Ok(())
+            })?;
             for (input, shard) in self.inputs.iter_mut().zip(shards) {
                 input.inventory = Some(shard);
             }
@@ -159,7 +196,7 @@ impl Collection {
         inputs: Vec<StepInput>,
         cancel: Arc<AtomicBool>,
         publish: &Publisher,
-    ) -> Result<Vec<Result<Evidence, &'static str>>, &'static str> {
+    ) -> Result<spt_cluster::fleet::Execution, &'static str> {
         let nodes: Vec<_> = self.slots.iter().map(|(name, _)| name.clone()).collect();
         let metrics = self
             .metrics
@@ -261,13 +298,21 @@ impl Collection {
                 idle,
                 output: output.is_some(),
             };
+            let failure = match &slot {
+                Err(
+                    reason @ ("worker start cancelled"
+                    | "worker step drain timed out"
+                    | "worker evidence transfer timed out"),
+                ) => *reason,
+                _ => "worker session lost",
+            };
             let mut worker = slot.ok();
             let result = if let Some(e) = &mut worker {
                 let receipt = Receipt::read(&expected, e);
                 copy_files(&dir, i, e, receipt.is_ok())?;
                 receipt
             } else {
-                Err("worker session lost")
+                Err(failure)
             };
             let receipt = match result {
                 Ok(receipt) => receipt,
@@ -328,7 +373,8 @@ impl Collection {
         };
         let ok = complete && terminal && !stopped && (totals.accepted > 0 || cause.is_none());
         let mut row = metrics.json();
-        row["state"] = json!(if stopped {
+        // A protective Halt on surviving workers is not an operator stop.
+        row["state"] = json!(if cancelled || (complete && stopped) {
             "STOPPED"
         } else if ok {
             "COMPLETED"
@@ -381,9 +427,13 @@ mod tests {
         let plan = DistributedStep::validate(&base, home.path(), false).unwrap();
         assert!(!home.path().join("log").exists());
         fs::write(&file, "object,0,1024,0/0\n").unwrap();
-        let (inputs, collection) = plan
-            .prepare(&crate::build(), &AtomicBool::new(false))
-            .unwrap();
+        // Source archives lack Git metadata. Use an explicit complete fixture.
+        let build = EngineBuildInfo {
+            revision: "a".repeat(40),
+            source_dirty: Some(false),
+            ..crate::build()
+        };
+        let (inputs, collection) = plan.prepare(&build, &AtomicBool::new(false)).unwrap();
         assert_eq!(collection.slots.len(), 2);
         assert!(!collection.slots[0].1);
         assert!(collection.slots[1].1);

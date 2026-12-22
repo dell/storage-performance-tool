@@ -40,10 +40,13 @@ message StepRequest {
     Fetch fetch = 9;
     // Request cooperative step drain without closing the evidence channel.
     Empty halt = 10;
+    // One target check per participant, after validation and before Start.
+    Setup setup = 11;
   }
 }
 
 message Empty {}
+message Setup { bool provision = 1; }
 message Begin {
   uint32 settings_bytes = 1;
   Inventory inventory = 2;

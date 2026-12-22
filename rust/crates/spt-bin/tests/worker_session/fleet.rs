@@ -566,7 +566,7 @@ async fn verified_receipts_preserve_unresolved_custody_on_halt() {
 #[tokio::test]
 async fn progress_precedes_verified_receipts_on_real_workers() {
     use spt_bin::distributed::DistributedStep;
-    use std::{sync::Mutex, time::SystemTime};
+    use std::sync::Mutex;
     if spt_bin::build().status() != RecordStatus::Complete {
         return;
     }
@@ -588,12 +588,14 @@ async fn progress_precedes_verified_receipts_on_real_workers() {
             .unwrap();
         let plan = DistributedStep::validate(&config, home.path(), false).unwrap();
         let (inputs, collection) = plan.prepare(&spt_bin::build(), &cancel).unwrap();
-        let start = SystemTime::now();
-        let receipts = collection
+
+        let execution = collection
             .observe(&mut fleet, inputs, cancel, &publish)
             .await
             .unwrap();
-        collection.finish(receipts, start, &publish, false).unwrap();
+        collection
+            .finish(execution.receipts, execution.started, &publish, false)
+            .unwrap();
         fleet.close().await.unwrap();
         let seen = rows.lock().unwrap();
         let (last, live) = seen.split_last().unwrap();
@@ -611,4 +613,157 @@ async fn progress_precedes_verified_receipts_on_real_workers() {
     })
     .await
     .unwrap();
+}
+
+#[tokio::test]
+async fn only_entry_provisions_and_a_peer_bucket_failure_prevents_object_requests() {
+    if spt_bin::build().status() != RecordStatus::Complete {
+        return;
+    }
+    timeout(Duration::from_secs(20), async {
+        let home = tempfile::tempdir().unwrap();
+        let mut members = Vec::new();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut inputs = vec![];
+        for _ in 0..3 {
+            members.push(Member::new(launch(home.path()).await));
+            inputs.push(s3_input(&listener));
+        }
+        let mut fleet = Fleet::new(members);
+        let run = fleet.run(inputs, Arc::new(AtomicBool::new(false)));
+        let target = async {
+            for (method, code) in [("HEAD",404), ("PUT",200), ("HEAD",200), ("HEAD",404)] {
+                let (stream, _) = listener.accept().await.unwrap();
+                let mut reader = BufReader::new(stream);
+                let mut line = String::new();
+                reader.read_line(&mut line).await.unwrap();
+                assert_eq!(line, format!("{method} /bucket HTTP/1.1\r\n"));
+                loop {
+                    line.clear();
+                    assert!(reader.read_line(&mut line).await.unwrap() > 0);
+                    if line == "\r\n" { break; }
+                }
+                reader.into_inner().write_all(
+                    format!("HTTP/1.1 {code} fixture\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").as_bytes()
+                ).await.unwrap();
+            }
+        };
+        let (result, ()) = tokio::join!(run, target);
+        assert_eq!(result.err(), Some("worker target bucket check failed"));
+        fleet.close().await.unwrap();
+        assert!(timeout(Duration::from_millis(100), listener.accept()).await.is_err());
+    }).await.unwrap();
+}
+
+#[tokio::test]
+async fn losing_a_running_worker_is_a_failure_even_when_the_survivor_halts() {
+    use spt_bin::distributed::DistributedStep;
+    use std::sync::Mutex;
+    if spt_bin::build().status() != RecordStatus::Complete {
+        return;
+    }
+    timeout(Duration::from_secs(30), async {
+        let home = tempfile::tempdir().unwrap();
+        let first = launch(home.path()).await;
+        let mut second = launch(home.path()).await;
+        let pipe = Mutex::new(second.child.stdin.take());
+        let mut fleet = Fleet::new(vec![Member::new(first), Member::new(second)]);
+        let cancel = Arc::new(AtomicBool::new(false));
+        let last = Arc::new(Mutex::new(None));
+        let sink = last.clone();
+        let publish: spt_api::Publisher = Arc::new(move |row| {
+            // Wait for a live measurement from both workers before cutting the pipe.
+            if row["partial"] == false {
+                drop(pipe.lock().unwrap().take());
+            }
+            *sink.lock().unwrap() = Some(row);
+        });
+        let mut config = sample("create", 1000).config;
+        config
+            .merge(&serde_json::json!({
+                "load-step-node-addrs":["second"], "load-op-limit-rate":10
+            }))
+            .unwrap();
+        let plan = DistributedStep::validate(&config, home.path(), false).unwrap();
+        let (inputs, collection) = plan.prepare(&spt_bin::build(), &cancel).unwrap();
+
+        let execution = collection
+            .observe(&mut fleet, inputs, cancel, &publish)
+            .await
+            .unwrap();
+        assert!(execution.receipts[0].as_ref().is_ok_and(|r| !r.success));
+        assert!(execution.receipts[1].is_err());
+        assert_eq!(
+            collection
+                .finish(execution.receipts, execution.started, &publish, false)
+                .unwrap_err(),
+            "incomplete worker evidence"
+        );
+        assert!(fleet.close().await.is_err());
+        let row = last.lock().unwrap().take().unwrap();
+        assert_eq!(row["partial"], true);
+        assert!(row.get("terminal").is_none());
+        assert!(
+            home.path()
+                .join("log/create/custody.node-000.json")
+                .exists()
+        );
+        assert!(!home.path().join("log/create/custody.json").exists());
+        assert_eq!(row["state"], "FAILED");
+    })
+    .await
+    .unwrap()
+}
+
+#[tokio::test]
+async fn bad_fleet_inputs_fail_before_artifacts_or_transfer() {
+    use serde_json::json;
+    use spt_bin::distributed::DistributedStep;
+    use std::fs;
+    let home = tempfile::tempdir().unwrap();
+    let file = home.path().join("out.csv");
+    let mut base = sample("create", 6).config;
+    base.merge(&json!({"load-step-node-addrs":["other"],"item-output-file":file,"item-naming-type":"random","item-naming-seed":42})).unwrap();
+    assert!(DistributedStep::validate(&base, home.path(), false).is_err());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut s3 = s3_input(&listener).config;
+    s3.merge(&json!({"item-output-path":"","item-output-file":file}))
+        .unwrap();
+    assert!(DistributedStep::validate(&s3, home.path(), false).is_err());
+    let source = home.path().join("source.csv");
+    fs::write(&source, "/bucket/valid,0,1024,0/0\nbucketless,0,1024,0/0\n").unwrap();
+    s3.merge(&json!({"load-op-type":"read","item-input-file":source,"item-input-path":""}))
+        .unwrap();
+    let plan = DistributedStep::validate(&s3, home.path(), false).unwrap();
+    let build = spt_build_info::EngineBuildInfo {
+        revision: "a".repeat(40),
+        source_dirty: Some(false),
+        ..spt_bin::build()
+    };
+    assert_eq!(
+        plan.prepare(&build, &AtomicBool::new(false))
+            .err()
+            .as_deref(),
+        Some("missing target bucket")
+    );
+    assert!(!file.exists());
+    base.merge(&json!({"item-naming-type":"serial"})).unwrap();
+    let mut invalid = build.clone();
+    invalid.schema_version = 1;
+    assert!(
+        DistributedStep::validate(&base, home.path(), false)
+            .unwrap()
+            .prepare(&invalid, &AtomicBool::new(false))
+            .is_err()
+    );
+    assert!(!file.exists());
+    fs::write(&file, "preserve").unwrap();
+    assert!(
+        DistributedStep::validate(&base, home.path(), false)
+            .unwrap()
+            .prepare(&build, &AtomicBool::new(false))
+            .is_err()
+    );
+    assert_eq!(fs::read_to_string(&file).unwrap(), "preserve");
+    assert!(!home.path().join("log").exists());
 }

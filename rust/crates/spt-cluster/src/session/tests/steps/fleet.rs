@@ -63,7 +63,7 @@ async fn preparation_failure_or_early_loss_never_admits_a_peer() {
                 .is_err()
         );
         assert!(fleet.run(vec![input(false)], flag()).await.is_err());
-        assert!(fleet.close().await.is_err());
+        assert_eq!(fleet.close().await.is_err(), lost);
         for state in counts {
             assert_eq!(state.started.load(Ordering::Acquire), 0);
         }
@@ -227,6 +227,7 @@ async fn cancel_during_a_pending_transfer_keeps_the_sequence_for_shutdown() {
         .unwrap();
     assert_eq!(outcome.err(), Some("worker preparation cancelled"));
     assert!(exited.load(Ordering::Acquire));
+    fleet.close().await.unwrap();
 }
 
 #[tokio::test]
@@ -250,4 +251,26 @@ fn operation_wait_extends_controller_drain_with_room_for_cleanup() {
             Duration::from_secs(expected)
         );
     }
+}
+
+#[tokio::test]
+async fn aggregate_clock_starts_after_worker_preparation() {
+    use std::time::SystemTime;
+    let (_pipe, key, worker, contact) = bind(LONG).await;
+    let (done, prepared) = std::sync::mpsc::channel();
+    let exit = tokio::spawn(worker.serve_with_steps(LONG, move |_, steps| {
+        steps.run(0, move |_, _| {
+            done.send(SystemTime::now()).unwrap();
+            Some(Work(Arc::new(Counters::default())))
+        })
+    }));
+    let client = Controller::open(&contact, key, &build()).await.unwrap();
+    let mut fleet = Fleet::new(vec![Member::new(Live(client, exit))]);
+    let execution = timeout(LONG, fleet.observed(vec![input(false)], flag()).0)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(execution.receipts[0].is_ok());
+    assert!(execution.started >= prepared.try_recv().unwrap());
+    fleet.close().await.unwrap();
 }

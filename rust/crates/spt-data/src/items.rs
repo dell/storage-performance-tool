@@ -189,6 +189,21 @@ impl ItemPlan {
         })
     }
 
+    /// Resolve a path during preflight without opening a payload ring or
+    /// consulting a host file. For a generated source preview the first item.
+    pub fn preview_path(&self, row: Option<(u64, &[u8])>, buf: &mut String) -> Result<(), String> {
+        buf.clear();
+        match (&self.source, row) {
+            (Input::Generated(names), None) => names.path(0, &self.paths, buf),
+            (Input::File(_), Some((index, bytes))) => {
+                let row = crate::manifest::Row::parse(bytes, index)?;
+                file_path(buf, &self.paths, self.ring.is_some(), row.name);
+            }
+            _ => return Err("unexpected item source for preflight".into()),
+        }
+        Ok(())
+    }
+
     pub fn has_inventory(&self) -> bool {
         !matches!(self.source, Input::Generated(_))
     }
@@ -244,13 +259,7 @@ impl Items {
                 Ok(self.size)
             }
             Source::File(file) => file.with_row(index, |row| {
-                // OperationImpl takes a path in a READ/DELETE row over input.path.
-                let base = if self.ring.is_none() && row.name.rfind('/').is_some_and(|i| i > 0) {
-                    ""
-                } else {
-                    &self.paths[0]
-                };
-                join(buf, base, row.name);
+                file_path(buf, &self.paths, self.ring.is_some(), row.name);
                 row.size
             }),
         }
@@ -374,6 +383,17 @@ impl Items {
                 .map_err(io::Error::other)?,
         }
     }
+}
+
+// OperationImpl takes a path in a READ/DELETE row over input.path.
+#[inline]
+fn file_path(buf: &mut String, paths: &[String], create: bool, name: &str) {
+    let base = if !create && name.rfind('/').is_some_and(|i| i > 0) {
+        ""
+    } else {
+        &paths[0]
+    };
+    join(buf, base, name);
 }
 
 // ItemNamePaths.holdsPath and join. Keep empty interior segments and the

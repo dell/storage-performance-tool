@@ -267,6 +267,30 @@ fn workload(dir: &Path, hosts: &str, output: &str) -> Command {
 }
 
 #[tokio::test]
+async fn generated_steps_fail_before_launch_or_display() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path();
+    stub(dir, "echo contacted >> contacted; exit 1");
+    for (hosts, minimum) in [("first", "0"), ("first,localhost", "1")] {
+        for setting in ["load.op.wait.limit=90000", "storage.driver.threads=257"] {
+            let mut command = workload(dir, hosts, "invalid");
+            command.args([
+                "mock",
+                "-n",
+                "10",
+                "--min-hosts",
+                minimum,
+                "--engine-override",
+                setting,
+            ]);
+            assert!(run(&mut command, 2).await.is_empty());
+            assert!(!dir.join("contacted").exists());
+            assert!(!dir.join("invalid").exists());
+        }
+    }
+}
+
+#[tokio::test]
 async fn only_admitted_hosts_receive_work_and_run_requires_its_minimum() {
     let root = tempfile::tempdir().unwrap();
     let dir = root.path();

@@ -465,6 +465,23 @@ async fn liveness_only_rejects_steps_without_consuming_the_sequence() {
 }
 
 #[tokio::test]
+async fn target_setup_requires_preparation_and_cannot_be_replayed() {
+    for prepared in [false, true] {
+        let state = Arc::new(Counters::default());
+        let (_pipe, mut client, exit) = session(LONG, state.clone()).await;
+        if prepared {
+            client.prepare(1, input(false)).await.unwrap();
+            until(&mut client, 1, Phase::Prepared).await;
+            client.setup(1, true).await.unwrap();
+            until(&mut client, 1, Phase::Prepared).await;
+        }
+        assert!(client.setup(1, false).await.is_err());
+        assert!(timeout(LONG, exit).await.unwrap().unwrap().is_err());
+        assert_eq!(state.started.load(Ordering::Acquire), 0);
+    }
+}
+
+#[tokio::test]
 async fn duplicate_start_stops_the_session_and_drains_once() {
     let state = Arc::new(Counters::default());
     state.wait.store(true, Ordering::Release);

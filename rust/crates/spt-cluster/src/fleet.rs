@@ -90,6 +90,7 @@ impl<S: Session> Member<S> {
 pub struct Fleet<S> {
     members: Vec<Member<S>>,
     closed: bool,
+    shutdown_confirmed: bool,
 }
 
 /// The vector position is the contributor identity. Preserve an explicit
@@ -99,7 +100,9 @@ pub struct Evidence {
     pub files: BTreeMap<Artifact, File>,
 }
 
-fn validate(inputs: &[StepInput]) -> Result<()> {
+/// Check participant settings and generated naming sequences before
+/// creating controller output, and again at the transfer boundary.
+pub fn validate(inputs: &[StepInput]) -> Result<()> {
     let mut seeds = HashSet::new();
     for input in inputs {
         input
@@ -124,11 +127,19 @@ fn validate(inputs: &[StepInput]) -> Result<()> {
     Ok(())
 }
 
+/// The start boundary is after all votes and immediately before dispatch.
+/// Transfers, target provisioning and artifact collection are outside it.
+pub struct Execution {
+    pub started: std::time::SystemTime,
+    pub receipts: Vec<Result<Evidence>>,
+}
+
 impl<S: Session> Fleet<S> {
     pub fn new(members: Vec<Member<S>>) -> Self {
         Self {
             members,
             closed: false,
+            shutdown_confirmed: false,
         }
     }
 
@@ -139,7 +150,7 @@ impl<S: Session> Fleet<S> {
         inputs: Vec<StepInput>,
         cancel: Arc<AtomicBool>,
     ) -> Result<Vec<Result<Evidence>>> {
-        self.observed(inputs, cancel).0.await
+        Ok(self.observed(inputs, cancel).0.await?.receipts)
     }
 
     /// The returned future owns admission through release, just like run.
@@ -149,7 +160,7 @@ impl<S: Session> Fleet<S> {
         inputs: Vec<StepInput>,
         cancel: Arc<AtomicBool>,
     ) -> (
-        impl Future<Output = Result<Vec<Result<Evidence>>>> + '_,
+        impl Future<Output = Result<Execution>> + '_,
         Vec<watch::Receiver<Sample>>,
     ) {
         let (senders, receivers) = (0..inputs.len()).map(|_| watch::channel(None)).unzip();
@@ -161,7 +172,7 @@ impl<S: Session> Fleet<S> {
         inputs: Vec<StepInput>,
         cancel: Arc<AtomicBool>,
         progress: Vec<watch::Sender<Sample>>,
-    ) -> Result<Vec<Result<Evidence>>> {
+    ) -> Result<Execution> {
         if self.closed || inputs.is_empty() || inputs.len() > self.members.len() {
             return Err("invalid or closed worker fleet");
         }
@@ -177,9 +188,11 @@ impl<S: Session> Fleet<S> {
             // Close prepared sessions explicitly. Dropping a local worker
             // would kill it before it could remove its private directory.
             shutdown(members).await?;
+            self.shutdown_confirmed = true;
             return ready.and(Err("worker preparation cancelled"));
         }
 
+        let started = std::time::SystemTime::now();
         let lost = Arc::new(AtomicBool::new(false));
         let mut tasks = JoinSet::new();
         for (index, (member, tx)) in members[..n].iter().zip(progress).enumerate() {
@@ -225,13 +238,17 @@ impl<S: Session> Fleet<S> {
             }
         }
         self.members = members;
-        Ok(receipts)
+        Ok(Execution { started, receipts })
     }
 
     /// Attempt shutdown on every survivor, even after a broken session.
     pub async fn close(self) -> Result<()> {
         shutdown(self.members).await?;
-        if self.closed { Err(LOST) } else { Ok(()) }
+        if self.closed && !self.shutdown_confirmed {
+            Err(LOST)
+        } else {
+            Ok(())
+        }
     }
 }
 
@@ -288,6 +305,22 @@ async fn votes(
     result
 }
 
+async fn wait_prepared(
+    control: &mut Controller,
+    ordinal: u64,
+    stop: &AtomicBool,
+    failed: &'static str,
+) -> Result<()> {
+    while !stop.load(Ordering::Acquire) {
+        match control.poll(ordinal).await? {
+            Phase::Prepared => return Ok(()),
+            Phase::Preparing => sleep(POLL.min(control.lease() / 3)).await,
+            _ => return Err(failed),
+        }
+    }
+    Err("worker preparation cancelled")
+}
+
 async fn prepare<S: Session>(
     members: &[Member<S>],
     inputs: Vec<StepInput>,
@@ -296,6 +329,9 @@ async fn prepare<S: Session>(
     let deadline = Instant::now() + TRANSFER;
     let stop = Arc::new(AtomicBool::new(false));
     let participants = inputs.len();
+    let setup = inputs
+        .iter()
+        .any(|input| input.config.values()["storage"]["driver"]["type"] == "s3");
     let mut tasks = JoinSet::new();
     for (member, input) in members.iter().zip(inputs) {
         let ordinal = member.ordinal;
@@ -306,17 +342,32 @@ async fn prepare<S: Session>(
             let control = guard.as_mut().ok_or(LOST)?.control();
             let active = || !stop.load(Ordering::Acquire);
             control.prepare_while(ordinal, input, active).await?;
-            while active() {
-                match control.poll(ordinal).await? {
-                    Phase::Prepared => return Ok(()),
-                    Phase::Preparing => sleep(POLL.min(control.lease() / 3)).await,
-                    _ => return Err("worker rejected step preparation"),
-                }
-            }
-            Err("worker preparation cancelled")
+            wait_prepared(control, ordinal, &stop, "worker rejected step preparation").await
         });
     }
     votes(&mut tasks, cancel, deadline, &stop).await?;
+    if setup {
+        // Only the Entry Node may create the bucket. Other workers
+        // perform check-only setup after that decision has completed.
+        for (provision, group) in [(true, &members[..1]), (false, &members[1..participants])] {
+            for member in group {
+                let ordinal = member.ordinal;
+                let session = member.session.clone();
+                let stop = stop.clone();
+                tasks.spawn(async move {
+                    let mut guard = session.lock().await;
+                    let control = guard.as_mut().ok_or(LOST)?.control();
+                    if stop.load(Ordering::Acquire) {
+                        return Err("worker preparation cancelled");
+                    }
+                    control.setup(ordinal, provision).await?;
+                    wait_prepared(control, ordinal, &stop, "worker target bucket check failed")
+                        .await
+                });
+            }
+            votes(&mut tasks, cancel, deadline, &stop).await?;
+        }
+    }
     // Refresh early votes and check idle members before any Start.
     for (index, member) in members.iter().enumerate() {
         let ordinal = member.ordinal;

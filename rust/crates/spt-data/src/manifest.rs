@@ -213,7 +213,7 @@ pub(crate) struct Row<'a> {
 }
 
 impl<'a> Row<'a> {
-    fn parse(bytes: &'a [u8], index: u64) -> Result<Self, String> {
+    pub(crate) fn parse(bytes: &'a [u8], index: u64) -> Result<Self, String> {
         let invalid = || format!("items file line {} is not a valid item", index + 1);
         let line = std::str::from_utf8(bytes)
             .map_err(|_| invalid())?

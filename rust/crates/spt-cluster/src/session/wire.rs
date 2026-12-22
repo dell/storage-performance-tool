@@ -39,7 +39,7 @@ pub struct StepRequest {
     pub sequence: u64,
     #[prost(uint64, tag = "2")]
     pub step: u64,
-    #[prost(oneof = "step_request::Action", tags = "3, 4, 5, 6, 7, 8, 9, 10")]
+    #[prost(oneof = "step_request::Action", tags = "3, 4, 5, 6, 7, 8, 9, 10, 11")]
     pub action: ::core::option::Option<step_request::Action>,
 }
 /// Nested message and enum types in `StepRequest`.
@@ -64,11 +64,20 @@ pub mod step_request {
         /// Request cooperative step drain without closing the evidence channel.
         #[prost(message, tag = "10")]
         Halt(super::Empty),
+        /// One target check per participant, after validation and before Start.
+        #[prost(message, tag = "11")]
+        Setup(super::Setup),
     }
 }
 #[allow(clippy::all)]
 #[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct Empty {}
+#[allow(clippy::all)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct Setup {
+    #[prost(bool, tag = "1")]
+    pub provision: bool,
+}
 #[allow(clippy::all)]
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct Begin {

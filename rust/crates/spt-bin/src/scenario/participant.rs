@@ -64,6 +64,13 @@ pub fn prepare(input: StepInput, stop: &AtomicBool, workspace: &Path) -> Option<
 }
 
 impl Prepared for Participant {
+    fn setup(mut self, provision: bool, stop: &AtomicBool) -> Option<Self> {
+        if let Some(target) = self.step.as_mut().and_then(|step| step.target.as_mut()) {
+            target.check(provision, stop).ok()?;
+        }
+        Some(self)
+    }
+
     fn progress(&self) -> Option<Progress> {
         Some(self.progress.clone())
     }

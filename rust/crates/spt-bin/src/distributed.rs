@@ -7,6 +7,35 @@ use spt_cli::{Run, verify::Verify};
 use spt_cluster::fleet::Fleet;
 use spt_orchestrator::RemoteWorker;
 
+fn resolve(
+    scenario: &Scenario,
+    peers: &[&str],
+    class: &str,
+    overlay: &serde_json::Value,
+) -> Result<(Config, bool), StepError> {
+    let (mut config, precondition) = scenario.resolve(class, overlay)?;
+    let workers = &config.values()["load"]["step"]["node"]["addrs"];
+    if !workers.is_null() && !workers.as_array().is_some_and(Vec::is_empty) {
+        return Err("use --test-hosts to select workers outside the scenario".into());
+    }
+    if !peers.is_empty() {
+        config.merge(&json!({"load-step-node-addrs":peers}))?;
+    }
+    Ok((config, precondition))
+}
+
+fn plans<'a>(
+    steps: &'a [(Config, bool)],
+    scenario: &Scenario,
+) -> Result<Vec<DistributedStep<'a>>, (u8, String)> {
+    steps
+        .iter()
+        .map(|(config, precondition)| {
+            DistributedStep::validate(config, &scenario.home, *precondition).map_err(step_error)
+        })
+        .collect()
+}
+
 pub fn run(
     rt: &Runtime,
     scenario: &mut Scenario,
@@ -14,6 +43,23 @@ pub fn run(
     options: &Verify,
     source: Option<&str>,
 ) -> Outcome {
+    // Resolve generated phases exactly once. With a flexible minimum,
+    // validate the unsliced steps now, then plan the admitted subset.
+    let fixed = options.minimum == options.hosts.len();
+    let peers: Vec<_> = options
+        .hosts
+        .iter()
+        .skip(1)
+        .filter(|_| fixed)
+        .map(|host| host.address.as_str())
+        .collect();
+    let resolved = run
+        .steps
+        .iter()
+        .map(|step| resolve(scenario, &peers, &step.class, &step.overlay))
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(step_error)?;
+    let prepared = plans(&resolved, scenario)?;
     let results = rt.block_on(controller::launch(options, &scenario.cancel))?;
     let mut members = Vec::new();
     let mut names = Vec::new();
@@ -31,9 +77,13 @@ pub fn run(
         }
     }
     let mut fleet = Fleet::new(members);
-    let display = Arc::new(spt_tui::Display::new(run.headless, run.minimal));
+    let display = Arc::new(std::sync::OnceLock::new());
     let ui = display.clone();
-    scenario.publish = Arc::new(move |row| ui.update(&row));
+    let (headless, minimal) = (run.headless, run.minimal);
+    scenario.publish = Arc::new(move |row| {
+        ui.get_or_init(|| spt_tui::Display::new(headless, minimal))
+            .update(&row);
+    });
     let result = if names.len() < options.minimum {
         Err(failure("too few workers admitted".into()))
     } else {
@@ -45,7 +95,13 @@ pub fn run(
             build: reference.as_ref().unwrap(),
             peers: &names[1..],
         };
-        execution.phases(run, source)
+        if !fixed && names.len() > 1 {
+            execution
+                .replan(&resolved)
+                .and_then(|steps| execution.phases(run, source, plans(&steps, scenario)?))
+        } else {
+            execution.phases(run, source, prepared)
+        }
     };
     let closed = rt.block_on(fleet.close()).map_err(|e| failure(e.into()));
     if result.is_err() && closed.is_err() {
@@ -54,7 +110,14 @@ pub fn run(
     let result = result
         .and(closed)
         .and_then(|()| remove_temporary_items(run));
-    display.finish(result.is_ok(), &run.output);
+    if result.is_ok()
+        || display.get().is_some()
+        || (!matches!(result, Err((2, _))) && run.output.join("log").is_dir())
+    {
+        display
+            .get_or_init(|| spt_tui::Display::new(headless, minimal))
+            .finish(result.is_ok(), &run.output);
+    }
     result
 }
 
@@ -67,41 +130,39 @@ struct Execution<'a> {
 }
 
 impl Execution<'_> {
-    fn resolve(
-        &self,
-        class: &str,
-        overlay: &serde_json::Value,
-    ) -> Result<(Config, bool), StepError> {
-        let (mut config, precondition) = self.scenario.resolve(class, overlay)?;
-        let workers = &config.values()["load"]["step"]["node"]["addrs"];
-        if !workers.is_null() && !workers.as_array().is_some_and(Vec::is_empty) {
-            return Err("use --test-hosts to select workers outside the scenario".into());
-        }
-        if !self.peers.is_empty() {
-            config.merge(&json!({"load-step-node-addrs":self.peers}))?;
-        }
-        Ok((config, precondition))
-    }
-
     fn execute(&mut self, plan: DistributedStep<'_>) -> Result<(), String> {
         let cancel = &self.scenario.cancel;
         let (inputs, collection) = plan.prepare(self.build, cancel)?;
-        let started = SystemTime::now();
-        let receipts = self.rt.block_on(collection.observe(
+        let execution = self.rt.block_on(collection.observe(
             self.fleet,
             inputs,
             cancel.clone(),
             &self.scenario.publish,
         ))?;
         collection.finish(
-            receipts,
-            started,
+            execution.receipts,
+            execution.started,
             &self.scenario.publish,
             cancel.load(Relaxed),
         )
     }
 
-    fn phases(&mut self, run: &Run, source: Option<&str>) -> Outcome {
+    fn replan(&self, resolved: &[(Config, bool)]) -> Result<Vec<(Config, bool)>, (u8, String)> {
+        let mut steps = resolved.to_vec();
+        for (config, _) in &mut steps {
+            config
+                .merge(&json!({"load-step-node-addrs":self.peers}))
+                .map_err(argument)?;
+        }
+        Ok(steps)
+    }
+
+    fn phases(
+        &mut self,
+        run: &Run,
+        source: Option<&str>,
+        prepared: Vec<DistributedStep<'_>>,
+    ) -> Outcome {
         let scenario = self.scenario;
         if let Some(source) = source {
             return spt_js::execute(
@@ -111,8 +172,8 @@ impl Execution<'_> {
                 true,
                 scenario.cancel.clone(),
                 |class, overlay| {
-                    let (config, precondition) =
-                        self.resolve(&class, &overlay).map_err(StepError::message)?;
+                    let (config, precondition) = resolve(scenario, self.peers, &class, &overlay)
+                        .map_err(StepError::message)?;
                     let plan = DistributedStep::validate(&config, &scenario.home, precondition)
                         .map_err(StepError::message)?;
                     self.execute(plan)
@@ -120,20 +181,7 @@ impl Execution<'_> {
             )
             .map_err(|e| failure(format!("scenario failed ({e})")));
         }
-        let resolved = run
-            .steps
-            .iter()
-            .map(|step| self.resolve(&step.class, &step.overlay))
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(step_error)?;
-        let plans = resolved
-            .iter()
-            .map(|(config, precondition)| {
-                DistributedStep::validate(config, &scenario.home, *precondition)
-            })
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(step_error)?;
-        for (i, plan) in plans.into_iter().enumerate() {
+        for (i, plan) in prepared.into_iter().enumerate() {
             pause(&scenario.cancel, i, run.phase_pause_seconds)?;
             self.execute(plan).map_err(failure)?;
         }

@@ -190,6 +190,15 @@ impl Controller {
         Ok((reply.phase(), reply.progress))
     }
 
+    pub(crate) async fn setup(&mut self, step: u64, provision: bool) -> Result<(), &'static str> {
+        self.expect_phase(
+            step,
+            Action::Setup(wire::Setup { provision }),
+            Phase::Preparing,
+        )
+        .await
+    }
+
     pub async fn start(&mut self, step: u64) -> Result<(), &'static str> {
         self.expect_phase(step, Action::Start(Empty {}), Phase::Running)
             .await

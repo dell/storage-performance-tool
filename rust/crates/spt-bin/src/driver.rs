@@ -174,12 +174,21 @@ impl Workload for Step {
 pub struct Target {
     config: ClientConfig,
     bucket: String,
+    checked: bool,
     create: bool,
 }
 
 pub struct TargetSettings {
     config: ClientConfig,
     create: bool,
+}
+
+pub(crate) fn bucket_name(path: &str) -> Result<&str, &'static str> {
+    path.strip_prefix('/')
+        .and_then(|p| p.split_once('/'))
+        .map(|(b, _)| b)
+        .filter(|s| !s.is_empty())
+        .ok_or("missing target bucket")
 }
 
 impl TargetSettings {
@@ -205,28 +214,29 @@ impl TargetSettings {
     pub fn resolve(self, items: &Items) -> Result<Target, String> {
         let mut path = String::new();
         items.path(0, &mut path)?;
-        let name = path
-            .strip_prefix('/')
-            .and_then(|p| p.split_once('/'))
-            .map(|(b, _)| b)
-            .filter(|s| !s.is_empty())
-            .ok_or("missing target bucket")?;
+        let name = bucket_name(&path)?;
         let bucket = format!("/{name}");
         Ok(Target {
             config: self.config,
             bucket,
+            checked: false,
             create: self.create,
         })
     }
 }
 
 impl Target {
-    pub fn connect(self, cancel: &AtomicBool) -> Result<ClientConfig, String> {
-        let Self {
-            config,
-            bucket,
-            create,
-        } = self;
+    pub fn connect(mut self, cancel: &AtomicBool) -> Result<ClientConfig, String> {
+        if !self.checked {
+            self.check(true, cancel)?;
+        }
+        Ok(self.config)
+    }
+
+    pub fn check(&mut self, provision: bool, cancel: &AtomicBool) -> Result<(), String> {
+        let config = &self.config;
+        let bucket = self.bucket.as_str();
+        let create = provision && self.create;
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
@@ -235,12 +245,12 @@ impl Target {
             let mut client = config.client();
             tokio::select! {
                 result = async {
-                    if !client.bucket_exists(&bucket).await? {
+                    if !client.bucket_exists(bucket).await? {
                         if !create { return Err("target bucket does not exist".to_owned()); }
-                        // Another admitted worker may have created the same
+                        // Another client may have created the same
                         // bucket after our HEAD. Never replay the PUT.
-                        if let Err(error) = client.request_typed("PUT", &bucket, &[]).await
-                            && (error != RequestError::Http(409) || !client.bucket_exists(&bucket).await?)
+                        if let Err(error) = client.request_typed("PUT", bucket, &[]).await
+                            && (error != RequestError::Http(409) || !client.bucket_exists(bucket).await?)
                         {
                             return Err(format!("S3 PUT returned {error}"));
                         }
@@ -257,6 +267,7 @@ impl Target {
         });
         runtime.shutdown_background();
         result?;
-        Ok(config)
+        self.checked = true;
+        Ok(())
     }
 }
