@@ -29,7 +29,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 
 ### Fixed
 
-- **Native NIC pool estimates** — Capacity checks follow Linux cgroup mounts, including container subtrees and combined v1 controllers. Concurrent drivers now each get enough room for an equal split across NICs. Invalid size bounds and incomplete summaries without a reason are rejected.
+- **Native NIC pool estimates** — Capacity checks use visible Linux cgroup mounts, including stacked mounts, container subtrees and combined v1 controllers. Concurrent drivers now each get enough room for an equal split across NICs. Invalid size bounds and incomplete summaries without a reason are rejected.
 
 - **Native NIC verification** — Permit previews honor `THREADS` unless `--threads` overrides it. Host overrides accept line breaks and empty separators. An empty `--interfaces` clears a profile selection. The preview explains why it skipped each unused interface. An unavailable inventory warns on a listing and fails a requested plan.
 

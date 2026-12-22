@@ -131,6 +131,7 @@ impl Operation {
                         return Err("invalid incomplete NIC pool item summary");
                     }
                     if skipped {
+                        row.source.clear();
                         return Ok(row);
                     }
                     row.demand = State::Unknown;
