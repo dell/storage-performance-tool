@@ -5,6 +5,7 @@ mod manifest;
 mod naming;
 
 pub use items::{ItemError, ItemPlan, Items};
+pub use manifest::visit_inventory;
 use thiserror::Error;
 
 /// Default SPT hex seed (`defaults.yaml`: `item.data.input.seed: 7a42d9c483244167`).

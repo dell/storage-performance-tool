@@ -1,5 +1,6 @@
 //! Native engine configuration. See the crate README for resolution order and EL limits.
 mod expression;
+mod participant;
 
 use expression::Environment;
 
@@ -41,10 +42,13 @@ impl Config {
         Self::load_with(Environment::local())
     }
 
+    fn embedded() -> Result<(Value, Value), String> {
+        serde_json::from_str(include_str!("../config.json"))
+            .map_err(|_| "invalid embedded configuration".into())
+    }
+
     fn load_with(environment: Environment) -> Result<Self, String> {
-        let (schema, mut values): (Value, Value) =
-            serde_json::from_str(include_str!("../config.json"))
-                .map_err(|_| "invalid embedded configuration")?;
+        let (schema, mut values) = Self::embedded()?;
         let seed = match values["item"]["naming"]["seed"].as_str() {
             Some(expr) => NamingSeed::Default(Arc::from(expr)),
             None => NamingSeed::Literal,
@@ -285,6 +289,19 @@ fn defaults(
     Ok(())
 }
 
+fn valid_map_key(path: &str, key: &str) -> bool {
+    !key.is_empty()
+        && !key.chars().any(char::is_control)
+        && (path != HEADERS
+            || key
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b)))
+}
+
+fn valid_map_value(path: &str, value: &str) -> bool {
+    path != HEADERS || !value.contains(['\r', '\n', '\0'])
+}
+
 fn map_entry(
     dst: &mut Value,
     path: &str,
@@ -293,20 +310,13 @@ fn map_entry(
     env: &Environment,
 ) -> Result<(), String> {
     let invalid = || format!("invalid entry in {path}");
-    if key.is_empty()
-        || key.chars().any(char::is_control)
-        || (path == HEADERS
-            && !key
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b)))
-    {
+    if !valid_map_key(path, key) {
         return Err(invalid());
     }
     let value = resolve(path, &text(input).ok_or_else(invalid)?, env)?;
-    if path == HEADERS
-        && value
-            .as_str()
-            .is_some_and(|v| v.contains(['\r', '\n', '\0']))
+    if !value
+        .as_str()
+        .is_some_and(|text| valid_map_value(path, text))
     {
         return Err(invalid());
     }

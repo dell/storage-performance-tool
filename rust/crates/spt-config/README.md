@@ -33,6 +33,20 @@ the name or value. Values can appear in paths, headers and artifacts. Keep
 the allowed variables free of credentials. Expressions cannot mutate the
 environment or evaluate the returned text as code.
 
+## Private worker settings
+
+The [linear planner](../spt-cluster/README.md#item-inventories) resolves
+expressions on the Entry Node. Use `encode_participant` after separating
+file transfers from the settings. The serialized bytes can contain live
+credentials and must stay inside the authenticated channel. The private
+payload is limited to 1 MiB. It excludes the local alias table.
+
+`decode_participant` checks the typed tree against the embedded schema,
+requires the shipped fields and restores local aliases. It treats every
+string as data. A script, host filename, recursive node list or unresolved
+naming seed fails validation. Driver, workload and resource checks still
+belong to admission.
+
 ## Resolution rules
 
 * The snapshot contains 221 leaves from 12 schema/default pairs and the 47

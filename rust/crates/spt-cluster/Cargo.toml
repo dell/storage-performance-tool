@@ -23,11 +23,11 @@ tonic-prost = "0.14"
 serde_json.workspace = true
 spt-config = { path = "../spt-config", default-features = false }
 spt-core = { path = "../spt-core" }
+spt-data = { path = "../spt-data" }
+tempfile = "3"
 
 [dev-dependencies]
-spt-data = { path = "../spt-data" }
 spt-bin = { path = "../spt-bin" }
-tempfile = "3"
 
 [lints]
 workspace = true

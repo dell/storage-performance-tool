@@ -51,6 +51,26 @@ paths. Omit the seed for independent random sequences. An explicit
 generator would choose a new number on every restart. SERIAL
 naming uses a single resolved base with a participant offset and stride.
 
+## Item inventories
+
+For ordinary CSV input, `LinearPlan::scatter` reads an immutable, open
+regular file on the Entry Node. It validates each bounded row and writes
+the original bytes to private temporary files in round-robin order. Row
+zero belongs to the Entry Node. The index continues across buffer
+boundaries. Memory for transfer is bounded by one writer buffer per
+participant and one input buffer. Allow local disk space for a copy of
+the inventory. An empty file fails except for cleanup DELETE. Count-only
+recycling requires at least one row per participant. A finite pass or
+timed run can leave a participant idle.
+
+Each transfer has a byte budget, an exact length, a row count and a
+SHA-256 digest. A receiver accepts ordered chunks up to 12 KiB and
+discards the unfinished file after a gap, duplicate or invalid chunk.
+It checks the length and digest at completion. Before admission,
+`Inventory::prepare` validates the rows and count from the held file
+descriptor. The controller must remove its input filename from the
+participant configuration. A received inventory cannot name a host file.
+
 This is an internal library. The executable continues to reject
 distributed runs. Before dispatch, the coordinator must validate each
 slice's driver settings, distribute inventories and apply worker access

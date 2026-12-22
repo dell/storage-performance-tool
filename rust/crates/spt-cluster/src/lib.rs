@@ -1,5 +1,6 @@
 //! Entry Node configuration slicing and authenticated worker sessions.
 //! A slice contains private engine settings. Only log Config::redacted().
+pub mod inventory;
 mod nodes;
 pub mod session;
 

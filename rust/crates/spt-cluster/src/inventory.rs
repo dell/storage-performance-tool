@@ -1,0 +1,194 @@
+//! Ordinary item inventories. Only local callers open paths. A received
+//! stream is private to a single authenticated step until admission.
+use std::{
+    fs::File,
+    io::{BufWriter, Read, Seek, Write},
+    sync::atomic::{AtomicBool, Ordering},
+};
+
+use aws_lc_rs::digest::{Context, SHA256};
+use spt_data::ItemPlan;
+
+use crate::LinearPlan;
+
+/// Transfer data leaves space for the command envelope in a control message.
+pub const CHUNK_BYTES: usize = 12 * 1024;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct Description {
+    pub rows: u64,
+    pub bytes: u64,
+    pub sha256: [u8; 32],
+}
+
+pub struct Inventory {
+    file: File,
+    description: Description,
+}
+
+impl Inventory {
+    pub fn description(&self) -> Description {
+        self.description
+    }
+
+    /// Rewind for transfer. Expose read access only and cap reads at the declared length.
+    pub fn reader(&mut self) -> Result<impl Read + '_, String> {
+        self.file.rewind().map_err(|_| "cannot rewind inventory")?;
+        Ok(Read::by_ref(&mut self.file).take(self.description.bytes))
+    }
+
+    /// The configuration must have the controller's input filename removed.
+    /// Build the same checked index for local and transferred inventories.
+    pub fn prepare(
+        self,
+        config: &spt_config::Config,
+        op: spt_core::OpType,
+    ) -> Result<ItemPlan, spt_data::ItemError> {
+        ItemPlan::from_inventory(
+            config.values(),
+            op.as_str(),
+            self.file,
+            self.description.rows,
+        )
+    }
+}
+
+struct Writer {
+    file: BufWriter<File>,
+    digest: Context,
+    bytes: u64,
+    rows: u64,
+}
+
+impl Writer {
+    fn new() -> Result<Self, String> {
+        Ok(Self {
+            file: BufWriter::new(
+                tempfile::tempfile().map_err(|_| "cannot create private inventory")?,
+            ),
+            digest: Context::new(&SHA256),
+            bytes: 0,
+            rows: 0,
+        })
+    }
+
+    fn write(&mut self, bytes: &[u8]) -> Result<(), String> {
+        self.file
+            .write_all(bytes)
+            .map_err(|_| "cannot write private inventory")?;
+        self.digest.update(bytes);
+        self.bytes += bytes.len() as u64;
+        Ok(())
+    }
+
+    fn finish(self) -> Result<Inventory, String> {
+        Ok(Inventory {
+            file: self
+                .file
+                .into_inner()
+                .map_err(|_| "cannot flush private inventory")?,
+            description: Description {
+                bytes: self.bytes,
+                rows: self.rows,
+                sha256: self.digest.finish().as_ref().try_into().expect("SHA-256"),
+            },
+        })
+    }
+}
+
+impl LinearPlan<'_> {
+    /// Scatter once, independent of reader batch size. No participant receives
+    /// any data until the entire source and all local writes have succeeded.
+    pub fn scatter(&self, source: File, cancel: &AtomicBool) -> Result<Vec<Inventory>, String> {
+        let check = || {
+            if cancel.load(Ordering::Acquire) {
+                Err("inventory preparation cancelled".to_string())
+            } else {
+                Ok(())
+            }
+        };
+        let n = self.participants().len();
+        let mut files = (0..n)
+            .map(|_| {
+                check()?;
+                Writer::new()
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let rows = spt_data::visit_inventory(source, |index, row| {
+            check()?;
+            let shard = &mut files[(index % n as u64) as usize];
+            shard.write(row)?;
+            shard.rows += 1;
+            Ok(())
+        })?;
+        check()?;
+        let load = &self.base.values()["load"];
+        let op = &load["op"];
+        if rows == 0
+            && !op["type"]
+                .as_str()
+                .is_some_and(|s| s.eq_ignore_ascii_case("delete"))
+        {
+            return Err("empty item input".into());
+        }
+        if rows > 0 && rows < n as u64 && op["recycle"]["mode"] == true && self.count.total > 0 {
+            let time = &load["step"]["limit"]["time"];
+            let duration = time
+                .as_u64()
+                .map(std::time::Duration::from_secs)
+                .or_else(|| spt_core::parse_duration(time.as_str()?))
+                .ok_or("invalid load.step.limit.time")?;
+            if duration.is_zero() {
+                return Err("count-only recycling requires an item per participant".into());
+            }
+        }
+        files.into_iter().map(Writer::finish).collect()
+    }
+}
+
+/// Own an unfinished transfer. On any append failure the temporary file is
+/// discarded and later chunks cannot make the rejected transfer usable.
+pub struct Receiver {
+    expected: Description,
+    pending: Option<Writer>,
+}
+
+impl Receiver {
+    pub fn new(expected: Description, byte_limit: u64) -> Result<Self, String> {
+        if expected.bytes > byte_limit {
+            return Err("inventory exceeds transfer budget".into());
+        }
+        if (expected.rows == 0) != (expected.bytes == 0) || expected.rows > expected.bytes {
+            return Err("invalid inventory description".into());
+        }
+        Ok(Self {
+            expected,
+            pending: Some(Writer::new()?),
+        })
+    }
+
+    pub fn append(&mut self, offset: u64, bytes: &[u8]) -> Result<(), String> {
+        let mut writer = self.pending.take().ok_or("inventory transfer aborted")?;
+        if offset != writer.bytes
+            || bytes.is_empty()
+            || bytes.len() > CHUNK_BYTES
+            || bytes.len() as u64 > self.expected.bytes - writer.bytes
+        {
+            return Err("unexpected inventory chunk".into());
+        }
+        writer.write(bytes)?;
+        self.pending = Some(writer);
+        Ok(())
+    }
+
+    /// Even a complete byte stream still needs prepare() to validate rows.
+    pub fn finish(self) -> Result<Inventory, String> {
+        let mut writer = self.pending.ok_or("inventory transfer aborted")?;
+        writer.rows = self.expected.rows;
+        let inventory = writer.finish()?;
+        if inventory.description != self.expected {
+            return Err("incomplete or corrupt inventory transfer".into());
+        }
+        Ok(inventory)
+    }
+}

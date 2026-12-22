@@ -56,6 +56,7 @@ impl Items {
 enum Input {
     Generated(Naming),
     File(String),
+    Received(Manifest),
 }
 
 struct Payload {
@@ -85,6 +86,34 @@ impl ItemPlan {
     }
 
     pub fn parse(config: &Value, op: &str) -> Result<Self, ItemError> {
+        Self::parse_source(config, op, None)
+    }
+
+    /// Bind a completed inventory directly. A peer cannot supply a file path
+    /// or turn a missing upload into a generated item source.
+    pub fn from_inventory(
+        config: &Value,
+        op: &str,
+        mut file: std::fs::File,
+        expected_rows: u64,
+    ) -> Result<Self, ItemError> {
+        use std::io::Seek;
+        file.rewind()
+            .map_err(|_| ItemError::Inventory("cannot rewind received inventory".into()))?;
+        let inventory = Manifest::from_file(file).map_err(ItemError::Inventory)?;
+        if inventory.len() != expected_rows {
+            return Err(ItemError::Inventory(
+                "received inventory row count mismatch".into(),
+            ));
+        }
+        Self::parse_source(config, op, Some(inventory))
+    }
+
+    fn parse_source(
+        config: &Value,
+        op: &str,
+        received: Option<Manifest>,
+    ) -> Result<Self, ItemError> {
         if !matches!(op, "CREATE" | "READ" | "DELETE" | "NOOP") {
             return Err("unsupported data operation".into());
         }
@@ -121,7 +150,11 @@ impl ItemPlan {
         let input = &item["input"];
         let file = setting(&input["file"], "")?;
         let path = setting(&input["path"], "")?;
-        if !path.is_empty() && (file.is_empty() || create) {
+        if received.is_some() && !file.is_empty() {
+            return Err("received inventory cannot specify an input file".into());
+        }
+        let generated = file.is_empty() && received.is_none();
+        if !path.is_empty() && (generated || create) {
             return Err("item.input.path listing and storage-side copy are unsupported".into());
         }
         // The output destination only applies to CREATE. On later steps the
@@ -131,13 +164,16 @@ impl ItemPlan {
         } else {
             vec![path.to_owned()]
         };
-        let source = if file.is_empty() {
+        let source = if generated {
             Input::Generated(Naming::new(&item["naming"])?)
         } else {
             if paths.len() > 1 {
                 return Err("multiple target buckets require generated items".into());
             }
-            Input::File(file.to_owned())
+            match received {
+                Some(handle) => Input::Received(handle),
+                None => Input::File(file.to_owned()),
+            }
         };
         let ring = if create {
             Some(payload_settings(data)?)
@@ -153,7 +189,7 @@ impl ItemPlan {
     }
 
     pub fn has_inventory(&self) -> bool {
-        matches!(self.source, Input::File(_))
+        !matches!(self.source, Input::Generated(_))
     }
 
     pub fn size(&self) -> usize {
@@ -163,6 +199,7 @@ impl ItemPlan {
     pub fn open(self) -> Result<Items, ItemError> {
         let source = match self.source {
             Input::Generated(names) => Source::Generated(names),
+            Input::Received(inventory) => Source::File(inventory),
             Input::File(file) => Source::File(Manifest::open(&file).map_err(ItemError::Inventory)?),
         };
         let ring = self

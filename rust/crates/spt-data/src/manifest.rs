@@ -1,11 +1,59 @@
 //! Legacy CsvItemInput and DataItemImpl records, not integrity manifests.
 //! No header, quoting or skipped lines. Never include input text in errors.
 use std::fs::File;
-use std::io::{self, BufRead, BufReader, Read, Write};
+use std::io::{self, BufRead, BufReader, Read, Seek, Write};
 
 const MAX_ROW: usize = 8192;
 const CACHE_BYTES: u64 = 4 * 1024 * 1024;
 const MAX_OFFSETS: usize = 1 << 18;
+
+fn read_row(reader: &mut impl BufRead, line: &mut Vec<u8>, count: u64) -> Result<usize, String> {
+    line.clear();
+    let n = reader
+        .by_ref()
+        .take(MAX_ROW as u64 + 1)
+        .read_until(b'\n', line)
+        .map_err(|_| format!("cannot read items file line {}", count + 1))?;
+    if n == 0 {
+        return Ok(0);
+    }
+    if n > MAX_ROW {
+        return Err(format!(
+            "items file line {} exceeds {MAX_ROW} bytes",
+            count + 1
+        ));
+    }
+    Row::parse(line, count)?;
+    Ok(n)
+}
+
+/// Visit validated legacy rows in file order, preserving their original
+/// bytes (including line endings). The caller must keep the file immutable.
+pub fn visit_inventory(
+    mut file: File,
+    mut visit: impl FnMut(u64, &[u8]) -> Result<(), String>,
+) -> Result<u64, String> {
+    let meta = file.metadata().map_err(|_| "cannot inspect items file")?;
+    if !meta.is_file() {
+        return Err("items file must be a regular file".into());
+    }
+    file.rewind().map_err(|_| "cannot rewind items file")?;
+    let mut reader = BufReader::with_capacity(64 * 1024, file);
+    let mut line = Vec::new();
+    let mut count = 0;
+    let mut remaining = meta.len();
+    while read_row(&mut reader, &mut line, count)? != 0 {
+        remaining = remaining
+            .checked_sub(line.len() as u64)
+            .ok_or("items file changed during preparation")?;
+        visit(count, &line)?;
+        count += 1;
+    }
+    if remaining != 0 {
+        return Err("items file changed during preparation".into());
+    }
+    Ok(count)
+}
 
 enum Storage {
     Memory(Vec<u8>),
@@ -26,6 +74,10 @@ impl Manifest {
     pub(crate) fn open(path: &str) -> Result<Self, String> {
         let file =
             File::open(path).map_err(|e| format!("cannot open items file ({})", e.kind()))?;
+        Self::from_file(file)
+    }
+
+    pub(crate) fn from_file(file: File) -> Result<Self, String> {
         let meta = file.metadata().map_err(|_| "cannot inspect items file")?;
         if !meta.is_file() {
             return Err("items file must be a regular file".into());
@@ -42,22 +94,10 @@ impl Manifest {
         let mut pos = 0u64;
         let mut line = Vec::new();
         loop {
-            line.clear();
-            let n = reader
-                .by_ref()
-                .take(MAX_ROW as u64 + 1)
-                .read_until(b'\n', &mut line)
-                .map_err(|_| format!("cannot read items file line {}", count + 1))?;
+            let n = read_row(&mut reader, &mut line, count)?;
             if n == 0 {
                 break;
             }
-            if n > MAX_ROW {
-                return Err(format!(
-                    "items file line {} exceeds {MAX_ROW} bytes",
-                    count + 1
-                ));
-            }
-            Row::parse(&line, count)?;
             if count.is_multiple_of(stride) {
                 if offsets.len() == MAX_OFFSETS {
                     for i in 0..MAX_OFFSETS / 2 {
