@@ -12,5 +12,10 @@ rustls-native-certs = "0.8"
 tokio.workspace = true
 tokio-rustls.workspace = true
 
+# Use the same socket2 release as Tokio. The older workspace version
+# belongs to the bake-off harness.
+[target.'cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))'.dependencies]
+socket2 = { version = "0.6", features = ["all"] }
+
 [lints]
 workspace = true

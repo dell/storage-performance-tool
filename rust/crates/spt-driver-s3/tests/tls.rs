@@ -156,16 +156,40 @@ async fn idle_reconnects_share_negotiation_evidence(classical: TlsAcceptor, hybr
     let port = listener.local_addr().unwrap().port();
     let cfg = ClientConfig::from_config(&json!({"storage":{"auth":{"uid":"example","secret":"sample","version":4},
         "net":{"node":{"addrs":["localhost"],"port":port},"ssl":{"enabled":true,"pqcMode":"prefer"}}}})).unwrap();
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    let cfg = cfg
+        .bind_ipv4(
+            "lo",
+            std::net::Ipv4Addr::new(127, 0, 0, 2),
+            std::net::Ipv4Addr::LOCALHOST,
+        )
+        .unwrap();
     let (retired, closed) = tokio::sync::oneshot::channel();
     let peer = tokio::spawn(async move {
         let mut retired = Some(retired);
         for acceptor in [classical, hybrid.clone(), hybrid] {
             let socket = listener.accept().await.unwrap().0;
+            #[cfg(all(
+                target_os = "linux",
+                any(target_arch = "x86_64", target_arch = "aarch64")
+            ))]
+            assert_eq!(
+                socket.peer_addr().unwrap().ip(),
+                std::net::Ipv4Addr::new(127, 0, 0, 2)
+            );
             let mut stream = BufReader::new(acceptor.accept(socket).await.unwrap());
+            assert_eq!(
+                stream.get_ref().get_ref().1.server_name(),
+                Some("localhost")
+            );
             let mut head = String::new();
             while !head.ends_with("\r\n\r\n") {
                 assert!(stream.read_line(&mut head).await.unwrap() > 0);
             }
+            assert!(head.contains(&format!("Host: localhost:{port}\r\n")));
             stream
                 .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\na")
                 .await

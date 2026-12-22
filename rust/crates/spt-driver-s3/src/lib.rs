@@ -19,6 +19,21 @@ pub struct ClientConfig {
 }
 
 impl ClientConfig {
+    /// Freeze the physical route without changing the signing authority or TLS name.
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    pub fn bind_ipv4(
+        mut self,
+        device: &str,
+        source: std::net::Ipv4Addr,
+        remote: std::net::Ipv4Addr,
+    ) -> Result<Self, String> {
+        self.endpoint = self.endpoint.bind_ipv4(device, source, remote)?;
+        Ok(self)
+    }
+
     /// One line for each distinct TLS negotiation across all clients and
     /// reconnects using this configuration. Inspect after the step has ended.
     pub fn tls_evidence(&self) -> Vec<String> {
@@ -94,7 +109,7 @@ impl Client {
     /// Return false only for an explicit 404. Never turn access denial,
     /// redirects or an unavailable target into a provisioning attempt.
     pub async fn bucket_exists(&mut self, path: &str) -> Result<bool, String> {
-        match self.send("HEAD", path, &[]).await?.status {
+        match self.send::<false>("HEAD", path, &[]).await?.status {
             200 => Ok(true),
             404 => Ok(false),
             status => Err(format!("S3 HEAD returned HTTP {status}")),
@@ -105,7 +120,7 @@ impl Client {
     /// A PUT to /bucket with an empty body provisions it. Return object bytes
     /// only, excluding HTTP framing, error bodies and bucket setup XML.
     pub async fn request(&mut self, method: &str, path: &str, body: &[u8]) -> Result<u64, String> {
-        let response = self.send(method, path, body).await?;
+        let response = self.send::<false>(method, path, body).await?;
         Self::transferred(method, body, response)
             .map_err(|err| format!("S3 {method} returned {err}"))
     }
@@ -117,7 +132,26 @@ impl Client {
         path: &str,
         body: &[u8],
     ) -> Result<u64, RequestError> {
-        match self.send(method, path, body).await {
+        self.send_typed::<false>(method, path, body).await
+    }
+
+    /// Send on the connection acquired before the engine's dispatch claim.
+    pub async fn request_connected(
+        &mut self,
+        method: &str,
+        path: &str,
+        body: &[u8],
+    ) -> Result<u64, RequestError> {
+        self.send_typed::<true>(method, path, body).await
+    }
+
+    async fn send_typed<const ACQUIRED: bool>(
+        &mut self,
+        method: &str,
+        path: &str,
+        body: &[u8],
+    ) -> Result<u64, RequestError> {
+        match self.send::<ACQUIRED>(method, path, body).await {
             Ok(response) => Self::transferred(method, body, response),
             Err(_) => Err(RequestError::Transport),
         }
@@ -138,7 +172,7 @@ impl Client {
         }
     }
 
-    async fn send(
+    async fn send<const ACQUIRED: bool>(
         &mut self,
         method: &str,
         path: &str,
@@ -182,10 +216,15 @@ impl Client {
             SystemTime::now(),
             &mut self.head,
         );
-        let response = self
-            .connection
-            .request(self.head.as_bytes(), payload)
-            .await?;
+        let response = if ACQUIRED {
+            self.connection
+                .request_connected(self.head.as_bytes(), payload)
+                .await?
+        } else {
+            self.connection
+                .request(self.head.as_bytes(), payload)
+                .await?
+        };
         self.latency_us = response.latency_us;
         self.ttfb_us = response.ttfb_us;
         Ok(response)

@@ -83,6 +83,19 @@ pub enum Failure {
 }
 
 pub trait Connection {
+    /// Only the NIC-set route defers the claim until acquisition. These
+    /// hooks are compiled out of the ordinary driver loop.
+    const DEFER_CLAIM: bool = false;
+
+    /// May wait for preparation and a connection. Must not send the request.
+    fn prepare(&mut self, _index: u64) -> impl Future<Output = Result<(), Failure>> {
+        std::future::ready(Ok(()))
+    }
+    /// The captured operation was claimed, including a setup failure.
+    fn claimed(&mut self) {}
+    /// Called for completed claims. Dropped clients own their pending attempt.
+    fn settled(&mut self, _result: Option<&Sample>) {}
+
     fn issue(&mut self, index: u64) -> impl Future<Output = Result<Sample, Failure>>;
 }
 
@@ -112,6 +125,7 @@ struct State<W> {
     failures: AtomicU64,
     stopping: AtomicBool,
     gauges: Vec<Gauge>,
+    admission: Option<watch::Sender<bool>>,
     abort: watch::Sender<bool>,
     error: std::sync::Mutex<Option<String>>,
     fatal: AtomicBool,
@@ -142,6 +156,7 @@ async fn lane<W: Workload>(
     start: Instant,
 ) {
     let mut batch = 0u8;
+    let mut closing = state.admission.as_ref().map(watch::Sender::subscribe);
     while !state.stopping.load(Relaxed) && !state.fatal.load(Relaxed) && !state.limit_reached() {
         let index = state.next.fetch_add(1, Relaxed);
         if state.limits.count.is_some_and(|n| index >= n) {
@@ -163,7 +178,38 @@ async fn lane<W: Workload>(
         if state.stopping.load(Relaxed) {
             break;
         }
-        let handle = {
+        let (handle, prepared) = if W::Client::DEFER_CLAIM {
+            let closing = closing.as_mut().expect("deferred admission");
+            let handle = {
+                let mut tracker = slab.borrow_mut();
+                let h = tracker.admit_generated().expect("one slot per lane");
+                assert!(tracker.mark_driver_queued(h));
+                h
+            };
+            let prepared = tokio::select! {
+                biased;
+                _=closing.wait_for(|closed| *closed)=>break,
+                ready=client.prepare(index)=>ready,
+            };
+            // watch::Ref holds the read lock through this generation-checked
+            // claim. Closing the gate takes the corresponding write lock.
+            // Release the lock before signing or entering any async write.
+            {
+                let closed = closing.borrow();
+                if *closed {
+                    break;
+                }
+                assert!(slab.borrow_mut().mark_dispatched(handle));
+            }
+            client.claimed();
+            // Each shard has only one writer. Queued slots are not active.
+            let gauge = &state.gauges[shard];
+            gauge.active.store(gauge.active.load(Relaxed) + 1, Relaxed);
+            gauge
+                .dispatched
+                .store(gauge.dispatched.load(Relaxed) + 1, Relaxed);
+            (handle, prepared)
+        } else {
             let mut tracker = slab.borrow_mut();
             let h = tracker.admit_generated().expect("one slot per lane");
             assert!(tracker.mark_dispatched(h));
@@ -173,10 +219,13 @@ async fn lane<W: Workload>(
             state.gauges[shard]
                 .dispatched
                 .store(tracker.totals().selected, Relaxed);
-            h
+            (h, Ok(()))
         };
         let before = Instant::now();
-        let result = client.issue(index).await;
+        let result = match prepared {
+            Ok(()) => client.issue(index).await,
+            Err(error) => Err(error),
+        };
         // Zero is reserved for missing timings. Preserve successful
         // sub-microsecond requests in the first histogram bucket.
         let us = before.elapsed().as_micros().max(1) as u64;
@@ -188,9 +237,15 @@ async fn lane<W: Workload>(
         {
             let mut tracker = slab.borrow_mut();
             assert!(tracker.complete(handle, terminal));
-            state.gauges[shard]
-                .active
-                .store(tracker.totals().in_custody, Relaxed);
+            let active = &state.gauges[shard].active;
+            if W::Client::DEFER_CLAIM {
+                active.store(active.load(Relaxed) - 1, Relaxed);
+            } else {
+                active.store(tracker.totals().in_custody, Relaxed);
+            }
+        }
+        if W::Client::DEFER_CLAIM {
+            client.settled(result.as_ref().ok());
         }
         state.work.record(shard, us, result.as_ref().ok());
         if let Err(cause) = result {
@@ -255,6 +310,7 @@ pub fn run<W: Workload>(
         failures: AtomicU64::new(0),
         stopping: AtomicBool::new(false),
         gauges: (0..limits.shards).map(|_| Gauge::default()).collect(),
+        admission: W::Client::DEFER_CLAIM.then(|| watch::channel(false).0),
         abort: watch::channel(false).0,
         error: std::sync::Mutex::new(None),
         fatal: AtomicBool::new(false),
@@ -347,6 +403,9 @@ pub fn run<W: Workload>(
             Err(mpsc::RecvTimeoutError::Timeout) => {}
         }
     };
+    if let Some(gate) = &state.admission {
+        gate.send_replace(true);
+    }
     state.work.close_window(stop, state.in_flight());
     state.stopping.store(true, Relaxed);
     let until = Instant::now() + limits.drain;
