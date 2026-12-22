@@ -5,6 +5,7 @@ No user SSH config, credentials, external storage or system services are used.
 """
 
 import argparse
+import ctypes
 import hashlib
 import http.client
 import json
@@ -123,6 +124,72 @@ def workers(parent, binary):
     ]
 
 
+def adopt_orphans():
+    """Only this single-purpose Linux test process and its own children."""
+    assert not list(descendants(os.getpid()))
+    prctl = ctypes.CDLL(None, use_errno=True).prctl
+    # PR_SET_CHILD_SUBREAPER keeps even a detached setsid worker in our tree.
+    if prctl(36, 1, 0, 0, 0) != 0:
+        raise OSError(ctypes.get_errno(), "cannot adopt orphaned fixture children")
+
+
+def reap():
+    # All direct Popen contexts have closed. Reap their adopted descendants.
+    def empty():
+        while True:
+            try:
+                if os.waitpid(-1, os.WNOHANG)[0] == 0:
+                    return False
+            except ChildProcessError:
+                return True
+
+    if empty():
+        return
+    for action in (None, signal.SIGTERM, signal.SIGKILL):
+        if action is not None:
+            # A pidfd pins the exact process even if a PID is recycled.
+            for pid in list(descendants(os.getpid())):
+                try:
+                    fd = os.pidfd_open(pid)
+                    try:
+                        if pid in set(descendants(os.getpid())):
+                            signal.pidfd_send_signal(fd, action)
+                    finally:
+                        os.close(fd)
+                except ProcessLookupError:
+                    continue
+        end = time.monotonic() + 4
+        while time.monotonic() < end:
+            if empty():
+                assert action is None, "forced cleanup of abandoned fixture processes"
+                return
+            time.sleep(0.05)
+    raise AssertionError("fixture processes did not exit")
+
+
+@contextmanager
+def tracked(*roots):
+    """Wait for both ends of the launch, forwarding and upload channels."""
+    handles = {}
+    try:
+        for root in roots:
+            for pid in descendants(root.pid):
+                try:
+                    handles[pid] = os.pidfd_open(pid)
+                except ProcessLookupError:
+                    continue
+        yield handles
+        pending = set(handles.values())
+        end = time.monotonic() + 22
+        while pending and time.monotonic() < end:
+            done, _, _ = select.select(list(pending), [], [], 0.1)
+            pending.difference_update(done)
+        assert not pending, "a worker or transport outlived the recovery budget"
+    finally:
+        for fd in handles.values():
+            os.close(fd)
+
+
 @contextmanager
 def running_children(node, server, binary, step):
     """Pin identities before a fault. Never signal a process found by name."""
@@ -134,10 +201,9 @@ def running_children(node, server, binary, step):
         if matches(pid, "/usr/bin/ssh", b"-W")
     ]
     assert len(forwards) == 2
-    handles = {}
-    try:
-        for pid in local + remote + forwards:
-            handles[pid] = os.pidfd_open(pid)
+    with tracked(node, server) as handles:
+        assert len([pid for pid in descendants(node.pid)
+                    if pid not in forwards and matches(pid, "/usr/bin/ssh", b"-T")]) == 2
         assert workers(node, binary) == local and set(workers(server, binary)) == set(remote)
         assert all(
             pid in set(descendants(node.pid)) and matches(pid, "/usr/bin/ssh", b"-W")
@@ -148,20 +214,14 @@ def running_children(node, server, binary, step):
             f"spt-session-*/spt-step-*/log/{step}"
         )}
         assert len(sessions) == 3
-        yield handles[local[0]], handles[forwards[0]]
-        pending = set(handles.values())
-        end = time.monotonic() + 22
-        while pending and time.monotonic() < end:
-            done, _, _ = select.select(list(pending), [], [], 0.1)
-            pending.difference_update(done)
-        assert not pending, "worker or forwarding process outlived the recovery budget"
-        assert not any(path.exists() for path in sessions), "worker left private files"
-    finally:
-        for fd in handles.values():
-            os.close(fd)
+        # Host a is slot 1 in this fixture, independent of startup order.
+        selected = [pid for pid in forwards if matches(pid, "/usr/bin/ssh", b"a")]
+        assert len(selected) == 1
+        yield handles[local[0]], handles[selected[0]]
+    assert not any(path.exists() for path in sessions), "worker left private files"
 
 
-def interrupt_upload(binary, home, env, opts):
+def interrupt_upload(binary, home, env, opts, server):
     tools = home / "tools"
     tools.mkdir()
     slow = tools / "sftp"
@@ -182,23 +242,27 @@ def interrupt_upload(binary, home, env, opts):
     throttled = {**env, "PATH": f"{tools}:/usr/bin:/bin"}
     with child(verify, home, throttled, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as proc:
         wait(partial_upload, "partial SFTP upload")
-        proc.terminate()
-        assert proc.wait(timeout=12) == 1
+        with tracked(proc, server) as handles:
+            assert any(matches(pid, "/usr/bin/sftp", b"-b") for pid in handles)
+            proc.terminate()
+            assert proc.wait(timeout=12) == 1
     wait(lambda: not any(stage.iterdir()), "abandoned upload cleanup")
     assert not list(home.glob("*/payload"))
-    subprocess.run(verify, check=True, cwd=home, env=env, capture_output=True, timeout=60)
+    retry = subprocess.run(verify, check=True, cwd=home, env=env, capture_output=True, timeout=60)
+    assert b"PASS (uploaded)" in retry.stdout
     assert not any(stage.iterdir()) and not list(home.glob("*/payload"))
     (home / "bin/spt").unlink()
     print("Interrupted staging cleaned up and upload retry passed", flush=True)
 
 
 class Api:
-    def __init__(self, proc, token):
+    def __init__(self, proc, token, secret):
         assert select.select([proc.stderr], [], [], 6)[0]
         address = proc.stderr.readline().decode().strip()
         assert address.startswith("SPT node listening on 127.0.0.1:")
         self.port = int(address.rsplit(":", 1)[1])
         self.token = token
+        self.secret = secret
 
     def request(self, path, method="GET", data=None, headers=None, expected=200):
         conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=4)
@@ -212,7 +276,7 @@ class Api:
             response = conn.getresponse()
             raw = response.read()
             assert response.status == expected, (path, response.status)
-            assert self.token.encode() not in raw
+            assert self.token.encode() not in raw and self.secret.encode() not in raw
             if method == "POST":
                 return response.getheader("ETag")
             return json.loads(raw) if raw and raw[0] in (91, 123) else None
@@ -225,22 +289,20 @@ class Api:
             f"--load-op-limit-count={300 if slow else 17}",
             "--storage-driver-limit-concurrency=2",
         ]
-        if slow:
-            args.append("--load-op-limit-rate=9")
+        args += ["--load-op-limit-rate=9", "--storage-auth-secret=" + self.secret]
         tag = self.request("/run", "POST", {"args": args, "scenario": "Load.run();"}, expected=202)
         assert tag
-        if slow:
-            def live():
-                row = self.request("/metrics/json")[0]
-                if row.get("step_id") != step:
-                    return False
-                fleet = self.request("/metrics/fleet/json")[0]
-                return not fleet["partial"] and fleet["operations"]["success_count"] > 0
+        def live():
+            row = self.request("/metrics/json")[0]
+            if row.get("step_id") != step:
+                return False
+            fleet = self.request("/metrics/fleet/json")[0]
+            return not fleet["partial"] and fleet["operations"]["success_count"] > 0
 
-            wait(live, "all three live contributors")
+        wait(live, "all three live contributors")
         return tag
 
-    def finish(self, step, state):
+    def finish(self, step, state, missing=None):
         def finished():
             status = self.request("/status")["state"]
             return status if status != "RUNNING" else None
@@ -250,25 +312,47 @@ class Api:
         assert self.request("/metrics/cluster/json")[0] == row
         assert row["step_id"] == step and row["state"] == state
         index = self.request(f"/logs/{step}/index.json")["items"]
+        slots = [slot for slot in range(3) if slot != missing]
+        assert sorted(item["logger"] for item in index
+                      if item["logger"].startswith("custody.node-")) == [
+            f"custody.node-{slot:03}.json" for slot in slots
+        ]
+        nodes = row["nodes_present"]
+        assert [name.split(":")[0] for name in nodes] == ["entry", "a", "b"]
+        assert row["contributors_present"] == [nodes[slot] for slot in slots]
         custody = [
             self.request(item["href"]) for item in index
             if item["logger"].startswith("custody.node-")
         ]
         count = row["operations"]["success_count"]
-        assert sum(r["accepted"] for r in custody) == count
+        assert count > 0 and sum(r["accepted"] for r in custody) == count
+        for receipt in custody:
+            assert receipt["terminally_reconciled"] and receipt["in_custody"] == 0
+            assert receipt["unresolved"] == receipt["failed"] == 0
+            assert receipt["selected"] == receipt["unattempted"] + receipt["attempted"]
+            assert receipt["attempted"] == receipt["accepted"]
         if state == "FAILED":
             assert len(custody) == 2 and row["partial"] and "terminal" not in row
             self.request(f"/logs/{step}/custody.json", expected=404)
         else:
             assert len(custody) == 3 and row["terminal"] and not row["partial"]
-            assert self.request(f"/logs/{step}/custody.json")["accepted"] == count
+            aggregate = self.request(f"/logs/{step}/custody.json")
+            assert aggregate["accepted"] == count and aggregate["terminally_reconciled"]
+            assert aggregate["unresolved"] == aggregate["failed"] == 0
             if state == "COMPLETED":
                 assert sorted(r["accepted"] for r in custody) == [5, 6, 6]
                 assert self.request("/metrics/json")[0]["operations"]["success_count"] == 6
 
-    def check_restart(self, step):
+    def check_restart(self, label, node, server, binary):
+        step = f"{label}-{secrets.token_hex(10)}"
         self.start(step)
-        self.finish(step, "COMPLETED")
+        with running_children(node, server, binary, step):
+            self.finish(step, "COMPLETED")
+
+
+def check_output(node, token, secret):
+    output = node.stdout.read() + node.stderr.read()
+    assert token.encode() not in output and secret.encode() not in output
 
 
 def exercise(binary, home, env, opts, server):
@@ -277,9 +361,9 @@ def exercise(binary, home, env, opts, server):
     env = {**env, "SPT_API_TOKEN": token, "S3_SECRET_KEY": secret}
     args = [binary, "node", "--api-port", "0", "--log-dir", home / "out",
             "--test-hosts", "localhost,a,b", *opts]
-    with child(args, home, env, stderr=subprocess.PIPE) as node:
-        api = Api(node, token)
-        api.check_restart("initial")
+    with child(args, home, env, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as node:
+        api = Api(node, token, secret)
+        api.check_restart("initial", node, server, binary)
         for fault in ("cancel", "partition", "entry", "controller"):
             step = f"{fault}-{secrets.token_hex(10)}"
             tag = api.start(step, slow=True)
@@ -293,28 +377,35 @@ def exercise(binary, home, env, opts, server):
                 else:
                     victim = worker if fault == "entry" else forward
                     signal.pidfd_send_signal(victim, signal.SIGTERM)
-                    api.finish(step, "FAILED")
+                    api.finish(step, "FAILED", missing=0 if fault == "entry" else 1)
                     assert not (home / "out/log" / step / "metrics.total.csv").exists()
                     if fault == "entry":
                         assert api.request("/metrics/json")[0]["test_state"] == 0
             print(f"{fault} cleanup passed", flush=True)
             if fault != "controller":
-                api.check_restart(f"after-{fault}")
+                api.check_restart(f"after-{fault}", node, server, binary)
+        check_output(node, token, secret)
 
-    with child(args, home, env, stderr=subprocess.PIPE) as node:
-        api = Api(node, token)
-        api.check_restart("after-controller")
+    with child(args, home, env, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as node:
+        api = Api(node, token, secret)
+        api.check_restart("after-controller", node, server, binary)
         api.request("/shutdown", "POST", expected=202)
         assert node.wait(timeout=10) == 0
+        check_output(node, token, secret)
     assert not workers(server, binary)
     assert not list(home.glob("spt-worker-*/payload")), "staged image survived"
-    assert not list(home.glob("spt-session-*"))
     assert not any((home / "stage").iterdir())
     for path in (home / "out").rglob("*"):
         if path.is_file():
             data = path.read_bytes()
             assert token.encode() not in data and secret.encode() not in data, path.name
     print("Restarts and credential checks passed")
+
+
+def terminate(signum, frame):
+    # Allow the context managers to close transports and reap adopted children.
+    signal.signal(signum, signal.SIG_IGN)
+    raise KeyboardInterrupt
 
 
 def main():
@@ -338,10 +429,15 @@ def main():
         (home / "stage").mkdir()
         (home / "bin").mkdir()
         opts = ["--ssh-config", home / "config", "--worker-stage-dir", home / "stage"]
-        with loopback(home, env) as server:
-            interrupt_upload(binary, home, env, opts)
-            (home / "bin/spt").symlink_to(binary)
-            exercise(binary, home, env, opts, server)
+        signal.signal(signal.SIGTERM, terminate)
+        adopt_orphans()
+        try:
+            with loopback(home, env) as server:
+                interrupt_upload(binary, home, env, opts, server)
+                (home / "bin/spt").symlink_to(binary)
+                exercise(binary, home, env, opts, server)
+        finally:
+            reap()
 
 
 if __name__ == "__main__":
