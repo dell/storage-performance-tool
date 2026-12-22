@@ -82,6 +82,31 @@ async fn session(lease: Duration, state: Arc<Counters>) -> (DuplexStream, Contro
 }
 
 #[tokio::test]
+async fn unavailable_inspection_still_allows_confirmed_shutdown() {
+    for large in [false, true] {
+        let (_pipe, key, worker, contact) = bind(LONG).await;
+        let exit = tokio::spawn(worker.serve_with_steps(LONG, |_, steps| {
+            steps
+                .with_inspector(|input| input.rdma.then(|| vec![0; NIC_REPORT_LIMIT + 1]))
+                .run(0, |_, _| -> Option<Work> {
+                    panic!("unexpected preparation")
+                })
+        }));
+        let mut client = Controller::open(&contact, key, &build()).await.unwrap();
+        let request = InspectNics {
+            rdma: large,
+            ..Default::default()
+        };
+        assert_eq!(
+            client.inspect_nics(request).await.unwrap(),
+            NIC_REPORT_UNAVAILABLE
+        );
+        client.cancel().await.unwrap();
+        assert_eq!(exit.await.unwrap().unwrap(), Stop::Cancelled);
+    }
+}
+
+#[tokio::test]
 async fn inspection_is_bounded_and_excludes_workload_admission() {
     for repeat in [true, false] {
         let (_pipe, key, worker, contact) = bind(LONG).await;

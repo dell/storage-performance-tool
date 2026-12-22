@@ -27,10 +27,15 @@ pub const BASE_DRAIN: Duration = Duration::from_secs(30);
 pub const IDLE_EXIT_TIMEOUT: Duration = Duration::from_secs(BASE_DRAIN.as_secs() + 5);
 
 const PROTOCOL: u32 = 8;
+/// An explicit negative reply from a worker with an inspector. It is
+/// informational only for a listing, never sufficient for plan admission.
+pub const NIC_REPORT_UNAVAILABLE: &[u8] = b"null";
 const NIC_REPORT_LIMIT: usize = 1024 * 1024;
 const MESSAGE_LIMIT: usize = 16 * 1024;
 const REPLY_LIMIT: usize = MESSAGE_LIMIT + spt_core::WORKER_STATISTICS_LIMIT as usize;
 pub(crate) const RPC_TIMEOUT: Duration = Duration::from_secs(5);
+/// Leave one second for framing and the return trip.
+pub const INSPECTION_TIMEOUT: Duration = RPC_TIMEOUT.saturating_sub(Duration::from_secs(1));
 const AUTH: &str = "authorization";
 
 /// Only the authenticated launch channel can supply a trusted certificate.

@@ -41,6 +41,7 @@ struct Choice {
     name: String,
     address: Option<Ipv4Addr>,
     used: bool,
+    reason: Option<Finding>,
 }
 #[derive(Deserialize)]
 struct Endpoint {
@@ -79,6 +80,17 @@ pub(crate) fn describe(
     bytes: &[u8],
     threads: u32,
 ) -> Result<Probe, &'static str> {
+    if bytes == spt_cluster::session::NIC_REPORT_UNAVAILABLE {
+        let passed = request.interfaces.is_empty() && !request.rdma;
+        let level = if passed { "WARNING" } else { "FAIL" };
+        return Ok(Probe {
+            source,
+            passed,
+            details: format!(
+                "  {level} NIC inspection unavailable, timed out or exceeded the report limit\n"
+            ),
+        });
+    }
     const BAD: &str = "invalid worker NIC report";
     let report: Report = serde_json::from_slice(bytes).map_err(|_| BAD)?;
     if report.format != "spt.nic-plan"
@@ -137,6 +149,20 @@ pub(crate) fn describe(
             return Err(BAD);
         }
         passed = plan.ok;
+        for choice in &plan.nics {
+            if !choice.used
+                && let Some(reason) = &choice.reason
+            {
+                writeln!(
+                    out,
+                    "  Skipped {}  {}  {}",
+                    safe(&choice.name),
+                    safe(&reason.code),
+                    safe(&reason.text)
+                )
+                .unwrap();
+            }
+        }
         for (level, findings) in [("WARNING", plan.warnings), ("FAIL", plan.failures)] {
             for finding in findings {
                 write!(
@@ -258,6 +284,19 @@ fn fixture_shares_and_worker_report_validation() {
             threads,
         )
     };
+    let unavailable = |r: &InspectNics| {
+        describe(
+            "test",
+            &build,
+            r,
+            spt_cluster::session::NIC_REPORT_UNAVAILABLE,
+            6,
+        )
+        .unwrap()
+    };
+    assert!(unavailable(&InspectNics::default()).passed);
+    assert!(!unavailable(&request).passed);
+    assert!(describe("test", &build, &InspectNics::default(), b"{}", 6).is_err());
     let split = check(&doc, 6).unwrap();
     assert!(split.passed);
     assert_eq!(split.details.matches("permits 2").count(), 2);

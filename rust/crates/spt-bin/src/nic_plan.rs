@@ -33,7 +33,21 @@ fn inspect(options: spt_cli::nic_plan::Options) -> Result<(), String> {
 
 #[cfg(target_os = "linux")]
 pub(super) fn worker(input: spt_cluster::session::InspectNics) -> Option<Vec<u8>> {
-    encode(input, false).ok()
+    // The system resolver may block beyond the session RPC deadline.
+    // This single-use worker cannot run a workload after inspection.
+    // A late resolver has only a dropped reply channel and no file access
+    // to the run. Process exit does not wait on the blocking pool.
+    let (send, receive) = std::sync::mpsc::sync_channel(1);
+    std::thread::Builder::new()
+        .name("spt-inspect".into())
+        .spawn(move || {
+            let _ = send.send(encode(input, false));
+        })
+        .ok()?;
+    receive
+        .recv_timeout(spt_cluster::session::INSPECTION_TIMEOUT)
+        .ok()?
+        .ok()
 }
 
 #[cfg(target_os = "linux")]

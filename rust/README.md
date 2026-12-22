@@ -225,15 +225,18 @@ Use `--interfaces auto` or a comma-separated list of names, source IPv4
 addresses or RDMA device names. Repeat `--host-interfaces HOST=LIST` to
 replace the list on individual hosts. Use `HOST=none` for inventory only.
 Their defaults are `SPT_INTERFACES` and `SPT_HOST_INTERFACES` (separate
-hosts with semicolons). `--endpoints` defaults to `S3_ENDPOINTS` or
+hosts with semicolons or line breaks). An explicit empty `--interfaces ""`
+clears the common profile selection. `--endpoints` defaults to `S3_ENDPOINTS` or
 `S3_ENDPOINT`. Only the host and port are sent for each endpoint.
 
 Without slicing, all selected hosts plan all distinct endpoints. With
 slicing, the greatest common divisor of the host and endpoint counts
 determines the number of equal groups. Hosts and endpoints keep their
 input order. An unavailable host still occupies its original position.
-A plan failure counts against the minimum. Warnings do not. The preview
-divides `--threads` (default 1) among selected NICs in order, assigning
+Each worker has four seconds for inspection, including DNS, and a 1 MiB
+report limit. An unavailable inventory produces a warning for a listing.
+A requested plan must succeed for the host to count toward the minimum. The preview
+divides `--threads` (`THREADS`, default 1) among selected NICs in order, assigning
 any remainder to the first NICs. Zero or fewer permits than NICs selects
 a shared limit. Planning checks configuration and routes. It cannot
 establish that a storage service is reachable.
@@ -263,8 +266,8 @@ The report contains host and network details. Review it before sharing.
 
 `--rdma` checks device attachment, port state and RoCE v2 GIDs.
 DC support and active MTU remain unknown until a native device probe
-is available. This preview only reports a plan. Worker verification,
-socket binding and RDMA workloads do not use the plan yet. See the
+is available. Worker verification uses the same IPv4 planner.
+The preview does not bind sockets or run RDMA workloads. See the
 [selection rules](crates/spt-nic/README.md).
 
 ### Check node status

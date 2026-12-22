@@ -15,9 +15,9 @@ pub(super) struct Options {
     /// Partition the endpoints in the requested host order.
     #[arg(long)]
     slice_endpoints: bool,
-    /// Show the per-NIC permit shares for this concurrency.
-    #[arg(short = 't', long, default_value_t = 1)]
-    threads: u32,
+    /// Show permit shares for this concurrency (THREADS, default 1).
+    #[arg(short = 't', long)]
+    threads: Option<u32>,
 }
 
 #[derive(Default)]
@@ -57,13 +57,16 @@ impl Options {
             .interfaces
             .as_deref()
             .or(env.get("SPT_INTERFACES"))
+            .filter(|value| !value.trim().is_empty())
             .map(entries)
             .transpose()?
             .unwrap_or_default();
         let raw = if self.host_interfaces.is_empty() {
             env.get("SPT_HOST_INTERFACES")
                 .into_iter()
-                .flat_map(|value| value.split(';'))
+                .flat_map(|value| value.split([';', '\r', '\n']))
+                .map(str::trim)
+                .filter(|entry| !entry.is_empty())
                 .collect::<Vec<_>>()
         } else {
             self.host_interfaces.iter().map(String::as_str).collect()
@@ -123,7 +126,10 @@ impl Options {
             interfaces,
             endpoints,
             slice: self.slice_endpoints,
-            threads: self.threads,
+            threads: self
+                .threads
+                .or(env.parse("THREADS", self.threads.is_none())?)
+                .unwrap_or(1),
         })
     }
 }

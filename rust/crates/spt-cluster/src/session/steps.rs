@@ -165,13 +165,12 @@ impl Steps {
                     if !inspected && step == 1 && ordinal == 1 && matches!(state, State::Empty) =>
                 {
                     inspected = true;
-                    self.inspector
-                        .and_then(|inspect| inspect(input))
-                        .filter(|data| (1..=super::NIC_REPORT_LIMIT).contains(&data.len()))
-                        .map(|data| {
-                            nic_report = data;
-                            (Phase::Inspected, None)
-                        })
+                    self.inspector.map(|inspect| {
+                        nic_report = inspect(input)
+                            .filter(|data| (1..=super::NIC_REPORT_LIMIT).contains(&data.len()))
+                            .unwrap_or_else(|| super::NIC_REPORT_UNAVAILABLE.to_vec());
+                        (Phase::Inspected, None)
+                    })
                 }
                 Some(action) if !inspected && step == ordinal => {
                     state.apply(action, budget, &self.stop, &prepare)

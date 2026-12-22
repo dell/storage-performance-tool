@@ -146,6 +146,11 @@ async fn invalid_lists_and_options_fail_before_any_launch() {
                 .is_empty()
         );
     }
+    assert!(
+        run(verify(dir).env("THREADS", "bad").env("HOSTS", "first"), 2)
+            .await
+            .is_empty()
+    );
     assert!(!dir.join("contacted").exists());
 }
 
@@ -168,6 +173,7 @@ async fn local_verification_needs_no_ssh_and_creates_no_results() {
             )
             .env("SPT_INTERFACES", "auto")
             .env("SPT_HOST_INTERFACES", "localhost=127.0.0.01")
+            .env("THREADS", "bad")
             .arg("-t3"),
         0,
     )
@@ -175,6 +181,23 @@ async fn local_verification_needs_no_ssh_and_creates_no_results() {
     assert!(paths.contains("Endpoint 127.0.0.010:9000  IPv4 127.0.0.10"));
     assert!(paths.contains("Selected lo  source 127.0.0.1  permits 3"));
     assert_eq!(paths.matches("Path lo ->").count(), 2);
+    let from_env = run(
+        verify(dir)
+            .env("THREADS", "8")
+            .env("SPT_HOST_INTERFACES", ";\r\n localhost=lo ;;")
+            .env("S3_ENDPOINTS", "http://127.0.0.1:9000"),
+        0,
+    )
+    .await;
+    assert!(from_env.contains("Selected lo  source 127.0.0.1  permits 8"));
+    let cleared = run(
+        verify(dir)
+            .env("SPT_INTERFACES", "auto")
+            .args(["--interfaces", ""]),
+        0,
+    )
+    .await;
+    assert!(cleared.contains("NIC lo ") && !cleared.contains("Endpoint "));
     let refusal = run(
         verify(dir).args(["--interfaces=absent_nic_test", "-e", "http://127.0.0.1"]),
         1,

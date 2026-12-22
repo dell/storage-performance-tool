@@ -117,8 +117,9 @@ shards. Only an explicit step handler can accept work.
 A fresh verification session can request one NIC inventory or plan via
 `Controller::inspect_nics`. The request shares the authenticated command
 sequence. The controller checks the 16 KiB frame budget before launch.
-The worker inspects its own host on the dispatcher thread and returns
-at most 1 MiB of nic-plan-v1 JSON. Only heartbeat and cancellation remain
+The worker gives a dedicated inspection thread four seconds and returns
+at most 1 MiB of nic-plan-v1 JSON. An unavailable or oversized report
+returns JSON `null` so the controller can still confirm shutdown. Only heartbeat and cancellation remain
 available after inspection. Workload sessions cannot switch to inspection.
 
 Key exchange and session opening each have a five-second timeout. The
