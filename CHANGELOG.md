@@ -10,7 +10,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 
 - **Native RDMA preflight** — The default Linux glibc build reports `rdma-preflight` and checks the required rdma-core libraries on selected RDMA workers during verification. Other commands do not require the libraries. See the [native RDMA runtime](rust/crates/spt-driver-rdma/README.md).
 
-- **Native worker pool checks** — `spt verify --capacity` reports memory and estimates per-NIC and process demand for a supplied workload. Size ranges may start at zero or include a bias. Use `--rdma-threshold=0` to include small objects. Inventory-only hosts in a NIC plan skip the pool override. `--use-rdma` checks selected device access and the worker's memory-lock limit. No data transfer or registration runs. See [pool sizing](rust/README.md#estimate-rdma-pool-demand).
+- **Native worker pool checks** — `spt verify --capacity` reports memory and estimates per-NIC and process demand for a supplied workload. Size ranges may start at zero or include a numeric bias. A comma on a fixed size is rejected. Use `--rdma-threshold=0` to include small objects. Inventory-only hosts in a NIC plan skip the pool override. `--use-rdma` checks selected device access and the worker's memory-lock limit. No data transfer or registration runs. See [pool sizing](rust/README.md#estimate-rdma-pool-demand).
 
 - **Native NIC pool estimates** — On Linux, use `spt nic-plan --capacity` to see how much memory a NIC pool may use. Add `--pool-request` to a successful interface plan to estimate demand and `--rdma-pool-budget` to check a specific ceiling. The command allocates no RDMA buffers. See [pool sizing](rust/README.md#estimate-rdma-pool-demand).
 

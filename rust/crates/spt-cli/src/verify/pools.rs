@@ -57,8 +57,23 @@ fn threshold(value: &str) -> Result<u64, &'static str> {
 
 fn size_range(value: &str) -> Result<[u64; 2], &'static str> {
     // Distribution bias changes the frequency of each size, not the bounds.
-    let bounds = value.split_once(',').map_or(value, |(bounds, _)| bounds);
-    let (lo, hi) = bounds.split_once('-').unwrap_or((bounds, bounds));
+    let (lo, hi) = match value.split_once('-') {
+        None => (value, value),
+        Some((lo, upper)) => {
+            let hi = if let Some((hi, bias)) = upper.split_once(',') {
+                // Java accepts a floating-point suffix on the bias.
+                let bias = bias.trim();
+                let number = bias.strip_suffix(['d', 'D', 'f', 'F']).unwrap_or(bias);
+                number
+                    .parse::<f64>()
+                    .map_err(|_| "invalid size range bias")?;
+                hi
+            } else {
+                upper
+            };
+            (lo, hi)
+        }
+    };
     let size = |s| spt_core::size::parse_cli(s).ok_or("invalid object size");
     let range = [size(lo)?, size(hi)?];
     if range[0] > range[1] || range[1] > i64::MAX as u64 {
@@ -120,5 +135,32 @@ impl Pools {
             self.rdma_pool_shortfall = Some(mode.to_owned());
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_an_explicit_range_can_have_a_numeric_bias() {
+        for value in [
+            "1,5MiB",
+            "0-4,5MiB",
+            "1,5MiB-4MiB",
+            "1KB,2",
+            "1MiB,64MiB",
+            "1MiB-4MiB,bogus",
+            "1MiB-4MiB,",
+            "1MiB-4MiB,2,3",
+        ] {
+            assert!(size_range(value).is_err(), "{value}");
+        }
+        for bias in ["2", "2d", " 0.5", "-1", "NaN"] {
+            assert_eq!(
+                size_range(&format!("1KiB-1MiB,{bias}")),
+                Ok([1024, 1 << 20])
+            );
+        }
     }
 }

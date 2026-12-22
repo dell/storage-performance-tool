@@ -115,6 +115,13 @@ async fn invalid_lists_and_options_fail_before_any_launch() {
         &[
             "--test-hosts=first",
             "--capacity",
+            "--interfaces=lo",
+            "--endpoints=http://127.0.0.1",
+            "--object-size=1,5MiB",
+        ],
+        &[
+            "--test-hosts=first",
+            "--capacity",
             "--object-size=4MiB-1MiB",
         ],
         &["--test-hosts=first", "--rdma-pool-shortfall=ignore"],
