@@ -301,6 +301,11 @@ once with a five-second budget. Workers receive no file paths or rows.
 A missing or malformed input leaves demand unknown. Check warnings
 before relying on an estimate. Without sizes or files, verification
 reports capacity only. `--rdma-buffer-pool=false` skips sizing.
+Use `--rdma-threshold=0` to include transfers below 1 MiB. A range
+such as `0-4MiB` or `1MiB-4MiB,2` is sized from its bounds.
+With an interface policy, workers without a NIC Set report their
+default capacity and skip the pool override. Without a policy,
+`--rdma-pool-budget` checks the override on every worker.
 
 Add `--use-rdma` to check RDMA attachment, the selected Linux uverbs
 devices, versioned runtime libraries and the worker's soft locked-memory
