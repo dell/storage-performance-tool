@@ -196,7 +196,7 @@ fn workload(args: &[String]) -> Outcome {
         }
         for (i, step) in steps.into_iter().enumerate() {
             pause(&scenario.cancel, i, run.phase_pause_seconds)?;
-            step.prepare()
+            step.prepare_until(&scenario.cancel)
                 .map_err(step_error)?
                 .execute(&scenario.cancel, &scenario.publish)
                 .map_err(failure)?;

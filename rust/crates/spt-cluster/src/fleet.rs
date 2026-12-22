@@ -24,6 +24,17 @@ const TRANSFER: Duration = Duration::from_secs(1800);
 const POLL: Duration = Duration::from_millis(50);
 const LOST: &str = "worker session lost";
 
+/// Validate the shared NIC preparation budget before staging any inputs.
+pub fn preparation_timeout(v: &serde_json::Value) -> Result<Duration> {
+    let value = &v["load"]["step"]["preparation"]["timeout"];
+    value
+        .as_u64()
+        .map(Duration::from_secs)
+        .or_else(|| spt_core::parse_duration(value.as_str()?))
+        .filter(|d| !d.is_zero() && std::time::Instant::now().checked_add(*d).is_some())
+        .ok_or("invalid load.step.preparation.timeout")
+}
+
 // Leave time for the stop acknowledgement and the final status poll.
 pub(crate) fn stop_budget(input: &StepInput) -> Duration {
     let value = &input.config.values()["load"]["op"]["wait"]["limit"];
@@ -163,8 +174,22 @@ impl<S: Session> Fleet<S> {
         impl Future<Output = Result<Execution>> + '_,
         Vec<watch::Receiver<Sample>>,
     ) {
+        self.observed_until(inputs, cancel, None)
+    }
+
+    /// A NIC preparation budget starts before scatter on the controller.
+    /// Never restart its clock for a transfer, a vote or a setup RPC.
+    pub fn observed_until(
+        &mut self,
+        inputs: Vec<StepInput>,
+        cancel: Arc<AtomicBool>,
+        deadline: Option<std::time::Instant>,
+    ) -> (
+        impl Future<Output = Result<Execution>> + '_,
+        Vec<watch::Receiver<Sample>>,
+    ) {
         let (senders, receivers) = (0..inputs.len()).map(|_| watch::channel(None)).unzip();
-        (self.dispatch(inputs, cancel, senders), receivers)
+        (self.dispatch(inputs, cancel, senders, deadline), receivers)
     }
 
     async fn dispatch(
@@ -172,18 +197,41 @@ impl<S: Session> Fleet<S> {
         inputs: Vec<StepInput>,
         cancel: Arc<AtomicBool>,
         progress: Vec<watch::Sender<Sample>>,
+        deadline: Option<std::time::Instant>,
     ) -> Result<Execution> {
         if self.closed || inputs.is_empty() || inputs.len() > self.members.len() {
             return Err("invalid or closed worker fleet");
         }
         validate(&inputs)?;
+        // Low-level callers can bypass controller scatter. In that case
+        // apply the same limit starting here, never extending a supplied cutoff.
+        let mut deadline = deadline;
+        let start = std::time::Instant::now();
+        for input in &inputs {
+            let values = input.config.values();
+            if !crate::step_interfaces(values)?.is_empty() {
+                let end = start
+                    .checked_add(preparation_timeout(values)?)
+                    .ok_or("invalid preparation timeout")?;
+                deadline = Some(deadline.map_or(end, |current| current.min(end)));
+            }
+        }
         let n = inputs.len();
         let budgets = inputs.iter().map(stop_budget).collect::<Vec<_>>();
         // If the caller abandons this future, dropping the task set closes
         // every active session. A subsequent call cannot reuse its ordinals.
         self.closed = true;
         let mut members = std::mem::take(&mut self.members);
-        let ready = prepare(&members, inputs, &cancel).await;
+        let admission = Arc::new(Admission {
+            deadline: deadline
+                .map(Instant::from_std)
+                .unwrap_or_else(|| Instant::now() + TRANSFER),
+            cancel: cancel.clone(),
+            stop: AtomicBool::new(false),
+        });
+        let ready = prepare(&members, inputs, &admission)
+            .await
+            .and_then(|()| admission.check());
         if ready.is_err() || cancel.load(Ordering::Acquire) {
             // Close prepared sessions explicitly. Dropping a local worker
             // would kill it before it could remove its private directory.
@@ -272,16 +320,29 @@ async fn cancelled(flag: &AtomicBool) {
     }
 }
 
-async fn votes(
-    tasks: &mut JoinSet<Result<()>>,
-    cancel: &AtomicBool,
+struct Admission {
     deadline: Instant,
-    stop: &AtomicBool,
-) -> Result<()> {
+    cancel: Arc<AtomicBool>,
+    stop: AtomicBool,
+}
+
+impl Admission {
+    fn check(&self) -> Result<()> {
+        if Instant::now() >= self.deadline {
+            Err("worker preparation timed out")
+        } else if self.stop.load(Ordering::Acquire) || self.cancel.load(Ordering::Acquire) {
+            Err("worker preparation cancelled")
+        } else {
+            Ok(())
+        }
+    }
+}
+
+async fn votes(tasks: &mut JoinSet<Result<()>>, admission: &Admission) -> Result<()> {
     let result = tokio::select! {
         biased;
-        _ = cancelled(cancel) => Err("worker preparation cancelled"),
-        _ = tokio::time::sleep_until(deadline) => Err("worker preparation timed out"),
+        _ = cancelled(&admission.cancel) => Err("worker preparation cancelled"),
+        _ = tokio::time::sleep_until(admission.deadline) => Err("worker preparation timed out"),
         result = async {
             while let Some(outcome) = tasks.join_next().await {
                 outcome.map_err(|_| LOST)??;
@@ -290,7 +351,7 @@ async fn votes(
         } => result,
     };
     if result.is_err() {
-        stop.store(true, Ordering::Release);
+        admission.stop.store(true, Ordering::Release);
         // Let healthy peers finish their current exchange so Cancel can
         // still use the sequence. Bound even a stalled local file reader.
         if timeout(crate::session::RPC_TIMEOUT + POLL, async {
@@ -308,26 +369,25 @@ async fn votes(
 async fn wait_prepared(
     control: &mut Controller,
     ordinal: u64,
-    stop: &AtomicBool,
+    admission: &Admission,
     failed: &'static str,
 ) -> Result<()> {
-    while !stop.load(Ordering::Acquire) {
+    loop {
+        admission.check()?;
         match control.poll(ordinal).await? {
             Phase::Prepared => return Ok(()),
             Phase::Preparing => sleep(POLL.min(control.lease() / 3)).await,
             _ => return Err(failed),
         }
     }
-    Err("worker preparation cancelled")
 }
 
 async fn prepare<S: Session>(
     members: &[Member<S>],
     inputs: Vec<StepInput>,
-    cancel: &AtomicBool,
+    admission: &Arc<Admission>,
 ) -> Result<()> {
-    let deadline = Instant::now() + TRANSFER;
-    let stop = Arc::new(AtomicBool::new(false));
+    admission.check()?;
     let participants = inputs.len();
     let setup = inputs
         .iter()
@@ -336,16 +396,25 @@ async fn prepare<S: Session>(
     for (member, input) in members.iter().zip(inputs) {
         let ordinal = member.ordinal;
         let session = member.session.clone();
-        let stop = stop.clone();
+        let admission = admission.clone();
         tasks.spawn(async move {
             let mut guard = session.lock().await;
             let control = guard.as_mut().ok_or(LOST)?.control();
-            let active = || !stop.load(Ordering::Acquire);
-            control.prepare_while(ordinal, input, active).await?;
-            wait_prepared(control, ordinal, &stop, "worker rejected step preparation").await
+            let active = || admission.check().is_ok();
+            if let Err(reason) = control.prepare_while(ordinal, input, active).await {
+                admission.check()?;
+                return Err(reason);
+            }
+            wait_prepared(
+                control,
+                ordinal,
+                &admission,
+                "worker rejected step preparation",
+            )
+            .await
         });
     }
-    votes(&mut tasks, cancel, deadline, &stop).await?;
+    votes(&mut tasks, admission).await?;
     if setup {
         // Only the Entry Node may create the bucket. Other workers
         // perform check-only setup after that decision has completed.
@@ -353,31 +422,32 @@ async fn prepare<S: Session>(
             for member in group {
                 let ordinal = member.ordinal;
                 let session = member.session.clone();
-                let stop = stop.clone();
+                let admission = admission.clone();
                 tasks.spawn(async move {
                     let mut guard = session.lock().await;
                     let control = guard.as_mut().ok_or(LOST)?.control();
-                    if stop.load(Ordering::Acquire) {
-                        return Err("worker preparation cancelled");
-                    }
+                    admission.check()?;
                     control.setup(ordinal, provision).await?;
-                    wait_prepared(control, ordinal, &stop, "worker target bucket check failed")
-                        .await
+                    wait_prepared(
+                        control,
+                        ordinal,
+                        &admission,
+                        "worker target bucket check failed",
+                    )
+                    .await
                 });
             }
-            votes(&mut tasks, cancel, deadline, &stop).await?;
+            votes(&mut tasks, admission).await?;
         }
     }
     // Refresh early votes and check idle members before any Start.
     for (index, member) in members.iter().enumerate() {
         let ordinal = member.ordinal;
         let session = member.session.clone();
-        let stop = stop.clone();
+        let admission = admission.clone();
         tasks.spawn(async move {
             let mut guard = session.lock().await;
-            if stop.load(Ordering::Acquire) {
-                return Err("worker preparation cancelled");
-            }
+            admission.check()?;
             let control = guard.as_mut().ok_or(LOST)?.control();
             if index >= participants {
                 return control.heartbeat().await;
@@ -388,7 +458,7 @@ async fn prepare<S: Session>(
             Ok(())
         });
     }
-    votes(&mut tasks, cancel, deadline, &stop).await
+    votes(&mut tasks, admission).await
 }
 
 async fn execute(
@@ -435,7 +505,7 @@ async fn collect(control: &mut Controller, step: u64) -> Result<BTreeMap<Artifac
     let mut files = BTreeMap::new();
     for kind in [
         Custody, Statistics, Terminal, Build, Lifecycle, EventLoops, Errors, Messages, Total,
-        Steady, Periodic, Result, Items,
+        Steady, Periodic, Result, NicPaths, Items,
     ] {
         let limit = match kind {
             Statistics => spt_core::WORKER_STATISTICS_LIMIT,

@@ -1,0 +1,112 @@
+use super::*;
+use serde_json::json;
+use spt_bin::distributed::DistributedStep;
+use tokio::net::TcpListener;
+
+#[tokio::test]
+async fn expired_bucket_setup_closes_the_session_and_marks_missing_paths() {
+    if spt_bin::build().status() != RecordStatus::Complete {
+        return;
+    }
+    timeout(WAIT, async {
+        let home = tempfile::tempdir().unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut config = s3_input(&listener).config;
+        config
+            .merge(&json!({"storage-net-interfaces":["lo"], "load-step-preparation-timeout":"1s"}))
+            .unwrap();
+        let mut fleet = Fleet::new(vec![Member::new(launch(home.path()).await)]);
+        let cancel = Arc::new(AtomicBool::new(false));
+        let (inputs, collection) = DistributedStep::validate(&config, home.path(), false)
+            .unwrap()
+            .prepare(&spt_bin::build(), &cancel)
+            .unwrap();
+        let publish: spt_api::Publisher = Arc::new(|_| panic!("unexpected metrics"));
+        let (result, _pending) = tokio::join!(
+            collection.observe(&mut fleet, inputs, cancel, &publish),
+            async {
+                let mut socket = BufReader::new(listener.accept().await.unwrap().0);
+                let mut line = String::new();
+                socket.read_line(&mut line).await.unwrap();
+                assert_eq!(line, "HEAD /bucket HTTP/1.1\r\n");
+                socket
+            }
+        );
+        assert_eq!(result.err(), Some("worker preparation timed out"));
+        fleet.close().await.unwrap();
+        let dir = home.path().join("log/create");
+        let csv = fs::read_to_string(dir.join("nic.paths.node-000.csv")).unwrap();
+        assert!(csv.contains(",end,") && csv.contains(",false,0,"));
+        assert!(!dir.join("custody.json").exists());
+        assert!(
+            timeout(Duration::from_millis(100), listener.accept())
+                .await
+                .is_err()
+        );
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn idle_cleanup_still_checks_each_selected_interface() {
+    if spt_bin::build().status() != RecordStatus::Complete {
+        return;
+    }
+    for bad in [false, true] {
+        timeout(WAIT, async {
+            let home = tempfile::tempdir().unwrap();
+            let mut fleet = Fleet::new(vec![
+                Member::new(launch(home.path()).await),
+                Member::new(launch(home.path()).await),
+            ]);
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let mut config = s3_input(&listener).config;
+            let path = home.path().join("empty.csv");
+            fs::write(&path, "").unwrap();
+            config
+                .merge(&json!({
+                    "load-op-type":"delete","load-op-limit-count":0,"item-input-file":path,
+                    "load-step-node-addrs":["next"], "storage-net-interfaces":["lo"],
+                    "storage-net-nodeInterfaces-entry":"none",
+                    "storage-net-nodeInterfaces-next":if bad {"no-such-nic"} else {"lo"}
+                }))
+                .unwrap();
+            let cancel = Arc::new(AtomicBool::new(false));
+            let publish: spt_api::Publisher = Arc::new(|_| {});
+            let (inputs, collection) = DistributedStep::validate(&config, home.path(), false)
+                .unwrap()
+                .prepare(&spt_bin::build(), &cancel)
+                .unwrap();
+            let result = collection
+                .observe(&mut fleet, inputs, cancel, &publish)
+                .await;
+            fleet.close().await.unwrap();
+            if bad {
+                assert_eq!(result.err(), Some("worker rejected step preparation"));
+            } else {
+                let result = result.unwrap();
+                collection
+                    .finish(result.receipts, result.started, &publish, false)
+                    .unwrap();
+            }
+            let dir = home.path().join("log/create");
+            assert!(!dir.join("nic.paths.node-000.csv").exists());
+            let rows = fs::read_to_string(dir.join("nic.paths.node-001.csv")).unwrap();
+            assert!(
+                rows.lines()
+                    .skip(1)
+                    .all(|s| s.starts_with("2,73,create,1,"))
+            );
+            assert_eq!(rows.contains(",path,lo,"), !bad);
+            assert_eq!(rows.contains(",false,0,"), bad);
+            assert!(
+                timeout(Duration::from_millis(50), listener.accept())
+                    .await
+                    .is_err()
+            );
+        })
+        .await
+        .unwrap();
+    }
+}

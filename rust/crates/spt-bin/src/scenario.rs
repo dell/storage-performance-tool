@@ -67,6 +67,7 @@ pub struct ValidatedStep {
     batch: Option<u64>,
     mock_root: Option<String>,
     target: Option<driver::TargetSettings>,
+    preparation_timeout: Option<std::time::Duration>,
     output: Option<PathBuf>,
     limits: spt_engine::Limits,
     metrics: MetricsConfig,
@@ -124,7 +125,7 @@ impl Scenario {
     }
 
     pub fn prepare(&self, class: &str, overlay: &Value) -> Result<PreparedStep, StepError> {
-        self.validate(class, overlay)?.prepare()
+        self.validate(class, overlay)?.prepare_until(&self.cancel)
     }
 
     pub fn validate(&self, class: &str, overlay: &Value) -> Result<ValidatedStep, StepError> {
@@ -229,6 +230,9 @@ impl ValidatedStep {
             id: id.to_owned(),
             home,
             redacted: config.redacted(),
+            preparation_timeout: driver::paths::requested(v)
+                .then(|| spt_cluster::fleet::preparation_timeout(v))
+                .transpose()?,
             items,
             op,
             recycle,
@@ -245,6 +249,47 @@ impl ValidatedStep {
 
 impl ValidatedStep {
     pub fn prepare(self) -> Result<PreparedStep, StepError> {
+        self.prepare_until(&AtomicBool::new(false))
+    }
+
+    pub fn prepare_until(self, cancel: &AtomicBool) -> Result<PreparedStep, StepError> {
+        let Some(timeout) = self.preparation_timeout else {
+            return self.open_local();
+        };
+        let deadline = Instant::now()
+            .checked_add(timeout)
+            .ok_or("invalid preparation timeout")?;
+        // DNS and local inventory reads can block. This helper cannot open
+        // output files, provision a bucket or issue an object request.
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::Builder::new()
+            .name("spt-prepare".to_owned())
+            .spawn(move || {
+                let _ = tx.send(self.open_local());
+            })
+            .map_err(|_| StepError::Execution("cannot start NIC preparation".into()))?;
+        loop {
+            if cancel.load(Relaxed) {
+                return Err(StepError::Execution("run cancelled".into()));
+            }
+            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                return Err(StepError::Execution("NIC preparation timed out".into()));
+            };
+            match rx.recv_timeout(remaining.min(std::time::Duration::from_millis(50))) {
+                Ok(result) => {
+                    let mut step = result?;
+                    if let Some(target) = &mut step.target {
+                        target.deadline = Some(deadline);
+                    }
+                    return Ok(step);
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+                Err(_) => return Err(StepError::Execution("NIC preparation failed".into())),
+            }
+        }
+    }
+
+    fn open_local(self) -> Result<PreparedStep, StepError> {
         self.open(false)?
             .ok_or_else(|| StepError::Execution("empty item input".into()))
     }
@@ -264,6 +309,7 @@ impl ValidatedStep {
             target,
             output,
             mut limits,
+            preparation_timeout: _,
             metrics,
             precondition,
         } = self;

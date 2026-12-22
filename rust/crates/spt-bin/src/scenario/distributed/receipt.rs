@@ -15,6 +15,8 @@ const INVALID: &str = "inconsistent worker evidence";
 const MISSING: &str = "missing worker evidence";
 
 pub(super) struct Expected<'a> {
+    pub paths: Option<&'a super::paths::Endpoints>,
+    pub index: usize,
     pub run: i64,
     pub id: &'a str,
     pub op: spt_core::OpType,
@@ -24,6 +26,7 @@ pub(super) struct Expected<'a> {
 }
 
 pub(super) struct Receipt {
+    pub paths: Option<Vec<u8>>,
     pub counts: Counts,
     pub custody: Value,
     pub measurement: Contribution,
@@ -91,11 +94,13 @@ impl Receipt {
             None if !expected.output => {}
             _ => return Err(INVALID),
         }
+        let paths = e.files.remove(&Artifact::NicPaths);
         if expected.idle {
             if !e.success || e.files.keys().any(|kind| *kind != Artifact::Items) {
                 return Err(INVALID);
             }
             return Ok(Self {
+                paths: super::paths::check(expected, paths, &counts, 0)?,
                 counts,
                 custody,
                 measurement: Contribution::Idle,
@@ -149,6 +154,12 @@ impl Receipt {
         )?;
         measurement.check_terminal(&row)?;
         let receipt = Self {
+            paths: super::paths::check(
+                expected,
+                paths,
+                &counts,
+                row["bandwidth"]["bytes_total"].as_u64().ok_or(INVALID)?,
+            )?,
             counts,
             custody,
             measurement: Contribution::Measured(measurement),

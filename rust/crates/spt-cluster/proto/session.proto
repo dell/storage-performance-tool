@@ -108,6 +108,7 @@ enum Artifact {
   RESULT = 11;
   TERMINAL = 12;
   STATISTICS = 13;
+  NIC_PATHS = 14;
 }
 message Fetch {
   Artifact artifact = 1;

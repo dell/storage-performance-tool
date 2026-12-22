@@ -27,6 +27,19 @@ fn read_row(reader: &mut impl BufRead, line: &mut Vec<u8>, count: u64) -> Result
     Ok(n)
 }
 
+/// Open for validation by the inventory reader. A named pipe must reach
+/// the regular-file check without waiting for a writer.
+pub fn open_inventory(path: &std::path::Path) -> io::Result<File> {
+    #[cfg(unix)]
+    {
+        use rustix::fs::{Mode, OFlags};
+        let flags = OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NONBLOCK | OFlags::NOCTTY;
+        Ok(rustix::fs::open(path, flags, Mode::empty())?.into())
+    }
+    #[cfg(not(unix))]
+    File::open(path)
+}
+
 /// Visit validated legacy rows in file order, preserving their original
 /// bytes (including line endings). The caller must keep the file immutable.
 pub fn visit_inventory(
@@ -72,8 +85,8 @@ pub(crate) struct Manifest {
 
 impl Manifest {
     pub(crate) fn open(path: &str) -> Result<Self, String> {
-        let file =
-            File::open(path).map_err(|e| format!("cannot open items file ({})", e.kind()))?;
+        let file = open_inventory(path.as_ref())
+            .map_err(|e| format!("cannot open items file ({})", e.kind()))?;
         Self::from_file(file, || false)
     }
 

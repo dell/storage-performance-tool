@@ -1,6 +1,7 @@
 //! Prepare once per step. Keep paths, scenario evaluation and output on
 //! the controller. Scatter and collection use blocking files off-runtime.
 mod custody;
+mod paths;
 mod receipt;
 
 use super::*;
@@ -17,6 +18,8 @@ use spt_metrics::native::Contribution;
 use std::{io, path::Path};
 
 pub struct DistributedStep<'a> {
+    paths: Vec<Option<paths::Endpoints>>,
+    timeout: Option<std::time::Duration>,
     plan: LinearPlan<'a>,
     inputs: Vec<StepInput>,
     source: Option<PathBuf>,
@@ -58,13 +61,17 @@ impl<'a> DistributedStep<'a> {
         let mut inventory_target = None;
         let mut inputs = Vec::new();
         let mut concurrency = 0;
+        let mut paths = Vec::new();
         for i in 0..plan.participants().len() {
             let mut slice = plan.slice(i)?;
-            if crate::driver::paths::requested(slice.values()) {
-                return Err("distributed NIC Sets require the NIC admission barrier".into());
-            }
             let checked =
                 ValidatedStep::resolved(&slice, home.to_owned(), true, precondition, None)?;
+            paths.push(
+                checked
+                    .target
+                    .as_ref()
+                    .and_then(driver::TargetSettings::path_endpoints),
+            );
             concurrency = checked.limits.concurrency;
             if checked.target.is_some() && source.is_some() && i == 0 {
                 // Input paths are shared by every slice.
@@ -84,7 +91,14 @@ impl<'a> DistributedStep<'a> {
         if source.is_none() {
             spt_cluster::fleet::validate(&inputs)?;
         }
+        let timeout = paths
+            .iter()
+            .any(Option::is_some)
+            .then(|| spt_cluster::fleet::preparation_timeout(v))
+            .transpose()?;
         Ok(Self {
+            timeout,
+            paths,
             inventory_target,
             plan,
             inputs,
@@ -116,11 +130,31 @@ impl<'a> DistributedStep<'a> {
         {
             return Err("cannot create fresh item output".into());
         }
+        let deadline = self
+            .timeout
+            .map(|d| {
+                Instant::now()
+                    .checked_add(d)
+                    .ok_or("invalid preparation timeout")
+            })
+            .transpose()?;
+        let check = || {
+            if cancel.load(Relaxed) {
+                Err("run cancelled".to_owned())
+            } else if deadline.is_some_and(|end| Instant::now() >= end) {
+                Err("worker preparation timed out".to_owned())
+            } else {
+                Ok(())
+            }
+        };
+        check()?;
         if let Some(source) = self.source {
-            let file = File::open(source).map_err(|_| "cannot open controller inventory")?;
+            let file = spt_data::open_inventory(&source)
+                .map_err(|_| "cannot open controller inventory")?;
             let mut path = String::new();
             let mut bucket = None;
             let shards = self.plan.scatter_checked(file, cancel, |index, row| {
+                check()?;
                 if let Some(items) = &self.inventory_target {
                     items.preview_path(Some((index, row)), &mut path)?;
                     let name = driver::bucket_name(&path)?;
@@ -134,9 +168,7 @@ impl<'a> DistributedStep<'a> {
                 input.inventory = Some(shard);
             }
         }
-        if cancel.load(Relaxed) {
-            return Err("run cancelled".into());
-        }
+        check()?;
         let slots = self
             .plan
             .participants()
@@ -157,6 +189,8 @@ impl<'a> DistributedStep<'a> {
             .transpose()
             .map_err(|_| "cannot create fresh item output")?;
         let collection = Collection {
+            deadline,
+            paths: self.paths,
             build: build.clone(),
             slots,
             entry: None,
@@ -174,6 +208,8 @@ impl<'a> DistributedStep<'a> {
 }
 
 pub struct Collection {
+    deadline: Option<Instant>,
+    paths: Vec<Option<paths::Endpoints>>,
     build: EngineBuildInfo,
     slots: Vec<(String, bool)>,
     entry: Option<spt_metrics::native::StepMetrics>,
@@ -188,6 +224,24 @@ pub struct Collection {
 }
 
 impl Collection {
+    fn failed_admission(&self, reason: &str) -> io::Result<()> {
+        let mut errors = File::options()
+            .append(true)
+            .open(self.dir.join("errors.log"))?;
+        writeln!(errors, "NIC admission failed: {reason}. No worker started.")?;
+        for (i, plan) in self.paths.iter().enumerate() {
+            if plan.is_some() {
+                paths::missing(
+                    &self.dir.join(WorkerFile::NicPaths.name(i)),
+                    self.run,
+                    &self.id,
+                    i,
+                )?;
+            }
+        }
+        Ok(())
+    }
+
     /// The REST listener publishes the entry's own share separately.
     pub fn include_entry(&mut self, input: &StepInput) -> Result<(), String> {
         self.entry = Some(
@@ -213,12 +267,17 @@ impl Collection {
             .clone()
             .start(&self.id, self.op, self.concurrency, 1)
             .with_node_id(&nodes[0]);
-        let (run, updates) = fleet.observed(inputs, cancel);
+        let (run, updates) = fleet.observed_until(inputs, cancel, self.deadline);
         tokio::pin!(run);
         loop {
             tokio::select! {
                 biased;
-                result = &mut run => return result,
+                result = &mut run => {
+                    if let Err(reason) = &result && self.deadline.is_some() {
+                        self.failed_admission(reason).map_err(|_| "cannot publish NIC admission failure")?;
+                    }
+                    return result;
+                },
                 _ = tokio::time::sleep(std::time::Duration::from_millis(500)) => {
                     let cuts: Vec<_> = updates.iter().map(|rx| rx.borrow().clone()).collect();
                     if let Some(row) = metrics.live_fleet(&nodes, &cuts) {
@@ -286,6 +345,8 @@ impl Collection {
         let Self {
             build,
             slots: planned,
+            deadline: _,
+            paths,
             mut entry,
             dir,
             run,
@@ -311,6 +372,8 @@ impl Collection {
         let mut lifecycle = format!("{}\n", artifacts::HEADER);
         for (i, ((name, idle), slot)) in planned.into_iter().zip(slots).enumerate() {
             let expected = Expected {
+                index: i,
+                paths: paths[i].as_ref(),
                 run,
                 id: &id,
                 op,
@@ -338,11 +401,17 @@ impl Collection {
                 Ok(receipt) => receipt,
                 Err(reason) => {
                     writeln!(errors, "Worker {i}: {reason}.")?;
+                    if expected.paths.is_some() {
+                        paths::missing(&dir.join(WorkerFile::NicPaths.name(i)), run, &id, i)?;
+                    }
                     complete = false;
                     inputs.push((name, Contribution::Missing));
                     continue;
                 }
             };
+            if let Some(csv) = &receipt.paths {
+                File::create_new(dir.join(WorkerFile::NicPaths.name(i)))?.write_all(csv)?;
+            }
             let row = receipt.lifecycle(run, &id, i);
             lifecycle.push_str(&row);
             fs::write(

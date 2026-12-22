@@ -26,7 +26,7 @@ pub use server::{Stop, Worker};
 pub const BASE_DRAIN: Duration = Duration::from_secs(30);
 pub const IDLE_EXIT_TIMEOUT: Duration = Duration::from_secs(BASE_DRAIN.as_secs() + 5);
 
-const PROTOCOL: u32 = 8;
+const PROTOCOL: u32 = 9;
 const NIC_REPORT_LIMIT: usize = 1024 * 1024;
 const MESSAGE_LIMIT: usize = 16 * 1024;
 const REPLY_LIMIT: usize = MESSAGE_LIMIT + spt_core::WORKER_STATISTICS_LIMIT as usize;

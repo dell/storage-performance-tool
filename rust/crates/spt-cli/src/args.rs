@@ -31,7 +31,7 @@ pub(super) struct Flags {
     #[arg(long, aliases=["run-scenario","scenario-file","test-scenario-file"], conflicts_with_all=[
         "workload", "threads", "object_count", "object_size", "object_data_compressibility",
         "object_data_dedupable", "duration", "seed_objects", "items_file", "cleanup", "save_items",
-        "prefix", "prefix_shards", "endpoints", "interfaces", "access_key", "secret_key", "bucket", "buckets",
+        "prefix", "prefix_shards", "endpoints", "interfaces", "host_interfaces", "slice_endpoints", "access_key", "secret_key", "bucket", "buckets",
         "bucket_count", "region", "auth_version", "s3_driver", "use_rdma", "provision_target_bucket",
         "read_phase_pause_seconds", "shuffle", "shuffle_batch_size", "part_size", "read_items_file"
     ])]
@@ -39,9 +39,15 @@ pub(super) struct Flags {
     /// S3 HTTP(S) URLs, comma-separated or repeated (S3_ENDPOINTS or S3_ENDPOINT).
     #[arg(short = 'e', long, visible_alias = "endpoint", value_delimiter = ',')]
     pub endpoints: Vec<String>,
-    /// Bind local S3 object requests to auto or a comma-separated NIC Set (SPT_INTERFACES).
+    /// Bind S3 object requests to auto or a comma-separated NIC Set (SPT_INTERFACES).
     #[arg(long, value_name = "LIST")]
     pub interfaces: Option<String>,
+    /// Replace one host's NIC Set. Repeat for other hosts. Use none for the default route.
+    #[arg(long, value_name = "HOST=LIST")]
+    pub host_interfaces: Vec<String>,
+    /// Partition storage endpoints in admitted worker order.
+    #[arg(long)]
+    pub slice_endpoints: bool,
     /// Prefer S3_ACCESS_KEY to avoid exposing credentials in the process list.
     #[arg(short = 'a', long)]
     pub access_key: Option<String>,

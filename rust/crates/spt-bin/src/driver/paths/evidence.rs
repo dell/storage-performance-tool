@@ -2,7 +2,7 @@ use super::*;
 use std::io::{self, Write};
 use std::path::Path;
 
-const HEADER: &str = "schema_version,engine_run_id,step_id,worker_id,context_index,row,interface,ipv4,rdma_device,rdma_port,gid_index,numa_node,shared_port,permit_share,endpoint,endpoint_ip,endpoint_port,attempts,succeeded,failed,interrupted,unresolved,bytes,complete,missing_contexts,rdma_succeeded,http_succeeded,pool_created,pool_hits,pool_exhausted,pool_unpooled,pool_prewarmed";
+pub(crate) const HEADER: &str = "schema_version,engine_run_id,step_id,worker_id,context_index,row,interface,ipv4,rdma_device,rdma_port,gid_index,numa_node,shared_port,permit_share,endpoint,endpoint_ip,endpoint_port,attempts,succeeded,failed,interrupted,unresolved,bytes,complete,missing_contexts,rdma_succeeded,http_succeeded,pool_created,pool_hits,pool_exhausted,pool_unpooled,pool_prewarmed";
 
 #[derive(Default)]
 pub(super) struct Counts {
@@ -115,8 +115,44 @@ impl Paths {
         id: &str,
         terminal: Option<(&spt_engine::Report, u64)>,
     ) -> io::Result<()> {
+        let file = File::create_new(dir.join("nic.paths.csv"))?;
+        let complete = self.write_csv(file, run, id, |total| {
+            terminal.is_some_and(|(report, bytes)| total.matches(report, bytes))
+        })?;
+        let mut messages = File::options()
+            .append(true)
+            .open(dir.join("messages.log"))?;
+        writeln!(messages, "NIC paths recorded in nic.paths.csv")?;
+        for code in &self.warnings {
+            writeln!(messages, "NIC plan warning: {code}")?;
+        }
+        if !complete && terminal.is_some() {
+            return Err(io::Error::other(
+                "NIC paths disagree with operation custody",
+            ));
+        }
+        Ok(())
+    }
+
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    pub(crate) fn idle_csv(&self, run: i64, id: &str) -> io::Result<File> {
+        let file = tempfile::tempfile()?;
+        self.write_csv(file.try_clone()?, run, id, |total| total.attempts() == 0)?;
+        Ok(file)
+    }
+
+    fn write_csv(
+        &self,
+        file: File,
+        run: i64,
+        id: &str,
+        check: impl FnOnce(&Counts) -> bool,
+    ) -> io::Result<bool> {
         let mut csv = Csv {
-            out: BufWriter::new(File::create_new(dir.join("nic.paths.csv"))?),
+            out: BufWriter::new(file),
             run,
             id,
         };
@@ -133,21 +169,9 @@ impl Paths {
             csv.row(Some(nic), None, &Counts::default(), None)?;
         }
         csv.row(None, None, &Counts::default(), None)?;
-        let complete = terminal.is_some_and(|(report, bytes)| total.matches(report, bytes));
+        let complete = check(&total);
         csv.row(None, None, &total, Some(complete))?;
         csv.out.flush()?;
-        let mut messages = File::options()
-            .append(true)
-            .open(dir.join("messages.log"))?;
-        writeln!(messages, "NIC paths recorded in nic.paths.csv")?;
-        for code in &self.warnings {
-            writeln!(messages, "NIC plan warning: {code}")?;
-        }
-        if !complete && terminal.is_some() {
-            return Err(io::Error::other(
-                "NIC paths disagree with operation custody",
-            ));
-        }
-        Ok(())
+        Ok(complete)
     }
 }

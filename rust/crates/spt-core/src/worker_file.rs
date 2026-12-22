@@ -5,6 +5,7 @@ pub enum WorkerFile {
     Custody,
     Lifecycle,
     EventLoops,
+    NicPaths,
     Errors,
     Messages,
     Total,
@@ -18,6 +19,7 @@ impl WorkerFile {
         match self {
             Self::Custody => ("custody", "json"),
             Self::Lifecycle => ("operation.lifecycle", "csv"),
+            Self::NicPaths => ("nic.paths", "csv"),
             Self::EventLoops => ("event.loops", "json"),
             Self::Errors => ("errors", "log"),
             Self::Messages => ("messages", "log"),
@@ -42,6 +44,7 @@ impl WorkerFile {
             Self::Custody,
             Self::Lifecycle,
             Self::EventLoops,
+            Self::NicPaths,
             Self::Errors,
             Self::Messages,
             Self::Total,

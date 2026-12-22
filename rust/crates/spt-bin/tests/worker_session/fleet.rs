@@ -797,3 +797,6 @@ async fn bad_fleet_inputs_fail_before_artifacts_or_transfer() {
     assert_eq!(fs::read_to_string(&file).unwrap(), "preserve");
     assert!(!home.path().join("log").exists());
 }
+
+#[path = "fleet/nic.rs"]
+mod nic;

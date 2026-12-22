@@ -30,27 +30,37 @@ impl Flags {
         } else {
             self.endpoints.iter().map(String::as_str).collect()
         };
-        if env.get("SPT_HOST_INTERFACES").is_some() {
-            return Err("Host Overrides require distributed NIC admission".into());
-        }
-        let interfaces = self
+        let mut interfaces = self
             .interfaces
             .as_deref()
             .or(env.get("SPT_INTERFACES"))
             .filter(|list| !list.trim().is_empty())
             .map(crate::verify::interface_entries)
             .transpose()?;
-        if let Some(entries) = interfaces {
-            if run.fleet.is_some() {
-                return Err("distributed NIC Sets require the NIC admission barrier".into());
-            }
+        if run.fleet.is_none()
+            && let Some(local) = run.host_interfaces.get("127.0.0.1")
+        {
+            interfaces = (!local.is_empty()).then(|| local.clone());
+        }
+        if let Some(entries) = &interfaces {
+            run.engine_args
+                .push(format!("--storage-net-interfaces={}", entries.join(",")));
+        }
+        if self.slice_endpoints && run.fleet.is_some() {
+            run.engine_args
+                .push("--storage-net-node-slice=true".to_owned());
+        }
+        if interfaces.is_some()
+            || (run.fleet.is_some()
+                && (self.slice_endpoints
+                    || run.host_interfaces.values().any(|list| !list.is_empty())))
+        {
             let (tls, nodes) = parse_nodes(&endpoints)?;
             let addresses = nodes
                 .into_iter()
                 .map(|(name, port)| format!("{name}:{port}"))
                 .collect::<Vec<_>>();
             run.engine_args.extend([
-                format!("--storage-net-interfaces={}", entries.join(",")),
                 format!("--storage-net-node-addrs={}", addresses.join(",")),
                 format!("--storage-net-ssl-enabled={tls}"),
             ]);

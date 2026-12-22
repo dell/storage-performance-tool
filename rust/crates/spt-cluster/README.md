@@ -101,7 +101,7 @@ shards. Only an explicit step handler can accept work.
 3. Start `Worker::serve` and call `Controller::open`. The worker enforces
    TLS 1.3 with HTTP/2 and a per-launch bearer credential on every RPC.
    The client uses rustls defaults with the pinned launch certificate.
-   Both ends check protocol version 8 and complete, consistent native
+   Both ends check protocol version 9 and complete, consistent native
    schema 2 build records. The launcher must check binary SHA-256
    separately. A matching build record alone cannot establish file identity.
 4. Send heartbeats well within the lease returned by `Controller::lease`.
@@ -256,7 +256,15 @@ An error in a contributor slot means its evidence is unavailable.
 A failed step can still return verified files. The caller checks the
 terminal counts before combining files or starting the next phase.
 
-Preparation and evidence retrieval each allow 30 minutes. Per worker,
+Ordinary preparation and evidence retrieval each allow 30 minutes.
+For a NIC Set, pass the absolute deadline to `Fleet::observed_until`
+so inventory distribution consumes the same preparation budget. Check
+the deadline before each transfer command, throughout setup and at the
+final vote. An expired step cannot release a late vote. An idle selected
+worker resolves and probes all its paths, and returns a zero-attempt CSV.
+Protocol 9 adds the typed `NicPaths` artifact for worker-local context zero.
+The controller checks identities, endpoints, counts, bytes and completeness,
+then writes each admitted worker's ordinal into its own path file. Per worker,
 the item list and periodic samples each allow 64 GiB. Statistics use
 at most 1 MiB. Other files each
 allow 16 MiB. Provide temporary storage on both ends for the active step.

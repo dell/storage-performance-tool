@@ -19,6 +19,8 @@ pub const EXIT_ARGUMENT: u8 = 2;
 // Intentionally no Debug/Serialize. In particular, engine_args carries credentials.
 pub struct Run {
     pub fleet: Option<verify::Verify>,
+    /// Normalized host identities. Apply to the actual admitted subset.
+    pub host_interfaces: std::collections::HashMap<String, Vec<String>>,
     /// Native home_dir. The engine writes log/<step-id>/ below this directory.
     pub output: PathBuf,
     pub steps: Vec<Step>,
@@ -100,6 +102,11 @@ impl Flags {
         }
         let workers = verify::resolve(std::mem::take(&mut self.workers), &env)?;
         let local = workers.hosts.len() == 1 && workers.hosts[0].local && workers.slice.is_none();
+        let host_interfaces = if matches!(self.workload, Some(Workload::Read | Workload::Write)) {
+            verify::host_overrides(&self.host_interfaces, &env, &workers.hosts)?
+        } else {
+            Default::default()
+        };
         let fleet = (!local).then_some(workers);
         let now = time::OffsetDateTime::now_utc();
         let stamp = format!(
@@ -137,6 +144,7 @@ impl Flags {
         }
         let mut run = Run {
             fleet,
+            host_interfaces,
             output,
             steps: vec![],
             engine_args: vec![],
@@ -179,7 +187,11 @@ impl Flags {
         }
         run.engine_args
             .push("--output-metrics-average-period=1s".into());
-        if workload == Workload::Mock && self.interfaces.is_some() {
+        if workload == Workload::Mock
+            && (self.interfaces.is_some()
+                || !self.host_interfaces.is_empty()
+                || self.slice_endpoints)
+        {
             return Err("--interfaces requires an S3 workload".into());
         }
         let bucket = if workload == Workload::Mock {
@@ -208,6 +220,14 @@ impl Flags {
                 .any(|arg| arg.starts_with("--storage-net-interfaces="))
         {
             return Err("choose either --interfaces or the storage.net.interfaces override".into());
+        }
+        if !run.host_interfaces.is_empty()
+            && overrides.iter().any(|s| {
+                s.starts_with("--storage-net-nodeInterfaces")
+                    || s.starts_with("--storage-net-interfaces=")
+            })
+        {
+            return Err("choose either --host-interfaces or engine interface overrides".into());
         }
         run.engine_args.extend(overrides);
         self.plan(&mut run, workload, bucket, threads, &label, &stamp)?;

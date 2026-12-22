@@ -5,7 +5,7 @@ use spt_engine::Limits;
 use std::{net::Ipv4Addr, sync::atomic::AtomicUsize};
 
 mod backoff;
-mod evidence;
+pub(crate) mod evidence;
 mod lane;
 
 pub(crate) struct Selection {
@@ -47,6 +47,13 @@ pub(crate) fn requested(v: &Value) -> bool {
 }
 
 impl Selection {
+    pub(super) fn endpoints(&self) -> impl Iterator<Item = (String, u16)> + '_ {
+        self.endpoints
+            .iter()
+            .cloned()
+            .zip(self.clients.iter().map(|c| c.port()))
+    }
+
     pub(super) fn parse(v: &Value) -> Result<Self, String> {
         let net = &v["storage"]["net"];
         let rdma = &v["storage"]["rdma"];

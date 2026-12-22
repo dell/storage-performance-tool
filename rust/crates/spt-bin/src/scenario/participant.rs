@@ -15,6 +15,7 @@ use tempfile::TempDir;
 
 pub struct Participant {
     step: Option<PreparedStep>,
+    idle_paths: Option<File>,
     root: TempDir,
     output: bool,
     progress: Progress,
@@ -27,9 +28,10 @@ pub fn prepare(input: StepInput, stop: &AtomicBool, workspace: &Path) -> Option<
         return None;
     }
     let config = input.config;
-    if crate::driver::paths::requested(config.values()) {
-        return None;
-    }
+    let idle = input
+        .inventory
+        .as_ref()
+        .is_some_and(|i| i.description().rows == 0);
     config.check_participant().ok()?;
     settings::verify(config.values(), true).ok()?;
     let op = settings::operation(config.values()).ok()?;
@@ -54,12 +56,29 @@ pub fn prepare(input: StepInput, stop: &AtomicBool, workspace: &Path) -> Option<
     if input.output {
         validated.output = Some(root.path().join("items.csv"));
     }
+    // An empty shard has no object from which to infer a bucket. It
+    // still has to resolve and bind every path before voting Prepared.
+    let mut idle_paths = None;
+    if idle
+        && let Some(target) = validated.target.take()
+        && let Some(paths) = target.idle_paths(&mut validated.limits).ok()?
+    {
+        idle_paths = Some(
+            paths
+                .idle_csv(config.values()["run"]["id"].as_i64()?, &validated.id)
+                .ok()?,
+        );
+    }
     let step = validated.open(true).ok()?;
+    if idle != step.is_none() {
+        return None;
+    }
     if stop.load(Ordering::Acquire) {
         return None;
     }
     Some(Participant {
         step,
+        idle_paths,
         root,
         output: input.output,
         progress: Progress::default(),
@@ -91,12 +110,16 @@ impl Participant {
     fn run(self, stop: &AtomicBool) -> Option<Finished> {
         let Self {
             step,
+            idle_paths,
             root,
             output,
             progress,
         } = self;
         let Some(step) = step else {
             let mut finished = Finished::new(true);
+            if let Some(file) = idle_paths {
+                finished.attach(Artifact::NicPaths, file).ok()?;
+            }
             if output {
                 finished
                     .attach(Artifact::Items, tempfile::tempfile().ok()?)
@@ -112,6 +135,7 @@ impl Participant {
             finished.attach(Artifact::Custody, evidence).ok()?;
             return Some(finished);
         };
+        let bound = step.target.as_ref().is_some_and(|t| t.paths.is_some());
         let directory = root.path().join("log").join(&step.id);
         let last = Arc::new(Mutex::new(None));
         let row = last.clone();
@@ -136,6 +160,14 @@ impl Participant {
             writeln!(errors, "{reason}").ok()?;
         }
         let mut result = Finished::new(success);
+        if bound {
+            result
+                .attach(
+                    Artifact::NicPaths,
+                    File::open(directory.join("nic.paths.csv")).ok()?,
+                )
+                .ok()?;
+        }
         if statistics.metadata().ok()?.len() > 0 {
             result.attach(Artifact::Statistics, statistics).ok()?;
         }

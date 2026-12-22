@@ -225,7 +225,7 @@ Use `--interfaces auto` or a comma-separated list of names, source IPv4
 addresses or RDMA device names. Repeat `--host-interfaces HOST=LIST` to
 replace the list on individual hosts. Use `HOST=none` for inventory only.
 Their defaults are `SPT_INTERFACES` and `SPT_HOST_INTERFACES` (separate
-hosts with semicolons). `--endpoints` defaults to `S3_ENDPOINTS` or
+hosts with semicolons or newlines). `--endpoints` defaults to `S3_ENDPOINTS` or
 `S3_ENDPOINT`. Only the host and port are sent for each endpoint.
 
 Without slicing, all selected hosts plan all distinct endpoints. With
@@ -233,7 +233,7 @@ slicing, the greatest common divisor of the host and endpoint counts
 determines the number of equal groups. Hosts and endpoints keep their
 input order. An unavailable host still occupies its original position.
 A plan failure counts against the minimum. Warnings do not. The preview
-divides `--threads` (default 1) among selected NICs in order, assigning
+divides `--threads` (default `THREADS` or 1) among selected NICs in order, assigning
 any remainder to the first NICs. Zero or fewer permits than NICs selects
 a shared limit. Planning checks configuration and routes. It cannot
 establish that a storage service is reachable.
@@ -263,7 +263,7 @@ The report contains host and network details. Review it before sharing.
 
 `--rdma` checks device attachment, port state and RoCE v2 GIDs.
 DC support and active MTU remain unknown until a native device probe
-is available. Worker verification and local S3 workloads use the same
+is available. Worker verification and S3 workloads use the same
 IPv4 [selection rules](crates/spt-nic/README.md).
 
 ### Bind a local S3 workload
@@ -300,9 +300,45 @@ claim. An unresolved attempt was claimed and lacked a result at drain.
 Check the end record and `custody.json` before using results. Bucket
 control requests are excluded. Ordinary runs produce no path file.
 
-This checkpoint supports in-process S3 only. Distributed NIC Sets, host
-overrides on workloads and RDMA workloads remain unavailable. Hardware
-qualification on arm64 and performance qualification are pending.
+### Bind distributed S3 workers
+
+Use the same interface list for all workers or override individual hosts.
+The example uses two workers, each with its own endpoint. Set credentials
+and a test bucket before running it.
+
+```sh
+spt run write --test-hosts client1,client2 --interfaces auto \
+  --host-interfaces client2=eth2 --slice-endpoints -n 100 -t 8 \
+  -e http://192.0.2.100:9000,http://192.0.2.101:9000
+```
+
+Repeat `--host-interfaces HOST=LIST` for each exception. Use `HOST=none`
+for the kernel route, which requires one distinct endpoint on that worker.
+The flag replaces `SPT_HOST_INTERFACES`, whose entries may be separated by
+semicolons or newlines. Every override must name a requested host.
+With a flexible minimum, overrides follow admitted host identities,
+including a replacement entry. Endpoint groups use admitted order.
+The number of groups is the greatest common divisor of host and endpoint
+counts. Verification uses requested order because admission comes later.
+
+If any worker has a NIC Set, `load.step.preparation.timeout` (default
+`10m`) covers item distribution, preparation, device and source binding
+and bucket checks. Even a worker with no items probes its paths. The
+controller releases the step only after every participant votes ready.
+A timeout or rejection closes the sessions without starting object
+requests. Cleanup and exit confirmation can take additional time.
+Bucket provisioning may already have occurred. Local S3 binding uses
+the same preparation setting. Use a positive number of seconds or a
+duration such as `2m`.
+
+The controller verifies each bound worker's path totals against its
+custody and byte counts before publishing `nic.paths.node-NNN.csv`.
+The ordinal follows admitted order, starting at zero. If the file ends
+with `complete=false` and `missing_contexts=0`, context zero is missing.
+The zeros in that record cannot establish how much work the worker did.
+Workers on the default route produce no path file. RDMA workloads remain
+unavailable. Hardware qualification on arm64 and performance qualification
+are pending.
 
 ### Check node status
 

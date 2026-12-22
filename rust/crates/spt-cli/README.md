@@ -44,7 +44,8 @@ A malformed or unreadable file stops the run. An unset file is optional.
 | Bucket | `S3_BUCKETS`, then `S3_BUCKET` | Required for S3 |
 | Signing | `S3_REGION`, `S3_AUTH_VERSION` | Engine region, version 4 |
 | Driver | `SPT_S3_DRIVER`, `SPT_RDMA` | Core S3, RDMA off |
-| Local S3 NIC Set | `SPT_INTERFACES` | Kernel route |
+| S3 NIC Set | `SPT_INTERFACES` | Kernel route |
+| Per-host exceptions | `SPT_HOST_INTERFACES` | None |
 | Parallel clients | `THREADS` | 1 |
 | Payload | `SPT_OBJECT_DATA_COMPRESSIBILITY`, `SPT_OBJECT_DATA_DEDUPABLE` | 0%, true |
 | Engine setters | `SPT_ENGINE_OVERRIDES` | None |
@@ -64,7 +65,11 @@ for an unplaced single local run.
 Use [local NIC binding](../../README.md#bind-a-local-s3-workload) for
 multiple S3 endpoints. Supply `--interfaces auto` or a list of NIC
 names or IPv4 addresses. An empty `--interfaces ""` clears the profile
-selection. Do not combine it with a second interface setting in engine overrides.
+selection. For [distributed binding](../../README.md#bind-distributed-s3-workers),
+use `--host-interfaces HOST=LIST` to override a worker and
+`--slice-endpoints` to divide endpoints in admitted order. The controller
+maps host names to participant ordinals after admission. Avoid combining
+CLI selections with engine interface overrides.
 
 Use one `--engine-override path=value` per setting or separate environment
 entries with semicolons or newlines. These are scalar or comma-list engine

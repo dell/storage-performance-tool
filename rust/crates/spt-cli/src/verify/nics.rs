@@ -15,9 +15,9 @@ pub(super) struct Options {
     /// Partition the endpoints in the requested host order.
     #[arg(long)]
     slice_endpoints: bool,
-    /// Show the per-NIC permit shares for this concurrency.
-    #[arg(short = 't', long, default_value_t = 1)]
-    threads: u32,
+    /// Show permit shares for this concurrency (THREADS, default 1).
+    #[arg(short = 't', long)]
+    threads: Option<u32>,
 }
 
 #[derive(Default)]
@@ -39,12 +39,56 @@ pub(crate) fn entries(list: &str) -> Result<Vec<String>, String> {
         {
             return Err("invalid interface list".into());
         }
-        result.push(entry.to_owned());
+        result.push(if entry.eq_ignore_ascii_case("auto") {
+            "auto".to_owned()
+        } else {
+            entry.to_owned()
+        });
     }
     if result.len() > 1 && result.iter().any(|s| s.eq_ignore_ascii_case("auto")) {
         return Err("auto must be the only interface entry".into());
     }
     Ok(result)
+}
+
+pub(crate) fn host_overrides(
+    flags: &[String],
+    env: &Environment,
+    hosts: &[Destination],
+) -> Result<HashMap<String, Vec<String>>, String> {
+    let raw = if flags.is_empty() {
+        env.get("SPT_HOST_INTERFACES")
+            .into_iter()
+            .flat_map(|value| value.split([';', '\r', '\n']))
+            .map(str::trim)
+            .filter(|entry| !entry.is_empty())
+            .collect::<Vec<_>>()
+    } else {
+        flags.iter().map(String::as_str).collect()
+    };
+    let mut overrides = HashMap::new();
+    for entry in raw {
+        let (label, value) = entry
+            .split_once('=')
+            .ok_or("expected --host-interfaces HOST=LIST")?;
+        let label = label.trim();
+        if label.is_empty() || label.contains(',') {
+            return Err("invalid interface override host".into());
+        }
+        let name = normalize(&hosts::parse(label)?[0].address).0;
+        if !hosts.iter().any(|h| h.address == name) {
+            return Err("interface override host is absent from --test-hosts".into());
+        }
+        let list = if value.trim() == "none" {
+            vec![]
+        } else {
+            entries(value)?
+        };
+        if overrides.insert(name, list).is_some() {
+            return Err("duplicate interface override host".into());
+        }
+    }
+    Ok(overrides)
 }
 
 impl Options {
@@ -57,39 +101,11 @@ impl Options {
             .interfaces
             .as_deref()
             .or(env.get("SPT_INTERFACES"))
+            .filter(|value| !value.trim().is_empty())
             .map(entries)
             .transpose()?
             .unwrap_or_default();
-        let raw = if self.host_interfaces.is_empty() {
-            env.get("SPT_HOST_INTERFACES")
-                .into_iter()
-                .flat_map(|value| value.split(';'))
-                .collect::<Vec<_>>()
-        } else {
-            self.host_interfaces.iter().map(String::as_str).collect()
-        };
-        let mut overrides = HashMap::new();
-        for entry in raw {
-            let (label, value) = entry
-                .split_once('=')
-                .ok_or("expected --host-interfaces HOST=LIST")?;
-            let label = label.trim();
-            if label.is_empty() || label.contains(',') {
-                return Err("invalid interface override host".into());
-            }
-            let name = normalize(&hosts::parse(label)?[0].address).0;
-            if !hosts.iter().any(|h| h.address == name) {
-                return Err("interface override host is absent from --test-hosts".into());
-            }
-            let list = if value.trim() == "none" {
-                vec![]
-            } else {
-                entries(value)?
-            };
-            if overrides.insert(name, list).is_some() {
-                return Err("duplicate interface override host".into());
-            }
-        }
+        let mut overrides = host_overrides(&self.host_interfaces, env, hosts)?;
         let mut endpoints = vec![];
         if !common.is_empty() || overrides.values().any(|v| !v.is_empty()) {
             let raw = if self.endpoints.is_empty() {
@@ -123,7 +139,10 @@ impl Options {
             interfaces,
             endpoints,
             slice: self.slice_endpoints,
-            threads: self.threads,
+            threads: self
+                .threads
+                .or(env.parse("THREADS", self.threads.is_none())?)
+                .unwrap_or(1),
         })
     }
 }

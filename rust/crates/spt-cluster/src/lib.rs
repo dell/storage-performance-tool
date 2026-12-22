@@ -174,6 +174,10 @@ impl<'a> LinearPlan<'a> {
             .for_participant(self.nodes.overrides.get(name).unwrap_or(&self.nodes.step));
         let n = self.participants().len();
         let mut changes = json!({});
+        if self.base.values()["storage"]["net"]["node"]["slice"] == true {
+            // Slicing belongs to the controller, including a one-node group.
+            changes["storage-net-node-slice"] = json!(false);
+        }
         if index == 0 {
             changes["output-metrics-average-period"] = json!("0s");
         }

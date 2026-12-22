@@ -10,6 +10,7 @@ name = "spt"
 path = "src/main.rs"
 
 [dependencies]
+csv = "1.4"
 fastrand = "2"
 tokio.workspace = true
 time = { workspace = true, features = ["parsing"] }

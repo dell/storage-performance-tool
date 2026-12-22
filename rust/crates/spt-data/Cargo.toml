@@ -10,5 +10,8 @@ serde_json.workspace = true
 spt-core = { path = "../spt-core" }
 thiserror.workspace = true
 
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1", features = ["fs"] }
+
 [lints]
 workspace = true

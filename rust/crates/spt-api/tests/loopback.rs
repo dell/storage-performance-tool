@@ -373,6 +373,7 @@ async fn logs_are_registered_bounded_and_confined() {
         "engine.build.json",
         "custody.json",
         "operation.lifecycle.node-000.csv",
+        "nic.paths.node-003.csv",
         "operation.lifecycle.node-001.csv",
         "custody.node-002.json",
         "metrics.steady.total.node-017.csv",
@@ -385,6 +386,7 @@ async fn logs_are_registered_bounded_and_confined() {
         "private.txt",
         "custody.node-002.csv",
         "private.node-001.json",
+        "nic.paths.node-03.csv",
         "custody.node-02.json",
         "custody.node-0002.json",
         "custody.node-+02.json",
@@ -471,6 +473,7 @@ async fn logs_are_registered_bounded_and_confined() {
     for path in [
         "/logs/step-1/private.txt",
         "/logs/step-1/private.node-001.json",
+        "/logs/step-1/nic.paths.node-03.csv",
         "/logs/step-1/custody.node-003.json",
         "/logs/step-1/custody.node-004.json",
         "/logs/step-1/custody.node-002.csv",

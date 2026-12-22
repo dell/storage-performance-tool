@@ -8,6 +8,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 
 ### Added
 
+- **Native distributed S3 paths** — Select interfaces per worker with `--host-interfaces HOST=LIST` or return that worker to the kernel route with `HOST=none`. Use `--slice-endpoints` to split endpoints across admitted workers. Every selected worker probes its paths before the step starts. Check `nic.paths.node-NNN.csv` for that worker's attempts and whether its evidence is complete. See [worker NIC selection](rust/README.md#bind-distributed-s3-workers).
+
 - **Native local S3 paths** — On Linux, `spt run write` and `spt run read` accept `--interfaces` or `SPT_INTERFACES`. A NIC Set binds object requests to selected IPv4 sources and devices, keeps endpoint addresses fixed for each step, and records per-path attempts in `nic.paths.csv`. Bucket checks use the kernel route. See [local S3 binding](rust/README.md#bind-a-local-s3-workload).
 
 - **Native NIC planning** — On Linux, `spt nic-plan` prints the local network inventory as JSON. Add `--interfaces` and repeated `--endpoint` options to inspect IPv4 paths, shared ports and host settings. The optional RDMA checks cover device attachment and RoCE v2 identifiers. See [NIC planning](rust/README.md#inspect-linux-network-paths).
@@ -24,6 +26,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 - **Native CLI preview** — The separate Rust build supports `spt version`, `spt --version` and `spt version --json`. The JSON includes the build target and compiled features. The native library detects conflicting build information across Java and Rust records. Source builds read the revision from the checkout even when a Git hook exports another repository’s settings. The Rust bake-off engine now reports `spt-engine` and a full source revision when known so the existing Go collector can read its version. The shipped CLI and engine are unchanged.
 
 ### Fixed
+
+- **Native item lists** — On Unix, a named pipe supplied as an item file now fails the regular-file check immediately, even when no writer has opened it.
 
 - **Native bound S3 requests** — Clearing the interface list restores the kernel route. A connection in back-off no longer consumes the failure budget while waiting. Another eligible path within the same permit share can accept new work. The driver counts a failed connection attempt once and never retries an object request.
 
