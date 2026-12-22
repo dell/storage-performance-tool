@@ -15,7 +15,7 @@ use tokio_rustls::TlsAcceptor;
 use tonic::{Request, Response, Status, service::interceptor::InterceptedService};
 
 use super::wire::{
-    Ack, Command, OpenRequest, Welcome,
+    Ack, Command, OpenRequest, StepReply, StepRequest, Welcome,
     worker_server::{Worker, WorkerServer},
 };
 use super::{AUTH, LaunchKey, MESSAGE_LIMIT, check_peer};
@@ -24,6 +24,7 @@ pub(super) enum Action {
     Open,
     Heartbeat(u64),
     Cancel(u64),
+    Step(super::steps::Call),
 }
 
 pub(super) type Event = (Action, oneshot::Sender<Result<(), Status>>);
@@ -118,6 +119,15 @@ impl Worker for Service {
         let sequence = req.into_inner().sequence;
         self.submit(Action::Heartbeat(sequence)).await?;
         Ok(Response::new(Ack { sequence }))
+    }
+
+    async fn step(&self, req: Request<StepRequest>) -> Result<Response<StepReply>, Status> {
+        let (reply, response) = oneshot::channel();
+        self.submit(Action::Step((req.into_inner(), reply))).await?;
+        response
+            .await
+            .map_err(|_| Status::unavailable("worker step stopped"))?
+            .map(Response::new)
     }
 
     async fn cancel(&self, req: Request<Command>) -> Result<Response<Ack>, Status> {

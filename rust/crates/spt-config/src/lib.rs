@@ -1,6 +1,7 @@
 //! Native engine configuration. See the crate README for resolution order and EL limits.
 mod expression;
 mod participant;
+pub use participant::LIMIT as PARTICIPANT_BYTES;
 
 use expression::Environment;
 

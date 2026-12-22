@@ -1,0 +1,201 @@
+//! One ordered step at a time per worker. Only the session supervisor can
+//! enqueue calls. The transfer, preparation and engine never run on it.
+mod transfer;
+
+use super::wire::{Phase, StepReply, StepRequest, step_request::Action};
+use std::{
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    thread::{Builder, JoinHandle},
+};
+use tokio::sync::{mpsc, oneshot};
+use tonic::Status;
+use transfer::Transfer;
+
+pub(super) type Call = (StepRequest, oneshot::Sender<Result<StepReply, Status>>);
+
+/// Private, resolved settings and held data. No path or script is accepted.
+pub struct StepInput {
+    pub config: spt_config::Config,
+    pub inventory: Option<crate::inventory::Inventory>,
+    pub output: bool,
+    pub precondition: bool,
+}
+
+/// Running a prepared step consumes it. Implementations must observe stop
+/// during both preparation and execution, and return only after drain.
+pub trait Prepared: Send + 'static {
+    fn execute(self, stop: &AtomicBool) -> bool;
+}
+
+pub struct Steps {
+    requests: mpsc::Receiver<Call>,
+    stop: Arc<AtomicBool>,
+}
+
+enum State<T> {
+    Empty,
+    Receiving(Box<Transfer>),
+    Preparing(JoinHandle<Option<T>>),
+    Prepared(T),
+    Running(JoinHandle<bool>),
+    Finished(bool),
+    Rejected,
+}
+
+impl Steps {
+    pub(super) fn new(requests: mpsc::Receiver<Call>, stop: Arc<AtomicBool>) -> Self {
+        Self { requests, stop }
+    }
+
+    /// Serve until the session ends, including the time between steps.
+    /// A rejected transfer or preparation requires a new session.
+    pub async fn run<T: Prepared>(
+        self,
+        inventory_budget: u64,
+        prepare: impl Fn(StepInput, &AtomicBool) -> Option<T> + Send + Sync + 'static,
+    ) {
+        let result =
+            tokio::task::spawn_blocking(move || self.dispatch(inventory_budget, Arc::new(prepare)))
+                .await;
+        // Propagate a handler panic to the supervisor, including during drain.
+        if let Err(error) = result {
+            std::panic::resume_unwind(error.into_panic());
+        }
+    }
+
+    fn dispatch<T: Prepared>(
+        mut self,
+        budget: u64,
+        prepare: Arc<impl Fn(StepInput, &AtomicBool) -> Option<T> + Send + Sync + 'static>,
+    ) {
+        let mut ordinal = 1u64;
+        let mut state = State::Empty;
+        while let Some((request, reply)) = self.requests.blocking_recv() {
+            if self.stop.load(Ordering::Acquire) || reply.is_closed() {
+                break;
+            }
+            let step = request.step;
+            let phase = if step == ordinal {
+                request
+                    .action
+                    .and_then(|action| state.apply(action, budget, &self.stop, &prepare))
+            } else {
+                None
+            };
+            let Some(phase) = phase else {
+                let _ = reply.send(Err(Status::failed_precondition(
+                    "unexpected worker step command",
+                )));
+                // Never abandon running work on a protocol error.
+                self.stop.store(true, Ordering::Release);
+                break;
+            };
+            if phase == Phase::Released {
+                let Some(next) = ordinal.checked_add(1) else {
+                    break;
+                };
+                ordinal = next;
+            }
+            let _ = reply.send(Ok(StepReply {
+                sequence: request.sequence,
+                step,
+                phase: phase.into(),
+            }));
+        }
+        self.stop.store(true, Ordering::Release);
+        match state {
+            State::Preparing(task) => {
+                let _ = task.join();
+            }
+            State::Running(task) => {
+                let _ = task.join();
+            }
+            _ => (),
+        }
+    }
+}
+
+impl<T: Prepared> State<T> {
+    fn apply(
+        &mut self,
+        action: Action,
+        budget: u64,
+        stop: &Arc<AtomicBool>,
+        prepare: &Arc<impl Fn(StepInput, &AtomicBool) -> Option<T> + Send + Sync + 'static>,
+    ) -> Option<Phase> {
+        match action {
+            Action::Begin(begin) if matches!(self, Self::Empty) => {
+                *self = Self::Receiving(Box::new(Transfer::new(begin, budget)?));
+            }
+            Action::Chunk(chunk) => {
+                let Self::Receiving(data) = self else {
+                    return None;
+                };
+                data.append(chunk)?;
+            }
+            Action::Seal(_) if matches!(self, Self::Receiving(_)) => {
+                let Self::Receiving(data) = std::mem::replace(self, Self::Rejected) else {
+                    unreachable!()
+                };
+                let stop = stop.clone();
+                let prepare = prepare.clone();
+                *self = Self::Preparing(
+                    Builder::new()
+                        .spawn(move || {
+                            let input = data.finish()?;
+                            if stop.load(Ordering::Acquire) {
+                                return None;
+                            }
+                            prepare(input, &stop)
+                        })
+                        .ok()?,
+                );
+            }
+            Action::Poll(_) => match self {
+                Self::Preparing(task) if task.is_finished() => {
+                    let Self::Preparing(task) = std::mem::replace(self, Self::Rejected) else {
+                        unreachable!()
+                    };
+                    if let Ok(Some(step)) = task.join() {
+                        *self = Self::Prepared(step);
+                    }
+                }
+                Self::Running(task) if task.is_finished() => {
+                    let Self::Running(task) = std::mem::replace(self, Self::Rejected) else {
+                        unreachable!()
+                    };
+                    *self = Self::Finished(task.join().unwrap_or(false));
+                }
+                Self::Empty | Self::Receiving(_) => return None,
+                _ => (),
+            },
+            Action::Start(_) if matches!(self, Self::Prepared(_)) => {
+                let Self::Prepared(step) = std::mem::replace(self, Self::Rejected) else {
+                    unreachable!()
+                };
+                let stop = stop.clone();
+                *self = Self::Running(
+                    Builder::new()
+                        .spawn(move || !stop.load(Ordering::Acquire) && step.execute(&stop))
+                        .ok()?,
+                );
+            }
+            Action::Release(_) if matches!(self, Self::Finished(_)) => {
+                *self = Self::Empty;
+            }
+            _ => return None,
+        }
+        Some(match self {
+            Self::Empty => Phase::Released,
+            Self::Receiving(_) => Phase::Receiving,
+            Self::Preparing(_) => Phase::Preparing,
+            Self::Prepared(_) => Phase::Prepared,
+            Self::Running(_) => Phase::Running,
+            Self::Finished(true) => Phase::Succeeded,
+            Self::Finished(false) | Self::Rejected => Phase::Failed,
+        })
+    }
+}

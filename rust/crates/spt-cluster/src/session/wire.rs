@@ -17,7 +17,7 @@ pub struct Welcome {
     #[prost(uint64, tag = "3")]
     pub lease_millis: u64,
 }
-/// Starts at one. Heartbeat and Cancel share the same sequence.
+/// Starts at one. Heartbeat, Cancel and Step share the same sequence.
 #[allow(clippy::all)]
 #[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct Command {
@@ -29,6 +29,125 @@ pub struct Command {
 pub struct Ack {
     #[prost(uint64, tag = "1")]
     pub sequence: u64,
+}
+/// Step ordinals start at one within a launch. Transfer settings first,
+/// then inventory, using a contiguous offset over both byte streams.
+#[allow(clippy::all)]
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct StepRequest {
+    #[prost(uint64, tag = "1")]
+    pub sequence: u64,
+    #[prost(uint64, tag = "2")]
+    pub step: u64,
+    #[prost(oneof = "step_request::Action", tags = "3, 4, 5, 6, 7, 8")]
+    pub action: ::core::option::Option<step_request::Action>,
+}
+/// Nested message and enum types in `StepRequest`.
+pub mod step_request {
+    #[allow(clippy::all)]
+    #[derive(Clone, PartialEq, Eq, Hash, ::prost::Oneof)]
+    pub enum Action {
+        #[prost(message, tag = "3")]
+        Begin(super::Begin),
+        #[prost(message, tag = "4")]
+        Chunk(super::Chunk),
+        #[prost(message, tag = "5")]
+        Seal(super::Empty),
+        #[prost(message, tag = "6")]
+        Poll(super::Empty),
+        #[prost(message, tag = "7")]
+        Start(super::Empty),
+        #[prost(message, tag = "8")]
+        Release(super::Empty),
+    }
+}
+#[allow(clippy::all)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct Empty {}
+#[allow(clippy::all)]
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct Begin {
+    #[prost(uint32, tag = "1")]
+    pub settings_bytes: u32,
+    #[prost(message, optional, tag = "2")]
+    pub inventory: ::core::option::Option<Inventory>,
+    #[prost(bool, tag = "3")]
+    pub output: bool,
+    #[prost(bool, tag = "4")]
+    pub precondition: bool,
+}
+#[allow(clippy::all)]
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct Inventory {
+    #[prost(uint64, tag = "1")]
+    pub rows: u64,
+    #[prost(uint64, tag = "2")]
+    pub size: u64,
+    #[prost(bytes = "vec", tag = "3")]
+    pub sha256: ::prost::alloc::vec::Vec<u8>,
+}
+#[allow(clippy::all)]
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct Chunk {
+    #[prost(uint64, tag = "1")]
+    pub offset: u64,
+    #[prost(bytes = "vec", tag = "2")]
+    pub data: ::prost::alloc::vec::Vec<u8>,
+}
+#[allow(clippy::all)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct StepReply {
+    #[prost(uint64, tag = "1")]
+    pub sequence: u64,
+    #[prost(uint64, tag = "2")]
+    pub step: u64,
+    #[prost(enumeration = "Phase", tag = "3")]
+    pub phase: i32,
+}
+#[allow(clippy::all)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
+#[repr(i32)]
+pub enum Phase {
+    Unspecified = 0,
+    Receiving = 1,
+    Preparing = 2,
+    Prepared = 3,
+    Running = 4,
+    Succeeded = 5,
+    Failed = 6,
+    Released = 7,
+}
+impl Phase {
+    /// String value of the enum field names used in the ProtoBuf definition.
+    ///
+    /// The values are not transformed in any way and thus are considered stable
+    /// (if the ProtoBuf definition does not change) and safe for programmatic use.
+    pub fn as_str_name(&self) -> &'static str {
+        match self {
+            Self::Unspecified => "UNSPECIFIED",
+            Self::Receiving => "RECEIVING",
+            Self::Preparing => "PREPARING",
+            Self::Prepared => "PREPARED",
+            Self::Running => "RUNNING",
+            Self::Succeeded => "SUCCEEDED",
+            Self::Failed => "FAILED",
+            Self::Released => "RELEASED",
+        }
+    }
+    /// Creates an enum from field names used in the ProtoBuf definition.
+    pub fn from_str_name(value: &str) -> ::core::option::Option<Self> {
+        match value {
+            "UNSPECIFIED" => Some(Self::Unspecified),
+            "RECEIVING" => Some(Self::Receiving),
+            "PREPARING" => Some(Self::Preparing),
+            "PREPARED" => Some(Self::Prepared),
+            "RUNNING" => Some(Self::Running),
+            "SUCCEEDED" => Some(Self::Succeeded),
+            "FAILED" => Some(Self::Failed),
+            "RELEASED" => Some(Self::Released),
+            _ => None,
+        }
+    }
 }
 /// Generated client implementations.
 pub mod worker_client {
@@ -165,6 +284,20 @@ pub mod worker_client {
                 .insert(GrpcMethod::new("spt.cluster.v1.Worker", "Cancel"));
             self.inner.unary(req, path, codec).await
         }
+        pub async fn step(
+            &mut self,
+            request: impl tonic::IntoRequest<super::StepRequest>,
+        ) -> std::result::Result<tonic::Response<super::StepReply>, tonic::Status> {
+            self.inner.ready().await.map_err(|e| {
+                tonic::Status::unknown(format!("Service was not ready: {}", e.into()))
+            })?;
+            let codec = tonic_prost::ProstCodec::default();
+            let path = http::uri::PathAndQuery::from_static("/spt.cluster.v1.Worker/Step");
+            let mut req = request.into_request();
+            req.extensions_mut()
+                .insert(GrpcMethod::new("spt.cluster.v1.Worker", "Step"));
+            self.inner.unary(req, path, codec).await
+        }
     }
 }
 /// Generated server implementations.
@@ -193,6 +326,10 @@ pub mod worker_server {
             &self,
             request: tonic::Request<super::Command>,
         ) -> std::result::Result<tonic::Response<super::Ack>, tonic::Status>;
+        async fn step(
+            &self,
+            request: tonic::Request<super::StepRequest>,
+        ) -> std::result::Result<tonic::Response<super::StepReply>, tonic::Status>;
     }
     /// One authenticated session per worker launch. Credentials travel only
     /// in protected request metadata. The open response is not a work order.
@@ -366,6 +503,43 @@ pub mod worker_server {
                     let inner = self.inner.clone();
                     let fut = async move {
                         let method = CancelSvc(inner);
+                        let codec = tonic_prost::ProstCodec::default();
+                        let mut grpc = tonic::server::Grpc::new(codec)
+                            .apply_compression_config(
+                                accept_compression_encodings,
+                                send_compression_encodings,
+                            )
+                            .apply_max_message_size_config(
+                                max_decoding_message_size,
+                                max_encoding_message_size,
+                            );
+                        let res = grpc.unary(method, req).await;
+                        Ok(res)
+                    };
+                    Box::pin(fut)
+                }
+                "/spt.cluster.v1.Worker/Step" => {
+                    #[allow(non_camel_case_types)]
+                    struct StepSvc<T: Worker>(pub Arc<T>);
+                    impl<T: Worker> tonic::server::UnaryService<super::StepRequest> for StepSvc<T> {
+                        type Response = super::StepReply;
+                        type Future = BoxFuture<tonic::Response<Self::Response>, tonic::Status>;
+                        fn call(
+                            &mut self,
+                            request: tonic::Request<super::StepRequest>,
+                        ) -> Self::Future {
+                            let inner = Arc::clone(&self.0);
+                            let fut = async move { <T as Worker>::step(&inner, request).await };
+                            Box::pin(fut)
+                        }
+                    }
+                    let accept_compression_encodings = self.accept_compression_encodings;
+                    let send_compression_encodings = self.send_compression_encodings;
+                    let max_decoding_message_size = self.max_decoding_message_size;
+                    let max_encoding_message_size = self.max_encoding_message_size;
+                    let inner = self.inner.clone();
+                    let fut = async move {
+                        let method = StepSvc(inner);
                         let codec = tonic_prost::ProstCodec::default();
                         let mut grpc = tonic::server::Grpc::new(codec)
                             .apply_compression_config(

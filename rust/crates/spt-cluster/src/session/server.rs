@@ -136,9 +136,24 @@ impl<P: AsyncRead + Unpin> Worker<P> {
 
     /// Run one session callback after admission. It must yield and return on
     /// cancellation. Run synchronous engine work outside the control runtime.
-    pub async fn serve<F, Fut>(mut self, drain: Duration, on_open: F) -> Result<Stop, &'static str>
+    pub async fn serve<F, Fut>(self, drain: Duration, on_open: F) -> Result<Stop, &'static str>
     where
         F: FnOnce(Arc<AtomicBool>) -> Fut + Send + 'static,
+        Fut: Future<Output = ()> + Send + 'static,
+    {
+        self.serve_with_steps(drain, move |stop, _| on_open(stop))
+            .await
+    }
+
+    /// Only a worker with a step handler may accept work. Never await the
+    /// handler inside the supervisor, even during slow inventory transfers.
+    pub async fn serve_with_steps<F, Fut>(
+        mut self,
+        drain: Duration,
+        on_open: F,
+    ) -> Result<Stop, &'static str>
+    where
+        F: FnOnce(Arc<AtomicBool>, super::Steps) -> Fut + Send + 'static,
         Fut: Future<Output = ()> + Send + 'static,
     {
         if drain > Duration::from_secs(86400) {
@@ -155,7 +170,8 @@ impl<P: AsyncRead + Unpin> Worker<P> {
         let mut connections = JoinSet::new();
         let mut runner = JoinSet::new();
         let cancel = Cancellation(Arc::new(AtomicBool::new(false)));
-        let mut callback = Some(on_open);
+        let (steps, requests) = mpsc::channel(1);
+        let mut callback = Some((on_open, requests));
         let mut sequence = 0_u64;
         let mut deadline = self.open_deadline;
         let mut byte = [0];
@@ -188,9 +204,19 @@ impl<P: AsyncRead + Unpin> Worker<P> {
                     }
                     match action {
                         Action::Open if callback.is_some() => {
-                            let start = callback.take().unwrap();
+                            let (start, requests) = callback.take().unwrap();
                             let flag = cancel.0.clone();
-                            runner.spawn(async move { start(flag).await });
+                            runner.spawn(async move { start(flag.clone(), super::Steps::new(requests, flag)).await });
+                            deadline = now + self.lease;
+                        }
+                        Action::Step(call) if callback.is_none()
+                            && sequence.checked_add(1) == Some(call.0.sequence) => {
+                            let n = call.0.sequence;
+                            if steps.try_send(call).is_err() {
+                                let _ = reply.send(Err(Status::unavailable("worker step unavailable")));
+                                continue;
+                            }
+                            sequence = n;
                             deadline = now + self.lease;
                         }
                         Action::Heartbeat(n) | Action::Cancel(n)
@@ -218,6 +244,7 @@ impl<P: AsyncRead + Unpin> Worker<P> {
         drop(rx);
         drop(self.listener);
         drop(cancel);
+        drop(steps);
         shutdown.send_replace(true);
         // Give the Cancel reply a chance to flush, without letting a stalled
         // stream extend the runner's drain deadline.

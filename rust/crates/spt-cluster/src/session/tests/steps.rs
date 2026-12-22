@@ -1,0 +1,299 @@
+use super::*;
+use crate::inventory::CHUNK_BYTES;
+use serde_json::json;
+use spt_config::Config;
+use std::{io::Write, sync::atomic::AtomicUsize};
+use wire::{Begin, Chunk, Empty, StepRequest, step_request::Action};
+
+fn input(with_inventory: bool) -> StepInput {
+    let mut base = Config::load().unwrap();
+    base.merge(&json!({
+        "load-step-id":"probe", "item-naming-seed":123,
+        "storage-auth-secret":"sensitive".repeat(2000),
+        "load-op-type":"read","load-op-recycle-mode":false,
+    }))
+    .unwrap();
+    let inventory = with_inventory.then(|| {
+        let mut file = tempfile::tempfile().unwrap();
+        for i in 0..2000 {
+            writeln!(file, "/bucket/item{i},a,1,0/0").unwrap();
+        }
+        crate::LinearPlan::new(&base)
+            .unwrap()
+            .scatter(file, &AtomicBool::new(false))
+            .unwrap()
+            .remove(0)
+    });
+    StepInput {
+        config: base.for_participant(&[]),
+        inventory,
+        output: false,
+        precondition: false,
+    }
+}
+
+#[derive(Default)]
+struct Counters {
+    preparing: AtomicUsize,
+    started: AtomicUsize,
+    drained: AtomicUsize,
+    wait: AtomicBool,
+}
+
+struct Work(Arc<Counters>);
+
+impl Prepared for Work {
+    fn execute(self, stop: &AtomicBool) -> bool {
+        self.0.started.fetch_add(1, Ordering::SeqCst);
+        while self.0.wait.load(Ordering::Acquire) && !stop.load(Ordering::Acquire) {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        self.0.drained.fetch_add(1, Ordering::SeqCst);
+        !stop.load(Ordering::Acquire)
+    }
+}
+
+async fn session(lease: Duration, state: Arc<Counters>) -> (DuplexStream, Controller, Exit) {
+    let (pipe, key, worker, contact) = bind(lease).await;
+    let exit = tokio::spawn(worker.serve_with_steps(LONG, move |_, steps| {
+        steps.run(100_000, move |input, _| {
+            state.preparing.fetch_add(1, Ordering::SeqCst);
+            if let Some(inventory) = input.inventory {
+                let plan = inventory
+                    .prepare(&input.config, spt_core::OpType::Read)
+                    .ok()?;
+                assert_eq!(plan.open().ok()?.len(), Some(2000));
+            }
+            if input.precondition {
+                return None;
+            }
+            Some(Work(state.clone()))
+        })
+    }));
+    let client = Controller::open(&contact, key, &build()).await.unwrap();
+    (pipe, client, exit)
+}
+
+async fn until(client: &mut Controller, step: u64, phase: Phase) {
+    timeout(LONG, async {
+        loop {
+            let current = client.poll(step).await.unwrap();
+            if current == phase {
+                return;
+            }
+            assert!(
+                matches!(current, Phase::Preparing | Phase::Running),
+                "{current:?}"
+            );
+            sleep(Duration::from_millis(2)).await;
+        }
+    })
+    .await
+    .unwrap()
+}
+
+#[tokio::test]
+async fn prepare_never_starts_and_each_released_step_runs_once() {
+    let state = Arc::new(Counters::default());
+    let (_pipe, mut client, exit) = session(LONG, state.clone()).await;
+    for step in 1..=2 {
+        client.prepare(step, input(step == 1)).await.unwrap();
+        until(&mut client, step, Phase::Prepared).await;
+        client.heartbeat().await.unwrap();
+        assert_eq!(client.poll(step).await.unwrap(), Phase::Prepared);
+        assert_eq!(state.started.load(Ordering::Acquire), step as usize - 1);
+        client.start(step).await.unwrap();
+        until(&mut client, step, Phase::Succeeded).await;
+        assert_eq!(state.drained.load(Ordering::Acquire), step as usize);
+        assert_eq!(client.poll(step).await.unwrap(), Phase::Succeeded);
+        client.release(step).await.unwrap();
+    }
+    client.cancel().await.unwrap();
+    assert_eq!(exit.await.unwrap(), Ok(Stop::Cancelled));
+}
+
+#[tokio::test]
+async fn lost_pipe_or_lease_or_cancel_drains_only_admitted_work() {
+    for reason in [Stop::PipeClosed, Stop::LeaseExpired, Stop::Cancelled] {
+        let state = Arc::new(Counters::default());
+        state.wait.store(true, Ordering::Release);
+        let (pipe, mut client, exit) = session(Duration::from_secs(1), state.clone()).await;
+        client.prepare(1, input(false)).await.unwrap();
+        until(&mut client, 1, Phase::Prepared).await;
+        client.start(1).await.unwrap();
+        timeout(LONG, async {
+            while state.started.load(Ordering::Acquire) == 0 {
+                sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(client.poll(1).await.unwrap(), Phase::Running);
+        match reason {
+            Stop::PipeClosed => drop(pipe),
+            Stop::Cancelled => client.cancel().await.unwrap(),
+            Stop::LeaseExpired => drop(client),
+            _ => unreachable!(),
+        }
+        assert_eq!(timeout(LONG, exit).await.unwrap().unwrap(), Ok(reason));
+        assert_eq!(state.drained.load(Ordering::Acquire), 1);
+    }
+}
+
+#[tokio::test]
+async fn rejected_and_unprepared_steps_cannot_start() {
+    for case in 0..4 {
+        let state = Arc::new(Counters::default());
+        let (pipe, mut client, exit) = session(LONG, state.clone()).await;
+        if case == 1 {
+            let mut item = input(false);
+            item.precondition = true;
+            client.prepare(1, item).await.unwrap();
+            until(&mut client, 1, Phase::Failed).await;
+        } else if case == 2 {
+            client.prepare(1, input(false)).await.unwrap();
+            until(&mut client, 1, Phase::Prepared).await;
+        } else if case == 3 {
+            client.prepare(1, input(false)).await.unwrap();
+            // A Prepare reply alone is not a vote. Poll must observe Prepared.
+        }
+        assert!(client.start(if case == 2 { 2 } else { 1 }).await.is_err());
+        assert_eq!(client.heartbeat().await, Err("worker session closed"));
+        drop(pipe);
+        let _ = timeout(LONG, exit).await.unwrap().unwrap();
+        assert_eq!(state.started.load(Ordering::Acquire), 0);
+    }
+}
+
+#[tokio::test]
+async fn admission_does_not_suspend_heartbeats_or_prevent_cancellation() {
+    let (pipe, key, worker, contact) = bind(LONG).await;
+    let state = Arc::new(Counters::default());
+    let probe = state.clone();
+    let exit = tokio::spawn(worker.serve_with_steps(LONG, move |_, steps| {
+        steps.run(0, move |_, stop| {
+            probe.preparing.fetch_add(1, Ordering::SeqCst);
+            while !stop.load(Ordering::Acquire) {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            probe.drained.fetch_add(1, Ordering::SeqCst);
+            Some(Work(probe.clone()))
+        })
+    }));
+    let mut client = Controller::open(&contact, key, &build()).await.unwrap();
+    client.prepare(1, input(false)).await.unwrap();
+    timeout(LONG, async {
+        while state.preparing.load(Ordering::Acquire) == 0 {
+            assert_eq!(client.poll(1).await.unwrap(), Phase::Preparing);
+            sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .unwrap();
+    client.heartbeat().await.unwrap();
+    client.cancel().await.unwrap();
+    assert_eq!(
+        timeout(LONG, exit).await.unwrap().unwrap(),
+        Ok(Stop::Cancelled)
+    );
+    assert_eq!(state.drained.load(Ordering::Acquire), 1);
+    assert_eq!(state.started.load(Ordering::Acquire), 0);
+    drop(pipe);
+}
+
+#[tokio::test]
+async fn step_authentication_and_sequence_cover_other_connections() {
+    let (_pipe, key, worker, contact) = bind(LONG).await;
+    let exit =
+        tokio::spawn(worker.serve_with_steps(LONG, |_, steps| steps.run(0, |_, _| None::<Work>)));
+    let mut raw = client::connect(&contact).await.unwrap();
+    let request = |sequence| StepRequest {
+        sequence,
+        step: 1,
+        action: Some(Action::Begin(Begin {
+            settings_bytes: 10,
+            ..Default::default()
+        })),
+    };
+    assert_eq!(
+        raw.step(request(1)).await.unwrap_err().code(),
+        Code::Unauthenticated
+    );
+    assert_eq!(
+        raw.step(key.authorize(request(1)))
+            .await
+            .unwrap_err()
+            .code(),
+        Code::FailedPrecondition
+    );
+    raw.open(key.authorize(open())).await.unwrap();
+    let mut other = client::connect(&contact).await.unwrap();
+    raw.heartbeat(key.authorize(Command { sequence: 1 }))
+        .await
+        .unwrap();
+    for n in [1, 3] {
+        assert_eq!(
+            other
+                .step(key.authorize(request(n)))
+                .await
+                .unwrap_err()
+                .code(),
+            Code::FailedPrecondition
+        );
+    }
+    raw.step(key.authorize(request(2))).await.unwrap();
+    assert_eq!(
+        other
+            .step(key.authorize(request(2)))
+            .await
+            .unwrap_err()
+            .code(),
+        Code::FailedPrecondition
+    );
+    other
+        .cancel(key.authorize(Command { sequence: 3 }))
+        .await
+        .unwrap();
+    assert_eq!(exit.await.unwrap(), Ok(Stop::Cancelled));
+}
+
+#[tokio::test]
+async fn invalid_transfers_never_reach_preparation() {
+    for action in [
+        Action::Chunk(Chunk {
+            offset: 1,
+            data: vec![42],
+        }),
+        Action::Chunk(Chunk {
+            offset: 0,
+            data: vec![42; CHUNK_BYTES + 1],
+        }),
+        Action::Chunk(Chunk {
+            offset: 0,
+            data: vec![],
+        }),
+        Action::Seal(Empty {}),
+    ] {
+        let state = Arc::new(Counters::default());
+        let (pipe, mut client, exit) = session(LONG, state.clone()).await;
+        client
+            .step(
+                1,
+                Action::Begin(Begin {
+                    settings_bytes: 20_000,
+                    ..Default::default()
+                }),
+            )
+            .await
+            .unwrap();
+        if matches!(action, Action::Seal(_)) {
+            client.step(1, action).await.unwrap();
+            until(&mut client, 1, Phase::Failed).await;
+        } else {
+            assert!(client.step(1, action).await.is_err());
+        }
+        drop(pipe);
+        let _ = timeout(LONG, exit).await.unwrap().unwrap();
+        assert_eq!(state.preparing.load(Ordering::Acquire), 0);
+    }
+}

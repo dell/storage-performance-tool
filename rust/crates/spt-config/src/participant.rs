@@ -4,7 +4,7 @@ use super::{Config, Environment, NamingSeed, valid_map_key, valid_map_value};
 use serde_json::Value;
 use std::sync::Arc;
 
-const LIMIT: usize = 1024 * 1024;
+pub const LIMIT: usize = 1024 * 1024;
 const INVALID: &str = "invalid resolved participant configuration";
 
 impl Config {

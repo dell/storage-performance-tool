@@ -144,13 +144,18 @@ impl Controller {
         self.command(true).await
     }
 
-    async fn command(&mut self, cancel: bool) -> Result<(), &'static str> {
+    fn reserve(&mut self) -> Result<u64, &'static str> {
         let sequence = self
             .sequence
             .checked_add(1)
             .ok_or("worker session closed")?;
         // If this future is dropped during I/O, do not reuse the sequence.
         self.sequence = u64::MAX;
+        Ok(sequence)
+    }
+
+    async fn command(&mut self, cancel: bool) -> Result<(), &'static str> {
+        let sequence = self.reserve()?;
         let request = self.key.authorize(Command { sequence });
         let response = timeout(self.lease.min(RPC_TIMEOUT), async {
             if cancel {
@@ -167,5 +172,31 @@ impl Controller {
         }
         self.sequence = sequence;
         Ok(())
+    }
+}
+
+impl Controller {
+    pub(super) async fn step(
+        &mut self,
+        step: u64,
+        action: super::wire::step_request::Action,
+    ) -> Result<super::Phase, &'static str> {
+        let sequence = self.reserve()?;
+        let request = self.key.authorize(super::wire::StepRequest {
+            sequence,
+            step,
+            action: Some(action),
+        });
+        let reply = timeout(self.lease.min(RPC_TIMEOUT), self.client.step(request))
+            .await
+            .map_err(|_| "worker step timed out")?
+            .map_err(|_| "worker step command failed")?
+            .into_inner();
+        let phase = reply.phase();
+        if reply.sequence != sequence || reply.step != step || phase == super::Phase::Unspecified {
+            return Err("wrong worker step acknowledgement");
+        }
+        self.sequence = sequence;
+        Ok(phase)
     }
 }

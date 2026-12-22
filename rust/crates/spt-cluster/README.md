@@ -85,8 +85,8 @@ mock steps independently and checks their item lists and terminal counts.
 ## Worker session
 
 The internal [session service](proto/session.proto) controls a single
-worker lifetime. It has no method to submit work. Run it on the control
-runtime, separate from the I/O shards.
+worker lifetime. Run it on the control runtime, separate from the I/O
+shards. Only an explicit step handler can accept work.
 
 1. The launcher calls `LaunchKey::send` on a private pipe to the worker.
    Keep the writer open for the entire session. The worker retries
@@ -100,11 +100,11 @@ runtime, separate from the I/O shards.
 3. Start `Worker::serve` and call `Controller::open`. The worker enforces
    TLS 1.3 with HTTP/2 and a per-launch bearer credential on every RPC.
    The client uses rustls defaults with the pinned launch certificate.
-   Both ends check protocol version 1 and complete, consistent native
+   Both ends check protocol version 2 and complete, consistent native
    schema 2 build records. The launcher must check binary SHA-256
    separately. A matching build record alone cannot establish file identity.
 4. Send heartbeats well within the lease returned by `Controller::lease`.
-   Heartbeats and cancellation share a strictly increasing sequence
+   Heartbeats, step commands and cancellation share one sequence
    starting at one, without gaps. After an ambiguous failure, close the
    launch pipe. Only a new launch can start another session.
 5. `Controller::cancel` acknowledges the request. Wait for worker exit to
@@ -119,8 +119,8 @@ a drain limit of up to one day. It admits at most 16 connections including
 TLS handshakes, eight concurrent HTTP/2 streams per connection, 16 queued
 commands and 16 KiB per message. A new connection has one second or half
 the lease, whichever is shorter, to finish TLS and present an authenticated
-RPC. An idle connection closes after one lease. Only a valid handshake or
-a fresh heartbeat extends the session. The listener retries transient
+RPC. An idle connection closes after one lease. A successful open, fresh heartbeat or
+newly queued step command extends the session. The listener retries transient
 errors while established sessions remain active. A persistent listener
 failure can appear as an opening timeout. Idle timeouts recover slots
 from stalled connections, but a local process continually opening new
@@ -129,6 +129,33 @@ starting work if the controller cannot open the session in time.
 
 Connection shutdown runs alongside drain
 and allows up to 300 ms for pending replies.
+
+### Step admission
+
+`Worker::serve` only handles session liveness. A caller using
+`Worker::serve_with_steps` supplies a handler through `Steps::run`.
+The session supervisor checks authentication, sequence and lease
+before enqueueing a command. The handler owns one transfer at a time
+and runs separately from the watchdogs. Step numbers start at one.
+
+1. `Controller::prepare` sends bounded resolved settings, optionally
+   followed by inventory bytes, in chunks of at most 12 KiB. The
+   receiver requires contiguous offsets. Sealing starts validation.
+   It never starts the engine.
+2. Poll each participant until it reports `Prepared`. During slow
+   validation, polls and heartbeats continue to renew the lease. A
+   rejected preparation requires a fresh session.
+3. Only after every participant has prepared can the coordinator send
+   `start` to each. Each worker consumes its prepared step once. A
+   coordinator that loses a reply must stop the fleet. It cannot assume
+   a worker is idle or claim terminal counts for it.
+4. Poll for completion. Release a finished step before preparing the
+   next one. A phase alone does not establish terminal custody.
+   Cancellation, pipe loss and expiry stop the whole session. The
+   handler waits for preparation or execution to drain.
+
+The executable still uses the liveness-only interface. Engine dispatch
+and result collection require separate integration.
 
 Normal builds consume [checked-in Rust bindings](src/session/wire.rs)
 and work offline with cached dependencies. After editing the protocol,

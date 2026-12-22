@@ -2,6 +2,9 @@
 mod client;
 mod rpc;
 mod server;
+mod steps;
+pub use steps::{Prepared, StepInput, Steps};
+pub use wire::Phase;
 #[cfg(test)]
 mod tests;
 mod wire;
@@ -17,7 +20,7 @@ use tonic::metadata::{Ascii, MetadataValue};
 pub use client::Controller;
 pub use server::{Stop, Worker};
 
-const PROTOCOL: u32 = 1;
+const PROTOCOL: u32 = 2;
 const MESSAGE_LIMIT: usize = 16 * 1024;
 const RPC_TIMEOUT: Duration = Duration::from_secs(5);
 const AUTH: &str = "authorization";

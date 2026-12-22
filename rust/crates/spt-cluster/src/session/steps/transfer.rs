@@ -1,0 +1,177 @@
+use super::StepInput;
+use crate::inventory::{CHUNK_BYTES, Description, Receiver};
+use crate::session::{
+    Controller, Phase,
+    wire::{self, Begin, Chunk, Empty, step_request::Action},
+};
+use spt_config::{Config, PARTICIPANT_BYTES};
+use std::io::Read;
+
+pub(super) struct Transfer {
+    begin: Begin,
+    settings: Vec<u8>,
+    inventory: Option<Receiver>,
+}
+
+impl Transfer {
+    pub(super) fn new(mut begin: Begin, budget: u64) -> Option<Self> {
+        let size = begin.settings_bytes as usize;
+        if !(1..=PARTICIPANT_BYTES).contains(&size) {
+            return None;
+        }
+        let inventory = if let Some(d) = begin.inventory.take() {
+            Some(
+                Receiver::new(
+                    Description {
+                        bytes: d.size,
+                        rows: d.rows,
+                        sha256: d.sha256.try_into().ok()?,
+                    },
+                    budget,
+                )
+                .ok()?,
+            )
+        } else {
+            None
+        };
+        Some(Self {
+            begin,
+            settings: Vec::with_capacity(size),
+            inventory,
+        })
+    }
+
+    pub(super) fn append(&mut self, chunk: Chunk) -> Option<()> {
+        let size = self.begin.settings_bytes as usize;
+        if chunk.data.is_empty() || chunk.data.len() > CHUNK_BYTES {
+            return None;
+        }
+        if self.settings.len() < size {
+            if chunk.offset != self.settings.len() as u64
+                || chunk.data.len() > size - self.settings.len()
+            {
+                return None;
+            }
+            self.settings.extend_from_slice(&chunk.data);
+        } else {
+            self.inventory
+                .as_mut()?
+                .append(chunk.offset.checked_sub(size as u64)?, &chunk.data)
+                .ok()?;
+        }
+        Some(())
+    }
+
+    pub(super) fn finish(self) -> Option<StepInput> {
+        if self.settings.len() != self.begin.settings_bytes as usize {
+            return None;
+        }
+        Some(StepInput {
+            config: Config::decode_participant(&self.settings).ok()?,
+            inventory: self.inventory.map(Receiver::finish).transpose().ok()?,
+            output: self.begin.output,
+            precondition: self.begin.precondition,
+        })
+    }
+}
+
+impl Controller {
+    async fn expect_phase(
+        &mut self,
+        step: u64,
+        action: Action,
+        phase: Phase,
+    ) -> Result<(), &'static str> {
+        if self.step(step, action).await? != phase {
+            return Err("unexpected worker step phase");
+        }
+        Ok(())
+    }
+
+    /// Start preparation only. Poll until Prepared before issuing Start.
+    /// On transfer failure close the session. Do not restart an upload.
+    pub async fn prepare(&mut self, step: u64, input: StepInput) -> Result<(), &'static str> {
+        let settings = input
+            .config
+            .encode_participant()
+            .map_err(|_| "invalid worker settings")?;
+        let inventory = input.inventory.as_ref().map(|file| {
+            let d = file.description();
+            wire::Inventory {
+                rows: d.rows,
+                size: d.bytes,
+                sha256: d.sha256.to_vec(),
+            }
+        });
+        self.expect_phase(
+            step,
+            Action::Begin(Begin {
+                settings_bytes: settings.len() as u32,
+                inventory,
+                output: input.output,
+                precondition: input.precondition,
+            }),
+            Phase::Receiving,
+        )
+        .await?;
+        let mut offset = 0;
+        for data in settings.chunks(CHUNK_BYTES) {
+            self.expect_phase(
+                step,
+                Action::Chunk(Chunk {
+                    offset,
+                    data: data.to_vec(),
+                }),
+                Phase::Receiving,
+            )
+            .await?;
+            offset += data.len() as u64;
+        }
+        if let Some(mut inventory) = input.inventory {
+            // At most one chunk queued while waiting for a reply. The reader
+            // exits on cancellation when the channel closes.
+            let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+            let read = tokio::task::spawn_blocking(move || {
+                let mut source = inventory.reader().map_err(|_| "cannot open worker input")?;
+                let mut buf = [0; CHUNK_BYTES];
+                loop {
+                    let len = match source.read(&mut buf) {
+                        Ok(0) => return Ok::<_, &'static str>(()),
+                        Ok(n) => n,
+                        Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                        Err(_) => return Err("cannot read worker input"),
+                    };
+                    tx.blocking_send(buf[..len].to_vec())
+                        .map_err(|_| "worker input cancelled")?;
+                }
+            });
+            while let Some(data) = rx.recv().await {
+                let len = data.len();
+                self.expect_phase(
+                    step,
+                    Action::Chunk(Chunk { offset, data }),
+                    Phase::Receiving,
+                )
+                .await?;
+                offset += len as u64;
+            }
+            read.await.map_err(|_| "worker input reader stopped")??;
+        }
+        self.expect_phase(step, Action::Seal(Empty {}), Phase::Preparing)
+            .await
+    }
+
+    pub async fn poll(&mut self, step: u64) -> Result<Phase, &'static str> {
+        self.step(step, Action::Poll(Empty {})).await
+    }
+
+    pub async fn start(&mut self, step: u64) -> Result<(), &'static str> {
+        self.expect_phase(step, Action::Start(Empty {}), Phase::Running)
+            .await
+    }
+
+    pub async fn release(&mut self, step: u64) -> Result<(), &'static str> {
+        self.expect_phase(step, Action::Release(Empty {}), Phase::Released)
+            .await
+    }
+}
