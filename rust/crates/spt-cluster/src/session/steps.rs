@@ -59,13 +59,17 @@ impl Steps {
         inventory_budget: u64,
         prepare: impl Fn(StepInput, &AtomicBool) -> Option<T> + Send + Sync + 'static,
     ) {
-        let result =
-            tokio::task::spawn_blocking(move || self.dispatch(inventory_budget, Arc::new(prepare)))
-                .await;
-        // Propagate a handler panic to the supervisor, including during drain.
-        if let Err(error) = result {
-            std::panic::resume_unwind(error.into_panic());
-        }
+        // The runtime waits for its blocking pool on drop. A stuck driver must
+        // not keep the process alive beyond the supervisor's drain deadline.
+        let (done, drained) = oneshot::channel();
+        Builder::new()
+            .name("spt-dispatch".into())
+            .spawn(move || {
+                self.dispatch(inventory_budget, Arc::new(prepare));
+                let _ = done.send(());
+            })
+            .expect("cannot start worker dispatcher");
+        drained.await.expect("worker dispatcher failed");
     }
 
     fn dispatch<T: Prepared>(
@@ -108,16 +112,26 @@ impl Steps {
                 part,
             }));
         }
+        // Wake the supervisor before joining a possibly blocked step.
+        drop(self.requests);
         self.stop.store(true, Ordering::Release);
         match state {
             State::Preparing(task) => {
-                let _ = task.join();
+                join(task);
             }
             State::Running(task) => {
-                let _ = task.join();
+                join(task);
             }
             _ => (),
         }
+    }
+}
+
+// A panic invalidates the whole session, including during cancellation.
+fn join<T>(task: JoinHandle<T>) -> T {
+    match task.join() {
+        Ok(value) => value,
+        Err(panic) => std::panic::resume_unwind(panic),
     }
 }
 
@@ -163,7 +177,7 @@ impl<T: Prepared> State<T> {
                     let Self::Preparing(task) = std::mem::replace(self, Self::Rejected) else {
                         unreachable!()
                     };
-                    if let Ok(Some(step)) = task.join() {
+                    if let Some(step) = join(task) {
                         *self = Self::Prepared(step);
                     }
                 }
@@ -171,7 +185,7 @@ impl<T: Prepared> State<T> {
                     let Self::Running(task) = std::mem::replace(self, Self::Rejected) else {
                         unreachable!()
                     };
-                    if let Ok(Some(files)) = task.join() {
+                    if let Some(files) = join(task) {
                         *self = Self::Finished(Box::new(files));
                     }
                 }

@@ -141,14 +141,16 @@ impl<P: AsyncRead + Unpin> Worker<P> {
         F: FnOnce(Arc<AtomicBool>) -> Fut + Send + 'static,
         Fut: Future<Output = ()> + Send + 'static,
     {
-        self.serve_with_steps(drain, move |stop, _| on_open(stop))
-            .await
+        self.supervise(drain, false, std::future::pending(), move |stop, _| {
+            on_open(stop)
+        })
+        .await
     }
 
     /// Only a worker with a step handler may accept work. Never await the
     /// handler inside the supervisor, even during slow inventory transfers.
     pub async fn serve_with_steps<F, Fut>(
-        mut self,
+        self,
         drain: Duration,
         on_open: F,
     ) -> Result<Stop, &'static str>
@@ -156,6 +158,36 @@ impl<P: AsyncRead + Unpin> Worker<P> {
         F: FnOnce(Arc<AtomicBool>, super::Steps) -> Fut + Send + 'static,
         Fut: Future<Output = ()> + Send + 'static,
     {
+        self.serve_until(drain, std::future::pending(), on_open)
+            .await
+    }
+
+    /// A process signal must use the same drain path as pipe and lease loss.
+    pub async fn serve_until<F, Fut>(
+        self,
+        drain: Duration,
+        interrupt: impl Future<Output = ()>,
+        on_open: F,
+    ) -> Result<Stop, &'static str>
+    where
+        F: FnOnce(Arc<AtomicBool>, super::Steps) -> Fut + Send + 'static,
+        Fut: Future<Output = ()> + Send + 'static,
+    {
+        self.supervise(drain, true, interrupt, on_open).await
+    }
+
+    async fn supervise<F, Fut>(
+        mut self,
+        drain: Duration,
+        accepts_steps: bool,
+        interrupt: impl Future<Output = ()>,
+        on_open: F,
+    ) -> Result<Stop, &'static str>
+    where
+        F: FnOnce(Arc<AtomicBool>, super::Steps) -> Fut + Send + 'static,
+        Fut: Future<Output = ()> + Send + 'static,
+    {
+        tokio::pin!(interrupt);
         if drain > Duration::from_secs(86400) {
             return Err("invalid worker drain");
         }
@@ -185,6 +217,7 @@ impl<P: AsyncRead + Unpin> Worker<P> {
             };
             tokio::select! {
                 biased;
+                _ = &mut interrupt => break Err("worker interrupted"),
                 _ = sleep_until(deadline) => break Ok(expired),
                 read = self.pipe.read(&mut byte) => {
                     if read.is_err_and(|error| error.kind() == io::ErrorKind::Interrupted) {
@@ -194,6 +227,7 @@ impl<P: AsyncRead + Unpin> Worker<P> {
                     break Ok(Stop::PipeClosed);
                 }
                 Some(_) = runner.join_next() => break Err("worker callback exited before cancellation"),
+                _ = steps.closed(), if accepts_steps => break Err("worker step handler stopped"),
                 Some((action, reply)) = rx.recv() => {
                     let now = Instant::now();
                     if now >= deadline {
@@ -212,7 +246,7 @@ impl<P: AsyncRead + Unpin> Worker<P> {
                         Action::Step(call) if callback.is_none()
                             && sequence.checked_add(1) == Some(call.0.sequence) => {
                             let n = call.0.sequence;
-                            if steps.try_send(call).is_err() {
+                            if !accepts_steps || steps.try_send(call).is_err() {
                                 let _ = reply.send(Err(Status::unavailable("worker step unavailable")));
                                 continue;
                             }

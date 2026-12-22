@@ -55,17 +55,22 @@ mod canary {
             fs::File::create_new(dir.join(format!("{pid}-{name}"))).unwrap();
         };
         record("start");
-        let result = serve_session(build(), LEASE, WAIT, move |cancel, _| async move {
-            // Neither accidental output nor an exec'd helper may reach the
-            // launch channel. Check both the standard and private descriptors.
-            println!("fixture worker output");
-            eprintln!("fixture worker diagnostic");
-            assert!(
-                tokio::process::Command::new("/bin/sh")
-                    .kill_on_drop(true)
-                    .args([
-                        "-c",
-                        r#"
+        let result = serve_session(
+            build(),
+            LEASE,
+            WAIT,
+            std::future::pending(),
+            move |cancel, steps| async move {
+                // Neither accidental output nor an exec'd helper may reach the
+                // launch channel. Check both the standard and private descriptors.
+                println!("fixture worker output");
+                eprintln!("fixture worker diagnostic");
+                assert!(
+                    tokio::process::Command::new("/bin/sh")
+                        .kill_on_drop(true)
+                        .args([
+                            "-c",
+                            r#"
                         for fd in 0 1 2; do
                             test "/proc/self/fd/$fd" -ef /dev/null || exit 1
                         done
@@ -73,17 +78,19 @@ mod canary {
                             if test -p "$fd"; then exit 1; fi
                         done
                     "#
-                    ])
-                    .status()
-                    .await
-                    .unwrap()
-                    .success()
-            );
-            assert_eq!(std::env::current_dir().unwrap(), Path::new("/"));
-            while !cancel.load(Ordering::Acquire) {
-                sleep(Duration::from_millis(5)).await;
-            }
-        })
+                        ])
+                        .status()
+                        .await
+                        .unwrap()
+                        .success()
+                );
+                assert_eq!(std::env::current_dir().unwrap(), Path::new("/"));
+                while !cancel.load(Ordering::Acquire) {
+                    sleep(Duration::from_millis(5)).await;
+                }
+                drop(steps);
+            },
+        )
         .await;
         match result {
             Ok(stop) => {

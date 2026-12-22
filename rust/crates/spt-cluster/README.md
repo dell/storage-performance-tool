@@ -152,7 +152,11 @@ and runs separately from the watchdogs. Step numbers start at one.
 4. Poll for completion. Release a finished step before preparing the
    next one. A phase alone does not establish terminal custody.
    Cancellation, pipe loss and expiry stop the whole session. The
-   handler waits for preparation or execution to drain.
+   handler waits for preparation or execution to drain. Handler panics
+   end the session, even during cancellation. Dispatch runs outside
+   Tokio’s blocking pool so an unresponsive step cannot hold runtime
+   shutdown open. After a drain timeout the dedicated process must
+   exit with an error. Never reuse it.
 
 ### Terminal files
 

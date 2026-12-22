@@ -46,6 +46,7 @@ pub async fn serve_session<F, Fut>(
     build: EngineBuildInfo,
     lease: Duration,
     drain: Duration,
+    interrupt: impl Future<Output = ()>,
     on_open: F,
 ) -> Result<spt_cluster::session::Stop>
 where
@@ -63,56 +64,66 @@ where
         net::unix::pipe::{Receiver, Sender},
     };
 
-    let platform = check_worker_session(&build)?;
-    let input = io::stdin()
-        .as_fd()
-        .try_clone_to_owned()
-        .and_then(Receiver::from_owned_fd)
-        .map_err(|_| "worker requires a launch pipe")?;
-    let mut output = io::stdout()
-        .as_fd()
-        .try_clone_to_owned()
-        .and_then(Sender::from_owned_fd)
-        .map_err(|_| "worker requires a reply pipe")?;
-    // The private duplicates are close-on-exec. Leave no other copies
-    // for a child to read, write or hold open past worker shutdown.
-    let null = std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open("/dev/null")
-        .map_err(|_| "cannot open worker null device")?;
-    dup2_stdin(&null)
-        .and_then(|()| dup2_stdout(&null))
-        .and_then(|()| dup2_stderr(&null))
-        .map_err(|_| "cannot isolate worker streams")?;
-    drop(null);
-    let actual = build.clone();
-    let digest =
-        tokio::task::spawn_blocking(move || Payload::current(platform, actual).map(|p| p.sha256()))
-            .await
-            .map_err(|_| "cannot hash running worker")??;
-    let worker = timeout(STARTUP, async {
-        let failure = "cannot send worker launch reply";
-        output
-            .write_all(format!("{digest}\n").as_bytes())
-            .await
-            .map_err(|_| failure)?;
-        let (worker, contact) = Worker::bind(input, build, lease).await?;
-        let contact = format!(
-            "{} {}\n",
-            contact.port,
-            hex::encode(contact.certificate_der)
-        );
-        if contact.len() > CONTACT_LIMIT + 1 {
-            return Err("oversized worker contact");
-        }
-        output
-            .write_all(contact.as_bytes())
-            .await
-            .map_err(|_| failure)?;
-        Ok(worker)
-    })
-    .await
-    .map_err(|_| "worker startup timed out")??;
-    worker.serve_with_steps(drain, on_open).await
+    tokio::pin!(interrupt);
+    let startup = async {
+        let platform = check_worker_session(&build)?;
+        let input = io::stdin()
+            .as_fd()
+            .try_clone_to_owned()
+            .and_then(Receiver::from_owned_fd)
+            .map_err(|_| "worker requires a launch pipe")?;
+        let mut output = io::stdout()
+            .as_fd()
+            .try_clone_to_owned()
+            .and_then(Sender::from_owned_fd)
+            .map_err(|_| "worker requires a reply pipe")?;
+        // The private duplicates are close-on-exec. Leave no other copies
+        // for a child to read, write or hold open past worker shutdown.
+        let null = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open("/dev/null")
+            .map_err(|_| "cannot open worker null device")?;
+        dup2_stdin(&null)
+            .and_then(|()| dup2_stdout(&null))
+            .and_then(|()| dup2_stderr(&null))
+            .map_err(|_| "cannot isolate worker streams")?;
+        drop(null);
+        let actual = build.clone();
+        let digest = tokio::task::spawn_blocking(move || {
+            Payload::current(platform, actual).map(|p| p.sha256())
+        })
+        .await
+        .map_err(|_| "cannot hash running worker")??;
+        let worker = timeout(STARTUP, async {
+            let failure = "cannot send worker launch reply";
+            output
+                .write_all(format!("{digest}\n").as_bytes())
+                .await
+                .map_err(|_| failure)?;
+            let (worker, contact) = Worker::bind(input, build, lease).await?;
+            let contact = format!(
+                "{} {}\n",
+                contact.port,
+                hex::encode(contact.certificate_der)
+            );
+            if contact.len() > CONTACT_LIMIT + 1 {
+                return Err("oversized worker contact");
+            }
+            output
+                .write_all(contact.as_bytes())
+                .await
+                .map_err(|_| failure)?;
+            Ok(worker)
+        })
+        .await
+        .map_err(|_| "worker startup timed out")??;
+        Ok::<_, &'static str>((worker, output))
+    };
+    let (worker, _output) = tokio::select! {
+        biased;
+        _ = &mut interrupt => return Err("worker interrupted"),
+        result = startup => result?,
+    };
+    worker.serve_until(drain, interrupt, on_open).await
 }

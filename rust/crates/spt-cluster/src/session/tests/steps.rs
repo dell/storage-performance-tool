@@ -336,3 +336,151 @@ async fn only_finished_steps_return_complete_typed_artifacts() {
     drop(_pipe);
     let _ = timeout(LONG, exit).await.unwrap().unwrap();
 }
+
+struct Broken {
+    running: Arc<AtomicBool>,
+    panic_at_drain: bool,
+}
+
+impl Prepared for Broken {
+    fn execute(self, stop: &AtomicBool) -> Finished {
+        self.running.store(true, Ordering::Release);
+        if self.panic_at_drain {
+            while !stop.load(Ordering::Acquire) {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
+        panic!("fixture execution panic");
+    }
+}
+
+#[tokio::test]
+async fn panics_are_fatal_in_poll_and_drain() {
+    for during_prepare in [false, true] {
+        for draining in [false, true] {
+            let (_pipe, key, worker, contact) = bind(LONG).await;
+            let running = Arc::new(AtomicBool::new(false));
+            let probe = running.clone();
+            let exit = tokio::spawn(worker.serve_with_steps(LONG, move |_, steps| {
+                steps.run(0, move |_, stop| {
+                    if during_prepare {
+                        probe.store(true, Ordering::Release);
+                        while draining && !stop.load(Ordering::Acquire) {
+                            std::thread::sleep(Duration::from_millis(1));
+                        }
+                        panic!("fixture preparation panic");
+                    }
+                    Some(Broken {
+                        running: probe.clone(),
+                        panic_at_drain: draining,
+                    })
+                })
+            }));
+            let mut client = Controller::open(&contact, key, &build()).await.unwrap();
+            client.prepare(1, input(false)).await.unwrap();
+            if !during_prepare {
+                until(&mut client, 1, Phase::Prepared).await;
+                client.start(1).await.unwrap();
+            }
+            timeout(LONG, async {
+                while !running.load(Ordering::Acquire) {
+                    sleep(Duration::from_millis(1)).await;
+                }
+                if draining {
+                    client.cancel().await.unwrap();
+                } else {
+                    while let Ok(phase) = client.poll(1).await {
+                        assert!(matches!(phase, Phase::Running | Phase::Preparing));
+                        sleep(Duration::from_millis(1)).await;
+                    }
+                    assert!(client.release(1).await.is_err());
+                }
+                assert!(exit.await.unwrap().is_err());
+            })
+            .await
+            .unwrap();
+        }
+    }
+}
+
+#[test]
+fn stuck_preparation_cannot_hold_the_runtime_after_drain_timeout() {
+    let (release, wait) = std::sync::mpsc::channel::<()>();
+    let (done, exited) = std::sync::mpsc::channel();
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let (pipe, key, worker, contact) = bind(LONG).await;
+        let (entered, ready) = tokio::sync::oneshot::channel();
+        let control = std::sync::Mutex::new(Some((entered, wait, done)));
+        let exit = tokio::spawn(worker.serve_with_steps(
+            Duration::from_millis(50),
+            move |_, steps| {
+                steps.run(0, move |_, _| {
+                    let (entered, wait, done) = control.lock().unwrap().take().unwrap();
+                    entered.send(()).unwrap();
+                    // Bound the negative control, even if runtime teardown regresses.
+                    let _ = wait.recv_timeout(Duration::from_secs(4));
+                    done.send(()).unwrap();
+                    None::<Work>
+                })
+            },
+        ));
+        let mut client = Controller::open(&contact, key, &build()).await.unwrap();
+        client.prepare(1, input(false)).await.unwrap();
+        timeout(LONG, ready).await.unwrap().unwrap();
+        drop(pipe);
+        assert_eq!(
+            timeout(LONG, exit).await.unwrap().unwrap(),
+            Err("worker drain timed out")
+        );
+    });
+    drop(runtime);
+    let blocked = release.send(()).is_err();
+    exited.recv_timeout(LONG).unwrap();
+    assert!(!blocked, "runtime waited for uncooperative preparation");
+}
+
+#[tokio::test]
+async fn liveness_only_rejects_steps_without_consuming_the_sequence() {
+    let (_pipe, key, worker, contact) = bind(LONG).await;
+    let (probe, exit) = launch(worker);
+    let mut raw = client::connect(&contact).await.unwrap();
+    raw.open(key.authorize(open())).await.unwrap();
+    let step = StepRequest {
+        sequence: 1,
+        step: 1,
+        action: Some(Action::Start(Empty {})),
+    };
+    assert_eq!(
+        raw.step(key.authorize(step)).await.unwrap_err().code(),
+        Code::Unavailable
+    );
+    raw.cancel(key.authorize(Command { sequence: 1 }))
+        .await
+        .unwrap();
+    stopped(&probe, exit, Stop::Cancelled).await;
+}
+
+#[tokio::test]
+async fn duplicate_start_stops_the_session_and_drains_once() {
+    let state = Arc::new(Counters::default());
+    state.wait.store(true, Ordering::Release);
+    let (_pipe, mut client, exit) = session(LONG, state.clone()).await;
+    client.prepare(1, input(false)).await.unwrap();
+    until(&mut client, 1, Phase::Prepared).await;
+    client.start(1).await.unwrap();
+    timeout(LONG, async {
+        while state.started.load(Ordering::Acquire) == 0 {
+            sleep(Duration::from_millis(1)).await;
+        }
+        assert!(client.start(1).await.is_err());
+        assert!(exit.await.unwrap().is_err());
+    })
+    .await
+    .unwrap();
+    assert_eq!(state.started.load(Ordering::Acquire), 1);
+    assert_eq!(state.drained.load(Ordering::Acquire), 1);
+}

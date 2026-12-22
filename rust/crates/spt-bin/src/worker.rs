@@ -45,21 +45,14 @@ fn serve(slice: Option<Slice>, scoped: bool) -> Outcome {
     // Set a private mask before the first worker thread or file is created.
     rustix::process::umask(rustix::fs::Mode::from_raw_mode(0o077));
     let runtime = super::control()?;
-    let result = runtime.block_on(async {
-        tokio::select! {
-            biased;
-            _ = super::signal() => None,
-            outcome = spt_orchestrator::serve_session(build, LEASE, DRAIN, |_, steps| {
-                steps.run(INVENTORY_BYTES, spt_bin::participant::prepare)
-            }) => Some(outcome),
-        }
-    });
-    // Dropping the supervisor signals the engine. Also bound shutdown when
-    // a signal interrupts an active step or a blocking task misses drain.
-    let Some(result) = result else {
-        runtime.shutdown_timeout(DRAIN);
-        return Err(failure("worker interrupted".into()));
-    };
+    let result = runtime.block_on(spt_orchestrator::serve_session(
+        build,
+        LEASE,
+        DRAIN,
+        super::signal(),
+        |_, steps| steps.run(INVENTORY_BYTES, spt_bin::participant::prepare),
+    ));
+    // The supervisor already bounded cooperative drain, including on SIGTERM.
     runtime.shutdown_background();
     let reason = match result {
         Ok(Stop::Cancelled) => return Ok(()),
