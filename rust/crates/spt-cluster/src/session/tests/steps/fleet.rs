@@ -8,7 +8,7 @@ impl Session for Live {
         &mut self.0
     }
 
-    async fn close(self) -> Result<(), &'static str> {
+    async fn close(self, _: Duration) -> Result<(), &'static str> {
         self.0.cancel().await?;
         match self.1.await.unwrap() {
             Ok(Stop::Cancelled) => Ok(()),
@@ -191,5 +191,63 @@ async fn participant_lost_while_another_prepares_invalidates_its_vote() {
     assert!(result.unwrap().is_err());
     for c in counts {
         assert_eq!(c.started.load(Ordering::Acquire), 0);
+    }
+}
+
+#[tokio::test]
+async fn cancel_during_a_pending_transfer_keeps_the_sequence_for_shutdown() {
+    let (_pipe, key, worker, contact) = bind(LONG).await;
+    let cancel = flag();
+    let request = cancel.clone();
+    let exited = flag();
+    let stopped = exited.clone();
+    let exit = tokio::spawn(async move {
+        let result = worker
+            .serve_with_steps(LONG, move |_, steps| async move {
+                while !steps.has_request() {
+                    sleep(Duration::from_millis(2)).await;
+                }
+                // Hold Begin until after the coordinator observes cancellation.
+                request.store(true, Ordering::Release);
+                sleep(Duration::from_millis(150)).await;
+                steps
+                    .run(0, |_, _| -> Option<Work> {
+                        panic!("preparation continued after cancellation")
+                    })
+                    .await;
+            })
+            .await;
+        stopped.store(matches!(result, Ok(Stop::Cancelled)), Ordering::Release);
+        result
+    });
+    let client = Controller::open(&contact, key, &build()).await.unwrap();
+    let mut fleet = Fleet::new(vec![Member::new(Live(client, exit))]);
+    let outcome = timeout(LONG, fleet.run(vec![input(false)], cancel))
+        .await
+        .unwrap();
+    assert_eq!(outcome.err(), Some("worker preparation cancelled"));
+    assert!(exited.load(Ordering::Acquire));
+}
+
+#[tokio::test]
+async fn a_lost_idle_member_prevents_a_prefix_step() {
+    let (mut fleet, mut pipes, counts) = pair().await;
+    drop(pipes.pop());
+    sleep(Duration::from_millis(400)).await;
+    assert!(fleet.run(vec![input(false)], flag()).await.is_err());
+    assert_eq!(counts[0].started.load(Ordering::Acquire), 0);
+}
+
+#[test]
+fn operation_wait_extends_controller_drain_with_room_for_cleanup() {
+    for (seconds, expected) in [(0, 35), (30, 40), (60, 70), (86400, 86410)] {
+        let mut step = input(false);
+        step.config
+            .merge(&json!({"load-op-wait-limit":seconds}))
+            .unwrap();
+        assert_eq!(
+            crate::fleet::stop_budget(&step),
+            Duration::from_secs(expected)
+        );
     }
 }

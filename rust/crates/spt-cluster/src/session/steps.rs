@@ -61,6 +61,11 @@ enum State<T> {
 }
 
 impl Steps {
+    #[cfg(test)]
+    pub(super) fn has_request(&self) -> bool {
+        !self.requests.is_empty()
+    }
+
     pub(super) fn new(
         requests: mpsc::Receiver<Call>,
         stop: Arc<AtomicBool>,

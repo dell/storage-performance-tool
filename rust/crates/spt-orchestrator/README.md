@@ -152,11 +152,11 @@ the first authenticated request have one second or half a lease,
 whichever is shorter. Use a stable target for both SSH connections and
 allow the launch channel to remain idle throughout the session.
 
-Send heartbeats well within `RemoteWorker::lease()`. On a failed or
-interrupted command, drop the handle to close both channels. For a
-confirmed shutdown, call `RemoteWorker::cancel` with an exit timeout
-that allows for drain. Success requires both an acknowledgement and a
-clean SSH process exit. Lease expiry and pipe loss independently stop
+Send heartbeats well within `RemoteWorker::lease()`. For a confirmed
+shutdown, call `RemoteWorker::cancel` with an exit timeout that allows
+for drain. If the command channel has failed, this still closes the
+lifetime pipe and waits for the worker to exit. Success requires both
+an acknowledgement and a clean process exit. Lease expiry and pipe loss independently stop
 the worker. A dropped handle alone supplies no proof of cleanup.
 
 The native Linux x86-64 and arm64 binary accepts the launcher's private

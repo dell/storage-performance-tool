@@ -28,7 +28,7 @@ pub const IDLE_EXIT_TIMEOUT: Duration = Duration::from_secs(BASE_DRAIN.as_secs()
 
 const PROTOCOL: u32 = 3;
 const MESSAGE_LIMIT: usize = 16 * 1024;
-const RPC_TIMEOUT: Duration = Duration::from_secs(5);
+pub(crate) const RPC_TIMEOUT: Duration = Duration::from_secs(5);
 const AUTH: &str = "authorization";
 
 /// Only the authenticated launch channel can supply a trusted certificate.

@@ -91,6 +91,18 @@ impl Controller {
     /// Start preparation only. Poll until Prepared before issuing Start.
     /// On transfer failure close the session. Do not restart an upload.
     pub async fn prepare(&mut self, step: u64, input: StepInput) -> Result<(), &'static str> {
+        self.prepare_while(step, input, || true).await
+    }
+
+    // Stop at a command boundary, never by abandoning an in-flight RPC.
+    pub(crate) async fn prepare_while(
+        &mut self,
+        step: u64,
+        input: StepInput,
+        active: impl Fn() -> bool,
+    ) -> Result<(), &'static str> {
+        let check = || active().then_some(()).ok_or("worker preparation cancelled");
+        check()?;
         let settings = input
             .config
             .encode_participant()
@@ -116,6 +128,7 @@ impl Controller {
         .await?;
         let mut offset = 0;
         for data in settings.chunks(CHUNK_BYTES) {
+            check()?;
             self.expect_phase(
                 step,
                 Action::Chunk(Chunk {
@@ -128,6 +141,7 @@ impl Controller {
             offset += data.len() as u64;
         }
         if let Some(mut inventory) = input.inventory {
+            check()?;
             // At most one chunk queued while waiting for a reply. The reader
             // exits on cancellation when the channel closes.
             let (tx, mut rx) = tokio::sync::mpsc::channel(1);
@@ -146,6 +160,7 @@ impl Controller {
                 }
             });
             while let Some(data) = rx.recv().await {
+                check()?;
                 let len = data.len();
                 self.expect_phase(
                     step,
@@ -157,6 +172,7 @@ impl Controller {
             }
             read.await.map_err(|_| "worker input reader stopped")??;
         }
+        check()?;
         self.expect_phase(step, Action::Seal(Empty {}), Phase::Preparing)
             .await
     }

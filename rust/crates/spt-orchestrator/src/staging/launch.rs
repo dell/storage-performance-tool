@@ -182,10 +182,13 @@ impl RemoteWorker {
         if exit_timeout.is_zero() || exit_timeout > Duration::from_secs(86400 + 30) {
             return Err("invalid worker exit timeout");
         }
-        self.control.cancel().await?;
+        // Even a fenced sequence or broken tunnel must close stdin and
+        // give the worker a bounded chance to drain on lifetime-pipe EOF.
+        let acknowledged = self.control.cancel().await;
         let result = timeout(exit_timeout, self.process.finish())
             .await
             .map_err(|_| "worker exit timed out")?;
+        acknowledged?;
         if self.forward.is_none() {
             result.map_err(|_| "local worker did not exit cleanly")
         } else {
@@ -244,7 +247,7 @@ impl spt_cluster::fleet::Session for RemoteWorker {
         self.controller()
     }
 
-    async fn close(self) -> Result<()> {
-        self.close_idle().await
+    async fn close(self, exit_timeout: Duration) -> Result<()> {
+        self.cancel(exit_timeout).await
     }
 }

@@ -136,6 +136,8 @@ and allows up to 300 ms for pending replies.
 
 `Worker::serve` only handles session liveness. A caller using
 `Worker::serve_with_steps` supplies a handler through `Steps::run`.
+`Worker::serve_until` also accepts an interrupt future. Keep the step
+receiver alive until cancellation. Dropping it stops the session.
 The session supervisor checks authentication, sequence and lease
 before enqueueing a command. The handler owns one transfer at a time
 and runs separately from the watchdogs. Step numbers start at one.
@@ -151,11 +153,14 @@ and runs separately from the watchdogs. Step numbers start at one.
    `start` to each. Each worker consumes its prepared step once. A
    coordinator that loses a reply must stop the fleet. It cannot assume
    a worker is idle or claim terminal counts for it.
-4. Poll for completion. Release a finished step before preparing the
-   next one. A phase alone does not establish terminal custody.
+4. Poll for completion. To stop a running step while retaining its
+   evidence, call `Controller::halt` and keep polling until it finishes.
+   Fetch the files and release the step before preparing the next one.
+   A phase alone does not establish terminal custody.
    Cancellation, pipe loss and expiry stop the whole session. The
    handler waits for preparation or execution to drain. It checks
-   cancellation between inventory rows while indexing the received file. Handler panics
+   cancellation between inventory rows while indexing the received file.
+   Handler panics
    end the session, even during cancellation. Dispatch runs outside
    Tokio’s blocking pool so an unresponsive step cannot hold runtime
    shutdown open. After a drain timeout the dedicated process must
@@ -186,7 +191,10 @@ for each session. A shorter prefix can run an exact-count step while
 the remaining sessions stay alive.
 
 `Fleet::run` waits for every preparation vote, then polls all participants
-again before sending any start. A rejected vote closes the sessions.
+again and checks idle members before sending any start. A rejected vote,
+timeout or cancellation stops new preparation commands. The coordinator
+allows each pending request to finish within its RPC timeout, then closes
+every session. Failure to confirm shutdown is an error.
 Start commands run concurrently. Losing a participant after the final
 vote can still leave other engines running. On loss or operator stop,
 the controller requests cooperative step drain on each running peer.
@@ -201,7 +209,9 @@ Preparation and evidence retrieval each allow 30 minutes. Per worker,
 the item list and periodic samples each allow 64 GiB. Other files each
 allow 16 MiB. Provide temporary storage on both ends for the active step.
 Call `Fleet::close` even after errors to confirm shutdown of surviving
-workers. Dropping an in-flight run abandons its sessions.
+workers. Set the cancellation flag and await the run to preserve evidence.
+Dropping an in-flight run abandons its sessions. Keep blocking disk work
+off the control runtime so idle workers continue to receive heartbeats.
 
 Normal builds consume [checked-in Rust bindings](src/session/wire.rs)
 and work offline with cached dependencies. After editing the protocol,

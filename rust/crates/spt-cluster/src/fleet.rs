@@ -22,7 +22,7 @@ const POLL: Duration = Duration::from_millis(50);
 const LOST: &str = "worker session lost";
 
 // Leave time for the stop acknowledgement and the final status poll.
-fn stop_budget(input: &StepInput) -> Duration {
+pub(crate) fn stop_budget(input: &StepInput) -> Duration {
     let value = &input.config.values()["load"]["op"]["wait"]["limit"];
     let wait = value
         .as_u64()
@@ -35,7 +35,7 @@ fn stop_budget(input: &StepInput) -> Duration {
 /// shutdown must confirm process exit as well as acknowledgement.
 pub trait Session: Send + 'static {
     fn control(&mut self) -> &mut Controller;
-    fn close(self) -> impl Future<Output = Result<()>> + Send;
+    fn close(self, exit_timeout: Duration) -> impl Future<Output = Result<()>> + Send;
 }
 
 /// Start renewing the lease as soon as this participant joins, even if
@@ -62,7 +62,10 @@ impl<S: Session> Member<S> {
                 if let Ok(mut guard) = idle.try_lock() {
                     let Some(worker) = guard.as_mut() else { break };
                     if worker.control().heartbeat().await.is_err() {
-                        guard.take();
+                        // Keep the lifetime pipe until shutdown has been attempted.
+                        if let Some(worker) = guard.take() {
+                            let _ = worker.close(crate::session::IDLE_EXIT_TIMEOUT).await;
+                        }
                         break;
                     }
                 }
@@ -77,7 +80,7 @@ impl<S: Session> Member<S> {
 
     async fn close(self) -> Result<()> {
         let worker = self.session.lock().await.take().ok_or(LOST)?;
-        worker.close().await
+        worker.close(crate::session::IDLE_EXIT_TIMEOUT).await
     }
 }
 
@@ -143,17 +146,11 @@ impl<S: Session> Fleet<S> {
         // every active session. A subsequent call cannot reuse its ordinals.
         self.closed = true;
         let mut members = std::mem::take(&mut self.members);
-        let ready = tokio::select! {
-            biased;
-            _ = cancelled(&cancel) => Err("worker preparation cancelled"),
-            result = timeout(TRANSFER, prepare(&members[..n], inputs)) => {
-                result.unwrap_or(Err("worker preparation timed out"))
-            }
-        };
+        let ready = prepare(&members, inputs, &cancel).await;
         if ready.is_err() || cancel.load(Ordering::Acquire) {
             // Close prepared sessions explicitly. Dropping a local worker
             // would kill it before it could remove its private directory.
-            let _ = shutdown(members).await;
+            shutdown(members).await?;
             return ready.and(Err("worker preparation cancelled"));
         }
 
@@ -175,6 +172,11 @@ impl<S: Session> Fleet<S> {
                 };
                 if result.is_err() {
                     lost.store(true, Ordering::Release);
+                    // Never renew a lost or drain-timed-out session while
+                    // survivors are still collecting their evidence.
+                    if let Some(worker) = guard.take() {
+                        let _ = worker.close(budget).await;
+                    }
                 }
                 (index, result)
             });
@@ -226,45 +228,89 @@ async fn cancelled(flag: &AtomicBool) {
     }
 }
 
-async fn prepare<S: Session>(members: &[Member<S>], inputs: Vec<StepInput>) -> Result<()> {
+async fn votes(
+    tasks: &mut JoinSet<Result<()>>,
+    cancel: &AtomicBool,
+    deadline: Instant,
+    stop: &AtomicBool,
+) -> Result<()> {
+    let result = tokio::select! {
+        biased;
+        _ = cancelled(cancel) => Err("worker preparation cancelled"),
+        _ = tokio::time::sleep_until(deadline) => Err("worker preparation timed out"),
+        result = async {
+            while let Some(outcome) = tasks.join_next().await {
+                outcome.map_err(|_| LOST)??;
+            }
+            Ok(())
+        } => result,
+    };
+    if result.is_err() {
+        stop.store(true, Ordering::Release);
+        // Let healthy peers finish their current exchange so Cancel can
+        // still use the sequence. Bound even a stalled local file reader.
+        if timeout(crate::session::RPC_TIMEOUT + POLL, async {
+            while tasks.join_next().await.is_some() {}
+        })
+        .await
+        .is_err()
+        {
+            tasks.shutdown().await;
+        }
+    }
+    result
+}
+
+async fn prepare<S: Session>(
+    members: &[Member<S>],
+    inputs: Vec<StepInput>,
+    cancel: &AtomicBool,
+) -> Result<()> {
+    let deadline = Instant::now() + TRANSFER;
+    let stop = Arc::new(AtomicBool::new(false));
+    let participants = inputs.len();
     let mut tasks = JoinSet::new();
     for (member, input) in members.iter().zip(inputs) {
         let ordinal = member.ordinal;
         let session = member.session.clone();
+        let stop = stop.clone();
         tasks.spawn(async move {
             let mut guard = session.lock().await;
             let control = guard.as_mut().ok_or(LOST)?.control();
-            control.prepare(ordinal, input).await?;
-            loop {
+            let active = || !stop.load(Ordering::Acquire);
+            control.prepare_while(ordinal, input, active).await?;
+            while active() {
                 match control.poll(ordinal).await? {
                     Phase::Prepared => return Ok(()),
                     Phase::Preparing => sleep(POLL.min(control.lease() / 3)).await,
                     _ => return Err("worker rejected step preparation"),
                 }
             }
+            Err("worker preparation cancelled")
         });
     }
-    while let Some(outcome) = tasks.join_next().await {
-        outcome.map_err(|_| LOST)??;
-    }
-    // Early votes can be stale after slow peers finish. Require a fresh
-    // response from every session before sending any Start command.
-    for member in members {
+    votes(&mut tasks, cancel, deadline, &stop).await?;
+    // Refresh early votes and check idle members before any Start.
+    for (index, member) in members.iter().enumerate() {
         let ordinal = member.ordinal;
         let session = member.session.clone();
+        let stop = stop.clone();
         tasks.spawn(async move {
             let mut guard = session.lock().await;
+            if stop.load(Ordering::Acquire) {
+                return Err("worker preparation cancelled");
+            }
             let control = guard.as_mut().ok_or(LOST)?.control();
+            if index >= participants {
+                return control.heartbeat().await;
+            }
             if control.poll(ordinal).await? != Phase::Prepared {
                 return Err("worker no longer prepared");
             }
             Ok(())
         });
     }
-    while let Some(outcome) = tasks.join_next().await {
-        outcome.map_err(|_| LOST)??;
-    }
-    Ok(())
+    votes(&mut tasks, cancel, deadline, &stop).await
 }
 
 async fn execute(

@@ -14,7 +14,9 @@ mod sshd;
 async fn main() {
     use std::env;
     let args: Vec<_> = env::args().skip(1).collect();
-    if args == ["version", "--json"] {
+    if args == ["--local-fixture"] {
+        canary::local().await;
+    } else if args == ["version", "--json"] {
         println!("{}", serde_json::json!(canary::build()));
     } else if args == ["node", "--worker-session"] {
         canary::worker().await;
@@ -33,7 +35,8 @@ async fn main() {
 mod canary {
     use super::sshd;
     use spt_build_info::EngineBuildInfo;
-    use spt_orchestrator::{Payload, SshHost, WorkerImage, serve_session};
+    use spt_cluster::fleet::{Fleet, Member};
+    use spt_orchestrator::{Payload, Platform, RemoteWorker, SshHost, WorkerImage, serve_session};
     use std::{
         fs, io::Write, os::unix::fs::PermissionsExt, path::Path, sync::atomic::Ordering,
         time::Duration,
@@ -48,8 +51,16 @@ mod canary {
     }
 
     pub async fn worker() {
-        // Only the disposable sshd has this private fixture directory.
-        let dir = std::path::PathBuf::from(std::env::var_os("HOME").unwrap()).join("events");
+        // The local route clears HOME. Its private executable copy lives
+        // next to the event directory. SSH uses the fixture account's HOME.
+        let exe = std::env::current_exe().unwrap();
+        let home = if exe.ends_with("spt-local-fixture") {
+            assert!(std::env::var_os("HOME").is_none());
+            exe.parent().unwrap().to_owned()
+        } else {
+            std::path::PathBuf::from(std::env::var_os("HOME").unwrap())
+        };
+        let dir = home.join("events");
         let pid = std::process::id();
         let record = |name: &str| {
             fs::File::create_new(dir.join(format!("{pid}-{name}"))).unwrap();
@@ -130,6 +141,38 @@ mod canary {
         .unwrap_or_else(|_| panic!("no worker exit for {reason}"));
     }
 
+    async fn fenced(mut session: RemoteWorker, events: &Path) {
+        // This liveness fixture holds the step queue without servicing
+        // it. Abandoning Poll fences the sequence. Closing the fleet
+        // must still wait for pipe EOF and the worker process exit.
+        assert!(
+            timeout(Duration::from_millis(100), session.controller().poll(1))
+                .await
+                .is_err()
+        );
+        assert!(
+            Fleet::new(vec![Member::new(session)])
+                .close()
+                .await
+                .is_err()
+        );
+        assert!(fs::read_dir(events).unwrap().any(|e| {
+            e.unwrap()
+                .file_name()
+                .to_string_lossy()
+                .ends_with("-PipeClosed")
+        }));
+        exited(events, "PipeClosed").await;
+    }
+
+    pub async fn local() {
+        let payload = Payload::current(Platform::current().unwrap(), build()).unwrap();
+        let worker = RemoteWorker::local(&build(), &payload.sha256(), None)
+            .await
+            .unwrap();
+        fenced(worker, Path::new("events")).await;
+    }
+
     pub async fn controller() {
         for forward in [false, true] {
             let temp = tempfile::Builder::new()
@@ -159,6 +202,20 @@ mod canary {
                 continue;
             }
 
+            let local = dir.join("spt-local-fixture");
+            fs::copy(exe, &local).unwrap();
+            assert!(
+                tokio::process::Command::new(local)
+                    .current_dir(dir)
+                    .arg("--local-fixture")
+                    .kill_on_drop(true)
+                    .status()
+                    .await
+                    .unwrap()
+                    .success()
+            );
+            println!("fenced local session drained and exited before returning failure");
+
             let uploaded = host.stage(&image, dest).await.unwrap();
             assert!(!uploaded.preinstalled());
             assert!(fs::read_dir(&stage).unwrap().next().is_none());
@@ -174,7 +231,10 @@ mod canary {
                 sleep(Duration::from_secs(1)).await;
                 session.heartbeat().await.unwrap();
             }
-            session.cancel(WAIT).await.unwrap();
+            Fleet::new(vec![Member::new(session)])
+                .close()
+                .await
+                .unwrap();
             exited(&events, "Cancelled").await;
             println!("uploaded worker heartbeats, cancellation and exit confirmed");
 
@@ -210,6 +270,10 @@ mod canary {
             println!("installed descriptor held across rename and channel loss");
 
             fs::rename(dir.join("held"), &installed).unwrap();
+            let staged = host.stage(&image, dest).await.unwrap();
+            fenced(staged.launch(&build()).await.unwrap(), &events).await;
+            println!("fenced session drained through EOF before returning failure");
+
             let staged = host.stage(&image, dest).await.unwrap();
             let peer = host.stage(&image, dest).await.unwrap();
             let record = build();
