@@ -55,6 +55,25 @@ async fn run(cmd: &mut Command, expected: i32) -> String {
     )
 }
 
+// Source archives lack the dirty-state evidence needed for self-staging.
+// Exercise the refusal instead of waiting for a worker that must never start.
+async fn refused_without_provenance(dir: &Path, cmd: &mut Command) -> bool {
+    if spt_bin::build().status() == spt_build_info::RecordStatus::Complete {
+        return false;
+    }
+    stub(dir, "echo contacted > contacted; exit 1");
+    let output = timeout(Duration::from_secs(5), cmd.output())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("complete native controller build record")
+    );
+    assert!(check(output, 1).is_empty());
+    assert!(!dir.join("contacted").exists());
+    true
+}
+
 #[tokio::test]
 async fn invalid_lists_and_options_fail_before_any_launch() {
     let root = tempfile::tempdir().unwrap();
@@ -92,6 +111,9 @@ async fn invalid_lists_and_options_fail_before_any_launch() {
 async fn local_verification_needs_no_ssh_and_creates_no_results() {
     let root = tempfile::tempdir().unwrap();
     let dir = root.path();
+    if refused_without_provenance(dir, &mut verify(dir)).await {
+        return;
+    }
     let output = run(&mut verify(dir), 0).await;
     assert!(output.contains("[local] 127.0.0.1: PASS (current executable)"));
     assert_eq!(fs::read_dir(dir).unwrap().count(), 0);
@@ -103,6 +125,9 @@ async fn host_precedence_order_minimum_and_sanitized_failures() {
     let dir = root.path();
     stub(dir, "echo private-marker >&2; exit 255");
     fs::write(dir.join(".env"), "HOSTS=first\n").unwrap();
+    if refused_without_provenance(dir, &mut verify(dir)).await {
+        return;
+    }
     let failed = run(&mut verify(dir), 1).await;
     assert!(failed.contains("[ssh] first: FAIL (check SSH connectivity"));
     assert!(failed.contains("0/1 passed, 1 required"));
@@ -134,6 +159,9 @@ async fn host_precedence_order_minimum_and_sanitized_failures() {
 async fn interruption_stops_the_owned_ssh_group_and_removes_the_image() {
     let root = tempfile::tempdir().unwrap();
     let dir = root.path();
+    if refused_without_provenance(dir, verify(dir).arg("--test-hosts=fixture")).await {
+        return;
+    }
     stub(dir, "echo $$ > pid; exec /bin/sleep 60");
     let mut child = verify(dir)
         .arg("--test-hosts=fixture")
@@ -176,6 +204,9 @@ async fn interruption_stops_the_owned_ssh_group_and_removes_the_image() {
 async fn loopback_verify_uploads_and_reuses_workers() {
     let root = tempfile::tempdir_in("/tmp").unwrap();
     let dir = root.path();
+    if refused_without_provenance(dir, verify(dir).arg("--test-hosts=fixture,localhost")).await {
+        return;
+    }
     let (mut server, port) = sshd::server(dir, true).await;
     sshd::pin(dir, port);
     let config = dir.join("config");
