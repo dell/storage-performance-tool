@@ -471,7 +471,7 @@ func WriteManifestAtomic(root string, manifest Manifest) error {
 		_ = tmp.Close()
 		return fmt.Errorf("write temporary engine identity manifest: %w", err)
 	}
-	if err := tmp.Chmod(0o644); err != nil {
+	if err := tmp.Chmod(0o644); err != nil { // #nosec G302 -- results artifact is meant to be readable like the rest of the results tree.
 		_ = tmp.Close()
 		return fmt.Errorf("set engine identity manifest permissions: %w", err)
 	}
