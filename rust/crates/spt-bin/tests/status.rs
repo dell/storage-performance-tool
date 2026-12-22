@@ -272,3 +272,28 @@ fn empty_override_uses_loopback_and_bad_run_data_is_nonfatal() {
     assert!(text.contains("status probe failed: invalid JSON response"));
     assert!(!text.contains("  run: "));
 }
+
+#[test]
+fn last_options_win_and_failed_run_keeps_v5_message_length() {
+    let dir = tempfile::tempdir().unwrap();
+    let message = "é".repeat(1024);
+    let report = serde_json::json!({"state":"FAILED","message":message}).to_string();
+    let ready = serde_json::json!({"node_id":format!("{message}extra")}).to_string();
+    let out = exercise(
+        status(dir.path()).args([
+            "--test-hosts=ignored.invalid",
+            "--test-hosts=localhost",
+            "--api-port=1",
+        ]),
+        false,
+        &[
+            ("/ready", 200, &ready),
+            ("/health", 200, "{}"),
+            ("/status", 200, &report),
+            ("/metrics/json", 200, r#"[{"test_state":2}]"#),
+        ],
+    );
+    let (text, _) = checked(out, 0);
+    assert!(text.contains(&format!("node={message}…)")));
+    assert!(text.contains(&format!("state=FAILED, message=\"{message}\"")));
+}

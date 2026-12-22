@@ -84,7 +84,8 @@ cancellation and artifact access.
 order. It uses `--test-hosts`, then `HOSTS` from the process, current directory
 `.env` or home `.env`, then `127.0.0.1`. An empty `--test-hosts=` selects
 that default. Host entries accept DNS names, IPv4 or IPv6 addresses and an
-optional `user@` prefix used only in the display. The default port is 9999.
+optional `user@` prefix used only in the display. The last host list and port
+win if repeated. An empty `--api-port=` uses the default port of 9999.
 
 The command makes direct HTTP requests without redirects, proxies or SSH.
 Only use `--use-api-token` with a trusted local node or an existing protected
@@ -96,8 +97,9 @@ Each request has three seconds and a 1 MiB response limit. All hosts share
 a five-second deadline. A readiness probe failure gives exit 1 after all
 hosts are reported. HTTP 503 reports a starting or stopping node and counts
 as a successful probe. A missing run (HTTP 404) appears as idle. Other
-health, run or metrics failures produce warnings. Invalid arguments exit 2
-before any probe.
+health, run or metrics failures produce warnings. Text fields longer than
+1,024 characters end with an ellipsis. Invalid arguments exit 2 before any
+probe.
 
 ## Isolate an engine or node in a Linux system slice
 

@@ -61,11 +61,13 @@ fn field(value: &str, token: Option<&str>) -> String {
     if token.is_some_and(|t| value.contains(t)) {
         return spt_core::redaction::MASK.into();
     }
-    if value.len() > 512 {
-        return "[oversized field]".into();
-    }
-    value
-        .chars()
+    // Keep the full v5 ApiStatus failure message, including multibyte text.
+    // Check the original value for the token before cutting a field short.
+    const FIELD_CHARS: usize = 1024;
+    let mut chars = value.chars();
+    let mut text: String = chars
+        .by_ref()
+        .take(FIELD_CHARS)
         .map(|c| {
             if c.is_control() || matches!(c, '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}') {
                 '\u{fffd}'
@@ -73,7 +75,11 @@ fn field(value: &str, token: Option<&str>) -> String {
                 c
             }
         })
-        .collect()
+        .collect();
+    if chars.next().is_some() {
+        text.push('…');
+    }
+    text
 }
 
 fn summary(report: Report, label: &str, fallback: &str, token: Option<&str>) -> String {
