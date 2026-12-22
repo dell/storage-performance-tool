@@ -173,11 +173,14 @@ mod canary {
 
             fs::copy(exe, &installed).unwrap();
             let staged = host.stage(&image, dest).await.unwrap();
-            assert!(
+            let invalid = "bench.slice\nlaunch";
+            let expected = spt_core::validate_system_slice(invalid).unwrap_err();
+            assert_eq!(
                 staged
-                    .launch_with_slice(&build(), Some("bench.slice\nlaunch"))
+                    .launch_with_slice(&build(), Some(invalid))
                     .await
-                    .is_err()
+                    .err(),
+                Some(expected)
             );
             assert!(fs::read_dir(&events).unwrap().next().is_none());
             let staged = host.stage(&image, dest).await.unwrap();

@@ -142,7 +142,8 @@ async fn exercise(end: End, slice: Option<&str>) {
     let home = tempfile::tempdir().unwrap();
     let mut cmd = launcher(home.path());
     if let Some(name) = slice {
-        cmd.args(["--cgroup-slice", name]);
+        // Match the single argument sent by the SSH staging script.
+        cmd.arg(format!("--cgroup-slice={name}"));
     }
     let mut child = cmd.spawn().unwrap();
     let mut input = child.stdin.take().unwrap();
