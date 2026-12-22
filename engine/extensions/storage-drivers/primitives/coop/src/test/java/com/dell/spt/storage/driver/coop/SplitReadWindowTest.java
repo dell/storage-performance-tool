@@ -3,6 +3,7 @@ package com.dell.spt.storage.driver.coop;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertSame;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.mock;
@@ -344,6 +345,22 @@ final class SplitReadWindowTest {
 		assertFalse(base().tryAcquireMpuObjectPermit(op(waiting)));
 
 		verify(waiting, never()).subOperations();
+	}
+
+	/** Re-review round 2 (Neon Low 1, Fable Nit 1): a read whose ranges fail to build kept its object permit. */
+	@Test
+	void aReadWhoseRangesFailToBuildTakesNoObjectPermit() throws Exception {
+		final var cfg = config(64);
+		when(cfg.intVal("driver-limit-multipart-objects")).thenReturn(1);
+		use(new CoopStorageDriverMock<>("split-read-window", dataInput, cfg, false, 1));
+		final CompositeOperation<Item> failing = mock(CompositeOperation.class);
+		when(failing.type()).thenReturn(OpType.READ);
+		when(failing.subOperations()).thenThrow(new IllegalStateException("ranges"));
+
+		assertThrows(IllegalStateException.class, () -> base().tryAcquireMpuObjectPermit(op(failing)));
+
+		assertEquals(1, driver.mpuObjectThrottle.availablePermits());
+		assertTrue(admit(composite(OpType.READ, "next", 8)), "the next read is admitted");
 	}
 
 	/** Split-read-window re-review, Finding 2: a read with no window took the window an upload derived. */

@@ -735,10 +735,15 @@ public abstract class CoopStorageDriverBase<I extends Item, O extends Operation<
 		// The read's ranges are built only once it has a place: a read left waiting holds none of them.
 		final int window;
 		if (configuredMpuObjectLimit > 0) {
-			if (!mpuObjectThrottle.tryAcquire()) {
+			// Only the dispatch thread admits, so a permit found free is still free once the ranges are
+			// built, and a read whose ranges fail to build takes none.
+			if (mpuObjectThrottle.availablePermits() <= 0) {
 				return false;
 			}
 			window = readWindowParts(read, partLimit);
+			if (!mpuObjectThrottle.tryAcquire()) {
+				return false;
+			}
 		} else {
 			if (readRangeSlots.get() >= concurrency) {
 				return false;
@@ -818,8 +823,8 @@ public abstract class CoopStorageDriverBase<I extends Item, O extends Operation<
 				if (!Boolean.parseBoolean(parentOp.get(KEY_READ_WINDOW_PERMIT))) {
 					return;
 				}
-				parentOp.put(KEY_READ_WINDOW_PERMIT, Boolean.FALSE.toString());
 				window = parentOp.get(KEY_READ_WINDOW_PARTS);
+				parentOp.put(KEY_READ_WINDOW_PERMIT, Boolean.FALSE.toString());
 			}
 			if (configuredMpuObjectLimit > 0) {
 				mpuObjectThrottle.release();

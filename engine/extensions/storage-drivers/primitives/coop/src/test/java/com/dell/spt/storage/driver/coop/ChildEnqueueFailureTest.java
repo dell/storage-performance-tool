@@ -333,6 +333,25 @@ final class ChildEnqueueFailureTest {
 	}
 
 	/**
+	 * Past the dispatch deadline, a child enqueued through the extension seam for an admitted read
+	 * that is not driver-queued is refused its claim on the read, and the read gives its slots back.
+	 */
+	@Test
+	void aChildRefusedItsClaimOnAnAdmittedReadGivesTheReadsSlotsBack() throws Exception {
+		driver(1);
+		final CoopStorageDriverBase<Item, Operation<Item>> base = driver;
+		final var read = composite(OpType.READ, 3);
+		assertTrue(base.tryAcquireMpuObjectPermit(op(read)));
+		assertEquals(3, base.readRangeSlots.get());
+		driver.operationLifecycle().enforceDispatchDeadline(System.nanoTime() - 1);
+
+		assertFalse(base.enqueueChildOperation(op(read), op(read), "completion operation"));
+
+		assertEquals(0, base.readRangeSlots.get());
+		assertTrue(driver.childOpQueue.isEmpty(), () -> "queued: " + driver.childOpQueue);
+	}
+
+	/**
 	 * The upload's completion cannot be queued: the upload is published as a {@code FAIL_TIMEOUT}
 	 * failure and is not left dispatched.
 	 */
