@@ -5,6 +5,8 @@
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
 mod abi;
+mod admission;
+pub use admission::{Admission, Admitted};
 mod memory;
 
 pub use abi::{Completed, Domain, Runtime, Target, Transfer};

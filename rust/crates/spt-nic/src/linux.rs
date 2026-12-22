@@ -10,7 +10,9 @@ use std::{
 mod addresses;
 mod memory;
 mod rdma;
+mod verbs;
 pub use memory::capacity;
+pub use verbs::uverbs_accessible;
 #[cfg(test)]
 mod tests;
 

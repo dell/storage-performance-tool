@@ -364,6 +364,12 @@ impl Transfer {
 pub struct Completed(Transfer);
 
 impl Completed {
+    /// Retire the registration and surface any failure during teardown.
+    pub fn close(self) -> Result<()> {
+        drop(self);
+        crate::healthy()
+    }
+
     /// Return the lease only on a confirmed transfer.
     ///
     /// # Safety

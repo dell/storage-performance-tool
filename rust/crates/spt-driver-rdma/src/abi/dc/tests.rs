@@ -336,7 +336,7 @@ async fn registration_survives_until_final_http_receipt_or_cancellation() {
                 let (receipt, transfer) = request.await.unwrap();
                 assert_eq!(receipt, Receipt::Transferred {bytes:64, assumed:false});
                 assert!(EVENTS.take().is_empty());
-                drop(transfer);
+                transfer.close().unwrap();
             }
             // The S3 socket may use zero linger.
             match peer.read(&mut [0]).await {
@@ -386,3 +386,5 @@ fn failed_deregistration_blocks_an_existing_target() {
         Some(crate::QUARANTINED)
     );
 }
+
+mod admission;

@@ -1,16 +1,8 @@
 //! Check the selected Linux uverbs nodes using the worker's own permissions.
 //! Verify DC target creation on each planned route, without registering
 //! buffers, changing limits or connecting to a storage endpoint.
-use rustix::{
-    fs::{OFlags, major, minor},
-    process::{Resource, getrlimit},
-};
-use spt_nic::{Inventory, Plan};
-use std::{
-    fs,
-    os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt},
-    path::Path,
-};
+use rustix::process::{Resource, getrlimit};
+use spt_nic::{Inventory, Plan, linux::uverbs_accessible};
 
 #[derive(serde::Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -29,7 +21,7 @@ pub(super) fn check(plan: &mut Plan, inventory: &mut Inventory) -> Access {
     if let Ok(runtime) = spt_driver_rdma::Runtime::load() {
         let runtime = std::rc::Rc::new(runtime);
         let denied = probe(plan, inventory, |nic, gid| {
-            if !accessible(Path::new("/"), &gid.device) {
+            if !uverbs_accessible(&gid.device) {
                 return None;
             }
             let target = runtime.target(nic, gid).ok()?;
@@ -45,7 +37,7 @@ pub(super) fn check(plan: &mut Plan, inventory: &mut Inventory) -> Access {
     }
     // A minimal build can still diagnose device permissions.
     let denied = probe(plan, inventory, |_, gid| {
-        accessible(Path::new("/"), &gid.device).then_some(0)
+        uverbs_accessible(&gid.device).then_some(0)
     });
     Access {
         runtime: false,
@@ -63,36 +55,15 @@ fn probe(
 ) -> Vec<String> {
     let mut denied = Vec::new();
     for name in &plan.nic_set {
-        let selected = plan
-            .nics
-            .iter()
-            .find(|choice| &choice.name == name && choice.used);
-        let route = inventory
-            .nics
-            .iter()
-            .find(|nic| &nic.name == name)
-            .and_then(|nic| {
-                let choice = selected?;
-                let device = inventory.device(nic)?;
-                nic.gids.iter().find(|gid| {
-                    gid.device == device.name
-                        && gid.roce_v2
-                        && gid.port == 1
-                        && Some(gid.index) == choice.gid_index
-                        && Some(gid.address) == choice.address
-                })
-            });
+        let route = plan.selected_gid(inventory, name);
         let Some((device, mtu)) =
-            route.and_then(|gid| open(name, gid).map(|mtu| (&gid.device, mtu)))
+            route.and_then(|gid| open(name, gid).map(|mtu| (gid.device.clone(), mtu)))
         else {
             denied.push(name.clone());
             continue;
         };
         if mtu != 0
-            && let Some(dev) = inventory
-                .rdma_devices
-                .iter_mut()
-                .find(|d| &d.name == device)
+            && let Some(dev) = inventory.rdma_devices.iter_mut().find(|d| d.name == device)
         {
             dev.dc_supported = Some(true);
             dev.active_mtu = Some(mtu);
@@ -100,58 +71,6 @@ fn probe(
     }
     plan.refresh_devices(inventory);
     denied
-}
-
-fn accessible(root: &Path, device: &str) -> bool {
-    let Ok(nodes) = fs::read_dir(root.join("sys/class/infiniband_verbs")) else {
-        return false;
-    };
-    nodes.flatten().any(|entry| {
-        let name = entry.file_name();
-        let Some(suffix) = name.to_str().and_then(|s| s.strip_prefix("uverbs")) else {
-            return false;
-        };
-        if suffix.is_empty() || !suffix.bytes().all(|c| c.is_ascii_digit()) {
-            return false;
-        }
-        let dir = entry.path();
-        if !fs::read_to_string(dir.join("ibdev")).is_ok_and(|s| s.trim() == device) {
-            return false;
-        }
-        let Ok(expected) = fs::read_to_string(dir.join("dev")) else {
-            return false;
-        };
-        let same_device = |metadata: fs::Metadata| {
-            metadata.file_type().is_char_device()
-                && format!("{}:{}", major(metadata.rdev()), minor(metadata.rdev()))
-                    == expected.trim()
-        };
-        let path = root.join("dev/infiniband").join(name);
-        if !fs::symlink_metadata(&path).is_ok_and(same_device) {
-            return false;
-        }
-        fs::File::options()
-            .read(true)
-            .write(true)
-            .custom_flags((OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::NOCTTY).bits() as i32)
-            .open(path)
-            .and_then(|file| file.metadata())
-            .is_ok_and(same_device)
-    })
-}
-
-#[test]
-fn ordinary_files_and_missing_devices_are_not_uverbs_access() {
-    let root = tempfile::tempdir().unwrap();
-    let path = root.path();
-    assert!(!accessible(path, "fixture"));
-    let dir = path.join("sys/class/infiniband_verbs/uverbs0");
-    fs::create_dir_all(&dir).unwrap();
-    fs::write(dir.join("ibdev"), "fixture\n").unwrap();
-    fs::write(dir.join("dev"), "0:0\n").unwrap();
-    fs::create_dir_all(path.join("dev/infiniband")).unwrap();
-    fs::write(path.join("dev/infiniband/uverbs0"), "").unwrap();
-    assert!(!accessible(path, "fixture"));
 }
 
 #[test]

@@ -20,6 +20,15 @@ DC target, transitions it to ready-to-receive, reports the active MTU
 and tears the queues down in reverse order. It registers no workload
 buffers and sends no requests to the storage service.
 
+## Worker admission
+
+The driver and verification use the same selected GID and uverbs
+permission checks. The worker opens every planned DC target before it
+pre-warms the first pool. An admission error releases the earlier
+targets and any buffers already registered. Each concurrent driver
+keeps its own pool on each selected NIC. A completed transfer can
+return to its original pool only.
+
 ## Pool lifetime
 
 One engine account covers the worker process. Preparation recomputes

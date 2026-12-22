@@ -41,7 +41,7 @@ pub(crate) fn engine(bytes: u64, memlock: u64) -> Engine {
     Engine::new(budget, memlock, Pages::Transparent)
 }
 
-fn request() -> Request {
+pub(crate) fn request() -> Request {
     let driver = || Workload {
         concurrency: 3,
         threshold_bytes: 1,
