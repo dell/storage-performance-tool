@@ -36,9 +36,11 @@ One engine account covers the worker process. Preparation recomputes
 size, then checks locked memory and the per-driver allocations. Each
 pool has a separate limit. Outstanding mappings reduce both available
 memory and locked-memory headroom. When the budget falls short in
-warning mode, smaller requests are satisfied first and remaining drivers
-split the balance equally. When known needs fit, unknown contributions
-share the spare capacity. Warnings do not raise any limit. Anonymous
+warning mode, drivers share the available whole mappings in order of
+increasing need. Ties favor the earlier driver. The limit stays equal
+across a driver's NICs. A driver can receive zero if its smallest
+registration will not fit on every NIC. Unknown contributions share
+the remaining capacity in units of the minimum page-rounded class. Warnings do not raise any limit. Anonymous
 mappings use a transparent huge-page hint by default. Explicit 2 MiB or
 1 GiB pages require prior provisioning. The allocator changes no host
 settings and does not fall back to smaller pages.

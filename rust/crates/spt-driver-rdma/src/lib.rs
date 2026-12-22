@@ -12,7 +12,7 @@ mod memory;
 pub use abi::{Completed, Domain, Runtime, Target, Transfer};
 pub use memory::{Engine, Pages};
 use memory::{Mapping, Pool};
-use spt_nic::pool::{Request, State, StepDemand, registration_size};
+use spt_nic::pool::{Request, State, StepDemand, mapping_bytes, registration_size};
 use std::{ffi::c_void, ptr::NonNull, rc::Rc};
 
 const QUARANTINED: &str = "RDMA cleanup failed, restart worker";
@@ -179,9 +179,9 @@ pub struct Prepared {
 }
 
 /// Allocate per-NIC limits. Every driver in a step uses the same NIC Set.
-/// Under pressure, satisfy small requests first and split the rest equally.
-/// Once all known needs fit, divide spare capacity among unknown contributors.
-fn shares(step: &StepDemand, available: u64, nics: usize) -> Vec<u64> {
+/// Divide usable mappings, so rounding never strands a fraction of a
+/// registration in every pool. Break equal-need ties in driver order.
+fn shares(step: &StepDemand, available: u64, nics: usize, page: u64) -> Result<Vec<u64>> {
     let mut free = available / nics as u64;
     let mut shares = vec![0; step.drivers.len()];
     let mut known = Vec::new();
@@ -194,7 +194,16 @@ fn shares(step: &StepDemand, available: u64, nics: usize) -> Vec<u64> {
             .max()
             .unwrap_or(0);
         if need != 0 {
-            known.push((need, i));
+            // A driver spanning several classes can still take a smaller
+            // object when the largest class no longer fits.
+            let smallest = driver
+                .operations
+                .iter()
+                .filter_map(|op| op.smallest_bytes)
+                .min()
+                .ok_or("missing RDMA registration size")?;
+            let unit = mapping_bytes(registration_size(smallest)?, page)?;
+            known.push((need, i, unit));
         }
         if driver
             .operations
@@ -205,18 +214,26 @@ fn shares(step: &StepDemand, available: u64, nics: usize) -> Vec<u64> {
         }
     }
     known.sort_unstable();
-    for (position, &(need, i)) in known.iter().enumerate() {
-        let share = need.min(free / (known.len() - position) as u64);
-        shares[i] = share;
-        free -= share;
+    for (position, &(need, i, unit)) in known.iter().enumerate() {
+        let remaining = (known.len() - position) as u64;
+        shares[i] = need.min((free / unit).div_ceil(remaining) * unit);
+        free -= shares[i];
     }
-    if !unknown.is_empty() {
-        let extra = free / unknown.len() as u64;
-        for i in unknown {
-            shares[i] += extra;
-        }
+    // A later driver may need a larger unit than the balance. Give
+    // smaller mappings another chance before reserving unknown demand.
+    for (need, i, unit) in known {
+        let extra = (need - shares[i]).min(free / unit * unit);
+        shares[i] += extra;
+        free -= extra;
     }
-    shares
+    let minimum = mapping_bytes(registration_size(0)?, page)?;
+    for (position, &i) in unknown.iter().enumerate() {
+        let remaining = (unknown.len() - position) as u64;
+        let extra = (free / minimum).div_ceil(remaining) * minimum;
+        shares[i] += extra;
+        free -= extra;
+    }
+    Ok(shares)
 }
 
 impl Engine {
@@ -268,7 +285,7 @@ impl Engine {
         if shortfall && !warn {
             return Err("RDMA pool shortfall");
         }
-        let limits = shares(step, available, names.len());
+        let limits = shares(step, available, names.len(), self.pages().size())?;
         let prepared = self.warm(step, domains, shortfall, limits, stop);
         // An error may have dropped partially prepared pools. A failed
         // deregistration during rollback takes precedence over that error.

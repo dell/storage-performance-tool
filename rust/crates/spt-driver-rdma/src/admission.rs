@@ -80,6 +80,7 @@ impl Admitted {
     }
 
     fn route(&mut self, driver: usize, nic: usize) -> Result<(&Rc<Target>, &mut crate::NicPool)> {
+        healthy()?;
         let target = self.targets.get(nic).ok_or("invalid RDMA NIC")?;
         let pool = self
             .pools
@@ -109,7 +110,13 @@ impl Admitted {
         nic: usize,
         completed: Completed,
     ) -> Result<()> {
-        let (_, pool) = self.route(driver, nic)?;
+        let (_, pool) = match self.route(driver, nic) {
+            Ok(route) => route,
+            Err(error) => {
+                completed.close()?;
+                return Err(error);
+            }
+        };
         // SAFETY: the caller guarantees the transport is quiescent.
         pool.recycle(unsafe { completed.confirmed() })
     }

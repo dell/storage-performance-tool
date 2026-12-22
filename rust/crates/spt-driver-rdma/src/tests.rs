@@ -373,3 +373,79 @@ pub(crate) fn isolated() -> bool {
     );
     false
 }
+
+#[test]
+fn warning_mode_assigns_whole_mappings_without_exceeding_the_budget() {
+    let fixture = Rc::new(Fixture::default());
+    for mib in 1..=8 {
+        let account = engine(mib * MIB, 8 * MIB);
+        let mut step = prepare(&account, &fixture, true, || false).unwrap();
+        let mut leases = Vec::new();
+        let mut capacities = Vec::new();
+        for driver in &mut step.drivers {
+            let mut by_nic = Vec::new();
+            for pool in driver {
+                let before = leases.len();
+                while let Ok(lease) = pool.take(MIB) {
+                    leases.push(lease);
+                }
+                by_nic.push(leases.len() - before);
+            }
+            assert_eq!(by_nic[0], by_nic[1]);
+            capacities.push(by_nic[0]);
+        }
+        assert_eq!(account.mapped(), mib / 2 * 2 * MIB);
+        assert!(capacities[0].abs_diff(capacities[1]) <= 1);
+        assert_eq!(step.shortfall, mib < 8);
+        drop((leases, step));
+        assert_eq!(account.mapped(), 0);
+    }
+}
+
+#[test]
+fn four_nic_warning_keeps_one_driver_usable() {
+    let fixture = Rc::new(Fixture::default());
+    let account = engine(7 * MIB, 8 * MIB);
+    let mut plan = request();
+    for driver in &mut plan.steps[0].drivers {
+        driver.concurrency = 4;
+    }
+    let step = account
+        .prepare_with(
+            &plan,
+            0,
+            &["a".into(), "b".into(), "c".into(), "d".into()],
+            &[fixture.clone(), fixture.clone(), fixture.clone(), fixture],
+            true,
+            || false,
+        )
+        .unwrap();
+    assert!(step.shortfall);
+    assert_eq!(account.mapped(), 4 * MIB);
+    assert_eq!(
+        step.drivers
+            .iter()
+            .filter(|d| d.iter().all(|p| p.idle.len() == 1))
+            .count(),
+        1
+    );
+}
+
+#[test]
+fn shares_use_page_charges_and_recover_an_unusable_remainder() {
+    let names = ["a".into(), "b".into()];
+    let mut plan = request();
+    let report = plan.estimate(&names, 2 * MIB).unwrap();
+    assert_eq!(
+        shares(&report.steps[0], 7 * MIB, 2, 2 * MIB).unwrap(),
+        [2 * MIB, 0]
+    );
+    plan.steps[0].drivers[1].operations[0].sizes.range = Some([4 * MIB; 2]);
+    let report = plan.estimate(&names, 4096).unwrap();
+    // The second driver's smallest registration will not fit. The first
+    // driver can still use a second registration on each NIC.
+    assert_eq!(
+        shares(&report.steps[0], 4 * MIB, 2, 4096).unwrap(),
+        [2 * MIB, 0]
+    );
+}

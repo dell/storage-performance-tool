@@ -1,8 +1,6 @@
 use super::*;
 
-#[tokio::test]
-async fn all_selected_devices_precede_prewarm_and_roll_back_on_stop() {
-    use crate::Admission;
+fn fixture_plan() -> (spt_nic::Inventory, spt_nic::Plan) {
     use spt_nic::Inventory;
     let document: serde_json::Value = serde_json::from_str(include_str!(concat!(
         env!("CARGO_MANIFEST_DIR"),
@@ -18,6 +16,13 @@ async fn all_selected_devices_precede_prewarm_and_roll_back_on_stop() {
         |_| None,
     );
     assert_eq!(selected.nic_set.len(), 4);
+    (inventory, selected)
+}
+
+#[tokio::test]
+async fn all_selected_devices_precede_prewarm_and_roll_back_on_stop() {
+    use crate::Admission;
+    let (inventory, selected) = fixture_plan();
     let account = crate::tests::engine(8 << 20, 8 << 20);
     let mut request = crate::tests::request();
     for driver in &mut request.steps[0].drivers {
@@ -128,4 +133,39 @@ async fn all_selected_devices_precede_prewarm_and_roll_back_on_stop() {
         EVENTS.take(),
         format!("{}{}", "m".repeat(8), "qscpd".repeat(4))
     );
+}
+
+#[test]
+fn invalid_route_reports_a_failed_retirement() {
+    if !crate::tests::isolated() {
+        return;
+    }
+    let account = crate::tests::engine(8 << 20, 8 << 20);
+    let (inventory, selected) = fixture_plan();
+    let mut request = crate::tests::request();
+    for driver in &mut request.steps[0].drivers {
+        driver.concurrency = 4;
+    }
+    let mut ready = account
+        .admit_with(
+            crate::Admission {
+                inventory: &inventory,
+                plan: &selected,
+                request: &request,
+                index: 0,
+                warn: false,
+            },
+            || false,
+            |_, _| Target::create(domain(), &plan(), 42).map(Rc::new),
+        )
+        .unwrap();
+    let complete = Completed(ready.get(0, 0, 1).unwrap());
+    FAIL.set('m');
+    // SAFETY: the fake provider never received the token.
+    assert_eq!(
+        unsafe { ready.recycle(2, 0, complete) },
+        Err(crate::QUARANTINED)
+    );
+    FAIL.set(' ');
+    assert_eq!(ready.get(0, 4, 1).err(), Some(crate::QUARANTINED));
 }
