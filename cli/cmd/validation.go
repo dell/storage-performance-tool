@@ -195,6 +195,56 @@ func validateReadShuffleFlags(cmd *cobra.Command, workloadType string) error {
 	return nil
 }
 
+// validateRandomObjectsFlag accepts --random-objects only for read, where it replaces the in-order
+// read of the item list, and refuses it with --shuffle, which reorders the same reads another way,
+// whether set by the flag or by an engine override. The engine would refuse the override only when
+// the read step starts, after a seeded read has written its objects, and skip the cleanup. An
+// override that turns recycle on is refused too, rather than overridden on the read step unseen.
+func validateRandomObjectsFlag(cmd *cobra.Command, workloadType string) error {
+	if !cmd.Flags().Changed(flagRandomObjects) {
+		return nil
+	}
+	if workloadType == WorkloadTypeMixed {
+		return errors.New(ErrRandomObjectsMixed)
+	}
+	if workloadType != WorkloadTypeRead {
+		return fmt.Errorf(ErrFlagNotSupported, "--"+flagRandomObjects, workloadType)
+	}
+	randomObjects, _ := cmd.Flags().GetBool(flagRandomObjects)
+	if !randomObjects {
+		return nil
+	}
+	if shuffle, _ := cmd.Flags().GetBool(flagReadShuffle); shuffle {
+		return errors.New(ErrRandomObjectsWithShuffle)
+	}
+	for _, path := range []string{readShuffleEngineOverridePath, readRecycleEngineOverridePath} {
+		if scenario.EngineOverridesTurnOn(engineOverrideFlag(cmd), path) {
+			return fmt.Errorf(ErrRandomObjectsOverride, path)
+		}
+	}
+	return nil
+}
+
+const (
+	// randomItemsEngineOverridePath is the engine setting that --random-objects sets on a read step.
+	randomItemsEngineOverridePath = "load.op.randomItems"
+	readShuffleEngineOverridePath = "load.op.shuffle"
+	readRecycleEngineOverridePath = "load.op.recycle.mode"
+)
+
+// validateRandomItemsEngineOverride refuses load.op.randomItems in an engine override on every
+// workload, whatever its value, whether set by its path or through a map value of load or load.op.
+// An engine override reaches every step of the run, and the setting suits only the read step, which
+// --random-objects sets it on. --engine-override holds SPT_ENGINE_OVERRIDES when the flag is not given.
+func validateRandomItemsEngineOverride(cmd *cobra.Command) error {
+	for _, override := range engineOverrideFlag(cmd) {
+		if scenario.EngineOverrideSets(override, strings.Split(randomItemsEngineOverridePath, ".")...) {
+			return fmt.Errorf(ErrRandomItemsOverride, secretmask.EngineOverride(override))
+		}
+	}
+	return nil
+}
+
 func validateReadPhasePauseFlag(cmd *cobra.Command, workloadType string) error {
 	if !cmd.Flags().Changed(flagReadPhasePauseSeconds) {
 		return nil
@@ -282,7 +332,7 @@ func validateIntegrityWorkloadFlags(cmd *cobra.Command, workloadType string) err
 			return errors.New("--defer-verification cannot be used with --cleanup")
 		}
 	}
-	for _, override := range mustStringArrayFlag(cmd, flagEngineOverride) {
+	for _, override := range engineOverrideFlag(cmd) {
 		path, value, _ := strings.Cut(override, "=")
 		normalized := normalizeEngineOverridePath(path)
 		if _, excluded := integrityExcludedEngineOverridePaths[normalized]; excluded {
@@ -328,10 +378,12 @@ var integrityExcludedEngineOverridePaths = map[string]struct{}{
 	"load.op.recycle.mode":           {},
 	"load.op.recycle.content.update": {},
 	"load.op.type":                   {},
+	"load.op.randomItems":            {},
 }
 
 var standaloneDeleteExcludedEngineOverridePaths = map[string]struct{}{
-	"load.op.shuffle": {},
+	"load.op.shuffle":     {},
+	"load.op.randomItems": {},
 }
 
 func normalizeEngineOverridePath(path string) string {
@@ -342,7 +394,7 @@ func normalizeEngineOverridePath(path string) string {
 // cannot run with. --engine-override holds SPT_ENGINE_OVERRIDES, from the environment or .env, when
 // the flag is not given.
 func validateStandaloneDeleteEngineOverrides(cmd *cobra.Command) error {
-	overrides := mustStringArrayFlag(cmd, flagEngineOverride)
+	overrides := engineOverrideFlag(cmd)
 	for _, override := range overrides {
 		path, value, _ := strings.Cut(override, "=")
 		if _, excluded := standaloneDeleteExcludedEngineOverridePaths[normalizeEngineOverridePath(path)]; excluded {
@@ -361,11 +413,12 @@ func validateStandaloneDeleteEngineOverrides(cmd *cobra.Command) error {
 	return nil
 }
 
-func mustStringArrayFlag(cmd *cobra.Command, name string) []string {
-	if cmd.Flags().Lookup(name) == nil {
+// engineOverrideFlag returns the --engine-override values, or none on a command without the flag.
+func engineOverrideFlag(cmd *cobra.Command) []string {
+	if cmd.Flags().Lookup(flagEngineOverride) == nil {
 		return nil
 	}
-	values, _ := cmd.Flags().GetStringArray(name)
+	values, _ := cmd.Flags().GetStringArray(flagEngineOverride)
 	return values
 }
 
@@ -409,6 +462,15 @@ func ValidateRunCommand(cmd *cobra.Command, args []string) error {
 	}
 
 	if err := validateReadShuffleFlags(cmd, workloadType); err != nil {
+		cmd.SilenceUsage = false
+		return err
+	}
+
+	if err := validateRandomObjectsFlag(cmd, workloadType); err != nil {
+		cmd.SilenceUsage = false
+		return err
+	}
+	if err := validateRandomItemsEngineOverride(cmd); err != nil {
 		cmd.SilenceUsage = false
 		return err
 	}

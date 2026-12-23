@@ -40,6 +40,7 @@ import java.util.Map;
 import java.util.Set;
 import java.util.TreeMap;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Consumer;
 import java.util.function.Function;
 import java.util.stream.Collectors;
 import org.apache.logging.log4j.Level;
@@ -57,6 +58,8 @@ public final class ItemInputFileSlicer implements AutoCloseable {
 	// Empty unless the step has a NIC set: only a slice that gets a size summary has a recorder.
 	private final Map<FileManager, ItemSizeSummary.Recorder> sizeRecorders = new HashMap<>();
 	private final ItemSizeRecording sizeRecording;
+	// Null unless the step refuses some items before any slice starts.
+	private final Consumer<Item> itemCheck;
 	private long distributedItems;
 
 	private static final class DeleteSelectionStats {
@@ -115,7 +118,23 @@ public final class ItemInputFileSlicer implements AutoCloseable {
 					final int batchSize,
 					final boolean strictMode,
 					final ItemSizeRecording sizeRecording) {
-		this(loadStepId, fileMgrs, configSlices, itemInput, batchSize, strictMode, sizeRecording, "item-input-file");
+		this(loadStepId, fileMgrs, configSlices, itemInput, batchSize, strictMode, sizeRecording, null);
+	}
+
+	/**
+	 * @param itemCheck throws for an item no slice may get, so that the step fails while its items are
+	 *     distributed, before any slice starts; {@code null} for none
+	 */
+	public <I extends Item> ItemInputFileSlicer(
+					final String loadStepId,
+					final List<FileManager> fileMgrs,
+					final List<Config> configSlices,
+					final Input<I> itemInput,
+					final int batchSize,
+					final boolean strictMode,
+					final ItemSizeRecording sizeRecording,
+					final Consumer<Item> itemCheck) {
+		this(loadStepId, fileMgrs, configSlices, itemInput, batchSize, strictMode, sizeRecording, itemCheck, "item-input-file");
 	}
 
 	/** Slices a second items file of a step, named by its own setting: each slice's setting names that slice. */
@@ -126,7 +145,7 @@ public final class ItemInputFileSlicer implements AutoCloseable {
 					final Input<I> itemInput,
 					final int batchSize,
 					final String fileSetting) {
-		this(loadStepId, fileMgrs, configSlices, itemInput, batchSize, false, null, fileSetting);
+		this(loadStepId, fileMgrs, configSlices, itemInput, batchSize, false, null, null, fileSetting);
 	}
 
 	private <I extends Item> ItemInputFileSlicer(
@@ -137,10 +156,12 @@ public final class ItemInputFileSlicer implements AutoCloseable {
 					final int batchSize,
 					final boolean strictMode,
 					final ItemSizeRecording sizeRecording,
+					final Consumer<Item> itemCheck,
 					final String fileSetting) {
 		this.loadStepId = loadStepId;
 		this.strictMode = strictMode;
 		this.sizeRecording = sizeRecording;
+		this.itemCheck = itemCheck;
 		final var sliceCount = configSlices.size();
 		itemInputFileSlices = new HashMap<>(sliceCount);
 		configsByFileManager = new HashMap<>(sliceCount);
@@ -575,6 +596,9 @@ public final class ItemInputFileSlicer implements AutoCloseable {
 
 				// distribute the items using the round robin
 				for (int i = 0; i < n; i++) {
+					if (itemCheck != null) {
+						itemCheck.accept(itemsBuff.get(i));
+					}
 					final int sliceIndex = (int) (nextSliceIndex % sliceCount);
 					itemsOutputs.get(sliceFileMgrs.get(sliceIndex)).writeUnshared(itemsBuff.get(i));
 					recordItemSize(sliceFileMgrs.get(sliceIndex), itemsBuff.get(i));
