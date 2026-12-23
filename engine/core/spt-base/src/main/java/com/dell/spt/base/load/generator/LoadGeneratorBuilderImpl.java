@@ -8,6 +8,7 @@ import static com.github.akurilov.commons.io.el.ExpressionInput.INIT_MARKER;
 import static com.github.akurilov.commons.io.el.ExpressionInput.SYNC_MARKER;
 import static com.github.akurilov.commons.lang.Exceptions.throwUnchecked;
 
+import com.dell.spt.base.config.RandomItemsConfig;
 import com.dell.spt.base.config.RangeReadConfig;
 import com.dell.spt.base.config.ConstantValueInputImpl;
 import com.dell.spt.base.config.el.CompositeExpressionInputBuilder;
@@ -25,6 +26,7 @@ import com.dell.spt.base.item.io.BucketRotatingManifestInput;
 import com.dell.spt.base.item.io.IntegrityManifestItemInput;
 import com.dell.spt.base.item.io.ItemInputFactory;
 import com.dell.spt.base.item.io.ListPathItemInput;
+import com.dell.spt.base.item.io.RandomItemInput;
 import com.dell.spt.base.item.io.ShardedListPathItemInput;
 import com.dell.spt.base.item.naming.ItemNameInputFactory;
 import com.dell.spt.base.item.io.NewDataItemInput;
@@ -189,6 +191,7 @@ public class LoadGeneratorBuilderImpl<I extends Item, O extends Operation<I>, T 
 		final var opConfig = loadConfig.configVal("op");
 		final var countLimit = opConfig.longVal("limit-count");
 		final var shuffleFlag = opConfig.boolVal("shuffle");
+		final var randomItemsFlag = RandomItemsConfig.enabled(opConfig);
 		if (itemConfig == null) {
 			throw new IllegalConfigurationException("Item config is not set");
 		}
@@ -202,6 +205,16 @@ public class LoadGeneratorBuilderImpl<I extends Item, O extends Operation<I>, T 
 			throw new IllegalConfigurationException("No origin index is set");
 		}
 		final var opType = OpType.valueOf(opConfig.stringVal("type").toUpperCase(Locale.ROOT));
+		if (randomItemsFlag) {
+			// Before any input is opened, so a refused step leaves nothing open. The same expressions as the
+			// listPathWorkload and recycleFlag locals below, which a step without random items reads as before.
+			refuseRandomItemsSettings(
+							opType,
+							itemType,
+							(ItemType.PATH.equals(itemType) && OpType.LIST.equals(opType))
+											|| opConfig.configVal("recycle").boolVal("mode"),
+							shuffleFlag);
+		}
 		final var rangeRuntime = opOutput instanceof RangeReadDriverSupport support
 						? java.util.Objects.requireNonNull(support.rangeReadRuntime(), "Range driver runtime")
 						: null;
@@ -484,6 +497,13 @@ public class LoadGeneratorBuilderImpl<I extends Item, O extends Operation<I>, T 
 						&& standaloneDelete.selectedBuckets().size() > 1
 						&& itemInput instanceof IntegrityManifestItemInput manifestInput) {
 			itemInput = rotateAcrossBuckets(manifestInput);
+		}
+		if (randomItemsFlag) {
+			itemInput = randomItems(itemInput);
+			// One missing object fails again and again when picks are random, so the driver bounds its warnings.
+			if (opOutput instanceof StorageDriver<?, ?> driver) {
+				driver.limitMissingObjectWarnings();
+			}
 		}
 		// Note: load-op-retry is deliberately *not* OR'd into recycleFlag here (it used to
 		// be, to make the generator keep polling for late-arriving retries after item input
@@ -802,6 +822,70 @@ public class LoadGeneratorBuilderImpl<I extends Item, O extends Operation<I>, T 
 			LogUtil.exception(Level.WARN, e, "Failed to load the credentials from the file \"{}\"", file);
 		}
 		return credByPath;
+	}
+
+	/**
+	 * Refuses settings that can't go with random items, before the builder opens any input. Each refusal is a
+	 * {@link RunTerminalException}, so its reason reaches the user rather than "see the engine log".
+	 *
+	 * <p>The random input never ends, so recycle has nothing to replay and must be off; with it on, every
+	 * completed operation would wait in the recycle queue forever. With recycle and retry both off, a
+	 * {@code PENDING} result is the one outcome that would still go to that queue, but drivers publish
+	 * it only for multipart upload parts, never for a read.
+	 */
+	static void refuseRandomItemsSettings(
+					final OpType opType, final ItemType itemType, final boolean recycleFlag, final boolean shuffleFlag) {
+		if (opType != OpType.READ) {
+			throw randomItemsRefusal("load-op-randomItems is supported only for read, not "
+							+ opType.name().toLowerCase(Locale.ROOT) + "; use --random-objects with the read workload");
+		}
+		if (!ItemType.DATA.equals(itemType)) {
+			throw randomItemsRefusal("load-op-randomItems reads data items only, not "
+							+ String.valueOf(itemType).toLowerCase(Locale.ROOT));
+		}
+		if (recycleFlag) {
+			throw randomItemsRefusal("load-op-randomItems can't be combined with load-op-recycle-mode;"
+							+ " --random-objects turns recycle off");
+		}
+		if (shuffleFlag) {
+			throw randomItemsRefusal("load-op-randomItems can't be combined with load-op-shuffle");
+		}
+	}
+
+	/**
+	 * Wraps a read's finite item input so that every operation reads an item picked at random from it. An
+	 * input the builder opened is closed before a refusal; a pipeline handoff is the step's, so it is left open.
+	 */
+	static <I extends Item> Input<I> randomItems(final Input<I> itemInput) {
+		// A generated input never ends, so loading it would never finish.
+		if (itemInput == null || itemInput instanceof NewItemInput) {
+			closeQuietly(itemInput);
+			throw randomItemsRefusal("load-op-randomItems needs a finite item input, such as an items file");
+		}
+		// A handoff buffer reads as empty until the step before it delivers, so loading it would stop early.
+		if (itemInput instanceof TransferConvertBuffer) {
+			throw randomItemsRefusal("load-op-randomItems can't read from a pipeline handoff");
+		}
+		// A manifest, sliced or not, is supported: RandomItemInput copies its items with bucket and version ID.
+		// Integrity steps, which read each object once, are refused on the entry node.
+		final var randomInput = new RandomItemInput<>(itemInput);
+		Loggers.MSG.info("Reading items picked at random from {} loaded items", randomInput.size());
+		return randomInput;
+	}
+
+	private static RunTerminalException randomItemsRefusal(final String message) {
+		return new RunTerminalException(IntegrityTerminalException.Category.CONFIGURATION, message, null);
+	}
+
+	private static void closeQuietly(final AutoCloseable input) {
+		if (input == null) {
+			return;
+		}
+		try {
+			input.close();
+		} catch (final Exception e) {
+			Loggers.ERR.debug("Failed to close a refused item input: {}", e.toString());
+		}
 	}
 
 	private static <I extends Item> int loadSrcItems(

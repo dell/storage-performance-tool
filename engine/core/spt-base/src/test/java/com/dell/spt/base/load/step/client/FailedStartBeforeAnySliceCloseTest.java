@@ -174,6 +174,25 @@ class FailedStartBeforeAnySliceCloseTest {
 		assertNothingPublished();
 	}
 
+	/** Integrity reads each object once, so random picks are refused before any engine starts. */
+	@Test
+	void aMetadataReadWithRandomItemsIsRefusedBeforeAnySliceStarts() throws Exception {
+		final Config config = readConfig();
+		config.val("load-op-randomItems", true);
+		final TestLoadStepClient client = metadataClient(config, entryFactory(mock(LoadStep.class)), OpType.READ);
+
+		final Throwable failure = assertStartFails(
+						client, "load-op-randomItems can't be used with integrity verification, which reads each object once");
+		IntegrityTerminalException integrity = null;
+		for (Throwable cause = failure; cause != null && integrity == null; cause = cause.getCause()) {
+			integrity = cause instanceof IntegrityTerminalException found ? found : null;
+		}
+		assertEquals(IntegrityTerminalException.Category.CONFIGURATION, integrity.category(), causes(failure));
+
+		assertClosesCleanlyTwice(client);
+		assertNothingPublished();
+	}
+
 	@Test
 	void aMetadataReadWhoseItemsFileIsMissingClosesCleanly() throws Exception {
 		final Config config = readConfig();
