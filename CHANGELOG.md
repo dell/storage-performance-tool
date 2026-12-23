@@ -16,6 +16,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 - **Old internal engine image no longer treated as SPT** — Port-conflict reports no longer count a container from the pre-release internal `mongoose-v5` image as an SPT container. Containers from `ghcr.io/dell/storage-performance-tool`, from any image whose name contains `spt`, or named `spt-verify*` count as before.
 - **Engine Makefile and helper scripts** — The engine `Makefile` drops its `docker-push`, `docker-build-push`, `docker-login` and `docker-setup` targets, which needed a helper script that was not shipped; `./gradlew :bundle:dockerPushImage` still pushes to the configured registry. The developer helper scripts under `cli/tools` and `engine/tools` default to placeholder hosts, endpoints and credentials, so set `HOSTS`, `S3_ENDPOINT(S)`, `S3_ACCESS_KEY` and `S3_SECRET_KEY` for your environment.
 
+### Fixed
+
+- **Split reads with a small driver queue** — A read that splits each object into range GETs (`--part-size` on a seeded `read`, or an `--engine-override` of `item.data.ranges.threshold`) no longer fails ranges with `FAIL_TIMEOUT` after 30 s when `storage.driver.limit.queue.input` is small. Split reads now get a window like multipart uploads: a few objects are read at a time, each with up to `--threads` ranges in flight, and the next object starts once the previous one has queued its last range and one more of its ranges has ended. This also removes the read-ahead of up to about 1,000,000 queued ranges, and the out-of-memory error with many ranges per object. **Compatibility:** a split read's duration (`Duration*` in the metrics files) no longer includes its wait behind other objects' ranges, so it is lower for the same workload; latency (`Latency*`) is unchanged. `--mpu-concurrent-objects` now also limits split reads.
+
 ## [5.17.5] - 2026-12-14
 
 ### Fixed

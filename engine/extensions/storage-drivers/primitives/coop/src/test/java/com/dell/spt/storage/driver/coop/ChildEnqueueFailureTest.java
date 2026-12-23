@@ -333,6 +333,25 @@ final class ChildEnqueueFailureTest {
 	}
 
 	/**
+	 * Past the dispatch deadline, a child enqueued through the extension seam for an admitted read
+	 * that is not driver-queued is refused its claim on the read, and the read gives its slots back.
+	 */
+	@Test
+	void aChildRefusedItsClaimOnAnAdmittedReadGivesTheReadsSlotsBack() throws Exception {
+		driver(1);
+		final CoopStorageDriverBase<Item, Operation<Item>> base = driver;
+		final var read = composite(OpType.READ, 3);
+		assertTrue(base.tryAcquireMpuObjectPermit(op(read)));
+		assertEquals(3, base.readRangeSlots.get());
+		driver.operationLifecycle().enforceDispatchDeadline(System.nanoTime() - 1);
+
+		assertFalse(base.enqueueChildOperation(op(read), op(read), "completion operation"));
+
+		assertEquals(0, base.readRangeSlots.get());
+		assertTrue(driver.childOpQueue.isEmpty(), () -> "queued: " + driver.childOpQueue);
+	}
+
+	/**
 	 * The upload's completion cannot be queued: the upload is published as a {@code FAIL_TIMEOUT}
 	 * failure and is not left dispatched.
 	 */
@@ -448,17 +467,24 @@ final class ChildEnqueueFailureTest {
 	}
 
 	/**
-	 * A read windowed by {@code mpuMaxParts} to 2 ranges, with a 1-slot queue: range 1 is queued and
-	 * range 2 times out, so range 4, not started yet, is settled with it and range 3 is never sent.
-	 * Range 1's success then finalizes the read, counted once with {@code FAIL_TIMEOUT}.
+	 * A read windowed by the configured part limit to 2 ranges, with a 1-slot queue: range 1 is queued
+	 * and range 2 times out, so range 4, not started yet, is settled with it and range 3 is never sent.
+	 * Range 1's success then finalizes the read, counted once with {@code FAIL_TIMEOUT}. The read is
+	 * admitted as the dispatch task admits it, so its range slots must all come back.
 	 */
 	@Test
 	void aWindowedRangeReadWhoseRangeTimesOutSettlesTheRangesNotStarted() throws Exception {
-		driver(1);
-		final var maxParts = CoopStorageDriverBase.class.getDeclaredField("mpuMaxParts");
-		maxParts.setAccessible(true);
-		maxParts.setInt(driver, 2);
+		final Config cfg = CompositeReadFailureDriverTest.cfg();
+		when(cfg.intVal("driver-limit-queue-input")).thenReturn(1);
+		when(cfg.intVal("driver-limit-multipart-parts")).thenReturn(2);
+		driver = new Driver(dataInput, cfg);
+		final Output<Operation<Item>> out = mock(Output.class);
+		when(out.put(any(Operation.class))).thenAnswer(invocation -> results.add(invocation.getArgument(0)));
+		driver.operationResultOutput(out);
 		final var read = composite(OpType.READ, 4);
+		final CoopStorageDriverBase<Item, Operation<Item>> base = driver;
+		assertTrue(base.tryAcquireMpuObjectPermit(op(read)));
+		assertEquals(2, base.readRangeSlots.get());
 		final var ranges = (List<PartialDataOperationImpl<DataItem>>) (List<?>) read.subOperations();
 		initiate(read);
 		await(() -> {
@@ -475,5 +501,6 @@ final class ChildEnqueueFailureTest {
 		finalize(read, Operation.Status.valueOf(read.get("mpuFailure")));
 		assertEquals(List.of(Operation.Status.FAIL_TIMEOUT), countedResults(read));
 		assertNothingOutstanding();
+		assertEquals(0, base.readRangeSlots.get());
 	}
 }
