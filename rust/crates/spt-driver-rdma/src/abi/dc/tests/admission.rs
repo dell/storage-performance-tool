@@ -1,5 +1,10 @@
 use super::*;
 
+const WARM: crate::Policy = crate::Policy {
+    warn: false,
+    prewarm: true,
+};
+
 fn fixture_plan() -> (spt_nic::Inventory, spt_nic::Plan) {
     use spt_nic::Inventory;
     let document: serde_json::Value = serde_json::from_str(include_str!(concat!(
@@ -35,9 +40,9 @@ async fn all_selected_devices_precede_prewarm_and_roll_back_on_stop() {
         plan: &selected,
         request: &request,
         index: 0,
-        warn: false,
+        policy: WARM,
     };
-    let open = |_: &str, _: &Gid| Target::create(domain(), &plan(), 42).map(Rc::new);
+    let open = |_: &str, _: &Gid| Target::create(domain(), &plan(), 42).map(Arc::new);
     let mut stale = inventory.clone();
     let last = selected.nic_set.last().unwrap();
     stale
@@ -65,7 +70,7 @@ async fn all_selected_devices_precede_prewarm_and_roll_back_on_stop() {
     assert_eq!(events.matches('M').count(), 1);
     assert_eq!(events.matches('m').count(), 1);
     assert_eq!(events.matches("qscpd").count(), 4);
-    let mut ready = account
+    let ready = account
         .admit_with(step(&inventory), || false, open)
         .unwrap();
     assert!(!ready.shortfall());
@@ -74,10 +79,10 @@ async fn all_selected_devices_precede_prewarm_and_roll_back_on_stop() {
         EVENTS.take(),
         format!("{}{}", "PGCSQIR".repeat(4), "M".repeat(8))
     );
-    assert!(ready.get(0, 4, 64).is_err());
-    assert!(ready.put(2, 1, &[1; 64]).is_err());
-    let put = ready.put(0, 2, &[42; 64]).unwrap();
-    let get = ready.get(1, 0, 64).unwrap();
+    assert!(ready.get(0, 4, 64).await.is_err());
+    assert!(ready.put(2, 1, &[1; 64]).await.is_err());
+    let put = ready.put(0, 2, &[42; 64]).await.unwrap();
+    let get = ready.get(1, 0, 64).await.unwrap();
     assert!(EVENTS.take().is_empty());
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -105,8 +110,8 @@ async fn all_selected_devices_precede_prewarm_and_roll_back_on_stop() {
     for (driver, nic, bytes, request) in [
         (0, 2, 64, put),
         (1, 0, 64, get),
-        (0, 0, 0, ready.put(0, 0, &[]).unwrap()),
-        (1, 2, 0, ready.get(1, 2, 0).unwrap()),
+        (0, 0, 0, ready.put(0, 0, &[]).await.unwrap()),
+        (1, 2, 0, ready.get(1, 2, 0).await.unwrap()),
     ] {
         let (receipt, finished) = request
             .send(&mut client, "/bucket/key", Policy::default())
@@ -124,19 +129,34 @@ async fn all_selected_devices_precede_prewarm_and_roll_back_on_stop() {
     }
     server.await.unwrap();
     assert!(EVENTS.take().is_empty());
-    let next = ready.get(1, 0, 64).unwrap();
+    // A withdrawn proposal keeps its buffer. A dropped one retires it.
+    let next = ready.get(1, 0, 64).await.unwrap();
+    ready.withdraw(1, 0, next).unwrap();
+    let next = ready.get(1, 0, 64).await.unwrap();
     assert!(EVENTS.take().is_empty());
-    drop(next);
+    {
+        // This NIC's only buffer is in use, so another request waits for it.
+        let mut wait = std::pin::pin!(ready.get(1, 0, 64));
+        let first = std::future::poll_fn(|cx| std::task::Poll::Ready(wait.as_mut().poll(cx)));
+        assert!(first.await.is_pending());
+        drop(next);
+        assert_eq!(EVENTS.take(), "m");
+        drop(wait.await.unwrap());
+        assert_eq!(EVENTS.take(), "Mm");
+    }
+    let counts = ready.counts(1, 0).unwrap();
+    assert_eq!((counts.prewarmed, counts.created), (1, 2));
+    assert_eq!((counts.hits, counts.exhausted), (3, 1));
     ready.close().unwrap();
     assert_eq!(account.mapped(), 0);
     assert_eq!(
         EVENTS.take(),
-        format!("{}{}", "m".repeat(8), "qscpd".repeat(4))
+        format!("{}{}", "m".repeat(7), "qscpd".repeat(4))
     );
 }
 
-#[test]
-fn invalid_route_reports_a_failed_retirement() {
+#[tokio::test]
+async fn invalid_route_reports_a_failed_retirement() {
     if !crate::tests::isolated() {
         return;
     }
@@ -146,20 +166,20 @@ fn invalid_route_reports_a_failed_retirement() {
     for driver in &mut request.steps[0].drivers {
         driver.concurrency = 4;
     }
-    let mut ready = account
+    let ready = account
         .admit_with(
             crate::Admission {
                 inventory: &inventory,
                 plan: &selected,
                 request: &request,
                 index: 0,
-                warn: false,
+                policy: WARM,
             },
             || false,
-            |_, _| Target::create(domain(), &plan(), 42).map(Rc::new),
+            |_, _| Target::create(domain(), &plan(), 42).map(Arc::new),
         )
         .unwrap();
-    let complete = Completed(ready.get(0, 0, 1).unwrap());
+    let complete = Completed(ready.get(0, 0, 1).await.unwrap());
     FAIL.set('m');
     // SAFETY: the fake provider never received the token.
     assert_eq!(
@@ -167,5 +187,5 @@ fn invalid_route_reports_a_failed_retirement() {
         Err(crate::QUARANTINED)
     );
     FAIL.set(' ');
-    assert_eq!(ready.get(0, 4, 1).err(), Some(crate::QUARANTINED));
+    assert_eq!(ready.get(0, 4, 1).await.err(), Some(crate::QUARANTINED));
 }

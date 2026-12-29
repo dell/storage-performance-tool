@@ -169,8 +169,8 @@ fn plan() -> Gid {
     }
 }
 
-fn domain() -> Rc<Domain> {
-    let runtime = Rc::new(Runtime {
+fn domain() -> Arc<Domain> {
+    let runtime = Arc::new(Runtime {
         api: Api {
             supported,
             query_port: port,
@@ -194,7 +194,7 @@ fn domain() -> Rc<Domain> {
         deregister,
         _libraries: std::array::from_fn(|_| Library::open(c"libc.so.6").unwrap()),
     });
-    Rc::new(Domain {
+    Arc::new(Domain {
         runtime,
         context: NonNull::new(marker()).unwrap(),
         pd: NonNull::new(marker()).unwrap(),
@@ -260,7 +260,7 @@ fn offer_owns_registration_and_target_until_completion_or_abandonment() {
     .unwrap();
     let engine = Engine::new(budget, u64::MAX, Pages::Transparent);
     for confirm in [false, true] {
-        let target = Rc::new(Target::create(domain(), &plan(), 42).unwrap());
+        let target = Arc::new(Target::create(domain(), &plan(), 42).unwrap());
         assert_eq!(target.active_mtu(), 4096);
         let lease = RdmaLease::register(&engine.pool(1 << 20), target.domain(), 1 << 20).unwrap();
         let address = lease.0.as_ref().unwrap().mapping.address.as_ptr() as usize;
@@ -309,7 +309,7 @@ async fn registration_survives_until_final_http_receipt_or_cancellation() {
     for cancel in [false, true] {
         client.connect().await.unwrap();
         let mut peer = BufReader::new(listener.accept().await.unwrap().0);
-        let target = Rc::new(Target::create(domain(), &plan(), 42).unwrap());
+        let target = Arc::new(Target::create(domain(), &plan(), 42).unwrap());
         let lease = RdmaLease::register(&engine.pool(1 << 20), target.domain(), 1 << 20).unwrap();
         let transfer = target.get(lease, 64).unwrap();
         drop(target);
@@ -372,7 +372,7 @@ fn failed_deregistration_blocks_an_existing_target() {
         return;
     }
     let engine = crate::tests::engine(4 << 20, 4 << 20);
-    let target = Rc::new(Target::create(domain(), &plan(), 42).unwrap());
+    let target = Arc::new(Target::create(domain(), &plan(), 42).unwrap());
     let pool = engine.pool(2 << 20);
     let a = RdmaLease::register(&pool, target.domain(), 64).unwrap();
     let b = RdmaLease::register(&pool, target.domain(), 64).unwrap();
@@ -392,12 +392,7 @@ fn pool_close_reports_final_domain_failure() {
         return;
     }
     let engine = crate::tests::engine(4 << 20, 4 << 20);
-    let pool = crate::NicPool {
-        nic: "fixture".into(),
-        owner: domain(),
-        pool: engine.pool(1 << 20),
-        idle: Vec::new(),
-    };
+    let pool = crate::NicPool::new("fixture".into(), domain(), engine.pool(1 << 20));
     FAIL.set('p');
     assert_eq!(pool.close(), Err(crate::QUARANTINED));
     assert_eq!(EVENTS.take(), "p");
@@ -409,7 +404,7 @@ fn busy_domain_does_not_mask_target_teardown_failure() {
         return;
     }
     let owner = domain();
-    let target = Rc::new(Target::create(owner.clone(), &plan(), 42).unwrap());
+    let target = Arc::new(Target::create(owner.clone(), &plan(), 42).unwrap());
     FAIL.set('q');
     assert_eq!(target.close(), Err(crate::QUARANTINED));
     assert_eq!(EVENTS.take(), "PGCSQIRq");
@@ -421,12 +416,7 @@ fn rejection_reports_foreign_lease_cleanup_failure() {
         return;
     }
     let engine = crate::tests::engine(4 << 20, 4 << 20);
-    let mut pool = crate::NicPool {
-        nic: "fixture".into(),
-        owner: domain(),
-        pool: engine.pool(1 << 20),
-        idle: Vec::new(),
-    };
+    let mut pool = crate::NicPool::new("fixture".into(), domain(), engine.pool(1 << 20));
     let lease = RdmaLease::register(&pool.pool, domain(), 64).unwrap();
     FAIL.set('m');
     assert_eq!(pool.recycle(lease), Err(crate::QUARANTINED));

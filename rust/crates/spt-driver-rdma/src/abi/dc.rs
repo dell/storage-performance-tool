@@ -12,7 +12,7 @@ use spt_nic::Gid;
 use std::{
     ffi::{CString, c_int},
     ptr::{NonNull, null_mut},
-    rc::Rc,
+    sync::Arc,
 };
 
 type Supported = unsafe extern "C" fn(Ptr) -> bool;
@@ -126,7 +126,7 @@ impl Domain {
 
 /// Own the DCT, its queues and the protection domain used for registration.
 pub struct Target {
-    domain: Rc<Domain>,
+    domain: Arc<Domain>,
     route: Route,
     cq: Option<NonNull<std::ffi::c_void>>,
     srq: Option<NonNull<std::ffi::c_void>>,
@@ -134,23 +134,30 @@ pub struct Target {
     number: u32,
 }
 
+// SAFETY: verbs objects outside a thread domain may be used and destroyed
+// from any thread (ibv_alloc_td(3)). The queues are created before the
+// target is shared and destroyed once by its last owner.
+unsafe impl Send for Target {}
+// SAFETY: as above. A shared target is only read to build a token.
+unsafe impl Sync for Target {}
+
 impl Runtime {
     /// Recheck the worker's planned route against the provider before
     /// allocating any data buffers. Never fall back to another GID.
-    pub fn target(self: &Rc<Self>, nic: &str, gid: &Gid) -> Result<Rc<Target>> {
+    pub fn target(self: &Arc<Self>, nic: &str, gid: &Gid) -> Result<Arc<Target>> {
         let name = CString::new(nic).map_err(|_| "invalid RDMA interface name")?;
         // SAFETY: the interface name is a NUL-terminated string.
         let index = unsafe { libc::if_nametoindex(name.as_ptr()) };
         if index == 0 || !gid.roce_v2 || gid.port != u32::from(PORT) || gid.index > u8::MAX.into() {
             return Err("expected a selected RoCE v2 port 1 GID");
         }
-        let domain = Rc::new(self.domain(&gid.device)?);
-        Target::create(domain, gid, index).map(Rc::new)
+        let domain = Arc::new(self.domain(&gid.device)?);
+        Target::create(domain, gid, index).map(Arc::new)
     }
 }
 
 impl Target {
-    fn create(domain: Rc<Domain>, gid: &Gid, interface: u32) -> Result<Self> {
+    fn create(domain: Arc<Domain>, gid: &Gid, interface: u32) -> Result<Self> {
         crate::healthy()?;
         let result = Self::build(domain, gid, interface);
         // Rollback can fail after a transition error.
@@ -158,7 +165,7 @@ impl Target {
         result
     }
 
-    fn build(domain: Rc<Domain>, gid: &Gid, interface: u32) -> Result<Self> {
+    fn build(domain: Arc<Domain>, gid: &Gid, interface: u32) -> Result<Self> {
         let route = domain.route(gid, interface)?;
         let mut target = Self {
             domain,
@@ -243,8 +250,8 @@ impl Target {
     }
 
     /// A verification probe must release the queues and the domain.
-    pub fn close(self: Rc<Self>) -> Result<()> {
-        if Rc::strong_count(&self) != 1 || Rc::strong_count(&self.domain) != 1 {
+    pub fn close(self: Arc<Self>) -> Result<()> {
+        if Arc::strong_count(&self) != 1 || Arc::strong_count(&self.domain) != 1 {
             drop(self);
             crate::healthy()?;
             return Err("RDMA target still in use");
@@ -253,7 +260,7 @@ impl Target {
         crate::healthy()
     }
 
-    pub fn domain(&self) -> Rc<Domain> {
+    pub fn domain(&self) -> Arc<Domain> {
         self.domain.clone()
     }
 
@@ -262,7 +269,7 @@ impl Target {
     }
 
     /// Fill exactly the bytes proposed for a PUT, even on a reused lease.
-    pub fn put(self: &Rc<Self>, mut lease: RdmaLease, payload: &[u8]) -> Result<Transfer> {
+    pub fn put(self: &Arc<Self>, mut lease: RdmaLease, payload: &[u8]) -> Result<Transfer> {
         crate::healthy()?;
         let result = (|| {
             let bytes = u32::try_from(payload.len()).map_err(|_| "RDMA payload too large")?;
@@ -273,17 +280,18 @@ impl Target {
         result
     }
 
-    pub fn get(self: &Rc<Self>, lease: RdmaLease, bytes: u32) -> Result<Transfer> {
+    pub fn get(self: &Arc<Self>, lease: RdmaLease, bytes: u32) -> Result<Transfer> {
         crate::healthy()?;
         let result = self.offer(lease, bytes, Operation::Get);
         crate::healthy()?;
         result
     }
 
-    fn offer(self: &Rc<Self>, lease: RdmaLease, bytes: u32, op: Operation) -> Result<Transfer> {
+    fn offer(self: &Arc<Self>, lease: RdmaLease, bytes: u32, op: Operation) -> Result<Transfer> {
         let region = lease.0.as_ref().unwrap();
-        let owner: Rc<dyn crate::Registrar> = self.domain();
-        if !Rc::ptr_eq(&region.owner, &owner) || bytes as usize > region.length {
+        // Compare without touching the shared reference count.
+        let domain = Arc::as_ptr(&self.domain).cast::<()>();
+        if Arc::as_ptr(&region.owner).cast::<()>() != domain || bytes as usize > region.length {
             return Err("invalid RDMA target or transfer length");
         }
         // SAFETY: this region was registered by our domain and remains
@@ -335,12 +343,17 @@ impl Drop for Target {
 /// A live request. Tokens contain a remote key and must never be logged.
 pub struct Transfer {
     lease: RdmaLease,
-    _target: Rc<Target>,
+    _target: Arc<Target>,
     token: Token,
     op: Operation,
 }
 
 impl Transfer {
+    /// Recover the lease without ever publishing the token.
+    pub(crate) fn unsent(self) -> RdmaLease {
+        self.lease
+    }
+
     /// Keep the registration and target alive until the entire HTTP reply
     /// is consumed. Cancellation and all errors retire the registration.
     /// No safe method recycles a buffer based on a peer's assertion alone.

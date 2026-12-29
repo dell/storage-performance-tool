@@ -1,8 +1,8 @@
 use crate::manifest::Manifest;
 use crate::naming::{Naming, destinations};
 use crate::{
-    CHUNK_SIZE, DEFAULT_LAYER_SIZE, DEFAULT_SEED, SeedRingBuffer, fnv1a_64, generate_data,
-    xor_shift,
+    CHUNK_SIZE, DEFAULT_LAYER_SIZE, DEFAULT_SEED, SeedRingBuffer, SizeBounds, fnv1a_64,
+    generate_data, xor_shift,
 };
 use serde_json::Value;
 use std::io::{self, Write};
@@ -253,6 +253,17 @@ impl Items {
     /// Configured size for generated items. File items carry their own sizes.
     pub fn size(&self) -> usize {
         self.size
+    }
+
+    /// Every size this step can transfer, known before its first operation.
+    pub fn sizes(&self) -> SizeBounds {
+        match &self.source {
+            Source::Generated(_) => SizeBounds {
+                items: 1,
+                ranges: vec![[self.size as u64; 2]],
+            },
+            Source::File(file) => file.sizes().clone(),
+        }
     }
 
     /// Replace the caller's buffer with the rooted request path.

@@ -7,6 +7,7 @@ use std::{
         atomic::{AtomicU64, Ordering::Relaxed},
     },
 };
+use tokio::sync::Notify;
 
 type Result<T> = std::result::Result<T, &'static str>;
 
@@ -109,6 +110,7 @@ impl Engine {
         Pool {
             account: self.0.clone(),
             local: Arc::new(Counter::new(bytes)),
+            freed: Arc::default(),
         }
     }
 }
@@ -117,6 +119,8 @@ impl Engine {
 pub(crate) struct Pool {
     account: Arc<Account>,
     local: Arc<Counter>,
+    // Signalled whenever a buffer or its charge comes back.
+    freed: Arc<Notify>,
 }
 
 struct Charge {
@@ -135,6 +139,7 @@ impl Drop for Charge {
     fn drop(&mut self) {
         self.pool.local.refund(self.bytes);
         self.pool.account.total.refund(self.bytes);
+        self.pool.wake();
     }
 }
 
@@ -146,6 +151,17 @@ impl Pool {
         let charge = mapping_bytes(bytes, self.account.pages.size())?;
         let free = |counter: &Counter| counter.limit - counter.used.load(Relaxed);
         Ok(charge.saturating_sub(free(&self.local).min(free(&self.account.total))))
+    }
+    /// Whether an empty pool could hold this buffer.
+    pub(crate) fn fits(&self, bytes: u64) -> Result<bool> {
+        let charge = mapping_bytes(bytes, self.account.pages.size())?;
+        Ok(charge <= self.local.limit.min(self.account.total.limit))
+    }
+    pub(crate) fn freed(&self) -> Arc<Notify> {
+        self.freed.clone()
+    }
+    pub(crate) fn wake(&self) {
+        self.freed.notify_waiters();
     }
     pub(crate) fn owns(&self, mapping: &Mapping) -> bool {
         Arc::ptr_eq(&self.local, &mapping.charge.as_ref().unwrap().pool.local)

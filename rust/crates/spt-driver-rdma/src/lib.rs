@@ -8,12 +8,14 @@ mod abi;
 mod admission;
 pub use admission::{Admission, Admitted};
 mod memory;
+mod pool;
+pub use pool::{NicPool, PoolCounts};
 
 pub use abi::{Completed, Domain, Runtime, Target, Transfer};
 pub use memory::{Engine, Pages};
 use memory::{Mapping, Pool};
 use spt_nic::pool::{Request, State, StepDemand, mapping_bytes, registration_size};
-use std::{ffi::c_void, ptr::NonNull, rc::Rc};
+use std::{ffi::c_void, ptr::NonNull, sync::Arc};
 
 const QUARANTINED: &str = "RDMA cleanup failed, restart worker";
 
@@ -36,25 +38,29 @@ fn healthy() -> Result<()> {
 type Result<T> = std::result::Result<T, &'static str>;
 
 // Private so safe clients cannot manufacture a foreign registration.
-trait Registrar {
+trait Registrar: Send + Sync {
     fn register(&self, mapping: &Mapping, size: usize) -> Result<NonNull<c_void>>;
     /// The registration belongs to this domain. All users must have stopped.
     unsafe fn deregister(&self, mr: NonNull<c_void>) -> bool;
 }
 
 struct Region {
-    owner: Rc<dyn Registrar>,
+    owner: Arc<dyn Registrar>,
     mapping: Mapping,
     mr: NonNull<c_void>,
     length: usize,
 }
+
+// SAFETY: the region is the only owner of its registration and mapping, and
+// neither is tied to a thread. All access needs exclusive ownership.
+unsafe impl Send for Region {}
 
 /// Exclusive registration. The provider, domain and mapped storage stay
 /// live even if the original pool and runtime handles have been dropped.
 pub struct RdmaLease(Option<Region>);
 
 impl RdmaLease {
-    fn register(pool: &Pool, owner: Rc<dyn Registrar>, size: u64) -> Result<Self> {
+    fn register(pool: &Pool, owner: Arc<dyn Registrar>, size: u64) -> Result<Self> {
         let mapping = pool.map(size)?;
         let length = size as usize;
         let mr = match owner.register(&mapping, length) {
@@ -75,6 +81,15 @@ impl RdmaLease {
 
     pub fn capacity(&self) -> usize {
         self.0.as_ref().unwrap().length
+    }
+
+    fn charged(&self) -> u64 {
+        self.0.as_ref().unwrap().mapping.charged()
+    }
+
+    fn belongs(&self, owner: &Arc<dyn Registrar>, pool: &Pool) -> bool {
+        let region = self.0.as_ref().unwrap();
+        Arc::ptr_eq(&region.owner, owner) && pool.owns(&region.mapping)
     }
 
     /// Fill the registered memory before publishing a token. No mapped
@@ -123,54 +138,11 @@ impl Drop for RdmaLease {
     }
 }
 
-pub struct NicPool {
-    pub nic: String,
-    owner: Rc<dyn Registrar>,
-    pool: Pool,
-    idle: Vec<RdmaLease>,
-}
-
-impl NicPool {
-    pub fn take(&mut self, bytes: u64) -> Result<RdmaLease> {
-        self.pool.check()?;
-        let bytes = registration_size(bytes)?;
-        if let Some(i) = self.idle.iter().position(|r| r.capacity() as u64 >= bytes) {
-            return Ok(self.idle.swap_remove(i));
-        }
-        // Plan eviction using actual page charges. If even all idle regions
-        // cannot cover the deficit, keep them registered for smaller calls.
-        if !self.idle.is_empty() {
-            let mut deficit = self.pool.deficit(bytes)?;
-            let mut keep = self.idle.len();
-            while deficit > 0 {
-                keep = keep
-                    .checked_sub(1)
-                    .ok_or("RDMA mapped-byte ceiling exceeded")?;
-                let region = self.idle[keep].0.as_ref().unwrap();
-                deficit = deficit.saturating_sub(region.mapping.charged());
-            }
-            while self.idle.len() > keep {
-                self.idle.pop().unwrap().close()?;
-            }
-        }
-        RdmaLease::register(&self.pool, self.owner.clone(), bytes)
-    }
-    pub fn recycle(&mut self, lease: RdmaLease) -> Result<()> {
-        healthy()?;
-        let region = lease.0.as_ref().unwrap();
-        if !Rc::ptr_eq(&region.owner, &self.owner) || !self.pool.owns(&region.mapping) {
-            lease.close()?;
-            return Err("foreign RDMA lease");
-        }
-        self.idle.push(lease);
-        Ok(())
-    }
-    pub fn close(self) -> Result<()> {
-        // The pool may hold the final domain reference. All drop failures
-        // quarantine the worker, including failed deregistration of idle MRs.
-        drop(self);
-        healthy()
-    }
+/// What to do about a short budget, and whether to register up front.
+#[derive(Clone, Copy)]
+pub struct Policy {
+    pub warn: bool,
+    pub prewarm: bool,
 }
 
 pub struct Prepared {
@@ -244,15 +216,15 @@ impl Engine {
         request: &Request,
         index: usize,
         names: &[String],
-        domains: &[Rc<Domain>],
-        warn: bool,
+        domains: &[Arc<Domain>],
+        policy: Policy,
         stop: impl Fn() -> bool,
     ) -> Result<Prepared> {
         let domains = domains
             .iter()
-            .map(|d| d.clone() as Rc<dyn Registrar>)
+            .map(|d| d.clone() as Arc<dyn Registrar>)
             .collect::<Vec<_>>();
-        self.prepare_with(request, index, names, &domains, warn, stop)
+        self.prepare_with(request, index, names, &domains, policy, stop)
     }
 
     fn prepare_with(
@@ -260,8 +232,8 @@ impl Engine {
         request: &Request,
         index: usize,
         names: &[String],
-        domains: &[Rc<dyn Registrar>],
-        warn: bool,
+        domains: &[Arc<dyn Registrar>],
+        policy: Policy,
         stop: impl Fn() -> bool,
     ) -> Result<Prepared> {
         self.check()?;
@@ -282,60 +254,58 @@ impl Engine {
         }
         let available = self.budget().budget_bytes.saturating_sub(live);
         let shortfall = step.pools_need_bytes > available;
-        if shortfall && !warn {
+        if shortfall && !policy.warn {
             return Err("RDMA pool shortfall");
         }
         let limits = shares(step, available, names.len(), self.pages().size())?;
-        let prepared = self.warm(step, domains, shortfall, limits, stop);
+        let mut prepared = Prepared {
+            drivers: Vec::with_capacity(step.drivers.len()),
+            shortfall,
+        };
+        let warmed = self.warm(step, domains, policy.prewarm, limits, stop, &mut prepared);
         // An error may have dropped partially prepared pools. A failed
         // deregistration during rollback takes precedence over that error.
+        if warmed.is_err() {
+            drop(prepared);
+            self.check()?;
+            return Err(warmed.unwrap_err());
+        }
         self.check()?;
-        prepared
+        Ok(prepared)
     }
 
     fn warm(
         &self,
         step: &StepDemand,
-        domains: &[Rc<dyn Registrar>],
-        shortfall: bool,
+        domains: &[Arc<dyn Registrar>],
+        prewarm: bool,
         limits: Vec<u64>,
         stop: impl Fn() -> bool,
-    ) -> Result<Prepared> {
-        let mut drivers = Vec::new();
+        prepared: &mut Prepared,
+    ) -> Result<()> {
         for (driver, share) in step.drivers.iter().zip(limits) {
-            let mut pools = Vec::new();
+            prepared.drivers.push(Vec::with_capacity(domains.len()));
             for (nic, owner) in driver.nics.iter().zip(domains) {
                 if stop() {
                     return Err("RDMA preparation cancelled");
                 }
-                let pool = self.pool(share);
-                let mut idle = Vec::new();
-                if driver.prewarm && nic.count != 0 && nic.need_bytes != 0 {
+                let pools = prepared.drivers.last_mut().unwrap();
+                pools.push(NicPool::new(
+                    nic.nic.clone(),
+                    owner.clone(),
+                    self.pool(share),
+                ));
+                if prewarm && driver.prewarm && nic.count != 0 && nic.need_bytes != 0 {
                     let count = nic.count.min(share / (nic.need_bytes / nic.count));
-                    for _ in 0..count {
-                        if stop() {
-                            return Err("RDMA preparation cancelled");
-                        }
-                        idle.push(RdmaLease::register(
-                            &pool,
-                            owner.clone(),
-                            nic.size_class_bytes,
-                        )?);
-                    }
+                    let pool = pools.last_mut().unwrap();
+                    pool.prewarm(count, nic.size_class_bytes, &stop)?;
                 }
-                pools.push(NicPool {
-                    nic: nic.nic.clone(),
-                    owner: owner.clone(),
-                    pool,
-                    idle,
-                });
             }
-            drivers.push(pools);
         }
         if stop() {
             return Err("RDMA preparation cancelled");
         }
-        Ok(Prepared { drivers, shortfall })
+        Ok(())
     }
 }
 

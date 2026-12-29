@@ -19,7 +19,7 @@ pub(super) fn check(plan: &mut Plan, inventory: &mut Inventory) -> Access {
         any(target_arch = "x86_64", target_arch = "aarch64")
     ))]
     if let Ok(runtime) = spt_driver_rdma::Runtime::load() {
-        let runtime = std::rc::Rc::new(runtime);
+        let runtime = std::sync::Arc::new(runtime);
         let denied = probe(plan, inventory, |nic, gid| {
             if !uverbs_accessible(&gid.device) {
                 return None;

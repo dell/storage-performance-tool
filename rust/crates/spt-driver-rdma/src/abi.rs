@@ -2,15 +2,19 @@
 //! never a provider's private dispatch table or a header-only wrapper.
 mod dc;
 pub use dc::{Completed, Target, Transfer};
-use std::rc::Rc;
 use std::{
     ffi::{CStr, c_char, c_int, c_void},
     ptr::NonNull,
+    sync::Arc,
 };
 
 type Result<T> = std::result::Result<T, &'static str>;
 type Ptr = *mut c_void;
 struct Library(NonNull<c_void>);
+// SAFETY: a dynamic library handle belongs to the process, not a thread.
+unsafe impl Send for Library {}
+// SAFETY: dlvsym may be called concurrently on one handle.
+unsafe impl Sync for Library {}
 
 impl Library {
     fn open(name: &CStr) -> Result<Self> {
@@ -92,7 +96,7 @@ impl Runtime {
     }
 
     /// Only open the device selected by this worker's NIC plan.
-    pub fn domain(self: &Rc<Self>, device: &str) -> Result<Domain> {
+    pub fn domain(self: &Arc<Self>, device: &str) -> Result<Domain> {
         crate::healthy()?;
         let mut count = 0;
         // SAFETY: count is writable. A non-null result owns count devices
@@ -147,10 +151,17 @@ impl Runtime {
 
 /// A protection domain borrows the runtime and owns the device context.
 pub struct Domain {
-    runtime: Rc<Runtime>,
+    runtime: Arc<Runtime>,
     context: NonNull<c_void>,
     pd: NonNull<c_void>,
 }
+
+// SAFETY: "By default all verbs objects are safe for multi-threaded access"
+// (ibv_alloc_td(3)), and this crate creates no thread domain. This is the
+// only owner of both handles. It releases them once, after their last user.
+unsafe impl Send for Domain {}
+// SAFETY: as above. Shared callers only register and deregister memory.
+unsafe impl Sync for Domain {}
 
 impl Drop for Domain {
     fn drop(&mut self) {
@@ -208,7 +219,7 @@ mod tests {
     #[test]
     #[ignore = "needs glibc with libibverbs, libmlx5 and librdmacm"]
     fn installed_runtime_matches_and_absent_device_is_refused() {
-        let runtime = Rc::new(Runtime::load().unwrap());
+        let runtime = Arc::new(Runtime::load().unwrap());
         assert!(runtime.domain("spt-no-such-device").is_err());
     }
 }

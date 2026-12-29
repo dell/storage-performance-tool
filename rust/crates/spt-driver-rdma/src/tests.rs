@@ -1,23 +1,23 @@
 use super::*;
 use spt_nic::pool::{Capacity, Kind, Operation, Sizes, Step, Workload};
-use std::cell::Cell;
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 const MIB: u64 = 1 << 20;
 #[derive(Default)]
 struct Fixture {
-    registered: Cell<u64>,
-    released: Cell<u64>,
+    registered: AtomicU64,
+    released: AtomicU64,
     fail_at: u64,
     fail_release: bool,
 }
 
 impl Registrar for Fixture {
     fn register(&self, mapping: &Mapping, _size: usize) -> Result<NonNull<c_void>> {
-        let n = self.registered.get() + 1;
+        let n = self.registered.load(Relaxed) + 1;
         if n == self.fail_at {
             return Err("fixture registration failure");
         }
-        self.registered.set(n);
+        self.registered.store(n, Relaxed);
         // The stand-in MR handle is the mapping address itself.
         Ok(mapping.address)
     }
@@ -26,7 +26,7 @@ impl Registrar for Fixture {
         // the first page without dereferencing a possibly stale pointer.
         let mut state = 0;
         assert_eq!(unsafe { libc::mincore(pointer.as_ptr(), 1, &mut state) }, 0);
-        self.released.set(self.released.get() + 1);
+        self.released.fetch_add(1, Relaxed);
         !self.fail_release
     }
 }
@@ -65,9 +65,16 @@ pub(crate) fn request() -> Request {
     }
 }
 
+fn policy(warn: bool) -> Policy {
+    Policy {
+        warn,
+        prewarm: true,
+    }
+}
+
 fn prepare(
     engine: &Engine,
-    fixture: &Rc<Fixture>,
+    fixture: &Arc<Fixture>,
     warn: bool,
     stop: impl Fn() -> bool,
 ) -> Result<Prepared> {
@@ -76,7 +83,7 @@ fn prepare(
         0,
         &["a".into(), "b".into()],
         &[fixture.clone(), fixture.clone()],
-        warn,
+        policy(warn),
         stop,
     )
 }
@@ -85,25 +92,27 @@ fn prepare(
 fn registration_failure_and_stop_roll_back_every_nic() {
     for fail_at in 1..=6 {
         let engine = engine(8 * MIB, 6 * MIB);
-        let fixture = Rc::new(Fixture {
+        let fixture = Arc::new(Fixture {
             fail_at,
             ..Default::default()
         });
         assert!(prepare(&engine, &fixture, false, || false).is_err());
-        assert_eq!(fixture.registered.get(), fail_at - 1);
-        assert_eq!(fixture.released.get(), fail_at - 1);
+        assert_eq!(fixture.registered.load(Relaxed), fail_at - 1);
+        assert_eq!(fixture.released.load(Relaxed), fail_at - 1);
         assert_eq!(engine.mapped(), 0);
     }
     for after in 0..=6 {
         let engine = engine(8 * MIB, 6 * MIB);
-        let fixture = Rc::new(Fixture::default());
+        let fixture = Arc::new(Fixture::default());
         assert!(
-            prepare(&engine, &fixture, false, || fixture.registered.get()
+            prepare(&engine, &fixture, false, || fixture
+                .registered
+                .load(Relaxed)
                 >= after)
             .is_err()
         );
-        assert_eq!(fixture.registered.get(), after);
-        assert_eq!(fixture.released.get(), after);
+        assert_eq!(fixture.registered.load(Relaxed), after);
+        assert_eq!(fixture.released.load(Relaxed), after);
         assert_eq!(engine.mapped(), 0);
     }
 }
@@ -111,36 +120,37 @@ fn registration_failure_and_stop_roll_back_every_nic() {
 #[test]
 fn live_lease_retains_registration_and_budget_across_pool_shutdown() {
     let engine = engine(8 * MIB, 8 * MIB);
-    let fixture = Rc::new(Fixture::default());
+    let fixture = Arc::new(Fixture::default());
     let mut step = prepare(&engine, &fixture, false, || false).unwrap();
     assert_eq!(engine.mapped(), 6 * MIB);
     let pool = &mut step.drivers[0][0];
-    let lease = pool.take(18).unwrap();
-    assert!(pool.take(2 * MIB).is_err());
+    let lease = pool.take(18).unwrap().unwrap();
+    // This size needs the other buffer's room, so it can only wait.
+    assert!(pool.take(2 * MIB).unwrap().is_none());
     pool.recycle(lease).unwrap();
-    let mut lease = pool.take(MIB).unwrap();
+    let mut lease = pool.take(MIB).unwrap().unwrap();
     lease.fill(&[42; 64]).unwrap();
     assert!(lease.fill(&vec![0; MIB as usize + 1]).is_err());
-    assert_eq!(fixture.registered.get(), 6);
+    assert_eq!(fixture.registered.load(Relaxed), 6);
     drop(step);
-    assert_eq!(fixture.released.get(), 5);
+    assert_eq!(fixture.released.load(Relaxed), 5);
     assert_eq!(engine.mapped(), MIB);
     lease.close().unwrap();
-    assert_eq!(fixture.released.get(), 6);
+    assert_eq!(fixture.released.load(Relaxed), 6);
     assert_eq!(engine.mapped(), 0);
 }
 
 #[test]
 fn memlock_is_mandatory_and_warn_never_lifts_either_limit() {
-    let fixture = Rc::new(Fixture::default());
+    let fixture = Arc::new(Fixture::default());
     assert!(prepare(&engine(8 * MIB, 6 * MIB - 1), &fixture, true, || false).is_err());
     let engine = engine(6 * MIB, 8 * MIB);
     assert!(prepare(&engine, &fixture, false, || false).is_err());
-    assert_eq!(fixture.registered.get(), 0);
+    assert_eq!(fixture.registered.load(Relaxed), 0);
     let mut step = prepare(&engine, &fixture, true, || false).unwrap();
     assert!(step.shortfall);
     assert!(engine.mapped() <= 6 * MIB);
-    let lease = step.drivers[0][0].take(4).unwrap();
+    let lease = step.drivers[0][0].take(4).unwrap().unwrap();
     assert!(step.drivers[1][0].recycle(lease).is_err());
     drop(step);
     assert_eq!(engine.mapped(), 0);
@@ -210,7 +220,7 @@ fn unprovisioned_huge_pages_never_fall_back_and_restore_charges() {
 #[test]
 fn dropping_a_concurrent_driver_refunds_only_its_own_mappings() {
     let engine = engine(8 * MIB, 16 * MIB);
-    let fixture = Rc::new(Fixture::default());
+    let fixture = Arc::new(Fixture::default());
     let mut step = prepare(&engine, &fixture, false, || false).unwrap();
     drop(step.drivers.pop());
     assert_eq!(engine.mapped(), 3 * MIB);
@@ -224,13 +234,13 @@ fn dropping_a_concurrent_driver_refunds_only_its_own_mappings() {
 #[test]
 fn tight_budget_shares_pre_warm_across_concurrent_drivers() {
     let account = engine(4 * MIB, 8 * MIB);
-    let fixture = Rc::new(Fixture::default());
+    let fixture = Arc::new(Fixture::default());
     let mut step = prepare(&account, &fixture, true, || false).unwrap();
     assert!(step.shortfall);
     assert_eq!(account.mapped(), 4 * MIB);
     for driver in &mut step.drivers {
         for pool in driver {
-            assert_eq!(pool.take(MIB).unwrap().capacity(), MIB as usize);
+            assert_eq!(pool.take(MIB).unwrap().unwrap().capacity(), MIB as usize);
         }
     }
 }
@@ -238,7 +248,7 @@ fn tight_budget_shares_pre_warm_across_concurrent_drivers() {
 #[test]
 fn late_sizes_get_slack_without_displacing_known_demand() {
     let account = engine(6 * MIB, 8 * MIB);
-    let fixture = Rc::new(Fixture::default());
+    let fixture = Arc::new(Fixture::default());
     let mut plan = request();
     plan.steps[0].drivers[1].operations[0].sizes = Sizes {
         unknown: Some("late inventory".into()),
@@ -250,18 +260,18 @@ fn late_sizes_get_slack_without_displacing_known_demand() {
             0,
             &["a".into(), "b".into()],
             &[fixture.clone(), fixture],
-            false,
+            policy(false),
             || false,
         )
         .unwrap();
     assert_eq!(account.mapped(), 3 * MIB);
-    let _late = step.drivers[1][0].take(MIB).unwrap();
-    let _other = step.drivers[1][1].take(MIB).unwrap();
+    let _late = step.drivers[1][0].take(MIB).unwrap().unwrap();
+    let _other = step.drivers[1][1].take(MIB).unwrap().unwrap();
 }
 
 #[test]
 fn outstanding_mappings_reduce_admission_and_pre_warm_room() {
-    let fixture = Rc::new(Fixture::default());
+    let fixture = Arc::new(Fixture::default());
     let account = engine(8 * MIB, 8 * MIB);
     let _held = account.pool(3 * MIB).map(3 * MIB).unwrap();
     let mut plan = request();
@@ -275,7 +285,7 @@ fn outstanding_mappings_reduce_admission_and_pre_warm_room() {
             0,
             &["a".into(), "b".into()],
             &[fixture.clone(), fixture.clone()],
-            warn,
+            policy(warn),
             || false,
         )
     };
@@ -301,31 +311,35 @@ fn outstanding_mappings_reduce_admission_and_pre_warm_room() {
 #[test]
 fn larger_size_class_can_replace_an_idle_registration() {
     let account = engine(2 * MIB, 2 * MIB);
-    let fixture = Rc::new(Fixture::default());
+    let fixture = Arc::new(Fixture::default());
     let mut plan = request();
     plan.steps[0].drivers.truncate(1);
     let driver = &mut plan.steps[0].drivers[0];
     driver.concurrency = 1;
     driver.operations[0].sizes.range = Some([1, 2 * MIB]);
-    let domains: [Rc<dyn Registrar>; 1] = [fixture.clone()];
+    let domains: [Arc<dyn Registrar>; 1] = [fixture.clone()];
     let mut step = account
-        .prepare_with(&plan, 0, &["a".into()], &domains, false, || false)
+        .prepare_with(&plan, 0, &["a".into()], &domains, policy(false), || false)
         .unwrap();
     let pool = &mut step.drivers[0][0];
-    let small = pool.take(1).unwrap();
+    let small = pool.take(1).unwrap().unwrap();
     assert_eq!(small.capacity(), MIB as usize);
-    let active = pool.take(1).unwrap();
+    let active = pool.take(1).unwrap().unwrap();
     pool.recycle(small).unwrap();
-    assert!(pool.take(MIB + 1).is_err());
+    // It would fit once the active transfer ends. The next never can.
+    assert!(pool.take(MIB + 1).unwrap().is_none());
     assert!(pool.take(4 * MIB).is_err());
-    assert_eq!(fixture.released.get(), 0);
-    let reused = pool.take(1).unwrap();
-    assert_eq!(fixture.registered.get(), 2);
+    assert_eq!(fixture.released.load(Relaxed), 0);
+    let reused = pool.take(1).unwrap().unwrap();
+    assert_eq!(fixture.registered.load(Relaxed), 2);
     pool.recycle(reused).unwrap();
     drop(active);
-    let large = pool.take(MIB + 1).unwrap();
-    assert_eq!(fixture.released.get(), 2);
+    let large = pool.take(MIB + 1).unwrap().unwrap();
+    assert_eq!(fixture.released.load(Relaxed), 2);
     assert_eq!(large.capacity(), 2 * MIB as usize);
+    let counts = pool.counts();
+    assert_eq!((counts.created, counts.hits, counts.evicted), (3, 1, 1));
+    assert_eq!(counts.prewarmed, 0);
     assert_eq!(account.mapped(), 2 * MIB);
 }
 
@@ -335,7 +349,7 @@ fn rollback_reports_quarantine_before_registration_failure() {
         return;
     }
     let account = engine(8 * MIB, 8 * MIB);
-    let fixture = Rc::new(Fixture {
+    let fixture = Arc::new(Fixture {
         fail_at: 3,
         fail_release: true,
         ..Default::default()
@@ -344,7 +358,7 @@ fn rollback_reports_quarantine_before_registration_failure() {
         prepare(&account, &fixture, false, || false).err(),
         Some("RDMA cleanup failed, restart worker")
     );
-    assert_eq!(fixture.released.get(), 2);
+    assert_eq!(fixture.released.load(Relaxed), 2);
     assert_eq!(account.mapped(), 2 * MIB);
     assert_eq!(
         prepare(&account, &fixture, false, || false).err(),
@@ -376,7 +390,7 @@ pub(crate) fn isolated() -> bool {
 
 #[test]
 fn warning_mode_assigns_whole_mappings_without_exceeding_the_budget() {
-    let fixture = Rc::new(Fixture::default());
+    let fixture = Arc::new(Fixture::default());
     for mib in 1..=8 {
         let account = engine(mib * MIB, 8 * MIB);
         let mut step = prepare(&account, &fixture, true, || false).unwrap();
@@ -386,7 +400,7 @@ fn warning_mode_assigns_whole_mappings_without_exceeding_the_budget() {
             let mut by_nic = Vec::new();
             for pool in driver {
                 let before = leases.len();
-                while let Ok(lease) = pool.take(MIB) {
+                while let Ok(Some(lease)) = pool.take(MIB) {
                     leases.push(lease);
                 }
                 by_nic.push(leases.len() - before);
@@ -404,7 +418,7 @@ fn warning_mode_assigns_whole_mappings_without_exceeding_the_budget() {
 
 #[test]
 fn four_nic_warning_keeps_one_driver_usable() {
-    let fixture = Rc::new(Fixture::default());
+    let fixture = Arc::new(Fixture::default());
     let account = engine(7 * MIB, 8 * MIB);
     let mut plan = request();
     for driver in &mut plan.steps[0].drivers {
@@ -416,7 +430,7 @@ fn four_nic_warning_keeps_one_driver_usable() {
             0,
             &["a".into(), "b".into(), "c".into(), "d".into()],
             &[fixture.clone(), fixture.clone(), fixture.clone(), fixture],
-            true,
+            policy(true),
             || false,
         )
         .unwrap();
@@ -425,7 +439,7 @@ fn four_nic_warning_keeps_one_driver_usable() {
     assert_eq!(
         step.drivers
             .iter()
-            .filter(|d| d.iter().all(|p| p.idle.len() == 1))
+            .filter(|d| d.iter().all(|p| p.counts().prewarmed == 1))
             .count(),
         1
     );

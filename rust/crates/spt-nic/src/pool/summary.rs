@@ -1,5 +1,5 @@
 use serde::{Deserialize, Serialize};
-use spt_data::{MANIFEST_HEADER, MAX_ITEM_ROW};
+use spt_data::{MANIFEST_HEADER, MAX_ITEM_ROW, SizeBounds, size_exponent as exponent};
 use std::{
     fs::File,
     io::{BufRead, BufReader, Read, Seek},
@@ -28,10 +28,6 @@ pub struct Summary {
     pub bounds: Vec<[u64; 2]>,
     #[serde(default)]
     pub millis: u64,
-}
-
-fn exponent(n: u64) -> u32 {
-    u64::BITS - n.saturating_sub(1).leading_zeros()
 }
 
 impl Summary {
@@ -87,32 +83,38 @@ impl Summary {
             bounds: vec![],
             millis: 0,
         };
-        let result = summary.read(file, &mut stopped);
+        let mut sizes = SizeBounds::default();
+        let result = Self::read(file, &mut stopped, &mut sizes);
+        summary.items = sizes.items;
         summary.reason = result
             .err()
             .or_else(|| stopped().then_some(Reason::BudgetExpired));
         summary.complete = summary.reason.is_none();
-        if !summary.complete {
-            summary.bounds.clear();
+        if summary.complete {
+            summary.bounds = sizes.ranges;
         }
         summary.millis = start.elapsed().as_millis() as u64;
         summary
     }
 
-    fn record(&mut self, size: u64) {
-        self.items += 1;
-        let e = exponent(size);
-        match self.bounds.binary_search_by_key(&e, |b| exponent(b[1])) {
-            Ok(i) => {
-                let b = &mut self.bounds[i];
-                b[0] = b[0].min(size);
-                b[1] = b[1].max(size);
-            }
-            Err(i) => self.bounds.insert(i, [size, size]),
+    /// Sizes taken from an inventory that has been read completely.
+    pub fn listed(source: &str, sizes: SizeBounds) -> Self {
+        Self {
+            source: source.into(),
+            complete: true,
+            reason: None,
+            detail: String::new(),
+            items: sizes.items,
+            bounds: sizes.ranges,
+            millis: 0,
         }
     }
 
-    fn read(&mut self, mut file: File, stopped: &mut impl FnMut() -> bool) -> Result<(), Reason> {
+    fn read(
+        mut file: File,
+        stopped: &mut impl FnMut() -> bool,
+        sizes: &mut SizeBounds,
+    ) -> Result<(), Reason> {
         use Reason::*;
         let meta = file.metadata().map_err(|_| ReadFailed)?;
         if !meta.is_file() {
@@ -157,9 +159,9 @@ impl Summary {
                 if quoted {
                     continue;
                 }
-                self.record(spt_data::manifest_size(&line).ok_or(MalformedItem)?);
+                sizes.record(spt_data::manifest_size(&line).ok_or(MalformedItem)?);
             } else {
-                self.record(spt_data::item_size(&line).ok_or(MalformedItem)?);
+                sizes.record(spt_data::item_size(&line).ok_or(MalformedItem)?);
             }
             line.clear();
         }
