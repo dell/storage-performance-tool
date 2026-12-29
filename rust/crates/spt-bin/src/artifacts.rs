@@ -92,7 +92,7 @@ pub fn finish(step: &Step, v: &Value, id: &str, shards: usize, report: &Report) 
     }
     let custody = json!({"selected":c.selected,"attempted":c.attempted(),"accepted":c.accepted,"failed":c.failed,
       "unattempted":c.unattempted,"unresolved":c.unresolved,"in_custody":c.in_custody,
-      "terminally_reconciled":terminal,"stop":format!("{:?}",report.stop)});
+      "terminally_reconciled":terminal,"stop":report.stop.name()});
     serde_json::to_writer(File::create_new(dir.join("custody.json"))?, &custody)?;
     Ok(())
 }

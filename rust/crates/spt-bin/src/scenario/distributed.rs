@@ -333,6 +333,7 @@ impl Collection {
         let mut complete = true;
         let mut terminal = true;
         let mut stopped = cancelled;
+        let mut stalled = false;
         let mut cause: Option<String> = None;
         let mut entry_row = None;
         let mut lifecycle = format!("{}\n", artifacts::HEADER);
@@ -390,6 +391,8 @@ impl Collection {
                 }
             }
             stopped |= receipt.state == "STOPPED";
+            // The other workers cannot make up a share that never moved.
+            stalled |= receipt.custody["stop"] == Stop::NoByteProgress.name();
             terminal &= receipt.custody["terminally_reconciled"] == true;
             if let Err(reason) = totals.include(&receipt.counts) {
                 return Ok(Err(reason.into()));
@@ -423,7 +426,11 @@ impl Collection {
                 return Ok(Err(reason.into()));
             }
         };
-        let ok = complete && terminal && !stopped && (totals.accepted > 0 || cause.is_none());
+        let ok = complete
+            && terminal
+            && !stopped
+            && !stalled
+            && (totals.accepted > 0 || cause.is_none());
         let mut row = metrics.json();
         // A protective Halt on surviving workers is not an operator stop.
         row["state"] = json!(if cancelled || (complete && stopped) {
@@ -464,6 +471,8 @@ impl Collection {
                 "run cancelled"
             } else if !terminal {
                 "step ended with unreconciled operations"
+            } else if stalled {
+                NO_PROGRESS
             } else {
                 "no successful operations"
             };

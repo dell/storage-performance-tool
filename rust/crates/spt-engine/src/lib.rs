@@ -53,14 +53,7 @@ impl Limits {
     }
 }
 
-#[derive(Debug, Copy, Clone, PartialEq, Eq)]
-pub enum Stop {
-    Exhausted,
-    Deadline,
-    FailureLimit,
-    Cancelled,
-    Error,
-}
+pub use spt_core::Stop;
 
 #[derive(Debug)]
 pub struct Report {
@@ -86,12 +79,60 @@ pub trait Connection {
     fn issue(&mut self, index: u64) -> impl Future<Output = Result<Sample, Failure>>;
 }
 
+/// One control-thread observation of successful payload bytes and all
+/// completed operations. The latter includes zero-byte and failed operations.
+#[derive(Clone, Copy, Debug)]
+pub struct ByteProgress {
+    pub limit: u64,
+    pub bytes: u64,
+    pub completed: u64,
+}
+
+#[derive(Default)]
+struct ProgressGuard {
+    bytes: u64,
+    completed: u64,
+    stalled_since: Option<(Duration, u64)>,
+    confirm: bool,
+}
+
+impl ProgressGuard {
+    // Do not mistake two isolated failures or one torn snapshot for a
+    // stream of completions. Wait for more than one full set of lanes
+    // after the first observation, then check bytes again on the next sweep.
+    fn stalled(&mut self, sample: ByteProgress, now: Duration, lanes: usize) -> bool {
+        if sample.bytes != self.bytes {
+            *self = Self {
+                bytes: sample.bytes,
+                completed: sample.completed,
+                ..Self::default()
+            };
+            return false;
+        }
+        if self.confirm {
+            return true;
+        }
+        if self.completed == sample.completed {
+            return false;
+        }
+        self.completed = sample.completed;
+        let (start, first) = *self.stalled_since.get_or_insert((now, sample.completed));
+        self.confirm = now - start >= Duration::from_secs(30)
+            && sample.completed.saturating_sub(first) > lanes as u64;
+        false
+    }
+}
+
 /// Worker callbacks are monomorphized. The controller alone samples and
 /// closes the window. A connection may hold thread-local, non-Send state.
 pub trait Workload: Send + Sync + 'static {
     type Client: Connection;
     fn connect(&self, shard: usize, lane: usize) -> Result<Self::Client, String>;
     fn record(&self, shard: usize, duration_us: u64, sample: Option<&Sample>);
+    /// Consult existing counters only for workloads with a byte limit.
+    fn byte_progress(&self) -> Option<ByteProgress> {
+        None
+    }
     fn tick(&self, in_flight: u64, exhausted: bool) -> Result<(), String>;
     fn close_window(&self, stop: Stop, in_flight: u64);
 }
@@ -298,6 +339,7 @@ pub fn run<W: Workload>(
     drop(tx);
     let mut total = CustodyTotals::default();
     let mut done = 0;
+    let mut progress = ProgressGuard::default();
     let mut next_tick = Duration::from_millis(10);
     let stop = loop {
         let elapsed = start.elapsed();
@@ -317,6 +359,18 @@ pub fn run<W: Workload>(
             break Stop::Deadline;
         }
         if elapsed >= next_tick {
+            if let Some(sample) = state.work.byte_progress() {
+                if sample.bytes >= sample.limit {
+                    break Stop::ByteLimit;
+                }
+                if limits.count.is_none()
+                    && limits.duration.is_none()
+                    && progress.stalled(sample, elapsed, limits.concurrency)
+                {
+                    // A measured stop condition does not imply lost custody.
+                    break Stop::NoByteProgress;
+                }
+            }
             let exhausted = limits.count.is_some_and(|n| {
                 state
                     .gauges
@@ -376,4 +430,38 @@ pub fn run<W: Workload>(
         totals: total,
         error,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn guard_requires_completed_work_and_resets_on_progress() {
+        let mut guard = ProgressGuard::default();
+        let mut stalled = |completed, bytes, at| {
+            guard.stalled(
+                ByteProgress {
+                    limit: 1024,
+                    bytes,
+                    completed,
+                },
+                Duration::from_secs(at),
+                1,
+            )
+        };
+        assert!(!stalled(1, 0, 1));
+        assert!(!stalled(1, 0, 35));
+        assert!(!stalled(2, 100, 40));
+        assert!(!stalled(3, 100, 41));
+        assert!(!stalled(4, 100, 70));
+        assert!(!stalled(5, 100, 71));
+        // A byte increase on the confirmation sweep cancels the stop.
+        assert!(!stalled(5, 120, 72));
+        assert!(!stalled(6, 120, 73));
+        assert!(!stalled(7, 120, 110));
+        assert!(!stalled(7, 120, 111));
+        assert!(!stalled(8, 120, 112));
+        assert!(stalled(8, 120, 113));
+    }
 }

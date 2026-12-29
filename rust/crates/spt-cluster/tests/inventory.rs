@@ -102,6 +102,15 @@ fn empty_cleanup_and_idle_slices_follow_java_rules() {
     assert_eq!(counts(&config), [1, 0, 0]);
     config.merge(&json!({"load-op-recycle-mode":true})).unwrap();
     assert!(split(&config, one).is_err());
+    // An idle worker cannot move its share of a byte limit either.
+    let mut sized = config.for_participant(&[]);
+    sized
+        .merge(
+            &json!({"load-op-limit-count":0,"load-step-limit-size":"9KiB",
+            "load-step-node-addrs":["b","c"]}),
+        )
+        .unwrap();
+    assert!(split(&sized, one).is_err());
     config.merge(&json!({"load-step-limit-time":"5s"})).unwrap();
     assert_eq!(counts(&config), [1, 0, 0]);
     config

@@ -242,20 +242,16 @@ fn worst(a: Option<f64>, b: Option<f64>) -> Option<f64> {
 
 impl Steady {
     fn validate(&mut self) -> Result<()> {
-        if !matches!(
-            self.cause.as_str(),
-            "exhausted"
-                | "time"
-                | "cancelled"
-                | "error"
-                | "failure-limit"
-                | "scheduling exhaustion"
-                | "step finish"
-                | "deadline"
-        ) || [self.start, self.start_cost, Some(self.end_cost)]
-            .into_iter()
-            .flatten()
-            .any(|t| t.as_nanos() > u64::MAX as u128)
+        let known = spt_core::Stop::ALL.iter().any(|s| s.cause() == self.cause)
+            || matches!(
+                self.cause.as_str(),
+                "scheduling exhaustion" | "step finish" | "deadline"
+            );
+        if !known
+            || [self.start, self.start_cost, Some(self.end_cost)]
+                .into_iter()
+                .flatten()
+                .any(|t| t.as_nanos() > u64::MAX as u128)
         {
             return Err(INVALID);
         }

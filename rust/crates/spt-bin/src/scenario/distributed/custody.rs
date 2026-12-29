@@ -1,5 +1,6 @@
 //! Validate a worker's terminal accounting before using any counts.
 use serde_json::{Value, json};
+use spt_core::Stop;
 
 type Result<T> = std::result::Result<T, &'static str>;
 const INVALID: &str = "invalid worker custody";
@@ -37,10 +38,7 @@ impl Counts {
             || if idle {
                 stop != "Idle" || counts.selected != 0 || !terminal
             } else {
-                !matches!(
-                    stop,
-                    "Exhausted" | "FailureLimit" | "Cancelled" | "Deadline" | "Error"
-                )
+                Stop::from_name(stop).is_none()
             }
         {
             return Err(INVALID);

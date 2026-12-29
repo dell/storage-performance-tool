@@ -153,7 +153,7 @@ impl LinearPlan<'_> {
         {
             return Err("empty item input".into());
         }
-        if rows > 0 && rows < n as u64 && op["recycle"]["mode"] == true && self.count.total > 0 {
+        if rows > 0 && rows < n as u64 && op["recycle"]["mode"] == true {
             let time = &load["step"]["limit"]["time"];
             let duration = time
                 .as_u64()
@@ -161,7 +161,9 @@ impl LinearPlan<'_> {
                 .or_else(|| spt_core::parse_duration(time.as_str()?))
                 .ok_or("invalid load.step.limit.time")?;
             if duration.is_zero() {
-                return Err("count-only recycling requires an item per participant".into());
+                return Err(
+                    "recycling without a time limit requires an item per participant".into(),
+                );
             }
         }
         files.into_iter().map(Writer::finish).collect()

@@ -89,8 +89,10 @@ By default all hosts must join. A positive `--min-hosts` allows initial
 failures. The first admitted host in input order is the Entry Node.
 After admission the set stays fixed. A lost participant fails the run
 even if enough other workers remain. Concurrency applies to each worker.
-The controller splits counts and rates, distributes input rows in round-robin
-order and joins successful item lists in worker order. A counted recycling
+The controller splits counts, rates and size limits, distributes input rows
+in round-robin order and joins successful item lists in worker order. Each
+worker stops at its own share of a [size limit](#size-limits). One worker
+without byte progress fails the step. A counted recycling
 read needs at least one input row per participant. Omit the naming seed
 for independent random names. Explicit RANDOM expressions are evaluated
 once per participant for each distributed step. Duplicate RANDOM seeds
@@ -415,8 +417,10 @@ Python 3.10 or newer and reports anonymous memory on Linux.
 
 ```sh
 python3 rust/tests/differential/run.py --native rust/target/debug/spt
+python3 rust/tests/differential/sizes.py rust/target/debug/spt
 rust/tests/local-s3.sh
 python3 rust/tests/faults.py rust/target/debug/spt
+cargo test --locked --manifest-path rust/Cargo.toml -p spt-bin --test byte_limits -- --include-ignored
 python3 rust/tests/differential/s3.py rust/target/debug/spt
 python3 rust/tests/differential/cancel.py rust/target/debug/spt
 python3 rust/tests/node.py rust/target/debug/spt --seconds 300
@@ -494,6 +498,29 @@ truncates fractional bytes and preserves exact integers up to the signed
 64-bit limit. Unlike Java, it rejects overflow instead of saturating, and
 rejects positive values below one byte to avoid disabling a limit. A
 literal zero remains valid. Size ranges are outside the preview.
+
+### Size limits
+
+`load.step.limit.size` counts payload bytes from successful operations,
+including actual GET response sizes. The manager checks the counters on its
+10 ms sweep. Work admitted between samples or while the manager is delayed,
+and requests already in flight, can carry the total past the limit. Use
+`load.op.limit.count` for a strict operation cap. A finite input, a count
+or a deadline can end the step first. Bodyless steps require one of those
+other bounds.
+
+With only a byte limit, the engine checks for repeated empty or failed
+operations. After the first observation, it waits for at least 30 seconds
+and more additional completions than the configured concurrency. If the
+next sweep still shows no byte progress, it fails the step and records
+`NoByteProgress`. A slow request alone cannot trigger
+the guard, but failures or empty responses on another lane can. For slow
+transfers or widely spaced attempts, add a count or time limit to disable
+this guard. At a size stop, outstanding requests have `load.op.wait.limit`
+seconds (default 30) to finish. Any unresolved request fails the step.
+Allow enough drain time for the largest transfer. Schema 5 progress still
+describes count or time, as in Java. Inspect the transferred bytes and
+the stop reason in the results for size-limited runs.
 
 Snapshots mask credential keys recursively, including HTTP headers and
 query arguments. Matching uses the [listed names](crates/spt-core/src/redaction.rs)

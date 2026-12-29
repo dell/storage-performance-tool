@@ -21,6 +21,9 @@ use std::{
     time::{Instant, SystemTime, UNIX_EPOCH},
 };
 
+const NO_PROGRESS: &str =
+    "size-limited step completed operations without byte progress for 30 seconds";
+
 #[derive(Debug)]
 pub enum StepError {
     Configuration(String),
@@ -69,6 +72,7 @@ pub struct ValidatedStep {
     target: Option<driver::TargetSettings>,
     output: Option<PathBuf>,
     limits: spt_engine::Limits,
+    byte_limit: Option<u64>,
     metrics: MetricsConfig,
     precondition: bool,
 }
@@ -81,6 +85,7 @@ pub struct PreparedStep {
     target: Option<driver::Target>,
     output: Option<PathBuf>,
     limits: spt_engine::Limits,
+    byte_limit: Option<u64>,
     metrics: MetricsConfig,
     precondition: bool,
 }
@@ -186,12 +191,23 @@ impl ValidatedStep {
         };
         let inventory = items.has_inventory();
         let recycle = v["load"]["op"]["recycle"]["mode"] == true;
-        let limits = settings::limits(v, inventory, items.size())?;
+        let limits = settings::limits(v)?;
+        let bytes = settings::byte_limit(v)?;
+        let byte_limit = (bytes > 0).then_some(bytes);
         if op == OpType::Delete && (!inventory || recycle) {
             return Err("cleanup requires a finite item list without recycling".into());
         }
         if limits.count.is_none() && limits.duration.is_none() && (!inventory || recycle) {
-            return Err("specify a count, a duration or a finite item input".into());
+            if byte_limit.is_none() {
+                return Err("specify a count, duration, size limit or finite item input".into());
+            }
+            // A real GET measures its response, independently of the nominal size.
+            let generated_empty = !inventory
+                && items.size() == 0
+                && (op == OpType::Create || v["storage"]["driver"]["type"] == "dummy-mock");
+            if matches!(op, OpType::Noop | OpType::Delete) || generated_empty {
+                return Err("a bodyless step needs a count, duration or finite item input".into());
+            }
         }
         let batch = if v["load"]["op"]["shuffle"] == true {
             if op != OpType::Read || !inventory {
@@ -237,6 +253,7 @@ impl ValidatedStep {
             target,
             output,
             limits,
+            byte_limit,
             metrics,
             precondition,
         })
@@ -264,6 +281,7 @@ impl ValidatedStep {
             target,
             output,
             mut limits,
+            byte_limit,
             metrics,
             precondition,
         } = self;
@@ -271,7 +289,9 @@ impl ValidatedStep {
         let items = items.open()?;
         if items.is_empty() {
             if participant && recycle && limits.duration.is_none() {
-                return Err("count-only recycling requires an item per participant".into());
+                return Err(
+                    "recycling without a time limit requires an item per participant".into(),
+                );
             }
             return Ok(None);
         }
@@ -308,6 +328,7 @@ impl ValidatedStep {
             target,
             output,
             limits,
+            byte_limit,
             metrics,
             precondition,
         }))
@@ -355,6 +376,7 @@ impl PreparedStep {
             output,
             target,
             limits,
+            byte_limit,
             metrics,
             precondition,
             ..
@@ -369,6 +391,7 @@ impl PreparedStep {
         let step = Arc::new(Step {
             plan: Arc::new(plan),
             client,
+            byte_limit,
             metrics,
             directory,
             publish: publish.clone(),
@@ -409,6 +432,13 @@ impl PreparedStep {
             )
             .map_err(|_| "cannot write storage failure evidence")?;
         }
+        if report.stop == Stop::NoByteProgress {
+            File::options()
+                .append(true)
+                .open(step.directory.join("errors.log"))
+                .and_then(|mut log| writeln!(log, "{NO_PROGRESS}"))
+                .map_err(|_| "cannot write byte progress failure evidence")?;
+        }
         drop(step);
         let totals = report.totals;
         let cancelled = report.stop == Stop::Cancelled || cancel.load(Relaxed);
@@ -416,7 +446,8 @@ impl PreparedStep {
             totals.is_terminally_reconciled() && (ok, failed) == (totals.accepted, totals.failed);
         // A reconciled partial result still feeds the successful inventory
         // to subsequent phases. Qualification independently requires zero failures.
-        let succeeded = report.error.is_none() && reconciled && ok > 0;
+        let stalled = report.stop == Stop::NoByteProgress;
+        let succeeded = !stalled && report.error.is_none() && reconciled && ok > 0;
         final_row["state"] = json!(if cancelled {
             "STOPPED"
         } else if succeeded {
@@ -433,6 +464,9 @@ impl PreparedStep {
         }
         if !reconciled {
             return Err("step ended with unreconciled operations".into());
+        }
+        if stalled {
+            return Err(NO_PROGRESS.into());
         }
         if ok == 0 {
             return Err(format!("step failed ({ok} succeeded, {failed} failed)"));

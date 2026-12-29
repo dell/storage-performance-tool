@@ -1,6 +1,7 @@
 """Loopback S3 fault cases without credentials or external storage."""
 
 import argparse
+import csv
 import json
 import os
 import subprocess
@@ -70,6 +71,13 @@ class Storage(BaseHTTPRequestHandler):
 
     def do_GET(self):
         self.server.gets += 1
+        if self.server.mode == "bytes":
+            # Declared size is 1 KiB. Neither a 503 nor its payload counts.
+            if self.server.gets == 2:
+                self.reply(503, b"x" * 4096)
+            else:
+                self.reply(200, b"x" * (256 if self.server.gets == 1 else 512))
+            return
         self.reply(200, self.server.objects[self.path])
 
     def do_DELETE(self):
@@ -110,6 +118,20 @@ def check(binary, mode, work):
                     "--cleanup",
                     "--read-phase-pause-seconds",
                     "1",
+                ]
+            elif mode == "bytes":
+                inventory = work / "items.csv"
+                inventory.write_text("/fixture/a,0,1024,0/0\n")
+                args = [
+                    "read",
+                    "--items-file",
+                    inventory,
+                    "-n",
+                    "10",
+                    "--engine-override",
+                    "load.step.limit.size=1KiB",
+                    "--engine-override",
+                    "load.op.limit.rate=4",
                 ]
             elif mode in ("at-limit", "limit"):
                 args += ["--engine-override", "load.op.limit.fail.count=1"]
@@ -162,6 +184,7 @@ def check(binary, mode, work):
             actual
             == {
                 "all": (1, 5, 0, 0, 0),
+                "bytes": (0, 0, server.gets, 0, 0),
                 "forbidden": (0, 5, 0, 0, 3),
                 "timeout": (0, 5, 0, 0, 4),
                 "at-limit": (0, 5, 0, 0, 4),
@@ -188,6 +211,18 @@ def check(binary, mode, work):
             counts = json.loads(path.read_text())
             assert counts["terminally_reconciled"]
             assert counts["selected"] == counts["accepted"] + counts["failed"]
+            if mode == "bytes":
+                assert counts["stop"] == "ByteLimit"
+                # Only the fourth request can cross 1 KiB. A delayed
+                # control sweep can allow additional requests to finish.
+                assert 4 <= server.gets < 10
+                accepted = server.gets - 1
+                assert counts["accepted"] == accepted
+                with path.with_name("metrics.total.csv").open(newline="") as stream:
+                    total = next(csv.DictReader(stream))
+                assert int(total["CountSucc"]) == accepted
+                assert int(total["CountFail"]) == 1
+                assert int(total["Size"]) == 256 + 512 * (accepted - 1)
             failed = counts["failed"]
             if mode in ("at-limit", "limit"):
                 assert counts["stop"] == (
@@ -212,7 +247,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary", type=Path)
     modes = ["partial", "all", "at-limit", "limit", "idle", "slow", "forbidden", "timeout"]
-    modes += ["created-elsewhere", "still-missing"]
+    modes += ["created-elsewhere", "still-missing", "bytes"]
     parser.add_argument("--case", choices=modes)
     options = parser.parse_args()
     for mode in [options.case] if options.case else modes:

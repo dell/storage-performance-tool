@@ -4,6 +4,7 @@ use crate::artifacts::HEADER;
 use serde_json::Value;
 use spt_build_info::EngineBuildInfo;
 use spt_cluster::{fleet::Evidence, session::Artifact};
+use spt_core::Stop;
 use spt_metrics::native::{Contribution, Measurement};
 use std::{
     fs::File,
@@ -107,16 +108,23 @@ impl Receipt {
             serde_json::from_reader(file(e, Artifact::Build)?).map_err(|_| INVALID)?;
         let row = json(e, Artifact::Terminal)?;
         let events = json(e, Artifact::EventLoops)?;
+        // A stalled size limit fails the worker even with reconciled successes.
+        let stalled = custody["stop"] == Stop::NoByteProgress.name();
         let state = match row["state"].as_str() {
             Some("COMPLETED")
-                if e.success && counts.accepted > 0 && custody["terminally_reconciled"] == true =>
+                if e.success
+                    && !stalled
+                    && counts.accepted > 0
+                    && custody["terminally_reconciled"] == true =>
             {
                 "COMPLETED"
             }
             Some("STOPPED") if !e.success => "STOPPED",
             Some("FAILED")
                 if !e.success
-                    && (counts.accepted == 0 || custody["terminally_reconciled"] == false) =>
+                    && (stalled
+                        || counts.accepted == 0
+                        || custody["terminally_reconciled"] == false) =>
             {
                 "FAILED"
             }
@@ -137,8 +145,8 @@ impl Receipt {
             || !events["hardware_threads"].as_u64().is_some_and(|n| n > 0)
             || events.as_object().is_none_or(|o| o.len() != 7)
             || !valid_contexts(&events)
-            || (custody["stop"] == "Cancelled" && state != "STOPPED")
-            || (custody["stop"] == "Error" && custody["terminally_reconciled"] == true)
+            || (custody["stop"] == Stop::Cancelled.name() && state != "STOPPED")
+            || (custody["stop"] == Stop::Error.name() && custody["terminally_reconciled"] == true)
         {
             return Err(INVALID);
         }

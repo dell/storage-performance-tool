@@ -1,7 +1,9 @@
 //! Canonical SPT domain vocabulary (`CONTEXT.md`) and UTC timestamp formatters.
 
 pub mod redaction;
+mod stop;
 mod worker_file;
+pub use stop::Stop;
 pub use worker_file::WorkerFile;
 
 /// Default REST port shared by node listeners and controller commands.
