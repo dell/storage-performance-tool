@@ -98,6 +98,7 @@ fn empty_recycled_manifest_fails_but_remains_reconciled() {
     s.publish = Arc::new(move |row| tx.send(row).unwrap());
     let csv = s.home.join("items.csv");
     fs::write(&csv, "empty,0,0,0/0\n").unwrap();
+    let started = std::time::Instant::now();
     let error = s
         .step(
             "ReadLoad",
@@ -108,6 +109,7 @@ fn empty_recycled_manifest_fails_but_remains_reconciled() {
             }),
         )
         .unwrap_err();
+    assert!(started.elapsed().as_secs() >= 30, "stopped too early");
     assert!(error.contains("without byte progress"));
     assert_eq!(rx.try_iter().last().unwrap()["state"], "FAILED");
     let result = custody(&s);
