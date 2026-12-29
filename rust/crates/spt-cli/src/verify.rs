@@ -4,6 +4,7 @@ mod nics;
 mod pools;
 use clap::{CommandFactory, Parser};
 pub use nics::Preview;
+pub(crate) use nics::{entries as interface_entries, host_overrides};
 pub use pools::{Pools, Workload};
 use std::{collections::HashSet, net::IpAddr, path::PathBuf};
 

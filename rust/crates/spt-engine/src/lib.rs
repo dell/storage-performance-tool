@@ -76,6 +76,25 @@ pub enum Failure {
 }
 
 pub trait Connection {
+    /// Only the NIC-set route defers the claim until acquisition. These
+    /// hooks are compiled out of the ordinary driver loop.
+    const DEFER_CLAIM: bool = false;
+
+    /// Check route availability before reserving an item or starting its
+    /// duration clock. A reservation can be dropped without an attempt.
+    fn try_acquire(&mut self) -> bool {
+        true
+    }
+
+    /// May wait for preparation and a connection. Must not send the request.
+    fn prepare(&mut self, _index: u64) -> impl Future<Output = Result<(), Failure>> {
+        std::future::ready(Ok(()))
+    }
+    /// The captured operation was claimed, including a setup failure.
+    fn claimed(&mut self) {}
+    /// Called for completed claims. Dropped clients own their pending attempt.
+    fn settled(&mut self, _result: Option<&Sample>) {}
+
     fn issue(&mut self, index: u64) -> impl Future<Output = Result<Sample, Failure>>;
 }
 
@@ -130,9 +149,8 @@ pub trait Workload: Send + Sync + 'static {
     fn connect(&self, shard: usize, lane: usize) -> Result<Self::Client, String>;
     fn record(&self, shard: usize, duration_us: u64, sample: Option<&Sample>);
     /// Consult existing counters only for workloads with a byte limit.
-    fn byte_progress(&self) -> Option<ByteProgress> {
-        None
-    }
+    /// A wrapper must forward this, or it silently disables the limit.
+    fn byte_progress(&self) -> Option<ByteProgress>;
     fn tick(&self, in_flight: u64, exhausted: bool) -> Result<(), String>;
     fn close_window(&self, stop: Stop, in_flight: u64);
 }
@@ -142,6 +160,9 @@ pub trait Workload: Send + Sync + 'static {
 #[repr(align(128))]
 #[derive(Default)]
 struct Gauge {
+    // Only this shard and the manager ever contend. Ordinary lanes never
+    // take the guard. Keep it in the shard's existing padded cache line.
+    admission: std::sync::Mutex<()>,
     active: AtomicU64,
     dispatched: AtomicU64,
 }
@@ -153,6 +174,7 @@ struct State<W> {
     failures: AtomicU64,
     stopping: AtomicBool,
     gauges: Vec<Gauge>,
+    admission: Option<watch::Sender<bool>>,
     abort: watch::Sender<bool>,
     error: std::sync::Mutex<Option<String>>,
     fatal: AtomicBool,
@@ -183,7 +205,30 @@ async fn lane<W: Workload>(
     start: Instant,
 ) {
     let mut batch = 0u8;
+    // Register at most one waiter per lane, only if preparation blocks.
+    // The receiver must subscribe before the first admission check.
+    let mut receiver = state.admission.as_ref().map(watch::Sender::subscribe);
+    let mut closing = std::pin::pin!(async {
+        let _ = receiver
+            .as_mut()
+            .expect("deferred admission")
+            .changed()
+            .await;
+    });
     while !state.stopping.load(Relaxed) && !state.fatal.load(Relaxed) && !state.limit_reached() {
+        if W::Client::DEFER_CLAIM && !client.try_acquire() {
+            // Other lanes can still consume the remaining count. Recheck
+            // the entire share and stop conditions at the manager cadence.
+            if state
+                .limits
+                .count
+                .is_some_and(|n| state.next.load(Relaxed) >= n)
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            continue;
+        }
         let index = state.next.fetch_add(1, Relaxed);
         if state.limits.count.is_some_and(|n| index >= n) {
             break;
@@ -204,7 +249,42 @@ async fn lane<W: Workload>(
         if state.stopping.load(Relaxed) {
             break;
         }
-        let handle = {
+        let (handle, prepared, before) = if W::Client::DEFER_CLAIM {
+            let gauge = &state.gauges[shard];
+            let handle = {
+                let _gate = gauge.admission.lock().unwrap();
+                if state.stopping.load(Relaxed) {
+                    break;
+                }
+                let mut tracker = slab.borrow_mut();
+                let h = tracker.admit_generated().expect("one slot per lane");
+                assert!(tracker.mark_driver_queued(h));
+                h
+            };
+            let before = Instant::now();
+            let prepared = tokio::select! {
+                biased;
+                ready=client.prepare(index)=>ready,
+                _=&mut closing=>break,
+            };
+            // Fence the generation and in-flight publication together.
+            // Never hold the guard over payload work, signing or I/O.
+            {
+                let _gate = gauge.admission.lock().unwrap();
+                if state.stopping.load(Relaxed) {
+                    break;
+                }
+                assert!(slab.borrow_mut().mark_dispatched(handle));
+                // Publish the claim before stop can take its in-flight cut.
+                // Only this shard writes these counters.
+                gauge.active.store(gauge.active.load(Relaxed) + 1, Relaxed);
+                gauge
+                    .dispatched
+                    .store(gauge.dispatched.load(Relaxed) + 1, Relaxed);
+            }
+            client.claimed();
+            (handle, prepared, before)
+        } else {
             let mut tracker = slab.borrow_mut();
             let h = tracker.admit_generated().expect("one slot per lane");
             assert!(tracker.mark_dispatched(h));
@@ -214,10 +294,12 @@ async fn lane<W: Workload>(
             state.gauges[shard]
                 .dispatched
                 .store(tracker.totals().selected, Relaxed);
-            h
+            (h, Ok(()), Instant::now())
         };
-        let before = Instant::now();
-        let result = client.issue(index).await;
+        let result = match prepared {
+            Ok(()) => client.issue(index).await,
+            Err(error) => Err(error),
+        };
         // Zero is reserved for missing timings. Preserve successful
         // sub-microsecond requests in the first histogram bucket.
         let us = before.elapsed().as_micros().max(1) as u64;
@@ -229,9 +311,15 @@ async fn lane<W: Workload>(
         {
             let mut tracker = slab.borrow_mut();
             assert!(tracker.complete(handle, terminal));
-            state.gauges[shard]
-                .active
-                .store(tracker.totals().in_custody, Relaxed);
+            let active = &state.gauges[shard].active;
+            if W::Client::DEFER_CLAIM {
+                active.store(active.load(Relaxed) - 1, Relaxed);
+            } else {
+                active.store(tracker.totals().in_custody, Relaxed);
+            }
+        }
+        if W::Client::DEFER_CLAIM {
+            client.settled(result.as_ref().ok());
         }
         state.work.record(shard, us, result.as_ref().ok());
         if let Err(cause) = result {
@@ -296,6 +384,7 @@ pub fn run<W: Workload>(
         failures: AtomicU64::new(0),
         stopping: AtomicBool::new(false),
         gauges: (0..limits.shards).map(|_| Gauge::default()).collect(),
+        admission: W::Client::DEFER_CLAIM.then(|| watch::channel(false).0),
         abort: watch::channel(false).0,
         error: std::sync::Mutex::new(None),
         fatal: AtomicBool::new(false),
@@ -401,8 +490,22 @@ pub fn run<W: Workload>(
             Err(mpsc::RecvTimeoutError::Timeout) => {}
         }
     };
-    state.work.close_window(stop, state.in_flight());
-    state.stopping.store(true, Relaxed);
+    if let Some(wake) = &state.admission {
+        // Keep the steady cut before admission closes. A lane finishing
+        // during the cut cannot admit a fresh operation or claim a wait.
+        let guards: Vec<_> = state
+            .gauges
+            .iter()
+            .map(|g| g.admission.lock().unwrap())
+            .collect();
+        state.work.close_window(stop, state.in_flight());
+        state.stopping.store(true, Relaxed);
+        drop(guards);
+        wake.send_replace(true);
+    } else {
+        state.work.close_window(stop, state.in_flight());
+        state.stopping.store(true, Relaxed);
+    }
     let until = Instant::now() + limits.drain;
     while done < workers.len() {
         match rx.recv_timeout(until.saturating_duration_since(Instant::now())) {

@@ -1,6 +1,11 @@
 //! One sequential HTTP/1.1 connection per shard task. No executor, pool or retries.
 //! A failed or cancelled exchange always drops its socket before another request.
 
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+mod binding;
 mod response;
 mod tls;
 
@@ -54,9 +59,18 @@ pub struct Endpoint {
     name: ServerName<'static>,
     options: Options,
     negotiations: Arc<Mutex<BTreeSet<String>>>,
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    binding: Option<Arc<binding::Binding>>,
 }
 
 impl Endpoint {
+    pub fn port(&self) -> u16 {
+        self.port
+    }
+
     pub fn new(host: &str, port: u16, options: Options) -> Result<Self, String> {
         let name = ServerName::try_from(host.to_owned()).map_err(|_| "invalid endpoint host")?;
         if port == 0 || options.idle.is_zero() || options.connect.is_zero() {
@@ -68,6 +82,11 @@ impl Endpoint {
             name,
             options,
             negotiations: Arc::default(),
+            #[cfg(all(
+                target_os = "linux",
+                any(target_arch = "x86_64", target_arch = "aarch64")
+            ))]
+            binding: None,
         })
     }
 
@@ -96,11 +115,28 @@ impl Endpoint {
         if opts.send_buffer != 0 {
             socket.set_send_buffer_size(opts.send_buffer)?;
         }
+        #[cfg(all(
+            target_os = "linux",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        ))]
+        if let Some(binding) = &self.binding {
+            binding.apply(&socket)?;
+        }
         socket.connect(addr).await
     }
 
     async fn open(&self) -> Result<Stream, &'static str> {
         let tcp = timeout(self.options.connect, async {
+            #[cfg(all(
+                target_os = "linux",
+                any(target_arch = "x86_64", target_arch = "aarch64")
+            ))]
+            if let Some(binding) = &self.binding {
+                return self
+                    .tcp((binding.remote, self.port).into())
+                    .await
+                    .map_err(|_| "bound TCP connection failed");
+            }
             let addresses = lookup_host((self.host.as_str(), self.port))
                 .await
                 .map_err(|_| "endpoint resolution failed")?;
@@ -173,8 +209,9 @@ pub struct Response {
 }
 
 impl Connection {
-    /// Optional pre-connect outside the measurement window.
-    pub async fn connect(&mut self) -> Result<(), String> {
+    /// Check the existing stream without starting a new connect.
+    #[inline]
+    pub fn try_reuse(&mut self) -> bool {
         // Probe once after an idle gap, e.g. while waiting for a rate permit.
         // Back-to-back operations avoid an extra recv syscall. A close racing
         // the write is still a failure: a sent request must never be replayed.
@@ -183,7 +220,12 @@ impl Connection {
         {
             self.stream = None;
         }
-        if self.stream.is_none() {
+        self.stream.is_some()
+    }
+
+    /// Optional pre-connect outside the measurement window.
+    pub async fn connect(&mut self) -> Result<(), String> {
+        if !self.try_reuse() {
             self.evidence = None;
             let stream = self.endpoint.open().await?;
             if let Stream::Tls(s) = &stream {
@@ -210,7 +252,17 @@ impl Connection {
     /// consume the full response, including error bodies and chunk trailers.
     pub async fn request(&mut self, head: &[u8], body: &[u8]) -> Result<Response, String> {
         self.connect().await?;
-        let mut stream = self.stream.take().expect("connected");
+        self.request_connected(head, body).await
+    }
+
+    /// Use only the already acquired stream. Once a driver has claimed a
+    /// queued attempt, no second connection wait or retry is permitted.
+    pub async fn request_connected(
+        &mut self,
+        head: &[u8],
+        body: &[u8],
+    ) -> Result<Response, String> {
+        let mut stream = self.stream.take().ok_or("no acquired HTTP connection")?;
         let idle = self.endpoint.options.idle;
         let result = match &mut stream {
             Stream::Plain(s) => exchange(s, idle, head, body, &mut self.buffer).await,

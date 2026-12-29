@@ -26,16 +26,7 @@ impl Nodes {
             names.push(addr);
         }
         let net = &values["storage"]["net"];
-        let entries = optional_list(&net["interfaces"], "invalid storage.net.interfaces")?;
-        let mut step = Vec::new();
-        for entry in entries {
-            step.push(entry.as_str().ok_or("invalid storage.net.interfaces")?);
-        }
-        let step = if step.len() == 1 && step[0].trim().is_empty() {
-            Vec::new()
-        } else {
-            interfaces(&step, false)?
-        };
+        let step = step_interfaces(values)?;
         let mut overrides = HashMap::new();
         for (key, value) in net["nodeInterfaces"]
             .as_object()
@@ -107,6 +98,23 @@ fn address(raw: &str, default: u64) -> Result<String, &'static str> {
         return Err("expected worker hostname or IPv4 address with optional port");
     }
     Ok(format!("{}:{port}", host.to_ascii_lowercase()))
+}
+
+/// Validate a host-local NIC Set with the same rules as the slicer.
+pub fn step_interfaces(values: &Value) -> Result<Vec<String>, &'static str> {
+    let entries = optional_list(
+        &values["storage"]["net"]["interfaces"],
+        "invalid storage.net.interfaces",
+    )?;
+    let mut step = Vec::new();
+    for entry in entries {
+        step.push(entry.as_str().ok_or("invalid storage.net.interfaces")?);
+    }
+    if step.len() == 1 && step[0].trim().is_empty() {
+        Ok(Vec::new())
+    } else {
+        interfaces(&step, false)
+    }
 }
 
 fn interfaces(entries: &[&str], host: bool) -> Result<Vec<String>, &'static str> {

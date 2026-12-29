@@ -31,7 +31,7 @@ pub struct Preview {
     pub pools: super::Pools,
 }
 
-fn entries(list: &str) -> Result<Vec<String>, String> {
+pub(crate) fn entries(list: &str) -> Result<Vec<String>, String> {
     let mut result = vec![];
     for entry in list.split(',').map(str::trim) {
         if entry.is_empty()
@@ -42,12 +42,56 @@ fn entries(list: &str) -> Result<Vec<String>, String> {
         {
             return Err("invalid interface list".into());
         }
-        result.push(entry.to_owned());
+        result.push(if entry.eq_ignore_ascii_case("auto") {
+            "auto".to_owned()
+        } else {
+            entry.to_owned()
+        });
     }
     if result.len() > 1 && result.iter().any(|s| s.eq_ignore_ascii_case("auto")) {
         return Err("auto must be the only interface entry".into());
     }
     Ok(result)
+}
+
+pub(crate) fn host_overrides(
+    flags: &[String],
+    env: &Environment,
+    hosts: &[Destination],
+) -> Result<HashMap<String, Vec<String>>, String> {
+    let raw = if flags.is_empty() {
+        env.get("SPT_HOST_INTERFACES")
+            .into_iter()
+            .flat_map(|value| value.split([';', '\r', '\n']))
+            .map(str::trim)
+            .filter(|entry| !entry.is_empty())
+            .collect::<Vec<_>>()
+    } else {
+        flags.iter().map(String::as_str).collect()
+    };
+    let mut overrides = HashMap::new();
+    for entry in raw {
+        let (label, value) = entry
+            .split_once('=')
+            .ok_or("expected --host-interfaces HOST=LIST")?;
+        let label = label.trim();
+        if label.is_empty() || label.contains(',') {
+            return Err("invalid interface override host".into());
+        }
+        let name = normalize(&hosts::parse(label)?[0].address).0;
+        if !hosts.iter().any(|h| h.address == name) {
+            return Err("interface override host is absent from --test-hosts".into());
+        }
+        let list = if value.trim() == "none" {
+            vec![]
+        } else {
+            entries(value)?
+        };
+        if overrides.insert(name, list).is_some() {
+            return Err("duplicate interface override host".into());
+        }
+    }
+    Ok(overrides)
 }
 
 impl Options {
@@ -64,38 +108,7 @@ impl Options {
             .map(entries)
             .transpose()?
             .unwrap_or_default();
-        let raw = if self.host_interfaces.is_empty() {
-            env.get("SPT_HOST_INTERFACES")
-                .into_iter()
-                .flat_map(|value| value.split([';', '\r', '\n']))
-                .map(str::trim)
-                .filter(|entry| !entry.is_empty())
-                .collect::<Vec<_>>()
-        } else {
-            self.host_interfaces.iter().map(String::as_str).collect()
-        };
-        let mut overrides = HashMap::new();
-        for entry in raw {
-            let (label, value) = entry
-                .split_once('=')
-                .ok_or("expected --host-interfaces HOST=LIST")?;
-            let label = label.trim();
-            if label.is_empty() || label.contains(',') {
-                return Err("invalid interface override host".into());
-            }
-            let name = normalize(&hosts::parse(label)?[0].address).0;
-            if !hosts.iter().any(|h| h.address == name) {
-                return Err("interface override host is absent from --test-hosts".into());
-            }
-            let list = if value.trim() == "none" {
-                vec![]
-            } else {
-                entries(value)?
-            };
-            if overrides.insert(name, list).is_some() {
-                return Err("duplicate interface override host".into());
-            }
-        }
+        let mut overrides = host_overrides(&self.host_interfaces, env, hosts)?;
         let has_interface_policy = !common.is_empty() || !overrides.is_empty();
         let interfaces: Vec<_> = hosts
             .iter()

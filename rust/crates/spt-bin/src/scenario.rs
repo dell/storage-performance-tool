@@ -70,6 +70,7 @@ pub struct ValidatedStep {
     batch: Option<u64>,
     mock_root: Option<String>,
     target: Option<driver::TargetSettings>,
+    preparation_timeout: Option<std::time::Duration>,
     output: Option<PathBuf>,
     limits: spt_engine::Limits,
     byte_limit: Option<u64>,
@@ -129,7 +130,7 @@ impl Scenario {
     }
 
     pub fn prepare(&self, class: &str, overlay: &Value) -> Result<PreparedStep, StepError> {
-        self.validate(class, overlay)?.prepare()
+        self.validate(class, overlay)?.prepare_until(&self.cancel)
     }
 
     pub fn validate(&self, class: &str, overlay: &Value) -> Result<ValidatedStep, StepError> {
@@ -245,6 +246,9 @@ impl ValidatedStep {
             id: id.to_owned(),
             home,
             redacted: config.redacted(),
+            preparation_timeout: driver::paths::requested(v)
+                .then(|| spt_cluster::fleet::preparation_timeout(v))
+                .transpose()?,
             items,
             op,
             recycle,
@@ -262,6 +266,47 @@ impl ValidatedStep {
 
 impl ValidatedStep {
     pub fn prepare(self) -> Result<PreparedStep, StepError> {
+        self.prepare_until(&AtomicBool::new(false))
+    }
+
+    pub fn prepare_until(self, cancel: &AtomicBool) -> Result<PreparedStep, StepError> {
+        let Some(timeout) = self.preparation_timeout else {
+            return self.open_local();
+        };
+        let deadline = Instant::now()
+            .checked_add(timeout)
+            .ok_or("invalid preparation timeout")?;
+        // DNS and local inventory reads can block. This helper cannot open
+        // output files, provision a bucket or issue an object request.
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::Builder::new()
+            .name("spt-prepare".to_owned())
+            .spawn(move || {
+                let _ = tx.send(self.open_local());
+            })
+            .map_err(|_| StepError::Execution("cannot start NIC preparation".into()))?;
+        loop {
+            if cancel.load(Relaxed) {
+                return Err(StepError::Execution("run cancelled".into()));
+            }
+            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                return Err(StepError::Execution("NIC preparation timed out".into()));
+            };
+            match rx.recv_timeout(remaining.min(std::time::Duration::from_millis(50))) {
+                Ok(result) => {
+                    let mut step = result?;
+                    if let Some(target) = &mut step.target {
+                        target.deadline = Some(deadline);
+                    }
+                    return Ok(step);
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+                Err(_) => return Err(StepError::Execution("NIC preparation failed".into())),
+            }
+        }
+    }
+
+    fn open_local(self) -> Result<PreparedStep, StepError> {
         self.open(false)?
             .ok_or_else(|| StepError::Execution("empty item input".into()))
     }
@@ -282,6 +327,7 @@ impl ValidatedStep {
             output,
             mut limits,
             byte_limit,
+            preparation_timeout: _,
             metrics,
             precondition,
         } = self;
@@ -305,13 +351,16 @@ impl ValidatedStep {
             )?),
             _ => None,
         };
-        let target = target.map(|t| t.resolve(&items)).transpose().map_err(|e| {
-            if inventory {
-                StepError::Execution(e)
-            } else {
-                StepError::Configuration(e)
-            }
-        })?;
+        let target = target
+            .map(|t| t.resolve(&items, &mut limits))
+            .transpose()
+            .map_err(|e| {
+                if inventory {
+                    StepError::Execution(e)
+                } else {
+                    StepError::Configuration(e)
+                }
+            })?;
         let plan = Plan {
             items,
             shuffle,
@@ -350,7 +399,18 @@ impl PreparedStep {
             return Err("run cancelled".into());
         }
         let dir = artifacts::open(&self.home, &self.id, &self.redacted)?;
+        let paths = self.target.as_ref().and_then(|target| target.paths.clone());
+        let run = self.redacted["run"]["id"].as_i64();
+        let id = self.id.clone();
         let result = self.run(dir.clone(), cancel, publish, measurement);
+        if result.is_err()
+            && let (Some(paths), Some(run)) = (paths, run)
+            && !dir.join("nic.paths.csv").exists()
+        {
+            paths
+                .write(&dir, run, &id, None)
+                .map_err(|_| "cannot write NIC path evidence")?;
+        }
         if result.is_err()
             && let Ok(mut log) = File::options().append(true).open(dir.join("errors.log"))
         {
@@ -386,12 +446,14 @@ impl PreparedStep {
                 File::create_new(file).map_err(|_| "cannot create fresh item output")?,
             )));
         }
+        let paths = target.as_ref().and_then(|target| target.paths.clone());
         let client = target.map(|t| t.connect(cancel)).transpose()?;
         let metrics = metrics.start(&id, plan.op, limits.concurrency, limits.shards);
         let step = Arc::new(Step {
             plan: Arc::new(plan),
             client,
             byte_limit,
+            paths: paths.clone(),
             metrics,
             directory,
             publish: publish.clone(),
@@ -399,7 +461,16 @@ impl PreparedStep {
             last_publish: Mutex::new(Instant::now()),
             precondition,
         });
-        let report = spt_engine::run(step.clone(), limits, cancel)?;
+        let report = if let Some(paths) = paths {
+            let work = driver::paths::Work {
+                step: step.clone(),
+                paths,
+                shards: limits.shards,
+            };
+            spt_engine::run(Arc::new(work), limits, cancel)?
+        } else {
+            spt_engine::run(step.clone(), limits, cancel)?
+        };
         step.metrics.finish();
         if let Some((_, progress)) = &measurement
             && let Some(cut) = step.metrics.progress()

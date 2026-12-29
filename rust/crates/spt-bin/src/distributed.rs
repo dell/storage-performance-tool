@@ -25,6 +25,30 @@ fn resolve(
     Ok((config, precondition))
 }
 
+// CLI overrides are keyed by launch destination. Only after admission
+// does an address become the entry or a remote participant.
+fn host_overrides(config: &mut Config, run: &Run, names: &[&str]) -> Result<(), StepError> {
+    for (i, name) in names.iter().enumerate() {
+        let Some(list) = run.host_interfaces.get(*name) else {
+            continue;
+        };
+        let key = if i == 0 {
+            "entry".to_owned()
+        } else if *name == "entry" {
+            format!("entry:{}", config.values()["load"]["step"]["node"]["port"])
+        } else {
+            name.to_string()
+        };
+        let value = if list.is_empty() {
+            "none".to_owned()
+        } else {
+            list.join(",")
+        };
+        config.merge(&json!({(format!("storage-net-nodeInterfaces-{key}")):value}))?;
+    }
+    Ok(())
+}
+
 fn plans<'a>(
     steps: &'a [(Config, bool)],
     scenario: &Scenario,
@@ -72,6 +96,37 @@ pub fn dispatch(
     source: Option<&str>,
 ) -> Outcome {
     let resolved = resolve_steps(scenario, run, options, source)?;
+    // With a flexible minimum, an unbound host may receive only one
+    // endpoint after slicing. Validate the unsliced settings on a copy,
+    // then build the real plans from the original values after admission.
+    if options.minimum < options.hosts.len()
+        && let Some(run) = run
+    {
+        let mut checks = resolved.clone();
+        for (config, _) in &mut checks {
+            let net = &config.values()["storage"]["net"];
+            if net["node"]["slice"] == true
+                && let Some(first) = net["node"]["addrs"].get(0)
+            {
+                config
+                    .merge(&json!({"storage-net-node-addrs":[first]}))
+                    .map_err(argument)?;
+            }
+            if let Some(host) = options.hosts.iter().find(|h| {
+                run.host_interfaces
+                    .get(&h.address)
+                    .is_some_and(|list| !list.is_empty())
+            }) {
+                host_overrides(config, run, &[&host.address]).map_err(step_error)?;
+            }
+        }
+        plans(&checks, scenario)?;
+        return Preflight {
+            resolved: &resolved,
+            prepared: vec![],
+        }
+        .dispatch(rt, scenario, Some(run), options, source);
+    }
     preflight(&resolved, scenario)?.dispatch(rt, scenario, run, options, source)
 }
 
@@ -84,23 +139,29 @@ pub fn resolve_steps(
     // Resolve generated phases exactly once. With a flexible minimum,
     // validate the unsliced steps now, then plan the admitted subset.
     let fixed = options.minimum == options.hosts.len();
-    let peers: Vec<_> = options
+    let names: Vec<_> = options
         .hosts
         .iter()
-        .skip(1)
-        .filter(|_| fixed)
         .map(|host| host.address.as_str())
         .collect();
+    let peers = if fixed { &names[1..] } else { &[] };
     let resolved = if source.is_some() {
         Vec::new()
     } else if let Some(run) = run {
         run.steps
             .iter()
-            .map(|step| resolve(scenario, &peers, &step.class, &step.overlay))
+            .map(|step| {
+                let (mut config, precondition) =
+                    resolve(scenario, peers, &step.class, &step.overlay)?;
+                if fixed {
+                    host_overrides(&mut config, run, &names)?;
+                }
+                Ok((config, precondition))
+            })
             .collect::<Result<Vec<_>, _>>()
             .map_err(step_error)?
     } else {
-        vec![resolve(scenario, &peers, "Load", &json!({})).map_err(step_error)?]
+        vec![resolve(scenario, peers, "Load", &json!({})).map_err(step_error)?]
     };
     Ok(resolved)
 }
@@ -160,9 +221,9 @@ impl Preflight<'_> {
                 peers: &names[1..],
                 monitor: run.is_none(),
             };
-            if !fixed && names.len() > 1 {
+            if !fixed {
                 execution
-                    .replan(resolved)
+                    .replan(resolved, run, &names)
                     .and_then(|steps| execution.phases(run, source, plans(&steps, scenario)?))
             } else {
                 execution.phases(run, source, prepared)
@@ -206,12 +267,22 @@ impl Execution<'_> {
         )
     }
 
-    fn replan(&self, resolved: &[(Config, bool)]) -> Result<Vec<(Config, bool)>, (u8, String)> {
+    fn replan(
+        &self,
+        resolved: &[(Config, bool)],
+        run: Option<&Run>,
+        names: &[&str],
+    ) -> Result<Vec<(Config, bool)>, (u8, String)> {
         let mut steps = resolved.to_vec();
         for (config, _) in &mut steps {
-            config
-                .merge(&json!({"load-step-node-addrs":self.peers}))
-                .map_err(argument)?;
+            if !self.peers.is_empty() {
+                config
+                    .merge(&json!({"load-step-node-addrs":self.peers}))
+                    .map_err(argument)?;
+            }
+            if let Some(run) = run {
+                host_overrides(config, run, names).map_err(step_error)?;
+            }
         }
         Ok(steps)
     }

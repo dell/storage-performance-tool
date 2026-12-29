@@ -73,7 +73,22 @@ pub fn finish(step: &Step, v: &Value, id: &str, shards: usize, report: &Report) 
         "hardware_threads":std::thread::available_parallelism().map_or(1,usize::from),
         "event_loops":if contexts.is_empty(){0}else{shards},"contexts":contexts});
     serde_json::to_writer(File::create_new(dir.join("event.loops.json"))?, &events)?;
-    for evidence in step.client.iter().flat_map(|cfg| cfg.tls_evidence()) {
+    if let Some(paths) = &step.paths {
+        paths.write(
+            dir,
+            run.as_i64()
+                .ok_or_else(|| io::Error::other("invalid run id"))?,
+            id,
+            Some((report, step.metrics.totals().2)),
+        )?;
+    }
+    let negotiations = step
+        .client
+        .iter()
+        .chain(step.paths.iter().flat_map(|p| p.clients()))
+        .flat_map(|cfg| cfg.tls_evidence())
+        .collect::<std::collections::BTreeSet<_>>();
+    for evidence in negotiations {
         let ts = spt_core::format_spt_iso8601_utc(SystemTime::now());
         let mode = v["storage"]["net"]["ssl"]["pqcMode"]
             .as_str()

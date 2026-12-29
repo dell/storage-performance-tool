@@ -86,7 +86,13 @@ impl<'a> Storage<'a> {
             if self.get(path)?.is_some_and(|v| {
                 !v.is_null()
                     && v.as_str() != Some("")
-                    && !v.as_array().is_some_and(Vec::is_empty)
+                    && !v.as_array().is_some_and(|a| {
+                        if path == "net.interfaces" {
+                            spt_core::empty_interface_list(a)
+                        } else {
+                            a.is_empty()
+                        }
+                    })
                     && !v.as_object().is_some_and(serde_json::Map::is_empty)
             }) {
                 return Err(format!("unsupported storage.{path}"));
@@ -378,6 +384,19 @@ mod tests {
             Storage(&v["storage"]).options().unwrap().idle.as_millis(),
             i32::MAX as u128
         );
+    }
+
+    #[test]
+    fn cleared_interfaces_use_the_default_route() {
+        let mut v = config();
+        for list in [json!([]), json!([""]), json!(["  "]), Value::Null] {
+            v["storage"]["net"]["interfaces"] = list;
+            ClientConfig::from_config(&v).unwrap();
+        }
+        for list in [json!(["", ""]), json!(["lo", ""]), json!([null])] {
+            v["storage"]["net"]["interfaces"] = list;
+            assert!(ClientConfig::from_config(&v).is_err());
+        }
     }
 
     #[test]

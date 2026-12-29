@@ -8,6 +8,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 
 ### Added
 
+- **Native distributed S3 paths** — Select interfaces per worker with `--host-interfaces HOST=LIST` or return that worker to the kernel route with `HOST=none`. Use `--slice-endpoints` to split endpoints across admitted workers. Every selected worker probes its paths before the step starts. Check `nic.paths.node-NNN.csv` for that worker's attempts and whether its evidence is complete. See [worker NIC selection](rust/README.md#bind-distributed-s3-workers).
+
+- **Native local S3 paths** — On Linux, `spt run write` and `spt run read` accept `--interfaces` or `SPT_INTERFACES`. A NIC Set binds object requests to selected IPv4 sources and devices, keeps endpoint addresses fixed for each step, and records per-path attempts in `nic.paths.csv`. Bucket checks use the kernel route. See [local S3 binding](rust/README.md#bind-a-local-s3-workload).
 - **Native worker pool checks** — `spt verify --capacity` reports memory and estimates per-NIC and process demand for a supplied workload. Size ranges may start at zero or include a numeric bias. A comma on a fixed size is rejected. Use `--rdma-threshold=0` to include small objects. Inventory-only hosts in a NIC plan skip the pool override. `--use-rdma` checks selected device access and the worker's memory-lock limit. No data transfer or registration runs. See [pool sizing](rust/README.md#estimate-rdma-pool-demand).
 
 - **Native NIC pool estimates** — On Linux, use `spt nic-plan --capacity` to see how much memory a NIC pool may use. Add `--pool-request` to a successful interface plan to estimate demand and `--rdma-pool-budget` to check a specific ceiling. The command allocates no RDMA buffers. See [pool sizing](rust/README.md#estimate-rdma-pool-demand).
@@ -32,6 +35,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 - **Native NIC pool estimates** — Capacity checks use visible Linux cgroup mounts, including stacked mounts, container subtrees and combined v1 controllers. Concurrent drivers now each get enough room for an equal split across NICs. Invalid size bounds and incomplete summaries without a reason are rejected.
 
 - **Native NIC verification** — Permit previews honor `THREADS` unless `--threads` overrides it. Host overrides accept line breaks and empty separators. An empty `--interfaces` clears a profile selection. The preview explains why it skipped each unused interface. An unavailable inventory warns on a listing and fails a requested plan.
+- **Native item lists** — On Unix, a named pipe supplied as an item file now fails the regular-file check immediately, even when no writer has opened it.
+
+- **Native bound S3 requests** — Clearing the interface list restores the kernel route. Lanes check every eligible path within their permit share before waiting. A wait reserves no item and adds nothing to measured operation duration. When all paths fail, real connection attempts continue to count toward the failure limit. The driver never retries an object request.
 
 - **Native fleet listeners** — The entry metrics endpoint now returns an idle sample when only peers have measurements. A later script error preserves the last completed step’s state. Invalid direct step options fail before the metrics listener binds, and fleet nodes check inline script syntax before contacting workers.
 

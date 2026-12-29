@@ -11,6 +11,7 @@ path = "src/main.rs"
 
 [dependencies]
 base64 = "0.22"
+csv = "1.4"
 fastrand = "2"
 tokio.workspace = true
 time = { workspace = true, features = ["parsing"] }

@@ -1,4 +1,5 @@
 //! One immutable plan per step, one mutable client per lane.
+pub(crate) mod paths;
 use serde_json::Value;
 use spt_api::Publisher;
 use spt_core::OpType;
@@ -29,6 +30,7 @@ pub struct Plan {
 pub struct Step {
     pub plan: Arc<Plan>,
     pub client: Option<ClientConfig>,
+    pub paths: Option<Arc<paths::Paths>>,
     pub metrics: StepMetrics,
     pub byte_limit: Option<u64>,
     pub directory: PathBuf,
@@ -175,14 +177,21 @@ impl Workload for Step {
 }
 
 pub struct Target {
+    pub deadline: Option<Instant>,
+    pub paths: Option<Arc<paths::Paths>>,
     config: ClientConfig,
     bucket: String,
     checked: bool,
     create: bool,
 }
 
+enum Route {
+    Default(ClientConfig),
+    Planned(paths::Selection),
+}
+
 pub struct TargetSettings {
-    config: ClientConfig,
+    route: Route,
     create: bool,
 }
 
@@ -195,7 +204,18 @@ pub(crate) fn bucket_name(path: &str) -> Result<&str, &'static str> {
 }
 
 impl TargetSettings {
+    pub(crate) fn path_endpoints(&self) -> Option<std::collections::HashMap<String, u16>> {
+        match &self.route {
+            Route::Planned(plan) => Some(plan.endpoints().collect()),
+            Route::Default(_) => None,
+        }
+    }
+
     pub fn from_config(v: &Value, op: OpType) -> Result<Option<Self>, String> {
+        let selected = paths::requested(v);
+        if selected && (v["storage"]["driver"]["type"] != "s3" || op == OpType::Noop) {
+            return Err("NIC Sets require an S3 object workload".into());
+        }
         match v["storage"]["driver"]["type"].as_str() {
             Some("dummy-mock") => return Ok(None),
             Some("s3") if op == OpType::Noop => return Ok(None),
@@ -209,18 +229,45 @@ impl TargetSettings {
         {
             return Err("native S3 requires one target bucket".into());
         }
-        let config = ClientConfig::from_config(v)?;
+        let route = if selected {
+            Route::Planned(paths::Selection::parse(v)?)
+        } else {
+            Route::Default(ClientConfig::from_config(v)?)
+        };
         let create = op == OpType::Create && v["storage"]["targetBucket"]["provision"] == true;
-        Ok(Some(Self { config, create }))
+        Ok(Some(Self { route, create }))
     }
 
-    pub fn resolve(self, items: &Items) -> Result<Target, String> {
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    pub(crate) fn idle_paths(
+        self,
+        limits: &mut spt_engine::Limits,
+    ) -> Result<Option<Arc<paths::Paths>>, String> {
+        match self.route {
+            Route::Default(_) => Ok(None),
+            Route::Planned(selection) => Ok(Some(selection.resolve(limits)?.1)),
+        }
+    }
+
+    pub fn resolve(self, items: &Items, limits: &mut spt_engine::Limits) -> Result<Target, String> {
         let mut path = String::new();
         items.path(0, &mut path)?;
         let name = bucket_name(&path)?;
         let bucket = format!("/{name}");
+        let (config, paths) = match self.route {
+            Route::Default(config) => (config, None),
+            Route::Planned(selection) => {
+                let (control, paths) = selection.resolve(limits)?;
+                (control, Some(paths))
+            }
+        };
         Ok(Target {
-            config: self.config,
+            deadline: None,
+            paths,
+            config,
             bucket,
             checked: false,
             create: self.create,
@@ -237,6 +284,13 @@ impl Target {
     }
 
     pub fn check(&mut self, provision: bool, cancel: &AtomicBool) -> Result<(), String> {
+        let budget = match self.deadline {
+            Some(deadline) => deadline
+                .checked_duration_since(Instant::now())
+                .ok_or("NIC preparation timed out")?,
+            None => Duration::from_secs(30),
+        }
+        .min(Duration::from_secs(30));
         let config = &self.config;
         let bucket = self.bucket.as_str();
         let create = provision && self.create;
@@ -250,6 +304,10 @@ impl Target {
                 result = async {
                     if !client.bucket_exists(bucket).await? {
                         if !create { return Err("target bucket does not exist".to_owned()); }
+                        if cancel.load(Relaxed) { return Err("cancelled".into()); }
+                        if self.deadline.is_some_and(|end| Instant::now() >= end) {
+                            return Err("NIC preparation timed out".into());
+                        }
                         // Another client may have created the same
                         // bucket after our HEAD. Never replay the PUT.
                         if let Err(error) = client.request_typed("PUT", bucket, &[]).await
@@ -265,11 +323,14 @@ impl Target {
                         tokio::time::sleep(Duration::from_millis(20)).await;
                     }
                 } => Err("cancelled".into()),
-                _ = tokio::time::sleep(Duration::from_secs(30)) => Err("target bucket check timed out".into()),
+                _ = tokio::time::sleep(budget) => Err("target bucket check timed out".into()),
             }
         });
         runtime.shutdown_background();
         result?;
+        if self.deadline.is_some_and(|end| Instant::now() >= end) {
+            return Err("NIC preparation timed out".into());
+        }
         self.checked = true;
         Ok(())
     }

@@ -48,7 +48,7 @@ before reuse. A close racing transmission fails the request without replay.
 
 The [CLI guide](crates/spt-cli/README.md) covers S3 flags, environment settings
 and cleanup. Use a dedicated test bucket. An explicit cleanup of an existing
-inventory deletes its objects. S3 supports a single path-style endpoint, fixed
+inventory deletes its objects. By default S3 uses one path-style endpoint. It supports fixed
 object sizes, signature versions 2 and 4 and verified TLS with the system roots
 or `SSL_CERT_FILE`. PQC modes are `off`, `prefer` and `require`. Choose an
 explicit inventory for reads or let the CLI seed one. Keep input files immutable
@@ -274,9 +274,85 @@ The report contains host and network details. Review it before sharing.
 
 `--rdma` checks device attachment, port state and RoCE v2 GIDs.
 DC support and active MTU remain unknown until a native device probe
-is available. Worker verification uses the same IPv4 planner.
-The preview does not bind sockets or run RDMA workloads. See the
-[selection rules](crates/spt-nic/README.md).
+is available. Worker verification and S3 workloads use the same
+IPv4 [selection rules](crates/spt-nic/README.md).
+
+### Bind a local S3 workload
+
+On a Linux x86-64 or arm64 build, use `--interfaces` with `spt run write`
+or `spt run read`. For example, with credentials and a test bucket configured,
+preview the paths, then run a small write.
+
+```sh
+spt verify --interfaces eth2,eth3 -e http://192.0.2.100:9000 -t 8
+spt run write --interfaces eth2,eth3 -e http://192.0.2.100:9000 -t 8 -n 100
+```
+
+Use `auto`, names or IPv4 addresses. An explicit empty list clears
+`SPT_INTERFACES`. For a standalone engine or trusted script use
+`storage.net.interfaces`. A NIC Set can serve multiple endpoints. Each
+step resolves the endpoints and probes device and source binding before
+bucket setup. Bucket administration uses the first endpoint on the kernel
+route. Object connections bind the selected interface and source, including
+on reconnect. The original endpoint name still identifies the host for TLS
+and signing. A failed connection never falls back to an unbound socket.
+
+The concurrency limit is split in selection order. When fewer permits
+than interfaces are available, permits rotate among interfaces. Explicit
+driver threads apply per NIC up to the available lanes, with a process
+limit of 256 I/O threads. Connection failures start a per-path back-off
+of 100 ms that doubles up to five seconds. Lanes can use another eligible
+path within their permit share. Waiting for a path reserves no item and
+adds no time to operation duration. When every path is failing, lanes
+continue making connections so the failure limit still works. Each
+refused attempt counts once. Requests are never retried.
+
+Inspect `nic.paths.csv` in the step directory for schema 2 path and NIC
+rows, followed by a `none` row and an `end` record. The four outcomes
+sum to the number of attempts. An interruption precedes the dispatch
+claim. An unresolved attempt was claimed and lacked a result at drain.
+Check the end record and `custody.json` before using results. Bucket
+control requests are excluded. Ordinary runs produce no path file.
+
+### Bind distributed S3 workers
+
+Use the same interface list for all workers or override individual hosts.
+The example uses two workers, each with its own endpoint. Set credentials
+and a test bucket before running it.
+
+```sh
+spt run write --test-hosts client1,client2 --interfaces auto \
+  --host-interfaces client2=eth2 --slice-endpoints -n 100 -t 8 \
+  -e http://192.0.2.100:9000,http://192.0.2.101:9000
+```
+
+Repeat `--host-interfaces HOST=LIST` for each exception. Use `HOST=none`
+for the kernel route, which requires one distinct endpoint on that worker.
+The flag replaces `SPT_HOST_INTERFACES`, whose entries may be separated by
+semicolons or newlines. Every override must name a requested host.
+With a flexible minimum, overrides follow admitted host identities,
+including a replacement entry. Endpoint groups use admitted order.
+The number of groups is the greatest common divisor of host and endpoint
+counts. Verification uses requested order because admission comes later.
+
+If any worker has a NIC Set, `load.step.preparation.timeout` (default
+`10m`) covers item distribution, preparation, device and source binding
+and bucket checks. Even a worker with no items probes its paths. The
+controller releases the step only after every participant votes ready.
+A timeout or rejection closes the sessions without starting object
+requests. Cleanup and exit confirmation can take additional time.
+Bucket provisioning may already have occurred. Local S3 binding uses
+the same preparation setting. Use a positive number of seconds or a
+duration such as `2m`.
+
+The controller verifies each bound worker's path totals against its
+custody and byte counts before publishing `nic.paths.node-NNN.csv`.
+The ordinal follows admitted order, starting at zero. If the file ends
+with `complete=false` and `missing_contexts=0`, context zero is missing.
+The zeros in that record cannot establish how much work the worker did.
+Workers on the default route produce no path file. RDMA workloads remain
+unavailable. Real multi-NIC hosts and Linux arm64 hardware still need
+qualification.
 
 ### Estimate RDMA pool demand
 
@@ -420,6 +496,7 @@ python3 rust/tests/differential/run.py --native rust/target/debug/spt
 python3 rust/tests/differential/sizes.py rust/target/debug/spt
 rust/tests/local-s3.sh
 python3 rust/tests/faults.py rust/target/debug/spt
+python3 rust/tests/faults.py rust/target/debug/spt --bound
 cargo test --locked --manifest-path rust/Cargo.toml -p spt-bin --test byte_limits -- --include-ignored
 python3 rust/tests/differential/s3.py rust/target/debug/spt
 python3 rust/tests/differential/cancel.py rust/target/debug/spt

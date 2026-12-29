@@ -401,3 +401,65 @@ fn cli_object_size_uses_engine_fractions_and_trims_only_outer_whitespace() {
         assert!(result.is_err_and(|e| e.contains("--object-size")));
     }
 }
+
+#[test]
+fn local_nic_settings_keep_ports_and_clear_the_profile() {
+    let mut env = s3_env();
+    env.0.insert("SPT_INTERFACES".into(), "auto".into());
+    let preview = resolve("run write -n 8 -e http://a,http://b:9001,http://a", env).unwrap();
+    assert!(
+        preview
+            .engine_args
+            .contains(&"--storage-net-node-addrs=a:80,b:9001".into())
+    );
+    assert!(
+        preview
+            .engine_args
+            .contains(&"--storage-net-interfaces=auto".into())
+    );
+    let mut env = s3_env();
+    env.0.insert("SPT_INTERFACES".into(), "lo".into());
+    let plain = resolve("run write -n 4 --interfaces=", env).unwrap();
+    assert!(!plain.engine_args.iter().any(|s| s.contains("interfaces")));
+    for bad in [
+        "run mock --interfaces lo",
+        "run write --interfaces lo --engine-override storage.net.interfaces=",
+        "run write --interfaces auto,lo",
+        "run write --host-interfaces absent=lo --test-hosts host",
+        "run write --host-interfaces host=lo --host-interfaces HOST=none --test-hosts host",
+        "run mock --host-interfaces localhost=lo",
+    ] {
+        assert!(resolve(bad, s3_env()).is_err());
+    }
+}
+
+#[test]
+fn nic_overrides_follow_host_identity_and_respect_profile_precedence() {
+    let mut env = s3_env();
+    env.0.insert(
+        "SPT_HOST_INTERFACES".into(),
+        " first=none;;\r\nlocalhost=lo;".into(),
+    );
+    let line = "run write -n 4 --test-hosts first,localhost --interfaces auto --slice-endpoints";
+    let r = resolve(line, env).unwrap();
+    assert!(r.host_interfaces["first"].is_empty());
+    assert_eq!(r.host_interfaces["127.0.0.1"], ["lo"]);
+    assert!(
+        r.engine_args
+            .contains(&"--storage-net-node-slice=true".to_string())
+    );
+    let mut env = s3_env();
+    env.0
+        .insert("SPT_HOST_INTERFACES".into(), "unused=lo".into());
+    let r = resolve(
+        "run read -n 3 --interfaces auto --host-interfaces localhost=none",
+        env,
+    )
+    .unwrap();
+    assert!(r.fleet.is_none());
+    assert!(
+        !r.engine_args
+            .iter()
+            .any(|a| a.starts_with("--storage-net-interfaces="))
+    );
+}

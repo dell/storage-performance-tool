@@ -96,7 +96,6 @@ fn encode(
     worker: bool,
 ) -> Result<Vec<u8>, String> {
     use spt_nic::{Engine, linux, plan, report};
-    use std::net::ToSocketAddrs;
     let capacity = options
         .capacity
         .then(|| linux::capacity()?.budget(requested))
@@ -109,15 +108,7 @@ fn encode(
             &options.interfaces,
             &options.endpoints,
             options.rdma,
-            |host| {
-                (host, 0)
-                    .to_socket_addrs()
-                    .ok()?
-                    .find_map(|address| match address.ip() {
-                        std::net::IpAddr::V4(ip) => Some(ip),
-                        _ => None,
-                    })
-            },
+            linux::resolve_ipv4,
         )
     });
     let build = spt_bin::build();

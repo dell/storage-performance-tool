@@ -274,3 +274,57 @@ async fn aggregate_clock_starts_after_worker_preparation() {
     assert!(execution.started >= prepared.try_recv().unwrap());
     fleet.close().await.unwrap();
 }
+
+#[tokio::test]
+async fn expired_before_transfer_distributes_nothing_and_closes_cleanly() {
+    let (mut fleet, _pipes, counters) = pair().await;
+    let end = std::time::Instant::now();
+    let result = fleet
+        .observed_until(vec![input(true)], flag(), Some(end))
+        .0
+        .await;
+    assert_eq!(result.err(), Some("worker preparation timed out"));
+    fleet.close().await.unwrap();
+    for state in counters {
+        assert_eq!(state.preparing.load(Ordering::Acquire), 0);
+        assert_eq!(state.started.load(Ordering::Acquire), 0);
+    }
+}
+
+#[tokio::test]
+async fn late_preparation_cannot_open_the_barrier() {
+    let early = Arc::new(Counters::default());
+    let (_keep, key, worker, contact) = bind(LONG).await;
+    let late = Arc::new(Counters::default());
+    let probe = late.clone();
+    let exit = tokio::spawn(worker.serve_with_steps(LONG, move |_, steps| {
+        steps.run(0, move |_, stop| {
+            probe.preparing.fetch_add(1, Ordering::SeqCst);
+            while !stop.load(Ordering::Acquire) {
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            Some(Work(probe.clone()))
+        })
+    }));
+    let control = Controller::open(&contact, key, &build()).await.unwrap();
+    let (_other, fast, done) = session(LONG, early.clone()).await;
+    let mut fleet = Fleet::new(vec![
+        Member::new(Live(fast, done)),
+        Member::new(Live(control, exit)),
+    ]);
+    let end = std::time::Instant::now() + Duration::from_millis(500);
+    let result = timeout(
+        LONG,
+        fleet
+            .observed_until(vec![input(false), input(false)], flag(), Some(end))
+            .0,
+    )
+    .await
+    .unwrap();
+    assert_eq!(result.err(), Some("worker preparation timed out"));
+    fleet.close().await.unwrap();
+    for state in [&early, &late] {
+        assert_eq!(state.preparing.load(Ordering::Acquire), 1);
+        assert_eq!(state.started.load(Ordering::Acquire), 0);
+    }
+}
