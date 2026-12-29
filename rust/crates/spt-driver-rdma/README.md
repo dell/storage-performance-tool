@@ -2,8 +2,8 @@
 
 The default Linux glibc build of `spt-bin` includes this crate through
 its `rdma` feature. The minimal build (`--no-default-features`) and
-musl builds omit it. The `rdma-preflight` build feature identifies
-runtime inspection support. The CLI does not yet dispatch RDMA workloads.
+musl builds omit it. The `s3-rdma` build feature identifies support
+for [S3 over RDMA](../../README.md#run-s3-over-rdma).
 
 On an eligible worker, [verification](../../README.md#estimate-rdma-pool-demand)
 with `--use-rdma` checks for `libibverbs.so.1`, `libmlx5.so.1` and
@@ -26,8 +26,10 @@ The driver and verification use the same selected GID and uverbs
 permission checks. The worker opens every planned DC target before it
 pre-warms the first pool. An admission error releases the earlier
 targets and any buffers already registered. Each concurrent driver
-keeps its own pool on each selected NIC. A completed transfer can
-return to its original pool only.
+keeps its own pool on each selected NIC, shared by all I/O threads. A
+completed transfer can return to its original pool only. When every
+buffer is in use, a transfer waits until one returns. A size that can
+never fit fails at once.
 
 ## Pool lifetime
 
@@ -71,7 +73,9 @@ counts. A declined PUT fails. With fallback enabled, a declined GET
 counts the HTTP body separately. No request is replayed. A cancelled
 or failed exchange retires its registration. A successful exchange
 returns a consumed proposal. Reuse requires the caller to establish
-that all remote access has ended.
+that all remote access has ended. The engine takes a complete final
+response as that proof, as v5 does. After an error or a timeout the
+server may still hold the token, so the buffer is deregistered.
 
 ## Checks
 
@@ -95,6 +99,19 @@ three libraries installed. Run
 on hosts without configured 2 MiB huge pages or overcommit. Supply
 the test name followed by `-- --ignored` to the command above.
 
-The tests use real anonymous mappings and a substitute registration
-provider. No RDMA device, data transfer or performance qualification
-is implied.
+These tests use real anonymous mappings and a substitute registration
+provider. To run the unmodified binary end to end, use the following
+command. It needs Python 3 and a C compiler.
+
+```sh
+cargo build --locked -p spt-bin
+python3 tests/rdma.py target/debug/spt
+```
+
+It compiles a substitute for the three libraries. A loopback S3 server
+can reach registered memory only through that substitute, which checks
+the key, bounds and state of every access. The cases cover payload
+content, buffer reuse, declined and failed requests, access after a
+timeout, device and cleanup failures, pool shortfall and a separate
+worker process. They do not establish compatibility with an adapter or
+any performance.

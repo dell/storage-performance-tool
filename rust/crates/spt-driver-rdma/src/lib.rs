@@ -17,7 +17,7 @@ use memory::{Mapping, Pool};
 use spt_nic::pool::{Request, State, StepDemand, mapping_bytes, registration_size};
 use std::{ffi::c_void, ptr::NonNull, sync::Arc};
 
-const QUARANTINED: &str = "RDMA cleanup failed, restart worker";
+pub const QUARANTINED: &str = "RDMA cleanup failed, restart worker";
 
 // A leaked provider dependency or mapping survives all engine handles.
 // Never reload the runtime or admit another step in a compromised worker.
@@ -25,6 +25,11 @@ static FAILED_CLEANUP: std::sync::atomic::AtomicBool = std::sync::atomic::Atomic
 
 fn quarantine() {
     FAILED_CLEANUP.store(true, std::sync::atomic::Ordering::Release);
+}
+
+/// Whether a failed cleanup has ended this process's use of RDMA.
+pub fn quarantined() -> bool {
+    healthy().is_err()
 }
 
 fn healthy() -> Result<()> {
@@ -265,10 +270,10 @@ impl Engine {
         let warmed = self.warm(step, domains, policy.prewarm, limits, stop, &mut prepared);
         // An error may have dropped partially prepared pools. A failed
         // deregistration during rollback takes precedence over that error.
-        if warmed.is_err() {
+        if let Err(error) = warmed {
             drop(prepared);
             self.check()?;
-            return Err(warmed.unwrap_err());
+            return Err(error);
         }
         self.check()?;
         Ok(prepared)

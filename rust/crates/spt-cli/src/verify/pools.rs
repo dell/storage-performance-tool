@@ -1,4 +1,5 @@
 use super::Environment;
+use crate::args::switch;
 use crate::nic_plan::pool_budget;
 use std::path::PathBuf;
 
@@ -91,15 +92,7 @@ impl Pools {
     }
     pub(super) fn resolve(&mut self, env: &Environment, selection: bool) -> Result<(), String> {
         if self.use_rdma.is_none() {
-            self.use_rdma = match env
-                .get("SPT_RDMA")
-                .map(|s| s.to_ascii_lowercase())
-                .as_deref()
-            {
-                Some("true" | "1" | "t") => Some(true),
-                Some("false" | "0" | "f") | None => Some(false),
-                _ => return Err("invalid SPT_RDMA".into()),
-            };
+            self.use_rdma = Some(switch(None, env, "SPT_RDMA")?.unwrap_or(false));
         }
         if self.rdma() && !selection {
             return Err("--use-rdma needs a NIC Set".into());

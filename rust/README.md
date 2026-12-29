@@ -12,7 +12,7 @@ cargo build --locked -p spt-bin
 The text commands print the same three lines as the Go CLI. Both build profiles
 include `dummy-mock`, `js` and `s3`. On Linux x86-64 and arm64 they also report
 `worker-session`. On Linux glibc, the default build also includes
-[`rdma-preflight`](crates/spt-driver-rdma/README.md). Build `spt-bin`
+[`s3-rdma`](crates/spt-driver-rdma/README.md). Build `spt-bin`
 with `--no-default-features` to omit the RDMA runtime. The shipped Go
 CLI and Java engine remain available.
 
@@ -354,9 +354,47 @@ custody and byte counts before publishing `nic.paths.node-NNN.csv`.
 The ordinal follows admitted order, starting at zero. If the file ends
 with `complete=false` and `missing_contexts=0`, context zero is missing.
 The zeros in that record cannot establish how much work the worker did.
-Workers on the default route produce no path file. RDMA workloads remain
-unavailable. Real multi-NIC hosts and Linux arm64 hardware still need
-qualification.
+Workers on the default route produce no path file. Real multi-NIC hosts
+and Linux arm64 hardware still need qualification.
+
+### Run S3 over RDMA
+
+The default Linux glibc build can move object payloads over RoCE v2 with
+an mlx5 adapter and an S3 service that supports the token protocol. The
+automated tests use a substitute verbs library. No RDMA adapter has
+qualified this path yet, so treat its results as experimental.
+
+```sh
+spt run write --use-rdma --interfaces eth2,eth3 -t 64 -o 4MiB -n 10000 \
+  -b bench -e http://192.0.2.100:9000,http://192.0.2.101:9000
+```
+
+`--use-rdma` equals `--s3-driver rdma`. Each engine or worker needs the
+rdma-core libraries, access to `/dev/infiniband` and enough locked memory.
+Check them first with [`spt verify --use-rdma`](#estimate-rdma-pool-demand).
+Requests travel over the bound HTTP connections. Objects of at least
+`--rdma-threshold` (1 MiB) and at most 1 GiB move over RDMA. All others,
+and every DELETE, use HTTP.
+
+Before the first request, the engine opens every selected device and
+registers one buffer per permit in the pool of its NIC. A device that
+cannot be used stops the step. Without `--interfaces`, the engine uses one
+interface, chosen by `--rdma-device`, `--rdma-local-ip` or the route to the
+first endpoint. Only then does `--rdma-fallback` allow a step to continue
+over HTTP when its device is unavailable. The fallback also accepts a GET
+that the server answers over HTTP. A declined PUT always fails.
+
+Buffers take at most half of the worker's memory, or `--rdma-pool-budget`.
+If that cannot hold them, the step is refused. With
+`--rdma-pool-shortfall=warn` it runs with fewer buffers, and operations
+wait for a free one. That wait is not part of the operation's duration.
+Set `storage.rdma.hugePages` to `2MiB` or `1GiB` to use huge pages that
+you have provisioned.
+
+`nic.paths.csv` counts successful payloads by transport and shows each
+NIC's device and pool. `messages.log` has the totals by outcome. If
+registered memory cannot be released, the step fails and that process
+refuses further RDMA work.
 
 ### Estimate RDMA pool demand
 

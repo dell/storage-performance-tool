@@ -21,6 +21,21 @@ pub fn empty_interface_list(entries: &[serde_json::Value]) -> bool {
     entries.is_empty() || matches!(entries, [serde_json::Value::String(s)] if s.trim().is_empty())
 }
 
+/// The storage drivers that send S3 requests to an endpoint.
+pub fn uses_s3(values: &serde_json::Value) -> bool {
+    matches!(
+        values["storage"]["driver"]["type"].as_str(),
+        Some("s3" | "s3-rdma")
+    )
+}
+
+/// Whether payloads may use RDMA. Such a step always runs on bound NIC
+/// paths, even without a NIC Set. Disabling RDMA leaves the plain S3 driver.
+pub fn uses_rdma(values: &serde_json::Value) -> bool {
+    let storage = &values["storage"];
+    storage["driver"]["type"] == "s3-rdma" && storage["rdma"]["enabled"] != false
+}
+
 /// Check a Linux staging directory before host contact, on every controller OS.
 pub fn validate_stage_dir(directory: Option<&str>) -> Result<(), &'static str> {
     if directory.is_some_and(|dir| !safe_path(dir)) {

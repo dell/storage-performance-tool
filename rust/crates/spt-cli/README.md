@@ -46,6 +46,10 @@ A malformed or unreadable file stops the run. An unset file is optional.
 | Bucket | `S3_BUCKETS`, then `S3_BUCKET` | Required for S3 |
 | Signing | `S3_REGION`, `S3_AUTH_VERSION` | Engine region, version 4 |
 | Driver | `SPT_S3_DRIVER`, `SPT_RDMA` | Core S3, RDMA off |
+| RDMA interface | `RDMA_DEVICE`, `RDMA_LOCAL_IP` | Route to the endpoint |
+| RDMA transfers | `RDMA_THRESHOLD_BYTES`, `RDMA_TIMEOUT_MS`, `RDMA_ALLOW_MISSING_BYTES_HEADER` | 1 MiB, 30000, false |
+| RDMA buffers | `RDMA_BUFFER_POOL`, `RDMA_POOL_SHORTFALL` | true, fail |
+| RDMA fallback | `RDMA_FALLBACK_ENABLED` | false |
 | S3 NIC Set | `SPT_INTERFACES` | Kernel route |
 | Per-host exceptions | `SPT_HOST_INTERFACES` | None |
 | Parallel clients | `THREADS` | 1 |
@@ -63,6 +67,12 @@ legacy remote `WORKER_HOSTS` setting. Select only trusted workers. See
 [distributed runs](../../README.md#run-a-distributed-step) for how the
 controller passes settings and collects results. `Run::fleet` is absent
 for an unplaced single local run.
+
+`--use-rdma` selects [S3 over RDMA](../../README.md#run-s3-over-rdma). It
+conflicts with a different `--s3-driver`, and `--interfaces` replaces
+`--rdma-device` and `--rdma-local-ip`. `RDMA_COPY_THREADS` and
+`RDMA_LOG_LEVEL` are accepted without effect. Boolean variables take the
+spellings of the Go CLI. Any other value stops the run.
 
 Use [local NIC binding](../../README.md#bind-a-local-s3-workload) for
 multiple S3 endpoints. Supply `--interfaces auto` or a list of NIC

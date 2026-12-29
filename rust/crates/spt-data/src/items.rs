@@ -18,6 +18,7 @@ pub struct Items {
 
 /// A prepared CREATE body. Keep the lane's scratch unchanged until the
 /// request has consumed it. Contiguous unstamped data stays in the ring.
+#[derive(Clone, Copy)]
 pub struct PreparedPayload(Option<(usize, usize)>);
 
 enum Source {

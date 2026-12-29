@@ -3,6 +3,7 @@ mod args;
 mod hosts;
 pub mod nic_plan;
 mod plan;
+mod rdma;
 pub mod status;
 mod storage;
 pub mod verify;
@@ -194,7 +195,7 @@ impl Flags {
         {
             return Err("--interfaces requires an S3 workload".into());
         }
-        let bucket = if workload == Workload::Mock {
+        let target = if workload == Workload::Mock {
             None
         } else {
             Some(self.s3(&env, &mut run)?)
@@ -230,7 +231,7 @@ impl Flags {
             return Err("choose either --host-interfaces or engine interface overrides".into());
         }
         run.engine_args.extend(overrides);
-        self.plan(&mut run, workload, bucket, threads, &label, &stamp)?;
+        self.plan(&mut run, workload, target, threads, &label, &stamp)?;
         Ok(run)
     }
 

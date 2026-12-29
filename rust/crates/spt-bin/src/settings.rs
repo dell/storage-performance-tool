@@ -81,7 +81,7 @@ pub fn verify(v: &Value, trusted: bool) -> Result<(), String> {
     // testing the whole workspace. Only dispatch drivers linked in this binary.
     if !matches!(
         v["storage"]["driver"]["type"].as_str(),
-        Some("dummy-mock" | "s3")
+        Some("dummy-mock" | "s3" | "s3-rdma")
     ) {
         return Err("storage driver unavailable in the native single-node build".into());
     }

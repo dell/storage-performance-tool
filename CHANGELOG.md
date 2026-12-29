@@ -8,7 +8,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 
 ### Added
 
-- **Native RDMA preflight** — The default Linux glibc build reports `rdma-preflight` and checks the required rdma-core libraries on selected RDMA workers during verification. `spt verify --use-rdma` tests local DC target creation and reports the active MTU on success. Other commands do not require the libraries. See the [native RDMA runtime](rust/crates/spt-driver-rdma/README.md).
+- **Native S3 over RDMA** — On Linux glibc, `spt run write` and `spt run read` accept `--use-rdma` and v5's `--rdma-*` options and `RDMA_*` variables, locally and on workers. `--rdma-pool-budget` limits registered memory. When all buffers are in use, operations wait for one. An unusable device in a NIC Set stops the step before any request. `nic.paths.csv` shows payloads by transport and each NIC's device and pool. Tests use a substitute verbs library, and no RDMA adapter has qualified this path yet. See [S3 over RDMA](rust/README.md#run-s3-over-rdma).
+- **Native RDMA preflight** — The default Linux glibc build reports `s3-rdma` and checks the required rdma-core libraries on selected RDMA workers during verification. `spt verify --use-rdma` tests local DC target creation and reports the active MTU on success. Other commands do not require the libraries. See the [native RDMA runtime](rust/crates/spt-driver-rdma/README.md).
 
 - **Native distributed S3 paths** — Select interfaces per worker with `--host-interfaces HOST=LIST` or return that worker to the kernel route with `HOST=none`. Use `--slice-endpoints` to split endpoints across admitted workers. Every selected worker probes its paths before the step starts. Check `nic.paths.node-NNN.csv` for that worker's attempts and whether its evidence is complete. See [worker NIC selection](rust/README.md#bind-distributed-s3-workers).
 
@@ -32,6 +33,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 
 ### Fixed
 
+- **Native event loop report** — `event.loops.json` now uses v5's route names, `default` and `nic_set`, and its `source` values.
+- **Native storage diagnostics on bound paths** — `errors.log` no longer names a transport failure for an operation that a stop withdrew before it was sent.
 - **Native distributed metrics** — The controller now saves fleet samples in `metrics.csv` when periodic output is enabled and all worker receipts validate. It skips partial observations and uses a verified final sample if no complete live sample was available.
 - **Native RDMA verification** — A live device probe now replaces the unknown DC warning on success and reports a low active MTU. If RDMA cleanup fails, the worker refuses further RDMA work until restart.
 

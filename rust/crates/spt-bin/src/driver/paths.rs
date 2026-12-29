@@ -7,14 +7,36 @@ use std::{net::Ipv4Addr, sync::atomic::AtomicUsize};
 mod backoff;
 pub(crate) mod evidence;
 mod lane;
+mod rdma;
 
 pub(crate) struct Selection {
     interfaces: Vec<String>,
     endpoints: Vec<String>,
     clients: Vec<ClientConfig>,
+    rdma: Option<rdma::Settings>,
+}
+
+/// Registered memory or a device handle could not be returned.
+pub(crate) const CLEANUP: &str =
+    "RDMA cleanup failed, this process cannot use RDMA again. Restart it.";
+
+/// What a worker's evidence has to agree with.
+pub(crate) struct Planned {
+    pub endpoints: std::collections::HashMap<String, u16>,
+    pub rdma: bool,
+}
+
+/// What a driver has to know about the step before it can admit its NICs.
+pub(crate) struct Work<'a> {
+    pub op: OpType,
+    /// Absent for a participant without any items of its own.
+    pub items: Option<&'a Items>,
+    pub limits: &'a mut Limits,
+    pub stop: &'a dyn Fn() -> bool,
 }
 
 pub(crate) struct Paths {
+    rdma: Option<rdma::Shared>,
     nics: Vec<Nic>,
     routes: Vec<Route>,
     next_nic: AtomicUsize,
@@ -35,6 +57,7 @@ struct Nic {
 }
 
 struct Route {
+    nic: usize,
     endpoint: String,
     address: Ipv4Addr,
     client: ClientConfig,
@@ -43,25 +66,38 @@ struct Route {
 }
 
 pub(crate) fn requested(v: &Value) -> bool {
+    nic_set(v) || spt_core::uses_rdma(v)
+}
+
+pub(crate) fn nic_set(v: &Value) -> bool {
     v["storage"]["net"]["interfaces"]
         .as_array()
         .is_some_and(|a| !spt_core::empty_interface_list(a))
 }
 
 impl Selection {
-    pub(super) fn endpoints(&self) -> impl Iterator<Item = (String, u16)> + '_ {
-        self.endpoints
-            .iter()
-            .cloned()
-            .zip(self.clients.iter().map(|c| c.port()))
+    pub(super) fn planned(&self) -> Planned {
+        let ports = self.clients.iter().map(|c| c.port());
+        Planned {
+            endpoints: self.endpoints.iter().cloned().zip(ports).collect(),
+            rdma: self.rdma.is_some(),
+        }
     }
 
     pub(super) fn parse(v: &Value) -> Result<Self, String> {
         let net = &v["storage"]["net"];
-        let rdma = &v["storage"]["rdma"];
-        if net["transport"] != "epoll" || rdma["device"] != "auto" || rdma["localIp"] != "" {
-            return Err("NIC Sets require epoll and no explicit RDMA device or local IP".into());
+        let device = &v["storage"]["rdma"];
+        if net["transport"] != "epoll" {
+            return Err("NIC Sets and RDMA require epoll".into());
         }
+        let nic_set = nic_set(v);
+        if nic_set && (device["device"] != "auto" || device["localIp"] != "") {
+            return Err(
+                "a NIC Set cannot be combined with storage.rdma.device or storage.rdma.localIp"
+                    .into(),
+            );
+        }
+        let rdma = rdma::Settings::parse(v, nic_set)?;
         let interfaces = spt_cluster::step_interfaces(v)?;
         let mut settings = v.clone();
         let net = &mut settings["storage"]["net"];
@@ -88,6 +124,7 @@ impl Selection {
             interfaces,
             endpoints,
             clients,
+            rdma,
         })
     }
 
@@ -95,27 +132,78 @@ impl Selection {
         target_os = "linux",
         any(target_arch = "x86_64", target_arch = "aarch64")
     ))]
-    pub(super) fn resolve(self, limits: &mut Limits) -> Result<(ClientConfig, Arc<Paths>), String> {
+    pub(super) fn resolve(mut self, work: Work<'_>) -> Result<(ClientConfig, Arc<Paths>), String> {
         use spt_nic::linux;
+        let single = self.rdma.as_ref().and_then(|rdma| rdma.single.clone());
+        if let Some(single) = &single {
+            self.interfaces = vec![single.interface(&self.endpoints[0], self.clients[0].port())?];
+        }
         let inv = linux::inventory().map_err(|_| "cannot read Linux network inventory")?;
-        let plan = spt_nic::plan(
-            &inv,
-            &self.interfaces,
-            &self.endpoints,
-            false,
-            linux::resolve_ipv4,
-        );
-        if !plan.ok || plan.nic_set.is_empty() {
+        let select = |rdma: bool| {
+            let plan = spt_nic::plan(
+                &inv,
+                &self.interfaces,
+                &self.endpoints,
+                rdma,
+                linux::resolve_ipv4,
+            );
+            if plan.ok && !plan.nic_set.is_empty() {
+                return Ok(plan);
+            }
             let codes = plan
                 .failures
                 .iter()
                 .map(|f| f.code)
                 .collect::<Vec<_>>()
                 .join(", ");
-            return Err(format!(
-                "NIC Set rejected ({codes}). Check spt nic-plan on the worker"
-            ));
-        }
+            Err(format!(
+                "NIC Set rejected ({codes}). Check spt nic-plan{} on the worker",
+                if rdma { " --rdma" } else { "" }
+            ))
+        };
+        let Work {
+            op,
+            items,
+            limits,
+            stop,
+        } = work;
+        let permits = limits.concurrency;
+        let (plan, rdma) = match self.rdma.take() {
+            None => (select(false)?, None),
+            Some(settings) => {
+                let admitted = match select(true) {
+                    Ok(plan) => {
+                        rdma::Shared::admit(settings, &inv, &plan, op, permits, items, stop)
+                            .map(|shared| (plan, shared))
+                    }
+                    Err(reason) => Err((settings, reason)),
+                };
+                let (plan, shared) = match admitted {
+                    Ok(ready) => ready,
+                    // As in v5, only a run without a NIC Set may continue
+                    // on HTTP when its device is unavailable.
+                    // A failed cleanup or a stop is never that case.
+                    Err((settings, reason))
+                        if single.is_some()
+                            && settings.fallback
+                            && !rdma::quarantined()
+                            && !stop() =>
+                    {
+                        let plan = select(false)?;
+                        let nics = plan.nic_set.len();
+                        let shared = rdma::Shared::unavailable(settings, nics, &reason);
+                        (plan, shared)
+                    }
+                    Err((_, reason)) => return Err(format!("RDMA admission failed: {reason}")),
+                };
+                (plan, Some(shared))
+            }
+        };
+        // Admission created a DC target on every NIC.
+        let proven = rdma.as_ref().is_some_and(rdma::Shared::available);
+        let warnings = plan.warnings.iter().map(|f| f.code);
+        let warnings = warnings.filter(|code| !(proven && *code == "rdma_dc_unknown"));
+        let warnings = warnings.collect();
         let n = plan.nic_set.len();
         // Round-robin lane ordinals visit the first N shards before
         // returning to a NIC. Keep dedicated groups disjoint.
@@ -145,6 +233,7 @@ impl Selection {
                 let address = endpoint.address.ok_or("missing NIC destination")?;
                 let client = cfg.clone().bind_ipv4(name, source, address)?;
                 routes.push(Route {
+                    nic: i,
                     endpoint: path.endpoint.clone(),
                     address,
                     client,
@@ -180,12 +269,13 @@ impl Selection {
         Ok((
             control,
             Arc::new(Paths {
+                rdma,
                 nics,
                 routes,
                 next_nic: AtomicUsize::new(0),
                 failing: AtomicUsize::new(0),
                 throttled: limits.rate > 0.0,
-                warnings: plan.warnings.iter().map(|f| f.code).collect(),
+                warnings,
             }),
         ))
     }
@@ -194,9 +284,20 @@ impl Selection {
         target_os = "linux",
         any(target_arch = "x86_64", target_arch = "aarch64")
     )))]
-    pub(super) fn resolve(self, _: &mut Limits) -> Result<(ClientConfig, Arc<Paths>), String> {
-        let _ = (self.interfaces, self.endpoints, self.clients);
-        Err("NIC Sets require Linux x86-64 or arm64".into())
+    pub(super) fn resolve(self, _: Work<'_>) -> Result<(ClientConfig, Arc<Paths>), String> {
+        let _ = (self.interfaces, self.endpoints, self.clients, self.rdma);
+        Err("NIC Sets and RDMA require Linux x86-64 or arm64".into())
+    }
+}
+
+impl Paths {
+    /// Return the registered memory and device handles once every lane has
+    /// ended. A failure must not be reported as a clean step.
+    pub(crate) fn release(&self) -> Result<(), String> {
+        match self.rdma.as_ref().map(rdma::Shared::release) {
+            Some(Err(_)) => Err(CLEANUP.into()),
+            _ => Ok(()),
+        }
     }
 }
 
@@ -226,13 +327,13 @@ fn share(p: usize, n: usize, i: usize) -> Option<usize> {
     (p >= n).then_some(p / n + usize::from(i < p % n))
 }
 
-pub(crate) struct Work {
+pub(crate) struct Bound {
     pub step: Arc<Step>,
     pub paths: Arc<Paths>,
     pub shards: usize,
 }
 
-impl Workload for Work {
+impl Workload for Bound {
     type Client = lane::Lane;
     fn connect(&self, shard: usize, lane: usize) -> Result<Self::Client, String> {
         Ok(lane::Lane::new(self, lane * self.shards + shard))

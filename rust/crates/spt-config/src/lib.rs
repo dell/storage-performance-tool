@@ -27,6 +27,14 @@ const HEADERS: &str = "storage-net-http-headers";
 const QUERY: &str = "storage-net-http-uri-args";
 const SEED: &str = "item-naming-seed";
 
+/// Name, type and default under `storage.rdma`. See ADR 0012.
+const NATIVE_RDMA: [(&str, &str, &str); 2] = [
+    // Process budget for registered buffers. Empty selects half of memory.
+    ("poolBudget", "string", ""),
+    // Explicit huge pages, 2MiB or 1GiB. They must be provisioned.
+    ("hugePages", "string", ""),
+];
+
 // Retain the input separately from resolved values. A literal and a
 // constant expression can have the same value but different evaluation rules.
 #[derive(Clone)]
@@ -59,8 +67,20 @@ impl Config {
     }
 
     fn embedded() -> Result<(Value, Value), String> {
-        serde_json::from_str(include_str!("../config.json"))
-            .map_err(|_| "invalid embedded configuration".into())
+        const INVALID: &str = "invalid embedded configuration";
+        let (mut schema, mut values): (Value, Value) =
+            serde_json::from_str(include_str!("../config.json")).map_err(|_| INVALID)?;
+        // Settings of the native engine alone. The snapshot stays a copy of
+        // the shipped v5 schema and defaults.
+        for (key, kind, default) in NATIVE_RDMA {
+            for (tree, value) in [(&mut schema, kind), (&mut values, default)] {
+                tree["storage"]["rdma"]
+                    .as_object_mut()
+                    .ok_or(INVALID)?
+                    .insert(key.into(), value.into());
+            }
+        }
+        Ok((schema, values))
     }
 
     fn load_with(environment: Environment) -> Result<Self, String> {

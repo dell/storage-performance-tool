@@ -11,6 +11,8 @@ pub(super) struct Counts {
     pub interrupted: u64,
     pub unresolved: u64,
     pub bytes: u64,
+    pub over_rdma: u64,
+    pub over_http: u64,
 }
 
 impl Counts {
@@ -20,6 +22,8 @@ impl Counts {
         self.interrupted += other.interrupted;
         self.unresolved += other.unresolved;
         self.bytes += other.bytes;
+        self.over_rdma += other.over_rdma;
+        self.over_http += other.over_http;
     }
 
     fn attempts(&self) -> u64 {
@@ -36,6 +40,7 @@ impl Counts {
             && self.unresolved == c.unresolved
             && self.interrupted <= c.unattempted
             && self.attempts() <= c.selected
+            && self.over_rdma + self.over_http <= self.succeeded
     }
 }
 
@@ -43,12 +48,13 @@ struct Csv<'a> {
     out: BufWriter<File>,
     run: i64,
     id: &'a str,
+    rdma: Option<&'a rdma::Shared>,
 }
 
 impl Csv<'_> {
     fn row(
         &mut self,
-        nic: Option<&Nic>,
+        nic: Option<(usize, &Nic)>,
         path: Option<&Route>,
         counts: &Counts,
         end: Option<bool>,
@@ -72,7 +78,33 @@ impl Csv<'_> {
             }
             .into();
         }
-        if let Some(nic) = nic {
+        if let Some(rdma) = self.rdma {
+            // Numbers on every row tell this driver from plain S3.
+            fields[25] = counts.over_rdma.to_string();
+            fields[26] = counts.over_http.to_string();
+            if let Some((i, _)) = nic {
+                if let Some(device) = &rdma.devices[i] {
+                    fields[8] = device.name.clone();
+                    fields[9] = device.port.to_string();
+                    fields[10] = device.gid.to_string();
+                }
+                if path.is_none() {
+                    // An operation waits for a buffer and never uses
+                    // unpooled memory.
+                    let pool = rdma.pool(i);
+                    for (field, value) in fields[27..].iter_mut().zip([
+                        pool.created,
+                        pool.hits,
+                        pool.exhausted,
+                        0,
+                        pool.prewarmed,
+                    ]) {
+                        *field = value.to_string();
+                    }
+                }
+            }
+        }
+        if let Some((_, nic)) = nic {
             fields[6] = nic.name.clone();
             fields[7] = nic.source.to_string();
             fields[11] = nic.numa.map(|n| n.to_string()).unwrap_or_default();
@@ -126,6 +158,16 @@ impl Paths {
         for code in &self.warnings {
             writeln!(messages, "NIC plan warning: {code}")?;
         }
+        if let Some(rdma) = &self.rdma {
+            let ts = spt_core::format_spt_iso8601_utc(std::time::SystemTime::now());
+            let names = self.nics.iter().map(|nic| nic.name.as_str());
+            for line in rdma.report(names) {
+                writeln!(
+                    messages,
+                    "{ts} | INFO | StorageDriver | main | {id}: {line}"
+                )?;
+            }
+        }
         if !complete && terminal.is_some() {
             return Err(io::Error::other(
                 "NIC paths disagree with operation custody",
@@ -155,17 +197,18 @@ impl Paths {
             out: BufWriter::new(file),
             run,
             id,
+            rdma: self.rdma.as_ref(),
         };
         writeln!(csv.out, "{HEADER}")?;
         let mut total = Counts::default();
-        for nic in &self.nics {
+        for (i, nic) in self.nics.iter().enumerate() {
             for path in &self.routes[nic.first..nic.first + nic.count] {
                 let counts = path.totals.lock().unwrap();
-                csv.row(Some(nic), Some(path), &counts, None)?;
+                csv.row(Some((i, nic)), Some(path), &counts, None)?;
                 total.add(&counts);
             }
         }
-        for nic in &self.nics {
+        for nic in self.nics.iter().enumerate() {
             csv.row(Some(nic), None, &Counts::default(), None)?;
         }
         csv.row(None, None, &Counts::default(), None)?;

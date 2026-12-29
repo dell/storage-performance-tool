@@ -1,5 +1,5 @@
 //! Dedicated authenticated worker entry point. No scenario or CLI parsing.
-use super::{PreparedStep, ValidatedStep, settings};
+use super::{PreparedStep, ValidatedStep, driver, settings};
 use spt_cluster::session::{Artifact, Finished, Prepared, Progress, StepInput};
 use std::{
     fs::File,
@@ -61,7 +61,9 @@ pub fn prepare(input: StepInput, stop: &AtomicBool, workspace: &Path) -> Option<
     let mut idle_paths = None;
     if idle
         && let Some(target) = validated.target.take()
-        && let Some(paths) = target.idle_paths(&mut validated.limits).ok()?
+        && let Some(paths) = target
+            .idle_paths(op, &mut validated.limits, &|| stop.load(Ordering::Acquire))
+            .ok()?
     {
         idle_paths = Some(
             paths
@@ -69,7 +71,9 @@ pub fn prepare(input: StepInput, stop: &AtomicBool, workspace: &Path) -> Option<
                 .ok()?,
         );
     }
-    let step = validated.open(true).ok()?;
+    let step = validated
+        .open(true, &|| stop.load(Ordering::Acquire))
+        .ok()?;
     if idle != step.is_none() {
         return None;
     }
@@ -150,6 +154,7 @@ impl Participant {
             Some("target bucket does not exist") => Some("Target bucket does not exist."),
             Some("target bucket check timed out") => Some("Target bucket check timed out."),
             Some("cannot create fresh item output") => Some("Cannot create worker item output."),
+            Some(driver::paths::CLEANUP) => Some(driver::paths::CLEANUP),
             _ => None,
         };
         if let Some(reason) = reason {

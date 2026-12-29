@@ -18,7 +18,7 @@ use spt_metrics::native::Contribution;
 use std::{io, path::Path};
 
 pub struct DistributedStep<'a> {
-    paths: Vec<Option<paths::Endpoints>>,
+    paths: Vec<Option<driver::paths::Planned>>,
     timeout: Option<std::time::Duration>,
     plan: LinearPlan<'a>,
     inputs: Vec<StepInput>,
@@ -70,7 +70,7 @@ impl<'a> DistributedStep<'a> {
                 checked
                     .target
                     .as_ref()
-                    .and_then(driver::TargetSettings::path_endpoints),
+                    .and_then(driver::TargetSettings::planned),
             );
             concurrency = checked.limits.concurrency;
             if checked.target.is_some() && source.is_some() && i == 0 {
@@ -210,7 +210,7 @@ impl<'a> DistributedStep<'a> {
 
 pub struct Collection {
     deadline: Option<Instant>,
-    paths: Vec<Option<paths::Endpoints>>,
+    paths: Vec<Option<driver::paths::Planned>>,
     build: EngineBuildInfo,
     slots: Vec<(String, bool)>,
     entry: Option<spt_metrics::native::StepMetrics>,

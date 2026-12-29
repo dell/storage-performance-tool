@@ -86,6 +86,13 @@ pub enum RequestError {
     Http(u16),
     /// No complete response, including local request validation failures.
     Transport,
+    /// The server ignored or refused the RDMA offer.
+    RdmaDeclined,
+    /// The server accepted the offer, but its reply breaks the contract.
+    RdmaProtocol,
+    RdmaTimeout,
+    /// No registered buffer for the operation.
+    RdmaPreparation,
 }
 
 impl fmt::Display for RequestError {
@@ -93,6 +100,10 @@ impl fmt::Display for RequestError {
         match self {
             Self::Http(status) => write!(f, "HTTP {status}"),
             Self::Transport => f.write_str("transport failure"),
+            Self::RdmaDeclined => f.write_str("RDMA declined by the server"),
+            Self::RdmaProtocol => f.write_str("invalid RDMA reply"),
+            Self::RdmaTimeout => f.write_str("RDMA request timed out"),
+            Self::RdmaPreparation => f.write_str("RDMA buffer preparation failed"),
         }
     }
 }

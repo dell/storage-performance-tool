@@ -40,6 +40,19 @@ pub fn open_for_engine(
     Ok(dir)
 }
 
+// The names that v5 gives in event.loops.json.
+pub(crate) fn event_route(bound: bool) -> &'static str {
+    if bound { "nic_set" } else { "default" }
+}
+
+pub(crate) fn event_source(threads: u64) -> &'static str {
+    if threads > 0 {
+        "storage.driver.threads"
+    } else {
+        "default"
+    }
+}
+
 pub fn finish(step: &Step, v: &Value, id: &str, shards: usize, report: &Report) -> io::Result<()> {
     let dir = &step.directory;
     let run = &v["run"]["id"];
@@ -62,9 +75,15 @@ pub fn finish(step: &Step, v: &Value, id: &str, shards: usize, report: &Report) 
         fs::write(dir.join(name), &row)?;
     }
     let threads = &v["storage"]["driver"]["threads"];
+    let threads = threads
+        .as_u64()
+        .or_else(|| threads.as_str()?.parse().ok())
+        .unwrap_or_default();
+    let route = event_route(step.paths.is_some());
+    let source = event_source(threads);
     let contexts = if step.client.is_some() {
         vec![
-            json!({"context_index":0,"route":"s3","driver_threads":threads,"source":if threads==0 {"auto"} else {"configured"},"event_loops":shards}),
+            json!({"context_index":0,"route":route,"driver_threads":threads,"source":source,"event_loops":shards}),
         ]
     } else {
         Vec::new()
