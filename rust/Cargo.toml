@@ -14,6 +14,7 @@ members = [
     "crates/spt-config",
     "crates/spt-core",
     "crates/spt-engine",
+    "crates/spt-integrity",
     "crates/spt-data",
     "crates/spt-js",
     "crates/spt-lifecycle",

@@ -2787,6 +2787,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "spt-integrity"
+version = "6.0.0-alpha.0"
+dependencies = [
+ "aws-lc-rs",
+ "base64",
+ "hex",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror",
+]
+
+[[package]]
 name = "spt-js"
 version = "6.0.0-alpha.0"
 dependencies = [
