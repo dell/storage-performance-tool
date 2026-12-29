@@ -6,7 +6,7 @@ mod nodes;
 pub mod session;
 
 use nodes::Nodes;
-pub use nodes::step_interfaces;
+pub use nodes::{admitted, override_key, step_interfaces};
 use serde_json::json;
 use spt_config::Config;
 
@@ -77,7 +77,8 @@ impl<'a> LinearPlan<'a> {
             .ok_or("invalid failure limit")?;
         let size = &v["load"]["step"]["limit"]["size"];
         let bytes = size
-            .as_u64()
+            .as_i64()
+            .and_then(|n| u64::try_from(n).ok())
             .or_else(|| spt_core::size::parse_engine(size.as_str()?))
             .ok_or("invalid step size limit")?;
         // Zero means disabled. Never turn a safety bound off for just the tail.

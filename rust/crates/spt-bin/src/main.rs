@@ -425,11 +425,8 @@ fn standalone(args: &[String], node: bool) -> Outcome {
     let prepared = if let Some(workers) = opts.fleet {
         let source = path.map(|path| read_script(Path::new(path))).transpose()?;
         resolved = distributed::resolve_steps(&scenario, None, &workers, source.as_deref())?;
-        Source::Fleet(
-            workers,
-            source,
-            distributed::preflight(&resolved, &scenario)?,
-        )
+        let checked = distributed::preflight(&resolved, &scenario, &workers)?;
+        Source::Fleet(workers, source, checked)
     } else {
         match path {
             Some(path) => Source::Script(read_script(Path::new(path))?),

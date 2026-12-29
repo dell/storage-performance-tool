@@ -1,4 +1,5 @@
-use serde_json::Value;
+use serde_json::{Map, Value};
+use spt_config::Config;
 use std::collections::{HashMap, HashSet};
 
 pub(crate) const ENTRY: &str = "entry";
@@ -32,13 +33,7 @@ impl Nodes {
             .as_object()
             .ok_or("invalid storage.net.nodeInterfaces")?
         {
-            let name = if key == ENTRY {
-                key.clone()
-            } else if key.eq_ignore_ascii_case(ENTRY) {
-                return Err("use entry for the Entry Node or an explicit worker port");
-            } else {
-                address(key, port)?
-            };
+            let name = participant(key, port)?;
             if name != ENTRY && !unique.contains(&name) {
                 return Err("storage.net.nodeInterfaces names an unconfigured worker");
             }
@@ -60,6 +55,64 @@ impl Nodes {
             overrides,
         })
     }
+}
+
+// A Host Override key names the Entry Node or one worker.
+fn participant(key: &str, port: u64) -> Result<String, &'static str> {
+    if key == ENTRY {
+        Ok(key.to_owned())
+    } else if key.eq_ignore_ascii_case(ENTRY) {
+        Err("use entry for the Entry Node or an explicit worker port")
+    } else {
+        address(key, port)
+    }
+}
+
+/// The Host Override key of worker `name` on `port`. A worker that is itself
+/// called entry needs its port to differ from the Entry Node.
+pub fn override_key(name: &str, port: &Value) -> String {
+    if name.eq_ignore_ascii_case(ENTRY) {
+        format!("{name}:{port}")
+    } else {
+        name.to_owned()
+    }
+}
+
+/// Keep the participants at the increasing indexes `admitted` of a step that
+/// was planned for the whole fleet. The first one becomes the Entry Node.
+/// Every Host Override follows its host, or leaves with it.
+pub fn admitted(step: &Config, admitted: &[usize]) -> Result<Config, &'static str> {
+    let v = step.values();
+    let node = &v["load"]["step"]["node"];
+    let names = Nodes::parse(v)?.names;
+    let port = node["port"].as_u64().ok_or("invalid load.step.node.port")?;
+    let peers = optional_list(&node["addrs"], "invalid load.step.node.addrs")?
+        .iter()
+        .map(|raw| raw.as_str().ok_or("invalid worker address"))
+        .collect::<Result<Vec<_>, _>>()?;
+    let kept = admitted
+        .iter()
+        .skip(1)
+        .map(|i| i.checked_sub(1).and_then(|i| peers.get(i)).copied())
+        .collect::<Option<Vec<_>>>()
+        .ok_or("invalid participant index")?;
+    let mut interfaces = Map::new();
+    for (key, value) in v["storage"]["net"]["nodeInterfaces"]
+        .as_object()
+        .ok_or("invalid storage.net.nodeInterfaces")?
+    {
+        let name = participant(key, port)?;
+        let host = names.iter().position(|n| *n == name);
+        let Some(role) = admitted.iter().position(|i| Some(*i) == host) else {
+            continue;
+        };
+        let key = match role {
+            0 => ENTRY.to_owned(),
+            i => override_key(kept[i - 1], &node["port"]),
+        };
+        interfaces.insert(key, value.clone());
+    }
+    Ok(step.for_fleet(&kept, interfaces))
 }
 
 // In a scenario overlay, null explicitly clears an inherited list.

@@ -125,6 +125,15 @@ impl Config {
             .ok_or_else(|| "invalid participant naming seed".into())
     }
 
+    /// Copy a step for the workers that joined. Both collections are replaced
+    /// whole, while the ordinary setters merge maps.
+    pub fn for_fleet(&self, peers: &[&str], interfaces: serde_json::Map<String, Value>) -> Self {
+        let mut step = self.clone();
+        step.values["load"]["step"]["node"]["addrs"] = json!(peers);
+        step.values["storage"]["net"]["nodeInterfaces"] = Value::Object(interfaces);
+        step
+    }
+
     /// Copy a resolved linear step for one Engine Participant. These are true
     /// empty collections. Ordinary CLI setters merge maps and interpret an
     /// empty list as a single blank entry, which would enable recursion.

@@ -7,37 +7,33 @@ use spt_cli::{Run, verify::Verify};
 use spt_cluster::fleet::Fleet;
 use spt_orchestrator::RemoteWorker;
 
+/// Resolve one step for the whole fleet, in launch order.
 fn resolve(
     scenario: &Scenario,
-    peers: &[&str],
+    run: Option<&Run>,
+    hosts: &[&str],
     class: &str,
     overlay: &serde_json::Value,
 ) -> Result<(Config, bool), StepError> {
     let (mut config, precondition) = scenario.resolve(class, overlay)?;
     scenario.check_submission(&config)?;
-    let workers = &config.values()["load"]["step"]["node"]["addrs"];
+    let node = &config.values()["load"]["step"]["node"];
+    let workers = &node["addrs"];
     if !workers.is_null() && !workers.as_array().is_some_and(Vec::is_empty) {
         return Err("use --test-hosts to select workers outside the scenario".into());
     }
-    if !peers.is_empty() {
-        config.merge(&json!({"load-step-node-addrs":peers}))?;
+    let port = node["port"].clone();
+    if hosts.len() > 1 {
+        config.merge(&json!({"load-step-node-addrs":&hosts[1..]}))?;
     }
-    Ok((config, precondition))
-}
-
-// CLI overrides are keyed by launch destination. Only after admission
-// does an address become the entry or a remote participant.
-fn host_overrides(config: &mut Config, run: &Run, names: &[&str]) -> Result<(), StepError> {
-    for (i, name) in names.iter().enumerate() {
-        let Some(list) = run.host_interfaces.get(*name) else {
+    for (i, host) in hosts.iter().enumerate() {
+        let Some(list) = run.and_then(|run| run.host_interfaces.get(*host)) else {
             continue;
         };
         let key = if i == 0 {
             "entry".to_owned()
-        } else if *name == "entry" {
-            format!("entry:{}", config.values()["load"]["step"]["node"]["port"])
         } else {
-            name.to_string()
+            spt_cluster::override_key(host, &port)
         };
         let value = if list.is_empty() {
             "none".to_owned()
@@ -46,7 +42,7 @@ fn host_overrides(config: &mut Config, run: &Run, names: &[&str]) -> Result<(), 
         };
         config.merge(&json!({(format!("storage-net-nodeInterfaces-{key}")):value}))?;
     }
-    Ok(())
+    Ok((config, precondition))
 }
 
 fn plans<'a>(
@@ -96,74 +92,47 @@ pub fn dispatch(
     source: Option<&str>,
 ) -> Outcome {
     let resolved = resolve_steps(scenario, run, options, source)?;
-    // With a flexible minimum, an unbound host may receive only one
-    // endpoint after slicing. Validate the unsliced settings on a copy,
-    // then build the real plans from the original values after admission.
-    if options.minimum < options.hosts.len()
-        && let Some(run) = run
-    {
-        let mut checks = resolved.clone();
-        for (config, _) in &mut checks {
-            let net = &config.values()["storage"]["net"];
-            if net["node"]["slice"] == true
-                && let Some(first) = net["node"]["addrs"].get(0)
-            {
-                config
-                    .merge(&json!({"storage-net-node-addrs":[first]}))
-                    .map_err(argument)?;
-            }
-            if let Some(host) = options.hosts.iter().find(|h| {
-                run.host_interfaces
-                    .get(&h.address)
-                    .is_some_and(|list| !list.is_empty())
-            }) {
-                host_overrides(config, run, &[&host.address]).map_err(step_error)?;
-            }
-        }
-        plans(&checks, scenario)?;
-        return Preflight {
-            resolved: &resolved,
-            prepared: vec![],
-        }
-        .dispatch(rt, scenario, Some(run), options, source);
-    }
-    preflight(&resolved, scenario)?.dispatch(rt, scenario, run, options, source)
+    preflight(&resolved, scenario, options)?.dispatch(rt, scenario, run, options, source)
 }
 
+fn hosts(options: &Verify) -> Vec<&str> {
+    options
+        .hosts
+        .iter()
+        .map(|host| host.address.as_str())
+        .collect()
+}
+
+/// Resolve generated phases exactly once. A script resolves its steps itself.
 pub fn resolve_steps(
     scenario: &Scenario,
     run: Option<&Run>,
     options: &Verify,
     source: Option<&str>,
 ) -> Result<Vec<(Config, bool)>, (u8, String)> {
-    // Resolve generated phases exactly once. With a flexible minimum,
-    // validate the unsliced steps now, then plan the admitted subset.
-    let fixed = options.minimum == options.hosts.len();
-    let names: Vec<_> = options
-        .hosts
-        .iter()
-        .map(|host| host.address.as_str())
-        .collect();
-    let peers = if fixed { &names[1..] } else { &[] };
-    let resolved = if source.is_some() {
-        Vec::new()
-    } else if let Some(run) = run {
-        run.steps
-            .iter()
-            .map(|step| {
-                let (mut config, precondition) =
-                    resolve(scenario, peers, &step.class, &step.overlay)?;
-                if fixed {
-                    host_overrides(&mut config, run, &names)?;
-                }
-                Ok((config, precondition))
-            })
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(step_error)?
-    } else {
-        vec![resolve(scenario, peers, "Load", &json!({})).map_err(step_error)?]
+    let hosts = hosts(options);
+    if source.is_some() {
+        return Ok(Vec::new());
+    }
+    let Some(run) = run else {
+        return Ok(vec![
+            resolve(scenario, None, &hosts, "Load", &json!({})).map_err(step_error)?,
+        ]);
     };
-    Ok(resolved)
+    run.steps
+        .iter()
+        .map(|step| resolve(scenario, Some(run), &hosts, &step.class, &step.overlay))
+        .collect::<Result<_, _>>()
+        .map_err(step_error)
+}
+
+/// Reassign resolved steps to the hosts at `kept`, in launch order.
+fn reassign(steps: &[(Config, bool)], kept: &[usize]) -> Result<Vec<(Config, bool)>, (u8, String)> {
+    steps
+        .iter()
+        .map(|(config, precondition)| Ok((spt_cluster::admitted(config, kept)?, *precondition)))
+        .collect::<Result<_, &str>>()
+        .map_err(|e| argument(e.into()))
 }
 
 pub struct Preflight<'a> {
@@ -171,14 +140,30 @@ pub struct Preflight<'a> {
     prepared: Vec<DistributedStep<'a>>,
 }
 
+/// Refuse a run before contacting any host. With a flexible minimum a
+/// smaller fleet may be able to run a step that the whole fleet cannot,
+/// for example one operation. The admitted fleet is planned again.
 pub fn preflight<'a>(
     resolved: &'a [(Config, bool)],
     scenario: &Scenario,
+    options: &Verify,
 ) -> Result<Preflight<'a>, (u8, String)> {
-    Ok(Preflight {
-        resolved,
-        prepared: plans(resolved, scenario)?,
-    })
+    let prepared = match plans(resolved, scenario) {
+        Ok(prepared) => prepared,
+        Err(reason) => {
+            let n = options.minimum;
+            let runs = |first| {
+                let hosts: Vec<_> = (first..first + n).collect();
+                reassign(resolved, &hosts).and_then(|steps| plans(&steps, scenario).map(drop))
+            };
+            let spare = options.hosts.len() - n;
+            if spare == 0 || !(0..=spare).any(|first| runs(first).is_ok()) {
+                return Err(reason);
+            }
+            Vec::new()
+        }
+    };
+    Ok(Preflight { resolved, prepared })
 }
 
 impl Preflight<'_> {
@@ -191,17 +176,17 @@ impl Preflight<'_> {
         source: Option<&str>,
     ) -> Outcome {
         let Self { resolved, prepared } = self;
-        let fixed = options.minimum == options.hosts.len();
+        let hosts = hosts(options);
         let results = rt.block_on(controller::launch(options, &scenario.cancel))?;
         let mut members = Vec::new();
-        let mut names = Vec::new();
+        let mut admitted = Vec::new();
         let mut reference = None;
-        for (host, result) in options.hosts.iter().zip(results) {
+        for (i, (host, result)) in options.hosts.iter().zip(results).enumerate() {
             match result {
-                Ok(admitted) => {
-                    reference.get_or_insert(admitted.build);
-                    members.push(admitted.member);
-                    names.push(host.address.as_str());
+                Ok(worker) => {
+                    reference.get_or_insert(worker.build);
+                    members.push(worker.member);
+                    admitted.push(i);
                 }
                 Err(reason) => {
                     spt_tui::diagnostic(format!("Worker {} unavailable: {reason}", host.label))
@@ -209,7 +194,7 @@ impl Preflight<'_> {
             }
         }
         let mut fleet = Fleet::new(members);
-        let result = if names.len() < options.minimum {
+        let result = if admitted.len() < options.minimum {
             Err(failure("too few workers admitted".into()))
         } else {
             // The first admitted engine is the Entry Node, including on remote-only runs.
@@ -218,15 +203,15 @@ impl Preflight<'_> {
                 scenario,
                 fleet: &mut fleet,
                 build: reference.as_ref().unwrap(),
-                peers: &names[1..],
+                hosts: &hosts,
+                admitted: &admitted,
                 monitor: run.is_none(),
             };
-            if !fixed {
-                execution
-                    .replan(resolved, run, &names)
-                    .and_then(|steps| execution.phases(run, source, plans(&steps, scenario)?))
-            } else {
+            if prepared.len() == resolved.len() && admitted.len() == hosts.len() {
                 execution.phases(run, source, prepared)
+            } else {
+                reassign(resolved, &admitted)
+                    .and_then(|steps| execution.phases(run, source, plans(&steps, scenario)?))
             }
         };
         let closed = rt.block_on(fleet.close()).map_err(|e| failure(e.into()));
@@ -243,7 +228,8 @@ struct Execution<'a> {
     scenario: &'a Scenario,
     fleet: &'a mut Fleet<RemoteWorker>,
     build: &'a EngineBuildInfo,
-    peers: &'a [&'a str],
+    hosts: &'a [&'a str],
+    admitted: &'a [usize],
 }
 
 impl Execution<'_> {
@@ -265,26 +251,6 @@ impl Execution<'_> {
             &self.scenario.publish,
             cancel.load(Relaxed),
         )
-    }
-
-    fn replan(
-        &self,
-        resolved: &[(Config, bool)],
-        run: Option<&Run>,
-        names: &[&str],
-    ) -> Result<Vec<(Config, bool)>, (u8, String)> {
-        let mut steps = resolved.to_vec();
-        for (config, _) in &mut steps {
-            if !self.peers.is_empty() {
-                config
-                    .merge(&json!({"load-step-node-addrs":self.peers}))
-                    .map_err(argument)?;
-            }
-            if let Some(run) = run {
-                host_overrides(config, run, names).map_err(step_error)?;
-            }
-        }
-        Ok(steps)
     }
 
     fn phases(
@@ -309,8 +275,10 @@ impl Execution<'_> {
                 scenario.trusted,
                 scenario.cancel.clone(),
                 |class, overlay| {
-                    let (config, precondition) = resolve(scenario, self.peers, &class, &overlay)
-                        .map_err(StepError::message)?;
+                    let (config, precondition) =
+                        resolve(scenario, run, self.hosts, &class, &overlay)
+                            .map_err(StepError::message)?;
+                    let config = spt_cluster::admitted(&config, self.admitted)?;
                     let plan = DistributedStep::validate(&config, &scenario.home, precondition)
                         .map_err(StepError::message)?;
                     self.execute(plan)

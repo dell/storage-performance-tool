@@ -409,6 +409,66 @@ async fn generated_steps_fail_before_launch_or_display() {
 }
 
 #[tokio::test]
+async fn flexible_fleets_are_planned_before_any_host_is_contacted() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path();
+    stub(dir, "echo contacted >> contacted; exit 1");
+    if refused_without_provenance(dir, workload(dir, "first", "archive").arg("mock")).await {
+        return;
+    }
+    let s3 = |endpoints: &str, name: &str| {
+        let mut command = workload(dir, "first,second", name);
+        command.args(["write", "-n", "4", "--min-hosts=1", "--slice-endpoints"]);
+        command.args(["-e", endpoints, "-b", "bucket", "--interfaces=lo"]);
+        command.args(["--access-key=a", "--secret-key=b"]);
+        command
+    };
+    // Every sliced endpoint is checked, including one that only the second
+    // host would use.
+    let mut command = s3("http://127.0.0.1:9000,http://[::1]:9001", "invalid");
+    let output = command.output().await.unwrap();
+    assert_eq!(output.status.code(), Some(2), "{output:?}");
+    assert!(String::from_utf8_lossy(&output.stderr).contains("IPv4"));
+    let engine = |flags: &[&str]| {
+        let mut command = Command::new(SPT);
+        command
+            .env_clear()
+            .current_dir(dir)
+            .env("HOME", dir)
+            .env("PATH", dir)
+            .kill_on_drop(true)
+            .args(["engine", "--test-hosts=first,second", "--min-hosts=1"])
+            .args(["--storage-driver-type=s3", "--load-op-limit-count=4"])
+            .args(["--load-step-id=s", "--item-output-path=bucket"])
+            .args(["--storage-auth-uid=a", "--storage-auth-secret=b"])
+            .args(flags);
+        command
+    };
+    run(&mut engine(&["--storage-net-nodeInterfaces-third=none"]), 2).await;
+    assert!(!dir.join("contacted").exists());
+    // These settings describe the whole fleet and used to be refused
+    // because the check saw one host only.
+    for (i, flags) in [
+        &[
+            "--storage-net-node-slice=true",
+            "--storage-net-node-addrs=127.0.0.1:9000,127.0.0.1:9001",
+        ][..],
+        &[
+            "--storage-net-interfaces=lo",
+            "--storage-net-node-addrs=127.0.0.1:9000",
+            "--storage-net-nodeInterfaces-second=lo",
+        ],
+    ]
+    .iter()
+    .enumerate()
+    {
+        run(&mut engine(flags), 1).await;
+        let contacted = fs::read_to_string(dir.join("contacted")).unwrap();
+        assert_eq!(contacted.lines().count(), 2 * (i + 1));
+    }
+}
+
+#[tokio::test]
 async fn only_admitted_hosts_receive_work_and_run_requires_its_minimum() {
     let root = tempfile::tempdir().unwrap();
     let dir = root.path();
