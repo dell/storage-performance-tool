@@ -11,7 +11,10 @@ cargo build --locked -p spt-bin
 
 The text commands print the same three lines as the Go CLI. Both build profiles
 include `dummy-mock`, `js` and `s3`. On Linux x86-64 and arm64 they also report
-`worker-session`. The shipped Go CLI and Java engine remain available.
+`worker-session`. On Linux glibc, the default build also includes
+[`rdma-preflight`](crates/spt-driver-rdma/README.md). Build `spt-bin`
+with `--no-default-features` to omit the RDMA runtime. The shipped Go
+CLI and Java engine remain available.
 
 The [worker launcher](crates/spt-orchestrator/README.md#launch-a-worker-session)
 reserves `spt node --worker-session` for private control over one-way pipes
@@ -273,9 +276,10 @@ paths. Exit 2 indicates invalid arguments and 1 a command failure.
 The report contains host and network details. Review it before sharing.
 
 `--rdma` checks device attachment, port state and RoCE v2 GIDs.
-DC support and active MTU remain unknown until a native device probe
-is available. Worker verification and S3 workloads use the same
-IPv4 [selection rules](crates/spt-nic/README.md).
+Local inspection leaves DC support and active MTU unknown. Worker
+verification with `--use-rdma` also probes the selected devices. Worker
+verification and S3 workloads use the same IPv4
+[selection rules](crates/spt-nic/README.md).
 
 ### Bind a local S3 workload
 
@@ -389,10 +393,13 @@ default capacity and skip the pool override. Without a policy,
 `--rdma-pool-budget` checks the override on every worker.
 
 Add `--use-rdma` to check RDMA attachment, the selected Linux uverbs
-devices and the worker's soft locked-memory limit. This option implies
+devices, versioned runtime libraries and the worker's soft locked-memory
+limit. This option implies
 `--capacity`. The worker briefly opens the matching character devices
-for read and write. Insufficient locked memory for the estimated buffers
-or denied access fails verification. `--rdma-pool-shortfall=warn`
+for read and write, checks the selected address and creates a temporary
+DC target on mlx5 port 1. It reports the active MTU on success. Denied
+access, a failed target probe or insufficient locked memory for the
+estimated buffers fails verification. `--rdma-pool-shortfall=warn`
 changes only the pool shortfall verdict. The default is `fail`.
 Neither setting raises a budget or changes host limits. A pass cannot
 establish that memory registration or an RDMA transfer will succeed.

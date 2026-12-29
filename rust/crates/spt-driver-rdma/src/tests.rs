@@ -1,0 +1,451 @@
+use super::*;
+use spt_nic::pool::{Capacity, Kind, Operation, Sizes, Step, Workload};
+use std::cell::Cell;
+
+const MIB: u64 = 1 << 20;
+#[derive(Default)]
+struct Fixture {
+    registered: Cell<u64>,
+    released: Cell<u64>,
+    fail_at: u64,
+    fail_release: bool,
+}
+
+impl Registrar for Fixture {
+    fn register(&self, mapping: &Mapping, _size: usize) -> Result<NonNull<c_void>> {
+        let n = self.registered.get() + 1;
+        if n == self.fail_at {
+            return Err("fixture registration failure");
+        }
+        self.registered.set(n);
+        // The stand-in MR handle is the mapping address itself.
+        Ok(mapping.address)
+    }
+    unsafe fn deregister(&self, pointer: NonNull<c_void>) -> bool {
+        // SAFETY: deregister must run before unmap. Have the kernel check
+        // the first page without dereferencing a possibly stale pointer.
+        let mut state = 0;
+        assert_eq!(unsafe { libc::mincore(pointer.as_ptr(), 1, &mut state) }, 0);
+        self.released.set(self.released.get() + 1);
+        !self.fail_release
+    }
+}
+
+pub(crate) fn engine(bytes: u64, memlock: u64) -> Engine {
+    let budget = Capacity {
+        mem_total_bytes: 32 * MIB,
+        cgroup_limit_bytes: None,
+    }
+    .budget(Some(bytes))
+    .unwrap();
+    Engine::new(budget, memlock, Pages::Transparent)
+}
+
+pub(crate) fn request() -> Request {
+    let driver = || Workload {
+        concurrency: 3,
+        threshold_bytes: 1,
+        multipart_objects: 0,
+        multipart_parts: 0,
+        operations: vec![Operation {
+            kind: Kind::Create,
+            part_bytes: 0,
+            ranged: false,
+            sizes: Sizes {
+                range: Some([1, MIB]),
+                ..Default::default()
+            },
+        }],
+    };
+    Request {
+        steps: vec![Step {
+            id: "work".into(),
+            drivers: vec![driver(), driver()],
+        }],
+    }
+}
+
+fn prepare(
+    engine: &Engine,
+    fixture: &Rc<Fixture>,
+    warn: bool,
+    stop: impl Fn() -> bool,
+) -> Result<Prepared> {
+    engine.prepare_with(
+        &request(),
+        0,
+        &["a".into(), "b".into()],
+        &[fixture.clone(), fixture.clone()],
+        warn,
+        stop,
+    )
+}
+
+#[test]
+fn registration_failure_and_stop_roll_back_every_nic() {
+    for fail_at in 1..=6 {
+        let engine = engine(8 * MIB, 6 * MIB);
+        let fixture = Rc::new(Fixture {
+            fail_at,
+            ..Default::default()
+        });
+        assert!(prepare(&engine, &fixture, false, || false).is_err());
+        assert_eq!(fixture.registered.get(), fail_at - 1);
+        assert_eq!(fixture.released.get(), fail_at - 1);
+        assert_eq!(engine.mapped(), 0);
+    }
+    for after in 0..=6 {
+        let engine = engine(8 * MIB, 6 * MIB);
+        let fixture = Rc::new(Fixture::default());
+        assert!(
+            prepare(&engine, &fixture, false, || fixture.registered.get()
+                >= after)
+            .is_err()
+        );
+        assert_eq!(fixture.registered.get(), after);
+        assert_eq!(fixture.released.get(), after);
+        assert_eq!(engine.mapped(), 0);
+    }
+}
+
+#[test]
+fn live_lease_retains_registration_and_budget_across_pool_shutdown() {
+    let engine = engine(8 * MIB, 8 * MIB);
+    let fixture = Rc::new(Fixture::default());
+    let mut step = prepare(&engine, &fixture, false, || false).unwrap();
+    assert_eq!(engine.mapped(), 6 * MIB);
+    let pool = &mut step.drivers[0][0];
+    let lease = pool.take(18).unwrap();
+    assert!(pool.take(2 * MIB).is_err());
+    pool.recycle(lease).unwrap();
+    let mut lease = pool.take(MIB).unwrap();
+    lease.fill(&[42; 64]).unwrap();
+    assert!(lease.fill(&vec![0; MIB as usize + 1]).is_err());
+    assert_eq!(fixture.registered.get(), 6);
+    drop(step);
+    assert_eq!(fixture.released.get(), 5);
+    assert_eq!(engine.mapped(), MIB);
+    lease.close().unwrap();
+    assert_eq!(fixture.released.get(), 6);
+    assert_eq!(engine.mapped(), 0);
+}
+
+#[test]
+fn memlock_is_mandatory_and_warn_never_lifts_either_limit() {
+    let fixture = Rc::new(Fixture::default());
+    assert!(prepare(&engine(8 * MIB, 6 * MIB - 1), &fixture, true, || false).is_err());
+    let engine = engine(6 * MIB, 8 * MIB);
+    assert!(prepare(&engine, &fixture, false, || false).is_err());
+    assert_eq!(fixture.registered.get(), 0);
+    let mut step = prepare(&engine, &fixture, true, || false).unwrap();
+    assert!(step.shortfall);
+    assert!(engine.mapped() <= 6 * MIB);
+    let lease = step.drivers[0][0].take(4).unwrap();
+    assert!(step.drivers[1][0].recycle(lease).is_err());
+    drop(step);
+    assert_eq!(engine.mapped(), 0);
+}
+
+#[test]
+fn one_process_ceiling_survives_a_dropped_engine_handle() {
+    let engine = Engine::open(Some(4096), Pages::Transparent).unwrap();
+    let pool = engine.pool(4096);
+    drop(engine);
+    assert!(Engine::open(Some(4096), Pages::Transparent).is_err());
+    drop(pool);
+    Engine::open(Some(4096), Pages::Transparent).unwrap();
+}
+
+#[test]
+fn concurrent_charge_is_page_rounded_until_unmap() {
+    use std::sync::Barrier;
+    let page = Pages::Transparent.size();
+    let engine = engine(2 * page, u64::MAX);
+    let barrier = Barrier::new(5);
+    std::thread::scope(|scope| {
+        for _ in 0..4 {
+            let pool = engine.pool(page);
+            let barrier = &barrier;
+            scope.spawn(move || {
+                let mapping = pool.map(1);
+                barrier.wait();
+                barrier.wait();
+                drop(mapping);
+            });
+        }
+        barrier.wait();
+        assert_eq!(engine.mapped(), page * 2);
+        barrier.wait();
+    });
+    assert_eq!(engine.mapped(), 0);
+}
+
+#[test]
+#[ignore = "requires an unprovisioned 2 MiB hugetlb pool"]
+fn unprovisioned_huge_pages_never_fall_back_and_restore_charges() {
+    let base = std::path::Path::new("/sys/kernel/mm/hugepages/hugepages-2048kB");
+    for name in ["nr_hugepages", "nr_overcommit_hugepages"] {
+        assert_eq!(
+            std::fs::read_to_string(base.join(name)).unwrap().trim(),
+            "0"
+        );
+    }
+    let budget = Capacity {
+        mem_total_bytes: 32 * MIB,
+        cgroup_limit_bytes: None,
+    }
+    .budget(Some(4 * MIB))
+    .unwrap();
+    let engine = Engine::new(budget, 4 * MIB, Pages::Huge2MiB);
+    let pool = engine.pool(2 * MIB);
+    for _ in 0..2 {
+        let Err(reason) = pool.map(1) else {
+            panic!("mapped unprovisioned huge pages")
+        };
+        assert!(reason.contains("mapping failed"));
+        assert_eq!(engine.mapped(), 0);
+    }
+}
+
+#[test]
+fn dropping_a_concurrent_driver_refunds_only_its_own_mappings() {
+    let engine = engine(8 * MIB, 16 * MIB);
+    let fixture = Rc::new(Fixture::default());
+    let mut step = prepare(&engine, &fixture, false, || false).unwrap();
+    drop(step.drivers.pop());
+    assert_eq!(engine.mapped(), 3 * MIB);
+    // The first driver's registrations still count when preparing again.
+    assert!(prepare(&engine, &fixture, false, || false).is_err());
+    assert_eq!(engine.mapped(), 3 * MIB);
+    drop(step);
+    assert_eq!(engine.mapped(), 0);
+}
+
+#[test]
+fn tight_budget_shares_pre_warm_across_concurrent_drivers() {
+    let account = engine(4 * MIB, 8 * MIB);
+    let fixture = Rc::new(Fixture::default());
+    let mut step = prepare(&account, &fixture, true, || false).unwrap();
+    assert!(step.shortfall);
+    assert_eq!(account.mapped(), 4 * MIB);
+    for driver in &mut step.drivers {
+        for pool in driver {
+            assert_eq!(pool.take(MIB).unwrap().capacity(), MIB as usize);
+        }
+    }
+}
+
+#[test]
+fn late_sizes_get_slack_without_displacing_known_demand() {
+    let account = engine(6 * MIB, 8 * MIB);
+    let fixture = Rc::new(Fixture::default());
+    let mut plan = request();
+    plan.steps[0].drivers[1].operations[0].sizes = Sizes {
+        unknown: Some("late inventory".into()),
+        ..Default::default()
+    };
+    let mut step = account
+        .prepare_with(
+            &plan,
+            0,
+            &["a".into(), "b".into()],
+            &[fixture.clone(), fixture],
+            false,
+            || false,
+        )
+        .unwrap();
+    assert_eq!(account.mapped(), 3 * MIB);
+    let _late = step.drivers[1][0].take(MIB).unwrap();
+    let _other = step.drivers[1][1].take(MIB).unwrap();
+}
+
+#[test]
+fn outstanding_mappings_reduce_admission_and_pre_warm_room() {
+    let fixture = Rc::new(Fixture::default());
+    let account = engine(8 * MIB, 8 * MIB);
+    let _held = account.pool(3 * MIB).map(3 * MIB).unwrap();
+    let mut plan = request();
+    for driver in &mut plan.steps[0].drivers {
+        driver.concurrency = 1;
+        driver.operations[0].sizes.range = Some([1, 2 * MIB]);
+    }
+    let run = |warn| {
+        account.prepare_with(
+            &plan,
+            0,
+            &["a".into(), "b".into()],
+            &[fixture.clone(), fixture.clone()],
+            warn,
+            || false,
+        )
+    };
+    assert_eq!(
+        run(false).err(),
+        Some("insufficient RLIMIT_MEMLOCK for RDMA buffers")
+    );
+    assert_eq!(
+        run(true).err(),
+        Some("insufficient RLIMIT_MEMLOCK for RDMA buffers")
+    );
+    let account = engine(8 * MIB, 12 * MIB);
+    let _held = account.pool(3 * MIB).map(3 * MIB).unwrap();
+    assert_eq!(
+        prepare(&account, &fixture, false, || false).err(),
+        Some("RDMA pool shortfall")
+    );
+    let step = prepare(&account, &fixture, true, || false).unwrap();
+    assert!(step.shortfall);
+    assert_eq!(account.mapped(), 7 * MIB);
+}
+
+#[test]
+fn larger_size_class_can_replace_an_idle_registration() {
+    let account = engine(2 * MIB, 2 * MIB);
+    let fixture = Rc::new(Fixture::default());
+    let mut plan = request();
+    plan.steps[0].drivers.truncate(1);
+    let driver = &mut plan.steps[0].drivers[0];
+    driver.concurrency = 1;
+    driver.operations[0].sizes.range = Some([1, 2 * MIB]);
+    let domains: [Rc<dyn Registrar>; 1] = [fixture.clone()];
+    let mut step = account
+        .prepare_with(&plan, 0, &["a".into()], &domains, false, || false)
+        .unwrap();
+    let pool = &mut step.drivers[0][0];
+    let small = pool.take(1).unwrap();
+    assert_eq!(small.capacity(), MIB as usize);
+    let active = pool.take(1).unwrap();
+    pool.recycle(small).unwrap();
+    assert!(pool.take(MIB + 1).is_err());
+    assert!(pool.take(4 * MIB).is_err());
+    assert_eq!(fixture.released.get(), 0);
+    let reused = pool.take(1).unwrap();
+    assert_eq!(fixture.registered.get(), 2);
+    pool.recycle(reused).unwrap();
+    drop(active);
+    let large = pool.take(MIB + 1).unwrap();
+    assert_eq!(fixture.released.get(), 2);
+    assert_eq!(large.capacity(), 2 * MIB as usize);
+    assert_eq!(account.mapped(), 2 * MIB);
+}
+
+#[test]
+fn rollback_reports_quarantine_before_registration_failure() {
+    if !crate::tests::isolated() {
+        return;
+    }
+    let account = engine(8 * MIB, 8 * MIB);
+    let fixture = Rc::new(Fixture {
+        fail_at: 3,
+        fail_release: true,
+        ..Default::default()
+    });
+    assert_eq!(
+        prepare(&account, &fixture, false, || false).err(),
+        Some("RDMA cleanup failed, restart worker")
+    );
+    assert_eq!(fixture.released.get(), 2);
+    assert_eq!(account.mapped(), 2 * MIB);
+    assert_eq!(
+        prepare(&account, &fixture, false, || false).err(),
+        Some("RDMA cleanup failed, restart worker")
+    );
+}
+
+// Quarantine lasts for the process lifetime. Exercise real production
+// state in a fresh copy of this test executable, even under parallel tests.
+pub(crate) fn isolated() -> bool {
+    const FLAG: &str = "SPT_TEST_QUARANTINE";
+    let thread = std::thread::current();
+    let name = thread.name().unwrap();
+    if std::env::var(FLAG).as_deref() == Ok(name) {
+        return true;
+    }
+    let result = std::process::Command::new(std::env::current_exe().unwrap())
+        .env_clear()
+        .env(FLAG, name)
+        .args(["--exact", name])
+        .output()
+        .unwrap();
+    assert!(
+        result.status.success() && String::from_utf8_lossy(&result.stdout).contains("1 passed"),
+        "{result:?}"
+    );
+    false
+}
+
+#[test]
+fn warning_mode_assigns_whole_mappings_without_exceeding_the_budget() {
+    let fixture = Rc::new(Fixture::default());
+    for mib in 1..=8 {
+        let account = engine(mib * MIB, 8 * MIB);
+        let mut step = prepare(&account, &fixture, true, || false).unwrap();
+        let mut leases = Vec::new();
+        let mut capacities = Vec::new();
+        for driver in &mut step.drivers {
+            let mut by_nic = Vec::new();
+            for pool in driver {
+                let before = leases.len();
+                while let Ok(lease) = pool.take(MIB) {
+                    leases.push(lease);
+                }
+                by_nic.push(leases.len() - before);
+            }
+            assert_eq!(by_nic[0], by_nic[1]);
+            capacities.push(by_nic[0]);
+        }
+        assert_eq!(account.mapped(), mib / 2 * 2 * MIB);
+        assert!(capacities[0].abs_diff(capacities[1]) <= 1);
+        assert_eq!(step.shortfall, mib < 8);
+        drop((leases, step));
+        assert_eq!(account.mapped(), 0);
+    }
+}
+
+#[test]
+fn four_nic_warning_keeps_one_driver_usable() {
+    let fixture = Rc::new(Fixture::default());
+    let account = engine(7 * MIB, 8 * MIB);
+    let mut plan = request();
+    for driver in &mut plan.steps[0].drivers {
+        driver.concurrency = 4;
+    }
+    let step = account
+        .prepare_with(
+            &plan,
+            0,
+            &["a".into(), "b".into(), "c".into(), "d".into()],
+            &[fixture.clone(), fixture.clone(), fixture.clone(), fixture],
+            true,
+            || false,
+        )
+        .unwrap();
+    assert!(step.shortfall);
+    assert_eq!(account.mapped(), 4 * MIB);
+    assert_eq!(
+        step.drivers
+            .iter()
+            .filter(|d| d.iter().all(|p| p.idle.len() == 1))
+            .count(),
+        1
+    );
+}
+
+#[test]
+fn shares_use_page_charges_and_recover_an_unusable_remainder() {
+    let names = ["a".into(), "b".into()];
+    let mut plan = request();
+    let report = plan.estimate(&names, 2 * MIB).unwrap();
+    assert_eq!(
+        shares(&report.steps[0], 7 * MIB, 2, 2 * MIB).unwrap(),
+        [2 * MIB, 0]
+    );
+    plan.steps[0].drivers[1].operations[0].sizes.range = Some([4 * MIB; 2]);
+    let report = plan.estimate(&names, 4096).unwrap();
+    // The second driver's smallest registration will not fit. The first
+    // driver can still use a second registration on each NIC.
+    assert_eq!(
+        shares(&report.steps[0], 4 * MIB, 2, 4096).unwrap(),
+        [2 * MIB, 0]
+    );
+}

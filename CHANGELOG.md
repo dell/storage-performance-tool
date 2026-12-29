@@ -8,6 +8,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 
 ### Added
 
+- **Native RDMA preflight** — The default Linux glibc build reports `rdma-preflight` and checks the required rdma-core libraries on selected RDMA workers during verification. `spt verify --use-rdma` tests local DC target creation and reports the active MTU on success. Other commands do not require the libraries. See the [native RDMA runtime](rust/crates/spt-driver-rdma/README.md).
+
 - **Native distributed S3 paths** — Select interfaces per worker with `--host-interfaces HOST=LIST` or return that worker to the kernel route with `HOST=none`. Use `--slice-endpoints` to split endpoints across admitted workers. Every selected worker probes its paths before the step starts. Check `nic.paths.node-NNN.csv` for that worker's attempts and whether its evidence is complete. See [worker NIC selection](rust/README.md#bind-distributed-s3-workers).
 
 - **Native local S3 paths** — On Linux, `spt run write` and `spt run read` accept `--interfaces` or `SPT_INTERFACES`. A NIC Set binds object requests to selected IPv4 sources and devices, keeps endpoint addresses fixed for each step, and records per-path attempts in `nic.paths.csv`. Bucket checks use the kernel route. See [local S3 binding](rust/README.md#bind-a-local-s3-workload).
@@ -31,6 +33,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 ### Fixed
 
 - **Native distributed metrics** — The controller now saves fleet samples in `metrics.csv` when periodic output is enabled and all worker receipts validate. It skips partial observations and uses a verified final sample if no complete live sample was available.
+- **Native RDMA verification** — A live device probe now replaces the unknown DC warning on success and reports a low active MTU. If RDMA cleanup fails, the worker refuses further RDMA work until restart.
 
 - **Native NIC pool estimates** — Capacity checks use visible Linux cgroup mounts, including stacked mounts, container subtrees and combined v1 controllers. Concurrent drivers now each get enough room for an equal split across NICs. Invalid size bounds and incomplete summaries without a reason are rejected.
 

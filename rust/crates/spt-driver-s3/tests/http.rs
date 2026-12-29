@@ -309,3 +309,7 @@ async fn replace_idle_socket_but_never_replay_an_in_flight_write() {
         .unwrap()
         .unwrap();
 }
+
+#[cfg(feature = "rdma")]
+#[path = "http/rdma.rs"]
+mod rdma;

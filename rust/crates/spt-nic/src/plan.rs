@@ -8,6 +8,29 @@ use std::{
 mod checks;
 mod select;
 
+impl Plan {
+    /// Resolve only the selected address and GID. A worker must refuse
+    /// a missing selection instead of trying a different address or port.
+    pub fn selected_gid<'a>(&self, inventory: &'a Inventory, name: &str) -> Option<&'a crate::Gid> {
+        if !self.ok || !self.rdma {
+            return None;
+        }
+        let choice = self
+            .nics
+            .iter()
+            .find(|choice| choice.name == name && choice.used)?;
+        let nic = inventory.nics.iter().find(|nic| nic.name == name)?;
+        let device = inventory.device(nic)?;
+        nic.gids.iter().find(|gid| {
+            gid.device == device.name
+                && gid.roce_v2
+                && gid.port == 1
+                && Some(gid.index) == choice.gid_index
+                && Some(gid.address) == choice.address
+        })
+    }
+}
+
 #[derive(Serialize, Debug)]
 #[serde(rename_all = "camelCase")]
 pub struct Plan {

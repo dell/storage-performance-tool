@@ -56,13 +56,29 @@ fn hex256(value: &[u8]) -> [u8; 64] {
     out
 }
 
+/// Ordinary requests specialize to a byte count with no extra headers.
+pub(super) trait Payload {
+    const SIGNED: &'static str;
+    const EXTRA: bool = false;
+    fn length(&self) -> usize;
+    fn extra(&self, _out: &mut String, _end: &str) {}
+}
+
+impl Payload for usize {
+    const SIGNED: &'static str = V4_HEADERS;
+
+    fn length(&self) -> usize {
+        *self
+    }
+}
+
 impl Signer {
-    pub fn headers(
+    pub fn headers<P: Payload>(
         &mut self,
         credentials: &Credentials,
         method: &str,
         path: &str,
-        length: usize,
+        payload: P,
         now: SystemTime,
         out: &mut String,
     ) {
@@ -73,14 +89,23 @@ impl Signer {
             agent,
             key,
         } = credentials;
+        let length = payload.length();
+        let signed = P::SIGNED;
         out.clear();
         write!(out, "{method} {path} HTTP/1.1\r\nHost: {host}\r\nContent-Length: {length}\r\nUser-Agent: {agent}\r\n").unwrap();
+        payload.extra(out, "\r\n");
         let buf = &mut self.scratch;
         buf.clear();
         match key {
             Secret::V2(secret) => {
                 let date = HttpDate::from(now);
-                write!(buf, "{method}\n\n\n{date}\n{path}").unwrap();
+                if P::EXTRA {
+                    write!(buf, "{method}\n\n\n{date}\n").unwrap();
+                    payload.extra(buf, "\n");
+                    buf.push_str(path);
+                } else {
+                    write!(buf, "{method}\n\n\n{date}\n{path}").unwrap();
+                }
                 let signature = hmac::sign(secret, buf.as_bytes());
                 write!(out, "Date: {date}\r\nAuthorization: AWS {uid}:").unwrap();
                 STANDARD.encode_string(signature.as_ref(), out);
@@ -90,12 +115,18 @@ impl Signer {
                 let (timestamp, day) = format_amz_utc(now);
                 let timestamp = std::str::from_utf8(&timestamp).expect("ASCII UTC");
                 let date = std::str::from_utf8(&day).expect("ASCII date");
-                let payload = if length == 0 {
+                let hash_header = if length == 0 {
                     EMPTY_HASH
                 } else {
                     "UNSIGNED-PAYLOAD"
                 };
-                write!(buf, "{method}\n{path}\n\nhost:{host}\nx-amz-content-sha256:{payload}\nx-amz-date:{timestamp}\n\n{V4_HEADERS}\n{payload}").unwrap();
+                if P::EXTRA {
+                    write!(buf, "{method}\n{path}\n\nhost:{host}\nx-amz-content-sha256:{hash_header}\nx-amz-date:{timestamp}\n").unwrap();
+                    payload.extra(buf, "\n");
+                    write!(buf, "\n{signed}\n{hash_header}").unwrap();
+                } else {
+                    write!(buf, "{method}\n{path}\n\nhost:{host}\nx-amz-content-sha256:{hash_header}\nx-amz-date:{timestamp}\n\n{signed}\n{hash_header}").unwrap();
+                }
                 let hash = hex256(digest::digest(&digest::SHA256, buf.as_bytes()).as_ref());
                 let hash = std::str::from_utf8(&hash).expect("hex");
                 buf.clear();
@@ -117,7 +148,7 @@ impl Signer {
                 let key = &self.cached.as_ref().expect("daily key set").1;
                 let signature = hex256(hmac::sign(key, buf.as_bytes()).as_ref());
                 let signature = std::str::from_utf8(&signature).expect("hex");
-                write!(out, "x-amz-date: {timestamp}\r\nx-amz-content-sha256: {payload}\r\nAuthorization: AWS4-HMAC-SHA256 Credential={uid}/{date}/{region}/s3/aws4_request, SignedHeaders={V4_HEADERS}, Signature={signature}\r\n\r\n").unwrap();
+                write!(out, "x-amz-date: {timestamp}\r\nx-amz-content-sha256: {hash_header}\r\nAuthorization: AWS4-HMAC-SHA256 Credential={uid}/{date}/{region}/s3/aws4_request, SignedHeaders={signed}, Signature={signature}\r\n\r\n").unwrap();
             }
         }
     }

@@ -22,7 +22,10 @@ struct Head {
     close: bool,
 }
 
-fn parse(bytes: &[u8]) -> Result<Option<(usize, Head)>, &'static str> {
+fn parse(
+    bytes: &[u8],
+    visit: &mut impl FnMut(&str, &[u8]),
+) -> Result<Option<(usize, Head)>, &'static str> {
     let mut headers = [EMPTY_HEADER; 64];
     let mut response = httparse::Response::new(&mut headers);
     let Status::Complete(size) = response.parse(bytes).map_err(|_| "invalid HTTP response")? else {
@@ -35,6 +38,9 @@ fn parse(bytes: &[u8]) -> Result<Option<(usize, Head)>, &'static str> {
         close: response.version != Some(1),
     };
     for h in response.headers.iter() {
+        if head.status >= 200 {
+            visit(h.name, h.value);
+        }
         if h.name.eq_ignore_ascii_case("content-length") {
             if head.length.is_some() || !h.value.iter().all(u8::is_ascii_digit) {
                 return Err("invalid Content-Length");
@@ -92,11 +98,11 @@ impl<S: AsyncRead + Unpin> Input<'_, S> {
         Ok(())
     }
 
-    async fn head(&mut self) -> Result<Head, &'static str> {
+    async fn head(&mut self, mut visit: impl FnMut(&str, &[u8])) -> Result<Head, &'static str> {
         // Allow bounded interim responses, e.g. 100 Continue. Never upgrade.
         for _ in 0..=8 {
             let (size, head) = loop {
-                if let Some(parsed) = parse(self.available())? {
+                if let Some(parsed) = parse(self.available(), &mut visit)? {
                     break parsed;
                 }
                 self.more().await?;
@@ -180,6 +186,7 @@ pub(super) async fn read<S: AsyncRead + Unpin>(
     idle: Duration,
     start: Instant,
     is_head: bool,
+    visit: impl FnMut(&str, &[u8]),
 ) -> Result<Response, &'static str> {
     let mut input = Input {
         stream,
@@ -191,7 +198,7 @@ pub(super) async fn read<S: AsyncRead + Unpin>(
     let flushed = Instant::now();
     input.more().await?;
     let first = Instant::now();
-    let head = input.head().await?;
+    let head = input.head(visit).await?;
     let bytes = if is_head || head.status == 204 || head.status == 304 {
         if head.status == 204 && (head.chunked || head.length.unwrap_or(0) != 0) {
             return Err("invalid HTTP 204 body framing");

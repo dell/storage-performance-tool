@@ -1,0 +1,100 @@
+# Native RDMA runtime
+
+The default Linux glibc build of `spt-bin` includes this crate through
+its `rdma` feature. The minimal build (`--no-default-features`) and
+musl builds omit it. The `rdma-preflight` build feature identifies
+runtime inspection support. The CLI does not yet dispatch RDMA workloads.
+
+On an eligible worker, [verification](../../README.md#estimate-rdma-pool-demand)
+with `--use-rdma` checks for `libibverbs.so.1`, `libmlx5.so.1` and
+`librdmacm.so.1` through the system dynamic loader. It resolves the
+required exports under IBVERBS_1.1, IBVERBS_1.11, MLX5_1.3, MLX5_1.8
+and RDMACM_1.0. These include the exported `ibv_reg_mr`,
+`ibv_query_port`, `_ibv_query_gid_ex` and `mlx5dv_create_qp` functions.
+The binary has no link-time dependency on those libraries. Symbol
+resolution alone cannot establish device or transport compatibility.
+
+The worker rechecks the selected mlx5 port 1 RoCE v2 GID against the
+live interface index and IPv4 address. Verification creates a local
+DC target, transitions it to ready-to-receive, reports the active MTU
+and tears the queues down in reverse order. It registers no workload
+buffers and sends no requests to the storage service.
+
+## Worker admission
+
+The driver and verification use the same selected GID and uverbs
+permission checks. The worker opens every planned DC target before it
+pre-warms the first pool. An admission error releases the earlier
+targets and any buffers already registered. Each concurrent driver
+keeps its own pool on each selected NIC. A completed transfer can
+return to its original pool only.
+
+## Pool lifetime
+
+One engine account covers the worker process. Preparation recomputes
+[pool demand](../spt-nic/README.md#pool-demand) with the selected page
+size, then checks locked memory and the per-driver allocations. Each
+pool has a separate limit. Outstanding mappings reduce both available
+memory and locked-memory headroom. When the budget falls short in
+warning mode, drivers share the available whole mappings in order of
+increasing need. Ties favor the earlier driver. The limit stays equal
+across a driver's NICs. A driver can receive zero if its smallest
+registration will not fit on every NIC. Unknown contributions share
+the remaining capacity in units of the minimum page-rounded class. Warnings do not raise any limit. Anonymous
+mappings use a transparent huge-page hint by default. Explicit 2 MiB or
+1 GiB pages require prior provisioning. The allocator changes no host
+settings and does not fall back to smaller pages.
+
+Each registration retains its mapping, protection domain, device
+context and runtime. An exclusive lease keeps these alive when a pool
+closes. Return a lease only to its original pool, after the device has
+stopped using it. Call `close` to check deregistration explicitly.
+A failed deregistration retains the registration, memory and charge
+until worker exit. An unsuccessful unmap also retains its charge.
+A failed queue, domain or device teardown also retains the dependencies
+that the provider may still use. Any such cleanup failure blocks new
+RDMA work across the process until worker restart. Each buffer uses a power-of-two class from 1 MiB to
+1 GiB. A larger request can evict smaller idle registrations if the
+released pages would leave enough room for the new mapping.
+
+## S3 transfer protocol
+
+The internal driver uses a preconnected S3 client for a whole-object
+GET or PUT. It signs the remote memory token with the request and sends
+no HTTP payload. The caller keeps ownership of the connection and must
+select a trusted storage service. Never log a token. It grants access
+to registered memory.
+
+An accepted reply must have an empty HTTP body. A GET also needs an
+exact byte count unless the caller explicitly enables legacy assumed
+counts. A declined PUT fails. With fallback enabled, a declined GET
+counts the HTTP body separately. No request is replayed. A cancelled
+or failed exchange retires its registration. A successful exchange
+returns a consumed proposal. Reuse requires the caller to establish
+that all remote access has ended.
+
+## Checks
+
+Run from the Rust workspace on Linux glibc.
+
+```sh
+cargo test --locked -p spt-driver-rdma -p spt-driver-s3 --features spt-driver-s3/rdma
+```
+
+To compare the FFI field offsets and constants with installed Linux
+rdma-core development headers, also run the following check.
+
+```sh
+cc -std=gnu11 -Wall -Werror -fsyntax-only crates/spt-driver-rdma/tests/abi.c
+```
+
+Two additional tests are opt-in. Run
+`installed_runtime_matches_and_absent_device_is_refused` with the
+three libraries installed. Run
+`unprovisioned_huge_pages_never_fall_back_and_restore_charges` only
+on hosts without configured 2 MiB huge pages or overcommit. Supply
+the test name followed by `-- --ignored` to the command above.
+
+The tests use real anonymous mappings and a substitute registration
+provider. No RDMA device, data transfer or performance qualification
+is implied.
