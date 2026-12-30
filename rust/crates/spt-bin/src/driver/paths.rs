@@ -384,7 +384,11 @@ impl Workload for Bound {
         Ok(lane::Lane::new(self, lane * self.shards + shard))
     }
     fn record(&self, shard: usize, duration: u64, result: Option<&Sample>) {
-        self.step.record(shard, duration, result);
+        if self.step.plan.op == OpType::List {
+            self.step.record_page(shard, duration, result);
+        } else {
+            self.step.record(shard, duration, result);
+        }
     }
     fn byte_progress(&self) -> Option<spt_engine::ByteProgress> {
         self.step.byte_progress()

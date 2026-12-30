@@ -300,6 +300,7 @@ mod tests {
             failed: 1,
             unattempted: 1,
             unresolved: 1,
+            found: None,
         };
         let path =
             "2,9,read,0,0,path,lo,127.0.0.1,,,,,,1,host,127.0.0.1,9000,4,1,1,1,1,16,,,,,,,,,";

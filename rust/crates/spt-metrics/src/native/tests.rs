@@ -323,3 +323,18 @@ fn reaching_a_count_is_not_a_terminal_publication() {
     m.finish();
     assert_eq!(m.json()["test_state"], 2);
 }
+
+#[test]
+fn a_page_counts_its_entries_with_one_timing() {
+    let m = step(json!({}));
+    for (shard, entries) in [(0, 1000), (1, 1), (0, 0)] {
+        m.mark_listed(shard, entries);
+        m.record_page(shard, 300, 200, 200);
+    }
+    // Nothing carries over to a page that states no entries.
+    m.record_page(0, 300, 200, 200);
+    m.record(1, false, 0, 9, 0);
+    m.finish();
+    assert_eq!(m.totals(), (1001, 1, 0));
+    assert_eq!(m.json()["timing"]["duration"]["count"], 2);
+}

@@ -249,19 +249,22 @@ impl PartialEq for Head {
 
 impl Eq for Head {}
 
-/// Drops repeated identities from ordered records.
+/// Drops repeated identities from ordered records, and writes the first
+/// `max` of the others.
 struct Unique<W: Write> {
     out: Writer<W>,
     prior: Option<Record>,
     rows: u64,
+    max: u64,
 }
 
 impl<W: Write> Unique<W> {
-    fn new(out: Writer<W>) -> Self {
+    fn new(out: Writer<W>, max: u64) -> Self {
         Self {
             out,
             prior: None,
             rows: 0,
+            max,
         }
     }
 
@@ -275,7 +278,9 @@ impl<W: Write> Unique<W> {
                 Err(Error::ConflictingSizes(record.into()))
             };
         }
-        self.out.write(&record)?;
+        if self.rows < self.max {
+            self.out.write(&record)?;
+        }
         self.rows += 1;
         self.prior = Some(record);
         Ok(())
@@ -289,6 +294,7 @@ impl<W: Write> Unique<W> {
 fn merge<W: Write>(
     chunks: Vec<File>,
     out: Writer<W>,
+    max: u64,
     cancel: &AtomicBool,
 ) -> Result<(W, u64), Error> {
     let mut sources = Vec::with_capacity(chunks.len());
@@ -307,7 +313,7 @@ fn merge<W: Write>(
         let source = sources.len() - 1;
         heads.extend(advance(&mut sources, source)?);
     }
-    let mut out = Unique::new(out);
+    let mut out = Unique::new(out, max);
     while let Some(Head { record, source }) = heads.pop() {
         if out.rows.is_multiple_of(4096) && cancel.load(Relaxed) {
             return Err(Error::Cancelled);
@@ -327,13 +333,26 @@ pub fn sort<W: Write>(
     out: W,
     cancel: &AtomicBool,
 ) -> Result<(W, u64, u64), Error> {
-    sort_parts(next, dir, out, cancel, CHUNK, FAN_IN)
+    select(next, dir, out, u64::MAX, cancel)
+}
+
+/// Like `sort`, but keep only the first `max` records without repeats. The
+/// returned counts include the ones left out.
+pub fn select<W: Write>(
+    next: impl FnMut() -> Result<Option<Record>, Error>,
+    dir: &Path,
+    out: W,
+    max: u64,
+    cancel: &AtomicBool,
+) -> Result<(W, u64, u64), Error> {
+    sort_parts(next, dir, out, max, cancel, CHUNK, FAN_IN)
 }
 
 fn sort_parts<W: Write>(
     mut next: impl FnMut() -> Result<Option<Record>, Error>,
     dir: &Path,
     out: W,
+    max: u64,
     cancel: &AtomicBool,
     chunk: usize,
     fan_in: usize,
@@ -358,7 +377,7 @@ fn sort_parts<W: Write>(
         let last = batch.len() < chunk;
         rows += batch.len() as u64;
         batch.sort_unstable_by(|a, b| a.identity().cmp(&b.identity()));
-        let mut unique = Unique::new(Writer::headless(unnamed(dir)?));
+        let mut unique = Unique::new(Writer::headless(unnamed(dir)?), u64::MAX);
         for record in batch.drain(..) {
             unique.write(record)?;
         }
@@ -372,7 +391,7 @@ fn sort_parts<W: Write>(
                 break;
             }
             let full = std::mem::take(&mut levels[level]);
-            file = merge(full, Writer::headless(unnamed(dir)?), cancel)?.0;
+            file = merge(full, Writer::headless(unnamed(dir)?), u64::MAX, cancel)?.0;
         }
         if last {
             break;
@@ -382,11 +401,11 @@ fn sort_parts<W: Write>(
     while parts.len() > fan_in {
         // The smallest parts come first.
         let rest = parts.split_off(fan_in);
-        let merged = merge(parts, Writer::headless(unnamed(dir)?), cancel)?.0;
+        let merged = merge(parts, Writer::headless(unnamed(dir)?), u64::MAX, cancel)?.0;
         parts = rest;
         parts.push(merged);
     }
-    let (out, unique) = merge(parts, Writer::new(out)?, cancel)?;
+    let (out, unique) = merge(parts, Writer::new(out)?, max, cancel)?;
     Ok((out, rows, unique))
 }
 
@@ -439,7 +458,8 @@ mod tests {
     #[test]
     fn many_small_parts_merge_in_levels() {
         let dir = tempfile::tempdir().unwrap();
-        for n in [0, 1, 3, 11, 12, 13, 47, 48, 49, 50, 191, 192, 1000] {
+        let sizes = [0, 1, 3, 11, 12, 13, 47, 48, 49, 50, 191, 192, 1000];
+        for (n, max) in sizes.into_iter().flat_map(|n| [(n, u64::MAX), (n, 12)]) {
             let mut keys = (0..n).chain(0..n / 2).map(|i| Record {
                 bucket: "b".into(),
                 key: format!("{:04}", (i * 37) % 1009),
@@ -450,13 +470,20 @@ mod tests {
                 || Ok(keys.next()),
                 dir.path(),
                 Vec::new(),
+                max,
                 &AtomicBool::new(false),
                 3,
                 4,
             )
             .unwrap();
             assert_eq!((rows, unique), (n + n / 2, n));
-            assert_eq!(validate(&*out).unwrap().rows, n);
+            assert_eq!(validate(&*out).unwrap().rows, n.min(max));
+            let mut sorted: Vec<_> = (0..n).map(|i| format!("{:04}", (i * 37) % 1009)).collect();
+            sorted.sort_unstable();
+            let mut kept = Manifest::new(&*out).unwrap();
+            for key in sorted.iter().take(n.min(max) as usize) {
+                assert_eq!(kept.read().unwrap().unwrap().key, *key);
+            }
         }
     }
 }

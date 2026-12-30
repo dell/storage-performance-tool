@@ -1,6 +1,6 @@
 use crate::{
     artifacts,
-    driver::{self, Plan, Step, integrity},
+    driver::{self, Plan, Step, integrity, listing},
     settings,
 };
 use serde_json::{Value, json};
@@ -65,6 +65,7 @@ pub struct ValidatedStep {
     home: PathBuf,
     redacted: Value,
     items: ItemPlan,
+    listing: Option<listing::Settings>,
     integrity: Option<integrity::Settings>,
     op: OpType,
     recycle: bool,
@@ -84,6 +85,7 @@ pub struct PreparedStep {
     home: PathBuf,
     redacted: Value,
     plan: Plan,
+    listing: Option<listing::Settings>,
     integrity: Option<integrity::Settings>,
     target: Option<driver::Target>,
     output: Option<PathBuf>,
@@ -189,8 +191,18 @@ impl ValidatedStep {
         let metrics = MetricsConfig::parse(v).map_err(|e| e.to_string())?;
         let op = settings::operation(v)?;
         let mut integrity = integrity::Settings::parse(v, op)?;
+        if op == OpType::List && integrity.is_none() {
+            return Err(
+                "a LIST step without storage.integrity.mode=metadata is unavailable in this build"
+                    .into(),
+            );
+        }
+        let listing = (op == OpType::List)
+            .then(|| listing::Settings::parse(v))
+            .transpose()?;
         let items = match (received, &mut integrity) {
             (Some(items), _) => items,
+            _ if listing.is_some() => ItemPlan::listing(v)?,
             (None, Some(integrity)) if op != OpType::Create => {
                 ItemPlan::canonical(v, op.as_str(), integrity.origin.take())?
             }
@@ -201,6 +213,19 @@ impl ValidatedStep {
         let limits = settings::limits(v)?;
         let bytes = settings::byte_limit(v)?;
         let byte_limit = (bytes > 0).then_some(bytes);
+        // A listing that ends early would pass for a complete selection.
+        for (limited, key) in [
+            (limits.count.is_some(), "load.op.limit.count"),
+            (limits.duration.is_some(), "load.step.limit.time"),
+            (byte_limit.is_some(), "load.step.limit.size"),
+        ] {
+            if listing.is_some() && limited {
+                return Err(format!(
+                    "a metadata-mode LIST requires {key}=0. Use storage.integrity.selection.maxCount to select fewer objects"
+                )
+                .into());
+            }
+        }
         if op == OpType::Delete && (!inventory || recycle) {
             return Err("cleanup requires a finite item list without recycling".into());
         }
@@ -256,6 +281,7 @@ impl ValidatedStep {
                 .then(|| spt_cluster::fleet::preparation_timeout(v))
                 .transpose()?,
             items,
+            listing,
             integrity,
             op,
             recycle,
@@ -337,6 +363,7 @@ impl ValidatedStep {
             home,
             redacted,
             items,
+            listing,
             integrity,
             op,
             recycle,
@@ -399,6 +426,7 @@ impl ValidatedStep {
             home,
             redacted,
             plan,
+            listing,
             integrity,
             target,
             output,
@@ -462,6 +490,7 @@ impl PreparedStep {
             id,
             redacted,
             mut plan,
+            listing,
             integrity,
             output,
             target,
@@ -472,10 +501,14 @@ impl PreparedStep {
             ..
         } = self;
         let mut output = output;
+        let listing = listing
+            .zip(plan.items.listed())
+            .map(|(settings, place)| listing::Listing::new(settings, place));
         let evidence = integrity
             .map(|settings| {
                 let share = measurement.is_some();
-                integrity::Evidence::start(settings, plan.op, &directory, output.take(), share)
+                let output = output.take();
+                integrity::Evidence::start(settings, plan.op, &directory, listing, output, share)
             })
             .transpose()?
             .map(Arc::new);
@@ -486,6 +519,12 @@ impl PreparedStep {
         }
         let paths = target.as_ref().and_then(|target| target.paths.clone());
         let client = target.map(|t| t.connect(cancel)).transpose()?;
+        let listing = evidence.as_ref().and_then(|e| e.listing.as_ref());
+        if let Some((listing, client)) = listing.zip(client.as_ref()) {
+            let notes = listing.seed(client, limits.concurrency, cancel)?;
+            artifacts::note(&directory, &id, &notes)
+                .map_err(|_| "cannot write listing evidence")?;
+        }
         let metrics = metrics.start(&id, plan.op, limits.concurrency, limits.shards);
         let step = Arc::new(Step {
             plan: Arc::new(plan),
@@ -542,14 +581,27 @@ impl PreparedStep {
             .as_ref()
             .map(|out| out.lock().unwrap().flush())
             .transpose();
-        artifacts::finish(&step, &redacted, &id, limits.shards, &report)
+        let listing = evidence.as_ref().and_then(|e| e.listing.as_ref());
+        let found = listing.map(listing::Listing::found);
+        artifacts::finish(&step, &redacted, &id, limits.shards, &report, found)
             .map_err(|_| "cannot write terminal evidence")?;
         flushed.map_err(|_| "cannot flush item handoff")?;
         let (ok, failed, _) = step.metrics.totals();
         let totals = report.totals;
         let cancelled = report.stop == Stop::Cancelled || cancel.load(Relaxed);
+        // The metrics of a listing count what its pages named.
+        let expected = found.map_or(Some(totals.accepted), |found| found.entries());
         let reconciled =
-            totals.is_terminally_reconciled() && (ok, failed) == (totals.accepted, totals.failed);
+            totals.is_terminally_reconciled() && (Some(ok), failed) == (expected, totals.failed);
+        if let Some(listing) = listing
+            && reconciled
+            && report.stop == Stop::Exhausted
+            && failed == 0
+            && !listing.complete()
+        {
+            let reason = "the listing ended before all of its pages were read";
+            report.error.get_or_insert(reason.into());
+        }
         let stalled = report.stop == Stop::NoByteProgress;
         let whole = !stalled && report.error.is_none() && reconciled;
         if !precondition {
@@ -565,7 +617,9 @@ impl PreparedStep {
         let proven = evidence
             .map(|evidence| {
                 let end = integrity::Outcome {
-                    succeeded: ok,
+                    succeeded: found.map_or(ok, |found| found.objects),
+                    delete_markers: found.unwrap_or_default().delete_markers,
+                    failed,
                     complete: whole && !cancelled,
                 };
                 Arc::into_inner(evidence)
@@ -601,7 +655,8 @@ impl PreparedStep {
                 .and_then(|mut log| writeln!(log, "{NO_PROGRESS}"))
                 .map_err(|_| "cannot write byte progress failure evidence")?;
         }
-        let nothing = step.plan.items.is_empty();
+        // No objects can be the right answer of a listing.
+        let nothing = step.plan.items.is_empty() || (found.is_some() && totals.accepted > 0);
         drop(step);
         // A reconciled partial result still feeds the successful inventory
         // to subsequent phases. Qualification independently requires zero failures.

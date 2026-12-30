@@ -38,8 +38,8 @@ pub struct DistributedStep<'a> {
 }
 
 /// Check one participant's slice with the driver and runtime limits. The
-/// controller keeps every path of its own, and compares the exact count with
-/// the objects of all workers.
+/// controller keeps every path of its own, and judges how many objects all
+/// workers have together.
 fn participant(
     slice: &mut Config,
     home: &Path,
@@ -48,7 +48,8 @@ fn participant(
     let checked = ValidatedStep::resolved(slice, home.to_owned(), true, precondition, None)?;
     slice.merge(
         &json!({"item-input-file":null,"item-output-file":null,"run-scenario":null,
-        "storage-integrity-output-requireExactCount":false}),
+        "storage-integrity-output-requireExactCount":false,
+        "storage-integrity-selection-requireNonEmpty":false}),
     )?;
     slice.check_participant()?;
     Ok(checked)
@@ -610,7 +611,9 @@ impl Collection {
         let mut unproven = None;
         if let Some(settings) = &integrity {
             let end = integrity::Outcome {
-                succeeded: totals.accepted,
+                succeeded: totals.rows(),
+                delete_markers: totals.found.unwrap_or_default().delete_markers,
+                failed: totals.failed,
                 complete: whole,
             };
             let output = match &output {

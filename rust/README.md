@@ -57,7 +57,7 @@ or `SSL_CERT_FILE`. PQC modes are `off`, `prefer` and `require`. Choose an
 explicit inventory for reads or let the CLI seed one. Keep input files immutable
 during the run. The engine caches small lists and uses a bounded index for large
 ones. A CSV row may contain at most 8192 bytes. Multipart, ranges,
-storage listing and optional drivers are outside this preview. [Configuration](crates/spt-config/README.md) documents the full
+LIST workloads and optional drivers are outside this preview. [Configuration](crates/spt-config/README.md) documents the full
 schema and expression subset. Schema visibility alone does not imply execution
 support.
 
@@ -73,15 +73,16 @@ files are checked for syntax. Only the supported steps execute.
 
 `write-verify` stores each object with the SHA-256 digest of its payload,
 then reads all of them back and compares. `read-verify` checks objects that
-such a run stored before.
+such a run stored before. It reads the manifest of that run or lists what is
+in the bucket now.
 
 ```sh
 spt run write-verify -b bench -e https://store.example -n 1000 -t 16
 spt run read-verify -b bench -e https://store.example --items-file results/RUN/written.csv
+spt run read-verify -b bench -e https://store.example --prefix backups/
 ```
 
-`read-verify` needs `--items-file` until storage listing is available. The
-rules and files are those of the
+The rules and files are those of the
 [v5 integrity guide](../cli/docs/S3_INTEGRITY.md).
 
 - The digest, its algorithm and the size are signed object metadata. A write
@@ -110,6 +111,19 @@ rules and files are those of the
   The order does not matter, repeated rows count once. SPT checks and copies
   the file before the first request. An `items.csv` has no digests and is
   refused. A file without objects needs `--allow-empty-selection`.
+- Without `--items-file`, a LIST step first selects the current objects with
+  `--prefix`, or all of the bucket. `--versions all` selects every version.
+  `--object-count` keeps only the first objects in the order of their names.
+  One failed or incomplete page ends the run, because the missing objects
+  would go unnoticed. A selection without objects needs
+  `--allow-empty-selection`.
+- Concurrent lanes divide a listing when the names below the prefix form at
+  least as many groups as there are lanes. `messages.log` notes the number of
+  groups. Every worker lists all objects, as in v5, so
+  `selection_source_count` counts each object once per worker.
+- LIST steps are available only for this purpose. A script needs
+  `storage.integrity.mode=metadata`, `item.type=path` and the bucket in
+  `item.input.path`.
 
 The results directory holds these files, and the directory of each step its
 own part:

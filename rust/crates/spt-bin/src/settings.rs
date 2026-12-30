@@ -15,9 +15,7 @@ pub fn operation(v: &Value) -> Result<OpType, String> {
         "read" => Ok(OpType::Read),
         "noop" => Ok(OpType::Noop),
         "delete" => Ok(OpType::Delete),
-        "list" => Err(
-            "storage listing is unavailable in this build. Give read-verify an --items-file".into(),
-        ),
+        "list" => Ok(OpType::List),
         _ => Err("unsupported native load.op.type".into()),
     }
 }

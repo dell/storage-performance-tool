@@ -32,6 +32,16 @@ items=(write/log/*/items.csv)
 [[ $(wc -l < "${items[0]}") == 17 ]]
 run_native_s3 read --items-file "${items[0]}" -n 43 --log-dir read
 run_native_s3 read --seed-objects 7 -n 15 --shuffle --shuffle-batch-size 3 --cleanup --read-phase-pause-seconds 1 --log-dir phases
+# Both lists have more than one page. The second one is not divided.
+verify_native_s3() {
+    env -i HOME="$work" PATH="$PATH" S3_ACCESS_KEY="$AWS_ACCESS_KEY_ID" S3_SECRET_KEY="$AWS_SECRET_ACCESS_KEY" \
+        "$binary" run "$@" -b native-verify -e "$endpoint" -t 4 --headless
+}
+for prefix in "a+b/ü 1/" "a+b/2/" "c/"; do
+    verify_native_s3 write-verify -n 1205 -o 1KiB --prefix "$prefix" --log-dir "stored-${prefix%%/*}-${#prefix}"
+done
+verify_native_s3 read-verify --prefix "a+b/" --log-dir listed
+verify_native_s3 read-verify --object-count 1500 --versions all --log-dir versions
 if AWS_SECRET_ACCESS_KEY=invalid run_native_s3 write -n 1 --log-dir refused; then
     echo "server accepted an invalid signature" >&2
     exit 1
@@ -46,8 +56,12 @@ for home, expected in [('write', [17]), ('read', [43]), ('phases', [7, 15, 7])]:
         assert data['selected'] == data['accepted']
         counts.append(data['accepted'])
     assert counts == expected, counts
+for home, source, selected in [('listed', 2410, 2410), ('versions', 3615, 1500)]:
+    summary = json.loads(pathlib.Path(home, 'index.json').read_bytes())['integrity']
+    assert summary['complete'] and summary['verified_count'] == summary['selection_count'] == selected, summary
+    assert summary['selection_source_count'] == source, summary
 for file in pathlib.Path().glob('*/log/*/*'):
     for name in ['AWS_ACCESS_KEY_ID', 'AWS_SECRET_ACCESS_KEY']:
         assert os.environ[name].encode() not in file.read_bytes(), 'credential in output'
-print('Passed signed S3 write, manifest reuse, seed/read/cleanup and credential checks')
+print('Passed signed S3 write, manifest reuse, seed/read/cleanup, listing and credential checks')
 PY

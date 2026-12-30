@@ -1,6 +1,7 @@
 use super::*;
 use crate::driver::integrity::{Checker, Judge, Subject, Transport};
 use spt_data::PreparedPayload;
+use spt_driver_s3::list;
 
 struct Slot {
     route: usize,
@@ -57,6 +58,14 @@ impl Transport for Route<'_> {
             .request_object::<true>(method, object, body, judge)
             .await
             .map_err(|reason| (Failure::Storage, reason))
+    }
+
+    async fn list(
+        &mut self,
+        bucket: &str,
+        request: list::Request<'_>,
+    ) -> Result<list::Page, RequestError> {
+        self.client.list::<true>(bucket, request).await
     }
 }
 
@@ -166,6 +175,12 @@ impl Lane {
 impl Connection for Lane {
     const DEFER_CLAIM: bool = true;
 
+    fn ready(&mut self) -> bool {
+        self.checked
+            .as_deref_mut()
+            .is_none_or(|(checker, _)| checker.ready())
+    }
+
     fn try_acquire(&mut self) -> bool {
         let preferred = self.paths.choose(self.ordinal, &mut self.turn);
         if self.reserve(preferred) {
@@ -190,7 +205,12 @@ impl Connection for Lane {
         let plan = &self.plan;
         self.index = plan.row(index);
         let mut waited = self.paths.throttled;
-        if plan.op != OpType::Create
+        if plan.op == OpType::List {
+            self.size = 0;
+            if let Some((_, subject)) = self.checked.as_deref_mut() {
+                *subject = Some(Subject::Page);
+            }
+        } else if plan.op != OpType::Create
             && let Some((_, subject)) = self.checked.as_deref_mut()
         {
             let record = plan.items.record(self.index).map_err(Failure::Fatal)?;
@@ -360,6 +380,10 @@ impl Connection for Lane {
             }
         } else {
             counts.failed += 1;
+            // The request may not even have started.
+            if let Some((checker, _)) = self.checked.as_deref() {
+                checker.gave_up();
+            }
             if let Some(reason) = self.setup_error.take() {
                 self.plan.storage_error.get_or_init(|| reason);
                 if let Some((lane, shared)) = self.rdma.as_deref_mut().zip(self.paths.rdma.as_ref())

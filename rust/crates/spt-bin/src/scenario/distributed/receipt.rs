@@ -10,7 +10,7 @@ use crate::{
 use serde_json::Value;
 use spt_build_info::EngineBuildInfo;
 use spt_cluster::{fleet::Evidence, session::Artifact};
-use spt_core::Stop;
+use spt_core::{OpType, Stop};
 use spt_metrics::native::{Contribution, Measurement};
 use std::{
     fs::File,
@@ -26,7 +26,7 @@ pub(super) struct Expected<'a> {
     pub index: usize,
     pub run: i64,
     pub id: &'a str,
-    pub op: spt_core::OpType,
+    pub op: OpType,
     pub build: &'a EngineBuildInfo,
     pub idle: bool,
     pub output: bool,
@@ -85,6 +85,10 @@ impl Receipt {
         {
             return Err(INVALID);
         }
+        if counts.found.is_some() != (expected.op == OpType::List) {
+            return Err(INVALID);
+        }
+        let succeeded = counts.succeeded().ok_or(INVALID)?;
         match e.files.get_mut(&Artifact::Items) {
             Some(items) if expected.output && expected.integrity.is_some() => {
                 // An idle worker has no rows and not even a header.
@@ -93,7 +97,7 @@ impl Receipt {
                 } else {
                     Proof::count(items).map_err(|_| INVALID)?
                 };
-                if n != counts.accepted {
+                if n != counts.rows() {
                     return Err(INVALID);
                 }
             }
@@ -162,7 +166,7 @@ impl Receipt {
             || row["run_id"].as_str() != Some(&run_id)
             || row["op_type"] != expected.op.as_str()
             || row["terminal"] != true
-            || row["operations"]["success_count"] != counts.accepted
+            || row["operations"]["success_count"] != succeeded
             || row["operations"]["failed_count"] != counts.failed
             || events["schema_version"] != 1
             || events["worker_id"] != "0"
@@ -176,11 +180,8 @@ impl Receipt {
         {
             return Err(INVALID);
         }
-        let measurement = Measurement::read(
-            file(e, Artifact::Statistics)?,
-            counts.accepted,
-            counts.failed,
-        )?;
+        let measurement =
+            Measurement::read(file(e, Artifact::Statistics)?, succeeded, counts.failed)?;
         measurement.check_terminal(&row)?;
         let mut proof = Proof {
             rows: None,

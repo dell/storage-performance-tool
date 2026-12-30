@@ -27,6 +27,7 @@ enum Source {
     Generated(Naming),
     File(Manifest),
     Canonical(Canonical),
+    Listing(String),
 }
 
 /// Keep bad settings distinct from a failing or malformed inventory.
@@ -67,6 +68,8 @@ enum Input {
     Received(Manifest),
     Canonical(String, Option<Origin>),
     Indexed(Canonical),
+    /// The prefix to list. `paths` has the bucket.
+    Listing(String),
 }
 
 struct Payload {
@@ -113,6 +116,31 @@ impl ItemPlan {
         }
         plan.source = Input::Canonical(file.to_owned(), origin);
         Ok(plan)
+    }
+
+    /// The objects in the bucket `item.input.path` whose names start with
+    /// `item.naming.prefix`. A LIST step finds them while it runs.
+    pub fn listing(config: &Value) -> Result<Self, ItemError> {
+        let item = &config["item"];
+        if !setting(&item["type"], "data")?.eq_ignore_ascii_case("path") {
+            return Err("a LIST step requires item.type=path".into());
+        }
+        if !setting(&item["input"]["file"], "")?.is_empty() {
+            return Err("a LIST step cannot have an item.input.file".into());
+        }
+        let bucket = setting(&item["input"]["path"], "")?.trim_matches('/');
+        if bucket.is_empty() || bucket.contains('/') {
+            return Err("a LIST step requires a bucket in item.input.path".into());
+        }
+        // As in v5, a single slash is the root of the bucket.
+        let prefix = setting(&item["naming"]["prefix"], "")?;
+        let prefix = prefix.strip_prefix('/').unwrap_or(prefix);
+        Ok(Self {
+            source: Input::Listing(prefix.to_owned()),
+            size: 0,
+            paths: vec![format!("/{bucket}")],
+            ring: None,
+        })
     }
 
     /// Bind a completed inventory directly. A peer cannot supply a file path
@@ -278,6 +306,7 @@ impl ItemPlan {
             Input::Received(inventory) => Source::File(inventory),
             Input::File(file) => Source::File(Manifest::open(&file).map_err(ItemError::Inventory)?),
             Input::Indexed(manifest) => Source::Canonical(manifest),
+            Input::Listing(prefix) => Source::Listing(prefix),
             Input::Canonical(file, origin) => Source::Canonical(
                 Canonical::open(file.as_ref(), origin.as_ref(), stop)
                     .map_err(ItemError::Inventory)?,
@@ -301,7 +330,7 @@ impl Items {
     /// A finite source returns its row count, even for an empty file.
     pub fn len(&self) -> Option<u64> {
         match &self.source {
-            Source::Generated(_) => None,
+            Source::Generated(_) | Source::Listing(_) => None,
             Source::File(file) => Some(file.len()),
             Source::Canonical(manifest) => Some(manifest.sizes().items),
         }
@@ -325,6 +354,15 @@ impl Items {
             },
             Source::File(file) => file.sizes().clone(),
             Source::Canonical(manifest) => manifest.sizes().clone(),
+            Source::Listing(_) => SizeBounds::default(),
+        }
+    }
+
+    /// The bucket as a request path, and the prefix to list in it.
+    pub fn listed(&self) -> Option<(&str, &str)> {
+        match &self.source {
+            Source::Listing(prefix) => Some((&self.paths[0], prefix)),
+            _ => None,
         }
     }
 
@@ -352,6 +390,12 @@ impl Items {
                 let record = manifest.record(index)?;
                 record.path(buf);
                 usize::try_from(record.size).map_err(|_| "unsupported object size".into())
+            }
+            Source::Listing(prefix) => {
+                buf.push_str(&self.paths[0]);
+                buf.push('/');
+                buf.push_str(prefix);
+                Ok(0)
             }
         }
     }
@@ -414,7 +458,9 @@ impl Items {
                 let stamp = (!ring.is_dedupable()).then(|| fnv1a_64(row.name.as_bytes()));
                 (row.offset, row.size, row.layer, stamp)
             })?,
-            Source::Canonical(_) => return Err("payload requires generated items".into()),
+            Source::Canonical(_) | Source::Listing(_) => {
+                return Err("payload requires generated items".into());
+            }
         };
         let start = (offset % ring.len() as u64) as usize;
         let first = ring.slice_at(start, size);
@@ -507,7 +553,9 @@ impl Items {
                     row.write(writer, path, size)
                 })
                 .map_err(io::Error::other)?,
-            Source::Canonical(_) => Err(io::Error::other("items need the canonical format")),
+            Source::Canonical(_) | Source::Listing(_) => {
+                Err(io::Error::other("items need the canonical format"))
+            }
         }
     }
 }

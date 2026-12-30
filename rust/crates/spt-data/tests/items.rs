@@ -1,5 +1,5 @@
 use serde_json::{Value, json};
-use spt_data::{DEFAULT_SEED, Items, fnv1a_64, xor_shift};
+use spt_data::{DEFAULT_SEED, ItemPlan, Items, fnv1a_64, xor_shift};
 use std::fs::{self, File};
 use std::io::{BufWriter, Write};
 use std::path::PathBuf;
@@ -303,4 +303,33 @@ fn fixed_sizes_reject_truncation_to_zero_and_overflow() {
     assert_eq!(Items::from_config(&config, "READ").unwrap().size(), 0);
     let config = json!({"item":{"data":{"input":{"layer":{"size":"0.1B"}}}}});
     assert!(Items::from_config(&config, "CREATE").is_err());
+}
+
+#[test]
+fn a_listing_has_a_bucket_and_no_items_yet() {
+    let plan = |item: Value| ItemPlan::listing(&json!({ "item": item }));
+    for (bucket, prefix, expected) in [
+        ("/bucket", json!("a/b"), "a/b"),
+        ("bucket/", json!("/a"), "a"),
+        ("/bucket", json!("//a"), "/a"),
+        ("/bucket", json!("/"), ""),
+        ("/bucket", Value::Null, ""),
+    ] {
+        let item = json!({"type":"path","input":{"path":bucket},"naming":{"prefix":prefix}});
+        let items = plan(item).unwrap().open().unwrap();
+        assert_eq!(items.listed(), Some(("/bucket", expected)));
+        assert_eq!((items.len(), items.sizes().items), (None, 0));
+        let mut path = String::new();
+        items.path(3, &mut path).unwrap();
+        assert_eq!(path, format!("/bucket/{expected}"));
+    }
+    for item in [
+        json!({"type":"data","input":{"path":"/bucket"}}),
+        json!({"type":"path","input":{"path":"/bucket","file":"items.csv"}}),
+        json!({"type":"path","input":{"path":"/bucket/a"}}),
+        json!({"type":"path","input":{"path":"/"}}),
+        json!({"type":"path"}),
+    ] {
+        assert!(plan(item.clone()).is_err(), "{item}");
+    }
 }

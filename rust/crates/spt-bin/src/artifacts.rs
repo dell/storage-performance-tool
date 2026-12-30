@@ -1,4 +1,4 @@
-use crate::driver::Step;
+use crate::driver::{Step, listing::Found};
 use serde_json::{Value, json};
 use spt_engine::Report;
 use std::{
@@ -56,7 +56,31 @@ pub(crate) fn event_source(threads: u64) -> &'static str {
     }
 }
 
-pub fn finish(step: &Step, v: &Value, id: &str, shards: usize, report: &Report) -> io::Result<()> {
+/// A line for `messages.log` with its level.
+pub(crate) type Note = (&'static str, String);
+
+pub(crate) fn note(dir: &Path, id: &str, notes: &[Note]) -> io::Result<()> {
+    let ts = spt_core::format_spt_iso8601_utc(SystemTime::now());
+    let mut messages = File::options()
+        .append(true)
+        .open(dir.join("messages.log"))?;
+    for (level, text) in notes {
+        writeln!(
+            messages,
+            "{ts} | {level} | StorageDriver | main | {id}: {text}"
+        )?;
+    }
+    Ok(())
+}
+
+pub(crate) fn finish(
+    step: &Step,
+    v: &Value,
+    id: &str,
+    shards: usize,
+    report: &Report,
+    found: Option<Found>,
+) -> io::Result<()> {
     let dir = &step.directory;
     let run = &v["run"]["id"];
     let c = report.totals;
@@ -127,9 +151,12 @@ pub fn finish(step: &Step, v: &Value, id: &str, shards: usize, report: &Report) 
             "{ts} | INFO | StorageDriver | main | {id}: {evidence}"
         )?;
     }
-    let custody = json!({"selected":c.selected,"attempted":c.attempted(),"accepted":c.accepted,"failed":c.failed,
+    let mut custody = json!({"selected":c.selected,"attempted":c.attempted(),"accepted":c.accepted,"failed":c.failed,
       "unattempted":c.unattempted,"unresolved":c.unresolved,"in_custody":c.in_custody,
       "terminally_reconciled":terminal,"stop":report.stop.name()});
+    if let Some(found) = found {
+        found.describe(&mut custody);
+    }
     serde_json::to_writer(File::create_new(dir.join("custody.json"))?, &custody)?;
     Ok(())
 }

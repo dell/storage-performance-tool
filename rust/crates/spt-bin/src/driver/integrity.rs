@@ -1,17 +1,21 @@
 //! Whole-object integrity of one step. A CREATE stores the digest of each
 //! payload as object metadata, a READ checks it, and both leave evidence. A
-//! step without integrity runs none of this code.
-use super::{Plan, Step};
+//! LIST selects the objects for later steps. A step without integrity runs
+//! none of this code.
+use super::{
+    Plan, Step,
+    listing::{Found, Listing, Part},
+};
 use serde_json::Value;
 use spt_core::OpType;
 use spt_data::Origin;
-use spt_driver_s3::{Client, Object, RequestError, Visitor};
+use spt_driver_s3::{Client, Object, RequestError, Visitor, list};
 use spt_engine::{Connection, Failure, Sample, Stop, Workload};
 use spt_integrity::{
     ALGORITHM, Completion, Counts, Manifest, Producer, Record, Writer,
     metadata::{Headers, Metadata, Observer, Verdict},
     publish::{self, Staged},
-    sort,
+    select,
     tables::{
         self, FAILURES, FAILURES_HEADER, PERFORMANCE, PERFORMANCE_HEADER, Phase, Work,
         read_failures, read_performance, write_header,
@@ -37,8 +41,16 @@ pub(crate) struct Settings {
     /// Who must have committed the input. `None` accepts any manifest.
     pub origin: Option<Origin>,
     exact: Option<u64>,
+    selection: Option<Selection>,
     run_id: i64,
     identity: Identity,
+}
+
+/// What a LIST step may keep of the objects that it finds.
+struct Selection {
+    /// Zero keeps all of them.
+    max: u64,
+    nonempty: bool,
 }
 
 #[derive(Clone)]
@@ -91,23 +103,24 @@ impl Settings {
             &[ALGORITHM],
             "storage.integrity.algorithm",
         )?;
-        if integrity["selection"]["maxCount"]
-            .as_i64()
-            .is_none_or(|n| n < 0)
-        {
-            return Err("storage.integrity.selection.maxCount must be non-negative".into());
-        }
+        let max = integrity["selection"]["maxCount"]
+            .as_u64()
+            .filter(|&n| i64::try_from(n).is_ok())
+            .ok_or("storage.integrity.selection.maxCount must be non-negative")?;
         if !spt_core::uses_s3(v) {
             return Err(
                 "storage.integrity.mode=metadata needs storage.driver.type s3 or s3-rdma".into(),
             );
         }
-        if !matches!(op, OpType::Create | OpType::Read | OpType::Delete) {
+        if !matches!(
+            op,
+            OpType::Create | OpType::Read | OpType::List | OpType::Delete
+        ) {
             return Err(
                 "integrity metadata v1 needs load.op.type create, read, list or delete".into(),
             );
         }
-        if nonempty {
+        if nonempty && op != OpType::List {
             return Err(
                 "storage.integrity.selection.requireNonEmpty is valid only for LIST".into(),
             );
@@ -115,6 +128,22 @@ impl Settings {
         let named = |value: &Value| value.as_str().is_some_and(|s| !s.trim().is_empty());
         let item = &v["item"];
         let output = named(&item["output"]["file"]);
+        let selection = (op == OpType::List).then_some(Selection { max, nonempty });
+        if nonempty {
+            for (wrong, rule) in [
+                (!output, "item.output.file"),
+                (
+                    v["load"]["op"]["list"]["include_versions"] == true,
+                    "load.op.list.include_versions=false",
+                ),
+            ] {
+                if wrong {
+                    return Err(format!(
+                        "storage.integrity.selection.requireNonEmpty requires {rule}"
+                    ));
+                }
+            }
+        }
         let exact = if exact {
             if op != OpType::Create {
                 return Err(
@@ -141,7 +170,7 @@ impl Settings {
             return Err("operation recycling is outside integrity metadata v1".into());
         }
         let run_id = v["run"]["id"].as_i64().unwrap_or(0);
-        let origin = if op == OpType::Create {
+        let origin = if matches!(op, OpType::Create | OpType::List) {
             None
         } else {
             origin(&integrity["input"], op, run_id)?
@@ -153,6 +182,7 @@ impl Settings {
         Ok(Some(Self {
             origin,
             exact,
+            selection,
             run_id,
             identity: Identity {
                 node: std::env::var("HOSTNAME")
@@ -224,6 +254,8 @@ struct Output {
 pub(crate) struct Evidence {
     settings: Settings,
     op: OpType,
+    /// Only for a LIST step.
+    pub listing: Option<Listing>,
     output: Option<Output>,
     failures: Option<Mutex<BufWriter<File>>>,
     hashing: Mutex<Hashing>,
@@ -234,7 +266,11 @@ pub(crate) struct Evidence {
 
 /// How the step ended.
 pub(crate) struct Outcome {
+    /// Objects that were stored, verified, deleted or listed.
     pub succeeded: u64,
+    /// Listed names without an object.
+    pub delete_markers: u64,
+    pub failed: u64,
     /// Every operation has a known result, and nothing ended the step early.
     pub complete: bool,
 }
@@ -250,12 +286,12 @@ pub(crate) fn damage(corrupt: u64, read: u64) -> String {
     format!("{corrupt} of {read} objects failed verification. See {FAILURES}")
 }
 
-/// When a step hashes its payloads.
-fn phase(op: OpType) -> Phase {
-    if op == OpType::Create {
-        Phase::WritePrehash
-    } else {
-        Phase::ReadVerify
+/// When a step hashes its payloads, if it has any.
+fn phase(op: OpType) -> Option<Phase> {
+    match op {
+        OpType::Create => Some(Phase::WritePrehash),
+        OpType::Read => Some(Phase::ReadVerify),
+        _ => None,
     }
 }
 
@@ -265,6 +301,7 @@ impl Evidence {
         settings: Settings,
         op: OpType,
         step: &Path,
+        listing: Option<Listing>,
         output: Option<PathBuf>,
         share: bool,
     ) -> Result<Self, String> {
@@ -293,6 +330,7 @@ impl Evidence {
         Ok(Self {
             settings,
             op,
+            listing,
             output,
             failures,
             hashing: Mutex::default(),
@@ -312,6 +350,25 @@ impl Evidence {
             .unwrap()
             .write(record)
             .map_err(|_| Failure::Fatal("cannot persist item handoff".into()))
+    }
+
+    /// Keep all objects of a page together.
+    fn listed(&self, bucket: &str, entries: &[list::Entry]) -> Result<(), Failure> {
+        let Some(output) = &self.output else {
+            return Ok(());
+        };
+        let bucket = bucket.trim_start_matches('/');
+        let mut rows = output.rows.lock().unwrap();
+        for entry in entries {
+            rows.write(&Record {
+                bucket: bucket.into(),
+                key: entry.key.clone(),
+                size: entry.size,
+                version: entry.version.clone(),
+            })
+            .map_err(|_| Failure::Fatal("cannot persist item handoff".into()))?;
+        }
+        Ok(())
     }
 
     /// Objects that failed their verification so far.
@@ -363,10 +420,10 @@ impl Evidence {
         if let Some(failures) = self.failures {
             failures.into_inner().unwrap().flush().map_err(unwritten)?;
         }
-        if self.op != OpType::Delete {
+        if let Some(phase) = phase(self.op) {
             let total = self.hashing.into_inner().unwrap();
             let work = Work {
-                phase: phase(self.op),
+                phase,
                 objects: total.objects,
                 bytes: total.bytes,
                 seconds: total.time.as_secs_f64(),
@@ -411,6 +468,18 @@ impl Settings {
         end: &Outcome,
         cancel: &AtomicBool,
     ) -> Result<(), String> {
+        if self.selection.is_some() {
+            if end.failed > 0 {
+                return Err(format!(
+                    "LIST discovery recorded {} failed operation(s), refusing to publish a partial manifest",
+                    end.failed
+                ));
+            }
+            // Part of a listing looks like all of it.
+            if !end.complete {
+                return Ok(());
+            }
+        }
         let exact = self.exact.is_none_or(|n| n == end.succeeded);
         commit(path, parts, self, end, exact, cancel)
             .map_err(|e| format!("cannot commit the integrity manifest: {e}"))?;
@@ -453,7 +522,14 @@ fn commit(
     // A cancelled step still lists its objects, without a completion record.
     let never = AtomicBool::new(false);
     let cancel = if end.complete { cancel } else { &never };
-    let (_, source, unique) = sort(next, dir, staged.file(), cancel)?;
+    let max = settings.selection.as_ref().map_or(0, |s| s.max);
+    let max = if max == 0 { u64::MAX } else { max };
+    let (_, source, unique) = select(next, dir, staged.file(), max, cancel)?;
+    if unique == 0 && settings.selection.as_ref().is_some_and(|s| s.nonempty) {
+        return Err(spt_integrity::Error::Invalid(
+            "LIST discovery found no objects, refusing to start a destructive DELETE".into(),
+        ));
+    }
     staged.create(path)?;
     if !end.complete || !exact {
         return Ok(());
@@ -467,8 +543,8 @@ fn commit(
     let counts = Counts {
         source,
         unique,
-        selected: unique,
-        delete_markers: 0,
+        selected: unique.min(max),
+        delete_markers: end.delete_markers,
     };
     Completion::new(
         path,
@@ -517,7 +593,7 @@ impl Proof {
                 .map_or(Ok(()), Err)
         };
         if (op == OpType::Read) != self.failures.is_some()
-            || (op == OpType::Delete) != self.performance.is_none()
+            || phase(op).is_some() != self.performance.is_some()
         {
             return Err("missing integrity evidence".into());
         }
@@ -530,18 +606,14 @@ impl Proof {
         } else if corrupt > 0 {
             return Err("unexpected corrupt objects".into());
         }
-        if let Some(performance) = &mut self.performance {
+        if let (Some(performance), Some(phase)) = (&mut self.performance, phase(op)) {
             performance.rewind().map_err(|e| e.to_string())?;
             let mut hashed = 0;
-            let rows = read_performance(
-                performance,
-                &settings.identity.step,
-                phase(op),
-                |row, work| {
+            let rows =
+                read_performance(performance, &settings.identity.step, phase, |row, work| {
                     hashed = work.objects;
                     foreign(&row[1..3])
-                },
-            );
+                });
             let rows = rows.map_err(|e| e.to_string())?;
             let known = accepted + corrupt;
             if rows > 1 || hashed < known || (op == OpType::Read && reconciled && hashed != known) {
@@ -569,8 +641,8 @@ pub(crate) fn merge(
         .then(|| table(step, FAILURES, &FAILURES_HEADER))
         .transpose()
         .map_err(unwritten)?;
-    let mut performance = (op != OpType::Delete)
-        .then(|| table(step, PERFORMANCE, &PERFORMANCE_HEADER))
+    let mut performance = phase(op)
+        .map(|phase| Ok((phase, table(step, PERFORMANCE, &PERFORMANCE_HEADER)?)))
         .transpose()
         .map_err(unwritten)?;
     let mut parts = Vec::new();
@@ -586,14 +658,15 @@ pub(crate) fn merge(
             file.rewind().map_err(unwritten)?;
             read_failures(file, |row| copy(out, row, 1)).map_err(|e| e.to_string())?;
         }
-        if let (Some(out), Some(mut file)) = (&mut performance, proof.performance) {
+        if let (Some((phase, out)), Some(mut file)) = (&mut performance, proof.performance) {
             file.rewind().map_err(unwritten)?;
             let step = &settings.identity.step;
-            read_performance(file, step, phase(op), |row, _| copy(out, row, 0))
+            read_performance(file, step, *phase, |row, _| copy(out, row, 0))
                 .map_err(|e| e.to_string())?;
         }
         parts.extend(proof.rows);
     }
+    let performance = performance.map(|(_, table)| table);
     for mut table in [failures, performance].into_iter().flatten() {
         table.flush().map_err(unwritten)?;
     }
@@ -634,6 +707,13 @@ pub(crate) trait Transport {
         body: &[u8],
         judge: &mut impl Judge,
     ) -> Result<u64, (Failure, RequestError)>;
+
+    /// Listings always travel over HTTP.
+    async fn list(
+        &mut self,
+        bucket: &str,
+        request: list::Request<'_>,
+    ) -> Result<list::Page, RequestError>;
 }
 
 /// The default route connects when it needs to.
@@ -649,6 +729,14 @@ impl Transport for Client {
             .await
             .map_err(|reason| (Failure::Storage, reason))
     }
+
+    async fn list(
+        &mut self,
+        bucket: &str,
+        request: list::Request<'_>,
+    ) -> Result<list::Page, RequestError> {
+        Client::list::<false>(self, bucket, request).await
+    }
 }
 
 /// The object of an operation.
@@ -657,6 +745,8 @@ pub(crate) enum Subject {
     New(Metadata),
     /// From a manifest.
     Known(Record),
+    /// The next page of the lane's part of a listing.
+    Page,
 }
 
 /// Response headers that name the object and the request.
@@ -722,6 +812,7 @@ pub(crate) struct Checker {
     evidence: Arc<Evidence>,
     shard: usize,
     hashing: Hashing,
+    part: Option<Part>,
 }
 
 impl Drop for Checker {
@@ -737,6 +828,29 @@ impl Checker {
             evidence,
             shard,
             hashing: Hashing::default(),
+            part: None,
+        }
+    }
+
+    /// Whether there is another operation for this lane, as far as this step
+    /// can know.
+    pub fn ready(&mut self) -> bool {
+        let Some(listing) = &self.evidence.listing else {
+            return true;
+        };
+        if listing.failed() {
+            return false;
+        }
+        if self.part.is_none() {
+            self.part = listing.take();
+        }
+        self.part.is_some()
+    }
+
+    /// Tell a listing that one of its pages is missing.
+    pub fn gave_up(&self) {
+        if let Some(listing) = &self.evidence.listing {
+            listing.fail();
         }
     }
 
@@ -768,6 +882,7 @@ impl Checker {
                 self.read(transport, path, record).await
             }
             Subject::Known(record) => self.delete(transport, path, record).await,
+            Subject::Page => self.list(transport).await,
         }
     }
 
@@ -884,6 +999,35 @@ impl Checker {
     }
 }
 
+impl Checker {
+    async fn list(&mut self, transport: &mut impl Transport) -> Result<u64, Failure> {
+        let listing = self.evidence.listing.as_ref().expect("a LIST step");
+        let part = self.part.take().expect("a part of the listing");
+        let page = transport
+            .list(&listing.bucket, listing.request(&part))
+            .await
+            .and_then(|page| Listing::check(&part, &page).map(|()| page))
+            .map_err(|reason| {
+                self.gave_up();
+                self.failed((Failure::Storage, reason))
+            })?;
+        self.evidence.listed(&listing.bucket, &page.entries)?;
+        let (
+            Found {
+                objects,
+                delete_markers,
+            },
+            rest,
+        ) = listing.advance(part, page);
+        self.part = rest;
+        // The engine records the page right after this.
+        self.step
+            .metrics
+            .mark_listed(self.shard, objects + delete_markers);
+        Ok(0)
+    }
+}
+
 /// The default route in metadata mode.
 pub(crate) struct Checked {
     pub step: Arc<Step>,
@@ -899,6 +1043,10 @@ pub(crate) struct Lane {
 }
 
 impl Connection for Lane {
+    fn ready(&mut self) -> bool {
+        self.checker.ready()
+    }
+
     async fn issue(&mut self, index: u64) -> Result<Sample, Failure> {
         let items = &self.plan.items;
         let index = self.plan.row(index);
@@ -910,6 +1058,8 @@ impl Connection for Lane {
                 .payload(index, &self.path, &mut self.scratch)
                 .map_err(Failure::Fatal)?;
             Subject::New(self.checker.describe(payload))
+        } else if self.plan.op == OpType::List {
+            Subject::Page
         } else {
             let record = items.record(index).map_err(Failure::Fatal)?;
             record.path(&mut self.path);
@@ -940,7 +1090,11 @@ impl Workload for Checked {
         })
     }
     fn record(&self, shard: usize, duration: u64, result: Option<&Sample>) {
-        self.step.record(shard, duration, result);
+        if self.evidence.listing.is_some() {
+            self.step.record_page(shard, duration, result);
+        } else {
+            self.step.record(shard, duration, result);
+        }
     }
     fn byte_progress(&self) -> Option<spt_engine::ByteProgress> {
         self.step.byte_progress()
@@ -961,6 +1115,7 @@ mod tests {
         Settings {
             origin: None,
             exact: None,
+            selection: None,
             run_id: 7,
             identity: Identity {
                 node: "local".into(),
@@ -994,7 +1149,7 @@ mod tests {
         write_header(&mut out, &PERFORMANCE_HEADER).unwrap();
         for (i, &objects) in objects.iter().enumerate() {
             let work = Work {
-                phase: phase(op),
+                phase: phase(op).unwrap(),
                 objects,
                 bytes: 1 << 20,
                 seconds: 0.5,
@@ -1013,7 +1168,7 @@ mod tests {
 
     #[test]
     fn a_worker_has_to_agree_with_its_own_counts() {
-        use OpType::{Create, Delete, Read};
+        use OpType::{Create, Delete, List, Read};
         let check = |op, failures, performance, counts, reconciled| {
             let mut proof = Proof {
                 rows: None,
@@ -1028,6 +1183,7 @@ mod tests {
         assert!(check(Read, failures("s", 0), read(&[]), [0, 0], true));
         assert!(check(Create, None, write(&[9]), [5, 0], true));
         assert!(check(Delete, None, None, [5, 0], true));
+        assert!(check(List, None, None, [5, 0], true));
         // A result can be lost after its hash only in an unreconciled step.
         assert!(check(Read, failures("s", 2), read(&[6]), [3, 2], false));
         for (op, failures, performance, counts) in [
@@ -1052,9 +1208,73 @@ mod tests {
             (Create, failures("s", 0), write(&[5]), [5, 0]),
             (Create, None, write(&[5]), [4, 1]),
             (Delete, None, read(&[5]), [5, 0]),
+            (List, None, read(&[5]), [5, 0]),
+            (List, failures("s", 0), None, [5, 0]),
         ] {
             assert!(!check(op, failures, performance, counts, true));
         }
+    }
+
+    #[test]
+    fn only_a_whole_listing_becomes_a_selection() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut runs = 0;
+        // Two workers list the same three objects.
+        let mut run = |max, nonempty, keys: &[&str], failed, complete| {
+            let mut settings = settings();
+            settings.selection = Some(Selection { max, nonempty });
+            let parts = (0..2).map(|_| {
+                let mut writer = Writer::new(tempfile::tempfile().unwrap()).unwrap();
+                for key in keys {
+                    let record = Record {
+                        bucket: "b".into(),
+                        key: (*key).into(),
+                        size: 3,
+                        version: String::new(),
+                    };
+                    writer.write(&record).unwrap();
+                }
+                writer.finish().unwrap()
+            });
+            let end = Outcome {
+                succeeded: 2 * keys.len() as u64,
+                delete_markers: 4,
+                failed,
+                complete,
+            };
+            runs += 1;
+            let path = dir.path().join(format!("{runs}.csv"));
+            let never = AtomicBool::new(false);
+            settings
+                .hand_off(&path, parts.collect(), &end, &never)
+                .map(|()| {
+                    let rows = std::fs::read_to_string(&path).ok()?;
+                    let record = Completion::claim(&path, 7, Producer::EngineStep, "s");
+                    Some((rows.lines().count() - 1, record.unwrap().counts()))
+                })
+                .inspect_err(|_| assert!(!path.exists()))
+        };
+        let counts = |selected| Counts {
+            source: 6,
+            unique: 3,
+            selected,
+            delete_markers: 4,
+        };
+        let keys = ["c", "a", "b"];
+        assert_eq!(run(0, true, &keys, 0, true), Ok(Some((3, counts(3)))));
+        assert_eq!(run(2, true, &keys, 0, true), Ok(Some((2, counts(2)))));
+        assert_eq!(run(9, false, &keys, 0, true), Ok(Some((3, counts(3)))));
+        // Cancelled. The step itself reports it.
+        assert_eq!(run(0, false, &keys, 0, false), Ok(None));
+        let failed = run(0, false, &keys, 2, true).unwrap_err();
+        assert!(failed.contains("2 failed operation(s)"), "{failed}");
+        let none = run(0, false, &[], 0, true).unwrap().unwrap();
+        assert_eq!((none.0, none.1.selected), (0, 0));
+        assert!(
+            run(0, true, &[], 0, true)
+                .unwrap_err()
+                .contains("no objects")
+        );
     }
 
     #[test]
@@ -1095,6 +1315,8 @@ mod tests {
             std::fs::create_dir(&step).unwrap();
             let end = Outcome {
                 succeeded,
+                delete_markers: 0,
+                failed: 0,
                 complete,
             };
             let never = AtomicBool::new(false);

@@ -1,0 +1,382 @@
+//! Finds the objects of a LIST step. The requested names are divided into
+//! parts before the step starts, and one lane follows a part page by page.
+//! What the parts name together is either everything or not a result.
+use crate::artifacts::Note;
+use serde_json::{Value, json};
+use spt_driver_s3::{
+    ClientConfig, RequestError,
+    list::{MAX_KEYS, Page, Position, Request},
+};
+use std::{
+    collections::{BTreeSet, VecDeque},
+    sync::{
+        Mutex,
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed},
+    },
+    time::Duration,
+};
+
+/// Dividing a listing is optional, so do not wait long for it.
+const PROBES: Duration = Duration::from_secs(30);
+
+#[derive(Clone, Copy, PartialEq)]
+enum Division {
+    /// Only for concurrent lanes.
+    Auto,
+    Always,
+    Never,
+}
+
+/// The settings under `load.op.list`.
+pub(crate) struct Settings {
+    delimiter: String,
+    versions: bool,
+    max_keys: u32,
+    division: Division,
+    /// Each character may separate the names into groups.
+    separators: String,
+}
+
+impl Settings {
+    pub fn parse(v: &Value) -> Result<Self, String> {
+        let list = &v["load"]["op"]["list"];
+        let sharding = &list["sharding"];
+        let text = |value: &Value, name: &str| match value {
+            Value::Null => Ok(String::new()),
+            Value::String(text) => Ok(text.clone()),
+            _ => Err(format!("invalid load.op.list.{name}")),
+        };
+        let max_keys = match &list["max_keys"] {
+            Value::Null => 0,
+            value => value
+                .as_u64()
+                .or_else(|| value.as_str()?.parse().ok())
+                .ok_or("invalid load.op.list.max_keys")?,
+        };
+        let mode = text(&sharding["mode"], "sharding.mode")?;
+        let division = match mode.trim().to_ascii_lowercase().as_str() {
+            "" | "auto" => Division::Auto,
+            "static" => Division::Always,
+            "none" => Division::Never,
+            _ => return Err("load.op.list.sharding.mode must be auto, static or none".into()),
+        };
+        let mut separators = text(&sharding["delimiters"], "sharding.delimiters")?;
+        if separators.is_empty() {
+            separators = "/-_.".into();
+        }
+        Ok(Self {
+            delimiter: text(&list["delimiter"], "delimiter")?,
+            versions: list["include_versions"] == true,
+            max_keys: match max_keys {
+                0 => MAX_KEYS,
+                n => n.min(MAX_KEYS.into()) as u32,
+            },
+            division,
+            separators,
+        })
+    }
+}
+
+/// What a listing has named.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Found {
+    pub objects: u64,
+    pub delete_markers: u64,
+}
+
+impl Found {
+    /// The operations that this counts as.
+    pub fn entries(self) -> Option<u64> {
+        self.objects.checked_add(self.delete_markers)
+    }
+
+    /// Add these counts to the custody of a step.
+    pub fn describe(self, custody: &mut Value) {
+        custody["listed_objects"] = json!(self.objects);
+        custody["listed_delete_markers"] = json!(self.delete_markers);
+    }
+
+    pub fn read(custody: &Value) -> Option<Self> {
+        Some(Self {
+            objects: custody["listed_objects"].as_u64()?,
+            delete_markers: custody["listed_delete_markers"].as_u64()?,
+        })
+    }
+}
+
+/// All names with this prefix, from `position` on.
+#[derive(Debug, PartialEq)]
+pub(crate) struct Part {
+    prefix: String,
+    position: Position,
+}
+
+pub(crate) struct Listing {
+    settings: Settings,
+    pub bucket: String,
+    prefix: String,
+    waiting: Mutex<VecDeque<Part>>,
+    /// Parts that have not been listed to their end.
+    open: AtomicUsize,
+    failed: AtomicBool,
+    objects: AtomicU64,
+    delete_markers: AtomicU64,
+}
+
+impl Listing {
+    pub fn new(settings: Settings, (bucket, prefix): (&str, &str)) -> Self {
+        let listing = Self {
+            settings,
+            bucket: bucket.to_owned(),
+            prefix: prefix.to_owned(),
+            waiting: Mutex::default(),
+            open: AtomicUsize::new(0),
+            failed: AtomicBool::new(false),
+            objects: AtomicU64::new(0),
+            delete_markers: AtomicU64::new(0),
+        };
+        listing.divide([prefix.to_owned()].into());
+        listing
+    }
+
+    fn divide(&self, prefixes: BTreeSet<String>) {
+        let parts: VecDeque<_> = prefixes
+            .into_iter()
+            .map(|prefix| Part {
+                prefix,
+                position: Position::Start,
+            })
+            .collect();
+        self.open.store(parts.len(), Relaxed);
+        *self.waiting.lock().unwrap() = parts;
+    }
+
+    /// Try to divide the names for `lanes` before any lane starts. This only
+    /// saves time, so a failed request leaves a note and one part.
+    pub fn seed(
+        &self,
+        config: &ClientConfig,
+        lanes: usize,
+        cancel: &AtomicBool,
+    ) -> Result<Vec<Note>, String> {
+        let settings = &self.settings;
+        let wanted = match settings.division {
+            Division::Auto => lanes > 1,
+            Division::Always => true,
+            Division::Never => false,
+        };
+        let mut notes = Vec::new();
+        // As in v5, a listing of versions stays whole. A configured delimiter
+        // asks for one level of names, which the groups would be below.
+        if !wanted || settings.versions || !settings.delimiter.is_empty() {
+            return Ok(notes);
+        }
+        let work = async {
+            let mut client = config.client();
+            let mut best = BTreeSet::new();
+            for separator in settings.separators.chars() {
+                let mut text = [0; 4];
+                let request = Request {
+                    prefix: &self.prefix,
+                    delimiter: separator.encode_utf8(&mut text),
+                    versions: false,
+                    max_keys: MAX_KEYS,
+                    position: &Position::Start,
+                };
+                match client.list::<false>(&self.bucket, request).await {
+                    Ok(page) => {
+                        let groups = groups(page, &self.prefix)?;
+                        if groups.len() > best.len() {
+                            best = groups;
+                        }
+                    }
+                    Err(reason) => {
+                        let text = format!("cannot divide the listing by {separator:?}: {reason}");
+                        notes.push(("WARN", text));
+                    }
+                }
+            }
+            Ok(best)
+        };
+        let late = "dividing the listing timed out";
+        match super::control(PROBES, late, cancel, work) {
+            Ok(groups) if !groups.is_empty() && groups.len() >= lanes => {
+                notes.push(("INFO", format!("listing {} prefixes", groups.len())));
+                self.divide(groups);
+            }
+            Ok(_) => {}
+            Err(reason) if reason == late => notes.push(("WARN", reason)),
+            Err(reason) => return Err(reason),
+        }
+        Ok(notes)
+    }
+
+    /// Work for a lane that has none. A lane keeps its part to the end, so
+    /// nothing is left to do once the queue is empty.
+    pub fn take(&self) -> Option<Part> {
+        self.waiting.lock().unwrap().pop_front()
+    }
+
+    /// A listing with a gap is useless, so no lane goes on after a failure.
+    pub fn failed(&self) -> bool {
+        self.failed.load(Relaxed)
+    }
+
+    pub fn fail(&self) {
+        self.failed.store(true, Relaxed);
+    }
+
+    pub fn request<'a>(&'a self, part: &'a Part) -> Request<'a> {
+        Request {
+            prefix: &part.prefix,
+            delimiter: &self.settings.delimiter,
+            versions: self.settings.versions,
+            max_keys: self.settings.max_keys,
+            position: &part.position,
+        }
+    }
+
+    /// Whether a page answers the request for this part.
+    pub fn check(part: &Part, page: &Page) -> Result<(), RequestError> {
+        if page
+            .entries
+            .iter()
+            .any(|entry| !entry.key.starts_with(&part.prefix))
+        {
+            return Err(RequestError::Listing("it has a key outside the prefix"));
+        }
+        if page.next.as_ref() == Some(&part.position) {
+            return Err(RequestError::Listing("its next page is the same one"));
+        }
+        Ok(())
+    }
+
+    /// Count a page, and return what is left of its part.
+    pub fn advance(&self, mut part: Part, page: Page) -> (Found, Option<Part>) {
+        let found = Found {
+            objects: page.entries.len() as u64,
+            delete_markers: page.delete_markers,
+        };
+        self.objects.fetch_add(found.objects, Relaxed);
+        self.delete_markers.fetch_add(found.delete_markers, Relaxed);
+        let rest = match page.next {
+            Some(position) => {
+                part.position = position;
+                Some(part)
+            }
+            None => {
+                self.open.fetch_sub(1, Relaxed);
+                None
+            }
+        };
+        (found, rest)
+    }
+
+    pub fn found(&self) -> Found {
+        Found {
+            objects: self.objects.load(Relaxed),
+            delete_markers: self.delete_markers.load(Relaxed),
+        }
+    }
+
+    /// Whether every part has been listed to its end.
+    pub fn complete(&self) -> bool {
+        self.open.load(Relaxed) == 0
+    }
+}
+
+/// The prefixes that stand for every name under `root`, or none if the page
+/// has names of its own or does not show all of them.
+fn groups(page: Page, root: &str) -> Result<BTreeSet<String>, String> {
+    if page
+        .common_prefixes
+        .iter()
+        .any(|prefix| !prefix.starts_with(root))
+    {
+        return Err("the storage returned a common prefix outside the requested one".into());
+    }
+    if !page.entries.is_empty() || page.next.is_some() {
+        return Ok(BTreeSet::new());
+    }
+    Ok(page.common_prefixes.into_iter().collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use spt_driver_s3::list::Entry;
+
+    fn settings(list: Value) -> Result<Settings, String> {
+        Settings::parse(&json!({"load":{"op":{"list":list}}}))
+    }
+
+    fn page(keys: &[&str], prefixes: &[&str], next: Option<&str>) -> Page {
+        Page {
+            entries: keys
+                .iter()
+                .map(|key| Entry {
+                    key: (*key).into(),
+                    size: 1,
+                    version: String::new(),
+                })
+                .collect(),
+            delete_markers: 0,
+            common_prefixes: prefixes.iter().map(|p| (*p).into()).collect(),
+            next: next.map(|token| Position::Token(token.into())),
+        }
+    }
+
+    #[test]
+    fn settings_have_the_defaults_of_v5() {
+        let of = |list| {
+            let s = settings(list).ok()?;
+            Some((s.max_keys, s.division == Division::Auto, s.separators))
+        };
+        let default = Some((1000, true, "/-_.".to_owned()));
+        assert_eq!(of(Value::Null), default);
+        assert_eq!(of(json!({"max_keys":0,"delimiter":null})), default);
+        assert_eq!(of(json!({"max_keys":5000})), default);
+        assert_eq!(
+            of(json!({"max_keys":"7","sharding":{"mode":"STATIC","delimiters":"+"}})),
+            Some((7, false, "+".into()))
+        );
+        for bad in [
+            json!({"max_keys":-1}),
+            json!({"max_keys":"many"}),
+            json!({"delimiter":1}),
+            json!({"sharding":{"mode":"some"}}),
+            json!({"sharding":{"delimiters":["/"]}}),
+        ] {
+            assert!(settings(bad.clone()).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn only_groups_that_stand_for_every_name_divide_a_listing() {
+        let count = |page| groups(page, "a/").map(|groups| groups.len());
+        assert_eq!(count(page(&[], &["a/x/", "a/y/", "a/x/"], None)), Ok(2));
+        assert_eq!(count(page(&["a/z"], &["a/x/"], None)), Ok(0));
+        assert_eq!(count(page(&[], &["a/x/"], Some("t"))), Ok(0));
+        assert!(count(page(&[], &["a/x/", "b/"], None)).is_err());
+    }
+
+    #[test]
+    fn a_listing_is_complete_once_every_part_has_ended() {
+        let listing = Listing::new(settings(Value::Null).unwrap(), ("/bucket", "a/"));
+        listing.divide(["a/x".to_owned(), "a/y".to_owned()].into());
+        let (first, second) = (listing.take().unwrap(), listing.take().unwrap());
+        assert_eq!(listing.take(), None);
+        let (_, rest) = listing.advance(second, page(&["a/y1", "a/y2"], &[], None));
+        assert!(rest.is_none() && !listing.complete());
+        let (_, rest) = listing.advance(first, page(&["a/x1"], &[], Some("t")));
+        let rest = rest.unwrap();
+        let check = |page| Listing::check(&rest, &page).is_ok();
+        assert!(check(page(&["a/x2"], &[], Some("u"))));
+        assert!(!check(page(&["a/x2"], &[], Some("t"))));
+        assert!(!check(page(&["a/x2", "a/y"], &[], None)));
+        assert!(!listing.complete());
+        assert!(listing.advance(rest, page(&[], &[], None)).1.is_none());
+        assert!(listing.complete());
+        assert_eq!(listing.found().entries(), Some(3));
+    }
+}

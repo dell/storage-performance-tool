@@ -80,6 +80,14 @@ pub trait Connection {
     /// hooks are compiled out of the ordinary driver loop.
     const DEFER_CLAIM: bool = false;
 
+    /// Secure the work of the next operation before it is claimed. `false`
+    /// ends the lane. Only for steps whose operations lead to further ones,
+    /// so that no count is known in advance.
+    #[inline(always)]
+    fn ready(&mut self) -> bool {
+        true
+    }
+
     /// Check route availability before reserving an item or starting its
     /// duration clock. A reservation can be dropped without an attempt.
     fn try_acquire(&mut self) -> bool {
@@ -216,6 +224,9 @@ async fn lane<W: Workload>(
             .await;
     });
     while !state.stopping.load(Relaxed) && !state.fatal.load(Relaxed) && !state.limit_reached() {
+        if !client.ready() {
+            break;
+        }
         if W::Client::DEFER_CLAIM && !client.try_acquire() {
             // Other lanes can still consume the remaining count. Recheck
             // the entire share and stop conditions at the manager cadence.

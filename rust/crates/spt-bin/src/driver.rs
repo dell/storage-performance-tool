@@ -1,5 +1,6 @@
 //! One immutable plan per step, one mutable client per lane.
 pub(crate) mod integrity;
+pub(crate) mod listing;
 pub(crate) mod paths;
 use serde_json::Value;
 use spt_api::Publisher;
@@ -118,6 +119,18 @@ impl Connection for Lane {
     }
 }
 
+impl Step {
+    /// One page of a listing counts as what it named.
+    fn record_page(&self, shard: usize, duration: u64, result: Option<&Sample>) {
+        let Some(sample) = result else {
+            return self.record(shard, duration, None);
+        };
+        let ttfb = sample.first_byte_us.unwrap_or_default();
+        self.metrics
+            .record_page(shard, duration, sample.latency_us, ttfb);
+    }
+}
+
 impl Workload for Step {
     type Client = Lane;
     fn connect(&self, _: usize, _: usize) -> Result<Lane, String> {
@@ -182,6 +195,32 @@ impl Workload for Step {
     fn close_window(&self, stop: Stop, in_flight: u64) {
         self.metrics.close_window(stop.cause(), in_flight);
     }
+}
+
+/// Wait for a few requests outside the step's own threads.
+fn control<T>(
+    budget: Duration,
+    late: &str,
+    cancel: &AtomicBool,
+    work: impl Future<Output = Result<T, String>>,
+) -> Result<T, String> {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|_| "cannot prepare S3")?;
+    let result = runtime.block_on(async {
+        tokio::select! {
+            result = work => result,
+            _ = async {
+                while !cancel.load(Relaxed) {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            } => Err("cancelled".into()),
+            _ = tokio::time::sleep(budget) => Err(late.into()),
+        }
+    });
+    runtime.shutdown_background();
+    result
 }
 
 pub struct Target {
@@ -324,43 +363,30 @@ impl Target {
             None => Duration::from_secs(30),
         }
         .min(Duration::from_secs(30));
-        let config = &self.config;
         let bucket = self.bucket.as_str();
         let create = provision && self.create;
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .map_err(|_| "cannot prepare S3")?;
-        let result = runtime.block_on(async {
-            let mut client = config.client();
-            tokio::select! {
-                result = async {
-                    if !client.bucket_exists(bucket).await? {
-                        if !create { return Err("target bucket does not exist".to_owned()); }
-                        if cancel.load(Relaxed) { return Err("cancelled".into()); }
-                        if self.deadline.is_some_and(|end| Instant::now() >= end) {
-                            return Err("NIC preparation timed out".into());
-                        }
-                        // Another client may have created the same
-                        // bucket after our HEAD. Never replay the PUT.
-                        if let Err(error) = client.request_typed("PUT", bucket, &[]).await
-                            && (error != RequestError::Http(409) || !client.bucket_exists(bucket).await?)
-                        {
-                            return Err(format!("S3 PUT returned {error}"));
-                        }
-                    }
-                    Ok(())
-                } => result,
-                _ = async {
-                    while !cancel.load(Relaxed) {
-                        tokio::time::sleep(Duration::from_millis(20)).await;
-                    }
-                } => Err("cancelled".into()),
-                _ = tokio::time::sleep(budget) => Err("target bucket check timed out".into()),
+        control(budget, "target bucket check timed out", cancel, async {
+            let mut client = self.config.client();
+            if !client.bucket_exists(bucket).await? {
+                if !create {
+                    return Err("target bucket does not exist".into());
+                }
+                if cancel.load(Relaxed) {
+                    return Err("cancelled".into());
+                }
+                if self.deadline.is_some_and(|end| Instant::now() >= end) {
+                    return Err("NIC preparation timed out".into());
+                }
+                // Another client may have created the same
+                // bucket after our HEAD. Never replay the PUT.
+                if let Err(error) = client.request_typed("PUT", bucket, &[]).await
+                    && (error != RequestError::Http(409) || !client.bucket_exists(bucket).await?)
+                {
+                    return Err(format!("S3 PUT returned {error}"));
+                }
             }
-        });
-        runtime.shutdown_background();
-        result?;
+            Ok(())
+        })?;
         if self.deadline.is_some_and(|end| Instant::now() >= end) {
             return Err("NIC preparation timed out".into());
         }

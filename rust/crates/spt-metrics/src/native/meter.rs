@@ -31,11 +31,26 @@ pub(super) struct Shard {
     duration: Meter,
     latency: Meter,
     ttfb: Meter,
+    listed: AtomicU64,
 }
 
 impl Shard {
     pub fn mark_corrupt(&self) {
         self.corrupt.fetch_add(1, Relaxed);
+    }
+
+    pub fn mark_listed(&self, entries: u64) {
+        self.listed.store(entries, Relaxed);
+    }
+
+    /// A page counts as what it listed, with one timing. An empty page
+    /// leaves no trace.
+    pub fn record_page(&self, duration: u64, latency: u64, ttfb: u64) {
+        let entries = self.listed.swap(0, Relaxed);
+        if entries > 0 {
+            self.success.fetch_add(entries - 1, Relaxed);
+            self.record(true, 0, duration, latency, ttfb);
+        }
     }
 
     #[inline]

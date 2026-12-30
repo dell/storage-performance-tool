@@ -213,6 +213,17 @@ impl StepMetrics {
         self.shards[shard].mark_corrupt();
     }
 
+    /// State how many entries a page of a listing had, just before
+    /// [Self::record_page] on the same shard.
+    pub fn mark_listed(&self, shard: usize, entries: u64) {
+        self.shards[shard].mark_listed(entries);
+    }
+
+    /// Record a successful page as the number of its entries, like v5.
+    pub fn record_page(&self, shard: usize, duration_us: u64, latency_us: u64, ttfb_us: u64) {
+        self.shards[shard].record_page(duration_us, latency_us, ttfb_us);
+    }
+
     /// Successful operations, failed operations, and successful bytes.
     pub fn totals(&self) -> (u64, u64, u64) {
         let c = Counts::read(&self.shards);
