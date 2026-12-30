@@ -43,7 +43,7 @@ __attribute__((unused)) static int fault(const char *name, unsigned long call) {
 /* A failed call reports missing access, or with the fault "unsupported" an
  * adapter that cannot do this at all. */
 __attribute__((unused)) static void *refuse(void) {
-    errno = fault("unsupported", 1) ? EOPNOTSUPP : EPERM;
+    if (!fault("silent", 1)) errno = fault("unsupported", 1) ? EOPNOTSUPP : EPERM;
     return NULL;
 }
 
@@ -217,6 +217,7 @@ int ibv_modify_qp(void *qp, void *attributes, int mask) {
 }
 int ibv_query_port(void *context, uint8_t port, void *out) {
     if (!context || port != 1) return EINVAL;
+    if (fault("query-port", 1)) return EPERM;
     /* The compatible symbol fills only the public prefix. */
     FIELD(uint32_t, out, 0) = fault("port", 1) ? 1 : 4;
     FIELD(uint32_t, out, 8) = 5;
@@ -228,6 +229,8 @@ int _ibv_query_gid_ex(void *context, uint32_t port, uint32_t index, void *out, u
                       size_t size) {
     static const uint8_t gid[16] = {[10] = 0xff, 0xff, 127, 0, 0, 1};
     if (!context || port != 1 || index != 3 || flags || size != 32) return EINVAL;
+    if (fault("query-gid", 1)) return ENOMEM;
+    errno = EOPNOTSUPP; /* A success may leave any value behind. */
     memcpy(out, gid, sizeof gid);
     FIELD(uint32_t, out, 16) = index;
     FIELD(uint32_t, out, 20) = port;

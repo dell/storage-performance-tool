@@ -140,19 +140,39 @@ pub struct Preflight<'a> {
     prepared: Vec<DistributedStep<'a>>,
 }
 
-/// Whether some allowed selection of `hosts` can run every step. The search
-/// has a limit, so for a large fleet `true` can also mean unknown.
-fn viable(hosts: usize, minimum: usize, mut runs: impl FnMut(&[usize]) -> bool) -> bool {
-    // Planning one host takes well below a millisecond.
-    let mut budget: usize = 2048;
+/// Give hosts that every step treats alike the same number.
+fn kinds(steps: &[(Config, bool)]) -> Result<Vec<usize>, &'static str> {
+    let steps = steps
+        .iter()
+        .map(|(config, _)| spt_cluster::participant_interfaces(config))
+        .collect::<Result<Vec<_>, _>>()?;
+    let hosts = steps.first().map_or(0, Vec::len);
+    let same = |a: usize, b: usize| steps.iter().all(|step| step.get(a) == step.get(b));
+    Ok((0..hosts)
+        .map(|host| (0..host).find(|&other| same(host, other)).unwrap_or(host))
+        .collect())
+}
+
+/// Whether some allowed selection of hosts can run every step. Hosts of the
+/// same kind are planned alike, so only one of several selections with the
+/// same sequence of kinds is tried. The search has a limit, so for a large
+/// fleet `true` can also mean unknown.
+fn viable(kinds: &[usize], minimum: usize, mut runs: impl FnMut(&[usize]) -> bool) -> bool {
+    // Planning one host takes a few milliseconds with many endpoints.
+    let (mut planned, mut listed): (usize, usize) = (512, 64 << 10);
+    let hosts = kinds.len();
+    let mut tried = std::collections::HashSet::new();
     for n in (minimum.max(1)..=hosts).rev() {
         let mut kept: Vec<usize> = (0..n).collect();
         loop {
-            let Some(rest) = budget.checked_sub(n) else {
-                return true;
-            };
-            budget = rest;
-            if runs(&kept) {
+            listed = listed.saturating_sub(n);
+            if tried.insert(kept.iter().map(|&i| kinds[i]).collect::<Vec<_>>()) {
+                planned = planned.saturating_sub(n);
+                if planned == 0 || runs(&kept) {
+                    return true;
+                }
+            }
+            if listed == 0 {
                 return true;
             }
             // The next selection of this size, in ascending order.
@@ -179,13 +199,14 @@ pub fn preflight<'a>(
     let prepared = match plans(resolved, scenario) {
         Ok(prepared) => prepared,
         Err(reason) => {
-            let hosts = options.hosts.len();
             let runs = |kept: &[usize]| {
                 reassign(resolved, kept)
                     .and_then(|steps| plans(&steps, scenario).map(drop))
                     .is_ok()
             };
-            if options.minimum == hosts || !viable(hosts, options.minimum, runs) {
+            if options.minimum == options.hosts.len()
+                || !kinds(resolved).is_ok_and(|kinds| viable(&kinds, options.minimum, runs))
+            {
                 return Err(reason);
             }
             Vec::new()
@@ -335,7 +356,8 @@ mod tests {
         for hosts in 1..=6 {
             for minimum in 1..=hosts {
                 let mut seen = std::collections::HashSet::new();
-                let found = viable(hosts, minimum, |kept| {
+                let kinds: Vec<_> = (0..hosts).collect();
+                let found = viable(&kinds, minimum, |kept| {
                     assert!(kept.is_sorted_by(|a, b| a < b) && kept.iter().all(|&i| i < hosts));
                     assert!(kept.len() >= minimum && seen.insert(kept.to_vec()));
                     false
@@ -347,8 +369,24 @@ mod tests {
                 );
             }
         }
-        assert!(viable(3, 1, |kept| kept == [0, 2]));
+        assert!(viable(&[0, 1, 2], 1, |kept| kept == [0, 2]));
         // An incomplete search must not refuse the run.
-        assert!(viable(200, 100, |_| false));
+        let kinds: Vec<_> = (0..200).collect();
+        assert!(viable(&kinds, 100, |_| false));
+        assert!(viable(&[[0; 30], [1; 30]].concat(), 25, |_| false));
+    }
+
+    #[test]
+    fn hosts_that_are_planned_alike_are_tried_once() {
+        let mut kinds = [0; 44];
+        kinds[42..].fill(1);
+        let mut tried = Vec::new();
+        assert!(!viable(&kinds, 43, |kept| {
+            tried.push(kept.iter().filter(|&&i| kinds[i] == 1).count());
+            false
+        }));
+        assert_eq!(tried, [2, 1, 2]);
+        // Every host counts, although all of them are alike.
+        assert!(viable(&[0; 1000], 1, |kept| kept.len() == 999));
     }
 }

@@ -102,10 +102,10 @@ impl Runtime {
         let mut count = 0;
         // SAFETY: count is writable. A non-null result owns count devices
         // until free_list. The opened context holds its own reference.
-        let devices = unsafe { (self.list)(&mut count) };
-        if devices.is_null() {
-            return Err(Refusal::last("cannot enumerate RDMA devices"));
-        }
+        let devices = Refusal::unless("cannot enumerate RDMA devices", || unsafe {
+            (self.list)(&mut count)
+        })?
+        .as_ptr();
         let mut context = Err(Refusal::Unavailable("selected RDMA device not supported"));
         for i in 0..count {
             // SAFETY: i is inside this list. libibverbs owns device names
@@ -118,8 +118,9 @@ impl Runtime {
                 let name = (self.name)(entry);
                 if !name.is_null() && CStr::from_ptr(name).to_bytes() == device.as_bytes() {
                     if (self.api.supported)(entry) {
-                        context = NonNull::new((self.open)(entry))
-                            .ok_or_else(|| Refusal::last("cannot open selected RDMA device"));
+                        context = Refusal::unless("cannot open selected RDMA device", || {
+                            (self.open)(entry)
+                        });
                     }
                     break;
                 }
@@ -131,19 +132,18 @@ impl Runtime {
         }
         let context = context?;
         // SAFETY: the open call returned an owned context.
-        let pd = unsafe { (self.allocate)(context.as_ptr()) };
-        let Some(pd) = NonNull::new(pd) else {
-            let refusal = Refusal::last("cannot allocate RDMA protection domain");
+        let pd = Refusal::unless("cannot allocate RDMA protection domain", || unsafe {
+            (self.allocate)(context.as_ptr())
+        })
+        .map_err(|refusal| {
             // SAFETY: allocation failed and the context has no children.
-            unsafe {
-                if (self.close)(context.as_ptr()) != 0 {
-                    crate::quarantine();
-                    std::mem::forget(self.clone());
-                    return Err(crate::QUARANTINED.into());
-                }
+            if unsafe { (self.close)(context.as_ptr()) } != 0 {
+                crate::quarantine();
+                std::mem::forget(self.clone());
+                return crate::QUARANTINED.into();
             }
-            return Err(refusal);
-        };
+            refusal
+        })?;
         Ok(Domain {
             runtime: self.clone(),
             context,

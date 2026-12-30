@@ -246,6 +246,8 @@ fn shares(
         .sum();
     free = available.min(lockable).saturating_sub(assigned) / nics as u64;
     let minimum = mapping_bytes(registration_size(0)?, page)?;
+    // A driver without any memory comes before one that only wants more.
+    unknown.sort_by_key(|&i| shares[i].known);
     for (position, &i) in unknown.iter().enumerate() {
         let remaining = (unknown.len() - position) as u64;
         let extra = (free / minimum).div_ceil(remaining) * minimum;

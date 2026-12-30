@@ -23,13 +23,19 @@ fn event(c: char) -> bool {
     true
 }
 
+/// A code that a successful call may leave behind.
+fn stale() {
+    // SAFETY: errno belongs to this thread.
+    unsafe { *libc::__errno_location() = libc::EOPNOTSUPP };
+}
+
 fn marker() -> Ptr {
     NonNull::<u64>::dangling().as_ptr().cast()
 }
 
 unsafe extern "C" fn port(_: Ptr, number: u8, attr: *mut Port) -> c_int {
     if number != 1 || event('P') {
-        return -1;
+        return CODE.get();
     }
     // SAFETY: the caller passes a writable port attribute.
     let attr = unsafe { &mut *attr };
@@ -48,8 +54,9 @@ unsafe extern "C" fn gid(
     size: usize,
 ) -> c_int {
     if flags != 0 || size != 32 || event('G') {
-        return -1;
+        return CODE.get();
     }
+    stale();
     // SAFETY: the caller supplies a writable Entry.
     unsafe {
         entry.write(Entry {
@@ -219,19 +226,26 @@ fn each_failed_transition_releases_only_live_dependencies_in_reverse() {
         ('R', "PGCSQIRqscpd"),
     ] {
         FAIL.set(fail);
-        // Only a device that cannot do this may be replaced by HTTP. For
-        // the route, any failure means that.
-        for (code, available) in [
+        // Only a device that cannot do this may be replaced by HTTP.
+        for (code, denied) in [
             (libc::EPERM, true),
             (libc::ENOMEM, true),
             (libc::EINVAL, true),
+            // The provider gave no reason, after a successful GID query
+            // had left one behind.
+            (0, true),
+            (libc::ENODATA, fail != 'G'),
             (libc::EOPNOTSUPP, false),
         ] {
+            // A returned code of zero is a success.
+            if code == 0 && !matches!(fail, 'C' | 'S' | 'Q') {
+                continue;
+            }
             CODE.set(code);
             let refusal = Target::create(domain(), &plan(), 42).err().unwrap();
             assert_eq!(
                 matches!(refusal, Refusal::Denied(_)),
-                available && !matches!(fail, 'P' | 'G'),
+                denied,
                 "{fail} {code}"
             );
             assert_eq!(EVENTS.take(), expected);

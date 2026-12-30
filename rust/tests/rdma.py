@@ -54,10 +54,21 @@ def build(out):
     subprocess.run([*cc, "-o", out / "redirect.so", SOURCE / "redirect.c", "-ldl"], check=True)
 
 
-def fixture(root):
+def elsewhere():
+    """An address of this host outside lo. No packet is sent."""
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
+        try:
+            probe.connect(("192.0.2.1", 9))
+        except OSError:
+            return None
+        address = probe.getsockname()[0]
+    return None if address.startswith("127.") else address
+
+
+def fixture(root, down=False):
     """Sysfs entries of one device whose third GID belongs to lo."""
     files = {
-        "infiniband/mlx5_0/ports/1/state": "4: ACTIVE",
+        "infiniband/mlx5_0/ports/1/state": "1: DOWN" if down else "4: ACTIVE",
         "infiniband/mlx5_0/ports/1/link_layer": "Ethernet",
         "infiniband/mlx5_0/ports/1/gids/3": "0000:0000:0000:0000:0000:ffff:7f00:0001",
         "infiniband/mlx5_0/ports/1/gid_attrs/types/3": "RoCE v2",
@@ -235,7 +246,7 @@ class Run:
         self.work = work
         # A controller keeps each worker's files under the worker's number.
         self.node = ".node-000" if engine else ""
-        fixture(work)
+        fixture(work, down=fault == "down")
         with Server(work, dict(objects or {}), mode) as server:
             thread = threading.Thread(target=server.serve_forever, args=(0.05,))
             thread.start()
@@ -590,16 +601,22 @@ def one_device_takes_a_matching_address(run, work):
 
 @case
 def the_fallback_never_hides_wrong_arguments(run, work):
-    for args, text in [(["--rdma-device", "mlx5_99", "--rdma-local-ip", "127.0.0.1"], "does not belong"),
-                       (["--rdma-local-ip", "::1"], "must be an IPv4 address")]:
-        r = run(write(2, "--use-rdma", "--rdma-fallback", *args, size="1MiB"))
-        assert r.code == 2 and not r.count and text in r.output, (args, r.output)
+    contrary = ["--rdma-local-ip", "127.0.0.1", "--rdma-device"]
+    cases = [([*contrary, "mlx5_99"], "", "does not belong"), ([*contrary, "mlx5_99"], "down", "does not belong"),
+             (["--rdma-local-ip", "::1"], "", "must be an IPv4 address")]
+    # Another NIC of this host has no RDMA device in the fixture.
+    if other := elsewhere():
+        cases.append((["--rdma-device", "mlx5_0", "--rdma-local-ip", other], "", "does not belong"))
+    for args, state, text in cases:
+        r = run(write(2, "--use-rdma", "--rdma-fallback", *args, size="1MiB"), fault=state)
+        assert r.code == 2 and not r.count and text in r.output, (args, state, r.output)
 
 
 @case
 def the_fallback_never_hides_a_refused_admission(run, work):
     for args, fault in [(["--rdma-pool-budget", "512KiB"], ""), (["--rdma-pool-budget", "64TiB"], ""),
-                        *(([], f"{name}:1") for name in ("open", "pd", "cq", "srq", "qp", "reg"))]:
+                        *(([], f"{name}:1") for name in ("open", "query-port", "query-gid", "pd", "cq", "srq", "qp",
+                                                         "reg", "silent:1,cq"))]:
         r = run(write(2, *ONE, "--rdma-fallback", *args, size="1MiB"), fault=fault)
         assert r.code == 1 and not r.count and "RDMA admission failed" in r.output, (args, r.output)
         r.released()

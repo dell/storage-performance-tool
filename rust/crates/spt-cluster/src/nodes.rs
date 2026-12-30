@@ -78,6 +78,17 @@ pub fn override_key(name: &str, port: &Value) -> String {
     }
 }
 
+/// The NIC Set of every participant of a step, in launch order. Hosts with
+/// equal ones are planned alike, whatever their names.
+pub fn participant_interfaces(step: &Config) -> Result<Vec<Vec<String>>, &'static str> {
+    let nodes = Nodes::parse(step.values())?;
+    Ok(nodes
+        .names
+        .iter()
+        .map(|name| nodes.overrides.get(name).unwrap_or(&nodes.step).clone())
+        .collect())
+}
+
 /// Keep the participants at the increasing indexes `admitted` of a step that
 /// was planned for the whole fleet. The first one becomes the Entry Node.
 /// Every Host Override follows its host, or leaves with it.

@@ -221,21 +221,27 @@ impl Single {
         }
     }
 
-    /// An address and a device given together have to agree.
-    pub(super) fn check(
-        &self,
-        inventory: &spt_nic::Inventory,
-        plan: &spt_nic::Plan,
-    ) -> Result<(), String> {
-        let Self::Address { device, .. } = self else {
+    /// An address and a device given together have to agree, also when the
+    /// device turns out to be unusable. A host that has neither is only
+    /// missing its device.
+    pub(super) fn check(&self, inventory: &spt_nic::Inventory) -> Result<(), String> {
+        let Self::Address { address, device } = self else {
             return Ok(());
         };
-        let agrees = plan.nic_set.iter().all(|name| {
-            name == device
-                || plan
-                    .selected_gid(inventory, name)
-                    .is_some_and(|gid| gid.device == *device)
-        });
+        let address = address.parse::<Ipv4Addr>().ok();
+        let present = inventory.rdma_devices.iter().any(|d| d.name == *device)
+            || inventory.nics.iter().any(|nic| nic.name == *device);
+        let agrees = inventory
+            .nics
+            .iter()
+            .filter(|nic| nic.addresses.iter().any(|own| Some(own.address) == address))
+            .all(|nic| {
+                nic.name == *device
+                    || match &nic.rdma_device {
+                        Some(own) => own == device,
+                        None => !present,
+                    }
+            });
         agrees
             .then_some(())
             .ok_or_else(|| "the RDMA local address does not belong to the RDMA device".into())

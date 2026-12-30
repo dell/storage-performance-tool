@@ -86,10 +86,15 @@ struct Route {
 }
 
 impl Domain {
-    fn route(&self, gid: &Gid, interface: u32) -> Result<Route> {
-        let index = u8::try_from(gid.index).map_err(|_| "RDMA GID index out of range")?;
+    /// A query that fails is judged by its code. An answer that does not fit
+    /// the plan means that the device is unavailable.
+    fn route(&self, gid: &Gid, interface: u32) -> std::result::Result<Route, Refusal> {
+        let index = u8::try_from(gid.index)
+            .map_err(|_| Refusal::Unavailable("RDMA GID index out of range"))?;
         if interface == 0 || gid.port != u32::from(PORT) || !gid.roce_v2 {
-            return Err("expected a selected RoCE v2 port 1 GID");
+            return Err(Refusal::Unavailable(
+                "expected a selected RoCE v2 port 1 GID",
+            ));
         }
         let mut port = Port::default();
         let mut entry = Entry::default();
@@ -98,21 +103,32 @@ impl Domain {
         // SAFETY: the context is open, both outputs are initialized and
         // writable. query_port uses the compatible public prefix.
         unsafe {
-            if (api.query_port)(ctx, PORT, &mut port) != 0
-                || port.state != ACTIVE
-                || port.layer != ETHERNET
-                || !(1..=5).contains(&port.mtu)
-            {
-                return Err("RDMA port 1 is not active Ethernet with a valid MTU");
+            let code = (api.query_port)(ctx, PORT, &mut port);
+            if code != 0 {
+                return Err(Refusal::provider(code, "cannot query the RDMA port"));
             }
-            if (api.query_gid)(ctx, gid.port, gid.index, &mut entry, 0, size_of::<Entry>()) != 0
-                || entry.interface != interface
+            if port.state != ACTIVE || port.layer != ETHERNET || !(1..=5).contains(&port.mtu) {
+                return Err(Refusal::Unavailable(
+                    "RDMA port 1 is not active Ethernet with a valid MTU",
+                ));
+            }
+            const CHANGED: Refusal =
+                Refusal::Unavailable("selected RDMA address or interface changed");
+            let code = (api.query_gid)(ctx, gid.port, gid.index, &mut entry, 0, size_of::<Entry>());
+            // The table no longer has an entry at this index.
+            if code == libc::ENODATA {
+                return Err(CHANGED);
+            }
+            if code != 0 {
+                return Err(Refusal::provider(code, "cannot query the RDMA address"));
+            }
+            if entry.interface != interface
                 || entry.port != gid.port
                 || entry.index != gid.index
                 || entry.kind != ROCE_V2
                 || entry.gid != gid.address.to_ipv6_mapped().octets()
             {
-                return Err("selected RDMA address or interface changed");
+                return Err(CHANGED);
             }
         }
         Ok(Route {
@@ -176,7 +192,7 @@ impl Target {
     }
 
     fn build(domain: Arc<Domain>, gid: &Gid, interface: u32) -> std::result::Result<Self, Refusal> {
-        let route = domain.route(gid, interface).map_err(Refusal::Unavailable)?;
+        let route = domain.route(gid, interface)?;
         let mut target = Self {
             domain,
             route,
@@ -196,16 +212,16 @@ impl Target {
         // SAFETY: ctx and pd are a live pair. Each successful allocation is
         // owned by target immediately, including across partial failures.
         unsafe {
-            target.cq = NonNull::new((api.create_cq)(ctx, 128, null_mut(), null_mut(), 0));
-            let cq = target
-                .cq
-                .ok_or_else(|| Refusal::last("RDMA completion queue creation failed"))?
-                .as_ptr();
-            target.srq = NonNull::new((api.create_srq)(pd, &mut rx));
-            let shared = target
-                .srq
-                .ok_or_else(|| Refusal::last("RDMA shared receive queue creation failed"))?
-                .as_ptr();
+            let cq = Refusal::unless("RDMA completion queue creation failed", || {
+                (api.create_cq)(ctx, 128, null_mut(), null_mut(), 0)
+            })?;
+            target.cq = Some(cq);
+            let cq = cq.as_ptr();
+            let shared = Refusal::unless("RDMA shared receive queue creation failed", || {
+                (api.create_srq)(pd, &mut rx)
+            })?;
+            target.srq = Some(shared);
+            let shared = shared.as_ptr();
             let mut queue = Queue {
                 send: cq,
                 receive: cq,
@@ -223,11 +239,11 @@ impl Target {
                 key: DC_KEY, // MLX5DV_QP_INIT_ATTR_MASK_DC, DCT
                 ..Default::default()
             };
-            target.qp = NonNull::new((api.create_qp)(ctx, &mut queue, &mut mlx));
-            let qp = target
-                .qp
-                .ok_or_else(|| Refusal::last("RDMA DC target creation failed"))?
-                .as_ptr();
+            let qp = Refusal::unless("RDMA DC target creation failed", || {
+                (api.create_qp)(ctx, &mut queue, &mut mlx)
+            })?;
+            target.qp = Some(qp);
+            let qp = qp.as_ptr();
             let mut init = Modify {
                 state: INIT,
                 port: PORT,

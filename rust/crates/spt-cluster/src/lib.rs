@@ -6,7 +6,7 @@ mod nodes;
 pub mod session;
 
 use nodes::Nodes;
-pub use nodes::{admitted, override_key, step_interfaces};
+pub use nodes::{admitted, override_key, participant_interfaces, step_interfaces};
 use serde_json::json;
 use spt_config::Config;
 

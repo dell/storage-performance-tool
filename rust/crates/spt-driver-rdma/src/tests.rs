@@ -497,6 +497,30 @@ fn unknown_demand_takes_what_known_demand_leaves() {
 }
 
 #[test]
+fn a_driver_without_memory_comes_before_one_that_wants_more() {
+    for reversed in [false, true] {
+        let mut plan = request();
+        let drivers = &mut plan.steps[0].drivers;
+        let late = || Sizes {
+            unknown: Some("late inventory".into()),
+            ..Default::default()
+        };
+        drivers[0].concurrency = 1;
+        drivers[0].operations[0].sizes.range = Some([MIB; 2]);
+        let mut more = request().steps.remove(0).drivers.remove(0).operations;
+        more[0].sizes = late();
+        drivers[0].operations.append(&mut more);
+        drivers[1].operations[0].sizes = late();
+        if reversed {
+            drivers.reverse();
+        }
+        let report = plan.estimate(&["a".to_owned()], 4096).unwrap();
+        let granted = shares(&report.steps[0], 2 * MIB, 2 * MIB, 1, 4096).unwrap();
+        assert!(granted.iter().all(|share| share.known + share.extra == MIB));
+    }
+}
+
+#[test]
 fn pool_limits_fit_the_process_ceiling_together() {
     let names = ["a".to_owned(), "b".into(), "c".into()];
     for unknown in [false, true] {

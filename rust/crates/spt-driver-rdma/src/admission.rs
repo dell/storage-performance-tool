@@ -4,7 +4,10 @@ use crate::{
     Transfer, healthy,
 };
 use spt_nic::{Gid, Inventory, Plan, pool::Request};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::{
+    ptr::NonNull,
+    sync::{Arc, Mutex, MutexGuard},
+};
 use tokio::sync::Notify;
 
 /// Every device context and NIC Pool of one step. All I/O threads share it.
@@ -78,10 +81,18 @@ impl Refusal {
         }
     }
 
-    /// For calls that report through `errno`. Use it before any other call.
-    pub(crate) fn last(reason: &'static str) -> Self {
-        let code = std::io::Error::last_os_error().raw_os_error();
-        Self::provider(code.unwrap_or(0), reason)
+    /// Make a call that returns null and sets `errno` when it fails. Without
+    /// a new code the cause is unknown, whatever an earlier call left behind.
+    pub(crate) fn unless<T>(
+        reason: &'static str,
+        call: impl FnOnce() -> *mut T,
+    ) -> std::result::Result<NonNull<T>, Self> {
+        // SAFETY: errno belongs to this thread.
+        unsafe { *libc::__errno_location() = 0 };
+        NonNull::new(call()).ok_or_else(|| {
+            let code = std::io::Error::last_os_error().raw_os_error();
+            Self::provider(code.unwrap_or(0), reason)
+        })
     }
 }
 

@@ -60,9 +60,10 @@ struct Account {
     pages: Pages,
     // Signalled when a mapping ends, whichever pool it belonged to.
     refunded: Arc<Notify>,
-    // Address space kept for unconfirmed tokens.
-    reserved: AtomicU64,
 }
+
+/// Address space kept for unconfirmed tokens by every step of this process.
+static RESERVED: AtomicU64 = AtomicU64::new(0);
 
 pub struct Engine(Arc<Account>);
 static ACTIVE: Mutex<Weak<Account>> = Mutex::new(Weak::new());
@@ -94,7 +95,6 @@ impl Engine {
             memlock,
             pages,
             refunded: Arc::default(),
-            reserved: AtomicU64::new(0),
         }))
     }
     pub fn budget(&self) -> Budget {
@@ -217,7 +217,7 @@ impl Pool {
             )
         };
         if raw == libc::MAP_FAILED {
-            if self.account.reserved.load(Relaxed) > 0 {
+            if RESERVED.load(Relaxed) > 0 {
                 return Err(
                     "RDMA mapping failed, addresses of unconfirmed requests stay reserved until this process ends",
                 );
@@ -288,8 +288,7 @@ impl Drop for Mapping {
             // Never refund pages that may still be mapped.
             charge.quarantine();
         } else if self.exposed {
-            let account = &charge.pool.account;
-            account.reserved.fetch_add(charge.bytes, Relaxed);
+            RESERVED.fetch_add(charge.bytes, Relaxed);
         }
     }
 }
