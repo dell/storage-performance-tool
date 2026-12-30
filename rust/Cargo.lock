@@ -2739,7 +2739,6 @@ dependencies = [
 name = "spt-data"
 version = "6.0.0-alpha.0"
 dependencies = [
- "rustix",
  "serde_json",
  "spt-core",
  "spt-integrity",
@@ -2807,6 +2806,7 @@ dependencies = [
  "aws-lc-rs",
  "base64",
  "hex",
+ "rustix",
  "serde",
  "serde_json",
  "tempfile",

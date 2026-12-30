@@ -129,6 +129,7 @@ class Storage(BaseHTTPRequestHandler):
                 versions = server.objects.setdefault(path, [])
                 version = f"v{server.count['PUT']}/+=" if server.versioned else ""
                 versions.append((version, data, meta))
+                server.ever.add((path, version))
         if server.mode == "slow":
             time.sleep(0.02)
         if status == 200 and version:
@@ -185,6 +186,8 @@ class Server(ThreadingHTTPServer):
         self.lock = threading.Lock()
         self.count, self.requests = Counter(), 0
         self.objects, self.mode, self.versioned, self.damage = objects, mode, versioned, damage
+        # What it has held at some time, by path and version.
+        self.ever = {(path, version) for path, versions in objects.items() for version, *_ in versions}
 
     def handle_error(self, request, client_address):
         self.failure = self.failure or traceback.format_exc()
@@ -940,28 +943,41 @@ def evidence_lost_at_the_end_counts_for_nothing(run, work):
         totals = step("emptied") / "metrics.total.csv"
         rows = list(csv.DictReader(totals.read_text().splitlines()))
         assert [row["CountCorrupt"] for row in rows] == ["2"], rows
-        with totals.open("w", newline="") as f:
+        failures = step("emptied") / "integrity.failures.csv"
+        new = [file.with_suffix(".new") for file in (totals, failures)]
+        with new[0].open("w", newline="") as f:
             out = csv.DictWriter(f, rows[0], lineterminator="\n")
             out.writeheader()
             out.writerow({**rows[0], "CountCorrupt": "0"})
-        failures = step("emptied") / "integrity.failures.csv"
-        failures.write_text(failures.read_text().splitlines(keepends=True)[0])
+        new[1].write_text(failures.read_text().splitlines(keepends=True)[0])
+        new[0].replace(totals)
+        new[1].replace(failures)
+
+    def frozen(change):
+        """Change files at once, however slow this host is."""
+        def act(process):
+            process.send_signal(signal.SIGSTOP)
+            try:
+                change(process)
+            finally:
+                process.send_signal(signal.SIGCONT)
+        return act
     with fleet(work) as workers:
         r = run(write_verify(8, *workers.args), directory=work.with_name(work.name + "-gone"),
                 damage=lambda number, *_: "broken" if number == 8 else None,
                 stop=lambda _: (step("gone") / "verified.complete.json").exists(),
-                act=lambda _: step("gone").parent.rename(step("gone").parent.with_name("lost")))
+                act=frozen(lambda _: step("gone").parent.rename(step("gone").parent.with_name("lost"))))
         # One object is not verified, so this run can never end well.
         assert r.code == 1 and r.count["GET"] == 8, r.output
         # A file does not add to what was found.
         r = run(read_verify(path, *workers.args), objects=objects, directory=work.with_name(work.name + "-forged"),
-                stop=lambda _: (step("forged") / "verified.complete.json").exists(), act=forge)
-        assert r.code == 1 and "detected" not in r.output, r.output
+                stop=lambda _: (step("forged") / "verified.complete.json").exists(), act=frozen(forge))
+        assert r.code == 1 and "detected" not in r.output and "Integrity failure:" not in r.output, r.output
         assert not r.index()["complete"] and r.index()["corrupt_count"] == 0, r.output
         # Nor does it take anything away, even if all files agree.
         r = run(read_verify(path, *workers.args), objects=objects, directory=work.with_name(work.name + "-emptied"),
                 damage=lambda number, path, data, meta: (data, {}) if number < 3 else None,
-                stop=lambda _: (step("emptied") / "verified.complete.json").exists(), act=acquit)
+                stop=lambda _: (step("emptied") / "verified.complete.json").exists(), act=frozen(acquit))
         assert r.code == 20 and "detected 2 corrupt object(s)" in r.output, r.output
         assert "has 0 corrupt object(s), but 2 were found" in r.output, r.output
         assert not r.index()["complete"] and r.index()["corrupt_count"] == 2, r.output
@@ -1001,11 +1017,22 @@ def a_smaller_selection_hides_no_object(run, work):
         for file, content in [(source, text), (record, json.dumps(changed).encode())]:
             file.unlink()
             file.write_bytes(content)
-    directory = work.with_name(work.name + "-run")
-    r = run(read_verify(path, "--threads=1"), objects=objects, directory=directory, act=forge,
-            damage=lambda number, *_: time.sleep(1) if number == 5 else None,
-            stop=lambda server: server.count["GET"] == 5)
-    assert r.code == 1 and "do not reconcile: selected=5 attempted=6 verified=5 remaining=0" in r.output, r.output
+
+    def block(process):
+        """Leave a pipe that nobody ever writes to."""
+        for name in ("verify-input.csv", "verify-input.complete.json"):
+            (directory / name).unlink()
+            os.mkfifo(directory / name)
+    replaced = "completion record was replaced after this run published it"
+    # The last run reads as many objects as the changed files name.
+    for args, act, reason in [([], forge, replaced), ([], block, "invalid completion record"),
+                              (["--engine-override=load.op.limit.count=5"], forge, replaced)]:
+        directory = work.with_name(f"{work.name}-{act.__name__}{len(args)}")
+        r = run(read_verify(path, "--threads=1", *args), objects=objects, directory=directory, act=act,
+                damage=lambda number, *_: time.sleep(1) if number == 5 else None,
+                stop=lambda server: server.count["GET"] == 5)
+        index = json.loads((directory / "index.json").read_text())
+        assert r.code == 1 and not index["integrity"]["complete"] and reason in r.output, r.output
 
 
 class Fleet:

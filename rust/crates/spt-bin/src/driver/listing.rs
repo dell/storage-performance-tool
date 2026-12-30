@@ -132,15 +132,26 @@ pub(crate) struct Listing {
     pub bucket: String,
     prefix: String,
     waiting: Mutex<VecDeque<Part>>,
-    /// Names that divided the listing and that no page has shown again: keys,
-    /// and prefixes of keys.
-    owed: Mutex<HashSet<String>>,
+    owed: Mutex<Owed>,
     /// Parts that have not been listed to their end.
     open: AtomicUsize,
     failed: AtomicBool,
     objects: AtomicU64,
     delete_markers: AtomicU64,
 }
+
+/// Names that divided the listing and that no page has shown again. One name
+/// can be both, an object and the prefix of others.
+#[derive(Default)]
+struct Owed {
+    keys: HashSet<String>,
+    prefixes: HashSet<String>,
+}
+
+/// Why a listing that a worker calls finished is not whole.
+pub(crate) const UNREAD: &str = "the listing ended before all of its pages were read";
+pub(crate) const LEFT_OUT: &str =
+    "the listing left out names that the storage had shown just before";
 
 impl Listing {
     pub fn new(settings: Settings, (bucket, prefix): (&str, &str)) -> Self {
@@ -188,7 +199,7 @@ impl Listing {
         let work = async {
             let mut client = config.client();
             let mut best = BTreeSet::new();
-            let mut names = HashSet::new();
+            let mut names = Owed::default();
             for separator in settings.separators.chars() {
                 let mut text = [0; 4];
                 let request = Request {
@@ -201,9 +212,8 @@ impl Listing {
                 match client.list::<false>(&self.bucket, request).await {
                     Ok(page) => {
                         let keys = page.entries.iter().map(|entry| entry.key.clone());
-                        names.extend(keys.map(|key| (key, true)));
-                        let prefixes = page.common_prefixes.iter().cloned();
-                        names.extend(prefixes.map(|prefix| (prefix, false)));
+                        names.keys.extend(keys);
+                        names.prefixes.extend(page.common_prefixes.iter().cloned());
                         let groups = groups(page, &self.prefix, separator)?;
                         if groups.len() > best.len() {
                             best = groups;
@@ -216,10 +226,9 @@ impl Listing {
                 }
             }
             // A service that contradicts itself gets no other question.
-            if !names.iter().all(|(name, key)| match key {
-                true => finds(&best, name),
-                false => reaches(&best, name),
-            }) {
+            if !names.keys.iter().all(|name| finds(&best, name))
+                || !names.prefixes.iter().all(|name| reaches(&best, name))
+            {
                 best.clear();
             }
             Ok((best, names))
@@ -228,7 +237,7 @@ impl Listing {
         match super::control(PROBES, late, cancel, work) {
             Ok((groups, names)) if !groups.is_empty() && groups.len() >= lanes => {
                 notes.push(("INFO", format!("listing {} prefixes", groups.len())));
-                *self.owed.lock().unwrap() = names.into_iter().map(|(name, _)| name).collect();
+                *self.owed.lock().unwrap() = names;
                 self.divide(groups);
             }
             Ok(_) => {}
@@ -310,15 +319,15 @@ impl Listing {
     fn settle(&self, page: &Page) {
         let mut owed = self.owed.lock().unwrap();
         for key in page.entries.iter().map(|entry| entry.key.as_str()) {
-            if owed.is_empty() {
-                return;
+            owed.keys.remove(key);
+            if owed.prefixes.is_empty() {
+                continue;
             }
-            owed.remove(key);
             let below = key.get(self.prefix.len()..).unwrap_or_default();
             for separator in self.settings.separators.chars() {
                 if let Some(at) = below.find(separator) {
                     let end = self.prefix.len() + at + separator.len_utf8();
-                    owed.remove(&key[..end]);
+                    owed.prefixes.remove(&key[..end]);
                 }
             }
         }
@@ -327,12 +336,11 @@ impl Listing {
     /// Why this is not the whole listing, once its lanes have ended.
     pub fn gap(&self) -> Option<&'static str> {
         if self.open.load(Relaxed) > 0 {
-            Some("the listing ended before all of its pages were read")
-        } else if !self.owed.lock().unwrap().is_empty() {
-            Some("the listing left out names that the storage had shown just before")
-        } else {
-            None
+            return Some(UNREAD);
         }
+        let owed = self.owed.lock().unwrap();
+        let whole = owed.keys.is_empty() && owed.prefixes.is_empty();
+        (!whole).then_some(LEFT_OUT)
     }
 }
 
@@ -471,24 +479,27 @@ mod tests {
 
     #[test]
     fn a_division_has_to_show_again_what_led_to_it() {
-        let list = |names: &[&str], keys: &[&str]| {
+        let list = |shown: &[&str], prefixes: &[&str], keys: &[&str]| {
             let listing = Listing::new(settings(Value::Null).unwrap(), ("/bucket", "a-/"));
-            *listing.owed.lock().unwrap() = names.iter().map(|name| (*name).to_owned()).collect();
+            let set = |names: &[&str]| names.iter().map(|name| (*name).to_owned()).collect();
+            *listing.owed.lock().unwrap() = Owed {
+                keys: set(shown),
+                prefixes: set(prefixes),
+            };
             let part = listing.take().unwrap();
             assert!(listing.advance(part, page(keys, &[], None)).1.is_none());
             listing.gap()
         };
         let keys = ["a-/x/1", "a-/x/2-3.4", "a-/y_"];
-        for names in [
-            &["a-/x/", "a-/x/2-", "a-/x/2-3.", "a-/y_"][..],
-            &["a-/x/1", "a-/x/2-3.4", "a-/y_"],
-            &[],
-        ] {
-            assert_eq!(list(names, &keys), None, "{names:?}");
-        }
+        let prefixes = ["a-/x/", "a-/x/2-", "a-/x/2-3.", "a-/y_"];
+        assert_eq!(list(&keys, &prefixes, &keys), None);
+        assert_eq!(list(&[], &[], &keys), None);
         for name in ["a-/x/2", "a-/x/3", "a-/z/", "a-/y"] {
-            assert!(list(&["a-/x/", name], &keys).is_some(), "{name}");
+            assert!(list(&[name], &prefixes, &keys).is_some(), "{name}");
+            assert!(list(&keys, &["a-/x/", name], &keys).is_some(), "{name}");
         }
+        // Objects below a prefix do not stand for one with its name.
+        assert_eq!(list(&["a-/x/"], &["a-/x/"], &keys), Some(LEFT_OUT));
     }
 
     #[test]

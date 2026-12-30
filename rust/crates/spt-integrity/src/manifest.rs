@@ -1,6 +1,10 @@
 //! `bucket,key,size,version_id`, ordered by the bytes of the identity, with
 //! no identity twice.
-use crate::{Context, Error, Fields, Reader, publish::unnamed, write_record};
+use crate::{
+    Context, Error, Fields, Reader,
+    publish::{read_at, unnamed},
+    write_record,
+};
 use aws_lc_rs::digest::{self, SHA256};
 use std::{
     collections::BinaryHeap,
@@ -228,15 +232,13 @@ struct Again<'a> {
 }
 
 impl<'a> Again<'a> {
-    fn new(manifest: &'a Proven) -> Result<Self, Error> {
-        let mut file = &manifest.file;
-        file.rewind().context("read a manifest again")?;
-        Ok(Self {
-            file,
+    fn new(manifest: &'a Proven) -> Self {
+        Self {
+            file: &manifest.file,
             hash: digest::Context::new(&SHA256),
             bytes: 0,
             expected: &manifest.evidence,
-        })
+        }
     }
 
     /// Everything has been read.
@@ -250,7 +252,7 @@ impl<'a> Again<'a> {
 
 impl Read for Again<'_> {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-        let n = self.file.read(buf)?;
+        let n = read_at(self.file, buf, self.bytes)?;
         self.hash.update(&buf[..n]);
         self.bytes += n as u64;
         Ok(n)
@@ -512,7 +514,7 @@ pub fn subtract<W: Write>(
     out: W,
     cancel: &AtomicBool,
 ) -> Result<(W, u64), Error> {
-    let (mut input, mut verified) = (Again::new(input)?, Again::new(verified)?);
+    let (mut input, mut verified) = (Again::new(input), Again::new(verified));
     let rest = difference(&mut input, &mut verified, out, cancel)?;
     input.confirm()?;
     verified.confirm()?;

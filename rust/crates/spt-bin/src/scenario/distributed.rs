@@ -492,6 +492,7 @@ impl Collection {
         let mut terminal = true;
         let mut stopped = cancelled;
         let mut stalled = false;
+        let mut gap = false;
         let mut cause: Option<String> = None;
         let mut entry_row = None;
         let mut lifecycle = format!("{}\n", artifacts::HEADER);
@@ -560,6 +561,7 @@ impl Collection {
             stopped |= receipt.state == "STOPPED";
             // The other workers cannot make up a share that never moved.
             stalled |= receipt.custody["stop"] == Stop::NoByteProgress.name();
+            gap |= receipt.gap;
             terminal &= receipt.custody["terminally_reconciled"] == true;
             if let Err(reason) = totals.include(&receipt.counts) {
                 return Ok(Err(reason.into()));
@@ -598,7 +600,7 @@ impl Collection {
                 return Ok(Err(reason.into()));
             }
         };
-        let whole = complete && terminal && !stopped && !stalled;
+        let whole = complete && terminal && !stopped && !stalled && !gap;
         let mut ok = whole && (totals.accepted > 0 || cause.is_none());
         let mut row = metrics.json();
         if complete {
@@ -667,6 +669,8 @@ impl Collection {
                 "step ended with unreconciled operations"
             } else if stalled {
                 NO_PROGRESS
+            } else if gap {
+                "the listing of a worker is not whole, and its log says why"
             } else {
                 "no successful operations"
             };

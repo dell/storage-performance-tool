@@ -8,6 +8,31 @@ use std::{
 };
 use tempfile::NamedTempFile;
 
+/// Open a file whose content still has to be checked. A named pipe in its
+/// place fails that check instead of waiting for a writer.
+pub fn open(path: &Path) -> io::Result<File> {
+    #[cfg(unix)]
+    {
+        use rustix::fs::{Mode, OFlags};
+        let flags = OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NONBLOCK | OFlags::NOCTTY;
+        Ok(rustix::fs::open(path, flags, Mode::empty())?.into())
+    }
+    #[cfg(not(unix))]
+    File::open(path)
+}
+
+/// Read at an offset, whatever other users of the same file do.
+#[cfg(unix)]
+pub fn read_at(file: &File, buf: &mut [u8], offset: u64) -> io::Result<usize> {
+    std::os::unix::fs::FileExt::read_at(file, buf, offset)
+}
+
+/// Read at an offset. Only the position of the file changes.
+#[cfg(windows)]
+pub fn read_at(file: &File, buf: &mut [u8], offset: u64) -> io::Result<usize> {
+    std::os::windows::fs::FileExt::seek_read(file, buf, offset)
+}
+
 /// A private file (mode 0600) beside its later destination. Dropping it
 /// without publishing removes it.
 pub struct Staged(NamedTempFile);
@@ -75,7 +100,7 @@ pub(crate) fn name(path: &Path) -> String {
 
 /// Make an existing file and its directory entry durable.
 pub fn sync(path: &Path) -> Result<(), Error> {
-    File::open(path)
+    open(path)
         .and_then(|f| f.sync_all())
         .context("sync an existing file")?;
     sync_directory(path)
@@ -96,7 +121,7 @@ fn sync_directory(path: &Path) -> Result<(), Error> {
 }
 
 fn same_bytes(a: &Path, b: &Path) -> io::Result<bool> {
-    let (mut a, mut b) = (File::open(a)?, File::open(b)?);
+    let (mut a, mut b) = (open(a)?, open(b)?);
     if a.metadata()?.len() != b.metadata()?.len() {
         return Ok(false);
     }

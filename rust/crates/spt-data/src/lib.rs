@@ -12,7 +12,8 @@ mod naming;
 pub use bounds::{SizeBounds, size_exponent};
 pub use canonical::{Origin, visit_manifest};
 pub use items::{ItemError, ItemPlan, Items, PreparedPayload};
-pub use manifest::{item_size, open_inventory, visit_inventory};
+pub use manifest::{item_size, visit_inventory};
+pub use spt_integrity::publish::open as open_inventory;
 use thiserror::Error;
 
 /// Default SPT hex seed (`defaults.yaml`: `item.data.input.seed: 7a42d9c483244167`).

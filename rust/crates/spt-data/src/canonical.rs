@@ -1,9 +1,11 @@
 //! Random access to an integrity manifest that was checked completely. What
 //! was checked is private, since a later step may delete what it names.
 use crate::SizeBounds;
-use crate::manifest::{MAX_ROW, Starts, Storage, open_inventory, read_at, resident};
+use crate::manifest::{MAX_ROW, Starts, Storage, resident};
 use spt_integrity::{
-    Completion, Error, Evidence, Producer, Proven, Record, publish::unnamed, record_length, scan,
+    Completion, Error, Evidence, Producer, Proven, Record,
+    publish::{open as open_inventory, read_at, unnamed},
+    record_length, scan,
 };
 use std::{
     fs::File,

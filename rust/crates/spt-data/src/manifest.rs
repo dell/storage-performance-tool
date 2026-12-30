@@ -1,6 +1,7 @@
 //! Legacy CsvItemInput and DataItemImpl records, not integrity manifests.
 //! No header, quoting or skipped lines. Never include input text in errors.
 use crate::SizeBounds;
+use spt_integrity::publish::{open, read_at};
 use std::fs::File;
 use std::io::{self, BufRead, BufReader, Read, Seek, Write};
 
@@ -36,19 +37,6 @@ fn read_row(
 /// Read the listed size under the same validation as workload preparation.
 pub fn item_size(row: &[u8]) -> Option<u64> {
     Row::parse(row, 0).ok().map(|r| r.size as u64)
-}
-
-/// Open for validation by the inventory reader. A named pipe must reach
-/// the regular-file check without waiting for a writer.
-pub fn open_inventory(path: &std::path::Path) -> io::Result<File> {
-    #[cfg(unix)]
-    {
-        use rustix::fs::{Mode, OFlags};
-        let flags = OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NONBLOCK | OFlags::NOCTTY;
-        Ok(rustix::fs::open(path, flags, Mode::empty())?.into())
-    }
-    #[cfg(not(unix))]
-    File::open(path)
 }
 
 /// Visit validated legacy rows in file order, preserving their original
@@ -136,8 +124,8 @@ pub(crate) struct Manifest {
 
 impl Manifest {
     pub(crate) fn open(path: &str) -> Result<Self, String> {
-        let file = open_inventory(path.as_ref())
-            .map_err(|e| format!("cannot open items file ({})", e.kind()))?;
+        let file =
+            open(path.as_ref()).map_err(|e| format!("cannot open items file ({})", e.kind()))?;
         Self::from_file(file, || false)
     }
 
@@ -244,17 +232,6 @@ impl Manifest {
             }
         }
     }
-}
-
-#[cfg(unix)]
-pub(crate) fn read_at(file: &File, buf: &mut [u8], offset: u64) -> io::Result<usize> {
-    use std::os::unix::fs::FileExt;
-    file.read_at(buf, offset)
-}
-#[cfg(windows)]
-pub(crate) fn read_at(file: &File, buf: &mut [u8], offset: u64) -> io::Result<usize> {
-    use std::os::windows::fs::FileExt;
-    file.seek_read(buf, offset)
 }
 
 pub(crate) struct Row<'a> {

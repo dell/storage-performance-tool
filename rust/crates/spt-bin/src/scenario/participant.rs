@@ -1,5 +1,5 @@
 //! Dedicated authenticated worker entry point. No scenario or CLI parsing.
-use super::{PreparedStep, Share, ValidatedStep, driver, integrity, settings};
+use super::{PreparedStep, Share, ValidatedStep, driver, integrity, listing, settings};
 use spt_cluster::session::{Artifact, Finished, Prepared, Progress, StepInput};
 use spt_integrity::tables::{FAILURES, PERFORMANCE};
 use std::{
@@ -165,11 +165,14 @@ impl Participant {
         let success = outcome.is_ok();
         // Only expose known local diagnoses. Storage errors and peer text
         // may contain private data and must never be copied verbatim.
-        let reason = match outcome.as_ref().err().map(String::as_str) {
+        let failure = outcome.as_ref().err().map(String::as_str);
+        let reason = match failure {
             Some("target bucket does not exist") => Some("Target bucket does not exist."),
             Some("target bucket check timed out") => Some("Target bucket check timed out."),
             Some("cannot write integrity evidence") => Some("Cannot write integrity evidence."),
-            Some(driver::paths::CLEANUP) => Some(driver::paths::CLEANUP),
+            Some(known @ (driver::paths::CLEANUP | listing::UNREAD | listing::LEFT_OUT)) => {
+                Some(known)
+            }
             _ => None,
         };
         if let Some(reason) = reason {

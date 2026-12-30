@@ -227,6 +227,14 @@ def a_listing_may_be_divided(run, work):
             discard(path)
         else:
             assert nothing(path) and "left out names that the storage had shown just before" in r.output, r.output
+    # The name of the prefix is an object too, and only that one is missing.
+    both = objects | named(["d5/"])
+    r = run(discover(work), objects=both, mode=lambda n, query, text: re.sub(
+        "<Contents><Key>d5/</Key>.*?</Contents>", "", text) if query.get("prefix") == "d5/" else text)
+    assert r.code == 1 and nothing(path) and "left out names" in r.output, r.output
+    r = run(discover(work), objects=both)
+    assert r.code == 0 and frozen(path)[0] == rows(both), r.output
+    discard(path)
     # A prefix from elsewhere would select foreign objects.
     r = run(discover(work, small, prefix="d1"), objects=objects,
             mode=lambda n, query, text: text.replace("d1/", "x/") if "delimiter" in query else text)
@@ -385,6 +393,12 @@ def workers_list_everything_together(run, work):
                 mode=lambda n, query, text: 503 if n == 20 and "delimiter" not in query else text)
         assert r.code == 1 and not r.count["GET"], r.output
         assert "LIST discovery recorded 1 failed operation(s)" in r.output, r.output
+        # Nor is it whole without a name that the probes had shown.
+        r = run(read_verify(*workers.args), objects=objects, mode=lambda n, query, text: re.sub(
+            "<Contents><Key>d3/00</Key>.*?</Contents>", "", text) if query.get("prefix") == "d3/" else text)
+        assert r.code == 1 and not r.count["GET"] and "the listing of a worker is not whole" in r.output, r.output
+        logs = [path.read_text() for path in r.steps[0].glob("errors*node-*")]
+        assert len(logs) == 3 and all("left out names that the storage had shown" in log for log in logs), logs
         # Only what the other workers sent is there.
         assert all(".node-" in p.name for p in r.steps[0].glob("verify-input*")), r.steps
         assert not (r.work / "verify-input.csv").exists()

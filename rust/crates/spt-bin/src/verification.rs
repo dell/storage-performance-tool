@@ -150,6 +150,9 @@ pub fn conclude(rt: &Runtime, run: &Run, id: i64, result: Outcome) -> (Outcome, 
     // for example on a full disk.
     let found = spt_bin::damaged();
     let named = std::mem::replace(&mut end.summary.corrupt_count, found);
+    if named != found {
+        end.samples.clear();
+    }
     if named != found && reconciled.is_ok() {
         reconciled = Err(format!(
             "the evidence has {named} corrupt object(s), but {found} were found"
@@ -307,7 +310,7 @@ impl Conclusion<'_> {
     }
 
     fn open(&self, path: &Path) -> Result<Until<'_, File>, Error> {
-        File::open(path)
+        spt_data::open_inventory(path)
             .map(|file| Until(file, self.cancel))
             .map_err(|e| Error::Io("open it", e))
     }

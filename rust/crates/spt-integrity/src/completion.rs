@@ -7,9 +7,10 @@ use crate::{
 };
 use serde::{Deserialize, Serialize};
 use std::{
-    fs::File,
+    collections::HashMap,
     io::{Read, Write},
-    path::{Path, PathBuf},
+    path::{Path, PathBuf, absolute},
+    sync::Mutex,
 };
 
 /// Of the stager, and of the first engines. It has no count of delete markers.
@@ -65,6 +66,11 @@ pub struct Completion {
     manifest_sha256: String,
 }
 
+/// What this process has published for its current run, by the path of the
+/// record. Another process can replace a manifest together with its record,
+/// and the two would agree.
+static PUBLISHED: Mutex<Option<HashMap<PathBuf, Completion>>> = Mutex::new(None);
+
 impl Completion {
     /// `verified.csv` belongs to `verified.complete.json`.
     pub fn path(manifest: &Path) -> PathBuf {
@@ -109,13 +115,36 @@ impl Completion {
 
     /// Commit the manifest. A second commit is an error.
     pub fn publish(&self, manifest: &Path) -> Result<(), Error> {
-        self.staged(manifest)?.create(&Self::path(manifest))
+        self.staged(manifest)?.create(&Self::path(manifest))?;
+        self.remember(manifest);
+        Ok(())
     }
 
     /// Like `publish`, but accept the same record from an interrupted run.
     pub fn publish_or_match(&self, manifest: &Path) -> Result<(), Error> {
         self.staged(manifest)?
-            .create_or_match(&Self::path(manifest))
+            .create_or_match(&Self::path(manifest))?;
+        self.remember(manifest);
+        Ok(())
+    }
+
+    fn remember(&self, manifest: &Path) {
+        let Ok(path) = absolute(Self::path(manifest)) else {
+            return;
+        };
+        let mut published = PUBLISHED.lock().unwrap();
+        let published = published.get_or_insert_default();
+        published.retain(|_, record| record.run_id == self.run_id);
+        published.insert(path, self.clone());
+    }
+
+    /// Whether this can be the record that this process has published there.
+    fn known(&self, manifest: &Path) -> bool {
+        let published = PUBLISHED.lock().unwrap();
+        let record = absolute(Self::path(manifest))
+            .ok()
+            .and_then(|path| published.as_ref()?.get(&path));
+        record.is_none_or(|record| record == self)
     }
 
     fn staged(&self, manifest: &Path) -> Result<Staged, Error> {
@@ -132,7 +161,7 @@ impl Completion {
 
     pub fn read(path: &Path) -> Result<Self, Error> {
         let mut text = Vec::new();
-        File::open(path)
+        publish::open(path)
             .context("open a completion record")?
             .take(MAX_BYTES + 1)
             .read_to_end(&mut text)
@@ -166,6 +195,11 @@ impl Completion {
     ) -> Result<Self, Error> {
         let record = Self::read(&Self::path(manifest))?;
         record.check(run_id, producer_kind, producer_id, &publish::name(manifest))?;
+        if !record.known(manifest) {
+            return Err(Error::invalid(
+                "completion record was replaced after this run published it",
+            ));
+        }
         Ok(record)
     }
 
@@ -218,5 +252,5 @@ impl Completion {
 }
 
 fn evidence(manifest: &Path) -> Result<Evidence, Error> {
-    validate(File::open(manifest).context("open a manifest")?)
+    validate(publish::open(manifest).context("open a manifest")?)
 }

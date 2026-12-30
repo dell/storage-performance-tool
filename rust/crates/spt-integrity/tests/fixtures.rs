@@ -121,13 +121,32 @@ fn a_changed_manifest_invalidates_its_record() {
     ] {
         assert_ne!(other, text);
         fs::write(&path, other).unwrap();
-        assert!(verify().is_err());
+        let error = verify().unwrap_err().to_string();
+        assert!(error.contains("inconsistent counts"), "{error}");
     }
     fs::write(&path, &text).unwrap();
     assert!(verify().is_ok());
     fs::write(&manifest, "bucket,key,size,version_id\nb,k,2,\n").unwrap();
     assert!(verify().is_err());
-    assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 2);
+    // A record that fits is not the one that was published.
+    let kind = Producer::EngineStep;
+    let found = validate(File::open(&manifest).unwrap()).unwrap();
+    let other = Completion::new(&manifest, &found, RUN, kind, "create", counts).unwrap();
+    fs::write(&path, serde_json::to_vec(&other).unwrap()).unwrap();
+    let error = verify().unwrap_err().to_string();
+    assert!(error.contains("was replaced"), "{error}");
+    // Another process does not know that, nor does a later run.
+    fs::remove_file(&path).unwrap();
+    let later = Completion::new(&manifest, &found, RUN + 1, kind, "create", counts).unwrap();
+    later.publish(&manifest).unwrap();
+    fs::write(&path, serde_json::to_vec(&other).unwrap()).unwrap();
+    assert!(verify().is_err());
+    let moved = dir.path().join("moved/written.csv");
+    fs::create_dir(moved.parent().unwrap()).unwrap();
+    fs::rename(&manifest, &moved).unwrap();
+    fs::rename(&path, Completion::path(&moved)).unwrap();
+    assert!(Completion::verify(&moved, RUN, kind, "create").is_ok());
+    assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
 }
 
 fn record(i: u64) -> Record {
@@ -210,24 +229,28 @@ fn a_change_after_the_check_is_noticed() {
     // Same length, order and number of records.
     let changed = [
         manifest(all.map(|i| if i == 4 { other(i) } else { record(i) })),
-        manifest(some.map(record)),
+        manifest(some.map(|i| if i == 3 { other(i) } else { record(i) })),
     ];
-    assert_eq!(changed[0].len(), texts[0].len());
-    for changes in [false, true] {
-        let mut files = texts.iter().zip(&changed).map(|(text, changed)| {
+    for changes in [[false, false], [true, false], [false, true]] {
+        let [input, verified] = [0, 1].map(|i| {
+            assert_eq!(changed[i].len(), texts[i].len());
             let mut file = tempfile::tempfile().unwrap();
-            file.write_all(if changes { changed } else { text })
+            file.write_all(if changes[i] { &changed[i] } else { &texts[i] })
                 .unwrap();
-            Proven::new(file, validate(&**text).unwrap())
+            Proven::new(file, validate(&*texts[i]).unwrap())
         });
-        let (input, verified) = (files.next().unwrap(), files.next().unwrap());
         let result = subtract(&input, &verified, Vec::new(), &go);
-        if changes {
-            let reason = result.unwrap_err().to_string();
-            assert_eq!(reason, "a manifest changed after it was checked");
-        } else {
-            assert_eq!(result.unwrap().1, 6);
+        match changes {
+            [false, false] => assert_eq!(result.unwrap().1, 6),
+            [true, _] => assert_eq!(
+                result.unwrap_err().to_string(),
+                "a manifest changed after it was checked"
+            ),
+            // The other object is not in the input either.
+            _ => assert!(result.is_err()),
         }
+        let itself = subtract(&input, &input, Vec::new(), &go);
+        assert_eq!(itself.is_err(), changes[0]);
     }
 }
 

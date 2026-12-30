@@ -41,6 +41,8 @@ pub(super) struct Receipt {
     pub measurement: Contribution,
     pub events: Option<Value>,
     pub state: &'static str,
+    /// The listing ended without some of the names, and so has failed.
+    pub gap: bool,
     pub proof: Proof,
     pub corrupt: u64,
 }
@@ -130,6 +132,7 @@ impl Receipt {
                 measurement: Contribution::Idle,
                 events: None,
                 state: "COMPLETED",
+                gap: false,
                 proof: Proof::default(),
                 corrupt: 0,
             });
@@ -140,6 +143,12 @@ impl Receipt {
         let events = json(e, Artifact::EventLoops)?;
         // A stalled size limit fails the worker even with reconciled successes.
         let stalled = custody["stop"] == Stop::NoByteProgress.name();
+        // The worker's log says why.
+        let gap = expected.op == OpType::List
+            && row["state"] == "FAILED"
+            && custody["stop"] == Stop::Exhausted.name()
+            && counts.accepted > 0
+            && custody["terminally_reconciled"] == true;
         let state = match row["state"].as_str() {
             Some("COMPLETED")
                 if e.success
@@ -153,6 +162,7 @@ impl Receipt {
             Some("FAILED")
                 if !e.success
                     && (stalled
+                        || gap
                         || counts.accepted == 0
                         || custody["terminally_reconciled"] == false) =>
             {
@@ -218,6 +228,7 @@ impl Receipt {
             measurement: Contribution::Measured(measurement),
             events: Some(events),
             state,
+            gap,
         };
         let mut lifecycle = String::new();
         file(e, Artifact::Lifecycle)?
