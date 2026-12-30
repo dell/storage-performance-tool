@@ -10,7 +10,8 @@ pub mod tables;
 pub use completion::{Completion, Counts, Producer};
 pub use csv::{Fields, Reader, record_length, write_record};
 pub use manifest::{
-    Evidence, HEADER, Manifest, Record, Sealed, Writer, scan, select, sort, subtract, validate,
+    Evidence, HEADER, Manifest, Proven, Record, Sealed, Writer, scan, select, sort, subtract,
+    validate,
 };
 
 /// The digest name in manifests, metadata and evidence files.

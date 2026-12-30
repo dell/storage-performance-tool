@@ -131,13 +131,14 @@ impl LinearPlan<'_> {
     /// Give every participant each n-th record of the canonical integrity
     /// manifest at `path`. A share keeps the order, so with its own header it
     /// is a canonical manifest too. No participant receives any data until
-    /// the whole file agrees with what `origin` committed.
+    /// the whole file agrees with what `origin` committed. Also returns that
+    /// file, to judge what the participants did with their shares.
     pub fn scatter_manifest(
         &self,
         path: &std::path::Path,
         origin: Option<&spt_data::Origin>,
         mut validate: impl FnMut(&spt_integrity::Record) -> Result<(), String>,
-    ) -> Result<Vec<Inventory>, String> {
+    ) -> Result<(Vec<Inventory>, spt_integrity::Proven), String> {
         let n = self.participants().len();
         let mut files = (0..n)
             .map(|_| Writer::new())
@@ -145,7 +146,7 @@ impl LinearPlan<'_> {
         let mut header = Vec::new();
         spt_integrity::write_record(&mut header, spt_integrity::HEADER);
         let mut next = 0;
-        spt_data::visit_manifest(path, origin, |record, line| {
+        let whole = spt_data::visit_manifest(path, origin, |record, line| {
             validate(record)?;
             let shard = &mut files[next];
             next = (next + 1) % n;
@@ -156,7 +157,8 @@ impl LinearPlan<'_> {
             shard.rows += 1;
             Ok(())
         })?;
-        files.into_iter().map(Writer::finish).collect()
+        let files = files.into_iter().map(Writer::finish);
+        Ok((files.collect::<Result<_, _>>()?, whole))
     }
 
     /// Scatter once, independent of reader batch size. No participant receives

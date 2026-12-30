@@ -2,8 +2,8 @@
 use base64::{Engine, prelude::BASE64_STANDARD};
 use serde::Deserialize;
 use spt_integrity::{
-    Completion, Counts, Error, HEADER, Producer, Record, publish::Staged, sort, subtract, validate,
-    write_record,
+    Completion, Counts, Error, HEADER, Producer, Proven, Record, publish::Staged, sort, subtract,
+    validate, write_record,
 };
 use std::{
     fs::{self, File},
@@ -107,6 +107,24 @@ fn a_changed_manifest_invalidates_its_record() {
     let verify = || Completion::verify(&manifest, RUN, Producer::EngineStep, "create");
     assert_eq!(verify().unwrap(), record);
     assert_eq!(verify().unwrap().counts(), counts);
+    // Only the first version has no count of delete markers.
+    let text = fs::read_to_string(&path).unwrap();
+    let count = "\"excluded_delete_marker_count\": 2";
+    assert!(text.contains(count));
+    for other in [
+        text.replace(": 2,\n  \"manifest", ": null,\n  \"manifest"),
+        {
+            let line = format!("  {count},\n");
+            assert!(text.contains(&line));
+            text.replace(&line, "")
+        },
+    ] {
+        assert_ne!(other, text);
+        fs::write(&path, other).unwrap();
+        assert!(verify().is_err());
+    }
+    fs::write(&path, &text).unwrap();
+    assert!(verify().is_ok());
     fs::write(&manifest, "bucket,key,size,version_id\nb,k,2,\n").unwrap();
     assert!(verify().is_err());
     assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 2);
@@ -171,13 +189,55 @@ fn manifest(rows: impl IntoIterator<Item = Record>) -> Vec<u8> {
     .0
 }
 
+fn proven(manifest: &[u8]) -> Proven {
+    let mut file = tempfile::tempfile().unwrap();
+    file.write_all(manifest).unwrap();
+    Proven::new(file, validate(manifest).unwrap())
+}
+
+#[test]
+fn a_change_after_the_check_is_noticed() {
+    let go = AtomicBool::new(false);
+    let (all, some) = (0..9, [1, 3, 8]);
+    let texts = [
+        manifest(all.clone().map(record)),
+        manifest(some.map(record)),
+    ];
+    let other = |i| Record {
+        key: format!("KEY, {i}"),
+        ..record(i)
+    };
+    // Same length, order and number of records.
+    let changed = [
+        manifest(all.map(|i| if i == 4 { other(i) } else { record(i) })),
+        manifest(some.map(record)),
+    ];
+    assert_eq!(changed[0].len(), texts[0].len());
+    for changes in [false, true] {
+        let mut files = texts.iter().zip(&changed).map(|(text, changed)| {
+            let mut file = tempfile::tempfile().unwrap();
+            file.write_all(if changes { changed } else { text })
+                .unwrap();
+            Proven::new(file, validate(&**text).unwrap())
+        });
+        let (input, verified) = (files.next().unwrap(), files.next().unwrap());
+        let result = subtract(&input, &verified, Vec::new(), &go);
+        if changes {
+            let reason = result.unwrap_err().to_string();
+            assert_eq!(reason, "a manifest changed after it was checked");
+        } else {
+            assert_eq!(result.unwrap().1, 6);
+        }
+    }
+}
+
 #[test]
 fn remaining_is_the_exact_difference() {
     let go = AtomicBool::new(false);
     let input = manifest((0..100).map(record));
     let odd = manifest((0..100).filter(|i| i % 2 == 1).map(record));
     let even = manifest((0..100).filter(|i| i % 2 == 0).map(record));
-    let run = |verified: &[u8]| subtract(&*input, verified, Vec::new(), &go);
+    let run = |verified: &[u8]| subtract(&proven(&input), &proven(verified), Vec::new(), &go);
     assert_eq!(run(&odd).unwrap(), (even, 50));
     assert_eq!(run(&input).unwrap(), (manifest([]), 0));
     assert_eq!(run(&manifest([])).unwrap(), (input.clone(), 100));

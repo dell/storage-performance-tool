@@ -242,7 +242,7 @@ fn shares_of_a_canonical_manifest_are_canonical_too() {
     };
     let plan = LinearPlan::new(&config).unwrap();
     let mut seen = 0;
-    let shares = plan
+    let (shares, _) = plan
         .scatter_manifest(&path, Some(&origin("create")), |record| {
             seen += record.size;
             Ok(())
@@ -284,12 +284,12 @@ fn shares_of_a_canonical_manifest_are_canonical_too() {
     assert!(refused.err().unwrap().contains("last"));
     write(&records[..7]);
     assert!(all(Some("create")).is_err());
-    assert_eq!(all(None).unwrap()[2].description().rows, 2);
+    assert_eq!(all(None).unwrap().0[2].description().rows, 2);
     // Without a row there is no header either. That share is idle.
     write(&records[..1]);
-    let shares = all(None).unwrap();
+    let (shares, _) = all(None).unwrap();
     let sizes = shares.iter().map(|s| s.description()).collect::<Vec<_>>();
     assert_eq!((sizes[0].rows, sizes[1].rows, sizes[1].bytes), (1, 0, 0));
     write(&[]);
-    assert_eq!(all(None).unwrap()[0].description().rows, 0);
+    assert_eq!(all(None).unwrap().0[0].description().rows, 0);
 }

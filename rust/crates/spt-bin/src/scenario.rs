@@ -612,9 +612,8 @@ impl PreparedStep {
             && reconciled
             && report.stop == Stop::Exhausted
             && failed == 0
-            && !listing.complete()
+            && let Some(reason) = listing.gap()
         {
-            let reason = "the listing ended before all of its pages were read";
             report.error.get_or_insert(reason.into());
         }
         let stalled = report.stop == Stop::NoByteProgress;

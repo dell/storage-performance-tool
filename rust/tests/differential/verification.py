@@ -112,7 +112,7 @@ reads("list-nothing-allowed", 0, {}, "--allow-empty-selection", AllowEmptySelect
 reads("list-fails", 1, stored(5), mode=lambda number, query, text: 403)
 # v5 calls all of these right.
 reads("another-version", 1, {path: held for path, held in layers(9).items() if held[-1][1] is not None},
-      items=inventory, mode="latest", unlike=(0, 6, False))
+      items=inventory, mode="latest", unlike=(0, 6, True))
 reads("another-size", 1, stored(6), items=inventory, unlike=(0, 1, True),
       damage=lambda n, path, data, meta: (data[1:], describe(data[1:])) if n == 2 else None)
 # v5 does not escape the percent sign, and asks for the object "a/b".
@@ -236,10 +236,11 @@ class Pair:
         files = {path.name: content(path) for path in root.iterdir() if path.is_file() and path.name != "index.json"}
         assert {f["name"] for f in index["runFiles"]} == set(files), index
         return result.returncode, {"verdict": verdict(index["integrity"]), "objects left": len(server.objects),
-                                   "files": self.portable(files)}
+                                   "files": self.portable(files, server.objects)}
 
-    def portable(self, files):
-        """The files of a run without the names that only it has."""
+    def portable(self, files, left):
+        """The files of a run without the names that only it has. `left` are
+        the objects that it left."""
         own = {"step", "run_id", "producer_id"}
         if self.case["params"]["WorkloadType"] == "write-verify":
             own |= {"key", "manifest_bytes", "manifest_sha256", "actual_digest", "expected_digest",
@@ -249,8 +250,12 @@ class Pair:
             if isinstance(value, dict):
                 return {k: v for k, v in value.items() if k not in own}
             if isinstance(value, str):
-                rows = [row.split(",") for row in value.splitlines()]
-                return [row[-2] for row in rows] if "key" in own else rows
+                rows = list(csv.reader(value.splitlines()))
+                if "key" not in own:
+                    return rows
+                held = {(path, version) for path, versions in left.items() for version, *_ in versions}
+                return rows[0], sorted((size, (f"/{bucket}/{key}", version) in held)
+                                       for bucket, key, size, version in rows[1:])
             return value and sorted([field for field in row if field[0] not in own] for row in value)
         return {name: strip(value) for name, value in files.items()}
 
@@ -320,12 +325,15 @@ def compare(options, name, top):
         left, right, same_hashing = pair.case["unlike"]
         counts = [(v["remaining_count"], v["corrupt_count"], v["complete"]) for v in (java["verdict"], native["verdict"])]
         places = {re.sub(r"pair-[0-9.-]+-verify", "STEP", place) for place in found}
-        if counts == [(left, 0, True), (right, 0, True)] and places == intended(same_hashing):
+        operations = [[(op, int(good) + int(bad), damaged) for step in run["steps"].values()
+                       for op, good, bad, damaged, _ in step["totals"]] for run in (java, native)]
+        if (counts == [(left, 0, True), (right, 0, True)] and places == intended(same_hashing)
+                and operations[0] == operations[1]):
             found = {}
     found = list(found.values())
     # `spt run` does all of it as the native engine and v5's CLI together.
     parts = {"verdict": native["verdict"], "objects left": len(native["objects left"]),
-             "files": pair.portable(native["results"])}
+             "files": pair.portable(native["results"], native["objects left"])}
     found += [text.replace("Java", "in parts") for _, text in differences(parts, whole, "spt run")]
     if code != pair.case["code"]:
         found.append(f"spt run: exit code {code}")

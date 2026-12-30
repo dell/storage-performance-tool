@@ -189,7 +189,10 @@ impl Completion {
             "belongs to another file"
         } else if self.source_record_count < self.unique_record_count
             || self.unique_record_count < self.selected_record_count
-            || (self.version == STAGED && self.counts().delete_markers != 0)
+            || match self.excluded_delete_marker_count {
+                Some(markers) => self.version == STAGED && markers != 0,
+                None => self.version != STAGED,
+            }
         {
             "has inconsistent counts"
         } else {

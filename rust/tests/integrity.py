@@ -923,6 +923,66 @@ def lost_or_changed_evidence_does_not_hide_corruption(run, work):
 
 
 @case
+def evidence_lost_at_the_end_counts_for_nothing(run, work):
+    """The steps are done, but the workers have not shut down yet."""
+    objects = stored(6)
+    path = inventory(work, objects)
+
+    def step(name):
+        return next((work.with_name(f"{work.name}-{name}") / "log").glob("*-verify"), Path("none"))
+
+    def forge(_):
+        (step("forged") / "metrics.total.csv").unlink()
+        with (step("forged") / "integrity.failures.csv").open("a") as f:
+            f.writelines(f"t,n,{step('forged').name},s3,o{i},,,r,digest_mismatch,sha256,,,,,,1\n" for i in range(9))
+
+    def acquit(_):
+        totals = step("emptied") / "metrics.total.csv"
+        rows = list(csv.DictReader(totals.read_text().splitlines()))
+        assert [row["CountCorrupt"] for row in rows] == ["2"], rows
+        with totals.open("w", newline="") as f:
+            out = csv.DictWriter(f, rows[0], lineterminator="\n")
+            out.writeheader()
+            out.writerow({**rows[0], "CountCorrupt": "0"})
+        failures = step("emptied") / "integrity.failures.csv"
+        failures.write_text(failures.read_text().splitlines(keepends=True)[0])
+    with fleet(work) as workers:
+        r = run(write_verify(8, *workers.args), directory=work.with_name(work.name + "-gone"),
+                damage=lambda number, *_: "broken" if number == 8 else None,
+                stop=lambda _: (step("gone") / "verified.complete.json").exists(),
+                act=lambda _: step("gone").parent.rename(step("gone").parent.with_name("lost")))
+        # One object is not verified, so this run can never end well.
+        assert r.code == 1 and r.count["GET"] == 8, r.output
+        # A file does not add to what was found.
+        r = run(read_verify(path, *workers.args), objects=objects, directory=work.with_name(work.name + "-forged"),
+                stop=lambda _: (step("forged") / "verified.complete.json").exists(), act=forge)
+        assert r.code == 1 and "detected" not in r.output, r.output
+        assert not r.index()["complete"] and r.index()["corrupt_count"] == 0, r.output
+        # Nor does it take anything away, even if all files agree.
+        r = run(read_verify(path, *workers.args), objects=objects, directory=work.with_name(work.name + "-emptied"),
+                damage=lambda number, path, data, meta: (data, {}) if number < 3 else None,
+                stop=lambda _: (step("emptied") / "verified.complete.json").exists(), act=acquit)
+        assert r.code == 20 and "detected 2 corrupt object(s)" in r.output, r.output
+        assert "has 0 corrupt object(s), but 2 were found" in r.output, r.output
+        assert not r.index()["complete"] and r.index()["corrupt_count"] == 2, r.output
+
+
+@case
+def workers_keep_what_was_selected(run, work):
+    """The controller judges them by the file that it divided."""
+    objects = stored(9)
+    path = inventory(work, objects)
+
+    def replace(_):
+        path.unlink()
+        os.mkfifo(path)
+    with fleet(work) as workers:
+        r = run(read(path, *workers.args), objects=objects, damage=lambda *_: time.sleep(0.3),
+                stop=lambda server: server.count["GET"] > 0, act=replace)
+        assert r.code == 0 and len(committed(path.with_name(path.name + ".out.csv"), "read")) == 9, r.output
+
+
+@case
 def a_smaller_selection_hides_no_object(run, work):
     objects = stored(6)
     path = inventory(work, objects)

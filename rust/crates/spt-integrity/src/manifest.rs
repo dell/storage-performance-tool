@@ -206,6 +206,57 @@ impl<W: Write> Write for Sealed<W> {
     }
 }
 
+/// A manifest that was checked and is still open. Its content can have
+/// changed since, so every further use has to find the same bytes.
+pub struct Proven {
+    file: File,
+    evidence: Evidence,
+}
+
+impl Proven {
+    pub fn new(file: File, evidence: Evidence) -> Self {
+        Self { file, evidence }
+    }
+}
+
+/// Hashes a manifest while it is read again.
+struct Again<'a> {
+    file: &'a File,
+    hash: digest::Context,
+    bytes: u64,
+    expected: &'a Evidence,
+}
+
+impl<'a> Again<'a> {
+    fn new(manifest: &'a Proven) -> Result<Self, Error> {
+        let mut file = &manifest.file;
+        file.rewind().context("read a manifest again")?;
+        Ok(Self {
+            file,
+            hash: digest::Context::new(&SHA256),
+            bytes: 0,
+            expected: &manifest.evidence,
+        })
+    }
+
+    /// Everything has been read.
+    fn confirm(self) -> Result<(), Error> {
+        let same = self.bytes == self.expected.bytes
+            && hex::encode(self.hash.finish()) == self.expected.sha256;
+        same.then_some(())
+            .ok_or_else(|| Error::invalid("a manifest changed after it was checked"))
+    }
+}
+
+impl Read for Again<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let n = self.file.read(buf)?;
+        self.hash.update(&buf[..n]);
+        self.bytes += n as u64;
+        Ok(n)
+    }
+}
+
 /// Check a complete manifest: exact physical form, strict order, no
 /// duplicates. Two files with the same rows are therefore the same bytes.
 pub fn validate(input: impl Read) -> Result<Evidence, Error> {
@@ -453,9 +504,22 @@ fn sort_parts<W: Write>(
     Ok((out, rows, unique))
 }
 
-/// Write the records of `input` that `verified` does not have. Both must be
-/// canonical, and `verified` must be a subset with equal sizes.
+/// Write the records of `input` that `verified` does not have, which must be
+/// a subset with equal sizes. What was written counts only without an error.
 pub fn subtract<W: Write>(
+    input: &Proven,
+    verified: &Proven,
+    out: W,
+    cancel: &AtomicBool,
+) -> Result<(W, u64), Error> {
+    let (mut input, mut verified) = (Again::new(input)?, Again::new(verified)?);
+    let rest = difference(&mut input, &mut verified, out, cancel)?;
+    input.confirm()?;
+    verified.confirm()?;
+    Ok(rest)
+}
+
+fn difference<W: Write>(
     input: impl Read,
     verified: impl Read,
     out: W,

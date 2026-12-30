@@ -9,7 +9,7 @@ use spt_cli::{
 };
 use spt_core::OpType;
 use spt_integrity::{
-    Completion, Counts, Error, Manifest, Producer, Record, Sealed,
+    Completion, Counts, Error, Manifest, Producer, Proven, Record, Sealed,
     publish::Staged,
     sort, subtract,
     tables::{
@@ -128,7 +128,8 @@ pub fn conclude(rt: &Runtime, run: &Run, id: i64, result: Outcome) -> (Outcome, 
         id.is_some_and(|id| steps.join(id).is_dir())
     };
     let evidence = run.output.join(INPUT).is_file() || run.steps.iter().any(began);
-    if !evidence && spt_bin::damaged() == 0 {
+    // A run that ended well has some, or it was lost.
+    if result.is_err() && !evidence && spt_bin::damaged() == 0 {
         return (result, None);
     }
     let cancel = cancellation(rt, 0);
@@ -144,10 +145,16 @@ pub fn conclude(rt: &Runtime, run: &Run, id: i64, result: Outcome) -> (Outcome, 
         },
         samples: Vec::new(),
     };
-    let reconciled = end.reconcile();
-    // The evidence may be lost, for example on a full disk.
-    let corrupt = &mut end.summary.corrupt_count;
-    *corrupt = (*corrupt).max(spt_bin::damaged());
+    let mut reconciled = end.reconcile();
+    // What was found counts, whatever became of the evidence. It may be lost,
+    // for example on a full disk.
+    let found = spt_bin::damaged();
+    let named = std::mem::replace(&mut end.summary.corrupt_count, found);
+    if named != found && reconciled.is_ok() {
+        reconciled = Err(format!(
+            "the evidence has {named} corrupt object(s), but {found} were found"
+        ));
+    }
     end.summary.complete = reconciled == Ok(true);
     end.summary.finalization_error = reconciled.err();
     if let Err(e) = end.index() {
@@ -357,7 +364,7 @@ impl Conclusion<'_> {
         }
         self.summary.verified_count = verified.selected;
         let remaining = self
-            .remaining(input, done)
+            .remaining(&input, &done)
             .map_err(|e| format!("derive {REMAINING}: {e}"))?;
         self.summary.remaining_count = remaining;
         let attempted = self.summary.verification_attempted_count;
@@ -373,15 +380,16 @@ impl Conclusion<'_> {
     }
 
     /// The objects to verify, and the manifest that names them.
-    fn selected(&self, reading: bool) -> Result<(Counts, File), String> {
+    fn selected(&self, reading: bool) -> Result<(Counts, Proven), String> {
         match &self.spec.source {
             Source::Supplied(_) => {
                 let input = self.root.join(INPUT);
                 Completion::claim(&input, self.id, Producer::CliStager, STAGER)
                     .and_then(|record| {
                         let mut rows = self.open(&input)?;
-                        record.matches(&validate(&mut rows)?)?;
-                        Ok((record.counts(), rows.0))
+                        let evidence = validate(&mut rows)?;
+                        record.matches(&evidence)?;
+                        Ok((record.counts(), Proven::new(rows.0, evidence)))
                     })
                     .map_err(|e| format!("check {INPUT}: {e}"))
             }
@@ -460,7 +468,7 @@ impl Conclusion<'_> {
 
     /// Publish a manifest that `step` has committed as one of the run, and
     /// return what was checked. Its name may soon stand for another file.
-    fn promote(&self, step: &str, name: &str) -> Result<(Counts, File), String> {
+    fn promote(&self, step: &str, name: &str) -> Result<(Counts, Proven), String> {
         let source = self.step(step).join(name);
         let destination = self.root.join(name);
         if !Completion::path(&source).is_file() {
@@ -472,14 +480,15 @@ impl Conclusion<'_> {
             // Check the copy, so that nothing can change in between.
             let file = staged.file();
             file.rewind().map_err(|e| Error::Io("read the copy", e))?;
-            record.matches(&validate(Until(&mut *file, self.cancel))?)?;
+            let evidence = validate(Until(&mut *file, self.cancel))?;
+            record.matches(&evidence)?;
             let rows = file
                 .try_clone()
                 .map_err(|e| Error::Io("keep the copy", e))?;
             staged.create_or_match(&destination)?;
             // Not the file, which could have changed since it was read.
             record.publish_or_match(&destination)?;
-            Ok((record.counts(), rows))
+            Ok((record.counts(), Proven::new(rows, evidence)))
         };
         promote().map_err(|e: Error| format!("promote {name} from step {step}: {e}"))
     }
@@ -510,10 +519,7 @@ impl Conclusion<'_> {
     }
 
     /// Publish the selected objects that are not verified, for another run.
-    fn remaining(&self, mut input: File, mut verified: File) -> Result<u64, Error> {
-        for file in [&mut input, &mut verified] {
-            file.rewind().map_err(|e| Error::Io("read it again", e))?;
-        }
+    fn remaining(&self, input: &Proven, verified: &Proven) -> Result<u64, Error> {
         let mut staged = Staged::new(self.root)?;
         let (_, rows) = subtract(input, verified, staged.file(), self.cancel)?;
         staged.create_or_match(&self.root.join(REMAINING))?;

@@ -5,6 +5,7 @@ wrong answers. A selection has to name exactly what the server holds.
 """
 
 import json
+import re
 import time
 from urllib.parse import parse_qsl, unquote, urlsplit
 from xml.sax.saxutils import escape
@@ -215,6 +216,17 @@ def a_listing_may_be_divided(run, work):
         "<CommonPrefixes><Prefix>d5/</Prefix></CommonPrefixes>", "") if query.get("delimiter") == "/" else text)
     assert r.code == 0 and r.count["LIST"] == 4 + 1 and frozen(path)[0] == rows(objects), (r.count, r.output)
     discard(path)
+    # It shows an object that is missing when its group is listed.
+    also = objects | named(["d5/also"])
+    for args, whole in [([], False), (["--load-op-list-sharding-mode=none"], True)]:
+        r = run(discover(work, *args), objects=also, mode=lambda n, query, text: re.sub(
+            "<Contents><Key>d5/also.*?</Contents>", "", text) if query.get("prefix") == "d5/" else text)
+        assert r.code == (0 if whole else 1), r.output
+        if whole:
+            assert frozen(path)[0] == rows(also)
+            discard(path)
+        else:
+            assert nothing(path) and "left out names that the storage had shown just before" in r.output, r.output
     # A prefix from elsewhere would select foreign objects.
     r = run(discover(work, small, prefix="d1"), objects=objects,
             mode=lambda n, query, text: text.replace("d1/", "x/") if "delimiter" in query else text)

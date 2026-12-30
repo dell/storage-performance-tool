@@ -12,7 +12,7 @@ use spt_data::Origin;
 use spt_driver_s3::{Client, Object, RequestError, Visitor, list};
 use spt_engine::{Connection, Failure, Sample, Stop, Workload};
 use spt_integrity::{
-    ALGORITHM, Completion, Counts, Manifest, Producer, Record, Sealed, Writer,
+    ALGORITHM, Completion, Counts, Manifest, Producer, Proven, Record, Sealed, Writer,
     metadata::{Headers, Metadata, Observer, Verdict},
     publish::{self, Staged},
     select, subtract,
@@ -38,8 +38,8 @@ const MAX_VERSION: usize = 1024;
 
 /// The settings under `storage.integrity`, for a step in metadata mode.
 pub(crate) struct Settings {
-    /// The selected objects. A worker has only its share, without a name.
-    input: Option<PathBuf>,
+    /// The input of all workers, once the controller has divided it.
+    pub selected: Option<Proven>,
     /// Who must have committed the input. `None` accepts any manifest.
     pub origin: Option<Origin>,
     exact: Option<u64>,
@@ -181,9 +181,8 @@ impl Settings {
             return Err("integrity manifests require a positive run.id".into());
         }
         let text = |value: &Value| value.as_str().unwrap_or_default().to_owned();
-        let input = &item["input"]["file"];
         Ok(Some(Self {
-            input: named(input).then(|| text(input).into()),
+            selected: None,
             origin,
             exact,
             selection,
@@ -490,20 +489,18 @@ impl Evidence {
         let rows = output.rows.into_inner().unwrap().finish();
         let rows = rows.map_err(|_| "cannot persist item handoff")?;
         match output.path {
-            Some(path) => self.settings.hand_off(&path, vec![rows], None, end, cancel),
+            Some(path) => self.settings.hand_off(&path, vec![rows], end, cancel),
             None => Ok(()),
         }
     }
 }
 
 impl Settings {
-    /// Publish the finished objects of all `parts` at `path`. They have to
-    /// be among those of `input`, if it is given.
+    /// Publish the finished objects of all `parts` at `path`.
     fn hand_off(
         &self,
         path: &Path,
         parts: Vec<File>,
-        input: Option<&Path>,
         end: &Outcome,
         cancel: &AtomicBool,
     ) -> Result<(), String> {
@@ -520,7 +517,7 @@ impl Settings {
             }
         }
         let exact = self.exact.is_none_or(|n| n == end.succeeded);
-        commit(path, parts, input, self, end, exact, cancel)
+        commit(path, parts, self, end, exact, cancel)
             .map_err(|e| format!("cannot commit the integrity manifest: {e}"))?;
         if end.complete && !exact {
             return Err(format!(
@@ -536,7 +533,6 @@ impl Settings {
 fn commit(
     path: &Path,
     parts: Vec<File>,
-    input: Option<&Path>,
     settings: &Settings,
     end: &Outcome,
     exact: bool,
@@ -571,12 +567,16 @@ fn commit(
             "LIST discovery found no objects, refusing to start a destructive DELETE".into(),
         ));
     }
-    if let Some(input) = input {
+    // A later step may delete whatever a worker named here.
+    if let Some(input) = &settings.selected {
         let io = |e| spt_integrity::Error::Io("compare it with the selected objects", e);
-        let input = File::open(input).map_err(io)?;
-        let mut rows = staged.file().try_clone().map_err(io)?;
-        rows.rewind().map_err(io)?;
-        subtract(input, rows, io::sink(), cancel)?;
+        let rows = staged.file().try_clone().map_err(io)?;
+        subtract(
+            input,
+            &Proven::new(rows, evidence.clone()),
+            io::sink(),
+            cancel,
+        )?;
     }
     staged.create(path)?;
     if !end.complete || !exact {
@@ -746,8 +746,7 @@ pub(crate) fn merge(
         table.flush().map_err(unwritten)?;
     }
     match output {
-        // A later step may delete whatever a worker named here.
-        Some(path) => settings.hand_off(path, parts, settings.input.as_deref(), end, cancel),
+        Some(path) => settings.hand_off(path, parts, end, cancel),
         None => Ok(()),
     }
 }
@@ -1047,6 +1046,19 @@ impl Checker {
             content,
             landed,
         } = received;
+        // The end of the connection may have come early, which is not the
+        // object's fault. It says nothing about registered memory.
+        let cut = !framed && landed.is_none();
+        let verdict = landed.unwrap_or_else(|| content.finish(&claims, length));
+        let sizes = verdict.expected.map(|expected| expected.size);
+        let cut = cut && sizes.is_some_and(|size| verdict.actual.size < size);
+        if !cut {
+            self.hashing.add(Hashing {
+                objects: 1,
+                bytes: verdict.actual.size,
+                time: verdict.hashing,
+            });
+        }
         // Its digest says nothing about the selected version. Without one,
         // the current version may have any name, but only one.
         let expected = &record.version;
@@ -1057,21 +1069,9 @@ impl Checker {
         if !expected.is_empty() && !named {
             self.evidence.unnamed.fetch_add(1, Relaxed);
         }
-        // The end of the connection may have come early, which is not the
-        // object's fault. It says nothing about registered memory.
-        let cut = !framed && landed.is_none();
-        let verdict = landed.unwrap_or_else(|| content.finish(&claims, length));
-        if cut
-            && let Some(expected) = verdict.expected
-            && verdict.actual.size < expected.size
-        {
+        if cut {
             return Err(self.failed((Failure::Storage, RequestError::Transport)));
         }
-        self.hashing.add(Hashing {
-            objects: 1,
-            bytes: verdict.actual.size,
-            time: verdict.hashing,
-        });
         // It is intact, but was stored after the selection.
         if verdict.failure.is_none() && verdict.actual.size != record.size {
             return Err(self.failed((Failure::Storage, RequestError::WrongSize)));
@@ -1221,7 +1221,7 @@ mod tests {
 
     fn settings() -> Settings {
         Settings {
-            input: None,
+            selected: None,
             origin: None,
             exact: None,
             selection: None,
@@ -1357,7 +1357,7 @@ mod tests {
             let path = dir.path().join(format!("{runs}.csv"));
             let never = AtomicBool::new(false);
             settings
-                .hand_off(&path, parts.collect(), None, &end, &never)
+                .hand_off(&path, parts.collect(), &end, &never)
                 .map(|()| {
                     let rows = std::fs::read_to_string(&path).ok()?;
                     let record = Completion::claim(&path, 7, Producer::EngineStep, "s");
@@ -1404,9 +1404,12 @@ mod tests {
             }
             writer.finish().unwrap()
         };
-        let input = dir.path().join("input.csv");
-        let selected = [("a", 1), ("b", 2), ("c", 3)];
-        manifest(File::create(&input).unwrap(), &selected);
+        let rows = [("a", 1), ("b", 2), ("c", 3)];
+        let input = manifest(tempfile::tempfile().unwrap(), &rows);
+        (&input).rewind().unwrap();
+        let evidence = spt_integrity::validate(&input).unwrap();
+        let mut settings = settings();
+        settings.selected = Some(Proven::new(input, evidence));
         let end = Outcome {
             succeeded: 2,
             delete_markers: 0,
@@ -1424,7 +1427,7 @@ mod tests {
         {
             let path = dir.path().join(format!("{i}.csv"));
             let parts = rows.map(|row| manifest(tempfile::tempfile().unwrap(), &[row]));
-            let result = settings().hand_off(&path, parts.into(), Some(&input), &end, &never);
+            let result = settings.hand_off(&path, parts.into(), &end, &never);
             assert_eq!(
                 (result.is_ok(), path.exists()),
                 (right, right),

@@ -208,12 +208,15 @@ impl<'a> DistributedStep<'a> {
             };
             let shards = if let Some(integrity) = &mut self.integrity {
                 let origin = integrity.origin.take();
-                self.plan
+                let scattered = self
+                    .plan
                     .scatter_manifest(&source, origin.as_ref(), |record| {
                         check()?;
                         record.path(&mut path);
                         one_bucket(&path)
-                    })?
+                    })?;
+                integrity.selected = Some(scattered.1);
+                scattered.0
             } else {
                 let file = spt_data::open_inventory(&source)
                     .map_err(|_| "cannot open controller inventory")?;

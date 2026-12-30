@@ -3,7 +3,7 @@
 use crate::SizeBounds;
 use crate::manifest::{MAX_ROW, Starts, Storage, open_inventory, read_at, resident};
 use spt_integrity::{
-    Completion, Error, Evidence, Producer, Record, publish::unnamed, record_length, scan,
+    Completion, Error, Evidence, Producer, Proven, Record, publish::unnamed, record_length, scan,
 };
 use std::{
     fs::File,
@@ -89,12 +89,12 @@ fn check(
 
 /// Visit every record of the manifest at `path` with its exact bytes. An
 /// error can come after the last one, when the content is not what `origin`
-/// committed.
+/// committed. Returns the file, which may soon have another name or none.
 pub fn visit_manifest(
     path: &Path,
     origin: Option<&Origin>,
     mut visit: impl FnMut(&Record, &[u8]) -> Result<(), String>,
-) -> Result<(), String> {
+) -> Result<Proven, String> {
     let (file, claim) = claimed(path, origin)?;
     let evidence = check(&file, |record, _, line| {
         visit(record, line).map_err(Error::Invalid)
@@ -102,7 +102,7 @@ pub fn visit_manifest(
     if let Some(claim) = claim {
         claim.matches(&evidence).map_err(uncommitted)?;
     }
-    Ok(())
+    Ok(Proven::new(file, evidence))
 }
 
 impl Canonical {
@@ -244,5 +244,12 @@ mod tests {
         let opened = 27 + 10 * 12;
         assert!(index(10..20, Some(opened)).unwrap_err().contains("changed"));
         assert_eq!(index(20..20, None), Ok(20));
+        // It may never end, so nobody waits for that.
+        assert!(
+            index(20..400_000, Some(opened))
+                .unwrap_err()
+                .contains("changed")
+        );
+        assert!(file.stream_position().unwrap() < 1 << 20);
     }
 }

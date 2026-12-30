@@ -219,6 +219,8 @@ def another_version_proves_nothing(run, work):
         r = run(write_verify(8, "--cleanup", *LO), versioned=True, mode=mode)
         assert r.code == 1 and len(r.objects) == 8 and r.count == {"PUT": 8, "GET": 8, "token": 16, "offer": 8}, r.count
         assert "another object version" in (r.steps[1] / "errors.log").read_text(), r.output
+        # It was hashed all the same.
+        assert r.performance("read_verify", 1, "s3-rdma")[0] == 8, r.output
 
 
 @case
