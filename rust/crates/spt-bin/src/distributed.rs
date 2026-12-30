@@ -196,6 +196,8 @@ pub fn preflight<'a>(
     scenario: &Scenario,
     options: &Verify,
 ) -> Result<Preflight<'a>, (u8, String)> {
+    // Every host is planned with a configuration per endpoint.
+    let _trust = spt_driver_s3::SharedTrust::hold();
     let prepared = match plans(resolved, scenario) {
         Ok(prepared) => prepared,
         Err(reason) => {

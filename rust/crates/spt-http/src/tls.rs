@@ -1,7 +1,7 @@
 use rustls::crypto::aws_lc_rs::{default_provider, kx_group};
 use rustls::pki_types::ServerName;
 use rustls::{ClientConfig, NamedGroup, RootCertStore, version};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard};
 use tokio::net::TcpStream;
 use tokio_rustls::{TlsConnector, client::TlsStream};
 
@@ -13,19 +13,68 @@ pub struct Tls {
     require_hybrid: bool,
 }
 
+/// Configurations made while one of these lives share a single read of the
+/// platform trust store, which takes milliseconds. Hold it only for work that
+/// makes many of them. All others read the store anew.
+pub struct SharedTrust(());
+
+struct Shared {
+    holders: usize,
+    roots: Option<Arc<RootCertStore>>,
+}
+
+static SHARED: Mutex<Shared> = Mutex::new(Shared {
+    holders: 0,
+    roots: None,
+});
+
+fn shared() -> MutexGuard<'static, Shared> {
+    SHARED.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+impl SharedTrust {
+    pub fn hold() -> Self {
+        shared().holders += 1;
+        Self(())
+    }
+}
+
+impl Drop for SharedTrust {
+    fn drop(&mut self) {
+        let mut shared = shared();
+        shared.holders -= 1;
+        if shared.holders == 0 {
+            shared.roots = None;
+        }
+    }
+}
+
+fn native_roots() -> Arc<RootCertStore> {
+    let mut shared = shared();
+    if let Some(roots) = &shared.roots {
+        return roots.clone();
+    }
+    let mut roots = RootCertStore::empty();
+    roots.add_parsable_certificates(rustls_native_certs::load_native_certs().certs);
+    let roots = Arc::new(roots);
+    if shared.holders > 0 {
+        shared.roots = Some(roots.clone());
+    }
+    roots
+}
+
 impl Tls {
-    /// Load the platform trust store once at step setup, outside the shard loop.
+    /// Trust the certificates of the platform. Call this at step setup,
+    /// outside the shard loop.
     pub fn native(mode: &str, groups: &[&str], protocols: &[&str]) -> Result<Self, String> {
-        let mut roots = RootCertStore::empty();
-        roots.add_parsable_certificates(rustls_native_certs::load_native_certs().certs);
-        Self::new(mode, groups, protocols, roots)
+        Self::new(mode, groups, protocols, native_roots())
     }
 
     fn new(
         mode: &str,
         groups: &[&str],
         protocols: &[&str],
-        roots: RootCertStore,
+        roots: Arc<RootCertStore>,
     ) -> Result<Self, String> {
         if roots.is_empty() {
             return Err("no trusted TLS certificates available".into());

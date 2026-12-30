@@ -4,7 +4,10 @@ use std::{
     ptr::NonNull,
     sync::{
         Arc, Mutex, Weak,
-        atomic::{AtomicU64, Ordering::Relaxed},
+        atomic::{
+            AtomicU64,
+            Ordering::{Acquire, Relaxed, Release},
+        },
     },
 };
 use tokio::sync::Notify;
@@ -42,14 +45,17 @@ impl Counter {
     }
     fn charge(&self, bytes: u64) -> Result<()> {
         self.used
-            .try_update(Relaxed, Relaxed, |used| {
+            .try_update(Acquire, Acquire, |used| {
                 used.checked_add(bytes).filter(|n| *n <= self.limit)
             })
             .map(|_| ())
             .map_err(|_| "RDMA mapped-byte ceiling exceeded")
     }
     fn refund(&self, bytes: u64) {
-        self.used.fetch_sub(bytes, Relaxed);
+        self.used.fetch_sub(bytes, Release);
+    }
+    fn free(&self) -> u64 {
+        self.limit - self.used.load(Acquire)
     }
 }
 
@@ -143,9 +149,11 @@ impl Charge {
 
 impl Drop for Charge {
     fn drop(&mut self) {
-        self.pool.local.refund(self.bytes);
+        // Whoever sees room in a pool has to find it in the account too. The
+        // limits of the pools add up to no more than the one of the account.
         let account = &self.pool.account;
         account.total.refund(self.bytes);
+        self.pool.local.refund(self.bytes);
         // Another pool may have found only the shared account full.
         account.refunded.notify_waiters();
     }
@@ -157,8 +165,8 @@ impl Pool {
     }
     pub(crate) fn deficit(&self, bytes: u64) -> Result<u64> {
         let charge = mapping_bytes(bytes, self.account.pages.size())?;
-        let free = |counter: &Counter| counter.limit - counter.used.load(Relaxed);
-        Ok(charge.saturating_sub(free(&self.local).min(free(&self.account.total))))
+        let local = self.local.free();
+        Ok(charge.saturating_sub(local.min(self.account.total.free())))
     }
     #[cfg(test)]
     pub(crate) fn limit(&self) -> u64 {

@@ -381,8 +381,10 @@ registers one buffer per permit in the pool of its NIC. A device that
 cannot be used stops the step. Without `--interfaces`, the engine uses one
 interface, chosen by `--rdma-device`, `--rdma-local-ip` or the route to the
 first endpoint. If you give both options, the address must belong to that
-device, with or without a fallback. Only without `--interfaces` does `--rdma-fallback` allow a step to
-continue over HTTP, on the host's route, when it has no usable device.
+device, with or without a fallback. Only a device that the host does not
+have counts as missing instead. Only without `--interfaces` does
+`--rdma-fallback` allow a step to continue over HTTP, on the host's route,
+when it has no usable device.
 Denied access to a device, a short budget or locked-memory limit and a
 buffer that cannot be registered in advance always stop the step. The
 fallback also accepts a GET that the server answers over HTTP. A declined

@@ -131,6 +131,7 @@ impl Selection {
         }
         let mut unique = std::collections::HashSet::new();
         let mut clients = Vec::with_capacity(endpoints.len());
+        let _trust = spt_driver_s3::SharedTrust::hold();
         for endpoint in &endpoints {
             if !unique.insert(endpoint) {
                 return Err("endpoint_duplicate: repeated storage endpoint".into());

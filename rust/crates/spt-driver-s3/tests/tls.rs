@@ -2,7 +2,7 @@ use base64::{Engine, engine::general_purpose::STANDARD};
 use rustls::crypto::aws_lc_rs::{default_provider, kx_group};
 use rustls::{NamedGroup, ServerConfig, pki_types::PrivatePkcs8KeyDer, version};
 use serde_json::json;
-use spt_driver_s3::{Client, ClientConfig};
+use spt_driver_s3::{Client, ClientConfig, SharedTrust};
 use std::io::{Seek, Write};
 use std::process::Command;
 use std::sync::Arc;
@@ -153,6 +153,19 @@ async fn verified_tls_and_pqc() {
         }
         peer.await.unwrap();
     }
+    // Only a holder keeps the certificates that were there before.
+    let make = || {
+        let settings = json!({"storage":{"auth":{"uid":"example","secret":"sample"},"net":{"ssl":{"enabled":true}}}});
+        ClientConfig::from_config(&settings).map(drop)
+    };
+    let (outer, inner) = (SharedTrust::hold(), SharedTrust::hold());
+    make().unwrap();
+    file.set_len(0).unwrap();
+    make().unwrap();
+    drop(inner);
+    make().unwrap();
+    drop(outer);
+    assert!(make().unwrap_err().contains("no trusted TLS certificates"));
     assert!(rustls::crypto::CryptoProvider::get_default().is_none());
 }
 

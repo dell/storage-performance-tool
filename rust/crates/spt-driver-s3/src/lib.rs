@@ -9,6 +9,7 @@ mod signing;
 
 use serde_json::Value;
 use signing::{Credentials, Signer};
+pub use spt_http::SharedTrust;
 use std::fmt;
 use std::sync::Arc;
 use std::time::SystemTime;
