@@ -601,7 +601,9 @@ fn admitted_workers_keep_their_own_overrides() {
     );
     assert_eq!(used(&[1]), (vec![], names(&["eth9"])));
     assert_eq!(used(&[3]), (vec![], names(&["eth3"])));
-    assert!(spt_cluster::admitted(&base, &[0, 4]).is_err());
+    for outside in [&[0, 4][..], &[4], &[]] {
+        assert!(spt_cluster::admitted(&base, outside).is_err());
+    }
     let unknown = config(&["--storage-net-nodeInterfaces-one=eth0"]);
     assert!(spt_cluster::admitted(&unknown, &[0]).is_err());
 }

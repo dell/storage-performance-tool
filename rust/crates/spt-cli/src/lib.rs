@@ -198,13 +198,8 @@ impl Flags {
         {
             return Err("--interfaces requires an S3 workload".into());
         }
-        if workload == Workload::Mock
-            && rdma::selected(self.s3_driver.as_deref(), &self.rdma, &env)?
-        {
-            // A typing error must not wait for the first S3 run.
-            self.rdma.settings(&env, &mut Vec::new())?;
-        }
         let target = if workload == Workload::Mock {
+            self.rdma.check(self.s3_driver.as_deref(), &env)?;
             None
         } else {
             Some(self.s3(&env, &mut run)?)

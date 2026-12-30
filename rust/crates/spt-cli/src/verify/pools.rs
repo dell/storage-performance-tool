@@ -128,9 +128,11 @@ impl Pools {
             }
             self.rdma_pool_shortfall = Some(mode.to_owned());
         }
+        if sizing || self.rdma_threshold.is_some() {
+            self.threshold_bytes = crate::rdma::threshold(&self.rdma_threshold, env)?;
+        }
         if sizing {
             // Preview what a run in this environment would do.
-            self.threshold_bytes = crate::rdma::threshold(&self.rdma_threshold, env)?;
             self.rdma_buffer_pool = switch(self.rdma_buffer_pool, env, "RDMA_BUFFER_POOL")?;
         }
         Ok(())

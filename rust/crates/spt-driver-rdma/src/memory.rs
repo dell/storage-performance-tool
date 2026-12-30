@@ -58,6 +58,10 @@ struct Account {
     budget: Budget,
     memlock: u64,
     pages: Pages,
+    // Signalled when a mapping ends, whichever pool it belonged to.
+    refunded: Arc<Notify>,
+    // Address space kept for unconfirmed tokens.
+    reserved: AtomicU64,
 }
 
 pub struct Engine(Arc<Account>);
@@ -89,6 +93,8 @@ impl Engine {
             budget,
             memlock,
             pages,
+            refunded: Arc::default(),
+            reserved: AtomicU64::new(0),
         }))
     }
     pub fn budget(&self) -> Budget {
@@ -119,7 +125,7 @@ impl Engine {
 pub(crate) struct Pool {
     account: Arc<Account>,
     local: Arc<Counter>,
-    // Signalled whenever a buffer or its charge comes back.
+    // Signalled when a buffer becomes idle.
     freed: Arc<Notify>,
 }
 
@@ -138,8 +144,10 @@ impl Charge {
 impl Drop for Charge {
     fn drop(&mut self) {
         self.pool.local.refund(self.bytes);
-        self.pool.account.total.refund(self.bytes);
-        self.pool.wake();
+        let account = &self.pool.account;
+        account.total.refund(self.bytes);
+        // Another pool may have found only the shared account full.
+        account.refunded.notify_waiters();
     }
 }
 
@@ -163,6 +171,9 @@ impl Pool {
     }
     pub(crate) fn freed(&self) -> Arc<Notify> {
         self.freed.clone()
+    }
+    pub(crate) fn refunded(&self) -> Arc<Notify> {
+        self.account.refunded.clone()
     }
     pub(crate) fn wake(&self) {
         self.freed.notify_waiters();
@@ -206,6 +217,11 @@ impl Pool {
             )
         };
         if raw == libc::MAP_FAILED {
+            if self.account.reserved.load(Relaxed) > 0 {
+                return Err(
+                    "RDMA mapping failed, addresses of unconfirmed requests stay reserved until this process ends",
+                );
+            }
             return Err("RDMA mapping failed, check available memory and provisioned huge pages");
         }
         let Some(address) = NonNull::new(raw) else {
@@ -271,6 +287,9 @@ impl Drop for Mapping {
         if !released {
             // Never refund pages that may still be mapped.
             charge.quarantine();
+        } else if self.exposed {
+            let account = &charge.pool.account;
+            account.reserved.fetch_add(charge.bytes, Relaxed);
         }
     }
 }

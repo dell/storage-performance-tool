@@ -119,6 +119,9 @@ impl Settings {
         };
         let device = text("device")?;
         let address = text("localIp")?;
+        if !nic_set && !address.is_empty() && address.parse::<Ipv4Addr>().is_err() {
+            return Err("storage.rdma.localIp must be an IPv4 address".into());
+        }
         let single = if nic_set {
             None
         } else if !matches!(device, "" | "auto") {

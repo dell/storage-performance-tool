@@ -184,11 +184,11 @@ impl Share {
 ///
 /// The limits of all pools must fit the process ceiling together. Otherwise
 /// one NIC could wait forever for memory that another NIC holds idle.
-/// `spare` is the locked memory that known demand leaves for the rest.
+/// `lockable` is the locked memory that these pools may use.
 fn shares(
     step: &StepDemand,
     available: u64,
-    spare: u64,
+    lockable: u64,
     nics: usize,
     page: u64,
 ) -> Result<Vec<Share>> {
@@ -236,7 +236,15 @@ fn shares(
         shares[i].known += extra;
         free -= extra;
     }
-    free = free.min(spare / nics as u64);
+    // A NIC with fewer permits leaves part of its share. Known demand uses
+    // less than planned when the budget is short.
+    let assigned: u64 = step
+        .drivers
+        .iter()
+        .zip(&shares)
+        .flat_map(|(driver, share)| driver.nics.iter().map(|nic| share.on(nic.need_bytes)))
+        .sum();
+    free = available.min(lockable).saturating_sub(assigned) / nics as u64;
     let minimum = mapping_bytes(registration_size(0)?, page)?;
     for (position, &i) in unknown.iter().enumerate() {
         let remaining = (unknown.len() - position) as u64;
@@ -288,17 +296,27 @@ impl Engine {
             .map(|n| n.need_bytes)
             .sum::<u64>();
         let live = self.mapped();
-        let spare = self
-            .memlock()
-            .saturating_sub(live)
-            .checked_sub(needed)
-            .ok_or("insufficient RLIMIT_MEMLOCK for RDMA buffers")?;
+        let lockable = self.memlock().saturating_sub(live);
+        if lockable < needed {
+            return Err("insufficient RLIMIT_MEMLOCK for RDMA buffers");
+        }
         let available = self.budget().budget_bytes.saturating_sub(live);
         let shortfall = step.pools_need_bytes > available;
         if shortfall && !policy.warn {
             return Err("RDMA pool shortfall");
         }
-        let limits = shares(step, available, spare, names.len(), self.pages().size())?;
+        let limits = shares(step, available, lockable, names.len(), self.pages().size())?;
+        // Without any share, every buffer of a later size would be refused.
+        let starved = |(driver, share): (&spt_nic::pool::DriverDemand, &Share)| {
+            share.known + share.extra == 0
+                && driver
+                    .operations
+                    .iter()
+                    .any(|op| op.demand == State::Unknown)
+        };
+        if !policy.warn && step.drivers.iter().zip(&limits).any(starved) {
+            return Err("no memory left for RDMA buffers of unknown size");
+        }
         let mut prepared = Prepared {
             drivers: Vec::with_capacity(step.drivers.len()),
             shortfall,

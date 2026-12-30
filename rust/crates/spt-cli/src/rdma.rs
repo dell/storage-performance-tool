@@ -45,38 +45,59 @@ pub(super) struct RdmaFlags {
     pub rdma_log_level: Option<String>,
 }
 
-/// Which S3 driver the flags and the environment select.
+#[derive(Clone, Copy, PartialEq)]
+pub(super) enum Driver {
+    Http,
+    Rdma,
+    Aws,
+}
+
+/// Whether an S3 workload uses RDMA.
 pub(super) fn selected(
     driver: Option<&str>,
     flags: &RdmaFlags,
     env: &Environment,
 ) -> Result<bool, String> {
-    // A flag of either kind outranks both variables.
-    let explicit = driver.is_some() || flags.use_rdma.is_some();
-    let rdma = if explicit {
-        flags.use_rdma
-    } else {
-        switch(None, env, "SPT_RDMA")?
-    };
-    let driver = match (driver, env.get("SPT_S3_DRIVER")) {
-        (None, Some(name)) => match (flags.use_rdma, name.eq_ignore_ascii_case("rdma")) {
-            (None, _) | (Some(false), false) => Some(name),
-            _ => None,
-        },
-        (name, _) => name,
-    };
-    let driver = driver.map(str::to_ascii_lowercase);
-    match driver.as_deref() {
-        Some("rdma") => Ok(true),
-        Some("aws") => Err(
+    match Driver::selected(driver, flags, env)? {
+        Driver::Aws => Err(
             "the AWS SDK driver is not part of this build, use --s3-driver default or rdma".into(),
         ),
-        Some("" | "default" | "netty" | "s3") if rdma == Some(true) => {
-            Err("--use-rdma conflicts with the selected --s3-driver or SPT_S3_DRIVER".into())
+        driver => Ok(driver == Driver::Rdma),
+    }
+}
+
+impl Driver {
+    /// Which S3 driver the flags and the environment name.
+    pub fn selected(
+        driver: Option<&str>,
+        flags: &RdmaFlags,
+        env: &Environment,
+    ) -> Result<Self, String> {
+        // A flag of either kind outranks both variables.
+        let explicit = driver.is_some() || flags.use_rdma.is_some();
+        let rdma = if explicit {
+            flags.use_rdma
+        } else {
+            switch(None, env, "SPT_RDMA")?
+        };
+        let driver = match (driver, env.get("SPT_S3_DRIVER")) {
+            (None, Some(name)) => match (flags.use_rdma, name.eq_ignore_ascii_case("rdma")) {
+                (None, _) | (Some(false), false) => Some(name),
+                _ => None,
+            },
+            (name, _) => name,
+        };
+        let driver = driver.map(str::to_ascii_lowercase);
+        match driver.as_deref() {
+            Some("rdma") => Ok(Self::Rdma),
+            Some("" | "aws" | "default" | "netty" | "s3") if rdma == Some(true) => {
+                Err("--use-rdma conflicts with the selected --s3-driver or SPT_S3_DRIVER".into())
+            }
+            Some("aws") => Ok(Self::Aws),
+            None if rdma == Some(true) => Ok(Self::Rdma),
+            Some("" | "default" | "netty" | "s3") | None => Ok(Self::Http),
+            Some(_) => Err("--s3-driver must be default, netty, aws or rdma".into()),
         }
-        Some("" | "default" | "netty" | "s3") => Ok(false),
-        None => Ok(rdma == Some(true)),
-        Some(_) => Err("--s3-driver must be default, netty, aws or rdma".into()),
     }
 }
 
@@ -95,6 +116,22 @@ pub(super) fn threshold(flag: &Option<String>, env: &Environment) -> Result<u64,
 }
 
 impl RdmaFlags {
+    /// Check what a mock run does not use. A typing error must not wait for
+    /// the first S3 run.
+    pub fn check(&self, driver: Option<&str>, env: &Environment) -> Result<(), String> {
+        match Driver::selected(driver, self, env)? {
+            Driver::Rdma => self.settings(env, &mut Vec::new()).map(drop),
+            _ => self.shortfall(env).map(drop),
+        }
+    }
+
+    fn shortfall<'a>(&'a self, env: &'a Environment) -> Result<&'a str, String> {
+        match text(&self.rdma_pool_shortfall, env, "RDMA_POOL_SHORTFALL").unwrap_or("fail") {
+            mode @ ("fail" | "warn") => Ok(mode),
+            _ => Err("--rdma-pool-shortfall or RDMA_POOL_SHORTFALL must be fail or warn".into()),
+        }
+    }
+
     fn device<'a>(&'a self, env: &'a Environment) -> (&'a str, &'a str) {
         let device = text(&self.rdma_device, env, "RDMA_DEVICE").filter(|s| !s.is_empty());
         let address = text(&self.rdma_local_ip, env, "RDMA_LOCAL_IP").unwrap_or_default();
@@ -121,10 +158,7 @@ impl RdmaFlags {
             .or(env.parse("RDMA_TIMEOUT_MS", self.rdma_timeout_ms.is_none())?)
             .unwrap_or(30_000)
             .max(0);
-        let mode = text(&self.rdma_pool_shortfall, env, "RDMA_POOL_SHORTFALL").unwrap_or("fail");
-        if !matches!(mode, "fail" | "warn") {
-            return Err("--rdma-pool-shortfall or RDMA_POOL_SHORTFALL must be fail or warn".into());
-        }
+        let mode = self.shortfall(env)?;
         let copies = self
             .rdma_copy_threads
             .or(env.parse("RDMA_COPY_THREADS", self.rdma_copy_threads.is_none())?)

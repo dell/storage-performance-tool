@@ -473,6 +473,30 @@ fn shares_use_page_charges_and_recover_an_unusable_remainder() {
 }
 
 #[test]
+fn unknown_demand_takes_what_known_demand_leaves() {
+    let names = ["a", "b", "c", "d"].map(String::from);
+    let mut plan = request();
+    plan.steps[0].drivers[1].operations[0].sizes = Sizes {
+        unknown: Some("late inventory".into()),
+        ..Default::default()
+    };
+    let known = &mut plan.steps[0].drivers[0];
+    known.concurrency = 5;
+    known.operations[0].sizes.range = Some([2 * MIB; 2]);
+    let extra = |plan: &Request, nics: usize, available, lockable| {
+        let report = plan.estimate(&names[..nics], 4096).unwrap();
+        shares(&report.steps[0], available, lockable, nics, 4096).unwrap()[1].extra
+    };
+    // Only the first NIC has two permits. The others leave 2 MiB each.
+    assert_eq!(extra(&plan, 4, 16 * MIB, 16 * MIB), MIB);
+    // The budget limits known demand to 8 of its 16 MiB of locked memory.
+    let known = &mut plan.steps[0].drivers[0];
+    known.concurrency = 4;
+    known.operations[0].sizes.range = Some([4 * MIB; 2]);
+    assert_eq!(extra(&plan, 2, 10 * MIB, 16 * MIB), MIB);
+}
+
+#[test]
 fn pool_limits_fit_the_process_ceiling_together() {
     let names = ["a".to_owned(), "b".into(), "c".into()];
     for unknown in [false, true] {
@@ -504,11 +528,16 @@ fn pool_limits_fit_the_process_ceiling_together() {
                         warn: false,
                         prewarm: false,
                     };
-                    let step = account
-                        .prepare_with(&plan, 0, &names, &owners, policy, || false)
-                        .unwrap();
-                    let limits = step.drivers.iter().flatten().map(|p| p.pool.limit());
-                    assert!(limits.sum::<u64>() <= memlock, "{permits} {largest}");
+                    let step = account.prepare_with(&plan, 0, &names, &owners, policy, || false);
+                    // Later sizes need at least one buffer on each NIC.
+                    if unknown && memlock < needed + 3 * MIB {
+                        assert!(step.is_err());
+                        continue;
+                    }
+                    let limits = step.unwrap().drivers.into_iter().flatten();
+                    let limits = limits.map(|p| p.pool.limit()).collect::<Vec<_>>();
+                    assert!(!unknown || limits.iter().all(|limit| *limit > 0));
+                    assert!(limits.iter().sum::<u64>() <= memlock, "{permits} {largest}");
                 }
             }
         }

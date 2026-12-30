@@ -40,16 +40,24 @@ __attribute__((unused)) static int fault(const char *name, unsigned long call) {
     return 0;
 }
 
+/* A failed call reports missing access, or with the fault "unsupported" an
+ * adapter that cannot do this at all. */
+__attribute__((unused)) static void *refuse(void) {
+    errno = fault("unsupported", 1) ? EOPNOTSUPP : EPERM;
+    return NULL;
+}
+
 #ifdef MLX5
-_Bool mlx5dv_is_supported(void *device) { return device != NULL; }
+_Bool mlx5dv_is_supported(void *device) { return device != NULL && !fault("mlx5", 1); }
 
 void *mlx5dv_create_qp(void *context, void *queue, void *mlx) {
     /* A DC target on a shared receive queue and an explicit domain. */
     if (!context || FIELD(uint32_t, queue, 52) != 255 || !FIELD(void *, queue, 24) ||
-        !FIELD(void *, queue, 64) || FIELD(uint32_t, mlx, 16) != 1 || fault("qp", 1)) {
+        !FIELD(void *, queue, 64) || FIELD(uint32_t, mlx, 16) != 1) {
         errno = EINVAL;
         return NULL;
     }
+    if (fault("qp", 1)) return refuse();
     note("qp", 1);
     return calloc(1, 256);
 }
@@ -152,7 +160,7 @@ void ibv_free_device_list(void **list) { free(list); }
 const char *ibv_get_device_name(void *entry) { return entry; }
 
 static void *object(const char *name) {
-    if (fault(name, 1)) return NULL;
+    if (fault(name, 1)) return refuse();
     note(name, 1);
     return calloc(1, 256);
 }

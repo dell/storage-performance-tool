@@ -191,9 +191,12 @@ impl Selection {
                     None => select(&self.interfaces, true),
                     Some(single) => single
                         .interface(first.0, first.1)
-                        .and_then(|name| select(&[name], true))
-                        .and_then(|plan| single.check(&inv, &plan).map(|()| plan)),
+                        .and_then(|name| select(&[name], true)),
                 };
+                // Contradictory arguments are never a reason for HTTP.
+                if let (Some(single), Ok(plan)) = (&single, &planned) {
+                    single.check(&inv, plan)?;
+                }
                 // A selection that does not fit this host is an argument
                 // error. Admission can only fail while the step starts.
                 let mut selected = false;

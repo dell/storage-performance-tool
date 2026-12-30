@@ -154,7 +154,7 @@ class Storage(BaseHTTPRequestHandler):
         memory = Memory(server.directory, token)
         if server.mode == "slow":
             time.sleep(0.05)
-        if server.mode == "error" and number % 2 == 0:
+        if server.mode == "failing" or (server.mode == "error" and number % 2 == 0):
             return self.reply(503, b"private-response")
         if server.mode in ("ignored", "refused"):
             # An S3 server without RDMA answers as if there was no token.
@@ -231,7 +231,7 @@ class Run:
     """One spt process and everything that it left behind."""
 
     def __init__(self, options, work, args, mode="", fault="", objects=None, stop=None, engine=False,
-                 later=False):
+                 later=False, limit=None):
         self.work = work
         # A controller keeps each worker's files under the worker's number.
         self.node = ".node-000" if engine else ""
@@ -254,8 +254,9 @@ class Run:
                 command = ["run", *args, "--headless", "-b", "fixture", "-e", endpoints,
                            "--log-dir", str(work)]
             started = time.monotonic()
+            prefix = ["prlimit", f"--as={limit}"] if limit else []
             process = subprocess.Popen(
-                [options.binary, *command],
+                [*prefix, options.binary, *command],
                 cwd=work,
                 env={
                     "HOME": str(work),
@@ -505,6 +506,17 @@ def a_failed_cleanup_ends_the_wait_for_its_buffer(run, work):
 
 
 @case
+def exhausted_addresses_are_explained(run, work):
+    # Every refused request keeps its addresses, but not its memory.
+    path, objects = inventory(work, [16 * MIB])
+    r = run(["read", "--items-file", str(path), "-n", "60", *LO, "--rdma-fallback"], mode="failing",
+            objects=objects, limit=640 * MIB)
+    assert r.code == 0 and 0 < r.count["GET rdma"] < 60 and r.count["GET http"] > 0, (r.count, r.output)
+    assert "addresses of unconfirmed requests stay reserved" in r.log("messages")
+    r.released()
+
+
+@case
 def waiting_operations_keep_their_order(run, work):
     # The large object needs the whole pool, which small ones keep busy.
     sizes = [MIB] * 3 + [4 * MIB] + [MIB] * 60
@@ -518,13 +530,22 @@ def waiting_operations_keep_their_order(run, work):
 
 
 @case
+def cleanup_failure_after_a_finished_transfer_ends_the_wait(run, work):
+    # Here only the cleanup's own signal can wake the waiting operation.
+    r = run(write(2, *LO, "--rdma-buffer-pool=false", "--rdma-pool-budget", "1MiB", "--rdma-pool-shortfall",
+                  "warn", size="1MiB", threads=2), mode="slow", fault="dereg:1")
+    assert r.code == 1 and "RDMA cleanup failed" in r.output and r.seconds < 10, (r.seconds, r.output)
+    assert r.count["PUT rdma"] == 1 and r.events["dereg-failed"] == 1
+
+
+@case
 def an_endpoint_recovers_when_its_trial_had_no_buffer(run, work):
     # Most items can never have a buffer. One must not take the only trial
     # of the endpoint that was down.
     path, objects = inventory(work, [2 * MIB] * 10 + [64 * KIB])
     r = run(["read", "--items-file", str(path), "-d", "3s", "-t", "1", *LO, "--rdma-threshold", "0",
              "--rdma-pool-budget", "1MiB", "--rdma-pool-shortfall", "warn", "--engine-override",
-             "load.op.limit.rate=400"],
+             "load.op.limit.rate=400", "--engine-override", "load.op.shuffle=false"],
             objects=objects, later=True)
     assert r.ports[r.port] > 5, (r.ports, r.output)
 
@@ -546,7 +567,9 @@ def one_device_may_fall_back_to_http(run, work):
     missing = ["--rdma-device", "mlx5_99", "--use-rdma"]
     foreign = [*ONE, "--rdma-local-ip", "192.0.2.9"]
     # The route to a loopback endpoint never carries RDMA.
-    for choice, fault, code in [(ONE, "open:1", 1), (missing, "", 2), (foreign, "", 2), (["--use-rdma"], "", 2)]:
+    for choice, fault, code in [(ONE, "mlx5:1", 1), (ONE, "port:1", 1), (ONE, "open:1,unsupported:1", 1),
+                                (ONE, "qp:1,unsupported:1", 1), (missing, "", 2), (foreign, "", 2),
+                                (["--use-rdma"], "", 2)]:
         r = run(write(3, *choice, size="1MiB"), fault=fault)
         assert r.code == code and not r.count, (choice, r.output)
         r = run(write(3, *choice, "--rdma-fallback", size="1MiB"), fault=fault)
@@ -566,9 +589,17 @@ def one_device_takes_a_matching_address(run, work):
 
 
 @case
+def the_fallback_never_hides_wrong_arguments(run, work):
+    for args, text in [(["--rdma-device", "mlx5_99", "--rdma-local-ip", "127.0.0.1"], "does not belong"),
+                       (["--rdma-local-ip", "::1"], "must be an IPv4 address")]:
+        r = run(write(2, "--use-rdma", "--rdma-fallback", *args, size="1MiB"))
+        assert r.code == 2 and not r.count and text in r.output, (args, r.output)
+
+
+@case
 def the_fallback_never_hides_a_refused_admission(run, work):
     for args, fault in [(["--rdma-pool-budget", "512KiB"], ""), (["--rdma-pool-budget", "64TiB"], ""),
-                        ([], "reg:1")]:
+                        *(([], f"{name}:1") for name in ("open", "pd", "cq", "srq", "qp", "reg"))]:
         r = run(write(2, *ONE, "--rdma-fallback", *args, size="1MiB"), fault=fault)
         assert r.code == 1 and not r.count and "RDMA admission failed" in r.output, (args, r.output)
         r.released()

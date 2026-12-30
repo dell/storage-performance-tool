@@ -140,6 +140,34 @@ pub struct Preflight<'a> {
     prepared: Vec<DistributedStep<'a>>,
 }
 
+/// Whether some allowed selection of `hosts` can run every step. The search
+/// has a limit, so for a large fleet `true` can also mean unknown.
+fn viable(hosts: usize, minimum: usize, mut runs: impl FnMut(&[usize]) -> bool) -> bool {
+    // Planning one host takes well below a millisecond.
+    let mut budget: usize = 2048;
+    for n in (minimum.max(1)..=hosts).rev() {
+        let mut kept: Vec<usize> = (0..n).collect();
+        loop {
+            let Some(rest) = budget.checked_sub(n) else {
+                return true;
+            };
+            budget = rest;
+            if runs(&kept) {
+                return true;
+            }
+            // The next selection of this size, in ascending order.
+            let Some(i) = (0..n).rev().find(|&i| kept[i] < hosts - n + i) else {
+                break;
+            };
+            let next = kept[i] + 1;
+            for (offset, host) in kept[i..].iter_mut().enumerate() {
+                *host = next + offset;
+            }
+        }
+    }
+    false
+}
+
 /// Refuse a run before contacting any host. With a flexible minimum a
 /// smaller fleet may be able to run a step that the whole fleet cannot,
 /// for example one operation. The admitted fleet is planned again.
@@ -151,13 +179,13 @@ pub fn preflight<'a>(
     let prepared = match plans(resolved, scenario) {
         Ok(prepared) => prepared,
         Err(reason) => {
-            let n = options.minimum;
-            let runs = |first| {
-                let hosts: Vec<_> = (first..first + n).collect();
-                reassign(resolved, &hosts).and_then(|steps| plans(&steps, scenario).map(drop))
+            let hosts = options.hosts.len();
+            let runs = |kept: &[usize]| {
+                reassign(resolved, kept)
+                    .and_then(|steps| plans(&steps, scenario).map(drop))
+                    .is_ok()
             };
-            let spare = options.hosts.len() - n;
-            if spare == 0 || !(0..=spare).any(|first| runs(first).is_ok()) {
+            if options.minimum == hosts || !viable(hosts, options.minimum, runs) {
                 return Err(reason);
             }
             Vec::new()
@@ -295,5 +323,32 @@ impl Execution<'_> {
             self.execute(plan).map_err(failure)?;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::viable;
+
+    #[test]
+    fn every_selection_of_a_small_fleet_is_tried_once() {
+        for hosts in 1..=6 {
+            for minimum in 1..=hosts {
+                let mut seen = std::collections::HashSet::new();
+                let found = viable(hosts, minimum, |kept| {
+                    assert!(kept.is_sorted_by(|a, b| a < b) && kept.iter().all(|&i| i < hosts));
+                    assert!(kept.len() >= minimum && seen.insert(kept.to_vec()));
+                    false
+                });
+                let expected = (0u32..1 << hosts).filter(|m| m.count_ones() as usize >= minimum);
+                assert!(
+                    !found && seen.len() == expected.count(),
+                    "{hosts} {minimum}"
+                );
+            }
+        }
+        assert!(viable(3, 1, |kept| kept == [0, 2]));
+        // An incomplete search must not refuse the run.
+        assert!(viable(200, 100, |_| false));
     }
 }

@@ -59,11 +59,20 @@ impl NicPool {
         Ok(lease)
     }
 
+    /// The registration for this payload, if an empty pool could hold it.
+    pub(crate) fn class(&self, bytes: u64) -> Result<u64> {
+        self.pool.check()?;
+        let class = registration_size(bytes)?;
+        if !self.pool.fits(class)? {
+            return Err("RDMA mapped-byte ceiling exceeded");
+        }
+        Ok(class)
+    }
+
     /// `None` means that the buffer fits this pool, but not until a live
     /// transfer returns or retires its own. An error is final.
     pub fn take(&mut self, bytes: u64) -> Result<Option<RdmaLease>> {
-        self.pool.check()?;
-        let class = registration_size(bytes)?;
+        let class = self.class(bytes)?;
         // Leave a larger buffer for the request that needs it.
         let size = |lease: &RdmaLease| lease.capacity() as u64;
         let exact = self.idle.iter().position(|lease| size(lease) == class);
@@ -75,9 +84,6 @@ impl NicPool {
         if let Some(i) = fitting {
             self.counts.hits += 1;
             return Ok(Some(self.idle.swap_remove(i)));
-        }
-        if !self.pool.fits(class)? {
-            return Err("RDMA mapped-byte ceiling exceeded");
         }
         // Plan eviction using actual page charges. If even all idle regions
         // cannot cover the deficit, keep them registered for smaller calls.
@@ -106,10 +112,6 @@ impl NicPool {
         self.idle.push(lease);
         self.pool.wake();
         Ok(())
-    }
-
-    pub(crate) fn freed(&self) -> Arc<tokio::sync::Notify> {
-        self.pool.freed()
     }
 
     pub fn counts(&self) -> PoolCounts {

@@ -1,6 +1,7 @@
 //! Linux glibc rdma-core ABI. Use the exported compatibility functions,
 //! never a provider's private dispatch table or a header-only wrapper.
 mod dc;
+use crate::Refusal;
 pub use dc::{Completed, Target, Transfer};
 use std::{
     ffi::{CStr, c_char, c_int, c_void},
@@ -96,16 +97,16 @@ impl Runtime {
     }
 
     /// Only open the device selected by this worker's NIC plan.
-    pub fn domain(self: &Arc<Self>, device: &str) -> Result<Domain> {
+    pub fn domain(self: &Arc<Self>, device: &str) -> std::result::Result<Domain, Refusal> {
         crate::healthy()?;
         let mut count = 0;
         // SAFETY: count is writable. A non-null result owns count devices
         // until free_list. The opened context holds its own reference.
         let devices = unsafe { (self.list)(&mut count) };
         if devices.is_null() {
-            return Err("cannot enumerate RDMA devices");
+            return Err(Refusal::last("cannot enumerate RDMA devices"));
         }
-        let mut context = None;
+        let mut context = Err(Refusal::Unavailable("selected RDMA device not supported"));
         for i in 0..count {
             // SAFETY: i is inside this list. libibverbs owns device names
             // and keeps them NUL-terminated for the lifetime of the list.
@@ -117,7 +118,8 @@ impl Runtime {
                 let name = (self.name)(entry);
                 if !name.is_null() && CStr::from_ptr(name).to_bytes() == device.as_bytes() {
                     if (self.api.supported)(entry) {
-                        context = NonNull::new((self.open)(entry));
+                        context = NonNull::new((self.open)(entry))
+                            .ok_or_else(|| Refusal::last("cannot open selected RDMA device"));
                     }
                     break;
                 }
@@ -127,19 +129,20 @@ impl Runtime {
         unsafe {
             (self.free_list)(devices);
         }
-        let context = context.ok_or("cannot open selected RDMA device")?;
+        let context = context?;
         // SAFETY: the open call returned an owned context.
         let pd = unsafe { (self.allocate)(context.as_ptr()) };
         let Some(pd) = NonNull::new(pd) else {
+            let refusal = Refusal::last("cannot allocate RDMA protection domain");
             // SAFETY: allocation failed and the context has no children.
             unsafe {
                 if (self.close)(context.as_ptr()) != 0 {
                     crate::quarantine();
                     std::mem::forget(self.clone());
-                    return Err(crate::QUARANTINED);
+                    return Err(crate::QUARANTINED.into());
                 }
             }
-            return Err("cannot allocate RDMA protection domain");
+            return Err(refusal);
         };
         Ok(Domain {
             runtime: self.clone(),

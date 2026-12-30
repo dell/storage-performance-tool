@@ -24,6 +24,7 @@ struct Shared {
     // or one lane could take the same buffer forever.
     turn: tokio::sync::Mutex<()>,
     freed: Arc<Notify>,
+    refunded: Arc<Notify>,
 }
 
 struct Queue {
@@ -37,11 +38,20 @@ impl Shared {
     }
 }
 
-struct Waiting<'a>(&'a Shared);
+struct Waiting<'a>(Option<&'a Shared>);
+
+impl Waiting<'_> {
+    /// Leave together with the buffer, so that no later request sees a
+    /// waiter that has already been served.
+    fn served(mut self, queue: &mut Queue) {
+        self.0 = None;
+        queue.waiting -= 1;
+    }
+}
 
 impl Drop for Waiting<'_> {
     fn drop(&mut self) {
-        if let Ok(mut queue) = self.0.queue.lock() {
+        if let Some(Ok(mut queue)) = self.0.map(|shared| shared.queue.lock()) {
             queue.waiting -= 1;
         }
     }
@@ -55,6 +65,24 @@ pub enum Refusal {
     /// Access, memory, registration or cleanup. Never a reason to carry on
     /// over another transport.
     Denied(&'static str),
+}
+
+impl Refusal {
+    /// Judge a failed provider call. Only a device that cannot do this at
+    /// all is unavailable. Everything else, including an unknown code, may
+    /// be a matter of access or resources.
+    pub(crate) fn provider(code: i32, reason: &'static str) -> Self {
+        match code {
+            libc::EOPNOTSUPP | libc::ENOSYS | libc::ENODEV => Self::Unavailable(reason),
+            _ => Self::Denied(reason),
+        }
+    }
+
+    /// For calls that report through `errno`. Use it before any other call.
+    pub(crate) fn last(reason: &'static str) -> Self {
+        let code = std::io::Error::last_os_error().raw_os_error();
+        Self::provider(code.unwrap_or(0), reason)
+    }
 }
 
 impl From<&'static str> for Refusal {
@@ -95,8 +123,7 @@ impl Engine {
             if runtime.is_none() {
                 runtime = Some(Arc::new(Runtime::load().map_err(Refusal::Unavailable)?));
             }
-            let target = runtime.as_ref().unwrap().target(name, gid);
-            target.map_err(Refusal::Unavailable)
+            runtime.as_ref().unwrap().target(name, gid)
         })
     }
 
@@ -134,7 +161,8 @@ impl Engine {
                 .collect::<Vec<_>>();
             let ready = self.prepare(request, index, &plan.nic_set, &domains, policy, stop)?;
             let share = |pool: NicPool| Shared {
-                freed: pool.freed(),
+                freed: pool.pool.freed(),
+                refunded: pool.pool.refunded(),
                 queue: Mutex::new(Queue { pool, waiting: 0 }),
                 turn: tokio::sync::Mutex::new(()),
             };
@@ -175,30 +203,38 @@ impl Admitted {
     /// Cancellation safe. A dropped wait holds no buffer.
     async fn take(&self, driver: usize, nic: usize, bytes: u64) -> Result<RdmaLease> {
         let shared = self.shared(driver, nic)?;
-        let _waiting = {
+        let waiting = {
             let mut queue = shared.lock()?;
-            if queue.waiting == 0
-                && let Some(lease) = queue.pool.take(bytes)?
-            {
+            if queue.waiting > 0 {
+                // A buffer that can never exist must not wait for others.
+                queue.pool.class(bytes)?;
+            } else if let Some(lease) = queue.pool.take(bytes)? {
                 return Ok(lease);
             }
             queue.pool.counts.exhausted += 1;
             queue.waiting += 1;
-            Waiting(shared)
+            Waiting(Some(shared))
         };
         let _turn = shared.turn.lock().await;
         loop {
             // Register before looking again, or a signal in between is lost.
             let mut freed = std::pin::pin!(shared.freed.notified());
+            let mut refunded = std::pin::pin!(shared.refunded.notified());
             let mut failed = std::pin::pin!(CLEANUP_FAILED.notified());
             freed.as_mut().enable();
+            refunded.as_mut().enable();
             failed.as_mut().enable();
-            // This also reports a failed cleanup.
-            if let Some(lease) = shared.lock()?.pool.take(bytes)? {
-                return Ok(lease);
+            {
+                let mut queue = shared.lock()?;
+                // This also reports a failed cleanup.
+                if let Some(lease) = queue.pool.take(bytes)? {
+                    waiting.served(&mut queue);
+                    return Ok(lease);
+                }
             }
             tokio::select! {
                 _ = freed => {}
+                _ = refunded => {}
                 _ = failed => {}
             }
         }

@@ -381,11 +381,22 @@ registers one buffer per permit in the pool of its NIC. A device that
 cannot be used stops the step. Without `--interfaces`, the engine uses one
 interface, chosen by `--rdma-device`, `--rdma-local-ip` or the route to the
 first endpoint. If you give both options, the address must belong to that
-device. Only without `--interfaces` does `--rdma-fallback` allow a step to
+device, with or without a fallback. Only without `--interfaces` does `--rdma-fallback` allow a step to
 continue over HTTP, on the host's route, when it has no usable device.
 Denied access to a device, a short budget or locked-memory limit and a
-failed registration always stop the step. The fallback also accepts a GET
-that the server answers over HTTP. A declined PUT always fails.
+buffer that cannot be registered in advance always stop the step. The
+fallback also accepts a GET that the server answers over HTTP. A declined
+PUT always fails.
+
+Buffers are registered while the step runs, not in advance, in these cases:
+
+- With `--rdma-buffer-pool=false`.
+- When the object sizes need buffers of different sizes.
+- When there are fewer permits than NICs.
+- To replace a buffer after a timeout or an error.
+
+If such a registration fails, only that operation is affected. It uses HTTP
+with `--rdma-fallback` and fails without it.
 
 `spt run` warns when an engine override disables RDMA and when a step
 finishes without any payload over RDMA.
@@ -407,8 +418,11 @@ refuses further RDMA work.
 `--rdma-timeout-ms` limits one RDMA request. A connection without any
 traffic still ends after `storage.net.timeoutMilliSec`, 30 seconds by
 default. After a timeout or an error, the server may still use its token.
-The engine then deregisters the buffer and keeps its address range
-reserved, so that a late access cannot reach other data.
+The engine then deregisters the buffer and frees its memory, but keeps its
+address range reserved until the process ends, so that a late access
+cannot reach other data. A process with a limited address space can run
+out of it after many such errors. The error then says that addresses stay
+reserved.
 
 ### Estimate RDMA pool demand
 

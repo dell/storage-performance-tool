@@ -27,7 +27,8 @@ permission checks. The worker opens every planned DC target before it
 pre-warms the first pool. An admission error releases the earlier
 targets and any buffers already registered. It says whether the device
 is unavailable or was refused, since only the former may fall back to
-HTTP. Each concurrent driver keeps its own pool on each selected NIC,
+HTTP. A failed provider call counts as unavailable only if its error code
+says that the device cannot do this. Each concurrent driver keeps its own pool on each selected NIC,
 shared by all I/O threads. A completed transfer can return to its
 original pool only. When every buffer is in use, transfers wait in the
 order in which they asked, whatever their size. A size that can never
@@ -46,7 +47,9 @@ share, but no more than its own permits need. Together the limits never
 exceed the budget or the locked memory, so no NIC waits for memory that
 another one holds idle. A driver can receive zero if its smallest
 registration will not fit on every NIC. Unknown contributions share
-the remaining capacity in units of the minimum page-rounded class. Warnings do not raise any limit. Anonymous
+the remaining capacity in units of the minimum page-rounded class. If
+nothing remains for them, only the warning mode continues. Warnings do
+not raise any limit. Anonymous
 mappings use a transparent huge-page hint by default. Explicit 2 MiB or
 1 GiB pages require prior provisioning. The allocator changes no host
 settings and does not fall back to smaller pages.
@@ -57,6 +60,10 @@ closes. Return a lease only to its original pool, after the device has
 stopped using it. Call `close` to check deregistration explicitly.
 A failed deregistration retains the registration, memory and charge
 until worker exit. An unsuccessful unmap also retains its charge.
+A buffer whose request was not confirmed is deregistered and its memory
+freed, but its address range stays reserved until worker exit. Such
+ranges count towards an address-space limit and, when other mappings lie
+between them, towards the host's limit on mappings.
 A failed queue, domain or device teardown also retains the dependencies
 that the provider may still use. Any such cleanup failure blocks new
 RDMA work across the process until worker restart. Each buffer uses a power-of-two class from 1 MiB to

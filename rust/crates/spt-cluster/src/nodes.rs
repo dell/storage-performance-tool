@@ -90,6 +90,9 @@ pub fn admitted(step: &Config, admitted: &[usize]) -> Result<Config, &'static st
         .iter()
         .map(|raw| raw.as_str().ok_or("invalid worker address"))
         .collect::<Result<Vec<_>, _>>()?;
+    if admitted.first().is_none_or(|first| *first > peers.len()) {
+        return Err("invalid participant index");
+    }
     let kept = admitted
         .iter()
         .skip(1)

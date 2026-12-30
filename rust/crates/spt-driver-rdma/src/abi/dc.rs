@@ -2,7 +2,7 @@
 //! Admission and queue transitions follow the native v5 transport.
 mod layout;
 use super::{Destroy, Domain, Library, Ptr, Result, Runtime};
-use crate::RdmaLease;
+use crate::{RdmaLease, Refusal};
 use layout::{Entry, Mlx, Modify, Port, Queue, Receive};
 use spt_driver_s3::{
     Client,
@@ -144,12 +144,18 @@ unsafe impl Sync for Target {}
 impl Runtime {
     /// Recheck the worker's planned route against the provider before
     /// allocating any data buffers. Never fall back to another GID.
-    pub fn target(self: &Arc<Self>, nic: &str, gid: &Gid) -> Result<Arc<Target>> {
+    pub fn target(
+        self: &Arc<Self>,
+        nic: &str,
+        gid: &Gid,
+    ) -> std::result::Result<Arc<Target>, Refusal> {
         let name = CString::new(nic).map_err(|_| "invalid RDMA interface name")?;
         // SAFETY: the interface name is a NUL-terminated string.
         let index = unsafe { libc::if_nametoindex(name.as_ptr()) };
         if index == 0 || !gid.roce_v2 || gid.port != u32::from(PORT) || gid.index > u8::MAX.into() {
-            return Err("expected a selected RoCE v2 port 1 GID");
+            return Err(Refusal::Unavailable(
+                "expected a selected RoCE v2 port 1 GID",
+            ));
         }
         let domain = Arc::new(self.domain(&gid.device)?);
         Target::create(domain, gid, index).map(Arc::new)
@@ -157,7 +163,11 @@ impl Runtime {
 }
 
 impl Target {
-    fn create(domain: Arc<Domain>, gid: &Gid, interface: u32) -> Result<Self> {
+    fn create(
+        domain: Arc<Domain>,
+        gid: &Gid,
+        interface: u32,
+    ) -> std::result::Result<Self, Refusal> {
         crate::healthy()?;
         let result = Self::build(domain, gid, interface);
         // Rollback can fail after a transition error.
@@ -165,8 +175,8 @@ impl Target {
         result
     }
 
-    fn build(domain: Arc<Domain>, gid: &Gid, interface: u32) -> Result<Self> {
-        let route = domain.route(gid, interface)?;
+    fn build(domain: Arc<Domain>, gid: &Gid, interface: u32) -> std::result::Result<Self, Refusal> {
+        let route = domain.route(gid, interface).map_err(Refusal::Unavailable)?;
         let mut target = Self {
             domain,
             route,
@@ -189,12 +199,12 @@ impl Target {
             target.cq = NonNull::new((api.create_cq)(ctx, 128, null_mut(), null_mut(), 0));
             let cq = target
                 .cq
-                .ok_or("RDMA completion queue creation failed")?
+                .ok_or_else(|| Refusal::last("RDMA completion queue creation failed"))?
                 .as_ptr();
             target.srq = NonNull::new((api.create_srq)(pd, &mut rx));
             let shared = target
                 .srq
-                .ok_or("RDMA shared receive queue creation failed")?
+                .ok_or_else(|| Refusal::last("RDMA shared receive queue creation failed"))?
                 .as_ptr();
             let mut queue = Queue {
                 send: cq,
@@ -214,15 +224,19 @@ impl Target {
                 ..Default::default()
             };
             target.qp = NonNull::new((api.create_qp)(ctx, &mut queue, &mut mlx));
-            let qp = target.qp.ok_or("RDMA DC target creation failed")?.as_ptr();
+            let qp = target
+                .qp
+                .ok_or_else(|| Refusal::last("RDMA DC target creation failed"))?
+                .as_ptr();
             let mut init = Modify {
                 state: INIT,
                 port: PORT,
                 access: super::ACCESS,
                 ..Default::default()
             };
-            if (api.modify)(qp, &mut init, INIT_MASK) != 0 {
-                return Err("RDMA DC target INIT failed");
+            let code = (api.modify)(qp, &mut init, INIT_MASK);
+            if code != 0 {
+                return Err(Refusal::provider(code, "RDMA DC target INIT failed"));
             }
             let mut ready = Modify {
                 state: RTR,
@@ -237,14 +251,15 @@ impl Target {
                 },
                 ..Default::default()
             };
-            if (api.modify)(qp, &mut ready, RTR_MASK) != 0 {
-                return Err("RDMA DC target RTR failed");
+            let code = (api.modify)(qp, &mut ready, RTR_MASK);
+            if code != 0 {
+                return Err(Refusal::provider(code, "RDMA DC target RTR failed"));
             }
             // The public qp_num field is valid only after RTR.
             target.number = qp.byte_add(layout::QP_NUMBER).cast::<u32>().read();
         }
         if target.number > 0xff_ffff {
-            return Err("invalid RDMA DC target number");
+            return Err("invalid RDMA DC target number".into());
         }
         Ok(target)
     }

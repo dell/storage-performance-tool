@@ -637,11 +637,17 @@ fn rdma_values_follow_the_v5_grammar() {
     let run = line("--rdma-timeout-ms", "-5").unwrap();
     assert_eq!(setting(&run, "rdma-timeoutMs"), Some("0"));
     // The mock target never uses RDMA, but a wrong value is still an error.
-    assert!(
-        resolve(
-            "run mock --use-rdma --rdma-threshold x",
-            Environment::default()
-        )
-        .is_err()
-    );
+    // It accepts the name of every v5 driver.
+    let mock = |line: &str| resolve(&format!("run mock {line}"), Environment::default());
+    assert!(mock("--use-rdma --rdma-threshold x").is_err());
+    assert!(mock("--rdma-pool-shortfall other").is_err());
+    assert!(mock("--s3-driver other").is_err());
+    assert!(mock("--s3-driver aws --use-rdma").is_err());
+    for line in [
+        "--s3-driver aws",
+        "--rdma-pool-shortfall warn",
+        "--rdma-threshold x",
+    ] {
+        assert!(mock(line).is_ok(), "{line}");
+    }
 }

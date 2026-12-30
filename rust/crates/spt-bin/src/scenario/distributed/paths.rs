@@ -59,8 +59,8 @@ pub(super) fn check(
     let mut destinations = HashMap::new();
     let mut paths = HashSet::new();
     let mut nics = HashSet::new();
-    // Payloads that each NIC moved over RDMA, and whether it has a device.
-    let mut moved_by = HashMap::<String, u64>::new();
+    // What each NIC attempted and moved over RDMA, and whether it has a device.
+    let mut used_by = HashMap::<String, [u64; 2]>::new();
     let mut devices = HashSet::new();
     let mut none = false;
     let mut end = false;
@@ -82,9 +82,13 @@ pub(super) fn check(
             *n = cell.parse().map_err(|_| INVALID)?;
         }
         let moved = transports(&row, planned.rdma.as_ref(), expected.op)?;
-        let used = moved_by.entry(row[6].to_owned()).or_default();
+        let used = used_by.entry(row[6].to_owned()).or_default();
         match (&row[5], &planned.rdma) {
-            ("path", Some(_)) => *used = used.checked_add(moved[0]).ok_or(INVALID)?,
+            ("path", Some(_)) => {
+                for (sum, n) in used.iter_mut().zip([values[0], moved[0]]) {
+                    *sum = sum.checked_add(n).ok_or(INVALID)?;
+                }
+            }
             ("nic", Some(rdma)) => {
                 // Admission opens every device or none.
                 devices.insert(!row[8].is_empty());
@@ -231,30 +235,40 @@ fn transports(
         Some(0)
     };
     let least = least.zip(oversize).and_then(|(a, b)| a.checked_add(b));
-    if least.is_none_or(|least| least > number(22).unwrap_or(0)) {
+    let bytes = number(22)?;
+    // One buffer holds the largest RDMA payload. HTTP has no such limit,
+    // and a DELETE counts no bytes.
+    if least.is_none_or(|least| least > bytes)
+        || (moved[1] == 0 && bytes > moved[0].saturating_mul(LARGEST))
+    {
         return Err(INVALID);
     }
     Ok(moved)
 }
 
-/// Whether one NIC's pool counts can belong to the payloads that it moved.
-fn buffers(row: &csv::StringRecord, rdma: &PlannedRdma, moved: u64) -> Result<bool, &'static str> {
+/// Whether one NIC's pool counts can belong to its operations.
+fn buffers(
+    row: &csv::StringRecord,
+    rdma: &PlannedRdma,
+    [attempts, moved]: [u64; 2],
+) -> Result<bool, &'static str> {
     let mut counts = [0u64; 5];
     for (count, cell) in counts.iter_mut().zip(row.iter().skip(27)) {
         *count = cell.parse().map_err(|_| INVALID)?;
     }
-    let [created, hits, _, unpooled, prewarmed] = counts;
+    let [created, hits, exhausted, unpooled, prewarmed] = counts;
     if row[8].is_empty() || !rdma.reuse {
         return Ok(counts == [0; 5]);
     }
     // A transfer takes an idle buffer or registers one. It never works
-    // outside the pool.
+    // outside the pool. No operation waits for or takes a second buffer.
     Ok(unpooled == 0
         && prewarmed <= created
         && (created > 0 || hits == 0)
+        && exhausted <= attempts
         && hits
             .checked_add(created - prewarmed)
-            .is_some_and(|taken| taken >= moved))
+            .is_some_and(|taken| (moved..=attempts).contains(&taken)))
 }
 
 #[cfg(test)]
@@ -359,7 +373,12 @@ mod tests {
             let mut file = tempfile::tempfile().unwrap();
             file.write_all(data.as_bytes()).unwrap();
             file.rewind().unwrap();
-            check(expected, Some(file), &counts, 48)
+            let bytes = if expected.op == spt_core::OpType::Delete {
+                0
+            } else {
+                48
+            };
+            check(expected, Some(file), &counts, bytes)
         };
         assert_eq!(
             verify(&data, &expected).unwrap().unwrap(),
@@ -389,11 +408,27 @@ mod tests {
             data.replace("0,0,1,2,0,0,1", "0,0,1,2,0,1,1"),
             // Every payload over HTTP, without a device or a fallback.
             over_http.clone(),
+            // More than three operations can take or wait for.
+            data.replace("0,0,1,2,0,0,1", "0,0,1,4,0,0,1"),
+            data.replace("0,0,1,2,0,0,1", "0,0,1,2,4,0,1"),
             // Two payloads of at least 16 bytes need more than 31.
             data.replace(",48,", ",31,"),
         ] {
             assert!(verify(&bad, &expected).is_err(), "{bad}");
         }
+        // Three registered payloads hold at most 3 GiB.
+        let full = |bytes: u64| {
+            let data = data
+                .replace(",48,", &format!(",{bytes},"))
+                .replace(",,2,1,", ",,3,0,")
+                .replace("0,0,1,2,0,0,1", "0,0,1,3,0,0,1");
+            let mut file = tempfile::tempfile().unwrap();
+            file.write_all(data.as_bytes()).unwrap();
+            file.rewind().unwrap();
+            check(&expected, Some(file), &counts, bytes)
+        };
+        assert!(full(3 << 30).is_ok());
+        assert!(full((3 << 30) + 1).is_err());
         // One interface may continue without its device, and then has no pool.
         let single = Planned {
             endpoints: planned.endpoints.clone(),
@@ -413,8 +448,10 @@ mod tests {
         expected.op = spt_core::OpType::Delete;
         assert!(verify(&data, &expected).is_err());
         let bodyless = data
-            .replace("48,,,2,1", "48,,,0,0")
-            .replace("true,,2,1", "true,,0,0");
+            .replace("48,,,2,1", "0,,,0,0")
+            .replace("48,true,,2,1", "0,true,,0,0")
+            // It takes no buffer after the one registered in advance.
+            .replace("0,0,1,2,0,0,1", "0,0,1,0,0,0,1");
         assert!(verify(&bodyless, &expected).is_ok());
     }
 }

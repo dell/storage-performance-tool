@@ -252,6 +252,34 @@ async fn waiting_operations_are_served_in_order_whatever_their_size() {
 }
 
 #[tokio::test]
+async fn an_impossible_request_never_waits_for_others() {
+    use std::pin::pin;
+    let (_account, ready) = single(1, [1, 64]).await;
+    let held = ready.get(0, 0, 1).await.unwrap();
+    let mut waiting = pin!(ready.get(0, 0, 1));
+    assert!(poll(waiting.as_mut()).is_pending());
+    let refused = poll(pin!(ready.get(0, 0, 2 << 20)));
+    assert!(matches!(refused, std::task::Poll::Ready(Err(_))));
+    ready.withdraw(0, 0, held).unwrap();
+    assert!(poll(waiting.as_mut()).is_ready());
+}
+
+#[tokio::test]
+async fn capacity_from_another_nic_wakes_a_waiter() {
+    use std::pin::pin;
+    let (account, ready) = single(1, [1, 64]).await;
+    // Another NIC refunds its own counter before the shared one, so that its
+    // next buffer can briefly take the room of this NIC.
+    ready.get(0, 0, 1).await.unwrap();
+    let other = account.pool(1 << 20).map(1).unwrap();
+    let mut waiting = pin!(ready.get(0, 0, 1));
+    assert!(poll(waiting.as_mut()).is_pending());
+    drop(other);
+    let waited = tokio::time::timeout(std::time::Duration::from_secs(10), waiting).await;
+    waited.unwrap().unwrap();
+}
+
+#[tokio::test]
 async fn a_failed_cleanup_ends_every_wait() {
     if !crate::tests::isolated() {
         return;

@@ -10,11 +10,17 @@ use std::{
 thread_local! {
     static EVENTS: RefCell<String> = const { RefCell::new(String::new()) };
     static FAIL: Cell<char> = const { Cell::new(' ') };
+    static CODE: Cell<c_int> = const { Cell::new(libc::EPERM) };
 }
 
 fn event(c: char) -> bool {
     EVENTS.with_borrow_mut(|s| s.push(c));
-    FAIL.get() == c
+    if FAIL.get() != c {
+        return false;
+    }
+    // SAFETY: errno belongs to this thread.
+    unsafe { *libc::__errno_location() = CODE.get() };
+    true
 }
 
 fn marker() -> Ptr {
@@ -109,7 +115,7 @@ unsafe extern "C" fn modify(qp: Ptr, attr: *mut Modify, mask: c_int) -> c_int {
             unsafe { qp.byte_add(52).cast::<u32>().write(0x1234) };
             0
         }
-        _ => -1,
+        _ => CODE.get(),
     }
 }
 unsafe extern "C" fn register(_: Ptr, _: Ptr, _: usize, _: c_int) -> Ptr {
@@ -213,8 +219,23 @@ fn each_failed_transition_releases_only_live_dependencies_in_reverse() {
         ('R', "PGCSQIRqscpd"),
     ] {
         FAIL.set(fail);
-        assert!(Target::create(domain(), &plan(), 42).is_err());
-        assert_eq!(EVENTS.take(), expected);
+        // Only a device that cannot do this may be replaced by HTTP. For
+        // the route, any failure means that.
+        for (code, available) in [
+            (libc::EPERM, true),
+            (libc::ENOMEM, true),
+            (libc::EINVAL, true),
+            (libc::EOPNOTSUPP, false),
+        ] {
+            CODE.set(code);
+            let refusal = Target::create(domain(), &plan(), 42).err().unwrap();
+            assert_eq!(
+                matches!(refusal, Refusal::Denied(_)),
+                available && !matches!(fail, 'P' | 'G'),
+                "{fail} {code}"
+            );
+            assert_eq!(EVENTS.take(), expected);
+        }
     }
 }
 
@@ -359,7 +380,7 @@ fn failed_queue_rollback_fences_sibling_registrations() {
     let pool = engine.pool(2 << 20);
     FAIL.set('!');
     let failure = Target::create(domain(), &plan(), 42);
-    assert_eq!(failure.err(), Some(crate::QUARANTINED));
+    assert_eq!(failure.err(), Some(crate::QUARANTINED.into()));
     assert_eq!(
         RdmaLease::register(&pool, sibling, 64).err(),
         Some(crate::QUARANTINED)
@@ -382,7 +403,7 @@ fn failed_deregistration_blocks_an_existing_target() {
     assert_eq!(target.get(b, 64).err(), Some(crate::QUARANTINED));
     assert_eq!(
         target.domain.runtime.domain("fixture").err(),
-        Some(crate::QUARANTINED)
+        Some(crate::QUARANTINED.into())
     );
 }
 

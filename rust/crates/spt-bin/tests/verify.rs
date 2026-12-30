@@ -429,7 +429,7 @@ async fn flexible_fleets_are_planned_before_any_host_is_contacted() {
     let output = command.output().await.unwrap();
     assert_eq!(output.status.code(), Some(2), "{output:?}");
     assert!(String::from_utf8_lossy(&output.stderr).contains("IPv4"));
-    let engine = |flags: &[&str]| {
+    let engine = |hosts: &str, minimum: &str, flags: &[&str]| {
         let mut command = Command::new(SPT);
         command
             .env_clear()
@@ -437,34 +437,46 @@ async fn flexible_fleets_are_planned_before_any_host_is_contacted() {
             .env("HOME", dir)
             .env("PATH", dir)
             .kill_on_drop(true)
-            .args(["engine", "--test-hosts=first,second", "--min-hosts=1"])
+            .args(["engine", "--test-hosts", hosts, "--min-hosts", minimum])
             .args(["--storage-driver-type=s3", "--load-op-limit-count=4"])
             .args(["--load-step-id=s", "--item-output-path=bucket"])
             .args(["--storage-auth-uid=a", "--storage-auth-secret=b"])
             .args(flags);
         command
     };
-    run(&mut engine(&["--storage-net-nodeInterfaces-third=none"]), 2).await;
+    let unknown = "--storage-net-nodeInterfaces-third=none";
+    run(&mut engine("first,second", "1", &[unknown]), 2).await;
+    let two = "--storage-net-node-addrs=127.0.0.1:9000,127.0.0.1:9001";
+    let sliced = ["--storage-net-node-slice=true", two];
+    let ends = [
+        two,
+        "--storage-net-interfaces=lo",
+        "--storage-net-nodeInterfaces-second=none",
+    ];
+    // No selection of the required size can run these.
+    run(&mut engine("first,second,third", "3", &sliced), 2).await;
+    run(&mut engine("first,second,third", "3", &ends), 2).await;
     assert!(!dir.join("contacted").exists());
     // These settings describe the whole fleet and used to be refused
     // because the check saw one host only.
-    for (i, flags) in [
-        &[
-            "--storage-net-node-slice=true",
-            "--storage-net-node-addrs=127.0.0.1:9000,127.0.0.1:9001",
-        ][..],
-        &[
-            "--storage-net-interfaces=lo",
-            "--storage-net-node-addrs=127.0.0.1:9000",
-            "--storage-net-nodeInterfaces-second=lo",
-        ],
-    ]
-    .iter()
-    .enumerate()
-    {
-        run(&mut engine(flags), 1).await;
+    let own = [
+        "--storage-net-interfaces=lo",
+        "--storage-net-node-addrs=127.0.0.1:9000",
+        "--storage-net-nodeInterfaces-second=lo",
+    ];
+    let mut contacts = 0;
+    for (hosts, minimum, flags) in [
+        ("first,second", "1", &sliced[..]),
+        ("first,second", "1", &own),
+        // Two of three hosts can take one endpoint each.
+        ("first,second,third", "2", &sliced),
+        // Without a NIC Set, the second host cannot use two endpoints.
+        ("first,second,third", "2", &ends),
+    ] {
+        run(&mut engine(hosts, minimum, flags), 1).await;
+        contacts += hosts.split(',').count();
         let contacted = fs::read_to_string(dir.join("contacted")).unwrap();
-        assert_eq!(contacted.lines().count(), 2 * (i + 1));
+        assert_eq!(contacted.lines().count(), contacts, "{hosts} {flags:?}");
     }
 }
 
@@ -668,6 +680,9 @@ async fn capacity_checks_the_worker_and_sizes_inputs_only_on_the_controller() {
         let output = run(sizing().args(["--object-size", range]), 1).await;
         assert!(output.contains("required budget 16777216"), "{output}");
     }
+    // A wrong threshold is an error even when there is nothing to size.
+    run(sizing().arg("--rdma-threshold=bogus"), 2).await;
+    run(sizing().arg("--rdma-threshold=0"), 0).await;
     let output = run(sizing().arg("--object-size=512KiB"), 0).await;
     assert!(output.contains("Step create  planned 0"));
     let output = run(
