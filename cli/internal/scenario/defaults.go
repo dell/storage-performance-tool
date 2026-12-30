@@ -640,7 +640,14 @@ const OpTracePersistPath = "output.metrics.trace.persist"
 // when it is "true" in any case. Overrides that do not apply turn on nothing; GenerateDefaults
 // reports them.
 func EngineOverridesPersistOpTraces(overrides []string) bool {
-	switch value := engineOverrideValue(overrides, strings.Split(OpTracePersistPath, ".")...).(type) {
+	return EngineOverridesTurnOn(overrides, OpTracePersistPath)
+}
+
+// EngineOverridesTurnOn reports whether the engine overrides, applied in order as GenerateDefaults
+// applies them, turn on the boolean setting at the dotted path, directly or through a map value of
+// one of its ancestors, reading a string as EngineOverridesPersistOpTraces does.
+func EngineOverridesTurnOn(overrides []string, path string) bool {
+	switch value := engineOverrideValue(overrides, strings.Split(path, ".")...).(type) {
 	case bool:
 		return value
 	case string:

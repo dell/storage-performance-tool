@@ -364,7 +364,7 @@ func TestLoaderLoadSuccess(t *testing.T) {
 		WorkloadType:       "write",
 		SptImage:           "ghcr.io/dell/storage-performance-tool",
 		APIPort:            "9999",
-		BaseURL:            "http://spt-test-1.cec.delllabs.net:9999",
+		BaseURL:            "http://spt-node-1.example:9999",
 		Label:              "mt",
 		ResultsDir:         "./results",
 		ResultsRoot:        "results/mt-20250926.172619.540",
@@ -372,7 +372,7 @@ func TestLoaderLoadSuccess(t *testing.T) {
 		ScenarioStoredPath: "spt-scenario-1758907579.js",
 		ScenarioParams: ScenarioParams{
 			WorkloadType:   "write",
-			Bucket:         "mh-testwrites",
+			Bucket:         "testwrites",
 			Prefix:         "daily/",
 			Threads:        8,
 			ObjectSize:     "1MB",
@@ -381,7 +381,7 @@ func TestLoaderLoadSuccess(t *testing.T) {
 			KeepScenario:   true,
 			SliceEndpoints: false,
 		},
-		Hosts: []RunHost{{Host: "spt-test-1.cec.delllabs.net", User: "root"}},
+		Hosts: []RunHost{{Host: "spt-node-1.example", User: "root"}},
 		ExpectedStepIDs: []string{
 			"mt-001-20250926.172621.307-create",
 			"mt-002-20250926.172621.307-delete",

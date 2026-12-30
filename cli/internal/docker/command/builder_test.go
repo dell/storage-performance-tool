@@ -472,7 +472,7 @@ func TestDockerCommandBuilderImpl_BuildWorkerNodeCommand_RdmaPassthrough(t *test
 	t.Setenv("SPT_RDMA", "true")
 
 	builder := NewDockerCommandBuilder()
-	result := builder.BuildWorkerNodeCommand(constants.DefaultSptImage, "rdma-worker", "10.247.128.125", 40000, 3)
+	result := builder.BuildWorkerNodeCommand(constants.DefaultSptImage, "rdma-worker", "192.0.2.125", 40000, 3)
 
 	// Verify RDMA device passthrough is present
 	wantElements := []string{

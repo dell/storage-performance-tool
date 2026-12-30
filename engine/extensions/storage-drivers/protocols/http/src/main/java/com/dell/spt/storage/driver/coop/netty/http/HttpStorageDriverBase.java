@@ -75,7 +75,10 @@ import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.LongAdder;
 import java.util.stream.Collectors;
+import org.apache.logging.log4j.CloseableThreadContext;
 import org.apache.logging.log4j.Level;
 import org.apache.logging.log4j.ThreadContext;
 
@@ -923,8 +926,67 @@ public abstract class HttpStorageDriverBase<I extends Item, O extends Operation<
 		}
 	}
 
+	/** How many missing-object read failures a step logs at WARN once {@link #limitMissingObjectWarnings} is on. */
+	static final int MISSING_OBJECT_WARNINGS = 10;
+
+	/** Set once by the load generator builder, before the step starts; read on every 404. */
+	private volatile boolean missingObjectWarningsLimited;
+
+	private final AtomicInteger missingObjectWarningsLeft = new AtomicInteger(MISSING_OBJECT_WARNINGS);
+	private final LongAdder missingObjectWarningsSuppressed = new LongAdder();
+
+	/**
+	 * Generalises {@code claimUploadIdNotFoundWarning} in the S3 driver from one warning to a budget of
+	 * {@link #MISSING_OBJECT_WARNINGS}: random-item reads pick a missing object again and again, and every
+	 * failed read would otherwise log at WARN.
+	 */
+	@Override
+	public void limitMissingObjectWarnings() {
+		missingObjectWarningsLimited = true;
+	}
+
+	/**
+	 * Whether a missing-object (404) failure should be logged at WARN. Always true unless {@link
+	 * #limitMissingObjectWarnings} was called; then true for the step's first {@link #MISSING_OBJECT_WARNINGS},
+	 * and false, counted, after that.
+	 */
+	boolean claimMissingObjectWarning() {
+		if (!missingObjectWarningsLimited) {
+			return true;
+		}
+		// Read first: once the budget is spent, a failure doesn't write the shared counter.
+		if (missingObjectWarningsLeft.get() > 0
+						&& missingObjectWarningsLeft.getAndUpdate(left -> left > 0 ? left - 1 : 0) > 0) {
+			return true;
+		}
+		missingObjectWarningsSuppressed.increment();
+		return false;
+	}
+
+	/** How many missing-object failures were logged at DEBUG instead of WARN so far. */
+	long missingObjectWarningsSuppressed() {
+		return missingObjectWarningsSuppressed.sum();
+	}
+
+	/**
+	 * One WARN with the count of missing-object failures not logged at WARN, if any. It covers failures up to
+	 * the driver's close. It sets the step's log context itself: a subclass may close after its own has ended.
+	 */
+	private void logSuppressedMissingObjectWarnings() {
+		final long suppressed = missingObjectWarningsSuppressed();
+		if (suppressed > 0) {
+			try (final var ctx = CloseableThreadContext.put(KEY_STEP_ID, stepId)) {
+				Loggers.ERR.warn(
+								"{} more missing-object read failures were not logged at WARN; up to errors.log's rate limit "
+												+ "they are there at DEBUG; the failure counts include them all",
+								suppressed);
+			}
+		}
+	}
+
 	@Override
 	protected void doClose() throws IOException {
+		logSuppressedMissingObjectWarnings();
 		super.doClose();
 		try {
 			uriQueryInput.close();

@@ -100,8 +100,8 @@
 
 | Id | Description |
 |----|-------------|
-| [BASE-1444](https://spt-issues.atlassian.net/browse/BASE-1444)| Add new option to update contents of recycled items |
-| [BASE-1446](https://spt-issues.atlassian.net/browse/BASE-1446)| Add new datetime format |
+| BASE-1444| Add new option to update contents of recycled items |
+| BASE-1446| Add new datetime format |
 
 # 4.3.1
 
@@ -109,7 +109,7 @@
 
 | Id | Description |
 |----|-------------|
-| [BASE-1437](https://spt-issues.atlassian.net/browse/BASE-1437)| Improve performance of small reads on all-flash storages |
+| BASE-1437| Improve performance of small reads on all-flash storages |
 
 
 # 4.3.0
@@ -118,11 +118,11 @@
 
 | Id | Description |
 |----|-------------|
-| [BASE-1414](https://spt-issues.atlassian.net/browse/BASE-1414)| Improve performance by changing metrics exchange approach |
-| [BASE-1425](https://spt-issues.atlassian.net/browse/BASE-1425)| Retry mechanism for resolving remote file managers |
-| [BASE-1426](https://spt-issues.atlassian.net/browse/BASE-1426)| Spt doesn't complete active operations when finishing on time limit |
-| [BASE-1428](https://spt-issues.atlassian.net/browse/BASE-1428)| Make amount of specified quantiles variable |
-| [BASE-1436](https://spt-issues.atlassian.net/browse/BASE-1436)| Add ability to add duplicates to output list |
+| BASE-1414| Improve performance by changing metrics exchange approach |
+| BASE-1425| Retry mechanism for resolving remote file managers |
+| BASE-1426| Spt doesn't complete active operations when finishing on time limit |
+| BASE-1428| Make amount of specified quantiles variable |
+| BASE-1436| Add ability to add duplicates to output list |
 
 # 4.2.20
 
@@ -130,7 +130,7 @@
 
 | Id | Description |
 |----|-------------|
-| [BASE-1413](https://spt-issues.atlassian.net/browse/BASE-1413)| Fix worker after-test data aggregation |
+| BASE-1413| Fix worker after-test data aggregation |
 
 
 # 4.2.19
@@ -139,8 +139,8 @@
 
 | Id | Description |
 |----|-------------|
-| [BASE-1401](https://spt-issues.atlassian.net/browse/BASE-1401)| RemoteException in docker image |
-| [BASE-1402](https://spt-issues.atlassian.net/browse/BASE-1402)| Spt metrics.output log shows BW in b/s instead of Mb/s |
+| BASE-1401| RemoteException in docker image |
+| BASE-1402| Spt metrics.output log shows BW in b/s instead of Mb/s |
 
 # 4.2.18
 
@@ -148,9 +148,9 @@
 
 | Id | Description |
 |----|-------------|
-| [BASE-1397](https://spt-issues.atlassian.net/browse/BASE-1397)| Spt log appends when using the same load-step-id and adds a first weird line that is not yaml |
-| [BASE-1391](https://spt-issues.atlassian.net/browse/BASE-1391)| Spt doesn't stop at the count limit |
-| [BASE-1389](https://spt-issues.atlassian.net/browse/BASE-1389)| Update whole documentation |
+| BASE-1397| Spt log appends when using the same load-step-id and adds a first weird line that is not yaml |
+| BASE-1391| Spt doesn't stop at the count limit |
+| BASE-1389| Update whole documentation |
 
 # 4.2.17
 
@@ -168,7 +168,7 @@
 
 | Id | Description |
 |----|-------------|
-| [BASE-1386](https://spt-issues.atlassian.net/browse/BASE-1386) | Add Pending status handling for unfinished operations | 
+| BASE-1386 | Add Pending status handling for unfinished operations |
 
 # 4.2.15
 
@@ -176,7 +176,7 @@
 
 | Id | Description |
 |----|-------------|
-| [BASE-1379](https://spt-issues.atlassian.net/browse/BASE-1379) | Last actual concurrency is not aggregated | 
+| BASE-1379 | Last actual concurrency is not aggregated |
 
 # 4.2.14
 
@@ -184,7 +184,7 @@
 
 | Id | Description |
 |----|-------------|
-| [BASE-1378](https://spt-issues.atlassian.net/browse/BASE-1378) | Legacy code impacting performance | 
+| BASE-1378 | Legacy code impacting performance |
 
 # 4.2.12
 
@@ -192,10 +192,10 @@
 
 | Id | Description |
 |----|-------------|
-| [BASE-1366](https://spt-issues.atlassian.net/browse/BASE-1366) | Run ID doesn't get exported to Prometheus | 
-| [BASE-1367](https://spt-issues.atlassian.net/browse/BASE-1367) | Logs unavailability from browser's HTTP requests |
-| [BASE-1368](https://spt-issues.atlassian.net/browse/BASE-1368) | Prometheus exporter failure |
-| [BASE-1369](https://spt-issues.atlassian.net/browse/BASE-1369) | Non-unique run ID is generated via starting with REST API |
+| BASE-1366 | Run ID doesn't get exported to Prometheus |
+| BASE-1367 | Logs unavailability from browser's HTTP requests |
+| BASE-1368 | Prometheus exporter failure |
+| BASE-1369 | Non-unique run ID is generated via starting with REST API |
 
 # 4.2.11
 
@@ -211,7 +211,7 @@ TBD
 
 | Id | Description |
 |----|-------------|
-| [BASE-1364](https://spt-issues.atlassian.net/browse/BASE-1364) | The option "storage-net-node-slice" is not available in base
+| BASE-1364 | The option "storage-net-node-slice" is not available in base
 
 # 4.2.8
 
@@ -219,7 +219,7 @@ TBD
 
 | Id | Description |
 |----|-------------|
-| [BASE-1357](https://spt-issues.atlassian.net/browse/BASE-1357) | Export run ID in load-step-id metrics.
+| BASE-1357 | Export run ID in load-step-id metrics.
 
 # 4.2.6
 
@@ -235,7 +235,7 @@ standard.
 
 1. [Upgrade Java to v11](java11/) caused the significant performance improvement and allowed the developers to use the
 cutting edge language features.
-2. Use YAML instead of JSON in all configuration files. Issue [link](https://spt-issues.atlassian.net/browse/GOOSE-1327).
+2. Use YAML instead of JSON in all configuration files. Issue GOOSE-1327.
 3. Release automation (release is done by setting the *latest* tag on the source code revision).
 4. Spt source repo has been split into the modules: 
     1. spt-base
@@ -257,11 +257,11 @@ cutting edge language features.
 
 | Id | Description |
 |----|-------------|
-| [BASE-1279](https://spt-issues.atlassian.net/browse/BASE-1279) | Negative actual concurrency reporting |
-| [BASE-1319](https://spt-issues.atlassian.net/browse/BASE-1316) | Swift storage driver: handle multi byte ranges read responses correctly |
-| [BASE-1335](https://spt-issues.atlassian.net/browse/BASE-1335) | Prometheus parsing error on Spt metrics.
-| [BASE-1349](https://spt-issues.atlassian.net/browse/BASE-1349) | No data latency available in the traces output file |
-| [BASE-1350](https://spt-issues.atlassian.net/browse/BASE-1350) | Unable to fetch existing log types via REST API
+| BASE-1279 | Negative actual concurrency reporting |
+| BASE-1319 | Swift storage driver: handle multi byte ranges read responses correctly |
+| BASE-1335 | Prometheus parsing error on Spt metrics.
+| BASE-1349 | No data latency available in the traces output file |
+| BASE-1350 | Unable to fetch existing log types via REST API
 
 # 4.1.1
 
@@ -279,9 +279,9 @@ cutting edge language features.
 
 | Id | Description |
 |----|-------------|
-| [GOOSE-1265](https://spt-issues.atlassian.net/browse/GOOSE-1265) | Log the config for each load step |
-| [GOOSE-1315](https://spt-issues.atlassian.net/browse/GOOSE-1315) | Do not create any log files under the `${ctx:step_id}` directory |
-| [GOOSE-1317](https://spt-issues.atlassian.net/browse/GOOSE-1317) | Add the CORS related headers to the Remote API responses |
+| GOOSE-1265 | Log the config for each load step |
+| GOOSE-1315 | Do not create any log files under the `${ctx:step_id}` directory |
+| GOOSE-1317 | Add the CORS related headers to the Remote API responses |
 
 # 4.1.0
 
@@ -323,9 +323,9 @@ New CI location: https://github.com/dell/storage-performance-tool/pipelines
 
 | Id | Short Description |
 |----|-------------------|
-| [GOOSE-1284](https://spt-issues.atlassian.net/browse/GOOSE-1284) | \[S3] Bucket versioning checking request causes 403 response |
-| [GOOSE-1293](https://spt-issues.atlassian.net/browse/GOOSE-1293) | Incorrect console rate output |
-| [GOOSE-1301](https://spt-issues.atlassian.net/browse/GOOSE-1293) | Auto installer overwrites the manually changed defaults every run
+| GOOSE-1284 | \[S3] Bucket versioning checking request causes 403 response |
+| GOOSE-1293 | Incorrect console rate output |
+| GOOSE-1301 | Auto installer overwrites the manually changed defaults every run
 
 # 4.0.3
 
@@ -349,7 +349,7 @@ New CI location: https://github.com/dell/storage-performance-tool/pipelines
 
 | Id | Short Description |
 |----|-------------------|
-| [BASE-1282](https://spt-issues.atlassian.net/browse/BASE-1282) | Few load operations results are lost sometimes
+| BASE-1282 | Few load operations results are lost sometimes
 
 # 4.0.1
 
@@ -357,8 +357,8 @@ New CI location: https://github.com/dell/storage-performance-tool/pipelines
 
 | Id | Short Description |
 |----|-------------------|
-| [BASE-1276](https://spt-issues.atlassian.net/browse/BASE-1276) | Fails to create the file if the parent directory doesn't exist |
-| [BASE-1277](https://spt-issues.atlassian.net/browse/BASE-1277) | Hang for some time when a distributed load step has already finished |
+| BASE-1276 | Fails to create the file if the parent directory doesn't exist |
+| BASE-1277 | Hang for some time when a distributed load step has already finished |
 
 # 4.0.0
 
@@ -391,14 +391,14 @@ HTTP headers.
 1. Spt v4.0.0 doesn't work with deprecated JSON scenarios anymore. So the tool converting the Spt v3.x
 scenarios to v4.0.0 scenarios is provided: https://github.com/emc-mongoose/scenario-converter-3to4
 
-2. New public [issue tracker (Jira)](https://spt-issues.atlassian.net/browse/BASE) is introduced instead of GitHub
+2. New public issue tracker (Jira) is introduced instead of GitHub
 issue tracker.
 
 ## Fixed Bugs
 
 | Id | Short Description |
 |----|-------------------|
-| [BASE-1226](https://spt-issues.atlassian.net/browse/BASE-1226) | Load operations results queue contains the unhandled elements
+| BASE-1226 | Load operations results queue contains the unhandled elements
 | SLTM-1164 | Ugly error message
 | SLTM-1177 | Reported duration/latency min/max values are not absolute
 | SLTM-1185 | Configuration: failed to convert string value to a list of strings

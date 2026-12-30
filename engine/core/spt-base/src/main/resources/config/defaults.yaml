@@ -61,6 +61,9 @@ load:
     # failure. Matches common S3-client SDK retry defaults (e.g. minio-go's MaxRetry=10) --
     # see LoadStepContextImpl's retryBackoffMillis for the accompanying backoff.
     retryLimit: 10
+    # Read only: pick each operation's item at random, with replacement, from the item input
+    # loaded into memory. Needs a finite input and recycle mode off; can't be combined with shuffle.
+    randomItems: false
     shuffle: false
     type: create
     delete:

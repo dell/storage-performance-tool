@@ -130,8 +130,6 @@ const (
 
 // Docker image references
 const (
-	// LegacyMongooseImage is the old internal Dell registry (deprecated)
-	LegacyMongooseImage = "dcr.octo.dell.com/mongoose-v5/mongoose"
 	// DefaultSptImage is the official GHCR image for SPT
 	DefaultSptImage = "ghcr.io/dell/storage-performance-tool"
 )
@@ -185,6 +183,17 @@ const (
 	ReadShuffleDefaultBatchSize = 512000
 	// ReadShuffleMaxBatchSize bounds --shuffle-batch-size to avoid pathological engine buffer growth.
 	ReadShuffleMaxBatchSize = 1000000
+)
+
+// Read-ahead bound of a --random-objects read step: its storage.driver.limit.queue.input, per
+// engine. The random input never ends, so without it the engine builds reads until its
+// 1,000,000-operation driver queue is full. While the queue is full the generator's back-off parks
+// for up to 1 ms, so the driver can idle only when one engine completes more reads in 1 ms than the
+// queue holds: over 1,024,000 reads/s at the minimum, however fast the storage answers.
+const (
+	RandomObjectsReadAheadPerThread = 16
+	RandomObjectsReadAheadMin       = 1024
+	RandomObjectsReadAheadMax       = 32768
 )
 
 // Progress indicator constants

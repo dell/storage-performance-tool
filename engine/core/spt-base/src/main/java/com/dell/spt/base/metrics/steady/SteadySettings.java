@@ -26,7 +26,7 @@ public record SteadySettings(double warmupTurnovers, double minTurnovers, long m
 	/**
 	 * Whether the start rule floors the in-flight gauge at its mean sampled since step start. Only a
 	 * warm-up above one turnover does, so the default rule and any warm-up of one turnover or less
-	 * stay exactly as they were (ADR 0007 amendment of November 10, 2026).
+	 * stay exactly as they were.
 	 */
 	public boolean startFloorsInFlightAtItsMean() {
 		return warmupTurnovers > 1;

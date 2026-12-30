@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/dell/storage-performance-tool/cli/internal/constants"
+	"github.com/dell/storage-performance-tool/cli/internal/sizeparse"
 	"github.com/dell/storage-performance-tool/cli/internal/workload"
 )
 
@@ -133,6 +134,28 @@ func readRecycleMode(overrides []string) bool {
 	}
 }
 
+// randomObjectsQueueInput returns the storage.driver.limit.queue.input that a --random-objects read
+// step sets, or 0 when the step leaves it to the engine default: without --random-objects, when an
+// engine override sets it (the step's own value would hide the override), and when the read splits
+// objects into range GETs. The coop driver sizes its queue of those range GETs from the same setting,
+// and a split read queues all of an object's ranges at once, so a small queue stalls and times out
+// split reads. A threshold override counts as splitting unless it parses as zero, which the engine
+// reads as no splitting.
+func randomObjectsQueueInput(params Params) int {
+	if !params.ReadRandomObjects ||
+		engineOverrideValue(params.EngineOverrides, "storage", "driver", "limit", "queue", "input") != nil ||
+		(params.PartSize != "" && params.ItemsFile == "") {
+		return 0
+	}
+	if threshold := engineOverrideValue(params.EngineOverrides, "item", "data", "ranges", "threshold"); threshold != nil {
+		if n, err := sizeparse.Parse(fmt.Sprint(threshold)); err != nil || n != 0 {
+			return 0
+		}
+	}
+	return min(max(constants.RandomObjectsReadAheadPerThread*params.Threads,
+		constants.RandomObjectsReadAheadMin), constants.RandomObjectsReadAheadMax)
+}
+
 // GenerateReadScenario creates a read benchmark scenario with seed, read, and optional cleanup phases.
 func GenerateReadScenario(params Params) (string, error) {
 	policy, err := ParseRangePolicy(params)
@@ -191,9 +214,11 @@ func GenerateReadScenario(params Params) (string, error) {
 		templateKeyStorageDriverType:    fmt.Sprintf(`"%s"`, driverType),
 		templateKeySeedCount:            seedCount,
 		"RangePolicy":                   rangeJSON,
-		"ReadRecycle":                   readRecycleMode(params.EngineOverrides),
+		"ReadRecycle":                   !params.ReadRandomObjects && readRecycleMode(params.EngineOverrides),
 		templateKeyReadShuffle:          params.ReadShuffle,
 		templateKeyReadShuffleBatchSize: readShuffleBatchSize,
+		templateKeyReadRandomObjects:    params.ReadRandomObjects,
+		templateKeyReadRandomQueueInput: randomObjectsQueueInput(params),
 		templateKeyReadPhasePause:       readPhasePauseSeconds,
 		// Step IDs: seed=1, read=2, delete=3 (read-from-file: read=1, delete=2)
 		templateKeyStepIDSeed:   formatStepID(params.Label, 1, ts, stepOpSeed),

@@ -762,9 +762,8 @@ final class S3NicSetWorkloadTest {
 	 * and permits, on different NICs and with different limits.
 	 *
 	 * <p>The reading context's operations are not asserted: its generator can take the handoff empty,
-	 * before the first write ends, and then ends with no reads on either route
-	 * ({@code .scratch/pipeline-handoff-race}). The weighted canary below has two contexts carry
-	 * traffic at once.
+	 * before the first write ends, and then ends with no reads on either route. The weighted canary
+	 * below has two contexts carry traffic at once.
 	 */
 	@Test
 	void aPipelineStepsContextsGetTheirOwnDriversPathPoolsAndPermits() throws Exception {
