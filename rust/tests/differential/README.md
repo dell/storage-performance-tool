@@ -89,3 +89,41 @@ operations, checks refusal of a mismatched ETag, cancels the active run
 and submits a fresh 12-operation step. It checks the native terminal records
 after both steps. The printed stop times include polling delay and are for
 diagnosis only.
+
+## Whole-object integrity
+
+This needs the Go toolchain of the CLI module, the local Docker daemon and the
+Java image pinned in [run.py](run.py). It takes about a minute.
+
+```sh
+python3 -B rust/tests/differential/verification.py rust/target/debug/spt
+```
+
+For each case of [verification.py](verification.py), v5's own Go code
+generates the scenario and stages the manifest. The Java engine and the native
+one run that scenario against the storage server of
+[integrity.py](../integrity.py), which damages the same replies for both. Then
+v5's own finalizer judges both sets of files. The test compares
+
+- manifests byte for byte, and completion records, failure rows and hashing
+  rows without times, nodes and request IDs
+- operation counts, requests by method and the objects that are left
+- the verdict of the finalizer, also with the one in the `index.json` of a
+  native `spt run` of the same workload, and the exit code of that run.
+
+The cases cover clean, deferred, refused, broken and damaged transfers,
+missing and wrong metadata, stored manifests, versions, cleanup and selection
+by listing.
+
+Some differences are intended. The first three have cases of their own.
+
+- The native engine fails a read of another version than the requested one,
+  and of an object with another size than in its manifest. v5 accepts both.
+- v5 does not escape a percent sign in a key and asks for another object.
+- A step without any successful operation fails the native engine. In v5 only
+  the CLI notices.
+- A listing that fails leaves an empty, uncommitted `verify-input.csv` in v5.
+- The whitespace of completion records differs.
+
+The containers use an internal network with a name of their own, which the
+test removes. They can reach only this host.
