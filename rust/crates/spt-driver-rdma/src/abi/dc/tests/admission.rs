@@ -268,8 +268,7 @@ async fn an_impossible_request_never_waits_for_others() {
 async fn capacity_from_another_nic_wakes_a_waiter() {
     use std::pin::pin;
     let (account, ready) = single(1, [1, 64]).await;
-    // Another NIC refunds its own counter before the shared one, so that its
-    // next buffer can briefly take the room of this NIC.
+    // The other NIC holds the rest of the shared budget until it is dropped.
     ready.get(0, 0, 1).await.unwrap();
     let other = account.pool(1 << 20).map(1).unwrap();
     let mut waiting = pin!(ready.get(0, 0, 1));
