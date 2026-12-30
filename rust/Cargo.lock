@@ -2641,6 +2641,7 @@ dependencies = [
  "spt-driver-rdma",
  "spt-driver-s3",
  "spt-engine",
+ "spt-integrity",
  "spt-js",
  "spt-metrics",
  "spt-nic",

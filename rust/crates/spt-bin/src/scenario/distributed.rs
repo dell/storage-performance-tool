@@ -98,6 +98,11 @@ impl<'a> DistributedStep<'a> {
             .to_string();
         spt_config::validate_step_id(&id)?;
         let op = settings::operation(v)?;
+        if integrity::Settings::parse(v, op)?.is_some() {
+            return Err(
+                "storage.integrity.mode=metadata with workers is unavailable in this build".into(),
+            );
+        }
         let path = |key: &str| {
             v["item"][key]["file"]
                 .as_str()

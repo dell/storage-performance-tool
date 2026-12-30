@@ -257,7 +257,7 @@ impl ItemPlan {
             }
             (Input::Canonical(..), Some((index, bytes))) => {
                 let record = Record::decode(bytes, index + 2).map_err(|e| e.to_string())?;
-                object_path(buf, &record);
+                record.path(buf);
             }
             _ => return Err("unexpected item source for preflight".into()),
         }
@@ -354,7 +354,7 @@ impl Items {
             }),
             Source::Canonical(manifest) => {
                 let record = manifest.record(index)?;
-                object_path(buf, &record);
+                record.path(buf);
                 usize::try_from(record.size).map_err(|_| "unsupported object size".into())
             }
         }
@@ -517,13 +517,6 @@ impl Items {
 }
 
 /// Replace the buffer with the request path of an object.
-fn object_path(buf: &mut String, record: &Record) {
-    buf.clear();
-    for part in ["/", &record.bucket, "/", &record.key] {
-        buf.push_str(part);
-    }
-}
-
 // OperationImpl takes a path in a READ/DELETE row over input.path.
 #[inline]
 fn file_path(buf: &mut String, paths: &[String], create: bool, name: &str) {

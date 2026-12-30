@@ -34,8 +34,7 @@ pub(super) struct Shard {
 }
 
 impl Shard {
-    pub fn record_corrupt(&self) {
-        self.failed.fetch_add(1, Relaxed);
+    pub fn mark_corrupt(&self) {
         self.corrupt.fetch_add(1, Relaxed);
     }
 
@@ -111,9 +110,11 @@ impl Counts {
     pub fn read(shards: &[Shard]) -> Self {
         let mut counts = Self::default();
         for shard in shards {
+            let failed = shard.failed.load(Relaxed);
             counts.success += shard.success.load(Relaxed);
-            counts.failed += shard.failed.load(Relaxed);
-            counts.corrupt += shard.corrupt.load(Relaxed);
+            counts.failed += failed;
+            // An operation is marked just before it is recorded as failed.
+            counts.corrupt += shard.corrupt.load(Relaxed).min(failed);
             counts.bytes += shard.bytes.load(Relaxed);
         }
         counts

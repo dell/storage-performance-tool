@@ -1,4 +1,5 @@
 //! One immutable plan per step, one mutable client per lane.
+pub(crate) mod integrity;
 pub(crate) mod paths;
 use serde_json::Value;
 use spt_api::Publisher;
@@ -27,6 +28,17 @@ pub struct Plan {
     pub storage_error: OnceLock<RequestError>,
 }
 
+impl Plan {
+    /// The item of one operation, after recycling and shuffling.
+    #[inline(always)]
+    fn row(&self, index: u64) -> u64 {
+        let index = self.items.len().map_or(index, |n| index % n);
+        self.shuffle
+            .as_ref()
+            .map_or(index, |order| order.row(index))
+    }
+}
+
 pub struct Step {
     pub plan: Arc<Plan>,
     pub client: Option<ClientConfig>,
@@ -50,11 +62,7 @@ pub struct Lane {
 impl Connection for Lane {
     async fn issue(&mut self, index: u64) -> Result<Sample, Failure> {
         let plan = &self.plan;
-        let index = plan.items.len().map_or(index, |n| index % n);
-        let index = plan
-            .shuffle
-            .as_ref()
-            .map_or(index, |order| order.row(index));
+        let index = plan.row(index);
         let size = plan
             .items
             .path(index, &mut self.path)

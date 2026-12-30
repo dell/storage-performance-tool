@@ -20,6 +20,7 @@ spt-driver-rdma = { path = "../spt-driver-rdma", optional = true }
 base64 = "0.22"
 csv = "1.4"
 fastrand = "2"
+hex.workspace = true
 tokio.workspace = true
 time = { workspace = true, features = ["parsing"] }
 serde_yaml_ng = "0.10"
@@ -34,6 +35,7 @@ spt-core = { path = "../spt-core" }
 spt-data = { path = "../spt-data" }
 spt-driver-s3 = { path = "../spt-driver-s3" }
 spt-engine = { path = "../spt-engine" }
+spt-integrity = { path = "../spt-integrity" }
 spt-js = { path = "../spt-js" }
 spt-orchestrator = { path = "../spt-orchestrator", features = ["controller"] }
 spt-metrics = { path = "../spt-metrics" }
@@ -53,7 +55,6 @@ tokio = { workspace = true, features = ["process"] }
 
 [dev-dependencies]
 tempfile = "3"
-hex.workspace = true
 
 [lints]
 workspace = true

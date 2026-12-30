@@ -83,7 +83,10 @@ fn exhaustion_requires_two_confirmed_observations_and_excludes_drain() {
     tick(&m, 30, 1, 0);
     assert!(m.json().get("steady").is_none());
     m.record_with_ttfb(1, true, 17, 1025, 100, 120);
-    m.record_corrupt(0);
+    m.mark_corrupt(0);
+    // A cut between the two calls shows neither.
+    assert_eq!(m.json()["operations"]["corrupt_count"], 0);
+    m.record(0, false, 0, 1, 0);
     tick(&m, 40, 1, 0);
     let s = &m.json()["steady"];
     assert_eq!(s["cause"], "scheduling exhaustion");

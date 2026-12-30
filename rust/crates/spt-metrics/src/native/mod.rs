@@ -208,10 +208,9 @@ impl StepMetrics {
         self.shards[shard].record(success, bytes, duration_us, latency_us, ttfb_us);
     }
 
-    /// A corrupt response is a failed operation and also increments CountCorrupt.
-    /// Call this once in place of recording an ordinary failure.
-    pub fn record_corrupt(&self, shard: usize) {
-        self.shards[shard].record_corrupt();
+    /// Count an operation in CountCorrupt before recording it as failed.
+    pub fn mark_corrupt(&self, shard: usize) {
+        self.shards[shard].mark_corrupt();
     }
 
     /// Successful operations, failed operations, and successful bytes.

@@ -150,11 +150,7 @@ impl Connection for Lane {
         self.setup_error = None;
         let mut epoch = self.epoch.take();
         let plan = &self.plan;
-        let index = plan.items.len().map_or(index, |n| index % n);
-        self.index = plan
-            .shuffle
-            .as_ref()
-            .map_or(index, |order| order.row(index));
+        self.index = plan.row(index);
         self.size = plan
             .items
             .path(self.index, &mut self.path)

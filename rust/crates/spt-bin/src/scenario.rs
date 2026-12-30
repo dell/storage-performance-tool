@@ -1,6 +1,6 @@
 use crate::{
     artifacts,
-    driver::{self, Plan, Step},
+    driver::{self, Plan, Step, integrity},
     settings,
 };
 use serde_json::{Value, json};
@@ -65,6 +65,7 @@ pub struct ValidatedStep {
     home: PathBuf,
     redacted: Value,
     items: ItemPlan,
+    integrity: Option<integrity::Settings>,
     op: OpType,
     recycle: bool,
     batch: Option<u64>,
@@ -83,6 +84,7 @@ pub struct PreparedStep {
     home: PathBuf,
     redacted: Value,
     plan: Plan,
+    integrity: Option<integrity::Settings>,
     target: Option<driver::Target>,
     output: Option<PathBuf>,
     limits: spt_engine::Limits,
@@ -186,9 +188,13 @@ impl ValidatedStep {
         spt_config::validate_step_id(id)?;
         let metrics = MetricsConfig::parse(v).map_err(|e| e.to_string())?;
         let op = settings::operation(v)?;
-        let items = match received {
-            Some(items) => items,
-            None => ItemPlan::parse(v, op.as_str())?,
+        let mut integrity = integrity::Settings::parse(v, op)?;
+        let items = match (received, &mut integrity) {
+            (Some(items), _) => items,
+            (None, Some(integrity)) if op != OpType::Create => {
+                ItemPlan::canonical(v, op.as_str(), integrity.origin.take())?
+            }
+            _ => ItemPlan::parse(v, op.as_str())?,
         };
         let inventory = items.has_inventory();
         let recycle = v["load"]["op"]["recycle"]["mode"] == true;
@@ -250,6 +256,7 @@ impl ValidatedStep {
                 .then(|| spt_cluster::fleet::preparation_timeout(v))
                 .transpose()?,
             items,
+            integrity,
             op,
             recycle,
             batch,
@@ -330,6 +337,7 @@ impl ValidatedStep {
             home,
             redacted,
             items,
+            integrity,
             op,
             recycle,
             batch,
@@ -343,8 +351,10 @@ impl ValidatedStep {
             precondition,
         } = self;
         let inventory = items.has_inventory();
-        let items = items.open()?;
-        if items.is_empty() {
+        let items = items.open_until(stop)?;
+        // Nothing to verify is a result that the run itself has to judge.
+        let nothing = items.is_empty() && integrity.is_some() && !participant;
+        if items.is_empty() && !nothing {
             if participant && recycle && limits.duration.is_none() {
                 return Err(
                     "recycling without a time limit requires an item per participant".into(),
@@ -355,6 +365,8 @@ impl ValidatedStep {
         if !recycle && let Some(rows) = items.len() {
             limits.count = Some(limits.count.map_or(rows, |cap| cap.min(rows)));
         }
+        let batch = batch.filter(|_| !nothing);
+        let target = target.filter(|_| !nothing);
         let shuffle = match (batch, items.len()) {
             (Some(batch), Some(rows)) => Some(crate::shuffle::Shuffle::new(
                 rows.min(limits.count.unwrap_or(rows)),
@@ -387,6 +399,7 @@ impl ValidatedStep {
             home,
             redacted,
             plan,
+            integrity,
             target,
             output,
             limits,
@@ -449,6 +462,7 @@ impl PreparedStep {
             id,
             redacted,
             mut plan,
+            integrity,
             output,
             target,
             limits,
@@ -457,6 +471,13 @@ impl PreparedStep {
             precondition,
             ..
         } = self;
+        let mut output = output;
+        let evidence = integrity
+            .map(|settings| {
+                integrity::Evidence::start(settings, plan.op, &directory, output.take())
+            })
+            .transpose()?
+            .map(Arc::new);
         if let Some(file) = output {
             plan.output = Some(Mutex::new(BufWriter::new(
                 File::create_new(file).map_err(|_| "cannot create fresh item output")?,
@@ -484,6 +505,20 @@ impl PreparedStep {
                 shards: limits.shards,
             };
             spt_engine::run(Arc::new(work), limits, cancel)?
+        } else if let Some(evidence) = &evidence {
+            let work = integrity::Checked {
+                step: step.clone(),
+                evidence: evidence.clone(),
+            };
+            if step.plan.items.is_empty() {
+                spt_engine::Report {
+                    stop: Stop::Exhausted,
+                    totals: Default::default(),
+                    error: None,
+                }
+            } else {
+                spt_engine::run(Arc::new(work), limits, cancel)?
+            }
         } else {
             spt_engine::run(step.clone(), limits, cancel)?
         };
@@ -508,6 +543,13 @@ impl PreparedStep {
         artifacts::finish(&step, &redacted, &id, limits.shards, &report)
             .map_err(|_| "cannot write terminal evidence")?;
         flushed.map_err(|_| "cannot flush item handoff")?;
+        let (ok, failed, _) = step.metrics.totals();
+        let totals = report.totals;
+        let cancelled = report.stop == Stop::Cancelled || cancel.load(Relaxed);
+        let reconciled =
+            totals.is_terminally_reconciled() && (ok, failed) == (totals.accepted, totals.failed);
+        let stalled = report.stop == Stop::NoByteProgress;
+        let whole = !stalled && report.error.is_none() && reconciled;
         if !precondition {
             step.metrics
                 .write_artifacts(&step.directory)
@@ -516,7 +558,22 @@ impl PreparedStep {
         if let Some((file, _)) = measurement {
             step.metrics.export(file)?;
         }
-        let (ok, failed, _) = step.metrics.totals();
+        // The other results are on disk, so that a failure here hides none.
+        let corrupt = evidence.as_ref().map_or(0, |evidence| evidence.corrupt());
+        let proven = evidence
+            .map(|evidence| {
+                let end = integrity::Outcome {
+                    succeeded: ok,
+                    complete: whole && !cancelled,
+                };
+                Arc::into_inner(evidence)
+                    .ok_or("integrity evidence is still in use")?
+                    .finish(&step.directory, &end, cancel)
+            })
+            .transpose();
+        if let Err(reason) = proven {
+            report.error.get_or_insert(reason);
+        }
         let mut final_row = step.metrics.json();
         if let Some(reason) = step.plan.storage_error.get() {
             fs::write(
@@ -525,6 +582,20 @@ impl PreparedStep {
             )
             .map_err(|_| "cannot write storage failure evidence")?;
         }
+        if corrupt > 0 {
+            File::options()
+                .append(true)
+                .open(step.directory.join("errors.log"))
+                .and_then(|mut log| {
+                    let read = totals.accepted + totals.failed;
+                    writeln!(
+                        log,
+                        "{corrupt} of {read} objects failed verification. See {}",
+                        integrity::FAILURES
+                    )
+                })
+                .map_err(|_| "cannot write integrity failure evidence")?;
+        }
         if report.stop == Stop::NoByteProgress {
             File::options()
                 .append(true)
@@ -532,15 +603,11 @@ impl PreparedStep {
                 .and_then(|mut log| writeln!(log, "{NO_PROGRESS}"))
                 .map_err(|_| "cannot write byte progress failure evidence")?;
         }
+        let nothing = step.plan.items.is_empty();
         drop(step);
-        let totals = report.totals;
-        let cancelled = report.stop == Stop::Cancelled || cancel.load(Relaxed);
-        let reconciled =
-            totals.is_terminally_reconciled() && (ok, failed) == (totals.accepted, totals.failed);
         // A reconciled partial result still feeds the successful inventory
         // to subsequent phases. Qualification independently requires zero failures.
-        let stalled = report.stop == Stop::NoByteProgress;
-        let succeeded = !stalled && report.error.is_none() && reconciled && ok > 0;
+        let succeeded = whole && report.error.is_none() && (ok > 0 || nothing);
         final_row["state"] = json!(if cancelled {
             "STOPPED"
         } else if succeeded {
@@ -561,7 +628,7 @@ impl PreparedStep {
         if stalled {
             return Err(NO_PROGRESS.into());
         }
-        if ok == 0 {
+        if ok == 0 && !nothing {
             return Err(format!("step failed ({ok} succeeded, {failed} failed)"));
         }
         Ok(())

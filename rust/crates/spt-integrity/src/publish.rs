@@ -12,6 +12,11 @@ use tempfile::NamedTempFile;
 /// without publishing removes it.
 pub struct Staged(NamedTempFile);
 
+/// An unnamed private file in `dir`, gone when it is closed.
+pub fn unnamed(dir: &Path) -> Result<File, Error> {
+    tempfile::tempfile_in(dir).context("create a temporary file")
+}
+
 impl Staged {
     /// `dir` is the directory of the destination.
     pub fn new(dir: &Path) -> Result<Self, Error> {

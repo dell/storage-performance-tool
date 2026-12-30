@@ -136,8 +136,8 @@ pub fn verify(v: &Value, trusted: bool) -> Result<(), String> {
     if v["load"]["op"]["wait"]["finish"] == false {
         return Err("native runs require load.op.wait.finish".into());
     }
-    if v["storage"]["integrity"]["mode"] != "none" || v["item"]["data"]["ranges"]["random"] != 0 {
-        return Err("native integrity or range operation unavailable".into());
+    if v["item"]["data"]["ranges"]["random"] != 0 {
+        return Err("native range operation unavailable".into());
     }
     if !trusted {
         if v["item"]["data"]["input"]["layer"]["size"] != "4MB"

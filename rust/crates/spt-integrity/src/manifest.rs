@@ -1,6 +1,6 @@
 //! `bucket,key,size,version_id`, ordered by the bytes of the identity, with
 //! no identity twice.
-use crate::{Context, Error, Fields, Reader, write_record};
+use crate::{Context, Error, Fields, Reader, publish::unnamed, write_record};
 use aws_lc_rs::digest::{self, SHA256};
 use std::{
     collections::BinaryHeap,
@@ -58,6 +58,14 @@ impl Record {
             size,
             version: version.into(),
         })
+    }
+
+    /// Replace `buf` with `/bucket/key`.
+    pub fn path(&self, buf: &mut String) {
+        buf.clear();
+        for part in ["/", &self.bucket, "/", &self.key] {
+            buf.push_str(part);
+        }
     }
 
     /// UTF-8 bytes order like code points, which is what Java compares.
@@ -310,10 +318,6 @@ fn merge<W: Write>(
     out.finish()
 }
 
-fn part(dir: &Path) -> Result<File, Error> {
-    tempfile::tempfile_in(dir).context("create sorted manifest part")
-}
-
 /// Sort any number of records into a canonical manifest, using temporary
 /// files in `dir`. Returns the records read and the ones left after removing
 /// repeats. One identity with two sizes is an error.
@@ -354,7 +358,7 @@ fn sort_parts<W: Write>(
         let last = batch.len() < chunk;
         rows += batch.len() as u64;
         batch.sort_unstable_by(|a, b| a.identity().cmp(&b.identity()));
-        let mut unique = Unique::new(Writer::headless(part(dir)?));
+        let mut unique = Unique::new(Writer::headless(unnamed(dir)?));
         for record in batch.drain(..) {
             unique.write(record)?;
         }
@@ -368,7 +372,7 @@ fn sort_parts<W: Write>(
                 break;
             }
             let full = std::mem::take(&mut levels[level]);
-            file = merge(full, Writer::headless(part(dir)?), cancel)?.0;
+            file = merge(full, Writer::headless(unnamed(dir)?), cancel)?.0;
         }
         if last {
             break;
@@ -378,7 +382,7 @@ fn sort_parts<W: Write>(
     while parts.len() > fan_in {
         // The smallest parts come first.
         let rest = parts.split_off(fan_in);
-        let merged = merge(parts, Writer::headless(part(dir)?), cancel)?.0;
+        let merged = merge(parts, Writer::headless(unnamed(dir)?), cancel)?.0;
         parts = rest;
         parts.push(merged);
     }
