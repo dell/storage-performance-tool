@@ -843,6 +843,11 @@ impl Checker {
             content,
             landed,
         } = received;
+        // Its digest says nothing about the selected version.
+        if !record.version.is_empty() && !seen.version.is_empty() && seen.version != record.version
+        {
+            return Err(self.failed((Failure::Storage, RequestError::WrongVersion)));
+        }
         let verdict = landed.unwrap_or_else(|| content.finish(&claims, length));
         self.hashing.add(Hashing {
             objects: 1,

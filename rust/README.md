@@ -89,12 +89,14 @@ rules and files are those of the
   operation, not toward its latency.
 - A read hashes the body while it arrives. Damaged content, another size or
   missing metadata makes it a failed, corrupt operation. A broken transfer
-  is an ordinary failure.
+  is an ordinary failure, and so is a reply that names another version than
+  the requested one.
 - Both commands accept `--interfaces` and [`--use-rdma`](#run-s3-over-rdma).
   Before an RDMA read, SPT changes the old content of the registered buffer
   on every 4 KiB page. A service that reports success without writing the
   object is therefore caught. The buffer is used again only after a read
-  that had the right content.
+  that had the right content. Objects of less than 16 bytes use HTTP, since
+  they could match old content by chance.
 - `--defer-verification` stops after the writes. Keep `written.csv` for a
   later `read-verify`.
 - `--cleanup` deletes only the objects that were verified.

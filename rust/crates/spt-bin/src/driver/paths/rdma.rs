@@ -150,8 +150,18 @@ impl Settings {
             );
         }
         let timeout = number("timeoutMs")?;
+        // A buffer that no transfer has filled is found by its content. A
+        // few bytes could match by chance.
+        let least = if v["storage"]["integrity"]["mode"]
+            .as_str()
+            .is_some_and(|mode| mode.trim().eq_ignore_ascii_case("metadata"))
+        {
+            16
+        } else {
+            0
+        };
         Ok(Some(Self {
-            threshold: number("thresholdBytes")?,
+            threshold: number("thresholdBytes")?.max(least),
             fallback: flag("fallback")?,
             allow_missing_bytes: flag("allowMissingBytesHeader")?,
             reuse: flag("bufferPool")?,

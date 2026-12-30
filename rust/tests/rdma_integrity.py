@@ -146,7 +146,7 @@ def success_without_a_transfer_is_corruption(run, work):
     # Neither fresh zeros nor the same object from the last read may pass.
     same = os.urandom(20000)
     for number, (mode, data, right) in enumerate([
-            ("silent", bytes(20000), 0), ("silent", bytes(1), 0), ("silent", bytes(4097), 0),
+            ("silent", bytes(20000), 0), ("silent", b"\xff" * 16, 0), ("silent", bytes(4097), 0),
             ("stops", same, 1), ("part", same, 1), ("part", bytes(20000), 1)]):
         for reuse in ("true", "false"):
             objects = copies(10, data)
@@ -179,6 +179,12 @@ def small_objects_are_proven_over_http(run, work):
             damage=lambda n, path, data, meta: (data, {}) if "o002" in path else None)
     assert r.code == 0 and (r.count["token"], r.count["plain"]) == (5, 5), r.output
     assert (r.custody()["accepted"], r.total("CountCorrupt")) == (8, 2)
+    # So few bytes could match memory that no transfer has filled.
+    objects = copies(10, b"\xff") | {"/fixture/larger": [("", bytes(16), describe(bytes(16)))]}
+    path = inventory(work, objects, "tiny")
+    r = run(read(path, *ENGINE), objects=objects)
+    assert r.code == 0 and r.custody()["accepted"] == 11, r.output
+    assert (r.count["token"], r.count["plain"]) == (1, 10), r.count
 
 
 if __name__ == "__main__":

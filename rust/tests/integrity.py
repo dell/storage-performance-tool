@@ -114,7 +114,8 @@ class Storage(BaseHTTPRequestHandler):
         with server.lock:
             server.count["GET"] += 1
             number = server.count["GET"]
-            found = [v for v in server.objects.get(path, []) if not version or v[0] == version]
+            found = [v for v in server.objects.get(path, [])
+                     if not version or v[0] == version or server.mode == "latest"]
         if not found:
             return self.reply(404)
         returned, data, meta = found[-1]
@@ -342,6 +343,21 @@ def steps_hand_over_versions_until_the_cleanup(run, work):
     assert r.code == 0 and r.count == {"DELETE": 30}, r.output
     assert {v[0][0] for v in r.objects.values()} == {"newer"} and len(r.objects) == 30
     assert committed(out.with_name(out.name + ".out.csv"), "delete") == manifest(path)
+
+
+@case
+def another_version_proves_nothing(run, work):
+    first = run(create(work, 12), versioned=True)
+    path = work.with_name(work.name + ".csv")
+    # The server ignores the version in a GET. What it returns is intact.
+    newer = {k: [*v, ("newer", b"x", describe(b"x"))] for k, v in list(first.objects.items())[:4]}
+    objects = first.objects | newer
+    r = run(read(path), objects=objects, mode="latest")
+    assert r.code == 0 and (r.custody()["accepted"], r.custody()["failed"]) == (8, 4), r.output
+    assert r.total("CountCorrupt") == 0 and r.table("integrity.failures.csv", FAILURES) == []
+    assert "another object version" in (r.steps[0] / "errors.log").read_text()
+    verified = committed(path.with_name(path.name + ".out.csv"), "read")
+    assert {row[1] for row in verified} == {k[9:] for k in objects if k not in newer}
 
 
 @case
