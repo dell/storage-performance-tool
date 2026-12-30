@@ -217,9 +217,7 @@ pub trait Visitor {
     fn body(&mut self, _part: &[u8]) {}
 }
 
-struct Ignore;
-
-impl Visitor for Ignore {
+impl Visitor for () {
     #[inline(always)]
     fn header(&mut self, _: &str, _: &[u8]) {}
 }
@@ -278,8 +276,7 @@ impl Connection {
         head: &[u8],
         body: &[u8],
     ) -> Result<Response, String> {
-        self.request_connected_visited(head, body, &mut Ignore)
-            .await
+        self.request_connected_visited(head, body, &mut ()).await
     }
 
     /// Like [`Self::request_connected`], and show the response to a visitor
@@ -358,16 +355,9 @@ mod tests {
             assert_eq!(&data, b"headbody");
             server.write_all(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n4\r\nHTTP\r\n0\r\nX-Trailer: a\r\n\r\n").await.unwrap();
         });
-        let result = exchange(
-            &mut client,
-            IDLE,
-            b"head",
-            b"body",
-            &mut [0; 64],
-            &mut Ignore,
-        )
-        .await
-        .unwrap();
+        let result = exchange(&mut client, IDLE, b"head", b"body", &mut [0; 64], &mut ())
+            .await
+            .unwrap();
         assert_eq!(result.bytes, 4);
         peer.await.unwrap();
     }
@@ -423,16 +413,9 @@ mod tests {
     #[tokio::test]
     async fn fast_responses_never_emit_the_missing_timing_sentinel() {
         let mut raw = &b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n"[..];
-        let result = response::read(
-            &mut raw,
-            &mut [0; 64],
-            IDLE,
-            Instant::now(),
-            false,
-            &mut Ignore,
-        )
-        .await
-        .unwrap();
+        let result = response::read(&mut raw, &mut [0; 64], IDLE, Instant::now(), false, &mut ())
+            .await
+            .unwrap();
         assert!(result.ttfb_us >= result.latency_us && result.latency_us >= 1);
     }
 
@@ -446,7 +429,7 @@ mod tests {
                 b"head",
                 b"body",
                 &mut [0; 64],
-                &mut Ignore
+                &mut ()
             )
             .await
             .unwrap_err(),
@@ -454,16 +437,9 @@ mod tests {
         );
         drop(server);
         assert_eq!(
-            exchange(
-                &mut client,
-                IDLE,
-                b"head",
-                b"body",
-                &mut [0; 64],
-                &mut Ignore
-            )
-            .await
-            .unwrap_err(),
+            exchange(&mut client, IDLE, b"head", b"body", &mut [0; 64], &mut ())
+                .await
+                .unwrap_err(),
             "HTTP write failed"
         );
     }
@@ -496,7 +472,7 @@ mod tests {
                 IDLE,
                 Instant::now(),
                 false,
-                &mut Ignore,
+                &mut (),
             )
             .await;
             assert!(result.is_err(), "accepted {fields}");

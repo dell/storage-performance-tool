@@ -93,6 +93,34 @@ pub struct Object<'a> {
     pub headers: &'a [(String, String)],
 }
 
+impl<'a> Object<'a> {
+    /// The latest version, without additional headers.
+    pub fn plain(path: &'a str) -> Self {
+        Self {
+            path,
+            version: "",
+            headers: &[],
+        }
+    }
+
+    fn extend<'b>(&self, length: usize, encoded: &'b mut String) -> Extended<'b>
+    where
+        'a: 'b,
+    {
+        Extended {
+            length,
+            version: (!self.version.is_empty()).then(|| {
+                encode::<false>(self.version, encoded);
+                Version {
+                    encoded,
+                    raw: self.version,
+                }
+            }),
+            headers: self.headers,
+        }
+    }
+}
+
 /// Safe to retain in step results, without a path, response body or credentials.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum RequestError {
@@ -205,22 +233,11 @@ impl Client {
         {
             return Err(RequestError::Transport);
         }
-        let version = (!object.version.is_empty()).then(|| {
-            encode::<false>(object.version, &mut self.version);
-            Version {
-                encoded: &self.version,
-                raw: object.version,
-            }
-        });
         self.signer.headers(
             &self.config.credentials,
             method,
             &self.path,
-            Extended {
-                length: body.len(),
-                version,
-                headers: object.headers,
-            },
+            object.extend(body.len(), &mut self.version),
             SystemTime::now(),
             &mut self.head,
         );

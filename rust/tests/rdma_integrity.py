@@ -1,0 +1,185 @@
+"""Integrity runs over S3-RDMA, without RDMA hardware.
+
+The storage of `integrity.py` moves objects through the substitute verbs
+library of `rdma.py`. An object that a client finds in its registered memory
+must prove itself like one that arrives over HTTP.
+"""
+
+import itertools
+import os
+import subprocess
+from collections import Counter
+from pathlib import Path
+
+import integrity
+import rdma
+from integrity import (FAILURES, committed, counts, create, describe, discard, inventory, manifest, read, stored,
+                       write_verify)
+
+LO = ["--interfaces", "lo", "--use-rdma", "--rdma-threshold", "0"]
+ENGINE = ["--storage-driver-type=s3-rdma", "--storage-net-interfaces=lo", "--storage-rdma-thresholdBytes=0"]
+ONE = "--storage-driver-limit-concurrency=1"
+NUMBERS = itertools.count()
+
+
+class Storage(integrity.Storage):
+    def memory(self):
+        token = self.headers.get("x-amz-rdma-token")
+        with self.server.lock:
+            self.server.count["token" if token else "plain"] += 1
+        if token:
+            assert "x-amz-rdma-token" in self.signed(), "unsigned token"
+            return rdma.Memory(self.directory, token)
+
+    def receive(self):
+        body, headers = super().receive()
+        memory = self.memory()
+        if memory is None:
+            return body, headers
+        assert not body
+        data = memory.access()
+        assert data is not None
+        return data, [("x-amz-rdma-reply", "200")]
+
+    def deliver(self, data, headers):
+        memory, mode = self.memory(), self.server.mode
+        if memory is None:
+            return super().deliver(data, headers)
+        if mode == "declined":
+            return super().deliver(data, [*headers, ("x-amz-rdma-reply", "501")])
+        if memory.length != len(data):
+            return self.reply(400)
+        with self.server.lock:
+            self.server.count["offer"] += 1
+            number = self.server.count["offer"]
+        # A broken server may answer before it has moved everything.
+        written = {"silent": 0, "stops": len(data) if number == 1 else 0,
+                   "part": len(data) if number == 1 else len(data) // 8192 * 4096}.get(mode, len(data))
+        assert memory.access(data[:written]) is not None
+        self.reply(200, b"", [*headers, ("x-amz-rdma-reply", "200"), ("x-amz-rdma-bytes-transferred", str(len(data)))])
+
+
+class Run(integrity.Run):
+    def __init__(self, options, work, args, fault="", **settings):
+        # Short, because it also holds Unix sockets.
+        home = options.homes / str(next(NUMBERS))
+        home.mkdir()
+        rdma.fixture(home)
+        super().__init__(options, work, args, handler=type("Handler", (Storage,), {"directory": home}), env={
+            "LD_LIBRARY_PATH": str(options.libraries), "LD_PRELOAD": str(options.libraries / "redirect.so"),
+            "SPT_RDMA_FIXTURE": str(home), "SPT_RDMA_FAULT": fault}, **settings)
+        events = home / "events"
+        self.events = Counter([line.split()[1] for line in events.read_text().splitlines()] if events.exists() else [])
+        for path in work.glob("log/*/*.*"):
+            assert "ffff7f000001" not in path.read_text(), path
+        assert "ffff7f000001" not in self.output
+        rdma.Run.released(self)
+
+
+def prepare(options, root):
+    options.homes, options.libraries = root / "h", root / "lib"
+    options.homes.mkdir(), options.libraries.mkdir()
+    rdma.build(options.libraries)
+
+
+CASES = {}
+
+
+def case(function):
+    CASES[function.__name__.replace("_", "-")] = function
+    return function
+
+
+def copies(n, data):
+    return {f"/fixture/o{i:03}": [("", data, describe(data))] for i in range(n)}
+
+
+@case
+def a_run_moves_and_proves_every_object(run, work):
+    for versioned, workers in [(False, []), (True, []), (True, ["--test-hosts=localhost"])]:
+        r = run(write_verify(40, "--cleanup", *LO, *workers), versioned=versioned)
+        assert r.code == 0 and not r.objects, r.output
+        assert r.count == {"PUT": 40, "GET": 40, "DELETE": 40, "token": 80, "offer": 40}, r.count
+        assert counts(r.index()) == [40, 40, 40, 0, 0]
+        assert {len(version) > 0 for *_, version in manifest(r.work / "written.csv")} == {versioned}
+        for step, phase in enumerate(["write_prehash", "read_verify"]):
+            (row,) = r.table("integrity.performance.csv", integrity.PERFORMANCE, step)
+            assert (row["phase"], row["objects"], row["bytes"]) == (phase, "40", str(40 * 10240)), row
+            assert row["driver"] == "s3-rdma", row
+        # Every buffer was reused, as each object proved to be right.
+        assert r.events["reg"] == 8, r.events
+
+
+@case
+def the_metadata_is_that_of_the_moved_payload(run, work):
+    r = run(create(work, 20, *ENGINE))
+    assert r.code == 0 and r.count == {"PUT": 20, "token": 20}, r.output
+    assert all(meta == describe(data) and len(data) == 10240 for (_, data, meta), in r.objects.values())
+    assert len(committed(work.with_name(work.name + ".csv"), "create")) == 20
+
+
+@case
+def damage_is_found_and_its_buffer_is_dropped(run, work):
+    objects = stored(12)
+    path = inventory(work, objects)
+    for mode in ("", "declined"):
+        r = run(read(path, *ENGINE, ONE, "--storage-rdma-fallback=true"), objects=objects, mode=mode,
+                damage=lambda n, _, data, meta: (b"?" + data[1:], meta) if n in (3, 4, 9) else None)
+        assert r.code == 0 and (r.custody()["accepted"], r.custody()["failed"]) == (9, 3), r.output
+        assert r.total("CountCorrupt") == 3 and r.count["token"] == 12
+        rows = r.table("integrity.failures.csv", FAILURES)
+        for row in rows:
+            data = objects[f"/fixture/{row['key']}"][0][1]
+            assert (row["reason"], row["driver"]) == ("digest_mismatch", "s3-rdma")
+            assert row["actual_digest"] == integrity.sha(b"?" + data[1:]) and row["actual_size"] == str(len(data))
+            assert row["expected_digest"] == integrity.sha(data) and row["request_id"].startswith("request-")
+        assert len(rows) == 3 and r.performance("read_verify", driver="s3-rdma")[0] == 12
+        # A buffer that was not filled still has its altered content.
+        assert r.events["reg"] == (12 if mode else 4), r.events
+        out = path.with_name(path.name + ".out.csv")
+        assert len(committed(out, "read")) == 9
+        discard(out)
+
+
+@case
+def success_without_a_transfer_is_corruption(run, work):
+    # Neither fresh zeros nor the same object from the last read may pass.
+    same = os.urandom(20000)
+    for number, (mode, data, right) in enumerate([
+            ("silent", bytes(20000), 0), ("silent", bytes(1), 0), ("silent", bytes(4097), 0),
+            ("stops", same, 1), ("part", same, 1), ("part", bytes(20000), 1)]):
+        for reuse in ("true", "false"):
+            objects = copies(10, data)
+            path = inventory(work, objects, f"{number}-{reuse}")
+            r = run(read(path, *ENGINE, ONE, f"--storage-rdma-bufferPool={reuse}"), objects=objects, mode=mode)
+            assert r.count["token"] == 10 and r.custody()["accepted"] == right, (mode, r.output)
+            assert r.total("CountCorrupt") == 10 - right and r.code == (0 if right else 1), r.output
+            rows = r.table("integrity.failures.csv", FAILURES)
+            assert {row["reason"] for row in rows} == {"digest_mismatch"} and len(rows) == 10 - right
+
+
+@case
+def a_failed_request_is_not_corruption(run, work):
+    objects = stored(10)
+    path = inventory(work, objects)
+    # Declined without a fallback, or an object that no longer fits.
+    for mode, damage in [("declined", None), ("", lambda n, _, data, meta: (data + b"more", meta))]:
+        r = run(read(path, *ENGINE), objects=objects, mode=mode, damage=damage)
+        assert r.code == 1 and r.custody()["failed"] == 10 == r.count["token"], r.output
+        assert r.total("CountCorrupt") == 0 and r.table("integrity.failures.csv", FAILURES) == []
+        assert r.table("integrity.performance.csv", integrity.PERFORMANCE) == []
+        discard(path.with_name(path.name + ".out.csv"))
+
+
+@case
+def small_objects_are_proven_over_http(run, work):
+    objects = stored(5, 100) | {key + "-large": value for key, value in stored(5, 9000).items()}
+    path = inventory(work, objects)
+    r = run(read(path, *ENGINE[:2], "--storage-rdma-thresholdBytes=4096"), objects=objects,
+            damage=lambda n, path, data, meta: (data, {}) if "o002" in path else None)
+    assert r.code == 0 and (r.count["token"], r.count["plain"]) == (5, 5), r.output
+    assert (r.custody()["accepted"], r.total("CountCorrupt")) == (8, 2)
+
+
+if __name__ == "__main__":
+    integrity.main(CASES, prepare, Run)

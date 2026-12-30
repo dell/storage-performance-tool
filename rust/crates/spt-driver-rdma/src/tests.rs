@@ -141,6 +141,27 @@ fn live_lease_retains_registration_and_budget_across_pool_shutdown() {
 }
 
 #[test]
+fn an_invalidated_buffer_differs_on_every_page_that_is_used() {
+    let engine = engine(8 * MIB, 8 * MIB);
+    let fixture = Arc::new(Fixture::default());
+    let mut step = prepare(&engine, &fixture, false, || false).unwrap();
+    let mut lease = step.drivers[0][0].take(MIB).unwrap().unwrap();
+    for size in [0, 1, 2, 4095, 4096, 4097, 8192, 8193, MIB as usize] {
+        lease.fill(&vec![42; MIB as usize]).unwrap();
+        lease.invalidate(size);
+        let (used, rest) = lease.contents().split_at(size);
+        assert!(rest.iter().all(|&b| b == 42));
+        assert!(used.chunks(4096).all(|page| page[0] == !42));
+        assert!(used.last().is_none_or(|&last| last == !42));
+        assert_eq!(
+            used.iter().filter(|&&b| b != 42).count(),
+            used.len().div_ceil(4096) + usize::from(size > 1 && (size - 1) % 4096 != 0)
+        );
+    }
+    lease.close().unwrap();
+}
+
+#[test]
 fn memlock_is_mandatory_and_warn_never_lifts_either_limit() {
     let fixture = Arc::new(Fixture::default());
     assert!(prepare(&engine(8 * MIB, 6 * MIB - 1), &fixture, true, || false).is_err());

@@ -352,7 +352,13 @@ async fn registration_survives_until_final_http_receipt_or_cancellation() {
         let transfer = target.get(lease, 64).unwrap();
         drop(target);
         assert_eq!(EVENTS.take(), "PGCSQIRM");
-        let mut request = Box::pin(transfer.send(&mut client, "/bucket/key", Policy::default()));
+        let mut ignored = ();
+        let mut request = Box::pin(transfer.send(
+            &mut client,
+            Object::plain("/bucket/key"),
+            Policy::default(),
+            &mut ignored,
+        ));
         timeout(Duration::from_secs(3), async {
             tokio::select! {
                 _ = &mut request => panic!("request ended without a reply"),

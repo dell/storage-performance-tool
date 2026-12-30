@@ -114,7 +114,12 @@ async fn all_selected_devices_precede_prewarm_and_roll_back_on_stop() {
         (1, 2, 0, ready.get(1, 2, 0).await.unwrap()),
     ] {
         let (receipt, finished) = request
-            .send(&mut client, "/bucket/key", Policy::default())
+            .send(
+                &mut client,
+                Object::plain("/bucket/key"),
+                Policy::default(),
+                &mut (),
+            )
             .await
             .unwrap();
         assert_eq!(

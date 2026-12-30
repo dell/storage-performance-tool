@@ -1,6 +1,7 @@
 //! `s3-rdma` payloads on the bound paths. Each request still travels over
 //! its path's HTTP connection, but carries a token instead of the object.
 use super::*;
+use crate::driver::integrity::Judge;
 use spt_nic::pool::{Kind, Operation, Request, Sizes, Step as Demand, Summary, Workload as Driver};
 
 /// Largest payload that one registered buffer can hold.
@@ -518,6 +519,8 @@ pub(super) enum Moved {
 pub(super) struct LaneState {
     fabric: Option<Arc<fabric::Fabric>>,
     offer: Option<fabric::Transfer>,
+    // The buffer of this offer no longer has its old content.
+    altered: bool,
     // Reported once the operation is claimed, never for a withdrawn one.
     refused: Option<&'static str>,
     way: Way,
@@ -530,6 +533,7 @@ impl LaneState {
         Self {
             fabric: shared.fabric.lock().unwrap().clone(),
             offer: None,
+            altered: false,
             refused: None,
             way: Way::default(),
             moved: Moved::default(),
@@ -545,7 +549,8 @@ impl LaneState {
 
     /// Choose the payload's way and, for RDMA, fill a registered buffer.
     /// Nothing has been sent. Returns whether the wait or copy may have
-    /// outlived the reserved connection.
+    /// outlived the reserved connection. A read that is `judged` must not
+    /// find old content in its buffer.
     pub(super) async fn prepare(
         &mut self,
         shared: &Shared,
@@ -553,6 +558,7 @@ impl LaneState {
         op: OpType,
         size: usize,
         body: Option<&[u8]>,
+        judged: bool,
     ) -> Result<bool, Failure> {
         self.moved = Moved::None;
         self.way = match op {
@@ -569,7 +575,13 @@ impl LaneState {
         }
         let fabric = self.fabric.as_ref().unwrap();
         match fabric.offer(nic, body, size as u32).await {
-            Ok(offer) => self.offer = Some(offer),
+            Ok(mut offer) => {
+                self.altered = judged && op == OpType::Read;
+                if self.altered {
+                    offer.invalidate();
+                }
+                self.offer = Some(offer);
+            }
             Err(reason) => {
                 self.refused = Some(reason);
                 if quarantined() {
@@ -602,7 +614,7 @@ impl LaneState {
             return Ok(());
         };
         fabric
-            .withdraw(nic, offer, shared.settings.reuse)
+            .withdraw(nic, offer, shared.settings.reuse && !self.altered)
             .map_err(fatal)
     }
 
@@ -612,7 +624,8 @@ impl LaneState {
         shared: &Shared,
         nic: usize,
         client: &mut Client,
-        path: &str,
+        object: Object<'_>,
+        judge: &mut impl Judge,
     ) -> Option<Result<u64, (Failure, RequestError)>> {
         let stats = &mut self.stats[nic];
         match self.way {
@@ -632,7 +645,7 @@ impl LaneState {
         let offer = self.offer.take()?;
         let fabric = self.fabric.as_ref()?;
         let outcome = fabric
-            .send(nic, offer, client, path, &shared.settings)
+            .send(nic, offer, client, object, &shared.settings, judge)
             .await;
         Some(match outcome {
             fabric::Outcome::Transferred { bytes, assumed } => {
@@ -666,7 +679,9 @@ impl LaneState {
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
 mod fabric {
-    use super::{Client, Duration, Pages, Pool, Refused, Request, RequestError, Settings};
+    use super::{
+        Client, Duration, Judge, Object, Pages, Pool, Refused, Request, RequestError, Settings,
+    };
     use spt_driver_rdma::{self as native, Admission, Admitted, Engine, Policy as Warmup, Refusal};
     use spt_driver_s3::rdma::{Error, Policy, Receipt};
 
@@ -781,19 +796,20 @@ mod fabric {
             }
         }
 
-        pub async fn send(
+        pub async fn send<J: Judge>(
             &self,
             nic: usize,
             offer: Transfer,
             client: &mut Client,
-            path: &str,
+            object: Object<'_>,
             settings: &Settings,
+            judge: &mut J,
         ) -> Outcome {
             let policy = Policy {
                 fallback: settings.fallback,
                 allow_missing_bytes_header: settings.allow_missing_bytes,
             };
-            let reply = offer.send(client, path, policy);
+            let reply = offer.send(client, object, policy, judge);
             let reply = match settings.timeout {
                 Some(limit) => bounded(limit, reply).await,
                 None => Some(reply.await),
@@ -821,12 +837,17 @@ mod fabric {
             // S3-RDMA reply contract the server sends it only after its last
             // access to the memory, or without any access when it declined
             // the offer. v5 reuses its buffers on this rule.
-            let returned = unsafe {
-                if settings.reuse {
-                    self.0.recycle(0, nic, completed)
-                } else {
-                    completed.confirmed().close()
+            let buffer = unsafe { completed.confirmed() };
+            let filled = match receipt {
+                Receipt::Transferred { bytes, .. } if J::CONTENT => {
+                    judge.landed(&buffer.contents()[..bytes as usize])
                 }
+                _ => !J::CONTENT,
+            };
+            let returned = if settings.reuse && filled {
+                self.0.reclaim(0, nic, buffer)
+            } else {
+                buffer.close()
             };
             // The object has moved. A failed cleanup then ends the step at
             // the next preparation or at its release, never this operation.
@@ -858,10 +879,16 @@ mod fabric {
     any(target_arch = "x86_64", target_arch = "aarch64")
 )))]
 mod fabric {
-    use super::{Client, Pool, Refused, Request, RequestError, Settings};
+    use super::{Client, Judge, Object, Pool, Refused, Request, RequestError, Settings};
 
     pub enum Fabric {}
     pub enum Transfer {}
+
+    impl Transfer {
+        pub fn invalidate(&mut self) {
+            match *self {}
+        }
+    }
 
     #[allow(dead_code)]
     pub enum Outcome {
@@ -916,8 +943,9 @@ mod fabric {
             _: usize,
             _: Transfer,
             _: &mut Client,
-            _: &str,
+            _: Object<'_>,
             _: &Settings,
+            _: &mut impl Judge,
         ) -> Outcome {
             match *self {}
         }

@@ -1,4 +1,5 @@
 use super::*;
+use crate::driver::integrity::{Checker, Judge, Subject, Transport};
 use spt_data::PreparedPayload;
 
 struct Slot {
@@ -25,6 +26,38 @@ pub(crate) struct Lane {
     setup_error: Option<RequestError>,
     // Boxed, so that a lane without RDMA only tests one pointer.
     rdma: Option<Box<rdma::LaneState>>,
+    // Likewise, only for a step in metadata mode.
+    checked: Option<Box<(Checker, Option<Subject>)>>,
+}
+
+/// The current path. A payload that was prepared for RDMA moves outside of
+/// the request.
+struct Route<'a> {
+    client: &'a mut Client,
+    nic: usize,
+    rdma: Option<(&'a mut rdma::LaneState, &'a rdma::Shared)>,
+}
+
+impl Transport for Route<'_> {
+    async fn exchange(
+        &mut self,
+        method: &str,
+        object: Object<'_>,
+        body: &[u8],
+        judge: &mut impl Judge,
+    ) -> Result<u64, (Failure, RequestError)> {
+        if let Some((lane, shared)) = &mut self.rdma
+            && let Some(result) = lane
+                .send(shared, self.nic, self.client, object, judge)
+                .await
+        {
+            return result;
+        }
+        self.client
+            .request_object::<true>(method, object, body, judge)
+            .await
+            .map_err(|reason| (Failure::Storage, reason))
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -85,6 +118,11 @@ impl Lane {
                 .rdma
                 .as_ref()
                 .map(|shared| Box::new(rdma::LaneState::new(shared))),
+            checked: work.evidence.as_ref().map(|evidence| {
+                let shard = ordinal % work.shards;
+                let checker = Checker::new(work.step.clone(), evidence.clone(), shard);
+                Box::new((checker, None))
+            }),
         }
     }
 
@@ -151,28 +189,50 @@ impl Connection for Lane {
         let mut epoch = self.epoch.take();
         let plan = &self.plan;
         self.index = plan.row(index);
-        self.size = plan
-            .items
-            .path(self.index, &mut self.path)
-            .map_err(Failure::Fatal)?;
+        let mut waited = self.paths.throttled;
+        if plan.op != OpType::Create
+            && let Some((_, subject)) = self.checked.as_deref_mut()
+        {
+            let record = plan.items.record(self.index).map_err(Failure::Fatal)?;
+            record.path(&mut self.path);
+            self.size = usize::try_from(record.size)
+                .map_err(|_| Failure::Fatal("unsupported object size".into()))?;
+            *subject = Some(Subject::Known(record));
+        } else {
+            self.size = plan
+                .items
+                .path(self.index, &mut self.path)
+                .map_err(Failure::Fatal)?;
+        }
         if plan.op == OpType::Create {
-            self.payload = Some(
-                plan.items
-                    .prepare_payload(self.index, &self.path, &mut self.scratch)
-                    .map_err(Failure::Fatal)?,
-            );
+            let body = plan
+                .items
+                .prepare_payload(self.index, &self.path, &mut self.scratch)
+                .map_err(Failure::Fatal)?;
+            self.payload = Some(body);
+            if let Some((checker, subject)) = self.checked.as_deref_mut() {
+                let payload = plan.items.payload_bytes(body, &self.scratch);
+                *subject = Some(Subject::New(checker.describe(payload)));
+                waited = true;
+            }
         }
         let slot = &mut self.slots[self.active];
         let route = &self.paths.routes[slot.route];
         let gate = &route.gate;
-        let mut waited = self.paths.throttled;
         let mut rdma = self.rdma.as_deref_mut().zip(self.paths.rdma.as_ref());
         if let Some((lane, shared)) = &mut rdma {
             let body = self
                 .payload
                 .map(|body| plan.items.payload_bytes(body, &self.scratch));
             waited |= lane
-                .prepare(shared, route.nic, plan.op, self.size, body)
+                .prepare(
+                    shared,
+                    route.nic,
+                    plan.op,
+                    self.size,
+                    body,
+                    self.checked.is_some(),
+                )
                 .await
                 .inspect_err(|_| {
                     self.setup_error = Some(RequestError::RdmaPreparation);
@@ -206,11 +266,38 @@ impl Connection for Lane {
         let plan = &self.plan;
         let slot = &mut self.slots[self.active];
         let client = &mut slot.client;
+        let mut rdma = self.rdma.as_deref_mut().zip(self.paths.rdma.as_ref());
+        if let Some((checker, subject)) = self.checked.as_deref_mut() {
+            let mut route = Route {
+                nic: self.paths.routes[slot.route].nic,
+                client,
+                rdma,
+            };
+            let payload = self
+                .payload
+                .take()
+                .map(|body| plan.items.payload_bytes(body, &self.scratch));
+            let subject = subject.take().expect("prepared object");
+            let bytes = checker
+                .perform(
+                    plan.op,
+                    &mut route,
+                    &self.path,
+                    payload.unwrap_or_default(),
+                    &subject,
+                )
+                .await?;
+            return Ok(Sample {
+                bytes,
+                latency_us: client.latency_us(),
+                first_byte_us: Some(client.ttfb_us()),
+            });
+        }
         let mut moved = None;
-        if let Some((lane, shared)) = self.rdma.as_deref_mut().zip(self.paths.rdma.as_ref()) {
+        if let Some((lane, shared)) = &mut rdma {
             let nic = self.paths.routes[slot.route].nic;
             moved = lane
-                .send(shared, nic, client, &self.path)
+                .send(shared, nic, client, Object::plain(&self.path), &mut ())
                 .await
                 .transpose()
                 .map_err(|(failure, reason)| {

@@ -73,15 +73,25 @@ class Storage(BaseHTTPRequestHandler):
         url = urlsplit(self.path)
         return unquote(url.path), parse_qs(url.query, keep_blank_values=True).get("versionId", [""])[0]
 
+    def signed(self):
+        return self.headers["Authorization"].split("SignedHeaders=")[1].split(",")[0].split(";")
+
+    def receive(self):
+        """The payload of a PUT and the headers of a successful reply."""
+        return self.rfile.read(int(self.headers["Content-Length"])), []
+
+    def deliver(self, data, headers):
+        """Answer a GET."""
+        self.reply(200, data, headers)
+
     def do_HEAD(self):
         self.reply(200)
 
     def do_PUT(self):
         path, _ = self.target()
-        data = self.rfile.read(int(self.headers["Content-Length"]))
-        signed = self.headers["Authorization"].split("SignedHeaders=")[1].split(",")[0].split(";")
+        data, headers = self.receive()
         meta = {k.lower(): v for k, v in self.headers.items() if k.lower().startswith("x-amz-meta-")}
-        assert set(meta) <= set(signed), signed
+        assert set(meta) <= set(self.signed()), self.signed()
         server = self.server
         with server.lock:
             server.count["PUT"] += 1
@@ -94,7 +104,9 @@ class Storage(BaseHTTPRequestHandler):
                 versions.append((version, data, meta))
         if server.mode == "slow":
             time.sleep(0.02)
-        self.reply(status, headers=[("x-amz-version-id", version)] if status == 200 and version else ())
+        if status == 200 and version:
+            headers.append(("x-amz-version-id", version))
+        self.reply(status, headers=headers)
 
     def do_GET(self):
         path, version = self.target()
@@ -113,7 +125,7 @@ class Storage(BaseHTTPRequestHandler):
             return self.reply(200, data[:-1], meta.items(), len(data))
         if damage:
             data, meta = damage
-        self.reply(200, data, [*meta.items(), *([("x-amz-version-id", returned)] if returned else [])])
+        self.deliver(data, [*meta.items(), *([("x-amz-version-id", returned)] if returned else [])])
 
     def do_DELETE(self):
         path, version = self.target()
@@ -133,8 +145,8 @@ class Server(ThreadingHTTPServer):
     daemon_threads = False
     failure = None
 
-    def __init__(self, objects, mode, versioned, damage):
-        super().__init__(("127.0.0.1", 0), Storage)
+    def __init__(self, objects, mode, versioned, damage, handler):
+        super().__init__(("127.0.0.1", 0), handler)
         self.lock = threading.Lock()
         self.count, self.requests = Counter(), 0
         self.objects, self.mode, self.versioned, self.damage = objects, mode, versioned, damage
@@ -147,17 +159,17 @@ class Run:
     """One spt process, the objects it left and its files."""
 
     def __init__(self, options, work, args, objects=None, mode="", versioned=False, damage=None, stop=None,
-                 act=None, env=None):
+                 act=None, env=None, handler=Storage):
         self.work = work
-        with Server(dict(objects or {}), mode, versioned, damage) as server:
+        with Server(dict(objects or {}), mode, versioned, damage, handler) as server:
             thread = threading.Thread(target=server.serve_forever, args=(0.05,))
             thread.start()
             port = server.server_port
             if args[0] == "engine":
-                command = [*args, f"--log-dir={work}", "--storage-driver-type=s3",
+                command = ["engine", f"--log-dir={work}", "--storage-driver-type=s3",
                            "--storage-net-node-addrs=127.0.0.1", f"--storage-net-node-port={port}",
                            "--storage-auth-uid=fixture", f"--storage-auth-secret={SECRET}",
-                           "--storage-auth-version=4"]
+                           "--storage-auth-version=4", *args[1:]]
             else:
                 command = ["run", *args, "--headless", "-b", "fixture", "-e", f"http://127.0.0.1:{port}",
                            "--log-dir", str(work)]
@@ -213,10 +225,10 @@ class Run:
         assert all(len(row) == len(header) for row in rows)
         return [dict(zip(header, row)) for row in rows[1:]]
 
-    def performance(self, phase, step=-1):
+    def performance(self, phase, step=-1, driver="s3"):
         (row,) = self.table("integrity.performance.csv", PERFORMANCE, step)
         assert (row["phase"], row["algorithm"], row["additional_payload_passes"]) == (phase, "sha256", "0")
-        assert (row["node"], row["driver"]) == ("fixture-node", "s3")
+        assert (row["node"], row["driver"]) == ("fixture-node", driver)
         seconds, rate = float(row["hash_worker_seconds"]), float(row["mean_worker_hash_mib_per_second"])
         assert abs(rate * seconds * (1 << 20) / int(row["bytes"]) - 1) < 1e-3, row
         assert (row["time_to_first_request_seconds"] == "") == (phase == "read_verify")
@@ -247,6 +259,11 @@ def committed(path, producer, run=77, kind="engine_step"):
         "artifact": path.name, "source_record_count": n, "unique_record_count": n, "selected_record_count": n,
         "excluded_delete_marker_count": 0, "manifest_bytes": len(text), "manifest_sha256": sha(text)}, record
     return rows
+
+
+def discard(path):
+    """Remove a manifest and its completion record."""
+    path.unlink(), path.with_name(path.name.removesuffix(".csv") + ".complete.json").unlink()
 
 
 CASES = {}
@@ -304,7 +321,7 @@ def create_describes_and_commits_every_object(run, work):
             assert meta == describe(data)
         assert r.performance("write_prehash") == (40, 40 * 10240)
         assert not (r.steps[0] / "integrity.failures.csv").exists()
-        path.unlink(), path.with_name(work.name + ".complete.json").unlink()
+        discard(path)
 
 
 @case
@@ -388,7 +405,7 @@ def only_proven_objects_reach_the_manifest(run, work):
     # Hashing counts, whatever happens to the request.
     assert r.performance("write_prehash")[0] == 30
     # An exact count is a promise, so this manifest stays uncommitted.
-    path.unlink(), path.with_name(work.name + ".complete.json").unlink()
+    discard(path)
     r = run(create(work, 30, "--storage-integrity-output-requireExactCount=true"), mode="refuse-some")
     assert r.code == 1 and "expected 30 created objects, but 20 succeeded" in r.output, r.output
     assert len(manifest(path)) == 20 and not path.with_name(work.name + ".complete.json").exists()
@@ -741,7 +758,7 @@ def workers_share_an_exact_count(run, work):
         for n in (2, 31):
             r = run(create(work, n, exact, *workers.args))
             assert r.code == 0 and len(committed(path, "create")) == n == len(r.objects), r.output
-            path.unlink(), path.with_name(work.name + ".complete.json").unlink()
+            discard(path)
         r = run(create(work, 30, exact, *workers.args), mode="refuse-some")
         assert r.code == 1 and "expected 30 created objects, but 20 succeeded" in r.output, r.output
         assert len(manifest(path)) == 20 and not path.with_name(work.name + ".complete.json").exists()
@@ -780,15 +797,48 @@ def a_lost_worker_hides_no_damage(run, work):
         assert "run also failed: run cancelled" in r.output and r.index()["corrupt_count"] == 30, r.output
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+@case
+def a_nic_set_proves_the_same(run, work):
+    objects = stored(40)
+    path = inventory(work, objects)
+
+    def damage(_, path, data, meta):
+        return [None, (data[1:], meta), "broken", (data, {})][int(path[-3:]) % 4]
+    found = []
+    for route in ([], ["--storage-net-interfaces=lo"]):
+        r = run(read(path, *route), objects=objects, damage=damage)
+        assert r.code == 0 and r.custody()["failed"] == 30 and r.total("CountCorrupt") == 20, r.output
+        assert r.performance("read_verify")[0] == 30
+        out = path.with_name(path.name + ".out.csv")
+        found.append((committed(out, "read"), sorted(
+            [value for name, value in row.items() if name not in ("timestamp", "request_id")]
+            for row in r.table("integrity.failures.csv", FAILURES))))
+        discard(out)
+        assert bool(route) == any(r.steps[0].glob("nic.paths*.csv"))
+    assert found[0] == found[1] and len(found[0][0]) == 10, found
+    lo = ["--interfaces", "lo"]
+    r = run(write_verify(40, "--cleanup", *lo), versioned=True)
+    assert r.code == 0 and r.count == {"PUT": 40, "GET": 40, "DELETE": 40} and not r.objects, r.output
+    assert counts(r.index()) == [40, 40, 40, 0, 0]
+    assert r.performance("write_prehash", 0) == r.performance("read_verify", 1) == (40, 40 * 10240)
+    with fleet(work) as workers:
+        r = run(write_verify(41, "--cleanup", *lo, *workers.args), versioned=True,
+                damage=lambda n, path, data, meta: (data, {}) if n <= 5 else None)
+        assert r.code == 20 and r.count["DELETE"] == 36 and len(r.objects) == 5, r.output
+        assert counts(r.index()) == [41, 41, 36, 5, 5]
+
+
+def main(cases, prepare=lambda options, root: None, launch=Run):
+    parser = argparse.ArgumentParser(description=sys.modules["__main__"].__doc__.splitlines()[0])
     parser.add_argument("binary", type=lambda p: str(Path(p).resolve()))
-    parser.add_argument("cases", nargs="*", help=", ".join(CASES))
+    parser.add_argument("cases", nargs="*", help=", ".join(cases))
     parser.add_argument("--jobs", type=int, default=8)
     options = parser.parse_args()
-    names = options.cases or list(CASES)
+    names = options.cases or list(cases)
     failed = 0
     with tempfile.TemporaryDirectory(prefix="spt-integrity-") as root:
+        prepare(options, Path(root))
+
         def execute(name):
             runs, started = [], time.monotonic()
 
@@ -796,9 +846,9 @@ def main():
                 work = directory or Path(root) / name / str(len(runs))
                 work.mkdir(parents=True, exist_ok=directory is not None)
                 runs.append(work)
-                return Run(options, work, args, **settings)
+                return launch(options, work, args, **settings)
             try:
-                CASES[name](run, Path(root) / f"{name}-files")
+                cases[name](run, Path(root) / f"{name}-files")
                 return None, len(runs), time.monotonic() - started
             except Exception:
                 return traceback.format_exc(), len(runs), time.monotonic() - started
@@ -812,4 +862,4 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    main(CASES)

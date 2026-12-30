@@ -102,9 +102,6 @@ impl Settings {
                 "storage.integrity.mode=metadata needs storage.driver.type s3 or s3-rdma".into(),
             );
         }
-        if super::paths::requested(v) {
-            return Err("storage.integrity.mode=metadata over a NIC Set or S3-RDMA is unavailable in this build".into());
-        }
         if !matches!(op, OpType::Create | OpType::Read | OpType::Delete) {
             return Err(
                 "integrity metadata v1 needs load.op.type create, read, list or delete".into(),
@@ -612,6 +609,56 @@ fn table(step: &Path, name: &str, header: &[&str]) -> io::Result<BufWriter<File>
     Ok(out)
 }
 
+/// Sees a reply whose content may arrive in registered memory instead.
+#[allow(dead_code, reason = "not every build has RDMA")]
+pub(crate) trait Judge: Visitor {
+    /// Whether the content has to prove itself. The memory is used again
+    /// only if it does.
+    const CONTENT: bool = false;
+    /// The complete object from registered memory. Returns whether it is
+    /// right.
+    fn landed(&mut self, _content: &[u8]) -> bool {
+        true
+    }
+}
+
+impl Judge for () {}
+impl Judge for Seen {}
+
+/// Sends a request in metadata mode on one of the routes.
+pub(crate) trait Transport {
+    async fn exchange(
+        &mut self,
+        method: &str,
+        object: Object<'_>,
+        body: &[u8],
+        judge: &mut impl Judge,
+    ) -> Result<u64, (Failure, RequestError)>;
+}
+
+/// The default route connects when it needs to.
+impl Transport for Client {
+    async fn exchange(
+        &mut self,
+        method: &str,
+        object: Object<'_>,
+        body: &[u8],
+        judge: &mut impl Judge,
+    ) -> Result<u64, (Failure, RequestError)> {
+        self.request_object::<false>(method, object, body, judge)
+            .await
+            .map_err(|reason| (Failure::Storage, reason))
+    }
+}
+
+/// The object of an operation.
+pub(crate) enum Subject {
+    /// To be stored with this description.
+    New(Metadata),
+    /// From a manifest.
+    Known(Record),
+}
+
 /// Response headers that name the object and the request.
 #[derive(Default)]
 struct Seen {
@@ -638,6 +685,19 @@ struct Received {
     claims: Headers,
     length: Option<u64>,
     content: Observer,
+    /// Set once the content came from registered memory.
+    landed: Option<Verdict>,
+}
+
+impl Judge for Received {
+    const CONTENT: bool = true;
+
+    fn landed(&mut self, content: &[u8]) -> bool {
+        self.content.update(content);
+        // The reply itself has no body, whatever length it states.
+        let verdict = std::mem::take(&mut self.content).finish(&self.claims, None);
+        self.landed.insert(verdict).failure.is_none()
+    }
 }
 
 impl Visitor for Received {
@@ -694,14 +754,31 @@ impl Checker {
         metadata
     }
 
-    fn failed(&self, reason: RequestError) -> Failure {
-        self.step.plan.storage_error.get_or_init(|| reason);
-        Failure::Storage
+    pub async fn perform(
+        &mut self,
+        op: OpType,
+        transport: &mut impl Transport,
+        path: &str,
+        payload: &[u8],
+        subject: &Subject,
+    ) -> Result<u64, Failure> {
+        match subject {
+            Subject::New(metadata) => self.create(transport, path, payload, metadata).await,
+            Subject::Known(record) if op == OpType::Read => {
+                self.read(transport, path, record).await
+            }
+            Subject::Known(record) => self.delete(transport, path, record).await,
+        }
     }
 
-    pub async fn create<const ACQUIRED: bool>(
+    fn failed(&self, (failure, reason): (Failure, RequestError)) -> Failure {
+        self.step.plan.storage_error.get_or_init(|| reason);
+        failure
+    }
+
+    async fn create(
         &self,
-        client: &mut Client,
+        transport: &mut impl Transport,
         path: &str,
         payload: &[u8],
         metadata: &Metadata,
@@ -716,8 +793,8 @@ impl Checker {
             version: "",
             headers: &metadata.headers(),
         };
-        let bytes = client
-            .request_object::<ACQUIRED>("PUT", object, payload, &mut seen)
+        let bytes = transport
+            .exchange("PUT", object, payload, &mut seen)
             .await
             .map_err(|reason| self.failed(reason))?;
         self.created(path, metadata.size, seen.version)?;
@@ -743,9 +820,9 @@ impl Checker {
         })
     }
 
-    pub async fn read<const ACQUIRED: bool>(
+    async fn read(
         &mut self,
-        client: &mut Client,
+        transport: &mut impl Transport,
         path: &str,
         record: &Record,
     ) -> Result<u64, Failure> {
@@ -755,8 +832,8 @@ impl Checker {
             version: &record.version,
             headers: &[],
         };
-        let bytes = client
-            .request_object::<ACQUIRED>("GET", object, &[], &mut received)
+        let bytes = transport
+            .exchange("GET", object, &[], &mut received)
             .await
             .map_err(|reason| self.failed(reason))?;
         let Received {
@@ -764,8 +841,9 @@ impl Checker {
             claims,
             length,
             content,
+            landed,
         } = received;
-        let verdict = content.finish(&claims, length);
+        let verdict = landed.unwrap_or_else(|| content.finish(&claims, length));
         self.hashing.add(Hashing {
             objects: 1,
             bytes: verdict.actual.size,
@@ -781,9 +859,9 @@ impl Checker {
         Ok(bytes)
     }
 
-    pub async fn delete<const ACQUIRED: bool>(
+    async fn delete(
         &self,
-        client: &mut Client,
+        transport: &mut impl Transport,
         path: &str,
         record: &Record,
     ) -> Result<u64, Failure> {
@@ -792,8 +870,8 @@ impl Checker {
             version: &record.version,
             headers: &[],
         };
-        let bytes = client
-            .request_object::<ACQUIRED>("DELETE", object, &[], &mut Seen::default())
+        let bytes = transport
+            .exchange("DELETE", object, &[], &mut Seen::default())
             .await
             .map_err(|reason| self.failed(reason))?;
         self.evidence.succeeded(record)?;
@@ -820,28 +898,22 @@ impl Connection for Lane {
         let items = &self.plan.items;
         let index = self.plan.row(index);
         let client = &mut self.client;
-        let bytes = if self.plan.op == OpType::Create {
+        let mut payload = &[] as &[u8];
+        let subject = if self.plan.op == OpType::Create {
             items.path(index, &mut self.path).map_err(Failure::Fatal)?;
-            let payload = items
+            payload = items
                 .payload(index, &self.path, &mut self.scratch)
                 .map_err(Failure::Fatal)?;
-            let metadata = self.checker.describe(payload);
-            self.checker
-                .create::<false>(client, &self.path, payload, &metadata)
-                .await?
+            Subject::New(self.checker.describe(payload))
         } else {
             let record = items.record(index).map_err(Failure::Fatal)?;
             record.path(&mut self.path);
-            if self.plan.op == OpType::Read {
-                self.checker
-                    .read::<false>(client, &self.path, &record)
-                    .await?
-            } else {
-                self.checker
-                    .delete::<false>(client, &self.path, &record)
-                    .await?
-            }
+            Subject::Known(record)
         };
+        let bytes = self
+            .checker
+            .perform(self.plan.op, client, &self.path, payload, &subject)
+            .await?;
         Ok(Sample {
             bytes,
             latency_us: client.latency_us(),

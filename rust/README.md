@@ -80,9 +80,8 @@ spt run write-verify -b bench -e https://store.example -n 1000 -t 16
 spt run read-verify -b bench -e https://store.example --items-file results/RUN/written.csv
 ```
 
-**This preview verifies over the default route.** `--interfaces` and
-`--use-rdma` are refused. `read-verify` needs `--items-file` until storage
-listing is available. The rules and files are those of the
+`read-verify` needs `--items-file` until storage listing is available. The
+rules and files are those of the
 [v5 integrity guide](../cli/docs/S3_INTEGRITY.md).
 
 - The digest, its algorithm and the size are signed object metadata. A write
@@ -91,6 +90,11 @@ listing is available. The rules and files are those of the
 - A read hashes the body while it arrives. Damaged content, another size or
   missing metadata makes it a failed, corrupt operation. A broken transfer
   is an ordinary failure.
+- Both commands accept `--interfaces` and [`--use-rdma`](#run-s3-over-rdma).
+  Before an RDMA read, SPT changes the old content of the registered buffer
+  on every 4 KiB page. A service that reports success without writing the
+  object is therefore caught. The buffer is used again only after a read
+  that had the right content.
 - `--defer-verification` stops after the writes. Keep `written.csv` for a
   later `read-verify`.
 - `--cleanup` deletes only the objects that were verified.
@@ -455,6 +459,8 @@ PUT always fails.
 Buffers are registered while the step runs, not in advance, in these cases:
 
 - With `--rdma-buffer-pool=false`.
+- After an [integrity](#verify-object-integrity) read that was declined or
+  corrupt.
 - When the object sizes need buffers of different sizes.
 - When there are fewer permits than NICs.
 - To replace a buffer after a timeout or an error.

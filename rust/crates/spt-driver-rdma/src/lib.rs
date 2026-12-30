@@ -105,23 +105,46 @@ impl RdmaLease {
         Arc::ptr_eq(&region.owner, owner) && pool.owns(&region.mapping)
     }
 
-    /// Fill the registered memory before publishing a token. No mapped
-    /// address, key or slice escapes this interface.
-    pub fn fill(&mut self, bytes: &[u8]) -> Result<()> {
+    /// The registered memory. A lease exists only while no peer has access.
+    pub fn contents(&self) -> &[u8] {
+        let region = self.0.as_ref().unwrap();
+        // SAFETY: the kernel zeroed this private mapping, which lives as long
+        // as the lease. An active transfer owns its lease and never shares it.
+        unsafe { std::slice::from_raw_parts(region.mapping.address.as_ptr().cast(), region.length) }
+    }
+
+    fn contents_mut(&mut self) -> &mut [u8] {
         let region = self.0.as_mut().unwrap();
-        if bytes.len() > region.length {
-            return Err("RDMA payload exceeds registered buffer");
-        }
-        // SAFETY: this private owned mapping cannot alias user input and
-        // the exclusive lease is not shared with an active transfer.
+        // SAFETY: as above, and the lease is borrowed exclusively.
         unsafe {
-            std::ptr::copy_nonoverlapping(
-                bytes.as_ptr(),
-                region.mapping.address.as_ptr().cast(),
-                bytes.len(),
-            )
+            std::slice::from_raw_parts_mut(region.mapping.address.as_ptr().cast(), region.length)
         }
+    }
+
+    /// Fill the registered memory before publishing a token.
+    pub fn fill(&mut self, bytes: &[u8]) -> Result<()> {
+        self.contents_mut()
+            .get_mut(..bytes.len())
+            .ok_or("RDMA payload exceeds registered buffer")?
+            .copy_from_slice(bytes);
         Ok(())
+    }
+
+    /// Change the first `bytes` on every page, so that neither the content of
+    /// an earlier transfer nor untouched zeros can pass for a new one. Doing
+    /// this twice restores the old content, so reuse the memory only after a
+    /// peer has demonstrably filled it.
+    fn invalidate(&mut self, bytes: usize) {
+        const STRIDE: usize = 4096;
+        let content = &mut self.contents_mut()[..bytes];
+        for i in (0..bytes).step_by(STRIDE) {
+            content[i] = !content[i];
+        }
+        if let Some(last) = bytes.checked_sub(1)
+            && last % STRIDE != 0
+        {
+            content[last] = !content[last];
+        }
     }
 
     pub fn close(mut self) -> Result<()> {

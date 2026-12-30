@@ -261,7 +261,8 @@ impl Admitted {
         self.targets[nic].get(lease, bytes)
     }
 
-    fn give_back(&self, driver: usize, nic: usize, lease: RdmaLease) -> Result<()> {
+    /// Return the buffer of a confirmed transfer.
+    pub fn reclaim(&self, driver: usize, nic: usize, lease: RdmaLease) -> Result<()> {
         match self.shared(driver, nic) {
             Ok(shared) => shared.lock()?.pool.recycle(lease),
             Err(error) => {
@@ -274,7 +275,7 @@ impl Admitted {
     /// Return the buffer of a transfer that was never sent. Its token has
     /// not left this process, so no peer can reach the memory.
     pub fn withdraw(&self, driver: usize, nic: usize, transfer: Transfer) -> Result<()> {
-        self.give_back(driver, nic, transfer.unsent())
+        self.reclaim(driver, nic, transfer.unsent())
     }
 
     /// # Safety
@@ -282,7 +283,7 @@ impl Admitted {
     /// any work initiated by the peer before its final HTTP response.
     pub unsafe fn recycle(&self, driver: usize, nic: usize, completed: Completed) -> Result<()> {
         // SAFETY: the caller guarantees the transport is quiescent.
-        self.give_back(driver, nic, unsafe { completed.confirmed() })
+        self.reclaim(driver, nic, unsafe { completed.confirmed() })
     }
 
     pub fn counts(&self, driver: usize, nic: usize) -> Option<PoolCounts> {

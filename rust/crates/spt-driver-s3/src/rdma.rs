@@ -1,7 +1,10 @@
 //! S3 control messages for a registered whole-object GET or PUT. The
 //! transport owns the registration for the lifetime of the request.
-use super::{Client, signing::Payload};
-use std::time::SystemTime;
+use super::{
+    Client, Object, Visitor,
+    signing::{Extended, Names, Payload, Version},
+};
+use std::{fmt, time::SystemTime};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Operation {
@@ -57,34 +60,62 @@ impl Token {
     pub fn as_str(&self) -> &str {
         &self.value
     }
+
+    pub fn bytes(&self) -> u32 {
+        self.bytes
+    }
 }
 
-impl Payload for &Token {
+/// A request whose payload moves outside of HTTP.
+struct Proposal<'a> {
+    object: Extended<'a>,
+    token: &'a Token,
+}
+
+struct Signed<'a>(Names<'a>);
+
+impl fmt::Display for Signed<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{};x-amz-rdma-token", self.0)
+    }
+}
+
+impl Payload for Proposal<'_> {
     const EXTRA: bool = true;
 
     fn length(&self) -> usize {
         0
     }
 
-    fn signed(&self) -> impl std::fmt::Display {
-        "host;x-amz-content-sha256;x-amz-date;x-amz-rdma-token"
+    fn signed(&self) -> impl fmt::Display {
+        Signed(Names(self.object.headers))
     }
 
     fn extra(&self, out: &mut String, end: &str) {
+        self.object.extra(out, end);
         out.push_str("x-amz-rdma-token:");
-        out.push_str(&self.value);
+        out.push_str(&self.token.value);
         out.push_str(end);
+    }
+
+    fn version(&self) -> Option<Version<'_>> {
+        self.object.version()
     }
 }
 
-#[derive(Default)]
-struct Reply {
+struct Reply<'a, V> {
     status: Option<Result<u32, Error>>,
     bytes: Option<Result<u32, Error>>,
+    visit: &'a mut V,
 }
 
-impl spt_http::Visitor for Reply {
+impl<V: Visitor> Visitor for Reply<'_, V> {
+    fn body(&mut self, part: &[u8]) {
+        self.visit.body(part);
+    }
+
     fn header(&mut self, name: &str, raw: &[u8]) {
+        self.visit.header(name, raw);
         let field = if name.eq_ignore_ascii_case("x-amz-rdma-reply") {
             &mut self.status
         } else if name.eq_ignore_ascii_case("x-amz-rdma-bytes-transferred") {
@@ -107,7 +138,7 @@ impl spt_http::Visitor for Reply {
     }
 }
 
-impl Reply {
+impl<V> Reply<'_, V> {
     fn classify(
         self,
         op: Operation,
@@ -144,19 +175,21 @@ impl Reply {
 impl Client {
     /// Send one signed proposal on a preconnected client with no HTTP payload. A refusal never
     /// replays the request. A fallback read accounts for its HTTP body only.
+    /// `visit` sees the reply, but never content that moved over RDMA.
     pub async fn propose(
         &mut self,
         op: Operation,
-        path: &str,
+        object: Object<'_>,
         token: &Token,
         policy: Policy,
+        visit: &mut impl Visitor,
     ) -> Result<Receipt, Error> {
         let method = match op {
             Operation::Get => "GET",
             Operation::Put => "PUT",
         };
         if self
-            .prepare_path(method, path, &[])
+            .prepare_path(method, object.path, &[])
             .map_err(|_| Error::InvalidPath)?
         {
             return Err(Error::InvalidPath);
@@ -165,11 +198,18 @@ impl Client {
             &self.config.credentials,
             method,
             &self.path,
-            token,
+            Proposal {
+                object: object.extend(0, &mut self.version),
+                token,
+            },
             SystemTime::now(),
             &mut self.head,
         );
-        let mut reply = Reply::default();
+        let mut reply = Reply {
+            status: None,
+            bytes: None,
+            visit,
+        };
         let response = self
             .connection
             .request_connected_visited(self.head.as_bytes(), &[], &mut reply)
@@ -203,21 +243,39 @@ mod tests {
         let now = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
         let mut signer = Signer::default();
         let mut out = String::new();
-        for (version, method, expected) in [
-            (
-                2,
-                "PUT",
-                "Authorization: AWS example:LcUDEMPb/ybT7X9sD/myH+ZHAwM=",
-            ),
+        let meta = [("x-amz-meta-a", "1"), ("x-amz-meta-b", "two")]
+            .map(|(k, v)| (k.to_owned(), v.to_owned()));
+        for (version, method, id, headers, expected) in [
+            (2, "PUT", "", 0, "LcUDEMPb/ybT7X9sD/myH+ZHAwM="),
+            (2, "PUT", "", 2, "/GEGTNaU6pz00YeQcwd7kCpGtG8="),
+            (2, "GET", "a/b=", 0, "pLF2jyTagrgktjkMl8gHIgC7yc4="),
             (
                 4,
                 "PUT",
-                "Signature=8c25851abcbec5c32372cd3b83dc3b61c042ffcf925bc41669a1a0503e170157",
+                "",
+                0,
+                "8c25851abcbec5c32372cd3b83dc3b61c042ffcf925bc41669a1a0503e170157",
             ),
             (
                 4,
                 "GET",
-                "Signature=a198057b3ff3895f56f75da5251865d6f7e77bdc5a091f87f3739ba46707b6e8",
+                "",
+                0,
+                "a198057b3ff3895f56f75da5251865d6f7e77bdc5a091f87f3739ba46707b6e8",
+            ),
+            (
+                4,
+                "PUT",
+                "",
+                2,
+                "76510d6f0d0ee9c6e9fecb033ab3230aff957f40255404f6ccd845d018d9ebd8",
+            ),
+            (
+                4,
+                "GET",
+                "a/b=",
+                0,
+                "96ac6781e95e0e14c90eb67887fe352b2a927b0c414efe6cfb243dd80df8c289",
             ),
         ] {
             let creds = Credentials {
@@ -227,10 +285,26 @@ mod tests {
                 agent: "spt".into(),
                 key: Secret::new(version, "sample").unwrap(),
             };
-            signer.headers(&creds, method, "/bucket/k%20ey", &token, now, &mut out);
-            assert!(out.ends_with(&format!("{expected}\r\n\r\n")));
+            let object = Object {
+                path: "",
+                version: id,
+                headers: &meta[..headers],
+            };
+            let mut encoded = String::new();
+            let proposal = Proposal {
+                object: object.extend(0, &mut encoded),
+                token: &token,
+            };
+            signer.headers(&creds, method, "/bucket/k%20ey", proposal, now, &mut out);
+            let scheme = ["AWS example:", "Signature="][usize::from(version == 4)];
+            assert!(
+                out.ends_with(&format!("{scheme}{expected}\r\n\r\n")),
+                "{out}"
+            );
             assert!(out.contains("\r\nContent-Length: 0\r\n"));
             assert!(out.contains(&format!("\r\nx-amz-rdma-token:{}\r\n", token.as_str())));
+            assert_eq!(out.contains("?versionId=a%2Fb%3D HTTP/1.1"), !id.is_empty());
+            assert_eq!(out.contains("\r\nx-amz-meta-a:1\r\n"), headers > 0);
         }
     }
 }

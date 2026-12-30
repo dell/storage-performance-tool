@@ -90,7 +90,7 @@ pub(super) struct Extended<'a> {
     pub headers: &'a [(String, String)],
 }
 
-struct Names<'a>(&'a [(String, String)]);
+pub(super) struct Names<'a>(pub &'a [(String, String)]);
 
 impl Display for Names<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {

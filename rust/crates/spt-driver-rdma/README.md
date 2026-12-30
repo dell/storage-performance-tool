@@ -91,6 +91,11 @@ provider may later issue the same key again. The address range therefore
 stays reserved, without memory, until the process exits. No other
 registration can then match both parts of the old token.
 
+An integrity read invalidates the buffer before the token leaves. This
+inverts the first byte of each 4 KiB page and the last byte. Doing it twice
+restores the old content. Therefore such a buffer returns to its pool only
+after its content has proved to be right.
+
 ## Checks
 
 Run from the Rust workspace on Linux glibc.
@@ -120,6 +125,7 @@ command. It needs Python 3 and a C compiler.
 ```sh
 cargo build --locked -p spt-bin
 python3 tests/rdma.py target/debug/spt
+python3 tests/rdma_integrity.py target/debug/spt
 ```
 
 It compiles a substitute for the three libraries. A loopback S3 server
@@ -127,5 +133,6 @@ can reach registered memory only through that substitute, which checks
 the key, bounds and state of every access. The cases cover payload
 content, buffer reuse, declined and failed requests, access after a
 timeout, device and cleanup failures, pool shortfall and a separate
-worker process. They do not establish compatibility with an adapter or
+worker process. The second file proves integrity evidence for objects in
+registered memory. They do not establish compatibility with an adapter or
 any performance.

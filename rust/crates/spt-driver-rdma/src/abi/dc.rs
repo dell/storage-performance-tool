@@ -5,7 +5,7 @@ use super::{Destroy, Domain, Library, Ptr, Result, Runtime};
 use crate::{RdmaLease, Refusal};
 use layout::{Entry, Mlx, Modify, Port, Queue, Receive};
 use spt_driver_s3::{
-    Client,
+    Client, Object, Visitor,
     rdma::{Error, Operation, Policy, Receipt, Token},
 };
 use spt_nic::Gid;
@@ -385,6 +385,12 @@ impl Transfer {
         self.lease
     }
 
+    /// Make sure that a GET which moves nothing cannot look complete. Then
+    /// keep the buffer only if its content proves to be right.
+    pub fn invalidate(&mut self) {
+        self.lease.invalidate(self.token.bytes() as usize);
+    }
+
     /// Release a transfer that was never sent, without keeping its buffer.
     pub fn discard(self) -> Result<()> {
         self.lease.close()
@@ -396,13 +402,15 @@ impl Transfer {
     pub async fn send(
         mut self,
         client: &mut Client,
-        path: &str,
+        object: Object<'_>,
         policy: Policy,
+        visit: &mut impl Visitor,
     ) -> std::result::Result<(Receipt, Completed), Error> {
         crate::healthy().map_err(|_| Error::Quarantined)?;
         // Holds until the complete final response, also when cancelled.
         self.lease.expose(true);
-        match client.propose(self.op, path, &self.token, policy).await {
+        let reply = client.propose(self.op, object, &self.token, policy, visit);
+        match reply.await {
             Ok(receipt) => Ok((receipt, Completed(self))),
             Err(error) => {
                 drop(self);

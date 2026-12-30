@@ -504,6 +504,7 @@ impl PreparedStep {
                 step: step.clone(),
                 paths,
                 shards: limits.shards,
+                evidence: evidence.clone(),
             };
             spt_engine::run(Arc::new(work), limits, cancel)?
         } else if let Some(evidence) = &evidence {

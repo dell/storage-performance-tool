@@ -1,7 +1,9 @@
 //! Resolved HTTP paths. Bucket administration stays on the control route.
 //! Each lane owns one permit and all of its socket and payload state.
 use super::*;
+use crate::driver::integrity::Evidence;
 use crate::scenario::StepError;
+use spt_driver_s3::Object;
 use spt_engine::Limits;
 use std::{net::Ipv4Addr, sync::atomic::AtomicUsize};
 
@@ -372,6 +374,8 @@ pub(crate) struct Bound {
     pub step: Arc<Step>,
     pub paths: Arc<Paths>,
     pub shards: usize,
+    /// Only in metadata mode.
+    pub evidence: Option<Arc<Evidence>>,
 }
 
 impl Workload for Bound {

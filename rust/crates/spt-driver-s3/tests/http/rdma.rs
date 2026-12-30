@@ -2,10 +2,13 @@ use super::*;
 
 #[tokio::test]
 async fn proposals_require_preconnect_and_trust_only_final_response_headers() {
-    use spt_driver_s3::rdma::{
-        Error,
-        Operation::{Get, Put},
-        Policy, Receipt, Token,
+    use spt_driver_s3::{
+        Object,
+        rdma::{
+            Error,
+            Operation::{Get, Put},
+            Policy, Receipt, Token,
+        },
     };
     let strict = Policy::default();
     let fallback = Policy {
@@ -176,11 +179,15 @@ async fn proposals_require_preconnect_and_trust_only_final_response_headers() {
     let (listener, mut client) = setup(4, 3000).await;
     let token = Token::new(42, 64, 7, 0, 2, 1).unwrap();
     assert_eq!(
-        client.propose(Put, "/b/k", &token, strict).await,
+        client
+            .propose(Put, Object::plain("/b/k"), &token, strict, &mut ())
+            .await,
         Err(Error::Transport)
     );
     assert_eq!(
-        client.propose(Put, "/b", &token, strict).await,
+        client
+            .propose(Put, Object::plain("/b"), &token, strict, &mut ())
+            .await,
         Err(Error::InvalidPath)
     );
     let peer = tokio::spawn(async move {
@@ -208,7 +215,9 @@ async fn proposals_require_preconnect_and_trust_only_final_response_headers() {
     client.connect().await.unwrap();
     for (op, policy, _, _, _, expected) in cases {
         assert_eq!(
-            client.propose(op, "/b/k ey", &token, policy).await,
+            client
+                .propose(op, Object::plain("/b/k ey"), &token, policy, &mut ())
+                .await,
             expected
         );
     }
