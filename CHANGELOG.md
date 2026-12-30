@@ -13,6 +13,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 
 ### Changed
 
+- **Less lock waiting with many small requests** — The load generator and the connection event loops of the Netty-based drivers no longer take a shared lock for every operation. Recycled reads and new operations pass between them in runs of up to 64, and an event loop that finds the lock busy leaves the next operation to the dispatcher instead of waiting. Signature Version 4 requests reuse their thread's HMAC, and its `x-amz-date` within a second. This lowers the time a client with many concurrent small requests spends parked (#549).
+
 - **Old internal engine image no longer treated as SPT** — Port-conflict reports no longer count a container from the pre-release internal `mongoose-v5` image as an SPT container. Containers from `ghcr.io/dell/storage-performance-tool`, from any image whose name contains `spt`, or named `spt-verify*` count as before.
 - **Engine Makefile and helper scripts** — The engine `Makefile` drops its `docker-push`, `docker-build-push`, `docker-login` and `docker-setup` targets, which needed a helper script that was not shipped; `./gradlew :bundle:dockerPushImage` still pushes to the configured registry. The developer helper scripts under `cli/tools` and `engine/tools` default to placeholder hosts, endpoints and credentials, so set `HOSTS`, `S3_ENDPOINT(S)`, `S3_ACCESS_KEY` and `S3_SECRET_KEY` for your environment.
 
