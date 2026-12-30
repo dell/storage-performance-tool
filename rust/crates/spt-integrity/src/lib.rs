@@ -7,8 +7,8 @@ pub mod metadata;
 pub mod publish;
 
 pub use completion::{Completion, Counts, Producer};
-pub use csv::{Fields, Reader, write_record};
-pub use manifest::{Evidence, HEADER, Manifest, Record, Writer, sort, subtract, validate};
+pub use csv::{Fields, Reader, record_length, write_record};
+pub use manifest::{Evidence, HEADER, Manifest, Record, Writer, scan, sort, subtract, validate};
 
 /// The digest name in manifests, metadata and evidence files.
 pub const ALGORITHM: &str = "sha256";

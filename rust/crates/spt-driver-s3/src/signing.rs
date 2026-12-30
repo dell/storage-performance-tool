@@ -5,7 +5,7 @@ use aws_lc_rs::{digest, hmac};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use httpdate::HttpDate;
 use spt_core::format_amz_utc;
-use std::fmt::Write;
+use std::fmt::{self, Display, Write};
 use std::time::SystemTime;
 
 const EMPTY_HASH: &str = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
@@ -58,17 +58,66 @@ fn hex256(value: &[u8]) -> [u8; 64] {
 
 /// Ordinary requests specialize to a byte count with no extra headers.
 pub(super) trait Payload {
-    const SIGNED: &'static str;
     const EXTRA: bool = false;
     fn length(&self) -> usize;
+    /// Names of the signed headers in alphabetical order.
+    fn signed(&self) -> impl Display {
+        V4_HEADERS
+    }
     fn extra(&self, _out: &mut String, _end: &str) {}
+    /// The object version in the request line, and as version 2 signs it.
+    fn version(&self) -> Option<Version<'_>> {
+        None
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct Version<'a> {
+    pub encoded: &'a str,
+    pub raw: &'a str,
 }
 
 impl Payload for usize {
-    const SIGNED: &'static str = V4_HEADERS;
-
     fn length(&self) -> usize {
         *self
+    }
+}
+
+/// `headers` have lower-case names after `x-amz-date`, in order.
+pub(super) struct Extended<'a> {
+    pub length: usize,
+    pub version: Option<Version<'a>>,
+    pub headers: &'a [(String, String)],
+}
+
+struct Names<'a>(&'a [(String, String)]);
+
+impl Display for Names<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(V4_HEADERS)?;
+        self.0.iter().try_for_each(|(name, _)| write!(f, ";{name}"))
+    }
+}
+
+impl Payload for Extended<'_> {
+    const EXTRA: bool = true;
+
+    fn length(&self) -> usize {
+        self.length
+    }
+
+    fn signed(&self) -> impl Display {
+        Names(self.headers)
+    }
+
+    fn extra(&self, out: &mut String, end: &str) {
+        for part in self.headers.iter().flat_map(|(k, v)| [k, ":", v, end]) {
+            out.push_str(part);
+        }
+    }
+
+    fn version(&self) -> Option<Version<'_>> {
+        self.version
     }
 }
 
@@ -90,10 +139,23 @@ impl Signer {
             key,
         } = credentials;
         let length = payload.length();
-        let signed = P::SIGNED;
+        let signed = payload.signed();
         out.clear();
-        write!(out, "{method} {path} HTTP/1.1\r\nHost: {host}\r\nContent-Length: {length}\r\nUser-Agent: {agent}\r\n").unwrap();
-        payload.extra(out, "\r\n");
+        let version = payload.version();
+        if P::EXTRA {
+            write!(out, "{method} {path}").unwrap();
+            if let Some(version) = version {
+                write!(out, "?versionId={}", version.encoded).unwrap();
+            }
+            write!(
+                out,
+                " HTTP/1.1\r\nHost: {host}\r\nContent-Length: {length}\r\nUser-Agent: {agent}\r\n"
+            )
+            .unwrap();
+            payload.extra(out, "\r\n");
+        } else {
+            write!(out, "{method} {path} HTTP/1.1\r\nHost: {host}\r\nContent-Length: {length}\r\nUser-Agent: {agent}\r\n").unwrap();
+        }
         let buf = &mut self.scratch;
         buf.clear();
         match key {
@@ -103,6 +165,9 @@ impl Signer {
                     write!(buf, "{method}\n\n\n{date}\n").unwrap();
                     payload.extra(buf, "\n");
                     buf.push_str(path);
+                    if let Some(version) = version {
+                        write!(buf, "?versionId={}", version.raw).unwrap();
+                    }
                 } else {
                     write!(buf, "{method}\n\n\n{date}\n{path}").unwrap();
                 }
@@ -121,7 +186,11 @@ impl Signer {
                     "UNSIGNED-PAYLOAD"
                 };
                 if P::EXTRA {
-                    write!(buf, "{method}\n{path}\n\nhost:{host}\nx-amz-content-sha256:{hash_header}\nx-amz-date:{timestamp}\n").unwrap();
+                    write!(buf, "{method}\n{path}\n").unwrap();
+                    if let Some(version) = version {
+                        write!(buf, "versionId={}", version.encoded).unwrap();
+                    }
+                    write!(buf, "\nhost:{host}\nx-amz-content-sha256:{hash_header}\nx-amz-date:{timestamp}\n").unwrap();
                     payload.extra(buf, "\n");
                     write!(buf, "\n{signed}\n{hash_header}").unwrap();
                 } else {
@@ -158,6 +227,69 @@ impl Signer {
 mod tests {
     use super::*;
     use std::time::{Duration, UNIX_EPOCH};
+
+    #[test]
+    fn versions_and_metadata_are_signed() {
+        // Derived independently with Python hashlib and hmac.
+        let time = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        let headers = [("x-amz-meta-a", "1"), ("x-amz-meta-b", "two")]
+            .map(|(k, v)| (k.to_owned(), v.to_owned()));
+        let mut signer = Signer::default();
+        let mut out = String::new();
+        let id = Some(("a%2Fb%3D", "a/b="));
+        for (version, length, id, count, expected) in [
+            (
+                4,
+                8,
+                None,
+                2,
+                "81d7b4e72eef318feba8a5c986f6395f10b79fb323ce876c0a099d26809ec694",
+            ),
+            (
+                4,
+                0,
+                id,
+                0,
+                "0444b26cb135a4a042d44f8cb74fd99bcef714942821551d4af5203ec91e396f",
+            ),
+            (
+                4,
+                8,
+                id,
+                2,
+                "2928fe951aa3bc8215f73c73442f12db7e4402c6b911a86c1b64d37a1bc6a24a",
+            ),
+            (2, 8, None, 2, "sJayRCTPOQajVCzFTkP+ddgXuA4="),
+            (2, 8, id, 2, "ZSnFvL1bpXWtAD4xUGXJKnjXtBo="),
+            (2, 0, id, 0, "qWXGX0NCGRJb/qFMvrdRb9fCT+o="),
+        ] {
+            let creds = Credentials {
+                uid: "example".into(),
+                region: "eu-west-2".into(),
+                host: "example.org:9000".into(),
+                agent: "spt".into(),
+                key: Secret::new(version, "sample").unwrap(),
+            };
+            let request = Extended {
+                length,
+                version: id.map(|(encoded, raw)| Version { encoded, raw }),
+                headers: &headers[..count],
+            };
+            signer.headers(&creds, "PUT", "/bucket/k%20ey", request, time, &mut out);
+            assert!(out.ends_with(&format!("{expected}\r\n\r\n")), "{out}");
+            let target = match id {
+                Some((encoded, _)) => {
+                    format!("PUT /bucket/k%20ey?versionId={encoded} HTTP/1.1\r\n")
+                }
+                None => "PUT /bucket/k%20ey HTTP/1.1\r\n".into(),
+            };
+            assert!(out.starts_with(&target));
+            assert_eq!(
+                out.contains("\r\nx-amz-meta-a:1\r\nx-amz-meta-b:two\r\n"),
+                count == 2
+            );
+        }
+    }
 
     #[test]
     fn independent_hmac_vectors_and_daily_rollover() {

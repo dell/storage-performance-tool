@@ -61,10 +61,13 @@ impl Token {
 
 impl Payload for &Token {
     const EXTRA: bool = true;
-    const SIGNED: &'static str = "host;x-amz-content-sha256;x-amz-date;x-amz-rdma-token";
 
     fn length(&self) -> usize {
         0
+    }
+
+    fn signed(&self) -> impl std::fmt::Display {
+        "host;x-amz-content-sha256;x-amz-date;x-amz-rdma-token"
     }
 
     fn extra(&self, out: &mut String, end: &str) {
@@ -80,7 +83,7 @@ struct Reply {
     bytes: Option<Result<u32, Error>>,
 }
 
-impl Reply {
+impl spt_http::Visitor for Reply {
     fn header(&mut self, name: &str, raw: &[u8]) {
         let field = if name.eq_ignore_ascii_case("x-amz-rdma-reply") {
             &mut self.status
@@ -102,7 +105,9 @@ impl Reply {
             },
         );
     }
+}
 
+impl Reply {
     fn classify(
         self,
         op: Operation,
@@ -167,9 +172,7 @@ impl Client {
         let mut reply = Reply::default();
         let response = self
             .connection
-            .request_connected_with_headers(self.head.as_bytes(), &[], |name, value| {
-                reply.header(name, value);
-            })
+            .request_connected_visited(self.head.as_bytes(), &[], &mut reply)
             .await
             .map_err(|_| Error::Transport)?;
         self.latency_us = response.latency_us;

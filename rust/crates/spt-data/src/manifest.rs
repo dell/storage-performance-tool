@@ -79,18 +79,58 @@ pub fn visit_inventory(
     Ok(count)
 }
 
-enum Storage {
+pub(crate) enum Storage {
     Memory(Vec<u8>),
     Disk(File),
 }
 
-/// Small hot sets stay resident. For arbitrarily large files, thin the index
-/// at each doubling and use independent positioned reads, with no shared seek
-/// cursor. Keep the input immutable until all shards have finished.
-pub(crate) struct Manifest {
-    storage: Storage,
+/// Row offsets, thinned at each doubling to bound their memory.
+pub(crate) struct Starts {
     offsets: Vec<u64>,
     stride: u64,
+}
+
+impl Starts {
+    pub(crate) fn new() -> Self {
+        Self {
+            offsets: Vec::new(),
+            stride: 1,
+        }
+    }
+
+    pub(crate) fn add(&mut self, row: u64, offset: u64) {
+        if !row.is_multiple_of(self.stride) {
+            return;
+        }
+        if self.offsets.len() == MAX_OFFSETS {
+            for i in 0..MAX_OFFSETS / 2 {
+                self.offsets[i] = self.offsets[i * 2];
+            }
+            self.offsets.truncate(MAX_OFFSETS / 2);
+            self.stride *= 2;
+        }
+        self.offsets.push(offset);
+    }
+
+    /// The nearest known offset, and how many rows lie between.
+    #[inline]
+    pub(crate) fn find(&self, row: u64) -> (u64, u64) {
+        let offset = self.offsets[(row / self.stride) as usize];
+        (offset, row % self.stride)
+    }
+}
+
+/// Files up to this size stay in memory.
+pub(crate) fn resident(bytes: u64) -> Option<Vec<u8>> {
+    (bytes <= CACHE_BYTES).then(|| Vec::with_capacity(bytes as usize))
+}
+
+/// Small hot sets stay resident. Larger files use independent positioned
+/// reads, with no shared seek cursor. Keep the input immutable until all
+/// shards have finished.
+pub(crate) struct Manifest {
+    storage: Storage,
+    starts: Starts,
     sizes: SizeBounds,
 }
 
@@ -110,13 +150,8 @@ impl Manifest {
             return Err("items file must be a regular file".into());
         }
         let mut reader = BufReader::with_capacity(64 * 1024, file);
-        let mut cached = if meta.len() <= CACHE_BYTES {
-            Some(Vec::with_capacity(meta.len() as usize))
-        } else {
-            None
-        };
-        let mut offsets = Vec::new();
-        let mut stride = 1u64;
+        let mut cached = resident(meta.len());
+        let mut starts = Starts::new();
         let mut sizes = SizeBounds::default();
         let mut pos = 0u64;
         let mut line = Vec::new();
@@ -129,16 +164,7 @@ impl Manifest {
             if n == 0 {
                 break;
             }
-            if count.is_multiple_of(stride) {
-                if offsets.len() == MAX_OFFSETS {
-                    for i in 0..MAX_OFFSETS / 2 {
-                        offsets[i] = offsets[i * 2];
-                    }
-                    offsets.truncate(MAX_OFFSETS / 2);
-                    stride *= 2;
-                }
-                offsets.push(pos);
-            }
+            starts.add(count, pos);
             pos += n as u64;
             if pos > meta.len() {
                 return Err("items file changed during preparation".into());
@@ -157,8 +183,7 @@ impl Manifest {
         };
         Ok(Self {
             storage,
-            offsets,
-            stride,
+            starts,
             sizes,
         })
     }
@@ -179,8 +204,7 @@ impl Manifest {
         if index >= self.sizes.items {
             return Err("items file index out of range".into());
         }
-        let pos = self.offsets[(index / self.stride) as usize];
-        let mut skip = index % self.stride;
+        let (pos, mut skip) = self.starts.find(index);
         match &self.storage {
             Storage::Memory(bytes) => {
                 let line = bytes[pos as usize..]
@@ -223,12 +247,12 @@ impl Manifest {
 }
 
 #[cfg(unix)]
-fn read_at(file: &File, buf: &mut [u8], offset: u64) -> io::Result<usize> {
+pub(crate) fn read_at(file: &File, buf: &mut [u8], offset: u64) -> io::Result<usize> {
     use std::os::unix::fs::FileExt;
     file.read_at(buf, offset)
 }
 #[cfg(windows)]
-fn read_at(file: &File, buf: &mut [u8], offset: u64) -> io::Result<usize> {
+pub(crate) fn read_at(file: &File, buf: &mut [u8], offset: u64) -> io::Result<usize> {
     use std::os::windows::fs::FileExt;
     file.seek_read(buf, offset)
 }

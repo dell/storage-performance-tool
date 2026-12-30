@@ -1,7 +1,7 @@
 //! Consume a response without retaining the payload. A chunk can be much
 //! larger than the receive buffer. Only framing needs to fit in memory.
 
-use super::Response;
+use super::{Response, Visitor};
 use httparse::{EMPTY_HEADER, Status};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncReadExt};
@@ -22,10 +22,7 @@ struct Head {
     close: bool,
 }
 
-fn parse(
-    bytes: &[u8],
-    visit: &mut impl FnMut(&str, &[u8]),
-) -> Result<Option<(usize, Head)>, &'static str> {
+fn parse(bytes: &[u8], visit: &mut impl Visitor) -> Result<Option<(usize, Head)>, &'static str> {
     let mut headers = [EMPTY_HEADER; 64];
     let mut response = httparse::Response::new(&mut headers);
     let Status::Complete(size) = response.parse(bytes).map_err(|_| "invalid HTTP response")? else {
@@ -39,7 +36,7 @@ fn parse(
     };
     for h in response.headers.iter() {
         if head.status >= 200 {
-            visit(h.name, h.value);
+            visit.header(h.name, h.value);
         }
         if h.name.eq_ignore_ascii_case("content-length") {
             if head.length.is_some() || !h.value.iter().all(u8::is_ascii_digit) {
@@ -98,11 +95,11 @@ impl<S: AsyncRead + Unpin> Input<'_, S> {
         Ok(())
     }
 
-    async fn head(&mut self, mut visit: impl FnMut(&str, &[u8])) -> Result<Head, &'static str> {
+    async fn head(&mut self, visit: &mut impl Visitor) -> Result<Head, &'static str> {
         // Allow bounded interim responses, e.g. 100 Continue. Never upgrade.
         for _ in 0..=8 {
             let (size, head) = loop {
-                if let Some(parsed) = parse(self.available(), &mut visit)? {
+                if let Some(parsed) = parse(self.available(), visit)? {
                     break parsed;
                 }
                 self.more().await?;
@@ -118,19 +115,20 @@ impl<S: AsyncRead + Unpin> Input<'_, S> {
         Err("too many interim responses")
     }
 
-    async fn drain(&mut self, mut n: u64) -> Result<(), &'static str> {
+    async fn drain(&mut self, mut n: u64, visit: &mut impl Visitor) -> Result<(), &'static str> {
         while n > 0 {
             if self.available().is_empty() {
                 self.more().await?;
             }
             let take = n.min(self.available().len() as u64);
+            visit.body(&self.available()[..take as usize]);
             self.start += take as usize;
             n -= take;
         }
         Ok(())
     }
 
-    async fn chunked(&mut self) -> Result<u64, &'static str> {
+    async fn chunked(&mut self, visit: &mut impl Visitor) -> Result<u64, &'static str> {
         let mut total = 0u64;
         loop {
             let (size, length) = loop {
@@ -150,7 +148,7 @@ impl<S: AsyncRead + Unpin> Input<'_, S> {
                 break;
             }
             total = total.checked_add(length).ok_or("HTTP body too large")?;
-            self.drain(length).await?;
+            self.drain(length, visit).await?;
             while self.available().len() < 2 {
                 self.more().await?;
             }
@@ -186,7 +184,7 @@ pub(super) async fn read<S: AsyncRead + Unpin>(
     idle: Duration,
     start: Instant,
     is_head: bool,
-    visit: impl FnMut(&str, &[u8]),
+    visit: &mut impl Visitor,
 ) -> Result<Response, &'static str> {
     let mut input = Input {
         stream,
@@ -205,9 +203,9 @@ pub(super) async fn read<S: AsyncRead + Unpin>(
         }
         0
     } else if head.chunked {
-        input.chunked().await?
+        input.chunked(visit).await?
     } else if let Some(length) = head.length {
-        input.drain(length).await?;
+        input.drain(length, visit).await?;
         length
     } else if head.close {
         let mut total = 0u64;
@@ -215,6 +213,7 @@ pub(super) async fn read<S: AsyncRead + Unpin>(
             total = total
                 .checked_add(input.available().len() as u64)
                 .ok_or("HTTP body too large")?;
+            visit.body(input.available());
             input.start = input.end;
             if !input.fill().await? {
                 break total;

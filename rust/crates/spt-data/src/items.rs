@@ -1,3 +1,4 @@
+use crate::canonical::{Canonical, Origin};
 use crate::manifest::Manifest;
 use crate::naming::{Naming, destinations};
 use crate::{
@@ -5,6 +6,7 @@ use crate::{
     generate_data, xor_shift,
 };
 use serde_json::Value;
+use spt_integrity::Record;
 use std::io::{self, Write};
 
 /// A step's indexed DATA source. Share it across shards. Indices are zero-based
@@ -24,6 +26,7 @@ pub struct PreparedPayload(Option<(usize, usize)>);
 enum Source {
     Generated(Naming),
     File(Manifest),
+    Canonical(Canonical),
 }
 
 /// Keep bad settings distinct from a failing or malformed inventory.
@@ -62,6 +65,8 @@ enum Input {
     Generated(Naming),
     File(String),
     Received(Manifest),
+    Canonical(String, Option<Origin>),
+    Indexed(Canonical),
 }
 
 struct Payload {
@@ -94,6 +99,22 @@ impl ItemPlan {
         Self::parse_source(config, op, None)
     }
 
+    /// Read `item.input.file` as a canonical integrity manifest, committed
+    /// by `origin` when one is given. Its records name bucket, key and
+    /// version, so no configured path applies.
+    pub fn canonical(config: &Value, op: &str, origin: Option<Origin>) -> Result<Self, ItemError> {
+        let file = setting(&config["item"]["input"]["file"], "")?;
+        if file.is_empty() {
+            return Err(format!("metadata-mode {op} requires a finite item input file").into());
+        }
+        let mut plan = Self::parse_source(config, op, None)?;
+        if plan.ring.is_some() {
+            return Err("an integrity manifest cannot supply a CREATE".into());
+        }
+        plan.source = Input::Canonical(file.to_owned(), origin);
+        Ok(plan)
+    }
+
     /// Bind a completed inventory directly. A peer cannot supply a file path
     /// or turn a missing upload into a generated item source.
     pub fn from_inventory(
@@ -113,6 +134,35 @@ impl ItemPlan {
             ));
         }
         Self::parse_source(config, op, Some(inventory))
+    }
+
+    /// Like `from_inventory` for a private copy of a canonical manifest, or
+    /// of every n-th record of one. Whoever made the copy checked its origin.
+    pub fn from_manifest(
+        config: &Value,
+        op: &str,
+        mut file: std::fs::File,
+        expected_rows: u64,
+        stop: &dyn Fn() -> bool,
+    ) -> Result<Self, ItemError> {
+        use std::io::Seek;
+        file.rewind()
+            .map_err(|_| ItemError::Inventory("cannot rewind received inventory".into()))?;
+        let manifest = Canonical::index(file, stop).map_err(ItemError::Inventory)?;
+        if manifest.0.sizes().items != expected_rows {
+            return Err(ItemError::Inventory(
+                "received inventory row count mismatch".into(),
+            ));
+        }
+        if !setting(&config["item"]["input"]["file"], "")?.is_empty() {
+            return Err("received inventory cannot specify an input file".into());
+        }
+        let mut plan = Self::parse_source(config, op, None)?;
+        if plan.ring.is_some() {
+            return Err("an integrity manifest cannot supply a CREATE".into());
+        }
+        plan.source = Input::Indexed(manifest.0);
+        Ok(plan)
     }
 
     fn parse_source(
@@ -205,6 +255,10 @@ impl ItemPlan {
                 let row = crate::manifest::Row::parse(bytes, index)?;
                 file_path(buf, &self.paths, self.ring.is_some(), row.name);
             }
+            (Input::Canonical(..), Some((index, bytes))) => {
+                let record = Record::decode(bytes, index + 2).map_err(|e| e.to_string())?;
+                object_path(buf, &record);
+            }
             _ => return Err("unexpected item source for preflight".into()),
         }
         Ok(())
@@ -219,10 +273,19 @@ impl ItemPlan {
     }
 
     pub fn open(self) -> Result<Items, ItemError> {
+        self.open_until(&|| false)
+    }
+
+    pub fn open_until(self, stop: &dyn Fn() -> bool) -> Result<Items, ItemError> {
         let source = match self.source {
             Input::Generated(names) => Source::Generated(names),
             Input::Received(inventory) => Source::File(inventory),
             Input::File(file) => Source::File(Manifest::open(&file).map_err(ItemError::Inventory)?),
+            Input::Indexed(manifest) => Source::Canonical(manifest),
+            Input::Canonical(file, origin) => Source::Canonical(
+                Canonical::open(file.as_ref(), origin.as_ref(), stop)
+                    .map_err(ItemError::Inventory)?,
+            ),
         };
         let ring = self
             .ring
@@ -244,6 +307,7 @@ impl Items {
         match &self.source {
             Source::Generated(_) => None,
             Source::File(file) => Some(file.len()),
+            Source::Canonical(manifest) => Some(manifest.sizes().items),
         }
     }
 
@@ -264,6 +328,15 @@ impl Items {
                 ranges: vec![[self.size as u64; 2]],
             },
             Source::File(file) => file.sizes().clone(),
+            Source::Canonical(manifest) => manifest.sizes().clone(),
+        }
+    }
+
+    /// The object and version of a canonical item.
+    pub fn record(&self, index: u64) -> Result<Record, String> {
+        match &self.source {
+            Source::Canonical(manifest) => manifest.record(index),
+            _ => Err("only an integrity manifest names object versions".into()),
         }
     }
 
@@ -279,6 +352,11 @@ impl Items {
                 file_path(buf, &self.paths, self.ring.is_some(), row.name);
                 row.size
             }),
+            Source::Canonical(manifest) => {
+                let record = manifest.record(index)?;
+                object_path(buf, &record);
+                usize::try_from(record.size).map_err(|_| "unsupported object size".into())
+            }
         }
     }
 
@@ -340,6 +418,7 @@ impl Items {
                 let stamp = (!ring.is_dedupable()).then(|| fnv1a_64(row.name.as_bytes()));
                 (row.offset, row.size, row.layer, stamp)
             })?,
+            Source::Canonical(_) => return Err("payload requires generated items".into()),
         };
         let start = (offset % ring.len() as u64) as usize;
         let first = ring.slice_at(start, size);
@@ -432,7 +511,16 @@ impl Items {
                     row.write(writer, path, size)
                 })
                 .map_err(io::Error::other)?,
+            Source::Canonical(_) => Err(io::Error::other("items need the canonical format")),
         }
+    }
+}
+
+/// Replace the buffer with the request path of an object.
+fn object_path(buf: &mut String, record: &Record) {
+    buf.clear();
+    for part in ["/", &record.bucket, "/", &record.key] {
+        buf.push_str(part);
     }
 }
 

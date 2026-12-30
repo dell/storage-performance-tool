@@ -8,7 +8,11 @@ publish = false
 [dependencies]
 serde_json.workspace = true
 spt-core = { path = "../spt-core" }
+spt-integrity = { path = "../spt-integrity" }
 thiserror.workspace = true
+
+[dev-dependencies]
+tempfile = "3"
 
 [target.'cfg(unix)'.dependencies]
 rustix = { version = "1", features = ["fs"] }

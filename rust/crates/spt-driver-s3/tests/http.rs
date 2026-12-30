@@ -1,5 +1,5 @@
 use serde_json::json;
-use spt_driver_s3::{Client, ClientConfig, RequestError};
+use spt_driver_s3::{Client, ClientConfig, Object, RequestError, Visitor};
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
@@ -113,6 +113,89 @@ async fn signed_reuse_drains_every_body_and_counts_only_payload() {
     );
     assert_eq!(client.request("GET", "/bucket/obj", b"").await.unwrap(), 4);
     peer.await.unwrap();
+}
+
+#[derive(Default)]
+struct Reply {
+    version: String,
+    body: Vec<u8>,
+}
+
+impl Visitor for Reply {
+    fn header(&mut self, name: &str, value: &[u8]) {
+        if name.eq_ignore_ascii_case("x-amz-version-id") {
+            self.version = String::from_utf8(value.into()).unwrap();
+        }
+    }
+    fn body(&mut self, part: &[u8]) {
+        self.body.extend_from_slice(part);
+    }
+}
+
+#[tokio::test]
+async fn object_requests_carry_metadata_and_versions() {
+    let (listener, mut client) = setup(4, 1000).await;
+    let peer = tokio::spawn(async move {
+        let mut stream = BufReader::new(listener.accept().await.unwrap().0);
+        let head = request(&mut stream).await;
+        assert!(head.starts_with("PUT /bucket/a HTTP/1.1\r\n"));
+        assert!(head.contains("\r\nx-amz-meta-a:1\r\nx-amz-meta-b:2\r\n"));
+        assert!(head.contains(
+            "SignedHeaders=host;x-amz-content-sha256;x-amz-date;x-amz-meta-a;x-amz-meta-b,"
+        ));
+        let mut body = [0; 4];
+        stream.read_exact(&mut body).await.unwrap();
+        stream
+            .write_all(b"HTTP/1.1 200 OK\r\nX-Amz-Version-Id: v+/1\r\nContent-Length: 0\r\n\r\n")
+            .await
+            .unwrap();
+        let head = request(&mut stream).await;
+        assert!(head.starts_with("GET /bucket/a?versionId=v%2B%2F1 HTTP/1.1\r\n"));
+        assert!(head.contains("SignedHeaders=host;x-amz-content-sha256;x-amz-date,"));
+        stream
+            .write_all(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nda\r\n2\r\nta\r\n0\r\n\r\n")
+            .await
+            .unwrap();
+        let head = request(&mut stream).await;
+        assert!(head.starts_with("DELETE /bucket/a?versionId=null HTTP/1.1\r\n"));
+        stream
+            .write_all(b"HTTP/1.1 204 No Content\r\n\r\n")
+            .await
+            .unwrap();
+    });
+    let headers =
+        [("x-amz-meta-a", "1"), ("x-amz-meta-b", "2")].map(|(k, v)| (k.to_owned(), v.to_owned()));
+    let mut object = Object {
+        path: "/bucket/a",
+        version: "",
+        headers: &headers,
+    };
+    let mut put = Reply::default();
+    let sent = client
+        .request_object::<false>("PUT", object, b"data", &mut put)
+        .await;
+    assert_eq!(sent, Ok(4));
+    assert_eq!(put.version, "v+/1");
+    object.headers = &[];
+    object.version = &put.version;
+    let mut get = Reply::default();
+    let read = client
+        .request_object::<true>("GET", object, b"", &mut get)
+        .await;
+    assert_eq!(read, Ok(4));
+    assert_eq!(get.body, b"data");
+    assert!(client.ttfb_us() > 0);
+    object.version = "null";
+    let deleted = client
+        .request_object::<true>("DELETE", object, b"", &mut Reply::default())
+        .await;
+    assert_eq!(deleted, Ok(0));
+    peer.await.unwrap();
+    object.path = "/bucket";
+    let refused = client
+        .request_object::<true>("PUT", object, b"", &mut Reply::default())
+        .await;
+    assert_eq!(refused, Err(RequestError::Transport));
 }
 
 #[tokio::test]

@@ -28,6 +28,17 @@ pub fn write_record<'a>(out: &mut Vec<u8>, fields: impl IntoIterator<Item = &'a 
     out.push(b'\n');
 }
 
+/// Length of the first record in canonical bytes, including its line end.
+/// `None` means that the record continues after `bytes`.
+pub fn record_length(bytes: &[u8]) -> Option<usize> {
+    let mut quoted = false;
+    let end = bytes.iter().position(|b| {
+        quoted ^= *b == b'"';
+        *b == b'\n' && !quoted
+    })?;
+    Some(end + 1)
+}
+
 fn needs_quotes(field: &[u8]) -> bool {
     // Commons CSV also quotes a first byte up to '#' and a last byte up to
     // a space, because its own parser would misread them.
@@ -68,7 +79,7 @@ impl Fields {
         self.iter().eq(other.iter().copied())
     }
 
-    fn parse(&mut self, record: &[u8]) -> Result<(), &'static str> {
+    pub(crate) fn parse(&mut self, record: &[u8]) -> Result<(), &'static str> {
         let record = std::str::from_utf8(record).map_err(|_| "is not valid UTF-8")?;
         self.text.clear();
         self.ends.clear();

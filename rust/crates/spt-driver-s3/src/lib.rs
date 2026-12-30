@@ -8,8 +8,8 @@ pub mod rdma;
 mod signing;
 
 use serde_json::Value;
-use signing::{Credentials, Signer};
-pub use spt_http::SharedTrust;
+use signing::{Credentials, Extended, Signer, Version};
+pub use spt_http::{SharedTrust, Visitor};
 use std::fmt;
 use std::sync::Arc;
 use std::time::SystemTime;
@@ -65,6 +65,7 @@ impl ClientConfig {
             latency_us: 0,
             ttfb_us: 0,
             path: String::with_capacity(256),
+            version: String::new(),
             head: String::with_capacity(768),
         }
     }
@@ -77,7 +78,19 @@ pub struct Client {
     latency_us: u64,
     ttfb_us: u64,
     path: String,
+    version: String,
     head: String,
+}
+
+/// An object request beyond a plain whole-object transfer.
+#[derive(Clone, Copy)]
+pub struct Object<'a> {
+    /// Raw UTF-8 `/bucket/key`, with no pre-escaping.
+    pub path: &'a str,
+    /// Raw version ID. Empty means the latest version.
+    pub version: &'a str,
+    /// Lower-case names after `x-amz-date`, in alphabetical order.
+    pub headers: &'a [(String, String)],
 }
 
 /// Safe to retain in step results, without a path, response body or credentials.
@@ -177,6 +190,56 @@ impl Client {
         self.send_typed::<true>(method, path, body).await
     }
 
+    /// Request one object and show the response to `visit`. `ACQUIRED` uses
+    /// only the connection from before the engine's dispatch claim.
+    pub async fn request_object<const ACQUIRED: bool>(
+        &mut self,
+        method: &str,
+        object: Object<'_>,
+        body: &[u8],
+        visit: &mut impl Visitor,
+    ) -> Result<u64, RequestError> {
+        if self
+            .prepare_path(method, object.path, body)
+            .map_err(|_| RequestError::Transport)?
+        {
+            return Err(RequestError::Transport);
+        }
+        let version = (!object.version.is_empty()).then(|| {
+            encode::<false>(object.version, &mut self.version);
+            Version {
+                encoded: &self.version,
+                raw: object.version,
+            }
+        });
+        self.signer.headers(
+            &self.config.credentials,
+            method,
+            &self.path,
+            Extended {
+                length: body.len(),
+                version,
+                headers: object.headers,
+            },
+            SystemTime::now(),
+            &mut self.head,
+        );
+        if !ACQUIRED {
+            self.connection
+                .connect()
+                .await
+                .map_err(|_| RequestError::Transport)?;
+        }
+        let response = self
+            .connection
+            .request_connected_visited(self.head.as_bytes(), body, visit)
+            .await
+            .map_err(|_| RequestError::Transport)?;
+        self.latency_us = response.latency_us;
+        self.ttfb_us = response.ttfb_us;
+        Self::transferred(method, body, response)
+    }
+
     async fn send_typed<const ACQUIRED: bool>(
         &mut self,
         method: &str,
@@ -265,16 +328,18 @@ impl Client {
         if !valid {
             return Err("expected an S3 object PUT, GET, DELETE or bucket HEAD/PUT".into());
         }
-        encode(path, &mut self.path);
+        encode::<true>(path, &mut self.path);
         Ok(key.is_none())
     }
 }
 
-fn encode(path: &str, out: &mut String) {
+/// Percent-encode everything except unreserved characters and, in a path,
+/// slashes.
+fn encode<const PATH: bool>(text: &str, out: &mut String) {
     const HEX: &[u8] = b"0123456789ABCDEF";
     out.clear();
-    for b in path.bytes() {
-        if b.is_ascii_alphanumeric() || b"-._~/".contains(&b) {
+    for b in text.bytes() {
+        if b.is_ascii_alphanumeric() || b"-._~".contains(&b) || (PATH && b == b'/') {
             out.push(char::from(b));
         } else {
             out.push('%');

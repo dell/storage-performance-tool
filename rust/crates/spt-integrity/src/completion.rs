@@ -135,9 +135,21 @@ impl Completion {
         producer_kind: Producer,
         producer_id: &str,
     ) -> Result<Self, Error> {
+        let record = Self::claim(manifest, run_id, producer_kind, producer_id)?;
+        record.matches(&evidence(manifest)?)?;
+        Ok(record)
+    }
+
+    /// Like `verify`, without the content. The caller scans the manifest and
+    /// passes the result to `matches`.
+    pub fn claim(
+        manifest: &Path,
+        run_id: i64,
+        producer_kind: Producer,
+        producer_id: &str,
+    ) -> Result<Self, Error> {
         let record = Self::read(&Self::path(manifest))?;
         record.check(run_id, producer_kind, producer_id, &publish::name(manifest))?;
-        record.matches(&evidence(manifest)?)?;
         Ok(record)
     }
 
@@ -170,7 +182,7 @@ impl Completion {
         Err(Error::invalid(format!("completion record {reason}")))
     }
 
-    fn matches(&self, found: &Evidence) -> Result<(), Error> {
+    pub fn matches(&self, found: &Evidence) -> Result<(), Error> {
         if self.manifest_bytes != found.bytes || self.manifest_sha256 != found.sha256 {
             return Err(Error::invalid(
                 "completion record does not match the content of its manifest",

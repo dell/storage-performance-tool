@@ -208,6 +208,22 @@ pub struct Response {
     close: bool,
 }
 
+/// Sees the final response while it arrives. An I/O or framing error can
+/// still follow, so use the results only after the request has succeeded.
+pub trait Visitor {
+    fn header(&mut self, name: &str, value: &[u8]);
+    /// Part of the payload, without transfer framing.
+    #[inline(always)]
+    fn body(&mut self, _part: &[u8]) {}
+}
+
+struct Ignore;
+
+impl Visitor for Ignore {
+    #[inline(always)]
+    fn header(&mut self, _: &str, _: &[u8]) {}
+}
+
 impl Connection {
     /// Check the existing stream without starting a new connect.
     #[inline]
@@ -262,19 +278,17 @@ impl Connection {
         head: &[u8],
         body: &[u8],
     ) -> Result<Response, String> {
-        self.request_connected_with_headers(head, body, |_, _| {})
+        self.request_connected_visited(head, body, &mut Ignore)
             .await
     }
 
-    /// Like [`Self::request_connected`], and visit the final response's
-    /// header fields without copying them. A callback can see fields before
-    /// a framing or I/O error, so use its results only after the entire
-    /// response has succeeded.
-    pub async fn request_connected_with_headers(
+    /// Like [`Self::request_connected`], and show the response to a visitor
+    /// without copying it.
+    pub async fn request_connected_visited(
         &mut self,
         head: &[u8],
         body: &[u8],
-        visit: impl FnMut(&str, &[u8]),
+        visit: &mut impl Visitor,
     ) -> Result<Response, String> {
         let mut stream = self.stream.take().ok_or("no acquired HTTP connection")?;
         let idle = self.endpoint.options.idle;
@@ -296,7 +310,7 @@ async fn exchange<S: AsyncRead + AsyncWrite + Unpin>(
     head: &[u8],
     body: &[u8],
     buffer: &mut [u8],
-    visit: impl FnMut(&str, &[u8]),
+    visit: &mut impl Visitor,
 ) -> Result<Response, &'static str> {
     if head.is_empty() || head.len() > 64 * 1024 {
         return Err("invalid HTTP request header size");
@@ -344,11 +358,66 @@ mod tests {
             assert_eq!(&data, b"headbody");
             server.write_all(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n4\r\nHTTP\r\n0\r\nX-Trailer: a\r\n\r\n").await.unwrap();
         });
-        let result = exchange(&mut client, IDLE, b"head", b"body", &mut [0; 64], |_, _| {})
-            .await
-            .unwrap();
+        let result = exchange(
+            &mut client,
+            IDLE,
+            b"head",
+            b"body",
+            &mut [0; 64],
+            &mut Ignore,
+        )
+        .await
+        .unwrap();
         assert_eq!(result.bytes, 4);
         peer.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_visitor_sees_the_payload_without_framing() {
+        #[derive(Default)]
+        struct Seen(Vec<(String, Vec<u8>)>, Vec<u8>);
+        impl Visitor for Seen {
+            fn header(&mut self, name: &str, value: &[u8]) {
+                self.0.push((name.into(), value.into()));
+            }
+            fn body(&mut self, part: &[u8]) {
+                self.1.extend_from_slice(part);
+            }
+        }
+        for (fields, header) in [
+            (
+                "Content-Length: 26\r\n\r\nabcdefghijklmnopqrstuvwxyz",
+                "Content-Length",
+            ),
+            (
+                "Transfer-Encoding: chunked\r\n\r\n1\r\na\r\n19\r\nbcdefghijklmnopqrstuvwxyz\r\n0\r\nX-T: a\r\n\r\n",
+                "Transfer-Encoding",
+            ),
+            (
+                "Connection: close\r\n\r\nabcdefghijklmnopqrstuvwxyz",
+                "Connection",
+            ),
+        ] {
+            // The payload needs several fills of a small receive buffer.
+            for size in [48, 64, 256] {
+                let raw = format!("HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK\r\n{fields}");
+                let mut seen = Seen::default();
+                let result = response::read(
+                    &mut raw.as_bytes(),
+                    &mut vec![0; size],
+                    IDLE,
+                    Instant::now(),
+                    false,
+                    &mut seen,
+                )
+                .await
+                .unwrap();
+                assert_eq!(seen.0.len(), 1);
+                assert_eq!(seen.0[0].0, header);
+                assert_eq!(seen.1, b"abcdefghijklmnopqrstuvwxyz");
+                assert_eq!(result.bytes, 26);
+            }
+        }
     }
 
     #[tokio::test]
@@ -360,7 +429,7 @@ mod tests {
             IDLE,
             Instant::now(),
             false,
-            |_, _| {},
+            &mut Ignore,
         )
         .await
         .unwrap();
@@ -377,7 +446,7 @@ mod tests {
                 b"head",
                 b"body",
                 &mut [0; 64],
-                |_, _| {}
+                &mut Ignore
             )
             .await
             .unwrap_err(),
@@ -385,9 +454,16 @@ mod tests {
         );
         drop(server);
         assert_eq!(
-            exchange(&mut client, IDLE, b"head", b"body", &mut [0; 64], |_, _| {})
-                .await
-                .unwrap_err(),
+            exchange(
+                &mut client,
+                IDLE,
+                b"head",
+                b"body",
+                &mut [0; 64],
+                &mut Ignore
+            )
+            .await
+            .unwrap_err(),
             "HTTP write failed"
         );
     }
@@ -420,7 +496,7 @@ mod tests {
                 IDLE,
                 Instant::now(),
                 false,
-                |_, _| {},
+                &mut Ignore,
             )
             .await;
             assert!(result.is_err(), "accepted {fields}");

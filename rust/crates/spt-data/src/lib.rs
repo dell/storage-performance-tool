@@ -1,6 +1,7 @@
 //! Deterministic SPT payload generation bit-for-bit compatible with Java `SeedDataInput` / `DataInput`.
 
 mod bounds;
+mod canonical;
 mod items;
 mod manifest;
 mod manifest_size;
@@ -9,6 +10,7 @@ pub use manifest_size::{MANIFEST_HEADER, manifest_size};
 mod naming;
 
 pub use bounds::{SizeBounds, size_exponent};
+pub use canonical::Origin;
 pub use items::{ItemError, ItemPlan, Items, PreparedPayload};
 pub use manifest::{item_size, open_inventory, visit_inventory};
 use thiserror::Error;

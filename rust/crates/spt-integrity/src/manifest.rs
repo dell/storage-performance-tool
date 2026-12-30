@@ -26,6 +26,16 @@ pub struct Record {
 }
 
 impl Record {
+    /// Decode one line of a manifest that was checked before. Errors name it
+    /// as `row`.
+    pub fn decode(line: &[u8], row: u64) -> Result<Self, Error> {
+        let mut fields = Fields::default();
+        fields
+            .parse(line.strip_suffix(b"\n").unwrap_or(line))
+            .map_err(|reason| Error::invalid(format!("manifest record {row} {reason}")))?;
+        Self::parse(&fields, row)
+    }
+
     fn parse(fields: &Fields, row: u64) -> Result<Self, Error> {
         let fail = |reason: &str| Error::invalid(format!("manifest record {row} {reason}"));
         let mut it = fields.iter();
@@ -147,6 +157,15 @@ pub struct Evidence {
 /// Check a complete manifest: exact physical form, strict order, no
 /// duplicates. Two files with the same rows are therefore the same bytes.
 pub fn validate(input: impl Read) -> Result<Evidence, Error> {
+    scan(input, |_, _, _| Ok(()))
+}
+
+/// Like `validate`, and visit each record with its offset and exact bytes.
+/// An error of the visitor ends the scan.
+pub fn scan(
+    input: impl Read,
+    mut visit: impl FnMut(&Record, u64, &[u8]) -> Result<(), Error>,
+) -> Result<Evidence, Error> {
     let mut hash = digest::Context::new(&SHA256);
     let mut bytes = 0;
     let mut manifest = Manifest::new(input)?;
@@ -161,6 +180,9 @@ pub fn validate(input: impl Read) -> Result<Evidence, Error> {
                 "manifest record {} is not in canonical form",
                 rows + 1
             )));
+        }
+        if let Some(record) = &prior {
+            visit(record, bytes, raw)?;
         }
         hash.update(raw);
         bytes += raw.len() as u64;

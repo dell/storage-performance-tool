@@ -2731,6 +2731,8 @@ dependencies = [
  "rustix",
  "serde_json",
  "spt-core",
+ "spt-integrity",
+ "tempfile",
  "thiserror",
 ]
 
