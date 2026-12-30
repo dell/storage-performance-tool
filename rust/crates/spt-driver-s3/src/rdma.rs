@@ -2,7 +2,7 @@
 //! transport owns the registration for the lifetime of the request.
 use super::{
     Client, Object, Visitor,
-    signing::{Extended, Names, Payload, Version},
+    signing::{Extended, Names, Payload, Query},
 };
 use std::{fmt, time::SystemTime};
 
@@ -98,8 +98,8 @@ impl Payload for Proposal<'_> {
         out.push_str(end);
     }
 
-    fn version(&self) -> Option<Version<'_>> {
-        self.object.version()
+    fn query(&self) -> Option<Query<'_>> {
+        self.object.query()
     }
 }
 
@@ -199,7 +199,7 @@ impl Client {
             method,
             &self.path,
             Proposal {
-                object: object.extend(0, &mut self.version),
+                object: object.extend(0, &mut self.query),
                 token,
             },
             SystemTime::now(),

@@ -65,16 +65,18 @@ pub(super) trait Payload {
         V4_HEADERS
     }
     fn extra(&self, _out: &mut String, _end: &str) {}
-    /// The object version in the request line, and as version 2 signs it.
-    fn version(&self) -> Option<Version<'_>> {
+    /// What follows the path in the request line.
+    fn query(&self) -> Option<Query<'_>> {
         None
     }
 }
 
 #[derive(Clone, Copy)]
-pub(super) struct Version<'a> {
+pub(super) struct Query<'a> {
+    /// Encoded, with the parameters in alphabetical order.
     pub encoded: &'a str,
-    pub raw: &'a str,
+    /// A name and a raw value, the only part that version 2 signs.
+    pub resource: (&'static str, &'a str),
 }
 
 impl Payload for usize {
@@ -86,7 +88,7 @@ impl Payload for usize {
 /// `headers` have lower-case names after `x-amz-date`, in order.
 pub(super) struct Extended<'a> {
     pub length: usize,
-    pub version: Option<Version<'a>>,
+    pub query: Option<Query<'a>>,
     pub headers: &'a [(String, String)],
 }
 
@@ -116,8 +118,8 @@ impl Payload for Extended<'_> {
         }
     }
 
-    fn version(&self) -> Option<Version<'_>> {
-        self.version
+    fn query(&self) -> Option<Query<'_>> {
+        self.query
     }
 }
 
@@ -141,11 +143,11 @@ impl Signer {
         let length = payload.length();
         let signed = payload.signed();
         out.clear();
-        let version = payload.version();
+        let query = payload.query();
         if P::EXTRA {
             write!(out, "{method} {path}").unwrap();
-            if let Some(version) = version {
-                write!(out, "?versionId={}", version.encoded).unwrap();
+            if let Some(query) = query {
+                write!(out, "?{}", query.encoded).unwrap();
             }
             write!(
                 out,
@@ -165,8 +167,8 @@ impl Signer {
                     write!(buf, "{method}\n\n\n{date}\n").unwrap();
                     payload.extra(buf, "\n");
                     buf.push_str(path);
-                    if let Some(version) = version {
-                        write!(buf, "?versionId={}", version.raw).unwrap();
+                    if let Some(Query { resource, .. }) = query {
+                        buf.extend([resource.0, resource.1]);
                     }
                 } else {
                     write!(buf, "{method}\n\n\n{date}\n{path}").unwrap();
@@ -187,8 +189,8 @@ impl Signer {
                 };
                 if P::EXTRA {
                     write!(buf, "{method}\n{path}\n").unwrap();
-                    if let Some(version) = version {
-                        write!(buf, "versionId={}", version.encoded).unwrap();
+                    if let Some(query) = query {
+                        buf.push_str(query.encoded);
                     }
                     write!(buf, "\nhost:{host}\nx-amz-content-sha256:{hash_header}\nx-amz-date:{timestamp}\n").unwrap();
                     payload.extra(buf, "\n");
@@ -236,7 +238,7 @@ mod tests {
             .map(|(k, v)| (k.to_owned(), v.to_owned()));
         let mut signer = Signer::default();
         let mut out = String::new();
-        let id = Some(("a%2Fb%3D", "a/b="));
+        let id = Some(("versionId=a%2Fb%3D", ("?versionId=", "a/b=")));
         for (version, length, id, count, expected) in [
             (
                 4,
@@ -272,14 +274,14 @@ mod tests {
             };
             let request = Extended {
                 length,
-                version: id.map(|(encoded, raw)| Version { encoded, raw }),
+                query: id.map(|(encoded, resource)| Query { encoded, resource }),
                 headers: &headers[..count],
             };
             signer.headers(&creds, "PUT", "/bucket/k%20ey", request, time, &mut out);
             assert!(out.ends_with(&format!("{expected}\r\n\r\n")), "{out}");
             let target = match id {
                 Some((encoded, _)) => {
-                    format!("PUT /bucket/k%20ey?versionId={encoded} HTTP/1.1\r\n")
+                    format!("PUT /bucket/k%20ey?{encoded} HTTP/1.1\r\n")
                 }
                 None => "PUT /bucket/k%20ey HTTP/1.1\r\n".into(),
             };
@@ -288,6 +290,56 @@ mod tests {
                 out.contains("\r\nx-amz-meta-a:1\r\nx-amz-meta-b:two\r\n"),
                 count == 2
             );
+        }
+    }
+
+    #[test]
+    fn listings_are_signed_with_their_query() {
+        // Derived independently with Python hashlib and hmac.
+        let time = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        let mut signer = Signer::default();
+        let (mut out, mut encoded) = (String::new(), String::new());
+        for (version, versions, expected) in [
+            (
+                4,
+                false,
+                "6bfd29b3edb514e18847ed3b0bf76185f6fe88db3c8f5f318343b4f175cf081e",
+            ),
+            (
+                4,
+                true,
+                "931756a5cc455afff33dc1abaf1c0820c06bbd68537bf4c0b45cfd8d9f59d1e1",
+            ),
+            (2, false, "VqBj6MjXO99sdhQHCkAkeDIqe/g="),
+            (2, true, "JeER9Oiruk3jZD8GglA22ZCSdUY="),
+        ] {
+            let creds = Credentials {
+                uid: "example".into(),
+                region: "eu-west-2".into(),
+                host: "example.org:9000".into(),
+                agent: "spt".into(),
+                key: Secret::new(version, "sample").unwrap(),
+            };
+            let request = crate::list::Request {
+                prefix: "a/b",
+                delimiter: "",
+                versions,
+                max_keys: 1000,
+                position: &Default::default(),
+            };
+            let payload = Extended {
+                length: 0,
+                query: Some(request.query(&mut encoded)),
+                headers: &[],
+            };
+            signer.headers(&creds, "GET", "/bucket", payload, time, &mut out);
+            assert!(out.ends_with(&format!("{expected}\r\n\r\n")), "{out}");
+            let target = if versions {
+                "max-keys=1000&prefix=a%2Fb&versions="
+            } else {
+                "list-type=2&max-keys=1000&prefix=a%2Fb"
+            };
+            assert!(out.starts_with(&format!("GET /bucket?{target} HTTP/1.1\r\n")));
         }
     }
 

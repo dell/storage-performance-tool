@@ -47,6 +47,7 @@ libc = "0.2"
 monoio = "0.2"
 openssl = { version = "0.10", features = ["vendored"] }
 openssl-sys = { version = "0.9", features = ["vendored"] }
+quick-xml = { version = "0.43", default-features = false }
 ratatui = { version = "0.30", default-features = false, features = ["crossterm_0_29"] }
 rustls = { version = "0.23", default-features = false, features = ["aws-lc-rs", "std", "tls12"] }
 rustls-pki-types = "1"

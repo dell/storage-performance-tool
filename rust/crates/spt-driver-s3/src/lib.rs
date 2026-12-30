@@ -3,12 +3,13 @@
 //! session state. Each client owns a single sequential HTTP connection.
 
 mod config;
+pub mod list;
 #[cfg(feature = "rdma")]
 pub mod rdma;
 mod signing;
 
 use serde_json::Value;
-use signing::{Credentials, Extended, Signer, Version};
+use signing::{Credentials, Extended, Query, Signer};
 pub use spt_http::{SharedTrust, Visitor};
 use std::fmt;
 use std::sync::Arc;
@@ -65,7 +66,7 @@ impl ClientConfig {
             latency_us: 0,
             ttfb_us: 0,
             path: String::with_capacity(256),
-            version: String::new(),
+            query: String::new(),
             head: String::with_capacity(768),
         }
     }
@@ -78,7 +79,7 @@ pub struct Client {
     latency_us: u64,
     ttfb_us: u64,
     path: String,
-    version: String,
+    query: String,
     head: String,
 }
 
@@ -109,11 +110,13 @@ impl<'a> Object<'a> {
     {
         Extended {
             length,
-            version: (!self.version.is_empty()).then(|| {
+            query: (!self.version.is_empty()).then(|| {
+                encoded.clear();
+                encoded.push_str("versionId=");
                 encode::<false>(self.version, encoded);
-                Version {
+                Query {
                     encoded,
-                    raw: self.version,
+                    resource: ("?versionId=", self.version),
                 }
             }),
             headers: self.headers,
@@ -130,6 +133,8 @@ pub enum RequestError {
     Transport,
     /// The server answered with another version than the requested one.
     WrongVersion,
+    /// A page of a listing that cannot be trusted, and why.
+    Listing(&'static str),
     /// The server ignored or refused the RDMA offer.
     RdmaDeclined,
     /// The server accepted the offer, but its reply breaks the contract.
@@ -145,6 +150,7 @@ impl fmt::Display for RequestError {
             Self::Http(status) => write!(f, "HTTP {status}"),
             Self::Transport => f.write_str("transport failure"),
             Self::WrongVersion => f.write_str("the server returned another object version"),
+            Self::Listing(reason) => write!(f, "invalid object listing, {reason}"),
             Self::RdmaDeclined => f.write_str("RDMA declined by the server"),
             Self::RdmaProtocol => f.write_str("invalid RDMA reply"),
             Self::RdmaTimeout => f.write_str("RDMA request timed out"),
@@ -240,10 +246,53 @@ impl Client {
             &self.config.credentials,
             method,
             &self.path,
-            object.extend(body.len(), &mut self.version),
+            object.extend(body.len(), &mut self.query),
             SystemTime::now(),
             &mut self.head,
         );
+        let response = self.exchange::<ACQUIRED>(body, visit).await?;
+        Self::transferred(method, body, response)
+    }
+
+    /// Get one page of the objects in `/bucket`.
+    pub async fn list<const ACQUIRED: bool>(
+        &mut self,
+        bucket: &str,
+        request: list::Request<'_>,
+    ) -> Result<list::Page, RequestError> {
+        // Like any request for a bucket itself.
+        if !self
+            .prepare_path("HEAD", bucket, &[])
+            .map_err(|_| RequestError::Transport)?
+        {
+            return Err(RequestError::Transport);
+        }
+        let payload = Extended {
+            length: 0,
+            query: Some(request.query(&mut self.query)),
+            headers: &[],
+        };
+        self.signer.headers(
+            &self.config.credentials,
+            "GET",
+            &self.path,
+            payload,
+            SystemTime::now(),
+            &mut self.head,
+        );
+        let mut body = list::Body::default();
+        match self.exchange::<ACQUIRED>(&[], &mut body).await?.status {
+            200 => body.page(request.versions).map_err(RequestError::Listing),
+            status => Err(RequestError::Http(status)),
+        }
+    }
+
+    /// Send the finished head.
+    async fn exchange<const ACQUIRED: bool>(
+        &mut self,
+        body: &[u8],
+        visit: &mut impl Visitor,
+    ) -> Result<spt_http::Response, RequestError> {
         if !ACQUIRED {
             self.connection
                 .connect()
@@ -257,7 +306,7 @@ impl Client {
             .map_err(|_| RequestError::Transport)?;
         self.latency_us = response.latency_us;
         self.ttfb_us = response.ttfb_us;
-        Self::transferred(method, body, response)
+        Ok(response)
     }
 
     async fn send_typed<const ACQUIRED: bool>(
@@ -348,16 +397,16 @@ impl Client {
         if !valid {
             return Err("expected an S3 object PUT, GET, DELETE or bucket HEAD/PUT".into());
         }
+        self.path.clear();
         encode::<true>(path, &mut self.path);
         Ok(key.is_none())
     }
 }
 
-/// Percent-encode everything except unreserved characters and, in a path,
-/// slashes.
+/// Append `text`, with everything percent-encoded except unreserved
+/// characters and, in a path, slashes.
 fn encode<const PATH: bool>(text: &str, out: &mut String) {
     const HEX: &[u8] = b"0123456789ABCDEF";
-    out.clear();
     for b in text.bytes() {
         if b.is_ascii_alphanumeric() || b"-._~".contains(&b) || (PATH && b == b'/') {
             out.push(char::from(b));
