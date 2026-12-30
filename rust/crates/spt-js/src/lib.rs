@@ -238,7 +238,13 @@ fn dispatch(
     budget.check()?;
     if !matches!(
         class.as_str(),
-        "Load" | "CreateLoad" | "PreconditionLoad" | "ReadLoad" | "DeleteLoad" | "NoopLoad"
+        "Load"
+            | "CreateLoad"
+            | "PreconditionLoad"
+            | "ReadLoad"
+            | "DeleteLoad"
+            | "ListLoad"
+            | "NoopLoad"
     ) {
         return Err("unsupported load class in the linear runtime");
     }
@@ -253,7 +259,7 @@ fn dispatch(
     if let Some(op) = overlay.pointer("/load/op/type").and_then(Value::as_str)
         && !matches!(
             op.to_ascii_lowercase().as_str(),
-            "create" | "read" | "delete" | "noop"
+            "create" | "read" | "delete" | "list" | "noop"
         )
     {
         return Err("unsupported load operation in the linear runtime");

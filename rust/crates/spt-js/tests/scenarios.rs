@@ -181,6 +181,17 @@ fn completed_handles_and_config_snapshots() {
 }
 
 #[test]
+fn a_listing_is_a_step() {
+    let steps = collect(
+        "ListLoad.config({item:{type:'path'}}).run(); Load.config({load:{op:{type:'LIST'}}}).run()",
+        false,
+    )
+    .unwrap();
+    assert_eq!(steps[0].0, "ListLoad");
+    assert_eq!(steps[1].1["load"]["op"]["type"], "LIST");
+}
+
+#[test]
 fn failure_is_terminal_even_if_caught() {
     let mut calls = 0;
     let error = execute(
@@ -211,7 +222,7 @@ fn diagnostics_and_resource_bounds() {
         ("PipelineLoad.append({}).run()", "PipelineLoad"),
         ("ReadVerifyLoad.run()", "ReadVerifyLoad"),
         (
-            "Load.config({load:{op:{type:'list'}}}).run()",
+            "Load.config({load:{op:{type:'update'}}}).run()",
             "unsupported load operation",
         ),
         (

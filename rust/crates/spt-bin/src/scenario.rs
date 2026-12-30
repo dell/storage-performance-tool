@@ -153,6 +153,7 @@ impl Scenario {
             "PreconditionLoad" | "CreateLoad" => Some("create"),
             "ReadLoad" => Some("read"),
             "DeleteLoad" => Some("delete"),
+            "ListLoad" => Some("list"),
             "NoopLoad" => Some("noop"),
             _ => return Err("unsupported native load step".into()),
         };

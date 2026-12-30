@@ -56,10 +56,10 @@
             }
         });
     }
-    for (const name of ["Load", "PreconditionLoad", "CreateLoad", "ReadLoad", "DeleteLoad", "NoopLoad"]) {
+    for (const name of ["Load", "PreconditionLoad", "CreateLoad", "ReadLoad", "DeleteLoad", "ListLoad", "NoopLoad"]) {
         globalThis[name] = load(name, true);
     }
-    for (const name of ["PipelineLoad", "WeightedLoad", "MixedLoad", "UpdateLoad", "ListLoad",
+    for (const name of ["PipelineLoad", "WeightedLoad", "MixedLoad", "UpdateLoad",
         "StatLoad", "ReadVerifyLoad", "ReadRandomRangeLoad", "ReadVerifyRandomRangeLoad",
         "UpdateRandomRangeLoad"]) {
         globalThis[name] = load(name, false);
