@@ -326,7 +326,7 @@ impl Execution<'_> {
             execution.receipts,
             execution.started,
             &self.scenario.publish,
-            cancel.load(Relaxed),
+            cancel,
         )
     }
 

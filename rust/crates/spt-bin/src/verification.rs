@@ -294,11 +294,20 @@ impl Conclusion<'_> {
         let reading = reader.filter(|id| self.step(id).is_dir());
         let mut read = Totals::default();
         if let Some(id) = reading {
-            read = self.totals(id, OpType::Read)?;
+            // Damaged objects matter even if the rest does not add up. A step
+            // that lost a worker has no totals, but keeps what the others found.
+            let failures = self.failures(id);
+            read = self.totals(id, OpType::Read).inspect_err(|_| {
+                self.summary.corrupt_count = *failures.as_ref().unwrap_or(&0);
+            })?;
             self.summary.verification_attempted_count = read.succeeded + read.failed;
             self.summary.corrupt_count = read.corrupt;
-            // Damaged objects matter even if the rest does not add up.
-            self.failures(id)?;
+            let (rows, corrupt) = (failures?, read.corrupt);
+            if rows != corrupt {
+                return Err(format!(
+                    "{FAILURES} has {rows} rows, but CountCorrupt is {corrupt}"
+                ));
+            }
         }
 
         let selected = self.selected(reading.is_some())?;
@@ -451,8 +460,9 @@ impl Conclusion<'_> {
         promote().map_err(|e: Error| format!("promote {name} from step {step}: {e}"))
     }
 
-    /// Publish the failed objects, and keep the first ones for the console.
-    fn failures(&mut self, step: &str) -> Result<(), String> {
+    /// Publish and count the failed objects, and keep the first ones for the
+    /// console.
+    fn failures(&mut self, step: &str) -> Result<u64, String> {
         let limit = self.spec.console_failures;
         let mut samples = Vec::new();
         let mut promote = || {
@@ -472,13 +482,7 @@ impl Conclusion<'_> {
         let rows =
             promote().map_err(|e: Error| format!("promote {FAILURES} from step {step}: {e}"))?;
         self.samples = samples;
-        let corrupt = self.summary.corrupt_count;
-        if rows != corrupt {
-            return Err(format!(
-                "{FAILURES} has {rows} rows, but CountCorrupt is {corrupt}"
-            ));
-        }
-        Ok(())
+        Ok(rows)
     }
 
     /// Publish the selected objects that are not verified, for another run.

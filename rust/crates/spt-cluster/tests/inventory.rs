@@ -205,3 +205,89 @@ fn stop_while_indexing_precedes_the_next_row() {
         "inventory preparation cancelled"
     );
 }
+
+#[test]
+fn shares_of_a_canonical_manifest_are_canonical_too() {
+    use spt_integrity::{Completion, Counts, Producer, Record, Writer};
+    let mut config = plan_config();
+    config
+        .merge(&json!({"load-op-limit-count":0, "storage-driver-type":"s3"}))
+        .unwrap();
+    let records: Vec<_> = (0..8)
+        .map(|i| Record {
+            bucket: "bucket".into(),
+            key: format!("{i}{}", ["", ",x", "\"y\"", "\nz"][i % 4]),
+            size: i as u64,
+            version: "v".repeat(i % 3),
+        })
+        .collect();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("written.csv");
+    let write = |records: &[Record]| {
+        let mut writer = Writer::new(File::create(&path).unwrap()).unwrap();
+        records.iter().for_each(|r| writer.write(r).unwrap());
+        writer.finish().unwrap();
+    };
+    write(&records);
+    Completion::new(&path, 7, Producer::EngineStep, "create", Counts::all(8))
+        .unwrap()
+        .publish(&path)
+        .unwrap();
+    let origin = |producer: &str| spt_data::Origin {
+        run_id: 7,
+        kind: Producer::EngineStep,
+        producer: producer.into(),
+    };
+    let plan = LinearPlan::new(&config).unwrap();
+    let mut seen = 0;
+    let shares = plan
+        .scatter_manifest(&path, Some(&origin("create")), |record| {
+            seen += record.size;
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(seen, 28);
+    for (i, mut share) in shares.into_iter().enumerate() {
+        let meta = share.description();
+        assert_eq!(meta.rows, [3, 3, 2][i]);
+        let mut bytes = Vec::new();
+        share.reader().unwrap().read_to_end(&mut bytes).unwrap();
+        assert_eq!(spt_integrity::validate(&*bytes).unwrap().rows, meta.rows);
+        let mut receiver = Receiver::new(meta, meta.bytes).unwrap();
+        receiver.append(0, &bytes).unwrap();
+        let slice = plan.slice(i).unwrap();
+        let items = receiver
+            .finish()
+            .unwrap()
+            .prepare_manifest(&slice, OpType::Read, &AtomicBool::new(false))
+            .unwrap()
+            .open()
+            .unwrap();
+        for j in 0..meta.rows {
+            assert_eq!(items.record(j).unwrap(), records[i + 3 * j as usize]);
+        }
+    }
+    // Nothing is handed out unless the whole file is the committed one.
+    let all = |producer: Option<&str>| {
+        let origin = producer.map(origin);
+        plan.scatter_manifest(&path, origin.as_ref(), |_| Ok(()))
+    };
+    assert!(all(Some("other")).is_err());
+    let refused = plan.scatter_manifest(&path, None, |r| {
+        if r.size == 7 {
+            return Err("last".into());
+        }
+        Ok(())
+    });
+    assert!(refused.err().unwrap().contains("last"));
+    write(&records[..7]);
+    assert!(all(Some("create")).is_err());
+    assert_eq!(all(None).unwrap()[2].description().rows, 2);
+    // Without a row there is no header either. That share is idle.
+    write(&records[..1]);
+    let shares = all(None).unwrap();
+    let sizes = shares.iter().map(|s| s.description()).collect::<Vec<_>>();
+    assert_eq!((sizes[0].rows, sizes[1].rows, sizes[1].bytes), (1, 0, 0));
+    write(&[]);
+    assert_eq!(all(None).unwrap()[0].description().rows, 0);
+}

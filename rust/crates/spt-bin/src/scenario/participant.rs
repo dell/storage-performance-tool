@@ -1,6 +1,7 @@
 //! Dedicated authenticated worker entry point. No scenario or CLI parsing.
-use super::{PreparedStep, ValidatedStep, driver, settings};
+use super::{PreparedStep, ValidatedStep, driver, integrity, settings};
 use spt_cluster::session::{Artifact, Finished, Prepared, Progress, StepInput};
+use spt_integrity::tables::{FAILURES, PERFORMANCE};
 use std::{
     fs::File,
     io::Write,
@@ -35,9 +36,18 @@ pub fn prepare(input: StepInput, stop: &AtomicBool, workspace: &Path) -> Option<
     config.check_participant().ok()?;
     settings::verify(config.values(), true).ok()?;
     let op = settings::operation(config.values()).ok()?;
+    let canonical = integrity::Settings::parse(config.values(), op)
+        .ok()?
+        .is_some();
     let inventory = input
         .inventory
-        .map(|data| data.prepare_until(&config, op, stop))
+        .map(|data| {
+            if canonical {
+                data.prepare_manifest(&config, op, stop)
+            } else {
+                data.prepare_until(&config, op, stop)
+            }
+        })
         .transpose()
         .ok()?;
     let root = tempfile::Builder::new()
@@ -154,6 +164,7 @@ impl Participant {
             Some("target bucket does not exist") => Some("Target bucket does not exist."),
             Some("target bucket check timed out") => Some("Target bucket check timed out."),
             Some("cannot create fresh item output") => Some("Cannot create worker item output."),
+            Some("cannot write integrity evidence") => Some("Cannot write integrity evidence."),
             Some(driver::paths::CLEANUP) => Some(driver::paths::CLEANUP),
             _ => None,
         };
@@ -197,10 +208,18 @@ impl Participant {
             (Artifact::Steady, "metrics.steady.total.csv"),
             (Artifact::Periodic, "metrics.csv"),
             (Artifact::Result, "result.xml"),
+            (Artifact::IntegrityFailures, FAILURES),
+            (Artifact::IntegrityPerformance, PERFORMANCE),
         ] {
+            // The controller knows which integrity evidence it needs.
             let optional = matches!(
                 kind,
-                Artifact::Total | Artifact::Steady | Artifact::Periodic | Artifact::Result
+                Artifact::Total
+                    | Artifact::Steady
+                    | Artifact::Periodic
+                    | Artifact::Result
+                    | Artifact::IntegrityFailures
+                    | Artifact::IntegrityPerformance
             );
             match File::open(directory.join(name)) {
                 Ok(file) => result.attach(kind, file).ok()?,

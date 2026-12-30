@@ -2,6 +2,7 @@
 
 A loopback S3 server keeps versions and metadata, and can damage what it
 returns. Every case checks the evidence against what the server really holds.
+Cases with workers start a private loopback sshd and need its client too.
 """
 
 import argparse
@@ -18,9 +19,12 @@ import threading
 import time
 import traceback
 from collections import Counter
+from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, unquote, urlsplit
+
+from cluster_recovery import descendants, loopback
 
 SECRET = "unpublished-test-key"
 META = "x-amz-meta-spt-integrity-"
@@ -143,7 +147,7 @@ class Run:
     """One spt process, the objects it left and its files."""
 
     def __init__(self, options, work, args, objects=None, mode="", versioned=False, damage=None, stop=None,
-                 env=None):
+                 act=None, env=None):
         self.work = work
         with Server(dict(objects or {}), mode, versioned, damage) as server:
             thread = threading.Thread(target=server.serve_forever, args=(0.05,))
@@ -168,7 +172,7 @@ class Run:
                         assert process.poll() is None, process.stdout.read()
                         assert time.monotonic() - started < 30, "never reached the stop condition"
                         time.sleep(0.01)
-                    process.send_signal(signal.SIGINT)
+                    act() if act else process.send_signal(signal.SIGINT)
                 self.output = process.communicate(timeout=60)[0].decode()
             finally:
                 process.kill()
@@ -638,6 +642,142 @@ def unusable_manifests_are_refused_before_any_request(run, work):
     r = run(read_verify(path), objects=objects, directory=first.work)
     assert r.code == 1 and "already has the verify-input.csv of another run" in r.output and not r.count, r.output
     assert before == {p: p.read_bytes() for p in first.work.iterdir() if p.is_file()}
+
+
+class Fleet:
+    """Workers under a private sshd. The first one is the entry."""
+
+    def __init__(self, home, server, n):
+        self.server, self.stage = server, home / "stage"
+        self.nodes = ["entry", *(f"w{i}:1099" for i in range(1, n))]
+        self.args = ["--test-hosts=" + ",".join(f"w{i}" for i in range(n)), f"--ssh-config={home}/config",
+                     f"--worker-stage-dir={self.stage}"]
+
+    def kill_one(self):
+        # A shell waits for each of them.
+        found = [pid for pid in descendants(self.server.pid)
+                 if Path(os.readlink(f"/proc/{pid}/exe")).is_relative_to(self.stage)]
+        assert len(found) == len(self.nodes), found
+        os.kill(found[-1], signal.SIGKILL)
+
+    def hashed(self, run, phase, step):
+        """What each worker states about its hashing."""
+        rows = run.table("integrity.performance.csv", PERFORMANCE, step)
+        assert all((row["phase"], row["driver"]) == (phase, "s3") for row in rows)
+        assert [row["node"] for row in rows] == [node for node in self.nodes if node in {r["node"] for r in rows}]
+        return {row["node"]: int(row["objects"]) for row in rows}
+
+
+@contextmanager
+def fleet(work, n=3):
+    home = work.with_name(work.name + "-ssh")
+    (home / "stage").mkdir(parents=True)
+    with loopback(home, {"HOME": str(home), "TMPDIR": str(home), "PATH": "/usr/bin:/bin"}) as server:
+        yield Fleet(home, server, n)
+        assert not any((home / "stage").iterdir()), "a worker left files behind"
+
+
+@case
+def workers_prove_the_same_as_one_host(run, work):
+    with fleet(work) as workers:
+        r = run(write_verify(41, "--cleanup", *workers.args), versioned=True)
+    assert r.code == 0 and r.count == {"PUT": 41, "GET": 41, "DELETE": 41} and not r.objects, r.output
+    summary = r.index()
+    assert counts(summary) == [41, 41, 41, 0, 0]
+    run_id = json.loads((r.work / "written.complete.json").read_text())["run_id"]
+    written = committed(r.work / "written.csv", r.steps[0].name, run_id)
+    assert len(written) == 41 and committed(r.work / "verified.csv", r.steps[1].name, run_id) == written
+    for step, phase in enumerate(["write_prehash", "read_verify"]):
+        hashed = workers.hashed(r, phase, step)
+        assert list(hashed) == workers.nodes and sorted(hashed.values()) == [13, 14, 14], hashed
+    digests = summary["digest_performance"]
+    assert [(p["objects"], p["bytes"]) for p in digests["phases"]] == [(41, 41 * 10240)] * 2
+    assert digests["initial_write_delay_seconds_max_node"] > 0
+    assert not (r.steps[2] / "integrity.performance.csv").exists()
+
+
+@case
+def workers_name_every_damaged_object(run, work):
+    damaged = lambda _, path, data, meta: (data[:-1] + b"?", meta) if int(sha(path.encode()), 16) % 3 == 0 else None
+    with fleet(work) as workers:
+        r = run(write_verify(90, "--cleanup", *workers.args), damage=damaged)
+        bad = len(r.objects)
+        assert 9 < bad < 90 and r.code == 20, r.output
+        assert counts(r.index()) == [90, 90, 90 - bad, bad, bad] and r.count["DELETE"] == 90 - bad
+        rows = r.table("integrity.failures.csv", FAILURES, 1)
+        assert {f"/fixture/{row['key']}" for row in rows} == set(r.objects) and len(rows) == bad
+        assert {row["node"] for row in rows} == set(workers.nodes)
+        assert {(row["step"], row["driver"], row["reason"]) for row in rows} == {
+            (r.steps[1].name, "s3", "digest_mismatch")}
+        assert sum(workers.hashed(r, "read_verify", 1).values()) == 90
+        assert f"{bad} of 90 objects failed verification" in (r.steps[1] / "errors.log").read_text()
+        assert r.total("CountCorrupt", 1) == bad
+        again = run(read_verify(r.work / "verify-remaining.csv", *workers.args), objects=r.objects)
+        assert again.code == 0 and counts(again.index()) == [bad, bad, bad, 0, 0], again.output
+        # All workers fail if no object is right.
+        r = run(read_verify(r.work / "verify-remaining.csv", *workers.args), objects=r.objects,
+                damage=lambda _, path, data, meta: (data, {}))
+        assert r.code == 20 and counts(r.index()) == [bad, bad, 0, bad, bad], r.output
+
+
+@case
+def workers_may_have_nothing_to_do(run, work):
+    with fleet(work) as workers:
+        objects = stored(2)
+        r = run(read_verify(inventory(work, objects), *workers.args), objects=objects)
+        assert r.code == 0 and counts(r.index()) == [2, 2, 2, 0, 0], r.output
+        assert workers.hashed(r, "read_verify", 0) == {node: 1 for node in workers.nodes[:2]}
+        path = inventory(work, {}, "empty")
+        for args, code in [((), 1), (("--allow-empty-selection",), 0)]:
+            r = run(read_verify(path, *args, *workers.args))
+            assert r.code == code and not r.count and counts(r.index()) == [0, 0, 0, 0, 0], r.output
+
+
+@case
+def workers_share_an_exact_count(run, work):
+    path = work.with_name(work.name + ".csv")
+    exact = "--storage-integrity-output-requireExactCount=true"
+    with fleet(work) as workers:
+        for n in (2, 31):
+            r = run(create(work, n, exact, *workers.args))
+            assert r.code == 0 and len(committed(path, "create")) == n == len(r.objects), r.output
+            path.unlink(), path.with_name(work.name + ".complete.json").unlink()
+        r = run(create(work, 30, exact, *workers.args), mode="refuse-some")
+        assert r.code == 1 and "expected 30 created objects, but 20 succeeded" in r.output, r.output
+        assert len(manifest(path)) == 20 and not path.with_name(work.name + ".complete.json").exists()
+        # No file of an earlier step is replaced, or trusted without its producer.
+        r = run(create(work, 5, *workers.args))
+        assert r.code == 1 and not r.count and len(manifest(path)) == 20, r.output
+        producer = "--storage-integrity-input-expectedProducerId=create"
+        r = run(read(path, producer, *workers.args, provenance="engine_step"))
+        assert r.code == 1 and "not committed by the expected producer" in r.output and not r.count, r.output
+
+
+@case
+def a_lost_worker_hides_no_damage(run, work):
+    objects = stored(300, 100)
+
+    def damage(number, path, data, meta):
+        time.sleep(0.03)
+        return (data, {}) if number <= 30 else None
+    with fleet(work) as workers:
+        path = inventory(work, objects)
+        r = run(read_verify(path, *workers.args), objects=objects, damage=damage,
+                stop=lambda server: server.count["GET"] > 60, act=workers.kill_one)
+        rows = r.table("integrity.failures.csv", FAILURES)
+        assert r.code == 20 and 0 < len(rows) < 30, r.output
+        assert f"detected {len(rows)} corrupt object(s); result finalization also failed: metrics.total.csv" in r.output
+        assert "run also failed: incomplete worker evidence" in r.output, r.output
+        summary = r.index()
+        assert (summary["corrupt_count"], summary["complete"]) == (len(rows), False), summary
+        assert not (r.steps[0] / "verified.complete.json").exists()
+        proven = {key for _, key, _, _ in manifest(r.steps[0] / "verified.csv")}
+        assert proven and proven.isdisjoint(row["key"] for row in rows)
+        # An interrupt stops all workers, and their counts are complete.
+        r = run(read_verify(path, *workers.args), objects=objects, damage=damage,
+                stop=lambda server: server.count["GET"] > 60)
+        assert r.code == 20 and "detected 30 corrupt object(s)" in r.output, r.output
+        assert "run also failed: run cancelled" in r.output and r.index()["corrupt_count"] == 30, r.output
 
 
 def main():

@@ -474,7 +474,8 @@ impl PreparedStep {
         let mut output = output;
         let evidence = integrity
             .map(|settings| {
-                integrity::Evidence::start(settings, plan.op, &directory, output.take())
+                let share = measurement.is_some();
+                integrity::Evidence::start(settings, plan.op, &directory, output.take(), share)
             })
             .transpose()?
             .map(Arc::new);
@@ -588,11 +589,7 @@ impl PreparedStep {
                 .open(step.directory.join("errors.log"))
                 .and_then(|mut log| {
                     let read = totals.accepted + totals.failed;
-                    writeln!(
-                        log,
-                        "{corrupt} of {read} objects failed verification. See {}",
-                        spt_integrity::tables::FAILURES
-                    )
+                    writeln!(log, "{}", integrity::damage(corrupt, read))
                 })
                 .map_err(|_| "cannot write integrity failure evidence")?;
         }

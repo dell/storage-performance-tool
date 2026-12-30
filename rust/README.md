@@ -80,10 +80,10 @@ spt run write-verify -b bench -e https://store.example -n 1000 -t 16
 spt run read-verify -b bench -e https://store.example --items-file results/RUN/written.csv
 ```
 
-**This preview verifies on one Linux host over the default route.** Workers,
-`--interfaces` and `--use-rdma` are refused. `read-verify` needs
-`--items-file` until storage listing is available. The rules and files are
-those of the [v5 integrity guide](../cli/docs/S3_INTEGRITY.md).
+**This preview verifies over the default route.** `--interfaces` and
+`--use-rdma` are refused. `read-verify` needs `--items-file` until storage
+listing is available. The rules and files are those of the
+[v5 integrity guide](../cli/docs/S3_INTEGRITY.md).
 
 - The digest, its algorithm and the size are signed object metadata. A write
   hashes its payload first. That time counts toward the duration of the
@@ -94,6 +94,11 @@ those of the [v5 integrity guide](../cli/docs/S3_INTEGRITY.md).
 - `--defer-verification` stops after the writes. Keep `written.csv` for a
   later `read-verify`.
 - `--cleanup` deletes only the objects that were verified.
+- With [workers](#run-a-distributed-step), each one hashes and verifies its
+  own share. The controller compares their evidence with their operation
+  counts and writes the same files as a run on one host. The column `node`
+  names the worker. If a worker is lost, the run fails, but corrupt objects
+  that the others found still count.
 - `--items-file` takes `written.csv`, `verified.csv` or
   `verify-remaining.csv` of an earlier run, or any CSV with their header.
   The order does not matter, repeated rows count once. SPT checks and copies
@@ -132,8 +137,9 @@ Verify the same trusted Linux hosts before issuing a workload.
 ./target/debug/spt run mock --test-hosts entry.example,worker.example -n 101 --headless
 ```
 
-For `write`, `read`, `mock` and trusted linear JavaScript scenarios,
-`--test-hosts` and `HOSTS` follow the [verification rules](#verify-native-worker-sessions).
+For `write`, `read`, `write-verify`, `read-verify`, `mock` and trusted
+linear JavaScript scenarios, `--test-hosts` and `HOSTS` follow the
+[verification rules](#verify-native-worker-sessions).
 **Check your working directory and profiles before a run. Each admitted
 worker receives the resolved step settings, including S3 credentials.**
 Use `--test-hosts localhost` to override remote defaults. A single local
@@ -146,10 +152,11 @@ failures. The first admitted host in input order is the Entry Node.
 After admission the set stays fixed. A lost participant fails the run
 even if enough other workers remain. Concurrency applies to each worker.
 The controller splits counts, rates and size limits, distributes input rows
-in round-robin order and joins successful item lists in worker order. Each
-worker stops at its own share of a [size limit](#size-limits). One worker
-without byte progress fails the step. A counted recycling
-read needs at least one input row per participant. Omit the naming seed
+in round-robin order and joins successful item lists in worker order. A step
+that verifies integrity sorts them instead. Each worker stops at its own
+share of a [size limit](#size-limits). One worker without byte progress
+fails the step. A counted recycling read needs at least one input row per
+participant. Omit the naming seed
 for independent random names. Explicit RANDOM expressions are evaluated
 once per participant for each distributed step. Duplicate RANDOM seeds
 for generated creates fail before workload admission.

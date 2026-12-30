@@ -24,6 +24,7 @@ serde_json.workspace = true
 spt-config = { path = "../spt-config", default-features = false }
 spt-core = { path = "../spt-core" }
 spt-data = { path = "../spt-data" }
+spt-integrity = { path = "../spt-integrity" }
 tempfile = "3"
 
 [dev-dependencies]

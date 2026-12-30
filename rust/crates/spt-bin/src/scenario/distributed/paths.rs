@@ -284,6 +284,7 @@ mod tests {
             rdma: None,
         };
         let expected = Expected {
+            integrity: None,
             index: 3,
             paths: Some(&planned),
             run: 9,
@@ -348,6 +349,7 @@ mod tests {
             }),
         };
         let mut expected = Expected {
+            integrity: None,
             index: 0,
             paths: Some(&planned),
             run: 9,

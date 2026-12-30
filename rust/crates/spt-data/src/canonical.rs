@@ -18,6 +18,64 @@ pub(crate) struct Canonical {
     sizes: SizeBounds,
 }
 
+/// Read what `origin` committed about the manifest at `path`, and open it.
+fn claimed(path: &Path, origin: Option<&Origin>) -> Result<(File, Option<Completion>), String> {
+    let claim = origin
+        .map(|o| Completion::claim(path, o.run_id, o.kind, &o.producer))
+        .transpose()
+        .map_err(uncommitted)?;
+    let file = open_inventory(path)
+        .map_err(|e| format!("cannot open the integrity manifest ({})", e.kind()))?;
+    Ok((file, claim))
+}
+
+/// Check a manifest completely, and visit each record with its offset and
+/// exact bytes.
+fn check(
+    file: &File,
+    mut visit: impl FnMut(&Record, u64, &[u8]) -> Result<(), Error>,
+) -> Result<Evidence, String> {
+    let meta = file
+        .metadata()
+        .map_err(|_| "cannot inspect the integrity manifest")?;
+    if !meta.is_file() {
+        return Err("the integrity manifest must be a regular file".into());
+    }
+    let mut row: u64 = 1;
+    let evidence = scan(file, |record, offset, line| {
+        row += 1;
+        if line.len() > MAX_ROW {
+            return Err(Error::Invalid(format!(
+                "manifest record {row} is longer than {MAX_ROW} bytes"
+            )));
+        }
+        visit(record, offset, line)
+    })
+    .map_err(|e| e.to_string())?;
+    if evidence.bytes != meta.len() {
+        return Err("the integrity manifest changed while it was read".into());
+    }
+    Ok(evidence)
+}
+
+/// Visit every record of the manifest at `path` with its exact bytes. An
+/// error can come after the last one, when the content is not what `origin`
+/// committed.
+pub fn visit_manifest(
+    path: &Path,
+    origin: Option<&Origin>,
+    mut visit: impl FnMut(&Record, &[u8]) -> Result<(), String>,
+) -> Result<(), String> {
+    let (file, claim) = claimed(path, origin)?;
+    let evidence = check(&file, |record, _, line| {
+        visit(record, line).map_err(Error::Invalid)
+    })?;
+    if let Some(claim) = claim {
+        claim.matches(&evidence).map_err(uncommitted)?;
+    }
+    Ok(())
+}
+
 impl Canonical {
     /// The same pass checks the content against its completion record.
     pub(crate) fn open(
@@ -25,12 +83,7 @@ impl Canonical {
         origin: Option<&Origin>,
         stop: &dyn Fn() -> bool,
     ) -> Result<Self, String> {
-        let claim = origin
-            .map(|o| Completion::claim(path, o.run_id, o.kind, &o.producer))
-            .transpose()
-            .map_err(uncommitted)?;
-        let file = open_inventory(path)
-            .map_err(|e| format!("cannot open the integrity manifest ({})", e.kind()))?;
+        let (file, claim) = claimed(path, origin)?;
         let (manifest, evidence) = Self::index(file, stop)?;
         if let Some(claim) = claim {
             claim.matches(&evidence).map_err(uncommitted)?;
@@ -39,26 +92,18 @@ impl Canonical {
     }
 
     pub(crate) fn index(file: File, stop: &dyn Fn() -> bool) -> Result<(Self, Evidence), String> {
-        let meta = file
+        let length = file
             .metadata()
-            .map_err(|_| "cannot inspect the integrity manifest")?;
-        if !meta.is_file() {
-            return Err("the integrity manifest must be a regular file".into());
-        }
-        let mut cached = resident(meta.len());
+            .map_err(|_| "cannot inspect the integrity manifest")?
+            .len();
+        let mut cached = resident(length);
         let mut starts = Starts::new();
         let mut sizes = SizeBounds::default();
         // Offsets are relative to the file, so keep the header as well.
         let mut whole = true;
-        let evidence = scan(&file, |record, offset, line| {
+        let evidence = check(&file, |record, offset, line| {
             if sizes.items.is_multiple_of(4096) && stop() {
                 return Err(Error::Cancelled);
-            }
-            if line.len() > MAX_ROW {
-                return Err(Error::Invalid(format!(
-                    "manifest record {} is longer than {MAX_ROW} bytes",
-                    sizes.items + 2
-                )));
             }
             starts.add(sizes.items, offset);
             sizes.record(record.size);
@@ -66,13 +111,12 @@ impl Canonical {
                 if bytes.is_empty() {
                     bytes.resize(offset as usize, 0);
                 }
-                whole &= bytes.len() + line.len() <= meta.len() as usize;
+                whole &= bytes.len() + line.len() <= length as usize;
                 bytes.extend_from_slice(line);
             }
             Ok(())
-        })
-        .map_err(|e| e.to_string())?;
-        if evidence.bytes != meta.len() || !whole {
+        })?;
+        if evidence.bytes != length || !whole {
             return Err("the integrity manifest changed while it was read".into());
         }
         let storage = cached.map_or(Storage::Disk(file), Storage::Memory);

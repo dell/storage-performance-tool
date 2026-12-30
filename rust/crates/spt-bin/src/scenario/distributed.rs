@@ -14,6 +14,7 @@ use spt_cluster::{
     session::{Artifact, StepInput},
 };
 use spt_core::WorkerFile;
+use spt_integrity::{Completion, publish};
 use spt_metrics::native::Contribution;
 use std::{io, path::Path};
 
@@ -24,6 +25,7 @@ pub struct DistributedStep<'a> {
     inputs: Vec<StepInput>,
     source: Option<PathBuf>,
     inventory_target: Option<ItemPlan>,
+    integrity: Option<integrity::Settings>,
     home: PathBuf,
     id: String,
     run: i64,
@@ -36,14 +38,18 @@ pub struct DistributedStep<'a> {
 }
 
 /// Check one participant's slice with the driver and runtime limits. The
-/// controller keeps every path of its own.
+/// controller keeps every path of its own, and compares the exact count with
+/// the objects of all workers.
 fn participant(
     slice: &mut Config,
     home: &Path,
     precondition: bool,
 ) -> Result<ValidatedStep, StepError> {
     let checked = ValidatedStep::resolved(slice, home.to_owned(), true, precondition, None)?;
-    slice.merge(&json!({"item-input-file":null,"item-output-file":null,"run-scenario":null}))?;
+    slice.merge(
+        &json!({"item-input-file":null,"item-output-file":null,"run-scenario":null,
+        "storage-integrity-output-requireExactCount":false}),
+    )?;
     slice.check_participant()?;
     Ok(checked)
 }
@@ -98,11 +104,7 @@ impl<'a> DistributedStep<'a> {
             .to_string();
         spt_config::validate_step_id(&id)?;
         let op = settings::operation(v)?;
-        if integrity::Settings::parse(v, op)?.is_some() {
-            return Err(
-                "storage.integrity.mode=metadata with workers is unavailable in this build".into(),
-            );
-        }
+        let integrity = integrity::Settings::parse(v, op)?;
         let path = |key: &str| {
             v["item"][key]["file"]
                 .as_str()
@@ -156,6 +158,7 @@ impl<'a> DistributedStep<'a> {
             metrics: MetricsConfig::parse(v).map_err(|e| e.to_string())?,
             concurrency,
             output,
+            integrity,
             precondition,
         })
     }
@@ -168,11 +171,10 @@ impl<'a> DistributedStep<'a> {
         if build.schema_version != 2 || build.status() != spt_build_info::RecordStatus::Complete {
             return Err("incomplete worker build identity".into());
         }
-        if self
-            .output
-            .as_ref()
-            .is_some_and(|p| p.symlink_metadata().is_ok())
-        {
+        let exists = |path: &Path| path.symlink_metadata().is_ok();
+        if self.output.as_ref().is_some_and(|path| {
+            exists(path) || (self.integrity.is_some() && exists(&Completion::path(path)))
+        }) {
             return Err("cannot create fresh item output".into());
         }
         let deadline = self
@@ -194,21 +196,35 @@ impl<'a> DistributedStep<'a> {
         };
         check()?;
         if let Some(source) = self.source {
-            let file = spt_data::open_inventory(&source)
-                .map_err(|_| "cannot open controller inventory")?;
             let mut path = String::new();
             let mut bucket = None;
-            let shards = self.plan.scatter_checked(file, cancel, |index, row| {
-                check()?;
-                if let Some(items) = &self.inventory_target {
-                    items.preview_path(Some((index, row)), &mut path)?;
-                    let name = driver::bucket_name(&path)?;
-                    if bucket.get_or_insert_with(|| name.to_owned()) != name {
-                        return Err("native S3 requires one target bucket".into());
-                    }
+            let mut one_bucket = |path: &str| {
+                let name = driver::bucket_name(path)?;
+                if bucket.get_or_insert_with(|| name.to_owned()) != name {
+                    return Err("native S3 requires one target bucket".to_owned());
                 }
                 Ok(())
-            })?;
+            };
+            let shards = if let Some(integrity) = &mut self.integrity {
+                let origin = integrity.origin.take();
+                self.plan
+                    .scatter_manifest(&source, origin.as_ref(), |record| {
+                        check()?;
+                        record.path(&mut path);
+                        one_bucket(&path)
+                    })?
+            } else {
+                let file = spt_data::open_inventory(&source)
+                    .map_err(|_| "cannot open controller inventory")?;
+                self.plan.scatter_checked(file, cancel, |index, row| {
+                    check()?;
+                    if let Some(items) = &self.inventory_target {
+                        items.preview_path(Some((index, row)), &mut path)?;
+                        one_bucket(&path)?;
+                    }
+                    Ok(())
+                })?
+            };
             for (input, shard) in self.inputs.iter_mut().zip(shards) {
                 input.inventory = Some(shard);
             }
@@ -228,11 +244,19 @@ impl<'a> DistributedStep<'a> {
             })
             .collect();
         let dir = artifacts::open_for_engine(&self.home, &self.id, &self.redacted, build)?;
+        let fresh = |path: PathBuf| match &self.integrity {
+            // The manifest appears only when it is complete.
+            Some(_) => publish::unnamed(integrity::directory(&path))
+                .ok()
+                .map(|_| Output::Manifest(path)),
+            None => File::create_new(path)
+                .ok()
+                .map(|file| Output::Items(BufWriter::new(file))),
+        };
         let output = self
             .output
-            .map(|p| File::create_new(p).map(BufWriter::new))
-            .transpose()
-            .map_err(|_| "cannot create fresh item output")?;
+            .map(|path| fresh(path).ok_or("cannot create fresh item output"))
+            .transpose()?;
         let collection = Collection {
             deadline,
             paths: self.paths,
@@ -247,10 +271,17 @@ impl<'a> DistributedStep<'a> {
             metrics: self.metrics,
             concurrency: self.concurrency,
             output,
+            integrity: self.integrity,
             precondition: self.precondition,
         };
         Ok((self.inputs, collection))
     }
+}
+
+/// Where the items of a step go on the controller.
+enum Output {
+    Items(BufWriter<File>),
+    Manifest(PathBuf),
 }
 
 pub struct Collection {
@@ -266,7 +297,8 @@ pub struct Collection {
     op: OpType,
     metrics: MetricsConfig,
     concurrency: usize,
-    output: Option<BufWriter<File>>,
+    output: Option<Output>,
+    integrity: Option<integrity::Settings>,
     precondition: bool,
 }
 
@@ -403,9 +435,9 @@ impl Collection {
         slots: Vec<Result<Evidence, &'static str>>,
         started: SystemTime,
         publish: &Publisher,
-        cancelled: bool,
+        cancel: &AtomicBool,
     ) -> Result<(), String> {
-        self.collect(slots, started, publish, cancelled)
+        self.collect(slots, started, publish, cancel)
             .map_err(|_| "cannot publish distributed step evidence".to_owned())?
     }
 
@@ -414,8 +446,9 @@ impl Collection {
         slots: Vec<Result<Evidence, &'static str>>,
         started: SystemTime,
         publish: &Publisher,
-        cancelled: bool,
+        cancel: &AtomicBool,
     ) -> io::Result<Result<(), String>> {
+        let cancelled = cancel.load(Relaxed);
         let Self {
             build,
             slots: planned,
@@ -430,8 +463,11 @@ impl Collection {
             metrics,
             concurrency,
             mut output,
+            integrity,
             precondition,
         } = self;
+        let mut proofs = Vec::new();
+        let mut corrupt = 0;
         let mut errors = File::options().append(true).open(dir.join("errors.log"))?;
         if planned.len() != slots.len() {
             writeln!(errors, "Unexpected number of worker receipts.")?;
@@ -456,6 +492,7 @@ impl Collection {
                 build: &build,
                 idle,
                 output: output.is_some(),
+                integrity: integrity.as_ref(),
             };
             let failure = match &slot {
                 Err(
@@ -514,7 +551,9 @@ impl Collection {
             if let Err(reason) = totals.include(&receipt.counts) {
                 return Ok(Err(reason.into()));
             }
-            if let Some(out) = &mut output {
+            proofs.push((name.clone(), receipt.proof));
+            corrupt += receipt.corrupt;
+            if let Some(Output::Items(out)) = &mut output {
                 let Some(mut file) = worker
                     .as_mut()
                     .and_then(|e| e.files.remove(&Artifact::Items))
@@ -533,7 +572,7 @@ impl Collection {
             }
             inputs.push((name, receipt.measurement));
         }
-        if let Some(out) = &mut output {
+        if let Some(Output::Items(out)) = &mut output {
             out.flush()?;
         }
         let metrics = match metrics.aggregate(&id, op, concurrency, started, inputs) {
@@ -543,20 +582,9 @@ impl Collection {
                 return Ok(Err(reason.into()));
             }
         };
-        let ok = complete
-            && terminal
-            && !stopped
-            && !stalled
-            && (totals.accepted > 0 || cause.is_none());
+        let whole = complete && terminal && !stopped && !stalled;
+        let mut ok = whole && (totals.accepted > 0 || cause.is_none());
         let mut row = metrics.json();
-        // A protective Halt on surviving workers is not an operator stop.
-        row["state"] = json!(if cancelled || (complete && stopped) {
-            "STOPPED"
-        } else if ok {
-            "COMPLETED"
-        } else {
-            "FAILED"
-        });
         if complete {
             let stop = cause.as_deref().unwrap_or("Idle");
             persist(&dir.join("custody.json"), &totals.json(terminal, stop))?;
@@ -578,7 +606,40 @@ impl Collection {
                 }
             }
         }
+        // The other results are on disk, so that a failure here hides none.
+        let mut unproven = None;
+        if let Some(settings) = &integrity {
+            let end = integrity::Outcome {
+                succeeded: totals.accepted,
+                complete: whole,
+            };
+            let output = match &output {
+                Some(Output::Manifest(path)) => Some(path.as_path()),
+                _ => None,
+            };
+            if let Err(reason) = integrity::merge(settings, op, &dir, output, proofs, &end, cancel)
+            {
+                writeln!(errors, "{reason}")?;
+                unproven = ok.then_some(reason);
+                ok = false;
+            }
+        }
+        if corrupt > 0 {
+            let read = totals.accepted + totals.failed;
+            writeln!(errors, "{}", integrity::damage(corrupt, read))?;
+        }
+        // A protective Halt on surviving workers is not an operator stop.
+        row["state"] = json!(if cancelled || (complete && stopped) {
+            "STOPPED"
+        } else if ok {
+            "COMPLETED"
+        } else {
+            "FAILED"
+        });
         publish(pair(entry_row, row));
+        if let Some(reason) = unproven {
+            return Ok(Err(reason));
+        }
         if ok {
             Ok(Ok(()))
         } else {

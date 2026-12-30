@@ -1,3 +1,4 @@
 /target/
 /vendor/
 /.cargo/
+__pycache__/

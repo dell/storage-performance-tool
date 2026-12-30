@@ -525,12 +525,26 @@ async fn collect(control: &mut Controller, step: u64) -> Result<BTreeMap<Artifac
     use Artifact::*;
     let mut files = BTreeMap::new();
     for kind in [
-        Custody, Statistics, Terminal, Build, Lifecycle, EventLoops, Errors, Messages, Total,
-        Steady, Periodic, Result, NicPaths, Items,
+        Custody,
+        Statistics,
+        Terminal,
+        Build,
+        Lifecycle,
+        EventLoops,
+        Errors,
+        Messages,
+        Total,
+        Steady,
+        Periodic,
+        Result,
+        NicPaths,
+        IntegrityFailures,
+        IntegrityPerformance,
+        Items,
     ] {
         let limit = match kind {
             Statistics => spt_core::WORKER_STATISTICS_LIMIT,
-            Items | Periodic => 64u64 << 30,
+            Items | Periodic | IntegrityFailures => 64u64 << 30,
             _ => 16u64 << 20,
         };
         if let Some(file) = control.fetch(step, kind, limit).await? {

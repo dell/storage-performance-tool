@@ -87,7 +87,12 @@ async fn idle_cleanup_still_checks_each_selected_interface() {
             } else {
                 let result = result.unwrap();
                 collection
-                    .finish(result.receipts, result.started, &publish, false)
+                    .finish(
+                        result.receipts,
+                        result.started,
+                        &publish,
+                        &AtomicBool::new(false),
+                    )
                     .unwrap();
             }
             let dir = home.path().join("log/create");

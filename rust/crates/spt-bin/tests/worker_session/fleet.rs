@@ -472,7 +472,7 @@ async fn verified_receipts_create_complete_or_partial_results_in_plan_order() {
                     evidence.files.insert(key, file);
                 }
             }
-            let outcome = collection.finish(results, started, &publish, false);
+            let outcome = collection.finish(results, started, &publish, &AtomicBool::new(false));
             assert_eq!(outcome.is_ok(), good, "{test}: {outcome:?}");
             let dir = home.path().join("log").join(test);
             if test == "all-lost" {
@@ -555,7 +555,7 @@ async fn verified_receipts_preserve_unresolved_custody_on_halt() {
         });
         assert_eq!(
             collection
-                .finish(slots.unwrap(), started, &publish, true)
+                .finish(slots.unwrap(), started, &publish, &AtomicBool::new(true))
                 .unwrap_err(),
             "run cancelled"
         );
@@ -604,7 +604,12 @@ async fn progress_precedes_verified_receipts_on_real_workers() {
             .await
             .unwrap();
         collection
-            .finish(execution.receipts, execution.started, &publish, false)
+            .finish(
+                execution.receipts,
+                execution.started,
+                &publish,
+                &AtomicBool::new(false),
+            )
             .unwrap();
         fleet.close().await.unwrap();
         let seen = rows.lock().unwrap();
@@ -737,7 +742,12 @@ async fn losing_a_running_worker_is_a_failure_even_when_the_survivor_halts() {
         assert!(execution.receipts[1].is_err());
         assert_eq!(
             collection
-                .finish(execution.receipts, execution.started, &publish, false)
+                .finish(
+                    execution.receipts,
+                    execution.started,
+                    &publish,
+                    &AtomicBool::new(false)
+                )
                 .unwrap_err(),
             "incomplete worker evidence"
         );

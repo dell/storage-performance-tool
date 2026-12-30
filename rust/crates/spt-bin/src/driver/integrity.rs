@@ -13,7 +13,8 @@ use spt_integrity::{
     publish::{self, Staged},
     sort,
     tables::{
-        self, FAILURES, FAILURES_HEADER, PERFORMANCE, PERFORMANCE_HEADER, Phase, Work, write_header,
+        self, FAILURES, FAILURES_HEADER, PERFORMANCE, PERFORMANCE_HEADER, Phase, Work,
+        read_failures, read_performance, write_header,
     },
     write_record,
 };
@@ -218,6 +219,8 @@ struct Output {
     path: PathBuf,
     // Successful objects in the order in which they finished.
     rows: Mutex<Writer<File>>,
+    /// The controller sorts and commits the rows of all its workers.
+    share: bool,
 }
 
 /// What a step in metadata mode proves. All lanes share it.
@@ -239,29 +242,50 @@ pub(crate) struct Outcome {
     pub complete: bool,
 }
 
-fn directory(path: &Path) -> &Path {
+pub(crate) fn directory(path: &Path) -> &Path {
     path.parent()
         .filter(|dir| !dir.as_os_str().is_empty())
         .unwrap_or(Path::new("."))
 }
 
+/// The line for `errors.log`.
+pub(crate) fn damage(corrupt: u64, read: u64) -> String {
+    format!("{corrupt} of {read} objects failed verification. See {FAILURES}")
+}
+
+/// When a step hashes its payloads.
+fn phase(op: OpType) -> Phase {
+    if op == OpType::Create {
+        Phase::WritePrehash
+    } else {
+        Phase::ReadVerify
+    }
+}
+
 impl Evidence {
+    /// A worker runs a `share` of a step.
     pub fn start(
         settings: Settings,
         op: OpType,
         step: &Path,
         output: Option<PathBuf>,
+        share: bool,
     ) -> Result<Self, String> {
         let output = output
             .map(|path| {
                 if path.exists() || Completion::path(&path).exists() {
                     return Err("cannot create fresh item output".to_owned());
                 }
-                let rows = publish::unnamed(directory(&path))
-                    .map_err(|_| "cannot create fresh item output")?;
+                let rows = if share {
+                    File::create_new(&path).ok()
+                } else {
+                    publish::unnamed(directory(&path)).ok()
+                }
+                .ok_or("cannot create fresh item output")?;
                 Ok(Output {
                     rows: Mutex::new(Writer::new(rows).map_err(|e| e.to_string())?),
                     path,
+                    share,
                 })
             })
             .transpose()?;
@@ -345,11 +369,7 @@ impl Evidence {
         if self.op != OpType::Delete {
             let total = self.hashing.into_inner().unwrap();
             let work = Work {
-                phase: if self.op == OpType::Create {
-                    Phase::WritePrehash
-                } else {
-                    Phase::ReadVerify
-                },
+                phase: phase(self.op),
                 objects: total.objects,
                 bytes: total.bytes,
                 seconds: total.time.as_secs_f64(),
@@ -375,13 +395,32 @@ impl Evidence {
         let Some(output) = self.output else {
             return Ok(());
         };
-        let exact = self.settings.exact.is_none_or(|n| n == end.succeeded);
-        commit(output, &self.settings, end, exact, cancel)
+        let rows = output.rows.into_inner().unwrap().finish();
+        let rows = rows.map_err(|_| "cannot persist item handoff")?;
+        if output.share {
+            return Ok(());
+        }
+        self.settings
+            .hand_off(&output.path, vec![rows], end, cancel)
+    }
+}
+
+impl Settings {
+    /// Publish the finished objects of all `parts` at `path`.
+    fn hand_off(
+        &self,
+        path: &Path,
+        parts: Vec<File>,
+        end: &Outcome,
+        cancel: &AtomicBool,
+    ) -> Result<(), String> {
+        let exact = self.exact.is_none_or(|n| n == end.succeeded);
+        commit(path, parts, self, end, exact, cancel)
             .map_err(|e| format!("cannot commit the integrity manifest: {e}"))?;
         if end.complete && !exact {
             return Err(format!(
                 "expected {} created objects, but {} succeeded",
-                self.settings.exact.unwrap_or_default(),
+                self.exact.unwrap_or_default(),
                 end.succeeded
             ));
         }
@@ -390,23 +429,35 @@ impl Evidence {
 }
 
 fn commit(
-    output: Output,
+    path: &Path,
+    parts: Vec<File>,
     settings: &Settings,
     end: &Outcome,
     exact: bool,
     cancel: &AtomicBool,
 ) -> Result<(), spt_integrity::Error> {
-    let io = |e| spt_integrity::Error::Io("read the finished objects", e);
-    let mut rows = output.rows.into_inner().unwrap().finish()?;
-    rows.rewind().map_err(io)?;
-    let mut rows = Manifest::new(rows)?;
-    let dir = directory(&output.path);
+    let mut parts = parts.into_iter();
+    let mut rows: Option<Manifest<File>> = None;
+    let next = || loop {
+        if let Some(rows) = &mut rows
+            && let Some(record) = rows.read()?
+        {
+            return Ok(Some(record));
+        }
+        let Some(mut part) = parts.next() else {
+            return Ok(None);
+        };
+        part.rewind()
+            .map_err(|e| spt_integrity::Error::Io("read the finished objects", e))?;
+        rows = Some(Manifest::new(part)?);
+    };
+    let dir = directory(path);
     let mut staged = Staged::new(dir)?;
     // A cancelled step still lists its objects, without a completion record.
     let never = AtomicBool::new(false);
     let cancel = if end.complete { cancel } else { &never };
-    let (_, source, unique) = sort(|| rows.read(), dir, staged.file(), cancel)?;
-    staged.create(&output.path)?;
+    let (_, source, unique) = sort(next, dir, staged.file(), cancel)?;
+    staged.create(path)?;
     if !end.complete || !exact {
         return Ok(());
     }
@@ -423,13 +474,136 @@ fn commit(
         delete_markers: 0,
     };
     Completion::new(
-        &output.path,
+        path,
         settings.run_id,
         Producer::EngineStep,
         &settings.identity.step,
         counts,
     )?
-    .publish(&output.path)
+    .publish(path)
+}
+
+/// The files with which one worker proves its share of a step.
+#[derive(Default)]
+pub(crate) struct Proof {
+    pub rows: Option<File>,
+    pub failures: Option<File>,
+    pub performance: Option<File>,
+}
+
+impl Proof {
+    /// Count the finished objects of a worker.
+    pub fn count(rows: &mut File) -> Result<u64, spt_integrity::Error> {
+        let io = |e| spt_integrity::Error::Io("read the finished objects", e);
+        rows.rewind().map_err(io)?;
+        let mut rows = Manifest::new(rows)?;
+        let mut count = 0;
+        while rows.read()?.is_some() {
+            count += 1;
+        }
+        Ok(count)
+    }
+
+    /// Check the other files against the operations of the worker. Every
+    /// object that was read completely has been hashed.
+    pub fn check(
+        &mut self,
+        settings: &Settings,
+        op: OpType,
+        [accepted, corrupt]: [u64; 2],
+        reconciled: bool,
+    ) -> Result<(), String> {
+        let own = [&*settings.identity.step, &settings.identity.driver];
+        let foreign = |fields: &[&str]| {
+            (fields != own.as_slice())
+                .then(|| "belongs to another step".to_owned())
+                .map_or(Ok(()), Err)
+        };
+        if (op == OpType::Read) != self.failures.is_some()
+            || (op == OpType::Delete) != self.performance.is_none()
+        {
+            return Err("missing integrity evidence".into());
+        }
+        if let Some(failures) = &mut self.failures {
+            failures.rewind().map_err(|e| e.to_string())?;
+            let rows = read_failures(failures, |row| foreign(&row[2..4]));
+            if rows.map_err(|e| e.to_string())? != corrupt {
+                return Err("inconsistent number of corrupt objects".into());
+            }
+        } else if corrupt > 0 {
+            return Err("unexpected corrupt objects".into());
+        }
+        if let Some(performance) = &mut self.performance {
+            performance.rewind().map_err(|e| e.to_string())?;
+            let mut hashed = 0;
+            let rows = read_performance(
+                performance,
+                &settings.identity.step,
+                phase(op),
+                |row, work| {
+                    hashed = work.objects;
+                    foreign(&row[1..3])
+                },
+            );
+            let rows = rows.map_err(|e| e.to_string())?;
+            let known = accepted + corrupt;
+            if rows > 1 || hashed < known || (op == OpType::Read && reconciled && hashed != known) {
+                return Err("inconsistent number of hashed objects".into());
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Write the evidence of a whole step from what its workers proved, as one
+/// host would. Every row names its worker. A step that did not end well still
+/// keeps the rows of the workers that did.
+pub(crate) fn merge(
+    settings: &Settings,
+    op: OpType,
+    step: &Path,
+    output: Option<&Path>,
+    proofs: Vec<(String, Proof)>,
+    end: &Outcome,
+    cancel: &AtomicBool,
+) -> Result<(), String> {
+    let unwritten = |_| "cannot write integrity evidence".to_owned();
+    let mut failures = (op == OpType::Read)
+        .then(|| table(step, FAILURES, &FAILURES_HEADER))
+        .transpose()
+        .map_err(unwritten)?;
+    let mut performance = (op != OpType::Delete)
+        .then(|| table(step, PERFORMANCE, &PERFORMANCE_HEADER))
+        .transpose()
+        .map_err(unwritten)?;
+    let mut parts = Vec::new();
+    let mut line = Vec::new();
+    for (node, proof) in proofs {
+        let mut copy = |out: &mut BufWriter<File>, row: &[&str], column: usize| {
+            line.clear();
+            let named = |(i, field)| if i == column { &*node } else { field };
+            write_record(&mut line, row.iter().copied().enumerate().map(named));
+            out.write_all(&line).map_err(|_| "cannot be copied".into())
+        };
+        if let (Some(out), Some(mut file)) = (&mut failures, proof.failures) {
+            file.rewind().map_err(unwritten)?;
+            read_failures(file, |row| copy(out, row, 1)).map_err(|e| e.to_string())?;
+        }
+        if let (Some(out), Some(mut file)) = (&mut performance, proof.performance) {
+            file.rewind().map_err(unwritten)?;
+            let step = &settings.identity.step;
+            read_performance(file, step, phase(op), |row, _| copy(out, row, 0))
+                .map_err(|e| e.to_string())?;
+        }
+        parts.extend(proof.rows);
+    }
+    for mut table in [failures, performance].into_iter().flatten() {
+        table.flush().map_err(unwritten)?;
+    }
+    match output {
+        Some(path) => settings.hand_off(path, parts, end, cancel),
+        None => Ok(()),
+    }
 }
 
 fn table(step: &Path, name: &str, header: &[&str]) -> io::Result<BufWriter<File>> {
@@ -699,5 +873,183 @@ impl Workload for Checked {
     }
     fn close_window(&self, stop: Stop, in_flight: u64) {
         self.step.close_window(stop, in_flight)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn settings() -> Settings {
+        Settings {
+            origin: None,
+            exact: None,
+            run_id: 7,
+            identity: Identity {
+                node: "local".into(),
+                step: "s".into(),
+                driver: "s3".into(),
+            },
+        }
+    }
+
+    fn file(bytes: &[u8]) -> Option<File> {
+        let mut file = tempfile::tempfile().unwrap();
+        file.write_all(bytes).unwrap();
+        Some(file)
+    }
+
+    fn failures(step: &str, rows: usize) -> Option<File> {
+        let mut out = Vec::new();
+        write_header(&mut out, &FAILURES_HEADER).unwrap();
+        for i in 0..rows {
+            let mut row = [""; 16];
+            let key = format!("key {i}");
+            (row[1], row[2], row[3], row[4]) = ("host", step, "s3", &key);
+            row[8] = "digest_mismatch";
+            write_record(&mut out, row);
+        }
+        file(&out)
+    }
+
+    fn performance(op: OpType, driver: &str, objects: &[u64]) -> Option<File> {
+        let mut out = Vec::new();
+        write_header(&mut out, &PERFORMANCE_HEADER).unwrap();
+        for (i, &objects) in objects.iter().enumerate() {
+            let work = Work {
+                phase: phase(op),
+                objects,
+                bytes: 1 << 20,
+                seconds: 0.5,
+                first_request: (op == OpType::Create).then_some(0.25),
+                passes: 0,
+            };
+            let origin = tables::Origin {
+                node: &format!("host {i}"),
+                step: "s",
+                driver,
+            };
+            work.write(&mut out, origin).unwrap();
+        }
+        file(&out)
+    }
+
+    #[test]
+    fn a_worker_has_to_agree_with_its_own_counts() {
+        use OpType::{Create, Delete, Read};
+        let check = |op, failures, performance, counts, reconciled| {
+            let mut proof = Proof {
+                rows: None,
+                failures,
+                performance,
+            };
+            proof.check(&settings(), op, counts, reconciled).is_ok()
+        };
+        let read = |n: &[u64]| performance(Read, "s3", n);
+        let write = |n: &[u64]| performance(Create, "s3", n);
+        assert!(check(Read, failures("s", 2), read(&[5]), [3, 2], true));
+        assert!(check(Read, failures("s", 0), read(&[]), [0, 0], true));
+        assert!(check(Create, None, write(&[9]), [5, 0], true));
+        assert!(check(Delete, None, None, [5, 0], true));
+        // A result can be lost after its hash only in an unreconciled step.
+        assert!(check(Read, failures("s", 2), read(&[6]), [3, 2], false));
+        for (op, failures, performance, counts) in [
+            (Read, failures("s", 2), read(&[6]), [3, 2]),
+            (Read, failures("s", 1), read(&[5]), [3, 2]),
+            (Read, failures("other", 2), read(&[5]), [3, 2]),
+            (Read, failures("s", 2), read(&[4]), [3, 2]),
+            (Read, failures("s", 2), read(&[]), [3, 2]),
+            (Read, failures("s", 2), read(&[5, 0]), [3, 2]),
+            (Read, failures("s", 2), write(&[5]), [3, 2]),
+            (
+                Read,
+                failures("s", 2),
+                performance(Read, "fs", &[5]),
+                [3, 2],
+            ),
+            (Read, failures("s", 2), None, [3, 2]),
+            (Read, None, read(&[5]), [3, 2]),
+            (Read, file(b"key\n"), read(&[5]), [3, 2]),
+            (Create, None, write(&[4]), [5, 0]),
+            (Create, None, None, [5, 0]),
+            (Create, failures("s", 0), write(&[5]), [5, 0]),
+            (Create, None, write(&[5]), [4, 1]),
+            (Delete, None, read(&[5]), [5, 0]),
+        ] {
+            assert!(!check(op, failures, performance, counts, true));
+        }
+    }
+
+    #[test]
+    fn the_rows_of_all_workers_become_one_manifest() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("verified.csv");
+        let part = |keys: &[&str]| {
+            let mut writer = Writer::new(tempfile::tempfile().unwrap()).unwrap();
+            for key in keys {
+                let record = Record {
+                    bucket: "b".into(),
+                    key: (*key).into(),
+                    size: 3,
+                    version: String::new(),
+                };
+                writer.write(&record).unwrap();
+            }
+            let mut file = writer.finish().unwrap();
+            assert_eq!(Proof::count(&mut file).unwrap(), keys.len() as u64);
+            Some(file)
+        };
+        let proofs = || {
+            [(&["z", "b"][..], 2), (&[], 0), (&["a", "y"], 0)]
+                .into_iter()
+                .enumerate()
+                .map(|(i, (keys, damaged))| {
+                    let proof = Proof {
+                        rows: part(keys),
+                        failures: failures("s", damaged),
+                        performance: performance(OpType::Read, "s3", &[1]),
+                    };
+                    (format!("worker,{i}"), proof)
+                })
+                .collect::<Vec<_>>()
+        };
+        let run = |step: &str, succeeded, complete| {
+            let step = dir.path().join(step);
+            std::fs::create_dir(&step).unwrap();
+            let end = Outcome {
+                succeeded,
+                complete,
+            };
+            let never = AtomicBool::new(false);
+            let output = Some(path.as_path());
+            merge(
+                &settings(),
+                OpType::Read,
+                &step,
+                output,
+                proofs(),
+                &end,
+                &never,
+            )
+        };
+        let text = "bucket,key,size,version_id\nb,a,3,\nb,b,3,\nb,y,3,\nb,z,3,\n";
+        run("lost", 4, false).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
+        assert!(!Completion::path(&path).exists());
+        std::fs::remove_file(&path).unwrap();
+        assert!(run("fewer", 5, true).unwrap_err().contains("4 objects"));
+        assert!(!Completion::path(&path).exists());
+        std::fs::remove_file(&path).unwrap();
+        run("whole", 4, true).unwrap();
+        let record = Completion::claim(&path, 7, Producer::EngineStep, "s").unwrap();
+        assert_eq!(record.counts(), Counts::all(4));
+        let table = |name: &str| std::fs::read_to_string(dir.path().join("whole").join(name));
+        let rows = table(FAILURES).unwrap();
+        assert_eq!(rows.matches(",\"worker,0\",s,s3,").count(), 2, "{rows}");
+        assert_eq!(rows.lines().count(), 3);
+        let rows = table(PERFORMANCE).unwrap();
+        for i in 0..3 {
+            assert_eq!(rows.matches(&format!("\n\"worker,{i}\",s,")).count(), 1);
+        }
     }
 }

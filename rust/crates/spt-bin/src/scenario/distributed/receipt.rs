@@ -2,7 +2,10 @@
 use super::custody::Counts;
 use crate::{
     artifacts::{HEADER, event_route, event_source},
-    driver::paths::Planned,
+    driver::{
+        integrity::{Proof, Settings},
+        paths::Planned,
+    },
 };
 use serde_json::Value;
 use spt_build_info::EngineBuildInfo;
@@ -27,6 +30,8 @@ pub(super) struct Expected<'a> {
     pub build: &'a EngineBuildInfo,
     pub idle: bool,
     pub output: bool,
+    /// Only for a step in metadata mode.
+    pub integrity: Option<&'a Settings>,
 }
 
 pub(super) struct Receipt {
@@ -36,6 +41,8 @@ pub(super) struct Receipt {
     pub measurement: Contribution,
     pub events: Option<Value>,
     pub state: &'static str,
+    pub proof: Proof,
+    pub corrupt: u64,
 }
 
 fn file(evidence: &mut Evidence, kind: Artifact) -> Result<File> {
@@ -79,6 +86,17 @@ impl Receipt {
             return Err(INVALID);
         }
         match e.files.get_mut(&Artifact::Items) {
+            Some(items) if expected.output && expected.integrity.is_some() => {
+                // An idle worker has no rows and not even a header.
+                let n = if expected.idle {
+                    items.metadata().map_err(|_| INVALID)?.len()
+                } else {
+                    Proof::count(items).map_err(|_| INVALID)?
+                };
+                if n != counts.accepted {
+                    return Err(INVALID);
+                }
+            }
             Some(items) if expected.output => {
                 let source = items.try_clone().map_err(|_| INVALID)?;
                 let n = spt_data::visit_inventory(source, |_, line| {
@@ -108,6 +126,8 @@ impl Receipt {
                 measurement: Contribution::Idle,
                 events: None,
                 state: "COMPLETED",
+                proof: Proof::default(),
+                corrupt: 0,
             });
         }
         let build: EngineBuildInfo =
@@ -162,7 +182,30 @@ impl Receipt {
             counts.failed,
         )?;
         measurement.check_terminal(&row)?;
+        let mut proof = Proof {
+            rows: None,
+            failures: e.files.remove(&Artifact::IntegrityFailures),
+            performance: e.files.remove(&Artifact::IntegrityPerformance),
+        };
+        let corrupt = row["operations"]["corrupt_count"].as_u64().ok_or(INVALID)?;
+        if let Some(settings) = expected.integrity {
+            proof
+                .check(
+                    settings,
+                    expected.op,
+                    [counts.accepted, corrupt],
+                    custody["terminally_reconciled"] == true,
+                )
+                .map_err(|_| INVALID)?;
+            if expected.output {
+                proof.rows = Some(file(e, Artifact::Items)?);
+            }
+        } else if corrupt > 0 || proof.failures.is_some() || proof.performance.is_some() {
+            return Err(INVALID);
+        }
         let receipt = Self {
+            proof,
+            corrupt,
             paths: super::paths::check(
                 expected,
                 paths,

@@ -10,7 +10,7 @@ pub use manifest_size::{MANIFEST_HEADER, manifest_size};
 mod naming;
 
 pub use bounds::{SizeBounds, size_exponent};
-pub use canonical::Origin;
+pub use canonical::{Origin, visit_manifest};
 pub use items::{ItemError, ItemPlan, Items, PreparedPayload};
 pub use manifest::{item_size, open_inventory, visit_inventory};
 use thiserror::Error;

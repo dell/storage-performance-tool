@@ -255,10 +255,6 @@ impl ItemPlan {
                 let row = crate::manifest::Row::parse(bytes, index)?;
                 file_path(buf, &self.paths, self.ring.is_some(), row.name);
             }
-            (Input::Canonical(..), Some((index, bytes))) => {
-                let record = Record::decode(bytes, index + 2).map_err(|e| e.to_string())?;
-                record.path(buf);
-            }
             _ => return Err("unexpected item source for preflight".into()),
         }
         Ok(())

@@ -47,6 +47,26 @@ impl Inventory {
         self.prepare_until(config, op, &AtomicBool::new(false))
     }
 
+    /// Like `prepare_until` for a share of a canonical integrity manifest.
+    /// An empty share has no header and is an ordinary empty inventory.
+    pub fn prepare_manifest(
+        self,
+        config: &spt_config::Config,
+        op: spt_core::OpType,
+        stop: &AtomicBool,
+    ) -> Result<ItemPlan, spt_data::ItemError> {
+        if self.description.rows == 0 {
+            return self.prepare_until(config, op, stop);
+        }
+        ItemPlan::from_manifest(
+            config.values(),
+            op.as_str(),
+            self.file,
+            self.description.rows,
+            &|| stop.load(Ordering::Acquire),
+        )
+    }
+
     /// Index the received file cooperatively, including disk-backed shards.
     pub fn prepare_until(
         self,
@@ -108,6 +128,37 @@ impl Writer {
 }
 
 impl LinearPlan<'_> {
+    /// Give every participant each n-th record of the canonical integrity
+    /// manifest at `path`. A share keeps the order, so with its own header it
+    /// is a canonical manifest too. No participant receives any data until
+    /// the whole file agrees with what `origin` committed.
+    pub fn scatter_manifest(
+        &self,
+        path: &std::path::Path,
+        origin: Option<&spt_data::Origin>,
+        mut validate: impl FnMut(&spt_integrity::Record) -> Result<(), String>,
+    ) -> Result<Vec<Inventory>, String> {
+        let n = self.participants().len();
+        let mut files = (0..n)
+            .map(|_| Writer::new())
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut header = Vec::new();
+        spt_integrity::write_record(&mut header, spt_integrity::HEADER);
+        let mut next = 0;
+        spt_data::visit_manifest(path, origin, |record, line| {
+            validate(record)?;
+            let shard = &mut files[next];
+            next = (next + 1) % n;
+            if shard.rows == 0 {
+                shard.write(&header)?;
+            }
+            shard.write(line)?;
+            shard.rows += 1;
+            Ok(())
+        })?;
+        files.into_iter().map(Writer::finish).collect()
+    }
+
     /// Scatter once, independent of reader batch size. No participant receives
     /// any data until the entire source and all local writes have succeeded.
     pub fn scatter(&self, source: File, cancel: &AtomicBool) -> Result<Vec<Inventory>, String> {
