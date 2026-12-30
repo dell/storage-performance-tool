@@ -221,9 +221,10 @@ impl Single {
         }
     }
 
-    /// An address and a device given together have to agree, also when the
-    /// device turns out to be unusable. A host that has neither is only
-    /// missing its device.
+    /// An address of this host has to be on the device given with it, also
+    /// when that device turns out to be unusable. An address that the host
+    /// does not have only means that the device is missing. So does an
+    /// interface without an RDMA device when the host lacks the given one.
     pub(super) fn check(&self, inventory: &spt_nic::Inventory) -> Result<(), String> {
         let Self::Address { address, device } = self else {
             return Ok(());

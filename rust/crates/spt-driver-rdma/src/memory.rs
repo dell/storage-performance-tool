@@ -227,7 +227,7 @@ impl Pool {
         if raw == libc::MAP_FAILED {
             if RESERVED.load(Relaxed) > 0 {
                 return Err(
-                    "RDMA mapping failed, addresses of unconfirmed requests stay reserved until this process ends",
+                    "RDMA mapping failed, check available memory and provisioned huge pages. Addresses of unconfirmed requests also stay reserved until this process ends",
                 );
             }
             return Err("RDMA mapping failed, check available memory and provisioned huge pages");

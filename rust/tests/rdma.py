@@ -523,7 +523,8 @@ def exhausted_addresses_are_explained(run, work):
     r = run(["read", "--items-file", str(path), "-n", "60", *LO, "--rdma-fallback"], mode="failing",
             objects=objects, limit=640 * MIB)
     assert r.code == 0 and 0 < r.count["GET rdma"] < 60 and r.count["GET http"] > 0, (r.count, r.output)
-    assert "addresses of unconfirmed requests stay reserved" in r.log("messages")
+    log = r.log("messages")
+    assert "provisioned huge pages" in log and "Addresses of unconfirmed requests also stay reserved" in log
     r.released()
 
 

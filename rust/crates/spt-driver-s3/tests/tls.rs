@@ -162,6 +162,8 @@ async fn verified_tls_and_pqc() {
     make().unwrap();
     file.set_len(0).unwrap();
     make().unwrap();
+    // Another thread reads the store itself.
+    std::thread::scope(|s| assert!(s.spawn(make).join().unwrap().is_err()));
     drop(inner);
     make().unwrap();
     drop(outer);

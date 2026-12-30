@@ -163,6 +163,12 @@ impl<'a> LinearPlan<'a> {
         &self.nodes.names
     }
 
+    /// Whether an explicit expression chose the naming seeds. Planning the
+    /// same step again can then give other seeds.
+    pub fn draws_seeds(&self) -> bool {
+        !self.random_seeds.is_empty() && !self.base.uses_default_naming_seed()
+    }
+
     /// Materialize a single private slice. Do not send until the entire plan
     /// has passed preflight and the worker session has been authenticated.
     pub fn slice(&self, index: usize) -> Result<Config, String> {
@@ -170,10 +176,20 @@ impl<'a> LinearPlan<'a> {
             .participants()
             .get(index)
             .ok_or("invalid participant index")?;
-        let mut slice = self
-            .base
-            .for_participant(self.nodes.overrides.get(name).unwrap_or(&self.nodes.step));
+        self.slice_with(
+            index,
+            self.nodes.overrides.get(name).unwrap_or(&self.nodes.step),
+        )
+    }
+
+    /// The slice at `index` for a host with this NIC Set. Apart from its
+    /// seed, a slice depends on nothing else of the host or of the others.
+    pub fn slice_with(&self, index: usize, interfaces: &[String]) -> Result<Config, String> {
         let n = self.participants().len();
+        if index >= n {
+            return Err("invalid participant index".into());
+        }
+        let mut slice = self.base.for_participant(interfaces);
         let mut changes = json!({});
         if self.base.values()["storage"]["net"]["node"]["slice"] == true {
             // Slicing belongs to the controller, including a one-node group.

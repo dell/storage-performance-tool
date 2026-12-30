@@ -18,8 +18,11 @@ fn event(c: char) -> bool {
     if FAIL.get() != c {
         return false;
     }
-    // SAFETY: errno belongs to this thread.
-    unsafe { *libc::__errno_location() = CODE.get() };
+    // Code zero is a failure that leaves errno alone.
+    if CODE.get() != 0 {
+        // SAFETY: errno belongs to this thread.
+        unsafe { *libc::__errno_location() = CODE.get() };
+    }
     true
 }
 

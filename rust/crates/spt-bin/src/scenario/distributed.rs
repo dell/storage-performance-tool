@@ -35,12 +35,60 @@ pub struct DistributedStep<'a> {
     precondition: bool,
 }
 
+/// Check one participant's slice with the driver and runtime limits. The
+/// controller keeps every path of its own.
+fn participant(
+    slice: &mut Config,
+    home: &Path,
+    precondition: bool,
+) -> Result<ValidatedStep, StepError> {
+    let checked = ValidatedStep::resolved(slice, home.to_owned(), true, precondition, None)?;
+    slice.merge(&json!({"item-input-file":null,"item-output-file":null,"run-scenario":null}))?;
+    slice.check_participant()?;
+    Ok(checked)
+}
+
+/// Whether a host with this NIC Set can take the place `index` in a plan. An
+/// exact count can leave the last places without work.
+pub fn fits(
+    plan: &LinearPlan,
+    index: usize,
+    interfaces: &[String],
+    home: &Path,
+    precondition: bool,
+) -> bool {
+    index >= plan.participants().len()
+        || plan
+            .slice_with(index, interfaces)
+            .is_ok_and(|mut slice| participant(&mut slice, home, precondition).is_ok())
+}
+
 impl<'a> DistributedStep<'a> {
     pub fn validate(
         config: &'a Config,
         home: &Path,
         precondition: bool,
     ) -> Result<Self, StepError> {
+        let step = Self::plan(config, home, precondition)?;
+        step.check_seeds()?;
+        Ok(step)
+    }
+
+    /// Like `validate`, but do not judge seeds that an expression draws. The
+    /// admitted fleet draws new ones.
+    pub fn possible(config: &'a Config, home: &Path, precondition: bool) -> bool {
+        Self::plan(config, home, precondition)
+            .is_ok_and(|step| step.plan.draws_seeds() || step.check_seeds().is_ok())
+    }
+
+    fn check_seeds(&self) -> Result<(), &'static str> {
+        if self.source.is_some() {
+            return Ok(());
+        }
+        spt_cluster::fleet::validate(&self.inputs)
+    }
+
+    fn plan(config: &'a Config, home: &Path, precondition: bool) -> Result<Self, StepError> {
         let plan = LinearPlan::new(config)?;
         let v = config.values();
         let run = v["run"]["id"].as_i64().ok_or("invalid run id")?;
@@ -64,8 +112,7 @@ impl<'a> DistributedStep<'a> {
         let mut paths = Vec::new();
         for i in 0..plan.participants().len() {
             let mut slice = plan.slice(i)?;
-            let checked =
-                ValidatedStep::resolved(&slice, home.to_owned(), true, precondition, None)?;
+            let checked = participant(&mut slice, home, precondition)?;
             paths.push(
                 checked
                     .target
@@ -77,19 +124,12 @@ impl<'a> DistributedStep<'a> {
                 // Input paths are shared by every slice.
                 inventory_target = Some(checked.items);
             }
-            slice.merge(
-                &json!({"item-input-file":null,"item-output-file":null,"run-scenario":null}),
-            )?;
-            slice.check_participant()?;
             inputs.push(StepInput {
                 config: slice,
                 inventory: None,
                 output: output.is_some(),
                 precondition,
             });
-        }
-        if source.is_none() {
-            spt_cluster::fleet::validate(&inputs)?;
         }
         let timeout = paths
             .iter()

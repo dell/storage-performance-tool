@@ -380,9 +380,11 @@ Before the first request, the engine opens every selected device and
 registers one buffer per permit in the pool of its NIC. A device that
 cannot be used stops the step. Without `--interfaces`, the engine uses one
 interface, chosen by `--rdma-device`, `--rdma-local-ip` or the route to the
-first endpoint. If you give both options, the address must belong to that
-device, with or without a fallback. Only a device that the host does not
-have counts as missing instead. Only without `--interfaces` does
+first endpoint. If you give both options and the host has the address, it must
+be on that device, with or without a fallback. An address that the host does
+not have counts as a missing device. So does a device that the host does not
+have, if the interface with the address has no RDMA device either. Only
+without `--interfaces` does
 `--rdma-fallback` allow a step to continue over HTTP, on the host's route,
 when it has no usable device.
 Denied access to a device, a short budget or locked-memory limit and a

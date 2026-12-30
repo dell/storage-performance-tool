@@ -456,6 +456,21 @@ async fn flexible_fleets_are_planned_before_any_host_is_contacted() {
     // No selection of the required size can run these.
     run(&mut engine("first,second,third", "3", &sliced), 2).await;
     run(&mut engine("first,second,third", "3", &ends), 2).await;
+    // A setting that no host can run, with many different selections.
+    let names: Vec<_> = (0..12).map(|i| format!("h{i}")).collect();
+    let own: Vec<_> = (0..12)
+        .map(|i| format!("--storage-net-nodeInterfaces-h{i}=nic{i}"))
+        .skip(1)
+        .collect();
+    let mut flags: Vec<_> = own.iter().map(String::as_str).collect();
+    flags.extend([
+        "--storage-net-node-addrs=127.0.0.1:9000",
+        "--storage-driver-threads=257",
+    ]);
+    run(&mut engine(&names.join(","), "2", &flags), 2).await;
+    // Every host would create the same names.
+    let seed = ["--item-naming-seed=7"];
+    run(&mut engine("first,second,third", "2", &seed), 2).await;
     assert!(!dir.join("contacted").exists());
     // These settings describe the whole fleet and used to be refused
     // because the check saw one host only.
@@ -464,12 +479,23 @@ async fn flexible_fleets_are_planned_before_any_host_is_contacted() {
         "--storage-net-node-addrs=127.0.0.1:9000",
         "--storage-net-nodeInterfaces-second=lo",
     ];
+    let files = [sliced[0], sliced[1], "--item-output-file=created.csv"];
+    let drawn = ["--item-naming-seed=%{rnd.nextInt(2)}"];
     let mut contacts = 0;
     for (hosts, minimum, flags) in [
         ("first,second", "1", &sliced[..]),
         ("first,second", "1", &own),
-        // Two of three hosts can take one endpoint each.
+        // One host cannot repeat a name. The admitted hosts draw their own
+        // seeds, so what the check drew never decides.
+        ("first,second,third", "1", &seed),
+        ("first,second,third", "2", &drawn),
+        ("first,second,third", "2", &drawn),
+        ("first,second,third", "2", &drawn),
+        ("first,second,third", "2", &drawn),
+        // Two of three hosts can take one endpoint each. The files stay with
+        // the controller.
         ("first,second,third", "2", &sliced),
+        ("first,second,third", "2", &files),
         // Without a NIC Set, the second host cannot use two endpoints.
         ("first,second,third", "2", &ends),
     ] {

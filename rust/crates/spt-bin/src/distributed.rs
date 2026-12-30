@@ -1,7 +1,7 @@
 //! The controller retains file access and script execution. Only the fixed
 //! set of admitted sessions can receive a private participant configuration.
 use super::*;
-use spt_bin::distributed::DistributedStep;
+use spt_bin::distributed::{DistributedStep, fits};
 use spt_build_info::EngineBuildInfo;
 use spt_cli::{Run, verify::Verify};
 use spt_cluster::fleet::Fleet;
@@ -140,52 +140,74 @@ pub struct Preflight<'a> {
     prepared: Vec<DistributedStep<'a>>,
 }
 
-/// Give hosts that every step treats alike the same number.
-fn kinds(steps: &[(Config, bool)]) -> Result<Vec<usize>, &'static str> {
-    let steps = steps
-        .iter()
-        .map(|(config, _)| spt_cluster::participant_interfaces(config))
-        .collect::<Result<Vec<_>, _>>()?;
-    let hosts = steps.first().map_or(0, Vec::len);
-    let same = |a: usize, b: usize| steps.iter().all(|step| step.get(a) == step.get(b));
-    Ok((0..hosts)
-        .map(|host| (0..host).find(|&other| same(host, other)).unwrap_or(host))
-        .collect())
+/// Choose `n` hosts in launch order so that each one fits its place. `kinds`
+/// numbers the hosts that are planned alike. The first host that fits a
+/// place leaves the most hosts for the next ones, so none is reconsidered.
+fn select(
+    kinds: &[usize],
+    n: usize,
+    mut fits: impl FnMut(usize, usize) -> bool,
+) -> Option<Vec<usize>> {
+    let mut kept: Vec<usize> = Vec::with_capacity(n);
+    for place in 0..n {
+        let first = kept.last().map_or(0, |host| host + 1);
+        let last = (kinds.len() + place).checked_sub(n)?;
+        let mut refused = std::collections::HashSet::new();
+        kept.push((first..=last).find(|&host| {
+            !refused.contains(&kinds[host])
+                && (fits(place, host) || {
+                    refused.insert(kinds[host]);
+                    false
+                })
+        })?);
+    }
+    Some(kept)
 }
 
-/// Whether some allowed selection of hosts can run every step. Hosts of the
-/// same kind are planned alike, so only one of several selections with the
-/// same sequence of kinds is tried. The search has a limit, so for a large
-/// fleet `true` can also mean unknown.
-fn viable(kinds: &[usize], minimum: usize, mut runs: impl FnMut(&[usize]) -> bool) -> bool {
-    // Planning one host takes a few milliseconds with many endpoints.
-    let (mut planned, mut listed): (usize, usize) = (512, 64 << 10);
-    let hosts = kinds.len();
-    let mut tried = std::collections::HashSet::new();
-    for n in (minimum.max(1)..=hosts).rev() {
-        let mut kept: Vec<usize> = (0..n).collect();
-        loop {
-            listed = listed.saturating_sub(n);
-            if tried.insert(kept.iter().map(|&i| kinds[i]).collect::<Vec<_>>()) {
-                planned = planned.saturating_sub(n);
-                if planned == 0 || runs(&kept) {
-                    return true;
-                }
-            }
-            if listed == 0 {
-                return true;
-            }
-            // The next selection of this size, in ascending order.
-            let Some(i) = (0..n).rev().find(|&i| kept[i] < hosts - n + i) else {
-                break;
-            };
-            let next = kept[i] + 1;
-            for (offset, host) in kept[i..].iter_mut().enumerate() {
-                *host = next + offset;
-            }
-        }
-    }
-    false
+/// Whether some allowed selection of hosts can run every step. What a host
+/// receives depends on the size of the fleet, its place and its NIC Set.
+fn viable(steps: &[(Config, bool)], scenario: &Scenario, minimum: usize) -> bool {
+    let Ok(interfaces) = steps
+        .iter()
+        .map(|(config, _)| spt_cluster::participant_interfaces(config))
+        .collect::<Result<Vec<_>, _>>()
+    else {
+        return false;
+    };
+    let hosts = interfaces.first().map_or(0, Vec::len);
+    let same = |a: usize, b: usize| interfaces.iter().all(|step| step.get(a) == step.get(b));
+    let kinds: Vec<usize> = (0..hosts)
+        .map(|host| (0..host).find(|&other| same(host, other)).unwrap_or(host))
+        .collect();
+    (minimum.max(1)..=hosts).rev().any(|n| {
+        let first: Vec<usize> = (0..n).collect();
+        let Ok(fleet) = reassign(steps, &first) else {
+            return false;
+        };
+        let Ok(plans) = fleet
+            .iter()
+            .map(|(config, _)| spt_cluster::LinearPlan::new(config))
+            .collect::<Result<Vec<_>, _>>()
+        else {
+            return false;
+        };
+        let kept = select(&kinds, n, |place, host| {
+            plans
+                .iter()
+                .zip(steps)
+                .zip(&interfaces)
+                .all(|((plan, (_, precondition)), step)| {
+                    fits(plan, place, &step[host], &scenario.home, *precondition)
+                })
+        });
+        // Repeated seeds depend on the number of hosts only.
+        kept.and_then(|kept| reassign(steps, &kept).ok())
+            .is_some_and(|fleet| {
+                fleet.iter().all(|(config, precondition)| {
+                    DistributedStep::possible(config, &scenario.home, *precondition)
+                })
+            })
+    })
 }
 
 /// Refuse a run before contacting any host. With a flexible minimum a
@@ -201,13 +223,8 @@ pub fn preflight<'a>(
     let prepared = match plans(resolved, scenario) {
         Ok(prepared) => prepared,
         Err(reason) => {
-            let runs = |kept: &[usize]| {
-                reassign(resolved, kept)
-                    .and_then(|steps| plans(&steps, scenario).map(drop))
-                    .is_ok()
-            };
             if options.minimum == options.hosts.len()
-                || !kinds(resolved).is_ok_and(|kinds| viable(&kinds, options.minimum, runs))
+                || !viable(resolved, scenario, options.minimum)
             {
                 return Err(reason);
             }
@@ -351,44 +368,37 @@ impl Execution<'_> {
 
 #[cfg(test)]
 mod tests {
-    use super::viable;
+    use super::select;
 
     #[test]
-    fn every_selection_of_a_small_fleet_is_tried_once() {
-        for hosts in 1..=6 {
-            for minimum in 1..=hosts {
-                let mut seen = std::collections::HashSet::new();
-                let kinds: Vec<_> = (0..hosts).collect();
-                let found = viable(&kinds, minimum, |kept| {
-                    assert!(kept.is_sorted_by(|a, b| a < b) && kept.iter().all(|&i| i < hosts));
-                    assert!(kept.len() >= minimum && seen.insert(kept.to_vec()));
-                    false
-                });
-                let expected = (0u32..1 << hosts).filter(|m| m.count_ones() as usize >= minimum);
-                assert!(
-                    !found && seen.len() == expected.count(),
-                    "{hosts} {minimum}"
-                );
+    fn a_selection_is_found_exactly_when_one_exists() {
+        let mut found = [0; 2];
+        for case in 0..4000u64 {
+            let mut rng = fastrand::Rng::with_seed(case);
+            let hosts = rng.usize(1..=6);
+            let n = rng.usize(1..=hosts);
+            let kinds: Vec<usize> = (0..hosts).map(|_| rng.usize(0..3)).collect();
+            let table: Vec<bool> = (0..n * 3).map(|_| rng.u8(0..10) < 6).collect();
+            let expected = (0u32..1 << hosts).any(|mask| {
+                let kept: Vec<_> = (0..hosts).filter(|i| mask >> i & 1 == 1).collect();
+                kept.len() == n
+                    && (kept.iter().enumerate()).all(|(place, &i)| table[place * 3 + kinds[i]])
+            });
+            let mut asked = std::collections::HashSet::new();
+            let kept = select(&kinds, n, |place, host| {
+                let fits = table[place * 3 + kinds[host]];
+                assert!(asked.insert((place, kinds[host])));
+                fits
+            });
+            assert_eq!(kept.is_some(), expected, "case {case}");
+            if let Some(kept) = kept {
+                assert!(kept.len() == n && kept.is_sorted_by(|a, b| a < b));
+                let fit = |(place, &i): (usize, &usize)| table[place * 3 + kinds[i]];
+                assert!(kept.iter().enumerate().all(fit));
             }
+            found[usize::from(expected)] += 1;
         }
-        assert!(viable(&[0, 1, 2], 1, |kept| kept == [0, 2]));
-        // An incomplete search must not refuse the run.
-        let kinds: Vec<_> = (0..200).collect();
-        assert!(viable(&kinds, 100, |_| false));
-        assert!(viable(&[[0; 30], [1; 30]].concat(), 25, |_| false));
-    }
-
-    #[test]
-    fn hosts_that_are_planned_alike_are_tried_once() {
-        let mut kinds = [0; 44];
-        kinds[42..].fill(1);
-        let mut tried = Vec::new();
-        assert!(!viable(&kinds, 43, |kept| {
-            tried.push(kept.iter().filter(|&&i| kinds[i] == 1).count());
-            false
-        }));
-        assert_eq!(tried, [2, 1, 2]);
-        // Every host counts, although all of them are alike.
-        assert!(viable(&[0; 1000], 1, |kept| kept.len() == 999));
+        assert!(found.iter().all(|&n| n > 500), "{found:?}");
+        assert_eq!(select(&[0], 2, |_, _| true), None);
     }
 }
