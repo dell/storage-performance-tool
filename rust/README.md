@@ -12,7 +12,7 @@ cargo build --locked -p spt-bin
 The text commands print the same three lines as the Go CLI. Both build profiles
 include `dummy-mock`, `js` and `s3`. On Linux x86-64 and arm64 they also report
 `worker-session`. On Linux glibc, the default build also includes
-[`rdma-preflight`](crates/spt-driver-rdma/README.md). Build `spt-bin`
+[`s3-rdma`](crates/spt-driver-rdma/README.md). Build `spt-bin`
 with `--no-default-features` to omit the RDMA runtime. The shipped Go
 CLI and Java engine remain available.
 
@@ -354,9 +354,79 @@ custody and byte counts before publishing `nic.paths.node-NNN.csv`.
 The ordinal follows admitted order, starting at zero. If the file ends
 with `complete=false` and `missing_contexts=0`, context zero is missing.
 The zeros in that record cannot establish how much work the worker did.
-Workers on the default route produce no path file. RDMA workloads remain
-unavailable. Real multi-NIC hosts and Linux arm64 hardware still need
-qualification.
+Workers on the default route produce no path file. Real multi-NIC hosts
+and Linux arm64 hardware still need qualification.
+
+### Run S3 over RDMA
+
+The default Linux glibc build can move object payloads over RoCE v2 with
+an mlx5 adapter and an S3 service that supports the token protocol. The
+automated tests use a substitute verbs library. No RDMA adapter has
+qualified this path yet, so treat its results as experimental.
+
+```sh
+spt run write --use-rdma --interfaces eth2,eth3 -t 64 -o 4MiB -n 10000 \
+  -b bench -e http://192.0.2.100:9000,http://192.0.2.101:9000
+```
+
+`--use-rdma` equals `--s3-driver rdma`. Each engine or worker needs the
+rdma-core libraries, access to `/dev/infiniband` and enough locked memory.
+Check them first with [`spt verify --use-rdma`](#estimate-rdma-pool-demand).
+Requests travel over the bound HTTP connections. Objects of at least
+`--rdma-threshold` (1 MiB) and at most 1 GiB move over RDMA. All others,
+and every DELETE, use HTTP.
+
+Before the first request, the engine opens every selected device and
+registers one buffer per permit in the pool of its NIC. A device that
+cannot be used stops the step. Without `--interfaces`, the engine uses one
+interface, chosen by `--rdma-device`, `--rdma-local-ip` or the route to the
+first endpoint. If you give both options and the host has the address, it must
+be on that device, with or without a fallback. An address that the host does
+not have counts as a missing device. So does a device that the host does not
+have, if the interface with the address has no RDMA device either. Only
+without `--interfaces` does
+`--rdma-fallback` allow a step to continue over HTTP, on the host's route,
+when it has no usable device.
+Denied access to a device, a short budget or locked-memory limit and a
+buffer that cannot be registered in advance always stop the step. The
+fallback also accepts a GET that the server answers over HTTP. A declined
+PUT always fails.
+
+Buffers are registered while the step runs, not in advance, in these cases:
+
+- With `--rdma-buffer-pool=false`.
+- When the object sizes need buffers of different sizes.
+- When there are fewer permits than NICs.
+- To replace a buffer after a timeout or an error.
+
+If such a registration fails, only that operation is affected. It uses HTTP
+with `--rdma-fallback` and fails without it.
+
+`spt run` warns when an engine override disables RDMA and when a step
+finishes without any payload over RDMA.
+
+Buffers take at most half of the worker's memory, or `--rdma-pool-budget`.
+If that cannot hold them, the step is refused. With
+`--rdma-pool-shortfall=warn` it runs with fewer buffers, and operations
+wait for a free one in the order in which they asked. As with the time to
+connect, that wait counts towards the operation's duration but not its
+latency.
+Set `storage.rdma.hugePages` to `2MiB` or `1GiB` to use huge pages that
+you have provisioned.
+
+`nic.paths.csv` counts successful payloads by transport and shows each
+NIC's device and pool. `messages.log` has the totals by outcome. If
+registered memory cannot be released, the step fails and that process
+refuses further RDMA work.
+
+`--rdma-timeout-ms` limits one RDMA request. A connection without any
+traffic still ends after `storage.net.timeoutMilliSec`, 30 seconds by
+default. After a timeout or an error, the server may still use its token.
+The engine then deregisters the buffer and frees its memory, but keeps its
+address range reserved until the process ends, so that a late access
+cannot reach other data. A process with a limited address space can run
+out of it after many such errors. The error then says that addresses stay
+reserved.
 
 ### Estimate RDMA pool demand
 
@@ -385,7 +455,9 @@ existing objects, supply `--items-file` for reads and deletes or
 once with a five-second budget. Workers receive no file paths or rows.
 A missing or malformed input leaves demand unknown. Check warnings
 before relying on an estimate. Without sizes or files, verification
-reports capacity only. `--rdma-buffer-pool=false` skips sizing.
+reports capacity only. A run with `--rdma-buffer-pool=false` needs the
+same memory, but pre-warms none of it. The estimate also reads
+`RDMA_THRESHOLD_BYTES` and `RDMA_BUFFER_POOL`, like the run.
 Use `--rdma-threshold=0` to include transfers below 1 MiB. A range
 such as `0-4MiB` or `1MiB-4MiB,2` is sized from its bounds.
 With an interface policy, workers without a NIC Set report their

@@ -276,7 +276,7 @@ so inventory distribution consumes the same preparation budget. Check
 the deadline before each transfer command, throughout setup and at the
 final vote. An expired step cannot release a late vote. An idle selected
 worker resolves and probes all its paths, and returns a zero-attempt CSV.
-Protocol 9 adds the typed `NicPaths` artifact for worker-local context zero.
+The session protocol has a typed `NicPaths` artifact for worker-local context zero.
 The controller checks identities, endpoints, counts, bytes and completeness,
 then writes each admitted worker's ordinal into its own path file. Per worker,
 the item list and periodic samples each allow 64 GiB. Statistics use

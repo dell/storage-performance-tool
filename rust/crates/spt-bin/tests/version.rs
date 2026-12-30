@@ -39,7 +39,7 @@ fn version_forms_share_one_build() {
         target_env = "gnu",
         any(target_arch = "x86_64", target_arch = "aarch64")
     )) {
-        features.push("rdma-preflight".into());
+        features.push("s3-rdma".into());
     }
     assert_eq!(record, EngineBuildInfo::current(features));
     assert_eq!(record.schema_version, 2);

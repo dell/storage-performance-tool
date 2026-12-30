@@ -1,6 +1,7 @@
 mod controller;
 mod distributed;
 mod nic_plan;
+mod notices;
 mod scope;
 mod status;
 mod verify;
@@ -174,8 +175,10 @@ fn workload(args: &[String]) -> Outcome {
         cancel: cancellation(&rt, run.auto_terminate_seconds),
         publish: Arc::new(|_| {}),
     };
+    notices::before(&scenario, &run);
     if let Some(options) = &run.fleet {
         let result = distributed::run(&rt, &mut scenario, &run, options, source.as_deref());
+        notices::after(&run);
         rt.shutdown_timeout(Duration::from_secs(3));
         return result;
     }
@@ -204,6 +207,7 @@ fn workload(args: &[String]) -> Outcome {
         remove_temporary_items(&run)
     })();
     display.finish(result.is_ok(), &run.output);
+    notices::after(&run);
     result
 }
 
@@ -425,11 +429,8 @@ fn standalone(args: &[String], node: bool) -> Outcome {
     let prepared = if let Some(workers) = opts.fleet {
         let source = path.map(|path| read_script(Path::new(path))).transpose()?;
         resolved = distributed::resolve_steps(&scenario, None, &workers, source.as_deref())?;
-        Source::Fleet(
-            workers,
-            source,
-            distributed::preflight(&resolved, &scenario)?,
-        )
+        let checked = distributed::preflight(&resolved, &scenario, &workers)?;
+        Source::Fleet(workers, source, checked)
     } else {
         match path {
             Some(path) => Source::Script(read_script(Path::new(path))?),

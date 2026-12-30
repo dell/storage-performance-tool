@@ -1,4 +1,5 @@
 use super::Environment;
+use crate::args::switch;
 use crate::nic_plan::pool_budget;
 use std::path::PathBuf;
 
@@ -44,15 +45,16 @@ pub struct Pools {
     /// Read-side item sizes for a mixed workload. Read only on the controller.
     #[arg(long)]
     pub read_items_file: Option<PathBuf>,
-    /// Minimum transfer size for RDMA (default 1 MiB, 0 includes every size).
-    #[arg(long, value_parser = threshold)]
-    pub rdma_threshold: Option<u64>,
+    /// Minimum transfer size for RDMA, default 1MB, 0 includes every size
+    /// (RDMA_THRESHOLD_BYTES).
+    #[arg(long, value_name = "SIZE")]
+    pub rdma_threshold: Option<String>,
+    /// The threshold after the environment has been applied.
+    #[arg(skip)]
+    pub threshold_bytes: u64,
+    /// Whether the run reuses and pre-warms its buffers (RDMA_BUFFER_POOL).
     #[arg(long,action=clap::ArgAction::Set,num_args=0..=1,require_equals=true,default_missing_value="true")]
     pub rdma_buffer_pool: Option<bool>,
-}
-
-fn threshold(value: &str) -> Result<u64, &'static str> {
-    spt_core::size::parse_cli(value).ok_or("invalid RDMA threshold")
 }
 
 fn size_range(value: &str) -> Result<[u64; 2], &'static str> {
@@ -91,15 +93,7 @@ impl Pools {
     }
     pub(super) fn resolve(&mut self, env: &Environment, selection: bool) -> Result<(), String> {
         if self.use_rdma.is_none() {
-            self.use_rdma = match env
-                .get("SPT_RDMA")
-                .map(|s| s.to_ascii_lowercase())
-                .as_deref()
-            {
-                Some("true" | "1" | "t") => Some(true),
-                Some("false" | "0" | "f") | None => Some(false),
-                _ => return Err("invalid SPT_RDMA".into()),
-            };
+            self.use_rdma = Some(switch(None, env, "SPT_RDMA")?.unwrap_or(false));
         }
         if self.rdma() && !selection {
             return Err("--use-rdma needs a NIC Set".into());
@@ -133,6 +127,13 @@ impl Pools {
                 return Err("invalid RDMA pool shortfall policy".into());
             }
             self.rdma_pool_shortfall = Some(mode.to_owned());
+        }
+        if sizing || self.rdma_threshold.is_some() {
+            self.threshold_bytes = crate::rdma::threshold(&self.rdma_threshold, env)?;
+        }
+        if sizing {
+            // Preview what a run in this environment would do.
+            self.rdma_buffer_pool = switch(self.rdma_buffer_pool, env, "RDMA_BUFFER_POOL")?;
         }
         Ok(())
     }

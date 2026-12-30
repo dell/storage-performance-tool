@@ -203,23 +203,30 @@ pub(crate) fn bucket_name(path: &str) -> Result<&str, &'static str> {
         .ok_or("missing target bucket")
 }
 
+/// The bucket of the first item, as a request path.
+pub(crate) fn first_bucket(items: &Items) -> Result<String, String> {
+    let mut path = String::new();
+    items.path(0, &mut path)?;
+    Ok(format!("/{}", bucket_name(&path)?))
+}
+
 impl TargetSettings {
-    pub(crate) fn path_endpoints(&self) -> Option<std::collections::HashMap<String, u16>> {
+    pub(crate) fn planned(&self) -> Option<paths::Planned> {
         match &self.route {
-            Route::Planned(plan) => Some(plan.endpoints().collect()),
+            Route::Planned(plan) => Some(plan.planned()),
             Route::Default(_) => None,
         }
     }
 
     pub fn from_config(v: &Value, op: OpType) -> Result<Option<Self>, String> {
-        let selected = paths::requested(v);
-        if selected && (v["storage"]["driver"]["type"] != "s3" || op == OpType::Noop) {
+        let s3 = spt_core::uses_s3(v);
+        if paths::nic_set(v) && (!s3 || op == OpType::Noop) {
             return Err("NIC Sets require an S3 object workload".into());
         }
         match v["storage"]["driver"]["type"].as_str() {
             Some("dummy-mock") => return Ok(None),
-            Some("s3") if op == OpType::Noop => return Ok(None),
-            Some("s3") => {}
+            _ if s3 && op == OpType::Noop => return Ok(None),
+            _ if s3 => {}
             _ => return Err("driver unavailable in the native single-node build".into()),
         }
         if v["storage"]["targetBucket"]["count"] != 1
@@ -229,7 +236,7 @@ impl TargetSettings {
         {
             return Err("native S3 requires one target bucket".into());
         }
-        let route = if selected {
+        let route = if paths::requested(v) {
             Route::Planned(paths::Selection::parse(v)?)
         } else {
             Route::Default(ClientConfig::from_config(v)?)
@@ -244,23 +251,41 @@ impl TargetSettings {
     ))]
     pub(crate) fn idle_paths(
         self,
+        op: OpType,
         limits: &mut spt_engine::Limits,
-    ) -> Result<Option<Arc<paths::Paths>>, String> {
-        match self.route {
-            Route::Default(_) => Ok(None),
-            Route::Planned(selection) => Ok(Some(selection.resolve(limits)?.1)),
-        }
+        stop: &dyn Fn() -> bool,
+    ) -> Result<Option<Arc<paths::Paths>>, crate::StepError> {
+        let Route::Planned(selection) = self.route else {
+            return Ok(None);
+        };
+        let (_, paths) = selection.resolve(paths::Work {
+            op,
+            items: None,
+            limits,
+            stop,
+        })?;
+        // The devices opened. An idle slice needs nothing else from them.
+        paths.release()?;
+        Ok(Some(paths))
     }
 
-    pub fn resolve(self, items: &Items, limits: &mut spt_engine::Limits) -> Result<Target, String> {
-        let mut path = String::new();
-        items.path(0, &mut path)?;
-        let name = bucket_name(&path)?;
-        let bucket = format!("/{name}");
+    pub fn resolve(
+        self,
+        op: OpType,
+        bucket: String,
+        items: &Items,
+        limits: &mut spt_engine::Limits,
+        stop: &dyn Fn() -> bool,
+    ) -> Result<Target, crate::StepError> {
         let (config, paths) = match self.route {
             Route::Default(config) => (config, None),
             Route::Planned(selection) => {
-                let (control, paths) = selection.resolve(limits)?;
+                let (control, paths) = selection.resolve(paths::Work {
+                    op,
+                    items: Some(items),
+                    limits,
+                    stop,
+                })?;
                 (control, Some(paths))
             }
         };

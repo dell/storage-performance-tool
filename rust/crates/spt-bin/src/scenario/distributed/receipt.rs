@@ -1,6 +1,9 @@
 //! Bind evidence to the authenticated session and the original step plan.
 use super::custody::Counts;
-use crate::artifacts::HEADER;
+use crate::{
+    artifacts::{HEADER, event_route, event_source},
+    driver::paths::Planned,
+};
 use serde_json::Value;
 use spt_build_info::EngineBuildInfo;
 use spt_cluster::{fleet::Evidence, session::Artifact};
@@ -16,7 +19,7 @@ const INVALID: &str = "inconsistent worker evidence";
 const MISSING: &str = "missing worker evidence";
 
 pub(super) struct Expected<'a> {
-    pub paths: Option<&'a super::paths::Endpoints>,
+    pub paths: Option<&'a Planned>,
     pub index: usize,
     pub run: i64,
     pub id: &'a str,
@@ -43,7 +46,7 @@ fn json(evidence: &mut Evidence, kind: Artifact) -> Result<Value> {
     serde_json::from_reader(file(evidence, kind)?).map_err(|_| INVALID)
 }
 
-fn valid_contexts(events: &Value) -> bool {
+fn valid_contexts(events: &Value, bound: bool) -> bool {
     let Some(contexts) = events["contexts"].as_array() else {
         return false;
     };
@@ -52,14 +55,12 @@ fn valid_contexts(events: &Value) -> bool {
         [s3] => {
             s3.as_object().is_some_and(|o| o.len() == 5)
                 && s3["context_index"] == 0
-                && s3["route"] == "s3"
+                && s3["route"] == event_route(bound)
                 && s3["event_loops"] == events["event_loops"]
                 && s3["event_loops"].as_u64().is_some_and(|n| n > 0)
-                && matches!(s3["source"].as_str(), Some("configured" | "auto"))
-                && (s3["driver_threads"].is_u64()
-                    || s3["driver_threads"]
-                        .as_str()
-                        .is_some_and(|s| s.parse::<u64>().is_ok()))
+                && s3["driver_threads"]
+                    .as_u64()
+                    .is_some_and(|n| s3["source"] == event_source(n))
         }
         _ => false,
     }
@@ -149,7 +150,7 @@ impl Receipt {
             || events["step_id"] != expected.id
             || !events["hardware_threads"].as_u64().is_some_and(|n| n > 0)
             || events.as_object().is_none_or(|o| o.len() != 7)
-            || !valid_contexts(&events)
+            || !valid_contexts(&events, expected.paths.is_some())
             || (custody["stop"] == Stop::Cancelled.name() && state != "STOPPED")
             || (custody["stop"] == Stop::Error.name() && custody["terminally_reconciled"] == true)
         {

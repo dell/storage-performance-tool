@@ -409,6 +409,104 @@ async fn generated_steps_fail_before_launch_or_display() {
 }
 
 #[tokio::test]
+async fn flexible_fleets_are_planned_before_any_host_is_contacted() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path();
+    stub(dir, "echo contacted >> contacted; exit 1");
+    if refused_without_provenance(dir, workload(dir, "first", "archive").arg("mock")).await {
+        return;
+    }
+    let s3 = |endpoints: &str, name: &str| {
+        let mut command = workload(dir, "first,second", name);
+        command.args(["write", "-n", "4", "--min-hosts=1", "--slice-endpoints"]);
+        command.args(["-e", endpoints, "-b", "bucket", "--interfaces=lo"]);
+        command.args(["--access-key=a", "--secret-key=b"]);
+        command
+    };
+    // Every sliced endpoint is checked, including one that only the second
+    // host would use.
+    let mut command = s3("http://127.0.0.1:9000,http://[::1]:9001", "invalid");
+    let output = command.output().await.unwrap();
+    assert_eq!(output.status.code(), Some(2), "{output:?}");
+    assert!(String::from_utf8_lossy(&output.stderr).contains("IPv4"));
+    let engine = |hosts: &str, minimum: &str, flags: &[&str]| {
+        let mut command = Command::new(SPT);
+        command
+            .env_clear()
+            .current_dir(dir)
+            .env("HOME", dir)
+            .env("PATH", dir)
+            .kill_on_drop(true)
+            .args(["engine", "--test-hosts", hosts, "--min-hosts", minimum])
+            .args(["--storage-driver-type=s3", "--load-op-limit-count=4"])
+            .args(["--load-step-id=s", "--item-output-path=bucket"])
+            .args(["--storage-auth-uid=a", "--storage-auth-secret=b"])
+            .args(flags);
+        command
+    };
+    let unknown = "--storage-net-nodeInterfaces-third=none";
+    run(&mut engine("first,second", "1", &[unknown]), 2).await;
+    let two = "--storage-net-node-addrs=127.0.0.1:9000,127.0.0.1:9001";
+    let sliced = ["--storage-net-node-slice=true", two];
+    let ends = [
+        two,
+        "--storage-net-interfaces=lo",
+        "--storage-net-nodeInterfaces-second=none",
+    ];
+    // No selection of the required size can run these.
+    run(&mut engine("first,second,third", "3", &sliced), 2).await;
+    run(&mut engine("first,second,third", "3", &ends), 2).await;
+    // A setting that no host can run, with many different selections.
+    let names: Vec<_> = (0..12).map(|i| format!("h{i}")).collect();
+    let own: Vec<_> = (0..12)
+        .map(|i| format!("--storage-net-nodeInterfaces-h{i}=nic{i}"))
+        .skip(1)
+        .collect();
+    let mut flags: Vec<_> = own.iter().map(String::as_str).collect();
+    flags.extend([
+        "--storage-net-node-addrs=127.0.0.1:9000",
+        "--storage-driver-threads=257",
+    ]);
+    run(&mut engine(&names.join(","), "2", &flags), 2).await;
+    // Every host would create the same names.
+    let seed = ["--item-naming-seed=7"];
+    run(&mut engine("first,second,third", "2", &seed), 2).await;
+    assert!(!dir.join("contacted").exists());
+    // These settings describe the whole fleet and used to be refused
+    // because the check saw one host only.
+    let own = [
+        "--storage-net-interfaces=lo",
+        "--storage-net-node-addrs=127.0.0.1:9000",
+        "--storage-net-nodeInterfaces-second=lo",
+    ];
+    let files = [sliced[0], sliced[1], "--item-output-file=created.csv"];
+    let drawn = ["--item-naming-seed=%{rnd.nextInt(2)}"];
+    let mut contacts = 0;
+    for (hosts, minimum, flags) in [
+        ("first,second", "1", &sliced[..]),
+        ("first,second", "1", &own),
+        // One host cannot repeat a name. The admitted hosts draw their own
+        // seeds, so what the check drew never decides.
+        ("first,second,third", "1", &seed),
+        ("first,second,third", "2", &drawn),
+        ("first,second,third", "2", &drawn),
+        ("first,second,third", "2", &drawn),
+        ("first,second,third", "2", &drawn),
+        // Two of three hosts can take one endpoint each. The files stay with
+        // the controller.
+        ("first,second,third", "2", &sliced),
+        ("first,second,third", "2", &files),
+        // Without a NIC Set, the second host cannot use two endpoints.
+        ("first,second,third", "2", &ends),
+    ] {
+        run(&mut engine(hosts, minimum, flags), 1).await;
+        contacts += hosts.split(',').count();
+        let contacted = fs::read_to_string(dir.join("contacted")).unwrap();
+        assert_eq!(contacted.lines().count(), contacts, "{hosts} {flags:?}");
+    }
+}
+
+#[tokio::test]
 async fn only_admitted_hosts_receive_work_and_run_requires_its_minimum() {
     let root = tempfile::tempdir().unwrap();
     let dir = root.path();
@@ -608,6 +706,9 @@ async fn capacity_checks_the_worker_and_sizes_inputs_only_on_the_controller() {
         let output = run(sizing().args(["--object-size", range]), 1).await;
         assert!(output.contains("required budget 16777216"), "{output}");
     }
+    // A wrong threshold is an error even when there is nothing to size.
+    run(sizing().arg("--rdma-threshold=bogus"), 2).await;
+    run(sizing().arg("--rdma-threshold=0"), 0).await;
     let output = run(sizing().arg("--object-size=512KiB"), 0).await;
     assert!(output.contains("Step create  planned 0"));
     let output = run(
@@ -649,12 +750,22 @@ async fn capacity_checks_the_worker_and_sizes_inputs_only_on_the_controller() {
     .await;
     assert!(output.contains("WARNING unknown demand"));
     assert!(output.contains("Step mixed  planned 16777216  pre-warm 0"));
+    // A run without buffer reuse registers as much, but nothing up front.
     let output = run(
         sizing().args(["--rdma-buffer-pool=false", "--object-size=4MiB"]),
+        1,
+    )
+    .await;
+    assert!(output.contains("Step create  planned 16777216  pre-warm 0"));
+    // The preview applies the environment that the run would read.
+    let output = run(
+        sizing()
+            .args(["--object-size=4KiB", "--rdma-pool-shortfall=warn"])
+            .env("RDMA_THRESHOLD_BYTES", "0"),
         0,
     )
     .await;
-    assert!(!output.contains("Pool demand"));
+    assert!(output.contains("Step create  planned 4194304"));
     let output = run(
         verify(dir).args([
             "--rdma-pool-budget=1EiB",

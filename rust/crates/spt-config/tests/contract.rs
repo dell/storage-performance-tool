@@ -56,7 +56,10 @@ fn profiles_share_schema_and_accept_unselected_drivers_options() {
             .map_or(1, |obj| obj.values().map(leaves).sum())
     }
     let mut c = Config::load().unwrap();
-    assert_eq!(leaves(c.schema()), 221);
+    // The v5 snapshot and two settings of the native engine alone.
+    assert_eq!(leaves(c.schema()), 221 + 2);
+    assert_eq!(c.values()["storage"]["rdma"]["poolBudget"], "");
+    assert_eq!(c.values()["storage"]["rdma"]["hugePages"], "");
     assert_eq!(c.values()["aliasing"].as_array().unwrap().len(), 47);
     flags(
         &mut c,

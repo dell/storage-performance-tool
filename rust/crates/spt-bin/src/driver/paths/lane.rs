@@ -21,6 +21,10 @@ pub(crate) struct Lane {
     path: String,
     scratch: Vec<u8>,
     payload: Option<PreparedPayload>,
+    // Not a storage failure until the operation is claimed.
+    setup_error: Option<RequestError>,
+    // Boxed, so that a lane without RDMA only tests one pointer.
+    rdma: Option<Box<rdma::LaneState>>,
 }
 
 #[derive(Clone, Copy)]
@@ -60,7 +64,7 @@ impl Paths {
 }
 
 impl Lane {
-    pub(super) fn new(work: &Work, ordinal: usize) -> Self {
+    pub(super) fn new(work: &Bound, ordinal: usize) -> Self {
         Self {
             plan: work.step.plan.clone(),
             paths: work.paths.clone(),
@@ -75,6 +79,12 @@ impl Lane {
             path: String::with_capacity(128),
             scratch: Vec::new(),
             payload: None,
+            setup_error: None,
+            rdma: work
+                .paths
+                .rdma
+                .as_ref()
+                .map(|shared| Box::new(rdma::LaneState::new(shared))),
         }
     }
 
@@ -137,6 +147,7 @@ impl Connection for Lane {
 
     async fn prepare(&mut self, index: u64) -> Result<(), Failure> {
         self.pending = Some(Attempt::Queued);
+        self.setup_error = None;
         let mut epoch = self.epoch.take();
         let plan = &self.plan;
         let index = plan.items.len().map_or(index, |n| index % n);
@@ -156,16 +167,36 @@ impl Connection for Lane {
             );
         }
         let slot = &mut self.slots[self.active];
-        let gate = &self.paths.routes[slot.route].gate;
-        // A reserved keep-alive socket can retire during a rate wait.
-        // Reconnect on this same path before making the dispatch claim.
-        if self.paths.throttled && epoch.is_none() && !slot.client.try_reuse() {
+        let route = &self.paths.routes[slot.route];
+        let gate = &route.gate;
+        let mut waited = self.paths.throttled;
+        let mut rdma = self.rdma.as_deref_mut().zip(self.paths.rdma.as_ref());
+        if let Some((lane, shared)) = &mut rdma {
+            let body = self
+                .payload
+                .map(|body| plan.items.payload_bytes(body, &self.scratch));
+            waited |= lane
+                .prepare(shared, route.nic, plan.op, self.size, body)
+                .await
+                .inspect_err(|_| {
+                    self.setup_error = Some(RequestError::RdmaPreparation);
+                    if let Some(epoch) = epoch {
+                        gate.lock().unwrap().abandon(epoch);
+                    }
+                })?;
+        }
+        // A reserved keep-alive socket can retire during a rate wait or a
+        // large copy. Reconnect on this same path before the dispatch claim.
+        if waited && epoch.is_none() && !slot.client.try_reuse() {
             epoch = Some(gate.lock().unwrap().epoch());
         }
         if let Some(epoch) = epoch
             && !backoff::connect(&mut slot.client, gate, &self.paths.failing, epoch).await
         {
-            plan.storage_error.get_or_init(|| RequestError::Transport);
+            self.setup_error = Some(RequestError::Transport);
+            if let Some((lane, shared)) = rdma {
+                lane.withdraw(shared, route.nic)?;
+            }
             return Err(Failure::Storage);
         }
         Ok(())
@@ -177,24 +208,42 @@ impl Connection for Lane {
 
     async fn issue(&mut self, _: u64) -> Result<Sample, Failure> {
         let plan = &self.plan;
-        let client = &mut self.slots[self.active].client;
-        let (method, data) = match plan.op {
-            OpType::Create => (
-                "PUT",
-                plan.items
-                    .payload_bytes(self.payload.take().expect("prepared body"), &self.scratch),
-            ),
-            OpType::Read => ("GET", &[] as &[u8]),
-            OpType::Delete => ("DELETE", &[] as &[u8]),
-            _ => return Err(Failure::Fatal("unsupported operation".into())),
+        let slot = &mut self.slots[self.active];
+        let client = &mut slot.client;
+        let mut moved = None;
+        if let Some((lane, shared)) = self.rdma.as_deref_mut().zip(self.paths.rdma.as_ref()) {
+            let nic = self.paths.routes[slot.route].nic;
+            moved = lane
+                .send(shared, nic, client, &self.path)
+                .await
+                .transpose()
+                .map_err(|(failure, reason)| {
+                    plan.storage_error.get_or_init(|| reason);
+                    failure
+                })?;
+        }
+        let bytes = if let Some(bytes) = moved {
+            self.payload = None;
+            bytes
+        } else {
+            let (method, data) = match plan.op {
+                OpType::Create => (
+                    "PUT",
+                    plan.items
+                        .payload_bytes(self.payload.take().expect("prepared body"), &self.scratch),
+                ),
+                OpType::Read => ("GET", &[] as &[u8]),
+                OpType::Delete => ("DELETE", &[] as &[u8]),
+                _ => return Err(Failure::Fatal("unsupported operation".into())),
+            };
+            client
+                .request_connected(method, &self.path, data)
+                .await
+                .map_err(|reason| {
+                    plan.storage_error.get_or_init(|| reason);
+                    Failure::Storage
+                })?
         };
-        let bytes = client
-            .request_connected(method, &self.path, data)
-            .await
-            .map_err(|reason| {
-                plan.storage_error.get_or_init(|| reason);
-                Failure::Storage
-            })?;
         if let Some(output) = &plan.output {
             plan.items
                 .write_row(
@@ -214,12 +263,28 @@ impl Connection for Lane {
 
     fn settled(&mut self, result: Option<&Sample>) {
         self.pending = None;
-        let counts = &mut self.slots[self.active].counts;
+        let slot = &mut self.slots[self.active];
+        let counts = &mut slot.counts;
         if let Some(sample) = result {
             counts.succeeded += 1;
             counts.bytes += sample.bytes;
+            if let Some(lane) = &self.rdma {
+                match lane.moved {
+                    rdma::Moved::Rdma => counts.over_rdma += 1,
+                    rdma::Moved::Http => counts.over_http += 1,
+                    rdma::Moved::None => {}
+                }
+            }
         } else {
             counts.failed += 1;
+            if let Some(reason) = self.setup_error.take() {
+                self.plan.storage_error.get_or_init(|| reason);
+                if let Some((lane, shared)) = self.rdma.as_deref_mut().zip(self.paths.rdma.as_ref())
+                    && reason == RequestError::RdmaPreparation
+                {
+                    lane.unprepared(shared, self.paths.routes[slot.route].nic);
+                }
+            }
         }
     }
 }
@@ -235,6 +300,9 @@ impl Drop for Lane {
         }
         for slot in &self.slots {
             self.paths.flush(slot);
+        }
+        if let Some((lane, shared)) = self.rdma.as_deref_mut().zip(self.paths.rdma.as_ref()) {
+            lane.flush(shared);
         }
     }
 }
@@ -264,6 +332,7 @@ mod tests {
             })
             .collect();
         Paths {
+            rdma: None,
             nics,
             routes: Vec::new(),
             next_nic: AtomicUsize::new(0),

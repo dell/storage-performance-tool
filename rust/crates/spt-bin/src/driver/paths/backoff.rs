@@ -49,6 +49,14 @@ impl Backoff {
             .or_else(|| (failing.load(Relaxed) == routes).then_some(self.epoch))
     }
 
+    /// The reserved attempt ended before it tried to connect. Another lane
+    /// may take the trial at once.
+    pub(super) fn abandon(&mut self, epoch: u64) {
+        if self.epoch == epoch {
+            self.trial = false;
+        }
+    }
+
     pub(super) fn epoch(&self) -> u64 {
         self.epoch
     }
@@ -97,6 +105,10 @@ fn one_trial_and_stale_failures_do_not_extend_the_deadline() {
         assert!(gate.begin(now - Duration::from_nanos(1)).is_none());
         assert_eq!(gate.until, Some(now));
     }
+    let trial = gate.begin(now).unwrap();
+    gate.abandon(old);
+    assert!(gate.begin(now).is_none());
+    gate.abandon(trial);
     let trial = gate.begin(now).unwrap();
     assert!(gate.begin(now).is_none());
     gate.finish(trial, true, now);

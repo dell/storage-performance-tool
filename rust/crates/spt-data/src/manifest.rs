@@ -1,5 +1,6 @@
 //! Legacy CsvItemInput and DataItemImpl records, not integrity manifests.
 //! No header, quoting or skipped lines. Never include input text in errors.
+use crate::SizeBounds;
 use std::fs::File;
 use std::io::{self, BufRead, BufReader, Read, Seek, Write};
 
@@ -7,7 +8,12 @@ pub const MAX_ROW: usize = 8192;
 const CACHE_BYTES: u64 = 4 * 1024 * 1024;
 const MAX_OFFSETS: usize = 1 << 18;
 
-fn read_row(reader: &mut impl BufRead, line: &mut Vec<u8>, count: u64) -> Result<usize, String> {
+/// Returns the row's length and item size, or no length at the end.
+fn read_row(
+    reader: &mut impl BufRead,
+    line: &mut Vec<u8>,
+    count: u64,
+) -> Result<(usize, u64), String> {
     line.clear();
     let n = reader
         .by_ref()
@@ -15,7 +21,7 @@ fn read_row(reader: &mut impl BufRead, line: &mut Vec<u8>, count: u64) -> Result
         .read_until(b'\n', line)
         .map_err(|_| format!("cannot read items file line {}", count + 1))?;
     if n == 0 {
-        return Ok(0);
+        return Ok((0, 0));
     }
     if n > MAX_ROW {
         return Err(format!(
@@ -23,8 +29,8 @@ fn read_row(reader: &mut impl BufRead, line: &mut Vec<u8>, count: u64) -> Result
             count + 1
         ));
     }
-    Row::parse(line, count)?;
-    Ok(n)
+    let size = Row::parse(line, count)?.size;
+    Ok((n, size as u64))
 }
 
 /// Read the listed size under the same validation as workload preparation.
@@ -60,7 +66,7 @@ pub fn visit_inventory(
     let mut line = Vec::new();
     let mut count = 0;
     let mut remaining = meta.len();
-    while read_row(&mut reader, &mut line, count)? != 0 {
+    while read_row(&mut reader, &mut line, count)?.0 != 0 {
         remaining = remaining
             .checked_sub(line.len() as u64)
             .ok_or("items file changed during preparation")?;
@@ -85,7 +91,7 @@ pub(crate) struct Manifest {
     storage: Storage,
     offsets: Vec<u64>,
     stride: u64,
-    count: u64,
+    sizes: SizeBounds,
 }
 
 impl Manifest {
@@ -111,14 +117,15 @@ impl Manifest {
         };
         let mut offsets = Vec::new();
         let mut stride = 1u64;
-        let mut count = 0u64;
+        let mut sizes = SizeBounds::default();
         let mut pos = 0u64;
         let mut line = Vec::new();
         loop {
             if cancelled() {
                 return Err("inventory preparation cancelled".into());
             }
-            let n = read_row(&mut reader, &mut line, count)?;
+            let count = sizes.items;
+            let (n, size) = read_row(&mut reader, &mut line, count)?;
             if n == 0 {
                 break;
             }
@@ -139,7 +146,7 @@ impl Manifest {
             if let Some(bytes) = &mut cached {
                 bytes.extend_from_slice(&line);
             }
-            count += 1;
+            sizes.record(size);
         }
         if pos != meta.len() {
             return Err("items file changed during preparation".into());
@@ -152,12 +159,16 @@ impl Manifest {
             storage,
             offsets,
             stride,
-            count,
+            sizes,
         })
     }
 
     pub(crate) fn len(&self) -> u64 {
-        self.count
+        self.sizes.items
+    }
+
+    pub(crate) fn sizes(&self) -> &SizeBounds {
+        &self.sizes
     }
 
     pub(crate) fn with_row<T>(
@@ -165,7 +176,7 @@ impl Manifest {
         index: u64,
         f: impl FnOnce(Row<'_>) -> T,
     ) -> Result<T, String> {
-        if index >= self.count {
+        if index >= self.sizes.items {
             return Err("items file index out of range".into());
         }
         let pos = self.offsets[(index / self.stride) as usize];

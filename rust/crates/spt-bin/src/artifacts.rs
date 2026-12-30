@@ -28,8 +28,11 @@ pub fn open_for_engine(
     let dir = root.join(id);
     fs::create_dir(&dir).map_err(|_| "cannot create step directory, use a fresh step id")?;
     let create = || -> io::Result<()> {
-        for name in ["errors.log", "messages.log"] {
-            File::create_new(dir.join(name))?;
+        File::create_new(dir.join("errors.log"))?;
+        let mut messages = File::create_new(dir.join("messages.log"))?;
+        let rdma = redacted["storage"]["driver"]["type"] == "s3-rdma";
+        if rdma && !spt_core::uses_rdma(redacted) {
+            writeln!(messages, "RDMA disabled by configuration, using HTTP")?;
         }
         serde_yaml_ng::to_writer(File::create_new(dir.join("config.yaml"))?, redacted)
             .map_err(io::Error::other)?;
@@ -38,6 +41,19 @@ pub fn open_for_engine(
     };
     create().map_err(|_| "cannot save step configuration")?;
     Ok(dir)
+}
+
+// The names that v5 gives in event.loops.json.
+pub(crate) fn event_route(bound: bool) -> &'static str {
+    if bound { "nic_set" } else { "default" }
+}
+
+pub(crate) fn event_source(threads: u64) -> &'static str {
+    if threads > 0 {
+        "storage.driver.threads"
+    } else {
+        "default"
+    }
 }
 
 pub fn finish(step: &Step, v: &Value, id: &str, shards: usize, report: &Report) -> io::Result<()> {
@@ -62,9 +78,15 @@ pub fn finish(step: &Step, v: &Value, id: &str, shards: usize, report: &Report) 
         fs::write(dir.join(name), &row)?;
     }
     let threads = &v["storage"]["driver"]["threads"];
+    let threads = threads
+        .as_u64()
+        .or_else(|| threads.as_str()?.parse().ok())
+        .unwrap_or_default();
+    let route = event_route(step.paths.is_some());
+    let source = event_source(threads);
     let contexts = if step.client.is_some() {
         vec![
-            json!({"context_index":0,"route":"s3","driver_threads":threads,"source":if threads==0 {"auto"} else {"configured"},"event_loops":shards}),
+            json!({"context_index":0,"route":route,"driver_threads":threads,"source":source,"event_loops":shards}),
         ]
     } else {
         Vec::new()

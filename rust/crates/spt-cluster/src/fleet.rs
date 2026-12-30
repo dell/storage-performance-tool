@@ -227,7 +227,7 @@ impl<S: Session> Fleet<S> {
         let preparation_start = std::time::Instant::now();
         for input in &inputs {
             let values = input.config.values();
-            if !crate::step_interfaces(values)?.is_empty() {
+            if spt_core::uses_rdma(values) || !crate::step_interfaces(values)?.is_empty() {
                 let end = preparation_start
                     .checked_add(preparation_timeout(values)?)
                     .ok_or("invalid preparation timeout")?;
@@ -412,7 +412,7 @@ async fn prepare<S: Session>(
     let participants = inputs.len();
     let setup = inputs
         .iter()
-        .any(|input| input.config.values()["storage"]["driver"]["type"] == "s3");
+        .any(|input| spt_core::uses_s3(input.config.values()));
     let mut tasks = JoinSet::new();
     for (member, input) in members.iter().zip(inputs) {
         let ordinal = member.ordinal;

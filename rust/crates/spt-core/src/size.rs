@@ -5,6 +5,19 @@ pub fn parse_cli(text: &str) -> Option<u64> {
     parse_engine(text.trim())
 }
 
+/// Whole numbers only, with optional space before the unit, as the Go CLI
+/// reads transfer thresholds.
+pub fn parse_whole(text: &str) -> Option<u64> {
+    let text = text.trim();
+    let digits = text.bytes().take_while(u8::is_ascii_digit).count();
+    let (number, unit) = text.split_at(digits);
+    let bytes = number
+        .parse::<u64>()
+        .ok()?
+        .checked_mul(scale(unit.trim_start())?)?;
+    (bytes <= i64::MAX as u64).then_some(bytes)
+}
+
 /// Fixed sizes in Java BinarySizeFormat syntax. Fractional bytes truncate.
 /// Keep integer precision even above 2^53 and never turn a positive limit into zero.
 pub fn parse_engine(text: &str) -> Option<u64> {
@@ -61,6 +74,16 @@ fn scale(suffix: &str) -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn thresholds_are_whole_numbers() {
+        assert_eq!(parse_whole(" 4 MiB "), Some(4 << 20));
+        assert_eq!(parse_whole("0"), Some(0));
+        assert_eq!(parse_whole("7EB"), Some(7 << 60));
+        for invalid in ["", "MB", "1.5MB", "-1", "+1", "1 0", "8EB", "1MiBs"] {
+            assert_eq!(parse_whole(invalid), None, "{invalid}");
+        }
+    }
 
     #[test]
     fn shared_binary_units_and_signed_long_bound() {

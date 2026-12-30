@@ -2,7 +2,7 @@
 //! Admission and queue transitions follow the native v5 transport.
 mod layout;
 use super::{Destroy, Domain, Library, Ptr, Result, Runtime};
-use crate::RdmaLease;
+use crate::{RdmaLease, Refusal};
 use layout::{Entry, Mlx, Modify, Port, Queue, Receive};
 use spt_driver_s3::{
     Client,
@@ -12,7 +12,7 @@ use spt_nic::Gid;
 use std::{
     ffi::{CString, c_int},
     ptr::{NonNull, null_mut},
-    rc::Rc,
+    sync::Arc,
 };
 
 type Supported = unsafe extern "C" fn(Ptr) -> bool;
@@ -86,10 +86,15 @@ struct Route {
 }
 
 impl Domain {
-    fn route(&self, gid: &Gid, interface: u32) -> Result<Route> {
-        let index = u8::try_from(gid.index).map_err(|_| "RDMA GID index out of range")?;
+    /// A query that fails is judged by its code. An answer that does not fit
+    /// the plan means that the device is unavailable.
+    fn route(&self, gid: &Gid, interface: u32) -> std::result::Result<Route, Refusal> {
+        let index = u8::try_from(gid.index)
+            .map_err(|_| Refusal::Unavailable("RDMA GID index out of range"))?;
         if interface == 0 || gid.port != u32::from(PORT) || !gid.roce_v2 {
-            return Err("expected a selected RoCE v2 port 1 GID");
+            return Err(Refusal::Unavailable(
+                "expected a selected RoCE v2 port 1 GID",
+            ));
         }
         let mut port = Port::default();
         let mut entry = Entry::default();
@@ -98,21 +103,32 @@ impl Domain {
         // SAFETY: the context is open, both outputs are initialized and
         // writable. query_port uses the compatible public prefix.
         unsafe {
-            if (api.query_port)(ctx, PORT, &mut port) != 0
-                || port.state != ACTIVE
-                || port.layer != ETHERNET
-                || !(1..=5).contains(&port.mtu)
-            {
-                return Err("RDMA port 1 is not active Ethernet with a valid MTU");
+            let code = (api.query_port)(ctx, PORT, &mut port);
+            if code != 0 {
+                return Err(Refusal::provider(code, "cannot query the RDMA port"));
             }
-            if (api.query_gid)(ctx, gid.port, gid.index, &mut entry, 0, size_of::<Entry>()) != 0
-                || entry.interface != interface
+            if port.state != ACTIVE || port.layer != ETHERNET || !(1..=5).contains(&port.mtu) {
+                return Err(Refusal::Unavailable(
+                    "RDMA port 1 is not active Ethernet with a valid MTU",
+                ));
+            }
+            const CHANGED: Refusal =
+                Refusal::Unavailable("selected RDMA address or interface changed");
+            let code = (api.query_gid)(ctx, gid.port, gid.index, &mut entry, 0, size_of::<Entry>());
+            // The table no longer has an entry at this index.
+            if code == libc::ENODATA {
+                return Err(CHANGED);
+            }
+            if code != 0 {
+                return Err(Refusal::provider(code, "cannot query the RDMA address"));
+            }
+            if entry.interface != interface
                 || entry.port != gid.port
                 || entry.index != gid.index
                 || entry.kind != ROCE_V2
                 || entry.gid != gid.address.to_ipv6_mapped().octets()
             {
-                return Err("selected RDMA address or interface changed");
+                return Err(CHANGED);
             }
         }
         Ok(Route {
@@ -126,7 +142,7 @@ impl Domain {
 
 /// Own the DCT, its queues and the protection domain used for registration.
 pub struct Target {
-    domain: Rc<Domain>,
+    domain: Arc<Domain>,
     route: Route,
     cq: Option<NonNull<std::ffi::c_void>>,
     srq: Option<NonNull<std::ffi::c_void>>,
@@ -134,23 +150,40 @@ pub struct Target {
     number: u32,
 }
 
+// SAFETY: verbs objects outside a thread domain may be used and destroyed
+// from any thread (ibv_alloc_td(3)). The queues are created before the
+// target is shared and destroyed once by its last owner.
+unsafe impl Send for Target {}
+// SAFETY: as above. A shared target is only read to build a token.
+unsafe impl Sync for Target {}
+
 impl Runtime {
     /// Recheck the worker's planned route against the provider before
     /// allocating any data buffers. Never fall back to another GID.
-    pub fn target(self: &Rc<Self>, nic: &str, gid: &Gid) -> Result<Rc<Target>> {
+    pub fn target(
+        self: &Arc<Self>,
+        nic: &str,
+        gid: &Gid,
+    ) -> std::result::Result<Arc<Target>, Refusal> {
         let name = CString::new(nic).map_err(|_| "invalid RDMA interface name")?;
         // SAFETY: the interface name is a NUL-terminated string.
         let index = unsafe { libc::if_nametoindex(name.as_ptr()) };
         if index == 0 || !gid.roce_v2 || gid.port != u32::from(PORT) || gid.index > u8::MAX.into() {
-            return Err("expected a selected RoCE v2 port 1 GID");
+            return Err(Refusal::Unavailable(
+                "expected a selected RoCE v2 port 1 GID",
+            ));
         }
-        let domain = Rc::new(self.domain(&gid.device)?);
-        Target::create(domain, gid, index).map(Rc::new)
+        let domain = Arc::new(self.domain(&gid.device)?);
+        Target::create(domain, gid, index).map(Arc::new)
     }
 }
 
 impl Target {
-    fn create(domain: Rc<Domain>, gid: &Gid, interface: u32) -> Result<Self> {
+    fn create(
+        domain: Arc<Domain>,
+        gid: &Gid,
+        interface: u32,
+    ) -> std::result::Result<Self, Refusal> {
         crate::healthy()?;
         let result = Self::build(domain, gid, interface);
         // Rollback can fail after a transition error.
@@ -158,7 +191,7 @@ impl Target {
         result
     }
 
-    fn build(domain: Rc<Domain>, gid: &Gid, interface: u32) -> Result<Self> {
+    fn build(domain: Arc<Domain>, gid: &Gid, interface: u32) -> std::result::Result<Self, Refusal> {
         let route = domain.route(gid, interface)?;
         let mut target = Self {
             domain,
@@ -179,16 +212,16 @@ impl Target {
         // SAFETY: ctx and pd are a live pair. Each successful allocation is
         // owned by target immediately, including across partial failures.
         unsafe {
-            target.cq = NonNull::new((api.create_cq)(ctx, 128, null_mut(), null_mut(), 0));
-            let cq = target
-                .cq
-                .ok_or("RDMA completion queue creation failed")?
-                .as_ptr();
-            target.srq = NonNull::new((api.create_srq)(pd, &mut rx));
-            let shared = target
-                .srq
-                .ok_or("RDMA shared receive queue creation failed")?
-                .as_ptr();
+            let cq = Refusal::unless("RDMA completion queue creation failed", || {
+                (api.create_cq)(ctx, 128, null_mut(), null_mut(), 0)
+            })?;
+            target.cq = Some(cq);
+            let cq = cq.as_ptr();
+            let shared = Refusal::unless("RDMA shared receive queue creation failed", || {
+                (api.create_srq)(pd, &mut rx)
+            })?;
+            target.srq = Some(shared);
+            let shared = shared.as_ptr();
             let mut queue = Queue {
                 send: cq,
                 receive: cq,
@@ -206,16 +239,20 @@ impl Target {
                 key: DC_KEY, // MLX5DV_QP_INIT_ATTR_MASK_DC, DCT
                 ..Default::default()
             };
-            target.qp = NonNull::new((api.create_qp)(ctx, &mut queue, &mut mlx));
-            let qp = target.qp.ok_or("RDMA DC target creation failed")?.as_ptr();
+            let qp = Refusal::unless("RDMA DC target creation failed", || {
+                (api.create_qp)(ctx, &mut queue, &mut mlx)
+            })?;
+            target.qp = Some(qp);
+            let qp = qp.as_ptr();
             let mut init = Modify {
                 state: INIT,
                 port: PORT,
                 access: super::ACCESS,
                 ..Default::default()
             };
-            if (api.modify)(qp, &mut init, INIT_MASK) != 0 {
-                return Err("RDMA DC target INIT failed");
+            let code = (api.modify)(qp, &mut init, INIT_MASK);
+            if code != 0 {
+                return Err(Refusal::provider(code, "RDMA DC target INIT failed"));
             }
             let mut ready = Modify {
                 state: RTR,
@@ -230,21 +267,22 @@ impl Target {
                 },
                 ..Default::default()
             };
-            if (api.modify)(qp, &mut ready, RTR_MASK) != 0 {
-                return Err("RDMA DC target RTR failed");
+            let code = (api.modify)(qp, &mut ready, RTR_MASK);
+            if code != 0 {
+                return Err(Refusal::provider(code, "RDMA DC target RTR failed"));
             }
             // The public qp_num field is valid only after RTR.
             target.number = qp.byte_add(layout::QP_NUMBER).cast::<u32>().read();
         }
         if target.number > 0xff_ffff {
-            return Err("invalid RDMA DC target number");
+            return Err("invalid RDMA DC target number".into());
         }
         Ok(target)
     }
 
     /// A verification probe must release the queues and the domain.
-    pub fn close(self: Rc<Self>) -> Result<()> {
-        if Rc::strong_count(&self) != 1 || Rc::strong_count(&self.domain) != 1 {
+    pub fn close(self: Arc<Self>) -> Result<()> {
+        if Arc::strong_count(&self) != 1 || Arc::strong_count(&self.domain) != 1 {
             drop(self);
             crate::healthy()?;
             return Err("RDMA target still in use");
@@ -253,7 +291,7 @@ impl Target {
         crate::healthy()
     }
 
-    pub fn domain(&self) -> Rc<Domain> {
+    pub fn domain(&self) -> Arc<Domain> {
         self.domain.clone()
     }
 
@@ -262,7 +300,7 @@ impl Target {
     }
 
     /// Fill exactly the bytes proposed for a PUT, even on a reused lease.
-    pub fn put(self: &Rc<Self>, mut lease: RdmaLease, payload: &[u8]) -> Result<Transfer> {
+    pub fn put(self: &Arc<Self>, mut lease: RdmaLease, payload: &[u8]) -> Result<Transfer> {
         crate::healthy()?;
         let result = (|| {
             let bytes = u32::try_from(payload.len()).map_err(|_| "RDMA payload too large")?;
@@ -273,17 +311,18 @@ impl Target {
         result
     }
 
-    pub fn get(self: &Rc<Self>, lease: RdmaLease, bytes: u32) -> Result<Transfer> {
+    pub fn get(self: &Arc<Self>, lease: RdmaLease, bytes: u32) -> Result<Transfer> {
         crate::healthy()?;
         let result = self.offer(lease, bytes, Operation::Get);
         crate::healthy()?;
         result
     }
 
-    fn offer(self: &Rc<Self>, lease: RdmaLease, bytes: u32, op: Operation) -> Result<Transfer> {
+    fn offer(self: &Arc<Self>, lease: RdmaLease, bytes: u32, op: Operation) -> Result<Transfer> {
         let region = lease.0.as_ref().unwrap();
-        let owner: Rc<dyn crate::Registrar> = self.domain();
-        if !Rc::ptr_eq(&region.owner, &owner) || bytes as usize > region.length {
+        // Compare without touching the shared reference count.
+        let domain = Arc::as_ptr(&self.domain).cast::<()>();
+        if Arc::as_ptr(&region.owner).cast::<()>() != domain || bytes as usize > region.length {
             return Err("invalid RDMA target or transfer length");
         }
         // SAFETY: this region was registered by our domain and remains
@@ -335,22 +374,34 @@ impl Drop for Target {
 /// A live request. Tokens contain a remote key and must never be logged.
 pub struct Transfer {
     lease: RdmaLease,
-    _target: Rc<Target>,
+    _target: Arc<Target>,
     token: Token,
     op: Operation,
 }
 
 impl Transfer {
+    /// Recover the lease without ever publishing the token.
+    pub(crate) fn unsent(self) -> RdmaLease {
+        self.lease
+    }
+
+    /// Release a transfer that was never sent, without keeping its buffer.
+    pub fn discard(self) -> Result<()> {
+        self.lease.close()
+    }
+
     /// Keep the registration and target alive until the entire HTTP reply
     /// is consumed. Cancellation and all errors retire the registration.
     /// No safe method recycles a buffer based on a peer's assertion alone.
     pub async fn send(
-        self,
+        mut self,
         client: &mut Client,
         path: &str,
         policy: Policy,
     ) -> std::result::Result<(Receipt, Completed), Error> {
         crate::healthy().map_err(|_| Error::Quarantined)?;
+        // Holds until the complete final response, also when cancelled.
+        self.lease.expose(true);
         match client.propose(self.op, path, &self.token, policy).await {
             Ok(receipt) => Ok((receipt, Completed(self))),
             Err(error) => {
@@ -378,7 +429,9 @@ impl Completed {
     /// The caller must have established that the remote operation is complete
     /// and the peer cannot initiate another access using the token.
     pub unsafe fn confirmed(self) -> RdmaLease {
-        self.0.lease
+        let mut lease = self.0.lease;
+        lease.expose(false);
+        lease
     }
 }
 

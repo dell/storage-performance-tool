@@ -557,14 +557,15 @@ mod tests {
         assert!(!stalled(1, 0, 35));
         assert!(!stalled(2, 100, 40));
         assert!(!stalled(3, 100, 41));
-        assert!(!stalled(4, 100, 70));
-        assert!(!stalled(5, 100, 71));
+        // Enough completions, but only 29 seconds. Must not confirm.
+        assert!(!stalled(5, 100, 70));
+        assert!(!stalled(6, 100, 71));
         // A byte increase on the confirmation sweep cancels the stop.
-        assert!(!stalled(5, 120, 72));
-        assert!(!stalled(6, 120, 73));
-        assert!(!stalled(7, 120, 110));
-        assert!(!stalled(7, 120, 111));
-        assert!(!stalled(8, 120, 112));
-        assert!(stalled(8, 120, 113));
+        assert!(!stalled(6, 120, 72));
+        assert!(!stalled(7, 120, 73));
+        assert!(!stalled(8, 120, 110));
+        assert!(!stalled(8, 120, 111));
+        assert!(!stalled(9, 120, 112));
+        assert!(stalled(9, 120, 113));
     }
 }

@@ -10,11 +10,26 @@ use std::{
 thread_local! {
     static EVENTS: RefCell<String> = const { RefCell::new(String::new()) };
     static FAIL: Cell<char> = const { Cell::new(' ') };
+    static CODE: Cell<c_int> = const { Cell::new(libc::EPERM) };
 }
 
 fn event(c: char) -> bool {
     EVENTS.with_borrow_mut(|s| s.push(c));
-    FAIL.get() == c
+    if FAIL.get() != c {
+        return false;
+    }
+    // Code zero is a failure that leaves errno alone.
+    if CODE.get() != 0 {
+        // SAFETY: errno belongs to this thread.
+        unsafe { *libc::__errno_location() = CODE.get() };
+    }
+    true
+}
+
+/// A code that a successful call may leave behind.
+fn stale() {
+    // SAFETY: errno belongs to this thread.
+    unsafe { *libc::__errno_location() = libc::EOPNOTSUPP };
 }
 
 fn marker() -> Ptr {
@@ -23,7 +38,7 @@ fn marker() -> Ptr {
 
 unsafe extern "C" fn port(_: Ptr, number: u8, attr: *mut Port) -> c_int {
     if number != 1 || event('P') {
-        return -1;
+        return CODE.get();
     }
     // SAFETY: the caller passes a writable port attribute.
     let attr = unsafe { &mut *attr };
@@ -42,8 +57,9 @@ unsafe extern "C" fn gid(
     size: usize,
 ) -> c_int {
     if flags != 0 || size != 32 || event('G') {
-        return -1;
+        return CODE.get();
     }
+    stale();
     // SAFETY: the caller supplies a writable Entry.
     unsafe {
         entry.write(Entry {
@@ -109,7 +125,7 @@ unsafe extern "C" fn modify(qp: Ptr, attr: *mut Modify, mask: c_int) -> c_int {
             unsafe { qp.byte_add(52).cast::<u32>().write(0x1234) };
             0
         }
-        _ => -1,
+        _ => CODE.get(),
     }
 }
 unsafe extern "C" fn register(_: Ptr, _: Ptr, _: usize, _: c_int) -> Ptr {
@@ -169,8 +185,8 @@ fn plan() -> Gid {
     }
 }
 
-fn domain() -> Rc<Domain> {
-    let runtime = Rc::new(Runtime {
+fn domain() -> Arc<Domain> {
+    let runtime = Arc::new(Runtime {
         api: Api {
             supported,
             query_port: port,
@@ -194,7 +210,7 @@ fn domain() -> Rc<Domain> {
         deregister,
         _libraries: std::array::from_fn(|_| Library::open(c"libc.so.6").unwrap()),
     });
-    Rc::new(Domain {
+    Arc::new(Domain {
         runtime,
         context: NonNull::new(marker()).unwrap(),
         pd: NonNull::new(marker()).unwrap(),
@@ -213,8 +229,30 @@ fn each_failed_transition_releases_only_live_dependencies_in_reverse() {
         ('R', "PGCSQIRqscpd"),
     ] {
         FAIL.set(fail);
-        assert!(Target::create(domain(), &plan(), 42).is_err());
-        assert_eq!(EVENTS.take(), expected);
+        // Only a device that cannot do this may be replaced by HTTP.
+        for (code, denied) in [
+            (libc::EPERM, true),
+            (libc::ENOMEM, true),
+            (libc::EINVAL, true),
+            // The provider gave no reason, after a successful GID query
+            // had left one behind.
+            (0, true),
+            (libc::ENODATA, fail != 'G'),
+            (libc::EOPNOTSUPP, false),
+        ] {
+            // A returned code of zero is a success.
+            if code == 0 && !matches!(fail, 'C' | 'S' | 'Q') {
+                continue;
+            }
+            CODE.set(code);
+            let refusal = Target::create(domain(), &plan(), 42).err().unwrap();
+            assert_eq!(
+                matches!(refusal, Refusal::Denied(_)),
+                denied,
+                "{fail} {code}"
+            );
+            assert_eq!(EVENTS.take(), expected);
+        }
     }
 }
 
@@ -260,7 +298,7 @@ fn offer_owns_registration_and_target_until_completion_or_abandonment() {
     .unwrap();
     let engine = Engine::new(budget, u64::MAX, Pages::Transparent);
     for confirm in [false, true] {
-        let target = Rc::new(Target::create(domain(), &plan(), 42).unwrap());
+        let target = Arc::new(Target::create(domain(), &plan(), 42).unwrap());
         assert_eq!(target.active_mtu(), 4096);
         let lease = RdmaLease::register(&engine.pool(1 << 20), target.domain(), 1 << 20).unwrap();
         let address = lease.0.as_ref().unwrap().mapping.address.as_ptr() as usize;
@@ -309,7 +347,7 @@ async fn registration_survives_until_final_http_receipt_or_cancellation() {
     for cancel in [false, true] {
         client.connect().await.unwrap();
         let mut peer = BufReader::new(listener.accept().await.unwrap().0);
-        let target = Rc::new(Target::create(domain(), &plan(), 42).unwrap());
+        let target = Arc::new(Target::create(domain(), &plan(), 42).unwrap());
         let lease = RdmaLease::register(&engine.pool(1 << 20), target.domain(), 1 << 20).unwrap();
         let transfer = target.get(lease, 64).unwrap();
         drop(target);
@@ -359,7 +397,7 @@ fn failed_queue_rollback_fences_sibling_registrations() {
     let pool = engine.pool(2 << 20);
     FAIL.set('!');
     let failure = Target::create(domain(), &plan(), 42);
-    assert_eq!(failure.err(), Some(crate::QUARANTINED));
+    assert_eq!(failure.err(), Some(crate::QUARANTINED.into()));
     assert_eq!(
         RdmaLease::register(&pool, sibling, 64).err(),
         Some(crate::QUARANTINED)
@@ -372,7 +410,7 @@ fn failed_deregistration_blocks_an_existing_target() {
         return;
     }
     let engine = crate::tests::engine(4 << 20, 4 << 20);
-    let target = Rc::new(Target::create(domain(), &plan(), 42).unwrap());
+    let target = Arc::new(Target::create(domain(), &plan(), 42).unwrap());
     let pool = engine.pool(2 << 20);
     let a = RdmaLease::register(&pool, target.domain(), 64).unwrap();
     let b = RdmaLease::register(&pool, target.domain(), 64).unwrap();
@@ -382,7 +420,7 @@ fn failed_deregistration_blocks_an_existing_target() {
     assert_eq!(target.get(b, 64).err(), Some(crate::QUARANTINED));
     assert_eq!(
         target.domain.runtime.domain("fixture").err(),
-        Some(crate::QUARANTINED)
+        Some(crate::QUARANTINED.into())
     );
 }
 
@@ -392,12 +430,7 @@ fn pool_close_reports_final_domain_failure() {
         return;
     }
     let engine = crate::tests::engine(4 << 20, 4 << 20);
-    let pool = crate::NicPool {
-        nic: "fixture".into(),
-        owner: domain(),
-        pool: engine.pool(1 << 20),
-        idle: Vec::new(),
-    };
+    let pool = crate::NicPool::new("fixture".into(), domain(), engine.pool(1 << 20));
     FAIL.set('p');
     assert_eq!(pool.close(), Err(crate::QUARANTINED));
     assert_eq!(EVENTS.take(), "p");
@@ -409,7 +442,7 @@ fn busy_domain_does_not_mask_target_teardown_failure() {
         return;
     }
     let owner = domain();
-    let target = Rc::new(Target::create(owner.clone(), &plan(), 42).unwrap());
+    let target = Arc::new(Target::create(owner.clone(), &plan(), 42).unwrap());
     FAIL.set('q');
     assert_eq!(target.close(), Err(crate::QUARANTINED));
     assert_eq!(EVENTS.take(), "PGCSQIRq");
@@ -421,12 +454,7 @@ fn rejection_reports_foreign_lease_cleanup_failure() {
         return;
     }
     let engine = crate::tests::engine(4 << 20, 4 << 20);
-    let mut pool = crate::NicPool {
-        nic: "fixture".into(),
-        owner: domain(),
-        pool: engine.pool(1 << 20),
-        idle: Vec::new(),
-    };
+    let mut pool = crate::NicPool::new("fixture".into(), domain(), engine.pool(1 << 20));
     let lease = RdmaLease::register(&pool.pool, domain(), 64).unwrap();
     FAIL.set('m');
     assert_eq!(pool.recycle(lease), Err(crate::QUARANTINED));

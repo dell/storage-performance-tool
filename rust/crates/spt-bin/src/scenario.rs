@@ -271,26 +271,33 @@ impl ValidatedStep {
 
     pub fn prepare_until(self, cancel: &AtomicBool) -> Result<PreparedStep, StepError> {
         let Some(timeout) = self.preparation_timeout else {
-            return self.open_local();
+            return self.open_local(&|| cancel.load(Relaxed));
         };
         let deadline = Instant::now()
             .checked_add(timeout)
             .ok_or("invalid preparation timeout")?;
-        // DNS and local inventory reads can block. This helper cannot open
-        // output files, provision a bucket or issue an object request.
+        // DNS, local inventory reads and memory registration can block. This
+        // helper cannot open output files, provision a bucket or issue an
+        // object request. Once abandoned, it stops and releases its devices.
+        let abandoned = Arc::new(AtomicBool::new(false));
+        let stop = abandoned.clone();
+        let give_up = |reason: &str| {
+            abandoned.store(true, Relaxed);
+            Err(StepError::Execution(reason.into()))
+        };
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::Builder::new()
             .name("spt-prepare".to_owned())
             .spawn(move || {
-                let _ = tx.send(self.open_local());
+                let _ = tx.send(self.open_local(&|| stop.load(Relaxed)));
             })
             .map_err(|_| StepError::Execution("cannot start NIC preparation".into()))?;
         loop {
             if cancel.load(Relaxed) {
-                return Err(StepError::Execution("run cancelled".into()));
+                return give_up("run cancelled");
             }
             let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
-                return Err(StepError::Execution("NIC preparation timed out".into()));
+                return give_up("NIC preparation timed out");
             };
             match rx.recv_timeout(remaining.min(std::time::Duration::from_millis(50))) {
                 Ok(result) => {
@@ -306,14 +313,18 @@ impl ValidatedStep {
         }
     }
 
-    fn open_local(self) -> Result<PreparedStep, StepError> {
-        self.open(false)?
+    fn open_local(self, stop: &dyn Fn() -> bool) -> Result<PreparedStep, StepError> {
+        self.open(false, stop)?
             .ok_or_else(|| StepError::Execution("empty item input".into()))
     }
 
     // A worker with an empty finite slice or timed input participates in the
     // barrier but never opens a lane. Standalone empty files remain errors.
-    fn open(self, participant: bool) -> Result<Option<PreparedStep>, StepError> {
+    fn open(
+        self,
+        participant: bool,
+        stop: &dyn Fn() -> bool,
+    ) -> Result<Option<PreparedStep>, StepError> {
         let Self {
             id,
             home,
@@ -352,15 +363,17 @@ impl ValidatedStep {
             _ => None,
         };
         let target = target
-            .map(|t| t.resolve(&items, &mut limits))
-            .transpose()
-            .map_err(|e| {
-                if inventory {
-                    StepError::Execution(e)
-                } else {
-                    StepError::Configuration(e)
-                }
-            })?;
+            .map(|t| {
+                let bucket = driver::first_bucket(&items).map_err(|e| {
+                    if inventory {
+                        StepError::Execution(e)
+                    } else {
+                        StepError::Configuration(e)
+                    }
+                })?;
+                t.resolve(op, bucket, &items, &mut limits, stop)
+            })
+            .transpose()?;
         let plan = Plan {
             items,
             shuffle,
@@ -407,6 +420,9 @@ impl PreparedStep {
             && let (Some(paths), Some(run)) = (paths, run)
             && !dir.join("nic.paths.csv").exists()
         {
+            // The step already failed. A cleanup failure also quarantines
+            // the process, so the next RDMA step reports it.
+            let _ = paths.release();
             paths
                 .write(&dir, run, &id, None)
                 .map_err(|_| "cannot write NIC path evidence")?;
@@ -461,8 +477,8 @@ impl PreparedStep {
             last_publish: Mutex::new(Instant::now()),
             precondition,
         });
-        let report = if let Some(paths) = paths {
-            let work = driver::paths::Work {
+        let mut report = if let Some(paths) = paths.clone() {
+            let work = driver::paths::Bound {
                 step: step.clone(),
                 paths,
                 shards: limits.shards,
@@ -471,7 +487,13 @@ impl PreparedStep {
         } else {
             spt_engine::run(step.clone(), limits, cancel)?
         };
+        // The measured time ends before the devices are released.
         step.metrics.finish();
+        if let Some(paths) = &paths
+            && let Err(reason) = paths.release()
+        {
+            report.error.get_or_insert(reason);
+        }
         if let Some((_, progress)) = &measurement
             && let Some(cut) = step.metrics.progress()
         {

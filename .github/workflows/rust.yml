@@ -111,6 +111,7 @@ jobs:
           binary=rust/target/debug/spt
           python3 rust/tests/faults.py "$binary"
           python3 rust/tests/faults.py "$binary" --bound
+          python3 rust/tests/rdma.py "$binary"
           python3 rust/tests/node.py "$binary" --seconds 30
           rust/tests/local-s3.sh "$binary"
           python3 -m venv "$RUNNER_TEMP/differential"

@@ -177,7 +177,13 @@ impl Client {
         if !(200..300).contains(&response.status) {
             return Err(Error::Http(response.status));
         }
-        reply.classify(op, token.bytes, response.bytes, policy)
+        match reply.classify(op, token.bytes, response.bytes, policy)? {
+            // An object read over HTTP follows the rules of every other GET.
+            Receipt::HttpFallback { .. } if response.status != 200 => {
+                Err(Error::Http(response.status))
+            }
+            receipt => Ok(receipt),
+        }
     }
 }
 

@@ -123,6 +123,22 @@ async fn proposals_require_preconnect_and_trust_only_final_response_headers() {
             "data",
             Ok(Receipt::HttpFallback { bytes: 4 }),
         ),
+        (
+            Get,
+            fallback,
+            "202 Accepted",
+            "",
+            "data",
+            Err(Error::Http(202)),
+        ),
+        (
+            Get,
+            fallback,
+            "204 No Content",
+            "",
+            "",
+            Err(Error::Http(204)),
+        ),
         (Get, strict, "200 OK", "", "data", Err(Error::Declined)),
         (
             Get,

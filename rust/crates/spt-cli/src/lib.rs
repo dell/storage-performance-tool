@@ -3,6 +3,7 @@ mod args;
 mod hosts;
 pub mod nic_plan;
 mod plan;
+mod rdma;
 pub mod status;
 mod storage;
 pub mod verify;
@@ -26,6 +27,8 @@ pub struct Run {
     pub steps: Vec<Step>,
     /// Private config setters. Pass in process only, before merging the step overlays.
     pub engine_args: Vec<String>,
+    /// The generated steps select the S3-RDMA driver.
+    pub rdma: bool,
     pub script: Option<PathBuf>,
     /// Private write inventory to remove after successful cleanup, before indexing.
     pub temporary_items: Option<PathBuf>,
@@ -148,6 +151,7 @@ impl Flags {
             output,
             steps: vec![],
             engine_args: vec![],
+            rdma: false,
             script: self.scenario.take(),
             temporary_items: None,
             headless: self.headless,
@@ -194,7 +198,8 @@ impl Flags {
         {
             return Err("--interfaces requires an S3 workload".into());
         }
-        let bucket = if workload == Workload::Mock {
+        let target = if workload == Workload::Mock {
+            self.rdma.check(self.s3_driver.as_deref(), &env)?;
             None
         } else {
             Some(self.s3(&env, &mut run)?)
@@ -230,7 +235,7 @@ impl Flags {
             return Err("choose either --host-interfaces or engine interface overrides".into());
         }
         run.engine_args.extend(overrides);
-        self.plan(&mut run, workload, bucket, threads, &label, &stamp)?;
+        self.plan(&mut run, workload, target, threads, &label, &stamp)?;
         Ok(run)
     }
 

@@ -1,6 +1,8 @@
 use rustls::crypto::aws_lc_rs::{default_provider, kx_group};
 use rustls::pki_types::ServerName;
 use rustls::{ClientConfig, NamedGroup, RootCertStore, version};
+use std::cell::RefCell;
+use std::marker::PhantomData;
 use std::sync::Arc;
 use tokio::net::TcpStream;
 use tokio_rustls::{TlsConnector, client::TlsStream};
@@ -13,19 +15,66 @@ pub struct Tls {
     require_hybrid: bool,
 }
 
-impl Tls {
-    /// Load the platform trust store once at step setup, outside the shard loop.
-    pub fn native(mode: &str, groups: &[&str], protocols: &[&str]) -> Result<Self, String> {
+/// Configurations that this thread makes while one of these lives share a
+/// single read of the platform trust store, which takes milliseconds. Hold it
+/// only for work that makes many of them. All others read the store anew.
+pub struct SharedTrust(PhantomData<*const ()>);
+
+#[derive(Default)]
+struct Shared {
+    holders: usize,
+    roots: Option<Arc<RootCertStore>>,
+}
+
+thread_local! {
+    static SHARED: RefCell<Shared> = RefCell::default();
+}
+
+impl SharedTrust {
+    pub fn hold() -> Self {
+        SHARED.with_borrow_mut(|shared| shared.holders += 1);
+        Self(PhantomData)
+    }
+}
+
+impl Drop for SharedTrust {
+    fn drop(&mut self) {
+        SHARED.with_borrow_mut(|shared| {
+            shared.holders -= 1;
+            if shared.holders == 0 {
+                shared.roots = None;
+            }
+        });
+    }
+}
+
+fn native_roots() -> Arc<RootCertStore> {
+    SHARED.with_borrow_mut(|shared| {
+        if let Some(roots) = &shared.roots {
+            return roots.clone();
+        }
         let mut roots = RootCertStore::empty();
         roots.add_parsable_certificates(rustls_native_certs::load_native_certs().certs);
-        Self::new(mode, groups, protocols, roots)
+        let roots = Arc::new(roots);
+        if shared.holders > 0 {
+            shared.roots = Some(roots.clone());
+        }
+        roots
+    })
+}
+
+impl Tls {
+    /// Trust the certificates of the platform. Call this at step setup,
+    /// outside the shard loop.
+    pub fn native(mode: &str, groups: &[&str], protocols: &[&str]) -> Result<Self, String> {
+        Self::new(mode, groups, protocols, native_roots())
     }
 
     fn new(
         mode: &str,
         groups: &[&str],
         protocols: &[&str],
-        roots: RootCertStore,
+        roots: Arc<RootCertStore>,
     ) -> Result<Self, String> {
         if roots.is_empty() {
             return Err("no trusted TLS certificates available".into());

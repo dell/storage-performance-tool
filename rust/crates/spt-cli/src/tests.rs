@@ -463,3 +463,191 @@ fn nic_overrides_follow_host_identity_and_respect_profile_precedence() {
             .any(|a| a.starts_with("--storage-net-interfaces="))
     );
 }
+
+fn setting<'a>(run: &'a Run, key: &str) -> Option<&'a str> {
+    let prefix = format!("--storage-{key}=");
+    run.engine_args
+        .iter()
+        .find_map(|arg| arg.strip_prefix(&prefix))
+}
+
+#[test]
+fn rdma_options_match_the_v5_settings() {
+    let run = resolve(
+        "run write -e http://a:9000,http://b:9000 --use-rdma --rdma-threshold 256KiB \
+         --rdma-timeout-ms=500 --rdma-buffer-pool=false --rdma-pool-shortfall warn \
+         --rdma-copy-threads 4 --rdma-pool-budget 8GiB --rdma-device mlx5_1 --rdma-log-level INFO",
+        s3_env(),
+    )
+    .unwrap();
+    assert_eq!(run.steps[0].overlay["storage"]["driver"]["type"], "s3-rdma");
+    for (key, value) in [
+        ("rdma-enabled", "true"),
+        ("rdma-thresholdBytes", "262144"),
+        ("rdma-timeoutMs", "500"),
+        ("rdma-bufferPool", "false"),
+        ("rdma-poolShortfall", "warn"),
+        ("rdma-copyThreads", "4"),
+        ("rdma-poolBudget", "8589934592"),
+        ("rdma-device", "mlx5_1"),
+        ("rdma-localIp", ""),
+        ("rdma-fallback", "false"),
+        ("rdma-allowMissingBytesHeader", "false"),
+        ("net-node-addrs", "a:9000,b:9000"),
+    ] {
+        assert_eq!(setting(&run, key), Some(value), "{key}");
+    }
+    assert_eq!(run.warnings.len(), 1);
+
+    let mut env = s3_env();
+    for (key, value) in [
+        ("SPT_S3_DRIVER", "rdma"),
+        ("RDMA_THRESHOLD_BYTES", "0"),
+        ("RDMA_FALLBACK_ENABLED", "1"),
+        ("RDMA_TIMEOUT_MS", "7"),
+        ("RDMA_LOCAL_IP", "10.0.0.1"),
+        ("RDMA_ALLOW_MISSING_BYTES_HEADER", "T"),
+        ("RDMA_BUFFER_POOL", "f"),
+        ("RDMA_COPY_THREADS", "2"),
+        ("RDMA_POOL_SHORTFALL", "warn"),
+    ] {
+        env.0.insert(key.into(), value.into());
+    }
+    // A flag wins over the environment.
+    let run = resolve("run read --rdma-fallback=false", env).unwrap();
+    assert_eq!(
+        run.steps.last().unwrap().overlay["storage"]["driver"]["type"],
+        "s3-rdma"
+    );
+    for (key, value) in [
+        ("rdma-thresholdBytes", "0"),
+        ("rdma-fallback", "false"),
+        ("rdma-timeoutMs", "7"),
+        ("rdma-localIp", "10.0.0.1"),
+        ("rdma-allowMissingBytesHeader", "true"),
+        ("rdma-bufferPool", "false"),
+        ("rdma-copyThreads", "2"),
+        ("rdma-poolShortfall", "warn"),
+    ] {
+        assert_eq!(setting(&run, key), Some(value), "{key}");
+    }
+}
+
+#[test]
+fn rdma_selection_rejects_conflicts_and_leaves_plain_s3_alone() {
+    for line in [
+        "run write --s3-driver default --use-rdma",
+        "run write --s3-driver other",
+        "run write --use-rdma --interfaces eth0 --rdma-device mlx5_0",
+        "run write --use-rdma --interfaces eth0 --rdma-local-ip 10.0.0.1",
+        "run write --use-rdma --rdma-threshold x",
+        "run write --use-rdma --rdma-copy-threads 0",
+        "run write --use-rdma --rdma-pool-shortfall other",
+        "run write --use-rdma --rdma-pool-budget 0",
+        "run --scenario a.js --rdma-fallback",
+    ] {
+        assert!(resolve(line, s3_env()).is_err(), "{line}");
+    }
+    let mut env = s3_env();
+    env.0.insert("RDMA_COPY_THREADS".into(), "0".into());
+    env.0.insert("SPT_RDMA".into(), "false".into());
+    let run = resolve("run write", env).unwrap();
+    assert_eq!(run.steps[0].overlay["storage"]["driver"]["type"], "s3");
+    assert!(run.engine_args.iter().all(|arg| !arg.contains("rdma")));
+
+    let run = resolve("run write --use-rdma --interfaces eth0", s3_env()).unwrap();
+    assert_eq!(setting(&run, "net-interfaces"), Some("eth0"));
+    assert_eq!(setting(&run, "rdma-device"), Some("auto"));
+}
+
+#[test]
+fn rdma_flags_outrank_the_environment() {
+    let resolve = |line: &str, pairs: &[(&str, &str)]| {
+        let mut env = s3_env();
+        for (key, value) in pairs {
+            env.0.insert((*key).into(), (*value).into());
+        }
+        resolve(line, env)
+    };
+    for (line, pairs, rdma) in [
+        (
+            "run write --use-rdma",
+            vec![("SPT_S3_DRIVER", "default")],
+            true,
+        ),
+        (
+            "run write --use-rdma=false",
+            vec![("SPT_RDMA", "true")],
+            false,
+        ),
+        (
+            "run write --use-rdma=false",
+            vec![("SPT_S3_DRIVER", "rdma")],
+            false,
+        ),
+        (
+            "run write --s3-driver default",
+            vec![("SPT_RDMA", "true")],
+            false,
+        ),
+        (
+            "run write --s3-driver rdma",
+            vec![("SPT_RDMA", "false")],
+            true,
+        ),
+        ("run write", vec![("SPT_RDMA", "true")], true),
+        (
+            "run write",
+            vec![("SPT_S3_DRIVER", "RDMA"), ("SPT_RDMA", "true")],
+            true,
+        ),
+    ] {
+        let run = resolve(line, &pairs).unwrap_or_else(|e| panic!("{line} {pairs:?}: {e}"));
+        assert_eq!(run.rdma, rdma, "{line} {pairs:?}");
+        let driver = if rdma { "s3-rdma" } else { "s3" };
+        assert_eq!(
+            run.steps[0].overlay["storage"]["driver"]["type"], driver,
+            "{line}"
+        );
+    }
+    let conflict = [("SPT_S3_DRIVER", "default"), ("SPT_RDMA", "true")];
+    assert!(resolve("run write", &conflict).is_err());
+
+    // Each NIC of a NIC Set has its own device, also over plain HTTP.
+    let device = [("RDMA_DEVICE", "mlx5_0")];
+    assert!(resolve("run write --interfaces eth0 --rdma-device mlx5_0", &[]).is_err());
+    assert!(resolve("run write --interfaces eth0", &device).is_err());
+    assert!(resolve("run write --interfaces eth0 --rdma-device auto", &device).is_ok());
+    assert!(resolve("run write", &device).is_ok());
+}
+
+#[test]
+fn rdma_values_follow_the_v5_grammar() {
+    let line = |flag: &str, value: &str| {
+        let words = ["run", "write", "--use-rdma", flag, value];
+        flags(&words.map(String::from))?.resolve(s3_env())
+    };
+    for (value, bytes) in [("0", "0"), ("4 MiB", "4194304"), ("1MB", "1048576")] {
+        let run = line("--rdma-threshold", value).unwrap_or_else(|e| panic!("{value}: {e}"));
+        assert_eq!(setting(&run, "rdma-thresholdBytes"), Some(bytes), "{value}");
+    }
+    for value in ["", "1.5MB", "-1", "MB"] {
+        assert!(line("--rdma-threshold", value).is_err(), "{value:?}");
+    }
+    let run = line("--rdma-timeout-ms", "-5").unwrap();
+    assert_eq!(setting(&run, "rdma-timeoutMs"), Some("0"));
+    // The mock target never uses RDMA, but a wrong value is still an error.
+    // It accepts the name of every v5 driver.
+    let mock = |line: &str| resolve(&format!("run mock {line}"), Environment::default());
+    assert!(mock("--use-rdma --rdma-threshold x").is_err());
+    assert!(mock("--rdma-pool-shortfall other").is_err());
+    assert!(mock("--s3-driver other").is_err());
+    assert!(mock("--s3-driver aws --use-rdma").is_err());
+    for line in [
+        "--s3-driver aws",
+        "--rdma-pool-shortfall warn",
+        "--rdma-threshold x",
+    ] {
+        assert!(mock(line).is_ok(), "{line}");
+    }
+}

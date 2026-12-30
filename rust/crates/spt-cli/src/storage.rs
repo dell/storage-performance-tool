@@ -1,25 +1,15 @@
-use crate::{Environment, Flags, Run};
+use crate::{Environment, Flags, Run, rdma};
 use http::Uri;
 
+/// What the generated steps have to know about the storage.
+pub struct Target {
+    pub bucket: String,
+    pub driver: &'static str,
+}
+
 impl Flags {
-    pub fn s3(&self, env: &Environment, run: &mut Run) -> Result<String, String> {
-        let driver = self
-            .s3_driver
-            .as_deref()
-            .or(env.get("SPT_S3_DRIVER"))
-            .unwrap_or("default");
-        let rdma = self
-            .use_rdma
-            .or(env.parse("SPT_RDMA", self.use_rdma.is_none())?)
-            .unwrap_or(false);
-        if rdma
-            || !matches!(
-                driver.to_ascii_lowercase().as_str(),
-                "default" | "netty" | "s3"
-            )
-        {
-            return Err("this native profile only supports the core S3 driver (--s3-driver default or netty). AWS SDK and RDMA drivers require a different build".into());
-        }
+    pub fn s3(&self, env: &Environment, run: &mut Run) -> Result<Target, String> {
+        let rdma = rdma::selected(self.s3_driver.as_deref(), &self.rdma, env)?;
         let bucket = self.bucket_name(env, &mut run.warnings)?;
         let endpoints: Vec<_> = if self.endpoints.is_empty() {
             env.get("S3_ENDPOINTS")
@@ -50,7 +40,16 @@ impl Flags {
             run.engine_args
                 .push("--storage-net-node-slice=true".to_owned());
         }
-        if interfaces.is_some()
+        if interfaces.is_some() || run.host_interfaces.values().any(|list| !list.is_empty()) {
+            self.rdma.reject_single_nic(env)?;
+        }
+        run.rdma = rdma;
+        if rdma {
+            run.engine_args
+                .extend(self.rdma.settings(env, &mut run.warnings)?);
+        }
+        if rdma
+            || interfaces.is_some()
             || (run.fleet.is_some()
                 && (self.slice_endpoints
                     || run.host_interfaces.values().any(|list| !list.is_empty())))
@@ -98,7 +97,10 @@ impl Flags {
         if let Some(region) = self.region.as_deref().or(env.get("S3_REGION")) {
             run.engine_args.push(format!("--storage-region={region}"));
         }
-        Ok(bucket)
+        Ok(Target {
+            bucket,
+            driver: if rdma { "s3-rdma" } else { "s3" },
+        })
     }
 
     fn bucket_name(&self, env: &Environment, warnings: &mut Vec<String>) -> Result<String, String> {

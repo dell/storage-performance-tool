@@ -32,7 +32,10 @@ pub(super) struct Flags {
         "workload", "threads", "object_count", "object_size", "object_data_compressibility",
         "object_data_dedupable", "duration", "seed_objects", "items_file", "cleanup", "save_items",
         "prefix", "prefix_shards", "endpoints", "interfaces", "host_interfaces", "slice_endpoints", "access_key", "secret_key", "bucket", "buckets",
-        "bucket_count", "region", "auth_version", "s3_driver", "use_rdma", "provision_target_bucket",
+        "bucket_count", "region", "auth_version", "s3_driver", "provision_target_bucket",
+        "use_rdma", "rdma_local_ip", "rdma_device", "rdma_threshold", "rdma_fallback", "rdma_timeout_ms",
+        "rdma_allow_missing_bytes_header", "rdma_buffer_pool", "rdma_pool_shortfall", "rdma_pool_budget",
+        "rdma_copy_threads", "rdma_log_level",
         "read_phase_pause_seconds", "shuffle", "shuffle_batch_size", "part_size", "read_items_file"
     ])]
     pub scenario: Option<PathBuf>,
@@ -72,11 +75,11 @@ pub(super) struct Flags {
     pub region: Option<String>,
     #[arg(long)]
     pub auth_version: Option<u8>,
-    /// Native core S3 driver (default or netty).
+    /// S3 driver, default (or netty) or rdma (SPT_S3_DRIVER).
     #[arg(long)]
     pub s3_driver: Option<String>,
-    #[arg(long, action=clap::ArgAction::Set, num_args=0..=1, require_equals=true, default_missing_value="true")]
-    pub use_rdma: Option<bool>,
+    #[command(flatten)]
+    pub rdma: super::rdma::RdmaFlags,
     /// Check existing buckets only when false.
     #[arg(long, action=clap::ArgAction::Set, num_args=0..=1, require_equals=true, default_missing_value="true", default_value="true")]
     pub provision_target_bucket: bool,
@@ -199,6 +202,23 @@ impl Environment {
             .filter(|_| needed)
             .map(|s| s.parse().map_err(|_| format!("invalid {key}")))
             .transpose()
+    }
+}
+
+/// An option that v5 also reads from the environment, in Go's spellings.
+pub(super) fn switch(
+    flag: Option<bool>,
+    env: &Environment,
+    key: &str,
+) -> Result<Option<bool>, String> {
+    if flag.is_some() {
+        return Ok(flag);
+    }
+    match env.get(key) {
+        None => Ok(None),
+        Some("1" | "t" | "T" | "TRUE" | "true" | "True") => Ok(Some(true)),
+        Some("0" | "f" | "F" | "FALSE" | "false" | "False") => Ok(Some(false)),
+        Some(_) => Err(format!("invalid {key}")),
     }
 }
 

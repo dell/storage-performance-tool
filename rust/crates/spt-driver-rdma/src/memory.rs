@@ -4,9 +4,13 @@ use std::{
     ptr::NonNull,
     sync::{
         Arc, Mutex, Weak,
-        atomic::{AtomicU64, Ordering::Relaxed},
+        atomic::{
+            AtomicU64,
+            Ordering::{Acquire, Relaxed, Release},
+        },
     },
 };
+use tokio::sync::Notify;
 
 type Result<T> = std::result::Result<T, &'static str>;
 
@@ -41,14 +45,17 @@ impl Counter {
     }
     fn charge(&self, bytes: u64) -> Result<()> {
         self.used
-            .try_update(Relaxed, Relaxed, |used| {
+            .try_update(Acquire, Acquire, |used| {
                 used.checked_add(bytes).filter(|n| *n <= self.limit)
             })
             .map(|_| ())
             .map_err(|_| "RDMA mapped-byte ceiling exceeded")
     }
     fn refund(&self, bytes: u64) {
-        self.used.fetch_sub(bytes, Relaxed);
+        self.used.fetch_sub(bytes, Release);
+    }
+    fn free(&self) -> u64 {
+        self.limit - self.used.load(Acquire)
     }
 }
 
@@ -57,7 +64,12 @@ struct Account {
     budget: Budget,
     memlock: u64,
     pages: Pages,
+    // Signalled when a mapping ends, whichever pool it belonged to.
+    refunded: Arc<Notify>,
 }
+
+/// Address space kept for unconfirmed tokens by every step of this process.
+static RESERVED: AtomicU64 = AtomicU64::new(0);
 
 pub struct Engine(Arc<Account>);
 static ACTIVE: Mutex<Weak<Account>> = Mutex::new(Weak::new());
@@ -88,6 +100,7 @@ impl Engine {
             budget,
             memlock,
             pages,
+            refunded: Arc::default(),
         }))
     }
     pub fn budget(&self) -> Budget {
@@ -109,6 +122,7 @@ impl Engine {
         Pool {
             account: self.0.clone(),
             local: Arc::new(Counter::new(bytes)),
+            freed: Arc::default(),
         }
     }
 }
@@ -117,6 +131,8 @@ impl Engine {
 pub(crate) struct Pool {
     account: Arc<Account>,
     local: Arc<Counter>,
+    // Signalled when a buffer becomes idle.
+    freed: Arc<Notify>,
 }
 
 struct Charge {
@@ -133,8 +149,13 @@ impl Charge {
 
 impl Drop for Charge {
     fn drop(&mut self) {
+        // Whoever sees room in a pool has to find it in the account too. The
+        // limits of the pools add up to no more than the one of the account.
+        let account = &self.pool.account;
+        account.total.refund(self.bytes);
         self.pool.local.refund(self.bytes);
-        self.pool.account.total.refund(self.bytes);
+        // Another pool may have found only the shared account full.
+        account.refunded.notify_waiters();
     }
 }
 
@@ -144,8 +165,26 @@ impl Pool {
     }
     pub(crate) fn deficit(&self, bytes: u64) -> Result<u64> {
         let charge = mapping_bytes(bytes, self.account.pages.size())?;
-        let free = |counter: &Counter| counter.limit - counter.used.load(Relaxed);
-        Ok(charge.saturating_sub(free(&self.local).min(free(&self.account.total))))
+        let local = self.local.free();
+        Ok(charge.saturating_sub(local.min(self.account.total.free())))
+    }
+    #[cfg(test)]
+    pub(crate) fn limit(&self) -> u64 {
+        self.local.limit
+    }
+    /// Whether an empty pool could hold this buffer.
+    pub(crate) fn fits(&self, bytes: u64) -> Result<bool> {
+        let charge = mapping_bytes(bytes, self.account.pages.size())?;
+        Ok(charge <= self.local.limit.min(self.account.total.limit))
+    }
+    pub(crate) fn freed(&self) -> Arc<Notify> {
+        self.freed.clone()
+    }
+    pub(crate) fn refunded(&self) -> Arc<Notify> {
+        self.account.refunded.clone()
+    }
+    pub(crate) fn wake(&self) {
+        self.freed.notify_waiters();
     }
     pub(crate) fn owns(&self, mapping: &Mapping) -> bool {
         Arc::ptr_eq(&self.local, &mapping.charge.as_ref().unwrap().pool.local)
@@ -186,6 +225,11 @@ impl Pool {
             )
         };
         if raw == libc::MAP_FAILED {
+            if RESERVED.load(Relaxed) > 0 {
+                return Err(
+                    "RDMA mapping failed, check available memory and provisioned huge pages. Addresses of unconfirmed requests also stay reserved until this process ends",
+                );
+            }
             return Err("RDMA mapping failed, check available memory and provisioned huge pages");
         }
         let Some(address) = NonNull::new(raw) else {
@@ -206,6 +250,7 @@ impl Pool {
         Ok(Mapping {
             address,
             charge: Some(charge),
+            exposed: false,
         })
     }
 }
@@ -213,6 +258,8 @@ impl Pool {
 pub(crate) struct Mapping {
     pub(crate) address: NonNull<libc::c_void>,
     charge: Option<Charge>,
+    // A peer may still hold a token for these addresses.
+    pub(crate) exposed: bool,
 }
 
 impl Mapping {
@@ -224,11 +271,32 @@ impl Mapping {
 impl Drop for Mapping {
     fn drop(&mut self) {
         let charge = self.charge.take().unwrap();
+        let (address, length) = (self.address.as_ptr(), charge.bytes as usize);
+        // A provider may issue the same key again. Keep the addresses of an
+        // unconfirmed token reserved until the process exits, so that no
+        // later registration can cover them. This returns the memory.
         // SAFETY: the registration owner drops this only after deregister.
-        // No user has a live borrow. The length is the original mapped size.
-        if unsafe { libc::munmap(self.address.as_ptr(), charge.bytes as usize) } != 0 {
+        // No user has a live borrow. The length is the original mapped size,
+        // so a fixed mapping replaces nothing else.
+        let released = unsafe {
+            if self.exposed {
+                libc::mmap(
+                    address,
+                    length,
+                    libc::PROT_NONE,
+                    libc::MAP_ANONYMOUS | libc::MAP_PRIVATE | libc::MAP_NORESERVE | libc::MAP_FIXED,
+                    -1,
+                    0,
+                ) == address
+            } else {
+                libc::munmap(address, length) == 0
+            }
+        };
+        if !released {
             // Never refund pages that may still be mapped.
             charge.quarantine();
+        } else if self.exposed {
+            RESERVED.fetch_add(charge.bytes, Relaxed);
         }
     }
 }

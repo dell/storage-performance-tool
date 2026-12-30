@@ -561,3 +561,58 @@ fn ipv6_participant_names_keep_the_port_separate() {
         ["entry", "[2001:db8::1]:1099"]
     );
 }
+
+#[test]
+fn admitted_workers_keep_their_own_overrides() {
+    let base = config(&[
+        "--load-step-id=fleet",
+        "--load-step-node-addrs=one,two,entry",
+        "--storage-net-interfaces=eth9",
+        "--storage-net-nodeInterfaces-entry=eth0",
+        "--storage-net-nodeInterfaces-TWO:1099=eth2",
+        "--storage-net-nodeInterfaces-entry:1099=eth3",
+    ]);
+    let used = |kept: &[usize]| {
+        let step = spt_cluster::admitted(&base, kept).unwrap();
+        let plan = LinearPlan::new(&step).unwrap();
+        let nics = (0..plan.participants().len())
+            .map(|i| {
+                plan.slice(i).unwrap().values()["storage"]["net"]["interfaces"][0]
+                    .as_str()
+                    .unwrap()
+                    .to_owned()
+            })
+            .collect::<Vec<_>>();
+        (plan.participants()[1..].to_vec(), nics)
+    };
+    let names = |list: &[&str]| list.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+    assert_eq!(
+        used(&[0, 1, 2, 3]),
+        (
+            names(&["one:1099", "two:1099", "entry:1099"]),
+            names(&["eth0", "eth9", "eth2", "eth3"])
+        )
+    );
+    // The promoted Entry Node takes its own override along, never the one
+    // of the host that did not join.
+    assert_eq!(
+        used(&[2, 3]),
+        (names(&["entry:1099"]), names(&["eth2", "eth3"]))
+    );
+    assert_eq!(used(&[1]), (vec![], names(&["eth9"])));
+    assert_eq!(used(&[3]), (vec![], names(&["eth3"])));
+    for outside in [&[0, 4][..], &[4], &[]] {
+        assert!(spt_cluster::admitted(&base, outside).is_err());
+    }
+    let unknown = config(&["--storage-net-nodeInterfaces-one=eth0"]);
+    assert!(spt_cluster::admitted(&unknown, &[0]).is_err());
+}
+
+#[test]
+fn byte_limits_above_the_signed_range_are_refused() {
+    let mut base = config(&["--load-step-id=sized", "--load-step-node-addrs=one"]);
+    for (size, valid) in [(i64::MAX as u64, true), (i64::MAX as u64 + 1, false)] {
+        let set = base.merge(&json!({"load-step-limit-size":size}));
+        assert_eq!(set.is_ok() && LinearPlan::new(&base).is_ok(), valid);
+    }
+}

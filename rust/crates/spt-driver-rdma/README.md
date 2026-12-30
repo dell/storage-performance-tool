@@ -2,8 +2,8 @@
 
 The default Linux glibc build of `spt-bin` includes this crate through
 its `rdma` feature. The minimal build (`--no-default-features`) and
-musl builds omit it. The `rdma-preflight` build feature identifies
-runtime inspection support. The CLI does not yet dispatch RDMA workloads.
+musl builds omit it. The `s3-rdma` build feature identifies support
+for [S3 over RDMA](../../README.md#run-s3-over-rdma).
 
 On an eligible worker, [verification](../../README.md#estimate-rdma-pool-demand)
 with `--use-rdma` checks for `libibverbs.so.1`, `libmlx5.so.1` and
@@ -25,9 +25,14 @@ buffers and sends no requests to the storage service.
 The driver and verification use the same selected GID and uverbs
 permission checks. The worker opens every planned DC target before it
 pre-warms the first pool. An admission error releases the earlier
-targets and any buffers already registered. Each concurrent driver
-keeps its own pool on each selected NIC. A completed transfer can
-return to its original pool only.
+targets and any buffers already registered. It says whether the device
+is unavailable or was refused, since only the former may fall back to
+HTTP. A failed provider call counts as unavailable only if its error code
+says that the device cannot do this. Each concurrent driver keeps its own pool on each selected NIC,
+shared by all I/O threads. A completed transfer can return to its
+original pool only. When every buffer is in use, transfers wait in the
+order in which they asked, whatever their size. A size that can never
+fit fails at once. A failed cleanup ends every wait.
 
 ## Pool lifetime
 
@@ -37,10 +42,14 @@ size, then checks locked memory and the per-driver allocations. Each
 pool has a separate limit. Outstanding mappings reduce both available
 memory and locked-memory headroom. When the budget falls short in
 warning mode, drivers share the available whole mappings in order of
-increasing need. Ties favor the earlier driver. The limit stays equal
-across a driver's NICs. A driver can receive zero if its smallest
+increasing need. Ties favor the earlier driver. Each NIC gets an equal
+share, but no more than its own permits need. Together the limits never
+exceed the budget or the locked memory, so no NIC waits for memory that
+another one holds idle. A driver can receive zero if its smallest
 registration will not fit on every NIC. Unknown contributions share
-the remaining capacity in units of the minimum page-rounded class. Warnings do not raise any limit. Anonymous
+the remaining capacity in units of the minimum page-rounded class. If
+nothing remains for them, only the warning mode continues. Warnings do
+not raise any limit. Anonymous
 mappings use a transparent huge-page hint by default. Explicit 2 MiB or
 1 GiB pages require prior provisioning. The allocator changes no host
 settings and does not fall back to smaller pages.
@@ -51,10 +60,14 @@ closes. Return a lease only to its original pool, after the device has
 stopped using it. Call `close` to check deregistration explicitly.
 A failed deregistration retains the registration, memory and charge
 until worker exit. An unsuccessful unmap also retains its charge.
+A buffer whose request was not confirmed is deregistered and its memory
+freed, but its address range stays reserved until worker exit. Such
+ranges count towards an address-space limit and, when other mappings lie
+between them, towards the host's limit on mappings.
 A failed queue, domain or device teardown also retains the dependencies
 that the provider may still use. Any such cleanup failure blocks new
 RDMA work across the process until worker restart. Each buffer uses a power-of-two class from 1 MiB to
-1 GiB. A larger request can evict smaller idle registrations if the
+1 GiB. A request takes the smallest idle buffer that fits. A larger request can evict smaller idle registrations if the
 released pages would leave enough room for the new mapping.
 
 ## S3 transfer protocol
@@ -71,7 +84,12 @@ counts. A declined PUT fails. With fallback enabled, a declined GET
 counts the HTTP body separately. No request is replayed. A cancelled
 or failed exchange retires its registration. A successful exchange
 returns a consumed proposal. Reuse requires the caller to establish
-that all remote access has ended.
+that all remote access has ended. The engine takes a complete final
+response as that proof, as v5 does. After an error or a timeout the
+server may still hold the token, so the buffer is deregistered. A
+provider may later issue the same key again. The address range therefore
+stays reserved, without memory, until the process exits. No other
+registration can then match both parts of the old token.
 
 ## Checks
 
@@ -95,6 +113,19 @@ three libraries installed. Run
 on hosts without configured 2 MiB huge pages or overcommit. Supply
 the test name followed by `-- --ignored` to the command above.
 
-The tests use real anonymous mappings and a substitute registration
-provider. No RDMA device, data transfer or performance qualification
-is implied.
+These tests use real anonymous mappings and a substitute registration
+provider. To run the unmodified binary end to end, use the following
+command. It needs Python 3 and a C compiler.
+
+```sh
+cargo build --locked -p spt-bin
+python3 tests/rdma.py target/debug/spt
+```
+
+It compiles a substitute for the three libraries. A loopback S3 server
+can reach registered memory only through that substitute, which checks
+the key, bounds and state of every access. The cases cover payload
+content, buffer reuse, declined and failed requests, access after a
+timeout, device and cleanup failures, pool shortfall and a separate
+worker process. They do not establish compatibility with an adapter or
+any performance.

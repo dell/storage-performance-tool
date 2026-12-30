@@ -55,6 +55,9 @@ belong to admission.
   apply to selection of a driver. A setting for an unselected driver can
   still be parsed. Selecting Atmos or Swift fails as retired. Accepting a
   driver name here does not establish that the runtime implements it.
+* Two settings exist only in the native engine, `storage.rdma.poolBudget`
+  (a size, empty for half of memory) and `storage.rdma.hugePages` (empty,
+  `2MiB` or `1GiB`). They are not part of the snapshot.
 * Extension resources merge in lexical source path order, then the base
   merges last. Java's directory order can change which S3 extension sets
   the signing version last. This order gives direct runs the S3 default

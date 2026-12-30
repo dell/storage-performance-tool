@@ -1,4 +1,4 @@
-use crate::{Flags, Run, Step, Workload};
+use crate::{Flags, Run, Step, Workload, storage::Target};
 use serde_json::{Value, json};
 use std::path::Path;
 
@@ -7,7 +7,7 @@ impl Flags {
         &self,
         run: &mut Run,
         workload: Workload,
-        bucket: Option<String>,
+        target: Option<Target>,
         threads: u32,
         label: &str,
         stamp: &str,
@@ -73,11 +73,11 @@ impl Flags {
             run.phase_pause_seconds = self.read_phase_pause_seconds.unwrap_or(10);
         }
         let mut shared = json!({
-            "storage":{"driver":{"type": if mock {"dummy-mock"} else {"s3"}, "limit":{"concurrency":threads}}},
+            "storage":{"driver":{"type":target.as_ref().map_or("dummy-mock", |t| t.driver), "limit":{"concurrency":threads}}},
             "item":{"data":{"size":object_size}}
         });
-        if let Some(bucket) = bucket {
-            shared["item"]["output"]["path"] = json!(format!("/{bucket}"));
+        if let Some(target) = target {
+            shared["item"]["output"]["path"] = json!(format!("/{}", target.bucket));
         }
         let shards = match self.prefix_shards {
             -1 if mock || from_file => 0,

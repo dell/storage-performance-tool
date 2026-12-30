@@ -1,16 +1,21 @@
 //! Linux glibc rdma-core ABI. Use the exported compatibility functions,
 //! never a provider's private dispatch table or a header-only wrapper.
 mod dc;
+use crate::Refusal;
 pub use dc::{Completed, Target, Transfer};
-use std::rc::Rc;
 use std::{
     ffi::{CStr, c_char, c_int, c_void},
     ptr::NonNull,
+    sync::Arc,
 };
 
 type Result<T> = std::result::Result<T, &'static str>;
 type Ptr = *mut c_void;
 struct Library(NonNull<c_void>);
+// SAFETY: a dynamic library handle belongs to the process, not a thread.
+unsafe impl Send for Library {}
+// SAFETY: dlvsym may be called concurrently on one handle.
+unsafe impl Sync for Library {}
 
 impl Library {
     fn open(name: &CStr) -> Result<Self> {
@@ -92,16 +97,16 @@ impl Runtime {
     }
 
     /// Only open the device selected by this worker's NIC plan.
-    pub fn domain(self: &Rc<Self>, device: &str) -> Result<Domain> {
+    pub fn domain(self: &Arc<Self>, device: &str) -> std::result::Result<Domain, Refusal> {
         crate::healthy()?;
         let mut count = 0;
         // SAFETY: count is writable. A non-null result owns count devices
         // until free_list. The opened context holds its own reference.
-        let devices = unsafe { (self.list)(&mut count) };
-        if devices.is_null() {
-            return Err("cannot enumerate RDMA devices");
-        }
-        let mut context = None;
+        let devices = Refusal::unless("cannot enumerate RDMA devices", || unsafe {
+            (self.list)(&mut count)
+        })?
+        .as_ptr();
+        let mut context = Err(Refusal::Unavailable("selected RDMA device not supported"));
         for i in 0..count {
             // SAFETY: i is inside this list. libibverbs owns device names
             // and keeps them NUL-terminated for the lifetime of the list.
@@ -113,7 +118,9 @@ impl Runtime {
                 let name = (self.name)(entry);
                 if !name.is_null() && CStr::from_ptr(name).to_bytes() == device.as_bytes() {
                     if (self.api.supported)(entry) {
-                        context = NonNull::new((self.open)(entry));
+                        context = Refusal::unless("cannot open selected RDMA device", || {
+                            (self.open)(entry)
+                        });
                     }
                     break;
                 }
@@ -123,20 +130,20 @@ impl Runtime {
         unsafe {
             (self.free_list)(devices);
         }
-        let context = context.ok_or("cannot open selected RDMA device")?;
+        let context = context?;
         // SAFETY: the open call returned an owned context.
-        let pd = unsafe { (self.allocate)(context.as_ptr()) };
-        let Some(pd) = NonNull::new(pd) else {
+        let pd = Refusal::unless("cannot allocate RDMA protection domain", || unsafe {
+            (self.allocate)(context.as_ptr())
+        })
+        .map_err(|refusal| {
             // SAFETY: allocation failed and the context has no children.
-            unsafe {
-                if (self.close)(context.as_ptr()) != 0 {
-                    crate::quarantine();
-                    std::mem::forget(self.clone());
-                    return Err(crate::QUARANTINED);
-                }
+            if unsafe { (self.close)(context.as_ptr()) } != 0 {
+                crate::quarantine();
+                std::mem::forget(self.clone());
+                return crate::QUARANTINED.into();
             }
-            return Err("cannot allocate RDMA protection domain");
-        };
+            refusal
+        })?;
         Ok(Domain {
             runtime: self.clone(),
             context,
@@ -147,10 +154,17 @@ impl Runtime {
 
 /// A protection domain borrows the runtime and owns the device context.
 pub struct Domain {
-    runtime: Rc<Runtime>,
+    runtime: Arc<Runtime>,
     context: NonNull<c_void>,
     pd: NonNull<c_void>,
 }
+
+// SAFETY: "By default all verbs objects are safe for multi-threaded access"
+// (ibv_alloc_td(3)), and this crate creates no thread domain. This is the
+// only owner of both handles. It releases them once, after their last user.
+unsafe impl Send for Domain {}
+// SAFETY: as above. Shared callers only register and deregister memory.
+unsafe impl Sync for Domain {}
 
 impl Drop for Domain {
     fn drop(&mut self) {
@@ -208,7 +222,7 @@ mod tests {
     #[test]
     #[ignore = "needs glibc with libibverbs, libmlx5 and librdmacm"]
     fn installed_runtime_matches_and_absent_device_is_refused() {
-        let runtime = Rc::new(Runtime::load().unwrap());
+        let runtime = Arc::new(Runtime::load().unwrap());
         assert!(runtime.domain("spt-no-such-device").is_err());
     }
 }
