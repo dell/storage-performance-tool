@@ -178,7 +178,12 @@ impl Connection for Lane {
             waited |= lane
                 .prepare(shared, route.nic, plan.op, self.size, body)
                 .await
-                .inspect_err(|_| self.setup_error = Some(RequestError::RdmaPreparation))?;
+                .inspect_err(|_| {
+                    self.setup_error = Some(RequestError::RdmaPreparation);
+                    if let Some(epoch) = epoch {
+                        gate.lock().unwrap().abandon(epoch);
+                    }
+                })?;
         }
         // A reserved keep-alive socket can retire during a rate wait or a
         // large copy. Reconnect on this same path before the dispatch claim.
@@ -274,10 +279,10 @@ impl Connection for Lane {
             counts.failed += 1;
             if let Some(reason) = self.setup_error.take() {
                 self.plan.storage_error.get_or_init(|| reason);
-                if let Some(lane) = &mut self.rdma
+                if let Some((lane, shared)) = self.rdma.as_deref_mut().zip(self.paths.rdma.as_ref())
                     && reason == RequestError::RdmaPreparation
                 {
-                    lane.unprepared(self.paths.routes[slot.route].nic);
+                    lane.unprepared(shared, self.paths.routes[slot.route].nic);
                 }
             }
         }

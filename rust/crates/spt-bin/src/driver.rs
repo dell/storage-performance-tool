@@ -203,6 +203,13 @@ pub(crate) fn bucket_name(path: &str) -> Result<&str, &'static str> {
         .ok_or("missing target bucket")
 }
 
+/// The bucket of the first item, as a request path.
+pub(crate) fn first_bucket(items: &Items) -> Result<String, String> {
+    let mut path = String::new();
+    items.path(0, &mut path)?;
+    Ok(format!("/{}", bucket_name(&path)?))
+}
+
 impl TargetSettings {
     pub(crate) fn planned(&self) -> Option<paths::Planned> {
         match &self.route {
@@ -247,7 +254,7 @@ impl TargetSettings {
         op: OpType,
         limits: &mut spt_engine::Limits,
         stop: &dyn Fn() -> bool,
-    ) -> Result<Option<Arc<paths::Paths>>, String> {
+    ) -> Result<Option<Arc<paths::Paths>>, crate::StepError> {
         let Route::Planned(selection) = self.route else {
             return Ok(None);
         };
@@ -265,14 +272,11 @@ impl TargetSettings {
     pub fn resolve(
         self,
         op: OpType,
+        bucket: String,
         items: &Items,
         limits: &mut spt_engine::Limits,
         stop: &dyn Fn() -> bool,
-    ) -> Result<Target, String> {
-        let mut path = String::new();
-        items.path(0, &mut path)?;
-        let name = bucket_name(&path)?;
-        let bucket = format!("/{name}");
+    ) -> Result<Target, crate::StepError> {
         let (config, paths) = match self.route {
             Route::Default(config) => (config, None),
             Route::Planned(selection) => {

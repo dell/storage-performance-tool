@@ -380,14 +380,22 @@ Before the first request, the engine opens every selected device and
 registers one buffer per permit in the pool of its NIC. A device that
 cannot be used stops the step. Without `--interfaces`, the engine uses one
 interface, chosen by `--rdma-device`, `--rdma-local-ip` or the route to the
-first endpoint. Only then does `--rdma-fallback` allow a step to continue
-over HTTP when its device is unavailable. The fallback also accepts a GET
+first endpoint. If you give both options, the address must belong to that
+device. Only without `--interfaces` does `--rdma-fallback` allow a step to
+continue over HTTP, on the host's route, when it has no usable device.
+Denied access to a device, a short budget or locked-memory limit and a
+failed registration always stop the step. The fallback also accepts a GET
 that the server answers over HTTP. A declined PUT always fails.
+
+`spt run` warns when an engine override disables RDMA and when a step
+finishes without any payload over RDMA.
 
 Buffers take at most half of the worker's memory, or `--rdma-pool-budget`.
 If that cannot hold them, the step is refused. With
 `--rdma-pool-shortfall=warn` it runs with fewer buffers, and operations
-wait for a free one. That wait is not part of the operation's duration.
+wait for a free one in the order in which they asked. As with the time to
+connect, that wait counts towards the operation's duration but not its
+latency.
 Set `storage.rdma.hugePages` to `2MiB` or `1GiB` to use huge pages that
 you have provisioned.
 
@@ -395,6 +403,12 @@ you have provisioned.
 NIC's device and pool. `messages.log` has the totals by outcome. If
 registered memory cannot be released, the step fails and that process
 refuses further RDMA work.
+
+`--rdma-timeout-ms` limits one RDMA request. A connection without any
+traffic still ends after `storage.net.timeoutMilliSec`, 30 seconds by
+default. After a timeout or an error, the server may still use its token.
+The engine then deregisters the buffer and keeps its address range
+reserved, so that a late access cannot reach other data.
 
 ### Estimate RDMA pool demand
 
@@ -423,7 +437,9 @@ existing objects, supply `--items-file` for reads and deletes or
 once with a five-second budget. Workers receive no file paths or rows.
 A missing or malformed input leaves demand unknown. Check warnings
 before relying on an estimate. Without sizes or files, verification
-reports capacity only. `--rdma-buffer-pool=false` skips sizing.
+reports capacity only. A run with `--rdma-buffer-pool=false` needs the
+same memory, but pre-warms none of it. The estimate also reads
+`RDMA_THRESHOLD_BYTES` and `RDMA_BUFFER_POOL`, like the run.
 Use `--rdma-threshold=0` to include transfers below 1 MiB. A range
 such as `0-4MiB` or `1MiB-4MiB,2` is sized from its bounds.
 With an interface policy, workers without a NIC Set report their

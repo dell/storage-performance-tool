@@ -6,7 +6,7 @@
 ))]
 mod abi;
 mod admission;
-pub use admission::{Admission, Admitted};
+pub use admission::{Admission, Admitted, Refusal};
 mod memory;
 mod pool;
 pub use pool::{NicPool, PoolCounts};
@@ -22,9 +22,12 @@ pub const QUARANTINED: &str = "RDMA cleanup failed, restart worker";
 // A leaked provider dependency or mapping survives all engine handles.
 // Never reload the runtime or admit another step in a compromised worker.
 static FAILED_CLEANUP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+// The retained memory never comes back, so its waiters need this signal.
+static CLEANUP_FAILED: tokio::sync::Notify = tokio::sync::Notify::const_new();
 
 fn quarantine() {
     FAILED_CLEANUP.store(true, std::sync::atomic::Ordering::Release);
+    CLEANUP_FAILED.notify_waiters();
 }
 
 /// Whether a failed cleanup has ended this process's use of RDMA.
@@ -92,6 +95,11 @@ impl RdmaLease {
         self.0.as_ref().unwrap().mapping.charged()
     }
 
+    /// Record whether a peer may hold a token for this memory.
+    fn expose(&mut self, exposed: bool) {
+        self.0.as_mut().unwrap().mapping.exposed = exposed;
+    }
+
     fn belongs(&self, owner: &Arc<dyn Registrar>, pool: &Pool) -> bool {
         let region = self.0.as_ref().unwrap();
         Arc::ptr_eq(&region.owner, owner) && pool.owns(&region.mapping)
@@ -155,12 +163,37 @@ pub struct Prepared {
     pub shortfall: bool,
 }
 
+/// What one driver may map on each NIC.
+#[derive(Clone, Copy, Default)]
+struct Share {
+    /// Towards its known demand. A NIC with fewer permits needs less.
+    known: u64,
+    /// For demand that was unknown when the step was planned.
+    extra: u64,
+}
+
+impl Share {
+    fn on(self, need: u64) -> u64 {
+        self.known.min(need) + self.extra
+    }
+}
+
 /// Allocate per-NIC limits. Every driver in a step uses the same NIC Set.
 /// Divide usable mappings, so rounding never strands a fraction of a
 /// registration in every pool. Break equal-need ties in driver order.
-fn shares(step: &StepDemand, available: u64, nics: usize, page: u64) -> Result<Vec<u64>> {
+///
+/// The limits of all pools must fit the process ceiling together. Otherwise
+/// one NIC could wait forever for memory that another NIC holds idle.
+/// `spare` is the locked memory that known demand leaves for the rest.
+fn shares(
+    step: &StepDemand,
+    available: u64,
+    spare: u64,
+    nics: usize,
+    page: u64,
+) -> Result<Vec<Share>> {
     let mut free = available / nics as u64;
-    let mut shares = vec![0; step.drivers.len()];
+    let mut shares = vec![Share::default(); step.drivers.len()];
     let mut known = Vec::new();
     let mut unknown = Vec::new();
     for (i, driver) in step.drivers.iter().enumerate() {
@@ -193,21 +226,22 @@ fn shares(step: &StepDemand, available: u64, nics: usize, page: u64) -> Result<V
     known.sort_unstable();
     for (position, &(need, i, unit)) in known.iter().enumerate() {
         let remaining = (known.len() - position) as u64;
-        shares[i] = need.min((free / unit).div_ceil(remaining) * unit);
-        free -= shares[i];
+        shares[i].known = need.min((free / unit).div_ceil(remaining) * unit);
+        free -= shares[i].known;
     }
     // A later driver may need a larger unit than the balance. Give
     // smaller mappings another chance before reserving unknown demand.
     for (need, i, unit) in known {
-        let extra = (need - shares[i]).min(free / unit * unit);
-        shares[i] += extra;
+        let extra = (need - shares[i].known).min(free / unit * unit);
+        shares[i].known += extra;
         free -= extra;
     }
+    free = free.min(spare / nics as u64);
     let minimum = mapping_bytes(registration_size(0)?, page)?;
     for (position, &i) in unknown.iter().enumerate() {
         let remaining = (unknown.len() - position) as u64;
         let extra = (free / minimum).div_ceil(remaining) * minimum;
-        shares[i] += extra;
+        shares[i].extra = extra;
         free -= extra;
     }
     Ok(shares)
@@ -254,15 +288,17 @@ impl Engine {
             .map(|n| n.need_bytes)
             .sum::<u64>();
         let live = self.mapped();
-        if needed > self.memlock().saturating_sub(live) {
-            return Err("insufficient RLIMIT_MEMLOCK for RDMA buffers");
-        }
+        let spare = self
+            .memlock()
+            .saturating_sub(live)
+            .checked_sub(needed)
+            .ok_or("insufficient RLIMIT_MEMLOCK for RDMA buffers")?;
         let available = self.budget().budget_bytes.saturating_sub(live);
         let shortfall = step.pools_need_bytes > available;
         if shortfall && !policy.warn {
             return Err("RDMA pool shortfall");
         }
-        let limits = shares(step, available, names.len(), self.pages().size())?;
+        let limits = shares(step, available, spare, names.len(), self.pages().size())?;
         let mut prepared = Prepared {
             drivers: Vec::with_capacity(step.drivers.len()),
             shortfall,
@@ -284,7 +320,7 @@ impl Engine {
         step: &StepDemand,
         domains: &[Arc<dyn Registrar>],
         prewarm: bool,
-        limits: Vec<u64>,
+        limits: Vec<Share>,
         stop: impl Fn() -> bool,
         prepared: &mut Prepared,
     ) -> Result<()> {
@@ -295,13 +331,14 @@ impl Engine {
                     return Err("RDMA preparation cancelled");
                 }
                 let pools = prepared.drivers.last_mut().unwrap();
+                let limit = share.on(nic.need_bytes);
                 pools.push(NicPool::new(
                     nic.nic.clone(),
                     owner.clone(),
-                    self.pool(share),
+                    self.pool(limit),
                 ));
                 if prewarm && driver.prewarm && nic.count != 0 && nic.need_bytes != 0 {
-                    let count = nic.count.min(share / (nic.need_bytes / nic.count));
+                    let count = nic.count.min(limit / (nic.need_bytes / nic.count));
                     let pool = pools.last_mut().unwrap();
                     pool.prewarm(count, nic.size_class_bytes, &stop)?;
                 }

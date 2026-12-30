@@ -33,6 +33,9 @@ pub(super) struct Access {
 pub(crate) struct Preview {
     requested: Option<u64>,
     warn: bool,
+    // Without reuse each operation registers its own buffer. The run then
+    // pre-warms none, but still needs the same memory.
+    reuse: bool,
     workload: Option<Request>,
 }
 
@@ -44,8 +47,8 @@ impl Preview {
         Self {
             requested: options.rdma_pool_budget,
             warn: options.rdma_pool_shortfall.as_deref() == Some("warn"),
-            workload: (sizing && options.rdma_buffer_pool != Some(false))
-                .then(|| workload(options, threads)),
+            reuse: options.rdma_buffer_pool != Some(false),
+            workload: sizing.then(|| workload(options, threads)),
         }
     }
 
@@ -120,7 +123,13 @@ impl Preview {
             writeln!(
                 out,
                 "  Step {}  planned {}  pre-warm {}",
-                step.id, step.pools_need_bytes, step.prewarm_resident_bytes
+                step.id,
+                step.pools_need_bytes,
+                if self.reuse {
+                    step.prewarm_resident_bytes
+                } else {
+                    0
+                }
             )
             .unwrap();
             for reason in &step.unknown {
@@ -174,7 +183,7 @@ fn workload(options: &Pools, threads: u32) -> Request {
             id: id.into(),
             drivers: vec![pool::Workload {
                 concurrency: threads,
-                threshold_bytes: options.rdma_threshold.unwrap_or(1 << 20),
+                threshold_bytes: options.threshold_bytes,
                 multipart_objects: options.mpu_concurrent_objects.unwrap_or(0),
                 multipart_parts: options.mpu_concurrent_parts.unwrap_or(0),
                 operations,
@@ -278,6 +287,7 @@ mod tests {
             workload: Some(Workload::Read),
             object_size: Some([8 << 20; 2]),
             part_size: Some(4 << 20),
+            threshold_bytes: 1 << 20,
             rdma_pool_shortfall: Some("warn".into()),
             ..Default::default()
         };

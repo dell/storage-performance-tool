@@ -1,9 +1,10 @@
 //! Admit every selected device and pre-warm the whole step before work.
 use crate::{
-    Completed, Engine, NicPool, PoolCounts, RdmaLease, Result, Runtime, Target, Transfer, healthy,
+    CLEANUP_FAILED, Completed, Engine, NicPool, PoolCounts, RdmaLease, Result, Runtime, Target,
+    Transfer, healthy,
 };
 use spt_nic::{Gid, Inventory, Plan, pool::Request};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 use tokio::sync::Notify;
 
 /// Every device context and NIC Pool of one step. All I/O threads share it.
@@ -18,8 +19,56 @@ pub struct Admitted {
 }
 
 struct Shared {
-    pool: Mutex<NicPool>,
+    queue: Mutex<Queue>,
+    // First come, first served. Only its holder may take a returned buffer,
+    // or one lane could take the same buffer forever.
+    turn: tokio::sync::Mutex<()>,
     freed: Arc<Notify>,
+}
+
+struct Queue {
+    pool: NicPool,
+    waiting: usize,
+}
+
+impl Shared {
+    fn lock(&self) -> Result<MutexGuard<'_, Queue>> {
+        self.queue.lock().map_err(|_| "RDMA pool unavailable")
+    }
+}
+
+struct Waiting<'a>(&'a Shared);
+
+impl Drop for Waiting<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut queue) = self.0.queue.lock() {
+            queue.waiting -= 1;
+        }
+    }
+}
+
+/// Why a step cannot use its devices.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Refusal {
+    /// The device or its runtime cannot carry RDMA on this host.
+    Unavailable(&'static str),
+    /// Access, memory, registration or cleanup. Never a reason to carry on
+    /// over another transport.
+    Denied(&'static str),
+}
+
+impl From<&'static str> for Refusal {
+    fn from(reason: &'static str) -> Self {
+        Self::Denied(reason)
+    }
+}
+
+impl Refusal {
+    pub fn reason(self) -> &'static str {
+        match self {
+            Self::Unavailable(reason) | Self::Denied(reason) => reason,
+        }
+    }
 }
 
 pub struct Admission<'a> {
@@ -33,16 +82,21 @@ pub struct Admission<'a> {
 impl Engine {
     /// Resolve the worker's plan against its own devices. No endpoint
     /// requests are permitted during this operation.
-    pub fn admit(&self, step: Admission<'_>, stop: impl Fn() -> bool) -> Result<Admitted> {
+    pub fn admit(
+        &self,
+        step: Admission<'_>,
+        stop: impl Fn() -> bool,
+    ) -> std::result::Result<Admitted, Refusal> {
         let mut runtime = None;
         self.admit_with(step, stop, |name, gid| {
             if !spt_nic::linux::uverbs_accessible(&gid.device) {
-                return Err("cannot access selected RDMA device");
+                return Err(Refusal::Denied("cannot access selected RDMA device"));
             }
             if runtime.is_none() {
-                runtime = Some(Arc::new(Runtime::load()?));
+                runtime = Some(Arc::new(Runtime::load().map_err(Refusal::Unavailable)?));
             }
-            runtime.as_ref().unwrap().target(name, gid)
+            let target = runtime.as_ref().unwrap().target(name, gid);
+            target.map_err(Refusal::Unavailable)
         })
     }
 
@@ -50,8 +104,8 @@ impl Engine {
         &self,
         step: Admission<'_>,
         stop: impl Fn() -> bool,
-        mut open: impl FnMut(&str, &Gid) -> Result<Arc<Target>>,
-    ) -> Result<Admitted> {
+        mut open: impl FnMut(&str, &Gid) -> std::result::Result<Arc<Target>, Refusal>,
+    ) -> std::result::Result<Admitted, Refusal> {
         healthy()?;
         let Admission {
             inventory,
@@ -61,17 +115,17 @@ impl Engine {
             policy,
         } = step;
         if !plan.ok || !plan.rdma || plan.nic_set.is_empty() {
-            return Err("expected a resolved RDMA NIC Set");
+            return Err(Refusal::Denied("expected a resolved RDMA NIC Set"));
         }
         let result = (|| {
             let mut targets = Vec::with_capacity(plan.nic_set.len());
             for name in &plan.nic_set {
                 if stop() {
-                    return Err("RDMA preparation cancelled");
+                    return Err(Refusal::Denied("RDMA preparation cancelled"));
                 }
                 let gid = plan
                     .selected_gid(inventory, name)
-                    .ok_or("selected RDMA GID unavailable")?;
+                    .ok_or(Refusal::Unavailable("selected RDMA GID unavailable"))?;
                 targets.push(open(name, gid)?);
             }
             let domains = targets
@@ -81,7 +135,8 @@ impl Engine {
             let ready = self.prepare(request, index, &plan.nic_set, &domains, policy, stop)?;
             let share = |pool: NicPool| Shared {
                 freed: pool.freed(),
-                pool: Mutex::new(pool),
+                queue: Mutex::new(Queue { pool, waiting: 0 }),
+                turn: tokio::sync::Mutex::new(()),
             };
             Ok(Admitted {
                 pools: ready
@@ -103,6 +158,10 @@ impl Admitted {
         self.shortfall
     }
 
+    pub fn active_mtu(&self, nic: usize) -> Option<u32> {
+        Some(self.targets.get(nic)?.active_mtu())
+    }
+
     fn shared(&self, driver: usize, nic: usize) -> Result<&Shared> {
         healthy()?;
         self.pools
@@ -112,26 +171,36 @@ impl Admitted {
     }
 
     /// Wait for a buffer only while other transfers hold this NIC's share.
+    /// Waiting operations are served in order, whatever their size.
     /// Cancellation safe. A dropped wait holds no buffer.
     async fn take(&self, driver: usize, nic: usize, bytes: u64) -> Result<RdmaLease> {
         let shared = self.shared(driver, nic)?;
-        let attempt = |first: bool| {
-            let mut pool = shared.pool.lock().map_err(|_| "RDMA pool unavailable")?;
-            let lease = pool.take(bytes)?;
-            pool.counts.exhausted += u64::from(first && lease.is_none());
-            Ok::<_, &'static str>(lease)
-        };
-        if let Some(lease) = attempt(true)? {
-            return Ok(lease);
-        }
-        loop {
-            // Register before looking again, or a return in between is lost.
-            let mut freed = std::pin::pin!(shared.freed.notified());
-            freed.as_mut().enable();
-            if let Some(lease) = attempt(false)? {
+        let _waiting = {
+            let mut queue = shared.lock()?;
+            if queue.waiting == 0
+                && let Some(lease) = queue.pool.take(bytes)?
+            {
                 return Ok(lease);
             }
-            freed.await;
+            queue.pool.counts.exhausted += 1;
+            queue.waiting += 1;
+            Waiting(shared)
+        };
+        let _turn = shared.turn.lock().await;
+        loop {
+            // Register before looking again, or a signal in between is lost.
+            let mut freed = std::pin::pin!(shared.freed.notified());
+            let mut failed = std::pin::pin!(CLEANUP_FAILED.notified());
+            freed.as_mut().enable();
+            failed.as_mut().enable();
+            // This also reports a failed cleanup.
+            if let Some(lease) = shared.lock()?.pool.take(bytes)? {
+                return Ok(lease);
+            }
+            tokio::select! {
+                _ = freed => {}
+                _ = failed => {}
+            }
         }
     }
 
@@ -147,11 +216,7 @@ impl Admitted {
 
     fn give_back(&self, driver: usize, nic: usize, lease: RdmaLease) -> Result<()> {
         match self.shared(driver, nic) {
-            Ok(shared) => shared
-                .pool
-                .lock()
-                .map_err(|_| "RDMA pool unavailable")?
-                .recycle(lease),
+            Ok(shared) => shared.lock()?.pool.recycle(lease),
             Err(error) => {
                 lease.close()?;
                 Err(error)
@@ -175,7 +240,7 @@ impl Admitted {
 
     pub fn counts(&self, driver: usize, nic: usize) -> Option<PoolCounts> {
         let shared = self.pools.get(driver)?.get(nic)?;
-        Some(shared.pool.lock().ok()?.counts())
+        Some(shared.lock().ok()?.pool.counts())
     }
 
     pub fn close(self) -> Result<()> {

@@ -1,6 +1,7 @@
 //! Resolved HTTP paths. Bucket administration stays on the control route.
 //! Each lane owns one permit and all of its socket and payload state.
 use super::*;
+use crate::scenario::StepError;
 use spt_engine::Limits;
 use std::{net::Ipv4Addr, sync::atomic::AtomicUsize};
 
@@ -8,6 +9,7 @@ mod backoff;
 pub(crate) mod evidence;
 mod lane;
 mod rdma;
+pub(crate) use rdma::{LARGEST, PORT};
 
 pub(crate) struct Selection {
     interfaces: Vec<String>,
@@ -23,7 +25,17 @@ pub(crate) const CLEANUP: &str =
 /// What a worker's evidence has to agree with.
 pub(crate) struct Planned {
     pub endpoints: std::collections::HashMap<String, u16>,
-    pub rdma: bool,
+    pub rdma: Option<PlannedRdma>,
+}
+
+pub(crate) struct PlannedRdma {
+    /// Smallest payload that may use RDMA.
+    pub threshold: u64,
+    pub fallback: bool,
+    /// Every NIC must name the device that it used.
+    pub device: bool,
+    /// Buffers return to their pool, which counts them.
+    pub reuse: bool,
 }
 
 /// What a driver has to know about the step before it can admit its NICs.
@@ -80,7 +92,12 @@ impl Selection {
         let ports = self.clients.iter().map(|c| c.port());
         Planned {
             endpoints: self.endpoints.iter().cloned().zip(ports).collect(),
-            rdma: self.rdma.is_some(),
+            rdma: self.rdma.as_ref().map(|rdma| PlannedRdma {
+                threshold: rdma.threshold,
+                fallback: rdma.fallback,
+                device: rdma.single.is_none() || !rdma.fallback,
+                reuse: rdma.reuse,
+            }),
         }
     }
 
@@ -91,7 +108,11 @@ impl Selection {
             return Err("NIC Sets and RDMA require epoll".into());
         }
         let nic_set = nic_set(v);
-        if nic_set && (device["device"] != "auto" || device["localIp"] != "") {
+        let given = |key: &str| {
+            let text = device[key].as_str().map(str::trim);
+            !matches!(text, Some("" | "auto"))
+        };
+        if nic_set && (given("device") || given("localIp")) {
             return Err(
                 "a NIC Set cannot be combined with storage.rdma.device or storage.rdma.localIp"
                     .into(),
@@ -132,21 +153,15 @@ impl Selection {
         target_os = "linux",
         any(target_arch = "x86_64", target_arch = "aarch64")
     ))]
-    pub(super) fn resolve(mut self, work: Work<'_>) -> Result<(ClientConfig, Arc<Paths>), String> {
+    pub(super) fn resolve(
+        mut self,
+        work: Work<'_>,
+    ) -> Result<(ClientConfig, Arc<Paths>), StepError> {
         use spt_nic::linux;
-        let single = self.rdma.as_ref().and_then(|rdma| rdma.single.clone());
-        if let Some(single) = &single {
-            self.interfaces = vec![single.interface(&self.endpoints[0], self.clients[0].port())?];
-        }
         let inv = linux::inventory().map_err(|_| "cannot read Linux network inventory")?;
-        let select = |rdma: bool| {
-            let plan = spt_nic::plan(
-                &inv,
-                &self.interfaces,
-                &self.endpoints,
-                rdma,
-                linux::resolve_ipv4,
-            );
+        let first = (self.endpoints[0].as_str(), self.clients[0].port());
+        let select = |interfaces: &[String], rdma: bool| {
+            let plan = spt_nic::plan(&inv, interfaces, &self.endpoints, rdma, linux::resolve_ipv4);
             if plan.ok && !plan.nic_set.is_empty() {
                 return Ok(plan);
             }
@@ -169,41 +184,63 @@ impl Selection {
         } = work;
         let permits = limits.concurrency;
         let (plan, rdma) = match self.rdma.take() {
-            None => (select(false)?, None),
+            None => (select(&self.interfaces, false)?, None),
             Some(settings) => {
-                let admitted = match select(true) {
+                let single = settings.single.clone();
+                let planned = match &single {
+                    None => select(&self.interfaces, true),
+                    Some(single) => single
+                        .interface(first.0, first.1)
+                        .and_then(|name| select(&[name], true))
+                        .and_then(|plan| single.check(&inv, &plan).map(|()| plan)),
+                };
+                // A selection that does not fit this host is an argument
+                // error. Admission can only fail while the step starts.
+                let mut selected = false;
+                let admitted = match planned {
                     Ok(plan) => {
+                        selected = true;
                         rdma::Shared::admit(settings, &inv, &plan, op, permits, items, stop)
                             .map(|shared| (plan, shared))
                     }
-                    Err(reason) => Err((settings, reason)),
+                    Err(reason) => Err(Box::new((settings, rdma::Refused::unavailable(reason)))),
                 };
-                let (plan, shared) = match admitted {
-                    Ok(ready) => ready,
-                    // As in v5, only a run without a NIC Set may continue
-                    // on HTTP when its device is unavailable.
+                let (plan, shared) = match admitted.map_err(|refused| *refused) {
+                    Ok((mut plan, shared)) => {
+                        shared.observe(&inv, &mut plan);
+                        (plan, shared)
+                    }
+                    // As in v5, only a run without a NIC Set may continue on
+                    // HTTP when it has no usable device. It then takes the
+                    // host's route, which may also be the loopback.
                     // A failed cleanup or a stop is never that case.
-                    Err((settings, reason))
+                    Err((settings, refused))
                         if single.is_some()
                             && settings.fallback
+                            && refused.unavailable
                             && !rdma::quarantined()
                             && !stop() =>
                     {
-                        let plan = select(false)?;
+                        let route = rdma::routed(first.0, first.1)
+                            .ok_or("the host has no route to the storage endpoint")?;
+                        let plan = select(&[route.to_string()], false)?;
                         let nics = plan.nic_set.len();
-                        let shared = rdma::Shared::unavailable(settings, nics, &reason);
+                        let shared = rdma::Shared::unavailable(settings, nics, &refused.reason);
                         (plan, shared)
                     }
-                    Err((_, reason)) => return Err(format!("RDMA admission failed: {reason}")),
+                    Err((_, refused)) => {
+                        let reason = format!("RDMA admission failed: {}", refused.reason);
+                        return Err(if selected {
+                            StepError::Execution(reason)
+                        } else {
+                            StepError::Configuration(reason)
+                        });
+                    }
                 };
                 (plan, Some(shared))
             }
         };
-        // Admission created a DC target on every NIC.
-        let proven = rdma.as_ref().is_some_and(rdma::Shared::available);
-        let warnings = plan.warnings.iter().map(|f| f.code);
-        let warnings = warnings.filter(|code| !(proven && *code == "rdma_dc_unknown"));
-        let warnings = warnings.collect();
+        let warnings = plan.warnings.iter().map(|f| f.code).collect();
         let n = plan.nic_set.len();
         // Round-robin lane ordinals visit the first N shards before
         // returning to a NIC. Keep dedicated groups disjoint.
@@ -284,7 +321,7 @@ impl Selection {
         target_os = "linux",
         any(target_arch = "x86_64", target_arch = "aarch64")
     )))]
-    pub(super) fn resolve(self, _: Work<'_>) -> Result<(ClientConfig, Arc<Paths>), String> {
+    pub(super) fn resolve(self, _: Work<'_>) -> Result<(ClientConfig, Arc<Paths>), StepError> {
         let _ = (self.interfaces, self.endpoints, self.clients, self.rdma);
         Err("NIC Sets and RDMA require Linux x86-64 or arm64".into())
     }

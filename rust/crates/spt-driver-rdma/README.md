@@ -25,11 +25,13 @@ buffers and sends no requests to the storage service.
 The driver and verification use the same selected GID and uverbs
 permission checks. The worker opens every planned DC target before it
 pre-warms the first pool. An admission error releases the earlier
-targets and any buffers already registered. Each concurrent driver
-keeps its own pool on each selected NIC, shared by all I/O threads. A
-completed transfer can return to its original pool only. When every
-buffer is in use, a transfer waits until one returns. A size that can
-never fit fails at once.
+targets and any buffers already registered. It says whether the device
+is unavailable or was refused, since only the former may fall back to
+HTTP. Each concurrent driver keeps its own pool on each selected NIC,
+shared by all I/O threads. A completed transfer can return to its
+original pool only. When every buffer is in use, transfers wait in the
+order in which they asked, whatever their size. A size that can never
+fit fails at once. A failed cleanup ends every wait.
 
 ## Pool lifetime
 
@@ -39,8 +41,10 @@ size, then checks locked memory and the per-driver allocations. Each
 pool has a separate limit. Outstanding mappings reduce both available
 memory and locked-memory headroom. When the budget falls short in
 warning mode, drivers share the available whole mappings in order of
-increasing need. Ties favor the earlier driver. The limit stays equal
-across a driver's NICs. A driver can receive zero if its smallest
+increasing need. Ties favor the earlier driver. Each NIC gets an equal
+share, but no more than its own permits need. Together the limits never
+exceed the budget or the locked memory, so no NIC waits for memory that
+another one holds idle. A driver can receive zero if its smallest
 registration will not fit on every NIC. Unknown contributions share
 the remaining capacity in units of the minimum page-rounded class. Warnings do not raise any limit. Anonymous
 mappings use a transparent huge-page hint by default. Explicit 2 MiB or
@@ -56,7 +60,7 @@ until worker exit. An unsuccessful unmap also retains its charge.
 A failed queue, domain or device teardown also retains the dependencies
 that the provider may still use. Any such cleanup failure blocks new
 RDMA work across the process until worker restart. Each buffer uses a power-of-two class from 1 MiB to
-1 GiB. A larger request can evict smaller idle registrations if the
+1 GiB. A request takes the smallest idle buffer that fits. A larger request can evict smaller idle registrations if the
 released pages would leave enough room for the new mapping.
 
 ## S3 transfer protocol
@@ -75,7 +79,10 @@ or failed exchange retires its registration. A successful exchange
 returns a consumed proposal. Reuse requires the caller to establish
 that all remote access has ended. The engine takes a complete final
 response as that proof, as v5 does. After an error or a timeout the
-server may still hold the token, so the buffer is deregistered.
+server may still hold the token, so the buffer is deregistered. A
+provider may later issue the same key again. The address range therefore
+stays reserved, without memory, until the process exits. No other
+registration can then match both parts of the old token.
 
 ## Checks
 

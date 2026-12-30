@@ -1,5 +1,5 @@
 use super::*;
-use spt_nic::pool::{Capacity, Kind, Operation, Sizes, Step, Workload};
+use spt_nic::pool::{Budget, Capacity, Kind, Operation, Sizes, Step, Workload};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 const MIB: u64 = 1 << 20;
@@ -390,26 +390,35 @@ pub(crate) fn isolated() -> bool {
 
 #[test]
 fn warning_mode_assigns_whole_mappings_without_exceeding_the_budget() {
+    // Each driver has two permits on the first NIC and one on the second.
+    // Its share is the same on both, up to what the permits there need.
+    let expected = [
+        [[0, 0], [0, 0]],
+        [[1, 1], [0, 0]],
+        [[1, 1], [0, 0]],
+        [[1, 1], [1, 1]],
+        [[1, 1], [1, 1]],
+        [[2, 1], [1, 1]],
+        [[2, 1], [1, 1]],
+        [[2, 1], [2, 1]],
+    ];
     let fixture = Arc::new(Fixture::default());
-    for mib in 1..=8 {
+    for (mib, expected) in (1..).zip(expected) {
         let account = engine(mib * MIB, 8 * MIB);
         let mut step = prepare(&account, &fixture, true, || false).unwrap();
         let mut leases = Vec::new();
-        let mut capacities = Vec::new();
-        for driver in &mut step.drivers {
-            let mut by_nic = Vec::new();
-            for pool in driver {
-                let before = leases.len();
+        let mut taken = [[0; 2]; 2];
+        for (driver, taken) in step.drivers.iter_mut().zip(&mut taken) {
+            for (pool, taken) in driver.iter_mut().zip(taken) {
                 while let Ok(Some(lease)) = pool.take(MIB) {
                     leases.push(lease);
+                    *taken += 1;
                 }
-                by_nic.push(leases.len() - before);
             }
-            assert_eq!(by_nic[0], by_nic[1]);
-            capacities.push(by_nic[0]);
         }
-        assert_eq!(account.mapped(), mib / 2 * 2 * MIB);
-        assert!(capacities[0].abs_diff(capacities[1]) <= 1);
+        assert_eq!(taken, expected, "{mib} MiB");
+        assert_eq!(account.mapped(), leases.len() as u64 * MIB);
+        assert!(account.mapped() <= mib * MIB);
         assert_eq!(step.shortfall, mib < 8);
         drop((leases, step));
         assert_eq!(account.mapped(), 0);
@@ -449,17 +458,75 @@ fn four_nic_warning_keeps_one_driver_usable() {
 fn shares_use_page_charges_and_recover_an_unusable_remainder() {
     let names = ["a".into(), "b".into()];
     let mut plan = request();
+    let known = |report: &spt_nic::pool::Demand, available, page| {
+        let shares = shares(&report.steps[0], available, u64::MAX, 2, page).unwrap();
+        assert!(shares.iter().all(|share| share.extra == 0));
+        shares.iter().map(|share| share.known).collect::<Vec<_>>()
+    };
     let report = plan.estimate(&names, 2 * MIB).unwrap();
-    assert_eq!(
-        shares(&report.steps[0], 7 * MIB, 2, 2 * MIB).unwrap(),
-        [2 * MIB, 0]
-    );
+    assert_eq!(known(&report, 7 * MIB, 2 * MIB), [2 * MIB, 0]);
     plan.steps[0].drivers[1].operations[0].sizes.range = Some([4 * MIB; 2]);
     let report = plan.estimate(&names, 4096).unwrap();
     // The second driver's smallest registration will not fit. The first
     // driver can still use a second registration on each NIC.
-    assert_eq!(
-        shares(&report.steps[0], 4 * MIB, 2, 4096).unwrap(),
-        [2 * MIB, 0]
-    );
+    assert_eq!(known(&report, 4 * MIB, 4096), [2 * MIB, 0]);
+}
+
+#[test]
+fn pool_limits_fit_the_process_ceiling_together() {
+    let names = ["a".to_owned(), "b".into(), "c".into()];
+    for unknown in [false, true] {
+        for permits in 1..=8 {
+            for largest in [MIB, 4 * MIB, 8 * MIB] {
+                let mut plan = request();
+                for driver in &mut plan.steps[0].drivers {
+                    driver.concurrency = permits;
+                    driver.operations[0].sizes.range = Some([1, largest]);
+                }
+                if unknown {
+                    plan.steps[0].drivers[1].operations[0].sizes = Sizes {
+                        unknown: Some("late inventory".into()),
+                        ..Default::default()
+                    };
+                }
+                let report = plan.estimate(&names, Pages::Transparent.size()).unwrap();
+                let needed = report.peak_bytes;
+                // More budget than locked memory, with and without slack.
+                for memlock in [needed, needed + MIB, needed + 10 * MIB] {
+                    let budget = Budget {
+                        budget_bytes: 1 << 30,
+                        ..engine(MIB, 0).budget()
+                    };
+                    let account = Engine::new(budget, memlock, Pages::Transparent);
+                    let owner: Arc<dyn Registrar> = Arc::new(Fixture::default());
+                    let owners = [owner.clone(), owner.clone(), owner];
+                    let policy = Policy {
+                        warn: false,
+                        prewarm: false,
+                    };
+                    let step = account
+                        .prepare_with(&plan, 0, &names, &owners, policy, || false)
+                        .unwrap();
+                    let limits = step.drivers.iter().flatten().map(|p| p.pool.limit());
+                    assert!(limits.sum::<u64>() <= memlock, "{permits} {largest}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn a_request_takes_the_smallest_idle_buffer_that_fits() {
+    let account = engine(8 * MIB, 8 * MIB);
+    let fixture: Arc<dyn Registrar> = Arc::new(Fixture::default());
+    let mut pool = NicPool::new("a".into(), fixture, account.pool(7 * MIB));
+    let leases = [4, 2, 1].map(|n| pool.take(n * MIB).unwrap().unwrap());
+    for lease in leases {
+        pool.recycle(lease).unwrap();
+    }
+    for mib in [1, 2, 4] {
+        let lease = pool.take(1).unwrap().unwrap();
+        assert_eq!(lease.capacity() as u64, mib * MIB);
+        std::mem::forget(lease);
+    }
 }

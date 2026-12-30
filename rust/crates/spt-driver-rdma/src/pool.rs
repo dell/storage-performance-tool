@@ -64,7 +64,15 @@ impl NicPool {
     pub fn take(&mut self, bytes: u64) -> Result<Option<RdmaLease>> {
         self.pool.check()?;
         let class = registration_size(bytes)?;
-        if let Some(i) = self.idle.iter().position(|r| r.capacity() as u64 >= class) {
+        // Leave a larger buffer for the request that needs it.
+        let size = |lease: &RdmaLease| lease.capacity() as u64;
+        let exact = self.idle.iter().position(|lease| size(lease) == class);
+        let fitting = exact.or_else(|| {
+            let larger = self.idle.iter().enumerate();
+            let larger = larger.filter(|(_, lease)| size(lease) > class);
+            larger.min_by_key(|(_, lease)| size(lease)).map(|(i, _)| i)
+        });
+        if let Some(i) = fitting {
             self.counts.hits += 1;
             return Ok(Some(self.idle.swap_remove(i)));
         }

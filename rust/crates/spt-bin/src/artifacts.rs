@@ -28,8 +28,11 @@ pub fn open_for_engine(
     let dir = root.join(id);
     fs::create_dir(&dir).map_err(|_| "cannot create step directory, use a fresh step id")?;
     let create = || -> io::Result<()> {
-        for name in ["errors.log", "messages.log"] {
-            File::create_new(dir.join(name))?;
+        File::create_new(dir.join("errors.log"))?;
+        let mut messages = File::create_new(dir.join("messages.log"))?;
+        let rdma = redacted["storage"]["driver"]["type"] == "s3-rdma";
+        if rdma && !spt_core::uses_rdma(redacted) {
+            writeln!(messages, "RDMA disabled by configuration, using HTTP")?;
         }
         serde_yaml_ng::to_writer(File::create_new(dir.join("config.yaml"))?, redacted)
             .map_err(io::Error::other)?;

@@ -354,16 +354,23 @@ impl Transfer {
         self.lease
     }
 
+    /// Release a transfer that was never sent, without keeping its buffer.
+    pub fn discard(self) -> Result<()> {
+        self.lease.close()
+    }
+
     /// Keep the registration and target alive until the entire HTTP reply
     /// is consumed. Cancellation and all errors retire the registration.
     /// No safe method recycles a buffer based on a peer's assertion alone.
     pub async fn send(
-        self,
+        mut self,
         client: &mut Client,
         path: &str,
         policy: Policy,
     ) -> std::result::Result<(Receipt, Completed), Error> {
         crate::healthy().map_err(|_| Error::Quarantined)?;
+        // Holds until the complete final response, also when cancelled.
+        self.lease.expose(true);
         match client.propose(self.op, path, &self.token, policy).await {
             Ok(receipt) => Ok((receipt, Completed(self))),
             Err(error) => {
@@ -391,7 +398,9 @@ impl Completed {
     /// The caller must have established that the remote operation is complete
     /// and the peer cannot initiate another access using the token.
     pub unsafe fn confirmed(self) -> RdmaLease {
-        self.0.lease
+        let mut lease = self.0.lease;
+        lease.expose(false);
+        lease
     }
 }
 

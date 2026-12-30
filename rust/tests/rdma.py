@@ -90,10 +90,7 @@ class Memory:
         """Return the memory, or write data to it. None means refused."""
         length = self.length if data is None else len(data)
         with socket.socket(socket.AF_UNIX) as s:
-            try:
-                s.connect(self.path)
-            except OSError:
-                return None
+            s.connect(self.path)
             s.sendall(struct.pack("=QIIII", self.address, length, self.key, data is not None, 0))
             if data is not None:
                 s.sendall(data)
@@ -146,6 +143,8 @@ class Storage(BaseHTTPRequestHandler):
         with server.lock:
             server.count[method + (" rdma" if token else " http")] += 1
             number = server.count[method + " rdma"]
+            server.order.append(self.path)
+            server.ports[self.server.server_port] += 1
         if token is None:
             if method == "PUT":
                 server.objects[self.path] = body
@@ -162,8 +161,19 @@ class Storage(BaseHTTPRequestHandler):
             status = [("x-amz-rdma-reply", "501")] if server.mode == "refused" else []
             data = server.objects[self.path] if method == "GET" else b""
             return self.reply(200, data, status)
-        if server.mode == "late" and number == 1:
-            time.sleep(1)
+        if server.mode == "stalled" and number == 1:
+            return server.ended.wait(30)
+        if server.mode == "late":
+            # The client gave up on the first request. Use its token while
+            # the second request has the only live registration.
+            if number == 1:
+                assert server.second.wait(30)
+                stale = memory.access()
+                server.count["stale" if stale is None else "leaked"] += 1
+                return server.stale.set()
+            if number == 2:
+                server.second.set()
+                assert server.stale.wait(30)
         if method == "PUT":
             data = memory.access()
             if data is not None:
@@ -190,34 +200,60 @@ class Server(ThreadingHTTPServer):
     daemon_threads = False
     failure = None
 
+    def __init__(self, work, objects, mode):
+        super().__init__(("127.0.0.1", 0), Storage)
+        self.lock = threading.Lock()
+        self.count, self.ports, self.order = Counter(), Counter(), []
+        self.second, self.stale, self.ended = (threading.Event() for _ in range(3))
+        self.objects, self.mode, self.directory = objects, mode, work
+
     def handle_error(self, request, client_address):
         self.failure = self.failure or repr(sys.exception())
+
+
+class Later(Server):
+    """A second endpoint of the same storage. It first refuses connections."""
+
+    def __init__(self, first):
+        super().__init__(first.directory, first.objects, first.mode)
+        self.lock, self.count, self.ports, self.order = first.lock, first.count, first.ports, first.order
+
+    def server_activate(self):
+        pass
+
+    def start(self):
+        time.sleep(0.5)
+        super().server_activate()
+        self.serve_forever(0.05)
 
 
 class Run:
     """One spt process and everything that it left behind."""
 
-    def __init__(self, options, work, args, mode="", fault="", objects=None, stop=None, engine=False):
+    def __init__(self, options, work, args, mode="", fault="", objects=None, stop=None, engine=False,
+                 later=False):
         self.work = work
         # A controller keeps each worker's files under the worker's number.
         self.node = ".node-000" if engine else ""
         fixture(work)
-        with Server(("127.0.0.1", 0), Storage) as server:
-            server.lock = threading.Lock()
-            server.count = Counter()
-            server.objects = dict(objects or {})
-            server.mode = mode
-            server.directory = work
+        with Server(work, dict(objects or {}), mode) as server:
             thread = threading.Thread(target=server.serve_forever, args=(0.05,))
             thread.start()
             port = server.server_port
+            endpoints = f"http://127.0.0.1:{port}"
+            other = Later(server) if later else None
+            if other:
+                threading.Thread(target=other.start, daemon=True).start()
+                self.port = other.server_port
+                endpoints += f",http://127.0.0.1:{self.port}"
             if engine:
                 command = ["engine", f"--log-dir={work}", "--storage-net-node-addrs=127.0.0.1",
                            f"--storage-net-node-port={port}", "--storage-auth-uid=fixture",
                            f"--storage-auth-secret={SECRET}", "--storage-auth-version=4", *args]
             else:
-                command = ["run", *args, "--headless", "-b", "fixture", "-e",
-                           f"http://127.0.0.1:{port}", "--log-dir", str(work)]
+                command = ["run", *args, "--headless", "-b", "fixture", "-e", endpoints,
+                           "--log-dir", str(work)]
+            started = time.monotonic()
             process = subprocess.Popen(
                 [options.binary, *command],
                 cwd=work,
@@ -238,16 +274,24 @@ class Run:
                 if stop:
                     while not stop(server):
                         assert process.poll() is None, process.stdout.read()
+                        assert time.monotonic() - started < 30, "never reached the stop condition"
                         time.sleep(0.01)
                     process.send_signal(signal.SIGINT)
                 self.output = process.communicate(timeout=60)[0].decode()
             finally:
                 process.kill()
+                self.seconds = time.monotonic() - started
+                server.ended.set()
                 server.shutdown()
                 thread.join()
+                if other:
+                    other.shutdown()
+                    other.server_close()
+                    server.failure = server.failure or other.failure
             server.server_close()  # Waits for handlers that outlive the client.
             assert server.failure is None, server.failure
             self.count, self.objects = server.count, server.objects
+            self.order, self.ports = server.order, server.ports
         self.code = process.returncode
         events = work / "events"
         self.events = Counter()
@@ -275,8 +319,9 @@ class Run:
 
     def paths(self, step=-1):
         with (self.steps[step] / f"nic.paths{self.node}.csv").open(newline="") as f:
-            rows = {row["row"]: row for row in csv.DictReader(f)}
-        assert list(rows) == ["path", "nic", "none", "end"]
+            rows = list(csv.DictReader(f))
+        assert [row["row"] for row in rows] == ["path", "nic", "none", "end"]
+        rows = {row["row"]: row for row in rows}
         end = rows["end"]
         assert end["complete"] == "true"
         for key in ("attempts", "succeeded", "failed", "bytes", "rdma_succeeded", "http_succeeded"):
@@ -288,9 +333,12 @@ class Run:
         end = self.paths(step)["end"]
         assert (int(end["rdma_succeeded"]), int(end["http_succeeded"])) == (rdma, http), end
 
+    def log(self, name, step=-1):
+        return (self.steps[step] / f"{name}{self.node}.log").read_text()
+
     def summary(self, step=-1):
         """The step's total line, by counter name."""
-        for line in (self.steps[step] / f"messages{self.node}.log").read_text().splitlines():
+        for line in self.log("messages", step).splitlines():
             if ": RDMA data path summary (" in line and "nic=" not in line:
                 text = line.split("): ", 1)[1].replace(" (", ", ").replace(")", "")
                 return {k: int(v) for k, v in (item.split("=") for item in text.split(", "))}
@@ -374,6 +422,8 @@ def default_threshold_is_one_mebibyte(run, work):
     assert small.code == large.code == 0, small.output + large.output
     small.moved(0, 3)
     large.moved(3, 0)
+    warning = "no payload moved over RDMA"
+    assert warning in small.output and warning not in large.output
     # Nothing can use RDMA, so nothing is registered.
     assert small.events["open"] == 1 and small.events["reg"] == 0
 
@@ -385,7 +435,8 @@ def declined_reads_need_the_fallback(run, work):
     for mode in ("ignored", "refused"):
         r = run(args, mode=mode, objects=objects)
         assert r.code == 1 and r.custody()["failed"] == 6, r.output
-        assert "RDMA declined by the server" in (r.steps[0] / "errors.log").read_text()
+        assert "RDMA declined by the server" in r.log("errors")
+        assert r.events["reg"] == 6, "a refused token was reused"
         r.released()
         r = run([*args, "--rdma-fallback"], mode=mode, objects=objects)
         assert r.code == 0 and r.count == {"GET rdma": 6}, r.output
@@ -401,6 +452,7 @@ def declined_reads_need_the_fallback(run, work):
 def a_declined_write_always_fails(run, work):
     r = run(write(4, *LO, "--rdma-fallback", size="1MiB"), mode="ignored")
     assert r.code == 1 and r.custody()["failed"] == 4 and not r.objects, r.output
+    assert r.events["reg"] == 4, "a refused token was reused"
     r.released()
 
 
@@ -408,11 +460,14 @@ def a_declined_write_always_fails(run, work):
 def bytes_header_rules(run, work):
     path, objects = inventory(work, [MIB])
     args = ["read", "--items-file", str(path), "-n", "4", *LO]
-    assert run(args, mode="no-bytes", objects=objects).code == 1
+    r = run(args, mode="no-bytes", objects=objects)
+    assert r.code == 1 and r.events["reg"] == 4, r.events
+    r.released()
     r = run([*args, "--rdma-allow-missing-bytes-header"], mode="no-bytes", objects=objects)
     assert r.code == 0 and r.summary()["bytesAssumed"] == 4, r.output
     r = run([*args, "--rdma-allow-missing-bytes-header"], mode="short", objects=objects)
     assert r.code == 1 and r.summary()["rdmaProtocolError"] == 4, r.output
+    assert r.events["reg"] == 4, "an invalid reply was trusted"
     r.released()
 
 
@@ -421,7 +476,7 @@ def failed_requests_retire_their_buffers(run, work):
     r = run(write(10, *LO, size="1MiB"), mode="error")
     assert r.code == 0 and r.custody()["failed"] == 5, r.output
     r.moved(5, 0)
-    assert "HTTP 503" in (r.steps[0] / "errors.log").read_text()
+    assert "HTTP 503" in r.log("errors")
     # A server may still hold a token after an error. Never reuse its memory.
     assert r.events["reg"] >= 5 and r.summary()["rdmaHttpError"] == 5
     r.released()
@@ -429,12 +484,49 @@ def failed_requests_retire_their_buffers(run, work):
 
 @case
 def late_access_after_a_timeout_is_refused(run, work):
-    r = run(write(5, *LO, "--rdma-timeout-ms", "300", size="1MiB"), mode="late")
-    assert r.code == 0 and r.custody()["failed"] == 1, r.output
-    assert "timed out" in (r.steps[0] / "errors.log").read_text()
-    assert r.count["refused"] == 1 and r.count["moved"] == 4 and len(r.objects) == 4
-    assert r.summary()["rdmaTimedOut"] == 1
+    # A provider may also give the second buffer the key of the first.
+    for fault in ("", "same-key:1"):
+        r = run(write(5, *LO, "--rdma-timeout-ms", "300", size="1MiB"), mode="late", fault=fault)
+        assert r.code == 0 and r.custody()["failed"] == 1, r.output
+        assert "timed out" in r.log("errors")
+        assert r.count["stale"] == r.events["denied"] == 1 and not r.count["leaked"], r.count
+        assert r.count["moved"] == 4 and len(r.objects) == 4
+        assert r.summary()["rdmaTimedOut"] == 1
+        r.released()
+
+
+@case
+def a_failed_cleanup_ends_the_wait_for_its_buffer(run, work):
+    r = run(write(2, *LO, "--rdma-threshold", "0", "--rdma-pool-budget", "1MiB", "--rdma-pool-shortfall",
+                  "warn", "--rdma-timeout-ms", "150", "--engine-override", "storage.driver.threads=1",
+                  threads=2), mode="stalled", fault="dereg:1")
+    assert r.code == 1 and "RDMA cleanup failed" in r.output and r.seconds < 10, (r.seconds, r.output)
+    assert r.count["PUT rdma"] == 1 and r.events["dereg-failed"] == 1
+
+
+@case
+def waiting_operations_keep_their_order(run, work):
+    # The large object needs the whole pool, which small ones keep busy.
+    sizes = [MIB] * 3 + [4 * MIB] + [MIB] * 60
+    path, objects = inventory(work, sizes)
+    r = run(["read", "--items-file", str(path), "-n", "64", "-t", "4", *LO, "--rdma-pool-budget", "4MiB",
+             "--rdma-pool-shortfall", "warn", "--engine-override", "load.op.shuffle=false"],
+            mode="slow", objects=objects)
+    assert r.code == 0 and r.count["GET rdma"] == 64, r.output
+    assert r.order.index("/fixture/o3") < 8, r.order[:20]
     r.released()
+
+
+@case
+def an_endpoint_recovers_when_its_trial_had_no_buffer(run, work):
+    # Most items can never have a buffer. One must not take the only trial
+    # of the endpoint that was down.
+    path, objects = inventory(work, [2 * MIB] * 10 + [64 * KIB])
+    r = run(["read", "--items-file", str(path), "-d", "3s", "-t", "1", *LO, "--rdma-threshold", "0",
+             "--rdma-pool-budget", "1MiB", "--rdma-pool-shortfall", "warn", "--engine-override",
+             "load.op.limit.rate=400"],
+            objects=objects, later=True)
+    assert r.ports[r.port] > 5, (r.ports, r.output)
 
 
 @case
@@ -443,7 +535,7 @@ def an_unusable_device_stops_the_step(run, work):
                         ("qp:1", 1), ("reg:1", 1), ("reg:2", 1)]:
         # The fallback never applies to an explicit NIC Set.
         r = run(write(3, *LO, "--rdma-fallback", size="1MiB", threads=2), fault=fault)
-        assert r.code != 0 and not r.objects and not r.count, (fault, r.output)
+        assert r.code == 1 and not r.objects and not r.count, (fault, r.output)
         assert "RDMA admission failed" in r.output, (fault, r.output)
         assert r.events["open"] == made, (fault, r.events)
         r.released()
@@ -451,15 +543,52 @@ def an_unusable_device_stops_the_step(run, work):
 
 @case
 def one_device_may_fall_back_to_http(run, work):
-    r = run(write(3, *ONE, size="1MiB"), fault="open:1")
-    assert r.code != 0 and not r.count, r.output
-    r = run(write(3, *ONE, "--rdma-fallback", size="1MiB"), fault="open:1")
-    assert r.code == 0 and r.count == {"PUT http": 3}, r.output
-    r.moved(0, 3)
-    assert r.summary()["httpRdmaUnavailable"] == 3
-    messages = (r.steps[0] / "messages.log").read_text()
-    assert "RDMA unavailable, using HTTP" in messages and "transport unavailable" in messages
-    assert not r.paths()["nic"]["rdma_device"]
+    missing = ["--rdma-device", "mlx5_99", "--use-rdma"]
+    foreign = [*ONE, "--rdma-local-ip", "192.0.2.9"]
+    # The route to a loopback endpoint never carries RDMA.
+    for choice, fault, code in [(ONE, "open:1", 1), (missing, "", 2), (foreign, "", 2), (["--use-rdma"], "", 2)]:
+        r = run(write(3, *choice, size="1MiB"), fault=fault)
+        assert r.code == code and not r.count, (choice, r.output)
+        r = run(write(3, *choice, "--rdma-fallback", size="1MiB"), fault=fault)
+        assert r.code == 0 and r.count == {"PUT http": 3}, (choice, r.output)
+        assert "no payload moved over RDMA" in r.output
+        r.moved(0, 3)
+        assert r.summary()["httpRdmaUnavailable"] == 3
+        messages = r.log("messages")
+        assert "RDMA unavailable, using HTTP" in messages and "transport unavailable" in messages
+        assert not r.paths()["nic"]["rdma_device"]
+
+
+@case
+def one_device_takes_a_matching_address(run, work):
+    r = run(write(3, *ONE, "--rdma-local-ip", "127.0.0.1", size="1MiB"))
+    assert r.code == 0 and r.count == {"PUT rdma": 3, "moved": 3}, r.output
+
+
+@case
+def the_fallback_never_hides_a_refused_admission(run, work):
+    for args, fault in [(["--rdma-pool-budget", "512KiB"], ""), (["--rdma-pool-budget", "64TiB"], ""),
+                        ([], "reg:1")]:
+        r = run(write(2, *ONE, "--rdma-fallback", *args, size="1MiB"), fault=fault)
+        assert r.code == 1 and not r.count and "RDMA admission failed" in r.output, (args, r.output)
+        r.released()
+
+
+@case
+def an_override_that_disables_rdma_is_reported(run, work):
+    r = run(write(3, *LO, "--engine-override", "storage.rdma.enabled=false", size="1MiB"))
+    assert r.code == 0 and r.count == {"PUT http": 3} and not r.events, r.output
+    assert "S3-RDMA is disabled by an engine override" in r.output, r.output
+    assert "RDMA disabled by configuration, using HTTP" in r.log("messages")
+
+
+@case
+def releasing_the_devices_is_not_measured(run, work):
+    r = run(write(3, *LO, size="1MiB"), fault="slow-dereg:1")
+    assert r.code == 0 and r.seconds > 0.7, r.output
+    with (r.steps[0] / "metrics.total.csv").open(newline="") as f:
+        (row,) = csv.DictReader(f)
+    assert float(row["StepDuration[s]"]) < 0.5, row
 
 
 @case
@@ -482,16 +611,38 @@ def buffers_for_each_operation(run, work):
 
 
 @case
+def a_failed_cleanup_keeps_the_finished_operation(run, work):
+    r = run(write(4, *LO, "--rdma-buffer-pool=false", "--save-items", size="1MiB"), fault="dereg:1")
+    assert r.code == 1 and "RDMA cleanup failed" in r.output, r.output
+    (items,) = r.steps[0].glob("*items*.csv")
+    assert len(r.objects) == 1 == len(items.read_text().splitlines()), r.objects.keys()
+    counts = json.loads((r.steps[0] / "custody.json").read_text())
+    assert (counts["accepted"], counts["stop"]) == (1, "Error"), counts
+    with (r.steps[0] / "nic.paths.csv").open(newline="") as f:
+        assert sum(int(row["rdma_succeeded"]) for row in csv.DictReader(f) if row["row"] == "path") == 1
+
+
+@case
+def an_operation_that_was_never_sent_is_not_explained(run, work):
+    args = write(4, *LO, "--rdma-buffer-pool=false", size="1MiB")
+    r = run(args, fault="slow-reg:1,reg:1",
+            stop=lambda server: "reg-started" in ((server.directory / "events").read_text()
+                                                  if (server.directory / "events").exists() else ""))
+    assert r.code == 1 and not r.count and r.custody()["attempted"] == 0, r.output
+    assert "preparation failed" not in r.log("messages")
+
+
+@case
 def a_small_pool_waits_only_when_accepted(run, work):
     args = write(40, *LO, "--rdma-pool-budget", "3MiB", size="1MiB", threads=8)
     r = run(args, mode="slow")
-    assert r.code != 0 and "RDMA pool shortfall" in r.output and not r.count, r.output
+    assert r.code == 1 and "RDMA pool shortfall" in r.output and not r.count, r.output
     r.released()
     r = run([*args, "--rdma-pool-shortfall", "warn"], mode="slow")
     assert r.code == 0 and r.count == {"PUT rdma": 40, "moved": 40}, r.output
     nic = r.paths()["nic"]
     assert 0 < int(nic["pool_exhausted"]) <= 40 and 1 <= r.events["reg"] <= 3, nic
-    assert "shortfall accepted" in (r.steps[0] / "messages.log").read_text()
+    assert "shortfall accepted" in r.log("messages")
     r.released()
 
 
@@ -525,10 +676,12 @@ def a_worker_process_reports_its_transfers(run, work):
     assert r.paths()["nic"]["pool_hits"] == "20"
     assert r.summary()["rdmaTransferred"] == 20
     r.released()
-    r = run([*args, "--storage-net-interfaces=lo"], engine=True, fault="dereg:1")
-    assert r.code == 1, r.output
-    errors = (r.steps[0] / "errors.node-000.log").read_text()
-    assert "RDMA cleanup failed" in errors, errors
+    # Also when the failure ends the step instead of its release.
+    for reuse in ("true", "false"):
+        r = run([*args, "--storage-net-interfaces=lo", f"--storage-rdma-bufferPool={reuse}"],
+                engine=True, fault="dereg:1")
+        assert r.code == 1, r.output
+        assert "RDMA cleanup failed" in r.log("errors"), r.log("errors")
     r = run([*args, "--storage-rdma-device=mlx5_0"], engine=True, mode="error")
     assert r.code == 0 and r.custody()["failed"] == 10, r.output
     r.released()

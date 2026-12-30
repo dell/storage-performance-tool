@@ -1,6 +1,6 @@
 //! Validate the worker-local context before assigning a controller ordinal.
 use super::{Counts, Expected};
-use crate::driver::paths::evidence::HEADER;
+use crate::driver::paths::{LARGEST, PORT, PlannedRdma, evidence::HEADER};
 use std::{
     collections::{HashMap, HashSet},
     fs::File,
@@ -59,6 +59,9 @@ pub(super) fn check(
     let mut destinations = HashMap::new();
     let mut paths = HashSet::new();
     let mut nics = HashSet::new();
+    // Payloads that each NIC moved over RDMA, and whether it has a device.
+    let mut moved_by = HashMap::<String, u64>::new();
+    let mut devices = HashSet::new();
     let mut none = false;
     let mut end = false;
     for row in reader.records() {
@@ -78,7 +81,19 @@ pub(super) fn check(
         for (n, cell) in values.iter_mut().zip(row.iter().skip(17)) {
             *n = cell.parse().map_err(|_| INVALID)?;
         }
-        let moved = transports(&row, planned.rdma, expected.op)?;
+        let moved = transports(&row, planned.rdma.as_ref(), expected.op)?;
+        let used = moved_by.entry(row[6].to_owned()).or_default();
+        match (&row[5], &planned.rdma) {
+            ("path", Some(_)) => *used = used.checked_add(moved[0]).ok_or(INVALID)?,
+            ("nic", Some(rdma)) => {
+                // Admission opens every device or none.
+                devices.insert(!row[8].is_empty());
+                if devices.len() > 1 || !buffers(&row, rdma, *used)? {
+                    return Err(INVALID);
+                }
+            }
+            _ => {}
+        }
         if &row[5] == "end" {
             if !none
                 || !row[4].is_empty()
@@ -169,32 +184,29 @@ pub(super) fn check(
 /// Payloads by transport. Plain S3 leaves every RDMA column empty.
 fn transports(
     row: &csv::StringRecord,
-    rdma: bool,
+    rdma: Option<&PlannedRdma>,
     op: spt_core::OpType,
 ) -> Result<[u64; 2], &'static str> {
     let empty = |cells: std::ops::Range<usize>| cells.into_iter().all(|i| row[i].is_empty());
     let number = |i: usize| row[i].parse::<u64>().map_err(|_| INVALID);
     let nic = matches!(&row[5], "path" | "nic");
-    if !rdma {
+    let Some(rdma) = rdma else {
         return if empty(8..11) && empty(25..32) {
             Ok([0; 2])
         } else {
             Err(INVALID)
         };
-    }
+    };
     // Without a device every payload used HTTP.
     let device = nic && !row[8].is_empty();
     if device {
-        number(9)?;
-        number(10)?;
-    } else if !empty(8..11) {
+        if number(9)? != u64::from(PORT) || number(10)? > u64::from(u8::MAX) {
+            return Err(INVALID);
+        }
+    } else if !empty(8..11) || (nic && rdma.device) {
         return Err(INVALID);
     }
-    if &row[5] == "nic" {
-        for i in 27..32 {
-            number(i)?;
-        }
-    } else if !empty(27..32) {
+    if &row[5] != "nic" && !empty(27..32) {
         return Err(INVALID);
     }
     let moved = [number(25)?, number(26)?];
@@ -208,7 +220,41 @@ fn transports(
     if sum != payloads || (&row[5] == "path" && !device && moved[0] > 0) {
         return Err(INVALID);
     }
+    // Smaller payloads never use RDMA. Without a fallback, a threshold of
+    // zero leaves HTTP only for those that no buffer can hold. A stored
+    // object can be smaller than its inventory says, a created one cannot.
+    let least = moved[0].checked_mul(rdma.threshold);
+    let created = op == spt_core::OpType::Create;
+    let oversize = if created && rdma.threshold == 0 && !rdma.fallback {
+        moved[1].checked_mul(LARGEST + 1)
+    } else {
+        Some(0)
+    };
+    let least = least.zip(oversize).and_then(|(a, b)| a.checked_add(b));
+    if least.is_none_or(|least| least > number(22).unwrap_or(0)) {
+        return Err(INVALID);
+    }
     Ok(moved)
+}
+
+/// Whether one NIC's pool counts can belong to the payloads that it moved.
+fn buffers(row: &csv::StringRecord, rdma: &PlannedRdma, moved: u64) -> Result<bool, &'static str> {
+    let mut counts = [0u64; 5];
+    for (count, cell) in counts.iter_mut().zip(row.iter().skip(27)) {
+        *count = cell.parse().map_err(|_| INVALID)?;
+    }
+    let [created, hits, _, unpooled, prewarmed] = counts;
+    if row[8].is_empty() || !rdma.reuse {
+        return Ok(counts == [0; 5]);
+    }
+    // A transfer takes an idle buffer or registers one. It never works
+    // outside the pool.
+    Ok(unpooled == 0
+        && prewarmed <= created
+        && (created > 0 || hits == 0)
+        && hits
+            .checked_add(created - prewarmed)
+            .is_some_and(|taken| taken >= moved))
 }
 
 #[cfg(test)]
@@ -221,7 +267,7 @@ mod tests {
         let build = crate::build();
         let planned = Planned {
             endpoints: HashMap::from([("host".to_owned(), 9000)]),
-            rdma: false,
+            rdma: None,
         };
         let expected = Expected {
             index: 3,
@@ -280,7 +326,12 @@ mod tests {
         let build = crate::build();
         let planned = Planned {
             endpoints: HashMap::from([("host".to_owned(), 9000)]),
-            rdma: true,
+            rdma: Some(PlannedRdma {
+                threshold: 16,
+                fallback: false,
+                device: true,
+                reuse: true,
+            }),
         };
         let mut expected = Expected {
             index: 0,
@@ -315,6 +366,11 @@ mod tests {
             data.as_bytes(),
             "worker 0 keeps its ordinal"
         );
+        let over_http = data
+            .replace("mlx5_0,1,3", ",,")
+            .replace("48,,,2,1", "48,,,0,3")
+            .replace("true,,2,1", "true,,0,3")
+            .replace("0,0,1,2,0,0,1", "0,0,0,0,0,0,0");
         for bad in [
             data.replace("48,,,2,1", "48,,,1,1"),
             data.replace("true,,2,1", "true,,1,2"),
@@ -323,9 +379,37 @@ mod tests {
             data.replace("0,0,1,2,0,0,1", "1,0,1,2,0,0,1"),
             data.replace("mlx5_0,1,3", ",,"),
             data.replace("mlx5_0,1,3", "mlx5_0,,"),
+            // Only port 1 and an 8-bit GID index can carry a DC target.
+            data.replace("mlx5_0,1,3", "mlx5_0,2,3"),
+            data.replace("mlx5_0,1,3", "mlx5_0,1,256"),
+            // Pools that cannot have served two transfers.
+            data.replace("0,0,1,2,0,0,1", "0,0,1,1,0,0,1"),
+            data.replace("0,0,1,2,0,0,1", "0,0,1,2,0,0,2"),
+            data.replace("0,0,1,2,0,0,1", "0,0,0,2,0,0,0"),
+            data.replace("0,0,1,2,0,0,1", "0,0,1,2,0,1,1"),
+            // Every payload over HTTP, without a device or a fallback.
+            over_http.clone(),
+            // Two payloads of at least 16 bytes need more than 31.
+            data.replace(",48,", ",31,"),
         ] {
             assert!(verify(&bad, &expected).is_err(), "{bad}");
         }
+        // One interface may continue without its device, and then has no pool.
+        let single = Planned {
+            endpoints: planned.endpoints.clone(),
+            rdma: Some(PlannedRdma {
+                threshold: 16,
+                fallback: true,
+                device: false,
+                reuse: true,
+            }),
+        };
+        expected.paths = Some(&single);
+        assert!(verify(&over_http, &expected).is_ok());
+        let pooled = over_http.replace("0,0,0,0,0,0,0\n", "0,0,1,0,0,0,1\n");
+        assert_ne!(pooled, over_http);
+        assert!(verify(&pooled, &expected).is_err());
+        expected.paths = Some(&planned);
         expected.op = spt_core::OpType::Delete;
         assert!(verify(&data, &expected).is_err());
         let bodyless = data

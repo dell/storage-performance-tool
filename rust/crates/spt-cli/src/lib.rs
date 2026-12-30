@@ -27,6 +27,8 @@ pub struct Run {
     pub steps: Vec<Step>,
     /// Private config setters. Pass in process only, before merging the step overlays.
     pub engine_args: Vec<String>,
+    /// The generated steps select the S3-RDMA driver.
+    pub rdma: bool,
     pub script: Option<PathBuf>,
     /// Private write inventory to remove after successful cleanup, before indexing.
     pub temporary_items: Option<PathBuf>,
@@ -149,6 +151,7 @@ impl Flags {
             output,
             steps: vec![],
             engine_args: vec![],
+            rdma: false,
             script: self.scenario.take(),
             temporary_items: None,
             headless: self.headless,
@@ -194,6 +197,12 @@ impl Flags {
                 || self.slice_endpoints)
         {
             return Err("--interfaces requires an S3 workload".into());
+        }
+        if workload == Workload::Mock
+            && rdma::selected(self.s3_driver.as_deref(), &self.rdma, &env)?
+        {
+            // A typing error must not wait for the first S3 run.
+            self.rdma.settings(&env, &mut Vec::new())?;
         }
         let target = if workload == Workload::Mock {
             None

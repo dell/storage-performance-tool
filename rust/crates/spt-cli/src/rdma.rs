@@ -1,6 +1,6 @@
 //! S3-RDMA options of a run. Names and defaults are those of v5.
 use crate::{Environment, args::switch, nic_plan::pool_budget};
-use spt_core::size::parse_cli;
+use spt_core::size::parse_whole;
 
 #[derive(clap::Args, Default)]
 pub(super) struct RdmaFlags {
@@ -20,8 +20,9 @@ pub(super) struct RdmaFlags {
     #[arg(long, action=clap::ArgAction::Set, num_args=0..=1, require_equals=true, default_missing_value="true")]
     pub rdma_fallback: Option<bool>,
     /// Request timeout, default 30000. Zero disables it (RDMA_TIMEOUT_MS).
-    #[arg(long, value_name = "MS")]
-    pub rdma_timeout_ms: Option<u64>,
+    /// A connection without traffic still ends after storage.net.timeoutMilliSec.
+    #[arg(long, value_name = "MS", allow_negative_numbers = true)]
+    pub rdma_timeout_ms: Option<i64>,
     /// Accept a GET reply without x-amz-rdma-bytes-transferred and count the
     /// requested size (RDMA_ALLOW_MISSING_BYTES_HEADER).
     #[arg(long, action=clap::ArgAction::Set, num_args=0..=1, require_equals=true, default_missing_value="true")]
@@ -50,48 +51,76 @@ pub(super) fn selected(
     flags: &RdmaFlags,
     env: &Environment,
 ) -> Result<bool, String> {
-    let driver = driver
-        .or(env.get("SPT_S3_DRIVER"))
-        .map(str::to_ascii_lowercase);
-    let rdma = switch(flags.use_rdma, env, "SPT_RDMA")?;
+    // A flag of either kind outranks both variables.
+    let explicit = driver.is_some() || flags.use_rdma.is_some();
+    let rdma = if explicit {
+        flags.use_rdma
+    } else {
+        switch(None, env, "SPT_RDMA")?
+    };
+    let driver = match (driver, env.get("SPT_S3_DRIVER")) {
+        (None, Some(name)) => match (flags.use_rdma, name.eq_ignore_ascii_case("rdma")) {
+            (None, _) | (Some(false), false) => Some(name),
+            _ => None,
+        },
+        (name, _) => name,
+    };
+    let driver = driver.map(str::to_ascii_lowercase);
     match driver.as_deref() {
         Some("rdma") => Ok(true),
         Some("aws") => Err(
             "the AWS SDK driver is not part of this build, use --s3-driver default or rdma".into(),
         ),
-        Some("default" | "netty" | "s3") if rdma == Some(true) => {
+        Some("" | "default" | "netty" | "s3") if rdma == Some(true) => {
             Err("--use-rdma conflicts with the selected --s3-driver or SPT_S3_DRIVER".into())
         }
-        Some("default" | "netty" | "s3") => Ok(false),
+        Some("" | "default" | "netty" | "s3") => Ok(false),
         None => Ok(rdma == Some(true)),
         Some(_) => Err("--s3-driver must be default, netty, aws or rdma".into()),
     }
 }
 
+// An empty flag is a value of its own. An empty variable is not set.
+fn text<'a>(flag: &'a Option<String>, env: &'a Environment, key: &str) -> Option<&'a str> {
+    match flag {
+        Some(value) => Some(value.trim()),
+        None => env.get(key),
+    }
+}
+
+/// The run's smallest RDMA payload. `verify` previews with the same value.
+pub(super) fn threshold(flag: &Option<String>, env: &Environment) -> Result<u64, String> {
+    parse_whole(text(flag, env, "RDMA_THRESHOLD_BYTES").unwrap_or("1MB"))
+        .ok_or_else(|| "invalid --rdma-threshold or RDMA_THRESHOLD_BYTES".into())
+}
+
 impl RdmaFlags {
+    fn device<'a>(&'a self, env: &'a Environment) -> (&'a str, &'a str) {
+        let device = text(&self.rdma_device, env, "RDMA_DEVICE").filter(|s| !s.is_empty());
+        let address = text(&self.rdma_local_ip, env, "RDMA_LOCAL_IP").unwrap_or_default();
+        (device.unwrap_or("auto"), address)
+    }
+
+    /// Each NIC of a NIC Set brings its own device, whatever the S3 driver.
+    pub fn reject_single_nic(&self, env: &Environment) -> Result<(), String> {
+        match self.device(env) {
+            ("auto", "") => Ok(()),
+            _ => Err("--interfaces cannot be combined with --rdma-device or --rdma-local-ip (RDMA_DEVICE, RDMA_LOCAL_IP). Name each NIC in --interfaces".into()),
+        }
+    }
+
     pub fn settings(
         &self,
         env: &Environment,
-        nic_set: bool,
         warnings: &mut Vec<String>,
     ) -> Result<Vec<String>, String> {
-        fn text<'a>(flag: &'a Option<String>, env: &'a Environment, key: &str) -> Option<&'a str> {
-            let given = flag.as_deref().map(str::trim).filter(|s| !s.is_empty());
-            given.or(env.get(key).filter(|_| flag.is_none()))
-        }
-        let device = text(&self.rdma_device, env, "RDMA_DEVICE").unwrap_or("auto");
-        let address = text(&self.rdma_local_ip, env, "RDMA_LOCAL_IP").unwrap_or_default();
-        if nic_set && (device != "auto" || !address.is_empty()) {
-            return Err("--interfaces cannot be combined with --rdma-device or --rdma-local-ip (RDMA_DEVICE, RDMA_LOCAL_IP). Name each NIC in --interfaces".into());
-        }
-        let threshold = text(&self.rdma_threshold, env, "RDMA_THRESHOLD_BYTES").unwrap_or("1MB");
-        let threshold = parse_cli(threshold)
-            .filter(|n| *n <= i64::MAX as u64)
-            .ok_or("invalid --rdma-threshold or RDMA_THRESHOLD_BYTES")?;
+        let (device, address) = self.device(env);
+        let threshold = threshold(&self.rdma_threshold, env)?;
         let timeout = self
             .rdma_timeout_ms
             .or(env.parse("RDMA_TIMEOUT_MS", self.rdma_timeout_ms.is_none())?)
-            .unwrap_or(30_000);
+            .unwrap_or(30_000)
+            .max(0);
         let mode = text(&self.rdma_pool_shortfall, env, "RDMA_POOL_SHORTFALL").unwrap_or("fail");
         if !matches!(mode, "fail" | "warn") {
             return Err("--rdma-pool-shortfall or RDMA_POOL_SHORTFALL must be fail or warn".into());

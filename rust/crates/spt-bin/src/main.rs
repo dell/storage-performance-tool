@@ -1,6 +1,7 @@
 mod controller;
 mod distributed;
 mod nic_plan;
+mod notices;
 mod scope;
 mod status;
 mod verify;
@@ -174,8 +175,10 @@ fn workload(args: &[String]) -> Outcome {
         cancel: cancellation(&rt, run.auto_terminate_seconds),
         publish: Arc::new(|_| {}),
     };
+    notices::before(&scenario, &run);
     if let Some(options) = &run.fleet {
         let result = distributed::run(&rt, &mut scenario, &run, options, source.as_deref());
+        notices::after(&run);
         rt.shutdown_timeout(Duration::from_secs(3));
         return result;
     }
@@ -204,6 +207,7 @@ fn workload(args: &[String]) -> Outcome {
         remove_temporary_items(&run)
     })();
     display.finish(result.is_ok(), &run.output);
+    notices::after(&run);
     result
 }
 

@@ -363,15 +363,17 @@ impl ValidatedStep {
             _ => None,
         };
         let target = target
-            .map(|t| t.resolve(op, &items, &mut limits, stop))
-            .transpose()
-            .map_err(|e| {
-                if inventory {
-                    StepError::Execution(e)
-                } else {
-                    StepError::Configuration(e)
-                }
-            })?;
+            .map(|t| {
+                let bucket = driver::first_bucket(&items).map_err(|e| {
+                    if inventory {
+                        StepError::Execution(e)
+                    } else {
+                        StepError::Configuration(e)
+                    }
+                })?;
+                t.resolve(op, bucket, &items, &mut limits, stop)
+            })
+            .transpose()?;
         let plan = Plan {
             items,
             shuffle,
@@ -485,12 +487,13 @@ impl PreparedStep {
         } else {
             spt_engine::run(step.clone(), limits, cancel)?
         };
+        // The measured time ends before the devices are released.
+        step.metrics.finish();
         if let Some(paths) = &paths
             && let Err(reason) = paths.release()
         {
             report.error.get_or_insert(reason);
         }
-        step.metrics.finish();
         if let Some((_, progress)) = &measurement
             && let Some(cut) = step.metrics.progress()
         {

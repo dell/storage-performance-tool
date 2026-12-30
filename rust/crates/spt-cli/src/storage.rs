@@ -40,11 +40,13 @@ impl Flags {
             run.engine_args
                 .push("--storage-net-node-slice=true".to_owned());
         }
+        if interfaces.is_some() || run.host_interfaces.values().any(|list| !list.is_empty()) {
+            self.rdma.reject_single_nic(env)?;
+        }
+        run.rdma = rdma;
         if rdma {
-            let nic_set =
-                interfaces.is_some() || run.host_interfaces.values().any(|list| !list.is_empty());
-            let settings = self.rdma.settings(env, nic_set, &mut run.warnings)?;
-            run.engine_args.extend(settings);
+            run.engine_args
+                .extend(self.rdma.settings(env, &mut run.warnings)?);
         }
         if rdma
             || interfaces.is_some()

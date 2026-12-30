@@ -709,12 +709,22 @@ async fn capacity_checks_the_worker_and_sizes_inputs_only_on_the_controller() {
     .await;
     assert!(output.contains("WARNING unknown demand"));
     assert!(output.contains("Step mixed  planned 16777216  pre-warm 0"));
+    // A run without buffer reuse registers as much, but nothing up front.
     let output = run(
         sizing().args(["--rdma-buffer-pool=false", "--object-size=4MiB"]),
+        1,
+    )
+    .await;
+    assert!(output.contains("Step create  planned 16777216  pre-warm 0"));
+    // The preview applies the environment that the run would read.
+    let output = run(
+        sizing()
+            .args(["--object-size=4KiB", "--rdma-pool-shortfall=warn"])
+            .env("RDMA_THRESHOLD_BYTES", "0"),
         0,
     )
     .await;
-    assert!(!output.contains("Pool demand"));
+    assert!(output.contains("Step create  planned 4194304"));
     let output = run(
         verify(dir).args([
             "--rdma-pool-budget=1EiB",

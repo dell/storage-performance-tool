@@ -4,7 +4,10 @@ use super::*;
 use spt_nic::pool::{Kind, Operation, Request, Sizes, Step as Demand, Summary, Workload as Driver};
 
 /// Largest payload that one registered buffer can hold.
-const LARGEST: u64 = 1 << 30;
+pub(crate) const LARGEST: u64 = 1 << 30;
+
+/// The only port that the DC targets use.
+pub(crate) const PORT: u32 = 1;
 
 /// Where a run without a NIC Set finds its single RDMA interface.
 #[derive(Clone)]
@@ -12,6 +15,33 @@ pub(super) enum Single {
     /// The address that the host routes toward the first endpoint.
     Routed,
     Named(String),
+    /// This address, which has to belong to this device or interface.
+    Address {
+        address: String,
+        device: String,
+    },
+}
+
+/// Why no device was admitted.
+pub(super) struct Refused {
+    pub reason: String,
+    /// The host has no usable device, as opposed to denied access, missing
+    /// memory or a failed registration. Those always stop the step.
+    pub unavailable: bool,
+}
+
+impl Refused {
+    pub(super) fn unavailable(reason: String) -> Self {
+        Self {
+            reason,
+            unavailable: true,
+        }
+    }
+}
+
+/// A failed release outranks the operation's own error.
+fn fatal(reason: &'static str) -> Failure {
+    Failure::Fatal(if quarantined() { CLEANUP } else { reason }.into())
 }
 
 // A build without the runtime validates these, then refuses the step.
@@ -25,10 +55,10 @@ pub(super) enum Single {
     allow(dead_code)
 )]
 pub(crate) struct Settings {
-    threshold: u64,
+    pub(super) threshold: u64,
     pub(super) fallback: bool,
     allow_missing_bytes: bool,
-    reuse: bool,
+    pub(super) reuse: bool,
     warn: bool,
     timeout: Option<Duration>,
     budget: Option<u64>,
@@ -55,9 +85,11 @@ impl Settings {
                 .as_bool()
                 .ok_or_else(|| format!("invalid storage.rdma.{key}"))
         };
+        // As in v5, a negative threshold or timeout means the same as zero.
         let number = |key: &str| {
             rdma[key]
-                .as_u64()
+                .as_i64()
+                .map(|n| n.max(0) as u64)
                 .ok_or_else(|| format!("invalid storage.rdma.{key}"))
         };
         let text = |key: &str| {
@@ -90,7 +122,14 @@ impl Settings {
         let single = if nic_set {
             None
         } else if !matches!(device, "" | "auto") {
-            Some(Single::Named(device.into()))
+            Some(if address.is_empty() {
+                Single::Named(device.into())
+            } else {
+                Single::Address {
+                    address: address.into(),
+                    device: device.into(),
+                }
+            })
         } else if !address.is_empty() {
             Some(Single::Named(address.into()))
         } else {
@@ -150,29 +189,53 @@ impl Settings {
     }
 }
 
+/// The local address that the host routes toward an endpoint. Connecting a
+/// UDP socket only looks up the route, no packet is sent.
+pub(super) fn routed(endpoint: &str, port: u16) -> Option<Ipv4Addr> {
+    let host = endpoint.split_once(':').map_or(endpoint, |(host, _)| host);
+    let address = spt_nic::linux::resolve_ipv4(host)?;
+    let socket = std::net::UdpSocket::bind("0.0.0.0:0").ok()?;
+    socket.connect((address, port.max(1))).ok()?;
+    match socket.local_addr().ok()?.ip() {
+        std::net::IpAddr::V4(ip) if !ip.is_unspecified() => Some(ip),
+        _ => None,
+    }
+}
+
 impl Single {
-    /// Loopback and unresolved addresses never carry RDMA. Connecting a UDP
-    /// socket only looks up the route, no packet is sent.
+    /// Loopback and unresolved addresses never carry RDMA.
     pub(super) fn interface(&self, endpoint: &str, port: u16) -> Result<String, String> {
         match self {
             Self::Named(name) => Ok(name.clone()),
-            Self::Routed => {
-                let host = endpoint.split_once(':').map_or(endpoint, |(host, _)| host);
-                spt_nic::linux::resolve_ipv4(host)
-                    .and_then(|address| {
-                        let socket = std::net::UdpSocket::bind("0.0.0.0:0").ok()?;
-                        socket.connect((address, port.max(1))).ok()?;
-                        match socket.local_addr().ok()?.ip() {
-                            std::net::IpAddr::V4(ip) if !ip.is_loopback() => Some(ip.to_string()),
-                            _ => None,
-                        }
-                    })
-                    .ok_or_else(|| {
-                        "cannot select an RDMA interface for the storage endpoint, use --interfaces"
-                            .into()
-                    })
-            }
+            Self::Address { address, .. } => Ok(address.clone()),
+            Self::Routed => routed(endpoint, port)
+                .filter(|ip| !ip.is_loopback())
+                .map(|ip| ip.to_string())
+                .ok_or_else(|| {
+                    "cannot select an RDMA interface for the storage endpoint, use --interfaces"
+                        .into()
+                }),
         }
+    }
+
+    /// An address and a device given together have to agree.
+    pub(super) fn check(
+        &self,
+        inventory: &spt_nic::Inventory,
+        plan: &spt_nic::Plan,
+    ) -> Result<(), String> {
+        let Self::Address { device, .. } = self else {
+            return Ok(());
+        };
+        let agrees = plan.nic_set.iter().all(|name| {
+            name == device
+                || plan
+                    .selected_gid(inventory, name)
+                    .is_some_and(|gid| gid.device == *device)
+        });
+        agrees
+            .then_some(())
+            .ok_or_else(|| "the RDMA local address does not belong to the RDMA device".into())
     }
 }
 
@@ -249,6 +312,8 @@ pub(super) struct Device {
     pub name: String,
     pub port: u32,
     pub gid: u32,
+    /// As the open device reports it.
+    mtu: Option<u32>,
 }
 
 pub(super) use fabric::quarantined;
@@ -276,7 +341,7 @@ impl Shared {
         permits: usize,
         items: Option<&Items>,
         stop: &dyn Fn() -> bool,
-    ) -> Result<Self, (Settings, String)> {
+    ) -> Result<Self, Box<(Settings, Refused)>> {
         // A participant without items still proves that its devices open.
         let demand = match items {
             Some(items) => settings.demand("step", op, permits, items),
@@ -289,6 +354,7 @@ impl Shared {
         };
         match fabric::Fabric::open(&settings, inventory, plan, &demand, stop) {
             Ok(fabric) => {
+                let mtu = |nic| fabric.active_mtu(nic);
                 let mut shared = Self::new(settings, plan.nic_set.len());
                 if fabric.shortfall() {
                     shared.settings.notes.push(
@@ -298,11 +364,13 @@ impl Shared {
                 shared.devices = plan
                     .nic_set
                     .iter()
-                    .map(|name| {
+                    .enumerate()
+                    .map(|(nic, name)| {
                         plan.selected_gid(inventory, name).map(|gid| Device {
                             name: gid.device.clone(),
                             port: gid.port,
                             gid: gid.index,
+                            mtu: mtu(nic),
                         })
                     })
                     .collect();
@@ -310,7 +378,7 @@ impl Shared {
                 shared.fabric = Mutex::new(Some(Arc::new(fabric)));
                 Ok(shared)
             }
-            Err(reason) => Err((settings, reason)),
+            Err(refused) => Err(Box::new((settings, refused))),
         }
     }
 
@@ -322,8 +390,18 @@ impl Shared {
         Self::new(settings, nics)
     }
 
-    pub(super) fn available(&self) -> bool {
-        self.available
+    /// Admission created a DC target on every NIC. Replace what the plan
+    /// could only assume about the devices.
+    pub(super) fn observe(&self, inventory: &spt_nic::Inventory, plan: &mut spt_nic::Plan) {
+        let mut inventory = inventory.clone();
+        for device in self.devices.iter().flatten() {
+            let known = inventory.rdma_devices.iter_mut();
+            for entry in known.filter(|entry| entry.name == device.name) {
+                entry.dc_supported = Some(true);
+                entry.active_mtu = device.mtu;
+            }
+        }
+        plan.refresh_devices(&inventory);
     }
 
     fn new(settings: Settings, nics: usize) -> Self {
@@ -430,6 +508,8 @@ pub(super) enum Moved {
 pub(super) struct LaneState {
     fabric: Option<Arc<fabric::Fabric>>,
     offer: Option<fabric::Transfer>,
+    // Reported once the operation is claimed, never for a withdrawn one.
+    refused: Option<&'static str>,
     way: Way,
     pub(super) moved: Moved,
     stats: Vec<Stats>,
@@ -440,6 +520,7 @@ impl LaneState {
         Self {
             fabric: shared.fabric.lock().unwrap().clone(),
             offer: None,
+            refused: None,
             way: Way::default(),
             moved: Moved::default(),
             stats: vec![Stats::default(); shared.stats.len()],
@@ -480,10 +561,10 @@ impl LaneState {
         match fabric.offer(nic, body, size as u32).await {
             Ok(offer) => self.offer = Some(offer),
             Err(reason) => {
+                self.refused = Some(reason);
                 if quarantined() {
-                    return Err(Failure::Fatal(reason.into()));
+                    return Err(fatal(reason));
                 }
-                shared.refused.get_or_init(|| reason);
                 if !shared.settings.fallback {
                     return Err(Failure::Storage);
                 }
@@ -494,8 +575,15 @@ impl LaneState {
     }
 
     /// A claimed operation failed because it had no buffer.
-    pub(super) fn unprepared(&mut self, nic: usize) {
+    pub(super) fn unprepared(&mut self, shared: &Shared, nic: usize) {
         self.stats[nic].prepare_failed += 1;
+        self.explain(shared);
+    }
+
+    fn explain(&mut self, shared: &Shared) {
+        if let Some(reason) = self.refused.take() {
+            shared.refused.get_or_init(|| reason);
+        }
     }
 
     /// The path's connection failed before the token was sent.
@@ -505,7 +593,7 @@ impl LaneState {
         };
         fabric
             .withdraw(nic, offer, shared.settings.reuse)
-            .map_err(|reason| Failure::Fatal(reason.into()))
+            .map_err(fatal)
     }
 
     /// Send a prepared offer, or `None` when this operation uses HTTP.
@@ -522,8 +610,12 @@ impl LaneState {
             Way::Unavailable => stats.unavailable += 1,
             Way::BelowThreshold => stats.below_threshold += 1,
             Way::Oversize => stats.oversize += 1,
-            Way::Fallback => stats.fallback += 1,
+            Way::Fallback => {
+                stats.fallback += 1;
+                self.explain(shared);
+            }
         }
+        let stats = &mut self.stats[nic];
         if self.way != Way::Bodyless {
             self.moved = Moved::Http;
         }
@@ -552,9 +644,7 @@ impl LaneState {
                 } += 1;
                 Err((Failure::Storage, reason))
             }
-            fabric::Outcome::Fatal(reason) => {
-                Err((Failure::Fatal(reason.into()), RequestError::Transport))
-            }
+            fabric::Outcome::Fatal(reason) => Err((fatal(reason), RequestError::Transport)),
         })
     }
 }
@@ -566,8 +656,8 @@ impl LaneState {
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
 mod fabric {
-    use super::{Client, Duration, Pages, Pool, Request, RequestError, Settings};
-    use spt_driver_rdma::{self as native, Admission, Admitted, Engine, Policy as Warmup};
+    use super::{Client, Duration, Pages, Pool, Refused, Request, RequestError, Settings};
+    use spt_driver_rdma::{self as native, Admission, Admitted, Engine, Policy as Warmup, Refusal};
     use spt_driver_s3::rdma::{Error, Policy, Receipt};
 
     pub use native::Transfer;
@@ -592,13 +682,16 @@ mod fabric {
             plan: &spt_nic::Plan,
             demand: &Request,
             stop: &dyn Fn() -> bool,
-        ) -> Result<Self, String> {
+        ) -> Result<Self, Refused> {
             let pages = match settings.pages {
                 Pages::Transparent => native::Pages::Transparent,
                 Pages::Huge2MiB => native::Pages::Huge2MiB,
                 Pages::Huge1GiB => native::Pages::Huge1GiB,
             };
-            let engine = Engine::open(settings.budget, pages)?;
+            let engine = Engine::open(settings.budget, pages).map_err(|reason| Refused {
+                reason: reason.into(),
+                unavailable: false,
+            })?;
             let step = Admission {
                 inventory,
                 plan,
@@ -609,23 +702,34 @@ mod fabric {
                     prewarm: settings.reuse,
                 },
             };
-            engine.admit(step, stop).map(Self).map_err(|reason| {
+            engine.admit(step, stop).map(Self).map_err(|refusal| {
+                let reason = refusal.reason();
+                if let Refusal::Unavailable(_) = refusal {
+                    return Refused::unavailable(reason.into());
+                }
                 let need = demand
                     .estimate(&plan.nic_set, pages.size())
                     .map_or(0, |d| d.required_budget_bytes);
-                format!(
-                    "{reason} (buffers need {need} bytes, budget {}, memlock limit {})",
-                    engine.budget().budget_bytes,
-                    match engine.memlock() {
-                        u64::MAX => "unlimited".into(),
-                        n => n.to_string(),
-                    }
-                )
+                let memlock = match engine.memlock() {
+                    u64::MAX => "unlimited".into(),
+                    n => n.to_string(),
+                };
+                let budget = engine.budget().budget_bytes;
+                Refused {
+                    reason: format!(
+                        "{reason} (buffers need {need} bytes, budget {budget}, memlock limit {memlock})"
+                    ),
+                    unavailable: false,
+                }
             })
         }
 
         pub fn shortfall(&self) -> bool {
             self.0.shortfall()
+        }
+
+        pub fn active_mtu(&self, nic: usize) -> Option<u32> {
+            self.0.active_mtu(nic)
         }
 
         pub fn pool(&self, nic: usize) -> Option<Pool> {
@@ -663,8 +767,7 @@ mod fabric {
             if reuse {
                 self.0.withdraw(0, nic, offer)
             } else {
-                drop(offer);
-                Ok(())
+                offer.discard()
             }
         }
 
@@ -688,6 +791,7 @@ mod fabric {
             let (receipt, completed) = match reply {
                 Some(Ok(done)) => done,
                 // An abandoned request retired its buffer and connection.
+                None if quarantined() => return Outcome::Fatal(native::QUARANTINED),
                 None => return Outcome::Failed(RequestError::RdmaTimeout),
                 Some(Err(Error::Quarantined)) => return Outcome::Fatal(native::QUARANTINED),
                 Some(Err(Error::Http(status))) => {
@@ -703,16 +807,22 @@ mod fabric {
                     return Outcome::Failed(RequestError::Transport);
                 }
             };
-            let returned = if settings.reuse {
-                // SAFETY: the final response was read completely. Under the
-                // S3-RDMA reply contract the server sends it only after its
-                // last access to the memory, or without any access when it
-                // declined the offer. v5 reuses its buffers on this rule.
-                unsafe { self.0.recycle(0, nic, completed) }
-            } else {
-                completed.close()
+            // SAFETY: the final response was read completely. Under the
+            // S3-RDMA reply contract the server sends it only after its last
+            // access to the memory, or without any access when it declined
+            // the offer. v5 reuses its buffers on this rule.
+            let returned = unsafe {
+                if settings.reuse {
+                    self.0.recycle(0, nic, completed)
+                } else {
+                    completed.confirmed().close()
+                }
             };
-            if let Err(reason) = returned {
+            // The object has moved. A failed cleanup then ends the step at
+            // the next preparation or at its release, never this operation.
+            if let Err(reason) = returned
+                && !quarantined()
+            {
                 return Outcome::Fatal(reason);
             }
             match receipt {
@@ -738,7 +848,7 @@ mod fabric {
     any(target_arch = "x86_64", target_arch = "aarch64")
 )))]
 mod fabric {
-    use super::{Client, Pool, Request, RequestError, Settings};
+    use super::{Client, Pool, Refused, Request, RequestError, Settings};
 
     pub enum Fabric {}
     pub enum Transfer {}
@@ -762,10 +872,16 @@ mod fabric {
             _: &spt_nic::Plan,
             _: &Request,
             _: &dyn Fn() -> bool,
-        ) -> Result<Self, String> {
-            Err("this build has no RDMA support".into())
+        ) -> Result<Self, Refused> {
+            Err(Refused {
+                reason: "this build has no RDMA support".into(),
+                unavailable: false,
+            })
         }
         pub fn shortfall(&self) -> bool {
+            match *self {}
+        }
+        pub fn active_mtu(&self, _: usize) -> Option<u32> {
             match *self {}
         }
         pub fn pool(&self, _: usize) -> Option<Pool> {

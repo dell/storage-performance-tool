@@ -152,6 +152,10 @@ impl Pool {
         let free = |counter: &Counter| counter.limit - counter.used.load(Relaxed);
         Ok(charge.saturating_sub(free(&self.local).min(free(&self.account.total))))
     }
+    #[cfg(test)]
+    pub(crate) fn limit(&self) -> u64 {
+        self.local.limit
+    }
     /// Whether an empty pool could hold this buffer.
     pub(crate) fn fits(&self, bytes: u64) -> Result<bool> {
         let charge = mapping_bytes(bytes, self.account.pages.size())?;
@@ -222,6 +226,7 @@ impl Pool {
         Ok(Mapping {
             address,
             charge: Some(charge),
+            exposed: false,
         })
     }
 }
@@ -229,6 +234,8 @@ impl Pool {
 pub(crate) struct Mapping {
     pub(crate) address: NonNull<libc::c_void>,
     charge: Option<Charge>,
+    // A peer may still hold a token for these addresses.
+    pub(crate) exposed: bool,
 }
 
 impl Mapping {
@@ -240,9 +247,28 @@ impl Mapping {
 impl Drop for Mapping {
     fn drop(&mut self) {
         let charge = self.charge.take().unwrap();
+        let (address, length) = (self.address.as_ptr(), charge.bytes as usize);
+        // A provider may issue the same key again. Keep the addresses of an
+        // unconfirmed token reserved until the process exits, so that no
+        // later registration can cover them. This returns the memory.
         // SAFETY: the registration owner drops this only after deregister.
-        // No user has a live borrow. The length is the original mapped size.
-        if unsafe { libc::munmap(self.address.as_ptr(), charge.bytes as usize) } != 0 {
+        // No user has a live borrow. The length is the original mapped size,
+        // so a fixed mapping replaces nothing else.
+        let released = unsafe {
+            if self.exposed {
+                libc::mmap(
+                    address,
+                    length,
+                    libc::PROT_NONE,
+                    libc::MAP_ANONYMOUS | libc::MAP_PRIVATE | libc::MAP_NORESERVE | libc::MAP_FIXED,
+                    -1,
+                    0,
+                ) == address
+            } else {
+                libc::munmap(address, length) == 0
+            }
+        };
+        if !released {
             // Never refund pages that may still be mapped.
             charge.quarantine();
         }

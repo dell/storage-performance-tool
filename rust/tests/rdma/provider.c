@@ -29,12 +29,15 @@ __attribute__((unused)) static void note(const char *event, unsigned long value)
 }
 
 /* SPT_RDMA_FAULT=name:N makes the Nth call of that name fail, and every
- * later one. */
+ * later one. Separate several faults with commas. */
 __attribute__((unused)) static int fault(const char *name, unsigned long call) {
     const char *spec = getenv("SPT_RDMA_FAULT");
     size_t n = strlen(name);
-    return spec && !strncmp(spec, name, n) && spec[n] == ':' &&
-           call >= strtoul(spec + n + 1, NULL, 10);
+    for (; spec; spec = strchr(spec, ',')) {
+        spec += *spec == ',';
+        if (!strncmp(spec, name, n) && spec[n] == ':') return call >= strtoul(spec + n + 1, NULL, 10);
+    }
+    return 0;
 }
 
 #ifdef MLX5
@@ -225,6 +228,10 @@ int _ibv_query_gid_ex(void *context, uint32_t port, uint32_t index, void *out, u
     return 0;
 }
 void *ibv_reg_mr(void *pd, void *address, size_t length, int access) {
+    if (fault("slow-reg", 1)) {
+        note("reg-started", length);
+        usleep(500000);
+    }
     pthread_mutex_lock(&lock);
     struct region *m = NULL;
     if (pd && length && access == 7 && !fault("reg", ++registrations)) {
@@ -232,7 +239,8 @@ void *ibv_reg_mr(void *pd, void *address, size_t length, int access) {
         m->pd = pd;
         m->address = address;
         m->length = length;
-        m->rkey = next_key++;
+        /* A provider may issue the key of a deregistered region again. */
+        m->rkey = fault("same-key", 1) ? next_key : next_key++;
         m->next = live;
         live = m;
     }
@@ -242,6 +250,7 @@ void *ibv_reg_mr(void *pd, void *address, size_t length, int access) {
     return m;
 }
 int ibv_dereg_mr(void *mr) {
+    if (fault("slow-dereg", 1)) usleep(700000);
     pthread_mutex_lock(&lock);
     struct region **at = &live, *m;
     while (*at && *at != mr) at = &(*at)->next;
