@@ -130,21 +130,20 @@ impl RdmaLease {
         Ok(())
     }
 
-    /// Change the first `bytes` on every page, so that neither the content of
-    /// an earlier transfer nor untouched zeros can pass for a new one. Doing
-    /// this twice restores the old content, so reuse the memory only after a
-    /// peer has demonstrably filled it.
+    /// Fill the first `bytes` with a random sequence. Objects often resemble
+    /// each other, so whatever a peer leaves out of its transfer must not
+    /// keep the content of an earlier one, or a predictable change of it.
     fn invalidate(&mut self, bytes: usize) {
-        const STRIDE: usize = 4096;
-        let content = &mut self.contents_mut()[..bytes];
-        for i in (0..bytes).step_by(STRIDE) {
-            content[i] = !content[i];
+        use std::hash::{BuildHasher, RandomState};
+        let random = RandomState::new();
+        let mut word = random.hash_one(0);
+        let step = random.hash_one(1) | 1;
+        let (words, rest) = self.contents_mut()[..bytes].as_chunks_mut();
+        for part in words {
+            *part = word.to_ne_bytes();
+            word = word.wrapping_add(step);
         }
-        if let Some(last) = bytes.checked_sub(1)
-            && last % STRIDE != 0
-        {
-            content[last] = !content[last];
-        }
+        rest.copy_from_slice(&word.to_ne_bytes()[..rest.len()]);
     }
 
     pub fn close(mut self) -> Result<()> {

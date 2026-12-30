@@ -88,29 +88,34 @@ The rules and files are those of the
 - The digest, its algorithm and the size are signed object metadata. A write
   hashes its payload first. That time counts toward the duration of the
   operation, not toward its latency.
-- A read hashes the body while it arrives. Damaged content, another size or
-  missing metadata makes it a failed, corrupt operation. A broken transfer
-  is an ordinary failure, and so is a reply that names another version than
-  the requested one.
+- A read hashes the body while it arrives. Content that does not match its
+  own metadata, or missing metadata, makes it a failed, corrupt operation. A
+  broken transfer is an ordinary failure.
+- An intact object proves nothing if it is not the selected one. A reply that
+  names another version, or an object of another size than in the manifest,
+  is therefore an ordinary failure too. v5 accepts both. If replies name no
+  version at all, `messages.log` states how many. An unversioned bucket may
+  do that.
 - Both commands accept `--interfaces` and [`--use-rdma`](#run-s3-over-rdma).
-  Before an RDMA read, SPT changes the old content of the registered buffer
-  on every 4 KiB page. A service that reports success without writing the
-  object is therefore caught. The buffer is used again only after a read
-  that had the right content. Objects of less than 16 bytes use HTTP, since
-  they could match old content by chance.
+  Before an RDMA read, SPT fills the registered buffer with random content. A
+  service that reports success without writing the whole object is therefore
+  caught, unless what it left out matches by chance. For a single byte that
+  chance is 1 in 256. The buffer is used again only after a read that had the
+  right content. Objects of less than 16 bytes use HTTP.
 - `--defer-verification` stops after the writes. Keep `written.csv` for a
   later `read-verify`.
 - `--cleanup` deletes only the objects that were verified.
 - With [workers](#run-a-distributed-step), each one hashes and verifies its
   own share. The controller compares their evidence with their operation
   counts and writes the same files as a run on one host. The column `node`
-  names the worker. If a worker is lost, the run fails, but corrupt objects
+  names the worker. What each worker sent stays in the step directory as
+  `*.node-NNN.csv`. If a worker is lost, the run fails, but corrupt objects
   that the others found still count.
 - `--items-file` takes `written.csv`, `verified.csv` or
   `verify-remaining.csv` of an earlier run, or any CSV with their header.
   The order does not matter, repeated rows count once. SPT checks and copies
-  the file before the first request. An `items.csv` has no digests and is
-  refused. A file without objects needs `--allow-empty-selection`.
+  the file before the first request, so it can also be a pipe. An `items.csv`
+  has no digests and is refused. A file without objects needs `--allow-empty-selection`.
 - Without `--items-file`, a LIST step first selects the current objects with
   `--prefix`, or all of the bucket. `--versions all` selects every version.
   `--object-count` keeps only the first objects in the order of their names.
@@ -139,7 +144,8 @@ own part:
 
 A `*.complete.json` beside a list of objects commits it. A list without one
 comes from an interrupted step and is not evidence. SPT never replaces the
-files of another run, so use a fresh results directory.
+files of another run, including its `index.json`, so use a fresh results
+directory.
 
 | Exit code | Meaning |
 | --- | --- |

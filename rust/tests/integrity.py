@@ -11,6 +11,7 @@ import csv
 import hashlib
 import json
 import os
+import resource
 import signal
 import subprocess
 import sys
@@ -37,6 +38,12 @@ PERFORMANCE = ("node,step,driver,phase,algorithm,objects,bytes,hash_worker_secon
 
 def sha(data):
     return hashlib.sha256(data).hexdigest()
+
+
+def flipped(data, i):
+    """The data with one other byte."""
+    i %= len(data)
+    return data[:i] + bytes([data[i] ^ 1]) + data[i + 1:]
 
 
 def describe(data, **changes):
@@ -84,8 +91,26 @@ class Storage(BaseHTTPRequestHandler):
         """Answer a GET."""
         self.reply(200, data, headers)
 
+    def unframed(self, data, headers):
+        """Answer a GET with a body that ends with the connection."""
+        self.close_connection = True
+        self.send_response(200)
+        for name, value in [*headers, ("Connection", "close")]:
+            self.send_header(name, value)
+        self.end_headers()
+        self.wfile.write(data)
+
+    def leave(self):
+        """Refuse every other connection from here on."""
+        self.close_connection = True
+        self.server.socket.close()
+        # The accept loop may still hold the socket for one round.
+        time.sleep(0.2)
+
     def do_HEAD(self):
-        self.reply(200)
+        if self.server.mode == "leaves":
+            self.leave()
+        self.reply(200, headers=[("Connection", "close")] if self.close_connection else ())
 
     def do_PUT(self):
         path, _ = self.target()
@@ -126,7 +151,11 @@ class Storage(BaseHTTPRequestHandler):
             return self.reply(200, data[:-1], meta.items(), len(data))
         if damage:
             data, meta = damage
-        self.deliver(data, [*meta.items(), *([("x-amz-version-id", returned)] if returned else [])])
+        named = {"unnamed": [], "two names": ["other", returned]}.get(server.mode, [returned] if returned else [])
+        headers = [*meta.items(), *(("x-amz-version-id", name) for name in named)]
+        if server.mode == "unframed":
+            return self.unframed(data, headers)
+        self.deliver(data, headers)
 
     def do_DELETE(self):
         path, version = self.target()
@@ -177,6 +206,8 @@ class Run:
             started = time.monotonic()
             process = subprocess.Popen(
                 [options.binary, *command], cwd=work, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                # Python ignores SIGXFSZ. A process that inherits this gets an error like that of a full disk.
+                restore_signals=act is None,
                 env={"HOME": str(work), "PATH": os.defpath, "S3_ACCESS_KEY": "fixture",
                      "S3_SECRET_KEY": SECRET, "HOSTNAME": "fixture-node", **(env or {})})
             try:
@@ -185,7 +216,7 @@ class Run:
                         assert process.poll() is None, process.stdout.read()
                         assert time.monotonic() - started < 30, "never reached the stop condition"
                         time.sleep(0.01)
-                    act() if act else process.send_signal(signal.SIGINT)
+                    act(process) if act else process.send_signal(signal.SIGINT)
                 self.output = process.communicate(timeout=60)[0].decode()
             finally:
                 process.kill()
@@ -194,7 +225,7 @@ class Run:
             server.server_close()
             assert server.failure is None, server.failure
             self.count, self.objects = server.count, server.objects
-        self.code = process.returncode
+        self.code, self.pid = process.returncode, process.pid
         assert SECRET not in self.output
         # The names of the phases of one run have their number.
         self.steps = sorted(path.parent for path in work.glob("log/*/errors.log"))
@@ -346,6 +377,23 @@ def steps_hand_over_versions_until_the_cleanup(run, work):
 
 
 @case
+def a_reply_should_name_the_version(run, work):
+    data = os.urandom(300)
+    objects = {"/fixture/o": [("old", data, describe(data)), ("new", data[:-1], describe(data[:-1]))]}
+    path = work.with_name(work.name + ".csv")
+    path.write_text(f"{','.join(MANIFEST)}\nfixture,o,300,old\n")
+    for mode, right in [("", 1), ("unnamed", 1), ("two names", 0)]:
+        r = run(read(path), objects=objects, mode=mode)
+        assert (r.custody()["accepted"], r.custody()["failed"]) == (right, 1 - right), (mode, r.output)
+        note = "1 replies did not name the requested object version, so it is unconfirmed"
+        assert (note in (r.steps[0] / "messages.log").read_text()) == (mode == "unnamed")
+        assert r.total("CountCorrupt") == 0
+        out = path.with_name(path.name + ".out.csv")
+        assert len(manifest(out)) == right
+        discard(out)
+
+
+@case
 def another_version_proves_nothing(run, work):
     first = run(create(work, 12), versioned=True)
     path = work.with_name(work.name + ".csv")
@@ -452,6 +500,60 @@ def an_empty_selection_is_a_result(run, work):
 
 
 @case
+def another_size_proves_nothing(run, work):
+    objects = stored(4)
+    path = inventory(work, objects)
+    data = b"an intact object from somebody else"
+    for changed in (data, b""):
+        r = run(read(path), objects=objects | {"/fixture/o002": [("", changed, describe(changed))]})
+        assert r.code == 0 and (r.custody()["accepted"], r.custody()["failed"]) == (3, 1), r.output
+        assert r.total("CountCorrupt") == 0 and r.performance("read_verify")[0] == 3
+        assert "another size than in its manifest" in (r.steps[0] / "errors.log").read_text()
+        out = path.with_name(path.name + ".out.csv")
+        assert [row[1] for row in committed(out, "read")] == ["o000", "o001", "o003"]
+        discard(out)
+
+
+@case
+def the_end_of_a_connection_is_not_the_end_of_an_object(run, work):
+    objects = stored(6)
+    path = inventory(work, objects)
+    r = run(read(path), objects=objects, mode="unframed",
+            damage=lambda n, path, data, meta: {"1": (data[:-1], meta), "2": (flipped(data, 9), meta),
+                                               "3": (data + b"+", meta)}.get(path[-1]))
+    assert r.code == 0 and (r.custody()["accepted"], r.custody()["failed"]) == (3, 3), r.output
+    assert {row["key"]: row["reason"] for row in r.table("integrity.failures.csv", FAILURES)} == {
+        "o002": "digest_mismatch", "o003": "size_mismatch"}
+
+
+@case
+def a_manifest_cannot_change_what_a_cleanup_deletes(run, work):
+    prefix = "p" * 960
+    objects = {f"/fixture/{prefix}{i:04}": [("", b"1", {})] for i in range(4420)}
+    path = inventory(work, objects)
+    text = path.read_bytes()
+    assert len(text) > 4 << 20
+
+    def redirect(_):
+        # In place, as an open file would see it.
+        with path.open("r+b") as f:
+            f.write(text.replace(b"p4419,", b"p9999,"))
+    other = {f"/fixture/{prefix}9999": [("", b"2", {})]}
+    r = run(read(path, op="delete"), objects=objects | other, stop=lambda server: server.count["DELETE"] > 0,
+            act=redirect)
+    assert r.code == 0 and r.objects == other, (r.output, len(r.objects))
+
+
+@case
+def requests_that_never_start_leave_valid_evidence(run, work):
+    r = run(create(work, 4, "--storage-net-interfaces=lo"), mode="leaves")
+    assert r.code == 1 and (r.custody()["accepted"], r.custody()["failed"]) == (0, 4), r.output
+    assert r.performance("write_prehash") == (4, 4 * 10240)
+    r = run(write_verify(4, "--interfaces", "lo"), mode="leaves")
+    assert r.code == 1 and "no write delay" not in r.output and not r.count["GET"], r.output
+
+
+@case
 def unusual_keys_survive(run, work):
     objects = {}
     for key in ["a b", "comma,quote\"", "line\nbreak", "plus+percent%41", "ünï/çode~", "dir//x/", "?q=1&versionId=2"]:
@@ -549,7 +651,7 @@ def a_clean_run_proves_and_then_deletes_its_objects(run, work):
 
 @case
 def corruption_has_its_own_exit_code(run, work):
-    damaged = lambda _, path, data, meta: (data[:-1] + b"?", meta) if int(sha(path.encode()), 16) % 3 == 0 else None
+    damaged = lambda _, path, data, meta: (flipped(data, -1), meta) if int(sha(path.encode()), 16) % 3 == 0 else None
     r = run(write_verify(60, "--cleanup", "--integrity-max-console-failures=2"), damage=damaged)
     bad = len(r.objects)
     assert 0 < bad < 60 and r.code == 20, r.output
@@ -657,6 +759,7 @@ def unusable_manifests_are_refused_before_any_request(run, work):
         (lambda t: t + "fixture,1f,5000,0/0\n", "record 5 is a row of a saved items.csv"),
         (lambda t: t + "fixture,o000,1,\n", "conflicting sizes"),
         (lambda t: t + "fixture,o009,-1,\n", "invalid size"),
+        (lambda t: t + "fixture/o,009,1,\n", "record 5 has a slash in its bucket"),
         (lambda t: "", "manifest must start with the header"),
     ]:
         path.write_text(change(text))
@@ -665,8 +768,6 @@ def unusable_manifests_are_refused_before_any_request(run, work):
         assert not list(r.work.iterdir()), list(r.work.iterdir())
     r = run(read_verify(path.with_name("missing.csv")), objects=objects)
     assert r.code == 1 and "cannot use the manifest of --items-file: open it" in r.output, r.output
-    r = run(["read-verify"], objects=objects)
-    assert r.code == 2 and "Give read-verify an --items-file" in r.output and not r.count, r.output
     # Evidence of another run is never mixed or replaced.
     path.write_text(text)
     first = run(read_verify(path), objects=objects)
@@ -675,6 +776,60 @@ def unusable_manifests_are_refused_before_any_request(run, work):
     r = run(read_verify(path), objects=objects, directory=first.work)
     assert r.code == 1 and "already has the verify-input.csv of another run" in r.output and not r.count, r.output
     assert before == {p: p.read_bytes() for p in first.work.iterdir() if p.is_file()}
+    # A run without any objects leaves nothing but its index.
+    index = work.with_name(work.name + "-index")
+    index.mkdir()
+    (index / "index.json").write_text("{}")
+    r = run(write_verify(3), directory=index)
+    assert r.code == 1 and "already has the index.json of another run" in r.output and not r.count, r.output
+    assert (index / "index.json").read_text() == "{}"
+
+
+@case
+def a_manifest_may_come_from_a_pipe(run, work):
+    objects = stored(3)
+    text = inventory(work, objects).read_bytes()
+    pipe = work.with_name(work.name + ".pipe")
+    os.mkfifo(pipe)
+    r = run(read_verify(pipe), objects=objects)
+    assert r.code == 1 and "manifest must start with the header" in r.output and not r.count, r.output
+    # Opened for both, so that nobody waits for the other end.
+    end = os.open(pipe, os.O_RDWR)
+    started = time.monotonic()
+    r = run(read_verify(pipe), objects=objects, stop=lambda _: time.monotonic() > started + 1.5)
+    assert r.code == 1 and "cancelled" in r.output and not r.count, r.output
+    os.close(end)
+
+    def write():
+        with pipe.open("wb", buffering=0) as f:
+            for i in range(0, len(text), 20):
+                f.write(text[i:i + 20])
+                time.sleep(0.1)
+    writer = threading.Thread(target=write)
+    # The reader must find a writer when it opens the pipe.
+    guard = os.open(pipe, os.O_RDONLY | os.O_NONBLOCK)
+    writer.start()
+    time.sleep(0.05)
+    os.close(guard)
+    r = run(read_verify(pipe), objects=objects)
+    writer.join()
+    assert r.code == 0 and counts(r.index()) == [3, 3, 3, 0, 0], r.output
+
+
+@case
+def a_full_disk_does_not_hide_corruption(run, work):
+    objects = stored(2)
+    path = inventory(work, objects)
+
+    def damage(number, path, data, meta):
+        if number == 1:
+            return data, {}
+        time.sleep(1)
+    r = run(["read-verify", f"--items-file={path}", "--threads=1"], objects=objects, damage=damage,
+            stop=lambda server: server.count["GET"] == 2,
+            act=lambda process: resource.prlimit(process.pid, resource.RLIMIT_FSIZE, (0, 0)))
+    assert r.code == 20 and "detected 1 corrupt object(s)" in r.output, r.output
+    assert "finalization also failed" in r.output and not (r.work / "index.json").exists(), r.output
 
 
 class Fleet:
@@ -686,26 +841,27 @@ class Fleet:
         self.args = ["--test-hosts=" + ",".join(f"w{i}" for i in range(n)), f"--ssh-config={home}/config",
                      f"--worker-stage-dir={self.stage}"]
 
-    def kill_one(self):
+    def kill_one(self, _):
         # A shell waits for each of them.
         found = [pid for pid in descendants(self.server.pid)
                  if Path(os.readlink(f"/proc/{pid}/exe")).is_relative_to(self.stage)]
         assert len(found) == len(self.nodes), found
         os.kill(found[-1], signal.SIGKILL)
 
-    def hashed(self, run, phase, step):
+    def hashed(self, run, phase, step, driver="s3"):
         """What each worker states about its hashing."""
         rows = run.table("integrity.performance.csv", PERFORMANCE, step)
-        assert all((row["phase"], row["driver"]) == (phase, "s3") for row in rows)
+        assert all((row["phase"], row["driver"]) == (phase, driver) for row in rows)
         assert [row["node"] for row in rows] == [node for node in self.nodes if node in {r["node"] for r in rows}]
         return {row["node"]: int(row["objects"]) for row in rows}
 
 
 @contextmanager
-def fleet(work, n=3):
+def fleet(work, n=3, more=""):
+    """`more` is part of the environment of each worker."""
     home = work.with_name(work.name + "-ssh")
     (home / "stage").mkdir(parents=True)
-    with loopback(home, {"HOME": str(home), "TMPDIR": str(home), "PATH": "/usr/bin:/bin"}) as server:
+    with loopback(home, {"HOME": str(home), "TMPDIR": str(home), "PATH": "/usr/bin:/bin"}, more) as server:
         yield Fleet(home, server, n)
         assert not any((home / "stage").iterdir()), "a worker left files behind"
 
@@ -723,6 +879,14 @@ def workers_prove_the_same_as_one_host(run, work):
     for step, phase in enumerate(["write_prehash", "read_verify"]):
         hashed = workers.hashed(r, phase, step)
         assert list(hashed) == workers.nodes and sorted(hashed.values()) == [13, 14, 14], hashed
+    # What each worker sent stays beside the merged files.
+    for step, name in [(0, "written"), (1, "verified")]:
+        parts = [r.steps[step] / f"{name}.node-{i:03}.csv" for i in range(3)]
+        rows = [row for part in parts for row in csv.reader(part.read_text().splitlines()[1:])]
+        assert sorted(map(tuple, rows)) == sorted(written)
+        for i in range(3):
+            assert len(r.table(f"integrity.performance.node-{i:03}.csv", PERFORMANCE, step)) == 1
+            assert (r.steps[step] / f"integrity.failures.node-{i:03}.csv").exists() == (name == "verified")
     digests = summary["digest_performance"]
     assert [(p["objects"], p["bytes"]) for p in digests["phases"]] == [(41, 41 * 10240)] * 2
     assert digests["initial_write_delay_seconds_max_node"] > 0
@@ -731,7 +895,7 @@ def workers_prove_the_same_as_one_host(run, work):
 
 @case
 def workers_name_every_damaged_object(run, work):
-    damaged = lambda _, path, data, meta: (data[:-1] + b"?", meta) if int(sha(path.encode()), 16) % 3 == 0 else None
+    damaged = lambda _, path, data, meta: (flipped(data, -1), meta) if int(sha(path.encode()), 16) % 3 == 0 else None
     with fleet(work) as workers:
         r = run(write_verify(90, "--cleanup", *workers.args), damage=damaged)
         bad = len(r.objects)

@@ -23,7 +23,7 @@ use std::{
     io::{self, Read, Seek, Write},
     path::{Path, PathBuf},
     sync::atomic::{AtomicBool, Ordering::Relaxed},
-    time::SystemTime,
+    time::{Duration, SystemTime},
 };
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 use tokio::runtime::Runtime;
@@ -60,7 +60,10 @@ pub fn stage(run: &Run, id: i64, cancel: &AtomicBool) -> Outcome {
     let Some(spec) = &run.verification else {
         return Ok(());
     };
-    if let Some(name) = files().find(|name| run.output.join(name).symlink_metadata().is_ok()) {
+    if let Some(name) = files()
+        .chain([INDEX.to_owned()])
+        .find(|name| run.output.join(name).symlink_metadata().is_ok())
+    {
         return Err(failure(format!(
             "the results directory already has the {name} of another run, use a fresh one"
         )));
@@ -73,7 +76,9 @@ pub fn stage(run: &Run, id: i64, cancel: &AtomicBool) -> Outcome {
 }
 
 fn canonical(source: &Path, root: &Path, id: i64, cancel: &AtomicBool) -> Result<(), Error> {
-    let source = File::open(source).map_err(|e| Error::Io("open it", e))?;
+    // Opening or reading a pipe must not wait for its writer forever.
+    let source = spt_data::open_inventory(source).map_err(|e| Error::Io("open it", e))?;
+    let source = Until(source, cancel);
     fs::create_dir_all(root).map_err(|e| Error::Io("create the results directory", e))?;
     let mut rows = Manifest::lenient(source)?;
     let mut staged = Staged::new(root)?;
@@ -137,6 +142,9 @@ pub fn conclude(rt: &Runtime, run: &Run, id: i64, result: Outcome) -> (Outcome, 
         samples: Vec::new(),
     };
     let reconciled = end.reconcile();
+    // The evidence may be lost, for example on a full disk.
+    let corrupt = &mut end.summary.corrupt_count;
+    *corrupt = (*corrupt).max(spt_bin::damaged());
     end.summary.complete = reconciled == Ok(true);
     end.summary.finalization_error = reconciled.err();
     if let Err(e) = end.index() {
@@ -252,15 +260,23 @@ struct Totals {
     corrupt: u64,
 }
 
-/// Ends the scan of a large file once the user gives up.
+/// Ends the scan of a large file, or the wait for a pipe, once the user gives
+/// up.
 struct Until<'a, R>(R, &'a AtomicBool);
 
 impl<R: Read> Read for Until<'_, R> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        if self.1.load(Relaxed) {
-            return Err(io::Error::other("cancelled"));
+        loop {
+            if self.1.load(Relaxed) {
+                return Err(io::Error::other("cancelled"));
+            }
+            match self.0.read(buf) {
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                result => return result,
+            }
         }
-        self.0.read(buf)
     }
 }
 
@@ -297,11 +313,10 @@ impl Conclusion<'_> {
             // Damaged objects matter even if the rest does not add up. A step
             // that lost a worker has no totals, but keeps what the others found.
             let failures = self.failures(id);
-            read = self.totals(id, OpType::Read).inspect_err(|_| {
-                self.summary.corrupt_count = *failures.as_ref().unwrap_or(&0);
-            })?;
+            self.summary.corrupt_count = *failures.as_ref().unwrap_or(&0);
+            read = self.totals(id, OpType::Read)?;
             self.summary.verification_attempted_count = read.succeeded + read.failed;
-            self.summary.corrupt_count = read.corrupt;
+            self.summary.corrupt_count = read.corrupt.max(self.summary.corrupt_count);
             let (rows, corrupt) = (failures?, read.corrupt);
             if rows != corrupt {
                 return Err(format!(
@@ -453,8 +468,8 @@ impl Conclusion<'_> {
             file.rewind().map_err(|e| Error::Io("read the copy", e))?;
             record.matches(&validate(Until(file, self.cancel))?)?;
             staged.create_or_match(&destination)?;
-            self.copy(&Completion::path(&source))?
-                .create_or_match(&Completion::path(&destination))?;
+            // Not the file, which could have changed since it was read.
+            record.publish_or_match(&destination)?;
             Ok(record.counts())
         };
         promote().map_err(|e: Error| format!("promote {name} from step {step}: {e}"))
@@ -555,7 +570,7 @@ impl Conclusion<'_> {
             .map_err(io::Error::from)
             .and_then(|()| staged.file().write_all(b"\n"))
             .map_err(|e| Error::Io("write it", e))?;
-        staged.replace(&self.root.join(INDEX))
+        staged.create(&self.root.join(INDEX))
     }
 
     /// Corruption outranks every other failure, but hides none.

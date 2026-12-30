@@ -133,6 +133,8 @@ pub enum RequestError {
     Transport,
     /// The server answered with another version than the requested one.
     WrongVersion,
+    /// The object is intact, but it is not the one that was selected.
+    WrongSize,
     /// A page of a listing that cannot be trusted, and why.
     Listing(&'static str),
     /// The server ignored or refused the RDMA offer.
@@ -150,6 +152,7 @@ impl fmt::Display for RequestError {
             Self::Http(status) => write!(f, "HTTP {status}"),
             Self::Transport => f.write_str("transport failure"),
             Self::WrongVersion => f.write_str("the server returned another object version"),
+            Self::WrongSize => f.write_str("the object has another size than in its manifest"),
             Self::Listing(reason) => write!(f, "invalid object listing, {reason}"),
             Self::RdmaDeclined => f.write_str("RDMA declined by the server"),
             Self::RdmaProtocol => f.write_str("invalid RDMA reply"),

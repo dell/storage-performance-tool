@@ -91,10 +91,11 @@ provider may later issue the same key again. The address range therefore
 stays reserved, without memory, until the process exits. No other
 registration can then match both parts of the old token.
 
-An integrity read invalidates the buffer before the token leaves. This
-inverts the first byte of each 4 KiB page and the last byte. Doing it twice
-restores the old content. Therefore such a buffer returns to its pool only
-after its content has proved to be right.
+An integrity read fills the used part of the buffer with a random sequence
+before the token leaves. Bytes that the server leaves out of its transfer
+then match the object only by chance. This costs one pass over the memory per
+read, outside its latency. Such a buffer returns to its pool only after its
+content has proved to be right.
 
 ## Checks
 

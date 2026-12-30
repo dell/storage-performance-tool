@@ -49,7 +49,7 @@ def child(args, home, env, **options):
 
 
 @contextmanager
-def loopback(home, env):
+def loopback(home, env, more=""):
     for name in ("server", "client"):
         subprocess.run(
             ["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", "fixture", "-f", name],
@@ -74,7 +74,7 @@ AllowTcpForwarding local
 PermitOpen 127.0.0.1:*
 AllowAgentForwarding no
 AllowStreamLocalForwarding no
-SetEnv PATH={home}/bin:/usr/bin:/bin HOME={home}
+SetEnv PATH={home}/bin:/usr/bin:/bin HOME={home} {more}
 Subsystem sftp internal-sftp
 """)
     host_key = (home / "server.pub").read_text()

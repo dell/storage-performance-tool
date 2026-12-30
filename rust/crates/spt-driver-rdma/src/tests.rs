@@ -141,22 +141,24 @@ fn live_lease_retains_registration_and_budget_across_pool_shutdown() {
 }
 
 #[test]
-fn an_invalidated_buffer_differs_on_every_page_that_is_used() {
+fn an_invalidated_buffer_has_no_old_content_and_no_pattern() {
     let engine = engine(8 * MIB, 8 * MIB);
     let fixture = Arc::new(Fixture::default());
     let mut step = prepare(&engine, &fixture, false, || false).unwrap();
     let mut lease = step.drivers[0][0].take(MIB).unwrap().unwrap();
-    for size in [0, 1, 2, 4095, 4096, 4097, 8192, 8193, MIB as usize] {
+    for size in [0, 1, 7, 8, 9, 4097, MIB as usize - 3, MIB as usize] {
         lease.fill(&vec![42; MIB as usize]).unwrap();
-        lease.invalidate(size);
-        let (used, rest) = lease.contents().split_at(size);
-        assert!(rest.iter().all(|&b| b == 42));
-        assert!(used.chunks(4096).all(|page| page[0] == !42));
-        assert!(used.last().is_none_or(|&last| last == !42));
-        assert_eq!(
-            used.iter().filter(|&&b| b != 42).count(),
-            used.len().div_ceil(4096) + usize::from(size > 1 && (size - 1) % 4096 != 0)
-        );
+        let mut fill = || {
+            lease.invalidate(size);
+            let (used, rest) = lease.contents().split_at(size);
+            assert!(rest.iter().all(|&b| b == 42));
+            used.to_vec()
+        };
+        // Whole words collide with a chance of 2^-64.
+        let (first, second) = (fill(), fill());
+        for (a, b) in first.as_chunks::<8>().0.iter().zip(second.as_chunks().0) {
+            assert!(*a != [42; 8] && a != b);
+        }
     }
     lease.close().unwrap();
 }

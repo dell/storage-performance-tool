@@ -36,16 +36,6 @@ impl Staged {
         self.file().sync_all().context("sync a staged file")
     }
 
-    /// Replace whatever is at `path`.
-    pub fn replace(mut self, path: &Path) -> Result<(), Error> {
-        self.sync()?;
-        self.0
-            .persist(path)
-            .map_err(|e| e.error)
-            .context("publish a file")?;
-        sync_directory(path)
-    }
-
     /// Publish at a free name. An existing file is an error.
     pub fn create(mut self, path: &Path) -> Result<(), Error> {
         self.sync()?;

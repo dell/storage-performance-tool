@@ -7,7 +7,7 @@ use super::{
     listing::{Found, Listing, Part},
 };
 use serde_json::Value;
-use spt_core::OpType;
+use spt_core::{OpType, WorkerFile};
 use spt_data::Origin;
 use spt_driver_s3::{Client, Object, RequestError, Visitor, list};
 use spt_engine::{Connection, Failure, Sample, Stop, Workload};
@@ -262,6 +262,16 @@ pub(crate) struct Evidence {
     first_hash: OnceLock<Instant>,
     first_request: OnceLock<Duration>,
     corrupt: AtomicU64,
+    /// Replies to a request for a version that do not name any.
+    unnamed: AtomicU64,
+}
+
+/// Corrupt objects of all steps in this process. A full disk can cost a run
+/// its evidence, but not its verdict.
+static DAMAGED: AtomicU64 = AtomicU64::new(0);
+
+pub fn damaged() -> u64 {
+    DAMAGED.load(Relaxed)
 }
 
 /// How the step ended.
@@ -337,6 +347,7 @@ impl Evidence {
             first_hash: OnceLock::new(),
             first_request: OnceLock::new(),
             corrupt: AtomicU64::new(0),
+            unnamed: AtomicU64::new(0),
         })
     }
 
@@ -381,6 +392,7 @@ impl Evidence {
             return Ok(());
         };
         self.corrupt.fetch_add(1, Relaxed);
+        DAMAGED.fetch_add(1, Relaxed);
         let now = spt_core::format_spt_iso8601_utc(SystemTime::now()).replace(',', ".") + "Z";
         let digest = |of: Metadata| hex::encode(of.sha256);
         let expected = verdict.expected;
@@ -420,14 +432,29 @@ impl Evidence {
         if let Some(failures) = self.failures {
             failures.into_inner().unwrap().flush().map_err(unwritten)?;
         }
+        let unnamed = self.unnamed.into_inner();
+        if unnamed > 0 {
+            let text = format!(
+                "{unnamed} replies did not name the requested object version, so it is unconfirmed"
+            );
+            crate::artifacts::note(step, &self.settings.identity.step, &[("WARN", text)])
+                .map_err(unwritten)?;
+        }
         if let Some(phase) = phase(self.op) {
             let total = self.hashing.into_inner().unwrap();
             let work = Work {
                 phase,
                 objects: total.objects,
                 bytes: total.bytes,
-                seconds: total.time.as_secs_f64(),
-                first_request: self.first_request.get().map(Duration::as_secs_f64),
+                // A coarse clock can miss the hashing of a few bytes.
+                seconds: total.time.max(Duration::from_nanos(1)).as_secs_f64(),
+                // Without any request, the payloads waited until now.
+                first_request: self
+                    .first_request
+                    .get()
+                    .copied()
+                    .or_else(|| self.first_hash.get().map(Instant::elapsed))
+                    .map(|delay| delay.as_secs_f64()),
                 // The payload is hashed where it already is in memory.
                 passes: 0,
             };
@@ -575,6 +602,31 @@ impl Proof {
             count += 1;
         }
         Ok(count)
+    }
+
+    /// Keep what worker `index` sent beside the merged files.
+    pub fn keep(&mut self, step: &Path, index: usize, output: Option<&Path>) -> io::Result<()> {
+        let rows = output.and_then(Path::file_stem).map(|stem| {
+            let stem = stem.to_string_lossy();
+            format!("{stem}.node-{index:03}.csv")
+        });
+        for (file, name) in [
+            (&mut self.rows, rows),
+            (
+                &mut self.failures,
+                Some(WorkerFile::IntegrityFailures.name(index)),
+            ),
+            (
+                &mut self.performance,
+                Some(WorkerFile::IntegrityPerformance.name(index)),
+            ),
+        ] {
+            if let (Some(file), Some(name)) = (file, name) {
+                file.rewind()?;
+                io::copy(file, &mut File::create_new(step.join(name))?)?;
+            }
+        }
+        Ok(())
     }
 
     /// Check the other files against the operations of the worker. Every
@@ -754,11 +806,15 @@ pub(crate) enum Subject {
 struct Seen {
     version: String,
     request: String,
+    /// Two headers name different versions.
+    ambiguous: bool,
 }
 
 impl Visitor for Seen {
     fn header(&mut self, name: &str, value: &[u8]) {
         let field = if name.eq_ignore_ascii_case("x-amz-version-id") {
+            self.ambiguous |=
+                !self.version.is_empty() && self.version.as_bytes() != value.trim_ascii();
             &mut self.version
         } else if name.eq_ignore_ascii_case("x-amz-request-id") {
             &mut self.request
@@ -774,6 +830,9 @@ struct Received {
     seen: Seen,
     claims: Headers,
     length: Option<u64>,
+    /// Whether the end of the body is stated, and not just the end of the
+    /// connection.
+    framed: bool,
     content: Observer,
     /// Set once the content came from registered memory.
     landed: Option<Verdict>,
@@ -794,7 +853,10 @@ impl Visitor for Received {
     fn header(&mut self, name: &str, value: &[u8]) {
         self.seen.header(name, value);
         self.claims.add(name, value);
-        if name.eq_ignore_ascii_case("content-length") {
+        if name.eq_ignore_ascii_case("transfer-encoding") {
+            self.framed = true;
+        } else if name.eq_ignore_ascii_case("content-length") {
+            self.framed = true;
             self.length = std::str::from_utf8(value.trim_ascii())
                 .ok()
                 .and_then(|n| n.parse().ok());
@@ -912,17 +974,18 @@ impl Checker {
             .exchange("PUT", object, payload, &mut seen)
             .await
             .map_err(|reason| self.failed(reason))?;
-        self.created(path, metadata.size, seen.version)?;
+        self.created(path, metadata.size, seen)?;
         Ok(bytes)
     }
 
     /// Record a stored object under the version that the service returned.
-    fn created(&self, path: &str, size: u64, version: String) -> Result<(), Failure> {
+    fn created(&self, path: &str, size: u64, seen: Seen) -> Result<(), Failure> {
+        let version = seen.version;
         let (bucket, key) = path
             .strip_prefix('/')
             .and_then(|path| path.split_once('/'))
             .ok_or_else(|| Failure::Fatal("missing target bucket".into()))?;
-        if version.len() > MAX_VERSION {
+        if seen.ambiguous || version.len() > MAX_VERSION {
             return Err(Failure::Fatal(
                 "the service returned an invalid object version".into(),
             ));
@@ -955,24 +1018,40 @@ impl Checker {
             seen,
             claims,
             length,
+            framed,
             content,
             landed,
         } = received;
         // Its digest says nothing about the selected version.
-        if !record.version.is_empty() && !seen.version.is_empty() && seen.version != record.version
-        {
-            return Err(self.failed((Failure::Storage, RequestError::WrongVersion)));
+        if !record.version.is_empty() {
+            if seen.version.is_empty() {
+                self.evidence.unnamed.fetch_add(1, Relaxed);
+            } else if seen.ambiguous || seen.version != record.version {
+                return Err(self.failed((Failure::Storage, RequestError::WrongVersion)));
+            }
         }
         let verdict = landed.unwrap_or_else(|| content.finish(&claims, length));
+        // The connection may have ended early, which is not the object's fault.
+        if !framed
+            && let Some(expected) = verdict.expected
+            && verdict.actual.size < expected.size
+        {
+            return Err(self.failed((Failure::Storage, RequestError::Transport)));
+        }
+        // It is intact, but was stored after the selection.
+        if verdict.failure.is_none() && verdict.actual.size != record.size {
+            return Err(self.failed((Failure::Storage, RequestError::WrongSize)));
+        }
         self.hashing.add(Hashing {
             objects: 1,
             bytes: verdict.actual.size,
             time: verdict.hashing,
         });
         if verdict.failure.is_some() {
-            self.evidence.failed(record, &seen, &verdict)?;
-            // The engine records the failed operation right after this.
+            // The engine records the failed operation right after this, even
+            // if its row cannot be written.
             self.step.metrics.mark_corrupt(self.shard);
+            self.evidence.failed(record, &seen, &verdict)?;
             return Err(Failure::Storage);
         }
         self.evidence.succeeded(record)?;

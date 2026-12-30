@@ -13,8 +13,8 @@ from pathlib import Path
 
 import integrity
 import rdma
-from integrity import (FAILURES, committed, counts, create, describe, discard, inventory, manifest, read, stored,
-                       write_verify)
+from integrity import (FAILURES, committed, counts, create, describe, discard, fleet, flipped, inventory, manifest,
+                       read, stored, write_verify)
 
 LO = ["--interfaces", "lo", "--use-rdma", "--rdma-threshold", "0"]
 ENGINE = ["--storage-driver-type=s3-rdma", "--storage-net-interfaces=lo", "--storage-rdma-thresholdBytes=0"]
@@ -54,20 +54,29 @@ class Storage(integrity.Storage):
             number = self.server.count["offer"]
         # A broken server may answer before it has moved everything.
         written = {"silent": 0, "stops": len(data) if number == 1 else 0,
-                   "part": len(data) if number == 1 else len(data) // 8192 * 4096}.get(mode, len(data))
+                   "part": len(data) if number == 1 else len(data) // 8192 * 4096,
+                   "hole": len(data) if number == 1 else 5000}.get(mode, len(data))
         assert memory.access(data[:written]) is not None
+        if mode == "hole":
+            assert memory.access(data[5100:], 5100) is not None
         self.reply(200, b"", [*headers, ("x-amz-rdma-reply", "200"), ("x-amz-rdma-bytes-transferred", str(len(data)))])
 
 
+def fake(options):
+    """A device without hardware, and what a process needs to find it."""
+    # Short, because it also holds Unix sockets.
+    home = options.homes / str(next(NUMBERS))
+    home.mkdir()
+    rdma.fixture(home)
+    return home, {"LD_LIBRARY_PATH": str(options.libraries), "LD_PRELOAD": str(options.libraries / "redirect.so"),
+                  "SPT_RDMA_FIXTURE": str(home)}
+
+
 class Run(integrity.Run):
-    def __init__(self, options, work, args, fault="", **settings):
-        # Short, because it also holds Unix sockets.
-        home = options.homes / str(next(NUMBERS))
-        home.mkdir()
-        rdma.fixture(home)
-        super().__init__(options, work, args, handler=type("Handler", (Storage,), {"directory": home}), env={
-            "LD_LIBRARY_PATH": str(options.libraries), "LD_PRELOAD": str(options.libraries / "redirect.so"),
-            "SPT_RDMA_FIXTURE": str(home), "SPT_RDMA_FAULT": fault}, **settings)
+    def __init__(self, options, work, args, fault="", device=None, **settings):
+        home, env = device or fake(options)
+        super().__init__(options, work, args, handler=type("Handler", (Storage,), {"directory": home}),
+                         env=env | {"SPT_RDMA_FAULT": fault}, **settings)
         events = home / "events"
         self.events = Counter([line.split()[1] for line in events.read_text().splitlines()] if events.exists() else [])
         for path in work.glob("log/*/*.*"):
@@ -80,6 +89,7 @@ def prepare(options, root):
     options.homes, options.libraries = root / "h", root / "lib"
     options.homes.mkdir(), options.libraries.mkdir()
     rdma.build(options.libraries)
+    Run.options = options
 
 
 CASES = {}
@@ -96,8 +106,8 @@ def copies(n, data):
 
 @case
 def a_run_moves_and_proves_every_object(run, work):
-    for versioned, workers in [(False, []), (True, []), (True, ["--test-hosts=localhost"])]:
-        r = run(write_verify(40, "--cleanup", *LO, *workers), versioned=versioned)
+    for versioned in (False, True):
+        r = run(write_verify(40, "--cleanup", *LO), versioned=versioned)
         assert r.code == 0 and not r.objects, r.output
         assert r.count == {"PUT": 40, "GET": 40, "DELETE": 40, "token": 80, "offer": 40}, r.count
         assert counts(r.index()) == [40, 40, 40, 0, 0]
@@ -108,6 +118,21 @@ def a_run_moves_and_proves_every_object(run, work):
             assert row["driver"] == "s3-rdma", row
         # Every buffer was reused, as each object proved to be right.
         assert r.events["reg"] == 8, r.events
+
+
+@case
+def workers_move_and_prove_every_object(run, work):
+    device = fake(Run.options)
+    with fleet(work, more=" ".join(f"{name}={value}" for name, value in device[1].items())) as workers:
+        r = run(write_verify(41, *LO, *workers.args), versioned=True, device=device)
+        assert r.code == 0 and counts(r.index()) == [41, 41, 41, 0, 0], r.output
+        assert r.count == {"PUT": 41, "GET": 41, "token": 82, "offer": 41}, r.count
+        for step, phase in enumerate(["write_prehash", "read_verify"]):
+            assert sorted(workers.hashed(r, phase, step, "s3-rdma").values()) == [13, 14, 14]
+        assert len(manifest(r.work / "verified.csv")) == 41
+        # Each worker has registered memory of its own.
+        used = {line.split()[0] for line in (device[0] / "events").read_text().splitlines() if " reg " in line}
+        assert len(used) == 3 and str(r.pid) not in used, used
 
 
 @case
@@ -124,14 +149,14 @@ def damage_is_found_and_its_buffer_is_dropped(run, work):
     path = inventory(work, objects)
     for mode in ("", "declined"):
         r = run(read(path, *ENGINE, ONE, "--storage-rdma-fallback=true"), objects=objects, mode=mode,
-                damage=lambda n, _, data, meta: (b"?" + data[1:], meta) if n in (3, 4, 9) else None)
+                damage=lambda n, _, data, meta: (flipped(data, 0), meta) if n in (3, 4, 9) else None)
         assert r.code == 0 and (r.custody()["accepted"], r.custody()["failed"]) == (9, 3), r.output
         assert r.total("CountCorrupt") == 3 and r.count["token"] == 12
         rows = r.table("integrity.failures.csv", FAILURES)
         for row in rows:
             data = objects[f"/fixture/{row['key']}"][0][1]
             assert (row["reason"], row["driver"]) == ("digest_mismatch", "s3-rdma")
-            assert row["actual_digest"] == integrity.sha(b"?" + data[1:]) and row["actual_size"] == str(len(data))
+            assert row["actual_digest"] == integrity.sha(flipped(data, 0)) and row["actual_size"] == str(len(data))
             assert row["expected_digest"] == integrity.sha(data) and row["request_id"].startswith("request-")
         assert len(rows) == 3 and r.performance("read_verify", driver="s3-rdma")[0] == 12
         # A buffer that was not filled still has its altered content.
@@ -147,7 +172,7 @@ def success_without_a_transfer_is_corruption(run, work):
     same = os.urandom(20000)
     for number, (mode, data, right) in enumerate([
             ("silent", bytes(20000), 0), ("silent", b"\xff" * 16, 0), ("silent", bytes(4097), 0),
-            ("stops", same, 1), ("part", same, 1), ("part", bytes(20000), 1)]):
+            ("stops", same, 1), ("part", same, 1), ("part", bytes(20000), 1), ("hole", same, 1)]):
         for reuse in ("true", "false"):
             objects = copies(10, data)
             path = inventory(work, objects, f"{number}-{reuse}")
@@ -162,8 +187,9 @@ def success_without_a_transfer_is_corruption(run, work):
 def a_failed_request_is_not_corruption(run, work):
     objects = stored(10)
     path = inventory(work, objects)
-    # Declined without a fallback, or an object that no longer fits.
-    for mode, damage in [("declined", None), ("", lambda n, _, data, meta: (data + b"more", meta))]:
+    # Declined without a fallback, or an object of another size.
+    for mode, damage in [("declined", None), ("", lambda n, _, data, meta: (data + b"more", meta)),
+                         ("", lambda n, _, data, meta: (data[1:], describe(data[1:])))]:
         r = run(read(path, *ENGINE), objects=objects, mode=mode, damage=damage)
         assert r.code == 1 and r.custody()["failed"] == 10 == r.count["token"], r.output
         assert r.total("CountCorrupt") == 0 and r.table("integrity.failures.csv", FAILURES) == []

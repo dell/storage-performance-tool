@@ -103,6 +103,16 @@ impl Completion {
 
     /// Commit the manifest. A second commit is an error.
     pub fn publish(&self, manifest: &Path) -> Result<(), Error> {
+        self.staged(manifest)?.create(&Self::path(manifest))
+    }
+
+    /// Like `publish`, but accept the same record from an interrupted run.
+    pub fn publish_or_match(&self, manifest: &Path) -> Result<(), Error> {
+        self.staged(manifest)?
+            .create_or_match(&Self::path(manifest))
+    }
+
+    fn staged(&self, manifest: &Path) -> Result<Staged, Error> {
         let path = Self::path(manifest);
         let mut staged = Staged::new(path.parent().unwrap_or(Path::new(".")))?;
         let mut text = serde_json::to_vec_pretty(self).expect("plain fields");
@@ -111,7 +121,7 @@ impl Completion {
             .file()
             .write_all(&text)
             .context("write a completion record")?;
-        staged.create(&path)
+        Ok(staged)
     }
 
     pub fn read(path: &Path) -> Result<Self, Error> {

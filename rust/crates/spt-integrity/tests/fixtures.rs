@@ -219,8 +219,6 @@ fn publication_never_replaces_other_content() {
         text
     };
     assert_eq!(read(), "one");
-    staged("two").replace(&path).unwrap();
-    assert_eq!(read(), "two");
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;

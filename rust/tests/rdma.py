@@ -97,12 +97,12 @@ class Memory:
         assert fields[5] == "1" and int(fields[6], 16) == 0xFFFF7F000001
         self.path = str(directory / fields[4])
 
-    def access(self, data=None):
+    def access(self, data=None, offset=0):
         """Return the memory, or write data to it. None means refused."""
         length = self.length if data is None else len(data)
         with socket.socket(socket.AF_UNIX) as s:
             s.connect(self.path)
-            s.sendall(struct.pack("=QIIII", self.address, length, self.key, data is not None, 0))
+            s.sendall(struct.pack("=QIIII", self.address + offset, length, self.key, data is not None, 0))
             if data is not None:
                 s.sendall(data)
             stream = s.makefile("rb")

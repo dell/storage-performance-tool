@@ -285,6 +285,15 @@ enum Output {
     Manifest(PathBuf),
 }
 
+impl Output {
+    fn manifest(&self) -> Option<&Path> {
+        match self {
+            Self::Items(_) => None,
+            Self::Manifest(path) => Some(path),
+        }
+    }
+}
+
 pub struct Collection {
     deadline: Option<Instant>,
     paths: Vec<Option<driver::paths::Planned>>,
@@ -552,6 +561,9 @@ impl Collection {
             if let Err(reason) = totals.include(&receipt.counts) {
                 return Ok(Err(reason.into()));
             }
+            receipt
+                .proof
+                .keep(&dir, i, output.as_ref().and_then(Output::manifest))?;
             proofs.push((name.clone(), receipt.proof));
             corrupt += receipt.corrupt;
             if let Some(Output::Items(out)) = &mut output {
@@ -616,11 +628,9 @@ impl Collection {
                 failed: totals.failed,
                 complete: whole,
             };
-            let output = match &output {
-                Some(Output::Manifest(path)) => Some(path.as_path()),
-                _ => None,
-            };
-            if let Err(reason) = integrity::merge(settings, op, &dir, output, proofs, &end, cancel)
+            let manifest = output.as_ref().and_then(Output::manifest);
+            if let Err(reason) =
+                integrity::merge(settings, op, &dir, manifest, proofs, &end, cancel)
             {
                 writeln!(errors, "{reason}")?;
                 unproven = ok.then_some(reason);

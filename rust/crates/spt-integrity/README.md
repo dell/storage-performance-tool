@@ -8,7 +8,8 @@ The cases under `testdata/integrity` are shared by all three.
   by the bytes of bucket, key and version, and appear once. The CSV quoting
   follows Commons CSV. `validate` refuses any other spelling of the same rows.
   `sort` accepts any number of records. It holds 65,536 in memory and merges
-  up to 64 temporary files at a time.
+  up to 64 temporary files at a time. A bucket cannot contain a slash, since
+  the record would then name an object in another bucket.
 - **Completion records** (`*.complete.json`) commit a manifest. They name the
   run and the step that produced it and repeat the manifest's length and
   SHA-256. Native SPT writes version 2 and also reads version 1. A manifest

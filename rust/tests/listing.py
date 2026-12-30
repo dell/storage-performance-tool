@@ -36,11 +36,7 @@ class Storage(integrity.Storage):
         text = versions(objects, query) if "versions" in query else current(objects, query)
         answer = server.mode(number, query, text) if callable(server.mode) else text
         if answer == "gone":
-            # No client can connect from here on. The accept loop may still
-            # hold the socket for one round.
-            server.socket.close()
-            time.sleep(0.2)
-            self.close_connection = True
+            self.leave()
             return self.reply(200, text.encode(), [("Connection", "close")])
         if isinstance(answer, int):
             return self.reply(answer)
@@ -348,7 +344,9 @@ def workers_list_everything_together(run, work):
                 mode=lambda n, query, text: 503 if n == 20 and "delimiter" not in query else text)
         assert r.code == 1 and not r.count["GET"], r.output
         assert "LIST discovery recorded 1 failed operation(s)" in r.output, r.output
-        assert not list(r.steps[0].glob("verify-input*")) and not (r.work / "verify-input.csv").exists()
+        # Only what the other workers sent is there.
+        assert all(".node-" in p.name for p in r.steps[0].glob("verify-input*")), r.steps
+        assert not (r.work / "verify-input.csv").exists()
         # Nothing to verify is an answer, unless a cleanup depends on it.
         r = run(read_verify("--prefix=none/", "--allow-empty-selection", *workers.args), objects=objects)
         assert r.code == 0 and counts(r.index()) == [0, 0, 0, 0, 0], r.output

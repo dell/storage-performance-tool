@@ -1,9 +1,15 @@
-//! Random access to an integrity manifest that was checked completely. Keep
-//! the file immutable until all shards have finished.
+//! Random access to an integrity manifest that was checked completely. What
+//! was checked is private, since a later step may delete what it names.
 use crate::SizeBounds;
 use crate::manifest::{MAX_ROW, Starts, Storage, open_inventory, read_at, resident};
-use spt_integrity::{Completion, Error, Evidence, Producer, Record, record_length, scan};
-use std::{fs::File, path::Path};
+use spt_integrity::{
+    Completion, Error, Evidence, Producer, Record, publish::unnamed, record_length, scan,
+};
+use std::{
+    fs::File,
+    io::{Read, Seek, copy},
+    path::Path,
+};
 
 /// Who must have committed a manifest.
 pub struct Origin {
@@ -27,6 +33,30 @@ fn claimed(path: &Path, origin: Option<&Origin>) -> Result<(File, Option<Complet
     let file = open_inventory(path)
         .map_err(|e| format!("cannot open the integrity manifest ({})", e.kind()))?;
     Ok((file, claim))
+}
+
+/// Copy a manifest that is too large for memory. Other processes can change
+/// the file at `path` at any time.
+fn private(file: File, path: &Path, stop: &dyn Fn() -> bool) -> Result<File, String> {
+    let meta = file
+        .metadata()
+        .map_err(|_| "cannot inspect the integrity manifest")?;
+    if !meta.is_file() || resident(meta.len()).is_some() {
+        return Ok(file);
+    }
+    let mut own = path
+        .parent()
+        .and_then(|dir| unnamed(dir).ok())
+        .map_or_else(|| unnamed(&std::env::temp_dir()), Ok)
+        .map_err(|e| e.to_string())?;
+    let failed = |e: std::io::Error| format!("cannot copy the integrity manifest ({})", e.kind());
+    while !stop() {
+        if copy(&mut (&file).take(16 << 20), &mut own).map_err(failed)? == 0 {
+            own.rewind().map_err(failed)?;
+            return Ok(own);
+        }
+    }
+    Err(Error::Cancelled.to_string())
 }
 
 /// Check a manifest completely, and visit each record with its offset and
@@ -84,13 +114,14 @@ impl Canonical {
         stop: &dyn Fn() -> bool,
     ) -> Result<Self, String> {
         let (file, claim) = claimed(path, origin)?;
-        let (manifest, evidence) = Self::index(file, stop)?;
+        let (manifest, evidence) = Self::index(private(file, path, stop)?, stop)?;
         if let Some(claim) = claim {
             claim.matches(&evidence).map_err(uncommitted)?;
         }
         Ok(manifest)
     }
 
+    /// Nobody else may have access to `file` if it is too large for memory.
     pub(crate) fn index(file: File, stop: &dyn Fn() -> bool) -> Result<(Self, Evidence), String> {
         let length = file
             .metadata()

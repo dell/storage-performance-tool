@@ -47,6 +47,10 @@ impl Record {
         if bucket.is_empty() || key.is_empty() {
             return Err(fail("has an empty bucket or key"));
         }
+        // It would name an object under another bucket and key.
+        if bucket.contains('/') {
+            return Err(fail("has a slash in its bucket"));
+        }
         let size = size
             .parse::<i64>()
             .ok()
