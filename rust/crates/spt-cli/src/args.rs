@@ -15,6 +15,21 @@ pub(super) enum Workload {
     Read,
     #[value(alias = "dummy-mock")]
     Mock,
+    /// Write objects with their digests, then read and check all of them.
+    WriteVerify,
+    /// Check objects that write-verify stored before.
+    ReadVerify,
+}
+
+impl Workload {
+    pub fn verifies(self) -> bool {
+        matches!(self, Self::WriteVerify | Self::ReadVerify)
+    }
+
+    pub fn name(self) -> String {
+        let value = self.to_possible_value().expect("no workload is skipped");
+        value.get_name().to_owned()
+    }
 }
 
 #[derive(Parser)]
@@ -36,7 +51,9 @@ pub(super) struct Flags {
         "use_rdma", "rdma_local_ip", "rdma_device", "rdma_threshold", "rdma_fallback", "rdma_timeout_ms",
         "rdma_allow_missing_bytes_header", "rdma_buffer_pool", "rdma_pool_shortfall", "rdma_pool_budget",
         "rdma_copy_threads", "rdma_log_level",
-        "read_phase_pause_seconds", "shuffle", "shuffle_batch_size", "part_size", "read_items_file"
+        "read_phase_pause_seconds", "shuffle", "shuffle_batch_size", "part_size", "read_items_file",
+        "versions", "defer_verification", "allow_empty_selection", "integrity_max_console_failures",
+        "integrity_runtime_identity_tier"
     ])]
     pub scenario: Option<PathBuf>,
     /// S3 HTTP(S) URLs, comma-separated or repeated (S3_ENDPOINTS or S3_ENDPOINT).
@@ -65,12 +82,12 @@ pub(super) struct Flags {
     pub buckets: Vec<String>,
     #[arg(long)]
     pub bucket_count: Option<u32>,
-    /// Generated write key prefix, including any trailing slash.
+    /// Key prefix, including any trailing slash. For read-verify, the objects to list.
     #[arg(long)]
     pub prefix: Option<String>,
-    /// Prefix directories (-1 for concurrency, 0 disables).
-    #[arg(long, allow_negative_numbers=true, default_value_t=-1)]
-    pub prefix_shards: i32,
+    /// Prefix directories (default -1 for the total concurrency, 0 disables).
+    #[arg(long, allow_negative_numbers = true)]
+    pub prefix_shards: Option<i32>,
     #[arg(long)]
     pub region: Option<String>,
     #[arg(long)]
@@ -86,9 +103,9 @@ pub(super) struct Flags {
     /// Parallel clients (THREADS, default 1).
     #[arg(short = 't', long, alias = "concurrency")]
     pub threads: Option<u32>,
-    /// Binary size, e.g. 4KiB or 1MB.
-    #[arg(short = 'o', long, alias = "size", default_value = "1MB")]
-    pub object_size: String,
+    /// Binary size, e.g. 4KiB or 1MB (default 1MB).
+    #[arg(short = 'o', long, alias = "size")]
+    pub object_size: Option<String>,
     /// Percentage of compressible data (0 to 100).
     #[arg(long)]
     pub object_data_compressibility: Option<f64>,
@@ -108,15 +125,17 @@ pub(super) struct Flags {
     /// Objects to create before a read (default 2500).
     #[arg(long)]
     pub seed_objects: Option<u64>,
-    /// Use this items.csv instead of seeding a read.
+    /// Use this items.csv instead of seeding a read. For read-verify, a manifest such as written.csv.
     #[arg(long)]
     pub items_file: Option<PathBuf>,
     /// Save a write inventory under the create step.
-    #[arg(long, action=clap::ArgAction::Set, num_args=0..=1, require_equals=true, default_missing_value="true", default_value="false")]
-    pub save_items: bool,
+    #[arg(long, action=clap::ArgAction::Set, num_args=0..=1, require_equals=true, default_missing_value="true")]
+    pub save_items: Option<bool>,
     /// Delete objects in the inventory after the run, including supplied items.
     #[arg(long, action=clap::ArgAction::Set, num_args=0..=1, require_equals=true, default_missing_value="true")]
     pub cleanup: Option<bool>,
+    #[command(flatten)]
+    pub integrity: super::verification::IntegrityFlags,
     #[arg(long)]
     pub read_phase_pause_seconds: Option<u64>,
     #[arg(long)]

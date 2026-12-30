@@ -1,4 +1,4 @@
-use crate::{Flags, Run, Step, Workload, storage::Target};
+use crate::{Flags, Run, Step, Workload, storage::Target, verification};
 use serde_json::{Value, json};
 use std::path::Path;
 
@@ -9,13 +9,15 @@ impl Flags {
         workload: Workload,
         target: Option<Target>,
         threads: u32,
-        label: &str,
-        stamp: &str,
+        names: Names<'_>,
+        verification: verification::Options,
     ) -> Result<(), String> {
+        let object_size = self.object_size.as_deref().unwrap_or("1MB").trim();
+        let save_items = self.save_items == Some(true);
         let read = workload == Workload::Read;
         let mock = workload == Workload::Mock;
-        if self.prefix.is_some() && workload != Workload::Write {
-            return Err("--prefix is only supported on write".into());
+        if self.prefix.is_some() && workload != Workload::Write && !workload.verifies() {
+            return Err("--prefix is only supported on write, write-verify and read-verify".into());
         }
         if !read
             && (self.shuffle
@@ -48,15 +50,14 @@ impl Flags {
         if let Some(limit) = &self.duration {
             check_duration(limit)?;
         }
-        spt_core::size::parse_cli(&self.object_size)
+        spt_core::size::parse_cli(object_size)
             .ok_or("invalid --object-size. Use bytes or a binary size such as 4KiB")?;
-        let object_size = self.object_size.trim();
-        let from_file = read && self.items_file.is_some();
-        if self.items_file.is_some() && !read {
+        let from_file = (read || workload == Workload::ReadVerify) && self.items_file.is_some();
+        if self.items_file.is_some() && !from_file {
             run.warnings
                 .push("ignoring --items-file outside read".into());
         }
-        if self.save_items && workload != Workload::Write {
+        if save_items && workload != Workload::Write {
             run.warnings
                 .push("ignoring --save-items outside write".into());
         }
@@ -79,9 +80,11 @@ impl Flags {
         if let Some(target) = target {
             shared["item"]["output"]["path"] = json!(format!("/{}", target.bucket));
         }
-        let shards = match self.prefix_shards {
-            -1 if mock || from_file => 0,
-            -1 => threads as i32,
+        let hosts = run.fleet.as_ref().map_or(1, |fleet| fleet.hosts.len());
+        let shards = match self.prefix_shards.unwrap_or(-1) {
+            -1 if mock || from_file || workload == Workload::ReadVerify => 0,
+            -1 => i32::try_from(u64::from(threads) * hosts as u64)
+                .map_err(|_| "--threads is too high for automatic prefix shards")?,
             n if n < 0 || (n > 0 && (mock || from_file)) => {
                 return Err("invalid --prefix-shards for this workload".into());
             }
@@ -98,12 +101,10 @@ impl Flags {
             run.engine_args
                 .push(format!("--item-naming-shards={shards}"));
         }
-        let mut plan = Plan {
-            run,
-            shared,
-            label,
-            stamp,
-        };
+        let mut plan = Plan { run, shared, names };
+        if workload.verifies() {
+            return self.verification(plan, workload, verification);
+        }
         let mut items = self.items_file.clone().unwrap_or_default();
         if !from_file {
             let name = if read { "seed" } else { "create" };
@@ -119,7 +120,7 @@ impl Flags {
             if let Some(prefix) = &self.prefix {
                 step["item"]["naming"]["prefix"] = json!(prefix.trim_start_matches('/'));
             }
-            if read || cleanup || (self.save_items && !mock) {
+            if read || cleanup || (save_items && !mock) {
                 items = home
                     .join("log")
                     .join(step["load"]["step"]["id"].as_str().unwrap())
@@ -151,14 +152,14 @@ impl Flags {
         }
         if cleanup {
             plan.existing("delete", "DeleteLoad", &items);
-            if !read && !self.save_items {
+            if !read && !save_items {
                 plan.run.temporary_items = Some(items);
             }
         }
         Ok(())
     }
 
-    fn limit(&self, step: &mut Value, default: u64) {
+    pub(super) fn limit(&self, step: &mut Value, default: u64) {
         if let Some(duration) = &self.duration {
             step["load"]["step"]["limit"]["time"] = json!(duration);
         } else {
@@ -171,20 +172,25 @@ impl Flags {
     }
 }
 
-struct Plan<'a> {
-    run: &'a mut Run,
+/// What the names of all phases of a run have in common.
+pub(super) struct Names<'a> {
+    pub label: &'a str,
+    pub stamp: &'a str,
+}
+
+pub(super) struct Plan<'a> {
+    pub run: &'a mut Run,
     shared: Value,
-    label: &'a str,
-    stamp: &'a str,
+    names: Names<'a>,
 }
 
 impl Plan<'_> {
-    fn push(&mut self, name: &str, class: &str, op: &str) -> &mut Value {
+    pub fn push(&mut self, name: &str, class: &str, op: &str) -> &mut Value {
         let id = format!(
             "{}-{:03}-{}-{name}",
-            self.label,
+            self.names.label,
             self.run.steps.len() + 1,
-            self.stamp
+            self.names.stamp
         );
         let mut overlay = self.shared.clone();
         overlay["load"] = json!({"op":{"type":op},"step":{"id":id}});
@@ -195,8 +201,13 @@ impl Plan<'_> {
         &mut self.run.steps.last_mut().unwrap().overlay
     }
 
-    fn existing(&mut self, op: &str, class: &str, path: &Path) -> &mut Value {
-        let step = self.push(op, class, op);
+    pub fn existing(&mut self, op: &str, class: &str, path: &Path) -> &mut Value {
+        self.consume(op, class, op, path)
+    }
+
+    /// A phase that works on the objects listed at `path`.
+    pub fn consume(&mut self, name: &str, class: &str, op: &str, path: &Path) -> &mut Value {
+        let step = self.push(name, class, op);
         step["storage"]["targetBucket"]["provision"] = json!(false);
         step["item"]["input"]["file"] = json!(path);
         step

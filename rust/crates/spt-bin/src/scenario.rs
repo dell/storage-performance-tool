@@ -591,7 +591,7 @@ impl PreparedStep {
                     writeln!(
                         log,
                         "{corrupt} of {read} objects failed verification. See {}",
-                        integrity::FAILURES
+                        spt_integrity::tables::FAILURES
                     )
                 })
                 .map_err(|_| "cannot write integrity failure evidence")?;

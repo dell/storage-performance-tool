@@ -61,6 +61,7 @@ pub fn run(
     rt: &Runtime,
     scenario: &mut Scenario,
     run: &Run,
+    id: i64,
     options: &Verify,
     source: Option<&str>,
 ) -> Outcome {
@@ -71,8 +72,13 @@ pub fn run(
         ui.get_or_init(|| spt_tui::Display::new(headless, minimal))
             .update(&row);
     });
-    let result = dispatch(rt.handle(), scenario, Some(run), options, source)
+    let resolved = resolve_steps(scenario, Some(run), options, source)?;
+    let ready = preflight(&resolved, scenario, options)?;
+    verification::stage(run, id, &scenario.cancel)?;
+    let result = ready
+        .dispatch(rt.handle(), scenario, Some(run), options, source)
         .and_then(|()| remove_temporary_items(run));
+    let (result, report) = verification::conclude(rt, run, id, result);
     if result.is_ok()
         || display.get().is_some()
         || (!matches!(result, Err((2, _))) && run.output.join("log").is_dir())
@@ -80,6 +86,9 @@ pub fn run(
         display
             .get_or_init(|| spt_tui::Display::new(headless, minimal))
             .finish(result.is_ok(), &run.output);
+    }
+    if let Some(report) = report {
+        spt_tui::report(report);
     }
     result
 }

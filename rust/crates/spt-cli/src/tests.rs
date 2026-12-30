@@ -651,3 +651,174 @@ fn rdma_values_follow_the_v5_grammar() {
         assert!(mock(line).is_ok(), "{line}");
     }
 }
+
+/// The file that a phase reads or writes, below the results directory `out`.
+fn item_file<'a>(step: &'a Step, way: &str) -> &'a str {
+    let path = step.overlay["item"][way]["file"].as_str();
+    path.unwrap().strip_prefix("out/").unwrap()
+}
+
+fn step_id(step: &Step) -> &str {
+    step.overlay["load"]["step"]["id"].as_str().unwrap()
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn write_verify_hands_its_objects_from_phase_to_phase() {
+    use verification::Source;
+    let plan = run("run write-verify --results-dir out --prefix /a/b/ -t 3 --cleanup");
+    let [create, verify, delete] = &plan.steps[..] else {
+        panic!("expected three phases")
+    };
+    let classes = [create, verify, delete].map(|step| step.class.as_str());
+    assert_eq!(classes, ["CreateLoad", "ReadLoad", "DeleteLoad"]);
+    assert!(step_id(create).ends_with("-create") && step_id(verify).ends_with("-verify"));
+    let at = |step, name| format!("log/{}/{name}", step_id(step));
+    assert_eq!(item_file(create, "output"), at(create, "written.csv"));
+    assert_eq!(item_file(verify, "input"), at(create, "written.csv"));
+    assert_eq!(item_file(verify, "output"), at(verify, "verified.csv"));
+    // Only what was verified is deleted.
+    assert_eq!(item_file(delete, "input"), at(verify, "verified.csv"));
+    for (step, provenance, producer) in [
+        (create, "none", ""),
+        (verify, "engine_step", step_id(create)),
+        (delete, "engine_step", step_id(verify)),
+    ] {
+        let integrity = &step.overlay["storage"]["integrity"];
+        assert_eq!(integrity["mode"], "metadata");
+        assert_eq!(integrity["input"]["provenance"], provenance);
+        assert_eq!(integrity["input"]["expectedProducerId"], producer);
+        assert_eq!(
+            step.overlay["output"]["metrics"]["summary"]["persist"],
+            true
+        );
+    }
+    assert_eq!(create.overlay["item"]["naming"]["prefix"], "a/b/");
+    assert_eq!(create.overlay["load"]["op"]["limit"]["count"], 1000);
+    assert!(plan.engine_args.contains(&"--item-naming-shards=3".into()));
+    let spec = plan.verification.unwrap();
+    assert!(matches!(&spec.source, Source::Written(id) if id == step_id(create)));
+    assert_eq!(spec.reader.as_deref(), Some(step_id(verify)));
+    assert!(!spec.allow_empty && spec.console_failures == 20);
+
+    let plan =
+        run("run write-verify --defer-verification -d 5s --integrity-max-console-failures 0");
+    assert_eq!(plan.steps.len(), 1);
+    assert_eq!(plan.steps[0].overlay["load"]["step"]["limit"]["time"], "5s");
+    let spec = plan.verification.unwrap();
+    assert!(spec.reader.is_none() && spec.console_failures == 0);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn read_verify_takes_a_manifest_or_lists_the_bucket() {
+    use verification::{STAGER, Source};
+    let plan = run(
+        "run read-verify --results-dir out --items-file some.csv --allow-empty-selection --prefix x",
+    );
+    let [verify] = &plan.steps[..] else {
+        panic!("expected one phase")
+    };
+    // The caller puts a checked copy there.
+    assert_eq!(item_file(verify, "input"), "verify-input.csv");
+    let input = &verify.overlay["storage"]["integrity"]["input"];
+    assert_eq!(
+        *input,
+        json!({"provenance":"cli_stager", "expectedProducerId":STAGER})
+    );
+    assert!(
+        plan.warnings
+            .iter()
+            .any(|w| w.contains("ignoring --prefix"))
+    );
+    let spec = plan.verification.unwrap();
+    assert!(matches!(&spec.source, Source::Supplied(path) if path == Path::new("some.csv")));
+    assert!(spec.allow_empty);
+
+    let plan = run("run read-verify --results-dir out --prefix /a/ --versions all -n 7");
+    let [list, verify] = &plan.steps[..] else {
+        panic!("expected two phases")
+    };
+    let overlay = &list.overlay;
+    assert_eq!(overlay["item"]["input"]["path"], "/sample-bucket");
+    assert_eq!(overlay["item"]["naming"]["prefix"], "a/");
+    assert_eq!(overlay["load"]["op"]["type"], "list");
+    assert_eq!(overlay["load"]["op"]["list"]["include_versions"], true);
+    assert_eq!(overlay["storage"]["integrity"]["selection"]["maxCount"], 7);
+    assert_eq!(item_file(list, "output"), item_file(verify, "input"));
+    let spec = plan.verification.unwrap();
+    assert!(matches!(&spec.source, Source::Listed(id) if id == step_id(list)));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn verification_refuses_what_would_change_its_meaning() {
+    for (line, reason) in [
+        ("write --defer-verification", "not supported for write"),
+        ("write --versions all", "--versions is not supported"),
+        ("write --integrity-max-console-failures 3", "not supported"),
+        ("read --allow-empty-selection", "not supported for read"),
+        (
+            "read-verify --defer-verification",
+            "not supported for read-verify",
+        ),
+        (
+            "read-verify --items-file a --versions all",
+            "only applies to discovery",
+        ),
+        (
+            "read-verify --items-file=",
+            "invalid or missing value for --items-file",
+        ),
+        ("read-verify --duration 5s", "--duration is not supported"),
+        (
+            "read-verify --object-size 1KB",
+            "--object-size is not supported",
+        ),
+        ("read-verify --cleanup", "--cleanup is not supported"),
+        (
+            "read-verify --prefix-shards 0",
+            "--prefix-shards is not supported",
+        ),
+        (
+            "write-verify --items-file a",
+            "--items-file is not supported",
+        ),
+        (
+            "write-verify --allow-empty-selection",
+            "not supported for write-verify",
+        ),
+        (
+            "write-verify --defer-verification --cleanup",
+            "cannot be used with --cleanup",
+        ),
+        (
+            "write-verify --auto-results=false",
+            "require --auto-results=true",
+        ),
+        ("write-verify --prefix //", "other than a slash"),
+        (
+            "write-verify --engine-override load.op.recycle.mode=true",
+            "load.op.recycle.mode is excluded",
+        ),
+        (
+            "read-verify --engine-override item.input.file=x",
+            "item.input.file is excluded",
+        ),
+    ] {
+        let error = resolve(&format!("run {line}"), s3_env()).err();
+        assert!(
+            error.as_ref().is_some_and(|e| e.contains(reason)),
+            "{line}: {error:?}"
+        );
+    }
+    let deferred = || {
+        let mut env = s3_env();
+        env.0.insert("SPT_DEFER_VERIFICATION".into(), "true".into());
+        env
+    };
+    assert!(resolve("run read-verify", deferred()).is_err());
+    // A flag outranks the environment.
+    let plan = resolve("run write-verify --defer-verification=false", deferred()).unwrap();
+    assert_eq!(plan.steps.len(), 2);
+}

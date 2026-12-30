@@ -56,9 +56,8 @@ object sizes, signature versions 2 and 4 and verified TLS with the system roots
 or `SSL_CERT_FILE`. PQC modes are `off`, `prefer` and `require`. Choose an
 explicit inventory for reads or let the CLI seed one. Keep input files immutable
 during the run. The engine caches small lists and uses a bounded index for large
-ones. A CSV row may contain at most 8192 bytes. Multipart, ranges, integrity
-verification, storage listing and optional drivers are outside
-this preview. [Configuration](crates/spt-config/README.md) documents the full
+ones. A CSV row may contain at most 8192 bytes. Multipart, ranges,
+storage listing and optional drivers are outside this preview. [Configuration](crates/spt-config/README.md) documents the full
 schema and expression subset. Schema visibility alone does not imply execution
 support.
 
@@ -69,6 +68,60 @@ CreateLoad, PreconditionLoad, ReadLoad, DeleteLoad and NoopLoad steps.
 Java class loading are unavailable. Helpers support sleep, echo and limited
 CSV cleanup without a shell. File helpers require Unix. The 51 shipped source
 files are checked for syntax. Only the supported steps execute.
+
+## Verify object integrity
+
+`write-verify` stores each object with the SHA-256 digest of its payload,
+then reads all of them back and compares. `read-verify` checks objects that
+such a run stored before.
+
+```sh
+spt run write-verify -b bench -e https://store.example -n 1000 -t 16
+spt run read-verify -b bench -e https://store.example --items-file results/RUN/written.csv
+```
+
+**This preview verifies on one Linux host over the default route.** Workers,
+`--interfaces` and `--use-rdma` are refused. `read-verify` needs
+`--items-file` until storage listing is available. The rules and files are
+those of the [v5 integrity guide](../cli/docs/S3_INTEGRITY.md).
+
+- The digest, its algorithm and the size are signed object metadata. A write
+  hashes its payload first. That time counts toward the duration of the
+  operation, not toward its latency.
+- A read hashes the body while it arrives. Damaged content, another size or
+  missing metadata makes it a failed, corrupt operation. A broken transfer
+  is an ordinary failure.
+- `--defer-verification` stops after the writes. Keep `written.csv` for a
+  later `read-verify`.
+- `--cleanup` deletes only the objects that were verified.
+- `--items-file` takes `written.csv`, `verified.csv` or
+  `verify-remaining.csv` of an earlier run, or any CSV with their header.
+  The order does not matter, repeated rows count once. SPT checks and copies
+  the file before the first request. An `items.csv` has no digests and is
+  refused. A file without objects needs `--allow-empty-selection`.
+
+The results directory holds these files, and the directory of each step its
+own part:
+
+| File | Content |
+| --- | --- |
+| `written.csv` or `verify-input.csv` | The objects to verify |
+| `verified.csv` | The objects that have the right content |
+| `verify-remaining.csv` | The others, to verify again |
+| `integrity.failures.csv` | One row per corrupt object with its reason |
+| `integrity.performance.csv` | The work of hashing per phase |
+| `index.json` | These files and all counts under `integrity` |
+
+A `*.complete.json` beside a list of objects commits it. A list without one
+comes from an interrupted step and is not evidence. SPT never replaces the
+files of another run, so use a fresh results directory.
+
+| Exit code | Meaning |
+| --- | --- |
+| 0 | All selected objects are right, or the verification is deferred |
+| 1 | The run failed, or some objects could not be read |
+| 2 | An argument is wrong |
+| 20 | At least one object is corrupt, whatever else happened |
 
 ## Run a distributed step
 

@@ -11,7 +11,11 @@ use spt_integrity::{
     ALGORITHM, Completion, Counts, Manifest, Producer, Record, Writer,
     metadata::{Headers, Metadata, Observer, Verdict},
     publish::{self, Staged},
-    sort, write_record,
+    sort,
+    tables::{
+        self, FAILURES, FAILURES_HEADER, PERFORMANCE, PERFORMANCE_HEADER, Phase, Work, write_header,
+    },
+    write_record,
 };
 use std::{
     fs::File,
@@ -24,39 +28,6 @@ use std::{
     time::{Duration, Instant, SystemTime},
 };
 
-pub(crate) const FAILURES: &str = "integrity.failures.csv";
-pub(crate) const PERFORMANCE: &str = "integrity.performance.csv";
-pub(crate) const FAILURES_HEADER: [&str; 16] = [
-    "timestamp",
-    "node",
-    "step",
-    "driver",
-    "key",
-    "requested_version_id",
-    "returned_version_id",
-    "request_id",
-    "reason",
-    "algorithm",
-    "expected_digest",
-    "actual_digest",
-    "expected_size",
-    "actual_size",
-    "first_mismatch_offset",
-    "attempt",
-];
-pub(crate) const PERFORMANCE_HEADER: [&str; 11] = [
-    "node",
-    "step",
-    "driver",
-    "phase",
-    "algorithm",
-    "objects",
-    "bytes",
-    "hash_worker_seconds",
-    "mean_worker_hash_mib_per_second",
-    "time_to_first_request_seconds",
-    "additional_payload_passes",
-];
 /// S3 limits a version ID to 1024 bytes.
 const MAX_VERSION: usize = 1024;
 
@@ -372,14 +343,34 @@ impl Evidence {
             failures.into_inner().unwrap().flush().map_err(unwritten)?;
         }
         if self.op != OpType::Delete {
-            performance(
-                step,
-                &self.settings.identity,
-                self.op,
-                self.hashing.into_inner().unwrap(),
-                self.first_request.get().copied(),
-            )
-            .map_err(unwritten)?;
+            let total = self.hashing.into_inner().unwrap();
+            let work = Work {
+                phase: if self.op == OpType::Create {
+                    Phase::WritePrehash
+                } else {
+                    Phase::ReadVerify
+                },
+                objects: total.objects,
+                bytes: total.bytes,
+                seconds: total.time.as_secs_f64(),
+                first_request: self.first_request.get().map(Duration::as_secs_f64),
+                // The payload is hashed where it already is in memory.
+                passes: 0,
+            };
+            let identity = &self.settings.identity;
+            let origin = tables::Origin {
+                node: &identity.node,
+                step: &identity.step,
+                driver: &identity.driver,
+            };
+            table(step, PERFORMANCE, &PERFORMANCE_HEADER)
+                .and_then(|mut out| {
+                    if work.objects > 0 {
+                        work.write(&mut out, origin)?;
+                    }
+                    out.flush()
+                })
+                .map_err(unwritten)?;
         }
         let Some(output) = self.output else {
             return Ok(());
@@ -442,56 +433,9 @@ fn commit(
 }
 
 fn table(step: &Path, name: &str, header: &[&str]) -> io::Result<BufWriter<File>> {
-    let mut row = Vec::new();
-    write_record(&mut row, header.iter().copied());
     let mut out = BufWriter::new(File::create_new(step.join(name))?);
-    out.write_all(&row)?;
+    write_header(&mut out, header)?;
     Ok(out)
-}
-
-fn performance(
-    step: &Path,
-    identity: &Identity,
-    op: OpType,
-    total: Hashing,
-    first_request: Option<Duration>,
-) -> io::Result<()> {
-    let mut out = table(step, PERFORMANCE, &PERFORMANCE_HEADER)?;
-    if total.objects > 0 {
-        let seconds = total.time.as_secs_f64();
-        let decimal = |n: f64| format!("{n:.9}");
-        let mean = if seconds > 0.0 {
-            decimal(total.bytes as f64 / f64::from(1 << 20) / seconds)
-        } else {
-            String::new()
-        };
-        let mut row = Vec::new();
-        write_record(
-            &mut row,
-            [
-                &*identity.node,
-                &identity.step,
-                &identity.driver,
-                if op == OpType::Create {
-                    "write_prehash"
-                } else {
-                    "read_verify"
-                },
-                ALGORITHM,
-                &total.objects.to_string(),
-                &total.bytes.to_string(),
-                &decimal(seconds),
-                &mean,
-                &first_request
-                    .map(|delay| decimal(delay.as_secs_f64()))
-                    .unwrap_or_default(),
-                // The payload is hashed where it already is in memory.
-                "0",
-            ],
-        );
-        out.write_all(&row)?;
-    }
-    out.flush()
 }
 
 /// Response headers that name the object and the request.

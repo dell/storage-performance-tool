@@ -127,11 +127,20 @@ fn display_output() -> io::Result<LineWriter<File>> {
 
 /// A shell may redirect stderr to the same blocked pipe as progress output.
 pub fn diagnostic(message: String) {
+    bounded(move || writeln!(io::stderr(), "{message}"));
+}
+
+/// Print whole lines to stdout once the display has finished.
+pub fn report(text: String) {
+    bounded(move || display_output()?.write_all(text.as_bytes()));
+}
+
+fn bounded(write: impl FnOnce() -> io::Result<()> + Send + 'static) {
     let (done, ack) = mpsc::channel();
     let _ = thread::Builder::new()
         .name("spt-diagnostic".into())
         .spawn(move || {
-            let _ = writeln!(io::stderr(), "{message}");
+            let _ = write();
             let _ = done.send(());
         });
     let _ = ack.recv_timeout(OUTPUT_TIMEOUT);

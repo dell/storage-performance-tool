@@ -179,11 +179,23 @@ class Run:
             self.count, self.objects = server.count, server.objects
         self.code = process.returncode
         assert SECRET not in self.output
-        self.steps = [p.parent for p in sorted(work.glob("log/*/errors.log"), key=lambda p: p.stat().st_ctime_ns)]
+        # The names of the phases of one run have their number.
+        self.steps = sorted(path.parent for path in work.glob("log/*/errors.log"))
         for step in self.steps:
             for path in step.iterdir():
                 assert SECRET not in path.read_text(), path
             assert not list(step.glob(".spt-*")), "staged files were left behind"
+
+        assert not list(work.glob(".spt-*")), "staged files were left behind"
+
+    def index(self):
+        """The integrity summary, once the listed files are the ones there."""
+        index = json.loads((self.work / "index.json").read_text())
+        files = {f["name"]: f["size"] for f in index["runFiles"]}
+        assert files == {p.name: p.stat().st_size for p in self.work.iterdir()
+                         if p.is_file() and p.name != "index.json"}, files
+        assert index["outputDir"] == str(self.work) and index["generatedAt"].endswith("Z")
+        return index["integrity"]
 
     def custody(self, step=-1):
         counts = json.loads((self.steps[step] / "custody.json").read_text())
@@ -451,6 +463,183 @@ def settings_are_checked_before_any_request(run, work):
     assert r.code == 1 and "manifest must start with the header" in r.output and not r.count, r.output
 
 
+SELECTED = "selection_count verification_attempted_count verified_count corrupt_count remaining_count".split()
+
+
+def counts(summary):
+    """The counts that a complete run states, in the order of SELECTED."""
+    assert summary["complete"] and summary["selection_counts_valid"], summary
+    assert "finalization_error" not in summary, summary
+    return [summary[name] for name in SELECTED]
+
+
+def write_verify(n, *args):
+    return ["write-verify", f"--object-count={n}", "--object-size=10KB", "--threads=4", *args]
+
+
+def read_verify(path, *args):
+    return ["read-verify", f"--items-file={path}", "--threads=4", *args]
+
+
+@case
+def a_clean_run_proves_and_then_deletes_its_objects(run, work):
+    for versioned in (False, True):
+        r = run(write_verify(40, "--cleanup"), versioned=versioned)
+        assert r.code == 0 and r.count == {"PUT": 40, "GET": 40, "DELETE": 40} and not r.objects, r.output
+        summary = r.index()
+        assert counts(summary) == [40, 40, 40, 0, 0]
+        assert not (summary["empty_selection"] or summary["verification_deferred"])
+        create, verify, delete = (step.name for step in r.steps)
+        run_id = json.loads((r.work / "written.complete.json").read_text())["run_id"]
+        written = committed(r.work / "written.csv", create, run_id)
+        assert len(written) == 40 and committed(r.work / "verified.csv", verify, run_id) == written
+        assert manifest(r.work / "verify-remaining.csv") == []
+        # Each phase leaves its own files too, with the same content.
+        for name in ("written.csv", "written.complete.json"):
+            assert (r.steps[0] / name).read_bytes() == (r.work / name).read_bytes()
+        digests = summary["digest_performance"]
+        assert (digests["objects"], digests["bytes"]) == (80, 80 * 10240)
+        assert [(p["phase"], p["objects"]) for p in digests["phases"]] == [("write_prehash", 40), ("read_verify", 40)]
+        assert digests["initial_write_delay_seconds_max_node"] > 0 and digests["mean_worker_hash_mib_per_second"] > 0
+        rows = (r.work / "integrity.performance.csv").read_text().splitlines()
+        parts = [(step / "integrity.performance.csv").read_text().splitlines() for step in r.steps[:2]]
+        assert rows == [*parts[0], *parts[1][1:]]
+        for line in ("Integrity: selected=40 attempted=40 verified=40 remaining=0 corrupt=0",
+                     "Integrity digest work: objects=80 bytes=819200 worker_seconds=",
+                     "Integrity initial write delay: maximum_node_seconds=", f"Integrity artifacts: {r.work}"):
+            assert line in r.output, (line, r.output)
+
+
+@case
+def corruption_has_its_own_exit_code(run, work):
+    damaged = lambda _, path, data, meta: (data[:-1] + b"?", meta) if int(sha(path.encode()), 16) % 3 == 0 else None
+    r = run(write_verify(60, "--cleanup", "--integrity-max-console-failures=2"), damage=damaged)
+    bad = len(r.objects)
+    assert 0 < bad < 60 and r.code == 20, r.output
+    assert f"integrity verification detected {bad} corrupt object(s)\n" in r.output, r.output
+    # Only verified objects are deleted.
+    assert counts(r.index()) == [60, 60, 60 - bad, bad, bad] and r.count["DELETE"] == 60 - bad
+    left = manifest(r.work / "verify-remaining.csv")
+    assert {f"/fixture/{key}" for _, key, _, _ in left} == set(r.objects)
+    assert r.output.count("Integrity failure: key=") == 2 and "reason=digest_mismatch" in r.output, r.output
+    failures = (r.work / "integrity.failures.csv").read_text()
+    assert len(failures.splitlines()) == bad + 1
+    # The rest can be verified again after a repair.
+    again = run(read_verify(r.work / "verify-remaining.csv"), objects=r.objects)
+    assert again.code == 0 and counts(again.index()) == [bad, bad, bad, 0, 0], again.output
+    # Nothing is left to delete if no object is right.
+    r = run(write_verify(8, "--cleanup"), damage=lambda _, path, data, meta: (data, {}))
+    assert r.code == 20 and len(r.objects) == 8 and len(r.steps) == 2, r.output
+    assert "detected 8 corrupt object(s); run also failed: step failed (0 succeeded, 8 failed)" in r.output, r.output
+    assert counts(r.index()) == [8, 8, 0, 8, 8] and r.output.count("reason=metadata_missing") == 8
+
+
+@case
+def unread_objects_stay_unverified(run, work):
+    objects = stored(9)
+    path = inventory(work, objects)
+    objects.pop("/fixture/o004")
+    r = run(read_verify(path), objects=objects)
+    assert r.code == 1 and "verification verified 8 of 9 selected objects; 1 remain unverified" in r.output, r.output
+    assert counts(r.index()) == [9, 9, 8, 0, 1]
+    assert [key for _, key, _, _ in manifest(r.work / "verify-remaining.csv")] == ["o004"]
+
+
+@case
+def a_deferred_run_is_verified_later(run, work):
+    r = run(write_verify(30), versioned=True, env={"SPT_DEFER_VERIFICATION": "true"})
+    assert r.code == 0 and r.count == {"PUT": 30} and len(r.steps) == 1, r.output
+    summary = r.index()
+    assert counts(summary) == [30, 0, 0, 0, 0] and summary["verification_deferred"]
+    assert "verification deferred; selected=30 attempted=0 verified=0" in r.output
+    assert "Integrity notice: verification readback is deferred; preserve written.csv" in r.output
+    assert not (r.work / "verified.csv").exists()
+    # A user may have edited, merged or reordered the manifest.
+    header, *rows = (r.work / "written.csv").read_text().splitlines()
+    path = work.with_name(work.name + "-edited.csv")
+    path.write_bytes("\r\n".join([header, *reversed(rows), *rows[:7]]).encode())
+    later = run(read_verify(path), objects=r.objects)
+    assert later.code == 0 and later.count == {"GET": 30}, later.output
+    summary = later.index()
+    assert counts(summary) == [30, 30, 30, 0, 0]
+    assert (summary["selection_source_count"], summary["selection_unique_count"]) == (37, 30)
+    assert (later.work / "verify-input.csv").read_bytes() == (r.work / "written.csv").read_bytes()
+    record = json.loads((later.work / "verify-input.complete.json").read_text())
+    assert (record["producer_kind"], record["producer_id"]) == ("cli_stager", "spt-cli-items-stager-v1")
+    assert [p["phase"] for p in summary["digest_performance"]["phases"]] == ["read_verify"]
+    assert "initial_write_delay_seconds_max_node" not in summary["digest_performance"]
+
+
+@case
+def an_empty_manifest_needs_permission(run, work):
+    path = inventory(work, {})
+    for args, code in [((), 1), (("--allow-empty-selection",), 0)]:
+        r = run(read_verify(path, *args))
+        assert r.code == code and not r.count, r.output
+        assert ("verification selected zero objects; read-verify requires --allow-empty-selection" in r.output) == code
+        summary = r.index()
+        assert counts(summary) == [0, 0, 0, 0, 0]
+        assert summary["empty_selection"] and summary["empty_allowed"] == (code == 0)
+
+
+@case
+def a_cancelled_run_keeps_its_evidence(run, work):
+    r = run(write_verify(100000), mode="slow", stop=lambda server: server.count["PUT"] > 40)
+    assert r.code == 1 and len(r.steps) == 1 and not r.count["GET"], r.output
+    summary = r.index()
+    assert not summary["complete"] and "did not commit written.csv" in summary["finalization_error"], summary
+    assert "run cancelled; integrity result finalization: step" in r.output, r.output
+    assert "Integrity result finalization failed; preserved evidence under" in r.output
+    # What was already found to be damaged is still reported.
+    objects = stored(300, 100)
+
+    def damage(number, path, data, meta):
+        time.sleep(0.02)
+        return (data, {}) if number == 5 else None
+    r = run(read_verify(inventory(work, objects)), objects=objects, damage=damage,
+            stop=lambda server: server.count["GET"] > 40)
+    assert r.code == 20 and "detected 1 corrupt object(s); result finalization also failed: step" in r.output, r.output
+    assert "run also failed: run cancelled" in r.output and "reason=metadata_missing" in r.output, r.output
+    summary = r.index()
+    assert (summary["selection_count"], summary["corrupt_count"], summary["complete"]) == (300, 1, False), summary
+
+
+@case
+def refused_writes_are_not_verified(run, work):
+    r = run(write_verify(30), mode="refuse-some")
+    assert r.code == 0 and r.count["GET"] == 20 and counts(r.index()) == [20, 20, 20, 0, 0], r.output
+
+
+@case
+def unusable_manifests_are_refused_before_any_request(run, work):
+    objects = stored(3)
+    path = inventory(work, objects)
+    text = path.read_text()
+    for change, reason in [
+        (lambda t: "/fixture/o000,0,5000,0/0\n", "manifest must start with the header"),
+        (lambda t: t + "fixture,1f,5000,0/0\n", "record 5 is a row of a saved items.csv"),
+        (lambda t: t + "fixture,o000,1,\n", "conflicting sizes"),
+        (lambda t: t + "fixture,o009,-1,\n", "invalid size"),
+        (lambda t: "", "manifest must start with the header"),
+    ]:
+        path.write_text(change(text))
+        r = run(read_verify(path), objects=objects)
+        assert r.code == 1 and reason in r.output and not r.count, r.output
+        assert not list(r.work.iterdir()), list(r.work.iterdir())
+    r = run(read_verify(path.with_name("missing.csv")), objects=objects)
+    assert r.code == 1 and "cannot use the manifest of --items-file: open it" in r.output, r.output
+    r = run(["read-verify"], objects=objects)
+    assert r.code == 2 and "Give read-verify an --items-file" in r.output and not r.count, r.output
+    # Evidence of another run is never mixed or replaced.
+    path.write_text(text)
+    first = run(read_verify(path), objects=objects)
+    assert first.code == 0, first.output
+    before = {p: p.read_bytes() for p in first.work.iterdir() if p.is_file()}
+    r = run(read_verify(path), objects=objects, directory=first.work)
+    assert r.code == 1 and "already has the verify-input.csv of another run" in r.output and not r.count, r.output
+    assert before == {p: p.read_bytes() for p in first.work.iterdir() if p.is_file()}
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("binary", type=lambda p: str(Path(p).resolve()))
@@ -463,9 +652,9 @@ def main():
         def execute(name):
             runs, started = [], time.monotonic()
 
-            def run(args, **settings):
-                work = Path(root) / name / str(len(runs))
-                work.mkdir(parents=True)
+            def run(args, directory=None, **settings):
+                work = directory or Path(root) / name / str(len(runs))
+                work.mkdir(parents=True, exist_ok=directory is not None)
                 runs.append(work)
                 return Run(options, work, args, **settings)
             try:

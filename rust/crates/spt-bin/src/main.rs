@@ -4,6 +4,7 @@ mod nic_plan;
 mod notices;
 mod scope;
 mod status;
+mod verification;
 mod verify;
 mod worker;
 
@@ -165,7 +166,8 @@ fn workload(args: &[String]) -> Outcome {
     let mut base = Config::load_local().map_err(argument)?;
     base.apply_args(&run.engine_args).map_err(argument)?;
     validate_sizes(&base).map_err(argument)?;
-    init(&mut base, run_id()).map_err(argument)?;
+    let id = run_id();
+    init(&mut base, id).map_err(argument)?;
     let source = run.script.as_deref().map(read_script).transpose()?;
     let rt = control()?;
     let mut scenario = Scenario {
@@ -177,7 +179,7 @@ fn workload(args: &[String]) -> Outcome {
     };
     notices::before(&scenario, &run);
     if let Some(options) = &run.fleet {
-        let result = distributed::run(&rt, &mut scenario, &run, options, source.as_deref());
+        let result = distributed::run(&rt, &mut scenario, &run, id, options, source.as_deref());
         notices::after(&run);
         rt.shutdown_timeout(Duration::from_secs(3));
         return result;
@@ -190,6 +192,7 @@ fn workload(args: &[String]) -> Outcome {
         .map(|step| scenario.validate(&step.class, &step.overlay))
         .collect::<Result<Vec<_>, _>>()
         .map_err(step_error)?;
+    verification::stage(&run, id, &scenario.cancel)?;
     let display = Arc::new(spt_tui::Display::new(run.headless, run.minimal));
     let ui = display.clone();
     scenario.publish = Arc::new(move |row| ui.update(&row));
@@ -206,7 +209,11 @@ fn workload(args: &[String]) -> Outcome {
         }
         remove_temporary_items(&run)
     })();
+    let (result, report) = verification::conclude(&rt, &run, id, result);
     display.finish(result.is_ok(), &run.output);
+    if let Some(report) = report {
+        spt_tui::report(report);
+    }
     notices::after(&run);
     result
 }

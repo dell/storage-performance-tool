@@ -15,6 +15,15 @@ pub fn before(scenario: &Scenario, run: &Run) {
     if run.rdma && run.steps.iter().any(plain) {
         warn("S3-RDMA is disabled by an engine override. Payloads use HTTP".into());
     }
+    if run
+        .verification
+        .as_ref()
+        .is_some_and(|v| v.reader.is_none())
+    {
+        spt_tui::diagnostic(
+            "Integrity notice: verification readback is deferred; preserve written.csv for later read-verify campaigns.".into(),
+        );
+    }
 }
 
 /// As in v5, for each step that tried to move payloads.

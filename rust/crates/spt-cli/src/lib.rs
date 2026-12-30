@@ -6,6 +6,7 @@ mod plan;
 mod rdma;
 pub mod status;
 mod storage;
+pub mod verification;
 pub mod verify;
 
 use args::{Environment, Flags, Workload};
@@ -32,6 +33,8 @@ pub struct Run {
     pub script: Option<PathBuf>,
     /// Private write inventory to remove after successful cleanup, before indexing.
     pub temporary_items: Option<PathBuf>,
+    /// What to stage before and to prove after the steps of a verification.
+    pub verification: Option<verification::Verification>,
     pub headless: bool,
     pub minimal: bool,
     pub warnings: Vec<String>,
@@ -57,7 +60,10 @@ pub fn parse(args: &[String]) -> Result<Run, String> {
 
 fn flags(args: &[String]) -> Result<Flags, String> {
     if args.first().map(String::as_str) != Some("run") {
-        return Err("expected spt run write, read, mock or --scenario FILE.js".into());
+        return Err(
+            "expected spt run write, read, write-verify, read-verify, mock or --scenario FILE.js"
+                .into(),
+        );
     }
     // Clap errors can quote unknown flags, values and positional arguments.
     Flags::try_parse_from(args).map_err(|err| {
@@ -105,7 +111,7 @@ impl Flags {
         }
         let workers = verify::resolve(std::mem::take(&mut self.workers), &env)?;
         let local = workers.hosts.len() == 1 && workers.hosts[0].local && workers.slice.is_none();
-        let host_interfaces = if matches!(self.workload, Some(Workload::Read | Workload::Write)) {
+        let host_interfaces = if self.workload.is_some_and(|w| w != Workload::Mock) {
             verify::host_overrides(&self.host_interfaces, &env, &workers.hosts)?
         } else {
             Default::default()
@@ -154,6 +160,7 @@ impl Flags {
             rdma: false,
             script: self.scenario.take(),
             temporary_items: None,
+            verification: None,
             headless: self.headless,
             minimal: self.minimal,
             warnings: vec![],
@@ -181,7 +188,8 @@ impl Flags {
         }
         let workload = self
             .workload
-            .ok_or("expected write, read, mock or --scenario FILE.js")?;
+            .ok_or("expected write, read, write-verify, read-verify, mock or --scenario FILE.js")?;
+        let verification = self.verification_options(workload, &env)?;
         let threads = self
             .threads
             .or(env.parse("THREADS", self.threads.is_none())?)
@@ -216,6 +224,9 @@ impl Flags {
                 .collect();
         }
         let overrides = args::overrides(&self.engine_override)?;
+        if workload.verifies() {
+            verification::check_overrides(&overrides)?;
+        }
         if run
             .engine_args
             .iter()
@@ -235,7 +246,17 @@ impl Flags {
             return Err("choose either --host-interfaces or engine interface overrides".into());
         }
         run.engine_args.extend(overrides);
-        self.plan(&mut run, workload, target, threads, &label, &stamp)?;
+        self.plan(
+            &mut run,
+            workload,
+            target,
+            threads,
+            plan::Names {
+                label: &label,
+                stamp: &stamp,
+            },
+            verification,
+        )?;
         Ok(run)
     }
 

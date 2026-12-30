@@ -28,6 +28,7 @@ spt run mock -t 4 -o 4KiB -n 100 --headless
 spt run write -b bench -e https://store.example -t 4 -o 1MiB -n 50 --save-items
 spt run read -b bench --endpoint https://store.example --seed-objects 50 -d 30s --cleanup
 spt run read -b bench --endpoint https://store.example --items-file saved.csv -n 20
+spt run write-verify -b bench -e https://store.example -n 50 --cleanup
 spt run --scenario trusted.js --engine-override load.op.limit.count=10
 ```
 
@@ -54,6 +55,7 @@ A malformed or unreadable file stops the run. An unset file is optional.
 | Per-host exceptions | `SPT_HOST_INTERFACES` | None |
 | Parallel clients | `THREADS` | 1 |
 | Payload | `SPT_OBJECT_DATA_COMPRESSIBILITY`, `SPT_OBJECT_DATA_DEDUPABLE` | 0%, true |
+| Verification | `SPT_DEFER_VERIFICATION`, `SPT_INTEGRITY_MAX_CONSOLE_FAILURES` | false, 20 |
 | Engine setters | `SPT_ENGINE_OVERRIDES` | None |
 | Worker list | `HOSTS` | Loopback |
 | Native home | `SPT_LOG_DIR` | `./results/<label>-<UTC timestamp>` |
@@ -67,6 +69,11 @@ legacy remote `WORKER_HOSTS` setting. Select only trusted workers. See
 [distributed runs](../../README.md#run-a-distributed-step) for how the
 controller passes settings and collects results. `Run::fleet` is absent
 for an unplaced single local run.
+
+`Run::verification` is present for `write-verify` and `read-verify`. It names
+the steps that leave the evidence. The binary stages a supplied manifest
+before them and reconciles their files afterwards. See
+[object integrity](../../README.md#verify-object-integrity).
 
 `--use-rdma` selects [S3 over RDMA](../../README.md#run-s3-over-rdma). It
 conflicts with a different `--s3-driver`, and `--interfaces` replaces

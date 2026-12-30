@@ -5,6 +5,7 @@ mod csv;
 mod manifest;
 pub mod metadata;
 pub mod publish;
+pub mod tables;
 
 pub use completion::{Completion, Counts, Producer};
 pub use csv::{Fields, Reader, record_length, write_record};

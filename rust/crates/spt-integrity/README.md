@@ -21,5 +21,8 @@ The cases under `testdata/integrity` are shared by all three.
   as it arrives. Finish it only after a complete response. A broken transfer
   is a storage failure and never corruption.
 
+- **Tables** are `integrity.failures.csv` and `integrity.performance.csv`.
+  The readers check each row as v5 does before a run relies on it.
+
 Errors name record numbers. Only `Error::ConflictingSizes` contains an object
 name.
