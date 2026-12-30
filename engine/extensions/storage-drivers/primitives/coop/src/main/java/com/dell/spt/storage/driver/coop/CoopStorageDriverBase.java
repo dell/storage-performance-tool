@@ -53,7 +53,10 @@ public abstract class CoopStorageDriverBase<I extends Item, O extends Operation<
 	static final int MAX_PART_RETRIES = 3;
 	static final String CHILD_OP_ENQUEUE_TIMEOUT_MILLIS_PROPERTY = "spt.mpu.child.enqueue.timeout.millis";
 	static final long DEFAULT_CHILD_OP_ENQUEUE_TIMEOUT_MILLIS = 30_000L;
-	/** The most operations {@link #put(List, int, int)} queues under one hold of the admission lock. */
+	/**
+	 * The most operations {@link #put(List, int, int)} queues under one hold of the admission lock.
+	 * With integrity metadata it queues them one at a time.
+	 */
 	static final int OPS_QUEUED_PER_LOCK = 64;
 	/**
 	 * How many times a completing event loop retries a busy admission lock before it leaves the
@@ -190,20 +193,26 @@ public abstract class CoopStorageDriverBase<I extends Item, O extends Operation<
 		if (!isStarted() || !admissionOpen) {
 			throwUnchecked(new EOFException());
 		}
+		final var lifecycle = operationLifecycle();
+		// Integrity preparation hashes the whole object: queue each one as soon as it is hashed.
+		final int opsPerHold = integrityMetadataEnabled() ? 1 : OPS_QUEUED_PER_LOCK;
 		var i = from;
 		try {
 			while (i < to && isStarted()) {
 				// Prepare a run of operations outside the lock, then queue the run under one hold:
 				// the lock is shared with every event loop's direct dispatch, and one hold per
-				// operation left the generator parked behind them for much of the run.
-				final int end = Math.min(to, i + Math.min(inOpQueue.remainingCapacity(), OPS_QUEUED_PER_LOCK));
+				// operation left the generator parked behind them for much of the run. Preparing may
+				// hash an object or request a bucket, so a stop or the dispatch deadline ends the run
+				// before its next operation.
+				final int end = Math.min(to, i + Math.min(inOpQueue.remainingCapacity(), opsPerHold));
 				if (end <= i) {
 					break;
 				}
 				var prepared = i;
 				Throwable prepareFailure = null;
 				try {
-					while (prepared < end && prepare(ops.get(prepared))) {
+					while (prepared < end && admissionOpen && isStarted() && !lifecycle.isDispatchDeadlineReached()
+									&& prepare(ops.get(prepared))) {
 						prepared++;
 					}
 				} catch (final Throwable t) {
@@ -219,7 +228,8 @@ public abstract class CoopStorageDriverBase<I extends Item, O extends Operation<
 						admissionLock.unlock();
 					}
 				}
-				if (prepareFailure != null && i == prepared) {
+				if (prepareFailure != null) {
+					// Also when the queue took only part of the run: a terminal failure ends the step.
 					throwUnchecked(prepareFailure);
 				}
 				if (i < end) {
@@ -456,13 +466,13 @@ public abstract class CoopStorageDriverBase<I extends Item, O extends Operation<
 	 * transport channel, crossing the dispatch boundary under the admission lock. Returns
 	 * {@code null} when the caller must instead release its permit and wake the dispatcher: the
 	 * queue is empty, the head is composite, partial or NOOP work, child operations are pending,
-	 * the dispatcher retains a backlog, or admission has closed. A returned operation is already
-	 * {@code DISPATCHED}; the caller owns starting its transport or completing it as failed.
+	 * the dispatcher retains a backlog, the admission lock stays busy, or admission has closed. A
+	 * returned operation is already {@code DISPATCHED}; the caller owns starting its transport or
+	 * completing it as failed.
 	 */
 	protected final O pollForDirectDispatch() {
-		// The unlocked checks only skip the lock when there is nothing to take; the locked checks decide.
-		if (admissionLock == null || !isStarted() || dispatcherBacklog() > 0
-						|| inOpQueue.isEmpty() || !childOpQueue.isEmpty()) {
+		// The queues are read only under the lock below: their own lock would park an event loop.
+		if (admissionLock == null || !isStarted() || dispatcherBacklog() > 0) {
 			return null;
 		}
 		// An event loop never parks here: a held lock means the generator or another loop is

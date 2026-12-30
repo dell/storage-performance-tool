@@ -558,8 +558,9 @@ public class S3StorageDriver<I extends Item, O extends Operation<I>>
 	 * new HMAC, and formatting the date, for every request cost the single dispatch thread a large
 	 * share of its time.
 	 */
-	static final class SigV4ThreadState {
-		private Mac mac;
+	static class SigV4ThreadState {
+		/** Package access for tests. */
+		Mac mac;
 		private byte[] macKey;
 		private long dateSecond = Long.MIN_VALUE;
 		private String date;
@@ -586,7 +587,8 @@ public class S3StorageDriver<I extends Item, O extends Operation<I>>
 		}
 	}
 
-	private static final ThreadLocal<SigV4ThreadState> SIGV4_THREAD_STATE = ThreadLocal.withInitial(SigV4ThreadState::new);
+	/** Package access for tests. */
+	static final ThreadLocal<SigV4ThreadState> SIGV4_THREAD_STATE = ThreadLocal.withInitial(SigV4ThreadState::new);
 
 	private static byte[] HmacSHA256(String data, byte[] key) throws NoSuchAlgorithmException, InvalidKeyException {
 		Mac mac = Mac.getInstance(S3Api.SIGN_V4_METHOD);

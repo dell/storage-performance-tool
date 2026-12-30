@@ -5,9 +5,20 @@ import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertSame;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import com.dell.spt.base.env.DateUtil;
+import com.dell.spt.base.item.Item;
+import com.dell.spt.base.item.op.Operation;
+import io.netty.handler.codec.http.DefaultHttpHeaders;
+import io.netty.handler.codec.http.HttpHeaderNames;
+import io.netty.handler.codec.http.HttpHeaders;
+import io.netty.handler.codec.http.HttpMethod;
+import java.security.InvalidKeyException;
+import java.security.NoSuchAlgorithmException;
 import java.time.Instant;
+import java.util.ArrayList;
+import java.util.HexFormat;
 import javax.crypto.Mac;
 import javax.crypto.spec.SecretKeySpec;
 import org.junit.jupiter.api.Test;
@@ -31,6 +42,61 @@ class S3SigV4ThreadStateTest {
 		for (int i = 0; i < 3; i++) {
 			final var data = "string-to-sign-" + i;
 			assertArrayEquals(freshHmac(data, key), state.sign(data, key));
+		}
+	}
+
+	@Test
+	void oneHmacServesEverySignatureOfAThread() throws Exception {
+		final var state = new S3StorageDriver.SigV4ThreadState();
+		state.sign("first", "first-key".getBytes(UTF_8));
+		final var mac = state.mac;
+		state.sign("second", "first-key".getBytes(UTF_8));
+		state.sign("third", "second-key".getBytes(UTF_8));
+		assertSame(mac, state.mac);
+	}
+
+	/** Requests are signed and dated by the thread's state, not by a new HMAC and format each. */
+	@Test
+	void requestsAreSignedAndDatedByTheThreadsState() throws Exception {
+		final var dates = new ArrayList<String>();
+		final var signatures = new ArrayList<String>();
+		final var state = new S3StorageDriver.SigV4ThreadState() {
+			@Override
+			byte[] sign(final String data, final byte[] key) throws NoSuchAlgorithmException, InvalidKeyException {
+				final var signature = super.sign(data, key);
+				try {
+					assertArrayEquals(freshHmac(data, key), signature);
+				} catch (final Exception e) {
+					throw new AssertionError(e);
+				}
+				signatures.add(HexFormat.of().formatHex(signature));
+				return signature;
+			}
+
+			@Override
+			String amazonDate(final Instant now) {
+				final var date = super.amazonDate(now);
+				dates.add(date);
+				return date;
+			}
+		};
+		S3StorageDriver.SIGV4_THREAD_STATE.set(state);
+		try (var driver = new S3StorageDriver<Item, Operation<Item>>("sigv4-state", null,
+						S3StorageDriverTest.baseConfig(false, 4, false, null, "127.0.0.1:9024").configVal("storage"), false, 1)) {
+			signatures.clear();
+			dates.clear();
+			for (int i = 0; i < 3; i++) {
+				final HttpHeaders headers = new DefaultHttpHeaders();
+				headers.set(HttpHeaderNames.HOST, "127.0.0.1:9024");
+				headers.set(HttpHeaderNames.CONTENT_LENGTH, 0);
+				driver.applyAuthHeaders(headers, HttpMethod.GET, "/bucket/object-" + i, EndpointSelectionTestSupport.CREDENTIAL);
+				assertEquals(i + 1, signatures.size());
+				assertEquals(i + 1, dates.size());
+				assertTrue(headers.get(HttpHeaderNames.AUTHORIZATION).endsWith("Signature=" + signatures.get(i)));
+				assertEquals(dates.get(i), headers.get(S3Api.AMZ_DATE_HEADER));
+			}
+		} finally {
+			S3StorageDriver.SIGV4_THREAD_STATE.remove();
 		}
 	}
 

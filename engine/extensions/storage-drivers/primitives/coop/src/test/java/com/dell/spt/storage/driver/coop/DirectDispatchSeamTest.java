@@ -17,6 +17,7 @@ import com.github.akurilov.commons.system.SizeInBytes;
 import com.github.akurilov.confuse.Config;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
@@ -104,6 +105,65 @@ class DirectDispatchSeamTest {
 		protected int submit(final List<Operation<DataItem>> ops) {
 			return submit(ops, 0, ops.size());
 		}
+	}
+
+	/** Refuses a number of {@code tryLock()} calls, as a lock another thread holds for that long does. */
+	private static final class BusyLock extends ReentrantLock {
+		private int refusals;
+
+		@Override
+		public boolean tryLock() {
+			return refusals-- <= 0 && super.tryLock();
+		}
+	}
+
+	/** An input or child queue that records reads by a thread without the admission lock. */
+	private static final class ObservedQueue extends ArrayBlockingQueue<Operation<DataItem>> {
+		private final transient ReentrantLock admissionLock;
+		private boolean observed;
+		private int unlockedReads;
+
+		private ObservedQueue(final ReentrantLock admissionLock) {
+			super(16);
+			this.admissionLock = admissionLock;
+		}
+
+		private void read() {
+			if (observed && !admissionLock.isHeldByCurrentThread()) {
+				unlockedReads++;
+			}
+		}
+
+		@Override
+		public boolean isEmpty() {
+			read();
+			return super.isEmpty();
+		}
+
+		@Override
+		public int size() {
+			read();
+			return super.size();
+		}
+
+		@Override
+		public Operation<DataItem> peek() {
+			read();
+			return super.peek();
+		}
+
+		@Override
+		public Operation<DataItem> poll() {
+			read();
+			return super.poll();
+		}
+	}
+
+	private static void replaceField(
+					final CoopStorageDriverBase<?, ?> driver, final String name, final Object value) throws Exception {
+		final var field = CoopStorageDriverBase.class.getDeclaredField(name);
+		field.setAccessible(true);
+		field.set(driver, value);
 	}
 
 	private CoopStorageDriverBase<DataItem, Operation<DataItem>> driver;
@@ -338,6 +398,52 @@ class DirectDispatchSeamTest {
 		assertEquals(OperationLifecycleState.DRIVER_QUEUED, driver.operationLifecycle().stateOf(op));
 		assertSame(op, driver.pollForDirectDispatch(), "once the lock is free the op is taken directly");
 		assertEquals(OperationLifecycleState.DISPATCHED, driver.operationLifecycle().stateOf(op));
+	}
+
+	@Test
+	void retriesABusyAdmissionLockBrieflyBeforeItLeavesTheOperation() throws Exception {
+		final var undispatched = new UndispatchedDriver(storageConfig(1));
+		final var lock = new BusyLock();
+		replaceField(undispatched, "dispatchLock", lock);
+		replaceField(undispatched, "admissionLock", lock);
+		final var driver = startWithPermitHeld(undispatched);
+		final var op = plainOp("behind-busy-lock");
+		assertTrue(driver.put(op));
+
+		lock.refusals = CoopStorageDriverBase.DIRECT_DISPATCH_LOCK_SPINS + 1;
+		assertNull(driver.pollForDirectDispatch(), "a lock that stays busy leaves the op to the dispatcher");
+		assertEquals(OperationLifecycleState.DRIVER_QUEUED, driver.operationLifecycle().stateOf(op));
+
+		lock.refusals = CoopStorageDriverBase.DIRECT_DISPATCH_LOCK_SPINS;
+		assertSame(op, driver.pollForDirectDispatch(), "a lock that frees within the spins gives the op");
+	}
+
+	/**
+	 * The queues have a lock of their own, and a completing event loop that waits for it parks. It is
+	 * free to the holder of the admission lock, so a completion reads the queues only as that holder.
+	 */
+	@Test
+	void readsTheQueuesOnlyUnderTheAdmissionLock() throws Exception {
+		final var undispatched = new UndispatchedDriver(storageConfig(1));
+		final var lock = new ReentrantLock();
+		final var incoming = new ObservedQueue(lock);
+		final var children = new ObservedQueue(lock);
+		replaceField(undispatched, "dispatchLock", lock);
+		replaceField(undispatched, "admissionLock", lock);
+		replaceField(undispatched, "inOpQueue", incoming);
+		replaceField(undispatched, "childOpQueue", children);
+		final var driver = startWithPermitHeld(undispatched);
+		final var op = plainOp("queued");
+		assertTrue(driver.put(op));
+
+		incoming.observed = true;
+		children.observed = true;
+		assertSame(op, driver.pollForDirectDispatch());
+		assertNull(driver.pollForDirectDispatch(), "the queue is now empty");
+		incoming.observed = false;
+		children.observed = false;
+
+		assertEquals(0, incoming.unlockedReads + children.unlockedReads);
 	}
 
 	@Test

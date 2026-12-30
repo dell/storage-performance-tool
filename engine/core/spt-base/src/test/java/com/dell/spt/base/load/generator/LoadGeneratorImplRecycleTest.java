@@ -35,6 +35,7 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.concurrent.locks.Lock;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -215,6 +216,63 @@ class LoadGeneratorImplRecycleTest {
 				assertEquals(OperationLifecycleState.GENERATOR_BUFFERED, result.lifecycle().state());
 			}
 			assertTrue(reads.isNothingToRecycle());
+		}
+	}
+
+	/** Completing event loops recycle at the same time: one inside recycle() must not hold up another. */
+	@Test
+	void aRecyclerDoesNotWaitForAnotherRecycler() throws Exception {
+		final var tracker = spy(new OperationLifecycleTracker<DataOperation<DataItem>>());
+		final FileInput<DataItem> file = mock(FileInput.class);
+		try (var reads = new LoadGeneratorImpl<>(file, opsBuilder, List.of(), output, BATCH_SIZE, 0, 10, true, false)) {
+			reads.operationLifecycle(tracker);
+			final var slow = newOp("slow");
+			final var inside = new CountDownLatch(1);
+			final var release = new CountDownLatch(1);
+			doAnswer(call -> {
+				inside.countDown();
+				assertTrue(release.await(10, TimeUnit.SECONDS));
+				return call.callRealMethod();
+			}).when(tracker).generatorBuffered(same(slow));
+			try (var executor = java.util.concurrent.Executors.newVirtualThreadPerTaskExecutor()) {
+				final var first = executor.submit(() -> reads.recycle(slow));
+				try {
+					assertTrue(inside.await(5, TimeUnit.SECONDS));
+					executor.submit(() -> reads.recycle(newOp("fast"))).get(5, TimeUnit.SECONDS);
+				} finally {
+					release.countDown();
+				}
+				first.get(5, TimeUnit.SECONDS);
+			}
+		}
+	}
+
+	/** One hold per read left the generator, the only thread feeding the driver, parked behind the event loops. */
+	@Test
+	void fileReadTakesTheAdmissionLockOncePerRunOfRecycledReads() throws Exception {
+		final FileInput<DataItem> file = mock(FileInput.class);
+		final int runs = 3;
+		final int count = runs * LoadGeneratorImpl.RECYCLED_READS_PER_LOCK;
+		try (var reads = new LoadGeneratorImpl<>(file, opsBuilder, List.of(), output, count, 0, count, true, false)) {
+			reads.operationLifecycle(OperationLifecycleTracker.disabled());
+			reads.doWork(); // EOF
+			for (int i = 0; i < count; i++) {
+				reads.recycle(newOp("read-" + i));
+			}
+			final var holds = new AtomicInteger();
+			for (final var name : List.of("recycleLock", "admissionLock")) {
+				final var field = LoadGeneratorImpl.class.getDeclaredField(name);
+				field.setAccessible(true);
+				final var lock = spy((Lock) field.get(reads));
+				doAnswer(call -> {
+					holds.incrementAndGet();
+					return call.callRealMethod();
+				}).when(lock).lock();
+				field.set(reads, lock);
+			}
+			reads.doWork();
+			assertEquals(count, output.received.size());
+			assertEquals(runs + 1, holds.get(), "one hold per run, and one for the admission check before the output");
 		}
 	}
 

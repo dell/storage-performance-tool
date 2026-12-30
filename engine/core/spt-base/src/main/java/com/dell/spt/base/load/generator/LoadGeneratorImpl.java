@@ -92,7 +92,7 @@ public class LoadGeneratorImpl<I extends Item, O extends Operation<I>> extends T
 
 	private record SchedulingExhaustion(long observedAtNanos) {}
 
-	private volatile boolean recycleQueueFullState = false;
+	private final AtomicBoolean recycleQueueFullState = new AtomicBoolean(false);
 	private volatile boolean itemInputFinishFlag = false;
 	private volatile boolean opInputFinishFlag = false;
 	private volatile boolean outputFinishFlag = false;
@@ -1112,8 +1112,9 @@ public class LoadGeneratorImpl<I extends Item, O extends Operation<I>> extends T
 			}
 			recycleQueue.add(op);
 			final var size = recycleQueueSize.incrementAndGet();
-			if (!recycleQueueFullState && size > recycleQueueCapacity) {
-				recycleQueueFullState = true;
+			// Several event loops may get here at once under the shared side; one of them warns.
+			if (size > recycleQueueCapacity && !recycleQueueFullState.get()
+							&& recycleQueueFullState.compareAndSet(false, true)) {
 				Loggers.ERR.warn("{}: recycle queue exceeded configured capacity ({})", name, recycleQueueCapacity);
 			}
 		} finally {
