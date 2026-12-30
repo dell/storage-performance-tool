@@ -35,15 +35,19 @@ fn claimed(path: &Path, origin: Option<&Origin>) -> Result<(File, Option<Complet
     Ok((file, claim))
 }
 
-/// Copy a manifest that is too large for memory. Other processes can change
-/// the file at `path` at any time.
-fn private(file: File, path: &Path, stop: &dyn Fn() -> bool) -> Result<File, String> {
+pub(crate) fn length(file: &File) -> Result<u64, String> {
     let meta = file
         .metadata()
         .map_err(|_| "cannot inspect the integrity manifest")?;
-    if !meta.is_file() || resident(meta.len()).is_some() {
-        return Ok(file);
+    if !meta.is_file() {
+        return Err("the integrity manifest must be a regular file".into());
     }
+    Ok(meta.len())
+}
+
+/// Copy a manifest that is too large for memory. Other processes can change
+/// the file at `path` at any time.
+fn private(file: File, path: &Path, stop: &dyn Fn() -> bool) -> Result<File, String> {
     let mut own = path
         .parent()
         .and_then(|dir| unnamed(dir).ok())
@@ -65,12 +69,7 @@ fn check(
     file: &File,
     mut visit: impl FnMut(&Record, u64, &[u8]) -> Result<(), Error>,
 ) -> Result<Evidence, String> {
-    let meta = file
-        .metadata()
-        .map_err(|_| "cannot inspect the integrity manifest")?;
-    if !meta.is_file() {
-        return Err("the integrity manifest must be a regular file".into());
-    }
+    let bytes = length(file)?;
     let mut row: u64 = 1;
     let evidence = scan(file, |record, offset, line| {
         row += 1;
@@ -82,7 +81,7 @@ fn check(
         visit(record, offset, line)
     })
     .map_err(|e| e.to_string())?;
-    if evidence.bytes != meta.len() {
+    if evidence.bytes != bytes {
         return Err("the integrity manifest changed while it was read".into());
     }
     Ok(evidence)
@@ -114,19 +113,26 @@ impl Canonical {
         stop: &dyn Fn() -> bool,
     ) -> Result<Self, String> {
         let (file, claim) = claimed(path, origin)?;
-        let (manifest, evidence) = Self::index(private(file, path, stop)?, stop)?;
+        let mut file = file;
+        let mut bytes = length(&file)?;
+        if resident(bytes).is_none() {
+            file = private(file, path, stop)?;
+            bytes = length(&file)?;
+        }
+        let (manifest, evidence) = Self::index(file, bytes, stop)?;
         if let Some(claim) = claim {
             claim.matches(&evidence).map_err(uncommitted)?;
         }
         Ok(manifest)
     }
 
-    /// Nobody else may have access to `file` if it is too large for memory.
-    pub(crate) fn index(file: File, stop: &dyn Fn() -> bool) -> Result<(Self, Evidence), String> {
-        let length = file
-            .metadata()
-            .map_err(|_| "cannot inspect the integrity manifest")?
-            .len();
+    /// Nobody else may have access to a `file` whose `length` is too large
+    /// for memory.
+    pub(crate) fn index(
+        file: File,
+        length: u64,
+        stop: &dyn Fn() -> bool,
+    ) -> Result<(Self, Evidence), String> {
         let mut cached = resident(length);
         let mut starts = Starts::new();
         let mut sizes = SizeBounds::default();

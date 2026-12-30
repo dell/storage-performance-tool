@@ -2,7 +2,10 @@ use super::*;
 use crate::inventory::CHUNK_BYTES;
 use serde_json::json;
 use spt_config::Config;
-use std::{io::Write, sync::atomic::AtomicUsize};
+use std::{
+    io::Write,
+    sync::atomic::{AtomicU64, AtomicUsize},
+};
 use wire::{Begin, Chunk, Empty, StepRequest, step_request::Action};
 
 fn input(with_inventory: bool) -> StepInput {
@@ -175,6 +178,31 @@ async fn prepare_never_starts_and_each_released_step_runs_once() {
     }
     client.cancel().await.unwrap();
     assert_eq!(exit.await.unwrap(), Ok(Stop::Cancelled));
+}
+
+#[tokio::test]
+async fn corruption_is_known_before_any_evidence_arrives() {
+    static FOUND: AtomicU64 = AtomicU64::new(3);
+    let (_pipe, key, worker, contact) = bind(LONG).await;
+    let exit = tokio::spawn(worker.serve_with_steps(LONG, move |_, steps| {
+        steps
+            .with_corrupt(|| FOUND.load(Ordering::Relaxed))
+            .run(100_000, |_, _| Some(Work(Arc::default())))
+    }));
+    let mut client = Controller::open(&contact, key, &build()).await.unwrap();
+    client.prepare(1, input(false)).await.unwrap();
+    until(&mut client, 1, Phase::Prepared).await;
+    // No other test in this process reports any.
+    assert_eq!(corrupt(), 3);
+    FOUND.store(5, Ordering::Relaxed);
+    client.start(1).await.unwrap();
+    until(&mut client, 1, Phase::Succeeded).await;
+    client.release(1).await.unwrap();
+    assert_eq!(corrupt(), 5);
+    FOUND.store(4, Ordering::Relaxed);
+    assert!(client.poll(2).await.is_err());
+    drop(client);
+    let _ = exit.await;
 }
 
 #[tokio::test]

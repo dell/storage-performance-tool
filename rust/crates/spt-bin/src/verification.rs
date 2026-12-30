@@ -9,7 +9,7 @@ use spt_cli::{
 };
 use spt_core::OpType;
 use spt_integrity::{
-    Completion, Counts, Error, Manifest, Producer, Record,
+    Completion, Counts, Error, Manifest, Producer, Record, Sealed,
     publish::Staged,
     sort, subtract,
     tables::{
@@ -94,14 +94,16 @@ fn canonical(source: &Path, root: &Path, id: i64, cancel: &AtomicBool) -> Result
             record => Ok(record),
         }
     };
-    let (_, source, unique) = sort(next, root, staged.file(), cancel)?;
+    let (sealed, source, unique) = sort(next, root, Sealed::new(staged.file()), cancel)?;
+    let evidence = sealed.evidence(unique);
     let input = root.join(INPUT);
     staged.create(&input)?;
     let counts = Counts {
         source,
         ..Counts::all(unique)
     };
-    Completion::new(&input, id, Producer::CliStager, STAGER, counts)?.publish(&input)
+    let kind = Producer::CliStager;
+    Completion::new(&input, &evidence, id, kind, STAGER, counts)?.publish(&input)
 }
 
 /// Whether a row under the manifest header is `name,offset,size,layer/mask`.

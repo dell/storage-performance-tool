@@ -79,6 +79,8 @@ message StepReply {
   bytes progress = 5;
   // InspectNics only. A bounded nic-plan-v1 document.
   bytes nic_report = 6;
+  // Corrupt objects that this worker has found since the session opened.
+  uint64 corrupt = 7;
 }
 enum Phase {
   UNSPECIFIED = 0;

@@ -166,6 +166,45 @@ pub struct Evidence {
     pub sha256: String,
 }
 
+/// Hashes a manifest while it is written.
+pub struct Sealed<W> {
+    out: W,
+    hash: digest::Context,
+    bytes: u64,
+}
+
+impl<W: Write> Sealed<W> {
+    pub fn new(out: W) -> Self {
+        Self {
+            out,
+            hash: digest::Context::new(&SHA256),
+            bytes: 0,
+        }
+    }
+
+    /// What was written, with this many records.
+    pub fn evidence(self, rows: u64) -> Evidence {
+        Evidence {
+            rows,
+            bytes: self.bytes,
+            sha256: hex::encode(self.hash.finish()),
+        }
+    }
+}
+
+impl<W: Write> Write for Sealed<W> {
+    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+        let n = self.out.write(data)?;
+        self.hash.update(&data[..n]);
+        self.bytes += n as u64;
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.out.flush()
+    }
+}
+
 /// Check a complete manifest: exact physical form, strict order, no
 /// duplicates. Two files with the same rows are therefore the same bytes.
 pub fn validate(input: impl Read) -> Result<Evidence, Error> {

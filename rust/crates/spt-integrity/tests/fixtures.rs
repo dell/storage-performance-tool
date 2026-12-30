@@ -6,7 +6,7 @@ use spt_integrity::{
     write_record,
 };
 use std::{
-    fs,
+    fs::{self, File},
     io::{Read, Seek, Write},
     path::{Path, PathBuf},
     sync::atomic::AtomicBool,
@@ -87,7 +87,11 @@ fn a_changed_manifest_invalidates_its_record() {
     let dir = tempfile::tempdir().unwrap();
     let manifest = dir.path().join("written.csv");
     fs::copy(shared("completion-v1/nonempty/verify-input.csv"), &manifest).unwrap();
-    let new = |counts| Completion::new(&manifest, RUN, Producer::EngineStep, "create", counts);
+    let found = validate(File::open(&manifest).unwrap()).unwrap();
+    let new = |counts| {
+        let (path, kind) = (&manifest, Producer::EngineStep);
+        Completion::new(path, &found, RUN, kind, "create", counts)
+    };
     assert!(new(Counts::all(2)).is_err());
     let counts = Counts {
         source: 5,

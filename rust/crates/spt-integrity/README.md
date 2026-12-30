@@ -13,7 +13,8 @@ The cases under `testdata/integrity` are shared by all three.
 - **Completion records** (`*.complete.json`) commit a manifest. They name the
   run and the step that produced it and repeat the manifest's length and
   SHA-256. Native SPT writes version 2 and also reads version 1. A manifest
-  without a valid record is not evidence.
+  without a valid record is not evidence. The record describes what SPT wrote,
+  hashed on its way to the file, so it does not commit a later change.
 - **Publishing** writes to a private file in the same directory, syncs it,
   renames it and syncs the directory. The file system must honor `fsync` and
   atomic renames. Windows cannot sync a directory.

@@ -23,7 +23,7 @@ from collections import Counter
 from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import parse_qs, unquote, urlsplit
+from urllib.parse import parse_qs, unquote_to_bytes, urlsplit
 
 from cluster_recovery import descendants, loopback
 
@@ -78,7 +78,9 @@ class Storage(BaseHTTPRequestHandler):
 
     def target(self):
         url = urlsplit(self.path)
-        return unquote(url.path), parse_qs(url.query, keep_blank_values=True).get("versionId", [""])[0]
+        # Not every client escapes UTF-8, and the server class reads bytes.
+        path = unquote_to_bytes(url.path.encode("latin-1")).decode()
+        return path, parse_qs(url.query, keep_blank_values=True).get("versionId", [""])[0]
 
     def signed(self):
         return self.headers["Authorization"].split("SignedHeaders=")[1].split(",")[0].split(";")
@@ -151,7 +153,8 @@ class Storage(BaseHTTPRequestHandler):
             return self.reply(200, data[:-1], meta.items(), len(data))
         if damage:
             data, meta = damage
-        named = {"unnamed": [], "two names": ["other", returned]}.get(server.mode, [returned] if returned else [])
+        named = {"unnamed": [], "two names": ["other", returned], "then none": ["other", ""],
+                 "none first": ["", returned]}.get(server.mode, [returned] if returned else [])
         headers = [*meta.items(), *(("x-amz-version-id", name) for name in named)]
         if server.mode == "unframed":
             return self.unframed(data, headers)
@@ -174,9 +177,11 @@ class Storage(BaseHTTPRequestHandler):
 class Server(ThreadingHTTPServer):
     daemon_threads = False
     failure = None
+    # Clients other than the native one may sort the query only for its signature.
+    sorts = True
 
-    def __init__(self, objects, mode, versioned, damage, handler):
-        super().__init__(("127.0.0.1", 0), handler)
+    def __init__(self, objects, mode, versioned, damage, handler, host="127.0.0.1"):
+        super().__init__((host, 0), handler)
         self.lock = threading.Lock()
         self.count, self.requests = Counter(), 0
         self.objects, self.mode, self.versioned, self.damage = objects, mode, versioned, damage
@@ -406,6 +411,12 @@ def another_version_proves_nothing(run, work):
     assert "another object version" in (r.steps[0] / "errors.log").read_text()
     verified = committed(path.with_name(path.name + ".out.csv"), "read")
     assert {row[1] for row in verified} == {k[9:] for k in objects if k not in newer}
+    # Neither do two versions, and an empty name does not hide the other one.
+    for mode in ("two names", "then none", "none first"):
+        for route in ([], ["--interfaces", "lo"]):
+            r = run(write_verify(8, "--cleanup", *route), versioned=True, mode=mode)
+            assert r.code == 1 and len(r.objects) == 8 and not r.count["DELETE"], (mode, route, r.output)
+            assert "another object version" in (r.steps[1] / "errors.log").read_text()
 
 
 @case
@@ -542,6 +553,34 @@ def a_manifest_cannot_change_what_a_cleanup_deletes(run, work):
     r = run(read(path, op="delete"), objects=objects | other, stop=lambda server: server.count["DELETE"] > 0,
             act=redirect)
     assert r.code == 0 and r.objects == other, (r.output, len(r.objects))
+
+
+@case
+def a_replaced_row_is_never_deleted(run, work):
+    n, prefix = 260, "p" * 850
+    foreign = "/fixture/" + "z" * 850
+    replaced = []
+
+    def change(process):
+        """Put another object into the manifest as soon as that exists."""
+        (step,) = (work.with_name(work.name + "-run") / "log").glob("*-verify")
+        while process.poll() is None:
+            try:
+                with (step / "verified.csv").open("r+b", buffering=0) as f:
+                    f.seek(-1400, os.SEEK_END)
+                    last = f.read().splitlines(keepends=True)[-1]
+                    f.seek(-len(last), os.SEEK_END)
+                    f.write(f"fixture,{foreign[9:]},10240,\n".encode())
+                    f.truncate()
+                return replaced.append(step)
+            except FileNotFoundError:
+                pass
+    directory = work.with_name(work.name + "-run")
+    r = run(write_verify(n, "--cleanup", f"--prefix={prefix}", "--threads=16"), directory=directory,
+            objects={foreign: [("", b"an earlier file", {})]}, stop=lambda server: server.count["GET"] == n, act=change)
+    # The cleanup may have started before, with the right rows.
+    assert replaced and foreign in r.objects and r.count["DELETE"] in (0, n), (r.count, r.output)
+    assert r.code == (1 if r.count["DELETE"] == 0 else 0), r.output
 
 
 @case
@@ -806,13 +845,12 @@ def a_manifest_may_come_from_a_pipe(run, work):
                 f.write(text[i:i + 20])
                 time.sleep(0.1)
     writer = threading.Thread(target=write)
-    # The reader must find a writer when it opens the pipe.
+    # Neither end may be gone before the run has opened the pipe.
     guard = os.open(pipe, os.O_RDONLY | os.O_NONBLOCK)
     writer.start()
-    time.sleep(0.05)
-    os.close(guard)
     r = run(read_verify(pipe), objects=objects)
     writer.join()
+    os.close(guard)
     assert r.code == 0 and counts(r.index()) == [3, 3, 3, 0, 0], r.output
 
 
@@ -960,13 +998,14 @@ def a_lost_worker_hides_no_damage(run, work):
     with fleet(work) as workers:
         path = inventory(work, objects)
         r = run(read_verify(path, *workers.args), objects=objects, damage=damage,
-                stop=lambda server: server.count["GET"] > 60, act=workers.kill_one)
+                stop=lambda server: server.count["GET"] > 150, act=workers.kill_one)
+        # The rows of the lost worker are gone, but it had told their number.
         rows = r.table("integrity.failures.csv", FAILURES)
         assert r.code == 20 and 0 < len(rows) < 30, r.output
-        assert f"detected {len(rows)} corrupt object(s); result finalization also failed: metrics.total.csv" in r.output
+        assert "detected 30 corrupt object(s); result finalization also failed: metrics.total.csv" in r.output
         assert "run also failed: incomplete worker evidence" in r.output, r.output
         summary = r.index()
-        assert (summary["corrupt_count"], summary["complete"]) == (len(rows), False), summary
+        assert (summary["corrupt_count"], summary["complete"]) == (30, False), summary
         assert not (r.steps[0] / "verified.complete.json").exists()
         proven = {key for _, key, _, _ in manifest(r.steps[0] / "verified.csv")}
         assert proven and proven.isdisjoint(row["key"] for row in rows)
@@ -975,6 +1014,28 @@ def a_lost_worker_hides_no_damage(run, work):
                 stop=lambda server: server.count["GET"] > 60)
         assert r.code == 20 and "detected 30 corrupt object(s)" in r.output, r.output
         assert "run also failed: run cancelled" in r.output and r.index()["corrupt_count"] == 30, r.output
+        # Nor does a file that the controller cannot create.
+        directory = work.with_name(work.name + "-blocked")
+        few = dict(list(objects.items())[:12])
+
+        def block(number, path, data, meta):
+            if number == 1:
+                (step,) = (directory / "log").glob("*-verify")
+                (step / "verified.node-002.csv").touch()
+                time.sleep(0.1)
+            return data, {}
+        path = inventory(work, few, "few")
+        r = run(read_verify(path, *workers.args), directory=directory, objects=few, damage=block)
+        assert r.code == 20 and "detected 12 corrupt object(s)" in r.output, r.output
+
+        def full(number, path, data, meta):
+            time.sleep(1)
+            return data, {}
+        # It may not even be able to store what the workers send.
+        r = run(read_verify(path, *workers.args), objects=few, damage=full,
+                stop=lambda server: server.count["GET"] >= 1,
+                act=lambda process: resource.prlimit(process.pid, resource.RLIMIT_FSIZE, (0, 0)))
+        assert r.code == 20 and "detected 12 corrupt object(s)" in r.output, r.output
 
 
 @case

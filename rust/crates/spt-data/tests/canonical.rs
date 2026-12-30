@@ -30,7 +30,9 @@ impl Input {
 
     fn commit(&self, rows: u64) {
         let counts = Counts::all(rows);
-        Completion::new(&self.path, 7, Producer::EngineStep, "create", counts)
+        let found = spt_integrity::validate(fs::File::open(&self.path).unwrap()).unwrap();
+        let kind = Producer::EngineStep;
+        Completion::new(&self.path, &found, 7, kind, "create", counts)
             .unwrap()
             .publish(&self.path)
             .unwrap();

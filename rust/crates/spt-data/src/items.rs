@@ -176,7 +176,9 @@ impl ItemPlan {
         use std::io::Seek;
         file.rewind()
             .map_err(|_| ItemError::Inventory("cannot rewind received inventory".into()))?;
-        let manifest = Canonical::index(file, stop).map_err(ItemError::Inventory)?;
+        let manifest = crate::canonical::length(&file)
+            .and_then(|length| Canonical::index(file, length, stop))
+            .map_err(ItemError::Inventory)?;
         if manifest.0.sizes().items != expected_rows {
             return Err(ItemError::Inventory(
                 "received inventory row count mismatch".into(),

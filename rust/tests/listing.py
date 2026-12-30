@@ -26,7 +26,7 @@ class Storage(integrity.Storage):
             return super().do_GET()
         pairs = parse_qsl(url.query, keep_blank_values=True, strict_parsing=True)
         query = dict(pairs)
-        assert len(query) == len(pairs) and pairs == sorted(pairs), url.query
+        assert len(query) == len(pairs) and (pairs == sorted(pairs) or not self.server.sorts), url.query
         assert ("versions" in query) != (query.get("list-type") == "2"), url.query
         server = self.server
         with server.lock:
@@ -275,9 +275,13 @@ def an_incomplete_listing_selects_nothing(run, work):
         (2, lambda text: text.replace("<Size>107</Size>", "<Size>-1</Size>"), "no valid size"),
         (4, lambda text: text.replace("<IsTruncated>false</IsTruncated>", ""), "does not say whether it is complete"),
         (2, lambda text: text.replace("NextContinuationToken", "Next"), "where the next page starts"),
-        (2, lambda text: text.replace("o011</NextC", "o005</NextC"), "its next page is the same one"),
+        (2, lambda text: text.replace("o011</NextC", "o005</NextC"), "its next page was there before"),
         (2, lambda text: text.replace("<Key>o007</Key>", "<Key>p007</Key>"), "a key outside the prefix"),
         (2, lambda text: text.replace("ListBucketResult", "Error"), "not the requested kind"),
+        (2, lambda text: text.replace("<IsT", "<KeyCount>7</KeyCount><IsT"), "fewer keys than it says"),
+        (2, lambda text: text.replace("<IsT", "<EncodingType>url</EncodingType><IsT"), "its keys are encoded"),
+        (2, lambda text: text.replace("<IsT", "<CommonPrefixes><Prefix>o0/</Prefix></CommonPrefixes><IsT"),
+         "groups of keys in place of the keys"),
     ]:
         r = run(discover(work, *one, prefix="o0"), objects=objects,
                 mode=lambda n, query, text: change(text) if n == number else text)
@@ -286,6 +290,22 @@ def an_incomplete_listing_selects_nothing(run, work):
         errors = (r.steps[0] / "errors.log").read_text()
         assert reason in errors and r.count["LIST"] == number, (reason, errors, r.count)
         assert r.custody()["listed_objects"] == r.total("CountSucc") == 6 * (number - 1)
+    # Pages 2 and 3 name each other as the next one.
+    r = run(discover(work, *one), objects=objects,
+            mode=lambda n, query, text: text.replace("o017</NextC", "o005</NextC"))
+    assert r.code == 1 and nothing(path) and "was there before" in (r.steps[0] / "errors.log").read_text(), r.output
+    assert r.count["LIST"] < 9, r.count
+    # A delete marker has a key as well.
+    markers = objects | {"/fixture/o0/gone": [("v1", None, {})]}
+    r = run(discover(work, *one, "--load-op-list-include_versions=true", prefix="o0/"), objects=markers,
+            mode=lambda n, query, text: text.replace("o0/gone", "other"))
+    assert r.code == 1 and nothing(path) and "a key outside the prefix" in (r.steps[0] / "errors.log").read_text()
+    # An empty page there would look like the end.
+    r = run(discover(work, *one, "--load-op-list-include_versions=true", prefix="o0"),
+            objects={key: [("v1", *held[0][1:])] for key, held in objects.items()},
+            mode=lambda n, query, text: text.replace("<NextKeyMarker>o005", "<NextKeyMarker>z"))
+    assert r.code == 1 and nothing(path) and r.count["LIST"] == 1, r.output
+    assert "starts outside the prefix" in (r.steps[0] / "errors.log").read_text()
     # The run never gets to its READ.
     r = run(read_verify("--threads=1"), objects=objects, mode=lambda n, query, text: 503)
     assert r.code == 1 and not r.count["GET"] and len(r.steps) == 1, r.output
@@ -380,6 +400,29 @@ def a_nic_set_lists_the_same(run, work):
     with fleet(work) as workers:
         r = run(read_verify(*lo, *workers.args), objects=objects)
         assert r.code == 0 and counts(r.index()) == [60, 60, 60, 0, 0], r.output
+
+
+@case
+def a_script_can_list_and_read(run, work):
+    objects = stored(20, 100)
+    path = selection(work)
+    script = work.with_name(work.name + ".js")
+    integrity = {"mode": "metadata"}
+    listed = {"item": {"type": "path", "input": {"path": "/fixture"}, "output": {"file": str(path)}},
+              "load": {"op": {"list": {"max_keys": 7}}, "step": {"id": "list"}}, "storage": {"integrity": integrity}}
+    proof = integrity | {"input": {"provenance": "engine_step", "expectedProducerId": "list"}}
+    checked = {"item": {"input": {"file": str(path)}, "output": {"file": f"{path}.out.csv"}},
+               "load": {"step": {"id": "read"}}, "storage": {"integrity": proof}}
+    for name in ("ListLoad", "Load"):
+        if name == "Load":
+            listed["load"]["op"]["type"] = "list"
+        script.write_text(f"{name}.config({json.dumps(listed)}).run();\nReadLoad.config({json.dumps(checked)}).run();\n")
+        r = run(["engine", f"--run-scenario={script}", "--run-id=77"], objects=objects)
+        assert r.code == 0 and r.count["LIST"] == 3 and r.count["GET"] == 20, (r.count, r.output)
+        assert frozen(path) == (rows(objects), [20, 20, 20, 0])
+        out = path.with_name(path.name + ".out.csv")
+        assert manifest(out) == rows(objects)
+        discard(path), discard(out)
 
 
 @case

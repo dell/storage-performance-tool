@@ -204,7 +204,10 @@ step. The worker manager samples at most every 500 ms during execution
 and marks its last sample finished after drain. That sample still adds
 to counts while other workers run. Its current rate is zero.
 Each poll takes the most recent
-available sample. Neither side queues a history. Losing a session
+available sample. Every reply also has the number of corrupt objects that
+the worker has found, which `session::corrupt()` adds up for the controller
+process. That count survives a lost worker and a full disk, unlike the
+evidence files. Neither side queues a history. Losing a session
 clears its sample. The controller combines histogram buckets under
 the planner's node labels. Missing or invalid samples leave the row
 partial. An idle slice has no live sample.

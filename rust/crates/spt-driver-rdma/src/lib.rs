@@ -130,20 +130,25 @@ impl RdmaLease {
         Ok(())
     }
 
-    /// Fill the first `bytes` with a random sequence. Objects often resemble
-    /// each other, so whatever a peer leaves out of its transfer must not
-    /// keep the content of an earlier one, or a predictable change of it.
+    /// Fill the first `bytes` with a random sequence (SplitMix64). Objects
+    /// often resemble each other, so whatever a peer leaves out of its
+    /// transfer must not keep the content of an earlier one, or a predictable
+    /// change of it. A peer may leave out the same part of every page, so
+    /// equal places in two pages must not be related either.
     fn invalidate(&mut self, bytes: usize) {
         use std::hash::{BuildHasher, RandomState};
-        let random = RandomState::new();
-        let mut word = random.hash_one(0);
-        let step = random.hash_one(1) | 1;
+        let mut state = RandomState::new().hash_one(0);
+        let mut next = || {
+            state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+            let z = (state ^ (state >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            let z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            (z ^ (z >> 31)).to_ne_bytes()
+        };
         let (words, rest) = self.contents_mut()[..bytes].as_chunks_mut();
         for part in words {
-            *part = word.to_ne_bytes();
-            word = word.wrapping_add(step);
+            *part = next();
         }
-        rest.copy_from_slice(&word.to_ne_bytes()[..rest.len()]);
+        rest.copy_from_slice(&next()[..rest.len()]);
     }
 
     pub fn close(mut self) -> Result<()> {

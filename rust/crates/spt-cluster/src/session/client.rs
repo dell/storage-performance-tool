@@ -1,4 +1,8 @@
-use std::{io, time::Duration};
+use std::{
+    io,
+    sync::atomic::{AtomicU64, Ordering},
+    time::Duration,
+};
 
 use hyper_util::rt::TokioIo;
 use rustls::{RootCertStore, pki_types::CertificateDer};
@@ -65,6 +69,14 @@ pub struct Controller {
     sequence: u64,
     lease: Duration,
     worker: EngineBuildInfo,
+    corrupt: u64,
+}
+
+static CORRUPT: AtomicU64 = AtomicU64::new(0);
+
+/// Corrupt objects that all workers of this process have reported.
+pub fn corrupt() -> u64 {
+    CORRUPT.load(Ordering::Relaxed)
 }
 
 impl Controller {
@@ -124,6 +136,7 @@ impl Controller {
             sequence: 0,
             lease,
             worker,
+            corrupt: 0,
         })
     }
 
@@ -251,6 +264,12 @@ impl Controller {
         if reply.sequence != sequence || reply.step != step || phase == super::Phase::Unspecified {
             return Err("wrong worker step acknowledgement");
         }
+        let found = reply.corrupt.checked_sub(self.corrupt);
+        CORRUPT.fetch_add(
+            found.ok_or("inconsistent worker corruption count")?,
+            Ordering::Relaxed,
+        );
+        self.corrupt = reply.corrupt;
         // Keep the reservation poisoned through validation and local artifact
         // I/O. Only the caller knows when it is safe to advance again.
         Ok(reply)

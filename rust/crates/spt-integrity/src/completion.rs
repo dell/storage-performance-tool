@@ -73,15 +73,16 @@ impl Completion {
         manifest.with_file_name(format!("{base}.complete.json"))
     }
 
-    /// Describe a published manifest after checking all of it.
+    /// Describe a manifest by what was written. The file could have changed
+    /// since then.
     pub fn new(
         manifest: &Path,
+        evidence: &Evidence,
         run_id: i64,
         producer_kind: Producer,
         producer_id: &str,
         counts: Counts,
     ) -> Result<Self, Error> {
-        let evidence = evidence(manifest)?;
         let record = Self {
             version: VERSION,
             status: COMPLETE.into(),
@@ -97,7 +98,7 @@ impl Completion {
             manifest_sha256: evidence.sha256.clone(),
         };
         record.check(run_id, producer_kind, producer_id, &record.artifact)?;
-        record.matches(&evidence)?;
+        record.matches(evidence)?;
         Ok(record)
     }
 

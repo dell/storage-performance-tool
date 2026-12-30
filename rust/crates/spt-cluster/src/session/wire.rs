@@ -143,6 +143,9 @@ pub struct StepReply {
     /// InspectNics only. A bounded nic-plan-v1 document.
     #[prost(bytes = "vec", tag = "6")]
     pub nic_report: ::prost::alloc::vec::Vec<u8>,
+    /// Corrupt objects that this worker has found since the session opened.
+    #[prost(uint64, tag = "7")]
+    pub corrupt: u64,
 }
 #[allow(clippy::all)]
 #[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]

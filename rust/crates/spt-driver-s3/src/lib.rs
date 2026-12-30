@@ -285,7 +285,7 @@ impl Client {
         );
         let mut body = list::Body::default();
         match self.exchange::<ACQUIRED>(&[], &mut body).await?.status {
-            200 => body.page(request.versions).map_err(RequestError::Listing),
+            200 => body.page(&request).map_err(RequestError::Listing),
             status => Err(RequestError::Http(status)),
         }
     }

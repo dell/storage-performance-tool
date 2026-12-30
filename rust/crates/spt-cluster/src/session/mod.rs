@@ -18,7 +18,7 @@ use tokio::io::{AsyncWrite, AsyncWriteExt};
 use tokio::time::timeout;
 use tonic::metadata::{Ascii, MetadataValue};
 
-pub use client::Controller;
+pub use client::{Controller, corrupt};
 pub use server::{Stop, Worker};
 
 /// Idle shutdown and preparation use this deadline. Engine steps can

@@ -59,9 +59,10 @@ fn serve(slice: Option<Slice>, scoped: bool) -> Outcome {
         spt_cluster::session::BASE_DRAIN,
         super::signal(),
         move |_, steps| {
-            steps.with_inspector(super::nic_plan::worker).run(
-                INVENTORY_BYTES,
-                move |input, stop| {
+            steps
+                .with_inspector(super::nic_plan::worker)
+                .with_corrupt(spt_bin::damaged)
+                .run(INVENTORY_BYTES, move |input, stop| {
                     let path = owner
                         .upgrade()?
                         .get_or_init(|| {
@@ -75,8 +76,7 @@ fn serve(slice: Option<Slice>, scoped: bool) -> Outcome {
                         .path()
                         .to_owned();
                     spt_bin::participant::prepare(input, stop, &path)
-                },
-            )
+                })
         },
     ));
     // The supervisor already bounded cooperative drain, including on SIGTERM.

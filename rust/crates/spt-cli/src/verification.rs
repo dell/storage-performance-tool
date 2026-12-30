@@ -288,7 +288,7 @@ impl Flags {
             "naming":{"type":"random", "radix":36}
         });
         if let Some(prefix) = self.prefix.as_deref().filter(|prefix| !prefix.is_empty()) {
-            // A prefix of slashes only means the whole bucket.
+            // Like v5, a single slash means the whole bucket.
             let key = Some(prefix.trim_start_matches('/')).filter(|key| !key.is_empty());
             step["item"]["naming"]["prefix"] = json!(key.unwrap_or(prefix));
         }

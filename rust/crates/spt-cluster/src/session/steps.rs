@@ -78,6 +78,7 @@ type Inspector = fn(super::InspectNics) -> Option<Vec<u8>>;
 
 pub struct Steps {
     inspector: Option<Inspector>,
+    corrupt: fn() -> u64,
     drain_seconds: Arc<AtomicU64>,
     requests: mpsc::Receiver<Call>,
     stop: Arc<AtomicBool>,
@@ -106,6 +107,7 @@ impl Steps {
     ) -> Self {
         Self {
             inspector: None,
+            corrupt: || 0,
             requests,
             stop,
             drain_seconds,
@@ -116,6 +118,13 @@ impl Steps {
     /// Runs on the dispatch thread so a stalled lookup cannot stall the lease.
     pub fn with_inspector(mut self, inspector: Inspector) -> Self {
         self.inspector = Some(inspector);
+        self
+    }
+
+    /// Every reply has the number of corrupt objects found so far. The
+    /// controller then knows it even if no evidence file can follow.
+    pub fn with_corrupt(mut self, count: fn() -> u64) -> Self {
+        self.corrupt = count;
         self
     }
 
@@ -207,6 +216,8 @@ impl Steps {
                 phase: phase.into(),
                 nic_report,
                 part,
+                // After the phase, so a finished step has counted them all.
+                corrupt: (self.corrupt)(),
                 progress: if poll {
                     progress.as_ref().map(Progress::take).unwrap_or_default()
                 } else {

@@ -109,6 +109,21 @@ impl Found {
 pub(crate) struct Part {
     prefix: String,
     position: Position,
+    /// An earlier position, to notice pages that go around in a circle. It
+    /// moves up whenever the number of pages has doubled.
+    passed: Position,
+    pages: u64,
+}
+
+impl Part {
+    fn new(prefix: String) -> Self {
+        Self {
+            prefix,
+            position: Position::Start,
+            passed: Position::Start,
+            pages: 0,
+        }
+    }
 }
 
 pub(crate) struct Listing {
@@ -140,13 +155,7 @@ impl Listing {
     }
 
     fn divide(&self, prefixes: BTreeSet<String>) {
-        let parts: VecDeque<_> = prefixes
-            .into_iter()
-            .map(|prefix| Part {
-                prefix,
-                position: Position::Start,
-            })
-            .collect();
+        let parts: VecDeque<_> = prefixes.into_iter().map(Part::new).collect();
         self.open.store(parts.len(), Relaxed);
         *self.waiting.lock().unwrap() = parts;
     }
@@ -185,7 +194,7 @@ impl Listing {
                 };
                 match client.list::<false>(&self.bucket, request).await {
                     Ok(page) => {
-                        let groups = groups(page, &self.prefix)?;
+                        let groups = groups(page, &self.prefix, separator)?;
                         if groups.len() > best.len() {
                             best = groups;
                         }
@@ -236,17 +245,12 @@ impl Listing {
         }
     }
 
-    /// Whether a page answers the request for this part.
+    /// Whether a page leads on.
     pub fn check(part: &Part, page: &Page) -> Result<(), RequestError> {
-        if page
-            .entries
-            .iter()
-            .any(|entry| !entry.key.starts_with(&part.prefix))
+        if let Some(next) = &page.next
+            && (*next == part.position || *next == part.passed)
         {
-            return Err(RequestError::Listing("it has a key outside the prefix"));
-        }
-        if page.next.as_ref() == Some(&part.position) {
-            return Err(RequestError::Listing("its next page is the same one"));
+            return Err(RequestError::Listing("its next page was there before"));
         }
         Ok(())
     }
@@ -261,6 +265,10 @@ impl Listing {
         self.delete_markers.fetch_add(found.delete_markers, Relaxed);
         let rest = match page.next {
             Some(position) => {
+                part.pages += 1;
+                if part.pages.is_power_of_two() {
+                    part.passed = position.clone();
+                }
                 part.position = position;
                 Some(part)
             }
@@ -286,8 +294,9 @@ impl Listing {
 }
 
 /// The prefixes that stand for every name under `root`, or none if the page
-/// has names of its own or does not show all of them.
-fn groups(page: Page, root: &str) -> Result<BTreeSet<String>, String> {
+/// has names of its own or does not show all of them. Each prefix has to end
+/// with its only `separator` below `root`, so that no name has two of them.
+fn groups(page: Page, root: &str, separator: char) -> Result<BTreeSet<String>, String> {
     if page
         .common_prefixes
         .iter()
@@ -295,7 +304,11 @@ fn groups(page: Page, root: &str) -> Result<BTreeSet<String>, String> {
     {
         return Err("the storage returned a common prefix outside the requested one".into());
     }
-    if !page.entries.is_empty() || page.next.is_some() {
+    let single = |prefix: &String| {
+        let name = prefix[root.len()..].strip_suffix(separator);
+        name.is_some_and(|name| !name.contains(separator))
+    };
+    if !page.entries.is_empty() || page.next.is_some() || !page.common_prefixes.iter().all(single) {
         return Ok(BTreeSet::new());
     }
     Ok(page.common_prefixes.into_iter().collect())
@@ -353,11 +366,15 @@ mod tests {
 
     #[test]
     fn only_groups_that_stand_for_every_name_divide_a_listing() {
-        let count = |page| groups(page, "a/").map(|groups| groups.len());
+        let count = |page| groups(page, "a/", '/').map(|groups| groups.len());
         assert_eq!(count(page(&[], &["a/x/", "a/y/", "a/x/"], None)), Ok(2));
         assert_eq!(count(page(&["a/z"], &["a/x/"], None)), Ok(0));
         assert_eq!(count(page(&[], &["a/x/"], Some("t"))), Ok(0));
         assert!(count(page(&[], &["a/x/", "b/"], None)).is_err());
+        for odd in ["a/", "a/x", "a/x/y/"] {
+            assert_eq!(count(page(&[], &["a/x/", "a/z/", odd], None)), Ok(0));
+        }
+        assert_eq!(count(page(&[], &["a/x/", "a//"], None)), Ok(2));
     }
 
     #[test]
@@ -373,10 +390,27 @@ mod tests {
         let check = |page| Listing::check(&rest, &page).is_ok();
         assert!(check(page(&["a/x2"], &[], Some("u"))));
         assert!(!check(page(&["a/x2"], &[], Some("t"))));
-        assert!(!check(page(&["a/x2", "a/y"], &[], None)));
         assert!(!listing.complete());
         assert!(listing.advance(rest, page(&[], &[], None)).1.is_none());
         assert!(listing.complete());
         assert_eq!(listing.found().entries(), Some(3));
+    }
+
+    #[test]
+    fn pages_that_go_around_are_noticed() {
+        // Seven pages lead to a circle of five.
+        let next = |n: u32| if n < 12 { n + 1 } else { 8 };
+        let listing = Listing::new(settings(Value::Null).unwrap(), ("/bucket", ""));
+        let mut part = listing.take().unwrap();
+        let mut n = 0;
+        for pages in 0.. {
+            n = next(n);
+            let page = page(&["a"], &[], Some(&n.to_string()));
+            if Listing::check(&part, &page).is_err() {
+                assert!((12..32).contains(&pages), "{pages}");
+                break;
+            }
+            part = listing.advance(part, page).1.unwrap();
+        }
     }
 }

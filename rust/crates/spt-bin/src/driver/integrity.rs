@@ -12,7 +12,7 @@ use spt_data::Origin;
 use spt_driver_s3::{Client, Object, RequestError, Visitor, list};
 use spt_engine::{Connection, Failure, Sample, Stop, Workload};
 use spt_integrity::{
-    ALGORITHM, Completion, Counts, Manifest, Producer, Record, Writer,
+    ALGORITHM, Completion, Counts, Manifest, Producer, Record, Sealed, Writer,
     metadata::{Headers, Metadata, Observer, Verdict},
     publish::{self, Staged},
     select,
@@ -266,12 +266,12 @@ pub(crate) struct Evidence {
     unnamed: AtomicU64,
 }
 
-/// Corrupt objects of all steps in this process. A full disk can cost a run
-/// its evidence, but not its verdict.
 static DAMAGED: AtomicU64 = AtomicU64::new(0);
 
+/// Corrupt objects of all steps in this process and on its workers. A full
+/// disk can cost a run its evidence, but not its verdict.
 pub fn damaged() -> u64 {
-    DAMAGED.load(Relaxed)
+    DAMAGED.load(Relaxed) + spt_cluster::session::corrupt()
 }
 
 /// How the step ended.
@@ -551,7 +551,8 @@ fn commit(
     let cancel = if end.complete { cancel } else { &never };
     let max = settings.selection.as_ref().map_or(0, |s| s.max);
     let max = if max == 0 { u64::MAX } else { max };
-    let (_, source, unique) = select(next, dir, staged.file(), max, cancel)?;
+    let (sealed, source, unique) = select(next, dir, Sealed::new(staged.file()), max, cancel)?;
+    let evidence = sealed.evidence(unique.min(max));
     if unique == 0 && settings.selection.as_ref().is_some_and(|s| s.nonempty) {
         return Err(spt_integrity::Error::Invalid(
             "LIST discovery found no objects, refusing to start a destructive DELETE".into(),
@@ -575,6 +576,7 @@ fn commit(
     };
     Completion::new(
         path,
+        &evidence,
         settings.run_id,
         Producer::EngineStep,
         &settings.identity.step,
@@ -806,15 +808,16 @@ pub(crate) enum Subject {
 struct Seen {
     version: String,
     request: String,
-    /// Two headers name different versions.
+    named: bool,
+    /// Two headers name different versions, or one of them names none.
     ambiguous: bool,
 }
 
 impl Visitor for Seen {
     fn header(&mut self, name: &str, value: &[u8]) {
         let field = if name.eq_ignore_ascii_case("x-amz-version-id") {
-            self.ambiguous |=
-                !self.version.is_empty() && self.version.as_bytes() != value.trim_ascii();
+            self.ambiguous |= self.named && self.version.as_bytes() != value.trim_ascii();
+            self.named = true;
             &mut self.version
         } else if name.eq_ignore_ascii_case("x-amz-request-id") {
             &mut self.request
@@ -1024,15 +1027,19 @@ impl Checker {
         } = received;
         // Its digest says nothing about the selected version.
         if !record.version.is_empty() {
-            if seen.version.is_empty() {
-                self.evidence.unnamed.fetch_add(1, Relaxed);
-            } else if seen.ambiguous || seen.version != record.version {
+            let known = !seen.version.is_empty();
+            if seen.ambiguous || known && seen.version != record.version {
                 return Err(self.failed((Failure::Storage, RequestError::WrongVersion)));
             }
+            if !known {
+                self.evidence.unnamed.fetch_add(1, Relaxed);
+            }
         }
+        // The end of the connection may have come early, which is not the
+        // object's fault. It says nothing about registered memory.
+        let cut = !framed && landed.is_none();
         let verdict = landed.unwrap_or_else(|| content.finish(&claims, length));
-        // The connection may have ended early, which is not the object's fault.
-        if !framed
+        if cut
             && let Some(expected) = verdict.expected
             && verdict.actual.size < expected.size
         {

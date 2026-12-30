@@ -229,7 +229,9 @@ fn shares_of_a_canonical_manifest_are_canonical_too() {
         writer.finish().unwrap();
     };
     write(&records);
-    Completion::new(&path, 7, Producer::EngineStep, "create", Counts::all(8))
+    let found = spt_integrity::validate(File::open(&path).unwrap()).unwrap();
+    let kind = Producer::EngineStep;
+    Completion::new(&path, &found, 7, kind, "create", Counts::all(8))
         .unwrap()
         .publish(&path)
         .unwrap();

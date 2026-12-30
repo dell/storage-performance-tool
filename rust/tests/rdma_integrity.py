@@ -12,6 +12,7 @@ from collections import Counter
 from pathlib import Path
 
 import integrity
+import listing
 import rdma
 from integrity import (FAILURES, committed, counts, create, describe, discard, fleet, flipped, inventory, manifest,
                        read, stored, write_verify)
@@ -22,7 +23,7 @@ ONE = "--storage-driver-limit-concurrency=1"
 NUMBERS = itertools.count()
 
 
-class Storage(integrity.Storage):
+class Storage(listing.Storage):
     def memory(self):
         token = self.headers.get("x-amz-rdma-token")
         with self.server.lock:
@@ -47,7 +48,7 @@ class Storage(integrity.Storage):
             return super().deliver(data, headers)
         if mode == "declined":
             return super().deliver(data, [*headers, ("x-amz-rdma-reply", "501")])
-        if memory.length != len(data):
+        if memory.length != len(data) and mode != "another size":
             return self.reply(400)
         with self.server.lock:
             self.server.count["offer"] += 1
@@ -56,10 +57,18 @@ class Storage(integrity.Storage):
         written = {"silent": 0, "stops": len(data) if number == 1 else 0,
                    "part": len(data) if number == 1 else len(data) // 8192 * 4096,
                    "hole": len(data) if number == 1 else 5000}.get(mode, len(data))
-        assert memory.access(data[:written]) is not None
+        if mode == "stride":
+            # The first byte of every page never arrives.
+            for start in range(0, len(data), 4096):
+                assert memory.access(data[start + 1:start + 4096], start + 1) is not None
+        else:
+            assert memory.access(data[:written]) is not None
         if mode == "hole":
             assert memory.access(data[5100:], 5100) is not None
-        self.reply(200, b"", [*headers, ("x-amz-rdma-reply", "200"), ("x-amz-rdma-bytes-transferred", str(len(data)))])
+        headers = [*headers, ("x-amz-rdma-reply", "200"), ("x-amz-rdma-bytes-transferred", str(len(data)))]
+        if mode == "no length":
+            return self.unframed(b"", headers)
+        self.reply(200, b"", headers)
 
 
 def fake(options):
@@ -136,6 +145,18 @@ def workers_move_and_prove_every_object(run, work):
 
 
 @case
+def listed_objects_are_moved_and_proven(run, work):
+    objects = listing.named([f"d{i}/{j}" for i in range(4) for j in range(5)], 5000)
+    device = fake(Run.options)
+    with fleet(work, more=" ".join(f"{name}={value}" for name, value in device[1].items())) as workers:
+        for args in ([], workers.args):
+            r = run(listing.read_verify(*LO, *args), objects=objects, device=device)
+            assert r.code == 0 and counts(r.index()) == [20, 20, 20, 0, 0], r.output
+            assert r.count["token"] == 20 == r.count["GET"] and r.count["LIST"] > 0, r.count
+            assert manifest(r.work / "verified.csv") == listing.rows(objects)
+
+
+@case
 def the_metadata_is_that_of_the_moved_payload(run, work):
     r = run(create(work, 20, *ENGINE))
     assert r.code == 0 and r.count == {"PUT": 20, "token": 20}, r.output
@@ -181,6 +202,23 @@ def success_without_a_transfer_is_corruption(run, work):
             assert r.total("CountCorrupt") == 10 - right and r.code == (0 if right else 1), r.output
             rows = r.table("integrity.failures.csv", FAILURES)
             assert {row["reason"] for row in rows} == {"digest_mismatch"} and len(rows) == 10 - right
+    objects = copies(40, bytes(40960))
+    r = run(read(inventory(work, objects, "stride"), *ENGINE), objects=objects, mode="stride")
+    assert r.count["token"] == 40 == r.total("CountCorrupt"), r.output
+    # The end of the connection does not excuse registered memory.
+    objects = stored(4, 20000)
+    r = run(read(inventory(work, objects, "unframed"), *ENGINE), objects=objects, mode="no length",
+            damage=lambda n, _, data, meta: (data, meta | {"x-amz-meta-spt-integrity-size": "25000"}))
+    assert r.count["offer"] == 4 == r.total("CountCorrupt"), r.output
+    assert {row["reason"] for row in r.table("integrity.failures.csv", FAILURES)} == {"size_mismatch"}
+
+
+@case
+def another_version_proves_nothing(run, work):
+    for mode in ("two names", "then none", "none first"):
+        r = run(write_verify(8, "--cleanup", *LO), versioned=True, mode=mode)
+        assert r.code == 1 and len(r.objects) == 8 and r.count == {"PUT": 8, "GET": 8, "token": 16, "offer": 8}, r.count
+        assert "another object version" in (r.steps[1] / "errors.log").read_text(), r.output
 
 
 @case
@@ -188,10 +226,14 @@ def a_failed_request_is_not_corruption(run, work):
     objects = stored(10)
     path = inventory(work, objects)
     # Declined without a fallback, or an object of another size.
-    for mode, damage in [("declined", None), ("", lambda n, _, data, meta: (data + b"more", meta)),
-                         ("", lambda n, _, data, meta: (data[1:], describe(data[1:])))]:
-        r = run(read(path, *ENGINE), objects=objects, mode=mode, damage=damage)
+    smaller = lambda n, _, data, meta: (data[1:], describe(data[1:]))
+    for mode, damage, args, reason in [
+            ("declined", None, [], "declined"), ("", lambda n, _, data, meta: (data + b"more", meta), [], "HTTP 400"),
+            ("another size", smaller, [], "invalid RDMA reply"),
+            ("declined", smaller, ["--storage-rdma-fallback=true"], "another size than in its manifest")]:
+        r = run(read(path, *ENGINE, *args), objects=objects, mode=mode, damage=damage)
         assert r.code == 1 and r.custody()["failed"] == 10 == r.count["token"], r.output
+        assert reason in (r.steps[0] / "errors.log").read_text(), (reason, (r.steps[0] / "errors.log").read_text())
         assert r.total("CountCorrupt") == 0 and r.table("integrity.failures.csv", FAILURES) == []
         assert r.table("integrity.performance.csv", integrity.PERFORMANCE) == []
         discard(path.with_name(path.name + ".out.csv"))

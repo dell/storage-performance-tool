@@ -159,6 +159,12 @@ fn an_invalidated_buffer_has_no_old_content_and_no_pattern() {
         for (a, b) in first.as_chunks::<8>().0.iter().zip(second.as_chunks().0) {
             assert!(*a != [42; 8] && a != b);
         }
+        // A peer may leave out the same byte of every page.
+        for start in (0..size / 4096).filter(|_| size > 1 << 16).take(8) {
+            let mut column = first.iter().skip(start).step_by(4096);
+            let value = column.next().unwrap();
+            assert!(!column.all(|other| other == value));
+        }
     }
     lease.close().unwrap();
 }

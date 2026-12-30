@@ -112,11 +112,15 @@ impl Visitor for Body {
 }
 
 impl Body {
-    pub fn page(&self, versions: bool) -> Result<Page, &'static str> {
+    pub fn page(&self, request: &Request<'_>) -> Result<Page, &'static str> {
         if self.too_long {
             return Err("it is too long");
         }
-        Page::parse(&self.text, versions)
+        let page = Page::parse(&self.text, request.versions, request.prefix)?;
+        if request.delimiter.is_empty() && !page.common_prefixes.is_empty() {
+            return Err("it has groups of keys in place of the keys");
+        }
+        Ok(page)
     }
 }
 
@@ -130,8 +134,10 @@ enum Field {
     Token,
     KeyMarker,
     VersionMarker,
+    KeyCount,
+    Encoding,
 }
-const FIELDS: usize = Field::VersionMarker as usize + 1;
+const FIELDS: usize = Field::Encoding as usize + 1;
 
 /// An open element.
 #[derive(Clone, Copy, PartialEq)]
@@ -161,6 +167,8 @@ impl Node {
             (Some(Self::Root), "NextContinuationToken") if !versions => Self::Field(Token),
             (Some(Self::Root), "NextKeyMarker") if versions => Self::Field(KeyMarker),
             (Some(Self::Root), "NextVersionIdMarker") if versions => Self::Field(VersionMarker),
+            (Some(Self::Root), "KeyCount") => Self::Field(KeyCount),
+            (Some(Self::Root), "EncodingType") => Self::Field(Encoding),
             (Some(Self::Entry | Self::DeleteMarker), "Key") => Self::Field(Key),
             (Some(Self::Entry | Self::DeleteMarker), "VersionId") if versions => {
                 Self::Field(Version)
@@ -182,7 +190,9 @@ impl Node {
                 | "IsTruncated"
                 | "NextContinuationToken"
                 | "NextKeyMarker"
-                | "NextVersionIdMarker",
+                | "NextVersionIdMarker"
+                | "KeyCount"
+                | "EncodingType",
             ) => return Err("an element is in the wrong place"),
             _ => Self::Other,
         })
@@ -190,7 +200,8 @@ impl Node {
 }
 
 impl Page {
-    fn parse(text: &[u8], versions: bool) -> Result<Self, &'static str> {
+    /// Every key has to start with `prefix`.
+    fn parse(text: &[u8], versions: bool, prefix: &str) -> Result<Self, &'static str> {
         const FORM: &str = "it is not well-formed XML";
         let text = std::str::from_utf8(text).map_err(|_| "it is not UTF-8")?;
         let mut reader = Reader::from_str(text);
@@ -207,7 +218,8 @@ impl Page {
                     if ended {
                         return Err(FORM);
                     }
-                    open.push(Node::of(tag.name().0, open.last().copied(), versions)?);
+                    let name = tag.local_name().into_inner();
+                    open.push(Node::of(name, open.last().copied(), versions)?);
                     value.clear();
                     continue;
                 }
@@ -221,7 +233,7 @@ impl Page {
                         }
                         Node::Other => {}
                         Node::Root => ended = true,
-                        node => page.add(node, &mut values, versions)?,
+                        node => page.add(node, &mut values, versions, prefix)?,
                     }
                     continue;
                 }
@@ -243,6 +255,24 @@ impl Page {
             }
         }
         page.next = position(&mut values, versions)?;
+        if let Some(Position::Marker { key, .. }) = &page.next
+            && !key.starts_with(prefix)
+        {
+            return Err("its next page starts outside the prefix");
+        }
+        if values[Field::Encoding as usize]
+            .take()
+            .is_some_and(|s| !s.is_empty())
+        {
+            return Err("its keys are encoded, which SPT has not asked for");
+        }
+        // Some services leave the groups out of this count.
+        let named = page.entries.len() + page.common_prefixes.len();
+        if let Some(count) = values[Field::KeyCount as usize].take()
+            && count.trim_ascii().parse().is_ok_and(|n: usize| n > named)
+        {
+            return Err("it has fewer keys than it says");
+        }
         Ok(page)
     }
 
@@ -251,6 +281,7 @@ impl Page {
         node: Node,
         values: &mut [Option<String>; FIELDS],
         versions: bool,
+        prefix: &str,
     ) -> Result<(), &'static str> {
         let mut take = |field: Field| values[field as usize].take().filter(|s| !s.is_empty());
         if node == Node::CommonPrefixes {
@@ -259,6 +290,9 @@ impl Page {
             return Ok(());
         }
         let key = take(Field::Key).ok_or("an entry has no key")?;
+        if !key.starts_with(prefix) {
+            return Err("it has a key outside the prefix");
+        }
         let version = take(Field::Version);
         if versions && version.is_none() {
             return Err("an entry has no version");
@@ -310,12 +344,12 @@ mod tests {
             "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
              <ListBucketResult xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\">{body}</ListBucketResult>\n"
         );
-        Page::parse(text.as_bytes(), false)
+        Page::parse(text.as_bytes(), false, "")
     }
 
     fn versions(body: &str) -> Result<Page, &'static str> {
         let text = format!("<ListVersionsResult>{body}</ListVersionsResult>");
-        Page::parse(text.as_bytes(), true)
+        Page::parse(text.as_bytes(), true, "")
     }
 
     const END: &str = "<IsTruncated>false</IsTruncated>";
@@ -474,11 +508,11 @@ mod tests {
     #[test]
     fn only_a_whole_document_of_the_right_kind_counts() {
         let good = "<ListBucketResult><IsTruncated>false</IsTruncated></ListBucketResult>";
-        assert!(Page::parse(good.as_bytes(), false).is_ok());
-        assert!(Page::parse(good.as_bytes(), true).is_err());
+        assert!(Page::parse(good.as_bytes(), false, "").is_ok());
+        assert!(Page::parse(good.as_bytes(), true, "").is_err());
         for end in 0..good.len() {
             assert!(
-                Page::parse(&good.as_bytes()[..end], false).is_err(),
+                Page::parse(&good.as_bytes()[..end], false, "").is_err(),
                 "{end}"
             );
         }
@@ -487,13 +521,70 @@ mod tests {
             "<html></html>",
             "<!DOCTYPE x [<!ENTITY e \"k\">]><ListBucketResult><IsTruncated>false</IsTruncated></ListBucketResult>",
         ] {
-            assert!(Page::parse(text.as_bytes(), false).is_err(), "{text}");
+            assert!(Page::parse(text.as_bytes(), false, "").is_err(), "{text}");
         }
-        assert!(Page::parse(b"<ListBucketResult>\xff</ListBucketResult>", false).is_err());
+        assert!(Page::parse(b"<ListBucketResult>\xff</ListBucketResult>", false, "").is_err());
+        let mut request = Request {
+            prefix: "",
+            delimiter: "/",
+            versions: false,
+            max_keys: 1,
+            position: &Position::Start,
+        };
         let mut body = Body::default();
         body.body(good.as_bytes());
-        assert!(body.page(false).is_ok());
+        assert!(body.page(&request).is_ok());
         body.body(&vec![b' '; MAX_BYTES]);
-        assert_eq!(body.page(false), Err("it is too long"));
+        assert_eq!(body.page(&request), Err("it is too long"));
+        // Only a delimiter may replace keys.
+        let group = "<CommonPrefixes><Prefix>a/</Prefix></CommonPrefixes></ListBucketResult>";
+        let mut body = Body::default();
+        body.body(good.replace("</ListBucketResult>", group).as_bytes());
+        assert_eq!(body.page(&request).unwrap().common_prefixes, ["a/"]);
+        request.delimiter = "";
+        assert!(body.page(&request).is_err());
+    }
+
+    #[test]
+    fn a_page_answers_its_request_and_its_own_count() {
+        let object = |key| format!("<Contents><Key>{key}</Key><Size>1</Size></Contents>");
+        let parse = |body: &str, versions, prefix| {
+            let root = if versions {
+                "ListVersionsResult"
+            } else {
+                "ListBucketResult"
+            };
+            let text = format!("<{root}>{END}{body}</{root}>");
+            Page::parse(text.as_bytes(), versions, prefix).map(|page| page.entries.len())
+        };
+        let two = object("a/1") + &object("a/2");
+        assert_eq!(parse(&two, false, "a/"), Ok(2));
+        assert!(parse(&two, false, "a/1").is_err());
+        let marker = "<DeleteMarker><Key>b</Key><VersionId>1</VersionId></DeleteMarker>";
+        assert_eq!(parse(marker, true, ""), Ok(0));
+        assert!(parse(marker, true, "a").is_err());
+        let next = |key: &str| {
+            let body = format!(
+                "{MORE}<NextKeyMarker>{key}</NextKeyMarker><NextVersionIdMarker>1</NextVersionIdMarker>"
+            );
+            let text = format!("<ListVersionsResult>{body}</ListVersionsResult>");
+            Page::parse(text.as_bytes(), true, "a/").is_ok()
+        };
+        assert!(next("a/1") && !next("z"));
+        for (count, right) in [(" 2\n", true), ("1", true), ("", true), ("3", false)] {
+            let body = format!("{two}<KeyCount>{count}</KeyCount>");
+            assert_eq!(parse(&body, false, "").is_ok(), right, "{count}");
+        }
+        assert!(parse("<EncodingType/>", false, "").is_ok());
+        assert!(parse("<EncodingType>url</EncodingType>", false, "").is_err());
+    }
+
+    #[test]
+    fn a_namespace_prefix_hides_nothing() {
+        let text = "<s:ListBucketResult xmlns:s=\"http://s3.amazonaws.com/doc/2006-03-01/\">\
+                    <s:IsTruncated>false</s:IsTruncated><s:Contents><s:Key>k</s:Key>\
+                    <s:Size>1</s:Size></s:Contents></s:ListBucketResult>";
+        let page = Page::parse(text.as_bytes(), false, "").unwrap();
+        assert_eq!(page.entries, [entry("k", 1, "")]);
     }
 }

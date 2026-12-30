@@ -215,11 +215,10 @@ fn transports(
     }
     let moved = [number(25)?, number(26)?];
     let sum = moved[0].checked_add(moved[1]).ok_or(INVALID)?;
-    // A DELETE has no payload to move.
-    let payloads = if op == spt_core::OpType::Delete {
-        0
-    } else {
-        number(18)?
+    // A DELETE has no payload, and a listing counts none.
+    let payloads = match op {
+        spt_core::OpType::Delete | spt_core::OpType::List => 0,
+        _ => number(18)?,
     };
     if sum != payloads || (&row[5] == "path" && !device && moved[0] > 0) {
         return Err(INVALID);
@@ -237,7 +236,7 @@ fn transports(
     let least = least.zip(oversize).and_then(|(a, b)| a.checked_add(b));
     let bytes = number(22)?;
     // One buffer holds the largest RDMA payload. HTTP has no such limit,
-    // and a DELETE counts no bytes.
+    // and a DELETE or a listing counts no bytes.
     if least.is_none_or(|least| least > bytes)
         || (moved[1] == 0 && bytes > moved[0].saturating_mul(LARGEST))
     {
@@ -376,10 +375,9 @@ mod tests {
             let mut file = tempfile::tempfile().unwrap();
             file.write_all(data.as_bytes()).unwrap();
             file.rewind().unwrap();
-            let bytes = if expected.op == spt_core::OpType::Delete {
-                0
-            } else {
-                48
+            let bytes = match expected.op {
+                spt_core::OpType::Delete | spt_core::OpType::List => 0,
+                _ => 48,
             };
             check(expected, Some(file), &counts, bytes)
         };
@@ -448,13 +446,16 @@ mod tests {
         assert_ne!(pooled, over_http);
         assert!(verify(&pooled, &expected).is_err());
         expected.paths = Some(&planned);
-        expected.op = spt_core::OpType::Delete;
-        assert!(verify(&data, &expected).is_err());
-        let bodyless = data
-            .replace("48,,,2,1", "0,,,0,0")
-            .replace("48,true,,2,1", "0,true,,0,0")
-            // It takes no buffer after the one registered in advance.
-            .replace("0,0,1,2,0,0,1", "0,0,1,0,0,0,1");
-        assert!(verify(&bodyless, &expected).is_ok());
+        // A listing moves no object, whatever its replies hold.
+        for op in [spt_core::OpType::Delete, spt_core::OpType::List] {
+            expected.op = op;
+            assert!(verify(&data, &expected).is_err());
+            let bodyless = data
+                .replace("48,,,2,1", "0,,,0,0")
+                .replace("48,true,,2,1", "0,true,,0,0")
+                // It takes no buffer after the one registered in advance.
+                .replace("0,0,1,2,0,0,1", "0,0,1,0,0,0,1");
+            assert!(verify(&bodyless, &expected).is_ok());
+        }
     }
 }

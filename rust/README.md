@@ -63,7 +63,7 @@ support.
 
 Local JavaScript is **trusted code**. Use a dedicated home and only run scripts
 you trust with the selected credentials and storage. QuickJS runs linear Load,
-CreateLoad, PreconditionLoad, ReadLoad, DeleteLoad and NoopLoad steps.
+CreateLoad, PreconditionLoad, ReadLoad, DeleteLoad, ListLoad and NoopLoad steps.
 `.start()` blocks until the step finishes. Async, composite loads and general
 Java class loading are unavailable. Helpers support sleep, echo and limited
 CSV cleanup without a shell. File helpers require Unix. The 51 shipped source
@@ -109,8 +109,8 @@ The rules and files are those of the
   own share. The controller compares their evidence with their operation
   counts and writes the same files as a run on one host. The column `node`
   names the worker. What each worker sent stays in the step directory as
-  `*.node-NNN.csv`. If a worker is lost, the run fails, but corrupt objects
-  that the others found still count.
+  `*.node-NNN.csv`. If a worker is lost, the run fails, but the corrupt
+  objects that it had reported still count, without a row for each of them.
 - `--items-file` takes `written.csv`, `verified.csv` or
   `verify-remaining.csv` of an earlier run, or any CSV with their header.
   The order does not matter, repeated rows count once. SPT checks and copies
@@ -119,14 +119,14 @@ The rules and files are those of the
 - Without `--items-file`, a LIST step first selects the current objects with
   `--prefix`, or all of the bucket. `--versions all` selects every version.
   `--object-count` keeps only the first objects in the order of their names.
-  One failed or incomplete page ends the run, because the missing objects
-  would go unnoticed. A selection without objects needs
+  A page that fails, is incomplete or contradicts the request ends the run,
+  because the missing objects would go unnoticed. A selection without objects needs
   `--allow-empty-selection`.
 - Concurrent lanes divide a listing when the names below the prefix form at
   least as many groups as there are lanes. `messages.log` notes the number of
   groups. Every worker lists all objects, as in v5, so
   `selection_source_count` counts each object once per worker.
-- LIST steps are available only for this purpose. A script needs
+- LIST steps are available only for this purpose. `ListLoad` in a script needs
   `storage.integrity.mode=metadata`, `item.type=path` and the bucket in
   `item.input.path`.
 
