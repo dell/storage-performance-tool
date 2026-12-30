@@ -9,6 +9,7 @@ use spt_driver_s3::{
 };
 use std::{
     collections::{BTreeSet, VecDeque},
+    ops::Bound::{Included, Unbounded},
     sync::{
         Mutex,
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed},
@@ -183,6 +184,7 @@ impl Listing {
         let work = async {
             let mut client = config.client();
             let mut best = BTreeSet::new();
+            let (mut keys, mut prefixes) = (Vec::new(), Vec::new());
             for separator in settings.separators.chars() {
                 let mut text = [0; 4];
                 let request = Request {
@@ -194,6 +196,8 @@ impl Listing {
                 };
                 match client.list::<false>(&self.bucket, request).await {
                     Ok(page) => {
+                        keys.extend(page.entries.iter().map(|entry| entry.key.clone()));
+                        prefixes.extend(page.common_prefixes.iter().cloned());
                         let groups = groups(page, &self.prefix, separator)?;
                         if groups.len() > best.len() {
                             best = groups;
@@ -204,6 +208,12 @@ impl Listing {
                         notes.push(("WARN", text));
                     }
                 }
+            }
+            // A service that contradicts itself gets no other question.
+            if !keys.iter().all(|key| finds(&best, key))
+                || !prefixes.iter().all(|prefix| reaches(&best, prefix))
+            {
+                best.clear();
             }
             Ok(best)
         };
@@ -314,6 +324,21 @@ fn groups(page: Page, root: &str, separator: char) -> Result<BTreeSet<String>, S
     Ok(page.common_prefixes.into_iter().collect())
 }
 
+/// Whether listing each of `groups` finds `key`. No group is the start of
+/// another one.
+fn finds(groups: &BTreeSet<String>, key: &str) -> bool {
+    let mut before = groups.range::<str, _>((Unbounded, Included(key)));
+    before
+        .next_back()
+        .is_some_and(|group| key.starts_with(group.as_str()))
+}
+
+/// Whether listing each of `groups` finds a key that starts with `prefix`.
+fn reaches(groups: &BTreeSet<String>, prefix: &str) -> bool {
+    let mut after = groups.range::<str, _>((Included(prefix), Unbounded));
+    finds(groups, prefix) || after.next().is_some_and(|group| group.starts_with(prefix))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -375,6 +400,21 @@ mod tests {
             assert_eq!(count(page(&[], &["a/x/", "a/z/", odd], None)), Ok(0));
         }
         assert_eq!(count(page(&[], &["a/x/", "a//"], None)), Ok(2));
+    }
+
+    #[test]
+    fn a_division_has_a_place_for_every_name_that_was_seen() {
+        let groups = ["a/", "b-1/", "b-2/", "d/"].map(str::to_owned).into();
+        for name in ["a/", "a/1", "b-1/x/y", "d/~"] {
+            assert!(finds(&groups, name) && reaches(&groups, name), "{name}");
+        }
+        for name in ["a", "b", "b-"] {
+            assert!(!finds(&groups, name) && reaches(&groups, name), "{name}");
+        }
+        for name in ["c/1", "b-3/1", "b-3", "a-", "0", "e"] {
+            assert!(!finds(&groups, name) && !reaches(&groups, name), "{name}");
+        }
+        assert!(!reaches(&BTreeSet::new(), "a"));
     }
 
     #[test]

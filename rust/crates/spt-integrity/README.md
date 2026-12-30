@@ -12,9 +12,11 @@ The cases under `testdata/integrity` are shared by all three.
   the record would then name an object in another bucket.
 - **Completion records** (`*.complete.json`) commit a manifest. They name the
   run and the step that produced it and repeat the manifest's length and
-  SHA-256. Native SPT writes version 2 and also reads version 1. A manifest
-  without a valid record is not evidence. The record describes what SPT wrote,
-  hashed on its way to the file, so it does not commit a later change.
+  SHA-256. As in v5, a step writes version 2, which counts the delete markers
+  of a listing, and a supplied manifest gets version 1. Both are read. A
+  manifest without a valid record is not evidence. The record describes what
+  SPT wrote, hashed on its way to the file, so it does not commit a later
+  change.
 - **Publishing** writes to a private file in the same directory, syncs it,
   renames it and syncs the directory. The file system must honor `fsync` and
   atomic renames. Windows cannot sync a directory.
@@ -22,7 +24,6 @@ The cases under `testdata/integrity` are shared by all three.
   algorithm, digest and size of the object. `Observer` hashes a response body
   as it arrives. Finish it only after a complete response. A broken transfer
   is a storage failure and never corruption.
-
 - **Tables** are `integrity.failures.csv` and `integrity.performance.csv`.
   The readers check each row as v5 does before a run relies on it.
 

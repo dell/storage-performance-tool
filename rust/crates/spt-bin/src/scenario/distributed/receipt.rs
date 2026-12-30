@@ -194,7 +194,7 @@ impl Receipt {
                 .check(
                     settings,
                     expected.op,
-                    [counts.accepted, corrupt],
+                    [counts.accepted, counts.failed, corrupt],
                     custody["terminally_reconciled"] == true,
                 )
                 .map_err(|_| INVALID)?;

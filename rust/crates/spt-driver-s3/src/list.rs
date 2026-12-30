@@ -135,6 +135,7 @@ enum Field {
     KeyMarker,
     VersionMarker,
     KeyCount,
+    Requested,
     Encoding,
 }
 const FIELDS: usize = Field::Encoding as usize + 1;
@@ -169,6 +170,7 @@ impl Node {
             (Some(Self::Root), "NextVersionIdMarker") if versions => Self::Field(VersionMarker),
             (Some(Self::Root), "KeyCount") => Self::Field(KeyCount),
             (Some(Self::Root), "EncodingType") => Self::Field(Encoding),
+            (Some(Self::Root), "Prefix") => Self::Field(Requested),
             (Some(Self::Entry | Self::DeleteMarker), "Key") => Self::Field(Key),
             (Some(Self::Entry | Self::DeleteMarker), "VersionId") if versions => {
                 Self::Field(Version)
@@ -262,14 +264,24 @@ impl Page {
         }
         if values[Field::Encoding as usize]
             .take()
-            .is_some_and(|s| !s.is_empty())
+            .is_some_and(|s| !s.trim_ascii().is_empty())
         {
             return Err("its keys are encoded, which SPT has not asked for");
         }
+        // A service may leave this out, but not name another one.
+        if values[Field::Requested as usize]
+            .take()
+            .is_some_and(|s| !s.is_empty() && s != prefix)
+        {
+            return Err("it is a listing of another prefix");
+        }
         // Some services leave the groups out of this count.
         let named = page.entries.len() + page.common_prefixes.len();
-        if let Some(count) = values[Field::KeyCount as usize].take()
-            && count.trim_ascii().parse().is_ok_and(|n: usize| n > named)
+        let count = values[Field::KeyCount as usize].take();
+        if let Some(count) = count.as_deref().map(str::trim_ascii)
+            && !count.is_empty()
+            && count.parse::<u64>().map_err(|_| "it has no valid count")?
+                > named as u64 + page.delete_markers
         {
             return Err("it has fewer keys than it says");
         }
@@ -406,7 +418,7 @@ mod tests {
     #[test]
     fn current_objects_are_read_with_every_character() {
         let page = current(&format!(
-            "<Name>b</Name><Prefix>a</Prefix><KeyCount>3</KeyCount>{MORE}\
+            "<Name>b</Name><Prefix></Prefix><KeyCount>3</KeyCount>{MORE}\
              <Contents><Key>a &amp; &lt;b&gt;&#13;&#x20AC; </Key><Size> 7\n</Size>\
              <Owner><ID>x</ID></Owner><ETag>&quot;0&quot;</ETag></Contents>\n\
              <Contents><Size>0</Size><Key><![CDATA[<raw>&amp;]]>tail</Key></Contents>\
@@ -571,11 +583,24 @@ mod tests {
             Page::parse(text.as_bytes(), true, "a/").is_ok()
         };
         assert!(next("a/1") && !next("z"));
-        for (count, right) in [(" 2\n", true), ("1", true), ("", true), ("3", false)] {
+        for (count, right) in [
+            (" 2\n", true),
+            ("1", true),
+            ("", true),
+            ("3", false),
+            ("x", false),
+            ("99999999999999999999999", false),
+        ] {
             let body = format!("{two}<KeyCount>{count}</KeyCount>");
             assert_eq!(parse(&body, false, "").is_ok(), right, "{count}");
         }
+        assert!(parse(&format!("{marker}<KeyCount>1</KeyCount>"), true, "").is_ok());
+        for (echo, right) in [("a/", true), ("", true), ("a", false), ("a/1", false)] {
+            let body = format!("<Prefix>{echo}</Prefix>{two}");
+            assert_eq!(parse(&body, false, "a/").is_ok(), right, "{echo}");
+        }
         assert!(parse("<EncodingType/>", false, "").is_ok());
+        assert!(parse("<EncodingType> </EncodingType>", false, "").is_ok());
         assert!(parse("<EncodingType>url</EncodingType>", false, "").is_err());
     }
 

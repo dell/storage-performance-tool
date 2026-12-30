@@ -95,6 +95,14 @@ pub struct PreparedStep {
     precondition: bool,
 }
 
+/// The files that a worker gives to its controller. They have no names, so
+/// nothing else can change them.
+struct Share<'a> {
+    statistics: &'a mut File,
+    items: Option<File>,
+    progress: spt_cluster::session::Progress,
+}
+
 pub struct Scenario {
     pub base: Config,
     pub home: PathBuf,
@@ -441,14 +449,14 @@ impl ValidatedStep {
 
 impl PreparedStep {
     pub fn execute(self, cancel: &AtomicBool, publish: &Publisher) -> Result<(), String> {
-        self.execute_with_measurement(cancel, publish, None)
+        self.execute_share(cancel, publish, None)
     }
 
-    fn execute_with_measurement(
+    fn execute_share(
         self,
         cancel: &AtomicBool,
         publish: &Publisher,
-        measurement: Option<(&mut File, spt_cluster::session::Progress)>,
+        share: Option<Share<'_>>,
     ) -> Result<(), String> {
         if cancel.load(Relaxed) {
             return Err("run cancelled".into());
@@ -457,7 +465,7 @@ impl PreparedStep {
         let paths = self.target.as_ref().and_then(|target| target.paths.clone());
         let run = self.redacted["run"]["id"].as_i64();
         let id = self.id.clone();
-        let result = self.run(dir.clone(), cancel, publish, measurement);
+        let result = self.run(dir.clone(), cancel, publish, share);
         if result.is_err()
             && let (Some(paths), Some(run)) = (paths, run)
             && !dir.join("nic.paths.csv").exists()
@@ -485,7 +493,7 @@ impl PreparedStep {
         directory: PathBuf,
         cancel: &AtomicBool,
         publish: &Publisher,
-        measurement: Option<(&mut File, spt_cluster::session::Progress)>,
+        mut share: Option<Share<'_>>,
     ) -> Result<(), String> {
         let Self {
             id,
@@ -501,22 +509,28 @@ impl PreparedStep {
             precondition,
             ..
         } = self;
-        let mut output = output;
+        let items = share.as_mut().and_then(|share| share.items.take());
+        let mut output = items
+            .map(integrity::Destination::Share)
+            .or_else(|| output.map(integrity::Destination::Manifest));
         let listing = listing
             .zip(plan.items.listed())
             .map(|(settings, place)| listing::Listing::new(settings, place));
         let evidence = integrity
             .map(|settings| {
-                let share = measurement.is_some();
                 let output = output.take();
-                integrity::Evidence::start(settings, plan.op, &directory, listing, output, share)
+                integrity::Evidence::start(settings, plan.op, &directory, listing, output)
             })
             .transpose()?
             .map(Arc::new);
-        if let Some(file) = output {
-            plan.output = Some(Mutex::new(BufWriter::new(
-                File::create_new(file).map_err(|_| "cannot create fresh item output")?,
-            )));
+        if let Some(output) = output {
+            let file = match output {
+                integrity::Destination::Share(file) => file,
+                integrity::Destination::Manifest(path) => {
+                    File::create_new(path).map_err(|_| "cannot create fresh item output")?
+                }
+            };
+            plan.output = Some(Mutex::new(BufWriter::new(file)));
         }
         let paths = target.as_ref().and_then(|target| target.paths.clone());
         let client = target.map(|t| t.connect(cancel)).transpose()?;
@@ -535,7 +549,7 @@ impl PreparedStep {
             metrics,
             directory,
             publish: publish.clone(),
-            progress: measurement.as_ref().map(|(_, progress)| progress.clone()),
+            progress: share.as_ref().map(|share| share.progress.clone()),
             last_publish: Mutex::new(Instant::now()),
             precondition,
         });
@@ -571,10 +585,10 @@ impl PreparedStep {
         {
             report.error.get_or_insert(reason);
         }
-        if let Some((_, progress)) = &measurement
+        if let Some(share) = &share
             && let Some(cut) = step.metrics.progress()
         {
-            progress.publish(cut);
+            share.progress.publish(cut);
         }
         let flushed = step
             .plan
@@ -610,8 +624,8 @@ impl PreparedStep {
                 .write_artifacts(&step.directory)
                 .map_err(|_| "cannot write step results")?;
         }
-        if let Some((file, _)) = measurement {
-            step.metrics.export(file)?;
+        if let Some(share) = share {
+            step.metrics.export(share.statistics)?;
         }
         // The other results are on disk, so that a failure here hides none.
         let corrupt = evidence.as_ref().map_or(0, |evidence| evidence.corrupt());

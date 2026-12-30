@@ -12,8 +12,8 @@ use std::{
     path::{Path, PathBuf},
 };
 
-/// Accepted on input. It has no count of delete markers.
-const LEGACY: u32 = 1;
+/// Of the stager, and of the first engines. It has no count of delete markers.
+const STAGED: u32 = 1;
 const VERSION: u32 = 2;
 const COMPLETE: &str = "complete";
 const MAX_BYTES: u64 = 64 << 10;
@@ -59,8 +59,8 @@ pub struct Completion {
     source_record_count: u64,
     unique_record_count: u64,
     selected_record_count: u64,
-    #[serde(default)]
-    excluded_delete_marker_count: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    excluded_delete_marker_count: Option<u64>,
     manifest_bytes: u64,
     manifest_sha256: String,
 }
@@ -83,8 +83,13 @@ impl Completion {
         producer_id: &str,
         counts: Counts,
     ) -> Result<Self, Error> {
+        let version = match producer_kind {
+            Producer::EngineStep => VERSION,
+            Producer::CliStager => STAGED,
+        };
+        let markers = counts.delete_markers;
         let record = Self {
-            version: VERSION,
+            version,
             status: COMPLETE.into(),
             run_id,
             producer_kind,
@@ -93,7 +98,7 @@ impl Completion {
             source_record_count: counts.source,
             unique_record_count: counts.unique,
             selected_record_count: counts.selected,
-            excluded_delete_marker_count: counts.delete_markers,
+            excluded_delete_marker_count: (version == VERSION || markers > 0).then_some(markers),
             manifest_bytes: evidence.bytes,
             manifest_sha256: evidence.sha256.clone(),
         };
@@ -169,12 +174,12 @@ impl Completion {
             source: self.source_record_count,
             unique: self.unique_record_count,
             selected: self.selected_record_count,
-            delete_markers: self.excluded_delete_marker_count,
+            delete_markers: self.excluded_delete_marker_count.unwrap_or(0),
         }
     }
 
     fn check(&self, run_id: i64, kind: Producer, id: &str, artifact: &str) -> Result<(), Error> {
-        let reason = if !matches!(self.version, LEGACY | VERSION) || self.status != COMPLETE {
+        let reason = if !matches!(self.version, STAGED | VERSION) || self.status != COMPLETE {
             "has an unsupported version or status"
         } else if run_id <= 0 || self.run_id != run_id {
             "belongs to another run"
@@ -184,7 +189,7 @@ impl Completion {
             "belongs to another file"
         } else if self.source_record_count < self.unique_record_count
             || self.unique_record_count < self.selected_record_count
-            || (self.version == LEGACY && self.excluded_delete_marker_count != 0)
+            || (self.version == STAGED && self.counts().delete_markers != 0)
         {
             "has inconsistent counts"
         } else {

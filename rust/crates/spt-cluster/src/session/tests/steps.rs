@@ -199,8 +199,15 @@ async fn corruption_is_known_before_any_evidence_arrives() {
     until(&mut client, 1, Phase::Succeeded).await;
     client.release(1).await.unwrap();
     assert_eq!(corrupt(), 5);
+    client.prepare(2, input(false)).await.unwrap();
+    assert!(client.poll(2).await.is_ok());
+    // No later reply takes anything back.
     FOUND.store(4, Ordering::Relaxed);
-    assert!(client.poll(2).await.is_err());
+    assert_eq!(
+        client.poll(2).await,
+        Err("inconsistent worker corruption count")
+    );
+    assert_eq!(corrupt(), 5);
     drop(client);
     let _ = exit.await;
 }

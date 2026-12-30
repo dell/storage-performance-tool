@@ -136,8 +136,8 @@ impl Canonical {
         let mut cached = resident(length);
         let mut starts = Starts::new();
         let mut sizes = SizeBounds::default();
+        let changed = "the integrity manifest changed while it was read";
         // Offsets are relative to the file, so keep the header as well.
-        let mut whole = true;
         let evidence = check(&file, |record, offset, line| {
             if sizes.items.is_multiple_of(4096) && stop() {
                 return Err(Error::Cancelled);
@@ -148,13 +148,15 @@ impl Canonical {
                 if bytes.is_empty() {
                     bytes.resize(offset as usize, 0);
                 }
-                whole &= bytes.len() + line.len() <= length as usize;
+                if bytes.len() + line.len() > length as usize {
+                    return Err(Error::Invalid(changed.into()));
+                }
                 bytes.extend_from_slice(line);
             }
             Ok(())
         })?;
-        if evidence.bytes != length || !whole {
-            return Err("the integrity manifest changed while it was read".into());
+        if evidence.bytes != length {
+            return Err(changed.into());
         }
         let storage = cached.map_or(Storage::Disk(file), Storage::Memory);
         let manifest = Self {
@@ -219,4 +221,28 @@ impl Canonical {
 
 fn uncommitted(error: Error) -> String {
     format!("integrity input is not committed by the expected producer: {error}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_manifest_that_grows_while_it_is_read_is_refused() {
+        let mut file = tempfile::tempfile().unwrap();
+        let mut text = b"bucket,key,size,version_id\n".to_vec();
+        let mut index = |rows: std::ops::Range<u32>, length: Option<u64>| {
+            rows.for_each(|i| text.extend(format!("b,k{i:05},1,\n").bytes()));
+            std::io::Write::write_all(&mut file, &text).unwrap();
+            text.clear();
+            let mut own = file.try_clone().unwrap();
+            own.rewind().unwrap();
+            let length = length.unwrap_or_else(|| own.metadata().unwrap().len());
+            Canonical::index(own, length, &|| false).map(|(manifest, _)| manifest.sizes.items)
+        };
+        assert_eq!(index(0..10, None), Ok(10));
+        let opened = 27 + 10 * 12;
+        assert!(index(10..20, Some(opened)).unwrap_err().contains("changed"));
+        assert_eq!(index(20..20, None), Ok(20));
+    }
 }

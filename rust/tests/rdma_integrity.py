@@ -235,7 +235,9 @@ def a_failed_request_is_not_corruption(run, work):
         assert r.code == 1 and r.custody()["failed"] == 10 == r.count["token"], r.output
         assert reason in (r.steps[0] / "errors.log").read_text(), (reason, (r.steps[0] / "errors.log").read_text())
         assert r.total("CountCorrupt") == 0 and r.table("integrity.failures.csv", FAILURES) == []
-        assert r.table("integrity.performance.csv", integrity.PERFORMANCE) == []
+        # An intact object of another size was hashed all the same.
+        hashed = r.table("integrity.performance.csv", integrity.PERFORMANCE)
+        assert [row["objects"] for row in hashed] == (["10"] if args else []), hashed
         discard(path.with_name(path.name + ".out.csv"))
 
 

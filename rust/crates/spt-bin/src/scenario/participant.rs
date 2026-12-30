@@ -1,5 +1,5 @@
 //! Dedicated authenticated worker entry point. No scenario or CLI parsing.
-use super::{PreparedStep, ValidatedStep, driver, integrity, settings};
+use super::{PreparedStep, Share, ValidatedStep, driver, integrity, settings};
 use spt_cluster::session::{Artifact, Finished, Prepared, Progress, StepInput};
 use spt_integrity::tables::{FAILURES, PERFORMANCE};
 use std::{
@@ -63,9 +63,6 @@ pub fn prepare(input: StepInput, stop: &AtomicBool, workspace: &Path) -> Option<
         inventory,
     )
     .ok()?;
-    if input.output {
-        validated.output = Some(root.path().join("items.csv"));
-    }
     // An empty shard has no object from which to infer a bucket. It
     // still has to resolve and bind every path before voting Prepared.
     let mut idle_paths = None;
@@ -155,15 +152,22 @@ impl Participant {
         let row = last.clone();
         let publish: spt_api::Publisher = Arc::new(move |value| *row.lock().unwrap() = Some(value));
         let mut statistics = tempfile::tempfile().ok()?;
-        let outcome =
-            step.execute_with_measurement(stop, &publish, Some((&mut statistics, progress)));
+        let items = output
+            .then(|| tempfile::tempfile_in(root.path()))
+            .transpose()
+            .ok()?;
+        let share = Share {
+            statistics: &mut statistics,
+            items: items.as_ref().map(File::try_clone).transpose().ok()?,
+            progress,
+        };
+        let outcome = step.execute_share(stop, &publish, Some(share));
         let success = outcome.is_ok();
         // Only expose known local diagnoses. Storage errors and peer text
         // may contain private data and must never be copied verbatim.
         let reason = match outcome.as_ref().err().map(String::as_str) {
             Some("target bucket does not exist") => Some("Target bucket does not exist."),
             Some("target bucket check timed out") => Some("Target bucket check timed out."),
-            Some("cannot create fresh item output") => Some("Cannot create worker item output."),
             Some("cannot write integrity evidence") => Some("Cannot write integrity evidence."),
             Some(driver::paths::CLEANUP) => Some(driver::paths::CLEANUP),
             _ => None,
@@ -229,12 +233,8 @@ impl Participant {
                 Err(_) => return None,
             }
         }
-        if output {
-            match File::open(root.path().join("items.csv")) {
-                Ok(file) => result.attach(Artifact::Items, file).ok()?,
-                Err(e) if !success && e.kind() == std::io::ErrorKind::NotFound => (),
-                Err(_) => return None,
-            }
+        if let Some(items) = items {
+            result.attach(Artifact::Items, items).ok()?;
         }
         // Unlink names before returning. Only the registered descriptors survive.
         root.close().ok()?;

@@ -417,6 +417,16 @@ def another_version_proves_nothing(run, work):
             r = run(write_verify(8, "--cleanup", *route), versioned=True, mode=mode)
             assert r.code == 1 and len(r.objects) == 8 and not r.count["DELETE"], (mode, route, r.output)
             assert "another object version" in (r.steps[1] / "errors.log").read_text()
+    # Not even if the manifest asks for no version.
+    objects = {key: [("v1", *held[0][1:])] for key, held in stored(4).items()}
+    path = inventory(work, {key: [("", *held[0][1:])] for key, held in objects.items()})
+    out = path.with_name(path.name + ".out.csv")
+    for mode, right in [("", 4), ("unnamed", 4), ("two names", 0), ("then none", 0), ("none first", 0)]:
+        for route in ([], ["--storage-net-interfaces=lo"]):
+            r = run(read(path, *route), objects=objects, mode=mode)
+            assert r.custody()["accepted"] == right == len(committed(out, "read")), (mode, route, r.output)
+            assert r.total("CountCorrupt") == 0
+            discard(out)
 
 
 @case
@@ -518,11 +528,15 @@ def another_size_proves_nothing(run, work):
     for changed in (data, b""):
         r = run(read(path), objects=objects | {"/fixture/o002": [("", changed, describe(changed))]})
         assert r.code == 0 and (r.custody()["accepted"], r.custody()["failed"]) == (3, 1), r.output
-        assert r.total("CountCorrupt") == 0 and r.performance("read_verify")[0] == 3
+        assert r.total("CountCorrupt") == 0 and r.performance("read_verify")[0] == 4
         assert "another size than in its manifest" in (r.steps[0] / "errors.log").read_text()
         out = path.with_name(path.name + ".out.csv")
         assert [row[1] for row in committed(out, "read")] == ["o000", "o001", "o003"]
         discard(out)
+    with fleet(work) as workers:
+        r = run(read_verify(path, *workers.args), objects=objects | {"/fixture/o002": [("", data, describe(data))]})
+        assert r.code == 1 and counts(r.index()) == [4, 4, 3, 0, 1], r.output
+        assert sum(workers.hashed(r, "read_verify", 0).values()) == 4
 
 
 @case
@@ -578,9 +592,10 @@ def a_replaced_row_is_never_deleted(run, work):
     directory = work.with_name(work.name + "-run")
     r = run(write_verify(n, "--cleanup", f"--prefix={prefix}", "--threads=16"), directory=directory,
             objects={foreign: [("", b"an earlier file", {})]}, stop=lambda server: server.count["GET"] == n, act=change)
-    # The cleanup may have started before, with the right rows.
+    # The cleanup may have started before, with the right rows. The last check
+    # of the run can still find the other one.
     assert replaced and foreign in r.objects and r.count["DELETE"] in (0, n), (r.count, r.output)
-    assert r.code == (1 if r.count["DELETE"] == 0 else 0), r.output
+    assert r.code == 1 or r.count["DELETE"] == n and r.code == 0, r.output
 
 
 @case
@@ -744,6 +759,8 @@ def a_deferred_run_is_verified_later(run, work):
     assert (later.work / "verify-input.csv").read_bytes() == (r.work / "written.csv").read_bytes()
     record = json.loads((later.work / "verify-input.complete.json").read_text())
     assert (record["producer_kind"], record["producer_id"]) == ("cli_stager", "spt-cli-items-stager-v1")
+    # As in v5, only an engine has a count of delete markers.
+    assert record["version"] == 1 and "excluded_delete_marker_count" not in record, record
     assert [p["phase"] for p in summary["digest_performance"]["phases"]] == ["read_verify"]
     assert "initial_write_delay_seconds_max_node" not in summary["digest_performance"]
 
@@ -868,6 +885,67 @@ def a_full_disk_does_not_hide_corruption(run, work):
             act=lambda process: resource.prlimit(process.pid, resource.RLIMIT_FSIZE, (0, 0)))
     assert r.code == 20 and "detected 1 corrupt object(s)" in r.output, r.output
     assert "finalization also failed" in r.output and not (r.work / "index.json").exists(), r.output
+
+
+@case
+def lost_or_changed_evidence_does_not_hide_corruption(run, work):
+    objects = stored(6)
+    path = inventory(work, objects)
+    directory = work.with_name(work.name + "-run")
+
+    def damage(number, path, data, meta):
+        if number == 6:
+            time.sleep(1)
+        return (data, {}) if number < 3 else None
+
+    def forge(_):
+        """Put other failures in place of those that the run is writing."""
+        (step,) = (directory / "log").glob("*-verify")
+        rows = [f"t,n,{step.name},s3,o{i},,,r,digest_mismatch,sha256,,,,,,1" for i in range(9)]
+        (step / "integrity.failures.csv").unlink()
+        (step / "integrity.failures.csv").write_text("\n".join([",".join(FAILURES), *rows, ""]))
+    with fleet(work) as workers:
+        for args in ([], workers.args):
+            # Without any file, the count is still known.
+            where = directory if args else work.with_name(work.name + "-first")
+            r = run(read_verify(path, "--threads=1", *args), objects=objects, directory=where, damage=damage,
+                    stop=lambda server: server.count["GET"] == 6,
+                    act=lambda _: (where / "log").rename(where / "gone"))
+            assert r.code == 20 and "detected 2 corrupt object(s)" in r.output, r.output
+            assert "also failed" in r.output and not r.index()["complete"], r.output
+    # The measured number counts, not that of the rows.
+    directory = work.with_name(work.name + "-forged")
+    r = run(read_verify(path, "--threads=1"), objects=objects, directory=directory, damage=damage,
+            stop=lambda server: server.count["GET"] == 6, act=forge)
+    assert r.code == 20 and "detected 2 corrupt object(s)" in r.output, r.output
+    assert not r.index()["complete"] and r.index()["corrupt_count"] == 2, r.output
+    assert "has 9 rows, but CountCorrupt is 2" in r.output, r.output
+
+
+@case
+def a_smaller_selection_hides_no_object(run, work):
+    objects = stored(6)
+    path = inventory(work, objects)
+    missing = objects.pop("/fixture/o005")
+    assert missing
+
+    def forge(process):
+        """Name only what is there, with a record that fits."""
+        source = directory / "verify-input.csv"
+        lines = source.read_text().splitlines(keepends=True)
+        text = "".join(lines[:-1]).encode()
+        record = source.with_name("verify-input.complete.json")
+        changed = json.loads(record.read_text())
+        changed |= {name: 5 for name in changed if name.endswith("_record_count")}
+        changed |= {"manifest_bytes": len(text), "manifest_sha256": sha(text)}
+        for file, content in [(source, text), (record, json.dumps(changed).encode())]:
+            file.unlink()
+            file.write_bytes(content)
+    directory = work.with_name(work.name + "-run")
+    r = run(read_verify(path, "--threads=1"), objects=objects, directory=directory, act=forge,
+            damage=lambda number, *_: time.sleep(1) if number == 5 else None,
+            stop=lambda server: server.count["GET"] == 5)
+    assert r.code == 1 and "do not reconcile: selected=5 attempted=6 verified=5 remaining=0" in r.output, r.output
 
 
 class Fleet:

@@ -39,12 +39,17 @@ impl Session for Worker {
 }
 
 fn private_session(pid: u32) -> std::path::PathBuf {
-    let items = fs::read_dir(format!("/proc/{pid}/fd"))
+    let root = fs::read_dir(format!("/proc/{pid}/fd"))
         .unwrap()
         .filter_map(|entry| fs::read_link(entry.ok()?.path()).ok())
-        .find(|path| path.ends_with("items.csv"))
+        .find_map(|path| {
+            let step = path.parent()?;
+            let name = step.file_name()?.to_str()?;
+            // Nobody can replace the finished objects, which have no name.
+            assert!(!path.ends_with("items.csv"));
+            name.starts_with("spt-step-").then(|| step.to_owned())
+        })
         .unwrap();
-    let root = items.parent().unwrap();
     assert!(root.starts_with("/tmp"));
     let session = root.parent().unwrap();
     assert!(

@@ -95,7 +95,7 @@ fn canonical(source: &Path, root: &Path, id: i64, cancel: &AtomicBool) -> Result
         }
     };
     let (sealed, source, unique) = sort(next, root, Sealed::new(staged.file()), cancel)?;
-    let evidence = sealed.evidence(unique);
+    let evidence = sealed.evidence(unique)?;
     let input = root.join(INPUT);
     staged.create(&input)?;
     let counts = Counts {
@@ -127,7 +127,8 @@ pub fn conclude(rt: &Runtime, run: &Run, id: i64, result: Outcome) -> (Outcome, 
         let id = step.overlay["load"]["step"]["id"].as_str();
         id.is_some_and(|id| steps.join(id).is_dir())
     };
-    if !run.output.join(INPUT).is_file() && !run.steps.iter().any(began) {
+    let evidence = run.output.join(INPUT).is_file() || run.steps.iter().any(began);
+    if !evidence && spt_bin::damaged() == 0 {
         return (result, None);
     }
     let cancel = cancellation(rt, 0);
@@ -318,7 +319,7 @@ impl Conclusion<'_> {
             self.summary.corrupt_count = *failures.as_ref().unwrap_or(&0);
             read = self.totals(id, OpType::Read)?;
             self.summary.verification_attempted_count = read.succeeded + read.failed;
-            self.summary.corrupt_count = read.corrupt.max(self.summary.corrupt_count);
+            self.summary.corrupt_count = read.corrupt;
             let (rows, corrupt) = (failures?, read.corrupt);
             if rows != corrupt {
                 return Err(format!(
@@ -327,7 +328,7 @@ impl Conclusion<'_> {
             }
         }
 
-        let selected = self.selected(reading.is_some())?;
+        let (selected, input) = self.selected(reading.is_some())?;
         let summary = &mut self.summary;
         summary.selection_counts_valid = true;
         summary.selection_source_count = selected.source;
@@ -347,7 +348,7 @@ impl Conclusion<'_> {
             }
             return Ok(reader.is_none());
         };
-        let verified = self.promote(id, VERIFIED)?;
+        let (verified, done) = self.promote(id, VERIFIED)?;
         if verified != Counts::all(read.succeeded) {
             return Err(format!(
                 "{VERIFIED} has {} objects, but {} READ operations succeeded",
@@ -355,14 +356,15 @@ impl Conclusion<'_> {
             ));
         }
         self.summary.verified_count = verified.selected;
-        self.summary.remaining_count = self
-            .remaining()
+        let remaining = self
+            .remaining(input, done)
             .map_err(|e| format!("derive {REMAINING}: {e}"))?;
+        self.summary.remaining_count = remaining;
         let attempted = self.summary.verification_attempted_count;
-        if attempted != selected.selected {
+        let (selected, verified) = (selected.selected, verified.selected);
+        if attempted != selected || verified + remaining != selected {
             return Err(format!(
-                "verification operation counts do not reconcile: selected={} attempted={attempted} verified={}",
-                selected.selected, verified.selected
+                "verification operation counts do not reconcile: selected={selected} attempted={attempted} verified={verified} remaining={remaining}"
             ));
         }
         hashed.push((id, Phase::ReadVerify));
@@ -370,15 +372,16 @@ impl Conclusion<'_> {
         Ok(true)
     }
 
-    /// The objects to verify, from the manifest that names them.
-    fn selected(&self, reading: bool) -> Result<Counts, String> {
+    /// The objects to verify, and the manifest that names them.
+    fn selected(&self, reading: bool) -> Result<(Counts, File), String> {
         match &self.spec.source {
             Source::Supplied(_) => {
                 let input = self.root.join(INPUT);
                 Completion::claim(&input, self.id, Producer::CliStager, STAGER)
                     .and_then(|record| {
-                        record.matches(&validate(self.open(&input)?)?)?;
-                        Ok(record.counts())
+                        let mut rows = self.open(&input)?;
+                        record.matches(&validate(&mut rows)?)?;
+                        Ok((record.counts(), rows.0))
                     })
                     .map_err(|e| format!("check {INPUT}: {e}"))
             }
@@ -394,7 +397,7 @@ impl Conclusion<'_> {
                 self.promote(id, INPUT)
             }
             Source::Written(id) => {
-                let written = self.promote(id, WRITTEN)?;
+                let (written, rows) = self.promote(id, WRITTEN)?;
                 let created = self.totals(id, OpType::Create)?.succeeded;
                 if written != Counts::all(created) {
                     return Err(format!(
@@ -402,7 +405,7 @@ impl Conclusion<'_> {
                         written.selected
                     ));
                 }
-                Ok(written)
+                Ok((written, rows))
             }
         }
     }
@@ -455,8 +458,9 @@ impl Conclusion<'_> {
         Ok(staged)
     }
 
-    /// Publish a manifest that `step` has committed as one of the run.
-    fn promote(&self, step: &str, name: &str) -> Result<Counts, String> {
+    /// Publish a manifest that `step` has committed as one of the run, and
+    /// return what was checked. Its name may soon stand for another file.
+    fn promote(&self, step: &str, name: &str) -> Result<(Counts, File), String> {
         let source = self.step(step).join(name);
         let destination = self.root.join(name);
         if !Completion::path(&source).is_file() {
@@ -468,11 +472,14 @@ impl Conclusion<'_> {
             // Check the copy, so that nothing can change in between.
             let file = staged.file();
             file.rewind().map_err(|e| Error::Io("read the copy", e))?;
-            record.matches(&validate(Until(file, self.cancel))?)?;
+            record.matches(&validate(Until(&mut *file, self.cancel))?)?;
+            let rows = file
+                .try_clone()
+                .map_err(|e| Error::Io("keep the copy", e))?;
             staged.create_or_match(&destination)?;
             // Not the file, which could have changed since it was read.
             record.publish_or_match(&destination)?;
-            Ok(record.counts())
+            Ok((record.counts(), rows))
         };
         promote().map_err(|e: Error| format!("promote {name} from step {step}: {e}"))
     }
@@ -503,13 +510,10 @@ impl Conclusion<'_> {
     }
 
     /// Publish the selected objects that are not verified, for another run.
-    fn remaining(&self) -> Result<u64, Error> {
-        let input = match self.spec.source {
-            Source::Written(_) => WRITTEN,
-            Source::Listed(_) | Source::Supplied(_) => INPUT,
-        };
-        let input = self.open(&self.root.join(input))?.0;
-        let verified = self.open(&self.root.join(VERIFIED))?.0;
+    fn remaining(&self, mut input: File, mut verified: File) -> Result<u64, Error> {
+        for file in [&mut input, &mut verified] {
+            file.rewind().map_err(|e| Error::Io("read it again", e))?;
+        }
         let mut staged = Staged::new(self.root)?;
         let (_, rows) = subtract(input, verified, staged.file(), self.cancel)?;
         staged.create_or_match(&self.root.join(REMAINING))?;
@@ -625,7 +629,7 @@ impl Conclusion<'_> {
         let root = self.root.display();
         let mut lines = Vec::new();
         if s.finalization_error.is_none() {
-            lines.push(if s.verification_deferred {
+            let mut counts = if s.verification_deferred {
                 format!(
                     "Integrity: verification deferred; selected={} attempted=0 verified=0",
                     s.selection_count
@@ -639,7 +643,12 @@ impl Conclusion<'_> {
                     s.remaining_count,
                     s.corrupt_count
                 )
-            });
+            };
+            if s.excluded_delete_marker_count > 0 {
+                let markers = s.excluded_delete_marker_count;
+                counts.push_str(&format!(" excluded_delete_markers={markers}"));
+            }
+            lines.push(counts);
             let d = &s.digest_performance;
             lines.push(format!(
                 "Integrity digest work: objects={} bytes={} worker_seconds={:.6} mean_worker_mib_per_second={:.3} additional_payload_passes={}",

@@ -183,12 +183,13 @@ impl<W: Write> Sealed<W> {
     }
 
     /// What was written, with this many records.
-    pub fn evidence(self, rows: u64) -> Evidence {
-        Evidence {
+    pub fn evidence(mut self, rows: u64) -> Result<Evidence, Error> {
+        self.out.flush().context("write manifest")?;
+        Ok(Evidence {
             rows,
             bytes: self.bytes,
             sha256: hex::encode(self.hash.finish()),
-        }
+        })
     }
 }
 

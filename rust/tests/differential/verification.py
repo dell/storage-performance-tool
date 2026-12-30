@@ -40,7 +40,7 @@ CASES = {}
 def case(name, code, args, objects=None, mode="", versioned=False, damage=None, items=None, unlike=None, **params):
     """`params` go to v5's generator, `args` are the same for `spt run`.
     `unlike` are the objects that v5 and the native binary leave unverified,
-    where they differ on purpose."""
+    where they differ on purpose, and whether they hash the same."""
     CASES[name] = {"code": code, "args": args, "objects": objects or {}, "mode": mode, "versioned": versioned,
                    "damage": damage, "items": items, "unlike": unlike,
                    "params": {"Threads": 1, "Bucket": "fixture", "RunID": 77, "Label": "pair",
@@ -99,6 +99,8 @@ reads("list-pages", 0, {f"/fixture/{i:05}": held for i in range(1200) for held i
       "--threads=8", Threads=8)
 reads("list-groups", 0, renamed(stored(9), "a/") | renamed(stored(7), "b/") | renamed(stored(5), "c/") | stored(3),
       "--threads=2", Threads=2)
+reads("list-divided", 0, renamed(stored(9), "a/") | renamed(stored(7), "b/") | renamed(stored(5), "c/"),
+      "--threads=2", Threads=2)
 reads("list-prefix", 0, renamed(stored(9), "p/") | stored(4), "--prefix=p/", "--object-count=5", Prefix="p/",
       ObjectCount=5)
 reads("list-current", 0, layers(12))
@@ -110,11 +112,11 @@ reads("list-nothing-allowed", 0, {}, "--allow-empty-selection", AllowEmptySelect
 reads("list-fails", 1, stored(5), mode=lambda number, query, text: 403)
 # v5 calls all of these right.
 reads("another-version", 1, {path: held for path, held in layers(9).items() if held[-1][1] is not None},
-      items=inventory, mode="latest", unlike=(0, 6))
-reads("another-size", 1, stored(6), items=inventory, unlike=(0, 1),
+      items=inventory, mode="latest", unlike=(0, 6, False))
+reads("another-size", 1, stored(6), items=inventory, unlike=(0, 1, True),
       damage=lambda n, path, data, meta: (data[1:], describe(data[1:])) if n == 2 else None)
 # v5 does not escape the percent sign, and asks for the object "a/b".
-reads("percent-sign", 0, {"/fixture/a%2Fb": [("", b"x", describe(b"x"))]}, unlike=(1, 0))
+reads("percent-sign", 0, {"/fixture/a%2Fb": [("", b"x", describe(b"x"))]}, unlike=(1, 0, False))
 
 
 class Pair:
@@ -229,8 +231,28 @@ class Pair:
                 thread.join()
             assert server.failure is None, server.failure
         self.output = (result.stdout + result.stderr).decode()
-        index = json.loads((directory / "out/index.json").read_text())
-        return result.returncode, verdict(index["integrity"])
+        root = directory / "out"
+        index = json.loads((root / "index.json").read_text())
+        files = {path.name: content(path) for path in root.iterdir() if path.is_file() and path.name != "index.json"}
+        assert {f["name"] for f in index["runFiles"]} == set(files), index
+        return result.returncode, {"verdict": verdict(index["integrity"]), "objects left": len(server.objects),
+                                   "files": self.portable(files)}
+
+    def portable(self, files):
+        """The files of a run without the names that only it has."""
+        own = {"step", "run_id", "producer_id"}
+        if self.case["params"]["WorkloadType"] == "write-verify":
+            own |= {"key", "manifest_bytes", "manifest_sha256", "actual_digest", "expected_digest",
+                    "returned_version_id", "requested_version_id"}
+
+        def strip(value):
+            if isinstance(value, dict):
+                return {k: v for k, v in value.items() if k not in own}
+            if isinstance(value, str):
+                rows = [row.split(",") for row in value.splitlines()]
+                return [row[-2] for row in rows] if "key" in own else rows
+            return value and sorted([field for field in row if field[0] not in own] for row in value)
+        return {name: strip(value) for name, value in files.items()}
 
 
 def verdict(summary):
@@ -246,7 +268,7 @@ def verdict(summary):
 def content(path):
     """A file without what differs between any two runs."""
     text = path.read_text()
-    uncommitted = not path.with_suffix("").with_suffix(".complete.json").exists()
+    uncommitted = not path.with_name(path.name.removesuffix(".csv") + ".complete.json").exists()
     if text == ",".join(MANIFEST) + "\n" and path.name.endswith("verify-input.csv") and uncommitted:
         return None  # v5 creates it before the first page.
     if path.suffix == ".json":
@@ -273,26 +295,40 @@ def differences(a, b, path=""):
         for key in sorted({*a, *b}, key=str):
             yield from differences(a.get(key), b.get(key), f"{path}/{key}")
     elif a != b:
-        yield f"{path}: Java {a!r:.600} native {b!r:.600}"
+        yield path, f"{path}: Java {a!r:.600} native {b!r:.600}"
+
+
+def intended(same_hashing):
+    """Where a run differs that has not verified the same objects."""
+    record = [f"verified.complete.json/{name}" for name in (
+        "manifest_bytes", "manifest_sha256", "selected_record_count", "source_record_count", "unique_record_count")]
+    hashing = [] if same_hashing else ["integrity.performance.csv"]
+    counts = ["remaining_count", "verified_count"] + ([] if same_hashing else ["hashed", "phases"])
+    return {f"/verdict/{name}" for name in counts} | {"/results/verify-remaining.csv", "/steps/STEP/totals"} | {
+        f"/{place}/{name}" for place in ("results", "steps/STEP") for name in ["verified.csv", *record, *hashing]}
 
 
 def compare(options, name, top):
     pair = Pair(options, name, top / name)
     java, java_output = pair.engine(False), pair.output
     native, native_output = pair.engine(True), pair.output
-    code, summary = pair.whole()
+    code, whole = pair.whole()
     if native["engine failed"] and not java["engine failed"] and name == "all-corrupt":
         native["engine failed"] = False  # v5 leaves a step without any success to its CLI.
-    found = list(differences(java, native))
-    found += list(differences(java["verdict"], summary, "spt run"))
+    found = dict(differences(java, native))
+    if pair.case["unlike"]:
+        left, right, same_hashing = pair.case["unlike"]
+        counts = [(v["remaining_count"], v["corrupt_count"], v["complete"]) for v in (java["verdict"], native["verdict"])]
+        places = {re.sub(r"pair-[0-9.-]+-verify", "STEP", place) for place in found}
+        if counts == [(left, 0, True), (right, 0, True)] and places == intended(same_hashing):
+            found = {}
+    found = list(found.values())
+    # `spt run` does all of it as the native engine and v5's CLI together.
+    parts = {"verdict": native["verdict"], "objects left": len(native["objects left"]),
+             "files": pair.portable(native["results"])}
+    found += [text.replace("Java", "in parts") for _, text in differences(parts, whole, "spt run")]
     if code != pair.case["code"]:
         found.append(f"spt run: exit code {code}")
-    if pair.case["unlike"]:
-        counts = [(v["remaining_count"], v["corrupt_count"], v["complete"]) for v in
-                  (java["verdict"], native["verdict"], summary)]
-        a, b = pair.case["unlike"]
-        if counts == [(a, 0, True), (b, 0, True), (b, 0, True)] and code == pair.case["code"]:
-            found = []
     if found and options.verbose:
         found += ["Java: " + java_output[-3000:], "native: " + native_output[-3000:], "run: " + pair.output[-3000:]]
     return found

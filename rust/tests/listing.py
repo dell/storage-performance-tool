@@ -120,6 +120,7 @@ def frozen(path, producer="list", run=77):
     """The rows of a selection, and the counts in its record."""
     record = json.loads(path.with_name(path.name.removesuffix(".csv") + ".complete.json").read_text())
     text = path.read_bytes()
+    assert record["version"] == 2, record
     assert (record["manifest_bytes"], record["manifest_sha256"]) == (len(text), integrity.sha(text)), record
     assert (record["producer_id"], record["run_id"], record["status"]) == (producer, run, "complete"), record
     rows = manifest(path)
@@ -209,6 +210,11 @@ def a_listing_may_be_divided(run, work):
     assert log(r).count("WARN | StorageDriver | main | list: cannot divide the listing by") == 4
     assert "by '/': HTTP 501" in log(r)
     discard(path)
+    # One delimiter shows an object that the groups of another one leave out.
+    r = run(discover(work), objects=objects, mode=lambda n, query, text: text.replace(
+        "<CommonPrefixes><Prefix>d5/</Prefix></CommonPrefixes>", "") if query.get("delimiter") == "/" else text)
+    assert r.code == 0 and r.count["LIST"] == 4 + 1 and frozen(path)[0] == rows(objects), (r.count, r.output)
+    discard(path)
     # A prefix from elsewhere would select foreign objects.
     r = run(discover(work, small, prefix="d1"), objects=objects,
             mode=lambda n, query, text: text.replace("d1/", "x/") if "delimiter" in query else text)
@@ -234,6 +240,7 @@ def every_version_is_selected(run, work):
     summary = r.index()
     assert r.code == 0 and counts(summary) == [n, n, n, 0, 0] and r.count["LIST"] == 1, r.output
     assert summary["excluded_delete_marker_count"] == markers == 7
+    assert " excluded_delete_markers=7\n" in r.output, r.output
     assert manifest(r.work / "verify-input.csv") == rows(objects, every=True)
     assert r.total("CountSucc", 0) == n + markers
     for size in (1, 5):
@@ -282,6 +289,8 @@ def an_incomplete_listing_selects_nothing(run, work):
         (2, lambda text: text.replace("<IsT", "<EncodingType>url</EncodingType><IsT"), "its keys are encoded"),
         (2, lambda text: text.replace("<IsT", "<CommonPrefixes><Prefix>o0/</Prefix></CommonPrefixes><IsT"),
          "groups of keys in place of the keys"),
+        (2, lambda text: text.replace("<Prefix>o0<", "<Prefix>o<"), "a listing of another prefix"),
+        (2, lambda text: text.replace("<IsT", "<KeyCount>all</KeyCount><IsT"), "it has no valid count"),
     ]:
         r = run(discover(work, *one, prefix="o0"), objects=objects,
                 mode=lambda n, query, text: change(text) if n == number else text)

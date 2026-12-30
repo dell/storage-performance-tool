@@ -15,7 +15,7 @@ use spt_integrity::{
     ALGORITHM, Completion, Counts, Manifest, Producer, Record, Sealed, Writer,
     metadata::{Headers, Metadata, Observer, Verdict},
     publish::{self, Staged},
-    select,
+    select, subtract,
     tables::{
         self, FAILURES, FAILURES_HEADER, PERFORMANCE, PERFORMANCE_HEADER, Phase, Work,
         read_failures, read_performance, write_header,
@@ -38,6 +38,8 @@ const MAX_VERSION: usize = 1024;
 
 /// The settings under `storage.integrity`, for a step in metadata mode.
 pub(crate) struct Settings {
+    /// The selected objects. A worker has only its share, without a name.
+    input: Option<PathBuf>,
     /// Who must have committed the input. `None` accepts any manifest.
     pub origin: Option<Origin>,
     exact: Option<u64>,
@@ -107,6 +109,7 @@ impl Settings {
             .as_u64()
             .filter(|&n| i64::try_from(n).is_ok())
             .ok_or("storage.integrity.selection.maxCount must be non-negative")?;
+        let named = |value: &Value| value.as_str().is_some_and(|s| !s.trim().is_empty());
         if !spt_core::uses_s3(v) {
             return Err(
                 "storage.integrity.mode=metadata needs storage.driver.type s3 or s3-rdma".into(),
@@ -125,7 +128,6 @@ impl Settings {
                 "storage.integrity.selection.requireNonEmpty is valid only for LIST".into(),
             );
         }
-        let named = |value: &Value| value.as_str().is_some_and(|s| !s.trim().is_empty());
         let item = &v["item"];
         let output = named(&item["output"]["file"]);
         let selection = (op == OpType::List).then_some(Selection { max, nonempty });
@@ -179,7 +181,9 @@ impl Settings {
             return Err("integrity manifests require a positive run.id".into());
         }
         let text = |value: &Value| value.as_str().unwrap_or_default().to_owned();
+        let input = &item["input"]["file"];
         Ok(Some(Self {
+            input: named(input).then(|| text(input).into()),
             origin,
             exact,
             selection,
@@ -242,12 +246,20 @@ impl Hashing {
     }
 }
 
+/// Where the objects of a step go.
+pub(crate) enum Destination {
+    /// A fresh manifest, with its completion record beside it.
+    Manifest(PathBuf),
+    /// The controller sorts and commits the rows of all its workers. The file
+    /// has no name, since a later step may delete what it lists.
+    Share(File),
+}
+
 struct Output {
-    path: PathBuf,
+    /// Absent for a share.
+    path: Option<PathBuf>,
     // Successful objects in the order in which they finished.
     rows: Mutex<Writer<File>>,
-    /// The controller sorts and commits the rows of all its workers.
-    share: bool,
 }
 
 /// What a step in metadata mode proves. All lanes share it.
@@ -306,30 +318,29 @@ fn phase(op: OpType) -> Option<Phase> {
 }
 
 impl Evidence {
-    /// A worker runs a `share` of a step.
     pub fn start(
         settings: Settings,
         op: OpType,
         step: &Path,
         listing: Option<Listing>,
-        output: Option<PathBuf>,
-        share: bool,
+        output: Option<Destination>,
     ) -> Result<Self, String> {
         let output = output
-            .map(|path| {
-                if path.exists() || Completion::path(&path).exists() {
-                    return Err("cannot create fresh item output".to_owned());
-                }
-                let rows = if share {
-                    File::create_new(&path).ok()
-                } else {
-                    publish::unnamed(directory(&path)).ok()
-                }
-                .ok_or("cannot create fresh item output")?;
+            .map(|output| {
+                let (path, rows) = match output {
+                    Destination::Share(rows) => (None, rows),
+                    Destination::Manifest(path) => {
+                        if path.exists() || Completion::path(&path).exists() {
+                            return Err("cannot create fresh item output".to_owned());
+                        }
+                        let rows = publish::unnamed(directory(&path))
+                            .map_err(|_| "cannot create fresh item output")?;
+                        (Some(path), rows)
+                    }
+                };
                 Ok(Output {
                     rows: Mutex::new(Writer::new(rows).map_err(|e| e.to_string())?),
                     path,
-                    share,
                 })
             })
             .transpose()?;
@@ -478,20 +489,21 @@ impl Evidence {
         };
         let rows = output.rows.into_inner().unwrap().finish();
         let rows = rows.map_err(|_| "cannot persist item handoff")?;
-        if output.share {
-            return Ok(());
+        match output.path {
+            Some(path) => self.settings.hand_off(&path, vec![rows], None, end, cancel),
+            None => Ok(()),
         }
-        self.settings
-            .hand_off(&output.path, vec![rows], end, cancel)
     }
 }
 
 impl Settings {
-    /// Publish the finished objects of all `parts` at `path`.
+    /// Publish the finished objects of all `parts` at `path`. They have to
+    /// be among those of `input`, if it is given.
     fn hand_off(
         &self,
         path: &Path,
         parts: Vec<File>,
+        input: Option<&Path>,
         end: &Outcome,
         cancel: &AtomicBool,
     ) -> Result<(), String> {
@@ -508,7 +520,7 @@ impl Settings {
             }
         }
         let exact = self.exact.is_none_or(|n| n == end.succeeded);
-        commit(path, parts, self, end, exact, cancel)
+        commit(path, parts, input, self, end, exact, cancel)
             .map_err(|e| format!("cannot commit the integrity manifest: {e}"))?;
         if end.complete && !exact {
             return Err(format!(
@@ -524,6 +536,7 @@ impl Settings {
 fn commit(
     path: &Path,
     parts: Vec<File>,
+    input: Option<&Path>,
     settings: &Settings,
     end: &Outcome,
     exact: bool,
@@ -552,11 +565,18 @@ fn commit(
     let max = settings.selection.as_ref().map_or(0, |s| s.max);
     let max = if max == 0 { u64::MAX } else { max };
     let (sealed, source, unique) = select(next, dir, Sealed::new(staged.file()), max, cancel)?;
-    let evidence = sealed.evidence(unique.min(max));
+    let evidence = sealed.evidence(unique.min(max))?;
     if unique == 0 && settings.selection.as_ref().is_some_and(|s| s.nonempty) {
         return Err(spt_integrity::Error::Invalid(
             "LIST discovery found no objects, refusing to start a destructive DELETE".into(),
         ));
+    }
+    if let Some(input) = input {
+        let io = |e| spt_integrity::Error::Io("compare it with the selected objects", e);
+        let input = File::open(input).map_err(io)?;
+        let mut rows = staged.file().try_clone().map_err(io)?;
+        rows.rewind().map_err(io)?;
+        subtract(input, rows, io::sink(), cancel)?;
     }
     staged.create(path)?;
     if !end.complete || !exact {
@@ -632,12 +652,13 @@ impl Proof {
     }
 
     /// Check the other files against the operations of the worker. Every
-    /// object that was read completely has been hashed.
+    /// object that was read completely has been hashed, also when it was not
+    /// the selected one and its operation failed.
     pub fn check(
         &mut self,
         settings: &Settings,
         op: OpType,
-        [accepted, corrupt]: [u64; 2],
+        [accepted, failed, corrupt]: [u64; 3],
         reconciled: bool,
     ) -> Result<(), String> {
         let own = [&*settings.identity.step, &settings.identity.driver];
@@ -669,8 +690,8 @@ impl Proof {
                     foreign(&row[1..3])
                 });
             let rows = rows.map_err(|e| e.to_string())?;
-            let known = accepted + corrupt;
-            if rows > 1 || hashed < known || (op == OpType::Read && reconciled && hashed != known) {
+            let read = op == OpType::Read && reconciled;
+            if rows > 1 || hashed < accepted + corrupt || read && hashed > accepted + failed {
                 return Err("inconsistent number of hashed objects".into());
             }
         }
@@ -725,7 +746,8 @@ pub(crate) fn merge(
         table.flush().map_err(unwritten)?;
     }
     match output {
-        Some(path) => settings.hand_off(path, parts, end, cancel),
+        // A later step may delete whatever a worker named here.
+        Some(path) => settings.hand_off(path, parts, settings.input.as_deref(), end, cancel),
         None => Ok(()),
     }
 }
@@ -1025,15 +1047,15 @@ impl Checker {
             content,
             landed,
         } = received;
-        // Its digest says nothing about the selected version.
-        if !record.version.is_empty() {
-            let known = !seen.version.is_empty();
-            if seen.ambiguous || known && seen.version != record.version {
-                return Err(self.failed((Failure::Storage, RequestError::WrongVersion)));
-            }
-            if !known {
-                self.evidence.unnamed.fetch_add(1, Relaxed);
-            }
+        // Its digest says nothing about the selected version. Without one,
+        // the current version may have any name, but only one.
+        let expected = &record.version;
+        let named = !expected.is_empty() && !seen.version.is_empty();
+        if seen.ambiguous || named && seen.version != *expected {
+            return Err(self.failed((Failure::Storage, RequestError::WrongVersion)));
+        }
+        if !expected.is_empty() && !named {
+            self.evidence.unnamed.fetch_add(1, Relaxed);
         }
         // The end of the connection may have come early, which is not the
         // object's fault. It says nothing about registered memory.
@@ -1045,15 +1067,15 @@ impl Checker {
         {
             return Err(self.failed((Failure::Storage, RequestError::Transport)));
         }
-        // It is intact, but was stored after the selection.
-        if verdict.failure.is_none() && verdict.actual.size != record.size {
-            return Err(self.failed((Failure::Storage, RequestError::WrongSize)));
-        }
         self.hashing.add(Hashing {
             objects: 1,
             bytes: verdict.actual.size,
             time: verdict.hashing,
         });
+        // It is intact, but was stored after the selection.
+        if verdict.failure.is_none() && verdict.actual.size != record.size {
+            return Err(self.failed((Failure::Storage, RequestError::WrongSize)));
+        }
         if verdict.failure.is_some() {
             // The engine records the failed operation right after this, even
             // if its row cannot be written.
@@ -1199,6 +1221,7 @@ mod tests {
 
     fn settings() -> Settings {
         Settings {
+            input: None,
             origin: None,
             exact: None,
             selection: None,
@@ -1265,37 +1288,39 @@ mod tests {
         };
         let read = |n: &[u64]| performance(Read, "s3", n);
         let write = |n: &[u64]| performance(Create, "s3", n);
-        assert!(check(Read, failures("s", 2), read(&[5]), [3, 2], true));
-        assert!(check(Read, failures("s", 0), read(&[]), [0, 0], true));
-        assert!(check(Create, None, write(&[9]), [5, 0], true));
-        assert!(check(Delete, None, None, [5, 0], true));
-        assert!(check(List, None, None, [5, 0], true));
+        assert!(check(Read, failures("s", 2), read(&[5]), [3, 2, 2], true));
+        assert!(check(Read, failures("s", 0), read(&[]), [0, 0, 0], true));
+        assert!(check(Create, None, write(&[9]), [5, 0, 0], true));
+        assert!(check(Delete, None, None, [5, 0, 0], true));
+        assert!(check(List, None, None, [5, 0, 0], true));
+        // An intact object of another size was hashed as well.
+        assert!(check(Read, failures("s", 2), read(&[6]), [3, 3, 2], true));
         // A result can be lost after its hash only in an unreconciled step.
-        assert!(check(Read, failures("s", 2), read(&[6]), [3, 2], false));
+        assert!(check(Read, failures("s", 2), read(&[6]), [3, 2, 2], false));
         for (op, failures, performance, counts) in [
-            (Read, failures("s", 2), read(&[6]), [3, 2]),
-            (Read, failures("s", 1), read(&[5]), [3, 2]),
-            (Read, failures("other", 2), read(&[5]), [3, 2]),
-            (Read, failures("s", 2), read(&[4]), [3, 2]),
-            (Read, failures("s", 2), read(&[]), [3, 2]),
-            (Read, failures("s", 2), read(&[5, 0]), [3, 2]),
-            (Read, failures("s", 2), write(&[5]), [3, 2]),
+            (Read, failures("s", 2), read(&[6]), [3, 2, 2]),
+            (Read, failures("s", 1), read(&[5]), [3, 2, 2]),
+            (Read, failures("other", 2), read(&[5]), [3, 2, 2]),
+            (Read, failures("s", 2), read(&[4]), [3, 2, 2]),
+            (Read, failures("s", 2), read(&[]), [3, 2, 2]),
+            (Read, failures("s", 2), read(&[5, 0, 0]), [3, 2, 2]),
+            (Read, failures("s", 2), write(&[5]), [3, 2, 2]),
             (
                 Read,
                 failures("s", 2),
                 performance(Read, "fs", &[5]),
-                [3, 2],
+                [3, 2, 2],
             ),
-            (Read, failures("s", 2), None, [3, 2]),
-            (Read, None, read(&[5]), [3, 2]),
-            (Read, file(b"key\n"), read(&[5]), [3, 2]),
-            (Create, None, write(&[4]), [5, 0]),
-            (Create, None, None, [5, 0]),
-            (Create, failures("s", 0), write(&[5]), [5, 0]),
-            (Create, None, write(&[5]), [4, 1]),
-            (Delete, None, read(&[5]), [5, 0]),
-            (List, None, read(&[5]), [5, 0]),
-            (List, failures("s", 0), None, [5, 0]),
+            (Read, failures("s", 2), None, [3, 2, 2]),
+            (Read, None, read(&[5]), [3, 2, 2]),
+            (Read, file(b"key\n"), read(&[5]), [3, 2, 2]),
+            (Create, None, write(&[4]), [5, 0, 0]),
+            (Create, None, None, [5, 0, 0]),
+            (Create, failures("s", 0), write(&[5]), [5, 0, 0]),
+            (Create, None, write(&[5]), [4, 1, 1]),
+            (Delete, None, read(&[5]), [5, 0, 0]),
+            (List, None, read(&[5]), [5, 0, 0]),
+            (List, failures("s", 0), None, [5, 0, 0]),
         ] {
             assert!(!check(op, failures, performance, counts, true));
         }
@@ -1332,7 +1357,7 @@ mod tests {
             let path = dir.path().join(format!("{runs}.csv"));
             let never = AtomicBool::new(false);
             settings
-                .hand_off(&path, parts.collect(), &end, &never)
+                .hand_off(&path, parts.collect(), None, &end, &never)
                 .map(|()| {
                     let rows = std::fs::read_to_string(&path).ok()?;
                     let record = Completion::claim(&path, 7, Producer::EngineStep, "s");
@@ -1361,6 +1386,52 @@ mod tests {
                 .unwrap_err()
                 .contains("no objects")
         );
+    }
+
+    #[test]
+    fn a_worker_cannot_add_an_object() {
+        let dir = tempfile::tempdir().unwrap();
+        let manifest = |out: File, keys: &[(&str, u64)]| {
+            let mut writer = Writer::new(out).unwrap();
+            for &(key, size) in keys {
+                let record = Record {
+                    bucket: "b".into(),
+                    key: key.into(),
+                    size,
+                    version: String::new(),
+                };
+                writer.write(&record).unwrap();
+            }
+            writer.finish().unwrap()
+        };
+        let input = dir.path().join("input.csv");
+        let selected = [("a", 1), ("b", 2), ("c", 3)];
+        manifest(File::create(&input).unwrap(), &selected);
+        let end = Outcome {
+            succeeded: 2,
+            delete_markers: 0,
+            failed: 0,
+            complete: true,
+        };
+        let never = AtomicBool::new(false);
+        for (i, (rows, right)) in [
+            ([("c", 3), ("a", 1)], true),
+            ([("c", 3), ("foreign", 1)], false),
+            ([("c", 3), ("a", 2)], false),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let path = dir.path().join(format!("{i}.csv"));
+            let parts = rows.map(|row| manifest(tempfile::tempfile().unwrap(), &[row]));
+            let result = settings().hand_off(&path, parts.into(), Some(&input), &end, &never);
+            assert_eq!(
+                (result.is_ok(), path.exists()),
+                (right, right),
+                "{result:?}"
+            );
+            assert_eq!(Completion::path(&path).exists(), right);
+        }
     }
 
     #[test]
