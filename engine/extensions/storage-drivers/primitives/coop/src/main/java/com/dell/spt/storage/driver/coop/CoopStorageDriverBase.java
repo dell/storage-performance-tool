@@ -55,7 +55,7 @@ public abstract class CoopStorageDriverBase<I extends Item, O extends Operation<
 	static final long DEFAULT_CHILD_OP_ENQUEUE_TIMEOUT_MILLIS = 30_000L;
 	/**
 	 * The most operations {@link #put(List, int, int)} queues under one hold of the admission lock.
-	 * With integrity metadata it queues them one at a time.
+	 * Objects it has to hash first, for integrity metadata, it queues one at a time.
 	 */
 	static final int OPS_QUEUED_PER_LOCK = 64;
 	/**
@@ -194,9 +194,7 @@ public abstract class CoopStorageDriverBase<I extends Item, O extends Operation<
 			throwUnchecked(new EOFException());
 		}
 		final var lifecycle = operationLifecycle();
-		// Integrity preparation hashes the whole object: queue each one as soon as it is hashed.
 		final boolean integrity = integrityMetadataEnabled();
-		final int opsPerHold = integrity ? 1 : OPS_QUEUED_PER_LOCK;
 		var i = from;
 		try {
 			while (i < to && isStarted()) {
@@ -204,7 +202,9 @@ public abstract class CoopStorageDriverBase<I extends Item, O extends Operation<
 				// the lock is shared with every event loop's direct dispatch, and one hold per
 				// operation left the generator parked behind them for much of the run. Preparing may
 				// hash an object or request a bucket, so a stop or the dispatch deadline ends the run
-				// before its next operation.
+				// before its next operation. A created object that is hashed whole is queued as soon as
+				// it is hashed; a generator's batch is all of one type, so its first operation decides.
+				final int opsPerHold = integrity && ops.get(i).type() == OpType.CREATE ? 1 : OPS_QUEUED_PER_LOCK;
 				final int end = Math.min(to, i + Math.min(inOpQueue.remainingCapacity(), opsPerHold));
 				if (end <= i) {
 					break;
@@ -273,8 +273,8 @@ public abstract class CoopStorageDriverBase<I extends Item, O extends Operation<
 
 	/**
 	 * A failure preparing a later operation of a batch must not hide the operations this call has
-	 * already queued: the caller would offer them again. The call reports the accepted prefix; the
-	 * failing operation is first in the caller's next call, which then reports the failure itself.
+	 * already queued: the caller would offer them again. The call reports the accepted prefix, and the
+	 * caller offers the rest again: the call that has the failing operation first reports the failure.
 	 * An {@link Error} or a terminal failure is thrown once the prefix is dispatched: it ends the step.
 	 */
 	private int keepAcceptedPrefix(final int accepted, final Throwable t) {
@@ -1556,9 +1556,10 @@ public abstract class CoopStorageDriverBase<I extends Item, O extends Operation<
 	}
 
 	/**
-	 * Completes {@code op}; {@code wakeDispatcher} is {@code false} only when the caller still owns
-	 * the completed operation's permit and will either hand it to the next operation directly or
-	 * release it and wake the dispatcher itself, so the per-completion unpark is not paid twice.
+	 * Completes {@code op}; {@code wakeDispatcher} is {@code false} only when the caller either hands
+	 * the completed operation's permit to the next operation directly, or releases it and wakes the
+	 * dispatcher itself, so the per-completion unpark is not paid twice. A result that is not accepted
+	 * wakes nobody here, so a caller that released the permit must then wake the dispatcher.
 	 */
 	@SuppressWarnings("unchecked")
 	protected final boolean handleCompleted(final O op, final boolean wakeDispatcher) {

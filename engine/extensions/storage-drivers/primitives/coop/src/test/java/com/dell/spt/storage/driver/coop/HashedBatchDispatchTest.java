@@ -113,6 +113,7 @@ class HashedBatchDispatchTest {
 	private static final class UndispatchedDriver extends CoopStorageDriverMock<DataItem, Operation<DataItem>> {
 		private final AtomicBoolean signaled;
 		private final List<Boolean> wakeUps = new ArrayList<>();
+		private final List<Long> queuedBeforePrepare = new ArrayList<>();
 		private boolean first;
 
 		private UndispatchedDriver() throws Exception {
@@ -133,6 +134,7 @@ class HashedBatchDispatchTest {
 				wakeUps.add(signaled.getAndSet(false));
 			}
 			first = false;
+			queuedBeforePrepare.add(scheduledOpCount());
 			return super.prepare(op);
 		}
 
@@ -272,6 +274,23 @@ class HashedBatchDispatchTest {
 			final var onlyAtTheEnd = new ArrayList<>(Collections.nCopies(BATCH - 1, false));
 			onlyAtTheEnd.add(true);
 			assertEquals(onlyAtTheEnd, driver.wakeUps(batchPut, ops(OpType.READ)));
+		}
+	}
+
+	/** Reads share one hold of the admission lock, as without integrity metadata; a hashed object does not wait for the next. */
+	@Test
+	void aRangePutQueuesReadsInOneRunAndHashedObjectsOneAtATime() throws Exception {
+		try (var driver = new UndispatchedDriver()) {
+			driver.start();
+			assertEquals(BATCH, driver.put(ops(OpType.READ), 0, BATCH));
+			assertEquals(Collections.nCopies(BATCH, 0L), driver.queuedBeforePrepare);
+			driver.queuedBeforePrepare.clear();
+			assertEquals(BATCH, driver.put(ops(OpType.CREATE), 0, BATCH));
+			final var oneAtATime = new ArrayList<Long>();
+			for (long queued = BATCH; queued < 2 * BATCH; queued++) {
+				oneAtATime.add(queued);
+			}
+			assertEquals(oneAtATime, driver.queuedBeforePrepare);
 		}
 	}
 

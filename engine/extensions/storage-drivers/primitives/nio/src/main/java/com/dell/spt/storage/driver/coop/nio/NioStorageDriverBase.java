@@ -196,10 +196,12 @@ public abstract class NioStorageDriverBase<I extends Item, O extends Operation<I
 						// check if the op is invoked 1st time
 						if (PENDING.equals(op.status())) {
 							if (!isStarted() || !beginDispatchOrSettle(op)) {
-								// Permit already acquired in submit() — release it
-								concurrencyThrottle.release();
+								// Permit already acquired in submit() — release it. No completion
+								// follows, so nothing else would wake a dispatcher waiting for it.
+								releaseCompletedPermit();
 								operationLifecycle().unattempted(op);
 								processedCount++;
+								signalDispatchCapacityAvailable();
 								continue;
 							}
 							// Permit already acquired in submit() — mark active
@@ -353,12 +355,19 @@ public abstract class NioStorageDriverBase<I extends Item, O extends Operation<I
 			}
 		}
 
+		/**
+		 * Publishes the result of an operation whose permit is already released, then wakes the
+		 * dispatcher: also when the output rejects the result or throws, because the permit is free
+		 * all the same and no later completion may follow.
+		 */
 		private void handleCompletedSafely(final O op) {
 			try {
-				handleCompleted(op);
+				handleCompleted(op, false);
 			} catch (final Throwable cause) {
 				throwUncheckedIfInterrupted(cause);
 				logOperationFailure(cause, "I/O operation completion failure");
+			} finally {
+				signalDispatchCapacityAvailable();
 			}
 		}
 
