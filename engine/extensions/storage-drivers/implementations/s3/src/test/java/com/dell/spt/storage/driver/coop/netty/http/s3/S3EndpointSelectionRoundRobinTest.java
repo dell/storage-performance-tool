@@ -142,7 +142,7 @@ final class S3EndpointSelectionRoundRobinTest {
 						0, OpType.CREATE, item, null, "/bucket", CREDENTIAL, null, 0, ITEM_SIZE);
 
 		assertTrue(run.driver().put(upload));
-		final var result = awaitMultipart(run);
+		final var result = awaitComposite(run);
 
 		assertEquals(Operation.Status.SUCC, result.status());
 		final var phases = requests.stream()
@@ -345,7 +345,7 @@ final class S3EndpointSelectionRoundRobinTest {
 						0, OpType.CREATE, item, null, "/bucket", CREDENTIAL, null, 0, ITEM_SIZE);
 
 		assertTrue(run.driver().put(upload));
-		final var result = awaitMultipart(run);
+		final var result = awaitComposite(run);
 
 		assertEquals(Operation.Status.SUCC, result.status());
 		final var parts = requests.stream().filter(r -> r.query() != null && r.query().contains("partNumber="))
@@ -370,7 +370,7 @@ final class S3EndpointSelectionRoundRobinTest {
 						0, OpType.CREATE, item, null, "/bucket", CREDENTIAL, null, 0, ITEM_SIZE);
 
 		assertTrue(run.driver().put(upload));
-		final var result = awaitMultipart(run);
+		final var result = awaitComposite(run);
 
 		assertEquals(Operation.Status.SUCC, result.status());
 		final var parts = requests.stream().filter(r -> r.query() != null && r.query().contains("partNumber="))
@@ -703,19 +703,6 @@ final class S3EndpointSelectionRoundRobinTest {
 			Thread.sleep(10);
 		}
 		assertEquals(count, requests.size(), () -> "requests: " + requests);
-	}
-
-	private Operation<?> awaitMultipart(final Run run) throws InterruptedException {
-		final var deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(RESULT_TIMEOUT_SECONDS);
-		while (System.nanoTime() < deadline) {
-			final var result = run.results().poll();
-			final var completed = requests.stream()
-							.anyMatch(r -> "POST".equals(r.method()) && r.query() != null && !r.query().contains("uploads"));
-			if (result != null && completed) {
-				return result;
-			}
-		}
-		throw new AssertionError("multipart upload did not finish: " + requests);
 	}
 
 	/** Nothing more arrives after the {@code count} requests already recorded. */
