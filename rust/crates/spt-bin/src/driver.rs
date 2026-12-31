@@ -1,4 +1,11 @@
 //! One immutable plan per step, one mutable client per lane.
+#[cfg_attr(
+    not(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    )),
+    allow(dead_code)
+)]
 pub(crate) mod paths;
 use serde_json::Value;
 use spt_api::Publisher;

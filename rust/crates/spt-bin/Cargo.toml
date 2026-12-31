@@ -39,20 +39,17 @@ spt-orchestrator = { path = "../spt-orchestrator", features = ["controller"] }
 spt-metrics = { path = "../spt-metrics" }
 spt-tui = { path = "../spt-tui" }
 
+tempfile = "3"
 serde.workspace = true
 spt-nic = { path = "../spt-nic" }
 
 [target.'cfg(unix)'.dependencies]
 rustix = { version = "1", features = ["process", "param", "fs"] }
 
-[target.'cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))'.dependencies]
-tempfile = "3"
-
 [target.'cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))'.dev-dependencies]
 tokio = { workspace = true, features = ["process"] }
 
 [dev-dependencies]
-tempfile = "3"
 hex.workspace = true
 
 [lints]

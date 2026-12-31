@@ -108,7 +108,7 @@ fn encode(
             &options.interfaces,
             &options.endpoints,
             options.rdma,
-            linux::resolve_ipv4,
+            spt_nic::resolve_ipv4,
         )
     });
     let build = spt_bin::build();

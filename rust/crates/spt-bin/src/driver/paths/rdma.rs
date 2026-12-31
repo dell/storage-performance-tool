@@ -196,7 +196,7 @@ impl Settings {
 /// UDP socket only looks up the route, no packet is sent.
 pub(super) fn routed(endpoint: &str, port: u16) -> Option<Ipv4Addr> {
     let host = endpoint.split_once(':').map_or(endpoint, |(host, _)| host);
-    let address = spt_nic::linux::resolve_ipv4(host)?;
+    let address = spt_nic::resolve_ipv4(host)?;
     let socket = std::net::UdpSocket::bind("0.0.0.0:0").ok()?;
     socket.connect((address, port.max(1))).ok()?;
     match socket.local_addr().ok()?.ip() {

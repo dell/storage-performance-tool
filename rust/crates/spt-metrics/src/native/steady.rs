@@ -205,7 +205,7 @@ impl Series {
         let third = rates.len() / 3;
         let first = rates[..third].iter().sum::<f64>();
         let last = rates[rates.len() - third..].iter().sum::<f64>();
-        let trend = (first > 0.).then(|| 100. * (last - first) / first);
+        let trend = (first > 0.).then_some(100. * (last - first) / first);
         let mean = rates.iter().sum::<f64>() / rates.len() as f64;
         let cv = (mean > 0.).then(|| {
             let squares = rates.iter().map(|x| (x - mean).powi(2)).sum::<f64>();
