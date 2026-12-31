@@ -195,7 +195,8 @@ public abstract class CoopStorageDriverBase<I extends Item, O extends Operation<
 		}
 		final var lifecycle = operationLifecycle();
 		// Integrity preparation hashes the whole object: queue each one as soon as it is hashed.
-		final int opsPerHold = integrityMetadataEnabled() ? 1 : OPS_QUEUED_PER_LOCK;
+		final boolean integrity = integrityMetadataEnabled();
+		final int opsPerHold = integrity ? 1 : OPS_QUEUED_PER_LOCK;
 		var i = from;
 		try {
 			while (i < to && isStarted()) {
@@ -219,13 +220,22 @@ public abstract class CoopStorageDriverBase<I extends Item, O extends Operation<
 					prepareFailure = t;
 				}
 				if (prepared > i) {
+					final int queuedBefore = i;
 					admissionLock.lock();
 					try {
-						while (i < prepared && admissionOpen && offerIncomingOperation(ops.get(i))) {
-							i++;
+						try {
+							while (i < prepared && admissionOpen && offerIncomingOperation(ops.get(i))) {
+								i++;
+							}
+						} finally {
+							// Also after a failure, and before the lock frees the operations to be sent.
+							scheduledOpCount.add(i - queuedBefore);
 						}
 					} finally {
 						admissionLock.unlock();
+					}
+					if (integrity && i > queuedBefore) {
+						signalHashedOperation(ops.get(i - 1));
 					}
 				}
 				if (prepareFailure != null) {
@@ -243,7 +253,6 @@ public abstract class CoopStorageDriverBase<I extends Item, O extends Operation<
 			return keepAcceptedPrefix(i - from, t);
 		}
 		final var n = i - from;
-		scheduledOpCount.add(n);
 		if (n > 0) {
 			signalDispatch();
 		}
@@ -251,14 +260,24 @@ public abstract class CoopStorageDriverBase<I extends Item, O extends Operation<
 	}
 
 	/**
+	 * Wakes the dispatcher during a batch for an operation just queued, if queueing it took a hash:
+	 * hashing the rest of the batch may take minutes, and with nothing in flight no completion would
+	 * wake it. While every permit is in use it does nothing: the next completion sends the operation
+	 * itself, or releases its permit and wakes the dispatcher, and the end of the batch wakes it too.
+	 */
+	private void signalHashedOperation(final O op) {
+		if (op.type() == OpType.CREATE && concurrencyThrottle.availablePermits() > 0) {
+			signalDispatch();
+		}
+	}
+
+	/**
 	 * A failure preparing a later operation of a batch must not hide the operations this call has
 	 * already queued: the caller would offer them again. The call reports the accepted prefix; the
 	 * failing operation is first in the caller's next call, which then reports the failure itself.
-	 * An {@link Error} or a terminal failure is thrown once the prefix is counted and dispatched: it
-	 * ends the step.
+	 * An {@link Error} or a terminal failure is thrown once the prefix is dispatched: it ends the step.
 	 */
 	private int keepAcceptedPrefix(final int accepted, final Throwable t) {
-		scheduledOpCount.add(accepted);
 		signalDispatch();
 		if (t instanceof Error error) {
 			throw error;
@@ -282,6 +301,7 @@ public abstract class CoopStorageDriverBase<I extends Item, O extends Operation<
 		if (!isStarted() || !admissionOpen) {
 			throwUnchecked(new EOFException());
 		}
+		final boolean integrity = integrityMetadataEnabled();
 		var n = 0;
 		try {
 			for (final var nextOp : ops) {
@@ -292,11 +312,15 @@ public abstract class CoopStorageDriverBase<I extends Item, O extends Operation<
 				try {
 					if (admissionOpen && offerIncomingOperation(nextOp)) {
 						n++;
+						scheduledOpCount.increment();
 					} else {
 						break;
 					}
 				} finally {
 					admissionLock.unlock();
+				}
+				if (integrity) {
+					signalHashedOperation(nextOp);
 				}
 			}
 		} catch (final Throwable t) {
@@ -305,7 +329,6 @@ public abstract class CoopStorageDriverBase<I extends Item, O extends Operation<
 			}
 			return keepAcceptedPrefix(n, t);
 		}
-		scheduledOpCount.add(n);
 		if (n > 0) {
 			signalDispatch();
 		}
