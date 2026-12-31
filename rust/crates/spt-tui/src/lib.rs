@@ -32,7 +32,7 @@ pub struct Display {
 
 #[derive(Default)]
 struct Pending {
-    latest: Option<Sample>,
+    latest: Option<Vec<Sample>>,
     result: Option<(String, mpsc::Sender<()>)>,
     finished: bool,
 }
@@ -62,16 +62,16 @@ impl Display {
                     ..State::default()
                 };
                 while rx.recv().is_ok() {
-                    let (sample, result) = {
+                    let (samples, result) = {
                         let mut pending = worker.lock().unwrap();
                         (pending.latest.take(), pending.result.take())
                     };
-                    if let Some(sample) = sample {
-                        state.draw(sample, &mut output);
+                    if let Some(samples) = samples {
+                        state.draw(samples, &mut output);
                     }
                     if let Some((line, done)) = result {
-                        if state.screen.take().is_some() && !state.history.is_empty() {
-                            let _ = writeln!(output, "{}", state.last.line());
+                        if state.screen.take().is_some() {
+                            state.print(&mut output);
                         }
                         let _ = writeln!(output, "{line}");
                         let _ = done.send(());
@@ -83,13 +83,18 @@ impl Display {
     }
 
     /// Slow consumers skip intermediate samples without losing the latest one.
+    /// A mixed step has a row for each of its operations.
     pub fn update(&self, snapshot: &Value) {
-        let Some(sample) = Sample::read(snapshot) else {
+        let samples = match snapshot {
+            Value::Array(rows) => rows.iter().map(Sample::read).collect(),
+            row => Sample::read(row).map(|sample| vec![sample]),
+        };
+        let Some(samples) = samples.filter(|samples: &Vec<_>| !samples.is_empty()) else {
             return;
         };
         let mut pending = self.pending.lock().unwrap();
         if !pending.finished {
-            pending.latest = Some(sample);
+            pending.latest = Some(samples);
             let _ = self.wake.try_send(());
         }
     }
@@ -180,13 +185,13 @@ impl Drop for Screen {
 struct State {
     screen: Option<Screen>,
     minimal: bool,
-    last: Sample,
+    last: Vec<Sample>,
     history: Vec<u64>,
 }
 
 impl State {
-    fn draw(&mut self, sample: Sample, output: &mut impl Write) {
-        self.record(sample);
+    fn draw(&mut self, samples: Vec<Sample>, output: &mut impl Write) {
+        self.record(samples);
         if let Some(mut screen) = self.screen.take() {
             if screen.0.draw(|frame| self.render(frame)).is_ok() {
                 self.screen = Some(screen);
@@ -195,31 +200,69 @@ impl State {
             // Recover the normal terminal before falling back to text.
             drop(screen);
         }
-        let _ = writeln!(output, "{}", self.last.line());
+        self.print(output);
     }
 
-    fn record(&mut self, sample: Sample) {
+    fn print(&self, output: &mut impl Write) {
+        for sample in &self.last {
+            let _ = writeln!(output, "{}", sample.line());
+        }
+    }
+
+    fn record(&mut self, samples: Vec<Sample>) {
         const MAX_POINTS: usize = 120;
-        if sample.id != self.last.id || sample.operation != self.last.operation {
+        let step = |samples: &[Sample]| -> Vec<_> {
+            let names = samples.iter().map(|s| (s.id.clone(), s.operation.clone()));
+            names.collect()
+        };
+        if step(&samples) != step(&self.last) {
             self.history.clear();
         }
         if self.history.len() == MAX_POINTS {
             self.history.remove(0);
         }
-        self.history.push(sample.rate.round() as u64);
-        self.last = sample;
+        let rate: f64 = samples.iter().map(|sample| sample.rate).sum();
+        self.history.push(rate.round() as u64);
+        self.last = samples;
+    }
+
+    /// One operation of a mixed step.
+    fn operation(sample: &Sample) -> Line<'static> {
+        let failed = format!("  failed {}", sample.fail);
+        Line::from(vec![
+            format!(" {:<7}", sample.operation).bold(),
+            format!("{:>12}", sample.success).green(),
+            if sample.fail == 0 {
+                failed.white()
+            } else {
+                failed.red()
+            },
+            format!(
+                "  active {}  {:.1} op/s  {:.2} MiB/s  {:.1} us",
+                sample.active,
+                sample.rate,
+                sample.bandwidth,
+                sample.latency.unwrap_or_default()
+            )
+            .into(),
+        ])
     }
 
     fn render(&self, frame: &mut Frame<'_>) {
-        let s = &self.last;
+        let Some(s) = self.last.first() else {
+            return;
+        };
+        let mixed = self.last.len() > 1;
+        let height = if mixed { self.last.len() + 1 } else { 4 };
         let [title, stats, chart, footer] = Layout::vertical([
             Constraint::Length(1),
-            Constraint::Length(4),
+            Constraint::Length(height as u16),
             Constraint::Max(9),
             Constraint::Length(1),
         ])
         .areas(frame.area());
-        let header = format!(" SPT   {}   {}   {:.1}s ", s.operation, s.id, s.elapsed);
+        let operation = if mixed { "MIXED" } else { &s.operation };
+        let header = format!(" SPT   {operation}   {}   {:.1}s ", s.id, s.elapsed);
         frame.render_widget(Line::from(header).black().on_cyan().bold(), title);
         let errors = format!("    Failed  {}", s.fail);
         let mut lines = vec![
@@ -240,6 +283,12 @@ impl State {
         let details = s.details();
         if !details.is_empty() {
             lines.push(Line::from(details));
+        }
+        if mixed {
+            lines = self.last.iter().map(Self::operation).collect();
+            if let Some(percent) = s.progress {
+                lines.push(Line::from(format!(" {percent:.0}%")));
+            }
         }
         frame.render_widget(Paragraph::new(lines), stats);
         if !self.minimal && chart.height >= 3 {
@@ -318,7 +367,10 @@ impl Sample {
             latency: timing["latency_mean_us"].as_f64(),
             duration: timing["duration_mean_us"].as_f64(),
             ttfb: timing["ttfb"]["mean_us"].as_f64(),
-            progress: value["completion_percent"].as_f64(),
+            // A mixed step is as far as its operations are together.
+            progress: value["overall_completion_percent"]
+                .as_f64()
+                .or_else(|| value["completion_percent"].as_f64()),
             id: label("step_id"),
             operation: label("op_type"),
             elapsed,
@@ -396,16 +448,52 @@ mod tests {
         assert!(rx.try_recv().is_ok());
         assert!(rx.try_recv().is_err());
         assert_eq!(
-            display
-                .pending
-                .lock()
-                .unwrap()
-                .latest
-                .as_ref()
-                .unwrap()
-                .success,
+            display.pending.lock().unwrap().latest.as_ref().unwrap()[0].success,
             500
         );
+    }
+
+    #[test]
+    fn every_operation_of_a_mixed_step_is_shown() {
+        let row = |op, success, rate| {
+            json!({"step_id":"mixed","op_type":op,"count_succ":success,"count_fail":1,"tp_avg":rate,
+                "completion_percent":10.0,"overall_completion_percent":40.0})
+        };
+        let rows = [row("READ", 30, 3.0), row("STAT", 7, 2.0)];
+        let mut state = State::default();
+        let mut output = Vec::new();
+        let read = || rows.iter().map(|row| Sample::read(row).unwrap()).collect();
+        state.draw(read(), &mut output);
+        let output = String::from_utf8(output).unwrap();
+        assert_eq!(output.lines().count(), 2);
+        assert!(output.contains("mixed READ 0.0s | success=30 failed=1"));
+        assert!(output.contains("mixed STAT 0.0s | success=7 failed=1") && output.contains("40%"));
+        state.record(read());
+        assert_eq!(state.history, [5, 5]);
+        for size in [(80, 16), (8, 2)] {
+            let mut terminal = Terminal::new(TestBackend::new(size.0, size.1)).unwrap();
+            terminal.draw(|frame| state.render(frame)).unwrap();
+            let view = terminal.backend().to_string();
+            assert!(
+                size.0 == 8
+                    || ["MIXED", "READ", "30", "STAT", "2.0 op/s", "40%"]
+                        .iter()
+                        .all(|text| view.contains(text)),
+                "{view}"
+            );
+        }
+        // Display::update reads them the same way, but not a list with others.
+        let display = Display {
+            pending: Arc::default(),
+            wake: mpsc::sync_channel(1).0,
+        };
+        let latest = || display.pending.lock().unwrap().latest.take();
+        display.update(&json!([rows[0], {"secret":"private"}]));
+        assert!(latest().is_none());
+        display.update(&json!([]));
+        assert!(latest().is_none());
+        display.update(&json!(rows));
+        assert_eq!(latest().unwrap().len(), 2);
     }
 
     #[test]
@@ -483,11 +571,11 @@ mod tests {
     fn dashboard_handles_small_terminals_and_bounds_history() {
         let mut state = State::default();
         for rate in 0..500 {
-            state.record(Sample {
+            state.record(vec![Sample {
                 rate: rate as f64,
                 operation: "READ".into(),
                 ..Sample::default()
-            });
+            }]);
         }
         assert_eq!(state.history.len(), 120);
         for minimal in [true, false] {
@@ -501,7 +589,7 @@ mod tests {
             let mut small = Terminal::new(TestBackend::new(8, 2)).unwrap();
             small.draw(|frame| state.render(frame)).unwrap();
         }
-        state.record(Sample::default());
+        state.record(vec![Sample::default()]);
         assert_eq!(state.history, [0]);
     }
 

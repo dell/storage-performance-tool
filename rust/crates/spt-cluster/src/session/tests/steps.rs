@@ -2,6 +2,7 @@ use super::*;
 use crate::inventory::CHUNK_BYTES;
 use serde_json::json;
 use spt_config::Config;
+use spt_core::StepKind;
 use std::{
     io::Write,
     sync::atomic::{AtomicU64, AtomicUsize},
@@ -30,8 +31,9 @@ fn input(with_inventory: bool) -> StepInput {
     StepInput {
         config: base.for_participant(&[]),
         inventory,
+        deletes: None,
         output: false,
-        precondition: false,
+        kind: StepKind::Ordinary,
     }
 }
 
@@ -74,7 +76,7 @@ async fn session(lease: Duration, state: Arc<Counters>) -> (DuplexStream, Contro
                     .ok()?;
                 assert_eq!(plan.open().ok()?.len(), Some(2000));
             }
-            if input.precondition {
+            if input.kind == StepKind::Precondition {
                 return None;
             }
             Some(Work(state.clone()))
@@ -247,7 +249,7 @@ async fn rejected_and_unprepared_steps_cannot_start() {
         let (pipe, mut client, exit) = session(LONG, state.clone()).await;
         if case == 1 {
             let mut item = input(false);
-            item.precondition = true;
+            item.kind = StepKind::Precondition;
             client.prepare(1, item).await.unwrap();
             until(&mut client, 1, Phase::Failed).await;
         } else if case == 2 {
@@ -355,6 +357,64 @@ async fn step_authentication_and_sequence_cover_other_connections() {
         .await
         .unwrap();
     assert_eq!(exit.await.unwrap(), Ok(Stop::Cancelled));
+}
+
+/// A private list of `rows` objects.
+fn list(rows: usize) -> crate::inventory::Inventory {
+    let mut file = tempfile::tempfile().unwrap();
+    for i in 0..rows {
+        writeln!(file, "/bucket/item{i},a,1,0/0").unwrap();
+    }
+    let base = Config::load().unwrap();
+    crate::LinearPlan::new(&base)
+        .unwrap()
+        .scatter_checked(file, &AtomicBool::new(false), |_, _| Ok(()))
+        .unwrap()
+        .remove(0)
+}
+
+#[tokio::test]
+async fn a_mixed_step_gets_both_of_its_lists() {
+    // The first list ends inside a chunk, at the end of one, or is absent.
+    for (pool, deletes) in [(3, 5), (30_000, 20_000), (0, 4), (4, 0)] {
+        let (_pipe, key, worker, contact) = bind(LONG).await;
+        let exit = tokio::spawn(worker.serve_with_steps(LONG, move |_, steps| {
+            steps.run(1 << 21, move |input, stop| {
+                assert_eq!(input.kind, StepKind::Mixed);
+                for (inventory, rows) in [(input.inventory, pool), (input.deletes, deletes)] {
+                    assert_eq!(inventory.is_some(), rows > 0);
+                    if let Some(inventory) = inventory {
+                        let plan = inventory.prepare_existing(&input.config, stop).ok()?;
+                        assert_eq!(plan.open().ok()?.len(), Some(rows as u64));
+                    }
+                }
+                Some(Work(Arc::default()))
+            })
+        }));
+        let mut client = Controller::open(&contact, key, &build()).await.unwrap();
+        let mixed = StepInput {
+            inventory: (pool > 0).then(|| list(pool)),
+            deletes: (deletes > 0).then(|| list(deletes)),
+            kind: StepKind::Mixed,
+            ..input(false)
+        };
+        client.prepare(1, mixed).await.unwrap();
+        until(&mut client, 1, Phase::Prepared).await;
+        client.cancel().await.unwrap();
+        assert_eq!(exit.await.unwrap().unwrap(), Stop::Cancelled);
+    }
+}
+
+#[tokio::test]
+async fn only_a_mixed_step_may_name_objects_to_delete() {
+    let (pipe, mut client, exit) = session(LONG, Arc::default()).await;
+    let other = StepInput {
+        deletes: Some(list(1)),
+        ..input(true)
+    };
+    assert!(client.prepare(1, other).await.is_err());
+    drop(pipe);
+    assert!(timeout(LONG, exit).await.unwrap().unwrap().is_err());
 }
 
 #[tokio::test]

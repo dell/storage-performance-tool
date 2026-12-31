@@ -10,9 +10,9 @@ pub use manifest_size::{MANIFEST_HEADER, manifest_size};
 mod naming;
 
 pub use bounds::{SizeBounds, size_exponent};
-pub use canonical::{Origin, visit_manifest};
+pub use canonical::{Origin, is_manifest, visit_manifest};
 pub use items::{ItemError, ItemPlan, Items, PreparedPayload};
-pub use manifest::{item_size, visit_inventory};
+pub use manifest::{item_size, open_existing, visit_inventory};
 pub use spt_integrity::publish::open as open_inventory;
 use thiserror::Error;
 

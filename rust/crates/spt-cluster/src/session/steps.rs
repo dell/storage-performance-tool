@@ -5,6 +5,8 @@ mod transfer;
 pub use files::Finished;
 
 use super::wire::{Phase, StepReply, StepRequest, step_request::Action};
+use crate::inventory::Inventory;
+use spt_core::StepKind;
 use std::time::Duration;
 use std::{
     sync::{
@@ -22,9 +24,20 @@ pub(super) type Call = (StepRequest, oneshot::Sender<Result<StepReply, Status>>)
 /// Private, resolved settings and held data. No path or script is accepted.
 pub struct StepInput {
     pub config: spt_config::Config,
-    pub inventory: Option<crate::inventory::Inventory>,
+    pub inventory: Option<Inventory>,
+    /// The objects that a mixed step deletes before those it creates.
+    pub deletes: Option<Inventory>,
     pub output: bool,
-    pub precondition: bool,
+    pub kind: StepKind,
+}
+
+impl StepInput {
+    /// Whether the participant has nothing to do, since no object was left
+    /// for it. A mixed step has its operations in any case.
+    pub fn idle(&self) -> bool {
+        let empty = |list: &Inventory| list.description().rows == 0;
+        self.kind != StepKind::Mixed && self.inventory.as_ref().is_some_and(empty)
+    }
 }
 
 /// One replaceable, provisional cut for a single step. Polling never

@@ -33,6 +33,10 @@ fn add_metrics(row: &mut Value, stats: &Snapshot, terminal: bool) {
     row["concurrency"] = json!({"current": stats.flight, "mean": stats.mean_flight});
 }
 
+fn percent(fraction: f64) -> u8 {
+    (fraction.min(1.) * 100.).round() as u8
+}
+
 fn seconds(duration: Duration) -> f64 {
     duration.as_millis() as f64 / 1_000.
 }
@@ -73,10 +77,44 @@ pub fn idle_json(node_id: &str) -> Value {
 }
 
 impl StepMetrics {
-    /// One node row. The HTTP responder wraps rows in an array.
+    /// One node row, or for a mixed step an array with a row for each
+    /// operation. The HTTP responder wraps a single row in an array.
     pub fn json(&self) -> Value {
-        let (stats, steady, terminal) = self.snapshot();
-        self.render(&stats, steady.as_deref(), terminal)
+        self.rows(|metrics| {
+            let (stats, steady, terminal) = metrics.snapshot();
+            Some(metrics.render(&stats, steady.as_deref(), terminal))
+        })
+        .expect("every operation has a row")
+    }
+
+    /// The row that `render` makes for each operation. Together they show
+    /// the progress of the step, which its operations share.
+    pub(super) fn rows(
+        &self,
+        mut render: impl FnMut(&StepMetrics) -> Option<Value>,
+    ) -> Option<Value> {
+        if self.rest.is_empty() {
+            return render(self);
+        }
+        let mut rows = self
+            .operations()
+            .map(&mut render)
+            .collect::<Option<Vec<_>>>()?;
+        if self.settings.count_limit > 0 {
+            let done = rows
+                .iter()
+                .flat_map(|row| {
+                    let counts = &row["operations"];
+                    [&counts["success_count"], &counts["failed_count"]]
+                })
+                .filter_map(Value::as_u64)
+                .sum::<u64>();
+            let overall = percent(done as f64 / self.settings.count_limit as f64);
+            for row in &mut rows {
+                row["overall_completion_percent"] = json!(overall);
+            }
+        }
+        Some(Value::Array(rows))
     }
 
     pub(super) fn render(
@@ -101,7 +139,7 @@ impl StepMetrics {
         } else {
             (json!({"type": "none"}), 0.)
         };
-        let pct = (fraction.min(1.) * 100.).round() as u8;
+        let pct = percent(fraction);
         let unbounded = s.count_limit == 0 && s.time_limit == 0;
         let now = SystemTime::now();
         let timestamp = if terminal {
@@ -132,15 +170,9 @@ impl StepMetrics {
         row
     }
 
-    /// One aggregate row for a fleet with this node as its sole contributor.
+    /// The aggregate rows for a fleet with this node as its sole contributor.
     pub fn fleet_json(&self) -> Value {
-        let mut row = self.json();
-        row["scope"] = json!("fleet");
-        row["role"] = json!("aggregate");
-        row["nodes_count"] = json!(1);
-        row["nodes_present"] = json!([self.node_id]);
-        row["contributors_present"] = json!([self.node_id]);
-        row["partial"] = json!(false);
-        row
+        let nodes = [self.node_id.clone()];
+        super::merge::coverage(self.json(), &nodes, &nodes)
     }
 }

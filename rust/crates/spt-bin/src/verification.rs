@@ -123,10 +123,7 @@ pub fn conclude(rt: &Runtime, run: &Run, id: i64, result: Outcome) -> (Outcome, 
         return (result, None);
     };
     let steps = run.output.join("log");
-    let began = |step: &spt_cli::Step| {
-        let id = step.overlay["load"]["step"]["id"].as_str();
-        id.is_some_and(|id| steps.join(id).is_dir())
-    };
+    let began = |step: &spt_cli::Step| step.id().is_some_and(|id| steps.join(id).is_dir());
     let evidence = run.output.join(INPUT).is_file() || run.steps.iter().any(began);
     // A run that ended well has some, or it was lost.
     if result.is_err() && !evidence && spt_bin::damaged() == 0 {

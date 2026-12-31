@@ -1,6 +1,7 @@
 //! One immutable plan per step, one mutable client per lane.
 pub(crate) mod integrity;
 pub(crate) mod listing;
+pub(crate) mod mixed;
 #[cfg_attr(
     not(all(
         target_os = "linux",
@@ -11,8 +12,8 @@ pub(crate) mod listing;
 pub(crate) mod paths;
 use serde_json::Value;
 use spt_api::Publisher;
-use spt_core::OpType;
-use spt_data::Items;
+use spt_core::{OpType, StepKind};
+use spt_data::{Items, SizeBounds};
 use spt_driver_s3::{Client, ClientConfig, RequestError};
 use spt_engine::{Connection, Failure, Sample, Stop, Workload};
 use spt_metrics::native::StepMetrics;
@@ -28,12 +29,14 @@ use std::{
 };
 
 pub struct Plan {
+    /// Of a mixed step, only those that it creates, if it does.
     pub items: Items,
     pub shuffle: Option<crate::shuffle::Shuffle>,
     pub op: OpType,
     pub output: Option<Mutex<BufWriter<File>>>,
     pub mock_root: Option<String>,
     pub storage_error: OnceLock<RequestError>,
+    pub mix: Option<mixed::Mix>,
 }
 
 impl Plan {
@@ -44,6 +47,27 @@ impl Plan {
         self.shuffle
             .as_ref()
             .map_or(index, |order| order.row(index))
+    }
+
+    /// Write a finished item to `output`.
+    #[inline(always)]
+    fn keep(
+        &self,
+        output: &Mutex<BufWriter<File>>,
+        row: u64,
+        path: &str,
+        size: usize,
+    ) -> Result<(), Failure> {
+        // Java dummy-mock returns the generated item name without the
+        // destination. S3 returns the complete object path for handoff.
+        let name = self
+            .mock_root
+            .as_deref()
+            .and_then(|root| path.strip_prefix(root))
+            .unwrap_or(path);
+        self.items
+            .write_row(&mut *output.lock().unwrap(), row, name, size)
+            .map_err(|_| Failure::Fatal("cannot persist item handoff".into()))
     }
 }
 
@@ -57,7 +81,7 @@ pub struct Step {
     pub publish: Publisher,
     pub progress: Option<spt_cluster::session::Progress>,
     pub last_publish: Mutex<Instant>,
-    pub precondition: bool,
+    pub kind: StepKind,
 }
 
 pub struct Lane {
@@ -111,22 +135,30 @@ impl Connection for Lane {
             }
         };
         if let Some(output) = &plan.output {
-            // Java dummy-mock returns the generated item name without the
-            // destination. S3 returns the complete object path for handoff.
-            let name = plan
-                .mock_root
-                .as_deref()
-                .and_then(|root| self.path.strip_prefix(root))
-                .unwrap_or(&self.path);
-            plan.items
-                .write_row(&mut *output.lock().unwrap(), index, name, size)
-                .map_err(|_| Failure::Fatal("cannot persist item handoff".into()))?;
+            plan.keep(output, index, &self.path, size)?;
         }
         Ok(sample)
     }
 }
 
 impl Step {
+    /// Record what a lane of a mixed step has just settled.
+    fn record_settled(&self, shard: usize, duration: u64, result: Option<&Sample>) {
+        let slot = self.plan.mix.as_ref().map_or(0, |mix| mix.settled(shard));
+        record(self.metrics.operation(slot), shard, duration, result);
+    }
+
+    /// With the number in flight, of which every operation of a mixed step
+    /// has its own.
+    fn each_operation(&self, in_flight: u64, act: impl Fn(&StepMetrics, u64)) {
+        let Some(mix) = &self.plan.mix else {
+            return act(&self.metrics, in_flight);
+        };
+        for (slot, metrics) in self.metrics.operations().enumerate() {
+            act(metrics, mix.in_flight(slot));
+        }
+    }
+
     /// One page of a listing counts as what it named.
     fn record_page(&self, shard: usize, duration: u64, result: Option<&Sample>) {
         let Some(sample) = result else {
@@ -135,6 +167,19 @@ impl Step {
         let ttfb = sample.first_byte_us.unwrap_or_default();
         self.metrics
             .record_page(shard, duration, sample.latency_us, ttfb);
+    }
+}
+
+#[inline]
+fn record(metrics: &StepMetrics, shard: usize, duration: u64, result: Option<&Sample>) {
+    if let Some(sample) = result {
+        if let Some(ttfb) = sample.first_byte_us {
+            metrics.record_with_ttfb(shard, true, sample.bytes, duration, sample.latency_us, ttfb);
+        } else {
+            metrics.record(shard, true, sample.bytes, duration, duration);
+        }
+    } else {
+        metrics.record(shard, false, 0, duration, 0);
     }
 }
 
@@ -149,23 +194,7 @@ impl Workload for Step {
         })
     }
     fn record(&self, shard: usize, duration: u64, result: Option<&Sample>) {
-        if let Some(sample) = result {
-            if let Some(ttfb) = sample.first_byte_us {
-                self.metrics.record_with_ttfb(
-                    shard,
-                    true,
-                    sample.bytes,
-                    duration,
-                    sample.latency_us,
-                    ttfb,
-                );
-            } else {
-                self.metrics
-                    .record(shard, true, sample.bytes, duration, duration);
-            }
-        } else {
-            self.metrics.record(shard, false, 0, duration, 0);
-        }
+        record(&self.metrics, shard, duration, result);
     }
     fn byte_progress(&self) -> Option<spt_engine::ByteProgress> {
         let limit = self.byte_limit?;
@@ -180,8 +209,8 @@ impl Workload for Step {
         if exhausted {
             self.metrics.mark_scheduling_ended();
         }
-        self.metrics.tick(in_flight, 0);
-        if !self.precondition {
+        self.each_operation(in_flight, |metrics, in_flight| metrics.tick(in_flight, 0));
+        if self.kind != StepKind::Precondition {
             self.metrics
                 .write_periodic(&self.directory)
                 .map_err(|_| "cannot write periodic metrics")?;
@@ -200,7 +229,9 @@ impl Workload for Step {
         Ok(())
     }
     fn close_window(&self, stop: Stop, in_flight: u64) {
-        self.metrics.close_window(stop.cause(), in_flight);
+        self.each_operation(in_flight, |metrics, in_flight| {
+            metrics.close_window(stop.cause(), in_flight);
+        });
     }
 }
 
@@ -305,7 +336,6 @@ impl TargetSettings {
     ))]
     pub(crate) fn idle_paths(
         self,
-        op: OpType,
         limits: &mut spt_engine::Limits,
         stop: &dyn Fn() -> bool,
     ) -> Result<Option<Arc<paths::Paths>>, crate::StepError> {
@@ -313,8 +343,7 @@ impl TargetSettings {
             return Ok(None);
         };
         let (_, paths) = selection.resolve(paths::Work {
-            op,
-            items: None,
+            payloads: &[],
             limits,
             stop,
         })?;
@@ -325,9 +354,8 @@ impl TargetSettings {
 
     pub fn resolve(
         self,
-        op: OpType,
         bucket: String,
-        items: &Items,
+        payloads: &[(OpType, SizeBounds)],
         limits: &mut spt_engine::Limits,
         stop: &dyn Fn() -> bool,
     ) -> Result<Target, crate::StepError> {
@@ -335,8 +363,7 @@ impl TargetSettings {
             Route::Default(config) => (config, None),
             Route::Planned(selection) => {
                 let (control, paths) = selection.resolve(paths::Work {
-                    op,
-                    items: Some(items),
+                    payloads,
                     limits,
                     stop,
                 })?;

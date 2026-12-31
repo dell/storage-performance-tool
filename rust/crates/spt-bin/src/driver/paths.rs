@@ -42,9 +42,9 @@ pub(crate) struct PlannedRdma {
 
 /// What a driver has to know about the step before it can admit its NICs.
 pub(crate) struct Work<'a> {
-    pub op: OpType,
-    /// Absent for a participant without any items of its own.
-    pub items: Option<&'a Items>,
+    /// The sizes that each operation can have. None for a participant without
+    /// any items of its own.
+    pub payloads: &'a [(OpType, SizeBounds)],
     pub limits: &'a mut Limits,
     pub stop: &'a dyn Fn() -> bool,
 }
@@ -186,8 +186,7 @@ impl Selection {
             ))
         };
         let Work {
-            op,
-            items,
+            payloads,
             limits,
             stop,
         } = work;
@@ -212,7 +211,7 @@ impl Selection {
                 let admitted = match planned {
                     Ok(plan) => {
                         selected = true;
-                        rdma::Shared::admit(settings, &inv, &plan, op, permits, items, stop)
+                        rdma::Shared::admit(settings, &inv, &plan, permits, payloads, stop)
                             .map(|shared| (plan, shared))
                     }
                     Err(reason) => Err(Box::new((settings, rdma::Refused::unavailable(reason)))),
@@ -392,6 +391,8 @@ impl Workload for Bound {
     fn record(&self, shard: usize, duration: u64, result: Option<&Sample>) {
         if self.step.plan.op == OpType::List {
             self.step.record_page(shard, duration, result);
+        } else if self.step.plan.mix.is_some() {
+            self.step.record_settled(shard, duration, result);
         } else {
             self.step.record(shard, duration, result);
         }

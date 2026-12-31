@@ -15,6 +15,8 @@ pub(super) enum Workload {
     Read,
     #[value(alias = "dummy-mock")]
     Mock,
+    /// Get, stat, write and delete objects at the same time.
+    Mixed,
     /// Write objects with their digests, then read and check all of them.
     WriteVerify,
     /// Check objects that write-verify stored before.
@@ -51,7 +53,8 @@ pub(super) struct Flags {
         "use_rdma", "rdma_local_ip", "rdma_device", "rdma_threshold", "rdma_fallback", "rdma_timeout_ms",
         "rdma_allow_missing_bytes_header", "rdma_buffer_pool", "rdma_pool_shortfall", "rdma_pool_budget",
         "rdma_copy_threads", "rdma_log_level",
-        "read_phase_pause_seconds", "shuffle", "shuffle_batch_size", "part_size", "read_items_file",
+        "read_phase_pause_seconds", "shuffle", "shuffle_batch_size", "part_size",
+        "get_distrib", "stat_distrib", "put_distrib", "delete_distrib", "read_items_file", "delete_items_file",
         "versions", "defer_verification", "allow_empty_selection", "integrity_max_console_failures",
         "integrity_runtime_identity_tier"
     ])]
@@ -114,15 +117,13 @@ pub(super) struct Flags {
     pub object_data_dedupable: Option<bool>,
     #[arg(long, hide = true)]
     pub part_size: Option<String>,
-    #[arg(long, hide = true)]
-    pub read_items_file: Option<PathBuf>,
     /// Operation count, mutually exclusive with duration.
     #[arg(short = 'n', long, alias = "count", default_value_t = 0)]
     pub object_count: u64,
     /// Time limit, e.g. 30s or 5m.
     #[arg(short = 'd', long)]
     pub duration: Option<String>,
-    /// Objects to create before a read (default 2500).
+    /// Objects to create before a read or mixed run (default 2500).
     #[arg(long)]
     pub seed_objects: Option<u64>,
     /// Use this items.csv instead of seeding a read. For read-verify, a manifest such as written.csv.
@@ -134,6 +135,8 @@ pub(super) struct Flags {
     /// Delete objects in the inventory after the run, including supplied items.
     #[arg(long, action=clap::ArgAction::Set, num_args=0..=1, require_equals=true, default_missing_value="true")]
     pub cleanup: Option<bool>,
+    #[command(flatten)]
+    pub mixed: super::mixed::MixedFlags,
     #[command(flatten)]
     pub integrity: super::verification::IntegrityFlags,
     #[arg(long)]

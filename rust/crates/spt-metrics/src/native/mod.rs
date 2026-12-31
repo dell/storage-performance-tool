@@ -34,6 +34,9 @@ pub struct StepMetrics {
     shards: Vec<Shard>,
     state: Mutex<State>,
     last_output: Mutex<Option<Duration>>,
+    /// The other operations of a mixed step, each with its own meters,
+    /// window and rows.
+    rest: Vec<StepMetrics>,
 }
 
 #[derive(Default)]
@@ -159,7 +162,30 @@ impl MetricsConfig {
             shards,
             state: Mutex::default(),
             last_output: Mutex::default(),
+            rest: Vec::new(),
         }
+    }
+
+    /// The metrics of a step that mixes `ops`, in the order of their rows.
+    pub fn start_mixed(
+        self,
+        step_id: &str,
+        ops: &[OpType],
+        concurrency: usize,
+        shard_count: usize,
+    ) -> StepMetrics {
+        let mut all = ops
+            .iter()
+            .map(|&op| self.clone().start(step_id, op, concurrency, shard_count));
+        let mut metrics = all.next().expect("a step has an operation");
+        metrics.rest = all
+            .map(|other| StepMetrics {
+                started: metrics.started,
+                start_wall: metrics.start_wall,
+                ..other
+            })
+            .collect();
+        metrics
     }
 }
 
@@ -177,8 +203,26 @@ impl StepMetrics {
     }
 
     pub fn with_node_id(mut self, node_id: &str) -> Self {
+        for other in &mut self.rest {
+            other.node_id = node_id.to_owned();
+        }
         self.node_id = node_id.to_owned();
         self
+    }
+
+    /// The metrics of each operation type. A step has one, unless it mixes
+    /// several.
+    pub fn operations(&self) -> impl Iterator<Item = &StepMetrics> {
+        std::iter::once(self).chain(&self.rest)
+    }
+
+    /// The metrics at `slot` in the order of [Self::operations].
+    #[inline]
+    pub fn operation(&self, slot: usize) -> &StepMetrics {
+        match slot {
+            0 => self,
+            _ => &self.rest[slot - 1],
+        }
     }
 
     /// Record exactly one logical result. Do not record retries, unattempted
@@ -224,19 +268,25 @@ impl StepMetrics {
         self.shards[shard].record_page(duration_us, latency_us, ttfb_us);
     }
 
-    /// Successful operations, failed operations, and successful bytes.
+    /// Successful operations, failed operations, and successful bytes of the
+    /// whole step.
     pub fn totals(&self) -> (u64, u64, u64) {
-        let c = Counts::read(&self.shards);
-        (c.success, c.failed, c.bytes)
+        self.operations().fold((0, 0, 0), |(ok, failed, bytes), m| {
+            let c = Counts::read(&m.shards);
+            (ok + c.success, failed + c.failed, bytes + c.bytes)
+        })
     }
 
     /// Arm at count limit or input exhaustion. Keep sweeping during drain.
     pub fn mark_scheduling_ended(&self) {
-        self.state.lock().unwrap().window.arm();
+        for metrics in self.operations() {
+            metrics.state.lock().unwrap().window.arm();
+        }
     }
 
     /// Pass a fresh permits-in-use gauge and the number of logical operations
     /// awaiting dispatch. A queue zero must be confirmed by lifecycle state.
+    /// A mixed step has a gauge for each of [Self::operations].
     pub fn tick(&self, in_flight: u64, queued: u64) {
         let mut state = self.state.lock().unwrap();
         self.observe(&mut state, self.started.elapsed(), in_flight, queued);
@@ -304,6 +354,12 @@ impl StepMetrics {
 
     /// Freeze the whole step once, after all workers have settled.
     pub fn finish(&self) {
+        for metrics in self.operations() {
+            metrics.freeze();
+        }
+    }
+
+    fn freeze(&self) {
         let mut state = self.state.lock().unwrap();
         if state.terminal.is_some() {
             return;

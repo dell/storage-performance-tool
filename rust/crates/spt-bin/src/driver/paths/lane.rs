@@ -1,5 +1,8 @@
 use super::*;
-use crate::driver::integrity::{Checker, Judge, Subject, Transport};
+use crate::driver::{
+    integrity::{Checker, Judge, Subject, Transport},
+    mixed::{Choice, Mix},
+};
 use spt_data::PreparedPayload;
 use spt_driver_s3::list;
 
@@ -18,6 +21,8 @@ pub(crate) struct Lane {
     active: usize,
     epoch: Option<u64>,
     pending: Option<Attempt>,
+    /// Of the step, or in a mixed one that of the current item.
+    op: OpType,
     index: u64,
     size: usize,
     path: String,
@@ -29,6 +34,24 @@ pub(crate) struct Lane {
     rdma: Option<Box<rdma::LaneState>>,
     // Likewise, only for a step in metadata mode.
     checked: Option<Box<(Checker, Option<Subject>)>>,
+    // Likewise, only for a mixed step.
+    mixed: Option<Box<Turn>>,
+}
+
+/// What a lane of a mixed step does next.
+struct Turn {
+    rng: fastrand::Rng,
+    shard: usize,
+    choice: Option<Choice>,
+    /// Of an object to delete. Empty means the latest.
+    version: String,
+}
+
+impl Turn {
+    /// The gauges of the mix, with the choice that a claimed item had.
+    fn gauge<'a>(&'a self, plan: &'a Plan) -> Option<(&'a Mix, usize, &'a Choice)> {
+        Some((plan.mix.as_ref()?, self.shard, self.choice.as_ref()?))
+    }
 }
 
 /// The current path. A payload that was prepared for RDMA moves outside of
@@ -116,6 +139,7 @@ impl Lane {
             active: 0,
             epoch: None,
             pending: None,
+            op: work.step.plan.op,
             index: 0,
             size: 0,
             path: String::with_capacity(128),
@@ -131,6 +155,14 @@ impl Lane {
                 let shard = ordinal % work.shards;
                 let checker = Checker::new(work.step.clone(), evidence.clone(), shard);
                 Box::new((checker, None))
+            }),
+            mixed: work.step.plan.mix.as_ref().map(|_| {
+                Box::new(Turn {
+                    rng: fastrand::Rng::new(),
+                    shard: ordinal % work.shards,
+                    choice: None,
+                    version: String::new(),
+                })
             }),
         }
     }
@@ -203,14 +235,24 @@ impl Connection for Lane {
         self.setup_error = None;
         let mut epoch = self.epoch.take();
         let plan = &self.plan;
-        self.index = plan.row(index);
         let mut waited = self.paths.throttled;
-        if plan.op == OpType::List {
+        if let Some((turn, mix)) = self.mixed.as_deref_mut().zip(plan.mix.as_ref()) {
+            let choice = turn
+                .choice
+                .insert(mix.choose(&plan.items, index, &mut turn.rng));
+            (self.op, self.index) = (choice.op, choice.row);
+            self.size = mix
+                .locate(&plan.items, choice, &mut self.path, &mut turn.version)
+                .map_err(Failure::Fatal)?;
+        } else {
+            self.index = plan.row(index);
+        }
+        if self.op == OpType::List {
             self.size = 0;
             if let Some((_, subject)) = self.checked.as_deref_mut() {
                 *subject = Some(Subject::Page);
             }
-        } else if plan.op != OpType::Create
+        } else if self.op != OpType::Create
             && let Some((_, subject)) = self.checked.as_deref_mut()
         {
             let record = plan.items.record(self.index).map_err(Failure::Fatal)?;
@@ -218,13 +260,13 @@ impl Connection for Lane {
             self.size = usize::try_from(record.size)
                 .map_err(|_| Failure::Fatal("unsupported object size".into()))?;
             *subject = Some(Subject::Known(record));
-        } else {
+        } else if self.mixed.is_none() {
             self.size = plan
                 .items
                 .path(self.index, &mut self.path)
                 .map_err(Failure::Fatal)?;
         }
-        if plan.op == OpType::Create {
+        if self.op == OpType::Create {
             let body = plan
                 .items
                 .prepare_payload(self.index, &self.path, &mut self.scratch)
@@ -248,7 +290,7 @@ impl Connection for Lane {
                 .prepare(
                     shared,
                     route.nic,
-                    plan.op,
+                    self.op,
                     self.size,
                     body,
                     self.checked.is_some(),
@@ -280,6 +322,9 @@ impl Connection for Lane {
 
     fn claimed(&mut self) {
         self.pending = Some(Attempt::Claimed);
+        if let Some((mix, shard, choice)) = self.mixed.as_ref().and_then(|t| t.gauge(&self.plan)) {
+            mix.begin(shard, choice);
+        }
     }
 
     async fn issue(&mut self, _: u64) -> Result<Sample, Failure> {
@@ -329,7 +374,7 @@ impl Connection for Lane {
             self.payload = None;
             bytes
         } else {
-            let (method, data) = match plan.op {
+            let (method, data) = match self.op {
                 OpType::Create => (
                     "PUT",
                     plan.items
@@ -337,25 +382,34 @@ impl Connection for Lane {
                 ),
                 OpType::Read => ("GET", &[] as &[u8]),
                 OpType::Delete => ("DELETE", &[] as &[u8]),
+                OpType::Stat => ("HEAD", &[] as &[u8]),
                 _ => return Err(Failure::Fatal("unsupported operation".into())),
             };
-            client
-                .request_connected(method, &self.path, data)
-                .await
-                .map_err(|reason| {
-                    plan.storage_error.get_or_init(|| reason);
-                    Failure::Storage
-                })?
+            let sent = match self.mixed.as_deref() {
+                Some(Turn { version, .. }) if !version.is_empty() => {
+                    let object = Object {
+                        version,
+                        ..Object::plain(&self.path)
+                    };
+                    client
+                        .request_object::<true>(method, object, data, &mut ())
+                        .await
+                }
+                _ => client.request_connected(method, &self.path, data).await,
+            };
+            sent.map_err(|reason| {
+                plan.storage_error.get_or_init(|| reason);
+                Failure::Storage
+            })?
         };
-        if let Some(output) = &plan.output {
-            plan.items
-                .write_row(
-                    &mut *output.lock().unwrap(),
-                    self.index,
-                    &self.path,
-                    self.size,
-                )
-                .map_err(|_| Failure::Fatal("cannot persist item handoff".into()))?;
+        // Of a mixed step, only what it created.
+        if let Some(output) = plan.output.as_ref().filter(|_| self.op == plan.op) {
+            plan.keep(output, self.index, &self.path, self.size)?;
+        }
+        if self.op == OpType::Create
+            && let Some((mix, _, choice)) = self.mixed.as_ref().and_then(|t| t.gauge(plan))
+        {
+            mix.created(choice);
         }
         Ok(Sample {
             bytes,
@@ -366,6 +420,9 @@ impl Connection for Lane {
 
     fn settled(&mut self, result: Option<&Sample>) {
         self.pending = None;
+        if let Some((mix, shard, choice)) = self.mixed.as_ref().and_then(|t| t.gauge(&self.plan)) {
+            mix.end(shard, choice);
+        }
         let slot = &mut self.slots[self.active];
         let counts = &mut slot.counts;
         if let Some(sample) = result {

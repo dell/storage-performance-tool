@@ -148,6 +148,7 @@ impl StepMetrics {
 
     /// Call after each manager tick. Writes the first sample immediately, then
     /// only when the configured period has elapsed. No history is buffered.
+    /// The operations of a mixed step have their rows at the same time.
     pub fn write_periodic(&self, step_dir: &Path) -> io::Result<()> {
         let Some(period) = self.settings.period else {
             return Ok(());
@@ -157,8 +158,8 @@ impl StepMetrics {
         if last.is_some_and(|previous| now - previous < period) {
             return Ok(());
         }
-        let (stats, _, terminal) = self.snapshot();
-        if terminal && last.is_some() {
+        let cuts: Vec<_> = self.operations().map(|m| (m, m.snapshot())).collect();
+        if cuts[0].1.2 && last.is_some() {
             return Ok(());
         }
         fs::create_dir_all(step_dir)?;
@@ -171,7 +172,9 @@ impl StepMetrics {
         if last.is_none() {
             writeln!(file, "{METRICS_CSV_HEADER}")?;
         }
-        writeln!(file, "{}", self.csv_row(Some(&stats), None, true, 1))?;
+        for (metrics, (stats, _, _)) in &cuts {
+            writeln!(file, "{}", metrics.csv_row(Some(stats), None, true, 1))?;
+        }
         // Keep the original cadence instead of adding tick latency on every row.
         *last = Some(last.map_or(now, |previous| {
             let periods = (now - previous).as_secs() / period.as_secs();
@@ -193,20 +196,23 @@ impl StepMetrics {
             return Ok(());
         }
         fs::create_dir_all(step_dir)?;
-        let (stats, steady, _) = self.snapshot();
-        let steady = steady.expect("finish closes the steady window");
         let header = total_header(&self.settings.quantiles);
-        let total = self.csv_row(Some(&stats), None, false, nodes);
-        let window = self.csv_row(steady.stats.as_ref(), Some(&steady), false, nodes);
-        fs::write(
-            step_dir.join("metrics.total.csv"),
-            format!("{header}\n{total}\n"),
-        )?;
-        fs::write(
-            step_dir.join("metrics.steady.total.csv"),
-            format!("{header},{STEADY_COLUMNS}\n{window}\n"),
-        )?;
-        fs::write(step_dir.join("result.xml"), self.result_xml(&stats, nodes))
+        let mut total = format!("{header}\n");
+        let mut window = format!("{header},{STEADY_COLUMNS}\n");
+        let mut xml = String::from("<result>\n");
+        for metrics in self.operations() {
+            let (stats, steady, _) = metrics.snapshot();
+            let steady = steady.expect("finish closes the steady window");
+            total += &metrics.csv_row(Some(&stats), None, false, nodes);
+            total.push('\n');
+            window += &metrics.csv_row(steady.stats.as_ref(), Some(&steady), false, nodes);
+            window.push('\n');
+            xml += &metrics.result_xml(&stats, nodes);
+        }
+        xml += "</result>\n";
+        fs::write(step_dir.join("metrics.total.csv"), total)?;
+        fs::write(step_dir.join("metrics.steady.total.csv"), window)?;
+        fs::write(step_dir.join("result.xml"), xml)
     }
 
     fn result_xml(&self, stats: &Snapshot, nodes: usize) -> String {
@@ -221,12 +227,12 @@ impl StepMetrics {
         let dur = &stats.timings.duration;
         format!(
             concat!(
-                "<result>\n<result id=\"{}\" StartDate=\"{}\" StartTimestamp=\"{}\" ",
+                "<result id=\"{}\" StartDate=\"{}\" StartTimestamp=\"{}\" ",
                 "EndDate=\"{}\" EndTimestamp=\"{}\" operation=\"{}\" threads=\"{}\" ",
                 "RequestThreads=\"{}\" clients=\"{}\" error=\"{}\" runtime=\"{}\" filesize=\"{}\" ",
                 "tps=\"{}\" tps_unit=\"Fileps\" bw=\"{}\" bw_unit=\"MiBps\" ",
                 "latency=\"{}\" latency_unit=\"us\" latency_min=\"{}\" latency_max=\"{}\" ",
-                "duration=\"{}\" duration_unit=\"us\" duration_min=\"{}\" duration_max=\"{}\" />\n</result>\n"
+                "duration=\"{}\" duration_unit=\"us\" duration_min=\"{}\" duration_max=\"{}\" />\n"
             ),
             escape(&self.step_id),
             date(self.start_wall),

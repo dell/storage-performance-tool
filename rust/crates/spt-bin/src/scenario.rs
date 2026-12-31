@@ -1,17 +1,17 @@
 use crate::{
     artifacts,
-    driver::{self, Plan, Step, integrity, listing},
+    driver::{self, Plan, Step, integrity, listing, mixed},
     settings,
 };
 use serde_json::{Value, json};
 use spt_api::Publisher;
 use spt_config::Config;
-use spt_core::OpType;
+use spt_core::{OpType, StepKind};
 use spt_data::{ItemError, ItemPlan};
 use spt_engine::Stop;
 use spt_metrics::native::MetricsConfig;
 use std::{
-    fs::{self, File},
+    fs::File,
     io::{BufWriter, Write},
     path::PathBuf,
     sync::{
@@ -67,6 +67,7 @@ pub struct ValidatedStep {
     items: ItemPlan,
     listing: Option<listing::Settings>,
     integrity: Option<integrity::Settings>,
+    mixed: Option<mixed::Settings>,
     op: OpType,
     recycle: bool,
     batch: Option<u64>,
@@ -77,7 +78,7 @@ pub struct ValidatedStep {
     limits: spt_engine::Limits,
     byte_limit: Option<u64>,
     metrics: MetricsConfig,
-    precondition: bool,
+    kind: StepKind,
 }
 
 pub struct PreparedStep {
@@ -92,7 +93,33 @@ pub struct PreparedStep {
     limits: spt_engine::Limits,
     byte_limit: Option<u64>,
     metrics: MetricsConfig,
-    precondition: bool,
+    kind: StepKind,
+}
+
+/// Existing objects that a worker got from its controller.
+#[derive(Default)]
+struct Received {
+    items: Option<ItemPlan>,
+    /// Those that a mixed step deletes before the ones that it creates.
+    deletes: Option<ItemPlan>,
+}
+
+/// A mixed step has a row for each of its operations.
+fn rows(rows: &Value) -> &[Value] {
+    match rows {
+        Value::Array(rows) => rows,
+        row => std::slice::from_ref(row),
+    }
+}
+
+fn set_state(rows: &mut Value, state: &str) {
+    let rows = match rows {
+        Value::Array(rows) => rows.as_mut_slice(),
+        row => std::slice::from_mut(row),
+    };
+    for row in rows {
+        row["state"] = json!(state);
+    }
 }
 
 /// The files that a worker gives to its controller. They have no names, so
@@ -146,18 +173,23 @@ impl Scenario {
     }
 
     pub fn validate(&self, class: &str, overlay: &Value) -> Result<ValidatedStep, StepError> {
-        let (config, precondition) = self.resolve(class, overlay)?;
-        ValidatedStep::resolved(&config, self.home.clone(), self.trusted, precondition, None)
+        let (config, kind) = self.resolve(class, overlay)?;
+        let received = Received::default();
+        ValidatedStep::resolved(&config, self.home.clone(), self.trusted, kind, received)
     }
 
-    pub fn resolve(&self, class: &str, overlay: &Value) -> Result<(Config, bool), StepError> {
+    pub fn resolve(&self, class: &str, overlay: &Value) -> Result<(Config, StepKind), StepError> {
         if self.cancel.load(Relaxed) {
             return Err(StepError::Execution("run cancelled".into()));
         }
         let mut config = self.base.for_step()?;
-        let precondition = class == "PreconditionLoad";
+        let kind = match class {
+            "PreconditionLoad" => StepKind::Precondition,
+            "MixedLoad" => StepKind::Mixed,
+            _ => StepKind::Ordinary,
+        };
         let op = match class {
-            "Load" => None,
+            "Load" | "MixedLoad" => None,
             "PreconditionLoad" | "CreateLoad" => Some("create"),
             "ReadLoad" => Some("read"),
             "DeleteLoad" => Some("delete"),
@@ -169,7 +201,7 @@ impl Scenario {
             config.merge(&json!({"load":{"op":{"type":name}}}))?;
         }
         config.merge(overlay)?;
-        if precondition {
+        if kind == StepKind::Precondition {
             config.merge(&json!({"output":{"metrics":{"average":{"persist":false},"summary":{"persist":false},"trace":{"persist":false}}}}))?;
         }
         if config.values()["load"]["step"]["id"].is_null() {
@@ -179,7 +211,7 @@ impl Scenario {
                 .as_nanos();
             config.merge(&json!({"load":{"step":{"id":format!("step-{ns}")}}}))?;
         }
-        Ok((config, precondition))
+        Ok((config, kind))
     }
 }
 
@@ -188,8 +220,8 @@ impl ValidatedStep {
         config: &Config,
         home: PathBuf,
         trusted: bool,
-        precondition: bool,
-        received: Option<ItemPlan>,
+        kind: StepKind,
+        received: Received,
     ) -> Result<Self, StepError> {
         let v = config.values();
         settings::verify(v, trusted)?;
@@ -198,8 +230,8 @@ impl ValidatedStep {
             .ok_or("invalid load.step.id")?;
         spt_config::validate_step_id(id)?;
         let metrics = MetricsConfig::parse(v).map_err(|e| e.to_string())?;
-        let op = settings::operation(v)?;
-        let mut integrity = integrity::Settings::parse(v, op)?;
+        let op = settings::operation(v, kind)?;
+        let mut integrity = integrity::Settings::parse(v, op, kind)?;
         if op == OpType::List && integrity.is_none() {
             return Err(
                 "a LIST step without storage.integrity.mode=metadata is unavailable in this build"
@@ -209,7 +241,13 @@ impl ValidatedStep {
         let listing = (op == OpType::List)
             .then(|| listing::Settings::parse(v))
             .transpose()?;
-        let items = match (received, &mut integrity) {
+        let mut mixed = None;
+        let items = match (received.items, &mut integrity) {
+            (pool, _) if kind == StepKind::Mixed => {
+                let (settings, items) = mixed::Settings::parse(v, pool, received.deletes)?;
+                mixed = Some(settings);
+                items
+            }
             (Some(items), _) => items,
             _ if listing.is_some() => ItemPlan::listing(v)?,
             (None, Some(integrity)) if op != OpType::Create => {
@@ -217,9 +255,13 @@ impl ValidatedStep {
             }
             _ => ItemPlan::parse(v, op.as_str())?,
         };
-        let inventory = items.has_inventory();
-        let recycle = v["load"]["op"]["recycle"]["mode"] == true;
-        let limits = settings::limits(v)?;
+        // The lists of a mixed step never end, and its items are always new.
+        let finite = items.has_inventory() && mixed.is_none();
+        let recycle = v["load"]["op"]["recycle"]["mode"] == true && mixed.is_none();
+        let mut limits = settings::limits(v)?;
+        if mixed.is_some() {
+            limits.rate = 0.;
+        }
         let bytes = settings::byte_limit(v)?;
         let byte_limit = (bytes > 0).then_some(bytes);
         // A listing that ends early would pass for a complete selection.
@@ -235,23 +277,29 @@ impl ValidatedStep {
                 .into());
             }
         }
-        if op == OpType::Delete && (!inventory || recycle) {
+        if op == OpType::Delete && (!finite || recycle) {
             return Err("cleanup requires a finite item list without recycling".into());
         }
-        if limits.count.is_none() && limits.duration.is_none() && (!inventory || recycle) {
+        if limits.count.is_none() && limits.duration.is_none() && (!finite || recycle) {
             if byte_limit.is_none() {
                 return Err("specify a count, duration, size limit or finite item input".into());
             }
             // A real GET measures its response, independently of the nominal size.
-            let generated_empty = !inventory
+            let generated_empty = !finite
                 && items.size() == 0
                 && (op == OpType::Create || v["storage"]["driver"]["type"] == "dummy-mock");
-            if matches!(op, OpType::Noop | OpType::Delete) || generated_empty {
+            let bodyless = match &mixed {
+                Some(mixed) => {
+                    !mixed.has(OpType::Read) && (generated_empty || op != OpType::Create)
+                }
+                None => matches!(op, OpType::Noop | OpType::Delete) || generated_empty,
+            };
+            if bodyless {
                 return Err("a bodyless step needs a count, duration or finite item input".into());
             }
         }
-        let batch = if v["load"]["op"]["shuffle"] == true {
-            if op != OpType::Read || !inventory {
+        let batch = if v["load"]["op"]["shuffle"] == true && mixed.is_none() {
+            if op != OpType::Read || !finite {
                 return Err("native shuffle requires a read with an item list".into());
             }
             let batch = v["load"]["batch"]["size"].as_u64().unwrap_or_default();
@@ -264,8 +312,17 @@ impl ValidatedStep {
             .as_str()
             .filter(|s| !s.is_empty())
             .map(PathBuf::from);
+        // Every object that a mixed step creates has to be known to a later
+        // one, which deletes them.
+        let output = match kind {
+            StepKind::Mixed if op != OpType::Create => None,
+            StepKind::Mixed => {
+                output.or_else(|| Some(home.join("log").join(id).join(mixed::OUTPUT)))
+            }
+            _ => output,
+        };
         let target = driver::TargetSettings::from_config(v, op)?;
-        if target.is_some() && !inventory {
+        if target.is_some() && !items.has_inventory() {
             let mut prefix = String::new();
             items.preview_path(None, &mut prefix)?;
             driver::bucket_name(&prefix)?;
@@ -292,6 +349,7 @@ impl ValidatedStep {
             items,
             listing,
             integrity,
+            mixed,
             op,
             recycle,
             batch,
@@ -301,7 +359,7 @@ impl ValidatedStep {
             limits,
             byte_limit,
             metrics,
-            precondition,
+            kind,
         })
     }
 }
@@ -374,6 +432,7 @@ impl ValidatedStep {
             items,
             listing,
             integrity,
+            mixed,
             op,
             recycle,
             batch,
@@ -384,10 +443,16 @@ impl ValidatedStep {
             byte_limit,
             preparation_timeout: _,
             metrics,
-            precondition,
+            kind,
         } = self;
         let inventory = items.has_inventory();
-        let items = items.open_until(stop)?;
+        let (items, mix) = match mixed {
+            Some(mixed) => {
+                let (items, mix) = mixed.open(items, participant, limits.concurrency, stop)?;
+                (items, Some(mix))
+            }
+            None => (items.open_until(stop)?, None),
+        };
         // Nothing to verify is a result that the run itself has to judge.
         let nothing = items.is_empty() && integrity.is_some() && !participant;
         if items.is_empty() && !nothing {
@@ -398,7 +463,10 @@ impl ValidatedStep {
             }
             return Ok(None);
         }
-        if !recycle && let Some(rows) = items.len() {
+        if !recycle
+            && mix.is_none()
+            && let Some(rows) = items.len()
+        {
             limits.count = Some(limits.count.map_or(rows, |cap| cap.min(rows)));
         }
         let batch = batch.filter(|_| !nothing);
@@ -419,7 +487,14 @@ impl ValidatedStep {
                         StepError::Configuration(e)
                     }
                 })?;
-                t.resolve(op, bucket, &items, &mut limits, stop)
+                for list in mix.iter().flat_map(mixed::Mix::lists) {
+                    driver::first_bucket(list).map_err(StepError::Execution)?;
+                }
+                let payloads = match &mix {
+                    Some(mix) => mix.payloads(&items),
+                    None => vec![(op, items.sizes())],
+                };
+                t.resolve(bucket, &payloads, &mut limits, stop)
             })
             .transpose()?;
         let plan = Plan {
@@ -429,6 +504,7 @@ impl ValidatedStep {
             output: None,
             mock_root,
             storage_error: OnceLock::new(),
+            mix: mix.map(|mix| mix.with_shards(limits.shards)),
         };
         Ok(Some(PreparedStep {
             id,
@@ -442,7 +518,7 @@ impl ValidatedStep {
             limits,
             byte_limit,
             metrics,
-            precondition,
+            kind,
         }))
     }
 }
@@ -506,10 +582,11 @@ impl PreparedStep {
             limits,
             byte_limit,
             metrics,
-            precondition,
+            kind,
             ..
         } = self;
         let items = share.as_mut().and_then(|share| share.items.take());
+        let created = output.clone().filter(|_| plan.mix.is_some());
         let mut output = items
             .map(integrity::Destination::Share)
             .or_else(|| output.map(integrity::Destination::Manifest));
@@ -540,7 +617,19 @@ impl PreparedStep {
             artifacts::note(&directory, &id, &notes)
                 .map_err(|_| "cannot write listing evidence")?;
         }
-        let metrics = metrics.start(&id, plan.op, limits.concurrency, limits.shards);
+        let metrics = match &plan.mix {
+            Some(mix) => {
+                let notes = mix.notes.iter().map(|note| ("INFO", note.clone()));
+                artifacts::log(&directory, "messages.log", mixed::SOURCE, notes)
+                    .map_err(|_| "cannot write the notes of the step")?;
+                if let Some(warning) = mix.warning.as_ref().filter(|_| share.is_none()) {
+                    mixed::warn(&directory, &id, warning)?;
+                }
+                let ops = mix.operations();
+                metrics.start_mixed(&id, ops, limits.concurrency, limits.shards)
+            }
+            None => metrics.start(&id, plan.op, limits.concurrency, limits.shards),
+        };
         let step = Arc::new(Step {
             plan: Arc::new(plan),
             client,
@@ -551,7 +640,7 @@ impl PreparedStep {
             publish: publish.clone(),
             progress: share.as_ref().map(|share| share.progress.clone()),
             last_publish: Mutex::new(Instant::now()),
-            precondition,
+            kind,
         });
         let mut report = if let Some(paths) = paths.clone() {
             let work = driver::paths::Bound {
@@ -575,6 +664,8 @@ impl PreparedStep {
             } else {
                 spt_engine::run(Arc::new(work), limits, cancel)?
             }
+        } else if step.plan.mix.is_some() {
+            spt_engine::run(Arc::new(mixed::Mixed(step.clone())), limits, cancel)?
         } else {
             spt_engine::run(step.clone(), limits, cancel)?
         };
@@ -618,11 +709,12 @@ impl PreparedStep {
         }
         let stalled = report.stop == Stop::NoByteProgress;
         let whole = !stalled && report.error.is_none() && reconciled;
-        if !precondition {
+        if kind != StepKind::Precondition {
             step.metrics
                 .write_artifacts(&step.directory)
                 .map_err(|_| "cannot write step results")?;
         }
+        let shared = share.is_some();
         if let Some(share) = share {
             step.metrics.export(share.statistics)?;
         }
@@ -645,12 +737,20 @@ impl PreparedStep {
             report.error.get_or_insert(reason);
         }
         let mut final_row = step.metrics.json();
+        if let Some(path) = created.filter(|_| whole && !cancelled && !shared) {
+            mixed::conclude(&step.directory, &id, &path, &final_row)?;
+        }
         if let Some(reason) = step.plan.storage_error.get() {
-            fs::write(
-                step.directory.join("errors.log"),
-                format!("{failed} storage operations failed. First error: {reason}\n"),
-            )
-            .map_err(|_| "cannot write storage failure evidence")?;
+            File::options()
+                .append(true)
+                .open(step.directory.join("errors.log"))
+                .and_then(|mut log| {
+                    writeln!(
+                        log,
+                        "{failed} storage operations failed. First error: {reason}"
+                    )
+                })
+                .map_err(|_| "cannot write storage failure evidence")?;
         }
         if corrupt > 0 {
             File::options()
@@ -675,13 +775,14 @@ impl PreparedStep {
         // A reconciled partial result still feeds the successful inventory
         // to subsequent phases. Qualification independently requires zero failures.
         let succeeded = whole && report.error.is_none() && (ok > 0 || nothing);
-        final_row["state"] = json!(if cancelled {
+        let state = if cancelled {
             "STOPPED"
         } else if succeeded {
             "COMPLETED"
         } else {
             "FAILED"
-        });
+        };
+        set_state(&mut final_row, state);
         publish(final_row);
         if let Some(msg) = report.error {
             return Err(msg);

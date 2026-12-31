@@ -3,6 +3,7 @@ use spt_cluster::{
     LinearPlan,
     fleet::{Fleet, Member, Session},
 };
+use spt_core::StepKind;
 use std::{
     collections::HashSet,
     io::{Read, Seek, Write},
@@ -116,8 +117,9 @@ async fn three_workers_exchange_real_item_lists_and_reconcile_uneven_counts() {
                 .map(|i| StepInput {
                     config: plan.slice(i).unwrap(),
                     inventory: shards.next(),
+                    deletes: None,
                     output: create,
-                    precondition: false,
+                    kind: StepKind::Ordinary,
                 })
                 .collect();
             let started = std::time::SystemTime::now();
@@ -172,7 +174,7 @@ async fn three_workers_exchange_real_item_lists_and_reconcile_uneven_counts() {
             };
             let metrics = spt_metrics::native::MetricsConfig::parse(base.values())
                 .unwrap()
-                .aggregate(operation, op, 1, started, contributions)
+                .aggregate(operation, &[op], 1, started, contributions)
                 .unwrap();
             let row = metrics.json();
             assert_eq!(
@@ -431,7 +433,7 @@ async fn verified_receipts_create_complete_or_partial_results_in_plan_order() {
                     .merge(&serde_json::json!({"item-input-file":items}))
                     .unwrap();
             }
-            let plan = DistributedStep::validate(&config, home.path(), false).unwrap();
+            let plan = DistributedStep::validate(&config, home.path(), StepKind::Ordinary).unwrap();
             let (inputs, collection) = plan.prepare(&spt_bin::build(), &cancel).unwrap();
             for input in &inputs {
                 let wire = String::from_utf8(input.config.encode_participant().unwrap()).unwrap();
@@ -546,7 +548,7 @@ async fn verified_receipts_preserve_unresolved_custody_on_halt() {
         base.merge(&serde_json::json!({"load-op-wait-limit":1,"item-output-file":dest}))
             .unwrap();
         let cancel = Arc::new(AtomicBool::new(false));
-        let plan = DistributedStep::validate(&base, home.path(), false).unwrap();
+        let plan = DistributedStep::validate(&base, home.path(), StepKind::Ordinary).unwrap();
         let (inputs, collection) = plan.prepare(&spt_bin::build(), &cancel).unwrap();
         let started = SystemTime::now();
         let (slots, _socket) = tokio::join!(fleet.run(inputs, cancel.clone()), async {
@@ -601,7 +603,7 @@ async fn progress_precedes_verified_receipts_on_real_workers() {
                 "output-metrics-average-period":"1s"
             }))
             .unwrap();
-        let plan = DistributedStep::validate(&config, home.path(), false).unwrap();
+        let plan = DistributedStep::validate(&config, home.path(), StepKind::Ordinary).unwrap();
         let (inputs, mut collection) = plan.prepare(&spt_bin::build(), &cancel).unwrap();
 
         let execution = collection
@@ -736,7 +738,7 @@ async fn losing_a_running_worker_is_a_failure_even_when_the_survivor_halts() {
                 "item-output-file":home.path().join("survivors.csv")
             }))
             .unwrap();
-        let plan = DistributedStep::validate(&config, home.path(), false).unwrap();
+        let plan = DistributedStep::validate(&config, home.path(), StepKind::Ordinary).unwrap();
         let (inputs, mut collection) = plan.prepare(&spt_bin::build(), &cancel).unwrap();
 
         let execution = collection
@@ -784,28 +786,28 @@ async fn bad_fleet_inputs_fail_before_artifacts_or_transfer() {
     let file = home.path().join("out.csv");
     let mut base = sample("create", 6).config;
     base.merge(&json!({"load-step-node-addrs":["other"],"item-output-file":file,"item-naming-type":"random","item-naming-seed":42})).unwrap();
-    assert!(DistributedStep::validate(&base, home.path(), false).is_err());
+    assert!(DistributedStep::validate(&base, home.path(), StepKind::Ordinary).is_err());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let mut s3 = s3_input(&listener).config;
     s3.merge(&json!({"item-output-path":"","item-output-file":file}))
         .unwrap();
-    assert!(DistributedStep::validate(&s3, home.path(), false).is_err());
+    assert!(DistributedStep::validate(&s3, home.path(), StepKind::Ordinary).is_err());
     let mut sharded = s3.clone();
     sharded.merge(&json!({"item-naming-shards":4})).unwrap();
-    assert!(DistributedStep::validate(&sharded, home.path(), false).is_err());
+    assert!(DistributedStep::validate(&sharded, home.path(), StepKind::Ordinary).is_err());
     sharded
         .merge(&json!({"item-naming-prefix":"bucket/key-"}))
         .unwrap();
-    DistributedStep::validate(&sharded, home.path(), false).unwrap();
+    DistributedStep::validate(&sharded, home.path(), StepKind::Ordinary).unwrap();
     sharded
         .merge(&json!({"item-naming-prefix":"","item-output-path":"/bucket"}))
         .unwrap();
-    DistributedStep::validate(&sharded, home.path(), false).unwrap();
+    DistributedStep::validate(&sharded, home.path(), StepKind::Ordinary).unwrap();
     let source = home.path().join("source.csv");
     fs::write(&source, "/bucket/valid,0,1024,0/0\nbucketless,0,1024,0/0\n").unwrap();
     s3.merge(&json!({"load-op-type":"read","item-input-file":source,"item-input-path":""}))
         .unwrap();
-    let plan = DistributedStep::validate(&s3, home.path(), false).unwrap();
+    let plan = DistributedStep::validate(&s3, home.path(), StepKind::Ordinary).unwrap();
     let build = spt_build_info::EngineBuildInfo {
         revision: "a".repeat(40),
         source_dirty: Some(false),
@@ -822,7 +824,7 @@ async fn bad_fleet_inputs_fail_before_artifacts_or_transfer() {
     let mut invalid = build.clone();
     invalid.schema_version = 1;
     assert!(
-        DistributedStep::validate(&base, home.path(), false)
+        DistributedStep::validate(&base, home.path(), StepKind::Ordinary)
             .unwrap()
             .prepare(&invalid, &AtomicBool::new(false))
             .is_err()
@@ -830,7 +832,7 @@ async fn bad_fleet_inputs_fail_before_artifacts_or_transfer() {
     assert!(!file.exists());
     fs::write(&file, "preserve").unwrap();
     assert!(
-        DistributedStep::validate(&base, home.path(), false)
+        DistributedStep::validate(&base, home.path(), StepKind::Ordinary)
             .unwrap()
             .prepare(&build, &AtomicBool::new(false))
             .is_err()

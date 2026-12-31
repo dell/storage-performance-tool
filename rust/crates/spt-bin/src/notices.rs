@@ -26,17 +26,22 @@ pub fn before(scenario: &Scenario, run: &Run) {
     }
 }
 
-/// As in v5, for each step that tried to move payloads. A DELETE and a LIST
-/// have none.
+/// As in v5, for each step that tried to move payloads. A DELETE, a STAT and
+/// a LIST have none.
 pub fn after(run: &Run) {
     if !run.rdma {
         return;
     }
     for step in &run.steps {
-        if step.class == "DeleteLoad" || step.overlay["load"]["op"]["type"] == "list" {
+        let op = &step.overlay["load"]["op"];
+        let bare = op["type"] == "list"
+            || (step.class == "MixedLoad"
+                && op["weights"]["get"] == 0
+                && op["weights"]["put"] == 0);
+        if bare || step.class == "DeleteLoad" {
             continue;
         }
-        let Some(id) = step.overlay["load"]["step"]["id"].as_str() else {
+        let Some(id) = step.id() else {
             continue;
         };
         if unused(&run.output.join("log").join(id)) {

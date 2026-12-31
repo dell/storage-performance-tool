@@ -9,12 +9,25 @@ pub use worker_file::WorkerFile;
 /// Default REST port shared by node listeners and controller commands.
 pub const DEFAULT_API_PORT: u16 = 9999;
 
-/// Maximum size of one private terminal statistics file, in bytes.
-pub const WORKER_STATISTICS_LIMIT: u64 = 1 << 20;
+/// Maximum size of one private terminal statistics file, in bytes. It holds
+/// every histogram of the four operations that a mixed step can have.
+pub const WORKER_STATISTICS_LIMIT: u64 = 2 << 20;
 
 use serde::{Deserialize, Serialize};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use time::OffsetDateTime;
+
+/// What a step does apart from running the operation type that its settings
+/// name.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum StepKind {
+    #[default]
+    Ordinary,
+    /// Creates the objects of later steps. It leaves no results of its own.
+    Precondition,
+    /// Mixes operation types by weight, whatever type the settings name.
+    Mixed,
+}
 
 /// Empty CLI lists and JavaScript list clears can both arrive as [""].
 pub fn empty_interface_list(entries: &[serde_json::Value]) -> bool {

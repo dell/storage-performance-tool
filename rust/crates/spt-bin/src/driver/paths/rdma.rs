@@ -175,7 +175,29 @@ impl Settings {
     }
 
     /// Pool Demand of the one driver in this step.
-    fn demand(&self, id: &str, op: OpType, permits: usize, items: &Items) -> Request {
+    fn demand(&self, id: &str, permits: usize, payloads: &[(OpType, SizeBounds)]) -> Request {
+        let operation = |(op, sizes): &(OpType, SizeBounds)| Operation {
+            kind: match op {
+                OpType::Create => Kind::Create,
+                OpType::Read => Kind::Read,
+                _ => Kind::Other,
+            },
+            part_bytes: 0,
+            ranged: false,
+            sizes: Sizes {
+                listed: Some(Summary::listed("step items", sizes.clone())),
+                ..Sizes::default()
+            },
+        };
+        // A participant without items still proves that its devices open.
+        if payloads.is_empty() {
+            return Request {
+                steps: vec![Demand {
+                    id: id.into(),
+                    drivers: Vec::new(),
+                }],
+            };
+        }
         Request {
             steps: vec![Demand {
                 id: id.into(),
@@ -184,19 +206,7 @@ impl Settings {
                     threshold_bytes: self.threshold,
                     multipart_objects: 0,
                     multipart_parts: 0,
-                    operations: vec![Operation {
-                        kind: match op {
-                            OpType::Create => Kind::Create,
-                            OpType::Read => Kind::Read,
-                            _ => Kind::Other,
-                        },
-                        part_bytes: 0,
-                        ranged: false,
-                        sizes: Sizes {
-                            listed: Some(Summary::listed("step items", items.sizes())),
-                            ..Sizes::default()
-                        },
-                    }],
+                    operations: payloads.iter().map(operation).collect(),
                 }],
             }],
         }
@@ -358,21 +368,11 @@ impl Shared {
         settings: Settings,
         inventory: &spt_nic::Inventory,
         plan: &spt_nic::Plan,
-        op: OpType,
         permits: usize,
-        items: Option<&Items>,
+        payloads: &[(OpType, SizeBounds)],
         stop: &dyn Fn() -> bool,
     ) -> Result<Self, Box<(Settings, Refused)>> {
-        // A participant without items still proves that its devices open.
-        let demand = match items {
-            Some(items) => settings.demand("step", op, permits, items),
-            None => Request {
-                steps: vec![Demand {
-                    id: "step".into(),
-                    drivers: Vec::new(),
-                }],
-            },
-        };
+        let demand = settings.demand("step", permits, payloads);
         match fabric::Fabric::open(&settings, inventory, plan, &demand, stop) {
             Ok(fabric) => {
                 let mtu = |nic| fabric.active_mtu(nic);

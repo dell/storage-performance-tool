@@ -61,8 +61,11 @@ func TestGenerate(t *testing.T) {
 		p.ItemsFile = j.Staged
 	}
 	generate := scenario.GenerateWriteVerifyScenario
-	if p.WorkloadType == "read-verify" {
+	switch p.WorkloadType {
+	case "read-verify":
 		generate = scenario.GenerateReadVerifyScenario
+	case "mixed":
+		generate = scenario.GenerateMixedScenario
 	}
 	script, err := generate(p)
 	if err != nil {

@@ -54,7 +54,7 @@ async fn preparation_failure_or_early_loss_never_admits_a_peer() {
         if lost {
             drop(pipes.pop());
         } else {
-            second.precondition = true;
+            second.kind = StepKind::Precondition;
         }
         assert!(
             timeout(LONG, fleet.run(vec![input(false), second], flag()))

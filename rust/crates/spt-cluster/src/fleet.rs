@@ -1,6 +1,7 @@
 //! One ordered controller per admitted worker. No workload commands are
 //! retried. Losing a session poisons the fleet, including between steps.
 use crate::session::{Artifact, Controller, Phase, StepInput};
+use spt_core::StepKind;
 use std::{
     collections::{BTreeMap, HashSet},
     fs::File,
@@ -122,10 +123,16 @@ pub fn validate(inputs: &[StepInput]) -> Result<()> {
             .map_err(|_| "invalid step input")?;
         let v = input.config.values();
         let naming = &v["item"]["naming"];
-        if input.inventory.is_none()
-            && v["load"]["op"]["type"]
-                .as_str()
-                .is_some_and(|op| op.eq_ignore_ascii_case("create"))
+        let creates = match input.kind {
+            StepKind::Mixed => v["load"]["op"]["weights"]["put"].as_i64() > Some(0),
+            _ => {
+                input.inventory.is_none()
+                    && v["load"]["op"]["type"]
+                        .as_str()
+                        .is_some_and(|op| op.eq_ignore_ascii_case("create"))
+            }
+        };
+        if creates
             && naming["type"]
                 .as_str()
                 .unwrap_or("random")

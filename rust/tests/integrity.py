@@ -183,7 +183,7 @@ class Server(ThreadingHTTPServer):
     def __init__(self, objects, mode, versioned, damage, handler, host="127.0.0.1"):
         super().__init__((host, 0), handler)
         self.lock = threading.Lock()
-        self.count, self.requests = Counter(), 0
+        self.count, self.requests, self.log = Counter(), 0, []
         self.objects, self.mode, self.versioned, self.damage = objects, mode, versioned, damage
 
     def handle_error(self, request, client_address):
@@ -229,7 +229,7 @@ class Run:
                 thread.join()
             server.server_close()
             assert server.failure is None, server.failure
-            self.count, self.objects = server.count, server.objects
+            self.count, self.objects, self.log = server.count, server.objects, server.log
         self.code, self.pid = process.returncode, process.pid
         assert SECRET not in self.output
         # The names of the phases of one run have their number.

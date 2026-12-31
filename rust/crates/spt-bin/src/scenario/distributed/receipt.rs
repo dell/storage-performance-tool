@@ -27,6 +27,8 @@ pub(super) struct Expected<'a> {
     pub run: i64,
     pub id: &'a str,
     pub op: OpType,
+    /// What the step measures. A mixed step has several.
+    pub ops: &'a [OpType],
     pub build: &'a EngineBuildInfo,
     pub idle: bool,
     pub output: bool,
@@ -75,6 +77,43 @@ fn valid_contexts(events: &Value, bound: bool) -> bool {
     }
 }
 
+/// Whether a worker's list of finished items has a row for each of `rows`.
+fn check_items(expected: &Expected<'_>, e: &mut Evidence, rows: u64) -> Result<()> {
+    let n = match e.files.get_mut(&Artifact::Items) {
+        // An idle worker has no rows and not even a header.
+        Some(items) if expected.output && expected.integrity.is_some() => {
+            if expected.idle {
+                items.metadata().map_err(|_| INVALID)?.len()
+            } else {
+                Proof::count(items).map_err(|_| INVALID)?
+            }
+        }
+        Some(items) if expected.output => {
+            let source = items.try_clone().map_err(|_| INVALID)?;
+            let n = spt_data::visit_inventory(source, |_, line| {
+                if !line.ends_with(b"\n") {
+                    return Err(INVALID.to_string());
+                }
+                Ok(())
+            })
+            .map_err(|_| INVALID)?;
+            items.rewind().map_err(|_| INVALID)?;
+            n
+        }
+        None if !expected.output => return Ok(()),
+        _ => return Err(INVALID),
+    };
+    if n == rows { Ok(()) } else { Err(INVALID) }
+}
+
+/// The sum of a count over the terminal rows of a step.
+fn sum<'a>(rows: impl IntoIterator<Item = &'a Value>, count: &str) -> Result<u64> {
+    rows.into_iter().try_fold(0u64, |sum, row| {
+        let n = row.pointer(count).and_then(Value::as_u64);
+        sum.checked_add(n.ok_or(INVALID)?).ok_or(INVALID)
+    })
+}
+
 impl Receipt {
     pub fn read(expected: &Expected<'_>, e: &mut Evidence) -> Result<Self> {
         let custody = json(e, Artifact::Custody)?;
@@ -91,42 +130,14 @@ impl Receipt {
             return Err(INVALID);
         }
         let succeeded = counts.succeeded().ok_or(INVALID)?;
-        match e.files.get_mut(&Artifact::Items) {
-            Some(items) if expected.output && expected.integrity.is_some() => {
-                // An idle worker has no rows and not even a header.
-                let n = if expected.idle {
-                    items.metadata().map_err(|_| INVALID)?.len()
-                } else {
-                    Proof::count(items).map_err(|_| INVALID)?
-                };
-                if n != counts.rows() {
-                    return Err(INVALID);
-                }
-            }
-            Some(items) if expected.output => {
-                let source = items.try_clone().map_err(|_| INVALID)?;
-                let n = spt_data::visit_inventory(source, |_, line| {
-                    if !line.ends_with(b"\n") {
-                        return Err(INVALID.to_string());
-                    }
-                    Ok(())
-                })
-                .map_err(|_| INVALID)?;
-                items.rewind().map_err(|_| INVALID)?;
-                if n != counts.accepted {
-                    return Err(INVALID);
-                }
-            }
-            None if !expected.output => {}
-            _ => return Err(INVALID),
-        }
         let paths = e.files.remove(&Artifact::NicPaths);
         if expected.idle {
+            check_items(expected, e, 0)?;
             if !e.success || e.files.keys().any(|kind| *kind != Artifact::Items) {
                 return Err(INVALID);
             }
             return Ok(Self {
-                paths: super::paths::check(expected, paths, &counts, 0)?,
+                paths: super::paths::check(expected, paths, &counts, [0; 2])?,
                 counts,
                 custody,
                 measurement: Contribution::Idle,
@@ -143,13 +154,20 @@ impl Receipt {
         let events = json(e, Artifact::EventLoops)?;
         // A stalled size limit fails the worker even with reconciled successes.
         let stalled = custody["stop"] == Stop::NoByteProgress.name();
+        let rows = super::rows(&row);
+        let of = |wanted: &'static [OpType]| {
+            let rows = rows.iter().zip(expected.ops);
+            rows.filter(move |(_, op)| wanted.contains(op))
+                .map(|(row, _)| row)
+        };
+        let state = &rows.first().ok_or(INVALID)?["state"];
         // The worker's log says why.
-        let gap = expected.op == OpType::List
-            && row["state"] == "FAILED"
+        let gap = expected.ops == [OpType::List]
+            && state == "FAILED"
             && custody["stop"] == Stop::Exhausted.name()
             && counts.accepted > 0
             && custody["terminally_reconciled"] == true;
-        let state = match row["state"].as_str() {
+        let state = match state.as_str() {
             Some("COMPLETED")
                 if e.success
                     && !stalled
@@ -172,12 +190,12 @@ impl Receipt {
         };
         let run_id = expected.run.to_string();
         if &build != expected.build
-            || row["step_id"] != expected.id
-            || row["run_id"].as_str() != Some(&run_id)
-            || row["op_type"] != expected.op.as_str()
-            || row["terminal"] != true
-            || row["operations"]["success_count"] != succeeded
-            || row["operations"]["failed_count"] != counts.failed
+            || rows.iter().any(|row| {
+                row["step_id"] != expected.id
+                    || row["run_id"].as_str() != Some(&run_id)
+                    || row["terminal"] != true
+                    || row["state"] != state
+            })
             || events["schema_version"] != 1
             || events["worker_id"] != "0"
             || events["engine_run_id"] != expected.run
@@ -192,13 +210,20 @@ impl Receipt {
         }
         let measurement =
             Measurement::read(file(e, Artifact::Statistics)?, succeeded, counts.failed)?;
-        measurement.check_terminal(&row)?;
+        measurement.check_terminal(rows, expected.ops)?;
+        // Of a mixed step, only the objects that it created leave a row.
+        let left = if expected.ops.len() > 1 {
+            sum(of(&[OpType::Create]), "/operations/success_count")?
+        } else {
+            counts.rows()
+        };
+        check_items(expected, e, left)?;
         let mut proof = Proof {
             rows: None,
             failures: e.files.remove(&Artifact::IntegrityFailures),
             performance: e.files.remove(&Artifact::IntegrityPerformance),
         };
-        let corrupt = row["operations"]["corrupt_count"].as_u64().ok_or(INVALID)?;
+        let corrupt = sum(rows, "/operations/corrupt_count")?;
         if let Some(settings) = expected.integrity {
             proof
                 .check(
@@ -221,7 +246,14 @@ impl Receipt {
                 expected,
                 paths,
                 &counts,
-                row["bandwidth"]["bytes_total"].as_u64().ok_or(INVALID)?,
+                [
+                    sum(rows, "/bandwidth/bytes_total")?,
+                    // Nothing else has a payload.
+                    sum(
+                        of(&[OpType::Create, OpType::Read]),
+                        "/operations/success_count",
+                    )?,
+                ],
             )?,
             counts,
             custody,

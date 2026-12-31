@@ -25,7 +25,7 @@ fn participant(samples: usize, value: u64) -> Contribution {
 fn aggregate(inputs: Vec<(&str, Contribution)>) -> Result<FleetMetrics> {
     MetricsConfig::parse(&json!({})).unwrap().aggregate(
         "read",
-        OpType::Read,
+        &[OpType::Read],
         2,
         SystemTime::now(),
         inputs
@@ -147,8 +147,8 @@ fn rates_and_steady_indicators_follow_java_contributor_rules() {
         let Contribution::Measured(m) = input else {
             unreachable!()
         };
-        m.0.total.mean.success = rate;
-        let win = &mut m.0.steady;
+        m.0[0].total.mean.success = rate;
+        let win = &mut m.0[0].steady;
         win.start = Some(Duration::from_millis(start));
         win.status = status;
         win.cause = cause.to_string();
@@ -178,7 +178,7 @@ fn overflow_cannot_wrap_to_a_plausible_smaller_total() {
     let Contribution::Measured(m) = &mut a else {
         unreachable!()
     };
-    m.0.total.sample.counts.bytes = u64::MAX;
+    m.0[0].total.sample.counts.bytes = u64::MAX;
     assert_eq!(
         aggregate(vec![("alpha", a), ("beta", participant(2, 11))]).err(),
         Some(OVERFLOW)
@@ -314,4 +314,156 @@ fn periodic_rows_use_dispatch_time_and_only_complete_new_cuts() {
     assert!(observe(&mut live, 2, true).is_none());
     assert!(observe(&mut monitor(0, true), 3, true).is_none());
     assert!(observe(&mut monitor(1, false), 3, true).is_none());
+}
+
+const MIX: [OpType; 2] = [OpType::Create, OpType::Read];
+
+/// What one worker measured in a mixed step, for each of its operations.
+fn mixed(ops: &[OpType], done: &[(u64, u64)]) -> StepMetrics {
+    let mut metrics = MetricsConfig::parse(&json!({}))
+        .unwrap()
+        .start_mixed("mix", ops, 2, 1);
+    metrics.started -= Duration::from_secs(1);
+    for other in &mut metrics.rest {
+        other.started = metrics.started;
+    }
+    for (i, (metrics, &(good, bad))) in metrics.operations().zip(done).enumerate() {
+        let slow = 10 * (i as u64 + 1);
+        for n in 0..good + bad {
+            metrics.record(0, n < good, 100 * slow * u64::from(n < good), slow, slow);
+        }
+    }
+    metrics
+}
+
+fn exported(metrics: &StepMetrics) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    metrics.export(&mut bytes).unwrap();
+    bytes
+}
+
+#[test]
+fn each_operation_of_a_mixed_step_is_combined_on_its_own() {
+    let done = |ops: &[OpType], done: &[(u64, u64)]| {
+        let metrics = mixed(ops, done);
+        for metrics in metrics.operations() {
+            metrics.close_window("exhausted", 0);
+        }
+        metrics.finish();
+        metrics
+    };
+    let combine = |inputs: Vec<(&str, Contribution)>| {
+        let config = json!({"load":{"op":{"limit":{"count":40}}}});
+        MetricsConfig::parse(&config).unwrap().aggregate(
+            "mix",
+            &MIX,
+            2,
+            SystemTime::now(),
+            inputs.into_iter().map(|(n, m)| (n.into(), m)).collect(),
+        )
+    };
+    let measured = |metrics: &StepMetrics, good, bad| {
+        let bytes = exported(metrics);
+        assert!(Measurement::read(&bytes[..], good + 1, bad).is_err());
+        Contribution::Measured(Measurement::read(&bytes[..], good, bad).unwrap())
+    };
+    let first = done(&MIX, &[(3, 1), (10, 0)]);
+    let second = || measured(&done(&MIX, &[(5, 0), (0, 2)]), 5, 2);
+    let fleet = combine(vec![("a", measured(&first, 13, 1)), ("b", second())]).unwrap();
+    let numbers = |rows: &Value| -> Vec<_> {
+        let rows = rows.as_array().unwrap();
+        rows.iter()
+            .map(|row| {
+                let count = &row["operations"];
+                (
+                    row["op_type"].as_str().unwrap().to_owned(),
+                    count["success_count"].as_u64().unwrap(),
+                    count["failed_count"].as_u64().unwrap(),
+                    row["bandwidth"]["bytes_total"].as_u64().unwrap(),
+                    row["timing"]["duration"]["max_us"].as_u64(),
+                )
+            })
+            .collect()
+    };
+    let rows = fleet.json();
+    let expected = [
+        ("CREATE".to_owned(), 8, 1, 8000, Some(10)),
+        ("READ".to_owned(), 10, 2, 20000, Some(20)),
+    ];
+    assert_eq!(numbers(&rows), expected);
+    for row in rows.as_array().unwrap() {
+        assert_eq!(row["nodes_present"], json!(["a", "b"]));
+        assert_eq!(
+            (&row["scope"], &row["terminal"]),
+            (&json!("fleet"), &json!(true))
+        );
+        // The limit is that of the step, which has done 21 of 40.
+        assert_eq!(row["overall_completion_percent"], json!(53), "{row}");
+    }
+    // A worker that is lost is missing from every row, an idle one from none.
+    let partial = combine(vec![
+        ("a", measured(&first, 13, 1)),
+        ("b", Contribution::Missing),
+    ]);
+    let partial = partial.unwrap();
+    for row in partial.json().as_array().unwrap() {
+        assert_eq!((&row["partial"], row.get("terminal")), (&json!(true), None));
+    }
+    assert!(partial.write_artifacts("none".as_ref()).is_err());
+    let idle = combine(vec![("a", Contribution::Idle), ("b", second())]).unwrap();
+    assert_eq!(numbers(&idle.json())[0].1, 5);
+    assert_eq!(idle.json()[1]["partial"], false);
+    // Its own operations have to be those of the step, in the same order.
+    for (ops, count) in [(vec![MIX[1], MIX[0]], 2), (vec![MIX[0]], 1)] {
+        let other = measured(&done(&ops, &vec![(1, 0); count]), count as u64, 0);
+        assert!(combine(vec![("a", other)]).is_err(), "{ops:?}");
+    }
+    let dir = std::env::temp_dir().join(format!("spt-mixed-summary-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    fleet.write_artifacts(&dir).unwrap();
+    let read = |name: &str| std::fs::read_to_string(dir.join(name)).unwrap();
+    for name in ["metrics.total.csv", "metrics.steady.total.csv"] {
+        let text = read(name);
+        let ops: Vec<_> = text
+            .lines()
+            .skip(1)
+            .map(|row| {
+                row.split(',')
+                    .find(|field| ["CREATE", "READ"].contains(field))
+            })
+            .collect();
+        assert_eq!(ops, [Some("CREATE"), Some("READ")], "{name}");
+    }
+    assert_eq!(read("result.xml").matches("clients=\"2\"").count(), 2);
+    std::fs::remove_dir_all(dir).unwrap();
+    // A node on its own is a fleet of one.
+    assert_eq!(numbers(&first.fleet_json()), numbers(&first.json()));
+    assert_eq!(first.fleet_json()[1]["nodes_count"], 1);
+}
+
+#[test]
+fn live_rows_of_a_mixed_step_belong_to_one_moment() {
+    let config = json!({"output":{"metrics":{"average":{"period":2,"persist":true}}}});
+    let config = MetricsConfig::parse(&config).unwrap();
+    let mut entry = config.start_mixed("mix", &MIX, 2, 1);
+    let cut = |done| -> Option<Arc<[u8]>> { Some(mixed(&MIX, done).progress().unwrap().into()) };
+    let nodes = ["a".to_owned(), "b".to_owned()];
+    let cuts = [cut(&[(3, 0), (1, 0)]), cut(&[(4, 0), (2, 1)])];
+    let (rows, line) = entry
+        .observe_fleet(&nodes, &cuts, SystemTime::UNIX_EPOCH)
+        .unwrap();
+    let count = |rows: &Value, i: usize| rows[i]["operations"]["success_count"].as_u64();
+    assert_eq!((count(&rows, 0), count(&rows, 1)), (Some(7), Some(3)));
+    assert_eq!(rows[1]["test_state"], 1);
+    let line = line.unwrap();
+    let lines: Vec<_> = line.lines().collect();
+    assert!(lines[0].contains(",CREATE,2,2,") && lines[1].contains(",READ,2,2,"));
+    let time = |line: &str| line.split("\",").next().unwrap().to_owned();
+    assert_eq!((lines.len(), time(lines[0])), (2, time(lines[1])));
+    // The entry's own rows come from its cut alone.
+    let own = entry.live_node(cuts[0].as_deref().unwrap()).unwrap();
+    assert_eq!((count(&own, 0), count(&own, 1)), (Some(3), Some(1)));
+    // A cut of another step says nothing.
+    let other = mixed(&MIX[..1], &[(9, 0)]).progress().unwrap();
+    assert!(entry.live_node(&other).is_none());
 }

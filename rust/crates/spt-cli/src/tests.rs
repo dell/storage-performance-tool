@@ -62,7 +62,8 @@ fn seeded_read_reuses_exact_inventory_and_counts_past_seed() {
     let plan = run(
         "run read --seed-objects 2 -n 5 --cleanup --results-dir out --read-phase-pause-seconds 1 --shuffle --shuffle-batch-size 12",
     );
-    assert_eq!(plan.phase_pause_seconds, 1);
+    let pauses: Vec<_> = plan.steps.iter().map(|step| step.pause_seconds).collect();
+    assert_eq!(pauses, [0, 1, 1]);
     assert_eq!(
         plan.steps
             .iter()
@@ -130,7 +131,7 @@ fn write_prefix_and_inventory_scope() {
     );
     let write = &plan.steps[0].overlay;
     let delete = &plan.steps[1].overlay;
-    assert_eq!(plan.phase_pause_seconds, 10);
+    assert_eq!(plan.steps[1].pause_seconds, 10);
     assert_eq!(json!(plan.temporary_items), write["item"]["output"]["file"]);
     assert_eq!(write["item"]["data"]["size"], "8KiB");
     assert_eq!(write["item"]["naming"]["prefix"], "my-dir/");
@@ -821,4 +822,138 @@ fn verification_refuses_what_would_change_its_meaning() {
     // A flag outranks the environment.
     let plan = resolve("run write-verify --defer-verification=false", deferred()).unwrap();
     assert_eq!(plan.steps.len(), 2);
+}
+
+#[test]
+fn mixed_seeds_mixes_and_removes_only_its_own_objects() {
+    let plan = run("run mixed -d 2m -t 4 -o 4KiB --cleanup --log-dir out");
+    let classes: Vec<_> = plan.steps.iter().map(|step| step.class.as_str()).collect();
+    assert_eq!(
+        classes,
+        ["PreconditionLoad", "MixedLoad", "DeleteLoad", "DeleteLoad"]
+    );
+    let names: Vec<_> = plan
+        .steps
+        .iter()
+        .map(|step| step_id(step).splitn(4, '-').nth(3).unwrap())
+        .collect();
+    assert_eq!(names, ["seed", "mixed", "cleanup-seed", "cleanup-put"]);
+    let pauses: Vec<_> = plan.steps.iter().map(|step| step.pause_seconds).collect();
+    assert_eq!(pauses, [0, 10, 10, 0]);
+    let [seed, mixed, seeded, created] = &plan.steps[..] else {
+        unreachable!()
+    };
+    let load = &mixed.overlay["load"];
+    assert_eq!(
+        load["op"]["weights"],
+        json!({"get":45,"put":15,"delete":10,"stat":30})
+    );
+    assert_eq!(load["step"]["limit"]["time"], "2m");
+    assert!(load["op"]["limit"].is_null() && load["op"]["delete"].is_null());
+    assert_eq!(seed.overlay["load"]["op"]["limit"]["count"], 2500);
+    let inventory = item_file(seed, "output");
+    assert_eq!(item_file(mixed, "input"), inventory);
+    assert_eq!(item_file(seeded, "input"), inventory);
+    let rest = format!("log/{}/put-remaining.csv", step_id(mixed));
+    assert_eq!(item_file(created, "input"), rest);
+    for step in [mixed, seeded, created] {
+        assert_eq!(step.overlay["storage"]["targetBucket"]["provision"], false);
+    }
+    assert!(plan.engine_args.contains(&"--item-naming-shards=4".into()));
+    let nothing_created = run(
+        "run mixed -d 1s --seed-objects 3 --cleanup --get-distrib 50 --stat-distrib 50 --put-distrib 0 --delete-distrib 0",
+    );
+    assert_eq!(nothing_created.steps.len(), 3);
+    assert_eq!(
+        nothing_created.steps[0].overlay["load"]["op"]["limit"]["count"],
+        3
+    );
+    assert_eq!(run("run mixed -d 1s").steps.len(), 2);
+}
+
+#[test]
+fn mixed_takes_existing_objects_from_files() {
+    let plan = run(
+        "run mixed -d 1m --read-items-file pool.csv --delete-items-file old.csv --put-distrib 5 --delete-distrib 20",
+    );
+    let [mixed] = &plan.steps[..] else {
+        unreachable!()
+    };
+    assert_eq!(step_id(mixed).split('-').nth(1), Some("001"));
+    assert_eq!(mixed.overlay["item"]["input"]["file"], "pool.csv");
+    assert_eq!(
+        mixed.overlay["load"]["op"]["delete"]["input"]["file"],
+        "old.csv"
+    );
+    assert_eq!(mixed.pause_seconds, 0);
+    // The new objects are still spread over prefixes.
+    assert!(plan.engine_args.contains(&"--item-naming-shards=1".into()));
+    assert!(plan.warnings.is_empty());
+}
+
+#[test]
+fn mixed_refuses_what_v5_refuses() {
+    let some = "--read-items-file pool.csv";
+    for (flags, reason) in [
+        (
+            "",
+            "--duration is required for mixed workload (e.g. --duration 2m)",
+        ),
+        (
+            "-n 5",
+            "--duration is required for mixed workload (e.g. --duration 2m)",
+        ),
+        (
+            "-d 1s -n 5",
+            "cannot specify both --object-count and --duration",
+        ),
+        (
+            "-d 0s",
+            "invalid --duration. Use a positive duration such as 30s or 5m",
+        ),
+        (
+            "-d 1s --get-distrib 46",
+            "distribution percentages sum to 101, must equal 100 (got: --get-distrib 46 --put-distrib 15 --delete-distrib 10 --stat-distrib 30)",
+        ),
+        (
+            "-d 1s --get-distrib -5 --put-distrib 65",
+            "negative distribution value for --get-distrib (-5)",
+        ),
+        (
+            "-d 1s --get-distrib 100 --put-distrib 0 --delete-distrib 0 --stat-distrib 0",
+            "at least two operation types must have a non-zero distribution",
+        ),
+        (
+            "-d 1s --put-distrib 10 --delete-distrib 15",
+            "delete-distrib (15) exceeds put-distrib (10): PUT must sustain the DELETE queue (use --delete-items-file to relax this constraint)",
+        ),
+        (
+            "-d 1s --seed-objects 0",
+            "--seed-objects must be > 0 when --read-items-file is not provided",
+        ),
+        (
+            "-d 1s --cleanup --delete-items-file old.csv",
+            "--cleanup cannot be used with --read-items-file or --delete-items-file: spt did not create those objects",
+        ),
+        (
+            "-d 1s --prefix a/",
+            "--prefix is only supported on write, write-verify and read-verify",
+        ),
+        (
+            "-d 1s --shuffle",
+            "shuffle and read phase pause flags require read",
+        ),
+    ] {
+        let result = resolve(&format!("run mixed {flags}"), s3_env());
+        assert_eq!(result.err().as_deref(), Some(reason), "{flags}");
+    }
+    let plan = run(&format!(
+        "run mixed -d 1s {some} --seed-objects 0 --items-file a.csv --save-items --part-size 8MiB"
+    ));
+    assert_eq!(plan.warnings.len(), 4);
+    let plan = run("run write --delete-distrib 5 --read-items-file a.csv");
+    assert_eq!(plan.warnings.len(), 2);
+    for flags in ["--stat-distrib 30", some, "--delete-items-file a.csv"] {
+        assert!(resolve(&format!("run --scenario a.js {flags}"), s3_env()).is_err());
+    }
 }

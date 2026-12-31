@@ -118,6 +118,7 @@ jobs:
           python3 rust/tests/integrity.py "$binary"
           python3 rust/tests/listing.py "$binary"
           python3 rust/tests/rdma_integrity.py "$binary"
+          python3 rust/tests/mixed.py "$binary"
           python3 rust/tests/node.py "$binary" --seconds 30
           rust/tests/local-s3.sh "$binary"
           python3 -m venv "$RUNNER_TEMP/differential"

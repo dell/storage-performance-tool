@@ -60,15 +60,23 @@ pub(crate) fn event_source(threads: u64) -> &'static str {
 pub(crate) type Note = (&'static str, String);
 
 pub(crate) fn note(dir: &Path, id: &str, notes: &[Note]) -> io::Result<()> {
+    let lines = notes
+        .iter()
+        .map(|(level, text)| (*level, format!("{id}: {text}")));
+    log(dir, "messages.log", "StorageDriver", lines)
+}
+
+/// Add lines from this part of the engine to a log.
+pub(crate) fn log(
+    dir: &Path,
+    name: &str,
+    source: &str,
+    lines: impl IntoIterator<Item = (&'static str, String)>,
+) -> io::Result<()> {
     let ts = spt_core::format_spt_iso8601_utc(SystemTime::now());
-    let mut messages = File::options()
-        .append(true)
-        .open(dir.join("messages.log"))?;
-    for (level, text) in notes {
-        writeln!(
-            messages,
-            "{ts} | {level} | StorageDriver | main | {id}: {text}"
-        )?;
+    let mut log = File::options().append(true).open(dir.join(name))?;
+    for (level, text) in lines {
+        writeln!(log, "{ts} | {level} | {source} | main | {text}")?;
     }
     Ok(())
 }

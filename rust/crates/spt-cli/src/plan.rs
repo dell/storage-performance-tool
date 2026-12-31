@@ -1,6 +1,6 @@
 use crate::{Flags, Run, Step, Workload, storage::Target, verification};
 use serde_json::{Value, json};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 impl Flags {
     pub fn plan(
@@ -16,6 +16,7 @@ impl Flags {
         let save_items = self.save_items == Some(true);
         let read = workload == Workload::Read;
         let mock = workload == Workload::Mock;
+        let mixed = workload == Workload::Mixed;
         if self.prefix.is_some() && workload != Workload::Write && !workload.verifies() {
             return Err("--prefix is only supported on write, write-verify and read-verify".into());
         }
@@ -37,10 +38,18 @@ impl Flags {
                 "--shuffle-batch-size requires --shuffle and a size from 1 to 1000000".into(),
             );
         }
+        let from_file = if mixed {
+            self.mixed.read_items_file.is_some()
+        } else {
+            (read || workload == Workload::ReadVerify) && self.items_file.is_some()
+        };
+        if self.seed_objects == Some(0) && mixed && !from_file {
+            return Err("--seed-objects must be > 0 when --read-items-file is not provided".into());
+        }
         if self.object_count > i64::MAX as u64
             || self
                 .seed_objects
-                .is_some_and(|n| n == 0 || n > i64::MAX as u64)
+                .is_some_and(|n| (n == 0 && !mixed) || n > i64::MAX as u64)
         {
             return Err("invalid --object-count or --seed-objects".into());
         }
@@ -52,8 +61,9 @@ impl Flags {
         }
         spt_core::size::parse_cli(object_size)
             .ok_or("invalid --object-size. Use bytes or a binary size such as 4KiB")?;
-        let from_file = (read || workload == Workload::ReadVerify) && self.items_file.is_some();
-        if self.items_file.is_some() && !from_file {
+        if self.items_file.is_some() && mixed {
+            run.warnings.push("mixed ignores --items-file and does not read the file; use --read-items-file for the READ pool or --delete-items-file for the DELETE queue".into());
+        } else if self.items_file.is_some() && !from_file {
             run.warnings
                 .push("ignoring --items-file outside read".into());
         }
@@ -61,7 +71,7 @@ impl Flags {
             run.warnings
                 .push("ignoring --save-items outside write".into());
         }
-        if self.seed_objects.is_some() && (!read || from_file) {
+        if self.seed_objects.is_some() && (!(read || mixed) || from_file) {
             run.warnings
                 .push("ignoring --seed-objects without a seed phase".into());
         }
@@ -69,9 +79,6 @@ impl Flags {
         let cleanup = self.cleanup.unwrap_or(default_read && !from_file);
         if mock && cleanup {
             return Err("mock --cleanup requires PipelineLoad, unavailable in this build".into());
-        }
-        if read || cleanup {
-            run.phase_pause_seconds = self.read_phase_pause_seconds.unwrap_or(10);
         }
         let mut shared = json!({
             "storage":{"driver":{"type":target.as_ref().map_or("dummy-mock", |t| t.driver), "limit":{"concurrency":threads}}},
@@ -82,10 +89,10 @@ impl Flags {
         }
         let hosts = run.fleet.as_ref().map_or(1, |fleet| fleet.hosts.len());
         let shards = match self.prefix_shards.unwrap_or(-1) {
-            -1 if mock || from_file || workload == Workload::ReadVerify => 0,
+            -1 if mock || (from_file && !mixed) || workload == Workload::ReadVerify => 0,
             -1 => i32::try_from(u64::from(threads) * hosts as u64)
                 .map_err(|_| "--threads is too high for automatic prefix shards")?,
-            n if n < 0 || (n > 0 && (mock || from_file)) => {
+            n if n < 0 || (n > 0 && (mock || (from_file && !mixed))) => {
                 return Err("invalid --prefix-shards for this workload".into());
             }
             n => n,
@@ -101,9 +108,20 @@ impl Flags {
             run.engine_args
                 .push(format!("--item-naming-shards={shards}"));
         }
-        let mut plan = Plan { run, shared, names };
+        let mut plan = Plan {
+            run,
+            shared,
+            names,
+            pause_seconds: 0,
+        };
         if workload.verifies() {
             return self.verification(plan, workload, verification);
+        }
+        if read || mixed || cleanup {
+            plan.pause_seconds = self.read_phase_pause_seconds.unwrap_or(10);
+        }
+        if mixed {
+            return self.mix(plan);
         }
         let mut items = self.items_file.clone().unwrap_or_default();
         if !from_file {
@@ -115,22 +133,17 @@ impl Flags {
             } else {
                 "Load"
             };
-            let home = plan.run.output.clone();
             let step = plan.push(name, class, "create");
             if let Some(prefix) = &self.prefix {
                 step["item"]["naming"]["prefix"] = json!(prefix.trim_start_matches('/'));
-            }
-            if read || cleanup || (save_items && !mock) {
-                items = home
-                    .join("log")
-                    .join(step["load"]["step"]["id"].as_str().unwrap())
-                    .join("items.csv");
-                step["item"]["output"]["file"] = json!(items);
             }
             if read {
                 step["load"]["op"]["limit"]["count"] = json!(self.seed_objects.unwrap_or(2500));
             } else {
                 self.limit(step, if mock { 100 } else { 1000 });
+            }
+            if read || cleanup || (save_items && !mock) {
+                items = plan.save("items.csv");
             }
         }
         if read {
@@ -182,6 +195,8 @@ pub(super) struct Plan<'a> {
     pub run: &'a mut Run,
     shared: Value,
     names: Names<'a>,
+    /// Between the phases that are added from now on.
+    pub pause_seconds: u64,
 }
 
 impl Plan<'_> {
@@ -194,9 +209,16 @@ impl Plan<'_> {
         );
         let mut overlay = self.shared.clone();
         overlay["load"] = json!({"op":{"type":op},"step":{"id":id}});
+        let pause_seconds = if self.run.steps.is_empty() {
+            0
+        } else {
+            self.pause_seconds
+        };
         self.run.steps.push(Step {
             class: class.into(),
             overlay,
+            pause_seconds,
+            optional: None,
         });
         &mut self.run.steps.last_mut().unwrap().overlay
     }
@@ -211,6 +233,24 @@ impl Plan<'_> {
         step["storage"]["targetBucket"]["provision"] = json!(false);
         step["item"]["input"]["file"] = json!(path);
         step
+    }
+
+    /// The path of a file that the last phase writes with its results.
+    pub fn beside(&self, name: &str) -> PathBuf {
+        let last = self.run.steps.last().expect("a phase was added");
+        self.run
+            .output
+            .join("log")
+            .join(last.id().unwrap_or_default())
+            .join(name)
+    }
+
+    /// Let the last phase save its objects beside its other results.
+    pub fn save(&mut self, name: &str) -> PathBuf {
+        let path = self.beside(name);
+        let last = self.run.steps.last_mut().expect("a phase was added");
+        last.overlay["item"]["output"]["file"] = json!(path);
+        path
     }
 }
 

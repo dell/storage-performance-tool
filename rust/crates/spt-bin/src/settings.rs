@@ -1,10 +1,15 @@
 //! Convert the merged Java-compatible tree once, before opening a driver.
 use serde_json::Value;
-use spt_core::OpType;
+use spt_core::{OpType, StepKind};
 use spt_engine::Limits;
 use std::time::Duration;
 
-pub fn operation(v: &Value) -> Result<OpType, String> {
+/// The operation of the step. A mixed one has several, and the other settings
+/// apply to the objects that it creates, or reads when it creates none.
+pub fn operation(v: &Value, kind: StepKind) -> Result<OpType, String> {
+    if kind == StepKind::Mixed {
+        return crate::driver::mixed::operation(v);
+    }
     match v["load"]["op"]["type"]
         .as_str()
         .unwrap_or("")

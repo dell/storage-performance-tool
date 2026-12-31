@@ -1,6 +1,7 @@
 //! Parse runs, status queries and verification requests without starting an engine or mutating the process environment.
 mod args;
 mod hosts;
+mod mixed;
 pub mod nic_plan;
 mod plan;
 mod rdma;
@@ -38,13 +39,23 @@ pub struct Run {
     pub headless: bool,
     pub minimal: bool,
     pub warnings: Vec<String>,
-    pub phase_pause_seconds: u64,
     pub auto_terminate_seconds: u64,
 }
 
 pub struct Step {
     pub class: String,
     pub overlay: Value,
+    /// Before it starts.
+    pub pause_seconds: u64,
+    /// There is nothing to do if this list, which an earlier phase wrote, is
+    /// empty.
+    pub optional: Option<PathBuf>,
+}
+
+impl Step {
+    pub fn id(&self) -> Option<&str> {
+        self.overlay["load"]["step"]["id"].as_str()
+    }
 }
 
 pub fn help() -> String {
@@ -61,7 +72,7 @@ pub fn parse(args: &[String]) -> Result<Run, String> {
 fn flags(args: &[String]) -> Result<Flags, String> {
     if args.first().map(String::as_str) != Some("run") {
         return Err(
-            "expected spt run write, read, write-verify, read-verify, mock or --scenario FILE.js"
+            "expected spt run write, read, mixed, write-verify, read-verify, mock or --scenario FILE.js"
                 .into(),
         );
     }
@@ -164,7 +175,6 @@ impl Flags {
             headless: self.headless,
             minimal: self.minimal,
             warnings: vec![],
-            phase_pause_seconds: 0,
             auto_terminate_seconds: self.auto_terminate_seconds,
         };
         if !self.auto_results {
@@ -186,9 +196,9 @@ impl Flags {
             run.engine_args = args::overrides(&self.engine_override)?;
             return Ok(run);
         }
-        let workload = self
-            .workload
-            .ok_or("expected write, read, write-verify, read-verify, mock or --scenario FILE.js")?;
+        let workload = self.workload.ok_or(
+            "expected write, read, mixed, write-verify, read-verify, mock or --scenario FILE.js",
+        )?;
         let verification = self.verification_options(workload, &env)?;
         let threads = self
             .threads
@@ -266,9 +276,15 @@ impl Flags {
         workload: Workload,
         run: &mut Run,
     ) -> Result<(), String> {
-        if self.read_items_file.is_some() {
-            run.warnings
-                .push("ignoring --read-items-file outside mixed. Use --items-file for read".into());
+        if workload != Workload::Mixed {
+            if self.mixed.read_items_file.is_some() {
+                run.warnings.push(
+                    "ignoring --read-items-file outside mixed. Use --items-file for read".into(),
+                );
+            }
+            if let Some(flag) = self.mixed.given() {
+                run.warnings.push(format!("ignoring {flag} outside mixed"));
+            }
         }
         if self
             .part_size
@@ -279,6 +295,10 @@ impl Flags {
             if workload == Workload::Read && self.items_file.is_some() {
                 run.warnings
                     .push("ignoring part size for read --items-file".into());
+            } else if workload == Workload::Mixed {
+                run.warnings.push(
+                    "mixed ignores the part size: it writes and reads each object whole".into(),
+                );
             } else if workload != Workload::Mock {
                 return Err("multipart uploads are unavailable in this build. Remove --part-size or SPT_PART_SIZE".into());
             }

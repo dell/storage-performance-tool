@@ -394,11 +394,12 @@ impl Client {
             None => matches!(method, "PUT" | "HEAD") && body.is_empty(),
             Some(key) => {
                 (1..=1024).contains(&key.len())
-                    && (method == "PUT" || (matches!(method, "GET" | "DELETE") && body.is_empty()))
+                    && (method == "PUT"
+                        || (matches!(method, "GET" | "HEAD" | "DELETE") && body.is_empty()))
             }
         };
         if !valid {
-            return Err("expected an S3 object PUT, GET, DELETE or bucket HEAD/PUT".into());
+            return Err("expected an S3 object PUT, GET, HEAD, DELETE or bucket HEAD/PUT".into());
         }
         self.path.clear();
         encode::<true>(path, &mut self.path);

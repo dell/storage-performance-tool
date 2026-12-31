@@ -4,7 +4,7 @@ mod live;
 use super::{MetricsConfig, Rates, Snapshot, Steady, StepMetrics, meter::Timing};
 use crate::{HIST_MAX_US, HIST_MIN_US, HIST_SIGFIG};
 use hdrhistogram::Histogram;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use spt_core::{OpType, SteadyWindowStatus as Status, WORKER_STATISTICS_LIMIT};
 use std::{
@@ -66,24 +66,47 @@ struct Record<S, T> {
     steady: T,
 }
 
+/// One document, or an array with one for each operation of a mixed step.
+fn encode<T: Serialize>(documents: &[T]) -> Option<Vec<u8>> {
+    match documents {
+        [one] => serde_json::to_vec(one),
+        all => serde_json::to_vec(all),
+    }
+    .ok()
+    .filter(|bytes| bytes.len() as u64 <= WORKER_STATISTICS_LIMIT)
+}
+
+fn decode<T: DeserializeOwned>(bytes: &[u8]) -> Option<Vec<T>> {
+    if bytes.len() as u64 > WORKER_STATISTICS_LIMIT {
+        return None;
+    }
+    if bytes.first() == Some(&b'[') {
+        serde_json::from_slice(bytes).ok()
+    } else {
+        serde_json::from_slice(bytes).ok().map(|one| vec![one])
+    }
+}
+
 impl StepMetrics {
     /// Export the frozen histogram populations, including the cut difference.
     pub fn export(&self, mut writer: impl Write) -> Result<()> {
-        let (stats, steady, terminal) = self.snapshot();
-        if !terminal {
+        let cuts: Vec<_> = self.operations().map(|m| (m, m.snapshot())).collect();
+        if cuts.iter().any(|(_, (_, _, terminal))| !terminal) {
             return Err("step metrics still active");
         }
-        let bytes = serde_json::to_vec(&Record {
-            run: self.settings.run_id.clone(),
-            step: self.step_id.clone(),
-            op: self.op_type,
-            total: &*stats,
-            steady: steady.as_deref().ok_or(INVALID)?,
-        })
-        .map_err(|_| "cannot export worker measurement")?;
-        if bytes.len() as u64 > WORKER_STATISTICS_LIMIT {
-            return Err(INVALID);
-        }
+        let records = cuts
+            .iter()
+            .map(|(metrics, (stats, steady, _))| {
+                Ok(Record {
+                    run: metrics.settings.run_id.clone(),
+                    step: metrics.step_id.clone(),
+                    op: metrics.op_type,
+                    total: &**stats,
+                    steady: steady.as_deref().ok_or(INVALID)?,
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let bytes = encode(&records).ok_or("cannot export worker measurement")?;
         writer
             .write_all(&bytes)
             .map_err(|_| "cannot write worker measurement")
@@ -310,26 +333,41 @@ impl Steady {
 
 /// Decode against the plan identity and independent custody counters.
 /// Slot names come from the authenticated launch order, never the wire.
-pub struct Measurement(Box<Record<Snapshot, Steady>>);
+pub struct Measurement(Vec<Record<Snapshot, Steady>>);
 
 impl Measurement {
+    /// `metrics` has the operations that [Self::check_terminal] accepted.
     pub fn node_json(&mut self, metrics: &mut StepMetrics, started: SystemTime) -> Value {
-        metrics.start_wall = started;
-        self.0.grade(&metrics.settings);
-        metrics.render(&self.0.total, Some(&self.0.steady), true)
+        metrics.begin(started);
+        let mut records = self.0.iter_mut();
+        metrics
+            .rows(|metrics| {
+                let record = records.next()?;
+                record.grade(&metrics.settings);
+                Some(metrics.render(&record.total, Some(&record.steady), true))
+            })
+            .unwrap_or_default()
     }
 
-    /// Cross-check the frozen record before accepting any other files from this slot.
-    pub fn check_terminal(&self, row: &Value) -> Result<()> {
-        let record = &self.0;
-        let counts = record.total.sample.counts;
-        if row["run_id"] != record.run
-            || row["step_id"] != record.step
-            || row["op_type"] != record.op.as_str()
-            || row["operations"]["corrupt_count"] != counts.corrupt
-            || row["bandwidth"]["bytes_total"] != counts.bytes
-        {
+    /// Cross-check the frozen records before accepting any other files from
+    /// this slot. A mixed step has a row for each of its operations.
+    pub fn check_terminal(&self, rows: &[Value], ops: &[OpType]) -> Result<()> {
+        if rows.len() != ops.len() || self.0.len() != ops.len() {
             return Err(INVALID);
+        }
+        for ((record, row), op) in self.0.iter().zip(rows).zip(ops) {
+            let counts = record.total.sample.counts;
+            if record.op != *op
+                || row["run_id"] != record.run
+                || row["step_id"] != record.step
+                || row["op_type"] != op.as_str()
+                || row["operations"]["success_count"] != counts.success
+                || row["operations"]["failed_count"] != counts.failed
+                || row["operations"]["corrupt_count"] != counts.corrupt
+                || row["bandwidth"]["bytes_total"] != counts.bytes
+            {
+                return Err(INVALID);
+            }
         }
         Ok(())
     }
@@ -343,14 +381,40 @@ impl Measurement {
         if bytes.len() as u64 > WORKER_STATISTICS_LIMIT {
             return Err(INVALID);
         }
-        let mut record: Record<Snapshot, Steady> =
-            serde_json::from_slice(&bytes).map_err(|_| INVALID)?;
-        let c = record.total.sample.counts;
-        if (c.success, c.failed) != (accepted, failed) {
+        let mut records: Vec<Record<Snapshot, Steady>> = decode(&bytes).ok_or(INVALID)?;
+        let (mut success, mut failures) = (0, 0);
+        for record in &mut records {
+            record.check()?;
+            add(&mut success, record.total.sample.counts.success)?;
+            add(&mut failures, record.total.sample.counts.failed)?;
+        }
+        if (success, failures) != (accepted, failed) {
             return Err(INVALID);
         }
+        Ok(Self(records))
+    }
+}
+
+/// One slot per planned participant. Idle requires verified zero custody.
+pub enum Contribution {
+    Measured(Measurement),
+    Idle,
+    Missing,
+}
+
+/// A frozen view, without any live recording API.
+pub struct FleetMetrics {
+    metrics: StepMetrics,
+    nodes: Vec<String>,
+    present: Vec<String>,
+}
+
+impl Record<Snapshot, Steady> {
+    fn check(&mut self) -> Result<()> {
+        let record = self;
         record.total.validate(false)?;
         record.steady.validate()?;
+        let c = record.total.sample.counts;
         let timing = &record.total.timings;
         if timing.duration.hist.len() > c.success
             || timing.latency.hist.len() > timing.duration.hist.len()
@@ -376,25 +440,9 @@ impl Measurement {
                 return Err(INVALID);
             }
         }
-        Ok(Self(Box::new(record)))
+        Ok(())
     }
-}
 
-/// One slot per planned participant. Idle requires verified zero custody.
-pub enum Contribution {
-    Measured(Measurement),
-    Idle,
-    Missing,
-}
-
-/// A frozen view, without any live recording API.
-pub struct FleetMetrics {
-    metrics: StepMetrics,
-    nodes: Vec<String>,
-    present: Vec<String>,
-}
-
-impl Record<Snapshot, Steady> {
     fn grade(&mut self, settings: &super::Settings) {
         if let Some(stats) = &self.steady.stats {
             let (status, turnovers) = stats.classify(settings);
@@ -406,20 +454,20 @@ impl Record<Snapshot, Steady> {
 
 impl MetricsConfig {
     /// Combine contributors in plan order, using controller labels and time.
+    /// Every contributor measured each of `ops`.
     pub fn aggregate(
         self,
         step: &str,
-        op: OpType,
+        ops: &[OpType],
         concurrency: usize,
         started: SystemTime,
         inputs: Vec<(String, Contribution)>,
     ) -> Result<FleetMetrics> {
-        let nodes: Vec<_> = inputs.iter().map(|(name, _)| name.clone()).collect();
         let mut names = HashSet::new();
+        let mut nodes = Vec::new();
         let mut present = Vec::new();
-        let mut causes = Vec::new();
-        let mut idle = false;
-        let mut combined: Option<Box<Record<Snapshot, Steady>>> = None;
+        // For each operation, the records of the contributors.
+        let mut records: Vec<_> = ops.iter().map(|_| Vec::new()).collect();
         for (name, input) in inputs {
             if name.trim().is_empty()
                 || name.chars().any(char::is_control)
@@ -427,22 +475,70 @@ impl MetricsConfig {
             {
                 return Err("invalid worker identity");
             }
-            let mut record = match input {
-                Contribution::Missing => continue,
+            if !matches!(input, Contribution::Missing) {
+                present.push(name.clone());
+            }
+            nodes.push(name);
+            match input {
+                Contribution::Missing => {}
                 Contribution::Idle => {
-                    present.push(name);
-                    if !idle {
-                        causes.push("idle".to_owned());
+                    for list in &mut records {
+                        list.push(None);
                     }
-                    idle = true;
-                    continue;
                 }
-                Contribution::Measured(Measurement(record)) => record,
+                Contribution::Measured(Measurement(measured)) => {
+                    if measured.len() != ops.len() {
+                        return Err("wrong worker measurement identity");
+                    }
+                    for (list, record) in records.iter_mut().zip(measured) {
+                        list.push(Some(record));
+                    }
+                }
+            }
+        }
+        if present.is_empty() {
+            return Err("no worker measurements");
+        }
+        let complete = present.len() == nodes.len();
+        let mut all = ops.iter().zip(records).map(|(&op, records)| {
+            self.clone()
+                .combine(step, op, concurrency, started, records, complete)
+                .map(|metrics| metrics.with_node_id(&nodes[0]))
+        });
+        let mut metrics = all.next().expect("a step has an operation")?;
+        metrics.rest = all.collect::<Result<_>>()?;
+        Ok(FleetMetrics {
+            metrics,
+            nodes,
+            present,
+        })
+    }
+
+    /// Combine the records of one operation. `None` is a verified idle
+    /// contributor.
+    fn combine(
+        self,
+        step: &str,
+        op: OpType,
+        concurrency: usize,
+        started: SystemTime,
+        records: Vec<Option<Record<Snapshot, Steady>>>,
+        complete: bool,
+    ) -> Result<StepMetrics> {
+        let mut causes = Vec::new();
+        let mut idle = false;
+        let mut combined: Option<Record<Snapshot, Steady>> = None;
+        for record in records {
+            let Some(mut record) = record else {
+                if !idle {
+                    causes.push("idle".to_owned());
+                }
+                idle = true;
+                continue;
             };
             if record.run != self.0.run_id || record.step != step || record.op != op {
                 return Err("wrong worker measurement identity");
             }
-            present.push(name);
             record.grade(&self.0);
             if !causes.contains(&record.steady.cause) {
                 causes.push(record.steady.cause.clone());
@@ -454,10 +550,7 @@ impl MetricsConfig {
                 combined = Some(record);
             }
         }
-        if present.is_empty() {
-            return Err("no worker measurements");
-        }
-        let mut metrics = self.start(step, op, concurrency, 1).with_node_id(&nodes[0]);
+        let mut metrics = self.start(step, op, concurrency, 1);
         metrics.start_wall = started;
         let (total, mut steady) = if let Some(record) = combined {
             (record.total, record.steady)
@@ -481,18 +574,14 @@ impl MetricsConfig {
         if idle {
             steady.clear(Status::NotReached);
         }
-        if present.len() != nodes.len() {
+        if !complete {
             steady.clear(Status::Incomplete);
         }
         steady.cause = causes.join(", ");
         let state = metrics.state.get_mut().unwrap();
         state.terminal = Some(Arc::new(total));
         state.window.result = Some(Arc::new(steady));
-        Ok(FleetMetrics {
-            metrics,
-            nodes,
-            present,
-        })
+        Ok(metrics)
     }
 }
 
@@ -501,16 +590,17 @@ impl FleetMetrics {
         coverage(self.metrics.json(), &self.nodes, &self.present)
     }
 
-    /// One verified sample for a short step with no complete live cut.
+    /// One verified sample of each operation, for a short step with no
+    /// complete live cut.
     pub fn periodic_fallback(&self) -> Option<String> {
         if self.present.len() != self.nodes.len() || self.metrics.settings.period.is_none() {
             return None;
         }
-        let (stats, _, _) = self.metrics.snapshot();
-        Some(
-            self.metrics
-                .csv_row(Some(&stats), None, true, self.nodes.len()),
-        )
+        let rows = self.metrics.operations().map(|metrics| {
+            let (stats, _, _) = metrics.snapshot();
+            metrics.csv_row(Some(&stats), None, true, self.nodes.len())
+        });
+        Some(rows.collect::<Vec<_>>().join("\n"))
     }
 
     /// The legacy summary files cannot express incomplete coverage.
@@ -522,7 +612,12 @@ impl FleetMetrics {
     }
 }
 
-fn coverage(mut row: Value, nodes: &[String], present: &[String]) -> Value {
+/// Say which nodes the rows of a fleet stand for.
+pub(super) fn coverage(mut row: Value, nodes: &[String], present: &[String]) -> Value {
+    if let Value::Array(rows) = row {
+        let rows = rows.into_iter().map(|row| coverage(row, nodes, present));
+        return Value::Array(rows.collect());
+    }
     row["scope"] = json!("fleet");
     row["role"] = json!("aggregate");
     row["nodes_count"] = json!(nodes.len());

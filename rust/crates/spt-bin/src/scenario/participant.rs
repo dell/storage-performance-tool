@@ -1,6 +1,10 @@
 //! Dedicated authenticated worker entry point. No scenario or CLI parsing.
-use super::{PreparedStep, Share, ValidatedStep, driver, integrity, listing, settings};
-use spt_cluster::session::{Artifact, Finished, Prepared, Progress, StepInput};
+use super::{PreparedStep, Received, Share, ValidatedStep, driver, integrity, listing, settings};
+use spt_cluster::{
+    inventory::Inventory,
+    session::{Artifact, Finished, Prepared, Progress, StepInput},
+};
+use spt_core::StepKind;
 use spt_integrity::tables::{FAILURES, PERFORMANCE};
 use std::{
     fs::File,
@@ -28,48 +32,41 @@ pub fn prepare(input: StepInput, stop: &AtomicBool, workspace: &Path) -> Option<
     if stop.load(Ordering::Acquire) {
         return None;
     }
+    let (kind, idle) = (input.kind, input.idle());
     let config = input.config;
-    let idle = input
-        .inventory
-        .as_ref()
-        .is_some_and(|i| i.description().rows == 0);
     config.check_participant().ok()?;
     settings::verify(config.values(), true).ok()?;
-    let op = settings::operation(config.values()).ok()?;
-    let canonical = integrity::Settings::parse(config.values(), op)
+    let op = settings::operation(config.values(), kind).ok()?;
+    let canonical = integrity::Settings::parse(config.values(), op, kind)
         .ok()?
         .is_some();
-    let inventory = input
-        .inventory
-        .map(|data| {
-            if canonical {
-                data.prepare_manifest(&config, op, stop)
-            } else {
-                data.prepare_until(&config, op, stop)
-            }
+    let prepare = |data: Option<Inventory>| {
+        data.map(|data| match kind {
+            StepKind::Mixed => data.prepare_existing(&config, stop),
+            _ if canonical => data.prepare_manifest(&config, op, stop),
+            _ => data.prepare_until(&config, op, stop),
         })
         .transpose()
-        .ok()?;
+        .ok()
+    };
+    let received = Received {
+        items: prepare(input.inventory)?,
+        deletes: prepare(input.deletes)?,
+    };
     let root = tempfile::Builder::new()
         .prefix("spt-step-")
         .permissions(std::fs::Permissions::from_mode(0o700))
         .tempdir_in(workspace)
         .ok()?;
-    let mut validated = ValidatedStep::resolved(
-        &config,
-        root.path().to_owned(),
-        true,
-        input.precondition,
-        inventory,
-    )
-    .ok()?;
+    let mut validated =
+        ValidatedStep::resolved(&config, root.path().to_owned(), true, kind, received).ok()?;
     // An empty shard has no object from which to infer a bucket. It
     // still has to resolve and bind every path before voting Prepared.
     let mut idle_paths = None;
     if idle
         && let Some(target) = validated.target.take()
         && let Some(paths) = target
-            .idle_paths(op, &mut validated.limits, &|| stop.load(Ordering::Acquire))
+            .idle_paths(&mut validated.limits, &|| stop.load(Ordering::Acquire))
             .ok()?
     {
         idle_paths = Some(
@@ -196,7 +193,7 @@ impl Participant {
         }
         if let Some(row) = last.lock().unwrap().take()
             && matches!(
-                row["state"].as_str(),
+                super::rows(&row)[0]["state"].as_str(),
                 Some("COMPLETED" | "FAILED" | "STOPPED")
             )
         {

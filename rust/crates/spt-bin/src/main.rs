@@ -28,7 +28,7 @@ use tokio::runtime::Runtime;
 const HELP: &str = "Storage Performance Tool (native preview)
 Usage: spt <command> [options]
 
-  run       Local or distributed write, read, mock or JavaScript scenario
+  run       Local or distributed write, read, mixed, mock or JavaScript scenario
   engine    Run a step with --key=value engine flags and optional workers
   node      Start a REST listener with optional workers
   verify    Verify local or remote native worker sessions
@@ -200,8 +200,10 @@ fn workload(args: &[String]) -> Outcome {
         if let Some(source) = source {
             return script(&scenario, &source).map_err(failure);
         }
-        for (i, step) in steps.into_iter().enumerate() {
-            pause(&scenario.cancel, i, run.phase_pause_seconds)?;
+        for (step, planned) in steps.into_iter().zip(&run.steps) {
+            if !due(&scenario.cancel, planned)? {
+                continue;
+            }
             step.prepare_until(&scenario.cancel)
                 .map_err(step_error)?
                 .execute(&scenario.cancel, &scenario.publish)
@@ -218,15 +220,18 @@ fn workload(args: &[String]) -> Outcome {
     result
 }
 
-fn pause(cancel: &AtomicBool, phase: usize, seconds: u64) -> Outcome {
+/// Wait until a phase may start. False if it has nothing to do.
+fn due(cancel: &AtomicBool, phase: &spt_cli::Step) -> Result<bool, (u8, String)> {
     let start = Instant::now();
-    while phase > 0 && start.elapsed() < Duration::from_secs(seconds) {
+    while start.elapsed() < Duration::from_secs(phase.pause_seconds) {
         if cancel.load(Relaxed) {
             return Err(failure("run cancelled".into()));
         }
         std::thread::sleep(Duration::from_millis(20));
     }
-    Ok(())
+    // A list that is gone is an error of the phase.
+    let empty = |list: &PathBuf| list.metadata().is_ok_and(|file| file.len() == 0);
+    Ok(!phase.optional.as_ref().is_some_and(empty))
 }
 
 fn remove_temporary_items(run: &spt_cli::Run) -> Outcome {

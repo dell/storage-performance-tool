@@ -15,24 +15,33 @@ impl StepMetrics {
     /// The worker manager takes a provisional cut at display cadence.
     /// Concurrent bucket and counter reads can straddle an operation.
     pub fn progress(&self) -> Option<Vec<u8>> {
-        let (stats, _, finished) = self.snapshot();
-        let cut = Progress {
-            run: self.settings.run_id.clone(),
-            step: self.step_id.clone(),
-            op: self.op_type,
-            total: &*stats,
-            finished,
-        };
-        serde_json::to_vec(&cut)
-            .ok()
-            .filter(|b| b.len() as u64 <= WORKER_STATISTICS_LIMIT)
+        let cuts: Vec<_> = self.operations().map(|m| (m, m.snapshot())).collect();
+        let progress: Vec<_> = cuts
+            .iter()
+            .map(|(metrics, (stats, _, finished))| Progress {
+                run: metrics.settings.run_id.clone(),
+                step: metrics.step_id.clone(),
+                op: metrics.op_type,
+                total: &**stats,
+                finished: *finished,
+            })
+            .collect();
+        encode(&progress)
     }
 
-    fn decode_progress(&self, bytes: &[u8]) -> Option<Snapshot> {
-        if bytes.len() as u64 > WORKER_STATISTICS_LIMIT {
+    /// One cut of each operation, or nothing at all.
+    fn decode_progress(&self, bytes: &[u8]) -> Option<Vec<Snapshot>> {
+        let records: Vec<Progress<Snapshot>> = decode(bytes)?;
+        if records.len() != self.operations().count() {
             return None;
         }
-        let record: Progress<Snapshot> = serde_json::from_slice(bytes).ok()?;
+        self.operations()
+            .zip(records)
+            .map(|(metrics, record)| metrics.check_progress(record))
+            .collect()
+    }
+
+    fn check_progress(&self, record: Progress<Snapshot>) -> Option<Snapshot> {
         let mut stats = record.total;
         let c = stats.sample.counts;
         if record.run != self.settings.run_id
@@ -70,14 +79,27 @@ impl StepMetrics {
 
     /// Render one contributor with its own limits and controller identity.
     pub fn live_node(&self, cut: &[u8]) -> Option<Value> {
-        Some(self.render(&self.decode_progress(cut)?, None, false))
+        self.render_live(&self.decode_progress(cut)?)
+    }
+
+    fn render_live(&self, stats: &[Snapshot]) -> Option<Value> {
+        let mut stats = stats.iter();
+        self.rows(|metrics| Some(metrics.render(stats.next()?, None, false)))
+    }
+
+    /// The controller's time for a step that its workers have started.
+    pub(super) fn begin(&mut self, started: SystemTime) {
+        for metrics in &mut self.rest {
+            metrics.start_wall = started;
+        }
+        self.start_wall = started;
     }
 
     /// Render an observation only. Never release files or mark a step
     /// complete on the strength of these replaceable samples.
     pub fn live_fleet(&self, nodes: &[String], cuts: &[Option<Arc<[u8]>>]) -> Option<Value> {
         let (stats, present) = self.combine_progress(nodes, cuts)?;
-        Some(coverage(self.render(&stats, None, false), nodes, &present))
+        Some(coverage(self.render_live(&stats)?, nodes, &present))
     }
 
     /// Render the REST observation and any due full-coverage CSV row from
@@ -88,9 +110,9 @@ impl StepMetrics {
         cuts: &[Option<Arc<[u8]>>],
         started: SystemTime,
     ) -> Option<(Value, Option<String>)> {
-        self.start_wall = started;
+        self.begin(started);
         let (stats, present) = self.combine_progress(nodes, cuts)?;
-        let json = coverage(self.render(&stats, None, false), nodes, &present);
+        let json = coverage(self.render_live(&stats)?, nodes, &present);
         let row = if present.len() == nodes.len() {
             self.fleet_periodic(&stats, nodes.len())
         } else {
@@ -99,9 +121,9 @@ impl StepMetrics {
         Some((json, row))
     }
 
-    fn fleet_periodic(&mut self, stats: &Snapshot, nodes: usize) -> Option<String> {
+    fn fleet_periodic(&mut self, stats: &[Snapshot], nodes: usize) -> Option<String> {
         let period = self.settings.period?;
-        let now = stats.sample.time;
+        let now = stats[0].sample.time;
         let last = self.last_output.get_mut().unwrap();
         *last = Some(match *last {
             Some(previous) => {
@@ -113,25 +135,29 @@ impl StepMetrics {
             }
             None => now,
         });
-        Some(self.csv_row(Some(stats), None, true, nodes))
+        let rows = self.operations().zip(stats);
+        let rows = rows.map(|(metrics, stats)| metrics.csv_row(Some(stats), None, true, nodes));
+        Some(rows.collect::<Vec<_>>().join("\n"))
     }
 
     fn combine_progress(
         &self,
         nodes: &[String],
         cuts: &[Option<Arc<[u8]>>],
-    ) -> Option<(Snapshot, Vec<String>)> {
+    ) -> Option<(Vec<Snapshot>, Vec<String>)> {
         if cuts.len() != nodes.len() {
             return None;
         }
-        let mut combined: Option<Snapshot> = None;
+        let mut combined: Option<Vec<Snapshot>> = None;
         let mut present = Vec::new();
         for (node, cut) in nodes.iter().zip(cuts) {
             let Some(stats) = cut.as_deref().and_then(|v| self.decode_progress(v)) else {
                 continue;
             };
-            if let Some(total) = &mut combined {
-                total.combine(&stats, false).ok()?;
+            if let Some(totals) = &mut combined {
+                for (total, stats) in totals.iter_mut().zip(&stats) {
+                    total.combine(stats, false).ok()?;
+                }
             } else {
                 combined = Some(stats);
             }

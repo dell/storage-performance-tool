@@ -213,7 +213,6 @@ impl Flags {
         workload: Workload,
         options: Options,
     ) -> Result<(), String> {
-        plan.run.phase_pause_seconds = 0;
         let (source, input) = if workload == Workload::WriteVerify {
             self.written(&mut plan)?
         } else if let Some(file) = &self.items_file {
@@ -241,7 +240,7 @@ impl Flags {
             describe(read, provenance, producer);
             read["load"]["op"]["limit"]["fail"]["count"] = json!(0);
             let id = id(read);
-            let verified = output(&mut plan, VERIFIED);
+            let verified = plan.save(VERIFIED);
             if self.cleanup == Some(true) {
                 // Whatever did not verify stays for an investigation.
                 let delete = plan.existing("delete", "DeleteLoad", &verified);
@@ -272,7 +271,7 @@ impl Flags {
         }
         self.limit(step, 1000);
         let id = id(step);
-        Ok((Source::Written(id), output(plan, WRITTEN)))
+        Ok((Source::Written(id), plan.save(WRITTEN)))
     }
 
     fn listed(&self, plan: &mut Plan<'_>, options: &Options) -> (Source, PathBuf) {
@@ -301,7 +300,7 @@ impl Flags {
         });
         step["load"]["op"]["limit"]["rate"] = json!(0);
         let id = id(step);
-        (Source::Listed(id), output(plan, INPUT))
+        (Source::Listed(id), plan.save(INPUT))
     }
 }
 
@@ -321,18 +320,4 @@ fn describe(step: &mut Value, provenance: &str, producer: &str) {
     });
     step["load"]["op"]["wait"]["finish"] = json!(true);
     step["output"]["metrics"]["summary"]["persist"] = json!(true);
-}
-
-/// Let the last phase save its objects beside its other results.
-fn output(plan: &mut Plan<'_>, name: &str) -> PathBuf {
-    let home = plan.run.output.join("log");
-    let step = &mut plan
-        .run
-        .steps
-        .last_mut()
-        .expect("a phase was added")
-        .overlay;
-    let path = home.join(id(step)).join(name);
-    step["item"]["output"]["file"] = json!(path);
-    path
 }

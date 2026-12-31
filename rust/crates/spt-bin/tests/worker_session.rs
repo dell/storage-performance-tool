@@ -291,8 +291,9 @@ fn sample(operation: &str, count: u64) -> StepInput {
     StepInput {
         config: config.for_participant(&[]),
         inventory: None,
+        deletes: None,
         output: operation == "create",
-        precondition: false,
+        kind: spt_core::StepKind::Ordinary,
     }
 }
 

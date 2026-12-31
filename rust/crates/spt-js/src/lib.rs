@@ -245,6 +245,7 @@ fn dispatch(
             | "DeleteLoad"
             | "ListLoad"
             | "NoopLoad"
+            | "MixedLoad"
     ) {
         return Err("unsupported load class in the linear runtime");
     }

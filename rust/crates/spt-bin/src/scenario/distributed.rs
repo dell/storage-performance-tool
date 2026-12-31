@@ -16,25 +16,35 @@ use spt_cluster::{
 use spt_core::WorkerFile;
 use spt_integrity::{Completion, publish};
 use spt_metrics::native::Contribution;
-use std::{io, path::Path};
+use std::{fs, io, path::Path};
 
 pub struct DistributedStep<'a> {
     paths: Vec<Option<driver::paths::Planned>>,
     timeout: Option<std::time::Duration>,
     plan: LinearPlan<'a>,
     inputs: Vec<StepInput>,
-    source: Option<PathBuf>,
-    inventory_target: Option<ItemPlan>,
+    /// The lists of existing objects: the input of the step, and what a
+    /// mixed step deletes.
+    sources: [Option<PathBuf>; 2],
+    /// The same lists, to find out where their objects are.
+    lists: [Option<ItemPlan>; 2],
+    /// The storage has buckets.
+    buckets: bool,
+    /// Every engine of the step needs an object of the first list.
+    each_reads: bool,
+    warning: Option<String>,
     integrity: Option<integrity::Settings>,
     home: PathBuf,
     id: String,
     run: i64,
     op: OpType,
+    /// What the step measures. A mixed step has several.
+    ops: Vec<OpType>,
     redacted: Value,
     metrics: MetricsConfig,
     concurrency: usize,
     output: Option<PathBuf>,
-    precondition: bool,
+    kind: StepKind,
 }
 
 /// Check one participant's slice with the driver and runtime limits. The
@@ -43,11 +53,13 @@ pub struct DistributedStep<'a> {
 fn participant(
     slice: &mut Config,
     home: &Path,
-    precondition: bool,
+    kind: StepKind,
 ) -> Result<ValidatedStep, StepError> {
-    let checked = ValidatedStep::resolved(slice, home.to_owned(), true, precondition, None)?;
+    let received = Received::default();
+    let checked = ValidatedStep::resolved(slice, home.to_owned(), true, kind, received)?;
     slice.merge(
         &json!({"item-input-file":null,"item-output-file":null,"run-scenario":null,
+        "load-op-delete-input-file":null,
         "storage-integrity-output-requireExactCount":false,
         "storage-integrity-selection-requireNonEmpty":false}),
     )?;
@@ -62,40 +74,37 @@ pub fn fits(
     index: usize,
     interfaces: &[String],
     home: &Path,
-    precondition: bool,
+    kind: StepKind,
 ) -> bool {
     index >= plan.participants().len()
         || plan
             .slice_with(index, interfaces)
-            .is_ok_and(|mut slice| participant(&mut slice, home, precondition).is_ok())
+            .is_ok_and(|mut slice| participant(&mut slice, home, kind).is_ok())
 }
 
 impl<'a> DistributedStep<'a> {
-    pub fn validate(
-        config: &'a Config,
-        home: &Path,
-        precondition: bool,
-    ) -> Result<Self, StepError> {
-        let step = Self::plan(config, home, precondition)?;
+    pub fn validate(config: &'a Config, home: &Path, kind: StepKind) -> Result<Self, StepError> {
+        let step = Self::plan(config, home, kind)?;
         step.check_seeds()?;
         Ok(step)
     }
 
     /// Like `validate`, but do not judge seeds that an expression draws. The
     /// admitted fleet draws new ones.
-    pub fn possible(config: &'a Config, home: &Path, precondition: bool) -> bool {
-        Self::plan(config, home, precondition)
+    pub fn possible(config: &'a Config, home: &Path, kind: StepKind) -> bool {
+        Self::plan(config, home, kind)
             .is_ok_and(|step| step.plan.draws_seeds() || step.check_seeds().is_ok())
     }
 
     fn check_seeds(&self) -> Result<(), &'static str> {
-        if self.source.is_some() {
+        // Only a mixed step creates objects beside its input.
+        if self.sources[0].is_some() && self.kind != StepKind::Mixed {
             return Ok(());
         }
         spt_cluster::fleet::validate(&self.inputs)
     }
 
-    fn plan(config: &'a Config, home: &Path, precondition: bool) -> Result<Self, StepError> {
+    fn plan(config: &'a Config, home: &Path, kind: StepKind) -> Result<Self, StepError> {
         let plan = LinearPlan::new(config)?;
         let v = config.values();
         let run = v["run"]["id"].as_i64().ok_or("invalid run id")?;
@@ -104,23 +113,21 @@ impl<'a> DistributedStep<'a> {
             .ok_or("missing step id")?
             .to_string();
         spt_config::validate_step_id(&id)?;
-        let op = settings::operation(v)?;
-        let integrity = integrity::Settings::parse(v, op)?;
-        let path = |key: &str| {
-            v["item"][key]["file"]
-                .as_str()
-                .filter(|p| !p.is_empty())
-                .map(PathBuf::from)
-        };
-        let source = path("input");
-        let output = path("output");
-        let mut inventory_target = None;
+        let op = settings::operation(v, kind)?;
+        let integrity = integrity::Settings::parse(v, op, kind)?;
+        let mut sources = [None, None];
+        let mut lists = [None, None];
+        let mut buckets = false;
+        let mut each_reads = false;
+        let mut warning = None;
+        let mut ops = vec![op];
+        let mut output = None;
         let mut inputs = Vec::new();
         let mut concurrency = 0;
         let mut paths = Vec::new();
         for i in 0..plan.participants().len() {
             let mut slice = plan.slice(i)?;
-            let checked = participant(&mut slice, home, precondition)?;
+            let checked = participant(&mut slice, home, kind)?;
             paths.push(
                 checked
                     .target
@@ -128,15 +135,31 @@ impl<'a> DistributedStep<'a> {
                     .and_then(driver::TargetSettings::planned),
             );
             concurrency = checked.limits.concurrency;
-            if checked.target.is_some() && source.is_some() && i == 0 {
-                // Input paths are shared by every slice.
-                inventory_target = Some(checked.items);
+            if i == 0 {
+                // Every slice has the same files.
+                lists = match checked.mixed {
+                    Some(mixed) => {
+                        ops = mixed.operations();
+                        each_reads = mixed.reads();
+                        warning = mixed::ignored_rate(v);
+                        sources = mixed.files();
+                        mixed.lists(checked.items)
+                    }
+                    None => {
+                        let source = v["item"]["input"]["file"].as_str();
+                        sources[0] = source.filter(|p| !p.is_empty()).map(PathBuf::from);
+                        [Some(checked.items), None]
+                    }
+                };
+                buckets = checked.target.is_some();
+                output = checked.output;
             }
             inputs.push(StepInput {
                 config: slice,
                 inventory: None,
+                deletes: None,
                 output: output.is_some(),
-                precondition,
+                kind,
             });
         }
         let timeout = paths
@@ -147,10 +170,14 @@ impl<'a> DistributedStep<'a> {
         Ok(Self {
             timeout,
             paths,
-            inventory_target,
+            sources,
+            lists,
+            buckets,
+            each_reads,
+            warning,
+            ops,
             plan,
             inputs,
-            source,
             home: home.to_owned(),
             id,
             run,
@@ -160,7 +187,7 @@ impl<'a> DistributedStep<'a> {
             concurrency,
             output,
             integrity,
-            precondition,
+            kind,
         })
     }
 
@@ -196,7 +223,42 @@ impl<'a> DistributedStep<'a> {
             }
         };
         check()?;
-        if let Some(source) = self.source {
+        let sources = self.sources.iter().zip(&self.lists).zip([false, true]);
+        let mixed = self.kind == StepKind::Mixed;
+        for ((source, items), deletes) in sources.filter(|_| mixed) {
+            let Some((source, items)) = source.as_ref().zip(items.as_ref()) else {
+                continue;
+            };
+            let shares = self.plan.scatter_existing(source, items, cancel, |path| {
+                check()?;
+                if self.buckets {
+                    driver::bucket_name(path)?;
+                }
+                Ok(())
+            });
+            let shares = shares.map_err(|reason| match check() {
+                Err(stopped) => stopped,
+                Ok(()) => mixed::unusable(deletes, reason),
+            })?;
+            let mut empty = shares.iter().map(|share| share.description().rows == 0);
+            if !deletes && self.each_reads && empty.any(|share| share) {
+                return Err(mixed::NO_POOL.into());
+            }
+            if deletes && empty.all(|share| share) {
+                return Err(mixed::NO_DELETES.into());
+            }
+            for (input, share) in self.inputs.iter_mut().zip(shares) {
+                let list = if deletes {
+                    &mut input.deletes
+                } else {
+                    &mut input.inventory
+                };
+                *list = Some(share);
+            }
+        }
+        if let [Some(source), _] = self.sources
+            && !mixed
+        {
             let mut path = String::new();
             let mut bucket = None;
             let mut one_bucket = |path: &str| {
@@ -222,7 +284,9 @@ impl<'a> DistributedStep<'a> {
                     .map_err(|_| "cannot open controller inventory")?;
                 self.plan.scatter_checked(file, cancel, |index, row| {
                     check()?;
-                    if let Some(items) = &self.inventory_target {
+                    if self.buckets
+                        && let Some(items) = &self.lists[0]
+                    {
                         items.preview_path(Some((index, row)), &mut path)?;
                         one_bucket(&path)?;
                     }
@@ -239,15 +303,13 @@ impl<'a> DistributedStep<'a> {
             .participants()
             .iter()
             .zip(&self.inputs)
-            .map(|(name, input)| {
-                let idle = input
-                    .inventory
-                    .as_ref()
-                    .is_some_and(|i| i.description().rows == 0);
-                (name.clone(), idle)
-            })
+            .map(|(name, input)| (name.clone(), input.idle()))
             .collect();
         let dir = artifacts::open_for_engine(&self.home, &self.id, &self.redacted, build)?;
+        if let Some(warning) = &self.warning {
+            mixed::warn(&dir, &self.id, warning)?;
+        }
+        let created = self.output.clone().filter(|_| mixed);
         let fresh = |path: PathBuf| match &self.integrity {
             // The manifest appears only when it is complete.
             Some(_) => publish::unnamed(integrity::directory(&path))
@@ -272,11 +334,13 @@ impl<'a> DistributedStep<'a> {
             run: self.run,
             id: self.id,
             op: self.op,
+            ops: self.ops,
             metrics: self.metrics,
             concurrency: self.concurrency,
             output,
+            created,
             integrity: self.integrity,
-            precondition: self.precondition,
+            kind: self.kind,
         };
         Ok((self.inputs, collection))
     }
@@ -308,11 +372,14 @@ pub struct Collection {
     run: i64,
     id: String,
     op: OpType,
+    ops: Vec<OpType>,
     metrics: MetricsConfig,
     concurrency: usize,
     output: Option<Output>,
+    /// Where a mixed step lists the objects that it created.
+    created: Option<PathBuf>,
     integrity: Option<integrity::Settings>,
-    precondition: bool,
+    kind: StepKind,
 }
 
 impl Collection {
@@ -339,7 +406,7 @@ impl Collection {
         self.entry = Some(
             MetricsConfig::parse(input.config.values())
                 .map_err(|e| e.to_string())?
-                .start(&self.id, self.op, self.concurrency, 1),
+                .start_mixed(&self.id, &self.ops, self.concurrency, 1),
         );
         Ok(())
     }
@@ -357,7 +424,7 @@ impl Collection {
         let mut metrics = self
             .metrics
             .clone()
-            .start(&self.id, self.op, self.concurrency, 1)
+            .start_mixed(&self.id, &self.ops, self.concurrency, 1)
             .with_node_id(&nodes[0]);
         let start = OnceLock::new();
         let (run, updates) = fleet.observed_at(inputs, cancel, self.deadline, Some(&start));
@@ -377,7 +444,7 @@ impl Collection {
                     if let Some((row, periodic)) = metrics.observe_fleet(&nodes, &cuts, started) {
                         let entry = self.entry.as_ref().and_then(|m| m.live_node(cuts[0].as_deref()?));
                         publish(pair(entry, row));
-                        if !self.precondition && let Some(line) = periodic {
+                        if self.kind != StepKind::Precondition && let Some(line) = periodic {
                             self.record(line).await;
                         }
                     }
@@ -411,7 +478,7 @@ impl Collection {
 
 fn pair(entry: Option<Value>, fleet: Value) -> Value {
     match entry {
-        Some(node) => Value::Array(vec![node, fleet]),
+        Some(node) => Value::Array([rows(&node), rows(&fleet)].concat()),
         None => fleet,
     }
 }
@@ -473,11 +540,13 @@ impl Collection {
             run,
             id,
             op,
+            ops,
             metrics,
             concurrency,
             mut output,
+            created,
             integrity,
-            precondition,
+            kind,
         } = self;
         let mut proofs = Vec::new();
         let mut corrupt = 0;
@@ -503,6 +572,7 @@ impl Collection {
                 run,
                 id: &id,
                 op,
+                ops: &ops,
                 build: &build,
                 idle,
                 output: output.is_some(),
@@ -585,7 +655,7 @@ impl Collection {
                 && let Contribution::Measured(m) = &mut receipt.measurement
             {
                 let mut row = m.node_json(engine, started);
-                row["state"] = json!(receipt.state);
+                set_state(&mut row, receipt.state);
                 entry_row = Some(row);
             }
             inputs.push((name, receipt.measurement));
@@ -593,7 +663,7 @@ impl Collection {
         if let Some(Output::Items(out)) = &mut output {
             out.flush()?;
         }
-        let metrics = match metrics.aggregate(&id, op, concurrency, started, inputs) {
+        let metrics = match metrics.aggregate(&id, &ops, concurrency, started, inputs) {
             Ok(value) => value,
             Err(reason) => {
                 writeln!(errors, "{reason}")?;
@@ -607,7 +677,7 @@ impl Collection {
             let stop = cause.as_deref().unwrap_or("Idle");
             persist(&dir.join("custody.json"), &totals.json(terminal, stop))?;
             fs::write(dir.join("operation.lifecycle.csv"), lifecycle)?;
-            if !precondition {
+            if kind != StepKind::Precondition {
                 metrics.write_artifacts(&dir)?;
                 let open = || -> io::Result<File> {
                     let mut file = File::create_new(dir.join("metrics.csv"))?;
@@ -646,14 +716,18 @@ impl Collection {
             let read = totals.accepted + totals.failed;
             writeln!(errors, "{}", integrity::damage(corrupt, read))?;
         }
+        if let Some(path) = created.filter(|_| whole) {
+            mixed::conclude(&dir, &id, &path, &row).map_err(io::Error::other)?;
+        }
         // A protective Halt on surviving workers is not an operator stop.
-        row["state"] = json!(if cancelled || (complete && stopped) {
+        let state = if cancelled || (complete && stopped) {
             "STOPPED"
         } else if ok {
             "COMPLETED"
         } else {
             "FAILED"
-        });
+        };
+        set_state(&mut row, state);
         publish(pair(entry_row, row));
         if let Some(reason) = unproven {
             return Ok(Err(reason));
@@ -696,7 +770,7 @@ mod tests {
             "run-scenario":"plan.js","item-data-size":"1KiB"
         }))
         .unwrap();
-        let plan = DistributedStep::validate(&base, home.path(), false).unwrap();
+        let plan = DistributedStep::validate(&base, home.path(), StepKind::Ordinary).unwrap();
         assert!(!home.path().join("log").exists());
         fs::write(&file, "object,0,1024,0/0\n").unwrap();
         // Source archives lack Git metadata. Use an explicit complete fixture.

@@ -362,10 +362,10 @@ def compare(options, name, top):
     return found
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
+def main(cases, compare, description):
+    parser = argparse.ArgumentParser(description=description.splitlines()[0])
     parser.add_argument("binary", type=Path)
-    parser.add_argument("cases", nargs="*", help=", ".join(CASES))
+    parser.add_argument("cases", nargs="*", help=", ".join(cases))
     parser.add_argument("--jobs", type=int, default=6)
     parser.add_argument("--verbose", action="store_true")
     options = parser.parse_args()
@@ -388,7 +388,7 @@ def main():
             options.gateway = run.docker("network", "inspect", options.network, "--format",
                                          "{{(index .IPAM.Config 0).Gateway}}").stdout.decode().strip()
             with concurrent.futures.ThreadPoolExecutor(options.jobs) as pool:
-                jobs = {pool.submit(compare, options, name, top): name for name in options.cases or CASES}
+                jobs = {pool.submit(compare, options, name, top): name for name in options.cases or cases}
                 for job in concurrent.futures.as_completed(jobs):
                     try:
                         found = job.result()
@@ -403,4 +403,4 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    main(CASES, compare, __doc__)

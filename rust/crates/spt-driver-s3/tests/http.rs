@@ -289,7 +289,7 @@ async fn reject_invalid_operations_before_network_access() {
         ("GET", "bucket/key", ""),
         ("GET", "/bucket/key", "body"),
         ("PUT", "//key", ""),
-        ("HEAD", "/bucket/key", ""),
+        ("HEAD", "/bucket/key", "body"),
         ("GET", "/bucket\r\n/obj", ""),
         ("GET", "/bucket/", ""),
     ] {

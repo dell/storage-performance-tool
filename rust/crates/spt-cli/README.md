@@ -29,6 +29,7 @@ spt run write -b bench -e https://store.example -t 4 -o 1MiB -n 50 --save-items
 spt run read -b bench --endpoint https://store.example --seed-objects 50 -d 30s --cleanup
 spt run read -b bench --endpoint https://store.example --items-file saved.csv -n 20
 spt run write-verify -b bench -e https://store.example -n 50 --cleanup
+spt run mixed -b bench -e https://store.example -t 8 -d 1m --cleanup
 spt run --scenario trusted.js --engine-override load.op.limit.count=10
 ```
 
@@ -74,6 +75,10 @@ for an unplaced single local run.
 the steps that leave the evidence. The binary stages a supplied manifest
 before them and reconciles their files afterwards. See
 [object integrity](../../README.md#verify-object-integrity).
+
+A [`mixed`](../../README.md#run-a-mixed-workload) run is a seed step, the mix and
+the optional cleanups. `Step::optional` names a list that the mix may leave
+empty, for example if no PUT succeeded. The binary skips the cleanup of such a list.
 
 `--use-rdma` selects [S3 over RDMA](../../README.md#run-s3-over-rdma). It
 conflicts with a different `--s3-driver`, and `--interfaces` replaces

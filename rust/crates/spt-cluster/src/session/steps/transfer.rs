@@ -1,16 +1,37 @@
 use super::StepInput;
-use crate::inventory::{CHUNK_BYTES, Description, Receiver};
+use crate::inventory::{CHUNK_BYTES, Description, Inventory, Receiver};
 use crate::session::{
     Controller, Phase,
     wire::{self, Begin, Chunk, Empty, step_request::Action},
 };
 use spt_config::{Config, PARTICIPANT_BYTES};
+use spt_core::StepKind;
 use std::io::Read;
 
 pub(super) struct Transfer {
     begin: Begin,
+    kind: StepKind,
     settings: Vec<u8>,
     inventory: Option<Receiver>,
+    deletes: Option<Receiver>,
+}
+
+fn receiver(expected: wire::Inventory, budget: u64) -> Option<Receiver> {
+    let description = Description {
+        bytes: expected.size,
+        rows: expected.rows,
+        sha256: expected.sha256.try_into().ok()?,
+    };
+    Receiver::new(description, budget).ok()
+}
+
+fn describe(inventory: &Inventory) -> wire::Inventory {
+    let d = inventory.description();
+    wire::Inventory {
+        rows: d.rows,
+        size: d.bytes,
+        sha256: d.sha256.to_vec(),
+    }
 }
 
 impl Transfer {
@@ -19,25 +40,27 @@ impl Transfer {
         if !(1..=PARTICIPANT_BYTES).contains(&size) {
             return None;
         }
-        let inventory = if let Some(d) = begin.inventory.take() {
-            Some(
-                Receiver::new(
-                    Description {
-                        bytes: d.size,
-                        rows: d.rows,
-                        sha256: d.sha256.try_into().ok()?,
-                    },
-                    budget,
-                )
-                .ok()?,
-            )
-        } else {
-            None
+        let kind = match wire::StepKind::try_from(begin.kind).ok()? {
+            wire::StepKind::Ordinary => StepKind::Ordinary,
+            wire::StepKind::Precondition => StepKind::Precondition,
+            wire::StepKind::Mixed => StepKind::Mixed,
+        };
+        let inventory = match begin.inventory.take() {
+            Some(expected) => Some(receiver(expected, budget)?),
+            None => None,
+        };
+        let budget = budget - inventory.as_ref().map_or(0, Receiver::bytes);
+        let deletes = match begin.deletes.take() {
+            Some(expected) if kind == StepKind::Mixed => Some(receiver(expected, budget)?),
+            Some(_) => return None,
+            None => None,
         };
         Some(Self {
             begin,
+            kind,
             settings: Vec::with_capacity(size),
             inventory,
+            deletes,
         })
     }
 
@@ -54,9 +77,13 @@ impl Transfer {
             }
             self.settings.extend_from_slice(&chunk.data);
         } else {
-            self.inventory
-                .as_mut()?
-                .append(chunk.offset.checked_sub(size as u64)?, &chunk.data)
+            let mut offset = chunk.offset.checked_sub(size as u64)?;
+            let mut open = self.inventory.as_mut();
+            if let Some(file) = open.take_if(|file| file.is_complete()) {
+                offset = offset.checked_sub(file.bytes())?;
+            }
+            open.or(self.deletes.as_mut())?
+                .append(offset, &chunk.data)
                 .ok()?;
         }
         Some(())
@@ -69,8 +96,9 @@ impl Transfer {
         Some(StepInput {
             config: Config::decode_participant(&self.settings).ok()?,
             inventory: self.inventory.map(Receiver::finish).transpose().ok()?,
+            deletes: self.deletes.map(Receiver::finish).transpose().ok()?,
             output: self.begin.output,
-            precondition: self.begin.precondition,
+            kind: self.kind,
         })
     }
 }
@@ -107,21 +135,19 @@ impl Controller {
             .config
             .encode_participant()
             .map_err(|_| "invalid worker settings")?;
-        let inventory = input.inventory.as_ref().map(|file| {
-            let d = file.description();
-            wire::Inventory {
-                rows: d.rows,
-                size: d.bytes,
-                sha256: d.sha256.to_vec(),
-            }
-        });
+        let kind = match input.kind {
+            StepKind::Ordinary => wire::StepKind::Ordinary,
+            StepKind::Precondition => wire::StepKind::Precondition,
+            StepKind::Mixed => wire::StepKind::Mixed,
+        };
         self.expect_phase(
             step,
             Action::Begin(Begin {
                 settings_bytes: settings.len() as u32,
-                inventory,
+                inventory: input.inventory.as_ref().map(describe),
+                deletes: input.deletes.as_ref().map(describe),
                 output: input.output,
-                precondition: input.precondition,
+                kind: kind.into(),
             }),
             Phase::Receiving,
         )
@@ -140,7 +166,7 @@ impl Controller {
             .await?;
             offset += data.len() as u64;
         }
-        if let Some(mut inventory) = input.inventory {
+        for mut inventory in [input.inventory, input.deletes].into_iter().flatten() {
             check()?;
             // At most one chunk queued while waiting for a reply. The reader
             // exits on cancellation when the channel closes.

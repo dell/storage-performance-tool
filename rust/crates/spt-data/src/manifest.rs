@@ -39,6 +39,14 @@ pub fn item_size(row: &[u8]) -> Option<u64> {
     Row::parse(row, 0).ok().map(|r| r.size as u64)
 }
 
+/// Open a list of the objects that a mixed step finds in its buckets.
+pub fn open_existing(path: &std::path::Path) -> Result<File, String> {
+    open(path).map_err(|e| match e.kind() {
+        io::ErrorKind::NotFound => "was not found".into(),
+        kind => format!("could not be opened ({kind})"),
+    })
+}
+
 /// Visit validated legacy rows in file order, preserving their original
 /// bytes (including line endings). The caller must keep the file immutable.
 pub fn visit_inventory(

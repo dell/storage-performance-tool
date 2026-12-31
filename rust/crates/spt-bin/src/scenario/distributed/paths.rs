@@ -1,6 +1,7 @@
 //! Validate the worker-local context before assigning a controller ordinal.
 use super::{Counts, Expected};
 use crate::driver::paths::{LARGEST, PORT, PlannedRdma, evidence::HEADER};
+use spt_core::OpType;
 use std::{
     collections::{HashMap, HashSet},
     fs::File,
@@ -28,7 +29,7 @@ pub(super) fn check(
     expected: &Expected<'_>,
     file: Option<File>,
     counts: &Counts,
-    bytes: u64,
+    [bytes, payloads]: [u64; 2],
 ) -> Result<Option<Vec<u8>>, &'static str> {
     let Some(planned) = expected.paths else {
         return if file.is_none() {
@@ -81,7 +82,7 @@ pub(super) fn check(
         for (n, cell) in values.iter_mut().zip(row.iter().skip(17)) {
             *n = cell.parse().map_err(|_| INVALID)?;
         }
-        let moved = transports(&row, planned.rdma.as_ref(), expected.op)?;
+        let moved = transports(&row, planned.rdma.as_ref(), expected.ops)?;
         let used = used_by.entry(row[6].to_owned()).or_default();
         match (&row[5], &planned.rdma) {
             ("path", Some(_)) => {
@@ -104,6 +105,7 @@ pub(super) fn check(
                 || row.iter().take(17).skip(6).any(|s| !s.is_empty())
                 || values != totals
                 || moved != routes
+                || (planned.rdma.is_some() && moved[0] + moved[1] != payloads)
                 || &row[23] != "true"
                 || totals[1] != counts.accepted
                 || totals[2] != counts.failed
@@ -189,7 +191,7 @@ pub(super) fn check(
 fn transports(
     row: &csv::StringRecord,
     rdma: Option<&PlannedRdma>,
-    op: spt_core::OpType,
+    ops: &[OpType],
 ) -> Result<[u64; 2], &'static str> {
     let empty = |cells: std::ops::Range<usize>| cells.into_iter().all(|i| row[i].is_empty());
     let number = |i: usize| row[i].parse::<u64>().map_err(|_| INVALID);
@@ -215,19 +217,22 @@ fn transports(
     }
     let moved = [number(25)?, number(26)?];
     let sum = moved[0].checked_add(moved[1]).ok_or(INVALID)?;
-    // A DELETE has no payload, and a listing counts none.
-    let payloads = match op {
-        spt_core::OpType::Delete | spt_core::OpType::List => 0,
-        _ => number(18)?,
+    // A DELETE has no payload, and a listing counts none. A mixed step does
+    // not say what a path did.
+    let done = number(18)?;
+    let possible = match ops {
+        [OpType::Delete | OpType::List] => sum == 0,
+        [_] => sum == done,
+        _ => sum <= done,
     };
-    if sum != payloads || (&row[5] == "path" && !device && moved[0] > 0) {
+    if !possible || (&row[5] == "path" && !device && moved[0] > 0) {
         return Err(INVALID);
     }
     // Smaller payloads never use RDMA. Without a fallback, a threshold of
     // zero leaves HTTP only for those that no buffer can hold. A stored
     // object can be smaller than its inventory says, a created one cannot.
     let least = moved[0].checked_mul(rdma.threshold);
-    let created = op == spt_core::OpType::Create;
+    let created = !ops.contains(&OpType::Read) && ops.contains(&OpType::Create);
     let oversize = if created && rdma.threshold == 0 && !rdma.fallback {
         moved[1].checked_mul(LARGEST + 1)
     } else {
@@ -288,7 +293,8 @@ mod tests {
             paths: Some(&planned),
             run: 9,
             id: "read",
-            op: spt_core::OpType::Read,
+            op: OpType::Read,
+            ops: &[OpType::Read],
             build: &build,
             idle: false,
             output: false,
@@ -311,7 +317,7 @@ mod tests {
             let mut file = tempfile::tempfile().unwrap();
             file.write_all(data.as_bytes()).unwrap();
             file.rewind().unwrap();
-            check(&expected, Some(file), &counts, 16)
+            check(&expected, Some(file), &counts, [16, 1])
         };
         let out = verify(&data).unwrap().unwrap();
         assert_eq!(
@@ -332,7 +338,7 @@ mod tests {
         ] {
             assert!(verify(&bad).is_err(), "{bad}");
         }
-        assert!(check(&expected, None, &counts, 16).is_err());
+        assert!(check(&expected, None, &counts, [16, 1]).is_err());
         assert!(verify(&data.replace("16,,,,,,,,,", "16,,,1,0,,,,,")).is_err());
     }
 
@@ -354,7 +360,8 @@ mod tests {
             paths: Some(&planned),
             run: 9,
             id: "read",
-            op: spt_core::OpType::Read,
+            op: OpType::Read,
+            ops: &[OpType::Read],
             build: &build,
             idle: false,
             output: false,
@@ -375,11 +382,12 @@ mod tests {
             let mut file = tempfile::tempfile().unwrap();
             file.write_all(data.as_bytes()).unwrap();
             file.rewind().unwrap();
-            let bytes = match expected.op {
-                spt_core::OpType::Delete | spt_core::OpType::List => 0,
-                _ => 48,
+            let moved = match expected.ops {
+                [OpType::Delete | OpType::List] => [0, 0],
+                [_] => [48, 3],
+                _ => [48, 2],
             };
-            check(expected, Some(file), &counts, bytes)
+            check(expected, Some(file), &counts, moved)
         };
         assert_eq!(
             verify(&data, &expected).unwrap().unwrap(),
@@ -426,7 +434,7 @@ mod tests {
             let mut file = tempfile::tempfile().unwrap();
             file.write_all(data.as_bytes()).unwrap();
             file.rewind().unwrap();
-            check(&expected, Some(file), &counts, bytes)
+            check(&expected, Some(file), &counts, [bytes, 3])
         };
         assert!(full(3 << 30).is_ok());
         assert!(full((3 << 30) + 1).is_err());
@@ -447,8 +455,8 @@ mod tests {
         assert!(verify(&pooled, &expected).is_err());
         expected.paths = Some(&planned);
         // A listing moves no object, whatever its replies hold.
-        for op in [spt_core::OpType::Delete, spt_core::OpType::List] {
-            expected.op = op;
+        for ops in [&[OpType::Delete], &[OpType::List]] {
+            expected.ops = ops;
             assert!(verify(&data, &expected).is_err());
             let bodyless = data
                 .replace("48,,,2,1", "0,,,0,0")
@@ -456,6 +464,19 @@ mod tests {
                 // It takes no buffer after the one registered in advance.
                 .replace("0,0,1,2,0,0,1", "0,0,1,0,0,0,1");
             assert!(verify(&bodyless, &expected).is_ok());
+        }
+        // One of three mixed operations had no payload. Only the end knows
+        // that, a path moves at most as many as it accepted.
+        expected.ops = &[OpType::Read, OpType::Stat];
+        assert!(verify(&data, &expected).is_err());
+        let mixed = |rdma: u64, http: u64| {
+            data.replace("48,,,2,1", &format!("48,,,{rdma},{http}"))
+                .replace("true,,2,1", &format!("true,,{rdma},{http}"))
+        };
+        assert!(verify(&mixed(1, 1), &expected).is_ok());
+        assert!(verify(&mixed(2, 0), &expected).is_ok());
+        for bad in [mixed(1, 0), mixed(2, 2), mixed(1, 3)] {
+            assert!(verify(&bad, &expected).is_err(), "{bad}");
         }
     }
 }

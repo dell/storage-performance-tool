@@ -63,7 +63,8 @@ support.
 
 Local JavaScript is **trusted code**. Use a dedicated home and only run scripts
 you trust with the selected credentials and storage. QuickJS runs linear Load,
-CreateLoad, PreconditionLoad, ReadLoad, DeleteLoad, ListLoad and NoopLoad steps.
+CreateLoad, PreconditionLoad, ReadLoad, DeleteLoad, ListLoad, MixedLoad and
+NoopLoad steps.
 `.start()` blocks until the step finishes. Async, composite loads and general
 Java class loading are unavailable. Helpers support sleep, echo and limited
 CSV cleanup without a shell. File helpers require Unix. The 51 shipped source
@@ -157,6 +158,44 @@ directory.
 | 2 | An argument is wrong |
 | 20 | At least one object is corrupt, whatever else happened |
 
+## Run a mixed workload
+
+`mixed` issues GET, STAT, PUT and DELETE requests at the same time. It first
+seeds the objects to read, then mixes for the given time.
+
+```sh
+spt run mixed -b bench -e https://store.example -t 16 -d 2m --seed-objects 5000 --cleanup
+spt run mixed -b bench -e https://store.example -t 16 -d 2m --read-items-file items.csv \
+  --get-distrib 70 --put-distrib 30 --stat-distrib 0 --delete-distrib 0
+```
+
+- The four percentages are `--get-distrib` (45), `--stat-distrib` (30),
+  `--put-distrib` (15) and `--delete-distrib` (10). They have to sum to 100,
+  with at least two above zero. The step repeats a shuffled schedule of 1000
+  operations, so every 1000 of them have these shares.
+- GET and STAT pick any seeded object, or any of `--read-items-file`.
+- DELETE never touches those. It removes the objects of `--delete-items-file`,
+  then the ones that PUT has created, the oldest first. While there is
+  nothing to delete, another operation takes its turn. That is why DELETE may have a
+  higher percentage than PUT only with such a file.
+- `put-remaining.csv` in the step directory lists every object that the step
+  created, as in v5. This includes those that it deleted again.
+- `--cleanup` deletes the seeded and the created objects. It cannot be
+  combined with the two file options.
+- `metrics.csv`, `metrics.total.csv`, `metrics.steady.total.csv` and
+  `result.xml` have an entry per operation, and so has the REST output.
+  `completion_percent` counts one operation against the limit of the step,
+  `overall_completion_percent` counts all of them.
+- A step stops after its time, or in a script after `load.op.limit.count`
+  operations of any kind. It ignores `load.op.limit.rate`, with a warning.
+- With [workers](#run-a-distributed-step), each one mixes its own share of the
+  objects, so every worker needs at least one to read. `--interfaces` and
+  [`--use-rdma`](#run-s3-over-rdma) apply as in a write or read. STAT and DELETE always use HTTP.
+
+In a script, `MixedLoad` takes the weights as `load.op.weights.get`, `put`,
+`delete` and `stat`. They are relative and need no sum. A weight that is not
+named keeps its default, so set the ones that you do not want to zero.
+
 ## Run a distributed step
 
 Verify the same trusted Linux hosts before issuing a workload.
@@ -166,7 +205,7 @@ Verify the same trusted Linux hosts before issuing a workload.
 ./target/debug/spt run mock --test-hosts entry.example,worker.example -n 101 --headless
 ```
 
-For `write`, `read`, `write-verify`, `read-verify`, `mock` and trusted
+For `write`, `read`, `mixed`, `write-verify`, `read-verify`, `mock` and trusted
 linear JavaScript scenarios, `--test-hosts` and `HOSTS` follow the
 [verification rules](#verify-native-worker-sessions).
 **Check your working directory and profiles before a run. Each admitted

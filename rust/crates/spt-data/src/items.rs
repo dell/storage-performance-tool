@@ -1,5 +1,5 @@
-use crate::canonical::{Canonical, Origin};
-use crate::manifest::Manifest;
+use crate::canonical::{Canonical, Origin, is_manifest};
+use crate::manifest::{Manifest, open_existing};
 use crate::naming::{Naming, destinations};
 use crate::{
     CHUNK_SIZE, DEFAULT_LAYER_SIZE, DEFAULT_SEED, SeedRingBuffer, SizeBounds, fnv1a_64,
@@ -68,6 +68,8 @@ enum Input {
     Received(Manifest),
     Canonical(String, Option<Origin>),
     Indexed(Canonical),
+    /// An item file or a manifest, whichever is there.
+    Either(String),
     /// The prefix to list. `paths` has the bucket.
     Listing(String),
 }
@@ -116,6 +118,41 @@ impl ItemPlan {
         }
         plan.source = Input::Canonical(file.to_owned(), origin);
         Ok(plan)
+    }
+
+    /// The new objects of a mixed step, which has an input file for its other
+    /// operations.
+    pub fn generated(config: &Value) -> Result<Self, ItemError> {
+        let mut config = config.clone();
+        if let Some(file) = config.pointer_mut("/item/input/file") {
+            file.take();
+        }
+        Self::parse(&config, "CREATE")
+    }
+
+    /// The existing objects of a mixed step in `file`, which is an item file
+    /// or an integrity manifest. It is not opened before the step starts.
+    pub fn existing(config: &Value, file: &str) -> Result<Self, ItemError> {
+        let mut config = config.clone();
+        config["item"]["input"]["file"] = file.into();
+        let mut plan = Self::parse_source(&config, "READ", None)?;
+        plan.source = Input::Either(file.to_owned());
+        Ok(plan)
+    }
+
+    /// Like [Self::existing] for a private copy of such a file, or of every
+    /// n-th of its objects.
+    pub fn from_existing(
+        config: &Value,
+        file: std::fs::File,
+        expected_rows: u64,
+        stop: &dyn Fn() -> bool,
+    ) -> Result<Self, ItemError> {
+        if is_manifest(&file) {
+            Self::from_manifest(config, "READ", file, expected_rows, stop)
+        } else {
+            Self::from_inventory(config, "READ", file, expected_rows, stop)
+        }
     }
 
     /// The objects in the bucket `item.input.path` whose names start with
@@ -281,7 +318,7 @@ impl ItemPlan {
         buf.clear();
         match (&self.source, row) {
             (Input::Generated(names), None) => join(buf, &self.paths[0], names.prefix()),
-            (Input::File(_), Some((index, bytes))) => {
+            (Input::File(_) | Input::Either(_), Some((index, bytes))) => {
                 let row = crate::manifest::Row::parse(bytes, index)?;
                 file_path(buf, &self.paths, self.ring.is_some(), row.name);
             }
@@ -308,6 +345,15 @@ impl ItemPlan {
             Input::Received(inventory) => Source::File(inventory),
             Input::File(file) => Source::File(Manifest::open(&file).map_err(ItemError::Inventory)?),
             Input::Indexed(manifest) => Source::Canonical(manifest),
+            Input::Either(path) => {
+                let file = open_existing(path.as_ref()).map_err(ItemError::Inventory)?;
+                let list = if is_manifest(&file) {
+                    Canonical::open(path.as_ref(), None, stop).map(Source::Canonical)
+                } else {
+                    Manifest::from_file(file, stop).map(Source::File)
+                };
+                list.map_err(|e| ItemError::Inventory(format!("could not be read: {e}")))?
+            }
             Input::Listing(prefix) => Source::Listing(prefix),
             Input::Canonical(file, origin) => Source::Canonical(
                 Canonical::open(file.as_ref(), origin.as_ref(), stop)
@@ -400,6 +446,25 @@ impl Items {
                 Ok(0)
             }
         }
+    }
+
+    /// Like [Self::path], and replace `version` with the one that a manifest
+    /// names for this object. It stays empty for an item file.
+    pub fn versioned_path(
+        &self,
+        index: u64,
+        path: &mut String,
+        version: &mut String,
+    ) -> Result<usize, String> {
+        version.clear();
+        let Source::Canonical(manifest) = &self.source else {
+            return self.path(index, path);
+        };
+        let record = manifest.record(index)?;
+        path.clear();
+        record.path(path);
+        *version = record.version;
+        usize::try_from(record.size).map_err(|_| "unsupported object size".into())
     }
 
     /// Returns a slice of the shared ring when possible. Wrapped or stamped

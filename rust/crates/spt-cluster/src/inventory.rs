@@ -67,6 +67,17 @@ impl Inventory {
         )
     }
 
+    /// The existing objects of a mixed step, in either format.
+    pub fn prepare_existing(
+        self,
+        config: &spt_config::Config,
+        stop: &AtomicBool,
+    ) -> Result<ItemPlan, spt_data::ItemError> {
+        ItemPlan::from_existing(config.values(), self.file, self.description.rows, &|| {
+            stop.load(Ordering::Acquire)
+        })
+    }
+
     /// Index the received file cooperatively, including disk-backed shards.
     pub fn prepare_until(
         self,
@@ -167,13 +178,74 @@ impl LinearPlan<'_> {
         self.scatter_checked(source, cancel, |_, _| Ok(()))
     }
 
+    /// Like [Self::scatter_checked] for a list of existing objects of a
+    /// mixed step, in either format. `validate` judges the path that `items`
+    /// gives to each of them, and the caller a list without any.
+    pub fn scatter_existing(
+        &self,
+        source: &std::path::Path,
+        items: &ItemPlan,
+        cancel: &AtomicBool,
+        mut validate: impl FnMut(&str) -> Result<(), String>,
+    ) -> Result<Vec<Inventory>, String> {
+        let file = spt_data::open_existing(source)?;
+        let mut path = String::new();
+        let shares = if spt_data::is_manifest(&file) {
+            self.scatter_manifest(source, None, |record| {
+                record.path(&mut path);
+                validate(&path)
+            })
+            .map(|(shares, _)| shares)
+        } else {
+            self.divide(file, cancel, |index, row| {
+                items.preview_path(Some((index, row)), &mut path)?;
+                validate(&path)
+            })
+            .map(|(shares, _)| shares)
+        };
+        shares.map_err(|e| format!("could not be read: {e}"))
+    }
+
     /// Apply storage-specific checks to each validated row before copying it.
     pub fn scatter_checked(
         &self,
         source: File,
         cancel: &AtomicBool,
-        mut validate: impl FnMut(u64, &[u8]) -> Result<(), String>,
+        validate: impl FnMut(u64, &[u8]) -> Result<(), String>,
     ) -> Result<Vec<Inventory>, String> {
+        let (shares, rows) = self.divide(source, cancel, validate)?;
+        let n = self.participants().len() as u64;
+        let load = &self.base.values()["load"];
+        let op = &load["op"];
+        if rows == 0
+            && !op["type"]
+                .as_str()
+                .is_some_and(|s| s.eq_ignore_ascii_case("delete"))
+        {
+            return Err("empty item input".into());
+        }
+        if rows > 0 && rows < n && op["recycle"]["mode"] == true {
+            let time = &load["step"]["limit"]["time"];
+            let duration = time
+                .as_u64()
+                .map(std::time::Duration::from_secs)
+                .or_else(|| spt_core::parse_duration(time.as_str()?))
+                .ok_or("invalid load.step.limit.time")?;
+            if duration.is_zero() {
+                return Err(
+                    "recycling without a time limit requires an item per participant".into(),
+                );
+            }
+        }
+        Ok(shares)
+    }
+
+    fn divide(
+        &self,
+        source: File,
+        cancel: &AtomicBool,
+        mut validate: impl FnMut(u64, &[u8]) -> Result<(), String>,
+    ) -> Result<(Vec<Inventory>, u64), String> {
         let check = || {
             if cancel.load(Ordering::Acquire) {
                 Err("inventory preparation cancelled".to_string())
@@ -197,29 +269,8 @@ impl LinearPlan<'_> {
             Ok(())
         })?;
         check()?;
-        let load = &self.base.values()["load"];
-        let op = &load["op"];
-        if rows == 0
-            && !op["type"]
-                .as_str()
-                .is_some_and(|s| s.eq_ignore_ascii_case("delete"))
-        {
-            return Err("empty item input".into());
-        }
-        if rows > 0 && rows < n as u64 && op["recycle"]["mode"] == true {
-            let time = &load["step"]["limit"]["time"];
-            let duration = time
-                .as_u64()
-                .map(std::time::Duration::from_secs)
-                .or_else(|| spt_core::parse_duration(time.as_str()?))
-                .ok_or("invalid load.step.limit.time")?;
-            if duration.is_zero() {
-                return Err(
-                    "recycling without a time limit requires an item per participant".into(),
-                );
-            }
-        }
-        files.into_iter().map(Writer::finish).collect()
+        let files = files.into_iter().map(Writer::finish);
+        Ok((files.collect::<Result<_, _>>()?, rows))
     }
 }
 
@@ -242,6 +293,17 @@ impl Receiver {
             expected,
             pending: Some(Writer::new()?),
         })
+    }
+
+    /// The length that the sender announced.
+    pub fn bytes(&self) -> u64 {
+        self.expected.bytes
+    }
+
+    pub fn is_complete(&self) -> bool {
+        self.pending
+            .as_ref()
+            .is_some_and(|writer| writer.bytes == self.expected.bytes)
     }
 
     pub fn append(&mut self, offset: u64, bytes: &[u8]) -> Result<(), String> {

@@ -1,0 +1,298 @@
+"""Mixed steps of the unmodified binary against a loopback S3 server.
+
+The server notes every request. GET and STAT may only ask for objects of the
+pool, a DELETE takes the oldest object that is still there, and the results of
+each operation have to be what the server counted.
+"""
+
+import csv
+import json
+import time
+import xml.etree.ElementTree as xml
+from collections import Counter
+
+import integrity
+import rdma_integrity
+from integrity import fleet, inventory, stored
+from rdma_integrity import fake, prepare
+
+NAMES = {"READ": "GET", "CREATE": "PUT", "DELETE": "DELETE", "STAT": "HEAD"}
+
+
+class Storage(rdma_integrity.Storage):
+    def reply(self, status, *args, **settings):
+        if self.command == "PUT":
+            # Before the client knows, so nothing can happen to the object yet.
+            with self.server.lock:
+                self.server.log.append(("PUT" if status == 200 else "REFUSED", *self.target()))
+        super().reply(status, *args, **settings)
+
+    def note(self, kind=None):
+        path, version = self.target()
+        with self.server.lock:
+            self.server.log.append((kind or self.command, path, version))
+            self.server.count[self.command] += 1
+        return path
+
+    def do_HEAD(self):
+        if "/" not in self.target()[0][1:]:
+            return self.reply(200)
+        path = self.note()
+        self.reply(200 if path in self.server.objects else 404)
+
+    def do_GET(self):
+        with self.server.lock:
+            self.server.log.append((self.command, *self.target()))
+        super().do_GET()
+
+    def do_PUT(self):
+        if self.server.mode == "seeds only" and self.server.count["PUT"] >= 9:
+            self.receive()
+            return self.reply(403)
+        super().do_PUT()
+
+    def do_DELETE(self):
+        path = self.note()
+        with self.server.lock:
+            there = self.server.objects.pop(path, None)
+            self.server.log.append(("REMOVED" if there else "ABSENT", path, ""))
+        self.reply(204)
+
+
+class Run(rdma_integrity.Run):
+    storage = Storage
+
+    def rows(self, step=-1):
+        """The totals of each operation, once all files agree on them."""
+        step = self.steps[step]
+        with (step / "metrics.total.csv").open(newline="") as f:
+            rows = {row["OpType"]: row for row in csv.DictReader(f)}
+        assert list(rows) == [op for op in NAMES if op in rows], list(rows)
+        if (step / "metrics.csv").exists():
+            with (step / "metrics.csv").open(newline="") as f:
+                assert {row["OpType"] for row in csv.DictReader(f)} == set(rows)
+        results = [result.attrib.get("type") or result.attrib.get("operation")
+                   for result in xml.fromstring((step / "result.xml").read_text()).iter("result")]
+        assert len([name for name in results if name]) in (0, len(rows)), results
+        # One row for each host, whatever the number of operations.
+        with (step / "operation.lifecycle.csv").open(newline="") as f:
+            assert {str(len(list(csv.DictReader(f))))} == {row["NodeCount"] for row in rows.values()}
+        done = sum(int(row["CountSucc"]) for row in rows.values())
+        custody = json.loads((step / "custody.json").read_text())
+        assert custody["terminally_reconciled"] and custody["accepted"] == done, (custody, done)
+        return rows
+
+    def succeeded(self, step=-1):
+        return {op: int(row["CountSucc"]) for op, row in self.rows(step).items()}
+
+    def created(self, step=-1):
+        with (self.steps[step] / "put-remaining.csv").open(newline="") as f:
+            return [row[0] for row in csv.reader(f)]
+
+
+CASES = {}
+
+
+def case(function):
+    CASES[function.__name__.replace("_", "-")] = function
+    return function
+
+
+def script(work, weights, limits, *args, pool=None, deletes=None, more=None):
+    """A mixed step of an own script, on the engine command."""
+    op = {"weights": {"get": 0, "put": 0, "delete": 0, "stat": 0} | weights}
+    if deletes:
+        op["delete"] = {"input": {"file": str(deletes)}}
+    item = {"data": {"size": "10KB"}, "output": {"path": "/fixture"}}
+    if pool:
+        item["input"] = {"file": str(pool)}
+    config = {"load": {"op": op, "step": {"id": "mix", "limit": limits}}, "item": item, **(more or {})}
+    path = work.with_name(work.name + ".js")
+    path.write_text(f"MixedLoad.config({json.dumps(config)}).run();\n")
+    return ["engine", f"--run-scenario={path}", "--run-id=77", "--storage-driver-limit-concurrency=4",
+            "--output-metrics-average-period=0", *args]
+
+
+def listing(work, objects, names, name):
+    """An items file without a header, as an earlier step saves it."""
+    path = work.with_name(f"{work.name}-{name}.csv")
+    path.write_text("".join(f"{key},0,{len(objects[key][-1][1])},0/0\n" for key in names))
+    return path
+
+
+def requests(run, *kinds):
+    return [path for kind, path, _ in run.log if kind in kinds]
+
+
+@case
+def a_run_removes_everything_that_it_creates(run, work):
+    r = run(["mixed", "-d", "1s", "--seed-objects", "40", "-t", "4", "-o", "10KB", "--cleanup"])
+    assert r.code == 0 and not r.objects, r.output
+    assert [step.name.split("-", 3)[3] for step in r.steps] == ["seed", "mixed", "cleanup-seed", "cleanup-put"]
+    done = r.succeeded(1)
+    created = r.created(1)
+    puts = requests(r, "PUT")
+    assert sorted(created) == sorted(puts[40:]) and len(created) == done["CREATE"] > 0, done
+    assert set(requests(r, "GET", "HEAD")) <= set(puts[:40])
+    assert (r.count["GET"], r.count["HEAD"]) == (done["READ"], done["STAT"]), done
+    assert r.count["DELETE"] == 40 + len(created) + done["DELETE"] and done["DELETE"] > 0, done
+    # The cleanup asks for all of them again, as in v5.
+    assert len(requests(r, "ABSENT")) == done["DELETE"]
+    assert all(int(row["CountFail"]) == 0 for row in r.rows(1).values())
+    notes = (r.steps[1] / "messages.log").read_text()
+    assert "schedule {CREATE=15, READ=45, DELETE=10, STAT=30}" in notes, notes
+    assert "loaded 40 seed items" in notes and f"lists all {len(created)} items the step created" in notes, notes
+
+
+@case
+def each_operation_gets_its_share(run, work):
+    objects = stored(300)
+    pool, deletes = sorted(objects)[:50], sorted(objects)[50:]
+    weights = {"get": 45, "put": 15, "delete": 10, "stat": 30}
+    r = run(script(work, weights, {}, "--load-op-limit-count=2000", pool=listing(work, objects, pool, "pool"),
+                   deletes=listing(work, objects, deletes, "deletes")), objects=objects)
+    assert r.code == 0 and r.succeeded() == {"READ": 900, "CREATE": 300, "DELETE": 200, "STAT": 600}, r.output
+    asked = Counter(requests(r, "GET", "HEAD"))
+    assert set(asked) == set(pool) and max(asked.values()) < 90, asked
+    # Each object is deleted once, and those of the file come first.
+    assert sorted(requests(r, "REMOVED")) == sorted(requests(r, "DELETE"))
+    assert set(requests(r, "DELETE")) == set(deletes[:200])
+    assert len(r.objects) == 300 + 300 - 200
+    sizes = {op: int(row["Size"]) for op, row in r.rows().items()}
+    assert sizes["CREATE"] == 300 * 10240 and sizes["DELETE"] == sizes["STAT"] == 0, sizes
+    assert 900 * 5000 <= sizes["READ"] < 900 * 5300, sizes
+
+
+@case
+def the_oldest_object_is_deleted_first(run, work):
+    objects = stored(3)
+    old = sorted(objects, reverse=True)
+    r = run(script(work, {"put": 50, "delete": 50}, {}, "--load-op-limit-count=200",
+                   "--storage-driver-limit-concurrency=1", deletes=listing(work, objects, old, "old")), objects=objects)
+    assert r.code == 0, r.output
+    deleted, created = requests(r, "DELETE"), requests(r, "PUT")
+    assert len(deleted) > 50 and deleted == (old + created)[:len(deleted)], deleted
+    done = r.succeeded()
+    # Nothing was left to delete at times, so a PUT took the place.
+    assert done == {"CREATE": len(created), "DELETE": len(deleted)} and sum(done.values()) == 200, done
+    assert r.created() == created and not requests(r, "ABSENT")
+
+
+@case
+def only_a_delete_names_a_version(run, work):
+    objects = {path: [("old/+=", data, meta), ("new", data[:9], {})]
+               for path, ((_, data, meta),) in stored(40).items()}
+    pool = {path: objects[path][1:] for path in sorted(objects)[:10]}
+    deletes = {path: objects[path][:1] for path in sorted(objects)[10:]}
+    r = run(script(work, {"get": 25, "stat": 25, "put": 25, "delete": 25}, {}, "--load-op-limit-count=200",
+                   pool=inventory(work, pool, "pool"), deletes=inventory(work, deletes, "deletes")),
+            objects=objects, versioned=True)
+    assert r.code == 0, r.output
+    versions = {kind: {version for k, path, version in r.log if k == kind and path in objects}
+                for kind in ("GET", "HEAD", "DELETE")}
+    assert versions == {"GET": {""}, "HEAD": {""}, "DELETE": {"old/+="}}, versions
+    assert {version for k, path, version in r.log if k == "DELETE" and path not in objects} == {""}
+
+
+@case
+def a_refused_object_is_never_deleted(run, work):
+    r = run(script(work, {"put": 60, "delete": 40}, {}, "--load-op-limit-count=300"), mode="refuse-some")
+    assert r.code == 0, r.output
+    refused, created = requests(r, "REFUSED"), requests(r, "PUT")
+    rows = r.rows()
+    assert int(rows["CREATE"]["CountFail"]) == len(refused) > 50 and int(rows["DELETE"]["CountFail"]) == 0, rows
+    assert not set(refused) & set(requests(r, "DELETE")) and not requests(r, "ABSENT")
+    assert sorted(r.created()) == sorted(created) and set(r.objects) <= set(created)
+    assert "HTTP 503" in (r.steps[0] / "errors.log").read_text()
+
+
+@case
+def a_cleanup_needs_nothing_to_clean(run, work):
+    """None of the PUTs may have succeeded."""
+    r = run(["mixed", "-d", "1s", "--seed-objects", "9", "-t", "4", "--cleanup", "--get-distrib", "40",
+             "--stat-distrib", "30", "--put-distrib", "30", "--delete-distrib", "0"], mode="seeds only")
+    assert r.code == 0 and not r.objects and len(r.steps) == 3, r.output
+    assert r.created(1) == [] and int(r.rows(1)["CREATE"]["CountFail"]) > 0, r.rows(1)
+
+
+@case
+def lists_are_checked_before_any_request(run, work):
+    objects = stored(5)
+    some, none = listing(work, objects, objects, "some"), listing(work, objects, [], "none")
+    reads, writes = {"get": 50, "put": 50}, {"put": 50, "delete": 50}
+    for weights, args, code, reason in [
+            (reads, {}, 2, "an engine has no seed items"),
+            (reads, {"pool": none}, 1, "an engine has no seed items"),
+            (reads, {"pool": work / "gone.csv"}, 1, "seed items file"),
+            (writes, {"deletes": none}, 1, "delete items file has no items"),
+            (writes, {"deletes": work / "gone.csv"}, 1, "delete items file"),
+            ({"get": 100}, {"pool": some}, 2, "at least 2 non-zero op weights"),
+            ({"get": "many", "put": 50}, {"pool": some}, 1, "invalid int for load-op-weights-get")]:
+        r = run(script(work, weights, {}, "--load-op-limit-count=10", **args), objects=objects)
+        assert r.code in (1, 2) and reason in r.output, (weights, args, r.code, r.output)
+        assert not r.log, (weights, args, r.log[:3])
+
+
+@case
+def an_interrupted_step_knows_what_it_created(run, work):
+    objects = stored(20)
+    r = run(script(work, {"get": 20, "put": 50, "delete": 30}, {"time": "60s"}, pool=listing(work, objects, objects, "pool")),
+            objects=objects, mode="slow", stop=lambda server: server.count["PUT"] > 100)
+    created = requests(r, "PUT")
+    assert r.code == 1 and sorted(r.created()) == sorted(created), r.output
+    assert set(r.objects) == (set(objects) | set(created)) - set(requests(r, "REMOVED"))
+    assert not requests(r, "ABSENT") and r.custody()["unresolved"] == 0, r.custody()
+
+
+@case
+def workers_share_both_lists(run, work):
+    objects = stored(40)
+    pool, deletes = sorted(objects)[:10], sorted(objects)[10:]
+    with fleet(work) as workers:
+        r = run(["mixed", "-d", "2s", "-t", "2", "-o", "10KB", "--delete-distrib", "25", "--get-distrib", "30",
+                 f"--read-items-file={listing(work, objects, pool, 'pool')}",
+                 f"--delete-items-file={listing(work, objects, deletes, 'deletes')}", *workers.args], objects=objects)
+        assert r.code == 0 and len(r.steps) == 1, r.output
+        done, created = r.succeeded(), requests(r, "PUT")
+        assert {NAMES[op]: n for op, n in done.items()} == {op: r.count[op] for op in NAMES.values()}, (done, r.count)
+        assert set(requests(r, "GET", "HEAD")) == set(pool) and sorted(r.created()) == sorted(created)
+        assert not requests(r, "ABSENT") and len(set(created)) == len(created) == done["CREATE"]
+        removed = requests(r, "REMOVED")
+        assert set(removed) - set(created) == set(deletes) if done["DELETE"] > 40 else set(removed) <= set(objects)
+        assert set(r.objects) == (set(objects) | set(created)) - set(removed)
+        parts = []
+        for i in range(3):
+            with (r.steps[0] / f"metrics.total.node-{i:03}.csv").open(newline="") as f:
+                parts.append({row["OpType"]: int(row["CountSucc"]) for row in csv.DictReader(f)})
+        assert {op: sum(part[op] for part in parts) for op in NAMES} == done, parts
+        assert {row["NodeCount"] for row in r.rows().values()} == {"3"}
+        # Every worker needs an object to read.
+        r = run(["mixed", "-d", "1s", f"--read-items-file={listing(work, objects, pool[:2], 'two')}", *workers.args],
+                objects=stored(40))
+        assert r.code != 0 and "each engine needs at least one" in r.output and not r.log, r.output
+
+
+@case
+def bound_paths_do_the_same(run, work):
+    device = fake(Run.options)
+    objects = stored(60, 20000)
+    pool, deletes = sorted(objects)[:30], sorted(objects)[30:]
+    lists = [f"--read-items-file={listing(work, objects, pool, 'pool')}", f"--delete-items-file={listing(work, objects, deletes, 'old')}"]
+    args = ["mixed", "-d", "1s", "-t", "4", "-o", "20KB", *lists, "--interfaces", "lo"]
+    for more in ([], ["--use-rdma", "--rdma-threshold", "0"]):
+        r = run([*args, *more], objects=objects, device=device if more else None)
+        assert r.code == 0, r.output
+        done, created = r.succeeded(), requests(r, "PUT")
+        assert {NAMES[op]: n for op, n in done.items()} == {op: r.count[op] for op in NAMES.values()}, (done, r.count)
+        assert set(requests(r, "GET", "HEAD")) <= set(pool) and sorted(r.created()) == sorted(created)
+        assert not requests(r, "ABSENT") and requests(r, "DELETE")[0] in deletes
+        # Only operations with a payload move one over RDMA.
+        assert r.count["token"] == (r.count["GET"] + r.count["PUT"] if more else 0), r.count
+        with next(r.steps[0].glob("nic.paths.*csv")).open(newline="") as f:
+            end = next(row for row in csv.DictReader(f) if row["row"] == "end")
+        assert int(end["succeeded"]) == sum(done.values()), end
+        assert end["rdma_succeeded"] == (str(r.count["token"]) if more else ""), end
+
+
+if __name__ == "__main__":
+    integrity.main(CASES, prepare, Run)

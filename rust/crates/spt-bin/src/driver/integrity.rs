@@ -7,7 +7,7 @@ use super::{
     listing::{Found, Listing, Part},
 };
 use serde_json::Value;
-use spt_core::{OpType, WorkerFile};
+use spt_core::{OpType, StepKind, WorkerFile};
 use spt_data::Origin;
 use spt_driver_s3::{Client, Object, RequestError, Visitor, list};
 use spt_engine::{Connection, Failure, Sample, Stop, Workload};
@@ -78,7 +78,7 @@ fn choice<'a>(value: &Value, allowed: &[&'a str], path: &str) -> Result<&'a str,
 
 impl Settings {
     /// Apply the rules of v5 to the final configuration of a step.
-    pub fn parse(v: &Value, op: OpType) -> Result<Option<Self>, String> {
+    pub fn parse(v: &Value, op: OpType, kind: StepKind) -> Result<Option<Self>, String> {
         let integrity = &v["storage"]["integrity"];
         let mode = choice(
             &integrity["mode"],
@@ -115,10 +115,11 @@ impl Settings {
                 "storage.integrity.mode=metadata needs storage.driver.type s3 or s3-rdma".into(),
             );
         }
-        if !matches!(
+        let known = matches!(
             op,
             OpType::Create | OpType::Read | OpType::List | OpType::Delete
-        ) {
+        );
+        if !known || kind == StepKind::Mixed {
             return Err(
                 "integrity metadata v1 needs load.op.type create, read, list or delete".into(),
             );

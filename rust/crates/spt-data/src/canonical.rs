@@ -1,7 +1,7 @@
 //! Random access to an integrity manifest that was checked completely. What
 //! was checked is private, since a later step may delete what it names.
-use crate::SizeBounds;
 use crate::manifest::{MAX_ROW, Starts, Storage, resident};
+use crate::{MANIFEST_HEADER, SizeBounds};
 use spt_integrity::{
     Completion, Error, Evidence, Producer, Proven, Record,
     publish::{open as open_inventory, read_at, unnamed},
@@ -45,6 +45,20 @@ pub(crate) fn length(file: &File) -> Result<u64, String> {
         return Err("the integrity manifest must be a regular file".into());
     }
     Ok(meta.len())
+}
+
+/// Whether a list of objects is an integrity manifest and not an ordinary
+/// item file, whose rows can never look like the header of one. The next
+/// read starts at the beginning of the file.
+pub fn is_manifest(mut file: &File) -> bool {
+    let mut start = [0; MANIFEST_HEADER.len()];
+    let mut used = 0;
+    while let Ok(n @ 1..) = read_at(file, &mut start[used..], used as u64) {
+        used += n;
+    }
+    // Reading at an offset moves the cursor on Windows.
+    let _ = file.rewind();
+    start == *MANIFEST_HEADER
 }
 
 /// Copy a manifest that is too large for memory. Other processes can change

@@ -127,3 +127,29 @@ Some differences are intended. The first three have cases of their own.
 
 The containers use an internal network with a name of their own, which the
 test removes. They can reach only this host.
+
+## Mixed steps
+
+```sh
+python3 -B rust/tests/differential/mixed.py rust/target/debug/spt
+```
+
+This needs the same as the integrity test above. Each case of
+[mixed.py](mixed.py) runs one script with both engines against the storage
+server of [mixed.py](../mixed.py), which notes every request. For three cases
+v5's own Go code generates the script, and one runs on two nodes. The test compares
+
+- how many requests of each kind there were, which of the given objects were
+  read and deleted, and what is left
+- the files of each step, their columns and the rows for each operation
+- the messages about the mix, and the reason why a step is refused.
+
+Chance decides which objects are read. Where the queue of objects to delete
+can run empty, it also decides the numbers. The test then checks that they
+fit together. Differences on purpose:
+
+- A native DELETE step writes `operation.lifecycle.csv`, as other steps do.
+- `overall_completion_percent` is the progress of the whole step. In v5 it is
+  that of one operation, which ends far below 100 with a count limit.
+- For an items file without objects v5 has a general message, the native one
+  names the operations that need them.

@@ -31,7 +31,7 @@ pub struct Ack {
     pub sequence: u64,
 }
 /// Step ordinals start at one within a launch. Transfer settings first,
-/// then inventory, using a contiguous offset over both byte streams.
+/// then inventory and deletes, using a contiguous offset over all of them.
 #[allow(clippy::all)]
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct StepRequest {
@@ -105,8 +105,11 @@ pub struct Begin {
     pub inventory: ::core::option::Option<Inventory>,
     #[prost(bool, tag = "3")]
     pub output: bool,
-    #[prost(bool, tag = "4")]
-    pub precondition: bool,
+    #[prost(enumeration = "StepKind", tag = "4")]
+    pub kind: i32,
+    /// Only for a mixed step: existing objects that it deletes first.
+    #[prost(message, optional, tag = "5")]
+    pub deletes: ::core::option::Option<Inventory>,
 }
 #[allow(clippy::all)]
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
@@ -170,6 +173,36 @@ pub struct Part {
     pub sha256: ::prost::alloc::vec::Vec<u8>,
     #[prost(bool, tag = "6")]
     pub absent: bool,
+}
+#[allow(clippy::all)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
+#[repr(i32)]
+pub enum StepKind {
+    Ordinary = 0,
+    Precondition = 1,
+    Mixed = 2,
+}
+impl StepKind {
+    /// String value of the enum field names used in the ProtoBuf definition.
+    ///
+    /// The values are not transformed in any way and thus are considered stable
+    /// (if the ProtoBuf definition does not change) and safe for programmatic use.
+    pub fn as_str_name(&self) -> &'static str {
+        match self {
+            Self::Ordinary => "ORDINARY",
+            Self::Precondition => "PRECONDITION",
+            Self::Mixed => "MIXED",
+        }
+    }
+    /// Creates an enum from field names used in the ProtoBuf definition.
+    pub fn from_str_name(value: &str) -> ::core::option::Option<Self> {
+        match value {
+            "ORDINARY" => Some(Self::Ordinary),
+            "PRECONDITION" => Some(Self::Precondition),
+            "MIXED" => Some(Self::Mixed),
+            _ => None,
+        }
+    }
 }
 #[allow(clippy::all)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
