@@ -679,17 +679,18 @@ final class S3EndpointSelectionRoundRobinTest {
 	}
 
 	/**
-	 * Composite operations publish intermediate snapshots; the finished upload is the composite result
-	 * published after the listener received the completion request.
+	 * Composite operations publish intermediate snapshots; the finished operation is the last composite
+	 * result, once nothing is in flight. It need not be the last result: a part that ended on another
+	 * event loop can still be published after it.
 	 */
 	private Operation<?> awaitComposite(final Run run) throws InterruptedException {
 		final var deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(RESULT_TIMEOUT_SECONDS);
-		Operation<?> last = null;
+		CompositeDataOperationImpl<?> last = null;
 		while (System.nanoTime() < deadline) {
 			final var result = run.results().poll();
-			if (result != null) {
-				last = result;
-			} else if (last instanceof CompositeDataOperationImpl<?> composite && composite.allSubOperationsDone()) {
+			if (result instanceof CompositeDataOperationImpl<?> composite) {
+				last = composite;
+			} else if (result == null && last != null && last.allSubOperationsDone() && run.driver().activeOpCount() == 0) {
 				return last;
 			}
 		}
