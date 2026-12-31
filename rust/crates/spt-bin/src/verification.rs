@@ -143,6 +143,7 @@ pub fn conclude(rt: &Runtime, run: &Run, id: i64, result: Outcome) -> (Outcome, 
             verification_deferred: spec.reader.is_none(),
             ..Summary::default()
         },
+        rows: 0,
         samples: Vec::new(),
     };
     let mut reconciled = end.reconcile();
@@ -150,7 +151,7 @@ pub fn conclude(rt: &Runtime, run: &Run, id: i64, result: Outcome) -> (Outcome, 
     // for example on a full disk.
     let found = spt_bin::damaged();
     let named = std::mem::replace(&mut end.summary.corrupt_count, found);
-    if named != found {
+    if end.rows != found {
         end.samples.clear();
     }
     if named != found && reconciled.is_ok() {
@@ -300,7 +301,9 @@ struct Conclusion<'a> {
     id: i64,
     cancel: &'a AtomicBool,
     summary: Summary,
-    /// Failed objects for the console.
+    /// The failed objects that the evidence names, and some of them for the
+    /// console.
+    rows: u64,
     samples: Vec<String>,
 }
 
@@ -309,9 +312,14 @@ impl Conclusion<'_> {
         self.steps.join(id)
     }
 
+    /// Open a file that this run has written. Anything else in its place may
+    /// have no end.
     fn open(&self, path: &Path) -> Result<Until<'_, File>, Error> {
         spt_data::open_inventory(path)
-            .map(|file| Until(file, self.cancel))
+            .and_then(|file| match file.metadata()?.is_file() {
+                true => Ok(Until(file, self.cancel)),
+                false => Err(io::Error::other("it is not a regular file")),
+            })
             .map_err(|e| Error::Io("open it", e))
     }
 
@@ -425,8 +433,8 @@ impl Conclusion<'_> {
         const NAME: &str = "metrics.total.csv";
         let op = op.as_str();
         let fail = |reason: &str| format!("{NAME} of step {step} {reason}");
-        let mut file = csv::Reader::from_path(self.step(step).join(NAME))
-            .map_err(|_| fail("cannot be read"))?;
+        let file = self.open(&self.step(step).join(NAME));
+        let mut file = csv::Reader::from_reader(file.map_err(|_| fail("cannot be read"))?);
         let header = file.headers().map_err(|_| fail("has no header"))?.clone();
         let column = |name: &str| {
             header
@@ -464,8 +472,7 @@ impl Conclusion<'_> {
     /// A copy of `path` that is ready to be published in the root.
     fn copy(&self, path: &Path) -> Result<Staged, Error> {
         let mut staged = Staged::new(self.root)?;
-        let mut source = self.open(path)?.0;
-        io::copy(&mut source, staged.file()).map_err(|e| Error::Io("copy it", e))?;
+        io::copy(&mut self.open(path)?, staged.file()).map_err(|e| Error::Io("copy it", e))?;
         Ok(staged)
     }
 
@@ -517,7 +524,7 @@ impl Conclusion<'_> {
         };
         let rows =
             promote().map_err(|e: Error| format!("promote {FAILURES} from step {step}: {e}"))?;
-        self.samples = samples;
+        (self.rows, self.samples) = (rows, samples);
         Ok(rows)
     }
 

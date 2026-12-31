@@ -129,7 +129,6 @@ class Storage(BaseHTTPRequestHandler):
                 versions = server.objects.setdefault(path, [])
                 version = f"v{server.count['PUT']}/+=" if server.versioned else ""
                 versions.append((version, data, meta))
-                server.ever.add((path, version))
         if server.mode == "slow":
             time.sleep(0.02)
         if status == 200 and version:
@@ -186,8 +185,6 @@ class Server(ThreadingHTTPServer):
         self.lock = threading.Lock()
         self.count, self.requests = Counter(), 0
         self.objects, self.mode, self.versioned, self.damage = objects, mode, versioned, damage
-        # What it has held at some time, by path and version.
-        self.ever = {(path, version) for path, versions in objects.items() for version, *_ in versions}
 
     def handle_error(self, request, client_address):
         self.failure = self.failure or traceback.format_exc()
@@ -239,7 +236,7 @@ class Run:
         self.steps = sorted(path.parent for path in work.glob("log/*/errors.log"))
         for step in self.steps:
             for path in step.iterdir():
-                assert SECRET not in path.read_text(), path
+                assert not path.is_file() or SECRET not in path.read_text(), path
             assert not list(step.glob(".spt-*")), "staged files were left behind"
 
         assert not list(work.glob(".spt-*")), "staged files were left behind"
@@ -922,7 +919,45 @@ def lost_or_changed_evidence_does_not_hide_corruption(run, work):
             stop=lambda server: server.count["GET"] == 6, act=forge)
     assert r.code == 20 and "detected 2 corrupt object(s)" in r.output, r.output
     assert not r.index()["complete"] and r.index()["corrupt_count"] == 2, r.output
-    assert "has 9 rows, but CountCorrupt is 2" in r.output, r.output
+    assert "has 9 rows, but CountCorrupt is 2" in r.output and "Integrity failure:" not in r.output, r.output
+
+
+def frozen(change):
+    """Change files at once, however slow this host is."""
+    def act(process):
+        process.send_signal(signal.SIGSTOP)
+        try:
+            change(process)
+        finally:
+            process.send_signal(signal.SIGCONT)
+    return act
+
+
+@case
+def evidence_without_an_end_is_refused(run, work):
+    """The same moment, and a file that nobody can read to its end."""
+    objects = stored(6)
+    path = inventory(work, objects)
+
+    def step():
+        return next((directory / "log").glob("*-verify"), Path("none"))
+
+    def pipe(_):
+        (step() / name).unlink()
+        os.mkfifo(step() / name)
+
+    def endless(_):
+        (step() / name).unlink()
+        (step() / name).symlink_to("/dev/zero")
+    with fleet(work) as workers:
+        for i, (name, change) in enumerate([
+                ("metrics.total.csv", pipe), ("integrity.performance.csv", pipe), ("integrity.failures.csv", endless),
+                ("verified.csv", endless), ("verified.csv", pipe)]):
+            directory = work.with_name(f"{work.name}-{i}")
+            r = run(read_verify(path, *workers.args), objects=objects, directory=directory,
+                    stop=lambda _: (step() / "verified.complete.json").exists(), act=frozen(change))
+            assert r.code == 1 and not r.index()["complete"] and name in r.output, r.output
+            assert "cannot be read" in r.output or "it is not a regular file" in r.output, r.output
 
 
 @case
@@ -953,15 +988,6 @@ def evidence_lost_at_the_end_counts_for_nothing(run, work):
         new[0].replace(totals)
         new[1].replace(failures)
 
-    def frozen(change):
-        """Change files at once, however slow this host is."""
-        def act(process):
-            process.send_signal(signal.SIGSTOP)
-            try:
-                change(process)
-            finally:
-                process.send_signal(signal.SIGCONT)
-        return act
     with fleet(work) as workers:
         r = run(write_verify(8, *workers.args), directory=work.with_name(work.name + "-gone"),
                 damage=lambda number, *_: "broken" if number == 8 else None,

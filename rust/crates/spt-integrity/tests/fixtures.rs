@@ -135,12 +135,40 @@ fn a_changed_manifest_invalidates_its_record() {
     fs::write(&path, serde_json::to_vec(&other).unwrap()).unwrap();
     let error = verify().unwrap_err().to_string();
     assert!(error.contains("was replaced"), "{error}");
+    // Whatever its path looks like, and whichever steps were in between.
+    let kept = dir.path().join("kept");
+    fs::create_dir(&kept).unwrap();
+    let source = kept.join("written.csv");
+    fs::copy(&manifest, &source).unwrap();
+    let foreign = Completion::new(&source, &found, RUN + 1, kind, "create", counts).unwrap();
+    foreign.publish(&source).unwrap();
+    let mut paths = vec![manifest.clone(), kept.join("../written.csv")];
+    #[cfg(unix)]
+    {
+        let link = |from: &Path, to: &Path| std::os::unix::fs::symlink(from, to).unwrap();
+        link(dir.path(), &kept.join("whole"));
+        fs::create_dir(kept.join("files")).unwrap();
+        for file in [&manifest, &path] {
+            link(file, &kept.join("files").join(file.file_name().unwrap()));
+        }
+        paths.extend(["whole/written.csv", "files/written.csv"].map(|name| kept.join(name)));
+    }
+    for path in paths {
+        let error = Completion::verify(&path, RUN, kind, "create").unwrap_err();
+        assert!(
+            error.to_string().contains("was replaced"),
+            "{path:?} {error}"
+        );
+    }
     // Another process does not know that, nor does a later run.
     fs::remove_file(&path).unwrap();
     let later = Completion::new(&manifest, &found, RUN + 1, kind, "create", counts).unwrap();
     later.publish(&manifest).unwrap();
     fs::write(&path, serde_json::to_vec(&other).unwrap()).unwrap();
     assert!(verify().is_err());
+    Completion::forget();
+    assert_eq!(verify().unwrap(), other);
+    fs::remove_dir_all(&kept).unwrap();
     let moved = dir.path().join("moved/written.csv");
     fs::create_dir(moved.parent().unwrap()).unwrap();
     fs::rename(&manifest, &moved).unwrap();

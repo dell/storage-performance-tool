@@ -120,6 +120,15 @@ reads("another-size", 1, stored(6), items=inventory, unlike=(0, 1, True, lambda 
 reads("percent-sign", 0, {"/fixture/a%2Fb": [("", b"x", describe(b"x"))]}, unlike=(1, 0, False, lambda key, version: False))
 
 
+# So that every run writes the same objects.
+NAMING = {"item-naming-seed": 5, "item-naming-type": "serial", "item-naming-radix": 10}
+
+
+def held(server):
+    return {path: [(version, sha(data or b""), meta) for version, data, meta in versions]
+            for path, versions in server.objects.items()}
+
+
 class Pair:
     """The runs of one case."""
 
@@ -156,18 +165,16 @@ class Pair:
             thread.start()
             args = ["--run-id=77", "--storage-driver-type=s3", f"--storage-net-node-addrs={self.options.gateway}",
                     f"--storage-net-node-port={server.server_port}", "--storage-auth-uid=fixture",
-                    f"--storage-auth-secret={SECRET}", "--storage-auth-version=4", "--item-naming-seed=5",
-                    "--item-naming-type=serial", "--item-naming-radix=10"]
+                    f"--storage-auth-secret={SECRET}", "--storage-auth-version=4",
+                    *(f"--{name}={value}" for name, value in NAMING.items())]
             try:
                 code = self.native(home, script, args) if native else self.java(directory, script, args)
             finally:
                 server.shutdown()
                 thread.join()
             assert server.failure is None, server.failure
-            left = {path: [(version, sha(data or b""), meta) for version, data, meta in held]
-                    for path, held in server.objects.items()}
+            left = held(server)
             requests = dict(server.count)
-            self.ever = server.ever
         steps = sorted(path for path in (directory / "out/log").iterdir() if path.name.startswith("pair-"))
         results = directory / "results"
         results.mkdir()
@@ -216,6 +223,9 @@ class Pair:
         args = [arg if arg != "--threads=1" else "" for arg in case["args"]]
         if not any(arg.startswith("--threads") for arg in args):
             args.append("--threads=1")
+        if case["params"]["WorkloadType"] == "write-verify":
+            args.append("--prefix-shards=0")  # v5's CLI adds them outside of its scenario.
+        args += [f"--engine-override={name.replace('-', '.')}={value}" for name, value in NAMING.items()]
         if case["items"]:
             args.append(f"--items-file={case['items'](directory, case['objects'])}")
         with self.storage() as server:
@@ -237,28 +247,18 @@ class Pair:
         index = json.loads((root / "index.json").read_text())
         files = {path.name: content(path) for path in root.iterdir() if path.is_file() and path.name != "index.json"}
         assert {f["name"] for f in index["runFiles"]} == set(files), index
-        return result.returncode, {"verdict": verdict(index["integrity"]), "objects left": len(server.objects),
-                                   "files": self.portable(files, server.objects, server.ever)}
+        return result.returncode, {"verdict": verdict(index["integrity"]), "objects left": held(server),
+                                   "files": self.portable(files)}
 
-    def portable(self, files, left, ever):
-        """The files of a run without the names that only it has. `left` are
-        the objects that it left, of all that there were `ever`."""
+    def portable(self, files):
+        """The files of a run without the names that only it has."""
         own = {"step", "run_id", "producer_id"}
-        if self.case["params"]["WorkloadType"] == "write-verify":
-            own |= {"key", "manifest_bytes", "manifest_sha256", "actual_digest", "expected_digest",
-                    "returned_version_id", "requested_version_id"}
 
         def strip(value):
             if isinstance(value, dict):
                 return {k: v for k, v in value.items() if k not in own}
             if isinstance(value, str):
-                rows = list(csv.reader(value.splitlines()))
-                if "key" not in own:
-                    return rows
-                held = {(path, version) for path, versions in left.items() for version, *_ in versions}
-                return rows[0], sorted((size, (f"/{bucket}/{key}", version) in held,
-                                        (f"/{bucket}/{key}", version) in ever)
-                                       for bucket, key, size, version in rows[1:])
+                return list(csv.reader(value.splitlines()))
             return value and sorted([field for field in row if field[0] not in own] for row in value)
         return {name: strip(value) for name, value in files.items()}
 
@@ -335,7 +335,7 @@ def whole_content(native):
 def compare(options, name, top):
     pair = Pair(options, name, top / name)
     java, java_output = pair.engine(False), pair.output
-    native, native_output, native_ever = pair.engine(True), pair.output, pair.ever
+    native, native_output = pair.engine(True), pair.output
     code, whole = pair.whole()
     if native["engine failed"] and not java["engine failed"] and name == "all-corrupt":
         native["engine failed"] = False  # v5 leaves a step without any success to its CLI.
@@ -352,8 +352,8 @@ def compare(options, name, top):
             found = {}
     found = list(found.values())
     # `spt run` does all of it as the native engine and v5's CLI together.
-    parts = {"verdict": native["verdict"], "objects left": len(native["objects left"]),
-             "files": pair.portable(native["results"], native["objects left"], native_ever)}
+    parts = {"verdict": native["verdict"], "objects left": native["objects left"],
+             "files": pair.portable(native["results"])}
     found += [text.replace("Java", "in parts") for _, text in differences(parts, whole, "spt run")]
     if code != pair.case["code"]:
         found.append(f"spt run: exit code {code}")

@@ -140,8 +140,8 @@ pub(crate) struct Listing {
     delete_markers: AtomicU64,
 }
 
-/// Names that divided the listing and that no page has shown again. One name
-/// can be both, an object and the prefix of others.
+/// Names that were seen before the listing and that no page has shown again.
+/// One name can be both, an object and the prefix of others.
 #[derive(Default)]
 struct Owed {
     keys: HashSet<String>,
@@ -235,12 +235,14 @@ impl Listing {
         };
         let late = "dividing the listing timed out";
         match super::control(PROBES, late, cancel, work) {
-            Ok((groups, names)) if !groups.is_empty() && groups.len() >= lanes => {
-                notes.push(("INFO", format!("listing {} prefixes", groups.len())));
+            // However it goes on, it has to show these names again.
+            Ok((groups, names)) => {
                 *self.owed.lock().unwrap() = names;
-                self.divide(groups);
+                if !groups.is_empty() && groups.len() >= lanes {
+                    notes.push(("INFO", format!("listing {} prefixes", groups.len())));
+                    self.divide(groups);
+                }
             }
-            Ok(_) => {}
             Err(reason) if reason == late => notes.push(("WARN", reason)),
             Err(reason) => return Err(reason),
         }
@@ -318,6 +320,9 @@ impl Listing {
     /// Strike off what this page shows of the names that are owed.
     fn settle(&self, page: &Page) {
         let mut owed = self.owed.lock().unwrap();
+        if owed.keys.is_empty() && owed.prefixes.is_empty() {
+            return;
+        }
         for key in page.entries.iter().map(|entry| entry.key.as_str()) {
             owed.keys.remove(key);
             if owed.prefixes.is_empty() {

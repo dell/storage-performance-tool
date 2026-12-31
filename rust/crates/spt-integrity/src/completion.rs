@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use std::{
     collections::HashMap,
     io::{Read, Write},
-    path::{Path, PathBuf, absolute},
+    path::{Path, PathBuf},
     sync::Mutex,
 };
 
@@ -66,10 +66,17 @@ pub struct Completion {
     manifest_sha256: String,
 }
 
-/// What this process has published for its current run, by the path of the
+/// What this process has published during its current run, by the path of the
 /// record. Another process can replace a manifest together with its record,
 /// and the two would agree.
 static PUBLISHED: Mutex<Option<HashMap<PathBuf, Completion>>> = Mutex::new(None);
+
+/// The one name of a file, whichever links lead to its directory.
+fn place(path: &Path) -> Option<PathBuf> {
+    let parent = path.parent().filter(|dir| !dir.as_os_str().is_empty());
+    let dir = parent.unwrap_or(Path::new(".")).canonicalize().ok()?;
+    Some(dir.join(path.file_name()?))
+}
 
 impl Completion {
     /// `verified.csv` belongs to `verified.complete.json`.
@@ -129,22 +136,32 @@ impl Completion {
     }
 
     fn remember(&self, manifest: &Path) {
-        let Ok(path) = absolute(Self::path(manifest)) else {
-            return;
-        };
-        let mut published = PUBLISHED.lock().unwrap();
-        let published = published.get_or_insert_default();
-        published.retain(|_, record| record.run_id == self.run_id);
-        published.insert(path, self.clone());
+        if let Some(path) = place(&Self::path(manifest)) {
+            let mut published = PUBLISHED.lock().unwrap();
+            published.get_or_insert_default().insert(path, self.clone());
+        }
+    }
+
+    /// Forget what was published, because a new run begins. It may find files
+    /// that others have put in the place of old ones.
+    pub fn forget() {
+        *PUBLISHED.lock().unwrap() = None;
     }
 
     /// Whether this can be the record that this process has published there.
+    /// A link can lead to that place, or have been put there.
     fn known(&self, manifest: &Path) -> bool {
+        let path = Self::path(manifest);
+        let places = [place(&path), path.canonicalize().ok()];
         let published = PUBLISHED.lock().unwrap();
-        let record = absolute(Self::path(manifest))
-            .ok()
-            .and_then(|path| published.as_ref()?.get(&path));
-        record.is_none_or(|record| record == self)
+        let Some(published) = published.as_ref() else {
+            return true;
+        };
+        places
+            .iter()
+            .flatten()
+            .filter_map(|path| published.get(path))
+            .all(|record| record == self)
     }
 
     fn staged(&self, manifest: &Path) -> Result<Staged, Error> {

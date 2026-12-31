@@ -124,7 +124,10 @@ The rules and files are those of the
   `--allow-empty-selection`.
 - Concurrent lanes divide a listing when the names below the prefix form at
   least as many groups as there are lanes. `messages.log` notes the number of
-  groups. Every worker lists all objects, as in v5, so
+  groups. SPT asks for the groups first, and the selection fails if a name
+  that it saw then is missing later. Deleting objects at the same time can
+  cause this, `--engine-override=load.op.list.sharding.mode=none` avoids it.
+  Every worker lists all objects, as in v5, so
   `selection_source_count` counts each object once per worker.
 - LIST steps are available only for this purpose. `ListLoad` in a script needs
   `storage.integrity.mode=metadata`, `item.type=path` and the bucket in

@@ -366,6 +366,7 @@ fn standalone(args: &[String], node: bool) -> Outcome {
     if node {
         return rt.block_on(async move {
             let server = Server::bind(api, move |request, cancel, publish| {
+                spt_integrity::Completion::forget();
                 let mut config = base.clone();
                 config.merge(&request.config)?;
                 config.apply_args(&request.args)?;

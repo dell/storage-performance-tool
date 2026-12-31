@@ -235,6 +235,15 @@ def a_listing_may_be_divided(run, work):
     r = run(discover(work), objects=both)
     assert r.code == 0 and frozen(path)[0] == rows(both), r.output
     discard(path)
+    # Nor may it be missing where the listing stays whole, for want of groups
+    # or because the delimiters disagree.
+    for lanes, hides in [(4, "d5/also"), (7, "d5/also"), (4, "d5/")]:
+        def hide(n, query, text):
+            if "delimiter" not in query:
+                return re.sub(f"<Contents><Key>{hides}</Key>.*?</Contents>", "", text)
+            return text if lanes == 7 else text.replace("<CommonPrefixes><Prefix>d5/</Prefix></CommonPrefixes>", "")
+        r = run(discover(work, f"--storage-driver-limit-concurrency={lanes}"), objects=also | both, mode=hide)
+        assert r.code == 1 and nothing(path) and "left out names" in r.output, (lanes, hides, r.output)
     # A prefix from elsewhere would select foreign objects.
     r = run(discover(work, small, prefix="d1"), objects=objects,
             mode=lambda n, query, text: text.replace("d1/", "x/") if "delimiter" in query else text)
