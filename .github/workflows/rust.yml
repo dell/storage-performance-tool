@@ -111,6 +111,8 @@ jobs:
           binary=rust/target/debug/spt
           python3 rust/tests/faults.py "$binary"
           python3 rust/tests/faults.py "$binary" --bound
+          # RDMA buffers are locked memory, and this runner allows 8 MiB.
+          sudo prlimit --pid $$ --memlock=unlimited:unlimited
           python3 rust/tests/rdma.py "$binary"
           test -x /usr/sbin/sshd || sudo apt-get install -y openssh-server
           python3 rust/tests/integrity.py "$binary"

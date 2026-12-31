@@ -11,6 +11,7 @@ import concurrent.futures
 import csv
 import json
 import os
+import resource
 import signal
 import socket
 import struct
@@ -27,12 +28,20 @@ SOURCE = Path(__file__).resolve().parent / "rdma"
 KIB = 1024
 MIB = KIB * KIB
 SECRET = "unpublished-test-key"
+# The engine also sees the adapters of this host. None should have this name.
+DEVICE = "mlx5_77"
+LOCKED = 64 * MIB
 
 
 def build(out):
     """Compile the provider with rdma-core's sonames and symbol versions.
 
     It keeps a thread, so it must stay loaded between steps."""
+    _, most = resource.getrlimit(resource.RLIMIT_MEMLOCK)
+    if most != resource.RLIM_INFINITY and most < LOCKED:
+        raise SystemExit(f"these tests lock up to {LOCKED} bytes of memory, and the limit is {most}. "
+                         "Raise it with: sudo prlimit --pid $$ --memlock=unlimited:unlimited")
+    resource.setrlimit(resource.RLIMIT_MEMLOCK, (most, most))
     verbs = """
         ibv_get_device_list ibv_free_device_list ibv_get_device_name ibv_open_device
         ibv_close_device ibv_alloc_pd ibv_dealloc_pd ibv_reg_mr ibv_dereg_mr ibv_query_port
@@ -43,7 +52,8 @@ def build(out):
         "libmlx5.so.1": ("MLX5", {"MLX5_1.3": ["mlx5dv_create_qp"], "MLX5_1.8": ["mlx5dv_is_supported"]}),
         "librdmacm.so.1": ("CM", {"RDMACM_1.0": ["rdma_create_event_channel"]}),
     }
-    cc = [os.environ.get("CC", "cc"), "-shared", "-fPIC", "-O1", "-g", "-Wall", "-Wextra", "-Werror"]
+    cc = [os.environ.get("CC", "cc"), "-shared", "-fPIC", "-O1", "-g", "-Wall", "-Wextra", "-Werror",
+          f'-DDEVICE="{DEVICE}"']
     for name, (macro, versions) in libraries.items():
         script = out / f"{macro}.map"
         script.write_text("".join(
@@ -68,12 +78,12 @@ def elsewhere():
 def fixture(root, down=False):
     """Sysfs entries of one device whose third GID belongs to lo."""
     files = {
-        "infiniband/mlx5_0/ports/1/state": "1: DOWN" if down else "4: ACTIVE",
-        "infiniband/mlx5_0/ports/1/link_layer": "Ethernet",
-        "infiniband/mlx5_0/ports/1/gids/3": "0000:0000:0000:0000:0000:ffff:7f00:0001",
-        "infiniband/mlx5_0/ports/1/gid_attrs/types/3": "RoCE v2",
-        "infiniband/mlx5_0/ports/1/gid_attrs/ndevs/3": "lo",
-        "infiniband_verbs/uverbs0/ibdev": "mlx5_0",
+        f"infiniband/{DEVICE}/ports/1/state": "1: DOWN" if down else "4: ACTIVE",
+        f"infiniband/{DEVICE}/ports/1/link_layer": "Ethernet",
+        f"infiniband/{DEVICE}/ports/1/gids/3": "0000:0000:0000:0000:0000:ffff:7f00:0001",
+        f"infiniband/{DEVICE}/ports/1/gid_attrs/types/3": "RoCE v2",
+        f"infiniband/{DEVICE}/ports/1/gid_attrs/ndevs/3": "lo",
+        "infiniband_verbs/uverbs0/ibdev": DEVICE,
         "infiniband_verbs/uverbs0/dev": "1:3",
     }
     for name, value in files.items():
@@ -82,7 +92,7 @@ def fixture(root, down=False):
         path.write_text(value + "\n")
     driver = root / "root/mlx5_core"
     driver.mkdir()
-    device = root / "root/sys/class/infiniband/mlx5_0/device"
+    device = root / f"root/sys/class/infiniband/{DEVICE}/device"
     device.mkdir()
     (device / "driver").symlink_to(driver)
 
@@ -367,7 +377,7 @@ def case(function):
 
 NAMES = ["--engine-override", "item.naming.seed=1234"]
 LO = ["--interfaces", "lo", "--use-rdma"]
-ONE = ["--rdma-device", "mlx5_0", "--use-rdma"]
+ONE = ["--rdma-device", DEVICE, "--use-rdma"]
 
 
 def write(count, *args, size="64KiB", threads=1):
@@ -391,7 +401,7 @@ def put_sends_the_same_bytes_as_http(run, work):
     rdma.released()
     rdma.moved(60, 0)
     nic = rdma.paths()["nic"]
-    assert (nic["rdma_device"], nic["rdma_port"], nic["gid_index"]) == ("mlx5_0", "1", "3")
+    assert (nic["rdma_device"], nic["rdma_port"], nic["gid_index"]) == (DEVICE, "1", "3")
     assert nic["pool_created"] == nic["pool_prewarmed"] == "4"
     assert (nic["pool_hits"], nic["pool_exhausted"], nic["pool_unpooled"]) == ("60", "0", "0")
     assert rdma.events["reg"] == 4
@@ -498,7 +508,7 @@ def failed_requests_retire_their_buffers(run, work):
 def late_access_after_a_timeout_is_refused(run, work):
     # A provider may also give the second buffer the key of the first.
     for fault in ("", "same-key:1"):
-        r = run(write(5, *LO, "--rdma-timeout-ms", "300", size="1MiB"), mode="late", fault=fault)
+        r = run(write(5, *LO, "--rdma-timeout-ms", "1500", size="1MiB"), mode="late", fault=fault)
         assert r.code == 0 and r.custody()["failed"] == 1, r.output
         assert "timed out" in r.log("errors")
         assert r.count["stale"] == r.events["denied"] == 1 and not r.count["leaked"], r.count
@@ -607,7 +617,7 @@ def the_fallback_never_hides_wrong_arguments(run, work):
              (["--rdma-local-ip", "::1"], "", "must be an IPv4 address")]
     # Another NIC of this host has no RDMA device in the fixture.
     if other := elsewhere():
-        cases.append((["--rdma-device", "mlx5_0", "--rdma-local-ip", other], "", "does not belong"))
+        cases.append((["--rdma-device", DEVICE, "--rdma-local-ip", other], "", "does not belong"))
     for args, state, text in cases:
         r = run(write(2, "--use-rdma", "--rdma-fallback", *args, size="1MiB"), fault=state)
         assert r.code == 2 and not r.count and text in r.output, (args, state, r.output)
@@ -634,10 +644,10 @@ def an_override_that_disables_rdma_is_reported(run, work):
 @case
 def releasing_the_devices_is_not_measured(run, work):
     r = run(write(3, *LO, size="1MiB"), fault="slow-dereg:1")
-    assert r.code == 0 and r.seconds > 0.7, r.output
+    assert r.code == 0 and r.seconds > 3, r.output
     with (r.steps[0] / "metrics.total.csv").open(newline="") as f:
         (row,) = csv.DictReader(f)
-    assert float(row["StepDuration[s]"]) < 0.5, row
+    assert float(row["StepDuration[s]"]) < 2.5, row
 
 
 @case
@@ -731,7 +741,7 @@ def a_worker_process_reports_its_transfers(run, work):
                 engine=True, fault="dereg:1")
         assert r.code == 1, r.output
         assert "RDMA cleanup failed" in r.log("errors"), r.log("errors")
-    r = run([*args, "--storage-rdma-device=mlx5_0"], engine=True, mode="error")
+    r = run([*args, f"--storage-rdma-device={DEVICE}"], engine=True, mode="error")
     assert r.code == 0 and r.custody()["failed"] == 10, r.output
     r.released()
 

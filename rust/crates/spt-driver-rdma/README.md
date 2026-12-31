@@ -121,7 +121,8 @@ the test name followed by `-- --ignored` to the command above.
 
 These tests use real anonymous mappings and a substitute registration
 provider. To run the unmodified binary end to end, use the following
-command. It needs Python 3 and a C compiler.
+command. It needs Python 3, a C compiler and permission to lock 64 MiB of
+memory (`ulimit -l`).
 
 ```sh
 cargo build --locked -p spt-bin
