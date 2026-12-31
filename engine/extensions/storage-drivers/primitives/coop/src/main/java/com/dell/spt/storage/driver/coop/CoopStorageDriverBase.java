@@ -471,11 +471,12 @@ public abstract class CoopStorageDriverBase<I extends Item, O extends Operation<
 	 * completing it as failed.
 	 */
 	protected final O pollForDirectDispatch() {
-		// The queues are read only under the lock below: their own lock would park an event loop.
+		// The queues are read only under the lock below: they have a lock of their own that can park
+		// an event loop, and most of its other users hold the lock below first.
 		if (admissionLock == null || !isStarted() || dispatcherBacklog() > 0) {
 			return null;
 		}
-		// An event loop never parks here: a held lock means the generator or another loop is
+		// An event loop never parks on this lock: a held lock means the generator or another loop is
 		// queueing or taking work, and the dispatcher, which drains in batches, takes this one.
 		if (!tryAdmissionLockBriefly()) {
 			return null;

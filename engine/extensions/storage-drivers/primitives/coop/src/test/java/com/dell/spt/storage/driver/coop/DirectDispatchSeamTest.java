@@ -419,8 +419,9 @@ class DirectDispatchSeamTest {
 	}
 
 	/**
-	 * The queues have a lock of their own, and a completing event loop that waits for it parks. It is
-	 * free to the holder of the admission lock, so a completion reads the queues only as that holder.
+	 * The queues have a lock of their own, and a completing event loop that waits for it parks. The
+	 * generator and other completions use the queues mostly as holders of the admission lock, so a
+	 * completion that reads them only as its holder seldom waits.
 	 */
 	@Test
 	void readsTheQueuesOnlyUnderTheAdmissionLock() throws Exception {
