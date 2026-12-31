@@ -257,7 +257,10 @@ class HashedBatchDispatchTest {
 		}
 	}
 
-	/** Only a create is hashed before it is queued; a read batch costs one wake-up, as without integrity metadata. */
+	/**
+	 * Only a create is hashed before it is queued; a read batch costs one wake-up, as without integrity
+	 * metadata. It is one read longer than a ranged put queues under one lock, to see the end of a run.
+	 */
 	@Test
 	void aBatchOfReadsWakesTheDispatcherOnceAtItsEndInARangePut() throws Exception {
 		aBatchOfReadsWakesTheDispatcherOnceAtItsEnd(BatchPut.RANGE);
@@ -271,9 +274,10 @@ class HashedBatchDispatchTest {
 	private static void aBatchOfReadsWakesTheDispatcherOnceAtItsEnd(final BatchPut batchPut) throws Exception {
 		try (var driver = new UndispatchedDriver()) {
 			driver.start();
-			final var onlyAtTheEnd = new ArrayList<>(Collections.nCopies(BATCH - 1, false));
+			final var reads = ops(OpType.READ, CoopStorageDriverBase.OPS_QUEUED_PER_LOCK + 1);
+			final var onlyAtTheEnd = new ArrayList<>(Collections.nCopies(reads.size() - 1, false));
 			onlyAtTheEnd.add(true);
-			assertEquals(onlyAtTheEnd, driver.wakeUps(batchPut, ops(OpType.READ)));
+			assertEquals(onlyAtTheEnd, driver.wakeUps(batchPut, reads));
 		}
 	}
 
@@ -299,8 +303,12 @@ class HashedBatchDispatchTest {
 	}
 
 	private static List<Operation<DataItem>> ops(final OpType type) {
+		return ops(type, BATCH);
+	}
+
+	private static List<Operation<DataItem>> ops(final OpType type, final int count) {
 		final var ops = new ArrayList<Operation<DataItem>>();
-		for (var i = 0; i < BATCH; i++) {
+		for (var i = 0; i < count; i++) {
 			ops.add(new DataOperationImpl<>(
 							0, type, new DataItemImpl("obj-" + i, 0, 1), null, "/bucket", null, List.of(), 0));
 		}
@@ -327,7 +335,7 @@ class HashedBatchDispatchTest {
 		when(input.stringVal("expectedProducerId")).thenReturn("");
 		when(auth.stringVal("uid")).thenReturn("user");
 		when(auth.stringVal("secret")).thenReturn("secret");
-		when(storage.intVal("driver-limit-queue-input")).thenReturn(4 * BATCH);
+		when(storage.intVal("driver-limit-queue-input")).thenReturn(4 * CoopStorageDriverBase.OPS_QUEUED_PER_LOCK);
 		when(limit.intVal("concurrency")).thenReturn(concurrency);
 		return storage;
 	}

@@ -275,7 +275,8 @@ public abstract class CoopStorageDriverBase<I extends Item, O extends Operation<
 	 * A failure preparing a later operation of a batch must not hide the operations this call has
 	 * already queued: the caller would offer them again. The call reports the accepted prefix, and the
 	 * caller offers the rest again: the call that has the failing operation first reports the failure.
-	 * An {@link Error} or a terminal failure is thrown once the prefix is dispatched: it ends the step.
+	 * An {@link Error} or a terminal failure is thrown instead, because it ends the step. In every case
+	 * the dispatcher is woken for the prefix first.
 	 */
 	private int keepAcceptedPrefix(final int accepted, final Throwable t) {
 		signalDispatch();
@@ -1558,8 +1559,8 @@ public abstract class CoopStorageDriverBase<I extends Item, O extends Operation<
 	/**
 	 * Completes {@code op}; {@code wakeDispatcher} is {@code false} only when the caller either hands
 	 * the completed operation's permit to the next operation directly, or releases it and wakes the
-	 * dispatcher itself, so the per-completion unpark is not paid twice. A result that is not accepted
-	 * wakes nobody here, so a caller that released the permit must then wake the dispatcher.
+	 * dispatcher itself, so the per-completion unpark is not paid twice. For a result that is not
+	 * accepted this never wakes the dispatcher for the permit, so a caller that released it must.
 	 */
 	@SuppressWarnings("unchecked")
 	protected final boolean handleCompleted(final O op, final boolean wakeDispatcher) {

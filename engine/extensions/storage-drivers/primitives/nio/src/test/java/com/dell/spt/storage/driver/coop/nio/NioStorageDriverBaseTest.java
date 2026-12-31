@@ -734,40 +734,36 @@ public class NioStorageDriverBaseTest {
 	}
 
 	@Test
-	void aResultTheOutputRejectsWakesTheDispatcherWaitingForItsPermit() throws Exception {
-		aResultTheOutputDoesNotTakeWakesTheDispatcher(() -> false);
+	void theWorkerWakesTheDispatcherForThePermitOfAResultTheOutputRejects() throws Exception {
+		theWorkerWakesTheDispatcherForThePermitOfALostResult(() -> false);
 	}
 
 	@Test
-	void aResultTheOutputFailsOnWakesTheDispatcherWaitingForItsPermit() throws Exception {
-		aResultTheOutputDoesNotTakeWakesTheDispatcher(() -> {
+	void theWorkerWakesTheDispatcherForThePermitOfAResultTheOutputFailsOn() throws Exception {
+		theWorkerWakesTheDispatcherForThePermitOfALostResult(() -> {
 			throw new IllegalStateException("output failed");
 		});
 	}
 
-	/** The permit is free although the result was lost, and no other completion follows to wake the dispatcher. */
-	private void aResultTheOutputDoesNotTakeWakesTheDispatcher(final BooleanSupplier firstResult) throws Exception {
+	/** The permit is free although the result was lost, and no other completion may follow to wake the dispatcher. */
+	private void theWorkerWakesTheDispatcherForThePermitOfALostResult(final BooleanSupplier output) throws Exception {
 		final var drv = newBlockingDriver(buildStorageConfig(1, 1));
-		final var first = new AtomicBoolean(true);
 		drv.operationResultOutput(new OpResultCollector() {
 			@Override
 			public boolean put(final Operation<DataItemImpl> val) {
-				return first.getAndSet(false) ? firstResult.getAsBoolean() : results.put(val);
+				return output.getAsBoolean();
 			}
 		});
 		final var lost = newCreateOp("lost-result", 256);
-		final var waiting = newCreateOp("waiting-for-the-permit", 256);
 		try {
 			drv.start();
 			assertTrue(drv.put(lost));
-			assertTrue(drv.awaitInvokeEntered(2_000), "the first operation holds the only permit");
-			assertTrue(drv.put(waiting));
-			awaitDispatchCapacityWaiter(drv);
+			assertTrue(drv.awaitInvokeEntered(2_000), "the operation holds the only permit");
+			final var wakeUp = stopDispatcherAndClearItsWakeUp(drv);
 
 			drv.releaseInvokes();
-			final var sent = results.await(5_000);
-			assertNotNull(sent, () -> "the freed permit goes to the waiting operation; " + drv.operationLifecycle().snapshot());
-			assertEquals(waiting.item().name(), sent.item().name());
+			awaitLifecycle(drv, wakeUp::get, "the worker wakes the dispatcher for the permit it freed");
+			assertEquals(0, drv.activeOpCount(), "the permit is free before the wake-up");
 			assertEquals(OperationLifecycleState.UNRESOLVED, lost.lifecycle().state());
 		} finally {
 			drv.releaseInvokes();
@@ -783,25 +779,22 @@ public class NioStorageDriverBaseTest {
 	 * part of an upload that has failed meanwhile. That frees its permit without a completion.
 	 */
 	@Test
-	void anOperationTheWorkerRefusesWakesTheDispatcherWaitingForItsPermit() throws Exception {
+	void theWorkerWakesTheDispatcherForThePermitOfAnOperationItRefuses() throws Exception {
 		final var drv = newDriver(buildStorageConfig(1, 1));
 		final var workerHasIt = new CountDownLatch(1);
 		final var ended = new CountDownLatch(1);
 		final var refused = pausedAtItsFirstStatusRead(newCreateOp("refused", 256), workerHasIt, ended);
-		final var waiting = newCreateOp("waiting-for-the-permit", 256);
 		try {
 			drv.start();
 			assertTrue(drv.put(refused));
-			assertTrue(workerHasIt.await(2, TimeUnit.SECONDS), "the worker has the first operation and its permit");
-			assertTrue(drv.put(waiting));
-			awaitDispatchCapacityWaiter(drv);
-
+			assertTrue(workerHasIt.await(2, TimeUnit.SECONDS), "the worker has the operation and its permit");
 			assertTrue(drv.operationLifecycle().unattempted(refused));
+			final var wakeUp = stopDispatcherAndClearItsWakeUp(drv);
+
 			ended.countDown();
-			final var sent = results.await(5_000);
-			assertNotNull(sent, () -> "the freed permit goes to the waiting operation; " + drv.operationLifecycle().snapshot());
-			assertEquals(waiting.item().name(), sent.item().name());
-			assertEquals(1, drv.operationLifecycle().snapshot().dispatched(), "the refused operation was not sent");
+			awaitLifecycle(drv, wakeUp::get, "the worker wakes the dispatcher for the permit it freed");
+			assertEquals(0, drv.activeOpCount(), "the permit is free before the wake-up");
+			assertEquals(0, drv.operationLifecycle().snapshot().dispatched(), "the refused operation was not sent");
 		} finally {
 			ended.countDown();
 			if (drv.isStarted()) {
@@ -809,6 +802,24 @@ public class NioStorageDriverBaseTest {
 			}
 			drv.close();
 		}
+	}
+
+	/**
+	 * Stops only the dispatch task, the one reader of its wake-up flag, and returns the flag cleared:
+	 * the next wake-up sets it and it stays set, so a test sees it whatever the timing.
+	 */
+	private static AtomicBoolean stopDispatcherAndClearItsWakeUp(final CoopStorageDriverBase<?, ?> driver)
+					throws Exception {
+		final var taskField = CoopStorageDriverBase.class.getDeclaredField("opDispatchTask");
+		taskField.setAccessible(true);
+		final var task = (TaskBase) taskField.get(driver);
+		task.stop();
+		assertTrue(task.awaitStop(5, TimeUnit.SECONDS), "the dispatch task stops");
+		final var signaledField = task.getClass().getDeclaredField("signaled");
+		signaledField.setAccessible(true);
+		final var signaled = (AtomicBoolean) signaledField.get(task);
+		signaled.set(false);
+		return signaled;
 	}
 
 	/** The worker reads an operation's status before it dispatches it: that read waits for {@code proceed}. */
@@ -1560,18 +1571,13 @@ public class NioStorageDriverBaseTest {
 		final var task = taskField.get(driver);
 		final var threadField = task.getClass().getDeclaredField("dispatchThread");
 		threadField.setAccessible(true);
-		// A wake-up already sent stays set until the thread runs again, though it still looks parked.
-		final var signaledField = task.getClass().getDeclaredField("signaled");
-		signaledField.setAccessible(true);
-		final var signaled = (AtomicBoolean) signaledField.get(task);
 		final long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(2);
 		var parked = false;
 		do {
 			final var thread = (Thread) threadField.get(task);
 			parked = thread != null
 							&& thread.getState() == Thread.State.WAITING
-							&& java.util.concurrent.locks.LockSupport.getBlocker(thread) == task
-							&& !signaled.get();
+							&& java.util.concurrent.locks.LockSupport.getBlocker(thread) == task;
 			if (!parked) {
 				Thread.sleep(1);
 			}
