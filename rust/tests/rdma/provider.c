@@ -72,7 +72,7 @@ struct region {
     struct region *next;
 };
 
-static struct { char name[64]; } device = {"mlx5_0"};
+static struct { char name[64]; } device = {DEVICE};
 static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
 static struct region *live;
 static uint32_t next_key = 0x1000;
@@ -261,7 +261,7 @@ void *ibv_reg_mr(void *pd, void *address, size_t length, int access) {
     return m;
 }
 int ibv_dereg_mr(void *mr) {
-    if (fault("slow-dereg", 1)) usleep(700000);
+    if (fault("slow-dereg", 1)) usleep(3000000);
     pthread_mutex_lock(&lock);
     struct region **at = &live, *m;
     while (*at && *at != mr) at = &(*at)->next;
