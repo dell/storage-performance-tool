@@ -164,7 +164,13 @@ impl Selection {
         let inv = linux::inventory().map_err(|_| "cannot read Linux network inventory")?;
         let first = (self.endpoints[0].as_str(), self.clients[0].port());
         let select = |interfaces: &[String], rdma: bool| {
-            let plan = spt_nic::plan(&inv, interfaces, &self.endpoints, rdma, linux::resolve_ipv4);
+            let plan = spt_nic::plan(
+                &inv,
+                interfaces,
+                &self.endpoints,
+                rdma,
+                spt_nic::resolve_ipv4,
+            );
             if plan.ok && !plan.nic_set.is_empty() {
                 return Ok(plan);
             }
