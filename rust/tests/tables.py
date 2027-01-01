@@ -127,6 +127,9 @@ def writers_append_their_files(run, work):
         again = run(step("tableWrite", 5, threads=1), mode=made(like=r.server))
         again.files += r.files
         assert again.code == 0 and again.metrics()[0] == 0 and checked(again, 17, 17), again.output
+    # A limit counts what the files have, not the size that objects would get.
+    r = run(step("tableWrite", 0, "--item-data-size=0", "--load-step-limit-size=450000", threads=1, commitFreqMs=100), mode=made())
+    assert r.code == 0 and 5 <= r.done()[0] < 10 and r.done()[1] == 0 and r.done()[2] >= 450000, (r.output, r.done())
 
 
 @case
