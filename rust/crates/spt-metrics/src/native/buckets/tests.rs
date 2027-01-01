@@ -125,6 +125,22 @@ fn config_memory(settings: Value) -> (usize, usize) {
 }
 
 #[test]
+fn a_window_that_opens_too_late_is_empty() {
+    let meters = Meters::new(3);
+    meters.record(1, true, 5, 10, 5);
+    let start = Instant::now();
+    let (send, receive) = mpsc::channel();
+    thread::sleep(Duration::from_millis(2));
+    let end = Instant::now();
+    // The step is over before the first cut.
+    send.send(End([end, end])).unwrap();
+    for span in measure(&meters, 1, start, &receive).unwrap() {
+        assert_eq!((span.counts.success, span.length), (0, Duration::ZERO));
+        assert_eq!(span.late, [end - start, Duration::ZERO]);
+    }
+}
+
+#[test]
 fn both_files_have_a_row_for_every_bucket() {
     let step = start(&["b,1", "b2"]);
     record(&step, 0, "/b,1/x", 1 << 20, 1000);

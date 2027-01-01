@@ -1,5 +1,6 @@
 use serde_json::{Value, json};
 use spt_config::Config;
+use std::collections::HashMap;
 
 const CASES: &str = include_str!("../../../../test-fixtures/native-config/cases.json");
 const SCENARIOS: &str = include_str!("../../../../test-fixtures/native-config/scenarios.json");
@@ -178,14 +179,93 @@ fn failures_and_reporting_do_not_expose_credentials_or_mutate_credentials() {
     assert!(!c.check().unwrap_err().contains("canary"));
 }
 
+/// The path of a step with these settings.
+fn settled(config: &Config, creates: bool) -> Result<String, String> {
+    let mut step = config.clone();
+    step.settle_output(creates, &mut HashMap::new())?;
+    Ok(step.values()["item"]["output"]["path"]
+        .as_str()
+        .unwrap()
+        .to_owned())
+}
+
+#[test]
+fn the_path_of_a_step_names_a_bucket() {
+    let mut c = Config::load().unwrap();
+    let mut check = |storage: &str, names: Value, creates, paths: [(&str, Option<&str>); 6]| {
+        let storage = json!({"driver":{"type":storage},"targetBucket":{"names":names}});
+        c.merge(&json!({"storage":storage})).unwrap();
+        for (path, expected) in paths {
+            c.merge(&json!({"item-output-path":path})).unwrap();
+            // Until then, it is what somebody gave.
+            assert_eq!(c.values()["item"]["output"]["path"], path);
+            let found = settled(&c, creates);
+            assert_eq!(found.as_deref().ok(), expected, "{path}: {found:?}");
+            if let Err(error) = found {
+                assert!(error.contains("must yield one bucket name"), "{error}");
+            }
+        }
+    };
+    let (good, empty) = ("%{string:format('b')}", "%{string:format('')}");
+    let (good, empty) = (
+        [format!("{good}/%{{1+1}}"), format!("//x{good}y/a")],
+        [format!("/{empty}/a"), format!("//{empty}")],
+    );
+    let two = "/%{string:format('x/y')}/a/%{1+1}";
+    let plain = "b//c/";
+    let all = |expected: [Option<&'static str>; 6]| {
+        let paths = [&*good[0], &good[1], &empty[0], &empty[1], two, plain];
+        std::array::from_fn(|i| (paths[i], expected[i]))
+    };
+    let literal = [
+        Some("b/2"),
+        Some("//xby/a"),
+        Some("//a"),
+        Some("//"),
+        Some("/x/y/a/2"),
+        Some(plain),
+    ];
+    check("dummy-mock", json!([]), true, all(literal));
+    check("s3", json!([]), false, all(literal));
+    let [_, second, .., last] = literal;
+    // Only then does it have to start with a slash, as in v5.
+    let strict = [Some("/b/2"), second, None, None, None, last];
+    check("s3", json!([]), true, all(strict));
+    let listed = [
+        Some("l/2"),
+        Some("//l/a"),
+        Some("/l/a"),
+        Some("//l"),
+        Some("/l/a/2"),
+        Some(plain),
+    ];
+    check("s3", json!(["l", "m"]), true, all(listed));
+}
+
+#[test]
+fn loads_share_what_an_expression_gave() {
+    let mut c = Config::load().unwrap();
+    c.merge(&json!({"item-output-path":"/%{rnd.nextInt(1000000)}/%{rnd.nextInt(1000000)}"}))
+        .unwrap();
+    let mut known = HashMap::new();
+    let path = |known: &mut _| {
+        let mut load = c.clone();
+        load.settle_output(true, known).unwrap();
+        load.values()["item"]["output"]["path"].clone()
+    };
+    let first = path(&mut known);
+    assert_eq!(path(&mut known), first);
+    assert_ne!(path(&mut HashMap::new()), first);
+}
+
 #[test]
 fn expressions_match_java_and_resolve_shipped_initializers() {
     let mut c = Config::load().unwrap();
     assert!(c.values()["item"]["naming"]["seed"].is_i64());
-    let path = c.values()["item"]["output"]["path"].as_str().unwrap();
-    // As v5 gives it to a storage with buckets.
-    assert_eq!((&path[..1], path.len()), ("/", 20));
-    assert_eq!((&path[9..10], &path[16..17]), (".", "."));
+    let path = settled(&c, false).unwrap();
+    assert_eq!(path.len(), 19);
+    assert_eq!(&path[8..9], ".");
+    assert_eq!(&path[15..16], ".");
     let date = c.values()["storage"]["net"]["http"]["headers"]["Date"]
         .as_str()
         .unwrap();
@@ -198,7 +278,7 @@ fn expressions_match_java_and_resolve_shipped_initializers() {
         "storage-net-http-headers-X-Trace":"%{string:join('-', 'one', 'two')}"})).unwrap();
     assert_eq!(c.values()["item"]["naming"]["seed"], 5);
     assert_eq!(c.values()["item"]["naming"]["prefix"], "part-0012-");
-    assert_eq!(c.values()["item"]["output"]["path"], "/bucket-2/2a");
+    assert_eq!(settled(&c, true).unwrap(), "/bucket-2/2a");
     assert_eq!(
         c.values()["storage"]["net"]["http"]["headers"]["X-Trace"],
         "one-two"

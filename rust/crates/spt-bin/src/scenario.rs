@@ -19,6 +19,7 @@ use spt_engine::{Stop, Workload};
 use spt_metrics::native::MetricsConfig;
 use spt_nic::pool::Group;
 use std::{
+    collections::HashMap,
     fs::File,
     io::{BufWriter, Write},
     path::PathBuf,
@@ -426,6 +427,15 @@ impl Scenario {
         if !kind.several() {
             loads.clear();
         }
+        let mut known = HashMap::new();
+        let creates = |config: &Config| {
+            kind == StepKind::Mixed || config.values()["load"]["op"]["type"] == "create"
+        };
+        // Loads have paths of their own.
+        config.settle_output(!kind.several() && creates(&config), &mut known)?;
+        for load in &mut loads {
+            load.settle_output(creates(load), &mut known)?;
+        }
         let step = Resolved {
             config,
             kind,
@@ -644,7 +654,6 @@ impl ValidatedLoad {
         let mock_root = (op == OpType::Create && v["storage"]["driver"]["type"] == "dummy-mock")
             .then(|| {
                 let base = v["item"]["output"]["path"].as_str().unwrap_or("");
-                let base = spt_core::buckets::given(base);
                 let base = base.trim_matches('/');
                 if base.is_empty() {
                     "/".into()

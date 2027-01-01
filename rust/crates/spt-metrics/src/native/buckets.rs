@@ -120,6 +120,8 @@ fn measure(
     let first: Vec<_> = all().map(|shards| (Instant::now(), cut(shards))).collect();
     let End([end, closed]) = end.recv().ok()?;
     let spans = all().zip(first).map(|(shards, (from, (old, before)))| {
+        // The window of a bucket that was cut too late is empty.
+        let from = from.min(closed);
         let began = Instant::now();
         let (counts, timings) = cut(shards);
         let mut before = before.iter();

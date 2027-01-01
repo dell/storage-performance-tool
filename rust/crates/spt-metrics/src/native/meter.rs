@@ -221,10 +221,12 @@ impl Counts {
     }
 
     pub fn since(self, start: Self) -> Self {
+        let failed = self.failed - start.failed;
         Self {
             success: self.success - start.success,
-            failed: self.failed - start.failed,
-            corrupt: self.corrupt - start.corrupt,
+            failed,
+            // A cut can separate a mark from its failure.
+            corrupt: (self.corrupt - start.corrupt).min(failed),
             bytes: self.bytes - start.bytes,
         }
     }

@@ -7,7 +7,10 @@ use expression::Environment;
 
 use serde_json::{Value, json};
 use spt_core::buckets;
-use std::{collections::HashSet, sync::Arc};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::Arc,
+};
 
 /// A step id is one portable directory component under the result root.
 pub fn validate_step_id(id: &str) -> Result<(), String> {
@@ -203,6 +206,60 @@ impl Config {
         let mut copy = self.values.clone();
         spt_core::redaction::mask_credentials(&mut copy);
         copy
+    }
+
+    /// Evaluate the expressions in the path for new objects. As in v5, each
+    /// step does so once all of its settings are known. Its loads share what
+    /// the texts in `known` gave.
+    ///
+    /// If the step `creates` objects in S3, the expression before the first
+    /// slash has to give the name of a bucket. Otherwise a directory of the
+    /// objects would take its place. Nobody needs it if a list names the
+    /// buckets.
+    pub fn settle_output(
+        &mut self,
+        creates: bool,
+        known: &mut HashMap<String, String>,
+    ) -> Result<(), String> {
+        let path = self.values["item"]["output"]["path"].as_str();
+        let Some(path) = path.filter(|path| path.contains("%{") && !expression::dynamic(path))
+        else {
+            return Ok(());
+        };
+        let mut give = |text: &str| {
+            if let Some(known) = known.get(text) {
+                return Ok::<_, String>(known.clone());
+            }
+            let value = evaluate(OUTPUT, text, &self.environment)?;
+            let value = value.as_str().unwrap_or_default().to_owned();
+            known.insert(text.to_owned(), value.clone());
+            Ok(value)
+        };
+        let plain = path.trim_start_matches('/');
+        let (bucket, rest) = buckets::divide(plain);
+        let mut slashes = &path[..path.len() - plain.len()];
+        let s3 = spt_core::uses_s3(&self.values);
+        let listed = self.values["storage"]["targetBucket"]["names"].get(0);
+        let listed = listed.and_then(text).filter(|name| s3 && !name.is_empty());
+        let name = match listed {
+            _ if !bucket.contains("%{") => bucket.to_owned(),
+            Some(name) => name,
+            None => {
+                let name = give(bucket)?;
+                if s3 && creates {
+                    if name.is_empty() || name.contains('/') {
+                        return Err("the initialization expression in the bucket segment of item.output.path must yield one bucket name".into());
+                    }
+                    if slashes.is_empty() {
+                        slashes = "/";
+                    }
+                }
+                name
+            }
+        };
+        let path = format!("{slashes}{name}{}", give(rest)?);
+        self.values["item"]["output"]["path"] = path.into();
+        Ok(())
     }
 
     fn commit(&mut self, next: Value, seed: NamingSeed) -> Result<(), String> {
@@ -461,26 +518,11 @@ fn resolve(path: &str, s: &str, env: &Environment) -> Result<Value, String> {
     if !EXPRESSIONS.contains(&path) {
         return Ok(Value::from(s));
     }
-    let resolve =
-        |text| expression::resolve(text, path == SEED, env).map_err(|e| format!("{e} in {path}"));
-    // As in v5, the expression for the bucket of new objects has to give one.
-    // Otherwise a directory of the objects would take its place.
-    let plain = s.trim_start_matches('/');
-    let (bucket, rest) = buckets::divide(plain);
-    if path != OUTPUT || expression::dynamic(s) || !bucket.contains("%{") {
-        return resolve(s);
-    }
-    let (bucket, rest) = (resolve(bucket)?, resolve(rest)?);
-    let (bucket, rest) = (bucket.as_str(), rest.as_str());
-    let (bucket, rest) = (bucket.unwrap_or_default(), rest.unwrap_or_default());
-    let slashes = match &s[..s.len() - plain.len()] {
-        "" => "/",
-        slashes => slashes,
-    };
-    Ok(Value::from(if bucket.is_empty() || bucket.contains('/') {
-        // Only the step knows whether it needs the bucket.
-        format!("{slashes}{}{rest}", buckets::unnamed(bucket))
-    } else {
-        format!("{slashes}{bucket}{rest}")
-    }))
+    let value = evaluate(path, s, env)?;
+    // Each step does this again, see [Config::settle_output].
+    Ok(if path == OUTPUT { s.into() } else { value })
+}
+
+fn evaluate(path: &str, s: &str, env: &Environment) -> Result<Value, String> {
+    expression::resolve(s, path == SEED, env).map_err(|e| format!("{e} in {path}"))
 }

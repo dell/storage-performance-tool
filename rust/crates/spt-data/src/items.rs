@@ -559,7 +559,7 @@ impl Items {
     /// is no path for them. As in v5, the step does not create those buckets.
     pub fn keep_places(&self) -> bool {
         match &self.source {
-            Source::File(_) => self.ring.is_some() && self.paths[0].trim_matches('/').is_empty(),
+            Source::File(_) => self.ring.is_some() && matches!(&*self.paths[0], "" | "/"),
             Source::Shared(items, _) => items.keep_places(),
             _ => false,
         }

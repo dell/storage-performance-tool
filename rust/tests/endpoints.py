@@ -350,6 +350,9 @@ def the_checks_of_all_buckets_take_turns(run, work):
     args = ["--load-op-limit-count=40", ALL, TURNS]
     r = run(mixed.script(work, {"get": 50, "put": 50}, {}, *args, pool=items, output="/new"), objects=objects)
     assert r.code == 0 and r.nodes("BUCKET") == [1, 2, 3], (r.output, r.nodes("BUCKET"))
+    # Without turns, they all go to the first one.
+    r = run(mixed.script(work, {"get": 50, "put": 50}, {}, *args[:-1], pool=items, output="/new"), objects=objects)
+    assert r.code == 0 and r.nodes("BUCKET") == [1, 1, 1], (r.output, r.nodes("BUCKET"))
 
 
 @case
