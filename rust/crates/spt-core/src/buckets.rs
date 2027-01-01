@@ -1,7 +1,11 @@
 //! The target buckets that a step spreads its new objects over.
+use std::borrow::Cow;
 
 /// The most buckets that a set can have.
 pub const MOST: usize = 1000;
+
+/// What an expression begins with.
+const MARKERS: [&str; 3] = ["${", "#{", "%{"];
 
 /// What has a meaning in a list, a request path or an expression.
 const RESERVED: [char; 8] = ['/', ',', '%', '\\', '?', '#', '{', '}'];
@@ -15,7 +19,7 @@ pub fn listed_problem(name: &str) -> Option<String> {
     if matches!(name, "." | "..") {
         return Some("stands for a directory".into());
     }
-    if let Some(marker) = ["${", "#{", "%{"].iter().find(|m| name.contains(**m)) {
+    if let Some(marker) = MARKERS.iter().find(|m| name.contains(**m)) {
         return Some(format!("must not contain the expression marker {marker}"));
     }
     name.chars().find_map(|c| match c {
@@ -97,6 +101,23 @@ pub fn unnamed(text: &str) -> String {
 /// What the expression in this place gave, if it did not name a bucket.
 pub fn unnamed_text(bucket: &str) -> Option<&str> {
     bucket.strip_prefix("%{")?.strip_suffix('}')
+}
+
+/// Why a path cannot say which bucket it has, as in v5.
+pub fn is_dynamic(path: &str) -> bool {
+    let bucket = divide(path).0;
+    MARKERS.iter().any(|marker| bucket.contains(marker))
+}
+
+/// The path with what the expression at its start gave, whatever that is.
+/// Without buckets, and after the name of one, any text will do.
+pub fn given(path: &str) -> Cow<'_, str> {
+    let (slashes, path_only) = path.split_at(path.len() - path.trim_start_matches('/').len());
+    let (bucket, rest) = divide(path_only);
+    match unnamed_text(bucket) {
+        Some(text) => Cow::Owned(format!("{slashes}{text}{rest}")),
+        None => Cow::Borrowed(path),
+    }
 }
 
 /// The buckets of a set in order, for a message.
@@ -192,6 +213,24 @@ mod tests {
         ] {
             assert!(generated_problem(name).unwrap().contains(problem), "{name}");
         }
+    }
+
+    #[test]
+    fn an_expression_can_give_something_else_than_a_bucket() {
+        let marked = |text, rest: &str| format!("{}{rest}", unnamed(text));
+        for (path, text) in [
+            (format!("/{}", marked("x/y", "/z")), "/x/y/z"),
+            (format!("//{}", marked("", "/z")), "///z"),
+            (marked("x", ""), "x"),
+            ("/b/%{x}".into(), "/b/%{x}"),
+            (String::new(), ""),
+        ] {
+            assert_eq!(given(&path), text, "{path}");
+        }
+        for path in ["/%{x/y}/z", "a${b}", "/#{b}"] {
+            assert!(is_dynamic(path), "{path}");
+        }
+        assert!(!is_dynamic("/b/%{x}") && !is_dynamic(""));
     }
 
     #[test]

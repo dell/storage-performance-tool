@@ -170,7 +170,6 @@ impl Config {
         for (name, value) in pending.into_iter().rev() {
             self.set(&mut next, name, &Value::from(value), &mut seed)?;
         }
-        settle_output(&mut next);
         self.commit(next, seed)
     }
 
@@ -184,7 +183,6 @@ impl Config {
         for (name, value) in fields {
             self.set(&mut next, name, value, &mut seed)?;
         }
-        settle_output(&mut next);
         self.seed = seed;
         self.values = next;
         Ok(())
@@ -467,29 +465,22 @@ fn resolve(path: &str, s: &str, env: &Environment) -> Result<Value, String> {
         |text| expression::resolve(text, path == SEED, env).map_err(|e| format!("{e} in {path}"));
     // As in v5, the expression for the bucket of new objects has to give one.
     // Otherwise a directory of the objects would take its place.
-    let (bucket, rest) = buckets::divide(s);
+    let plain = s.trim_start_matches('/');
+    let (bucket, rest) = buckets::divide(plain);
     if path != OUTPUT || expression::dynamic(s) || !bucket.contains("%{") {
         return resolve(s);
     }
     let (bucket, rest) = (resolve(bucket)?, resolve(rest)?);
     let (bucket, rest) = (bucket.as_str(), rest.as_str());
     let (bucket, rest) = (bucket.unwrap_or_default(), rest.unwrap_or_default());
+    let slashes = match &s[..s.len() - plain.len()] {
+        "" => "/",
+        slashes => slashes,
+    };
     Ok(Value::from(if bucket.is_empty() || bucket.contains('/') {
-        format!("/{}{rest}", buckets::unnamed(bucket))
+        // Only the step knows whether it needs the bucket.
+        format!("{slashes}{}{rest}", buckets::unnamed(bucket))
     } else {
-        format!("/{bucket}{rest}")
+        format!("{slashes}{bucket}{rest}")
     }))
-}
-
-/// Without a storage that has buckets, any text will do.
-fn settle_output(values: &mut Value) {
-    if spt_core::uses_s3(values) {
-        return;
-    }
-    let path = &mut values["item"]["output"]["path"];
-    let text = path.as_str().unwrap_or_default();
-    let (bucket, rest) = buckets::divide(text);
-    if let Some(given) = buckets::unnamed_text(bucket) {
-        *path = Value::from(format!("/{given}{rest}"));
-    }
 }

@@ -648,14 +648,14 @@ impl<W: Workload<Client: Carrier>> Workload for Deleting<W> {
         drop(live);
         let [duration, latency] = timed.unwrap_or_default();
         let metrics = &self.1.metrics;
-        let record = |meters: &Meters, shard| {
-            meters.record_request(shard, result.is_some(), duration, latency);
+        let succeeded = result.is_some();
+        let record = move |meters: &Meters, shard| {
+            meters.record_request(shard, succeeded, duration, latency);
         };
         record(metrics.meters(), shard);
         if let Some(buckets) = metrics.buckets() {
             let place = buckets.place(&deletes.selection.runs[run].bucket);
-            let (meters, shard) = buckets.at(place, shard);
-            record(meters, shard);
+            buckets.add(place, shard, record);
         }
     }
     fn byte_progress(&self) -> Option<spt_engine::ByteProgress> {
@@ -670,8 +670,5 @@ impl<W: Workload<Client: Carrier>> Workload for Deleting<W> {
     fn close_window(&self, stop: Stop, in_flight: u64) {
         self.deletes().closed.get_or_init(Instant::now);
         self.0.close_window(stop, in_flight);
-    }
-    fn is_measuring(&self) -> bool {
-        self.1.is_cutting()
     }
 }

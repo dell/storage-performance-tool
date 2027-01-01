@@ -103,8 +103,10 @@ impl<W: Workload<Client: Located>> Workload for Sorting<W> {
         self.work.record(shard, duration, result);
         if let Some(buckets) = self.step.settled_operation(shard).buckets() {
             let place = self.last[shard].0.load(Relaxed);
-            let (meters, shard) = buckets.at(place, shard);
-            record(meters, shard, duration, result);
+            let result = result.copied();
+            buckets.add(place, shard, move |meters, shard| {
+                record(meters, shard, duration, result.as_ref());
+            });
         }
     }
     fn byte_progress(&self) -> Option<ByteProgress> {
@@ -118,9 +120,6 @@ impl<W: Workload<Client: Located>> Workload for Sorting<W> {
     }
     fn close_window(&self, stop: Stop, in_flight: u64) {
         self.work.close_window(stop, in_flight);
-    }
-    fn is_measuring(&self) -> bool {
-        self.step.is_cutting()
     }
 }
 

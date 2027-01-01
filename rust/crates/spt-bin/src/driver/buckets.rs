@@ -4,7 +4,11 @@ use super::mixed;
 use crate::artifacts;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use spt_core::{OpType, StepKind, buckets::Buckets};
+use spt_core::{
+    OpType, StepKind,
+    buckets::{self, Buckets},
+    redaction::is_disruptive,
+};
 use spt_data::{BucketSet, Items};
 use spt_driver_s3::{Client, MAX_BUCKET, RequestError};
 use spt_metrics::native::MetricsConfig;
@@ -26,6 +30,10 @@ const REQUEST: Duration = Duration::from_secs(30);
 /// Refuse a set of several buckets if the step has nothing to spread over it,
 /// or could not do so. As in v5, nothing of this applies to one bucket.
 pub(crate) fn validate(v: &Value, op: OpType, kind: StepKind) -> Result<(), String> {
+    let input = v.pointer("/item/input/path").and_then(Value::as_str);
+    if spt_core::uses_s3(v) && input.is_some_and(buckets::is_dynamic) {
+        return Err("the bucket segment of item.input.path must be static: expressions cannot name a bucket".into());
+    }
     let set = BucketSet::parse(v)?;
     if !set.has_several() {
         return Ok(());
@@ -194,7 +202,7 @@ impl Targets {
             names.map(|name| Wanted { name, written }).collect()
         };
         let mut all = wanted(&used, false);
-        all.extend(wanted(&own, op == OpType::Create));
+        all.extend(wanted(&own, op == OpType::Create && !items.keep_places()));
         if all.iter().any(|bucket| bucket.name.is_empty()) {
             return Err("missing target bucket".into());
         }
@@ -389,7 +397,9 @@ impl Report {
     pub fn decode(report: &[u8]) -> Option<Self> {
         let report: Self = serde_json::from_slice(report).ok()?;
         if let Some(reason) = &report.reason
-            && (reason.len() > Self::REASON || reason.contains(char::is_control))
+            && (reason.len() > Self::REASON
+                || reason.trim().is_empty()
+                || reason.contains(is_disruptive))
         {
             return None;
         }
@@ -397,7 +407,7 @@ impl Report {
         let refused = report.refusal.iter().map(|refusal| &refusal.bucket);
         found
             .chain(refused)
-            .all(|name| (1..=MAX_BUCKET).contains(&name.len()) && !name.contains(char::is_control))
+            .all(|name| (1..=MAX_BUCKET).contains(&name.len()) && !name.contains(is_disruptive))
             .then_some(report)
     }
 
@@ -448,5 +458,38 @@ mod tests {
         }
         // No sum is too large for it.
         assert!(fits(u64::MAX, 1, u64::MAX / 2).is_err());
+    }
+
+    #[test]
+    fn a_report_of_a_worker_cannot_disturb_the_log() {
+        let read =
+            |report: serde_json::Value| Report::decode(&serde_json::to_vec(&report).unwrap());
+        let reason = |text: &str| {
+            let report = Report::rejection(text.into()).encode(1 << 20);
+            Report::decode(&report).and_then(|report| report.why())
+        };
+        assert_eq!(reason("no such file: ä").unwrap(), "no such file: ä");
+        for text in [
+            "",
+            " \t",
+            "a\nb",
+            "\x1b[2J",
+            "a\u{2028}b",
+            "a\u{202e}b",
+            "a\u{200f}",
+        ] {
+            assert_eq!(reason(text), None, "{text:?}");
+        }
+        for (name, good) in [("b", true), ("", false), ("b\u{2029}", false)] {
+            let report = Report {
+                found: vec![(name.into(), true)],
+                ..Report::default()
+            };
+            assert_eq!(
+                read(serde_json::to_value(report).unwrap()).is_some(),
+                good,
+                "{name:?}"
+            );
+        }
     }
 }

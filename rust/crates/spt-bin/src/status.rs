@@ -1,5 +1,6 @@
 use super::{Outcome, argument, control, failure};
 use spt_api::inspect::{Inspector, Metrics, Report, Run};
+use spt_core::redaction;
 use std::{
     env,
     io::{self, Write},
@@ -59,7 +60,7 @@ pub fn run(args: &[String]) -> Outcome {
 // Never let a peer add terminal commands, forge summary lines or echo the bearer.
 fn field(value: &str, token: Option<&str>) -> String {
     if token.is_some_and(|t| value.contains(t)) {
-        return spt_core::redaction::MASK.into();
+        return redaction::MASK.into();
     }
     // Keep the full v5 ApiStatus failure message, including multibyte text.
     // Check the original value for the token before cutting a field short.
@@ -69,7 +70,7 @@ fn field(value: &str, token: Option<&str>) -> String {
         .by_ref()
         .take(FIELD_CHARS)
         .map(|c| {
-            if c.is_control() || matches!(c, '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}') {
+            if redaction::is_disruptive(c) {
                 '\u{fffd}'
             } else {
                 c

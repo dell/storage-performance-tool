@@ -183,9 +183,9 @@ fn expressions_match_java_and_resolve_shipped_initializers() {
     let mut c = Config::load().unwrap();
     assert!(c.values()["item"]["naming"]["seed"].is_i64());
     let path = c.values()["item"]["output"]["path"].as_str().unwrap();
-    assert_eq!(path.len(), 19);
-    assert_eq!(&path[8..9], ".");
-    assert_eq!(&path[15..16], ".");
+    // As v5 gives it to a storage with buckets.
+    assert_eq!((&path[..1], path.len()), ("/", 20));
+    assert_eq!((&path[9..10], &path[16..17]), (".", "."));
     let date = c.values()["storage"]["net"]["http"]["headers"]["Date"]
         .as_str()
         .unwrap();

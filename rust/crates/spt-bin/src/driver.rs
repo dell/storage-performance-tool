@@ -23,7 +23,7 @@ use spt_core::{OpType, StepKind};
 use spt_data::{Items, SizeBounds};
 use spt_driver_s3::{Client, ClientConfig, Object, RequestError};
 use spt_engine::{Connection, Failure, Sample, Stop, Workload};
-use spt_metrics::native::{BucketMeters, Meters, StepMetrics};
+use spt_metrics::native::{Meters, StepMetrics};
 use std::{
     collections::{BTreeMap, HashSet},
     fs::File,
@@ -319,19 +319,12 @@ impl Step {
         self.metrics.operation(slot)
     }
 
-    /// Whether the window of a bucket has not ended yet, after that of the step.
-    fn is_cutting(&self) -> bool {
-        let mut rows = self.metrics.operations();
-        rows.any(|metrics| metrics.buckets().is_some_and(BucketMeters::is_cutting))
-    }
-
     /// Count an object that is not what it should be, before its operation is
     /// recorded as failed.
     fn mark_corrupt(&self, shard: usize, path: &str) {
         self.metrics.meters().mark_corrupt(shard);
         if let Some(buckets) = self.metrics.buckets() {
-            let (meters, shard) = buckets.at(buckets.place(path), shard);
-            meters.mark_corrupt(shard);
+            buckets.add(buckets.place(path), shard, Meters::mark_corrupt);
         }
     }
 
@@ -471,6 +464,8 @@ pub struct Target {
     pub deadline: Option<Instant>,
     pub paths: Option<Arc<paths::Paths>>,
     config: ClientConfig,
+    /// For the check of the buckets, whose requests can take turns.
+    errands: ClientConfig,
     buckets: buckets::Targets,
     checked: bool,
     create: bool,
@@ -598,6 +593,7 @@ impl TargetSettings {
         Ok(Target {
             deadline: None,
             paths,
+            errands: config.apart(),
             config,
             buckets,
             checked: false,
@@ -616,7 +612,8 @@ pub(crate) fn check(
     cancel: &AtomicBool,
 ) -> Result<buckets::Report, String> {
     targets.retain(|target| !target.checked);
-    let written = targets.iter().flat_map(|target| target.buckets.written());
+    let creators = targets.iter().filter(|target| target.create);
+    let written = creators.flat_map(|target| target.buckets.written());
     let written: HashSet<_> = written.map(str::to_owned).collect();
     let mut report = buckets::Report::default();
     for target in &mut targets {
@@ -689,7 +686,7 @@ impl Target {
         };
         let report = control(budget, late, cancel, async {
             let errand = buckets::Errand {
-                client: self.config.apart().client(),
+                client: self.errands.client(),
                 create: self.create,
                 first,
                 deadline: self.deadline,

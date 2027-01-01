@@ -13,7 +13,14 @@ use std::{
     fs,
     io::{self, BufRead, Write},
     path::{Path, PathBuf},
-    sync::{Arc, Mutex, mpsc},
+    sync::{
+        Arc, Mutex,
+        atomic::{
+            AtomicBool,
+            Ordering::{Acquire, Release},
+        },
+        mpsc,
+    },
     thread::{self, JoinHandle},
     time::{Duration, Instant, SystemTime},
 };
@@ -59,10 +66,21 @@ pub struct BucketMeters {
     meters: Arc<Meters>,
     stripes: usize,
     window: Mutex<Follower>,
+    /// The window of the step is over, so the last cuts are being taken.
+    closed: AtomicBool,
+    /// What each thread has to record after those. The step is about to end,
+    /// so this is not much.
+    held: Box<[Held]>,
 }
 
-/// What a bucket has of the steady window. Its cuts come a little later than
-/// those of the step, as they do not stop it.
+type Record = Box<dyn FnOnce(&Meters, usize) + Send>;
+
+#[derive(Default)]
+#[repr(align(128))]
+struct Held(Mutex<Vec<(usize, Record)>>);
+
+/// What a bucket has of the steady window. Its first cut comes a little later
+/// than that of the step, as it does not stop it.
 struct Span {
     counts: Counts,
     timings: [Bins; 3],
@@ -73,12 +91,16 @@ struct Span {
     pass: Duration,
 }
 
+/// When the window of the step ended, and when nothing was added to those of
+/// the buckets any more.
+struct End([Instant; 2]);
+
 /// Takes the cuts of all buckets, apart from the thread that stops the step.
 #[derive(Default)]
 enum Follower {
     #[default]
     Waiting,
-    Open(Option<mpsc::Sender<Instant>>, JoinHandle<Option<Vec<Span>>>),
+    Open(Option<mpsc::Sender<End>>, JoinHandle<Option<Vec<Span>>>),
     Over(Option<Arc<[Span]>>),
 }
 
@@ -86,40 +108,34 @@ fn cut(shards: &[Shard]) -> (Counts, [Bins; 3]) {
     (Counts::read(shards), Bins::read(shards))
 }
 
-/// How long the last cuts of all buckets can take. The load goes on meanwhile.
-const LONGEST_PASS: Duration = Duration::from_secs(5);
-
 /// Wait for the end of the window that the step opened at `start`. Without one
-/// there is no step any more. Cuts that come too late are worth nothing.
+/// there is no step any more.
 fn measure(
     meters: &Meters,
     stripes: usize,
     start: Instant,
-    end: &mpsc::Receiver<Instant>,
+    end: &mpsc::Receiver<End>,
 ) -> Option<Vec<Span>> {
     let all = || meters.shards().chunks(stripes);
     let first: Vec<_> = all().map(|shards| (Instant::now(), cut(shards))).collect();
-    let end = end.recv().ok()?;
+    let End([end, closed]) = end.recv().ok()?;
     let spans = all().zip(first).map(|(shards, (from, (old, before)))| {
-        let to = Instant::now();
-        if to.saturating_duration_since(end) > LONGEST_PASS {
-            return None;
-        }
+        let began = Instant::now();
         let (counts, timings) = cut(shards);
         let mut before = before.iter();
         let timings = timings.map(|bins| bins.since(before.next().expect("as many timings")));
-        Some(Span {
+        Span {
             counts: counts.since(old),
             timings,
-            length: to - from,
+            length: closed.saturating_duration_since(from),
             late: [
                 from.saturating_duration_since(start),
-                to.saturating_duration_since(end),
+                closed.saturating_duration_since(end),
             ],
-            pass: to.elapsed(),
-        })
+            pass: began.elapsed(),
+        }
     });
-    spans.collect()
+    Some(spans.collect())
 }
 
 impl BucketMeters {
@@ -130,6 +146,8 @@ impl BucketMeters {
             members,
             stripes,
             window: Mutex::default(),
+            closed: AtomicBool::new(false),
+            held: (0..shards).map(|_| Held::default()).collect(),
         }
     }
 
@@ -139,10 +157,22 @@ impl BucketMeters {
         self.members.place(path)
     }
 
-    /// The meters of a place for a thread of the step, and where they are.
+    /// Record something in a place for a thread of the step, in the meters and
+    /// at their shard that `act` gets.
     #[inline]
-    pub fn at(&self, place: usize, shard: usize) -> (&Meters, usize) {
-        (&self.meters, place * self.stripes + shard % self.stripes)
+    pub fn add(
+        &self,
+        place: usize,
+        shard: usize,
+        act: impl FnOnce(&Meters, usize) + Send + 'static,
+    ) {
+        let at = place * self.stripes + shard % self.stripes;
+        if self.closed.load(Acquire) {
+            let held = &self.held[shard].0;
+            held.lock().unwrap().push((at, Box::new(act)));
+        } else {
+            act(&self.meters, at);
+        }
     }
 
     fn of(&self, place: usize) -> &[Shard] {
@@ -171,22 +201,13 @@ impl BucketMeters {
             && let Some(length) = length
             && let Some(send) = send.take()
         {
+            self.closed.store(true, Release);
             // If the thread has died, there is nothing to measure.
-            let _ = send.send(start + length);
+            let _ = send.send(End([start + length, Instant::now()]));
         }
     }
 
-    /// Whether the window of the step has ended, but not yet that of every
-    /// bucket. The load has to go on until then, or the last buckets would
-    /// seem to be slow.
-    pub fn is_cutting(&self) -> bool {
-        match &*self.window.lock().unwrap() {
-            Follower::Open(None, thread) => !thread.is_finished(),
-            _ => false,
-        }
-    }
-
-    /// The step is over. Wait for the last cuts.
+    /// The step is over. Wait for the last cuts, and record the rest.
     pub(super) fn settle(&self) {
         let mut window = self.window.lock().unwrap();
         *window = Follower::Over(match std::mem::take(&mut *window) {
@@ -197,6 +218,11 @@ impl BucketMeters {
             }
             Follower::Over(spans) => spans,
         });
+        for held in &self.held {
+            for (at, act) in held.0.lock().unwrap().drain(..) {
+                act(&self.meters, at);
+            }
+        }
     }
 }
 

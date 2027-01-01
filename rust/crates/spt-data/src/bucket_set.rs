@@ -10,6 +10,8 @@ pub struct BucketSet {
     count: usize,
     /// Empty unless the settings list them.
     names: Vec<String>,
+    /// The storage has buckets.
+    real: bool,
 }
 
 fn listed(target: &Value) -> Result<Vec<String>, String> {
@@ -60,8 +62,9 @@ impl BucketSet {
                 format!("storage.targetBucket.count must be between 1 and {most}, not {count}")
             })?;
         let names = listed(target)?;
+        let real = spt_core::uses_s3(config);
         if names.is_empty() {
-            return Ok(Self { count, names });
+            return Ok(Self { count, names, real });
         }
         if count > 1 {
             return Err(format!(
@@ -72,6 +75,7 @@ impl BucketSet {
         Ok(Self {
             count: names.len(),
             names,
+            real,
         })
     }
 
@@ -95,26 +99,26 @@ impl BucketSet {
     /// The path `base` in every bucket of the set. The ID of a new object
     /// chooses one of them.
     pub(crate) fn paths(&self, base: &str) -> Result<Vec<String>, String> {
-        if !self.is_listed() && buckets::unnamed_text(buckets::divide(base).0).is_some() {
+        let trimmed = base.trim_matches('/');
+        let (bucket, rest) = buckets::divide(trimmed);
+        if self.real && !self.is_listed() && buckets::unnamed_text(bucket).is_some() {
             return Err("the initialization expression in the bucket segment of item.output.path must yield one bucket name".into());
         }
-        if !self.has_several() && !self.is_listed() {
-            return Ok(vec![base.to_owned()]);
+        if self.has_several() {
+            let names = self.names(bucket)?;
+            let paths = names.iter().map(|name| format!("/{name}{rest}"));
+            return Ok(paths.collect());
         }
-        let normalized = if self.has_several() {
-            base.trim_matches('/')
-        } else {
-            base.trim_start_matches('/')
+        // As in v5, nothing else changes in the path of a single bucket.
+        let Some(name) = self.names.first() else {
+            return Ok(vec![buckets::given(base).into_owned()]);
         };
-        let (bucket, rest) = buckets::divide(normalized);
-        let root = if self.has_several() || base.is_empty() || base.starts_with('/') {
-            "/"
-        } else {
-            ""
+        let root = match base.as_bytes().first() {
+            None | Some(b'/') => "/",
+            Some(_) => "",
         };
-        let names = self.names(bucket)?;
-        let paths = names.iter().map(|name| format!("{root}{name}{rest}"));
-        Ok(paths.collect())
+        let rest = buckets::given(buckets::divide(base).1);
+        Ok(vec![format!("{root}{name}{rest}")])
     }
 
     fn names(&self, base: &str) -> Result<Vec<String>, String> {
@@ -141,7 +145,7 @@ impl BucketSet {
         let output = setting(&item["output"]["path"], "")?;
         let mut base = buckets::divide(output.trim_start_matches('/')).0;
         if base.is_empty() || buckets::unnamed_text(base).is_some() {
-            base = first_segment(setting(&item["input"]["path"], "")?);
+            base = first_segment(setting(&item["input"]["path"], "")?.trim_start_matches('/'));
         }
         if base.is_empty() && !self.is_listed() {
             return Ok(Vec::new());
@@ -156,7 +160,8 @@ mod tests {
     use serde_json::json;
 
     fn parse(target: Value) -> Result<BucketSet, String> {
-        BucketSet::parse(&json!({"storage":{"targetBucket":target}}))
+        let driver = json!({"type": "s3"});
+        BucketSet::parse(&json!({"storage":{"targetBucket":target, "driver":driver}}))
     }
 
     #[test]
@@ -214,12 +219,19 @@ mod tests {
         assert_eq!(listed.paths("").unwrap(), ["/X", "/y"]);
         // A single name only takes the place of the bucket.
         let one = parse(json!({"names":["X"]})).unwrap();
-        for (base, path) in [("/b/a/", "/X/a/"), ("b", "X"), ("", "/X"), ("/b", "/X")] {
+        for (base, path) in [
+            ("/b/a/", "/X/a/"),
+            ("b", "X"),
+            ("", "/X"),
+            ("/b", "/X"),
+            ("//b/a", "/X/b/a"),
+            ("//%{b/c}/a", "/X/b/c/a"),
+        ] {
             assert_eq!(one.paths(base).unwrap(), [path], "{base}");
         }
         // Only a list does not need the bucket that an expression did not give.
         let single = parse(json!({})).unwrap();
-        for base in ["/%{}/archive", "/%{x/y}/archive", "/%{}"] {
+        for base in ["/%{}/archive", "/%{x/y}/archive", "/%{}", "///%{}/a"] {
             for set in [&counted, &single] {
                 assert!(set.paths(base).unwrap_err().contains("one bucket name"));
             }
@@ -227,6 +239,9 @@ mod tests {
             let expected = [format!("/X{rest}"), format!("/y{rest}")];
             assert_eq!(listed.paths(base).unwrap(), expected);
         }
+        // Without buckets, it is only a text.
+        let other = BucketSet::parse(&json!({})).unwrap();
+        assert_eq!(other.paths("/%{x/y}/archive").unwrap(), ["/x/y/archive"]);
     }
 
     #[test]
@@ -247,5 +262,7 @@ mod tests {
         // They are those that have the new objects.
         let output = json!({"output":{"path":"//b/x"}});
         assert_eq!(members(output, json!({"count":2})).unwrap(), ["b-0", "b-1"]);
+        let input = json!({"input":{"path":"//c/x"}});
+        assert_eq!(members(input, json!({"count":2})).unwrap(), ["c-0", "c-1"]);
     }
 }

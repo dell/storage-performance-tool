@@ -343,6 +343,16 @@ def each_load_takes_its_own_turns(run, work):
 
 
 @case
+def the_checks_of_all_buckets_take_turns(run, work):
+    """First the one that is there, then the one that the step creates."""
+    objects = stored(20)
+    items = mixed.listing(work, objects, objects, "items")
+    args = ["--load-op-limit-count=40", ALL, TURNS]
+    r = run(mixed.script(work, {"get": 50, "put": 50}, {}, *args, pool=items, output="/new"), objects=objects)
+    assert r.code == 0 and r.nodes("BUCKET") == [1, 2, 3], (r.output, r.nodes("BUCKET"))
+
+
+@case
 def lists_and_ranges_take_turns_too(run, work):
     objects = stored(30)
     r = run(listing.read_verify(*WHERE, "--endpoint-selection=round-robin"), objects=objects, storage=listing.Storage)
