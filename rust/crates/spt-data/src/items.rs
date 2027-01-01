@@ -125,8 +125,10 @@ impl ItemPlan {
     /// ordinary step creates, whose naming seed can be the same.
     pub fn generated(config: &Value, apart: bool) -> Result<Self, ItemError> {
         let mut config = config.clone();
-        if let Some(file) = config.pointer_mut("/item/input/file") {
-            file.take();
+        for existing in ["/item/input/file", "/item/input/path"] {
+            if let Some(setting) = config.pointer_mut(existing) {
+                setting.take();
+            }
         }
         let mut plan = Self::parse(&config, "CREATE")?;
         plan.source = match plan.source {

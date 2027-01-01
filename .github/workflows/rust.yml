@@ -183,7 +183,7 @@ jobs:
           "$RUNNER_TEMP/differential/bin/python3" -m pip install PyYAML==6.0.3
           echo "$RUNNER_TEMP/differential/bin" >> "$GITHUB_PATH"
           cd rust/tests/differential
-          docker pull "$(python3 -c 'import run; print(run.IMAGE)')"
-          docker pull "$(python3 -c 'import sizes; print(sizes.IMAGE)')"
+          docker pull "$("$RUNNER_TEMP/differential/bin/python3" -c 'import run; print(run.IMAGE)')"
+          docker pull "$("$RUNNER_TEMP/differential/bin/python3" -c 'import sizes; print(sizes.IMAGE)')"
       - name: Run
         run: ${{ matrix.script }}

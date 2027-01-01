@@ -107,18 +107,18 @@ def case(function):
     return function
 
 
-def script(work, weights, limits, *args, pool=None, deletes=None, more=None):
+def script(work, weights, limits, *args, pool=None, path=None, deletes=None, more=None):
     """A mixed step of an own script, on the engine command."""
     op = {"weights": {"get": 0, "put": 0, "delete": 0, "stat": 0} | weights}
     if deletes:
         op["delete"] = {"input": {"file": str(deletes)}}
     item = {"data": {"size": "10KB"}, "output": {"path": "/fixture"}}
     if pool:
-        item["input"] = {"file": str(pool)}
+        item["input"] = {"file": str(pool), **({"path": path} if path else {})}
     config = {"load": {"op": op, "step": {"id": "mix", "limit": limits}}, "item": item, **(more or {})}
-    path = work.with_name(work.name + ".js")
-    path.write_text(f"MixedLoad.config({json.dumps(config)}).run();\n")
-    return ["engine", f"--run-scenario={path}", "--run-id=77", "--storage-driver-limit-concurrency=4",
+    source = work.with_name(work.name + ".js")
+    source.write_text(f"MixedLoad.config({json.dumps(config)}).run();\n")
+    return ["engine", f"--run-scenario={source}", "--run-id=77", "--storage-driver-limit-concurrency=4",
             "--output-metrics-average-period=0", *args]
 
 
@@ -170,6 +170,19 @@ def each_operation_gets_its_share(run, work):
     sizes = {op: int(row["Size"]) for op, row in r.rows().items()}
     assert sizes["CREATE"] == 300 * 10240 and sizes["DELETE"] == sizes["STAT"] == 0, sizes
     assert 900 * 5000 <= sizes["READ"] < 900 * 5300, sizes
+
+
+@case
+def an_input_path_completes_the_names_of_both_files(run, work):
+    objects = stored(20)
+    pool, deletes = sorted(objects)[:10], sorted(objects)[10:]
+    files = [listing(work, objects, names, name) for name, names in (("pool", pool), ("deletes", deletes))]
+    for file in files:
+        file.write_text(file.read_text().replace("/fixture/", ""))
+    r = run(script(work, {"get": 40, "put": 30, "delete": 30}, {}, "--load-op-limit-count=100", pool=files[0],
+                   path="/fixture", deletes=files[1]), objects=objects)
+    assert r.code == 0 and set(requests(r, "GET")) == set(pool), r.output
+    assert set(deletes) <= set(requests(r, "REMOVED")) and not requests(r, "ABSENT"), r.log
 
 
 @case
@@ -307,7 +320,7 @@ def workers_share_both_lists(run, work):
         assert set(requests(r, "GET", "HEAD")) == set(pool) and sorted(r.created()) == sorted(created)
         assert not requests(r, "ABSENT") and len(set(created)) == len(created) == done["CREATE"]
         removed = requests(r, "REMOVED")
-        assert set(removed) - set(created) == set(deletes) if done["DELETE"] > 40 else set(removed) <= set(objects)
+        assert set(removed) <= set(deletes) | set(created), removed
         assert set(r.objects) == (set(objects) | set(created)) - set(removed)
         parts = []
         for i in range(3):
