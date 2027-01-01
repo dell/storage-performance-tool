@@ -40,7 +40,8 @@ fn mix(weights: &[(OpType, u32)], pool: Option<&str>, deletes: Option<&str>) -> 
 
 fn path(items: &Items, mix: &Mix, choice: &Choice) -> (String, String) {
     let (mut path, mut version) = ("old".to_owned(), "old".to_owned());
-    mix.locate(items, choice, &mut path, &mut version).unwrap();
+    mix.locate(items, choice, true, &mut path, &mut version)
+        .unwrap();
     (path, version)
 }
 
@@ -91,11 +92,12 @@ fn deletes_take_the_list_first_and_then_the_oldest_created_objects() {
     assert!(names.iter().all(|name| name.starts_with("/bucket/new-")));
     // They count from the moment when the storage has them.
     assert_eq!(delete(), None);
-    for (i, version) in [(2, "~v7"), (0, "")] {
+    for (i, version) in [(2, "v7"), (0, "")] {
         // The answer can name the version of the new object.
-        let name = path(&items, &mix, &made[i]).0 + version;
-        mix.created(&items, &made[i], &name);
-        assert_eq!(delete().unwrap().0, name);
+        let name = path(&items, &mix, &made[i]).0;
+        items.set_version(made[i].row, version);
+        mix.created(&made[i]);
+        assert_eq!(delete(), pair(&name, version));
     }
     assert_eq!(delete(), None);
 }

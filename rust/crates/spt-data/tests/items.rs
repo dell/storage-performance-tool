@@ -1,4 +1,5 @@
 use serde_json::{Value, json};
+use spt_core::OpType;
 use spt_data::{DEFAULT_SEED, ItemPlan, Items, fnv1a_64, xor_shift};
 use std::fs::{self, File};
 use std::io::{BufWriter, Write};
@@ -137,8 +138,21 @@ fn items_know_their_buckets() {
     assert_eq!(items.buckets().names(), ["y", "z"]);
 }
 
+/// The path and the version that an operation on an existing object names.
+fn version(items: &Items, index: u64) -> (String, String) {
+    let (mut path, mut version) = (String::from("replaced"), String::from("replaced"));
+    items
+        .locate(OpType::Read, index, &mut path, &mut version)
+        .unwrap();
+    (path, version)
+}
+
+fn pair(path: &str, version: &str) -> (String, String) {
+    (path.into(), version.into())
+}
+
 #[test]
-fn loads_share_the_names_that_objects_get() {
+fn loads_share_the_versions_that_objects_get() {
     let config = json!({"item":{"output":{"path":"/b"},"naming":{"type":"serial"}}});
     let items = Items::from_config(&config, "CREATE").unwrap();
     let mut views = items.share(2, true);
@@ -146,38 +160,70 @@ fn loads_share_the_names_that_objects_get() {
     let [creator, reader, last] = views.as_slice() else {
         unreachable!()
     };
-    let name = |items: &Items, index| item(items, index).0;
-    creator.rename(1, "/b/2~one");
-    assert_eq!(name(creator, 1), "/b/2");
-    assert_eq!(name(reader, 1), "/b/2~one");
-    assert_eq!(name(reader, 2), "/b/3");
-    reader.rename(1, "/b/2~two");
-    last.rename(1, "/b/2~unused");
-    assert_eq!(name(last, 1), "/b/2~two");
-    // Nobody needs it any more.
-    assert_eq!(name(reader, 1), "/b/2");
-    creator.rename(3, "/b/4~x");
-    let mut path = String::new();
-    creator.last_path(3, &mut path).unwrap();
-    assert_eq!(path, "/b/4~x");
-    creator.last_path(3, &mut path).unwrap();
-    assert_eq!(path, "/b/4");
+    creator.set_version(1, "one");
+    // An object is created at its path, also for the second time.
+    let (mut path, mut found) = (String::new(), String::from("replaced"));
+    creator
+        .locate(OpType::Create, 1, &mut path, &mut found)
+        .unwrap();
+    assert_eq!((path, found), pair("/b/2", ""));
+    assert_eq!(item(reader, 1).0, "/b/2");
+    assert_eq!(version(reader, 1), pair("/b/2", "one"));
+    assert_eq!(version(reader, 2), pair("/b/3", ""));
+    reader.set_version(1, "two");
+    assert_eq!(version(last, 1), pair("/b/2", "two"));
+    // The generated names have to stay for a load that repeats them.
+    last.set_version(1, "three");
+    let (mut path, mut found) = (String::new(), String::new());
+    creator.last_path(1, &mut path, &mut found).unwrap();
+    assert_eq!((path, found), pair("/b/2", "three"));
+    assert_eq!(version(reader, 1), pair("/b/2", ""));
 
-    let file = Input::new(b"/b/a,0,1,0/0\nb/c,0,1,0/0\n");
-    let items = Items::from_config(&file.config(), "READ").unwrap();
-    let view = items.share(0, true).remove(0);
-    view.rename(1, "/b/c~v");
-    assert_eq!(name(&view, 1), "/b/c~v");
-    // In the form of the input.
-    assert_eq!(row(&view, 1), "b/c~v,0,1,0/0\n");
-    let file = Input::new(b"bucket,key,size,version_id\nb,a,1,\nb,c,1,own\n");
+    // Without versions nobody keeps any.
+    let items = Items::from_config(&config, "CREATE").unwrap();
+    let views = items.share(1, false);
+    views[0].set_version(1, "one");
+    assert_eq!(version(&views[1], 1), pair("/b/2", ""));
+}
+
+#[test]
+fn listed_objects_have_their_versions() {
+    let file = Input::new(b"/b/a~1,0,1,0/0\nb/c~v,0,1,0/0\nb/d,0,1,0/0\n");
+    let mut config = file.config();
+    // Without versions in the step, it is a part of the name.
+    let items = Items::from_config(&config, "READ").unwrap();
+    assert_eq!(version(&items, 0), pair("/b/a~1", ""));
+    config["storage"] = json!({"driver":{"type":"s3"},"object":{"versioning":true}});
+    let items = Items::from_config(&config, "READ").unwrap();
+    assert_eq!(item(&items, 1).0, "/b/c");
+    assert_eq!(version(&items, 0), pair("/b/a", "1"));
+    assert_eq!(version(&items, 1), pair("/b/c", "v"));
+    assert_eq!(version(&items, 2), pair("/b/d", ""));
+    // An item list has the form of the input.
+    let mut out = vec![];
+    items.write_row(&mut out, 1, "/b/c~w", 1).unwrap();
+    assert_eq!(out, b"b/c~w,0,1,0/0\n");
+    let mut view = items.share(0, true).remove(0);
+    view.set_version(1, "w");
+    assert_eq!(version(&view, 1), pair("/b/c", "w"));
+    view.end();
+    assert_eq!(version(&view, 1), pair("/b/c", "w"));
+    // Nobody needs the new one any more.
+    assert_eq!(version(&view, 1), pair("/b/c", "v"));
+    // New objects get the names without them.
+    config["item"]["output"] = json!({"path":"/new"});
+    let items = Items::from_config(&config, "CREATE").unwrap();
+    assert_eq!(item(&items, 0).0, "/new/b/a");
+
+    let file = Input::new(b"bucket,key,size,version_id\nb,a,1,\nb,c~1,1,own\n");
     let items = Items::from_config(&file.config(), "DELETE").unwrap();
     let view = items.share(0, true).remove(0);
-    view.rename(0, "/b/a~v");
-    view.rename(1, "/b/c~v");
-    assert_eq!(name(&view, 0), "/b/a~v");
-    assert_eq!(name(&view, 1), "/b/c");
-    assert_eq!(view.version(1).unwrap(), "own");
+    assert_eq!(version(&view, 0), pair("/b/a", ""));
+    assert_eq!(version(&view, 1), pair("/b/c~1", "own"));
+    view.set_version(0, "v");
+    view.set_version(1, "");
+    assert_eq!(version(&view, 0), pair("/b/a", "v"));
+    assert_eq!(version(&view, 1), pair("/b/c~1", ""));
 }
 
 #[test]

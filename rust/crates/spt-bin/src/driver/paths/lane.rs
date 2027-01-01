@@ -41,7 +41,7 @@ pub(crate) struct Lane {
     checked: Option<Box<(Checker, Option<Subject>)>>,
     // Likewise, only for a mixed step.
     mixed: Option<Box<Turn>>,
-    /// Of an object to delete. Empty means the latest.
+    /// That of the object, if the request can name one. Empty means the latest.
     version: String,
 }
 
@@ -103,22 +103,16 @@ async fn send_named(
     shared: &rdma::Shared,
     nic: usize,
     client: &mut Client,
-    new: bool,
-    path: &mut String,
+    path: &str,
+    version: &mut String,
 ) -> Option<Result<u64, (Failure, RequestError)>> {
-    let (name, version) = if new {
-        (&**path, "")
-    } else {
-        client.divide(path)
-    };
-    let end = name.len();
     let object = Object {
         version,
-        ..Object::plain(name)
+        ..Object::plain(path)
     };
     let mut named = Named::default();
     let sent = lane.send(shared, nic, client, object, &mut named).await?;
-    Some(sent.and_then(|bytes| match named.name(path, end) {
+    Some(sent.and_then(|bytes| match named.replace(version) {
         Ok(()) => Ok(bytes),
         Err(reason) => Err((Failure::Storage, reason)),
     }))
@@ -281,7 +275,13 @@ impl Connection for Lane {
                 .insert(mix.choose(&plan.items, index, &mut turn.rng));
             (self.op, self.index) = (choice.op, choice.row);
             self.size = mix
-                .locate(&plan.items, choice, &mut self.path, &mut self.version)
+                .locate(
+                    &plan.items,
+                    choice,
+                    plan.versions,
+                    &mut self.path,
+                    &mut self.version,
+                )
                 .map_err(Failure::Fatal)?;
         } else {
             (self.number, self.index) = (index, plan.row(index));
@@ -300,13 +300,15 @@ impl Connection for Lane {
                 .map_err(|_| Failure::Fatal("unsupported object size".into()))?;
             *subject = Some(Subject::Known(record));
         } else if self.mixed.is_none() {
-            self.size = plan
-                .items
-                .path(self.index, &mut self.path)
-                .map_err(Failure::Fatal)?;
-            if self.op == OpType::Delete {
-                self.version = plan.items.version(self.index).map_err(Failure::Fatal)?;
-            }
+            let special = self.slots[self.active].client.is_special();
+            let (path, version) = (&mut self.path, &mut self.version);
+            // As in v5, other steps only name a version to delete it.
+            let size = if special || self.op == OpType::Delete {
+                plan.items.locate(self.op, self.index, path, version)
+            } else {
+                plan.items.path(self.index, path)
+            };
+            self.size = size.map_err(Failure::Fatal)?;
         }
         // A failed PUT can leave its payload. An operation without one of its
         // own would send that to the object that it only wants to read.
@@ -412,8 +414,8 @@ impl Connection for Lane {
         if let Some((lane, shared)) = &mut rdma {
             let nic = self.paths.routes[slot.route].nic;
             let sent = if special {
-                let new = self.op == OpType::Create;
-                Box::pin(send_named(lane, shared, nic, client, new, &mut self.path)).await
+                let version = &mut self.version;
+                Box::pin(send_named(lane, shared, nic, client, &self.path, version)).await
             } else {
                 lane.send(shared, nic, client, Object::plain(&self.path), &mut ())
                     .await
@@ -440,8 +442,8 @@ impl Connection for Lane {
                 _ => return Err(Failure::Fatal("unsupported operation".into())),
             };
             let sent = if special {
-                let sent =
-                    client.request_special::<true>(method, &mut self.path, &self.version, data);
+                let version = &mut self.version;
+                let sent = client.request_special::<true>(method, &self.path, version, data);
                 Box::pin(sent).await
             } else if self.version.is_empty() {
                 client.request_connected(method, &self.path, data).await
@@ -460,15 +462,16 @@ impl Connection for Lane {
             })?
         };
         // Of a mixed step, only what it created.
+        if special && self.op == plan.op {
+            plan.keep_version(self.index, &mut self.path, &self.version);
+        }
         if let Some(output) = plan.output.as_ref().filter(|_| self.op == plan.op) {
             plan.keep(output, self.number, self.index, &self.path, self.size)?;
         }
         if self.op == OpType::Create
             && let Some((mix, _, choice)) = self.mixed.as_ref().and_then(|t| t.gauge(plan))
         {
-            mix.created(&plan.items, choice, &self.path);
-        } else if special && self.mixed.is_none() {
-            plan.items.rename(self.index, &self.path);
+            mix.created(choice);
         }
         Ok(Sample {
             bytes,
@@ -546,12 +549,13 @@ impl Carrier for Lane {
     async fn read(
         &mut self,
         path: &str,
+        version: &str,
         span: Span,
         reply: &mut Reply,
     ) -> Result<(), RequestError> {
         self.pending = Some(Attempt::Claimed);
         let slot = &mut self.slots[self.active];
-        let result = slot.client.read_range(path, span, reply).await;
+        let result = slot.client.read_range(path, version, span, reply).await;
         self.pending = None;
         if result.is_ok() {
             slot.counts.succeeded += 1;

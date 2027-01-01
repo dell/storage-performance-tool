@@ -241,17 +241,24 @@ impl Targets {
         written.map(|bucket| &*bucket.name)
     }
 
-    /// What they say of the versions of their objects, except for those that
-    /// have been asked already. None of them is missing.
-    pub async fn versions(&self, known: &Report, mut errand: Errand<'_>) -> Result<Report, String> {
-        let mut report = Report::default();
+    /// Have all of them keep the versions of their objects, except for those
+    /// that the report has already. It gets what they say, and also what was
+    /// done if this does not come to its end.
+    pub async fn adjust(&self, mut errand: Errand<'_>, report: &mut Report) -> Result<(), String> {
         for Wanted { name, .. } in &self.0 {
-            if known.versions.iter().all(|(other, _)| other != name) {
-                let state = State::settle(&mut errand, &format!("/{name}")).await?;
+            if report.versions.iter().all(|(other, _)| other != name) {
+                let path = format!("/{name}");
+                let found = State::find(&mut errand, &path).await?;
+                let never = found.is_none();
+                let state = found.unwrap_or(State::Asked);
                 report.versions.push((name.clone(), state));
+                if never {
+                    let state = State::change(&mut errand, &path).await;
+                    report.versions.last_mut().expect("its state").1 = state;
+                }
             }
         }
-        Ok(report)
+        Ok(())
     }
 
     /// The same buckets again, after [Self::apart].
@@ -504,12 +511,12 @@ impl Report {
         Ok(())
     }
 
-    /// What another worker of the same step says of the versions in buckets
-    /// that are not here yet.
+    /// What another worker of the same step says of the versions in buckets.
     pub fn add_versions(&mut self, other: Self) {
         for (name, state) in other.versions {
-            if self.versions.iter().all(|(known, _)| *known != name) {
-                self.versions.push((name, state));
+            match self.versions.iter_mut().find(|(known, _)| *known == name) {
+                Some((_, known)) => known.join(state),
+                None => self.versions.push((name, state)),
             }
         }
     }

@@ -289,6 +289,17 @@ impl Controller {
         .await
     }
 
+    pub(crate) async fn adjust(&mut self, step: u64) -> Result<(), &'static str> {
+        self.expect_phase(step, Action::Adjust(Empty {}), Phase::Preparing)
+            .await
+    }
+
+    /// End that early. The next answers say what was changed.
+    pub(crate) async fn leave(&mut self, step: u64) -> Result<(), &'static str> {
+        self.expect_phase(step, Action::Halt(Empty {}), Phase::Preparing)
+            .await
+    }
+
     pub(crate) async fn validate(&mut self, step: u64) -> Result<(), &'static str> {
         self.expect_phase(step, Action::Validate(Empty {}), Phase::Preparing)
             .await

@@ -484,7 +484,7 @@ fn check_listed(name: &str, op: OpType) -> Result<(), String> {
         _ => "item.input.path",
     };
     Err(format!(
-        "{settings} cannot have a comma or a line break, nor can a name in an integrity manifest, because an item.output.file cannot list such objects"
+        "{settings} cannot have a comma or a line break, nor can a name in an integrity manifest or a version there, which cannot have '/' or '~' either, because an item.output.file cannot list such objects"
     ))
 }
 
@@ -711,7 +711,7 @@ impl ValidatedLoad {
             recycle,
             batch,
             mock_root,
-            versions: target.is_some() && driver::special::has_versions(v),
+            versions: target.is_some() && spt_core::versions::are_used(v),
             target,
             output,
             limits,
@@ -805,7 +805,9 @@ impl ValidatedStep {
             };
             if listed {
                 let base = load.plan.items.base_path().unwrap_or_default();
-                let worst = if load.plan.items.has_unlisted() {
+                // New objects get versions of their own.
+                let versions = load.plan.versions && op != OpType::Create;
+                let worst = if load.plan.items.has_unlisted(versions) {
                     ","
                 } else {
                     &base
@@ -948,9 +950,11 @@ impl ValidatedLoad {
                 };
                 let mut target = t.resolve(buckets, &payloads, group, &mut limits, stop)?;
                 let never = stage.is_some_and(|stage| !stage.has_weight());
-                if place.handed() || (place.kind == StepKind::Weighted && never) {
+                if place.kind == StepKind::Weighted && never {
+                    target.leave();
+                } else if place.handed() {
                     // The first load has found or created the bucket, perhaps
-                    // on another storage node, or this one never uses it.
+                    // on another storage node.
                     target.trust();
                 }
                 Ok::<_, StepError>(target)
@@ -980,6 +984,7 @@ impl ValidatedLoad {
             output: None,
             latest: None,
             mock_root,
+            versions,
             storage_error: OnceLock::new(),
             mix: mix.map(|mix| mix.with_shards(limits.shards)),
             stage: None,

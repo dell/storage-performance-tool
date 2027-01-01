@@ -136,6 +136,15 @@ pub trait Prepared: Send + 'static {
         Some(self)
     }
 
+    /// Change what the step may change on its targets, once the setup of every
+    /// participant has found them. The `report` is as before.
+    fn adjust(self, _stop: &AtomicBool, _report: &mut Vec<u8>) -> Option<Self>
+    where
+        Self: Sized,
+    {
+        Some(self)
+    }
+
     /// Look for what the step needs. All participants do this at once, after
     /// the setup of each.
     fn validate(self, _stop: &AtomicBool) -> Option<Self>
@@ -184,7 +193,7 @@ pub struct Steps {
 enum State<T> {
     Empty,
     Receiving(Box<Transfer>),
-    Preparing(JoinHandle<Option<T>>, Ready),
+    Preparing(JoinHandle<Option<T>>, Ready, Arc<AtomicBool>),
     Prepared(T, Ready),
     Running(JoinHandle<Option<Finished>>, Arc<AtomicBool>),
     Finished(Box<Finished>),
@@ -196,6 +205,7 @@ enum State<T> {
 enum Ready {
     Admitted,
     SetUp,
+    Adjusted,
     Validated,
 }
 
@@ -359,7 +369,8 @@ impl Steps {
         drop(self.requests);
         self.stop.store(true, Ordering::Release);
         match state {
-            State::Preparing(task, _) => {
+            State::Preparing(task, _, halt) => {
+                halt.store(true, Ordering::Release);
                 join(task);
             }
             State::Running(task, halt) => {
@@ -403,7 +414,7 @@ impl<T: Prepared> State<T> {
                 let Self::Receiving(data) = std::mem::replace(self, Self::Rejected) else {
                     unreachable!()
                 };
-                let stop = stop.clone();
+                let (stop, halt) = (stop.clone(), stop.clone());
                 let prepare = prepare.clone();
                 *self = Self::Preparing(
                     Builder::new()
@@ -416,13 +427,27 @@ impl<T: Prepared> State<T> {
                         })
                         .ok()?,
                     Ready::Admitted,
+                    halt,
                 );
             }
-            Action::Setup(setup) => {
+            Action::Setup(_) | Action::Adjust(_) => {
+                let (ready, provision) = match action {
+                    Action::Setup(setup) => (Ready::SetUp, Some(setup.provision)),
+                    _ => (Ready::Adjusted, None),
+                };
                 let report = report.clone();
-                self.advance(stop, Ready::SetUp, move |step, stop| {
+                // Ending this does not end the session, which has to say what
+                // was changed.
+                let stop = match provision {
+                    Some(_) => stop,
+                    None => &Arc::default(),
+                };
+                self.advance(stop, ready, move |step, stop| {
                     let mut found = Vec::new();
-                    let step = step.setup(setup.provision, stop, &mut found);
+                    let step = match provision {
+                        Some(provision) => step.setup(provision, stop, &mut found),
+                        None => step.adjust(stop, &mut found),
+                    };
                     if found.len() <= super::SETUP_LIMIT {
                         *report.lock().unwrap() = found;
                     }
@@ -431,8 +456,8 @@ impl<T: Prepared> State<T> {
             }
             Action::Validate(_) => self.advance(stop, Ready::Validated, T::validate)?,
             Action::Poll(_) => match self {
-                Self::Preparing(task, _) if task.is_finished() => {
-                    let Self::Preparing(task, checked) = std::mem::replace(self, Self::Rejected)
+                Self::Preparing(task, ..) if task.is_finished() => {
+                    let Self::Preparing(task, checked, _) = std::mem::replace(self, Self::Rejected)
                     else {
                         unreachable!()
                     };
@@ -470,7 +495,9 @@ impl<T: Prepared> State<T> {
                 );
             }
             Action::Halt(_) => match self {
-                Self::Running(_, halt) => halt.store(true, Ordering::Release),
+                Self::Running(_, halt) | Self::Preparing(_, Ready::Adjusted, halt) => {
+                    halt.store(true, Ordering::Release);
+                }
                 Self::Finished(_) => (),
                 _ => return None,
             },
@@ -518,9 +545,9 @@ impl<T: Prepared> State<T> {
                 return None;
             }
         };
-        let stop = stop.clone();
+        let (stop, halt) = (stop.clone(), stop.clone());
         let work = move || (!stop.load(Ordering::Acquire)).then(|| work(step, &stop))?;
-        *self = Self::Preparing(Builder::new().spawn(work).ok()?, ready);
+        *self = Self::Preparing(Builder::new().spawn(work).ok()?, ready, halt);
         Some(())
     }
 }

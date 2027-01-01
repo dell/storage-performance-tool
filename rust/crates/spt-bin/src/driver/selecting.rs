@@ -69,10 +69,11 @@ impl<C: Carrier> Carrier for Lane<C> {
     async fn read(
         &mut self,
         path: &str,
+        version: &str,
         span: Span,
         reply: &mut Reply,
     ) -> Result<(), RequestError> {
-        self.0.read(path, span, reply).await
+        self.0.read(path, version, span, reply).await
     }
 
     async fn remove(&mut self, request: &mut super::deletes::Request) -> Result<(), RequestError> {

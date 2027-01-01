@@ -19,7 +19,7 @@ pub(crate) mod special;
 pub(crate) mod stages;
 use serde_json::Value;
 use spt_api::Publisher;
-use spt_core::{OpType, StepKind};
+use spt_core::{OpType, StepKind, versions};
 use spt_data::{Items, SizeBounds};
 use spt_driver_s3::{Client, ClientConfig, Object, RequestError};
 use spt_engine::{Connection, Failure, Sample, Stop, Workload};
@@ -47,6 +47,8 @@ pub struct Plan {
     /// that operation, as an earlier one can end later, and whether it did.
     pub latest: Option<Mutex<BTreeMap<u64, (u64, bool)>>>,
     pub mock_root: Option<String>,
+    /// Lists of the objects name their versions.
+    pub versions: bool,
     pub storage_error: OnceLock<RequestError>,
     pub mix: Option<mixed::Mix>,
     /// Only if the step has several loads.
@@ -88,6 +90,15 @@ impl Plan {
             .map_err(|_| Failure::Fatal("cannot persist item handoff".into()))
     }
 
+    /// Tell the next operations on an object about its version, and have `path`
+    /// name that for the list.
+    fn keep_version(&self, row: u64, path: &mut String, version: &str) {
+        if self.versions {
+            self.items.set_version(row, version);
+            versions::add(path, version);
+        }
+    }
+
     /// An operation on the item has failed, or nobody knows how it ended.
     #[cold]
     fn lose(&self, index: u64, row: u64) {
@@ -120,11 +131,14 @@ impl Plan {
             return output.flush();
         };
         let mut latest = latest.lock().unwrap();
-        let mut path = String::new();
+        let (mut path, mut version) = (String::new(), String::new());
         let written = succeeded(&latest)
             .try_for_each(|row| {
-                let size = self.items.last_path(row, &mut path);
+                let size = self.items.last_path(row, &mut path, &mut version);
                 let size = size.map_err(io::Error::other)?;
+                if self.versions {
+                    versions::add(&mut path, &version);
+                }
                 let name = listed_name(&path, self.mock_root.as_deref());
                 self.items.write_row(&mut *output, row, name, size)
             })
@@ -185,6 +199,8 @@ pub struct Lane {
     plan: Arc<Plan>,
     client: Option<Client>,
     path: String,
+    /// That of the object, if the request can name one.
+    version: String,
     scratch: Vec<u8>,
 }
 
@@ -208,13 +224,18 @@ impl Connection for Lane {
         let plan = &self.plan;
         let row = plan.row(index);
         let unfinished = Unfinished(plan, index, row);
-        let size = plan
-            .items
-            .path(row, &mut self.path)
-            .map_err(Failure::Fatal)?;
+        let special = self.client.as_ref().is_some_and(Client::is_special);
+        // As in v5, other steps only name the version of an object, which a
+        // manifest can have, to delete it.
+        let size = if special || plan.op == OpType::Delete {
+            plan.items
+                .locate(plan.op, row, &mut self.path, &mut self.version)
+        } else {
+            plan.items.path(row, &mut self.path)
+        };
+        let size = size.map_err(Failure::Fatal)?;
         let sample = if let Some(client) = &mut self.client {
             let sent = 'sent: {
-                let special = client.is_special();
                 let (method, data) = match plan.op {
                     OpType::Create => (
                         "PUT",
@@ -225,22 +246,24 @@ impl Connection for Lane {
                     OpType::Read => ("GET", &[] as &[u8]),
                     OpType::Stat => ("HEAD", &[] as &[u8]),
                     OpType::Update => ("PUT", &[] as &[u8]),
-                    OpType::Delete => {
-                        // As in v5, only a DELETE names the version of a manifest.
-                        let version = plan.items.version(row).map_err(Failure::Fatal)?;
-                        if !version.is_empty() {
-                            break 'sent remove(client, &mut self.path, &version).await;
-                        }
-                        ("DELETE", &[] as &[u8])
+                    OpType::Delete if !special && !self.version.is_empty() => {
+                        let object = Object {
+                            version: &self.version,
+                            ..Object::plain(&self.path)
+                        };
+                        break 'sent client
+                            .request_object::<false>("DELETE", object, &[], &mut ())
+                            .await;
                     }
+                    OpType::Delete => ("DELETE", &[] as &[u8]),
                     _ => return Err(Failure::Fatal("unsupported operation".into())),
                 };
                 if special {
-                    let path = &mut self.path;
-                    let sent = client.request_special::<false>(method, path, "", data);
+                    let version = &mut self.version;
+                    let sent = client.request_special::<false>(method, &self.path, version, data);
                     let sent = Box::pin(sent).await;
                     if sent.is_ok() {
-                        plan.items.rename(row, path);
+                        plan.keep_version(row, &mut self.path, version);
                     }
                     break 'sent sent;
                 }
@@ -272,25 +295,6 @@ impl Connection for Lane {
         std::mem::forget(unfinished);
         Ok(sample)
     }
-}
-
-/// Delete this version of an object, or its tags.
-async fn remove(
-    client: &mut Client,
-    path: &mut String,
-    version: &str,
-) -> Result<u64, RequestError> {
-    if client.is_special() {
-        let sent = client.request_special::<false>("DELETE", path, version, &[]);
-        return Box::pin(sent).await;
-    }
-    let object = Object {
-        version,
-        ..Object::plain(path)
-    };
-    client
-        .request_object::<false>("DELETE", object, &[], &mut ())
-        .await
 }
 
 /// Connect for the next request. If this fails, so does the request.
@@ -379,6 +383,7 @@ impl Workload for Step {
             plan: self.plan.clone(),
             client: self.client.as_ref().map(ClientConfig::client),
             path: String::with_capacity(128),
+            version: String::new(),
             scratch: Vec::new(),
         })
     }
@@ -471,6 +476,8 @@ pub struct Target {
     /// Those that no load of the step creates.
     others: Option<buckets::Targets>,
     checked: bool,
+    /// The load has no operations.
+    idle: bool,
     create: bool,
 }
 
@@ -601,6 +608,7 @@ impl TargetSettings {
             buckets,
             others: None,
             checked: false,
+            idle: false,
             create: self.create,
         })
     }
@@ -640,30 +648,51 @@ pub(crate) fn check(
         }
         target.checked = true;
     }
-    // This can change a bucket, so the step should be able to start.
-    for target in targets.iter_mut().filter(|t| t.config.versions()) {
+    Ok(report)
+}
+
+/// Have the buckets of all loads keep the versions of their objects, if these
+/// work with them. This can change a bucket, so the step should be able to
+/// start, on every worker.
+pub(crate) fn adjust(
+    targets: Vec<&mut Target>,
+    cancel: &AtomicBool,
+    report: &mut buckets::Report,
+) -> Result<(), String> {
+    let used = |target: &&mut Target| target.config.versions() && !target.idle;
+    for target in targets.into_iter().filter(used) {
         if let Some(others) = target.others.take() {
             target.buckets.join(others);
         }
-        let buckets = &target.buckets;
-        let ask = async |errand: buckets::Errand<'_>| buckets.versions(&report, errand).await;
-        let found = target.ask(buckets, first, cancel, ask)?;
-        report.add(found);
+        let ask = async |errand: buckets::Errand<'_>| {
+            target.buckets.adjust(errand, report).await?;
+            Ok(buckets::Report::default())
+        };
+        target.ask(&target.buckets, false, cancel, ask)?;
     }
-    Ok(report)
+    Ok(())
 }
 
 /// The same for a step with this ID on a single host. Its log in `dir` says
 /// which buckets it has.
 pub(crate) fn settle(
-    targets: Vec<&mut Target>,
+    mut targets: Vec<&mut Target>,
     dir: &Path,
     id: &str,
     settings: &Value,
     cancel: &AtomicBool,
 ) -> Result<(), String> {
-    let report = check(targets, true, cancel)?;
+    let mut report = check(
+        targets.iter_mut().map(|target| &mut **target).collect(),
+        true,
+        cancel,
+    )?;
+    let adjusted = match report.refusal {
+        None => adjust(targets, cancel, &mut report),
+        Some(_) => Ok(()),
+    };
     report.note(dir, id, &settings["run"]["id"])?;
+    adjusted?;
     let Some(refusal) = report.refusal else {
         return Ok(());
     };
@@ -676,6 +705,11 @@ impl Target {
     /// Somebody else has checked the buckets.
     pub fn trust(&mut self) {
         self.checked = true;
+    }
+
+    /// Nobody needs to look at the buckets.
+    pub fn leave(&mut self) {
+        (self.checked, self.idle) = (true, true);
     }
 
     /// To look at its objects, once its buckets are checked.

@@ -96,13 +96,15 @@ class Pair(steps.Pair):
         # v5 does not say that a request without content has none. The numbers of versions follow the order of the
         # requests, and the server has only the right one for each object.
         empty = ("content-length", "0")
-        # v5 has the tags in the order of the settings. The server has checked the digest of the document.
+        # v5 has the tags in the order of the settings. The server has checked the digest of the document, which that
+        # about the versions of a bucket does not have in v5.
+        digested = lambda seen: tagged(seen) or "versioning" in seen.target
         tagged = lambda seen: "tagging" in seen.target and seen.method == "PUT"
         about = lambda seen: (seen.method, options.unquote(seen.target.partition("?")[0]),
                               sorted((name, "its own" if name == "versionId" else value) for name, value in
                                      parse_qsl(seen.target.partition("?")[2], keep_blank_values=True)), seen.user,
                               sorted({(name.lower(), value) for name, value in seen.headers.items() if name.lower() not in
-                                      (*OWN, *(["content-md5"] if tagged(seen) else []))} - {empty}),
+                                      (*OWN, *(["content-md5"] if digested(seen) else []))} - {empty}),
                               sorted(seen.data.split(b"\n")) if tagged(seen) else hashlib.sha256(seen.data or b"").hexdigest())
         entries = list(map(about, server.seen))
         return {"requests": sorted(entry for entry in entries if entry[1].count("/") > 1),

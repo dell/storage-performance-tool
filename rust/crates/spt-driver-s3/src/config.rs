@@ -5,7 +5,7 @@ use super::{ClientConfig, Credentials, Target};
 use crate::options::{Arguments, Checksum, Options as Extras, Users};
 use crate::select::{Mode, Note, PER_REQUEST_DNS, ROUND_ROBIN, Selection};
 use crate::signing::Secret;
-use crate::special::{Special, Tags};
+use crate::special::{Document, Special};
 use serde_json::Value;
 use spt_http::{
     Endpoint, Idle, Options, Tls,
@@ -143,20 +143,27 @@ impl<'a> Storage<'a> {
             if names.contains(&lower) {
                 return Err(wrong("is there twice"));
             }
-            if !name.bytes().all(|b| b.is_ascii_graphic() && b != b':')
+            let token = |b: u8| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b);
+            if name.is_empty()
+                || !name.bytes().all(token)
                 || value.len() > 8192
                 || !(value.bytes()).all(|b| b.is_ascii_graphic() || b" \t".contains(&b))
             {
                 return Err(wrong("has characters that a header cannot have"));
             }
             let value = value.trim();
+            let plain = || value.split_ascii_whitespace().collect::<Vec<_>>().join(" ");
             match lower.as_str() {
                 "connection" if value.eq_ignore_ascii_case("keep-alive") => {}
                 // The signer has the time of each request.
                 "date" if is_date(value) => {}
-                "user-agent" if value.len() <= 512 => agent = value,
-                "content-type" => extras.content_type = Some(value.into()),
-                own if SET_BY_SPT.contains(&own) || own.starts_with("x-amz-rdma-") => {
+                "user-agent" if value.len() > 512 => return Err(wrong("is too long")),
+                "user-agent" => agent = value,
+                // What is signed for it does not depend on further spaces.
+                "content-type" => extras.content_type = Some(plain()),
+                own if SET_BY_SPT.contains(&own)
+                    || OWN.iter().any(|own| lower.starts_with(own)) =>
+                {
                     return Err(wrong("is set by SPT itself"));
                 }
                 own if own.starts_with("x-amz-checksum-") && extras.checksum.is_some() => {
@@ -165,10 +172,7 @@ impl<'a> Storage<'a> {
                 _ => {
                     lines.push_str(&format!("{name}: {value}\r\n"));
                     if lower.starts_with("x-amz-") {
-                        let value = match version {
-                            4 => value.split_ascii_whitespace().collect::<Vec<_>>().join(" "),
-                            _ => value.into(),
-                        };
+                        let value = if version == 4 { plain() } else { value.into() };
                         extras.signed.push((lower.clone(), value));
                     }
                 }
@@ -253,7 +257,7 @@ impl<'a> Storage<'a> {
                     })
                     .collect::<Result<_, _>>()?,
             };
-            special.tags = Some(Tags::new(&all)?);
+            special.tags = Some(Document::tags(&all)?);
             notes.push(("INFO", "S3 Object Tagging Mode Enabled".into()));
         }
         let former = self.flag("net.http.versioning", false)?;
@@ -313,7 +317,7 @@ impl<'a> Storage<'a> {
     }
 }
 
-/// In lower case, like `x-amz-rdma-*`.
+/// In lower case, as those with one of the prefixes in [OWN].
 const SET_BY_SPT: [&str; 11] = [
     "authorization",
     "connection",
@@ -327,6 +331,7 @@ const SET_BY_SPT: [&str; 11] = [
     "x-amz-content-sha256",
     "x-amz-date",
 ];
+const OWN: [&str; 2] = ["x-amz-rdma-", "x-amz-meta-spt-integrity-"];
 
 /// Whether it can be what the shipped value of this header becomes.
 fn is_date(text: &str) -> bool {
@@ -715,6 +720,17 @@ mod tests {
     }
 
     #[test]
+    fn a_content_type_is_sent_as_it_is_signed() {
+        let mut v = config();
+        let kind = json!("  text/plain;  charset=\tutf-8 ");
+        v["storage"]["net"]["http"]["headers"]["content-Type"] = kind;
+        let config = ClientConfig::from_config(&v).unwrap();
+        let options = config.targets[0].credentials.options.as_ref().unwrap();
+        let kind = options.content_type.as_deref();
+        assert_eq!(kind, Some("text/plain; charset= utf-8"));
+    }
+
+    #[test]
     fn cleared_interfaces_use_the_default_route() {
         let mut v = config();
         for list in [json!([]), json!([""]), json!(["  "]), Value::Null] {
@@ -769,6 +785,16 @@ mod tests {
             ("/net/http/headers", json!({"Host":"private"})),
             ("/net/http/headers", json!({"Date":"private"})),
             ("/net/http/headers", json!({"X-A":"a\r\nprivate: b"})),
+            ("/net/http/headers", json!({"X(A)":"private"})),
+            ("/net/http/headers", json!({"":"private"})),
+            (
+                "/net/http/headers",
+                json!({"User-Agent":"private".repeat(99)}),
+            ),
+            (
+                "/net/http/headers",
+                json!({"X-Amz-Meta-SPT-Integrity-Size":"private"}),
+            ),
             (
                 "/net/http/headers",
                 json!({"X-A":"private", "x-a": "private"}),

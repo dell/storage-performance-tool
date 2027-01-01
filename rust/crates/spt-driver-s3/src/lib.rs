@@ -230,6 +230,20 @@ pub struct Client {
     head: String,
 }
 
+/// The query for a version of an object, which the latest one does not need.
+fn named<'a>(version: &'a str, encoded: &'a mut String) -> Option<Query<'a>> {
+    if version.is_empty() {
+        return None;
+    }
+    encoded.clear();
+    encoded.push_str("versionId=");
+    encode::<false>(version, encoded);
+    Some(Query {
+        encoded,
+        resource: ("?versionId=", version),
+    })
+}
+
 /// An object request beyond a plain whole-object transfer.
 #[derive(Clone, Copy)]
 pub struct Object<'a> {
@@ -261,15 +275,7 @@ impl<'a> Object<'a> {
         Extended {
             body,
             sha256: self.sha256,
-            query: (!self.version.is_empty()).then(|| {
-                encoded.clear();
-                encoded.push_str("versionId=");
-                encode::<false>(self.version, encoded);
-                Query {
-                    encoded,
-                    resource: ("?versionId=", self.version),
-                }
-            }),
+            query: named(self.version, encoded),
             headers: self.headers,
         }
     }

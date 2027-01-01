@@ -47,11 +47,7 @@ impl<'a> LinearPlan<'a> {
         let limit = &op["limit"];
         let total = limit["count"].as_u64().ok_or("invalid operation count")?;
         let exact = v["storage"]["integrity"]["output"]["requireExactCount"] == true;
-        if exact
-            && !v["storage"]["integrity"]["mode"]
-                .as_str()
-                .is_some_and(|mode| mode.trim().eq_ignore_ascii_case("metadata"))
-        {
+        if exact && !spt_core::in_metadata_mode(v) {
             return Err("exact output requires metadata integrity mode");
         }
         if exact && total > 0 && total < nodes.names.len() as u64 {

@@ -10,6 +10,7 @@ import hmac
 import itertools
 import json
 import re
+import time
 from collections import Counter
 from types import SimpleNamespace
 from urllib.parse import parse_qsl, quote, unquote
@@ -17,13 +18,15 @@ from urllib.parse import parse_qsl, quote, unquote
 import buckets
 import integrity
 import mixed
+import ranges
 import rdma_integrity
 import stages
 from integrity import SECRET, fleet, stored
 from rdma_integrity import prepare
 
 # Queries that are a part of the resource for version 2.
-RESOURCES = ("delete", "tagging", "uploadId", "uploads", "versionId", "versioning", "versions", "partNumber")
+RESOURCES = ("delete", "tagging", "uploadId", "uploads", "versionId", "versioning", "versions", "partNumber", "acl",
+             "response-content-type")
 
 
 def crc(polynomial, bits, data):
@@ -74,11 +77,11 @@ def signature(request, secret, user):
 
 class Has(buckets.Has):
     """`Has(["ab"], {"user": "secret"}, "Enabled")` has the secret of each further user, and what the service says about
-    the versions of a bucket: the status, None if there never was one, or the whole answer."""
+    the versions of a bucket: the status, None if there never was one, or the whole answer. Its versions have `names`."""
 
-    def __init__(self, there=("fixture",), replies=(), versioning=None):
+    def __init__(self, there=("fixture",), replies=(), versioning=None, names="v{}.+="):  # Lists have none with a slash.
         super().__init__(there, replies)
-        self.versioning = versioning
+        self.versioning, self.names = versioning, names
 
 
 VERSIONING = '<VersioningConfiguration xmlns="http://s3.amazonaws.com/doc/2006-03-01/">{}</VersioningConfiguration>'
@@ -115,9 +118,15 @@ class Storage(buckets.Storage):
         name, server = self.target()[0][1:], self.server
         state = server.mode.versioning
         status = server.mode.get((self.command, f"{name}?versioning"))
+        with server.lock:
+            server.count[f"{self.command} VERSIONING"] += 1
+            number = server.count[f"{self.command} VERSIONING"]
+        status = status(number) if callable(status) else status
         if self.command == "PUT":
             body = self.receive()[0]
             assert body == VERSIONING.format("<Status>Enabled</Status>").encode(), body
+            # v5 has none.
+            assert self.headers["Content-MD5"] in (None, hashed("md5")(body)), self.headers.items()
             if not status:
                 with server.lock:
                     server.mode.versioning, server.versioned = "Enabled", True
@@ -150,13 +159,15 @@ class Storage(buckets.Storage):
         return [name.lower() for name in self.headers]
 
 
-class Server(integrity.Server):
-    version = "v{}.+="  # An item can only name one without a slash.
+class Ranged(Storage, ranges.Storage):
+    pass
 
+
+class Server(integrity.Server):
     def __init__(self, *args):
         super().__init__(*args)
         self.seen, self.tags = [], {}
-        self.versioned = self.mode.versioning == "Enabled"
+        self.versioned, self.version = self.mode.versioning == "Enabled", self.mode.names
 
 
 class Run(buckets.Run):
@@ -179,6 +190,10 @@ class Run(buckets.Run):
             version = dict(parse_qsl(query)).get("versionId")
             found.append(unquote(path) + (f"~{version}" if version else ""))
         return sorted(found)
+
+    def versioning(self):
+        """The requests about the versions in buckets."""
+        return [(seen.method, seen.target[1:].partition("?")[0]) for seen in self.about(objects=False) if "versioning" in seen.target]
 
     def lines(self, text, step=-1, name="messages.log"):
         log = (self.steps[step] / name).read_text().splitlines()
@@ -222,6 +237,9 @@ def headers_go_with_every_request(run, work):
             for seen in r.seen:
                 assert {name: seen.headers[name] for name in given} == given, seen.headers.items()
                 assert len(seen.headers.get_all("Content-Type")) == len(seen.headers.get_all("User-Agent")) == 1
+        # Nobody has to guess which spaces are signed.
+        r = run(engine("create", 3, "--storage-net-http-headers-Content-Type=text/plain;  charset=\tutf-8", version=version))
+        assert r.code == 0 and {seen.headers["Content-Type"] for seen in r.seen} == {"text/plain; charset= utf-8"}, r.output
 
 
 @case
@@ -234,10 +252,14 @@ def arguments_go_with_objects_and_buckets(run, work):
             r = run(engine(op, 20, *args, *more, version=version), objects={} if op == "create" else objects)
             assert r.code == 0 and len(r.about(method)) == 20, r.output
             assert {seen.target.partition("?")[2] for seen in r.seen} == {"b.c=x/y%2Fz~&tid=0012"}, r.seen
+        # Version 2 signs those that name something else than the object itself.
+        named = [f"--storage-net-http-uri-args-{given}" for given in ("response-content-type=a%2Fb", "acl=1", "z=1")]
+        r = run(engine("read", 20, *named, items, version=version), objects=objects)
+        assert r.code == 0 and {seen.target.partition("?")[2] for seen in r.about("GET")} == {"acl=1&response-content-type=a%2Fb&z=1"}, r.seen
     r = run(["delete", "-n", "20", "-o", "1KB", "-t", "2", "--delete-batch-size", "10",
-             "--engine-override", "storage.net.http.uri.args.b.c=01"])
+             "--engine-override", "storage.net.http.uri.args.b.c%20~=01"])
     targets = Counter((seen.method, seen.target.partition("?")[2]) for seen in r.seen if seen.method in ("PUT", "POST"))
-    assert r.code == 0 and targets == {("PUT", "b.c=01"): 20, ("POST", "delete="): 2}, (r.output, targets)
+    assert r.code == 0 and targets == {("PUT", "b.c%20~=01"): 20, ("POST", "delete="): 2}, (r.output, targets)
 
 
 @case
@@ -390,8 +412,9 @@ def tags_need_a_step_of_their_own(run, work):
             ("object tagging is not supported for CREATE", "create"),
             ("object tagging is not supported for STAT", "stat", items),
             ("needs reads without load.op.read.range", "read", items, "--load-op-read-range-size=10"),
-            ("needs storage.integrity.mode=none", "read", items, "--storage-integrity-mode=metadata",
-             "--storage-integrity-input-provenance=external"),
+            *(("needs storage.integrity.mode=none", op, items, f"--storage-integrity-mode={mode}",
+               *(["--storage-integrity-input-provenance=external"] if op == "read" else []))
+              for op in ("read", "delete") for mode in ("metadata", "METADATA")),
             ("needs storage.driver.type=s3", "read", items, *rdma_integrity.ENGINE, rdma_integrity.ONE),
             ("storage.object.tagging.tags.bad cannot be in an XML document", "update", items, *tagging(bad="a<b"))):
         r = run(engine(op, 3, *tagging(a=1), *args), objects=objects)
@@ -442,6 +465,69 @@ def names_follow_the_versions_of_objects(run, work):
 
 
 @case
+def each_operation_is_on_the_listed_version(run, work):
+    work.mkdir(exist_ok=True)
+    objects = {path: [("old~1", b"x" * 1024, {}), ("new", b"y" * 1024, {})] for path in stored(10)}
+    expected = sorted(f"{path}~old~1" for path in objects)
+    manifest = work / "manifest.csv"
+    manifest.write_text("bucket,key,size,version_id\n" + "".join(f"fixture,{path[9:]},1024,old~1\n" for path in objects))
+    has = lambda: Has(versioning="Enabled")
+    for op, method, *args in (("read", "GET", VERSIONS), ("stat", "HEAD", VERSIONS), ("delete", "DELETE", VERSIONS),
+                              ("update", "PUT", *tagging(a=1)), ("read", "GET", *tagging()), ("delete", "DELETE", *tagging())):
+        for route in [], ["--storage-net-interfaces=lo"]:
+            r = run(engine(op, 10, *args, *route, f"--item-input-file={manifest}"), objects=objects, mode=has())
+            assert r.code == 0 and r.named() == r.named(method) == expected, (op, args, r.output, r.named())
+            left = [[held[0] for held in versions] for versions in r.objects.values()]
+            assert left == [["new"] if args == [VERSIONS] and op == "delete" else ["old~1", "new"]] * 10, (op, left)
+    r = run(engine("read", 10, VERSIONS, f"--item-input-file={manifest}", "--load-op-read-range-size=100"), objects=objects, mode=has(),
+            storage=Ranged)
+    assert r.code == 0 and r.named("GET") == expected and r.total("Size") == 1000, (r.output, r.named("GET"))
+    r = run(mixed.script(work, {"get": 50, "stat": 50}, {}, "--load-op-limit-count=100", VERSIONS, pool=manifest), objects=objects, mode=has())
+    assert r.code == 0 and set(r.named()) <= {*expected} and len(r.named("GET")) == 50, (r.output, r.named())
+    # An item list could not have these.
+    r = run(engine("read", 10, VERSIONS, f"--item-input-file={manifest}", f"--item-output-file={work}.csv"), objects=objects, mode=has())
+    assert r.code == 2 and "an item.output.file cannot list such objects" in r.output and not r.about(), r.output
+    # Other steps use the last one, and only a DELETE has the one of its manifest.
+    for op, names in ("read", [*objects]), ("delete", expected):
+        r = run(engine(op, 10, f"--item-input-file={manifest}"), objects=objects, mode=has())
+        assert r.code == 0 and r.named() == sorted(names), (r.output, r.named())
+
+
+@case
+def new_objects_do_not_get_the_versions_of_a_list(run, work):
+    work.mkdir(exist_ok=True)
+    names = [f"o{i}" for i in range(10)]
+    manifest, items = work / "manifest.csv", work / "items.csv"
+    manifest.write_text("bucket,key,size,version_id\n" + "".join(f"fixture,{name},1024,other\n" for name in names))
+    items.write_text("".join(f"{name}~other,{i},1024,0/0\n" for i, name in enumerate(names)))
+    for given in manifest, items:
+        loads = [stages.load("create", input=stages.file(given)), stages.load("read"), stages.load("delete")]
+        r = run([*stages.script(work, "Pipeline", loads, VERSIONS, item={"output": {"path": "/fixture"}})], mode=Has(versioning="Enabled"))
+        assert r.code == 0 and r.named("PUT") == sorted(f"/fixture/{name}" for name in names), (given, r.output, r.named("PUT"))
+        assert r.named("GET") == r.named("DELETE") and not r.objects, (r.named("GET"), r.named("DELETE"))
+        assert {name.partition("~")[0] for name in r.named("GET")} == {*r.named("PUT")} and "other" not in str(r.named("GET")), r.named("GET")
+
+
+@case
+def a_name_can_look_like_one_with_a_version(run, work):
+    left = work.with_name("left.csv")
+    for state in "Suspended", "Enabled":
+        left.unlink(missing_ok=True)
+        r = run(engine("create", 10, VERSIONS, "--item-naming-prefix=a~b", f"--item-output-file={left}"), mode=Has(versioning=state))
+        names = [line.split(",")[0] for line in left.read_text().splitlines()]
+        assert r.code == 0 and all(name.count("~") == 2 and name.endswith("~null") == (state == "Suspended") for name in names), (r.output, names)
+        # The service calls it that.
+        objects = {path: [(version or "null", data, meta) for version, data, meta in held] for path, held in r.objects.items()}
+        r = run(engine("read", 10, VERSIONS, f"--item-input-file={left}"), objects=objects, mode=Has(versioning=state))
+        assert r.code == 0 and r.named("GET") == sorted(names) and r.total("CountSucc") == 10, (r.output, r.named("GET"))
+    # Nobody could find this one in a list.
+    for names in "v~{}", "v/{}", "v,{}":
+        work.with_name(f"{work.name}.csv").unlink(missing_ok=True)
+        r = run(engine("create", 10, VERSIONS, f"--item-output-file={work}.csv"), mode=Has(versioning="Enabled", names=names))
+        assert r.code == 1 and r.total("CountFail") == 10, r.output
+
+
+@case
 def a_mixed_step_deletes_the_versions_that_it_made(run, work):
     r = run(mixed.script(work, {"put": 60, "delete": 40}, {}, "--load-op-limit-count=200", VERSIONS, output="/fixture"),
             mode=Has(versioning="Enabled"))
@@ -473,13 +559,40 @@ def a_bucket_can_get_versions(run, work):
             (None, {put: 503}, "GET PUT", "WARN", "could not enable versioning (PUT ?versioning returned 503); the run goes on un-versioned")):
         for name in VERSIONS, "--storage-net-http-versioning=true":
             r = run(engine("create", 5, name), mode=Has(["fixture"], replies, state))
-            about = [seen.method for seen in r.about(objects=False) if "versioning" in seen.target]
+            about = [method for method, _ in r.versioning()]
             assert r.code == 0 and about == asked.split() and r.total("CountSucc") == 5, (state, about, r.output)
+            assert all("Content-MD5" in seen.headers for seen in r.about("PUT", objects=False)), r.seen
             logs = {"INFO": "messages.log", "WARN": "errors.log"}
             assert r.lines("bucket fixture:", name=logs.pop(level)) == [f"bucket fixture: {text}"], (r.lines(""), r.lines("", name="errors.log"))
             assert not r.lines("bucket fixture:", name=logs.popitem()[1]), r.lines("")
     r = run(engine("create", 5), mode=Has())
-    assert r.code == 0 and not [seen for seen in r.seen if "versioning" in seen.target], r.seen
+    assert r.code == 0 and not r.versioning(), r.seen
+    # Any load can need them, if it has operations.
+    versions = {"storage": {"object": {"versioning": True}}}
+    for kind, loads, asked in (("Pipeline", [stages.load("create", 10), stages.load("read") | versions], True),
+                               ("Weighted", [stages.weighted("create", 50, 10), stages.weighted("create", 50, 10) | versions], True),
+                               ("Weighted", [stages.weighted("create", 50, 10), stages.weighted("create", 0, 10) | versions], False)):
+        r = run(stages.script(work, kind, loads), mode=Has())
+        assert r.code == 0 and r.versioning() == [("GET", "fixture"), ("PUT", "fixture")] * asked, (kind, r.output, r.versioning())
+
+
+@case
+def a_change_of_a_bucket_is_in_the_log_if_the_step_ends(run, work):
+    def slow(_):
+        time.sleep(1.5)
+    unknown = "bucket fixture: the step ended before the answer to PUT ?versioning, which enables versioning (the bucket had never been versioned)"
+    has = lambda: Has(replies={("PUT", "fixture?versioning"): slow})
+    with fleet(work, 2) as workers:
+        for args in [], workers.args:
+            r = run(engine("create", 50, VERSIONS, *args), mode=has(), stop=lambda server: server.count["PUT VERSIONING"])
+            assert r.code == 1 and r.lines("bucket fixture:", name="errors.log") == [unknown] and not r.objects, (
+                r.code, r.output, r.lines("", name="errors.log"))
+        # A worker cannot change it, and the others can.
+        for refused in 1, 2:
+            mode = Has(replies={("PUT", "fixture?versioning"): lambda n: n == refused and 403})
+            r = run(engine("create", 50, VERSIONS, *workers.args), mode=mode)
+            said, = r.lines("bucket fixture:", name="errors.log")
+            assert r.code == 0 and "versioning enabled by this run" in said, (r.output, said)
 
 
 @case
@@ -488,13 +601,19 @@ def no_bucket_changes_before_all_are_there(run, work):
     for load, path, provision in zip(loads, ("/a", "/b"), (True, False)):
         load["item"]["output"] = {"path": path}
         load["storage"] = {"targetBucket": {"provision": provision}}
-    versioned = lambda r: [(seen.method, seen.target) for seen in r.seen if "versioning" in seen.target]
     r = run(stages.script(work, "Weighted", loads, VERSIONS), mode=Has(["a"]))
-    assert r.code == 1 and 'target bucket "b" does not exist' in r.output and not versioned(r), (r.output, versioned(r))
+    assert r.code == 1 and 'target bucket "b" does not exist' in r.output and not r.versioning(), (r.output, r.versioning())
     r = run(stages.script(work, "Weighted", loads, VERSIONS), mode=Has(["b"]))
     # The server has one state for both of them.
-    expected = [("GET", "/a"), ("PUT", "/a"), ("GET", "/b")]
-    assert r.code == 0 and versioned(r) == [(method, f"{name}?versioning=") for method, name in expected], (r.output, versioned(r))
+    assert r.code == 0 and r.versioning() == [("GET", "a"), ("PUT", "a"), ("GET", "b")], (r.output, r.versioning())
+    # A worker has only looked for its own buckets.
+    objects = {path: [("v", b"x", {})] for path in ("/a/1", "/b/1")}
+    items = mixed.listing(work, objects, objects, "items")
+    with fleet(work, 2) as workers:
+        for replies, there in ({}, ["a"]), ({}, ["b"]), ({("HEAD", "b"): 403}, ["a", "b"]), ({}, ["a", "b"]):
+            r = run(engine("read", 2, VERSIONS, f"--item-input-file={items}", *workers.args), objects=objects, mode=Has(there, replies))
+            fine = there == ["a", "b"] and not replies
+            assert (r.code == 0) == fine and {name for _, name in r.versioning()} == ({"a", "b"} if fine else set()), (r.output, r.versioning())
 
 
 @case
@@ -516,7 +635,9 @@ def settings_are_checked_before_any_request(run, work):
     auth = f"--storage-auth-file={bad}"
     for text, args in (
             *((f"storage.net.http.headers.{name} is set by SPT itself", [f"{header}-{name}=1"])
-              for name in ("Host", "content-length", "Content-MD5", "Range", "Authorization", "x-amz-date", "x-amz-rdma-token")),
+              for name in ("Host", "content-length", "Content-MD5", "Range", "Authorization", "x-amz-date", "x-amz-rdma-token",
+                           "X-Amz-Meta-SPT-Integrity-Size")),
+            ("storage.net.http.headers.User-Agent is too long", [f"{header}-User-Agent={'a' * 513}"]),
             ("storage.net.http.headers.x-amz-checksum-crc32 cannot be combined", [f"{header}-x-amz-checksum-crc32=1", *checksum("sha1")]),
             ("storage.net.http.headers.X-Own has characters that a header cannot have", [f"{header}-X-Own=\u00fc"]),
             ("unsupported dynamic configuration expression in storage-net-http-headers", [f"{header}-X-Own=#{{date:formatNowRfc1123()}}"]),

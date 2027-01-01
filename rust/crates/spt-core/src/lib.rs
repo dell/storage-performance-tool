@@ -83,6 +83,12 @@ pub fn selects_endpoint(values: &serde_json::Value) -> bool {
     !matches!(mode.map(str::trim), None | Some("" | "default"))
 }
 
+/// Whether the integrity of objects is verified with their metadata.
+pub fn in_metadata_mode(values: &serde_json::Value) -> bool {
+    let mode = values["storage"]["integrity"]["mode"].as_str();
+    mode.is_some_and(|mode| mode.trim().eq_ignore_ascii_case("metadata"))
+}
+
 /// Whether a read asks for the headers of an object and not for its content.
 pub fn reads_metadata_only(values: &serde_json::Value) -> bool {
     values["storage"]["net"]["http"]["read"]["metadata"]["only"] == true

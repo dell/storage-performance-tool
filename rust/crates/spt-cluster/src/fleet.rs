@@ -51,6 +51,7 @@ pub struct Observer {
     started: OnceLock<std::time::SystemTime>,
     details: Vec<std::sync::Mutex<Option<Report>>>,
     setups: Vec<OnceLock<Vec<u8>>>,
+    adjusted: Vec<OnceLock<Vec<u8>>>,
     enough: AtomicBool,
     withheld: AtomicBool,
 }
@@ -75,6 +76,7 @@ impl Observer {
             started: OnceLock::new(),
             details: (0..participants).map(|_| Default::default()).collect(),
             setups: (0..participants).map(|_| OnceLock::new()).collect(),
+            adjusted: (0..participants).map(|_| OnceLock::new()).collect(),
             enough: AtomicBool::new(false),
             withheld: AtomicBool::new(false),
         })
@@ -94,6 +96,12 @@ impl Observer {
     /// What the setup of each participant has found, or why it is not prepared.
     pub fn setups(&self) -> impl Iterator<Item = Option<&[u8]>> {
         self.setups.iter().map(|found| Some(&**found.get()?))
+    }
+
+    /// What participants have changed on the targets of the step afterwards,
+    /// if it works with the versions of objects.
+    pub fn adjusted(&self) -> impl Iterator<Item = &[u8]> {
+        self.adjusted.iter().filter_map(|done| Some(&**done.get()?))
     }
 
     fn report(&self, index: usize, report: Report) {
@@ -575,6 +583,28 @@ async fn prepared(
     }
 }
 
+/// Have a worker change what the step may change. It has to say what it did
+/// even if the step does not start, so this only ends early.
+async fn adjust(
+    control: &mut Controller,
+    ordinal: u64,
+    admission: &Admission,
+) -> Result<StepReply> {
+    control.adjust(ordinal).await?;
+    let mut left = false;
+    loop {
+        if !left && admission.check().is_err() {
+            control.leave(ordinal).await?;
+            left = true;
+        }
+        let reply = control.ask(ordinal).await?;
+        if reply.phase() != Phase::Preparing {
+            return Ok(reply);
+        }
+        sleep(POLL.min(control.lease() / 3)).await;
+    }
+}
+
 async fn prepare<S: Session>(
     members: &[Member<S>],
     inputs: Vec<StepInput>,
@@ -583,10 +613,12 @@ async fn prepare<S: Session>(
 ) -> Result<()> {
     admission.check()?;
     let participants = inputs.len();
-    let setup = inputs
-        .iter()
-        .flat_map(|input| &input.loads)
-        .any(|load| spt_core::uses_s3(load.config.values()));
+    let any = |is: fn(&serde_json::Value) -> bool| {
+        let loads = inputs.iter().flat_map(|input| &input.loads);
+        loads.into_iter().any(|load| is(load.config.values()))
+    };
+    let setup = any(spt_core::uses_s3);
+    let versions = any(spt_core::versions::are_used);
     let mut tasks = JoinSet::new();
     for (index, (member, input)) in members.iter().zip(inputs).enumerate() {
         let ordinal = member.ordinal;
@@ -613,9 +645,14 @@ async fn prepare<S: Session>(
     if setup {
         // Only the Entry Node may create the bucket. Other workers
         // perform check-only setup after that decision has completed.
-        for (first, group) in [(0, &members[..1]), (1, &members[1..participants])] {
-            let provision = first == 0;
-            for (index, member) in (first..).zip(group) {
+        // Nobody changes a bucket before all have found theirs.
+        let rounds = [
+            (Some(true), 0..1),
+            (Some(false), 1..participants),
+            (None, 0..if versions { participants } else { 0 }),
+        ];
+        for (provision, group) in rounds {
+            for (index, member) in group.clone().zip(&members[group]) {
                 let ordinal = member.ordinal;
                 let observer = observer.clone();
                 let session = member.session.clone();
@@ -624,6 +661,13 @@ async fn prepare<S: Session>(
                     let mut guard = session.lock().await;
                     let control = guard.as_mut().ok_or(LOST)?.control();
                     admission.check()?;
+                    let Some(provision) = provision else {
+                        let reply = adjust(control, ordinal, &admission).await?;
+                        let ready = reply.phase() == Phase::Prepared;
+                        let _ = observer.adjusted[index].set(reply.setup);
+                        admission.check()?;
+                        return ready.then_some(()).ok_or(BUCKETS);
+                    };
                     control.setup(ordinal, provision).await?;
                     let reply = prepared(control, ordinal, &admission).await?;
                     let ready = reply.phase() == Phase::Prepared;

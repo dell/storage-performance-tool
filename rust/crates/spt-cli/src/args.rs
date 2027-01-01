@@ -271,7 +271,7 @@ pub fn overrides(values: &[String]) -> Result<Vec<String>, String> {
             // What follows is a name that SPT does not know.
             let map = MAPS.iter().find(|map| path.starts_with(*map));
             let (known, name) = path.split_at(map.map_or(path.len(), |map| map.len()));
-            let plain = |c: char| c.is_ascii_alphanumeric() || "_-.".contains(c);
+            let plain = |c: char| c.is_ascii_alphanumeric() || "_-.%~".contains(c);
             if map.is_some() && (name.is_empty() || !name.chars().all(plain)) {
                 return Err("invalid engine override path".into());
             }

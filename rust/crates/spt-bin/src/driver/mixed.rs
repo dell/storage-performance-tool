@@ -473,20 +473,28 @@ impl Mix {
         Some((Source::Created, row))
     }
 
-    /// Replace the path and the version by those of the chosen object. Only
-    /// a DELETE names a version, and only when its manifest does.
+    /// Replace the path and the version by those of the chosen object. Without
+    /// `versions`, only a DELETE names one.
     pub fn locate(
         &self,
         items: &Items,
         choice: &Choice,
+        versions: bool,
         path: &mut String,
         version: &mut String,
     ) -> Result<usize, String> {
         version.clear();
         match choice.source {
             Source::New => items.path(choice.row, path),
-            Source::Created => items.last_path(choice.row, path),
-            Source::Pool => self.pool.as_ref().unwrap_or(items).path(choice.row, path),
+            Source::Created => items.last_path(choice.row, path, version),
+            Source::Pool => {
+                let pool = self.pool.as_ref().unwrap_or(items);
+                if versions {
+                    pool.versioned_path(choice.row, path, version)
+                } else {
+                    pool.path(choice.row, path)
+                }
+            }
             Source::Listed => self
                 .deletes
                 .as_ref()
@@ -495,11 +503,9 @@ impl Mix {
         }
     }
 
-    /// The object now exists, so a later operation can delete it. `path` names
-    /// its version, if it has one.
-    pub fn created(&self, items: &Items, choice: &Choice, path: &str) {
+    /// The object now exists, so a later operation can delete it.
+    pub fn created(&self, choice: &Choice) {
         if let Some((created, _)) = &self.created {
-            items.rename(choice.row, path);
             let _ = created.send(choice.row);
         }
     }
@@ -548,8 +554,9 @@ pub(crate) struct MixedLane {
 impl MixedLane {
     async fn perform(&mut self, mix: &Mix, choice: &Choice) -> Result<Sample, Failure> {
         let plan = &self.plan;
+        let (path, version) = (&mut self.path, &mut self.version);
         let size = mix
-            .locate(&plan.items, choice, &mut self.path, &mut self.version)
+            .locate(&plan.items, choice, plan.versions, path, version)
             .map_err(Failure::Fatal)?;
         let sample = if let Some(client) = &mut self.client {
             let data = if choice.op == OpType::Create {
@@ -561,8 +568,8 @@ impl MixedLane {
             };
             let method = choice.method();
             let sent = if client.is_special() {
-                let sent =
-                    client.request_special::<false>(method, &mut self.path, &self.version, data);
+                let version = &mut self.version;
+                let sent = client.request_special::<false>(method, &self.path, version, data);
                 Box::pin(sent).await
             } else if self.version.is_empty() {
                 client.request_typed(method, &self.path, data).await
@@ -594,10 +601,11 @@ impl MixedLane {
             }
         };
         if choice.op == OpType::Create {
+            plan.keep_version(choice.row, &mut self.path, &self.version);
             if let Some(output) = &plan.output {
                 plan.keep(output, choice.row, choice.row, &self.path, size)?;
             }
-            mix.created(&plan.items, choice, &self.path);
+            mix.created(choice);
         }
         Ok(sample)
     }

@@ -65,7 +65,8 @@ fn rejected_s3_settings_never_expose_their_values() {
     assert!(!result.status.success());
     assert_masked(&result.stdout);
     assert_masked(&result.stderr);
-    assert!(String::from_utf8_lossy(&result.stderr).contains("storage.net.http.uri.args"));
+    let reason = "storage.net.http.headers.Authorization is set by SPT itself";
+    assert!(String::from_utf8_lossy(&result.stderr).contains(reason));
     assert!(!home.path().join("log/sample").exists());
 }
 

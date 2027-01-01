@@ -454,15 +454,17 @@ fn local_nic_settings_keep_ports_and_clear_the_profile() {
 fn an_override_keeps_the_names_of_headers_and_arguments() {
     let r = run(
         "run write -n 1 --engine-override storage.net.http.headers.x-amz-acl=private \
-         --engine-override storage.net.http.uri.args.b.c=0012",
+         --engine-override storage.net.http.uri.args.b.c=0012 \
+         --engine-override storage.net.http.uri.args.d%20~=1",
     );
     for arg in [
         "--storage-net-http-headers-x-amz-acl=private",
         "--storage-net-http-uri-args-b.c=0012",
+        "--storage-net-http-uri-args-d%20~=1",
     ] {
         assert!(r.engine_args.contains(&arg.to_owned()), "{arg}");
     }
-    for name in ["", "a%20b", "a,b"] {
+    for name in ["", "a b", "a,b"] {
         let line = format!("run write -n 1 --engine-override storage.net.http.headers.{name}=1");
         assert!(resolve(&line, s3_env()).is_err(), "{name}");
     }

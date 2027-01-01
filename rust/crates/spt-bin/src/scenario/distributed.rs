@@ -630,15 +630,12 @@ impl Collection {
     /// Say which buckets the entry has found or created, and what all workers
     /// know of the versions in theirs.
     fn tell(&self, observer: &Observer) -> Result<(), String> {
-        let mut reports = observer
-            .setups()
-            .map(|report| report.and_then(buckets::Report::decode));
-        let Some(Some(mut found)) = reports.next() else {
+        let entry = observer.setups().next().flatten();
+        let Some(mut found) = entry.and_then(buckets::Report::decode) else {
             return Ok(());
         };
-        reports
-            .flatten()
-            .for_each(|other| found.add_versions(other));
+        let changed = observer.adjusted().filter_map(buckets::Report::decode);
+        changed.for_each(|other| found.add_versions(other));
         found.note(&self.dir, &self.id, &self.run.into())
     }
 

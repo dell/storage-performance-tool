@@ -54,6 +54,9 @@ message StepRequest {
     // End the step as a limit of its own would. Unlike Halt, this is no
     // failure, and what follows the last operation still happens.
     Empty enough = 15;
+    // After the Setup of all participants and before Validate: change what the
+    // step may change on its targets.
+    Empty adjust = 16;
   }
 }
 
@@ -111,7 +114,7 @@ message StepReply {
   bytes details = 9;
   // The clock of this worker when it answered, in microseconds.
   uint64 clock = 10;
-  // Poll only. What Setup has found, once.
+  // Poll only. What Setup or Adjust has found, once.
   bytes setup = 11;
 }
 enum Phase {

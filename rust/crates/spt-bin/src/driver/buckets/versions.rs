@@ -12,6 +12,8 @@ const QUOTED: usize = 64;
 /// What the step has found or done. As in v5, it goes on in any case.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(super) enum State {
+    /// Nobody waited for the answer to the request to keep the versions.
+    Asked,
     Enabled,
     /// By this step.
     Started,
@@ -23,9 +25,10 @@ pub(super) enum State {
 }
 
 impl State {
-    pub async fn settle(errand: &mut Errand<'_>, path: &str) -> Result<Self, String> {
+    /// None if the bucket never had versions, and the step can change that.
+    pub async fn find(errand: &mut Errand<'_>, path: &str) -> Result<Option<Self>, String> {
         errand.go_on()?;
-        Ok(match within(errand.client.versioning(path)).await {
+        let state = match within(errand.client.versioning(path)).await {
             Ok(Versioning::Enabled) => Self::Enabled,
             Ok(Versioning::Suspended) => Self::Suspended,
             Ok(Versioning::Other(status)) => Self::Other(quoted(&status)),
@@ -33,12 +36,38 @@ impl State {
             Err(cause) => Self::Unread(Some(cause)),
             Ok(Versioning::Never) => {
                 errand.go_on()?;
-                match within(errand.client.enable_versioning(path)).await {
-                    Ok(()) => Self::Started,
-                    Err(cause) => Self::Unchanged(cause),
-                }
+                return Ok(None);
             }
-        })
+        };
+        Ok(Some(state))
+    }
+
+    pub async fn change(errand: &mut Errand<'_>, path: &str) -> Self {
+        match within(errand.client.enable_versioning(path)).await {
+            Ok(()) => Self::Started,
+            Err(cause) => Self::Unchanged(cause),
+        }
+    }
+
+    /// Take what another worker says of the same bucket if it knows more, or
+    /// has done more. They ask at the same time.
+    pub fn join(&mut self, other: Self) {
+        let weight = |state: &Self| match state {
+            Self::Unread(_) => 0,
+            Self::Enabled | Self::Suspended | Self::Other(_) => 1,
+            Self::Unchanged(_) => 2,
+            Self::Asked => 3,
+            Self::Started => 4,
+        };
+        match (&*self, &other) {
+            // The request had its effect without the right answer.
+            (Self::Enabled, Self::Unchanged(_) | Self::Asked)
+            | (Self::Unchanged(_) | Self::Asked, Self::Enabled) => {
+                *self = Self::Started;
+            }
+            _ if weight(&other) > weight(self) => *self = other,
+            _ => {}
+        }
     }
 
     /// Whether a log can have this, which may come from another engine.
@@ -71,6 +100,9 @@ impl State {
             Self::Started => {
                 warn("versioning enabled by this run (the bucket had never been versioned)".into())
             }
+            Self::Asked => warn(
+                "the step ended before the answer to PUT ?versioning, which enables versioning (the bucket had never been versioned)".into(),
+            ),
             Self::Suspended => warn(format!("versioning is suspended; {LEFT}")),
             Self::Other(status) => warn(format!(
                 "the versioning status \"{status}\" is neither Enabled nor Suspended; {LEFT}"
@@ -106,6 +138,40 @@ fn quoted(status: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_change_by_any_worker_counts() {
+        use State::{Asked, Enabled, Started, Suspended, Unchanged, Unread};
+        let refused = || Cause::Http(403);
+        for (one, other, both) in [
+            (Unread(Some(refused())), Started, Started),
+            (Unread(None), Suspended, Suspended),
+            (Unread(None), Unread(Some(refused())), Unread(None)),
+            (Unchanged(refused()), Started, Started),
+            (Unchanged(refused()), Enabled, Started),
+            (Unchanged(refused()), Unread(None), Unchanged(refused())),
+            (Enabled, Started, Started),
+            (Enabled, Enabled, Enabled),
+            (Asked, Started, Started),
+            (Asked, Enabled, Started),
+            (Asked, Unchanged(refused()), Asked),
+        ] {
+            let mut state = one.clone();
+            state.join(other.clone());
+            assert_eq!(state, both, "{one:?} {other:?}");
+            if one != other && weightless(&one, &other) {
+                continue;
+            }
+            let mut state = other;
+            state.join(one);
+            assert_eq!(state, both);
+        }
+    }
+
+    /// Of two that know nothing, the first one stays.
+    fn weightless(one: &State, other: &State) -> bool {
+        matches!((one, other), (State::Unread(_), State::Unread(_)))
+    }
 
     #[test]
     fn a_status_fits_on_a_line() {

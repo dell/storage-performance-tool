@@ -1,30 +1,50 @@
-//! How item lists and the steps of S3 with versions name one version of an
-//! object, `key~version`, as in v5.
+//! The versions of objects. As in v5, item lists have them at the end of the
+//! names, `/bucket/key~version`. Everywhere else they are on their own.
 
-/// An object and its version, which is empty if the name has none.
+use serde_json::Value;
+
+/// How S3 calls the version of an object that got none.
+const NONE: &str = "null";
+
+/// Whether the requests of a step name versions, and its answers can.
+pub fn are_used(settings: &Value) -> bool {
+    let storage = &settings["storage"];
+    crate::uses_s3(settings)
+        && (storage["object"]["versioning"] == true
+            // As Mongoose called it.
+            || storage["net"]["http"]["versioning"] == true)
+}
+
+/// Whether [split] finds this version again at the end of a name.
+pub fn can_be_listed(version: &str) -> bool {
+    !version.contains(|c: char| c.is_control() || matches!(c, '~' | '/' | ','))
+}
+
+/// The path of an object in an item list, and its version, which is empty if
+/// it has none there.
 pub fn split(name: &str) -> (&str, &str) {
+    let has_key = |path: &str| {
+        let parts = path.trim_start_matches('/').split_once('/');
+        parts.is_some_and(|(_, key)| !key.is_empty())
+    };
     match name.rsplit_once('~') {
-        Some((object, version))
-            if !version.is_empty()
-                && !version.contains('/')
-                && !(object.is_empty() || object.ends_with('/')) =>
-        {
-            (object, version)
+        Some((path, version)) if !version.is_empty() && !version.contains('/') && has_key(path) => {
+            (path, version)
         }
         _ => (name, ""),
     }
 }
 
-/// Name another version of the object.
-pub fn replace(name: &mut String, version: &str) {
-    name.truncate(split(name).0.len());
-    add(name, version);
-}
-
-/// Name a version of an object whose own name can have the same form.
-pub fn add(name: &mut String, version: &str) {
-    name.push('~');
-    name.push_str(version);
+/// Have `path` name the version as well, for an item list. Nobody can take
+/// the end of an object's own name for a version afterwards.
+pub fn add(path: &mut String, version: &str) {
+    let version = match version {
+        "" if split(path).1.is_empty() => return,
+        "" => NONE,
+        version => version,
+    };
+    path.push('~');
+    path.push_str(version);
 }
 
 #[cfg(test)]
@@ -35,22 +55,32 @@ mod tests {
     fn a_name_can_end_with_a_version() {
         for (name, parts) in [
             ("/b/k~v", ("/b/k", "v")),
+            ("b/k~v", ("b/k", "v")),
             ("/b/k~1~v.2", ("/b/k~1", "v.2")),
+            ("/b/a/~v", ("/b/a/", "v")),
             ("/b/k", ("/b/k", "")),
             ("/b/k~", ("/b/k~", "")),
             ("/b/k~/x", ("/b/k~/x", "")),
             ("/b/~v", ("/b/~v", "")),
+            ("/b~v", ("/b~v", "")),
             ("~v", ("~v", "")),
             ("", ("", "")),
         ] {
             assert_eq!(split(name), parts);
+            let (path, version) = parts;
+            let mut listed = path.to_owned();
+            add(&mut listed, version);
+            assert_eq!(listed, name);
         }
-        let mut name = "/b/k~1".to_owned();
-        add(&mut name, "v1");
-        replace(&mut name, "v2");
-        assert_eq!(name, "/b/k~1~v2");
-        let mut name = "/b/k".to_owned();
-        replace(&mut name, "v");
-        assert_eq!(name, "/b/k~v");
+        for (path, version) in [("/b/k~1", ""), ("/b/k~1", "v"), ("/b/a/~1", "")] {
+            let mut listed = path.to_owned();
+            add(&mut listed, version);
+            let found = if version.is_empty() { NONE } else { version };
+            assert_eq!(split(&listed), (path, found));
+        }
+        for version in ["a~b", "a/b", "a,b", "a\nb"] {
+            assert!(!can_be_listed(version));
+        }
+        assert!(can_be_listed("") && can_be_listed("3/L4".replace('/', "_").as_str()));
     }
 }

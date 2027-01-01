@@ -2,7 +2,7 @@
 use serde_json::Value;
 use spt_core::{OpType, StepKind, range::Policy};
 
-/// Refuse what the requests for tags cannot do. Versions are only names.
+/// Refuse what the requests for tags cannot do.
 pub(crate) fn validate(v: &Value, op: OpType, kind: StepKind) -> Result<(), String> {
     let tags = has_tags(v);
     if op == OpType::Update && !tags {
@@ -20,10 +20,7 @@ pub(crate) fn validate(v: &Value, op: OpType, kind: StepKind) -> Result<(), Stri
     }
     for (wrong, rule) in [
         (spt_core::uses_rdma(v), "storage.driver.type=s3"),
-        (
-            v["storage"]["integrity"]["mode"] == "metadata",
-            "storage.integrity.mode=none",
-        ),
+        (spt_core::in_metadata_mode(v), "storage.integrity.mode=none"),
         (
             Policy::from_config(v)?.is_some(),
             "reads without load.op.read.range",
@@ -39,15 +36,6 @@ pub(crate) fn validate(v: &Value, op: OpType, kind: StepKind) -> Result<(), Stri
 /// Whether the requests are for the tags of objects.
 pub(crate) fn has_tags(v: &Value) -> bool {
     spt_core::uses_s3(v) && v["storage"]["object"]["tagging"]["enabled"] == true
-}
-
-/// Whether an answer can name the version of an object.
-pub(crate) fn has_versions(v: &Value) -> bool {
-    let storage = &v["storage"];
-    spt_core::uses_s3(v)
-        && (storage["object"]["versioning"] == true
-            // As Mongoose called it.
-            || storage["net"]["http"]["versioning"] == true)
 }
 
 /// Whether the operations move no data of objects, so that no amount of it

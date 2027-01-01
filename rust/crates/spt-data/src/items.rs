@@ -1,14 +1,14 @@
 use crate::bucket_set::BucketSet;
 use crate::canonical::{Canonical, Origin, is_manifest};
 use crate::manifest::{Manifest, first_segment, has_path, open_existing};
-use crate::names::Renamed;
+use crate::names::Versions;
 use crate::naming::Naming;
 use crate::{
     CHUNK_SIZE, DEFAULT_LAYER_SIZE, DEFAULT_SEED, SeedRingBuffer, SizeBounds, fnv1a_64,
     generate_data, xor_shift,
 };
 use serde_json::Value;
-use spt_core::buckets::Buckets;
+use spt_core::{OpType, buckets::Buckets, versions};
 use spt_integrity::{Completion, Record, publish::open};
 use std::io::{self, Write};
 use std::sync::Arc;
@@ -33,11 +33,13 @@ pub struct PreparedPayload(Option<(usize, usize)>);
 enum Source {
     Generated(Naming),
     File(Manifest),
+    /// The same with names that can end with a version.
+    Versioned(Manifest),
     Canonical(Canonical),
     Listing(String),
-    /// Those of another load of the same step, with the names that they get
+    /// Those of another load of the same step, with the versions that they get
     /// if they can get any.
-    Shared(Arc<Items>, Option<Renamed>),
+    Shared(Arc<Items>, Option<Versions>),
 }
 
 /// Keep bad settings distinct from a failing or malformed inventory.
@@ -100,6 +102,7 @@ pub struct ItemPlan {
     size: usize,
     paths: Vec<String>,
     ring: Option<Payload>,
+    versions: bool,
 }
 
 impl ItemPlan {
@@ -209,6 +212,7 @@ impl ItemPlan {
             size: 0,
             paths: vec![format!("/{bucket}")],
             ring: None,
+            versions: false,
         })
     }
 
@@ -341,6 +345,7 @@ impl ItemPlan {
             size,
             paths,
             ring,
+            versions: versions::are_used(config),
         })
     }
 
@@ -430,6 +435,10 @@ impl ItemPlan {
                     .map_err(ItemError::Inventory)?,
             ),
         };
+        let source = match source {
+            Source::File(file) if self.versions => Source::Versioned(file),
+            source => source,
+        };
         let ring = self
             .ring
             .map(|p| SeedRingBuffer::new(p.seed, p.size, p.compressibility, p.dedupable))
@@ -466,52 +475,46 @@ fn without_input(config: &Value) -> Value {
 
 impl Items {
     /// These items and another view of them, which has the same indices, for
-    /// each of `n` further loads. With `names` they can get other ones.
-    pub fn share(self, n: usize, names: bool) -> Vec<Self> {
+    /// each of `n` further loads. With `versions` they can get other ones.
+    pub fn share(self, n: usize, versions: bool) -> Vec<Self> {
         let items = Arc::new(self);
-        let names = names.then(Renamed::new);
-        let view = |index| Self {
+        let versions = versions.then(Versions::new);
+        let view = |_| Self {
             size: items.size,
             paths: Vec::new(),
             ring: None,
-            source: Source::Shared(
-                items.clone(),
-                match &names {
-                    // Only the first load can create objects.
-                    Some(names) if index == 0 && items.ring.is_some() => {
-                        Some(names.clone().creator())
-                    }
-                    names => names.clone(),
-                },
-            ),
+            source: Source::Shared(items.clone(), versions.clone()),
         };
         (0..=n).map(view).collect()
     }
 
-    /// Nobody needs an object again after an operation on it.
+    /// Nobody needs an existing object again after an operation on it.
     pub fn end(&mut self) {
-        if let Source::Shared(_, Some(names)) = &mut self.source {
-            names.end();
-        }
-    }
-
-    /// The object has another name from now on, unless a manifest names the
-    /// version of it that is to be deleted.
-    pub fn rename(&self, index: u64, name: &str) {
-        if let Source::Shared(items, Some(names)) = &self.source
-            && !names.is_last()
-            && items.version(index).is_ok_and(|version| version.is_empty())
+        if let Source::Shared(items, Some(versions)) = &mut self.source
+            && items.ring.is_none()
         {
-            names.set(index, name);
+            versions.end();
         }
     }
 
-    /// Like [Self::path] with the last name of the object, also for the load
-    /// that has created it. Nobody can ask for it again.
-    pub fn last_path(&self, index: u64, buf: &mut String) -> Result<usize, String> {
-        let size = self.path(index, buf)?;
-        if let Source::Shared(_, Some(names)) = &self.source {
-            names.current(index, buf, true);
+    /// The object has this version from now on. It is empty for a new object
+    /// that did not get any.
+    pub fn set_version(&self, index: u64, version: &str) {
+        if let Source::Shared(_, Some(versions)) = &self.source {
+            versions.set(index, version);
+        }
+    }
+
+    /// Like [Self::versioned_path], and nobody asks for this object again.
+    pub fn last_path(
+        &self,
+        index: u64,
+        path: &mut String,
+        version: &mut String,
+    ) -> Result<usize, String> {
+        let size = self.versioned_path(index, path, version)?;
+        if let Source::Shared(_, Some(versions)) = &self.source {
+            versions.find(index, version, true);
         }
         Ok(size)
     }
@@ -520,7 +523,7 @@ impl Items {
     pub fn len(&self) -> Option<u64> {
         match &self.source {
             Source::Generated(_) | Source::Listing(_) => None,
-            Source::File(file) => Some(file.len()),
+            Source::File(file) | Source::Versioned(file) => Some(file.len()),
             Source::Canonical(manifest) => Some(manifest.sizes().items),
             Source::Shared(items, _) => items.len(),
         }
@@ -545,7 +548,7 @@ impl Items {
             }
             Source::Canonical(_) => buckets.add(base()),
             _ if self.ring.is_some() && !self.keep_places() => buckets.add(base()),
-            Source::File(file) => {
+            Source::File(file) | Source::Versioned(file) => {
                 buckets = file.buckets().clone();
                 if file.has_bare() {
                     buckets.add(base());
@@ -561,7 +564,7 @@ impl Items {
     pub fn keep_places(&self) -> bool {
         match &self.source {
             Source::Generated(_) => self.has_no_path(),
-            Source::File(_) => self.ring.is_some() && self.has_no_path(),
+            Source::File(_) | Source::Versioned(_) => self.ring.is_some() && self.has_no_path(),
             Source::Shared(items, _) => items.keep_places(),
             _ => false,
         }
@@ -584,7 +587,9 @@ impl Items {
     /// it.
     pub fn base_path(&self) -> Option<String> {
         match &self.source {
-            Source::File(file) if self.ring.is_none() && file.has_bare() => {
+            Source::File(file) | Source::Versioned(file)
+                if self.ring.is_none() && file.has_bare() =>
+            {
                 let mut path = String::new();
                 join(&mut path, &self.paths[0], "");
                 Some(path)
@@ -595,22 +600,12 @@ impl Items {
     }
 
     /// Whether a manifest has an object with a name that no item list can
-    /// have. An item file has none.
-    pub fn has_unlisted(&self) -> bool {
+    /// have, or a version if the list needs those. An item file has none.
+    pub fn has_unlisted(&self, versions: bool) -> bool {
         match &self.source {
-            Source::Canonical(manifest) => manifest.has_unlisted(),
-            Source::Shared(items, _) => items.has_unlisted(),
+            Source::Canonical(manifest) => manifest.has_unlisted(versions),
+            Source::Shared(items, _) => items.has_unlisted(versions),
             _ => false,
-        }
-    }
-
-    /// The version that a manifest names for an object. Empty means the
-    /// latest one.
-    pub fn version(&self, index: u64) -> Result<String, String> {
-        match &self.source {
-            Source::Canonical(manifest) => Ok(manifest.record(index)?.version),
-            Source::Shared(items, _) => items.version(index),
-            _ => Ok(String::new()),
         }
     }
 
@@ -626,7 +621,7 @@ impl Items {
                 items: 1,
                 ranges: vec![[self.size as u64; 2]],
             },
-            Source::File(file) => file.sizes().clone(),
+            Source::File(file) | Source::Versioned(file) => file.sizes().clone(),
             Source::Canonical(manifest) => manifest.sizes().clone(),
             Source::Listing(_) => SizeBounds::default(),
             Source::Shared(items, _) => items.sizes(),
@@ -691,18 +686,17 @@ impl Items {
                 buf.push_str(prefix);
                 Ok(0)
             }
-            Source::Shared(items, names) => {
-                let size = items.path(index, buf)?;
-                if let Some(names) = names {
-                    names.apply(index, buf);
-                }
-                Ok(size)
-            }
+            Source::Versioned(file) => file.with_row(index, |row| {
+                file_path(buf, &self.paths, self.ring.is_some(), row.name);
+                buf.truncate(versions::split(buf).0.len());
+                row.size
+            }),
+            Source::Shared(items, _) => items.path(index, buf),
         }
     }
 
-    /// Like [Self::path], and replace `version` with the one that a manifest
-    /// names for this object. It stays empty for an item file.
+    /// Like [Self::path], and replace `version` with that of the object. It is
+    /// empty for the latest one.
     pub fn versioned_path(
         &self,
         index: u64,
@@ -710,20 +704,46 @@ impl Items {
         version: &mut String,
     ) -> Result<usize, String> {
         version.clear();
-        let manifest = match &self.source {
-            Source::Canonical(manifest) => manifest,
-            Source::Shared(items, None) => return items.versioned_path(index, path, version),
-            Source::Shared(items, Some(_)) => {
-                *version = items.version(index)?;
-                return self.path(index, path);
+        match &self.source {
+            Source::Versioned(file) => file.with_row(index, |row| {
+                path.clear();
+                file_path(path, &self.paths, self.ring.is_some(), row.name);
+                let (object, listed) = versions::split(path);
+                version.push_str(listed);
+                path.truncate(object.len());
+                row.size
+            }),
+            Source::Canonical(manifest) => {
+                let record = manifest.record(index)?;
+                path.clear();
+                record_path(path, &self.paths, self.ring.is_some(), &record);
+                *version = record.version;
+                usize::try_from(record.size).map_err(|_| "unsupported object size".into())
             }
-            _ => return self.path(index, path),
-        };
-        let record = manifest.record(index)?;
-        path.clear();
-        record.path(path);
-        *version = record.version;
-        usize::try_from(record.size).map_err(|_| "unsupported object size".into())
+            Source::Shared(items, known) => {
+                let size = items.versioned_path(index, path, version)?;
+                if let Some(known) = known {
+                    known.find(index, version, false);
+                }
+                Ok(size)
+            }
+            _ => self.path(index, path),
+        }
+    }
+
+    /// The same for an operation. A new object has no version yet.
+    pub fn locate(
+        &self,
+        op: OpType,
+        index: u64,
+        path: &mut String,
+        version: &mut String,
+    ) -> Result<usize, String> {
+        if op == OpType::Create {
+            version.clear();
+            return self.path(index, path);
+        }
+        self.versioned_path(index, path, version)
     }
 
     /// Returns a slice of the shared ring when possible. Wrapped or stamped
@@ -792,7 +812,7 @@ impl Items {
                 };
                 (id, self.size, 0, stamp)
             }
-            Source::File(file) => file.with_row(index, |row| {
+            Source::File(file) | Source::Versioned(file) => file.with_row(index, |row| {
                 let stamp = (!ring.is_dedupable()).then(|| fnv1a_64(row.name.as_bytes()));
                 (row.offset, row.size, row.layer, stamp)
             })?,
@@ -885,7 +905,7 @@ impl Items {
         };
         match &self.source {
             Source::Generated(names) => writeln!(writer, "{path},{:x},{size},0/0", names.id(index)),
-            Source::File(file) => file
+            Source::File(file) | Source::Versioned(file) => file
                 .with_row(index, |row| {
                     // OperationImpl splits a relative source at the last slash.
                     // Its result joins it back in the same form as the input,

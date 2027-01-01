@@ -2,7 +2,7 @@
 //! was checked is private, since a later step may delete what it names.
 use crate::manifest::{MAX_ROW, Starts, Storage, resident};
 use crate::{MANIFEST_HEADER, SizeBounds, UNLISTED};
-use spt_core::buckets::Buckets;
+use spt_core::{buckets::Buckets, versions};
 use spt_integrity::{
     Completion, Error, Evidence, Producer, Proven, Record,
     publish::{Staged, open as open_inventory, read_at, unnamed},
@@ -28,6 +28,8 @@ pub(crate) struct Canonical {
     sizes: SizeBounds,
     /// An item file cannot have the name of each object.
     unlisted: bool,
+    /// It cannot have each version.
+    unversioned: bool,
     buckets: Buckets,
     /// Who has committed it, if that was asked for.
     claim: Option<Completion>,
@@ -160,7 +162,7 @@ impl Canonical {
         let mut cached = resident(length);
         let mut starts = Starts::new();
         let mut sizes = SizeBounds::default();
-        let mut unlisted = false;
+        let (mut unlisted, mut unversioned) = (false, false);
         let mut buckets = Buckets::default();
         let changed = "the integrity manifest changed while it was read";
         // Offsets are relative to the file, so keep the header as well.
@@ -171,6 +173,7 @@ impl Canonical {
             starts.add(sizes.items, offset);
             sizes.record(record.size);
             unlisted |= record.key.contains(UNLISTED) || record.bucket.contains(UNLISTED);
+            unversioned |= !versions::can_be_listed(&record.version);
             buckets.add(&record.bucket);
             if let Some(bytes) = &mut cached {
                 if bytes.is_empty() {
@@ -192,6 +195,7 @@ impl Canonical {
             starts,
             sizes,
             unlisted,
+            unversioned,
             buckets,
             claim: None,
         };
@@ -206,8 +210,8 @@ impl Canonical {
         &self.buckets
     }
 
-    pub(crate) fn has_unlisted(&self) -> bool {
-        self.unlisted
+    pub(crate) fn has_unlisted(&self, versions: bool) -> bool {
+        self.unlisted || (versions && self.unversioned)
     }
 
     pub(crate) fn record(&self, index: u64) -> Result<Record, String> {

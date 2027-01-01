@@ -138,6 +138,15 @@ impl Prepared for Participant {
         ready.then_some(self)
     }
 
+    fn adjust(mut self, stop: &AtomicBool, report: &mut Vec<u8>) -> Option<Self> {
+        let mut changed = driver::buckets::Report::default();
+        let targets = self.step.iter_mut().flat_map(PreparedStep::targets);
+        let done = driver::adjust(targets.collect(), stop, &mut changed);
+        *report = changed.encode(SETUP_LIMIT);
+        done.ok()?;
+        Some(self)
+    }
+
     fn validate(mut self, stop: &AtomicBool) -> Option<Self> {
         if let Some(step) = &mut self.step {
             step.validate(stop).ok()?;

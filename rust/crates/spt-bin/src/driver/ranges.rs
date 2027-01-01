@@ -320,6 +320,7 @@ pub(crate) trait Carrier: Connection {
     fn read(
         &mut self,
         path: &str,
+        version: &str,
         span: Span,
         reply: &mut Reply,
     ) -> impl Future<Output = Result<(), RequestError>>;
@@ -338,11 +339,12 @@ impl Carrier for super::Lane {
     async fn read(
         &mut self,
         path: &str,
+        version: &str,
         span: Span,
         reply: &mut Reply,
     ) -> Result<(), RequestError> {
         let client = self.client.as_mut().expect("an S3 load");
-        client.read_range(path, span, reply).await
+        client.read_range(path, version, span, reply).await
     }
 
     async fn remove(&mut self, request: &mut Request) -> Result<(), RequestError> {
@@ -370,6 +372,7 @@ pub(crate) struct Lane<C> {
     plan: Arc<Plan>,
     rng: fastrand::Rng,
     path: String,
+    version: String,
     size: usize,
     choice: Choice,
     /// The route of the next request, if it is open already.
@@ -395,7 +398,10 @@ impl<C: Carrier> Lane<C> {
         // It stays here if this is dropped.
         let reply = self.reply.insert(Reply::new(span));
         let result = match result {
-            Ok(()) => self.carrier.read(&self.path, span, reply).await,
+            Ok(()) => {
+                let (path, version) = (&self.path, &self.version);
+                self.carrier.read(path, version, span, reply).await
+            }
             closed => closed,
         };
         let received = reply.received();
@@ -465,7 +471,13 @@ impl<C: Carrier> Connection for Lane<C> {
                 index
             }
         };
-        self.choice = match plan.items.path(plan.row(index), &mut self.path) {
+        let (row, path) = (plan.row(index), &mut self.path);
+        let found = if plan.versions {
+            plan.items.versioned_path(row, path, &mut self.version)
+        } else {
+            plan.items.path(row, path)
+        };
+        self.choice = match found {
             Ok(_) if !spt_driver_s3::is_object(&self.path) => {
                 ranges.refuse().await;
                 Choice::Nothing("S3 cannot have an object with its name")
@@ -523,6 +535,7 @@ impl<C: Carrier> Connection for Lane<C> {
             }
             Failure::Storage
         })?;
+        plan.keep_version(row, &mut self.path, &self.version);
         if let Some(output) = &plan.output {
             plan.keep(output, index, row, &self.path, self.size)?;
         }
@@ -576,6 +589,7 @@ impl<W: Workload<Client: Carrier>> Workload for Ranged<W> {
             plan: self.1.clone(),
             rng: fastrand::Rng::new(),
             path: String::with_capacity(128),
+            version: String::new(),
             size: 0,
             choice: Choice::Nothing(""),
             opened: None,

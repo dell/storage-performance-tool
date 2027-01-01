@@ -235,11 +235,14 @@ fn a_plain_step_takes_a_manifest_as_its_item_file() {
         assert_eq!(items.len(), Some(2));
         assert_eq!(row(&items, 0), "/bucket/a/b,0,9,0/0\n");
         assert_eq!(row(&items, 1), "/bucket/bucket/c,0,40,0/0\n");
-        assert_eq!(
-            items.version(0).unwrap() + &items.version(1).unwrap(),
-            "v/+="
-        );
-        assert!(!items.has_unlisted());
+        let version = |index| {
+            let (mut path, mut version) = (String::new(), String::from("replaced"));
+            let size = items.versioned_path(index, &mut path, &mut version);
+            assert_eq!(size.unwrap() as u64, records[index as usize].size);
+            version
+        };
+        assert_eq!([version(0), version(1)], ["", "v/+="]);
+        assert!(!items.has_unlisted(false) && items.has_unlisted(true));
     }
     // New objects only get the keys.
     let mut config = input.config();
@@ -261,7 +264,7 @@ fn a_plain_step_takes_a_manifest_as_its_item_file() {
     assert!(
         Items::from_config(&input.config(), "READ")
             .unwrap()
-            .has_unlisted()
+            .has_unlisted(false)
     );
 }
 

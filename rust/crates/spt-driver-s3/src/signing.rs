@@ -131,12 +131,13 @@ impl Payload for &[u8] {
 
 /// A request without a payload, for the bytes `first` to `last` of an object.
 #[derive(Clone, Copy)]
-pub(super) struct Part {
+pub(super) struct Part<'a> {
     pub first: u64,
     pub last: u64,
+    pub query: Option<Query<'a>>,
 }
 
-impl Payload for Part {
+impl Payload for Part<'_> {
     const EXTRA: bool = true;
     const WHOLE: bool = false;
 
@@ -147,6 +148,10 @@ impl Payload for Part {
     // As in v5 and the AWS SDKs.
     fn unsigned(&self, out: &mut String) {
         write!(out, "Range: bytes={}-{}\r\n", self.first, self.last).unwrap();
+    }
+
+    fn query(&self) -> Option<Query<'_>> {
+        self.query
     }
 }
 
@@ -469,6 +474,8 @@ impl Signer {
                 buf.push_str(path);
                 if let Some(Query { resource, .. }) = query {
                     buf.extend([resource.0, resource.1]);
+                } else if let Some(arguments) = arguments {
+                    buf.push_str(&arguments.resource);
                 }
                 let signature = hmac::sign(secret, buf.as_bytes());
                 write!(out, "Date: {date}\r\nAuthorization: AWS {uid}:").unwrap();
@@ -610,7 +617,11 @@ pub(crate) mod tests {
             );
             signer.headers(&plain, "GET", "/bucket", none, time, &mut out);
             assert!(out.starts_with("GET /bucket?b=x/y&a=1 HTTP/1.1\r\n"));
-            let part = Part { first: 0, last: 4 };
+            let part = Part {
+                first: 0,
+                last: 4,
+                query: None,
+            };
             signer.headers(&plain, "GET", object, part, time, &mut out);
             assert!(out.starts_with("GET /bucket/k%20ey HTTP/1.1\r\n"));
 
@@ -627,6 +638,38 @@ pub(crate) mod tests {
             assert!(!out.contains("Authorization"));
             assert!(out.ends_with("\r\nDate: Tue, 14 Nov 2023 22:13:20 GMT\r\n\r\n"));
         }
+    }
+
+    #[test]
+    fn version_2_signs_the_arguments_that_name_a_resource() {
+        // Derived independently with Python hashlib and hmac.
+        let arguments = [
+            ("versionId", "x%2By"),
+            ("own", "1"),
+            ("response-content-type", "a/b"),
+            ("acl", ""),
+        ];
+        let credentials = Credentials {
+            uid: "example".into(),
+            region: "us-east-1".into(),
+            host: "example.org:9000".into(),
+            fixed: "User-Agent: spt\r\n".into(),
+            key: Secret::new(2, "sample").unwrap(),
+            options: Some(Arc::new(Options {
+                arguments: Arguments::new(arguments.into_iter()).unwrap(),
+                ..Options::default()
+            })),
+        };
+        let time = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        let (path, mut out) = ("/bucket/k", String::new());
+        Signer::default().headers(&credentials, "GET", path, &[][..], time, &mut out);
+        assert!(out.starts_with(
+            "GET /bucket/k?versionId=x%2By&own=1&response-content-type=a/b&acl= HTTP/1.1\r\n"
+        ));
+        assert!(
+            out.ends_with("\r\nAuthorization: AWS example:SPQlNcoyU9ujThcVTqtoSH+Zc4o=\r\n\r\n"),
+            "{out}"
+        );
     }
 
     #[test]
@@ -649,7 +692,11 @@ pub(crate) mod tests {
         for version in [2, 4] {
             let (mut ranged, mut whole) = (String::new(), String::new());
             let credentials = credentials(version);
-            let part = Part { first: 3, last: 9 };
+            let part = Part {
+                first: 3,
+                last: 9,
+                query: None,
+            };
             let mut signer = Signer::default();
             both(
                 &mut signer,

@@ -527,14 +527,13 @@ engine do the rest. Put them into a script, or behind `--engine-override`:
 | Setting | Effect |
 |---|---|
 | `storage.net.http.headers.NAME` | Send this header with every request. |
-| `storage.net.http.uri.args.NAME` | Add `NAME=VALUE` to the requests for objects, and to those that look at or create a bucket. Both need percent-encoding where a URL does. |
+| `storage.net.http.uri.args.NAME` | Add `NAME=VALUE` to the requests for whole objects, and to those that look at or create a bucket. Both need percent-encoding where a URL does. As in v5, requests with a query of their own do not have it: for versions, tags, lists and the deletion of many objects. |
 | `storage.net.http.read.metadata.only=true` | READ sends HEAD requests, and moves no data. |
 | `storage.auth.file` | Lines with a path, a user and a secret, separated by commas. The user of the longest path that has the object signs its requests. Nobody signs those of other objects. |
 | `storage.object.versioning=true` | Turn on the versioning of each bucket that the step uses. Operations name the versions that their lists have. |
 | `storage.object.tagging.enabled=true` | UPDATE replaces the tags of objects with `storage.object.tagging.tags`, READ requests their tags, and DELETE removes them. The objects stay as they are. |
 
-Scripts replace tags with `UpdateLoad`, and `StatLoad` sends HEAD requests as
-`spt run stat` does:
+Scripts replace tags with `UpdateLoad`, and send HEAD requests with `StatLoad`:
 
 ```javascript
 UpdateLoad.config({
@@ -543,10 +542,13 @@ UpdateLoad.config({
 }).run();
 ```
 
-With versioning, the list of a CREATE step names each object as `/bucket/key~VERSION`, and
-later READ and DELETE steps use exactly this version. `messages.log` says for each bucket
-whether its versioning was on already, whether SPT has turned it on, or why it did not.
-SPT never turns on what somebody has suspended, and never turns it off again.
+With versioning, the list of a CREATE step names each object as `/bucket/key~VERSION`.
+Later steps with versioning, or with tags, use exactly this version, or that of a
+manifest. If an object got no version and its name has a `~`, the list calls its version
+`null`, as S3 does. New objects only get the names of a list. `errors.log` has a warning
+for each bucket whose versioning SPT has turned on, or could not turn on.
+If it was on already, `messages.log` says so. SPT never turns on what somebody has
+suspended, and never turns it off again.
 
 Rules and differences from v5:
 
@@ -559,7 +561,16 @@ Rules and differences from v5:
 - With a list that names versions, UPDATE, READ and DELETE are about the tags of those
   versions. v5 takes the version for a part of the key, and with a manifest its DELETE
   removes the version itself.
-- SPT turns on versioning only after it has found all buckets of the step.
+- SPT turns on versioning only after it has found all buckets of the step, with workers
+  too. If the step then ends early, `errors.log` still says what was changed.
+- Ranged reads use the version of a list too. In v5 it is a part of the key there.
+- `spt run delete --items-file` needs a manifest to delete certain versions. As in v5, it
+  takes `~VERSION` in any other list for a part of the key.
+- A version cannot have `~`, `/` or `,`, because lists could not name it. An operation
+  fails if the service answers with such a version.
+- Version 2 signs the query arguments that name a part of an object or a bucket, as S3
+  asks for. v5 signs only the path.
+- SPT refuses own headers named `x-amz-meta-spt-integrity-*`.
 - Creating an object again adds a version to it. v5 takes its first version for a part
   of the key and creates another object.
 - `storage.auth.file` signs reads too. It cannot be combined with workers or with several

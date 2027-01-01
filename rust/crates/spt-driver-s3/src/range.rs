@@ -1,6 +1,6 @@
 //! Read a part of an object. Only an answer with exactly this part counts, as
 //! `RangeResponseValidator` of v5 has it. It is stricter than HTTP needs.
-use super::{Client, RequestError, signing};
+use super::{Client, RequestError, named, signing};
 use spt_core::range::Span;
 use spt_http::{Cause, Visitor};
 use std::time::SystemTime;
@@ -137,12 +137,14 @@ fn names(value: &[u8], span: Span) -> bool {
 }
 
 impl Client {
-    /// Request `span` of the object at `path` on the connection from before.
+    /// Request `span` of this version of the object at `path`, or of the latest
+    /// one if it is empty, on the connection from before.
     /// This ends with the connection if the answer does not count, because
     /// then nobody reads the rest of it, or knows what the server meant.
     pub async fn read_range(
         &mut self,
         path: &str,
+        version: &str,
         span: Span,
         reply: &mut Reply,
     ) -> Result<(), RequestError> {
@@ -156,6 +158,7 @@ impl Client {
         let part = signing::Part {
             first: span.first(),
             last: span.last(),
+            query: named(version, &mut self.query),
         };
         self.signer.headers(
             &self.credentials,

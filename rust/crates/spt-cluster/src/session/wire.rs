@@ -42,7 +42,7 @@ pub struct StepRequest {
     pub step: u64,
     #[prost(
         oneof = "step_request::Action",
-        tags = "3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15"
+        tags = "3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16"
     )]
     pub action: ::core::option::Option<step_request::Action>,
 }
@@ -86,6 +86,10 @@ pub mod step_request {
         /// failure, and what follows the last operation still happens.
         #[prost(message, tag = "15")]
         Enough(super::Empty),
+        /// After the Setup of all participants and before Validate: change what the
+        /// step may change on its targets.
+        #[prost(message, tag = "16")]
+        Adjust(super::Empty),
     }
 }
 #[allow(clippy::all)]
@@ -179,7 +183,7 @@ pub struct StepReply {
     /// The clock of this worker when it answered, in microseconds.
     #[prost(uint64, tag = "10")]
     pub clock: u64,
-    /// Poll only. What Setup has found, once.
+    /// Poll only. What Setup or Adjust has found, once.
     #[prost(bytes = "vec", tag = "11")]
     pub setup: ::prost::alloc::vec::Vec<u8>,
 }

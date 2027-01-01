@@ -1,5 +1,5 @@
 use super::*;
-use crate::fleet::{Fleet, Member, Session};
+use crate::fleet::{BUCKETS, Fleet, Member, Observer, Session};
 
 struct Live(Controller, Exit);
 
@@ -376,6 +376,93 @@ impl Prepared for Searcher {
         let file = tempfile::tempfile().unwrap();
         result.attach(Artifact::DeleteMarks, file).unwrap();
         result
+    }
+}
+
+/// Changes something on its target, and then takes its time.
+struct Changer {
+    found: Arc<Counters>,
+    fails: bool,
+}
+
+impl Prepared for Changer {
+    fn setup(self, _: bool, _: &AtomicBool, report: &mut Vec<u8>) -> Option<Self> {
+        self.found.preparing.fetch_add(1, Ordering::SeqCst);
+        report.push(0);
+        Some(self)
+    }
+
+    fn adjust(self, stop: &AtomicBool, report: &mut Vec<u8>) -> Option<Self> {
+        // After the setup of all participants.
+        report.push(self.found.preparing.load(Ordering::SeqCst) as u8);
+        self.found.started.fetch_add(1, Ordering::SeqCst);
+        let both = || self.found.started.load(Ordering::SeqCst) == 2;
+        while !(self.fails && both() || stop.load(Ordering::Acquire)) {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        report.push(9);
+        None
+    }
+
+    fn execute(self, _: &AtomicBool) -> Finished {
+        unreachable!()
+    }
+}
+
+#[tokio::test]
+async fn every_change_on_a_target_is_known_even_if_the_step_ends() {
+    for (fails, cancels) in [(true, false), (false, true), (false, false)] {
+        let counts = Arc::new(Counters::default());
+        let (mut members, mut pipes) = (Vec::new(), Vec::new());
+        for first in [true, false] {
+            let (pipe, key, worker, contact) = bind(LONG).await;
+            let counts = counts.clone();
+            let exit = tokio::spawn(worker.serve_with_steps(LONG, move |_, steps| {
+                steps.run(0, move |_, _| {
+                    Some(Changer {
+                        found: counts.clone(),
+                        fails: fails && first,
+                    })
+                })
+            }));
+            let client = Controller::open(&contact, key, &build()).await.unwrap();
+            pipes.push(pipe);
+            members.push(Member::new(Live(client, exit)));
+        }
+        let mut fleet = Fleet::new(members);
+        let observer = Observer::new(2);
+        let cancel = flag();
+        if cancels {
+            let (counts, cancel) = (counts.clone(), cancel.clone());
+            tokio::spawn(async move {
+                while counts.started.load(Ordering::SeqCst) < 2 {
+                    sleep(Duration::from_millis(1)).await;
+                }
+                cancel.store(true, Ordering::Release);
+            });
+        }
+        let inputs = (0..2).map(|_| {
+            let mut step = input(false);
+            let settings = json!({"storage-driver-type":"s3", "storage-object-versioning":true});
+            step.loads[0].config.merge(&settings).unwrap();
+            step
+        });
+        let end = std::time::Instant::now() + Duration::from_millis(700);
+        let end = (!fails && !cancels).then_some(end);
+        let (run, _updates) =
+            fleet.observed_at(inputs.collect(), cancel, end, Some(observer.clone()));
+        let result = timeout(LONG, run).await.unwrap();
+        assert_eq!(
+            result.err(),
+            Some(match (fails, cancels) {
+                (true, _) => BUCKETS,
+                (_, true) => "worker preparation cancelled",
+                _ => "worker preparation timed out",
+            })
+        );
+        let reports: Vec<_> = observer.adjusted().collect();
+        assert_eq!(reports, [[2, 9]; 2], "{fails} {cancels}");
+        fleet.close().await.unwrap();
     }
 }
 

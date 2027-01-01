@@ -29,6 +29,8 @@ pub(super) struct Arguments {
     pub sent: String,
     /// What version 4 signs.
     pub signed: String,
+    /// What version 2 signs after the path. It leaves the other ones out.
+    pub resource: String,
 }
 
 impl Options {
@@ -59,17 +61,61 @@ impl Arguments {
         let parts = sent.split('&').filter(|part| !part.is_empty());
         let mut parts: Vec<_> = parts
             .map(|part| part.split_once('=').unwrap_or((part, "")))
-            .map(|(name, value)| (canonical(name), canonical(value)))
+            .map(|(name, value)| (decoded(name), decoded(value)))
+            .collect();
+        let mut resource = String::new();
+        parts.sort_unstable();
+        for (name, value) in &parts {
+            let name = String::from_utf8_lossy(name);
+            if SUBRESOURCES.contains(&&*name) || name.starts_with("response-") {
+                resource.push(if resource.is_empty() { '?' } else { '&' });
+                resource.push_str(&name);
+                if !value.is_empty() {
+                    resource.push('=');
+                    resource.push_str(&String::from_utf8_lossy(value));
+                }
+            }
+        }
+        let mut parts: Vec<_> = (parts.iter())
+            .map(|(name, value)| (encoded(name), encoded(value)))
             .collect();
         parts.sort_unstable();
         let parts: Vec<_> = parts.iter().map(|(k, v)| format!("{k}={v}")).collect();
         let signed = parts.join("&");
-        Ok(Some(Self { sent, signed }))
+        Ok(Some(Self {
+            sent,
+            signed,
+            resource,
+        }))
     }
 }
 
-/// Decoded as far as that is possible, and encoded as signing needs it.
-fn canonical(text: &str) -> String {
+/// The arguments that name a part of a bucket or an object, or another answer.
+const SUBRESOURCES: [&str; 20] = [
+    "acl",
+    "cors",
+    "delete",
+    "lifecycle",
+    "location",
+    "logging",
+    "notification",
+    "partNumber",
+    "policy",
+    "requestPayment",
+    "restore",
+    "tagging",
+    "torrent",
+    "uploadId",
+    "uploads",
+    "versionId",
+    "versioning",
+    "versions",
+    "website",
+    "object-lock",
+];
+
+/// Decoded as far as that is possible.
+fn decoded(text: &str) -> Vec<u8> {
     let mut bytes = Vec::with_capacity(text.len());
     let mut rest = text.as_bytes();
     while let Some((&first, tail)) = rest.split_first() {
@@ -82,8 +128,13 @@ fn canonical(text: &str) -> String {
             rest = tail;
         }
     }
-    let mut out = String::with_capacity(text.len());
-    crate::encode_bytes::<false>(&bytes, &mut out);
+    bytes
+}
+
+/// As signing needs it.
+fn encoded(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len());
+    crate::encode_bytes::<false>(bytes, &mut out);
     out
 }
 
@@ -256,6 +307,11 @@ mod tests {
         let all = all.unwrap().unwrap();
         assert_eq!(all.sent, "b=x/y+z&a=%7e%2f%zz&c=1&a=0");
         assert_eq!(all.signed, "a=0&a=~%2F%25zz&b=x%2Fy%2Bz&c=1");
+        assert_eq!(all.resource, "");
+        let all = of(&[("versionId", "x%2By"), ("aclx", "1"), ("acl", "")]);
+        let all = all.unwrap().unwrap();
+        assert_eq!(all.signed, "acl=&aclx=1&versionId=x%2By");
+        assert_eq!(all.resource, "?acl&versionId=x+y");
         for bad in ["a b", "a#b", "ü", "a\r\nb"] {
             assert!(of(&[("a", bad)]).is_err());
             assert!(of(&[(bad, "a")]).is_err());

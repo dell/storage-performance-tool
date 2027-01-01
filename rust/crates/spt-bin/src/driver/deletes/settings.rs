@@ -65,7 +65,7 @@ impl Settings {
             Some("cannot use ordinary successful-item output")
         } else if crate::settings::byte_limit(v)? > 0 {
             Some("moves no data and cannot use load-step-limit-size")
-        } else if v["storage"]["integrity"]["mode"] != "metadata" {
+        } else if !spt_core::in_metadata_mode(v) {
             Some(
                 "needs storage-integrity-mode=metadata, as it deletes what an integrity manifest lists",
             )
