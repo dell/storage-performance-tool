@@ -7,6 +7,7 @@ received, by its own code, and the checksum of each object.
 import base64
 import hashlib
 import hmac
+import itertools
 import json
 import re
 from collections import Counter
@@ -163,15 +164,24 @@ class Run(buckets.Run):
 
     def __init__(self, *args, mode=None, **settings):
         super().__init__(*args, mode=Has() if mode is None else mode, **settings)
-        self.seen = self.server.seen
+        self.seen, self.tags = self.server.seen, self.server.tags
 
     def about(self, *methods, objects=True):
         """The requests about objects, or else those about buckets."""
         return [seen for seen in self.seen if (not methods or seen.method in methods)
                 and ("/" in seen.target.partition("?")[0][1:]) == objects]
 
-    def lines(self, text, step=-1):
-        log = (self.steps[step] / "messages.log").read_text().splitlines()
+    def named(self, *methods):
+        """The objects that the requests were for, with the version that they named."""
+        found = []
+        for seen in self.about(*methods):
+            path, _, query = seen.target.partition("?")
+            version = dict(parse_qsl(query)).get("versionId")
+            found.append(unquote(path) + (f"~{version}" if version else ""))
+        return sorted(found)
+
+    def lines(self, text, step=-1, name="messages.log"):
+        log = (self.steps[step] / name).read_text().splitlines()
         return [line.split(" | ")[-1].partition(": ")[2] for line in log if text in line]
 
 
@@ -338,6 +348,162 @@ def what_has_no_effect_is_said(run, work):
             ("storage.object.fsAccess has no effect on S3 drivers", "--storage-object-fsAccess=true")):
         r = run(engine("create", 5, *args))
         assert r.code == 0 and text in " ".join(r.lines("")) and "hidden-token" not in r.output, r.output
+
+
+def tagging(**tags):
+    return ["--storage-object-tagging-enabled=true", *(f"--storage-object-tagging-tags-{name}={value}" for name, value in tags.items())]
+
+
+@case
+def a_step_can_work_with_tags(run, work):
+    objects = stored(20)
+    items = f"--item-input-file={mixed.listing(work, objects, objects, 'items')}"
+    document = (b'<?xml version="1.0" encoding="UTF-8"?>\n<Tagging xmlns="http://s3.amazonaws.com/doc/2006-03-01/">\n\t<TagSet>\n'
+                b"\t\t<Tag><Key>a</Key><Value>x &amp; y</Value></Tag>\n\t\t<Tag><Key>b.c</Key><Value>2</Value></Tag>\n\t</TagSet>\n</Tagging>\n")
+    given = tagging(**{"b.c": 2, "a": "x &amp; y"})
+    for version in 2, 4:
+        for op, method, repeat in ("update", "PUT", 1), ("read", "GET", 1), ("delete", "DELETE", 1), ("update", "PUT", 3), ("delete", "DELETE", 3):
+            more = ["--load-op-recycle-mode=true"] if repeat > 1 else []
+            r = run(engine(op, 20 * repeat, *given, *more, items, version=version), objects=objects)
+            assert r.code == 0 and Counter(seen.method for seen in r.about()) == {method: 20 * repeat}, r.output
+            assert {seen.target.partition("?")[2] for seen in r.about()} == {"tagging="} and len(r.objects) == 20, r.seen
+            assert r.named() == sorted([*objects] * repeat), r.named()
+            assert r.tags == ({path: document for path in objects} if op == "update" else {}), r.tags
+            assert (r.total("CountSucc"), r.total("Size")) == (20 * repeat, 0), r.output
+            assert f",{op.upper()}," in (r.steps[-1] / "metrics.total.csv").read_text(), op
+            assert r.lines("Tagging") == ["S3 Object Tagging Mode Enabled"], r.lines("")
+    with fleet(work) as workers:
+        r = run(engine("update", 20, *given, items, *workers.args), objects=objects)
+        assert r.code == 0 and len(r.tags) == 20, r.output
+    # Tags are not an object.
+    gone = stored(20) | {"/fixture/gone": []}
+    items = f"--item-input-file={mixed.listing(work, {path: [('', b'', {})] for path in gone}, gone, 'gone')}"
+    r = run(engine("update", 21, *given, items), objects=objects)
+    assert r.code == 0 and (r.total("CountSucc"), r.total("CountFail")) == (20, 1) and len(r.objects) == 20, r.output
+
+
+@case
+def tags_need_a_step_of_their_own(run, work):
+    objects = stored(3)
+    items = f"--item-input-file={mixed.listing(work, objects, objects, 'items')}"
+    for text, op, *args in (
+            ("object tagging is not supported for CREATE", "create"),
+            ("object tagging is not supported for STAT", "stat", items),
+            ("needs reads without load.op.read.range", "read", items, "--load-op-read-range-size=10"),
+            ("needs storage.integrity.mode=none", "read", items, "--storage-integrity-mode=metadata",
+             "--storage-integrity-input-provenance=external"),
+            ("needs storage.driver.type=s3", "read", items, *rdma_integrity.ENGINE, rdma_integrity.ONE),
+            ("storage.object.tagging.tags.bad cannot be in an XML document", "update", items, *tagging(bad="a<b"))):
+        r = run(engine(op, 3, *tagging(a=1), *args), objects=objects)
+        assert r.code == 2 and text in r.output and not r.seen, (text, r.code, r.output)
+    r = run(engine("update", 3, items), objects=objects)
+    assert r.code == 2 and "load.op.type=update only replaces the tags of objects" in r.output and not r.seen, r.output
+    r = run(mixed.script(work, {"get": 50, "put": 50}, {}, "--load-op-limit-count=10", *tagging(a=1), pool=items.partition("=")[2]),
+            objects=objects)
+    assert r.code == 1 and "object tagging is not supported for mixed steps" in r.output and not r.seen, r.output
+
+
+VERSIONS = "--storage-object-versioning=true"
+
+
+@case
+def names_follow_the_versions_of_objects(run, work):
+    loads = [stages.load("create", 30), stages.load("read"), stages.load("stat"), stages.load("delete")]
+    for version in 2, 4:
+        r = run([*stages.script(work, "Pipeline", loads, VERSIONS), f"--storage-auth-version={version}"], mode=Has(versioning="Enabled"))
+        names = r.named("GET")
+        assert r.code == 0 and len(set(names)) == 30 and all(re.search(r"~v\d+\.\+=$", name) for name in names), (r.output, names)
+        assert r.named("HEAD") == r.named("DELETE") == names and not r.objects, (r.named("HEAD"), r.named("DELETE"))
+        assert r.named("PUT") == sorted(name.partition("~")[0] for name in names), r.named("PUT")
+    # A list has them too, for a later run.
+    left = work.with_name("left.csv")
+    for op, route in itertools.product(("create", "read"), ([], ["--storage-net-interfaces=lo"])):
+        left.unlink(missing_ok=True)
+        if op == "create":
+            r = run(engine("create", 30, VERSIONS, *route, f"--item-output-file={left}"), mode=Has(versioning="Enabled"))
+            made = {path: list(held) for path, held in r.objects.items()}
+            expected = sorted(f"{path}~{held[-1][0]}" for path, held in made.items())
+        else:
+            old = {path: [*held, ("newer", b"x", {})] for path, held in made.items()}
+            r = run(engine("read", 30, VERSIONS, *route, f"--item-input-file={listed}", f"--item-output-file={left}"),
+                    objects=old, mode=Has(versioning="Enabled"))
+            assert r.named("GET") == expected and r.total("Size") == 30 << 10, (r.output, r.named("GET"))
+        names = sorted(line.split(",")[0] for line in left.read_text().splitlines())
+        assert r.code == 0 and names == expected, (r.output, names)
+        listed = work.with_name("listed.csv")
+        listed.write_bytes(left.read_bytes())
+    with fleet(work) as workers:
+        r = run(engine("delete", 30, VERSIONS, f"--item-input-file={listed}", *workers.args), objects=old, mode=Has(versioning="Enabled"))
+        assert r.code == 0 and r.named("DELETE") == expected, (r.output, r.named("DELETE"))
+        assert {path: held[-1][0] for path, held in r.objects.items()} == dict.fromkeys(made, "newer"), r.objects
+    # Without the setting, it is a part of the key as any other.
+    r = run(engine("read", 30, f"--item-input-file={listed}"), objects={name: made[name.partition("~")[0]] for name in expected})
+    assert r.code == 0 and {seen.target.partition("?")[2] for seen in r.about("GET")} == {""}, r.output
+
+
+@case
+def a_mixed_step_deletes_the_versions_that_it_made(run, work):
+    r = run(mixed.script(work, {"put": 60, "delete": 40}, {}, "--load-op-limit-count=200", VERSIONS, output="/fixture"),
+            mode=Has(versioning="Enabled"))
+    deleted = r.named("DELETE")
+    assert r.code == 0 and deleted and all("~v" in name for name in deleted), (r.output, deleted)
+    assert {name.partition("~")[0] for name in deleted}.isdisjoint(r.objects), deleted
+    # Its list has each object that it made, also if it is gone.
+    made = mixed.Run.created(r)
+    left = {f"{path}~{held[-1][0]}" for path, held in r.objects.items()}
+    assert sorted(made) == sorted({*deleted, *left}) and sorted(name.partition("~")[0] for name in made) == r.named("PUT"), made
+
+
+@case
+def a_bucket_can_get_versions(run, work):
+    left = "SPT left it alone, and the run goes on un-versioned"
+    unread = "could not read the versioning state ({}); SPT sent no request to enable it, and the run goes on un-versioned"
+    other = "the versioning status \"{}\" is neither Enabled nor Suspended; " + left
+    document = lambda text: VERSIONING.format(f"<Status>{text}</Status>").encode()
+    get, put = ("GET", "fixture?versioning"), ("PUT", "fixture?versioning")
+    for state, replies, asked, level, text in (
+            ("Enabled", (), "GET", "INFO", "versioning is already enabled"),
+            (None, (), "GET PUT", "WARN", "versioning enabled by this run (the bucket had never been versioned)"),
+            (document(" "), (), "GET PUT", "WARN", "versioning enabled by this run (the bucket had never been versioned)"),
+            ("Suspended", (), "GET", "WARN", f"versioning is suspended; {left}"),
+            (document("On\n hold"), (), "GET", "WARN", other.format("On hold")),
+            (document("x" * 70), (), "GET", "WARN", other.format("x" * 64 + "...")),
+            (b"<Error/>", (), "GET", "WARN", unread.format("GET ?versioning returned a body that is not a VersioningConfiguration SPT can read")),
+            (None, {get: 403}, "GET", "WARN", unread.format("GET ?versioning returned 403")),
+            (None, {put: 503}, "GET PUT", "WARN", "could not enable versioning (PUT ?versioning returned 503); the run goes on un-versioned")):
+        for name in VERSIONS, "--storage-net-http-versioning=true":
+            r = run(engine("create", 5, name), mode=Has(["fixture"], replies, state))
+            about = [seen.method for seen in r.about(objects=False) if "versioning" in seen.target]
+            assert r.code == 0 and about == asked.split() and r.total("CountSucc") == 5, (state, about, r.output)
+            logs = {"INFO": "messages.log", "WARN": "errors.log"}
+            assert r.lines("bucket fixture:", name=logs.pop(level)) == [f"bucket fixture: {text}"], (r.lines(""), r.lines("", name="errors.log"))
+            assert not r.lines("bucket fixture:", name=logs.popitem()[1]), r.lines("")
+    r = run(engine("create", 5), mode=Has())
+    assert r.code == 0 and not [seen for seen in r.seen if "versioning" in seen.target], r.seen
+
+
+@case
+def no_bucket_changes_before_all_are_there(run, work):
+    loads = [stages.weighted("create", 50, 10), stages.weighted("create", 50, 10)]
+    for load, path, provision in zip(loads, ("/a", "/b"), (True, False)):
+        load["item"]["output"] = {"path": path}
+        load["storage"] = {"targetBucket": {"provision": provision}}
+    versioned = lambda r: [(seen.method, seen.target) for seen in r.seen if "versioning" in seen.target]
+    r = run(stages.script(work, "Weighted", loads, VERSIONS), mode=Has(["a"]))
+    assert r.code == 1 and 'target bucket "b" does not exist' in r.output and not versioned(r), (r.output, versioned(r))
+    r = run(stages.script(work, "Weighted", loads, VERSIONS), mode=Has(["b"]))
+    # The server has one state for both of them.
+    expected = [("GET", "/a"), ("PUT", "/a"), ("GET", "/b")]
+    assert r.code == 0 and versioned(r) == [(method, f"{name}?versioning=") for method, name in expected], (r.output, versioned(r))
+
+
+@case
+def each_bucket_is_named_once(run, work):
+    with fleet(work) as workers:
+        r = run(engine("create", 60, VERSIONS, "--storage-targetBucket-count=3", *workers.args, path="/ps"),
+                mode=Has([f"ps-{i}" for i in range(3)], versioning="Enabled"))
+        said = [f"bucket ps-{i}: versioning is already enabled" for i in range(3)]
+        assert r.code == 0 and r.lines("versioning is") == said, (r.output, r.lines(""))
 
 
 @case

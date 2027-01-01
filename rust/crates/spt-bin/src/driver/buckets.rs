@@ -1,5 +1,6 @@
 //! The buckets that a step uses. All of them are checked before it starts, and
 //! a missing one is created if the step writes to it.
+mod versions;
 use super::mixed;
 use crate::artifacts;
 use serde::{Deserialize, Serialize};
@@ -16,6 +17,7 @@ use std::{
     collections::HashSet,
     fmt,
     future::Future,
+    io,
     path::Path,
     sync::{
         Mutex,
@@ -23,6 +25,8 @@ use std::{
     },
     time::{Duration, Instant},
 };
+
+use versions::State;
 
 /// How long one request may take.
 const REQUEST: Duration = Duration::from_secs(30);
@@ -224,6 +228,24 @@ impl Targets {
         written.map(|bucket| &*bucket.name)
     }
 
+    /// What they say of the versions of their objects, except for those that
+    /// have been asked already. None of them is missing.
+    pub async fn versions(&self, known: &Report, mut errand: Errand<'_>) -> Result<Report, String> {
+        let mut report = Report::default();
+        for Wanted { name, .. } in &self.0 {
+            if known.versions.iter().all(|(other, _)| other != name) {
+                let state = State::settle(&mut errand, &format!("/{name}")).await?;
+                report.versions.push((name.clone(), state));
+            }
+        }
+        Ok(report)
+    }
+
+    /// The same buckets again, after [Self::apart].
+    pub fn join(&mut self, others: Self) {
+        self.0.splice(..0, others.0);
+    }
+
     /// Those that are not in `others`, which stay here.
     pub fn apart(&mut self, others: &HashSet<String>) -> Self {
         let all = std::mem::take(&mut self.0);
@@ -353,6 +375,9 @@ impl fmt::Display for Refusal {
 pub(crate) struct Report {
     /// Each bucket that is there now, and whether this step has created it.
     found: Vec<(String, bool)>,
+    /// What each of them says of versions, if the step works with these.
+    #[serde(default)]
+    versions: Vec<(String, State)>,
     /// What ended the check.
     pub refusal: Option<Refusal>,
     /// Why a worker could not even prepare the step.
@@ -380,6 +405,7 @@ impl Report {
     /// What the check of another load has found, after this one.
     pub fn add(&mut self, other: Self) {
         self.found.extend(other.found);
+        self.versions.extend(other.versions);
         self.refusal = self.refusal.take().or(other.refusal);
     }
 
@@ -391,6 +417,7 @@ impl Report {
             return encoded;
         }
         self.found.clear();
+        self.versions.clear();
         serde_json::to_vec(&self).unwrap_or_default()
     }
 
@@ -405,8 +432,13 @@ impl Report {
         }
         let found = report.found.iter().map(|(name, _)| name);
         let refused = report.refusal.iter().map(|refusal| &refusal.bucket);
+        let asked = report.versions.iter().map(|(name, _)| name);
+        if !report.versions.iter().all(|(_, state)| state.is_safe()) {
+            return None;
+        }
         found
             .chain(refused)
+            .chain(asked)
             .all(|name| (1..=MAX_BUCKET).contains(&name.len()) && !name.contains(is_disruptive))
             .then_some(report)
     }
@@ -434,7 +466,31 @@ impl Report {
             ("INFO", format!("{id}: {what} target bucket \"{name}\""))
         });
         artifacts::log(dir, "messages.log", "TargetBucketProvisioning", lines)
+            .and_then(|()| self.note_versions(dir, id))
             .map_err(|_| "cannot write the notes of the step".into())
+    }
+
+    /// As in v5, each step says this, and its warnings are beside its errors.
+    fn note_versions(&self, dir: &Path, id: &str) -> io::Result<()> {
+        let notes = self.versions.iter().map(|(name, state)| state.note(name));
+        let notes = notes.map(|(level, text)| (level, format!("{id}: {text}")));
+        let (good, bad): (Vec<_>, Vec<_>) = notes.partition(|(level, _)| *level == "INFO");
+        for (name, lines) in [("messages.log", good), ("errors.log", bad)] {
+            if !lines.is_empty() {
+                artifacts::log(dir, name, "BucketVersioningNotice", lines)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// What another worker of the same step says of the versions in buckets
+    /// that are not here yet.
+    pub fn add_versions(&mut self, other: Self) {
+        for (name, state) in other.versions {
+            if self.versions.iter().all(|(known, _)| *known != name) {
+                self.versions.push((name, state));
+            }
+        }
     }
 }
 

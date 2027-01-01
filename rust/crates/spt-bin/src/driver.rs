@@ -467,6 +467,8 @@ pub struct Target {
     /// For the check of the buckets, whose requests can take turns.
     errands: ClientConfig,
     buckets: buckets::Targets,
+    /// Those that no load of the step creates.
+    others: Option<buckets::Targets>,
     checked: bool,
     create: bool,
 }
@@ -596,6 +598,7 @@ impl TargetSettings {
             errands: config.apart(),
             config,
             buckets,
+            others: None,
             checked: false,
             create: self.create,
         })
@@ -618,19 +621,31 @@ pub(crate) fn check(
     let mut report = buckets::Report::default();
     for target in &mut targets {
         let others = target.buckets.apart(&written);
-        report.add(target.check(&others, first, cancel)?);
+        report.add(target.ask(first, cancel, async |errand| others.check(errand).await)?);
+        target.others = Some(others);
         if report.refusal.is_some() {
             return Ok(report);
         }
     }
     // Another load may use what one creates.
     targets.sort_by_key(|target| !target.create);
-    for target in targets {
-        report.add(target.check(&target.buckets, first, cancel)?);
+    for target in &mut targets {
+        let buckets = &target.buckets;
+        report.add(target.ask(first, cancel, async |errand| buckets.check(errand).await)?);
         if report.refusal.is_some() {
             return Ok(report);
         }
         target.checked = true;
+    }
+    // This can change a bucket, so the step should be able to start.
+    for target in targets.iter_mut().filter(|t| t.config.versions()) {
+        if let Some(others) = target.others.take() {
+            target.buckets.join(others);
+        }
+        let buckets = &target.buckets;
+        let ask = async |errand: buckets::Errand<'_>| buckets.versions(&report, errand).await;
+        let found = target.ask(first, cancel, ask)?;
+        report.add(found);
     }
     Ok(report)
 }
@@ -670,11 +685,12 @@ impl Target {
         self.config
     }
 
-    fn check(
+    /// Do something about the buckets within the time for it.
+    fn ask(
         &self,
-        buckets: &buckets::Targets,
         first: bool,
         cancel: &AtomicBool,
+        work: impl AsyncFnOnce(buckets::Errand<'_>) -> Result<buckets::Report, String>,
     ) -> Result<buckets::Report, String> {
         let late = buckets::LATE;
         let budget = match self.deadline {
@@ -692,7 +708,7 @@ impl Target {
                 deadline: self.deadline,
                 cancel,
             };
-            buckets.check(errand).await
+            work(errand).await
         })?;
         if self.deadline.is_some_and(|end| Instant::now() >= end) {
             return Err(late.into());

@@ -367,6 +367,8 @@ impl Scenario {
             "Load" | "MixedLoad" | "PipelineLoad" | "WeightedLoad" => None,
             "PreconditionLoad" | "CreateLoad" => Some("create"),
             "ReadLoad" => Some("read"),
+            "UpdateLoad" => Some("update"),
+            "StatLoad" => Some("stat"),
             "DeleteLoad" => Some("delete"),
             "ListLoad" => Some("list"),
             "NoopLoad" => Some("noop"),
@@ -784,7 +786,9 @@ impl ValidatedStep {
                 check_listed(worst, op).map_err(|reason| place.explain(reason.into()))?;
             }
             if place.hands_over() && place.index == 0 {
+                // They are taken from the end.
                 views = load.plan.items.share(n - 1, versions);
+                views.reverse();
                 load.plan.items = views.pop().expect("the view of the first load");
             }
             loads.push(load);

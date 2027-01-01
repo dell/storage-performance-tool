@@ -252,6 +252,8 @@ fn dispatch(
             | "CreateLoad"
             | "PreconditionLoad"
             | "ReadLoad"
+            | "UpdateLoad"
+            | "StatLoad"
             | "DeleteLoad"
             | "ListLoad"
             | "NoopLoad"

@@ -12,6 +12,7 @@ requests about buckets are compared without their number.
 import csv
 import hashlib
 import importlib.util
+import re
 from pathlib import Path
 from urllib.parse import parse_qsl
 
@@ -57,10 +58,16 @@ for version in 2, 4:
     case(f"update-tags-v{version}", [load("update", input=OLD)], [40], *TAGS, objects=40, version=version)
     case(f"versions-v{version}", [load("create", 40), load("read"), load("delete")], [40] * 3, VERSIONS, *SERIAL,
          versioning="Enabled", version=version)
+unknown = options.VERSIONING.format("<Status>On hold</Status>").encode()
+for name, (versioning, replies) in {"never": (None, ()), "suspended": ("Suspended", ()), "unknown": (unknown, ()),
+                                    "unreadable": (b"<Error/>", ()), "closed": (None, {("GET", "fixture?versioning"): 403}),
+                                    "fixed": (None, {("PUT", "fixture?versioning"): 503})}.items():
+    case(f"bucket-{name}", [load("create", 20)], [20], VERSIONS, *SERIAL, versioning=versioning, replies=replies)
 for name in options.CHECKSUMS:
     case(f"checksum-{name}", [load("create", 20)], [20], *SERIAL, *options.checksum(name))
 case("read-tags", [load("read", input=OLD)], [40], *TAGS, objects=40)
 case("delete-tags", [load("delete", input=OLD)], [40], *TAGS, objects=40)
+case("stat", [load("stat", input=OLD)], [40], objects=40)
 case("metadata-only", [load("read", input=OLD)], [40], options.HEAD, objects=40)
 
 
@@ -86,22 +93,32 @@ class Pair(steps.Pair):
         return super().java(directory, script, [*args, f"--storage-auth-version={self.case['version']}"])
 
     def asked(self, server):
+        # v5 does not say that a request without content has none. The numbers of versions follow the order of the
+        # requests, and the server has only the right one for each object.
+        empty = ("content-length", "0")
+        # v5 has the tags in the order of the settings. The server has checked the digest of the document.
+        tagged = lambda seen: "tagging" in seen.target and seen.method == "PUT"
         about = lambda seen: (seen.method, options.unquote(seen.target.partition("?")[0]),
-                              sorted(parse_qsl(seen.target.partition("?")[2], keep_blank_values=True)), seen.user,
-                              sorted((name.lower(), value) for name, value in seen.headers.items() if name.lower() not in OWN),
-                              hashlib.sha256(seen.data or b"").hexdigest())
+                              sorted((name, "its own" if name == "versionId" else value) for name, value in
+                                     parse_qsl(seen.target.partition("?")[2], keep_blank_values=True)), seen.user,
+                              sorted({(name.lower(), value) for name, value in seen.headers.items() if name.lower() not in
+                                      (*OWN, *(["content-md5"] if tagged(seen) else []))} - {empty}),
+                              sorted(seen.data.split(b"\n")) if tagged(seen) else hashlib.sha256(seen.data or b"").hexdigest())
         entries = list(map(about, server.seen))
         return {"requests": sorted(entry for entry in entries if entry[1].count("/") > 1),
                 "about buckets": sorted({str(entry) for entry in entries if entry[1].count("/") == 1}),
-                "left": sorted(server.objects), "tags": dict(server.tags), "versioned": server.versioned}
+                "left": sorted(server.objects), "tags": {path: sorted(tags.split(b"\n")) for path, tags in server.tags.items()}, "versioned": server.versioned}
 
     def step(self, step, places):
         found = super().step(step, places)
         lines = [line.split(" | ") for name in ("messages.log", "errors.log") for line in (step / name).read_text().splitlines()]
         words = "ersioning", "Checksum", "Tagging", "HEAD requests", "credential pairs"
         # v5 can say the same more than once.
-        found["told"] = sorted({(line[1].strip(), line[-1].removeprefix(f"{step.name}: ")) for line in lines
+        # v5 adds the reason to a status.
+        found["told"] = sorted({(line[1].strip(), re.sub(r"(returned \d{3})[ \w]*", r"\1", line[-1].removeprefix(f"{step.name}: "))) for line in lines
                                 if any(word in line[-1] for word in words)})
+        # Only v5 needs a file to pass notices on.
+        found["files"] = [name for name in found["files"] if name != "bucket.versioning.log"]
         return found
 
 
@@ -109,6 +126,14 @@ def compare(given, name, top):
     pair = Pair(given, name, top / name)
     java, java_output = pair.engine(False), pair.output + pair.log
     native, native_output = pair.engine(True), pair.output + pair.log
+    for name, step in java["steps"].items():
+        # v5 writes this only for some operations, so there is nothing to compare for others.
+        if "operation.lifecycle.csv" not in step["files"] and name in native["steps"]:
+            other = native["steps"][name]
+            other["files"] = [file for file in other["files"] if not file.startswith("operation.lifecycle.")]
+            for key in [key for key in other if key not in step]:
+                assert key == "contexts" or key.startswith("operation.lifecycle."), key
+                del other[key]
     found = [text for _, text in verification.differences(java, native)]
     fails = pair.case["fails"]
     if java["failed"] != bool(fails):

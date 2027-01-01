@@ -560,7 +560,7 @@ impl Items {
     pub fn keep_places(&self) -> bool {
         match &self.source {
             Source::File(_) => self.ring.is_some() && self.paths[0].trim_matches('/').is_empty(),
-            Source::Shared(items) => items.keep_places(),
+            Source::Shared(items, _) => items.keep_places(),
             _ => false,
         }
     }

@@ -627,16 +627,19 @@ impl Collection {
         }
     }
 
-    /// Say which buckets the entry has found or created.
+    /// Say which buckets the entry has found or created, and what all workers
+    /// know of the versions in theirs.
     fn tell(&self, observer: &Observer) -> Result<(), String> {
-        let found = observer
+        let mut reports = observer
             .setups()
-            .next()
+            .map(|report| report.and_then(buckets::Report::decode));
+        let Some(Some(mut found)) = reports.next() else {
+            return Ok(());
+        };
+        reports
             .flatten()
-            .and_then(buckets::Report::decode);
-        found.map_or(Ok(()), |found| {
-            found.note(&self.dir, &self.id, &self.run.into())
-        })
+            .for_each(|other| found.add_versions(other));
+        found.note(&self.dir, &self.id, &self.run.into())
     }
 
     /// Why the workers could not prepare the step or use a bucket, which the
