@@ -234,7 +234,7 @@ class Run:
             server.server_close()
             assert server.failure is None, server.failure
             self.count, self.objects, self.log = server.count, server.objects, server.log
-        self.code, self.pid = process.returncode, process.pid
+        self.code, self.pid, self.seconds = process.returncode, process.pid, time.monotonic() - started
         assert SECRET not in self.output
         # The names of the phases of one run have their number.
         self.steps = sorted(path.parent for path in work.glob("log/*/errors.log"))

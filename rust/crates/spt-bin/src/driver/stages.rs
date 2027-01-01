@@ -803,6 +803,9 @@ impl<W: Workload> Workload for Staged<W> {
     fn byte_progress(&self) -> Option<spt_engine::ByteProgress> {
         self.0.byte_progress()
     }
+    fn gives_up(&self) -> bool {
+        self.0.gives_up()
+    }
     fn tick(&self, in_flight: u64, exhausted: bool) -> Result<(), String> {
         self.0.tick(in_flight, exhausted)
     }

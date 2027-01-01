@@ -427,7 +427,12 @@ impl Record<Snapshot, Steady> {
         record.steady.validate()?;
         let c = record.total.sample.counts;
         let timing = &record.total.timings;
-        if timing.duration.hist.len() > c.success
+        // A failed request for several objects can have its times too.
+        let timed = match record.op {
+            OpType::Delete => c.success.saturating_add(c.failed),
+            _ => c.success,
+        };
+        if timing.duration.hist.len() > timed
             || timing.latency.hist.len() > timing.duration.hist.len()
             || timing.ttfb.hist.len() > timing.duration.hist.len()
             || record.total.flight != 0

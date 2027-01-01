@@ -2642,6 +2642,7 @@ dependencies = [
 name = "spt-bin"
 version = "6.0.0-alpha.0"
 dependencies = [
+ "aws-lc-rs",
  "base64",
  "csv",
  "fastrand",

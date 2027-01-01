@@ -136,7 +136,6 @@ pub fn verify(v: &Value, trusted: bool, kind: StepKind) -> Result<(), String> {
         "/load/op/recycle/content/update",
         "/output/metrics/trace/persist",
         "/output/metrics/timing/persist",
-        "/load/op/delete/standalone",
     ] {
         if v.pointer(key) == Some(&Value::Bool(true)) {
             return Err(format!("unsupported native setting {key}"));

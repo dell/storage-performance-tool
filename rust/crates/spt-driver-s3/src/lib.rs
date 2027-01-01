@@ -146,6 +146,8 @@ pub enum RequestError {
     Range(&'static str),
     /// The object has no such range, so nothing was requested.
     NoRange(&'static str),
+    /// Objects that a request for several was not able to delete, and why.
+    Delete(&'static str),
     /// The server ignored or refused the RDMA offer.
     RdmaDeclined,
     /// The server accepted the offer, but its reply breaks the contract.
@@ -165,6 +167,7 @@ impl fmt::Display for RequestError {
             Self::Listing(reason) => write!(f, "invalid object listing, {reason}"),
             Self::Range(reason) => write!(f, "invalid answer to a ranged read, {reason}"),
             Self::NoRange(reason) => write!(f, "no range to read, {reason}"),
+            Self::Delete(reason) => f.write_str(reason),
             Self::RdmaDeclined => f.write_str("RDMA declined by the server"),
             Self::RdmaProtocol => f.write_str("invalid RDMA reply"),
             Self::RdmaTimeout => f.write_str("RDMA request timed out"),

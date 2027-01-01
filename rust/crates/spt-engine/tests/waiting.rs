@@ -56,6 +56,9 @@ impl Workload for Load {
         Ok(Client(self.0.clone()))
     }
     fn record(&self, _: usize, _: u64, _: Option<&Sample>) {}
+    fn gives_up(&self) -> bool {
+        false
+    }
     fn byte_progress(&self) -> Option<spt_engine::ByteProgress> {
         None
     }
@@ -246,6 +249,9 @@ impl Workload for Late {
     }
     fn record(&self, _: usize, _: u64, sample: Option<&Sample>) {
         self.recorded.lock().unwrap().push(sample.is_some());
+    }
+    fn gives_up(&self) -> bool {
+        false
     }
     fn byte_progress(&self) -> Option<spt_engine::ByteProgress> {
         None

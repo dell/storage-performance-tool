@@ -1,6 +1,6 @@
 //! Reads of a part of each object. Every read draws its own range, or all use
 //! the same one. Only an answer with exactly that range counts.
-use super::*;
+use super::{deletes::Request, *};
 use spt_core::range::{Policy, Span};
 use spt_driver_s3::range::Reply;
 use spt_engine::Limits;
@@ -306,12 +306,13 @@ fn passes(reason: RequestError) -> bool {
     }
 }
 
-/// The lane of a route that ranges can be read on.
+/// The lane of a route that takes the requests of others, for ranges or to
+/// delete objects.
 pub(crate) trait Carrier: Connection {
     /// Connect to where the route leads, which [Connection::try_acquire] has
     /// chosen.
     fn open(&mut self) -> impl Future<Output = Result<(), RequestError>>;
-    /// There is nothing to read there.
+    /// There is nothing to request there.
     fn leave(&mut self) {}
     /// Send one request on this connection.
     fn read(
@@ -320,6 +321,8 @@ pub(crate) trait Carrier: Connection {
         span: Span,
         reply: &mut Reply,
     ) -> impl Future<Output = Result<(), RequestError>>;
+    /// Likewise, to delete objects.
+    fn remove(&mut self, request: &mut Request) -> impl Future<Output = Result<(), RequestError>>;
     /// The last answer's latency and time to its first byte.
     fn times(&self) -> [u64; 2];
 }
@@ -338,6 +341,12 @@ impl Carrier for super::Lane {
     ) -> Result<(), RequestError> {
         let client = self.client.as_mut().expect("an S3 load");
         client.read_range(path, span, reply).await
+    }
+
+    async fn remove(&mut self, request: &mut Request) -> Result<(), RequestError> {
+        request
+            .send(self.client.as_mut().expect("an S3 load"))
+            .await
     }
 
     fn times(&self) -> [u64; 2] {
@@ -561,6 +570,9 @@ impl<W: Workload<Client: Carrier>> Workload for Ranged<W> {
     }
     fn byte_progress(&self) -> Option<spt_engine::ByteProgress> {
         self.0.byte_progress()
+    }
+    fn gives_up(&self) -> bool {
+        self.0.gives_up()
     }
     fn tick(&self, in_flight: u64, exhausted: bool) -> Result<(), String> {
         self.0.tick(in_flight, exhausted)

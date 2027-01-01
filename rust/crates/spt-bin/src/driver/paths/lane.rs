@@ -1,5 +1,6 @@
 use super::*;
 use crate::driver::{
+    deletes::Request,
     integrity::{Checker, Judge, Subject, Transport},
     mixed::{Choice, Mix},
     ranges::Carrier,
@@ -467,7 +468,7 @@ impl Connection for Lane {
 }
 
 /// Each request of a ranged read is an attempt on its path, and may be on
-/// another one than the request before it.
+/// another one than the request before it. So is each that deletes objects.
 impl Carrier for Lane {
     async fn open(&mut self) -> Result<(), RequestError> {
         self.pending = Some(Attempt::Queued);
@@ -511,6 +512,18 @@ impl Carrier for Lane {
         } else {
             slot.counts.failed += 1;
         }
+        result
+    }
+
+    async fn remove(&mut self, request: &mut Request) -> Result<(), RequestError> {
+        self.pending = Some(Attempt::Claimed);
+        let slot = &mut self.slots[self.active];
+        let result = request.send(&mut slot.client).await;
+        self.pending = None;
+        *match result {
+            Ok(()) => &mut slot.counts.succeeded,
+            Err(_) => &mut slot.counts.failed,
+        } += 1;
         result
     }
 

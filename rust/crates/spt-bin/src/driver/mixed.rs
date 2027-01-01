@@ -624,6 +624,9 @@ impl Workload for Mixed {
     fn record(&self, shard: usize, duration: u64, result: Option<&Sample>) {
         self.0.record_settled(shard, duration, result);
     }
+    fn gives_up(&self) -> bool {
+        self.0.gives_up()
+    }
     fn byte_progress(&self) -> Option<spt_engine::ByteProgress> {
         self.0.byte_progress()
     }

@@ -5,7 +5,7 @@ use super::batches::Batches;
 use std::{
     borrow::Cow,
     fs::File,
-    io::{self, BufRead, BufReader, BufWriter, Read, Write},
+    io::{self, BufRead, BufReader, Read, Write},
     ops::Range,
     sync::Mutex,
 };
@@ -40,8 +40,7 @@ pub(crate) struct Entry<'a> {
 }
 
 impl Entry<'_> {
-    fn encode(&self, out: &mut Vec<u8>) {
-        out.clear();
+    pub fn encode(&self, out: &mut Vec<u8>) {
         for number in [self.request, self.start, self.duration, self.latency] {
             out.extend(number.to_le_bytes());
         }
@@ -71,21 +70,27 @@ impl Entry<'_> {
     }
 }
 
-pub(crate) struct Journal(Mutex<BufWriter<File>>);
+/// Where the lanes leave their entries. Each thread collects some of its own
+/// before it takes a turn.
+pub(crate) struct Journal(Mutex<Option<File>>);
 
 impl Journal {
     pub fn new(file: File) -> Self {
-        Self(Mutex::new(BufWriter::with_capacity(64 << 10, file)))
+        Self(Mutex::new(Some(file)))
     }
 
-    pub fn write(&self, entry: &Entry<'_>, scratch: &mut Vec<u8>) -> io::Result<()> {
-        entry.encode(scratch);
-        self.0.lock().unwrap().write_all(scratch)
+    /// Write complete `entries`, and clear them.
+    pub fn append(&self, entries: &mut Vec<u8>) -> io::Result<()> {
+        let mut file = self.0.lock().unwrap();
+        let file = file.as_mut().ok_or(io::ErrorKind::NotConnected)?;
+        file.write_all(entries)?;
+        entries.clear();
+        Ok(())
     }
 
-    pub fn finish(self) -> io::Result<File> {
-        let out = self.0.into_inner().unwrap();
-        out.into_inner().map_err(|e| e.into_error())
+    /// The file with all entries. Nobody can add any afterwards.
+    pub fn finish(&self) -> Option<File> {
+        self.0.lock().unwrap().take()
     }
 }
 
@@ -109,7 +114,9 @@ pub(crate) fn read(
         if let End::Answered(refused) = &entry.end {
             let places = refused.iter().map(|(place, _)| *place as u64);
             if !places.clone().is_sorted_by(|a, b| a < b)
-                || places.last().is_some_and(|last| last >= rows.end - rows.start)
+                || places
+                    .last()
+                    .is_some_and(|last| last >= rows.end - rows.start)
             {
                 return Err(INVALID.into());
             }
@@ -185,4 +192,92 @@ fn text(input: &mut impl Read, size: u32) -> io::Result<String> {
         return Err(io::ErrorKind::UnexpectedEof.into());
     }
     Ok(text)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::batches::Run;
+    use super::*;
+
+    fn batches() -> Batches {
+        let run = Run {
+            bucket: "b".into(),
+            rows: 7,
+        };
+        Batches::new(3, &[run])
+    }
+
+    fn entry(request: u64, end: End<'static>) -> Entry<'static> {
+        Entry {
+            request,
+            start: 1 << 50,
+            duration: 7,
+            latency: 3,
+            end,
+        }
+    }
+
+    fn all(bytes: &[u8]) -> Result<Vec<(Entry<'static>, Range<u64>)>, String> {
+        let mut all = Vec::new();
+        read(bytes, &batches(), |entry, rows, run| {
+            assert_eq!(run, 0);
+            all.push((entry, rows));
+            Ok(())
+        })?;
+        Ok(all)
+    }
+
+    #[test]
+    fn what_was_written_comes_back() {
+        let refused = vec![(0, String::new()), (2, "AccessDenied: \u{e4}".to_owned())];
+        let entries = [
+            (entry(2, End::Answered(Vec::new().into())), 6..7),
+            (entry(0, End::Answered(refused.into())), 0..3),
+            (entry(1, End::Failed("gone".into())), 3..6),
+            (entry(1, End::Broken("odd".into())), 3..6),
+            (entry(0, End::Unresolved), 0..3),
+        ];
+        let mut bytes = Vec::new();
+        entries
+            .iter()
+            .for_each(|(entry, _)| entry.encode(&mut bytes));
+        assert_eq!(all(&bytes).unwrap(), entries);
+        let journal = Journal::new(tempfile::tempfile().unwrap());
+        journal.append(&mut bytes).unwrap();
+        assert!(bytes.is_empty() && journal.finish().is_some());
+        assert!(journal.append(&mut bytes).is_err() && journal.finish().is_none());
+    }
+
+    #[test]
+    fn nothing_else_is_an_entry() {
+        let refused = |places: &[usize]| {
+            let refused = places.iter().map(|place| (*place, "no".to_owned()));
+            entry(2, End::Answered(refused.collect::<Vec<_>>().into()))
+        };
+        let encoded = |entry: &Entry<'_>| {
+            let mut bytes = Vec::new();
+            entry.encode(&mut bytes);
+            bytes
+        };
+        // The last request has one object.
+        let good = encoded(&refused(&[0]));
+        assert!(all(&good).is_ok());
+        for cut in 1..good.len() {
+            assert_eq!(all(&good[..cut]), Err(INVALID.into()), "{cut}");
+        }
+        for wrong in [
+            refused(&[1]),
+            refused(&[0, 0]),
+            entry(3, End::Unresolved),
+            entry(u64::MAX, End::Unresolved),
+        ] {
+            assert_eq!(all(&encoded(&wrong)), Err(INVALID.into()));
+        }
+        // The kind, and the length of a text that nobody sends.
+        for (at, value) in [(32, 4), (36, 1), (36, 255)] {
+            let mut bytes = encoded(&entry(0, End::Failed("gone".into())));
+            bytes[at] = value;
+            assert_eq!(all(&bytes), Err(INVALID.into()));
+        }
+    }
 }

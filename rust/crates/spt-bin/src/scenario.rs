@@ -1,6 +1,6 @@
 use crate::{
     artifacts,
-    driver::{self, Plan, Step, integrity, listing, mixed, ranges, stages},
+    driver::{self, Plan, Step, deletes as removal, integrity, listing, mixed, ranges, stages},
     settings,
 };
 use serde_json::{Value, json};
@@ -183,6 +183,7 @@ struct ValidatedLoad {
     integrity: Option<integrity::Settings>,
     mixed: Option<mixed::Settings>,
     ranges: Option<ranges::Settings>,
+    deletes: Option<removal::Settings>,
     op: OpType,
     recycle: bool,
     batch: Option<u64>,
@@ -505,6 +506,7 @@ impl ValidatedLoad {
             return Err(format!("only the first load of a pipeline can be a {op}").into());
         }
         let ranges = ranges::Settings::parse(v, op, kind)?;
+        let deletes = removal::Settings::parse(v, op, kind)?;
         let mut integrity = integrity::Settings::parse(v, op, kind)?;
         if op == OpType::List && integrity.is_none() {
             return Err(
@@ -530,6 +532,10 @@ impl ValidatedLoad {
             }
             _ => ItemPlan::parse(v, op.as_str())?,
         };
+        if deletes.is_some() {
+            // It has evidence of its own.
+            integrity = None;
+        }
         // The loads beside it can have the same naming settings, or work on
         // objects that an earlier step with these settings has created.
         let items = match kind {
@@ -542,6 +548,10 @@ impl ValidatedLoad {
         let mut limits = settings::limits(v)?;
         if mixed.is_some() {
             limits.rate = 0.;
+        }
+        if deletes.is_some() {
+            // Its budget is about objects.
+            limits.fail_limit = None;
         }
         let bytes = settings::byte_limit(v)?;
         let byte_limit = (bytes > 0).then_some(bytes);
@@ -649,6 +659,7 @@ impl ValidatedLoad {
             integrity,
             mixed,
             ranges,
+            deletes,
             op,
             recycle,
             batch,
@@ -799,6 +810,7 @@ impl ValidatedLoad {
             integrity,
             mixed,
             ranges,
+            deletes,
             op,
             recycle,
             batch,
@@ -836,10 +848,16 @@ impl ValidatedLoad {
             }
             return Ok(None);
         }
-        if !recycle
-            && mix.is_none()
-            && let Some(rows) = items.len()
-        {
+        let deletes = deletes
+            .map(|settings| removal::Deletes::new(settings, &items, stop))
+            .transpose()
+            .map_err(StepError::Execution)?;
+        // Each request can have more than one of them.
+        let works = match &deletes {
+            Some(deletes) => Some(deletes.requests()),
+            None => items.len().filter(|_| !recycle && mix.is_none()),
+        };
+        if let Some(rows) = works {
             limits.count = Some(limits.count.map_or(rows, |cap| cap.min(rows)));
         }
         let batch = batch.filter(|_| !nothing);
@@ -897,6 +915,7 @@ impl ValidatedLoad {
             storage_error: OnceLock::new(),
             mix: mix.map(|mix| mix.with_shards(limits.shards)),
             stage: None,
+            deletes: deletes.map(|deletes| deletes.with_shards(limits.shards)),
         };
         Ok(Some(PreparedLoad {
             id,
@@ -950,6 +969,8 @@ impl PreparedStep {
         let id = self.id.clone();
         let result = if self.kind.several() {
             self.run_several(&dir, &beside, cancel, publish, share)
+        } else if self.loads[0].plan.deletes.is_some() {
+            self.run_deletes(dir.clone(), cancel, publish)
         } else {
             self.run(dir.clone(), cancel, publish, share)
         };
@@ -1252,6 +1273,7 @@ impl Verdict {
     }
 }
 
+mod deletes;
 pub mod distributed;
 mod loads;
 #[cfg(all(

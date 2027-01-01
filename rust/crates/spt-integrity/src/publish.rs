@@ -37,6 +37,11 @@ pub fn read_at(file: &File, buf: &mut [u8], offset: u64) -> io::Result<usize> {
 /// without publishing removes it.
 pub struct Staged(NamedTempFile);
 
+/// Say that the content of such a file could not be written.
+pub fn write_failed(error: io::Error) -> Error {
+    Error::Io("write a result file", error)
+}
+
 /// An unnamed private file in `dir`, gone when it is closed.
 pub fn unnamed(dir: &Path) -> Result<File, Error> {
     tempfile::tempfile_in(dir).context("create a temporary file")

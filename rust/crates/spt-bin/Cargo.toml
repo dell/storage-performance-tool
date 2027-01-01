@@ -17,6 +17,7 @@ rdma = ["dep:spt-driver-rdma", "spt-config/rdma"]
 spt-driver-rdma = { path = "../spt-driver-rdma", optional = true }
 
 [dependencies]
+aws-lc-rs.workspace = true
 base64 = "0.22"
 csv = "1.4"
 fastrand = "2"

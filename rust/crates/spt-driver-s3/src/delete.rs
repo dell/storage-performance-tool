@@ -118,10 +118,9 @@ enum Node {
 }
 
 impl Answer {
-    /// The objects of `batch` that the service did not delete, in the order
-    /// of the request, with the reason that it gave. An error means that the
-    /// reply says nothing certain about any of them.
-    pub fn refused(&mut self, batch: &Batch) -> Result<&[(usize, String)], &'static str> {
+    /// Look for every object of `batch` in the reply. An error means that it
+    /// says nothing certain about any of them.
+    pub fn reconcile(&mut self, batch: &Batch) -> Result<(), &'static str> {
         self.refused.clear();
         let text = self.body.text().ok_or(UNREADABLE)?;
         let text = std::str::from_utf8(text).map_err(|_| UNREADABLE)?;
@@ -145,7 +144,13 @@ impl Answer {
             return Err("DELETE response is missing requested identities");
         }
         self.refused.sort_unstable_by_key(|(index, _)| *index);
-        Ok(&self.refused)
+        Ok(())
+    }
+
+    /// The objects that the service did not delete, in the order of the
+    /// request, with the reason that it gave.
+    pub fn refused(&self) -> &[(usize, String)] {
+        &self.refused
     }
 }
 
@@ -337,7 +342,7 @@ mod tests {
     fn judge(batch: &Batch, text: &str) -> Result<Vec<(usize, String)>, &'static str> {
         let mut answer = Answer::default();
         spt_http::Visitor::body(&mut answer.body, text.as_bytes());
-        answer.refused(batch).map(<[_]>::to_vec)
+        answer.reconcile(batch).map(|()| answer.refused().to_vec())
     }
 
     fn result(entries: &str) -> String {
@@ -431,6 +436,6 @@ mod tests {
         }
         let mut answer = Answer::default();
         spt_http::Visitor::body(&mut answer.body, &[0xff]);
-        assert_eq!(answer.refused(&batch), Err(UNREADABLE));
+        assert_eq!(answer.reconcile(&batch), Err(UNREADABLE));
     }
 }

@@ -1,4 +1,5 @@
 //! One immutable plan per step, one mutable client per lane.
+pub(crate) mod deletes;
 pub(crate) mod integrity;
 pub(crate) mod listing;
 pub(crate) mod mixed;
@@ -48,6 +49,8 @@ pub struct Plan {
     pub stage: Option<stages::Stage>,
     /// Only for reads of a part of each object.
     pub ranges: Option<ranges::Ranges>,
+    /// Only for a step that deletes many objects with one request.
+    pub deletes: Option<deletes::Deletes>,
 }
 
 impl Plan {
@@ -254,6 +257,15 @@ impl Step {
         }
     }
 
+    /// The metrics as others see them.
+    pub(crate) fn row(&self) -> Value {
+        let mut row = self.metrics.json();
+        if let Some(deletes) = &self.plan.deletes {
+            deletes.describe(&mut row);
+        }
+        row
+    }
+
     /// One page of a listing counts as what it named.
     fn record_page(&self, shard: usize, duration: u64, result: Option<&Sample>) {
         let Some(sample) = result else {
@@ -291,6 +303,9 @@ impl Workload for Step {
     fn record(&self, shard: usize, duration: u64, result: Option<&Sample>) {
         record(&self.metrics, shard, duration, result);
     }
+    fn gives_up(&self) -> bool {
+        false
+    }
     fn byte_progress(&self) -> Option<spt_engine::ByteProgress> {
         let limit = self.byte_limit?;
         let (ok, failed, bytes) = self.metrics.totals();
@@ -324,7 +339,7 @@ impl Workload for Step {
                     progress.publish(cut);
                 }
             } else {
-                (self.publish)(self.metrics.json());
+                (self.publish)(self.row());
             }
             *last = Instant::now();
         }

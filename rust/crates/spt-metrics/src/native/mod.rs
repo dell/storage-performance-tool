@@ -330,6 +330,16 @@ impl StepMetrics {
         self.shards[shard].record(success, bytes, duration_us, latency_us, ttfb_us);
     }
 
+    /// Record a request that deletes several objects. As in v5, one that failed
+    /// still has its times if there was an answer.
+    pub fn record_request(&self, shard: usize, success: bool, duration_us: u64, latency_us: u64) {
+        if success {
+            self.record(shard, true, 0, duration_us, latency_us);
+        } else {
+            self.shards[shard].record_refused(duration_us, latency_us);
+        }
+    }
+
     /// Count an operation in CountCorrupt before recording it as failed.
     pub fn mark_corrupt(&self, shard: usize) {
         self.shards[shard].mark_corrupt();

@@ -5,12 +5,19 @@ answer with something else. All evidence files have to be what it did.
 """
 
 import base64
+import csv
 import hashlib
+import json
+import signal
 import time
 import xml.etree.ElementTree as xml
+from collections import Counter, defaultdict
 from xml.sax.saxutils import escape
 
+import integrity
 import stages
+from integrity import MANIFEST, manifest, sha
+from rdma_integrity import prepare
 
 NAMESPACE = "{http://s3.amazonaws.com/doc/2006-03-01/}"
 
@@ -55,6 +62,8 @@ class Storage(stages.Storage):
         kind = self.server.damage and self.server.damage("DELETE", number, path, version)
         if kind == "slow":
             time.sleep(0.05)
+        elif kind == "late":
+            time.sleep(3)
         elif kind == "cut":
             self.close_connection = True
             return None
@@ -89,6 +98,8 @@ class Storage(stages.Storage):
         kind = self.server.damage and self.server.damage("ANSWER", number, entries, "")
         if kind == "slow":
             time.sleep(0.05)
+        elif kind == "late":
+            time.sleep(3)
         elif kind == "cut":
             self.close_connection = True
             return None
@@ -110,3 +121,469 @@ def answer(entries):
         rows.append(f"<{name}>{row}</{name}>")
     return ('<?xml version="1.0" encoding="UTF-8"?>\n<DeleteResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">'
             + "".join(rows) + "</DeleteResult>").encode()
+
+
+TOTALS = ("schema_version request_unit object_unit batch_unit mode configured_batch_size selection_order "
+          "requests_attempted requests_full_success requests_partial requests_failed requests_unresolved "
+          "objects_selected objects_attempted objects_accepted objects_failed objects_unattempted objects_unresolved "
+          "batch_actual_requests batch_actual_objects batch_full_count batch_partial_count terminal_reconciled").split()
+REQUESTS = "schema_version request_id batch_id target_count outcome node start_us duration_us latency_us".split()
+OBJECTS = ("schema_version request_id target_id target_index bucket key size version_id outcome error_classification "
+           "error").split()
+VERIFICATION = ("schema_version target_id target_index bucket key size version_id operational_outcome pre_enabled "
+                "pre_presence post_enabled post_presence correctness_failure inconclusive residual").split()
+FILES = {"delete.metrics.total": TOTALS, "delete.requests": REQUESTS, "delete.objects": OBJECTS, "items": MANIFEST,
+         "delete.verification": VERIFICATION}
+HEADED = ("bucket", "key", "size", "version_id")
+
+
+def identity(kind, targets):
+    """The name of a request or an object in the evidence of v5."""
+    text = lambda value: len(value.encode()).to_bytes(4) + value.encode()
+    parts = [text(bucket) + text(key) + int(size).to_bytes(8) + text(version) for bucket, key, size, version in targets]
+    return f"delete-{kind}-{sha(len(parts).to_bytes(4) + b''.join(parts))}"
+
+
+class Run(stages.Run):
+    storage = Storage
+
+    def file(self, name, header):
+        text = (self.steps[-1] / f"{name}.csv").read_text()
+        rows = list(csv.reader(text.splitlines()))
+        assert rows[0] == header and all(len(row) == len(header) for row in rows), (name, rows[:3])
+        return [dict(zip(header, row)) for row in rows[1:]]
+
+    def log_line(self, text):
+        lines = [line for line in (self.steps[-1] / "messages.log").read_text().splitlines() if text in line]
+        assert len(lines) == 1, (self.steps[-1] / "messages.log").read_text()
+        return lines[0]
+
+    def evidence(self, nodes=1):
+        """The objects by outcome, once all files agree with each other and with the server."""
+        step = self.steps[-1]
+        assert not list(step.glob("integrity.*")), list(step.iterdir())
+        complete = json.loads((step / "delete.complete.json").read_text())
+        digests = complete["sha256"]
+        assert list(digests) == [*(f"{name}.csv" for name in list(FILES)[:4]), "verify-input.csv",
+                                 "verify-input.complete.json", "delete.verification.csv"], complete
+        for name, digest in digests.items():
+            assert sha((step / name).read_bytes()) == digest, name
+        names = [f"{name}.node-{n:03}" for name in FILES for n in range(nodes)]
+        assert sorted(path.stem for path in step.glob("*.node-*.csv") if "lifecycle" not in path.name) == sorted(names)
+        together = {}
+        for name, header in FILES.items():
+            rows = together[name] = self.file(name, header)
+            own = [self.file(f"{name}.node-{n:03}", header) for n in range(nodes)]
+            if name == "delete.metrics.total":
+                (rows,) = rows
+                for key in header[7:-1]:
+                    rows[key] = int(rows[key])
+                    assert rows[key] == sum(int(part[0][key]) for part in own), key
+                together[name] = rows
+                continue
+            order = {"delete.requests": "request_id", "items": None}.get(name, "target_id")
+            if order:
+                assert [row[order] for row in rows] == sorted(row[order] for row in rows), name
+            as_text = lambda rows: sorted(json.dumps(row) for row in rows)
+            assert as_text(rows) == as_text([row for part in own for row in part]), name
+        total, requests, objects, residual, checks = together.values()
+        listed = manifest(step / "verify-input.csv")
+        assert manifest(step / "items.csv") == [tuple(row[key] for key in HEADED) for row in residual]
+        assert [total[key] for key in TOTALS[:4]] == ["1", "logical_api_requests", "object_identities",
+                                                      "logical_api_requests"], total
+        batch = int(total["configured_batch_size"])
+        assert (total["mode"], total["selection_order"]) == ("single" if batch == 1 else "batch", "canonical"), total
+        record = {"version": 2, "status": "complete", "schema_version": "1", "mode": total["mode"],
+                  "configured_batch_size": batch, "selection_order": "canonical", "request_rows": len(requests),
+                  "target_rows": len(objects), "residual_rows": len(residual), "verification_rows": len(checks)}
+        assert record.items() <= complete.items() and len(complete["contributors"]) == nodes, complete
+
+        # Every object is once in the files, with its own name.
+        target = lambda row: tuple(row[key] for key in HEADED)
+        for rows in objects, checks:
+            assert sorted(map(target, rows)) == sorted(listed), len(rows)
+            assert all(row["target_id"] == identity("target", [target(row)]) for row in rows)
+        by_outcome, of_request = defaultdict(list), defaultdict(list)
+        for row in objects:
+            by_outcome[row["outcome"]].append(row)
+            if row["outcome"] != "unattempted":
+                of_request[row["request_id"]].append(row)
+            else:
+                assert (row["request_id"], row["error_classification"], row["error"]) == ("", "none", ""), row
+            wrong = row["outcome"] == "failed"
+            assert (row["error"] != "") == wrong and (row["error_classification"] == "none") != wrong, row
+        outcomes = Counter()
+        assert len(of_request) == len(requests), (len(of_request), len(requests))
+        for row in requests:
+            rows = sorted(of_request[row["request_id"]], key=lambda row: int(row["target_index"]))
+            assert row["request_id"] == row["batch_id"] == identity("request", map(target, rows)), row
+            assert int(row["target_count"]) == len(rows) <= batch and len({row["bucket"] for row in rows}) == 1, rows
+            ends = {row["outcome"] for row in rows}
+            outcomes[row["outcome"]] += 1
+            expected = {"accepted": "full_success", "failed": "failed", "unresolved": "unresolved"}
+            assert row["outcome"] == (expected[ends.pop()] if len(ends) == 1 else "partial"), (row, rows)
+            start, duration, latency = (int(row[key]) for key in REQUESTS[-3:])
+            assert abs(time.time() - start / 1e6) < 120 and latency <= duration < 60e6, row
+            assert duration or row["outcome"] in ("failed", "unresolved"), row
+        counts = {key: len(by_outcome[key]) for key in ("accepted", "failed", "unattempted", "unresolved")}
+        attempted = len(listed) - counts["unattempted"]
+        full = sum(int(row["target_count"]) == batch for row in requests)
+        assert [total[key] for key in TOTALS[7:-1]] == [
+            len(requests), outcomes["full_success"], outcomes["partial"], outcomes["failed"], outcomes["unresolved"],
+            len(listed), attempted, counts["accepted"], counts["failed"], counts["unattempted"], counts["unresolved"],
+            len(requests), attempted, full, len(requests) - full], total
+
+        # The server saw the same requests.
+        sent = [tuple(sorted((*path[1:].split("/", 1), version) for path, version in targets))
+                for kind, targets, _ in self.log if kind in ("DELETE", "POST")]
+        known = [tuple(sorted((row["bucket"], row["key"], row["version_id"]) for row in rows))
+                 for rows in of_request.values()]
+        self.unsent = sorted(set(known) - set(sent))
+        assert len(set(sent)) == len(sent) and set(sent) <= set(known), (sent, known)
+
+        # What was left, by the last look at each object, or else by the answer about it.
+        ends = {target(row): row["outcome"] for row in objects}
+        for row in checks:
+            assert row["operational_outcome"] == ends[target(row)], row
+            enabled, found = row["post_enabled"] == "true", row["post_presence"]
+            assert (found == "disabled") != enabled and (row["pre_presence"] == "disabled") == (row["pre_enabled"] == "false"), row
+            looked = found not in ("disabled", "unattempted")
+            accepted, tried = row["operational_outcome"] == "accepted", row["operational_outcome"] != "unattempted"
+            left = found != "absent" if looked else not accepted
+            assert [row[key] for key in VERIFICATION[-3:]] == [
+                str(flag).lower() for flag in (looked and accepted and found != "absent",
+                                               tried and found == "unresolved", left)], row
+        assert sorted(map(target, residual)) == sorted(target(row) for row in checks if row["residual"] == "true")
+        return total, {key: [row["key"] for row in rows] for key, rows in by_outcome.items() if rows}
+
+    def measured(self):
+        """The metrics count requests, and time those that had an answer."""
+        (row,) = self.rows()
+        assert row["OpType"] == "DELETE" and int(row["Size"]) == 0, row
+        return int(row["CountSucc"]), int(row["CountFail"])
+
+
+CASES = {}
+
+
+def case(function):
+    CASES[function.__name__.replace("_", "-")] = function
+    return function
+
+
+def held(n, prefix="/fixture/a b/o"):
+    return {f"{prefix}{i:04}": [("", b"x" * (10 + i % 7), {})] for i in range(n)}
+
+
+def inventory(work, objects):
+    """A committed list of every version of these objects."""
+    path = work.with_name(work.name + "-input") / "verify-input.csv"
+    path.parent.mkdir(exist_ok=True)
+    # Commons CSV quotes more than it has to.
+    plain = lambda text: not text or text[0] > "#" and text[-1] > " " and not set(text) & set(',"\r\n')
+    quoted = lambda text: text if plain(text) else '"' + text.replace('"', '""') + '"'
+    rows = [(*name[1:].split("/", 1), str(len(data)), version)
+            for name, versions in objects.items() for version, data, _ in versions]
+    rows.sort(key=lambda row: [row[i].encode() for i in (0, 1, 3)])
+    path.write_text("".join(",".join(map(quoted, row)) + "\n" for row in [MANIFEST, *rows]), newline="")
+    text, n = path.read_bytes(), len(rows)
+    path.with_name("verify-input.complete.json").write_text(json.dumps({
+        "version": 2, "status": "complete", "run_id": 77, "producer_kind": "cli_stager", "producer_id": "probe",
+        "artifact": path.name, "source_record_count": n, "unique_record_count": n, "selected_record_count": n,
+        "excluded_delete_marker_count": 0, "manifest_bytes": len(text), "manifest_sha256": sha(text)}))
+    return path
+
+
+def budget(failed=0, percent=None, grace=0):
+    """A limit of failed objects, or of their part."""
+    return {"mode": "fixed" if percent is None else "percentage", "maxFailedObjects": failed,
+            "maxFailurePercent": percent or 0, "graceSeconds": grace}
+
+
+BEFORE = {"preValidation": True, "verificationTimeoutMillis": 1000}
+AFTER = {"postVerification": True, "verificationTimeoutMillis": 1000}
+BOTH = BEFORE | AFTER
+
+
+def config(path, batch, budget=budget(100), limits=None, storage=None, threads=2, op=None, step="delete", **settings):
+    """The settings of a delete of all objects in a list, as the command line writes them."""
+    given = {"provenance": "cli_stager", "expectedProducerId": "probe"}
+    return {
+        "storage": {"driver": {"limit": {"concurrency": threads}},
+                    "integrity": {"mode": "metadata", "algorithm": "sha256", "input": given}} | (storage or {}),
+        "item": {"type": "data", "input": {"file": str(path)}},
+        "load": {"op": {"type": "delete", "delete": {"standalone": True, "batchSize": batch, "duration": bool(limits),
+                                                     "selectionOrder": "canonical"} | settings,
+                        "failureBudget": budget, "recycle": {"mode": False}, "retry": False,
+                        "wait": {"finish": True}} | (op or {}),
+                 "step": {"id": step} | ({"limit": limits} if limits else {})}}
+
+
+def delete(work, objects, batch, *args, **settings):
+    """A delete of all `objects` in an own script."""
+    source = work.with_name(work.name + ".js")
+    source.write_text(f"DeleteLoad.config({json.dumps(config(inventory(work, objects), batch, **settings))}).run();\n")
+    return ["engine", f"--run-scenario={source}", "--run-id=77", "--output-metrics-average-period=0", *args]
+
+
+def refuse(*ends, kind="POST", code="AccessDenied", text="not, \"yours\""):
+    """An error for the objects with these last characters."""
+    return lambda op, n, path, version: (code, text) if op == kind and path.endswith(ends) else None
+
+
+def told(kind, number=1):
+    """Something else instead of the answer to this batch, or to each."""
+    return lambda op, n, entries, version: kind if op == "ANSWER" and number in (0, n) else None
+
+
+@case
+def every_object_of_a_batch_is_accounted_for(run, work):
+    objects = held(7)
+    for batch, sizes in ((3, [3, 3, 1]), (1, [1] * 7), (7, [7]), (1000, [7])):
+        r = run(delete(work, objects, batch, **BOTH), objects=objects)
+        total, ends = r.evidence()
+        assert r.code == 0 and not r.objects and list(ends) == ["accepted"], (r.output, ends)
+        assert sorted(len(targets) for kind, targets, _ in r.log if kind != "HEAD") == sorted(sizes), r.log
+        assert r.count["HEAD"] >= 14 and r.measured() == (len(sizes), 0), r.count
+        line = r.log_line("Standalone DELETE")
+        assert "| INFO |" in line and "completed cleanly: fixed failed-object limit 100, operational failed" in line, line
+
+
+@case
+def refused_objects_stay_within_the_budget(run, work):
+    objects = held(7)
+    r = run(delete(work, objects, 3, budget=budget(1), **BOTH), objects=objects, damage=refuse("4"))
+    total, ends = r.evidence()
+    assert r.code == 0 and ends["failed"] == ["a b/o0004"] and len(ends["accepted"]) == 6, (r.output, ends)
+    assert list(r.objects) == ["/fixture/a b/o0004"] and r.measured() == (2, 1)
+    (row,) = [row for row in r.file("delete.objects", OBJECTS) if row["outcome"] == "failed"]
+    assert row["error_classification"] == "operational" and "AccessDenied" in row["error"], row
+    line = r.log_line("Standalone DELETE")
+    assert "| WARN |" in line and "completed within failure budget" in line and "percent=14.285714285714286%" in line, line
+
+
+@case
+def too_many_refused_objects_fail_the_step(run, work):
+    objects = held(7)
+    r = run(delete(work, objects, 3, budget=budget(), **AFTER), objects=objects, damage=refuse("4"))
+    total, ends = r.evidence()
+    assert r.code == 1 and ends["failed"] == ["a b/o0004"], (r.output, ends)
+    assert "failed-object budget: fixed failed-object limit 0" in r.output and "| ERROR |" in r.log_line("Standalone DELETE")
+    everything = lambda op, *_: ("InternalError", "") if op == "POST" else 403 if op == "DELETE" else None
+    r = run(delete(work, objects, 3, **AFTER), objects=objects, damage=everything)
+    total, ends = r.evidence()
+    assert r.code == 1 and len(ends["failed"]) == 7 and total["requests_failed"] == 3, (r.output, ends)
+    assert "zero fully successful requests" in r.output and len(r.objects) == 7, r.output
+
+
+@case
+def a_budget_ends_a_step_that_goes_on(run, work):
+    objects = held(4000)
+    slow = lambda op, n, path, version: ("slow" if op == "ANSWER" else ("AccessDenied", "no") if op == "POST"
+                                         and path[-2:] in ("03", "04") else None)
+    r = run(delete(work, objects, 10, budget=budget(5)), objects=objects, damage=slow)
+    total, ends = r.evidence()
+    assert r.code == 1 and "failed-object budget exceeded" in r.output and r.seconds < 20, r.output
+    # The requests on their way add to it: two lanes with two refused objects.
+    assert 6 <= len(ends["failed"]) <= 10 and len(ends["unattempted"]) > 3000, total
+    # A part says nothing before its time of grace.
+    for grace, code in ((0, 1), (30, 0)):
+        some = held(200)
+        early = lambda op, n, path, version: ("AccessDenied", "no") if op == "POST" and int(path[-4:]) < 8 else None
+        r = run(delete(work, some, 10, budget=budget(percent=5, grace=grace)), objects=some, damage=early)
+        total, ends = r.evidence()
+        assert r.code == code and ("unattempted" in ends) == bool(code), (r.output, total)
+
+
+@case
+def an_answer_that_cannot_be_right_ends_the_step(run, work):
+    objects = held(7)
+    for reply, reason in (
+            (lambda entries: entries[1:], "DELETE response is missing requested identities"),
+            (lambda entries: [*entries, entries[0]], "DELETE response contains a duplicate identity"),
+            (lambda entries: [("Deleted", "other", ""), *entries[1:]], "DELETE response contains an unexpected identity"),
+            (lambda entries: b"<Error/>", ""), (lambda entries: b"", ""), (lambda entries: b"<DeleteResult", "")):
+        damage = lambda op, n, entries, version: reply(entries) if op == "ANSWER" and n == 1 else None
+        r = run(delete(work, objects, 3, budget=budget(100), threads=1), objects=objects, damage=damage)
+        total, ends = r.evidence()
+        assert r.code == 1 and len(ends["failed"]) == 3 and len(ends["unattempted"]) == 4, (r.output, total)
+        errors = {(row["error_classification"], row["error"]) for row in r.file("delete.objects", OBJECTS) if row["error"]}
+        ((kind, error),) = errors
+        assert kind == "protocol" and reason in error, errors
+        assert "outside operational budget room" in r.output, r.output
+
+
+@case
+def a_request_without_an_answer_fails_all_its_objects(run, work):
+    objects = held(7)
+    for kind in (503, 403, "cut"):
+        r = run(delete(work, objects, 3, **AFTER), objects=objects, damage=told(kind))
+        total, ends = r.evidence()
+        assert r.code == 0 and len(ends["failed"]) == 3 and r.measured() == (2, 1), (r.output, total)
+        rows = [row for row in r.file("delete.objects", OBJECTS) if row["outcome"] == "failed"]
+        assert {(row["error_classification"], row["error"]) for row in rows} == {
+            ("operational", "S3 DELETE request failed at the transport or service boundary")}, rows
+        timed = [int(row["duration_us"]) > 0 for row in r.file("delete.requests", REQUESTS)]
+        assert sum(timed) == (2 if kind == "cut" else 3), (kind, timed)
+        # The server did delete them, which the last look finds.
+        assert not r.file("items", MANIFEST), r.file("items", MANIFEST)
+
+
+@case
+def an_object_that_was_not_there_prevents_the_step(run, work):
+    objects = held(7)
+    there = {path: versions for path, versions in objects.items() if path[-1] != "2"}
+    r = run(delete(work, objects, 3, **BOTH), objects=there)
+    total, ends = r.evidence()
+    assert r.code == 1 and list(ends) == ["unattempted"] and len(r.objects) == 6, (r.output, total)
+    assert "strict pre-validation failed for 1 selected identity/identities before timing" in r.output, r.output
+    found = Counter((row["pre_presence"], row["post_presence"]) for row in r.file("delete.verification", VERIFICATION))
+    assert found == {("present", "unattempted"): 6, ("absent", "unattempted"): 1}, found
+    assert not list(r.steps[-1].glob("metrics*")) and len(r.file("items", MANIFEST)) == 7
+    # Without that look it is as good as deleted.
+    r = run(delete(work, objects, 3, **AFTER), objects=there)
+    assert r.code == 0 and list(r.evidence()[1]) == ["accepted"], r.output
+
+
+@case
+def the_last_look_finds_what_the_service_kept(run, work):
+    objects = held(7)
+    r = run(delete(work, objects, 3, **AFTER), objects=objects,
+            damage=lambda op, n, path, version: "kept" if op == "POST" and path.endswith("1") else None)
+    total, ends = r.evidence()
+    assert r.code == 1 and len(ends["accepted"]) == 7 and len(r.file("items", MANIFEST)) == 1, (r.output, total)
+    assert "post-verification reported correctness or inconclusive failures" in r.output, r.output
+    r = run(delete(work, objects, 3, **AFTER), objects=objects,
+            damage=lambda op, n, path, version: 500 if op == "HEAD" and path.endswith("1") else None)
+    total, ends = r.evidence()
+    found = Counter(row["post_presence"] for row in r.file("delete.verification", VERIFICATION))
+    assert r.code == 1 and found == {"absent": 6, "unresolved": 1}, (r.output, found)
+    line = r.log_line("unresolved after")
+    assert "post-verification left 1 selected identity/identities unresolved after" in line and "last cause: HTTP 500" in line, line
+    # An object can take a while to disappear.
+    shown = Counter()
+    def later(op, n, path, version):
+        if op == "HEAD" and path.endswith("1"):
+            shown[path] += 1
+            return "there" if shown[path] < 4 else None
+    r = run(delete(work, objects, 3, **AFTER), objects=objects, damage=later)
+    assert r.code == 0 and not r.file("items", MANIFEST), r.output
+
+
+@case
+def a_timed_step_needs_enough_objects(run, work):
+    objects = held(3000)
+    slow = lambda op, *_: "slow" if op in ("DELETE", "ANSWER") else None
+    for batch in (1, 10):
+        r = run(delete(work, objects, batch, limits={"time": "2s"}), objects=objects, damage=slow)
+        total, ends = r.evidence()
+        assert r.code == 0 and ends["accepted"] and ends["unattempted"] and len(ends) == 2, (r.output, total)
+        assert 2 < r.seconds < 15 and r.custody()["stop"] == "Deadline", r.seconds
+    r = run(delete(work, held(7), 1, limits={"time": "30s"}), objects=held(7))
+    total, ends = r.evidence()
+    assert r.code == 1 and "inventory slice exhausted before the requested duration" in r.output, r.output
+    assert total["objects_accepted"] == 7 and r.seconds < 15, total
+
+
+@case
+def a_count_limits_the_requests(run, work):
+    objects = held(20)
+    r = run(delete(work, objects, 3, op={"limit": {"count": 2}}), objects=objects)
+    total, ends = r.evidence()
+    assert r.code == 0 and total["requests_attempted"] == 2 and len(r.objects) == 14, (r.output, total)
+
+
+@case
+def buckets_take_turns_and_never_share_a_request(run, work):
+    objects = held(4, "/fixture/o") | held(2, "/other/o") | held(3, "/third/o")
+    r = run(delete(work, objects, 1, threads=1), objects=objects)
+    r.evidence()
+    order = [targets[0][0].split("/")[1] for kind, targets, _ in r.log if kind == "DELETE"]
+    assert r.code == 0 and order == ["fixture", "other", "third"] * 2 + ["fixture", "third", "fixture"], order
+    r = run(delete(work, objects, 3, threads=1), objects=objects)
+    total, _ = r.evidence()
+    sizes = [(kind, len(targets)) for kind, targets, _ in r.log if kind != "HEAD"]
+    assert sizes == [("POST", 3), ("DELETE", 1), ("POST", 2), ("POST", 3)], sizes
+
+
+@case
+def every_version_is_an_object(run, work):
+    objects = {f"/fixture/v{i}": [(f"id-{i}-{n}", b"x" * n, {}) for n in range(1, 4)] for i in range(4)}
+    for batch in (1, 5):
+        r = run(delete(work, objects, batch, **BOTH), objects=objects)
+        total, ends = r.evidence()
+        assert r.code == 0 and total["objects_accepted"] == 12 and not r.objects, (r.output, total)
+
+
+@case
+def unusual_keys_are_deleted(run, work):
+    keys = ["a&b<c>\"d'", "é/ü", "trailing ", " leading", "a,b", "a\"b", "+%2B", "a?b#c", "tab\there", "-", "x//y", "😀"]
+    objects = {f"/fixture/{key}": [("", b"x", {})] for key in keys}
+    for batch in (1, 5, 1000):
+        r = run(delete(work, objects, batch, **BOTH), objects=objects)
+        assert r.code == 0 and not r.objects, (r.output, r.objects)
+        r.evidence()
+    # XML has no way to name this one, so its request cannot exist.
+    objects = held(5, "/fixture/o") | {"/fixture/o0001\x01": [("", b"x", {})]}
+    r = run(delete(work, objects, 2, threads=1, **AFTER), objects=objects)
+    total, ends = r.evidence()
+    assert r.code == 0 and total["requests_failed"] == 1 and len(r.objects) == 2 and len(r.unsent) == 1, (r.output, total)
+
+
+@case
+def nobody_waits_forever_for_an_answer(run, work):
+    objects = held(20)
+    for batch, unresolved in ((3, 6), (1, 2)):
+        r = run(delete(work, objects, batch, "--load-op-wait-limit=1", limits={"time": "1s"}, **AFTER), objects=objects,
+                damage=lambda op, *_: "late" if op in ("DELETE", "ANSWER") else None)
+        total, ends = r.evidence()
+        assert r.code == 1 and len(ends["unresolved"]) == unresolved and total["requests_unresolved"] == 2, (r.output, total)
+        text = f"has {unresolved} unresolved object identity/identities after the configured 1-second drain bound"
+        assert text in r.output and len(ends["unattempted"]) == 20 - unresolved, (r.output, total)
+        assert "scheduled=10" in r.log_line("phase timing"), r.log_line("phase timing")
+
+
+@case
+def a_cancelled_step_says_what_it_did(run, work):
+    objects = held(3000)
+    slow = lambda op, *_: "slow" if op == "ANSWER" else None
+    r = run(delete(work, objects, 10, **AFTER), objects=objects, damage=slow, stop=lambda server: server.count["POST"] > 5)
+    total, ends = r.evidence()
+    assert r.code != 0 and ends["accepted"] and ends["unattempted"] and "cancelled" in r.output, (r.output, total)
+    assert len(r.objects) == 3000 - len(ends["accepted"]), total
+
+
+@case
+def a_nic_set_does_the_same(run, work):
+    objects = held(40)
+    for batch in (1, 7):
+        r = run(delete(work, objects, batch, "--storage-net-interfaces=lo", threads=4, **BOTH), objects=objects,
+                damage=lambda op, n, path, version: refuse("7")(op, n, path, version)
+                or (403 if op == "DELETE" and path.endswith("7") else None))
+        total, ends = r.evidence()
+        assert r.code == 0 and len(ends["failed"]) == 4 and len(r.objects) == 4, (r.output, total)
+        assert (r.steps[-1] / "nic.paths.csv").exists()
+
+
+@case
+def settings_are_checked_before_any_request(run, work):
+    objects = held(3)
+    for text, more in (
+            ("batchSize must be between 1 and 1000", {"batch": 0}),
+            ("batchSize must be between 1 and 1000", {"batch": 1001}),
+            ("requires a positive load-step-limit-time", {"duration": True}),
+            ("cannot use load-op-limit-count", {"limits": {"time": "1s"}, "op": {"limit": {"count": 1}}}),
+            ("does not support recycle mode", {"op": {"recycle": {"mode": True}}}),
+            ("unsupported native setting /load/op/retry", {"op": {"retry": True}}),
+            ("cannot use load-op-shuffle", {"op": {"shuffle": True}}),
+            ("selectionOrder must be canonical", {"selectionOrder": "random"}),
+            ("verificationTimeoutMillis must be positive", BEFORE | {"verificationTimeoutMillis": 0}),
+            ("must be fixed or percentage", {"budget": {"mode": "some"}}),
+            ("storage-integrity-mode=metadata", {"storage": {"integrity": {"mode": "none"}}})):
+        more = {"batch": 2} | more
+        r = run(delete(work, objects, more.pop("batch"), **more), objects=objects)
+        assert r.code == 1 and text in r.output and not r.log, (text, r.output, r.log)
+
+
+if __name__ == "__main__":
+    integrity.main(CASES, prepare, Run)

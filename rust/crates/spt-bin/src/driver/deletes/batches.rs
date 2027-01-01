@@ -16,15 +16,17 @@ pub(crate) struct Run {
 }
 
 impl Run {
-    /// All runs of an integrity manifest.
-    pub fn all(items: &Items, stop: &dyn Fn() -> bool) -> Result<Vec<Self>, String> {
+    /// All runs of an integrity manifest, and how many of its objects are
+    /// versions.
+    pub fn all(items: &Items, stop: &dyn Fn() -> bool) -> Result<(Vec<Self>, u64), String> {
         let mut runs: Vec<Self> = Vec::new();
-        let mut row = 0u64;
+        let (mut row, mut exact) = (0u64, 0);
         items.visit(0..items.len().unwrap_or_default(), |record| {
             if row.is_multiple_of(4096) && stop() {
                 return Err("cancelled".into());
             }
             row += 1;
+            exact += u64::from(!record.version.is_empty());
             match runs.last_mut() {
                 Some(run) if run.bucket == record.bucket => run.rows += 1,
                 _ => runs.push(Self {
@@ -34,7 +36,7 @@ impl Run {
             }
             Ok(())
         })?;
-        Ok(runs)
+        Ok((runs, exact))
     }
 
     /// Those of worker `index`, if `n` workers take the rows in turn.
@@ -42,7 +44,8 @@ impl Run {
         let below = |row: u64| (row + n - 1 - index) / n;
         let mut end = 0;
         let shares = runs.iter().filter_map(|run| {
-            let start = std::mem::replace(&mut end, end + run.rows);
+            let start = end;
+            end += run.rows;
             let rows = below(end) - below(start);
             (rows > 0).then(|| Self {
                 bucket: run.bucket.clone(),

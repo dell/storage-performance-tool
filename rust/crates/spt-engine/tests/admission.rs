@@ -94,6 +94,9 @@ impl Workload for Work {
     fn record(&self, _: usize, us: u64, _: Option<&Sample>) {
         self.1.duration_us.fetch_add(us as usize, SeqCst);
     }
+    fn gives_up(&self) -> bool {
+        false
+    }
     fn byte_progress(&self) -> Option<spt_engine::ByteProgress> {
         None
     }

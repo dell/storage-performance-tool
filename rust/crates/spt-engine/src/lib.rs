@@ -181,6 +181,9 @@ pub trait Workload: Send + Sync + 'static {
     /// Consult existing counters only for workloads with a byte limit.
     /// A wrapper must forward this, or it silently disables the limit.
     fn byte_progress(&self) -> Option<ByteProgress>;
+    /// Whether too much has failed by a rule of its own, beside the limit of
+    /// failed operations. A wrapper must forward this too.
+    fn gives_up(&self) -> bool;
     fn tick(&self, in_flight: u64, exhausted: bool) -> Result<(), String>;
     fn close_window(&self, stop: Stop, in_flight: u64);
 }
@@ -548,7 +551,7 @@ pub fn run_beside<W: Workload>(
         if cancel.load(Acquire) {
             break Stop::Cancelled;
         }
-        if state.limit_reached() {
+        if state.limit_reached() || state.work.gives_up() {
             break Stop::FailureLimit;
         }
         if done == workers.len() {

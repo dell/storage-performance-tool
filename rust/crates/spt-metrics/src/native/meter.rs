@@ -53,6 +53,12 @@ impl Shard {
         }
     }
 
+    /// A failed request with a complete answer, which has its times.
+    pub fn record_refused(&self, duration: u64, latency: u64) {
+        self.failed.fetch_add(1, Relaxed);
+        self.time(duration, latency, 0);
+    }
+
     #[inline]
     pub fn record(&self, success: bool, bytes: u64, duration: u64, latency: u64, ttfb: u64) {
         if !success {
@@ -61,6 +67,11 @@ impl Shard {
         }
         self.success.fetch_add(1, Relaxed);
         self.bytes.fetch_add(bytes, Relaxed);
+        self.time(duration, latency, ttfb);
+    }
+
+    #[inline]
+    fn time(&self, duration: u64, latency: u64, ttfb: u64) {
         if duration > 0 {
             self.duration.record(duration);
             if latency > 0 {

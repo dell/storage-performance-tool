@@ -63,6 +63,9 @@ impl Workload for Probe {
             fail: self.fail,
         })
     }
+    fn gives_up(&self) -> bool {
+        false
+    }
     fn byte_progress(&self) -> Option<spt_engine::ByteProgress> {
         let limit = self.byte_limit?;
         let bytes = self.bytes.load(Relaxed);

@@ -1214,6 +1214,9 @@ impl Workload for Checked {
             self.step.record(shard, duration, result);
         }
     }
+    fn gives_up(&self) -> bool {
+        self.step.gives_up()
+    }
     fn byte_progress(&self) -> Option<spt_engine::ByteProgress> {
         self.step.byte_progress()
     }

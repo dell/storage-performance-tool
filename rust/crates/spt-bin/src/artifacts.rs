@@ -1,5 +1,5 @@
 use crate::driver::{
-    Step,
+    Plan, Step,
     listing::Found,
     paths::evidence::{self, End},
     ranges::evidence as ranges,
@@ -265,11 +265,17 @@ pub(crate) fn finish(
     serde_json::to_writer(File::create_new(dir.join("event.loops.json"))?, &events)?;
     let bound: Vec<_> = (loads.iter().enumerate())
         .filter_map(|(i, load)| {
-            let ranges = load.step.plan.ranges.as_ref();
+            let Plan {
+                ranges, deletes, ..
+            } = &*load.step.plan;
+            let attempts = match deletes {
+                Some(deletes) => Some(deletes.attempts()),
+                None => (ranges.as_ref()).and_then(|ranges| ranges.counts().attempts.sum()),
+            };
             let end = End {
                 report: load.report,
                 bytes: load.step.metrics.totals().2,
-                attempts: ranges.and_then(|ranges| ranges.counts().attempts.sum()),
+                attempts,
             };
             Some((i, &**load.step.paths.as_ref()?, Some(end)))
         })
