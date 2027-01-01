@@ -135,12 +135,13 @@ impl BucketSet {
             return Ok(Vec::new());
         }
         let item = &config["item"];
-        let output = setting(&item["output"]["path"], "")?;
-        let mut base = buckets::divide(output.trim_start_matches('/')).0;
-        if base.is_empty() {
-            base = first_segment(setting(&item["input"]["path"], "")?.trim_start_matches('/'));
+        let mut path = setting(&item["output"]["path"], "")?;
+        if path.is_empty() {
+            path = setting(&item["input"]["path"], "")?;
         }
-        if base.is_empty() && !self.is_listed() {
+        let base = first_segment(path.trim_start_matches('/'));
+        // Only a step that creates objects evaluates expressions.
+        if !self.is_listed() && (base.is_empty() || buckets::has_marker(path)) {
             return Ok(Vec::new());
         }
         self.names(base)
@@ -232,6 +233,13 @@ mod tests {
         let two = json!({"count":2});
         let output = json!({"output":{"path":"/b/x"}, "input":{"path":"/c"}});
         assert_eq!(members(output, two.clone()).unwrap(), ["b-0", "b-1"]);
+        // Nobody has evaluated this one.
+        let raw = json!({"output":{"path":"/%{x}/a"}, "input":{"path":"/c"}});
+        assert!(members(raw.clone(), two.clone()).unwrap().is_empty());
+        assert_eq!(
+            members(raw, json!({"names":["a","b"]})).unwrap(),
+            ["a", "b"]
+        );
         let input = json!({"input":{"path":"/c"}});
         assert_eq!(members(input.clone(), two.clone()).unwrap(), ["c-0", "c-1"]);
         assert!(members(input, json!({"count":1})).unwrap().is_empty());

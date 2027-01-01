@@ -135,6 +135,7 @@ fn a_window_that_opens_too_late_is_empty() {
     // The step is over before the first cut.
     send.send(End([end, end])).unwrap();
     for span in measure(&meters, 1, start, &receive).unwrap() {
+        assert!(span.timings.iter().all(|bins| bins.0.is_empty()));
         assert_eq!((span.counts.success, span.length), (0, Duration::ZERO));
         assert_eq!(span.late, [end - start, Duration::ZERO]);
     }

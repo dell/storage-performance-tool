@@ -250,7 +250,7 @@ def an_expression_has_to_name_a_bucket(run, work):
     given = "/%{string:format('2026/12')}/archive"
     r = run(engine("create", 5, *args, path=given), mode=Has())
     assert r.code == 1 and "string:format" in r.output and refused in r.output and not r.asked(), (r.output, r.asked())
-    for name, there in ("base}name/extra", False), ("base}na{me", True):
+    for name, there in ("base}name/extra", False), ("%{1+1}", False), ("base}na{me", True):
         for more in [], [listed("one")], [listed("b", "a")]:
             r = run(engine("create", 5, *more, path="/%{env:get('ITEM_OUTPUT_PATH')}/archive"), mode=Has(), env={"ITEM_OUTPUT_PATH": name})
             buckets = {"one"} if "one" in str(more) else {"a", "b"} if more else {name}
@@ -269,9 +269,47 @@ def an_expression_has_to_name_a_bucket(run, work):
     for path in "source/dir", "%{string:format('source')}/dir":
         r = run(engine("create", 5, listed("dest"), "--item-naming-prefix=dest/dir/", path=path), mode=Has())
         assert r.code == 0 and {path.rpartition("/")[0] for path in r.objects} == {"/dest/dir"}, (path, r.output, r.objects)
+    # The only name of a list takes the place of an empty one too.
+    for path in "//source/dir", "//%{string:format('source')}/dir":
+        r = run(engine("create", 5, listed("dest"), path=path), mode=Has())
+        assert r.code == 0 and {path.rpartition("/")[0] for path in r.objects} == {"/dest/source/dir"}, (path, r.output, r.objects)
     for path in "/%{foo}/archive", "//%{foo}", "${foo}", "/a#{foo}/b":
         r = run(engine("read", 5, f"--item-input-path={path}", path=""), mode=Has())
         assert r.code == 2 and "the bucket segment of item.input.path must be static" in r.output and not r.asked(), r.output
+
+
+@case
+def only_new_objects_need_the_output_path(run, work):
+    refused = "the initialization expression in the bucket segment of item.output.path must yield one bucket name"
+    wrong = "/%{string:format('Up/x')}/archive"
+    for op in "CREATE", "Create":
+        for args in [], [count(2)]:
+            r = run(engine(op, 5, *args, path=wrong), mode=Has())
+            assert r.code == 2 and refused in r.output and not r.asked() and not r.objects, (op, r.output, r.asked())
+    objects = {f"/ps-{i % 2}/o{i:03}": held for i, held in enumerate(stored(20).values())}
+    items = mixed.listing(work, objects, objects, "items")
+    for path in wrong, "/%{string:format('')}/archive", "/%{string:format('a')}":
+        for op in "read", "READ":
+            r = run(engine(op, 20, count(2), f"--item-input-file={items}", path=path), objects=objects, mode=Has(numbered(2)))
+            # As in v5, nobody knows which buckets the set has.
+            assert r.code == 0 and r.count["GET"] == 20 and not (r.steps[0] / TOTAL).exists(), (path, r.output)
+            assert f"path: {path}\n" in (r.steps[0] / "config.yaml").read_text(), path
+    weights = {"get": 50, "stat": 50, "put": 0, "delete": 0}
+    for put, code in (0, 0), (10, 1):
+        given = {"item": {"input": {"file": str(items)}, "output": {"path": wrong}}, "load": {"op": {"type": "read", "weights": weights | {"put": put}}}}
+        script = work.with_name("mixed.js")
+        script.write_text(f"MixedLoad.config({json.dumps(given)}).run();")
+        r = run(engine("read", 20, count(2), f"--run-scenario={script}"), objects=objects, mode=Has(numbered(2)))
+        assert r.code == code and (refused in r.output) == bool(code), (put, r.output)
+    # The settings of a pipeline have the path of its new objects.
+    loads = [stages.load("create", 10), stages.load("read")]
+    r = run(stages.script(work, "Pipeline", loads, item={"output": {"path": "%{string:format('b')}%{rnd.nextInt(1000)}/c"}}), mode=Has())
+    found, = {path.rpartition("/")[0] for path in r.objects}
+    assert r.code == 0 and f"path: {found}\n" in (r.steps[0] / "config.yaml").read_text(), (found, r.output)
+    # Loads with a path of their own do not share what it gives.
+    each = {"output": {"path": "/b%{rnd.nextInt(1000000000)}/c"}}
+    r = run(stages.script(work, "Weighted", [stages.weighted("create", 50, 20, **each), stages.weighted("create", 50, 20, **each)]), mode=Has())
+    assert r.code == 0 and len(r.spread()) == 2, (r.output, r.spread())
 
 
 @case

@@ -208,19 +208,14 @@ impl Config {
         copy
     }
 
-    /// Evaluate the expressions in the path for new objects. As in v5, each
-    /// step does so once all of its settings are known. Its loads share what
-    /// the texts in `known` gave.
+    /// Evaluate the expressions in the path of a step that creates objects.
+    /// As in v5, each step does so once all of its settings are known. The
+    /// loads that share a path also share what its texts gave, in `known`.
     ///
-    /// If the step `creates` objects in S3, the expression before the first
-    /// slash has to give the name of a bucket. Otherwise a directory of the
-    /// objects would take its place. Nobody needs it if a list names the
-    /// buckets.
-    pub fn settle_output(
-        &mut self,
-        creates: bool,
-        known: &mut HashMap<String, String>,
-    ) -> Result<(), String> {
+    /// In S3, the expression before the first slash has to give the name of a
+    /// bucket. Otherwise a directory of the objects would take its place.
+    /// Nobody needs it if a list names the buckets.
+    pub fn settle_output(&mut self, known: &mut HashMap<String, String>) -> Result<(), String> {
         let path = self.values["item"]["output"]["path"].as_str();
         let Some(path) = path.filter(|path| path.contains("%{") && !expression::dynamic(path))
         else {
@@ -235,19 +230,27 @@ impl Config {
             known.insert(text.to_owned(), value.clone());
             Ok(value)
         };
-        let plain = path.trim_start_matches('/');
-        let (bucket, rest) = buckets::divide(plain);
-        let mut slashes = &path[..path.len() - plain.len()];
         let s3 = spt_core::uses_s3(&self.values);
-        let listed = self.values["storage"]["targetBucket"]["names"].get(0);
-        let listed = listed.and_then(text).filter(|name| s3 && !name.is_empty());
+        let names = self.values["storage"]["targetBucket"]["names"].as_array();
+        let listed = names.and_then(|names| names.first()).and_then(text);
+        let listed = listed.filter(|name| s3 && !name.is_empty());
+        let plain = match path.strip_prefix('/') {
+            // As in v5, a single name takes the place of an empty one too.
+            Some(plain) if listed.is_some() && names.is_some_and(|n| n.len() == 1) => plain,
+            _ => path.trim_start_matches('/'),
+        };
+        let (bucket, rest) = match plain.as_bytes().first() {
+            Some(b'/') => ("", plain),
+            _ => buckets::divide(plain),
+        };
+        let mut slashes = &path[..path.len() - plain.len()];
         let name = match listed {
             _ if !bucket.contains("%{") => bucket.to_owned(),
             Some(name) => name,
             None => {
                 let name = give(bucket)?;
-                if s3 && creates {
-                    if name.is_empty() || name.contains('/') {
+                if s3 {
+                    if name.is_empty() || name.contains('/') || buckets::is_dynamic(&name) {
                         return Err("the initialization expression in the bucket segment of item.output.path must yield one bucket name".into());
                     }
                     if slashes.is_empty() {
@@ -260,6 +263,11 @@ impl Config {
         let path = format!("{slashes}{name}{}", give(rest)?);
         self.values["item"]["output"]["path"] = path.into();
         Ok(())
+    }
+
+    /// Take the path for new objects that the same text gave a load.
+    pub fn share_output(&mut self, load: &Self) {
+        self.values["item"]["output"]["path"] = load.values["item"]["output"]["path"].clone();
     }
 
     fn commit(&mut self, next: Value, seed: NamingSeed) -> Result<(), String> {
