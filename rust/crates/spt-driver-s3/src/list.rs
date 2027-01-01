@@ -239,9 +239,24 @@ fn is_name(name: &str) -> bool {
     name.starts_with(starts) && name.chars().all(goes_on)
 }
 
+/// The next event, unless it cannot be part of a document at this place, which
+/// the reader does not notice.
+pub(super) fn next<'a>(reader: &mut Reader<&'a [u8]>) -> Option<Event<'a>> {
+    let first = reader.buffer_position() == 0;
+    let event = reader.read_event().ok()?;
+    let sound = match &event {
+        Event::Start(tag) => is_sound(tag),
+        Event::Text(text) => !text.contains("]]>"),
+        Event::Decl(declaration) => first && declaration.version().is_ok(),
+        Event::PI(part) => is_name(part.target()) && !part.target().eq_ignore_ascii_case("xml"),
+        _ => true,
+    };
+    sound.then_some(event)
+}
+
 /// Whether the tag of an element is well-formed. The reader only looks for its
 /// end and its name.
-pub(super) fn is_sound(tag: &BytesStart<'_>) -> bool {
+fn is_sound(tag: &BytesStart<'_>) -> bool {
     const SPACE: [char; 4] = [' ', '\t', '\r', '\n'];
     let mut rest = tag.attributes_raw();
     while !rest.trim_start_matches(SPACE).is_empty() {
@@ -282,10 +297,9 @@ impl Page {
         let mut ended = false;
         let mut value = String::new();
         loop {
-            let event = reader.read_event().map_err(|_| FORM)?;
-            let part = match event {
+            let part = match next(&mut reader).ok_or(FORM)? {
                 Event::Start(tag) => {
-                    if ended || !is_sound(&tag) {
+                    if ended {
                         return Err(FORM);
                     }
                     let name = tag.local_name().into_inner();

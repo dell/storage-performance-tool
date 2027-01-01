@@ -3,7 +3,7 @@
 //! as `DeleteObjectsXmlHandler` and `DeleteRequestReconciler` of v5 have it.
 use super::{
     Client, RequestError,
-    list::{Body, is_sound, reader},
+    list::{Body, next, reader},
     signing,
 };
 use base64::{Engine, engine::general_purpose::STANDARD};
@@ -221,11 +221,8 @@ fn entries(
     let mut ended = false;
     let mut count = 0;
     loop {
-        let part = match reader.read_event().ok()? {
+        let part = match next(&mut reader)? {
             Event::Start(tag) => {
-                if !is_sound(&tag) {
-                    return None;
-                }
                 let name = tag.local_name().into_inner();
                 node = match node {
                     Node::Document if !ended && name == "DeleteResult" => Node::Root,
@@ -438,6 +435,8 @@ mod tests {
             result(&format!("{a}<Deleted><Key>&b;</Key></Deleted>")),
             result(&a.repeat(MAX_OBJECTS + 1)),
             format!("<!DOCTYPE x>{}", result(&format!("{a}{b}"))),
+            result(&format!("{a}{b}")).replace("<Key>", "<Key>]]>"),
+            result(&format!("{a}{b}")).replace("<Key>", "<Key><?xml version=\"1.0\"?>"),
         ] {
             assert_eq!(judge(&batch, &text), Err(UNREADABLE), "{text}");
         }

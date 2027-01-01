@@ -4,7 +4,7 @@ use super::*;
 use crate::driver::{
     Plan,
     deletes::{
-        Deleting, Findings, MAX_TURNS, Outcome, Summary, Tally, Times,
+        Deleting, Findings, MAX_TURNS, Outcome, Summary, Tally, Times, Watch,
         evidence::{self, Evidence, Part},
         presence::{self, Phase},
         share::export,
@@ -301,6 +301,7 @@ impl PreparedStep {
         } else {
             let journal = unnamed(&directory);
             deletes.start(journal.map_err(|e| format!("cannot keep a delete journal: {e}"))?);
+            let _watch = Watch::new(&plan).map_err(|e| format!("cannot start a thread: {e}"))?;
             if let Some(paths) = paths.clone() {
                 let work = Bound {
                     step: step.clone(),

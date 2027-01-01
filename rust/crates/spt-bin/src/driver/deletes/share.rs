@@ -52,10 +52,27 @@ impl Times {
     }
 }
 
+/// The time between two [Moment]s. v5 looks at the numbers as often.
+pub(crate) const PACE: Duration = Duration::from_millis(100);
+/// How many of them an engine keeps, as its controller hears of them late.
+pub(super) const KEPT: usize = 8;
+
+/// The objects of an engine whose end was known at one moment. All engines
+/// count at the same moments, and only such numbers make a percentage.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Moment {
+    /// The time from the start, in units of [PACE]. Zero is no moment.
+    pub number: u64,
+    pub accepted: u64,
+    pub refused: u64,
+}
+
 /// What an engine has done so far.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Done {
     pub tally: Tally,
+    /// The last ones, in any order.
+    pub moments: [Moment; KEPT],
     /// Requests that failed on their route.
     pub attempts: u64,
     pub times: Times,
@@ -64,8 +81,33 @@ pub(crate) struct Done {
 }
 
 impl Done {
+    /// What it had done at this moment, if that is still known.
+    fn at(&self, number: u64) -> Option<Tally> {
+        let moment = self.moments.iter().find(|moment| moment.number == number);
+        if let Some(moment) = moment {
+            return Some(Tally {
+                accepted: moment.accepted,
+                refused: moment.refused,
+                ..Tally::default()
+            });
+        }
+        // Nothing has changed after the last request.
+        let last = self.moments.iter().map(|moment| moment.number).max();
+        (self.times.drain.is_some() && Some(number) > last).then_some(self.tally)
+    }
+
+    /// The moments that all engines still know, with the sum of them.
+    pub fn together(all: &[Self]) -> impl Iterator<Item = (Duration, Tally)> {
+        let numbers = all.iter().flat_map(|done| done.moments.map(|m| m.number));
+        let numbers: std::collections::BTreeSet<_> = numbers.filter(|n| *n > 0).collect();
+        numbers.into_iter().filter_map(|number| {
+            let tallies: Option<Vec<_>> = all.iter().map(|done| done.at(number)).collect();
+            Some((PACE * u32::try_from(number).ok()?, Tally::sum(tallies?)?))
+        })
+    }
+
     /// Without the buckets.
-    const CELLS: usize = 15;
+    const CELLS: usize = 15 + 3 * KEPT;
 
     fn size(buckets: usize) -> usize {
         8 * (Self::CELLS + 3 * buckets)
@@ -75,6 +117,7 @@ impl Done {
         let numbers = (self.tally.cells().into_iter())
             .chain([self.attempts])
             .chain(self.times.cells())
+            .chain((self.moments.iter()).flat_map(|m| [m.number, m.accepted, m.refused]))
             .chain(self.buckets.iter().flatten().copied());
         numbers.flat_map(u64::to_le_bytes).collect()
     }
@@ -91,6 +134,11 @@ impl Done {
             tally,
             attempts: next(),
             times: Times::of(std::array::from_fn(|_| next())),
+            moments: std::array::from_fn(|_| Moment {
+                number: next(),
+                accepted: next(),
+                refused: next(),
+            }),
             buckets: (0..buckets)
                 .map(|_| std::array::from_fn(|_| next()))
                 .collect(),
@@ -125,7 +173,9 @@ impl Share {
         let sound = tally.attempted() <= rows
             && tally.requests() <= tally.attempted()
             && tally.whole <= tally.requests()
-            && done.buckets.iter().flatten().all(|n| *n <= rows);
+            && done.buckets.iter().flatten().all(|n| *n <= rows)
+            && (done.moments.iter())
+                .all(|m| m.accepted <= tally.accepted && m.refused <= tally.refused);
         sound.then_some(done)
     }
 
@@ -195,6 +245,11 @@ mod tests {
                 looked: [None, Some(Duration::from_secs(3))],
                 ..Times::default()
             },
+            moments: std::array::from_fn(|i| Moment {
+                number: i as u64,
+                accepted: 4,
+                refused: 3,
+            }),
             buckets,
         }
     }
@@ -258,11 +313,50 @@ mod tests {
             |done: &mut Done| done.tally.full += 4,
             |done: &mut Done| done.tally.whole = done.tally.requests() + 1,
             |done: &mut Done| done.buckets[0][1] = 11,
+            |done: &mut Done| done.moments[1].refused = 4,
         ] {
             let mut impossible = one.clone();
             change(&mut impossible);
             assert!(read(false, true, &export(&impossible, &marks).unwrap()).is_err());
         }
+    }
+
+    #[test]
+    fn engines_are_compared_at_the_same_moments() {
+        // Each has so many every time.
+        let engine = |last: u64, accepted, refused, over: bool| {
+            let mut done = Done::default();
+            for number in last.saturating_sub(KEPT as u64 - 1)..=last {
+                done.moments[number as usize % KEPT] = Moment {
+                    number,
+                    accepted: number * accepted,
+                    refused: number * refused,
+                };
+            }
+            let now = last + 1;
+            (done.tally.accepted, done.tally.refused) = (now * accepted, now * refused);
+            done.times.drain = over.then_some(Duration::ZERO);
+            done
+        };
+        let together = |all: &[Done]| -> Vec<_> {
+            let all = Done::together(all);
+            all.map(|(time, tally)| (time.as_millis(), tally.accepted, tally.refused))
+                .collect()
+        };
+        // One has said more already, and the sum is still even.
+        let all = [engine(5, 0, 10, false), engine(3, 10, 0, false)];
+        assert_eq!(
+            together(&all),
+            [(100, 10, 10), (200, 20, 20), (300, 30, 30)]
+        );
+        // One that is over stays as it is.
+        let all = [engine(12, 0, 1, false), engine(10, 1, 0, true)];
+        let found = together(&all);
+        assert_eq!(found[0], (500, 5, 5));
+        assert_eq!(found[5..], [(1000, 10, 10), (1100, 11, 11), (1200, 11, 12)]);
+        // Nobody can say how they compare.
+        assert!(together(&[engine(12, 0, 1, false), engine(2, 1, 0, false)]).is_empty());
+        assert!(together(&[engine(12, 0, 1, false), Done::default()]).is_empty());
     }
 
     #[test]

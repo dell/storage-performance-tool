@@ -9,14 +9,15 @@ use super::{
 };
 use aws_lc_rs::digest::{Context, SHA256};
 use serde::{Serialize, Serializer, ser::SerializeMap};
-use serde_json::Value;
 use spt_data::Items;
 use spt_integrity::{Completion, HEADER, Record, write_record};
 use std::{
+    collections::BTreeMap,
     fs::File,
-    io::{BufReader, Seek, Write},
+    io::{Seek, Write},
     ops::Range,
-    path::Path,
+    path::{Path, PathBuf},
+    sync::Mutex,
 };
 
 /// The list of the objects, which the step keeps.
@@ -191,17 +192,17 @@ fn unwritten(error: std::io::Error) -> String {
     format!("cannot write the delete evidence ({})", error.kind())
 }
 
-/// Whether the step in `dir` has published what it left to delete, and that is
-/// still the same.
+/// The digests of the lists that steps of this process have left, by their
+/// directories. Files can also come from elsewhere.
+static LEFT: Mutex<BTreeMap<PathBuf, String>> = Mutex::new(BTreeMap::new());
+
+/// Whether a step of this process has published in `dir` what it left to
+/// delete, and that is still the same.
 pub fn has_left(dir: &Path) -> bool {
-    let left = || {
-        let complete = File::open(dir.join(COMPLETE)).ok()?;
-        let complete: Value = serde_json::from_reader(BufReader::new(complete)).ok()?;
-        let name = format!("{RESIDUAL}.csv");
-        let digest = files::digest(&dir.join(&name)).ok()?;
-        (complete["sha256"][name] == digest).then_some(())
+    let Some(left) = LEFT.lock().unwrap().get(dir).cloned() else {
+        return false;
     };
-    left().is_some()
+    files::digest(&dir.join(format!("{RESIDUAL}.csv"))).is_ok_and(|digest| digest == left)
 }
 
 /// What a step that deletes leaves behind.
@@ -411,7 +412,8 @@ impl Evidence<'_> {
         // of this step.
         (selected.matches(list.evidence()))
             .map_err(|_| format!("{SELECTION} is not the list of this step any more"))?;
-        digests.push((RESIDUAL, publish(residual)?));
+        let left = publish(residual)?;
+        digests.push((RESIDUAL, left.clone()));
         let mut digests: Vec<_> = (digests.into_iter())
             .map(|(name, digest)| (format!("{name}.csv"), digest))
             .collect();
@@ -439,7 +441,9 @@ impl Evidence<'_> {
         let mut out = Output::new(dir.join(COMPLETE)).map_err(|e| e.to_string())?;
         serde_json::to_writer_pretty(&mut out, &complete).map_err(|e| unwritten(e.into()))?;
         out.write_all(b"\n").map_err(unwritten)?;
-        publish(out).map(drop)
+        publish(out)?;
+        LEFT.lock().unwrap().insert(dir.into(), left);
+        Ok(())
     }
 }
 

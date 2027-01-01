@@ -58,6 +58,10 @@ impl Output {
 
 /// The digest of a file, as [Output::finish] has it.
 pub(super) fn digest(path: &Path) -> io::Result<String> {
+    // Opening something else can take for ever.
+    if !path.symlink_metadata()?.is_file() {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
     let (mut file, mut digest) = (File::open(path)?, Context::new(&SHA256));
     let mut part = vec![0; 64 << 10];
     loop {

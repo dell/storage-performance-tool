@@ -10,6 +10,7 @@ import hashlib
 import json
 import os
 import re
+import shutil
 import signal
 import threading
 import time
@@ -446,6 +447,25 @@ def a_late_success_does_not_mend_the_budget(run, work):
         assert r.code == 1 and len(ends["failed"]) == 30 <= len(ends["accepted"]) <= 60, (r.output, total)
         line = r.log_line("Standalone DELETE")
         assert "outcome=FAILED, reason=failed-object budget exceeded" in line and "remains sticky" in line, line
+
+
+@case
+def a_percentage_just_above_the_limit_ends_the_step(run, work):
+    """One half of each request fails, until the last ones would mend it."""
+    objects = held(2000)
+    with fleet(work, 2) as workers:
+        for args, nodes in ([], 1), (workers.args, 2):
+            def damage(op, n, path, version):
+                if op == "ANSWER":
+                    time.sleep(0.03)
+                # Each of them has every n-th object, and ten in a request.
+                elif op == "POST" and n <= 180 and int(path[-4:]) // nodes % 10 < 5:
+                    return "AccessDenied", "no"
+                return None
+            r = run(delete(work, objects, 10, *args, threads=1, budget=budget(percent=49.9)), objects=objects, damage=damage)
+            total, ends = r.evidence(nodes)
+            assert r.code == 1 and len(ends["unattempted"]) > 1000, (r.output, total)
+            assert "observed failure percent=50.0%, outcome=FAILED" in r.log_line("Standalone DELETE")
 
 
 @case
@@ -939,6 +959,21 @@ def a_cleanup_takes_no_list_of_others(run, work):
     r = run(spt("-n", "2", "--cleanup"), objects=others, damage=beside)
     assert r.code == 1 and r.objects == others and not r.count["DELETE"] and r.count["POST"] == 1, (r.output, r.log)
     assert "cleanup skipped" in r.output and not (r.steps[1] / "delete.complete.json").exists(), r.output
+
+    # What another run has left belongs together, but not to this one.
+    earlier = run(delete(work, others, 1), objects=others,
+                  damage=lambda op, n, path, version: 403 if path.endswith("0000") else None).steps[0]
+    assert "a/0000" in (earlier / "items.csv").read_text()
+
+    def copied(op, *_):
+        if op == "POST":
+            for name in "items.csv", "delete.complete.json":
+                shutil.copy(earlier / name, steps("delete")[-1])
+
+    r = run(spt("-n", "2", "--cleanup"), objects=others, damage=copied)
+    assert r.code == 1 and r.objects == others and not r.count["DELETE"] and "cleanup skipped" in r.output, (r.output, r.log)
+    r = run(spt("-n", "2", "--cleanup"), objects=others, damage=lambda op, *_: op == "POST" and os.mkfifo(steps("delete")[-1] / "items.csv"))
+    assert r.code == 1 and r.objects == others and not r.count["DELETE"] and "cleanup skipped" in r.output, (r.output, r.log)
 
 
 @case
