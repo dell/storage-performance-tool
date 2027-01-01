@@ -1,10 +1,7 @@
 //! A step that deletes what an integrity manifest lists, many objects with one
 //! request. It accounts for each object, and not only for its requests.
 use super::{ranges::Carrier, *};
-use spt_driver_s3::{
-    Object,
-    delete::{Answer, Batch},
-};
+use spt_driver_s3::delete::{Answer, Batch};
 use std::{
     ops::Range,
     time::{SystemTime, UNIX_EPOCH},
@@ -423,12 +420,8 @@ impl Request {
     /// Send it on an open connection.
     pub async fn send(&mut self, client: &mut Client) -> Result<(), RequestError> {
         if self.single {
-            let object = Object {
-                version: &self.version,
-                ..Object::plain(&self.path)
-            };
             return client
-                .request_object::<true>("DELETE", object, &[], &mut ())
+                .request_version::<true>("DELETE", &self.path, &self.version, &[])
                 .await
                 .map(drop);
         }

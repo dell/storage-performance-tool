@@ -95,36 +95,50 @@ impl Payload for About<'_> {
     }
 }
 
-/// The version that an answer names.
+/// The version that an answer names. If it names several ones, there is no such
+/// version.
 #[derive(Debug, Default)]
 pub struct Named(Option<String>);
+
+const AMBIGUOUS: &str = "\u{fffd}";
 
 impl Visitor for Named {
     fn header(&mut self, name: &str, raw: &[u8]) {
         if name.eq_ignore_ascii_case("x-amz-version-id") {
-            self.0 = Some(String::from_utf8_lossy(raw.trim_ascii()).into_owned());
+            let version = String::from_utf8_lossy(raw.trim_ascii());
+            match &mut self.0 {
+                Some(other) if *other != version => AMBIGUOUS.clone_into(other),
+                _ => self.0 = Some(version.into_owned()),
+            }
         }
     }
     fn body(&mut self, _: &[u8]) {}
 }
 
 impl Named {
+    /// An answer to a request about a `version` has to be about that one.
+    fn check(&self, version: &str) -> Result<(), RequestError> {
+        let named = self.0.as_deref().unwrap_or_default();
+        if version.is_empty() || named.is_empty() || named == version {
+            Ok(())
+        } else {
+            Err(RequestError::OtherVersion)
+        }
+    }
+
     /// Replace `version` by this one, if there is one. An item list has to be
     /// able to have it. If the request named a version, it has to be that one.
     pub fn replace(self, version: &mut String) -> Result<(), RequestError> {
+        self.check(version)?;
         let Some(named) = self.0.filter(|named| !named.is_empty()) else {
             return Ok(());
         };
-        if named == *version {
-            return Ok(());
+        if version.is_empty() {
+            if !versions::can_be_listed(&named) || named.contains(AMBIGUOUS) {
+                return Err(RequestError::Unnamed);
+            }
+            *version = named;
         }
-        if !version.is_empty() {
-            return Err(RequestError::OtherVersion);
-        }
-        if !versions::can_be_listed(&named) || named.contains('\u{fffd}') {
-            return Err(RequestError::Unnamed);
-        }
-        *version = named;
         Ok(())
     }
 }
@@ -238,7 +252,30 @@ impl Client {
         };
         if special.versions {
             named.replace(version)?;
+        } else {
+            named.check(version)?;
         }
+        Ok(bytes)
+    }
+
+    /// Like [Self::request_typed], for this version of an object if it is not
+    /// empty. This does not depend on whether the step works with versions.
+    pub async fn request_version<const ACQUIRED: bool>(
+        &mut self,
+        method: &str,
+        path: &str,
+        version: &str,
+        body: &[u8],
+    ) -> Result<u64, RequestError> {
+        let object = Object {
+            version,
+            ..Object::plain(path)
+        };
+        let mut named = Named::default();
+        let bytes = self
+            .request_object::<ACQUIRED>(method, object, body, &mut named)
+            .await?;
+        named.check(version)?;
         Ok(bytes)
     }
 

@@ -4,7 +4,6 @@
 use super::*;
 use crate::StepError;
 use spt_data::{ItemError, ItemPlan, SizeBounds};
-use spt_driver_s3::Object;
 use std::{
     path::Path,
     sync::{
@@ -574,12 +573,8 @@ impl MixedLane {
             } else if self.version.is_empty() {
                 client.request_typed(method, &self.path, data).await
             } else {
-                let object = Object {
-                    version: &self.version,
-                    ..Object::plain(&self.path)
-                };
                 client
-                    .request_object::<false>(method, object, data, &mut ())
+                    .request_version::<false>(method, &self.path, &self.version, data)
                     .await
             };
             Sample {
