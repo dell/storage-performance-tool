@@ -501,6 +501,11 @@ impl TargetSettings {
             _ if s3 => {}
             _ => return Err("driver unavailable in the native single-node build".into()),
         }
+        if spt_core::reads_metadata_only(v) && v["storage"]["driver"]["type"] == "s3-rdma" {
+            return Err(
+                "storage.net.http.read.metadata.only=true needs storage.driver.type=s3".into(),
+            );
+        }
         let route = if paths::requested(v) {
             Route::Planned(paths::Selection::parse(v)?)
         } else {

@@ -58,7 +58,7 @@ pub(super) struct Flags {
         "rdma_copy_threads", "rdma_log_level",
         "read_phase_pause_seconds", "shuffle", "shuffle_batch_size", "part_size",
         "get_distrib", "stat_distrib", "put_distrib", "delete_distrib", "read_items_file", "delete_items_file",
-        "range_size", "range_offset", "range_align",
+        "range_size", "range_offset", "range_align", "checksum",
         "versions", "defer_verification", "allow_empty_selection", "integrity_max_console_failures",
         "integrity_runtime_identity_tier",
         "delete_batch_size", "delete_existing", "allow_empty_prefix", "max_failed_objects", "max_failure_percent",
@@ -119,6 +119,9 @@ pub(super) struct Flags {
     pub object_data_dedupable: Option<bool>,
     #[arg(long, hide = true)]
     pub part_size: Option<String>,
+    /// Send a checksum with each object that is written: crc32, crc32c, sha1, sha256 or crc64-nvme (SPT_CHECKSUM).
+    #[arg(long, value_name = "ALGORITHM")]
+    pub checksum: Option<String>,
     /// Operation count, mutually exclusive with duration. For delete, the count of objects.
     #[arg(short = 'n', long, alias = "count", default_value_t = 0)]
     pub object_count: u64,
@@ -250,6 +253,13 @@ pub(super) fn switch(
     }
 }
 
+/// Settings with entries of any name.
+const MAPS: [&str; 3] = [
+    "storage.net.http.headers.",
+    "storage.net.http.uri.args.",
+    "storage.object.tagging.tags.",
+];
+
 pub fn overrides(values: &[String]) -> Result<Vec<String>, String> {
     values
         .iter()
@@ -257,7 +267,15 @@ pub fn overrides(values: &[String]) -> Result<Vec<String>, String> {
             let (path, value) = raw
                 .split_once('=')
                 .ok_or("expected --engine-override path=value")?;
-            let path = path.trim().replace('.', "-");
+            let path = path.trim();
+            // What follows is a name that SPT does not know.
+            let map = MAPS.iter().find(|map| path.starts_with(*map));
+            let (known, name) = path.split_at(map.map_or(path.len(), |map| map.len()));
+            let plain = |c: char| c.is_ascii_alphanumeric() || "_-.".contains(c);
+            if map.is_some() && (name.is_empty() || !name.chars().all(plain)) {
+                return Err("invalid engine override path".into());
+            }
+            let path = known.trim_end_matches('.').replace('.', "-");
             if path
                 .split('-')
                 .any(|s| s.is_empty() || !s.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'))
@@ -280,7 +298,8 @@ pub fn overrides(values: &[String]) -> Result<Vec<String>, String> {
                     "engine overrides cannot select workers, scenarios or bucket sets".into(),
                 );
             }
-            Ok(format!("--{path}={value}"))
+            let entry = if map.is_some() { "-" } else { "" };
+            Ok(format!("--{path}{entry}{name}={value}"))
         })
         .collect()
 }

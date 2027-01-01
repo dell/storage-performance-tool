@@ -2,6 +2,7 @@
 //! never their values. The runtime owns driver routing and workload limits.
 
 use super::{ClientConfig, Credentials, Target};
+use crate::options::{Arguments, Checksum, Options as Extras, Users};
 use crate::select::{Mode, Note, PER_REQUEST_DNS, ROUND_ROBIN, Selection};
 use crate::signing::Secret;
 use serde_json::Value;
@@ -79,15 +80,7 @@ impl<'a> Storage<'a> {
     }
 
     fn validate(&self) -> Result<(), String> {
-        for path in [
-            "auth.file",
-            "auth.token",
-            "namespace",
-            "net.interfaces",
-            "net.nodeInterfaces",
-            "net.http.uri.args",
-            "net.ssl.ciphers",
-        ] {
+        for path in ["net.interfaces", "net.nodeInterfaces", "net.ssl.ciphers"] {
             if self.get(path)?.is_some_and(|v| {
                 !v.is_null()
                     && v.as_str() != Some("")
@@ -104,13 +97,9 @@ impl<'a> Storage<'a> {
             }
         }
         for path in [
-            "checksum.enabled",
             "object.tagging.enabled",
             "object.versioning",
-            "object.fsAccess",
-            "net.http.read.metadata.only",
             "net.http.versioning",
-            "net.http.fsAccess",
             "net.interestOpQueued",
         ] {
             if self.flag(path, false)? {
@@ -138,37 +127,120 @@ impl<'a> Storage<'a> {
         Ok(())
     }
 
-    fn user_agent(&self) -> Result<String, String> {
+    fn entries(&self, path: &str) -> Result<Vec<(&'a str, &'a str)>, String> {
+        let wrong = || format!("expected texts by name at storage.{path}");
+        match self.get(path)? {
+            None | Some(Value::Null) => Ok(Vec::new()),
+            Some(all) => (all.as_object().ok_or_else(wrong)?.iter())
+                .map(|(name, value)| Ok((name.as_str(), value.as_str().ok_or_else(wrong)?)))
+                .collect(),
+        }
+    }
+
+    /// The lines that every request has. `extras` gets what else is to be
+    /// known of them.
+    fn headers(&self, version: i32, extras: &mut Extras) -> Result<String, String> {
         let mut agent = "spt-storage-driver-http/4.2.6";
-        if let Some(headers) = self.get("net.http.headers")? {
-            for (name, value) in headers.as_object().ok_or("invalid HTTP headers")? {
-                match (name.as_str(), value.as_str()) {
-                    ("Connection", Some(v)) if v.eq_ignore_ascii_case("keep-alive") => (),
-                    ("Date", Some("#{date:formatNowRfc1123()}%{date:formatNowRfc1123()}")) => (),
-                    // spt-config resolves the shipped initializer. The signer
-                    // refreshes the request timestamp independently.
-                    ("Date", Some(v))
-                        if httpdate::parse_http_date(v).is_ok()
-                            || (v.len() == 28
-                                && v.is_ascii()
-                                && v.as_bytes()[6] == b' '
-                                && httpdate::parse_http_date(&format!(
-                                    "{}0{}",
-                                    &v[..5],
-                                    &v[5..]
-                                ))
-                                .is_ok()) => {}
-                    ("User-Agent", Some(v))
-                        if v.len() <= 512
-                            && v.bytes().all(|b| b.is_ascii_graphic() || b == b' ') =>
-                    {
-                        agent = v
+        let mut lines = String::new();
+        let mut names = Vec::new();
+        for (name, value) in self.entries("net.http.headers")? {
+            let lower = name.to_ascii_lowercase();
+            let wrong = |what| format!("storage.net.http.headers.{name} {what}");
+            if names.contains(&lower) {
+                return Err(wrong("is there twice"));
+            }
+            if !name.bytes().all(|b| b.is_ascii_graphic() && b != b':')
+                || value.len() > 8192
+                || !(value.bytes()).all(|b| b.is_ascii_graphic() || b" \t".contains(&b))
+            {
+                return Err(wrong("has characters that a header cannot have"));
+            }
+            let value = value.trim();
+            match lower.as_str() {
+                "connection" if value.eq_ignore_ascii_case("keep-alive") => {}
+                // The signer has the time of each request.
+                "date" if is_date(value) => {}
+                "user-agent" if value.len() <= 512 => agent = value,
+                "content-type" => extras.content_type = Some(value.into()),
+                own if SET_BY_SPT.contains(&own) || own.starts_with("x-amz-rdma-") => {
+                    return Err(wrong("is set by SPT itself"));
+                }
+                own if own.starts_with("x-amz-checksum-") && extras.checksum.is_some() => {
+                    return Err(wrong("cannot be combined with storage.checksum.enabled"));
+                }
+                _ => {
+                    lines.push_str(&format!("{name}: {value}\r\n"));
+                    if lower.starts_with("x-amz-") {
+                        let value = match version {
+                            4 => value.split_ascii_whitespace().collect::<Vec<_>>().join(" "),
+                            _ => value.into(),
+                        };
+                        extras.signed.push((lower.clone(), value));
                     }
-                    _ => return Err("unsupported storage.net.http.headers".into()),
                 }
             }
+            names.push(lower);
         }
-        Ok(agent.to_owned())
+        Ok(format!("User-Agent: {agent}\r\n{lines}"))
+    }
+
+    /// What only some steps add to their requests, and what their log says
+    /// about that.
+    fn extras(&self, version: i32) -> Result<(Extras, Vec<Note>), String> {
+        let mut extras = Extras::default();
+        let mut notes = Vec::new();
+        for (path, hint) in [
+            ("auth.token", ", a header x-amz-security-token is"),
+            ("namespace", ""),
+        ] {
+            if self.text(path)?.is_some() {
+                notes.push((
+                    "WARN",
+                    format!("storage.{path} is not sent by S3 drivers{hint}"),
+                ));
+            }
+        }
+        for path in ["object.fsAccess", "net.http.fsAccess"] {
+            if self.flag(path, false)? {
+                notes.push((
+                    "WARN",
+                    format!("storage.{path} has no effect on S3 drivers"),
+                ));
+            }
+        }
+        if self.flag("net.http.read.metadata.only", false)? {
+            extras.head = true;
+            notes.push(("INFO", "Reading metadata only (HEAD requests)".into()));
+        }
+        if self.flag("checksum.enabled", false)? {
+            let name = self.string("checksum.algorithm", "")?;
+            let all = Checksum::ALL.iter();
+            let Some((_, kind)) = all.clone().find(|(known, _)| *known == name) else {
+                let all: Vec<_> = all.map(|(known, _)| *known).collect();
+                return Err(format!(
+                    "Invalid checksum algorithm at storage.checksum.algorithm, expected one of {}",
+                    all.join(", ")
+                ));
+            };
+            extras.checksum = Some(*kind);
+            notes.push(("INFO", format!("Checksum algorithm: {name}")));
+        }
+        let arguments = self.entries("net.http.uri.args")?;
+        extras.arguments = Arguments::new(arguments.into_iter())
+            .map_err(|what| format!("storage.net.http.uri.args {what}"))?;
+        if let Some(file) = self.text("auth.file")? {
+            let text = std::fs::read_to_string(file)
+                .map_err(|error| format!("cannot read storage.auth.file: {error}"))?;
+            let users = Users::parse(&text, version)
+                .map_err(|reason| format!("storage.auth.file {reason}"))?;
+            let about = format!(
+                "Loaded {} credential pairs from the file \"{file}\"",
+                users.len()
+            );
+            notes.push(("INFO", about));
+            extras.users = Some(users);
+        }
+        Ok((extras, notes))
     }
 
     fn options(&self) -> Result<Options, String> {
@@ -215,6 +287,44 @@ impl<'a> Storage<'a> {
             tls,
         })
     }
+}
+
+/// In lower case, like `x-amz-rdma-*`.
+const SET_BY_SPT: [&str; 11] = [
+    "authorization",
+    "connection",
+    "content-length",
+    "content-md5",
+    "date",
+    "expect",
+    "host",
+    "range",
+    "transfer-encoding",
+    "x-amz-content-sha256",
+    "x-amz-date",
+];
+
+/// Whether it can be what the shipped value of this header becomes.
+fn is_date(text: &str) -> bool {
+    let parses = |text: &str| httpdate::parse_http_date(text).is_ok();
+    text == "#{date:formatNowRfc1123()}%{date:formatNowRfc1123()}"
+        || parses(text)
+        || (text.len() == 28
+            && text.is_ascii()
+            && text.as_bytes()[6] == b' '
+            && parses(&format!("{}0{}", &text[..5], &text[5..])))
+}
+
+/// What a request can have as its user and as its secret.
+pub(super) fn check_user(uid: &str, secret: &str) -> Result<(), &'static str> {
+    let plain = |b: u8| b.is_ascii_graphic() && !b",:/".contains(&b);
+    if (1..=256).contains(&uid.len())
+        && uid.bytes().all(plain)
+        && (1..=4096).contains(&secret.len())
+    {
+        return Ok(());
+    }
+    Err("S3 requires valid storage.auth.uid and storage.auth.secret")
 }
 
 /// The endpoints, and how a request selects its own.
@@ -425,20 +535,19 @@ impl ClientConfig {
                 .ok_or("missing storage configuration")?,
         );
         s.validate()?;
-        let uid = s.string("auth.uid", "")?;
-        let secret = s.string("auth.secret", "")?;
-        if uid.is_empty()
-            || uid.len() > 256
-            || !uid
-                .bytes()
-                .all(|b| b.is_ascii_graphic() && !b",:/".contains(&b))
-            || secret.is_empty()
-            || secret.len() > 4096
-        {
-            return Err("S3 requires valid storage.auth.uid and storage.auth.secret".into());
-        }
         let version = s.int("auth.version", 2)?;
-        let key = Secret::new(version, secret)?;
+        let (mut extras, notes) = s.extras(version)?;
+        let text = |path| Ok::<_, String>(s.text(path)?.is_some());
+        let named = text("auth.uid")? || text("auth.secret")?;
+        let (uid, key) = if let (Some(users), false) = (&extras.users, named) {
+            let first = users.first();
+            (first.uid.clone(), first.key.clone())
+        } else {
+            let uid = s.string("auth.uid", "")?;
+            let secret = s.string("auth.secret", "")?;
+            check_user(uid, secret)?;
+            (uid.to_owned(), Secret::new(version, secret)?)
+        };
         let places = s.places()?;
         let options = s.options()?;
         let name = places.hostname.as_deref();
@@ -473,18 +582,20 @@ impl ClientConfig {
         } else {
             String::new()
         };
-        let mut fixed = format!("User-Agent: {}\r\n", s.user_agent()?);
+        let mut fixed = s.headers(version, &mut extras)?;
         if matches!(places.mode, Some((Mode::Dns(..), _))) {
             fixed.push_str("Connection: close\r\n");
         }
+        let extras = (!extras.is_empty()).then(|| Arc::new(extras));
         let targets = places.nodes.iter().map(|(host, port)| {
             let called = name.unwrap_or(host);
             let credentials = Credentials {
-                uid: uid.into(),
+                uid: uid.clone(),
                 region: region.into(),
                 host: host_header(called, *port, options.tls.is_some(), version),
                 fixed: fixed.clone(),
                 key: key.clone(),
+                options: extras.clone(),
             };
             let endpoint = Endpoint::new(host, *port, options.clone())?.named(called)?;
             Ok::<_, String>(Target {
@@ -497,6 +608,7 @@ impl ClientConfig {
         let location = location.into_bytes().into();
         let mut config = Self::new(targets, location, selection);
         config.lacking = places.lacking;
+        config.notes = notes.into();
         Ok(config)
     }
 }
@@ -595,7 +707,7 @@ mod tests {
             ("/auth/version", json!(3)),
             ("/auth/uid", json!("private\r\nInjected:")),
             ("/auth/secret", Value::Null),
-            ("/auth/token", json!("private")),
+            ("/auth/file", json!("/private/users")),
             ("/net/node/addrs", json!([])),
             ("/net/node/addrs", json!(["localhost", "private:0"])),
             ("/net/node/port", json!(0)),
@@ -614,10 +726,20 @@ mod tests {
             ("/net/timeoutMilliSec", json!(-1)),
             ("/net/transport", json!("io_uring")),
             ("/net/http/max/chunk/size", json!(127)),
-            ("/checksum/enabled", json!(true)),
+            (
+                "/checksum",
+                json!({"enabled": true, "algorithm": "private"}),
+            ),
             ("/object/versioning", json!(true)),
             ("/region", json!("private\r\nInjected:")),
             ("/net/http/headers", json!({"Host":"private"})),
+            ("/net/http/headers", json!({"Date":"private"})),
+            ("/net/http/headers", json!({"X-A":"a\r\nprivate: b"})),
+            (
+                "/net/http/headers",
+                json!({"X-A":"private", "x-a": "private"}),
+            ),
+            ("/net/http/uri", json!({"args": {"a": "not private"}})),
         ] {
             let mut v = config();
             let mut current = &mut v["storage"];

@@ -180,13 +180,13 @@ async fn proposals_require_preconnect_and_trust_only_final_response_headers() {
     let token = Token::new(42, 64, 7, 0, 2, 1).unwrap();
     assert_eq!(
         client
-            .propose(Put, Object::plain("/b/k"), &token, strict, &mut ())
+            .propose(Put, Object::plain("/b/k"), &[], &token, strict, &mut ())
             .await,
         Err(Error::Transport)
     );
     assert_eq!(
         client
-            .propose(Put, Object::plain("/b"), &token, strict, &mut ())
+            .propose(Put, Object::plain("/b"), &[], &token, strict, &mut ())
             .await,
         Err(Error::InvalidPath)
     );
@@ -216,7 +216,7 @@ async fn proposals_require_preconnect_and_trust_only_final_response_headers() {
     for (op, policy, _, _, _, expected) in cases {
         assert_eq!(
             client
-                .propose(op, Object::plain("/b/k ey"), &token, policy, &mut ())
+                .propose(op, Object::plain("/b/k ey"), &[], &token, policy, &mut ())
                 .await,
             expected
         );

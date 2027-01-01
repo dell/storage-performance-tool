@@ -169,6 +169,7 @@ async fn object_requests_carry_metadata_and_versions() {
         path: "/bucket/a",
         version: "",
         headers: &headers,
+        sha256: None,
     };
     let mut put = Reply::default();
     let sent = client

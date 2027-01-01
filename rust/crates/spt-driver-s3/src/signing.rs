@@ -1,11 +1,14 @@
 //! Path-style S3 signing. The request target and Host are final before
 //! signing. Only the daily V4 key changes on a connection.
 
+use crate::options::{Checksum, Options};
 use aws_lc_rs::{digest, hmac};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use httpdate::HttpDate;
 use spt_core::format_amz_utc;
+use std::collections::HashMap;
 use std::fmt::{self, Display, Write};
+use std::sync::Arc;
 use std::time::SystemTime;
 
 const EMPTY_HASH: &str = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
@@ -18,6 +21,8 @@ pub(super) struct Credentials {
     /// Header lines that every request has and that nobody signs.
     pub fixed: String,
     pub key: Secret,
+    /// What few steps add, if this one does.
+    pub options: Option<Arc<Options>>,
 }
 
 #[derive(Clone)]
@@ -42,10 +47,15 @@ impl Secret {
     }
 }
 
+/// The key of the last day.
+type Daily = Option<([u8; 8], hmac::Key)>;
+
 #[derive(Default)]
 pub(super) struct Signer {
-    cached: Option<([u8; 8], hmac::Key)>,
+    cached: Daily,
     scratch: String,
+    /// The same for each of several users.
+    users: HashMap<usize, Daily>,
 }
 
 fn derive(key: &hmac::Key, value: &[u8]) -> hmac::Key {
@@ -61,12 +71,30 @@ fn hex256(value: &[u8]) -> [u8; 64] {
 /// Ordinary requests specialize to a byte count with no extra headers.
 pub(super) trait Payload {
     const EXTRA: bool = false;
+    /// Whether the request is for a whole object or bucket.
+    const WHOLE: bool = true;
     fn length(&self) -> usize;
+    /// What the service stores, also if it moves outside of the request.
+    fn content(&self) -> &[u8] {
+        &[]
+    }
+    /// The digest of that if it is known.
+    fn sha256(&self) -> Option<&[u8; 32]> {
+        None
+    }
     /// Names of the signed headers in alphabetical order.
     fn signed(&self) -> impl Display {
         V4_HEADERS
     }
-    fn extra(&self, _out: &mut String, _end: &str) {}
+    /// Visit the additional headers in this order.
+    fn each<'a>(&'a self, _visit: &mut impl FnMut(&'a str, &'a str)) {}
+    fn extra(&self, out: &mut String, end: &str) {
+        self.each(&mut |name, value| {
+            for part in [name, ":", value, end] {
+                out.push_str(part);
+            }
+        });
+    }
     /// Headers that are not signed.
     fn unsigned(&self, _out: &mut String) {}
     /// The digest of a payload that is not an object. This has to be signed.
@@ -87,13 +115,18 @@ pub(super) struct Query<'a> {
     pub resource: (&'static str, &'a str),
 }
 
-impl Payload for usize {
+impl Payload for &[u8] {
     fn length(&self) -> usize {
-        *self
+        self.len()
+    }
+
+    fn content(&self) -> &[u8] {
+        self
     }
 }
 
 /// A request without a payload, for the bytes `first` to `last` of an object.
+#[derive(Clone, Copy)]
 pub(super) struct Part {
     pub first: u64,
     pub last: u64,
@@ -101,6 +134,7 @@ pub(super) struct Part {
 
 impl Payload for Part {
     const EXTRA: bool = true;
+    const WHOLE: bool = false;
 
     fn length(&self) -> usize {
         0
@@ -113,13 +147,16 @@ impl Payload for Part {
 }
 
 /// `headers` have lower-case names after `x-amz-date`, in order.
+#[derive(Clone, Copy)]
 pub(super) struct Extended<'a> {
-    pub length: usize,
+    pub body: &'a [u8],
+    pub sha256: Option<&'a [u8; 32]>,
     pub query: Option<Query<'a>>,
     pub headers: &'a [(String, String)],
 }
 
 /// An XML document with its digest, for the operation that `query` names.
+#[derive(Clone, Copy)]
 pub(super) struct Document<'a> {
     pub length: usize,
     pub query: Query<'a>,
@@ -161,17 +198,23 @@ impl Payload for Extended<'_> {
     const EXTRA: bool = true;
 
     fn length(&self) -> usize {
-        self.length
+        self.body.len()
+    }
+
+    fn content(&self) -> &[u8] {
+        self.body
+    }
+
+    fn sha256(&self) -> Option<&[u8; 32]> {
+        self.sha256
     }
 
     fn signed(&self) -> impl Display {
         Names(self.headers)
     }
 
-    fn extra(&self, out: &mut String, end: &str) {
-        for part in self.headers.iter().flat_map(|(k, v)| [k, ":", v, end]) {
-            out.push_str(part);
-        }
+    fn each<'a>(&'a self, visit: &mut impl FnMut(&'a str, &'a str)) {
+        self.headers.iter().for_each(|(k, v)| visit(k, v));
     }
 
     fn query(&self) -> Option<Query<'_>> {
@@ -195,7 +238,11 @@ impl Signer {
             host,
             fixed,
             key,
+            options,
         } = credentials;
+        if let Some(options) = options {
+            return self.optional(credentials, options, method, path, &payload, now, out);
+        }
         let length = payload.length();
         let signed = payload.signed();
         out.clear();
@@ -271,26 +318,7 @@ impl Signer {
                 } else {
                     write!(buf, "{method}\n{path}\n\nhost:{host}\nx-amz-content-sha256:{hash_header}\nx-amz-date:{timestamp}\n\n{signed}\n{hash_header}").unwrap();
                 }
-                let hash = hex256(digest::digest(&digest::SHA256, buf.as_bytes()).as_ref());
-                let hash = std::str::from_utf8(&hash).expect("hex");
-                buf.clear();
-                write!(
-                    buf,
-                    "AWS4-HMAC-SHA256\n{timestamp}\n{date}/{region}/s3/aws4_request\n{hash}"
-                )
-                .unwrap();
-                if self
-                    .cached
-                    .as_ref()
-                    .is_none_or(|(cached, _)| cached != &day)
-                {
-                    let daily = derive(secret, &day);
-                    let regional = derive(&daily, region.as_bytes());
-                    let service = derive(&regional, b"s3");
-                    self.cached = Some((day, derive(&service, b"aws4_request")));
-                }
-                let key = &self.cached.as_ref().expect("daily key set").1;
-                let signature = hex256(hmac::sign(key, buf.as_bytes()).as_ref());
+                let signature = signature(buf, &mut self.cached, secret, region, timestamp, day);
                 let signature = std::str::from_utf8(&signature).expect("hex");
                 write!(out, "x-amz-date: {timestamp}\r\nx-amz-content-sha256: {hash_header}\r\nAuthorization: AWS4-HMAC-SHA256 Credential={uid}/{date}/{region}/s3/aws4_request, SignedHeaders={signed}, Signature={signature}\r\n\r\n").unwrap();
             }
@@ -298,10 +326,294 @@ impl Signer {
     }
 }
 
+/// Sign the canonical request in `buf`.
+#[inline(always)]
+fn signature(
+    buf: &mut String,
+    cached: &mut Daily,
+    secret: &hmac::Key,
+    region: &str,
+    timestamp: &str,
+    day: [u8; 8],
+) -> [u8; 64] {
+    let hash = hex256(digest::digest(&digest::SHA256, buf.as_bytes()).as_ref());
+    let hash = std::str::from_utf8(&hash).expect("hex");
+    let date = std::str::from_utf8(&day).expect("ASCII date");
+    buf.clear();
+    write!(
+        buf,
+        "AWS4-HMAC-SHA256\n{timestamp}\n{date}/{region}/s3/aws4_request\n{hash}"
+    )
+    .unwrap();
+    if cached.as_ref().is_none_or(|(cached, _)| cached != &day) {
+        let daily = derive(secret, &day);
+        let regional = derive(&daily, region.as_bytes());
+        let service = derive(&regional, b"s3");
+        *cached = Some((day, derive(&service, b"aws4_request")));
+    }
+    let key = &cached.as_ref().expect("daily key set").1;
+    hex256(hmac::sign(key, buf.as_bytes()).as_ref())
+}
+
+impl Signer {
+    /// [Self::headers] with the options of a step.
+    #[cold]
+    #[allow(clippy::too_many_arguments)]
+    fn optional<P: Payload>(
+        &mut self,
+        credentials: &Credentials,
+        options: &Options,
+        method: &str,
+        path: &str,
+        payload: &P,
+        now: SystemTime,
+        out: &mut String,
+    ) {
+        let Credentials {
+            region,
+            host,
+            fixed,
+            ..
+        } = credentials;
+        let length = payload.length();
+        let query = payload.query();
+        let object = path[1..].contains('/');
+        let arguments = options.arguments.as_ref();
+        let arguments = arguments.filter(|_| P::WHOLE && query.is_none());
+        let method = if options.head && P::WHOLE && object && method == "GET" {
+            "HEAD"
+        } else {
+            method
+        };
+        let kind = match payload.document() {
+            Some(_) => Some(XML),
+            None => options.content_type.as_deref(),
+        };
+        let checksum = options.checksum.filter(|_| object && method == "PUT");
+        let checksum = checksum.map(|kind| {
+            let text = kind.of(payload.content(), payload.sha256());
+            (kind.header(), text)
+        });
+        let (md5, checksum) = match &checksum {
+            Some((name, text)) if *name == Checksum::Md5.header() => (Some(text.as_str()), None),
+            other => (payload.document(), other.as_ref()),
+        };
+
+        out.clear();
+        write!(out, "{method} {path}").unwrap();
+        if let Some(query) = query {
+            write!(out, "?{}", query.encoded).unwrap();
+        } else if let Some(arguments) = arguments {
+            write!(out, "?{}", arguments.sent).unwrap();
+        }
+        write!(
+            out,
+            " HTTP/1.1\r\nHost: {host}\r\nContent-Length: {length}\r\n{fixed}"
+        )
+        .unwrap();
+        for (name, value) in [("Content-MD5", md5), ("Content-Type", kind)] {
+            if let Some(value) = value {
+                write!(out, "{name}: {value}\r\n").unwrap();
+            }
+        }
+        payload.extra(out, "\r\n");
+        if let Some((name, value)) = checksum {
+            write!(out, "{name}:{value}\r\n").unwrap();
+        }
+        payload.unsigned(out);
+
+        // As `x-amz-*`, by which version 2 knows them.
+        let mut signed: Vec<(&str, &str)> = Vec::with_capacity(16);
+        signed.extend(options.signed.iter().map(|(k, v)| (k.as_str(), v.as_str())));
+        payload.each(&mut |name, value| signed.push((name, value)));
+        signed.extend(checksum.map(|(name, value)| (*name, value.as_str())));
+
+        let user = options.users.as_ref().map(|users| users.of(path));
+        let (uid, key, cached) = match user {
+            Some(Some(user)) => {
+                let cached = self.users.entry(user.number).or_default();
+                (&user.uid, &user.key, cached)
+            }
+            None => (&credentials.uid, &credentials.key, &mut self.cached),
+            // As in v5, nobody signs for a path that has no user.
+            Some(None) => {
+                write!(out, "Date: {}\r\n\r\n", HttpDate::from(now)).unwrap();
+                return;
+            }
+        };
+        let buf = &mut self.scratch;
+        buf.clear();
+        match key {
+            Secret::V2(secret) => {
+                signed.sort_unstable();
+                let date = HttpDate::from(now);
+                let (md5, kind) = (md5.unwrap_or_default(), kind.unwrap_or_default());
+                writeln!(buf, "{method}\n{md5}\n{kind}\n{date}").unwrap();
+                for (name, value) in signed {
+                    writeln!(buf, "{name}:{value}").unwrap();
+                }
+                buf.push_str(path);
+                if let Some(Query { resource, .. }) = query {
+                    buf.extend([resource.0, resource.1]);
+                }
+                let signature = hmac::sign(secret, buf.as_bytes());
+                write!(out, "Date: {date}\r\nAuthorization: AWS {uid}:").unwrap();
+                STANDARD.encode_string(signature.as_ref(), out);
+                out.push_str("\r\n\r\n");
+            }
+            Secret::V4(secret) => {
+                let (timestamp, day) = format_amz_utc(now);
+                let timestamp = std::str::from_utf8(&timestamp).expect("ASCII UTC");
+                let date = std::str::from_utf8(&day).expect("ASCII date");
+                let hash_header = if length == 0 {
+                    EMPTY_HASH
+                } else {
+                    "UNSIGNED-PAYLOAD"
+                };
+                signed.extend([
+                    ("host", host.as_str()),
+                    ("x-amz-content-sha256", hash_header),
+                    ("x-amz-date", timestamp),
+                ]);
+                signed.extend(md5.map(|md5| ("content-md5", md5)));
+                signed.extend(kind.map(|kind| ("content-type", kind)));
+                signed.sort_unstable();
+                let arguments = arguments.map(|arguments| arguments.signed.as_str());
+                let query = query.map(|query| query.encoded).or(arguments);
+                writeln!(buf, "{method}\n{path}\n{}", query.unwrap_or_default()).unwrap();
+                for (name, value) in &signed {
+                    writeln!(buf, "{name}:{value}").unwrap();
+                }
+                let names: Vec<_> = signed.iter().map(|(name, _)| *name).collect();
+                let names = names.join(";");
+                write!(buf, "\n{names}\n{hash_header}").unwrap();
+                let signature = signature(buf, cached, secret, region, timestamp, day);
+                let signature = std::str::from_utf8(&signature).expect("hex");
+                write!(out, "x-amz-date: {timestamp}\r\nx-amz-content-sha256: {hash_header}\r\nAuthorization: AWS4-HMAC-SHA256 Credential={uid}/{date}/{region}/s3/aws4_request, SignedHeaders={names}, Signature={signature}\r\n\r\n").unwrap();
+            }
+        }
+    }
+}
+
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+    use crate::options::{Arguments, Users};
     use std::time::{Duration, UNIX_EPOCH};
+
+    /// A step without options sends the same with the code for those.
+    pub(crate) fn both<P: Payload + Copy>(
+        signer: &mut Signer,
+        credentials: &Credentials,
+        method: &str,
+        path: &str,
+        payload: P,
+        now: SystemTime,
+        out: &mut String,
+    ) {
+        let with_options = Credentials {
+            uid: credentials.uid.clone(),
+            region: credentials.region.clone(),
+            host: credentials.host.clone(),
+            fixed: credentials.fixed.clone(),
+            key: credentials.key.clone(),
+            options: Some(Arc::default()),
+        };
+        let mut other = String::new();
+        signer.headers(&with_options, method, path, payload, now, &mut other);
+        signer.headers(credentials, method, path, payload, now, out);
+        assert_eq!(*out, other);
+    }
+
+    #[test]
+    fn options_are_sent_and_signed() {
+        // Derived independently with Python hashlib and hmac.
+        let time = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        let arguments = [("b", "x/y"), ("a", "1")];
+        let own = [("x-amz-storage-class", "A B"), ("x-amz-acl", "private")];
+        let meta = [("x-amz-meta-a".to_owned(), "1".to_owned())];
+        let mut signer = Signer::default();
+        let mut out = String::new();
+        for (version, signatures) in [
+            (
+                2,
+                [
+                    "VX3MmyQcGnhMVRYsL7NWePfbmD0=",
+                    "Rk4ZVXHM5y2KK8yMPCFIRMefZ3Y=",
+                    "wkVo5khOEIbZLtirZWxF0R0E0gM=",
+                ],
+            ),
+            (
+                4,
+                [
+                    "2b00cf1ec64ceeeac758085a6a187c2b7fc9bbbb0a539e98a33c0fa0b1f8be66",
+                    "449ce72f8f1b4e3dd134f5b5b4f65ce84cdbd55038ef1a4dc48ffdf36357658b",
+                    "0ccefe0458d246bb763a0a4ce757e24cc262255f71d115b35a17c23c9788c48a",
+                ],
+            ),
+        ] {
+            let credentials = |checksum, users| Credentials {
+                uid: "example".into(),
+                region: "eu-west-2".into(),
+                host: "example.org:9000".into(),
+                fixed: "User-Agent: spt\r\n".into(),
+                key: Secret::new(version, "sample").unwrap(),
+                options: Some(Arc::new(Options {
+                    signed: own.map(|(k, v)| (k.into(), v.into())).into(),
+                    content_type: Some("text/plain".into()),
+                    arguments: Arguments::new(arguments.into_iter()).unwrap(),
+                    checksum: Some(checksum),
+                    users,
+                    head: true,
+                })),
+            };
+            let plain = credentials(Checksum::Crc32, None);
+            let created = Extended {
+                body: b"Hello world",
+                sha256: None,
+                query: None,
+                headers: &meta,
+            };
+            let object = "/bucket/k%20ey";
+            signer.headers(&plain, "PUT", object, created, time, &mut out);
+            assert!(out.starts_with("PUT /bucket/k%20ey?b=x/y&a=1 HTTP/1.1\r\n"));
+            assert!(out.contains("\r\nContent-Type: text/plain\r\n"));
+            assert!(out.contains("\r\nContent-Length: 11\r\n"));
+            assert!(out.contains("\r\nx-amz-checksum-crc32:i9aeUg==\r\n"));
+            assert!(out.contains("\r\nx-amz-meta-a:1\r\n"));
+            assert!(
+                out.ends_with(&format!("{}\r\n\r\n", signatures[0])),
+                "{out}"
+            );
+
+            let none = &[][..];
+            signer.headers(&plain, "GET", object, none, time, &mut out);
+            assert!(out.starts_with("HEAD /bucket/k%20ey?b=x/y&a=1 HTTP/1.1\r\n"));
+            assert!(!out.contains("checksum"));
+            assert!(
+                out.ends_with(&format!("{}\r\n\r\n", signatures[1])),
+                "{out}"
+            );
+            signer.headers(&plain, "GET", "/bucket", none, time, &mut out);
+            assert!(out.starts_with("GET /bucket?b=x/y&a=1 HTTP/1.1\r\n"));
+            let part = Part { first: 0, last: 4 };
+            signer.headers(&plain, "GET", object, part, time, &mut out);
+            assert!(out.starts_with("GET /bucket/k%20ey HTTP/1.1\r\n"));
+
+            let users = Users::parse("bucket/u,example,other", version).unwrap();
+            let several = credentials(Checksum::Md5, Some(users));
+            let body = &b"Hello world"[..];
+            signer.headers(&several, "PUT", "/bucket/u/k", body, time, &mut out);
+            assert!(out.contains("\r\nContent-MD5: PiWWCnnbxptnTNTsZ6csYg==\r\n"));
+            assert!(
+                out.ends_with(&format!("{}\r\n\r\n", signatures[2])),
+                "{out}"
+            );
+            signer.headers(&several, "PUT", "/bucket/v", body, time, &mut out);
+            assert!(!out.contains("Authorization"));
+            assert!(out.ends_with("\r\nDate: Tue, 14 Nov 2023 22:13:20 GMT\r\n\r\n"));
+        }
+    }
 
     #[test]
     fn a_path_stays_in_its_line() {
@@ -318,14 +630,31 @@ mod tests {
             host: "localhost".into(),
             fixed: "User-Agent: spt\r\n".into(),
             key: Secret::new(version, "secret").unwrap(),
+            options: None,
         };
         for version in [2, 4] {
             let (mut ranged, mut whole) = (String::new(), String::new());
             let credentials = credentials(version);
             let part = Part { first: 3, last: 9 };
             let mut signer = Signer::default();
-            signer.headers(&credentials, "GET", "/b/k", part, UNIX_EPOCH, &mut ranged);
-            signer.headers(&credentials, "GET", "/b/k", 0, UNIX_EPOCH, &mut whole);
+            both(
+                &mut signer,
+                &credentials,
+                "GET",
+                "/b/k",
+                part,
+                UNIX_EPOCH,
+                &mut ranged,
+            );
+            both(
+                &mut signer,
+                &credentials,
+                "GET",
+                "/b/k",
+                &[][..],
+                UNIX_EPOCH,
+                &mut whole,
+            );
             assert!(ranged.contains("\r\nRange: bytes=3-9\r\n"));
             assert_eq!(ranged.replace("Range: bytes=3-9\r\n", ""), whole);
         }
@@ -349,6 +678,7 @@ mod tests {
                 host: "localhost:9000".into(),
                 fixed: "User-Agent: spt\r\n".into(),
                 key: Secret::new(version, "secret").unwrap(),
+                options: None,
             };
             let query = Query {
                 encoded: "delete=",
@@ -360,7 +690,15 @@ mod tests {
                 md5,
             };
             let mut out = String::new();
-            Signer::default().headers(&credentials, "POST", "/b", payload, time, &mut out);
+            both(
+                &mut Signer::default(),
+                &credentials,
+                "POST",
+                "/b",
+                payload,
+                time,
+                &mut out,
+            );
             assert!(out.starts_with("POST /b?delete= HTTP/1.1\r\n"), "{out}");
             assert!(out.contains("\r\nContent-MD5: 1B2M2Y8AsgTpgAmY7PhCfg==\r\n"));
             assert!(out.contains("\r\nContent-Type: application/xml\r\n"));
@@ -409,13 +747,23 @@ mod tests {
                 host: "example.org:9000".into(),
                 fixed: "User-Agent: spt\r\n".into(),
                 key: Secret::new(version, "sample").unwrap(),
+                options: None,
             };
             let request = Extended {
-                length,
+                body: &b"Hello world"[..length],
+                sha256: None,
                 query: id.map(|(encoded, resource)| Query { encoded, resource }),
                 headers: &headers[..count],
             };
-            signer.headers(&creds, "PUT", "/bucket/k%20ey", request, time, &mut out);
+            both(
+                &mut signer,
+                &creds,
+                "PUT",
+                "/bucket/k%20ey",
+                request,
+                time,
+                &mut out,
+            );
             assert!(out.ends_with(&format!("{expected}\r\n\r\n")), "{out}");
             let target = match id {
                 Some((encoded, _)) => {
@@ -457,6 +805,7 @@ mod tests {
                 host: "example.org:9000".into(),
                 fixed: "User-Agent: spt\r\n".into(),
                 key: Secret::new(version, "sample").unwrap(),
+                options: None,
             };
             let request = crate::list::Request {
                 prefix: "a/b",
@@ -466,11 +815,20 @@ mod tests {
                 position: &Default::default(),
             };
             let payload = Extended {
-                length: 0,
+                body: &[],
+                sha256: None,
                 query: Some(request.query(&mut encoded)),
                 headers: &[],
             };
-            signer.headers(&creds, "GET", "/bucket", payload, time, &mut out);
+            both(
+                &mut signer,
+                &creds,
+                "GET",
+                "/bucket",
+                payload,
+                time,
+                &mut out,
+            );
             assert!(out.ends_with(&format!("{expected}\r\n\r\n")), "{out}");
             let target = if versions {
                 "max-keys=1000&prefix=a%2Fb&versions="
@@ -490,11 +848,20 @@ mod tests {
             host: "example.org:9000".into(),
             fixed: "User-Agent: spt\r\n".into(),
             key: Secret::new(2, "sample").unwrap(),
+            options: None,
         };
         let time = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
         let mut signer = Signer::default();
         let mut out = String::new();
-        signer.headers(&c, "PUT", "/bucket/k%20ey", 8, time, &mut out);
+        both(
+            &mut signer,
+            &c,
+            "PUT",
+            "/bucket/k%20ey",
+            &[0; 8][..],
+            time,
+            &mut out,
+        );
         assert!(out.ends_with("Date: Tue, 14 Nov 2023 22:13:20 GMT\r\nAuthorization: AWS example:4QBNW3R8HSJO2u3zYqIbjt6kuJk=\r\n\r\n"));
         c.key = Secret::new(4, "sample").unwrap();
         for (method, length, offset, expected) in [
@@ -517,11 +884,12 @@ mod tests {
                 "aa37ab44b5974a78a5d17b21a1e14ab844214e8215d671cae3c0ce1f526f4756",
             ),
         ] {
-            signer.headers(
+            both(
+                &mut signer,
                 &c,
                 method,
                 "/bucket/k%20ey",
-                length,
+                &[0; 8][..length],
                 time + Duration::from_secs(offset),
                 &mut out,
             );

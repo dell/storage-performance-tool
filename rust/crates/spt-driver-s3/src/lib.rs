@@ -5,6 +5,7 @@
 mod config;
 pub mod delete;
 pub mod list;
+mod options;
 pub mod range;
 #[cfg(feature = "rdma")]
 pub mod rdma;
@@ -47,6 +48,8 @@ pub struct ClientConfig {
     selection: Option<Arc<Selection>>,
     /// What this host lacks for that.
     lacking: Option<Arc<str>>,
+    /// What the settings mean for the requests.
+    notes: Arc<[Note]>,
 }
 
 impl ClientConfig {
@@ -58,6 +61,7 @@ impl ClientConfig {
             next: Arc::default(),
             selection: selection.map(Arc::new),
             lacking: None,
+            notes: Arc::default(),
         };
         config.connecting()
     }
@@ -97,10 +101,11 @@ impl ClientConfig {
         self.selection.is_some()
     }
 
-    /// What the log of a step says about its endpoints before its operations.
+    /// What the log of a step says about its requests before the first one.
     pub fn introduction(&self) -> Vec<Note> {
-        let selection = self.selection.as_ref();
-        selection.map_or_else(Vec::new, |selection| selection.about.to_vec())
+        let selection = self.selection.iter();
+        let notes = selection.flat_map(|selection| selection.about.iter());
+        notes.chain(&*self.notes).cloned().collect()
     }
 
     /// Likewise after its last request.
@@ -218,6 +223,8 @@ pub struct Object<'a> {
     pub version: &'a str,
     /// Lower-case names after `x-amz-date`, in alphabetical order.
     pub headers: &'a [(String, String)],
+    /// The digest of its content if that is known.
+    pub sha256: Option<&'a [u8; 32]>,
 }
 
 impl<'a> Object<'a> {
@@ -227,15 +234,17 @@ impl<'a> Object<'a> {
             path,
             version: "",
             headers: &[],
+            sha256: None,
         }
     }
 
-    fn extend<'b>(&self, length: usize, encoded: &'b mut String) -> Extended<'b>
+    fn extend<'b>(&self, body: &'b [u8], encoded: &'b mut String) -> Extended<'b>
     where
         'a: 'b,
     {
         Extended {
-            length,
+            body,
+            sha256: self.sha256,
             query: (!self.version.is_empty()).then(|| {
                 encoded.clear();
                 encoded.push_str("versionId=");
@@ -445,7 +454,7 @@ impl Client {
             &self.credentials,
             method,
             &self.path,
-            object.extend(body.len(), &mut self.query),
+            object.extend(body, &mut self.query),
             SystemTime::now(),
             &mut self.head,
         );
@@ -468,7 +477,8 @@ impl Client {
         }
         self.acquire::<ACQUIRED>().await?;
         let payload = Extended {
-            length: 0,
+            body: &[],
+            sha256: None,
             query: Some(request.query(&mut self.query)),
             headers: &[],
         };
@@ -548,7 +558,7 @@ impl Client {
         if !ACQUIRED {
             self.connect().await?;
         }
-        let payload = if bucket && method == "PUT" {
+        let payload: &[u8] = if bucket && method == "PUT" {
             &self.config.location
         } else {
             body
@@ -557,7 +567,7 @@ impl Client {
             &self.credentials,
             method,
             &self.path,
-            payload.len(),
+            payload,
             SystemTime::now(),
             &mut self.head,
         );
@@ -615,8 +625,20 @@ pub fn is_object(path: &str) -> bool {
 /// Append `text`, with everything percent-encoded except unreserved
 /// characters and, in a path, slashes.
 fn encode<const PATH: bool>(text: &str, out: &mut String) {
+    encode_bytes::<PATH>(text.as_bytes(), out);
+}
+
+/// A path as it is in a request.
+fn encoded(path: &str) -> String {
+    let mut out = String::new();
+    encode::<true>(path, &mut out);
+    out
+}
+
+#[inline]
+fn encode_bytes<const PATH: bool>(text: &[u8], out: &mut String) {
     const HEX: &[u8] = b"0123456789ABCDEF";
-    for b in text.bytes() {
+    for &b in text {
         if b.is_ascii_alphanumeric() || b"-._~".contains(&b) || (PATH && b == b'/') {
             out.push(char::from(b));
         } else {

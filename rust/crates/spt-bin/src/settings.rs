@@ -113,7 +113,6 @@ pub fn verify(v: &Value, trusted: bool, kind: StepKind) -> Result<(), String> {
         return Err("distributed execution is unavailable in this native build".into());
     }
     for key in [
-        "/storage/auth/file",
         "/item/data/input/file",
         "/item/data/ranges/fixed",
         "/item/data/ranges/concat",
@@ -181,6 +180,7 @@ pub fn verify(v: &Value, trusted: bool, kind: StepKind) -> Result<(), String> {
         if v["storage"]["driver"]["type"] != "dummy-mock"
             || !v["item"]["input"]["file"].is_null()
             || !v["item"]["output"]["file"].is_null()
+            || spt_core::has_users(v)
             || !(deletes.is_null() || deletes == "")
             || !v["run"]["scenario"].is_null()
         {

@@ -556,9 +556,8 @@ impl MixedLane {
                 client.request_typed(method, &self.path, data).await
             } else {
                 let object = Object {
-                    path: &self.path,
                     version: &self.version,
-                    headers: &[],
+                    ..Object::plain(&self.path)
                 };
                 client
                     .request_object::<false>(method, object, data, &mut ())

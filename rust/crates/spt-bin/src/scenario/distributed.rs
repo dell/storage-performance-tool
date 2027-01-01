@@ -221,6 +221,9 @@ impl<'a> DistributedStep<'a> {
     fn plan(step: &'a Resolved, home: &Path) -> Result<Self, StepError> {
         let slices = Slices::new(step)?;
         let (configs, kind) = (step.each(), step.kind);
+        if configs.iter().any(|v| spt_core::has_users(v.values())) {
+            return Err("storage.auth.file is unavailable with workers".into());
+        }
         let run = &step.config.values()["run"]["id"];
         let run = run.as_i64().ok_or("invalid run id")?;
         let id = step_id(&step.config)?;

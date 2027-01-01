@@ -409,7 +409,12 @@ impl Transfer {
         crate::healthy().map_err(|_| Error::Quarantined)?;
         // Holds until the complete final response, also when cancelled.
         self.lease.expose(true);
-        let reply = client.propose(self.op, object, &self.token, policy, visit);
+        // A peer that reads can do so together with this process.
+        let content = match self.op {
+            Operation::Put => &self.lease.contents()[..self.token.bytes() as usize],
+            Operation::Get => &[],
+        };
+        let reply = client.propose(self.op, object, content, &self.token, policy, visit);
         match reply.await {
             Ok(receipt) => Ok((receipt, Completed(self))),
             Err(error) => {

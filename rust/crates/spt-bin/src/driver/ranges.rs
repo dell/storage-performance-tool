@@ -37,6 +37,8 @@ impl Settings {
             Some("needs storage.driver.type=s3")
         } else if storage["integrity"]["mode"] != "none" {
             Some("does not verify objects and needs storage.integrity.mode=none")
+        } else if spt_core::reads_metadata_only(v) {
+            Some("needs the content of objects and storage.net.http.read.metadata.only=false")
         } else if storage["net"]["timeoutMilliSec"] == 0 {
             Some("needs a positive storage.net.timeoutMilliSec")
         } else {

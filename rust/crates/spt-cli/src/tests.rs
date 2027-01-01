@@ -451,6 +451,52 @@ fn local_nic_settings_keep_ports_and_clear_the_profile() {
 }
 
 #[test]
+fn an_override_keeps_the_names_of_headers_and_arguments() {
+    let r = run(
+        "run write -n 1 --engine-override storage.net.http.headers.x-amz-acl=private \
+         --engine-override storage.net.http.uri.args.b.c=0012",
+    );
+    for arg in [
+        "--storage-net-http-headers-x-amz-acl=private",
+        "--storage-net-http-uri-args-b.c=0012",
+    ] {
+        assert!(r.engine_args.contains(&arg.to_owned()), "{arg}");
+    }
+    for name in ["", "a%20b", "a,b"] {
+        let line = format!("run write -n 1 --engine-override storage.net.http.headers.{name}=1");
+        assert!(resolve(&line, s3_env()).is_err(), "{name}");
+    }
+}
+
+#[test]
+fn a_checksum_is_a_flag_or_in_the_environment() {
+    let setting = |line: &str, env: Environment| {
+        let run = resolve(line, env)?;
+        let all = run.engine_args.into_iter();
+        Ok::<_, String>(all.filter(|a| a.contains("checksum")).collect::<Vec<_>>())
+    };
+    let given = |name: &str| {
+        let mut env = s3_env();
+        env.0.insert("SPT_CHECKSUM".into(), name.into());
+        env
+    };
+    let expected = |name| {
+        [
+            "--storage-checksum-enabled=true".to_owned(),
+            format!("--storage-checksum-algorithm={name}"),
+        ]
+    };
+    let line = "run write -n 1";
+    assert!(setting(line, s3_env()).unwrap().is_empty());
+    assert_eq!(setting(line, given(" CRC32 ")).unwrap(), expected("crc32"));
+    let flag = format!("{line} --checksum Crc64-Nvme");
+    let found = setting(&flag, given("sha1")).unwrap();
+    assert_eq!(found, expected("crc64-nvme"));
+    assert!(setting(line, given("md5")).is_err());
+    assert!(setting("run --scenario a.js --checksum crc32", s3_env()).is_err());
+}
+
+#[test]
 fn nic_overrides_follow_host_identity_and_respect_profile_precedence() {
     let mut env = s3_env();
     env.0.insert(

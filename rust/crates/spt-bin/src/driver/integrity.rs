@@ -45,6 +45,9 @@ pub(crate) struct Settings {
     exact: Option<u64>,
     selection: Option<Selection>,
     run_id: i64,
+    /// Whether the checksum of a request is not the digest of its object, so
+    /// that each object is read twice before it is sent.
+    twice: bool,
     identity: Identity,
 }
 
@@ -129,6 +132,9 @@ impl Settings {
                 "integrity metadata v1 needs load.op.type create, read, list or delete".into(),
             );
         }
+        if op == OpType::Read && spt_core::reads_metadata_only(v) {
+            return Err("storage.integrity.mode=metadata reads the content of objects and needs storage.net.http.read.metadata.only=false".into());
+        }
         if nonempty && op != OpType::List {
             return Err(
                 "storage.integrity.selection.requireNonEmpty is valid only for LIST".into(),
@@ -187,12 +193,16 @@ impl Settings {
             return Err("integrity manifests require a positive run.id".into());
         }
         let text = |value: &Value| value.as_str().unwrap_or_default().to_owned();
+        let checksum = &v["storage"]["checksum"];
         Ok(Some(Self {
             selected: None,
             origin,
             exact,
             selection,
             run_id,
+            twice: op == OpType::Create
+                && checksum["enabled"] == true
+                && checksum["algorithm"] != ALGORITHM,
             identity: Identity {
                 node: std::env::var("HOSTNAME")
                     .ok()
@@ -471,8 +481,11 @@ impl Evidence {
                     .copied()
                     .or_else(|| self.first_hash.get().map(Instant::elapsed))
                     .map(|delay| delay.as_secs_f64()),
-                // The payload is hashed where it already is in memory.
-                passes: 0,
+                passes: if self.settings.twice {
+                    total.objects
+                } else {
+                    0
+                },
             };
             let identity = &self.settings.identity;
             let origin = tables::Origin {
@@ -996,9 +1009,9 @@ impl Checker {
             first.get_or_init(|| start.elapsed());
         }
         let object = Object {
-            path,
-            version: "",
             headers: &metadata.headers(),
+            sha256: Some(&metadata.sha256),
+            ..Object::plain(path)
         };
         let bytes = transport
             .exchange("PUT", object, payload, &mut seen)
@@ -1036,9 +1049,8 @@ impl Checker {
     ) -> Result<u64, Failure> {
         let mut received = Received::default();
         let object = Object {
-            path,
             version: &record.version,
-            headers: &[],
+            ..Object::plain(path)
         };
         let bytes = transport
             .exchange("GET", object, &[], &mut received)
@@ -1100,9 +1112,8 @@ impl Checker {
         record: &Record,
     ) -> Result<u64, Failure> {
         let object = Object {
-            path,
             version: &record.version,
-            headers: &[],
+            ..Object::plain(path)
         };
         let bytes = transport
             .exchange("DELETE", object, &[], &mut Seen::default())
@@ -1249,6 +1260,7 @@ mod tests {
             exact: None,
             selection: None,
             run_id: 7,
+            twice: false,
             identity: Identity {
                 node: "local".into(),
                 step: "s".into(),

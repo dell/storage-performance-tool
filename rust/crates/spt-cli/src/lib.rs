@@ -334,6 +334,25 @@ impl Flags {
                 return Err("multipart uploads are unavailable in this build. Remove --part-size or SPT_PART_SIZE".into());
             }
         }
+        if let Some(name) = self.checksum.as_deref().or(env.get("SPT_CHECKSUM")) {
+            const KNOWN: [&str; 5] = ["crc32", "crc32c", "sha1", "sha256", "crc64-nvme"];
+            let name = name.trim().to_ascii_lowercase();
+            if !name.is_empty() {
+                if !KNOWN.contains(&name.as_str()) {
+                    return Err(format!(
+                        "invalid --checksum (SPT_CHECKSUM), it must be one of: {}",
+                        KNOWN.join(", ")
+                    ));
+                }
+                if workload == Workload::WriteVerify && name != "sha256" {
+                    run.notes.push("Integrity notice: the selected transport checksum requires an additional payload digest pass; see integrity.performance.csv.".into());
+                }
+                run.engine_args.extend([
+                    "--storage-checksum-enabled=true".into(),
+                    format!("--storage-checksum-algorithm={name}"),
+                ]);
+            }
+        }
         if let Some(percent) = self.object_data_compressibility.or(env.parse(
             "SPT_OBJECT_DATA_COMPRESSIBILITY",
             self.object_data_compressibility.is_none(),

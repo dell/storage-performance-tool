@@ -38,6 +38,11 @@ pub(crate) fn validate(v: &Value, op: OpType, kind: StepKind) -> Result<(), Stri
             "{setting} requires the s3 or s3-rdma storage driver, not \"{driver}\""
         ));
     }
+    if spt_core::has_users(v) {
+        return Err(format!(
+            "{setting} cannot be combined with storage.auth.file: every bucket uses storage.auth.uid and storage.auth.secret"
+        ));
+    }
     if op == OpType::List {
         return Err(format!(
             "{setting} cannot be combined with LIST, which lists a single bucket"

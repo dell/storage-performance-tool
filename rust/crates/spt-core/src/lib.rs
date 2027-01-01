@@ -82,6 +82,17 @@ pub fn selects_endpoint(values: &serde_json::Value) -> bool {
     !matches!(mode.map(str::trim), None | Some("" | "default"))
 }
 
+/// Whether a read asks for the headers of an object and not for its content.
+pub fn reads_metadata_only(values: &serde_json::Value) -> bool {
+    values["storage"]["net"]["http"]["read"]["metadata"]["only"] == true
+}
+
+/// Whether a file on this host says who uses which path.
+pub fn has_users(values: &serde_json::Value) -> bool {
+    let file = values["storage"]["auth"]["file"].as_str();
+    file.is_some_and(|file| !file.trim().is_empty())
+}
+
 /// Check a Linux staging directory before host contact, on every controller OS.
 pub fn validate_stage_dir(directory: Option<&str>) -> Result<(), &'static str> {
     if directory.is_some_and(|dir| !safe_path(dir)) {

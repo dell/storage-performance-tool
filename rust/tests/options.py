@@ -1,0 +1,320 @@
+"""Steps that add something to their requests, run by the unmodified binary against a loopback S3 server.
+
+The server derives the signature that each request needs from what it has
+received, by its own code, and the checksum of each object.
+"""
+
+import base64
+import hashlib
+import hmac
+import json
+import re
+from collections import Counter
+from types import SimpleNamespace
+from urllib.parse import parse_qsl, quote, unquote
+
+import buckets
+import integrity
+import mixed
+import rdma_integrity
+import stages
+from integrity import SECRET, fleet, stored
+from rdma_integrity import prepare
+
+# Queries that are a part of the resource for version 2.
+RESOURCES = ("delete", "tagging", "uploadId", "uploads", "versionId", "versioning", "versions", "partNumber")
+
+
+def crc(polynomial, bits, data):
+    """One of the reflected CRCs, whose first and last values are inverted."""
+    ones = value = (1 << bits) - 1
+    for byte in data:
+        value ^= byte
+        for _ in range(8):
+            value = value >> 1 ^ (polynomial if value & 1 else 0)
+    return base64.b64encode((value ^ ones).to_bytes(bits // 8, "big")).decode()
+
+
+def hashed(name):
+    return lambda data: base64.b64encode(hashlib.new(name, data).digest()).decode()
+
+
+CHECKSUMS = {"md5": ("Content-MD5", hashed("md5")),
+             "crc32": ("x-amz-checksum-crc32", lambda data: crc(0xEDB88320, 32, data)),
+             "crc32c": ("x-amz-checksum-crc32c", lambda data: crc(0x82F63B78, 32, data)),
+             "sha1": ("x-amz-checksum-sha1", hashed("sha1")),
+             "sha256": ("x-amz-checksum-sha256", hashed("sha256")),
+             "crc64-nvme": ("x-amz-checksum-crc64nvme", lambda data: crc(0x9A6C9329AC4BC9B5, 64, data))}
+
+
+def signature(request, secret, user):
+    """The Authorization of a request from `user`, which has signed what it says."""
+    headers, secret = request.headers, secret.encode()
+    path, _, query = request.path.partition("?")
+    amazon = {name.lower(): value.strip() for name, value in headers.items() if name.lower().startswith("x-amz-")}
+    if headers["Authorization"].startswith("AWS "):
+        pairs = [(name, value) for name, value in parse_qsl(query, keep_blank_values=True) if name in RESOURCES]
+        path += "?" * bool(pairs) + "&".join(name + f"={value}" * bool(value) for name, value in sorted(pairs))
+        text = "\n".join([request.command, headers["Content-MD5"] or "", headers["Content-Type"] or "", headers["Date"],
+                          *(f"{name}:{value}" for name, value in sorted(amazon.items())), path])
+        return f"AWS {user}:" + base64.b64encode(hmac.new(secret, text.encode(), hashlib.sha1).digest()).decode()
+    scope, signed = re.search(r"Credential=[^/]+/([^,]+), *SignedHeaders=([^,]+)", headers["Authorization"]).groups()
+    assert {"host", *amazon, *({"content-md5", "content-type"} & {name.lower() for name in headers})} <= set(signed.split(";")), signed
+    encoded = lambda text: quote(unquote(text), safe="-._~")
+    pairs = sorted(tuple(map(encoded, part.partition("=")[::2])) for part in query.split("&") if part)
+    lines = [f"{name}:{' '.join(headers[name].split())}\n" for name in signed.split(";")]
+    text = "\n".join([request.command, path, "&".join(map("=".join, pairs)), "".join(lines), signed, headers["x-amz-content-sha256"]])
+    text = "\n".join(["AWS4-HMAC-SHA256", headers["x-amz-date"], scope, integrity.sha(text.encode("latin-1"))])
+    key = b"AWS4" + secret
+    for part in [*scope.split("/"), text]:
+        key = hmac.new(key, part.encode(), hashlib.sha256).digest()
+    return f"AWS4-HMAC-SHA256 Credential={user}/{scope}, SignedHeaders={signed}, Signature={key.hex()}"
+
+
+class Storage(buckets.Storage):
+    """Its `mode` has the buckets and the secret of each further user."""
+
+    def parse_request(self):
+        if not super().parse_request():
+            return False
+        # Who has signed it is a matter of the case.
+        given = self.headers["Authorization"]
+        user = given and re.search(r"(?:AWS |Credential=)([^:/]+)", given).group(1)
+        if user:
+            secret = self.server.mode.get(user, SECRET)
+            expected = signature(self, secret, user)
+            assert given == expected, (self.command, self.path, given, expected)
+        self.seen = SimpleNamespace(method=self.command, target=self.path, headers=self.headers, user=user, data=None)
+        with self.server.lock:
+            self.server.seen.append(self.seen)
+        return True
+
+    def receive(self):
+        self.seen.data, headers = super().receive()
+        return self.seen.data, headers
+
+    def signed(self):
+        """All of the headers that a PUT has to sign, which was checked already."""
+        return [name.lower() for name in self.headers]
+
+
+class Server(integrity.Server):
+    def __init__(self, *args):
+        super().__init__(*args)
+        self.seen = []
+
+
+class Run(buckets.Run):
+    service, storage = Server, Storage
+
+    def __init__(self, *args, mode=None, **settings):
+        super().__init__(*args, mode=buckets.Has(["fixture"]) if mode is None else mode, **settings)
+        self.seen = self.server.seen
+
+    def about(self, *methods, objects=True):
+        """The requests about objects, or else those about buckets."""
+        return [seen for seen in self.seen if (not methods or seen.method in methods)
+                and ("/" in seen.target.partition("?")[0][1:]) == objects]
+
+    def lines(self, text, step=-1):
+        log = (self.steps[step] / "messages.log").read_text().splitlines()
+        return [line.split(" | ")[-1].partition(": ")[2] for line in log if text in line]
+
+
+CASES = {}
+
+
+def case(function):
+    CASES[function.__name__.replace("_", "-")] = function
+    return function
+
+
+def engine(op, n, *args, version=4, path="/fixture", size="1KB"):
+    return ["engine", f"--load-op-type={op}", "--load-step-id=linear", "--run-id=77", f"--load-op-limit-count={n}",
+            f"--item-output-path={path}", f"--item-data-size={size}", "--storage-driver-limit-concurrency=4",
+            "--output-metrics-average-period=0", *args, f"--storage-auth-version={version}"]
+
+
+def checksum(name):
+    return ["--storage-checksum-enabled=true", f"--storage-checksum-algorithm={name}"]
+
+
+HEAD = "--storage-net-http-read-metadata-only=true"
+
+
+@case
+def headers_go_with_every_request(run, work):
+    given = {"x-amz-acl": "private", "X-Amz-Storage-Class": "a  B", "X-Own": "some, value", "Content-Type": "text/plain",
+             "User-Agent": "mine/1.0"}
+    args = [f"--storage-net-http-headers-{name}={value}" for name, value in given.items()]
+    pipeline = [stages.load("create", 20), stages.load("read"), stages.load("delete")]
+    for version in 2, 4:
+        for command, methods in ((engine("create", 20, *args, version=version), {"PUT": 20}),
+                                 ([*stages.script(work, "Pipeline", pipeline), *args], {"PUT": 20, "GET": 20, "DELETE": 20})):
+            r = run(command, mode=buckets.Has())
+            assert r.code == 0 and Counter(seen.method for seen in r.about()) == methods, r.output
+            # Also with those about the bucket.
+            assert [seen.method for seen in r.about(objects=False)] == ["HEAD", "PUT"], r.seen
+            for seen in r.seen:
+                assert {name: seen.headers[name] for name in given} == given, seen.headers.items()
+                assert len(seen.headers.get_all("Content-Type")) == len(seen.headers.get_all("User-Agent")) == 1
+
+
+@case
+def arguments_go_with_objects_and_buckets(run, work):
+    objects = stored(20)
+    items = f"--item-input-file={mixed.listing(work, objects, objects, 'items')}"
+    args = ["--storage-net-http-uri-args-tid=0012", "--storage-net-http-uri-args-b.c=x/y%2Fz~"]
+    for version in 2, 4:
+        for op, method, more in ("create", "PUT", []), ("read", "GET", [items]), ("delete", "DELETE", [items]):
+            r = run(engine(op, 20, *args, *more, version=version), objects={} if op == "create" else objects)
+            assert r.code == 0 and len(r.about(method)) == 20, r.output
+            assert {seen.target.partition("?")[2] for seen in r.seen} == {"b.c=x/y%2Fz~&tid=0012"}, r.seen
+    r = run(["delete", "-n", "20", "-o", "1KB", "-t", "2", "--delete-batch-size", "10",
+             "--engine-override", "storage.net.http.uri.args.b.c=01"])
+    targets = Counter((seen.method, seen.target.partition("?")[2]) for seen in r.seen if seen.method in ("PUT", "POST"))
+    assert r.code == 0 and targets == {("PUT", "b.c=01"): 20, ("POST", "delete="): 2}, (r.output, targets)
+
+
+@case
+def each_object_has_its_checksum(run, work):
+    for name, (header, expected) in CHECKSUMS.items():
+        for version in 2, 4:
+            r = run(engine("create", 12, *checksum(name), version=version, size="10KB"))
+            assert r.code == 0 and len(r.about("PUT")) == 12 and r.lines("Checksum") == [f"Checksum algorithm: {name}"], r.output
+            for seen in r.about("PUT"):
+                assert seen.headers[header] == expected(seen.data), (name, seen.headers.items())
+            assert not any(header in seen.headers for seen in r.about(objects=False)), r.seen
+    r = run(engine("create", 1, *checksum("sha256"), size="0"))
+    assert r.code == 0 and r.about("PUT")[0].headers["x-amz-checksum-sha256"] == hashed("sha256")(b""), r.output
+
+
+@case
+def only_writes_have_checksums(run, work):
+    objects = stored(20)
+    items = mixed.listing(work, objects, objects, "items")
+    r = run(mixed.script(work, {"get": 40, "stat": 10, "put": 40, "delete": 10}, {}, "--load-op-limit-count=100", *checksum("crc32c"),
+                         pool=items, output="/fixture/new"), objects=objects)
+    header, expected = CHECKSUMS["crc32c"]
+    assert r.code == 0 and r.about("PUT") and r.about("GET"), r.output
+    for seen in r.about():
+        assert seen.headers[header] == (expected(seen.data) if seen.method == "PUT" else None), seen.headers.items()
+
+
+@case
+def other_routes_send_the_same(run, work):
+    """Over RDMA the payload is not in the request, and its checksum is still that of the object."""
+    own = ["--storage-net-http-headers-x-amz-acl=private", "--storage-net-http-uri-args-a=b"]
+    for route in ["--storage-net-interfaces=lo"], [*rdma_integrity.ENGINE, rdma_integrity.ONE]:
+        for name, (header, expected) in CHECKSUMS.items():
+            for more in [], ["--storage-integrity-mode=metadata"]:
+                r = run(engine("create", 10, *route, *own, *checksum(name), *more, size="20KB"))
+                assert r.code == 0 and len(r.about("PUT")) == 10, r.output
+                assert r.count["token"] == (10 if rdma_integrity.ONE in route else 0), r.count
+                for seen in r.about("PUT"):
+                    assert seen.headers[header] == expected(seen.data) and len(seen.data) == 20 << 10, (name, seen.headers.items())
+                    assert seen.headers["x-amz-acl"] == "private" and seen.target.endswith("?a=b"), seen.target
+
+
+@case
+def the_command_sends_checksums(run, work):
+    """Integrity metadata needs the same pass over an object only for SHA-256."""
+    notice = "Integrity notice: the selected transport checksum requires an additional payload digest pass"
+    for name, (header, expected) in CHECKSUMS.items():
+        if name == "md5":
+            continue
+        for given in ["--checksum", f" {name.upper()}"], []:
+            r = run(["write-verify", "-n", "20", "-o", "10KB", "-t", "2", *given], env={"SPT_CHECKSUM": "sha1" if given else name})
+            assert r.code == 0 and (notice in r.output) == (name != "sha256"), r.output
+            assert all(seen.headers[header] == expected(seen.data) for seen in r.about("PUT")), name
+            (passes,) = {row["additional_payload_passes"] for row in r.table("integrity.performance.csv", integrity.PERFORMANCE, 0)}
+            assert passes == ("0" if name == "sha256" else "20"), passes
+    with fleet(work) as workers:
+        r = run(["write", "-n", "30", "-o", "10KB", "--checksum=crc32", *workers.args])
+        header, expected = CHECKSUMS["crc32"]
+        assert r.code == 0 and len(r.about("PUT")) == 30, r.output
+        assert all(seen.headers[header] == expected(seen.data) for seen in r.about("PUT"))
+    r = run(["write", "-n", "3", "--checksum", "md5"])
+    assert r.code == 2 and "must be one of: crc32, crc32c, sha1, sha256, crc64-nvme" in r.output and not r.seen, r.output
+
+
+@case
+def each_path_has_its_user(run, work):
+    work.mkdir(exist_ok=True)
+    users = work / "users.csv"
+    users.write_text("/fixture/a,one,first,secret\nfixture/a/b,two,second\n\n/fixture/c d,three,third\n")
+    secrets = {"one": "first,secret", "two": "second", "three": "third"}
+    auth = f"--storage-auth-file={users}"
+    has = lambda: buckets.Has(["fixture"], secrets)
+    for version in 2, 4:
+        for path, user in {"/fixture/a": "one", "/fixture/a/b/x": "two", "/fixture/c d": "three", "/fixture/e": None}.items():
+            r = run(engine("create", 10, auth, version=version, path=path), mode=has())
+            assert r.code == 0 and {seen.user for seen in r.about("PUT")} == {user}, r.output
+            # Somebody who has a part of the bucket can look at it.
+            assert [seen.user for seen in r.about(objects=False)] == ["one"], r.seen
+            assert r.lines("credential pairs") == [f'Loaded 3 credential pairs from the file "{users}"'], r.output
+            assert not any(secret in r.output for secret in secrets.values())
+    # Nobody else is needed.
+    r = run(engine("create", 10, auth, "--storage-auth-uid=", "--storage-auth-secret=", path="/fixture/a/b"), mode=has())
+    assert r.code == 0 and {seen.user for seen in r.about("PUT")} == {"two"}, r.output
+    objects = {path: held for path, held in zip(["/fixture/a/1", "/fixture/a/b/2", "/fixture/a/3", "/fixture/4"], stored(4).values())}
+    items = mixed.listing(work, objects, objects, "items")
+    r = run(engine("read", 4, auth, f"--item-input-file={items}"), objects=objects, mode=has())
+    assert r.code == 0 and Counter(seen.user for seen in r.about("GET")) == {"one": 2, "two": 1, None: 1}, r.output
+
+
+@case
+def a_read_can_leave_the_content(run, work):
+    objects = stored(20)
+    items = f"--item-input-file={mixed.listing(work, objects, objects, 'items')}"
+    for version in 2, 4:
+        r = run(engine("read", 20, HEAD, items, version=version), objects=objects)
+        assert r.code == 0 and Counter(seen.method for seen in r.about()) == {"HEAD": 20}, r.output
+        assert r.total("Size") == 0 and r.total("CountSucc") == 20 and r.lines("HEAD requests"), r.output
+    r = run(["read", "--seed-objects", "20", "-n", "40", "-o", "1KB", "-t", "2", "--read-phase-pause-seconds", "1", "--cleanup",
+             "--engine-override", "storage.net.http.read.metadata.only=true"])
+    assert r.code == 0 and Counter(seen.method for seen in r.about()) == {"PUT": 20, "HEAD": 40, "DELETE": 20}, r.output
+
+
+@case
+def what_has_no_effect_is_said(run, work):
+    for text, *args in (
+            ("storage.auth.token is not sent by S3 drivers, a header x-amz-security-token is", "--storage-auth-token=hidden-token"),
+            ("storage.namespace is not sent by S3 drivers", "--storage-namespace=tenant"),
+            ("storage.object.fsAccess has no effect on S3 drivers", "--storage-object-fsAccess=true")):
+        r = run(engine("create", 5, *args))
+        assert r.code == 0 and text in " ".join(r.lines("")) and "hidden-token" not in r.output, r.output
+
+
+@case
+def settings_are_checked_before_any_request(run, work):
+    work.mkdir(exist_ok=True)
+    objects = stored(3)
+    items = f"--item-input-file={mixed.listing(work, objects, objects, 'items')}"
+    bad, header = work / "bad.csv", "--storage-net-http-headers"
+    bad.write_text("/fixture,user\n")
+    auth = f"--storage-auth-file={bad}"
+    for text, args in (
+            *((f"storage.net.http.headers.{name} is set by SPT itself", [f"{header}-{name}=1"])
+              for name in ("Host", "content-length", "Content-MD5", "Range", "Authorization", "x-amz-date", "x-amz-rdma-token")),
+            ("storage.net.http.headers.x-amz-checksum-crc32 cannot be combined", [f"{header}-x-amz-checksum-crc32=1", *checksum("sha1")]),
+            ("storage.net.http.headers.X-Own has characters that a header cannot have", [f"{header}-X-Own=\u00fc"]),
+            ("unsupported dynamic configuration expression in storage-net-http-headers", [f"{header}-X-Own=#{{date:formatNowRfc1123()}}"]),
+            ("storage.net.http.uri.args needs percent-encoded names and values", ["--storage-net-http-uri-args-a=b c"]),
+            ("expected one of md5, crc32, crc32c, sha1, sha256, crc64-nvme", checksum("crc64nvme")),
+            ("cannot read storage.auth.file", ["--storage-auth-file=/nowhere/users"]),
+            ("storage.auth.file line 1 needs a path, a user and a secret", [auth]),
+            ("cannot be combined with storage.auth.file", [auth, "--storage-targetBucket-count=2"]),
+            ("needs the content of objects and storage.net.http.read.metadata.only=false",
+             [HEAD, items, "--load-op-type=read", "--load-op-read-range-size=10"]),
+            ("storage.integrity.mode=metadata reads the content of objects",
+             [HEAD, items, "--load-op-type=read", "--storage-integrity-mode=metadata", "--storage-integrity-input-provenance=external"])):
+        r = run(engine("create", 3, *args), objects=objects)
+        assert r.code == 2 and text in r.output and not r.seen, (text, r.code, r.output)
+    with fleet(work) as workers:
+        r = run(engine("create", 30, auth, *workers.args))
+        assert r.code == 2 and "storage.auth.file is unavailable with workers" in r.output and not r.seen, r.output
+
+
+if __name__ == "__main__":
+    integrity.main(CASES, prepare, Run)

@@ -67,7 +67,9 @@ impl Token {
 }
 
 /// A request whose payload moves outside of HTTP.
+#[derive(Clone, Copy)]
 struct Proposal<'a> {
+    /// With the content as its body, which the request does not have.
     object: Extended<'a>,
     token: &'a Token,
 }
@@ -87,15 +89,21 @@ impl Payload for Proposal<'_> {
         0
     }
 
+    fn content(&self) -> &[u8] {
+        self.object.content()
+    }
+
+    fn sha256(&self) -> Option<&[u8; 32]> {
+        self.object.sha256()
+    }
+
     fn signed(&self) -> impl fmt::Display {
         Signed(Names(self.object.headers))
     }
 
-    fn extra(&self, out: &mut String, end: &str) {
-        self.object.extra(out, end);
-        out.push_str("x-amz-rdma-token:");
-        out.push_str(&self.token.value);
-        out.push_str(end);
+    fn each<'a>(&'a self, visit: &mut impl FnMut(&'a str, &'a str)) {
+        self.object.each(visit);
+        visit("x-amz-rdma-token", &self.token.value);
     }
 
     fn query(&self) -> Option<Query<'_>> {
@@ -175,11 +183,13 @@ impl<V> Reply<'_, V> {
 impl Client {
     /// Send one signed proposal on a preconnected client with no HTTP payload. A refusal never
     /// replays the request. A fallback read accounts for its HTTP body only.
+    /// `content` is that of the registered memory if the service reads it.
     /// `visit` sees the reply, but never content that moved over RDMA.
     pub async fn propose(
         &mut self,
         op: Operation,
         object: Object<'_>,
+        content: &[u8],
         token: &Token,
         policy: Policy,
         visit: &mut impl Visitor,
@@ -199,7 +209,7 @@ impl Client {
             method,
             &self.path,
             Proposal {
-                object: object.extend(0, &mut self.query),
+                object: object.extend(content, &mut self.query),
                 token,
             },
             SystemTime::now(),
@@ -233,7 +243,7 @@ impl Client {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::signing::{Credentials, Secret, Signer};
+    use crate::signing::{Credentials, Secret, Signer, tests::both};
     use std::time::{Duration, UNIX_EPOCH};
 
     #[test]
@@ -284,18 +294,28 @@ mod tests {
                 host: "example.org:9000".into(),
                 fixed: "User-Agent: spt\r\n".into(),
                 key: Secret::new(version, "sample").unwrap(),
+                options: None,
             };
             let object = Object {
                 path: "",
                 version: id,
                 headers: &meta[..headers],
+                sha256: None,
             };
             let mut encoded = String::new();
             let proposal = Proposal {
-                object: object.extend(0, &mut encoded),
+                object: object.extend(b"content", &mut encoded),
                 token: &token,
             };
-            signer.headers(&creds, method, "/bucket/k%20ey", proposal, now, &mut out);
+            both(
+                &mut signer,
+                &creds,
+                method,
+                "/bucket/k%20ey",
+                proposal,
+                now,
+                &mut out,
+            );
             let scheme = ["AWS example:", "Signature="][usize::from(version == 4)];
             assert!(
                 out.ends_with(&format!("{scheme}{expected}\r\n\r\n")),
