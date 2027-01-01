@@ -247,7 +247,9 @@ impl Receipt {
                 let rows = rows.filter(move |(_, op)| wanted.contains(op));
                 sum(rows.map(|(row, _)| row), "/operations/success_count")
             };
-            if Some(sum(rows, "/operations/success_count")?) != counts.succeeded()
+            let once = load.output.is_some() && load.repeats && expected.integrity.is_none();
+            if counts.listed.is_some() != once
+                || Some(sum(rows, "/operations/success_count")?) != counts.succeeded()
                 || sum(rows, "/operations/failed_count")? != counts.failed
             {
                 return Err(INVALID);

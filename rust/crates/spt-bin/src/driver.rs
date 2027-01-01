@@ -19,8 +19,9 @@ use spt_driver_s3::{Client, ClientConfig, RequestError};
 use spt_engine::{Connection, Failure, Sample, Stop, Workload};
 use spt_metrics::native::StepMetrics;
 use std::{
+    collections::BTreeSet,
     fs::File,
-    io::BufWriter,
+    io::{self, BufWriter, Write},
     path::PathBuf,
     sync::{
         Arc, Mutex, OnceLock,
@@ -35,6 +36,9 @@ pub struct Plan {
     pub shuffle: Option<crate::shuffle::Shuffle>,
     pub op: OpType,
     pub output: Option<Mutex<BufWriter<File>>>,
+    /// As in v5, a load that repeats its objects lists each of them once, at
+    /// its end, if the last operation on it succeeded.
+    pub latest: Option<Mutex<BTreeSet<u64>>>,
     pub mock_root: Option<String>,
     pub storage_error: OnceLock<RequestError>,
     pub mix: Option<mixed::Mix>,
@@ -61,10 +65,51 @@ impl Plan {
         path: &str,
         size: usize,
     ) -> Result<(), Failure> {
+        if let Some(latest) = &self.latest {
+            latest.lock().unwrap().insert(row);
+            return Ok(());
+        }
         let name = listed_name(path, self.mock_root.as_deref());
         self.items
             .write_row(&mut *output.lock().unwrap(), row, name, size)
             .map_err(|_| Failure::Fatal("cannot persist item handoff".into()))
+    }
+
+    /// An operation on the item has failed.
+    #[cold]
+    fn lose(&self, row: u64) {
+        if let Some(latest) = &self.latest {
+            latest.lock().unwrap().remove(&row);
+        }
+    }
+
+    /// List the finished items in `file`. Some can `repeat`.
+    pub fn list(&mut self, file: File, repeat: bool) {
+        self.output = Some(Mutex::new(BufWriter::new(file)));
+        self.latest = repeat.then(Mutex::default);
+    }
+
+    /// Complete `output` when no lane uses it any more.
+    pub fn conclude(&self) -> io::Result<()> {
+        let Some(output) = &self.output else {
+            return Ok(());
+        };
+        let mut output = output.lock().unwrap();
+        if let Some(latest) = &self.latest {
+            let mut path = String::new();
+            for &row in &*latest.lock().unwrap() {
+                let size = self.items.path(row, &mut path).map_err(io::Error::other)?;
+                let name = listed_name(&path, self.mock_root.as_deref());
+                self.items.write_row(&mut *output, row, name, size)?;
+            }
+        }
+        output.flush()
+    }
+
+    /// How many items `output` lists, if that is not each success.
+    pub fn listed(&self) -> Option<u64> {
+        let latest = self.latest.as_ref()?.lock().unwrap();
+        Some(latest.len() as u64)
     }
 }
 
@@ -122,6 +167,7 @@ impl Connection for Lane {
                 .await
                 .map_err(|reason| {
                     plan.storage_error.get_or_init(|| reason);
+                    plan.lose(index);
                     Failure::Storage
                 })?;
             Sample {

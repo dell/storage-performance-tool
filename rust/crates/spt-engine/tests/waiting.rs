@@ -23,14 +23,14 @@ struct Client(Arc<Work>);
 impl Connection for Client {
     const WAITS: bool = true;
 
-    async fn admit(&mut self) -> bool {
+    async fn admit(&mut self, index: u64) -> Option<u64> {
         self.0.waiting.fetch_add(1, SeqCst);
         match self.0.turns.acquire().await {
             Ok(turn) => {
                 turn.forget();
-                true
+                Some(index)
             }
-            Err(_) => false,
+            Err(_) => None,
         }
     }
 

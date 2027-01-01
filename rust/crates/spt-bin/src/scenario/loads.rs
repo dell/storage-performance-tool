@@ -6,7 +6,9 @@ use crate::driver::{
 };
 use spt_engine::{Limits, Report, Workload};
 use spt_metrics::native::{Rows, StepMetrics};
-use std::{collections::HashSet, path::Path, thread, time::Duration};
+use std::{
+    collections::HashSet, path::Path, sync::atomic::Ordering::Release, thread, time::Duration,
+};
 
 /// What only all loads together can get wrong.
 pub(super) fn check(loads: &[ValidatedLoad]) -> Result<(), StepError> {
@@ -23,6 +25,14 @@ pub(super) fn check(loads: &[ValidatedLoad]) -> Result<(), StepError> {
             return Err("every load of a step needs an item.output.file of its own".into());
         }
     }
+    // The last load of a pipeline lists the objects that the first one names.
+    if let [first, .., last] = loads
+        && last.place.handed()
+        && last.output.is_some()
+        && let Some(longest) = first.items.longest_path(first.limits.count)
+    {
+        check_listed(&longest).map_err(|reason| first.place.explain(reason.into()))?;
+    }
     Ok(())
 }
 
@@ -31,6 +41,7 @@ struct Load {
     redacted: Value,
     limits: Limits,
     step: Arc<Step>,
+    stop: AtomicBool,
 }
 
 impl Load {
@@ -38,19 +49,14 @@ impl Load {
         self.step.plan.stage.as_ref().expect("one of several loads")
     }
 
+    /// Another load has ended, so that this one has nothing more to do.
+    fn tell(&self, reason: Stop) {
+        self.stage().tell(reason);
+        self.stop.store(true, Release);
+    }
+
     /// The other loads have `taken` threads on the first processors.
-    fn run(&self, stop: &AtomicBool, taken: usize) -> Result<Report, String> {
-        /// Nothing may wait for a load that has ended, however it did.
-        struct End<'a>(&'a Stage, &'a AtomicBool);
-        impl Drop for End<'_> {
-            fn drop(&mut self) {
-                self.0.end();
-                if thread::panicking() {
-                    self.1.store(true, Relaxed);
-                }
-            }
-        }
-        let _end = End(self.stage(), stop);
+    fn run(&self, taken: usize) -> Result<Report, String> {
         let step = self.step.clone();
         let result = match step.paths.clone() {
             _ if step.plan.items.is_empty() => Ok(Report {
@@ -65,34 +71,28 @@ impl Load {
                     shards: self.limits.shards,
                     evidence: None,
                 },
-                stop,
                 taken,
             ),
             None => {
                 let plan = step.plan.clone();
                 let work = Arc::new(Staged(step, plan));
-                spt_engine::run_beside(work, self.limits, stop, taken)
+                spt_engine::run_beside(work, self.limits, &self.stop, taken)
             }
         };
-        if !matches!(&result, Ok(report) if report.error.is_none()) {
-            // Without it, the step cannot succeed any more.
-            stop.store(true, Relaxed);
-        }
-        result
+        result.map(|mut report| {
+            report.stop = self.stage().reason(report.stop);
+            report
+        })
     }
 
-    fn engage<W: Workload>(
-        &self,
-        work: W,
-        stop: &AtomicBool,
-        taken: usize,
-    ) -> Result<Report, String> {
+    fn engage<W: Workload>(&self, work: W, taken: usize) -> Result<Report, String> {
         let work = Arc::new(Staged(Arc::new(work), self.step.plan.clone()));
-        spt_engine::run_beside(work, self.limits, stop, taken)
+        spt_engine::run_beside(work, self.limits, &self.stop, taken)
     }
 }
 
 struct Loads<'a> {
+    kind: StepKind,
     all: Vec<Load>,
     /// Of the step.
     dir: &'a Path,
@@ -109,26 +109,68 @@ impl Loads<'_> {
         self.all.iter().map(|load| &load.step.metrics)
     }
 
+    fn stop_all(&self) {
+        for load in &self.all {
+            load.stop.store(true, Relaxed);
+        }
+    }
+
+    /// Run the load at `i`, and then stop those that have nothing more to do.
+    fn run_one(&self, i: usize, taken: usize) -> Result<Report, String> {
+        /// Nothing may wait for a load that has ended, however it did.
+        struct End<'a>(&'a Loads<'a>, usize);
+        impl Drop for End<'_> {
+            fn drop(&mut self) {
+                let Self(loads, i) = *self;
+                loads.all[i].stage().end();
+                if thread::panicking() {
+                    loads.stop_all();
+                }
+            }
+        }
+        let _end = End(self, i);
+        let result = self.all[i].run(taken);
+        match &result {
+            Ok(report) if report.error.is_none() => match self.kind {
+                // This stops them all at the same time.
+                _ if matches!(report.stop, Stop::Cancelled | Stop::Deadline) => {}
+                // Nobody takes what these still finish.
+                StepKind::Pipeline => {
+                    let before = self.all[..i].iter().rev();
+                    before.for_each(|load| load.tell(Stop::Exhausted));
+                }
+                // As in a step with one load.
+                _ if report.stop == Stop::FailureLimit => {
+                    let others = self.all.iter().enumerate().filter(|(n, _)| *n != i);
+                    others.for_each(|(_, load)| load.tell(Stop::FailureLimit));
+                }
+                _ => {}
+            },
+            // Without it, the step cannot succeed any more.
+            _ => self.stop_all(),
+        }
+        result
+    }
+
     /// Run all of them until the last one has ended.
     fn run(
         &self,
         cancel: &AtomicBool,
         mut observe: impl FnMut(Rows<'_>),
     ) -> Vec<Result<Report, String>> {
-        let stop = AtomicBool::new(false);
         thread::scope(|scope| {
             let mut taken = 0;
             let mut runs = Vec::with_capacity(self.all.len());
-            for load in &self.all {
-                let (before, stop) = (taken, &stop);
-                runs.push(scope.spawn(move || load.run(stop, before)));
+            for (i, load) in self.all.iter().enumerate() {
+                let before = taken;
+                runs.push(scope.spawn(move || self.run_one(i, before)));
                 taken += load.limits.shards;
             }
             let mut failure = None;
             let mut observed = Instant::now();
             while !runs.iter().all(|run| run.is_finished()) {
                 if cancel.load(Relaxed) {
-                    stop.store(true, Relaxed);
+                    self.stop_all();
                 }
                 for (load, run) in self.all.iter().zip(&runs) {
                     // Nobody else tells its rows that time goes on.
@@ -139,7 +181,7 @@ impl Loads<'_> {
                 }
                 if failure.is_none() && self.rows().write_periodic(self.dir, self.beside).is_err() {
                     failure = Some("cannot write periodic metrics");
-                    stop.store(true, Relaxed);
+                    self.stop_all();
                 }
                 if observed.elapsed() >= Duration::from_millis(500) {
                     observe(self.rows());
@@ -259,7 +301,9 @@ impl PreparedStep {
                     })
                     .transpose()?,
             };
-            load.plan.output = file.map(|file| Mutex::new(BufWriter::new(file)));
+            if let Some(file) = file {
+                load.plan.list(file, load.repeats);
+            }
         }
         let paths: Vec<_> = (loads.iter())
             .map(|load| load.target.as_ref().and_then(|target| target.paths.clone()))
@@ -277,13 +321,20 @@ impl PreparedStep {
         let settings: Vec<_> = (loads.iter())
             .map(|load| load.stage.expect("one of several loads"))
             .collect();
-        let stages = if kind == StepKind::Pipeline {
+        let mut stages = if kind == StepKind::Pipeline {
             Stage::pipeline(&settings)
         } else {
             let weights = Arc::new(weights(&loads));
             note_weights(dir, weights.note().filter(|_| share.is_none()))?;
             Stage::weighted(&weights, loads.len())
         };
+        for (stage, load) in stages.iter_mut().zip(&loads) {
+            if load.repeats
+                && let Some(rows) = load.plan.items.len()
+            {
+                stage.repeat(rows);
+            }
+        }
         let metrics = MetricsConfig::start_loads(loads.iter().map(|load| {
             let PreparedLoad { limits, plan, .. } = load;
             (
@@ -306,6 +357,7 @@ impl PreparedStep {
                 id: load.id,
                 redacted: load.redacted,
                 limits: load.limits,
+                stop: AtomicBool::new(false),
                 step: Arc::new(Step {
                     plan: Arc::new(load.plan),
                     client,
@@ -321,6 +373,7 @@ impl PreparedStep {
             }
         });
         let loads = Loads {
+            kind,
             all: all.collect(),
             dir,
             beside: &beside,
@@ -348,12 +401,8 @@ impl PreparedStep {
             observe(loads.rows());
         }
         let mut flushed = Ok(());
-        for output in loads
-            .all
-            .iter()
-            .filter_map(|load| load.step.plan.output.as_ref())
-        {
-            flushed = flushed.and(output.lock().unwrap().flush());
+        for load in &loads.all {
+            flushed = flushed.and(load.step.plan.conclude());
         }
         let total = together(&reports);
         let finished: Vec<_> = loads

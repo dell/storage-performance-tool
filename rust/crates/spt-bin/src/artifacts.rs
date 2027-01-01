@@ -1,14 +1,34 @@
 use crate::driver::{Step, listing::Found, paths::evidence};
 use serde_json::{Value, json};
+use spt_core::WorkerFile;
 use spt_engine::Report;
 use std::{
     fs::{self, File},
     io::{self, Write},
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf},
     time::SystemTime,
 };
 
 pub(crate) const HEADER: &str = "schema_version,engine_run_id,step_id,worker_id,contexts,terminal,selected,accepted,failed,unattempted,unresolved,terminal_results,generator_buffered,driver_queued,in_flight";
+
+/// What a step writes into its directory, beside the files of its workers.
+const RESULTS: [&str; 15] = [
+    "config.yaml",
+    "custody.json",
+    "engine.build.json",
+    "errors.log",
+    "event.loops.json",
+    "integrity.failures.csv",
+    "integrity.performance.csv",
+    "messages.log",
+    "metrics.csv",
+    "metrics.steady.total.csv",
+    "metrics.total.csv",
+    "nic.paths.csv",
+    "operation.lifecycle.csv",
+    "range.read.csv",
+    "result.xml",
+];
 
 /// Create the directory of a step with its settings, of which a step with
 /// several loads can have more than one document.
@@ -44,6 +64,51 @@ pub fn open_beside(step: &Path, id: &str, settings: &[Value]) -> Result<PathBuf,
     fs::create_dir(&dir).map_err(|_| "cannot create load directory, use a fresh step id")?;
     describe(&dir, id, settings).map_err(|_| "cannot save load configuration")?;
     Ok(dir)
+}
+
+/// The place of a directory that may not be there yet.
+fn resolve(dir: &Path) -> io::Result<PathBuf> {
+    if let Ok(real) = dir.canonicalize() {
+        return Ok(real);
+    }
+    let mut path = PathBuf::new();
+    for part in std::path::absolute(dir)?.components() {
+        if part == Component::ParentDir {
+            path.pop();
+        } else {
+            path.push(part);
+        }
+    }
+    let real = path.parent().map(Path::canonicalize).transpose()?;
+    Ok(real
+        .into_iter()
+        .chain(path.file_name().map(Into::into))
+        .collect())
+}
+
+/// Refuse an item list that is a result file of the step in `dir`, or of one of
+/// its `loads`, which have an ID and perhaps such a list. Writing the result
+/// would replace the list.
+pub(crate) fn check_outputs<'a>(
+    dir: &Path,
+    loads: impl Iterator<Item = (&'a str, Option<&'a Path>)> + Clone,
+) -> Result<(), String> {
+    let is_result = |list: &Path| {
+        let name = list.file_name()?.to_str()?.to_ascii_lowercase();
+        if !RESULTS.contains(&&*name) && WorkerFile::registered(&name).is_none() {
+            return Some(false);
+        }
+        // An empty one is the working directory.
+        let parent = resolve(&Path::new(".").join(list.parent()?)).ok()?;
+        let beside = loads.clone().map(|(id, _)| dir.with_file_name(id));
+        let mut places = beside.chain([dir.to_owned()]);
+        Some(places.any(|place| resolve(&place).is_ok_and(|place| place == parent)))
+    };
+    let mut lists = loads.clone().filter_map(|(_, list)| list);
+    if lists.any(|list| is_result(list) == Some(true)) {
+        return Err("item.output.file cannot be a result file of the step".into());
+    }
+    Ok(())
 }
 
 /// `settings` has those of the step and then of its loads. As in v5, loads with
@@ -122,13 +187,18 @@ pub(crate) struct Finished<'a> {
     pub report: &'a Report,
 }
 
-/// Where the operations of a load or a step are.
-fn custody(report: &Report) -> Value {
+/// Where the operations of a load or a step are, and the number of items that
+/// it `listed`, if that is not each success.
+fn custody(report: &Report, listed: Option<u64>) -> Value {
     let c = report.totals;
-    json!({"selected":c.selected,"attempted":c.attempted(),"accepted":c.accepted,"failed":c.failed,
+    let mut custody = json!({"selected":c.selected,"attempted":c.attempted(),"accepted":c.accepted,"failed":c.failed,
       "unattempted":c.unattempted,"unresolved":c.unresolved,"in_custody":c.in_custody,
       "terminally_reconciled":c.is_terminally_reconciled() && report.error.is_none(),
-      "stop":report.stop.name()})
+      "stop":report.stop.name()});
+    if let Some(listed) = listed {
+        custody["listed"] = json!(listed);
+    }
+    custody
 }
 
 /// Account for the operations of a step. `report` is that of all its loads.
@@ -214,12 +284,14 @@ pub(crate) fn finish(
         ];
         note(dir, id, &notes)?;
     }
-    let mut total = custody(report);
+    let listed = loads.iter().filter_map(|load| load.step.plan.listed());
+    let mut total = custody(report, listed.reduce(|sum, n| sum + n));
     if let Some(found) = found {
         found.describe(&mut total);
     }
     if let [_, _, ..] = loads {
-        total["loads"] = loads.iter().map(|load| custody(load.report)).collect();
+        let custody = |load: &Finished<'_>| custody(load.report, load.step.plan.listed());
+        total["loads"] = loads.iter().map(custody).collect();
     }
     serde_json::to_writer(File::create_new(dir.join("custody.json"))?, &total)?;
     Ok(())

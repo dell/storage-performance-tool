@@ -16,6 +16,8 @@ pub(super) struct Counts {
     pub unresolved: u64,
     /// Only for a LIST step, whose operations are pages.
     pub found: Option<Found>,
+    /// Only for a load that repeats the items that it lists.
+    pub listed: Option<u64>,
 }
 
 impl Counts {
@@ -24,9 +26,10 @@ impl Counts {
         self.found.map_or(Some(self.accepted), Found::entries)
     }
 
-    /// The successful operations that left a row.
+    /// The rows that the successful operations left.
     pub fn rows(&self) -> u64 {
-        self.found.map_or(self.accepted, |found| found.objects)
+        let found = self.found.map(|found| found.objects);
+        found.or(self.listed).unwrap_or(self.accepted)
     }
 
     /// Those of a worker, and of each of the `loads` that it had of the step.
@@ -81,6 +84,7 @@ impl Counts {
             unattempted: number("unattempted")?,
             unresolved: number("unresolved")?,
             found: Found::read(value),
+            listed: value["listed"].as_u64(),
         };
         let attempted = counts
             .accepted
@@ -92,6 +96,7 @@ impl Counts {
         if attempted.checked_add(counts.unattempted) != Some(counts.selected)
             || attempted != number("attempted")?
             || number("in_custody")? != 0
+            || counts.listed > Some(counts.accepted)
             || (terminal && counts.unresolved != 0)
             || if idle {
                 stop != "Idle" || counts.selected != 0 || !terminal
@@ -114,6 +119,10 @@ impl Counts {
         self.failed += c.failed;
         self.unattempted += c.unattempted;
         self.unresolved += c.unresolved;
+        if let Some(listed) = c.listed {
+            // No more than the accepted ones.
+            *self.listed.get_or_insert_default() += listed;
+        }
         if let Some(found) = c.found {
             let total = self.found.get_or_insert_default();
             let add = |a: u64, b: u64| a.checked_add(b).ok_or("fleet custody overflow");
@@ -132,6 +141,9 @@ impl Counts {
         });
         if let Some(found) = self.found {
             found.describe(&mut custody);
+        }
+        if let Some(listed) = self.listed {
+            custody["listed"] = json!(listed);
         }
         custody
     }
@@ -228,7 +240,7 @@ mod tests {
             failed: 1,
             unattempted: 2,
             unresolved: 1,
-            found: None,
+            ..Default::default()
         };
         let row = counts.json(false, "Cancelled");
         assert_eq!(Counts::read(&row, false).unwrap().selected, 6);

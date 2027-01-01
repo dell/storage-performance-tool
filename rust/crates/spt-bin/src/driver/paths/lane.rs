@@ -440,6 +440,7 @@ impl Connection for Lane {
             }
         } else {
             counts.failed += 1;
+            self.plan.lose(self.index);
             // The request may not even have started.
             if let Some((checker, _)) = self.checked.as_deref() {
                 checker.gave_up();
@@ -464,6 +465,11 @@ impl Drop for Lane {
                 Attempt::Queued => counts.interrupted += 1,
                 Attempt::Claimed => counts.unresolved += 1,
             }
+        }
+        // A reserved route that the lane did not use any more.
+        if let Some(epoch) = self.epoch {
+            let route = self.slots[self.active].route;
+            self.paths.routes[route].gate.lock().unwrap().abandon(epoch);
         }
         for slot in &self.slots {
             self.paths.flush(slot);

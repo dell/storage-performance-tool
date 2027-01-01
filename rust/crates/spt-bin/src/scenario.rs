@@ -133,6 +133,8 @@ struct Place {
     kind: StepKind,
     index: usize,
     loads: usize,
+    /// It ends with a load after it, which has a limit.
+    ended: bool,
 }
 
 impl Place {
@@ -204,6 +206,8 @@ struct PreparedLoad {
     redacted: Value,
     stage: Option<stages::Settings>,
     plan: Plan,
+    /// It can work on an object more than once.
+    repeats: bool,
     listing: Option<listing::Settings>,
     integrity: Option<integrity::Settings>,
     target: Option<driver::Target>,
@@ -374,14 +378,15 @@ impl Scenario {
         }
         // Each load lies over the settings of the step alone. As in v5, the
         // time limit is that of the step, and only weighted loads can have
-        // IDs of their own.
+        // IDs of their own. They all belong to the same run.
+        let run = config.values()["run"]["id"].clone();
         let step = &config.values()["load"]["step"];
         let (id, time) = (step["id"].clone(), step["limit"]["time"].clone());
         let mut loads = Vec::with_capacity(appended.len());
         for settings in appended {
             let mut load = config.clone();
             load.merge(settings)?;
-            load.merge(&json!({"load":{"step":{"limit":{"time":time}}}}))?;
+            load.merge(&json!({"load":{"step":{"limit":{"time":time}}},"run":{"id":run}}))?;
             if kind != StepKind::Weighted {
                 load.merge(&json!({"load":{"step":{"id":id}}}))?;
             }
@@ -422,6 +427,16 @@ fn step_id(config: &Config) -> Result<String, StepError> {
     Ok(id.to_owned())
 }
 
+/// Whether an item list can have this name.
+fn check_listed(name: &str) -> Result<(), &'static str> {
+    if name.contains(spt_data::UNLISTED) {
+        return Err(
+            "item.naming.prefix and item.output.path cannot have a comma or a line break, because an item.output.file cannot list such objects",
+        );
+    }
+    Ok(())
+}
+
 impl ValidatedStep {
     /// On a worker, `received` has the existing objects of each load.
     fn resolved(
@@ -433,12 +448,17 @@ impl ValidatedStep {
         let configs = step.each();
         let mut received = received.into_iter();
         let mut loads = Vec::with_capacity(configs.len());
+        let limited: Vec<_> = configs
+            .iter()
+            .map(|config| step.kind == StepKind::Pipeline && settings::is_limited(config.values()))
+            .collect();
         let mut preparation_timeout = None;
         for (index, config) in configs.iter().enumerate() {
             let place = Place {
                 kind: step.kind,
                 index,
                 loads: configs.len(),
+                ended: limited[index + 1..].contains(&true),
             };
             let received = received.next().unwrap_or_default();
             let load = ValidatedLoad::resolved(config, &home, trusted, place, received)
@@ -507,7 +527,7 @@ impl ValidatedLoad {
         // The loads beside it can have the same naming settings, or work on
         // objects that an earlier step with these settings has created.
         let items = match kind {
-            StepKind::Weighted if place.loads > 1 => items.apart(),
+            StepKind::Weighted => items.apart(),
             _ => items,
         };
         // The lists of a mixed step never end, and its items are always new.
@@ -535,7 +555,8 @@ impl ValidatedLoad {
         if op == OpType::Delete && (!finite || recycle) {
             return Err("cleanup requires a finite item list without recycling".into());
         }
-        if limits.count.is_none() && limits.duration.is_none() && (!finite || recycle) {
+        let ends = (finite || place.ended) && !recycle;
+        if limits.count.is_none() && limits.duration.is_none() && !ends {
             if byte_limit.is_none() {
                 return Err("specify a count, duration, size limit or finite item input".into());
             }
@@ -600,8 +621,8 @@ impl ValidatedLoad {
             }
             let listed = output.is_some() && integrity.is_none();
             let name = driver::listed_name(&longest, mock_root.as_deref());
-            if listed && name.contains(spt_data::UNLISTED) {
-                return Err("item.naming.prefix and item.output.path cannot have a comma or a line break, because an item.output.file cannot list such objects".into());
+            if listed {
+                check_listed(name)?;
             }
         }
         let several = kind.several();
@@ -760,6 +781,8 @@ impl ValidatedLoad {
             metrics,
         } = self;
         let inventory = items.has_inventory();
+        // New items never repeat.
+        let repeats = recycle && inventory;
         let (items, mix) = match (mixed, handed) {
             (Some(mixed), _) => {
                 let (items, mix) = mixed.open(items, participant, limits.concurrency, stop)?;
@@ -820,9 +843,10 @@ impl ValidatedLoad {
                     None => vec![(op, items.sizes())],
                 };
                 let mut target = t.resolve(buckets, &payloads, group, &mut limits, stop)?;
-                if place.handed() {
+                let never = stage.is_some_and(|stage| !stage.has_weight());
+                if place.handed() || (place.kind == StepKind::Weighted && never) {
                     // The first load has found or created the bucket, perhaps
-                    // on another storage node.
+                    // on another storage node, or this one never uses it.
                     target.trust();
                 }
                 Ok::<_, StepError>(target)
@@ -833,6 +857,7 @@ impl ValidatedLoad {
             shuffle,
             op,
             output: None,
+            latest: None,
             mock_root,
             storage_error: OnceLock::new(),
             mix: mix.map(|mix| mix.with_shards(limits.shards)),
@@ -843,6 +868,7 @@ impl ValidatedLoad {
             redacted,
             stage,
             plan,
+            repeats,
             listing,
             integrity,
             target,
@@ -874,6 +900,11 @@ impl PreparedStep {
             return Err("run cancelled".into());
         }
         let dir = artifacts::open(&self.home, &self.id, &self.documents)?;
+        if share.is_none() {
+            let loads = self.loads.iter();
+            let loads = loads.map(|load| (&*load.id, load.output.as_deref()));
+            artifacts::check_outputs(&dir, loads)?;
+        }
         let bound: Vec<_> = (self.loads.iter().enumerate())
             .filter_map(|(i, load)| Some((i, load.target.as_ref()?.paths.clone()?)))
             .collect();
@@ -932,6 +963,7 @@ impl PreparedStep {
             limits,
             byte_limit,
             metrics,
+            repeats,
             stage: _,
         } = self.loads.pop().expect("a step has a load");
         let items = share.as_mut().and_then(|share| share.items.pop().flatten());
@@ -956,7 +988,7 @@ impl PreparedStep {
                     File::create_new(path).map_err(|_| "cannot create fresh item output")?
                 }
             };
-            plan.output = Some(Mutex::new(BufWriter::new(file)));
+            plan.list(file, repeats);
         }
         let paths = target.as_ref().and_then(|target| target.paths.clone());
         let client = target.map(|t| t.connect(cancel)).transpose()?;
@@ -1030,12 +1062,7 @@ impl PreparedStep {
         {
             share.progress.publish(cut);
         }
-        let flushed = step
-            .plan
-            .output
-            .as_ref()
-            .map(|out| out.lock().unwrap().flush())
-            .transpose();
+        let flushed = step.plan.conclude();
         let listing = evidence.as_ref().and_then(|e| e.listing.as_ref());
         let found = listing.map(listing::Listing::found);
         let load = artifacts::Finished {

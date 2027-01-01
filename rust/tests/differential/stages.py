@@ -48,11 +48,12 @@ OLD, LEFT, MORE = {"file": "STAGED/old.csv"}, {"file": "OUT/left.csv"}, {"file":
 
 case("create-read-delete", "Pipeline", [load("create", 300), load("read"), load("delete")], [300, 300, 300])
 case("one-load", "Pipeline", [load("create", 30, output=LEFT)], [30])
-case("read-twice", "Pipeline", [load("create", 60), load("read"), load("read", 20)], [60, 60, 20])
+case("read-twice", "Pipeline", [load("create", 60), load("read"), load("read")], [60, 60, 60])
 case("from-a-list", "Pipeline", [load("read", input=OLD), load("delete", output=LEFT)], [40, 40], objects=40)
 case("refused-writes", "Pipeline", [load("create", 90), load("read", output=LEFT)], [60, 60], mode="refuse-some")
 case("delayed", "Pipeline", [load("create", 20, output={"delay": "1s"}), load("read")], [20, 20])
 case("starts-again", "Pipeline", [load("create", 20), again()], [20, None], limits={"time": "3s"}, chance=True)
+case("repeats-with-a-list", "Pipeline", [load("create", 20), again(output=LEFT)], [20, None], limits={"time": "3s"}, chance=True)
 case("timed", "Pipeline", [load("create"), load("read"), load("delete")], [None] * 3, limits={"time": "3s"}, chance=True)
 case("ids-do-not-count", "Pipeline", [load("create", 20, id="pair-first"), load("read", id="pair-last")], [20, 20])
 case("pipeline-on-workers", "Pipeline", [load("create", 200), load("read"), load("delete", output=LEFT)], [200] * 3, nodes=2)

@@ -3,7 +3,7 @@
 //! operations of the step instead.
 use super::*;
 use std::{
-    collections::{BTreeSet, VecDeque},
+    collections::{BTreeMap, VecDeque},
     pin::pin,
 };
 use tokio::{sync::Notify, time::sleep_until};
@@ -62,48 +62,58 @@ impl Settings {
     }
 }
 
-/// The objects that a load has finished, on their way to the next one.
+/// The objects that a load works on, one after the other.
 pub(crate) struct Handoff {
     queue: Mutex<Queue>,
     /// Something came, or nothing more will.
     news: Notify,
-    /// There is room again, or nobody takes anything any more.
+    /// There is room again.
     room: Notify,
     delay: Duration,
     limit: usize,
-    /// The next load starts again with the first object after the last.
+    /// As in v5, the load takes an object again once it has had all of them
+    /// and has finished this one successfully.
     again: bool,
+    /// They are the load's own, and not those of the load before it.
+    own: bool,
 }
 
 #[derive(Default)]
 struct Queue {
+    /// Finished by the load before, with the time at which they are old enough.
     rows: VecDeque<(u64, Instant)>,
+    /// The load's own ones that it has not taken yet.
+    fresh: std::ops::Range<u64>,
     /// Nothing more comes.
     ended: bool,
     /// Nobody takes anything any more.
     left: bool,
-    /// Taken, but not old enough yet.
+    /// Taken, but no operation on them has started yet.
     held: usize,
     given: u64,
-    taken: Vec<u64>,
-    turn: usize,
+    /// Those to take again.
+    back: VecDeque<u64>,
+    /// Taken by a load that can take them again, and not finished.
+    used: usize,
 }
 
 impl Queue {
-    /// The next one of those that were here before.
-    fn repeat(&mut self) -> Option<u64> {
-        let row = *self.taken.get(self.turn)?;
-        self.turn = (self.turn + 1) % self.taken.len();
-        Some(row)
+    /// Whether nothing will ever be there to take.
+    fn is_dry(&self) -> bool {
+        self.ended
+            && self.used == 0
+            && self.rows.is_empty()
+            && self.fresh.is_empty()
+            && self.back.is_empty()
     }
 }
 
-/// Counts an object that waits for its time, also when the lane gives up.
-struct Held<'a>(&'a Mutex<Queue>);
+/// An object that a lane has taken. It gives up if this is dropped.
+struct Held<'a>(&'a Handoff);
 
 impl Drop for Held<'_> {
     fn drop(&mut self) {
-        self.0.lock().unwrap().held -= 1;
+        self.0.give_up();
     }
 }
 
@@ -116,23 +126,44 @@ impl Handoff {
             delay: from.delay,
             limit: from.waiting,
             again: to.recycle,
+            own: false,
         }
     }
 
-    /// Never waits, so that an operation ends when its request does. The
-    /// load waits for [Self::has_room] before it starts the next one.
-    fn give(&self, rows: impl IntoIterator<Item = u64>) {
-        let ready = Instant::now() + self.delay;
+    /// Of a load that repeats its own objects.
+    fn own(rows: u64) -> Self {
+        Self {
+            queue: Mutex::new(Queue {
+                fresh: 0..rows,
+                ended: true,
+                ..Queue::default()
+            }),
+            news: Notify::new(),
+            room: Notify::new(),
+            delay: Duration::ZERO,
+            limit: 0,
+            again: true,
+            own: true,
+        }
+    }
+
+    /// Take rows with the time at which each operation has ended. Never waits,
+    /// so that an operation ends when its request does. The load waits for
+    /// [Self::has_room] before it starts the next one.
+    fn give(&self, rows: impl IntoIterator<Item = (u64, Instant)>) {
         let mut queue = self.queue.lock().unwrap();
-        for row in rows {
+        if queue.left {
+            return;
+        }
+        for (row, finished) in rows {
             queue.given += 1;
-            if !queue.left {
-                queue.rows.push_back((row, ready));
-                self.news.notify_one();
-            }
+            queue.rows.push_back((row, finished + self.delay));
+            self.news.notify_one();
         }
     }
 
+    /// Wait until another object can be given. This does not end if nobody
+    /// takes any more, because that stops the load.
     async fn has_room(&self) {
         loop {
             let mut room = pin!(self.room.notified());
@@ -140,7 +171,7 @@ impl Handoff {
             room.as_mut().enable();
             {
                 let queue = self.queue.lock().unwrap();
-                if queue.left || queue.rows.len() < self.limit {
+                if !queue.left && queue.rows.len() < self.limit {
                     return;
                 }
             }
@@ -148,35 +179,80 @@ impl Handoff {
         }
     }
 
-    /// The oldest object, once it is old enough. None if nothing comes.
+    /// The oldest object, once it is old enough. None if nothing comes. The
+    /// lane holds it until [Self::start] or [Self::give_up].
     async fn take(&self) -> Option<u64> {
         loop {
             let mut news = pin!(self.news.notified());
             news.as_mut().enable();
             let taken = {
                 let mut queue = self.queue.lock().unwrap();
-                if let Some((row, ready)) = queue.rows.pop_front() {
+                let taken = if let Some((row, ready)) = queue.rows.pop_front() {
                     if queue.rows.len() + 1 == self.limit {
                         self.room.notify_waiters();
                     }
-                    if self.again {
-                        queue.taken.push(row);
-                    }
-                    queue.held += 1;
-                    Some((row, ready, Held(&self.queue)))
+                    Some((row, Some(ready)))
+                } else if let Some(row) = queue.fresh.next() {
+                    Some((row, None))
                 } else if queue.ended {
-                    return queue.repeat();
+                    queue.back.pop_front().map(|row| (row, None))
                 } else {
                     None
+                };
+                if taken.is_some() {
+                    queue.held += 1;
+                    queue.used += usize::from(self.again);
+                } else if queue.is_dry() {
+                    return None;
                 }
+                taken
             };
-            if let Some((row, ready, _held)) = taken {
-                if ready > Instant::now() {
-                    sleep_until(ready.into()).await;
-                }
-                return Some(row);
+            let Some((row, ready)) = taken else {
+                news.await;
+                continue;
+            };
+            let held = Held(self);
+            if let Some(ready) = ready.filter(|ready| *ready > Instant::now()) {
+                sleep_until(ready.into()).await;
             }
-            news.await;
+            std::mem::forget(held);
+            return Some(row);
+        }
+    }
+
+    /// An operation on an object that was taken starts.
+    fn start(&self) {
+        self.queue.lock().unwrap().held -= 1;
+    }
+
+    /// There will be none.
+    fn give_up(&self) {
+        let mut queue = self.queue.lock().unwrap();
+        queue.held -= 1;
+        if self.again {
+            queue.used -= 1;
+            self.tell_if_dry(&queue);
+        }
+    }
+
+    /// The operation has ended. As in v5, no other one follows on an object
+    /// that has failed.
+    fn finish(&self, row: u64, succeeded: bool) {
+        if !self.again {
+            return;
+        }
+        let mut queue = self.queue.lock().unwrap();
+        queue.used -= 1;
+        if succeeded {
+            queue.back.push_back(row);
+            self.news.notify_one();
+        }
+        self.tell_if_dry(&queue);
+    }
+
+    fn tell_if_dry(&self, queue: &Queue) {
+        if queue.is_dry() {
+            self.news.notify_waiters();
         }
     }
 
@@ -189,10 +265,9 @@ impl Handoff {
     /// No further object is taken.
     fn leave(&self) {
         self.queue.lock().unwrap().left = true;
-        self.room.notify_waiters();
     }
 
-    /// Whether the last object was taken.
+    /// Whether an operation on the last object has started.
     fn is_over(&self) -> bool {
         let queue = self.queue.lock().unwrap();
         queue.ended && queue.rows.is_empty() && queue.held == 0
@@ -340,9 +415,12 @@ pub(crate) struct Stage {
     from: Option<Arc<Handoff>>,
     to: Option<Arc<Handoff>>,
     /// As in v5, a load that repeats its objects hands each of them over
-    /// once, at its end, if the last operation on it succeeded.
-    latest: Option<Mutex<BTreeSet<u64>>>,
+    /// once, at its end, if the last operation on it succeeded. This has the
+    /// time at which that one ended.
+    latest: Option<Mutex<BTreeMap<u64, Instant>>>,
     weight: Option<(Arc<Weights>, usize)>,
+    /// Why another load has stopped this one.
+    told: OnceLock<Stop>,
 }
 
 /// What a lane works on next.
@@ -378,6 +456,7 @@ impl Stage {
                     to,
                     latest: latest.then(Mutex::default),
                     weight: None,
+                    told: OnceLock::new(),
                 }
             })
             .collect()
@@ -390,11 +469,19 @@ impl Stage {
                 to: None,
                 latest: None,
                 weight: Some((weights.clone(), i)),
+                told: OnceLock::new(),
             })
             .collect()
     }
 
-    /// Wait for the next operation. None ends the lane.
+    /// Repeat the load's own objects, of which there are `rows`.
+    pub fn repeat(&mut self, rows: u64) {
+        self.from
+            .get_or_insert_with(|| Arc::new(Handoff::own(rows)));
+    }
+
+    /// Wait for the next operation. None ends the lane. An object that this
+    /// gives out is waiting until [Self::start] or [Self::give_up].
     pub async fn admit(&self) -> Option<Turn> {
         if let Some((weights, load)) = &self.weight
             && !weights.turn(*load).await
@@ -410,20 +497,52 @@ impl Stage {
         }
     }
 
-    /// The operation on the object at `row` has ended.
-    pub fn settle(&self, row: u64, succeeded: bool) {
+    /// The operation that [Self::admit] allowed starts now.
+    pub fn start(&self) {
+        if let Some(from) = &self.from {
+            from.start();
+        }
+    }
+
+    /// It never will.
+    pub fn give_up(&self) {
+        if let Some(from) = &self.from {
+            from.give_up();
+        }
+    }
+
+    /// The operation with this `index` has ended, which was on the object at
+    /// `row`.
+    pub fn settle(&self, index: u64, row: u64, succeeded: bool) {
+        if let Some(from) = &self.from {
+            from.finish(index, succeeded);
+        }
         let Some(to) = &self.to else {
             return;
         };
         if let Some(latest) = &self.latest {
             let mut latest = latest.lock().unwrap();
             if succeeded {
-                latest.insert(row);
+                latest.insert(row, Instant::now());
             } else {
                 latest.remove(&row);
             }
         } else if succeeded {
-            to.give([row]);
+            to.give([(row, Instant::now())]);
+        }
+    }
+
+    /// Another load has ended, so that this one has nothing more to do. Call
+    /// this before its engine is told to stop.
+    pub fn tell(&self, reason: Stop) {
+        let _ = self.told.set(reason);
+    }
+
+    /// Why the load has stopped, if its engine says `stop`.
+    pub fn reason(&self, stop: Stop) -> Stop {
+        match self.told.get() {
+            Some(reason) if stop == Stop::Cancelled => *reason,
+            _ => stop,
         }
     }
 
@@ -431,7 +550,10 @@ impl Stage {
     pub fn end(&self) {
         if let Some(to) = &self.to {
             if let Some(latest) = &self.latest {
-                to.give(std::mem::take(&mut *latest.lock().unwrap()));
+                let latest = std::mem::take(&mut *latest.lock().unwrap());
+                let mut rows: Vec<_> = latest.into_iter().collect();
+                rows.sort_by_key(|(_, finished)| *finished);
+                to.give(rows);
             }
             to.end();
         }
@@ -450,9 +572,9 @@ impl Stage {
             .is_some_and(|from| !from.again && from.is_over())
     }
 
-    /// How many objects the load before this one has finished.
+    /// How many objects this load has got from the one before it.
     pub fn given(&self) -> Option<u64> {
-        let from = self.from.as_ref()?;
+        let from = self.from.as_ref().filter(|from| !from.own)?;
         Some(from.queue.lock().unwrap().given)
     }
 }
@@ -463,8 +585,11 @@ pub(crate) struct Staged<W>(pub Arc<W>, pub Arc<Plan>);
 pub(crate) struct StagedLane<C> {
     lane: C,
     plan: Arc<Plan>,
-    turn: Turn,
+    /// Of the operation, and of the object that it works on.
+    index: u64,
     row: u64,
+    /// The operation has not started yet.
+    waits: bool,
 }
 
 impl<C> StagedLane<C> {
@@ -472,11 +597,21 @@ impl<C> StagedLane<C> {
         self.plan.stage.as_ref().expect("one of several loads")
     }
 
-    /// A load with handed objects neither repeats nor shuffles by index.
-    fn index(&mut self, index: u64) -> u64 {
-        let index = self.turn.index(index);
-        self.row = self.plan.row(index);
-        index
+    fn start(&mut self) {
+        self.waits = false;
+        self.stage().start();
+    }
+
+    fn settle(&self, succeeded: bool) {
+        self.stage().settle(self.index, self.row, succeeded);
+    }
+}
+
+impl<C> Drop for StagedLane<C> {
+    fn drop(&mut self) {
+        if self.waits {
+            self.stage().give_up();
+        }
     }
 }
 
@@ -484,14 +619,16 @@ impl<C: Connection> Connection for StagedLane<C> {
     const DEFER_CLAIM: bool = C::DEFER_CLAIM;
     const WAITS: bool = true;
 
-    async fn admit(&mut self) -> bool {
-        match self.stage().admit().await {
-            Some(turn) => {
-                self.turn = turn;
-                true
-            }
-            None => false,
+    async fn admit(&mut self, index: u64) -> Option<u64> {
+        let turn = self.stage().admit().await?;
+        self.waits = true;
+        // A load with handed objects neither repeats nor shuffles by index.
+        self.index = turn.index(index);
+        if C::WAITS {
+            self.index = self.lane.admit(self.index).await?;
         }
+        self.row = self.plan.row(self.index);
+        Some(self.index)
     }
 
     fn ready(&mut self) -> bool {
@@ -503,25 +640,27 @@ impl<C: Connection> Connection for StagedLane<C> {
     }
 
     async fn prepare(&mut self, index: u64) -> Result<(), Failure> {
-        let index = self.index(index);
         self.lane.prepare(index).await
     }
 
     fn claimed(&mut self) {
+        self.start();
         self.lane.claimed();
     }
 
     /// Only for a deferred claim, which can fail before it is issued.
     fn settled(&mut self, result: Option<&Sample>) {
         self.lane.settled(result);
-        self.stage().settle(self.row, result.is_some());
+        self.settle(result.is_some());
     }
 
     async fn issue(&mut self, index: u64) -> Result<Sample, Failure> {
-        let index = self.index(index);
+        if !C::DEFER_CLAIM {
+            self.start();
+        }
         let result = self.lane.issue(index).await;
         if !C::DEFER_CLAIM {
-            self.stage().settle(self.row, result.is_ok());
+            self.settle(result.is_ok());
         }
         result
     }
@@ -533,8 +672,9 @@ impl<W: Workload> Workload for Staged<W> {
         Ok(StagedLane {
             lane: self.0.connect(shard, lane)?,
             plan: self.1.clone(),
-            turn: Turn::Own,
+            index: 0,
             row: 0,
+            waits: false,
         })
     }
     fn record(&self, shard: usize, duration: u64, result: Option<&Sample>) {
@@ -547,7 +687,8 @@ impl<W: Workload> Workload for Staged<W> {
         self.0.tick(in_flight, exhausted)
     }
     fn close_window(&self, stop: Stop, in_flight: u64) {
-        self.0.close_window(stop, in_flight)
+        let stage = self.1.stage.as_ref().expect("one of several loads");
+        self.0.close_window(stage.reason(stop), in_flight)
     }
 }
 

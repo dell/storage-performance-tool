@@ -157,8 +157,8 @@ and runs separately from the watchdogs. Step numbers start at one.
 
 1. `Controller::prepare` sends bounded resolved settings, optionally
    followed by inventory bytes, in chunks of at most 12 KiB. The
-   receiver requires contiguous offsets. The settings of all loads come
-   first, then the inventories of each load in turn. Sealing starts validation.
+   receiver requires contiguous offsets. The settings of each load come
+   before its inventories, one load after the other. Sealing starts validation.
    It never starts the engine.
 2. Poll each participant until it reports `Prepared`. During slow
    validation, polls and heartbeats continue to renew the lease. A

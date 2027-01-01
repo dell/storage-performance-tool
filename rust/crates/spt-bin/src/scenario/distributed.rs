@@ -48,6 +48,8 @@ struct Load {
     ops: Vec<OpType>,
     concurrency: usize,
     output: Option<PathBuf>,
+    /// It can work on an object more than once, and lists it only once.
+    repeats: bool,
     /// For each participant, if it chooses the NICs of the load.
     paths: Vec<Option<driver::paths::Planned>>,
 }
@@ -203,6 +205,7 @@ impl<'a> DistributedStep<'a> {
                         ops,
                         concurrency: load.limits.concurrency,
                         output: load.output.clone(),
+                        repeats: load.recycle && load.items.has_inventory(),
                         paths: Vec::new(),
                     });
                     objects.push(Objects::of(load, v));
@@ -327,6 +330,9 @@ impl<'a> DistributedStep<'a> {
         let slots = names.map(|(name, input)| (name.clone(), input.idle()));
         let slots = slots.collect();
         let dir = artifacts::open_for_engine(&home, &id, &documents, build)?;
+        let listed = loads.iter();
+        let listed = listed.map(|load| (&*load.id, load.output.as_deref()));
+        artifacts::check_outputs(&dir, listed)?;
         let beside = loads::open_beside(&dir, &id, loads.iter().map(|load| &load.id), &documents)?;
         if let Some(warning) = &warning {
             mixed::warn(&dir, &id, warning)?;

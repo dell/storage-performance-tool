@@ -46,6 +46,13 @@ pub fn byte_limit(v: &Value) -> Result<u64, String> {
         .ok_or_else(|| "invalid load.step.limit.size".to_owned())
 }
 
+/// Whether a load of a pipeline ends after some number of its objects.
+pub fn is_limited(v: &Value) -> bool {
+    let reads = || operation(v, StepKind::Pipeline) == Ok(OpType::Read);
+    limits(v).is_ok_and(|limits| limits.count.is_some())
+        || (byte_limit(v).is_ok_and(|limit| limit > 0) && reads())
+}
+
 pub fn limits(v: &Value) -> Result<Limits, String> {
     let op = &v["load"]["op"];
     let step = &v["load"]["step"];

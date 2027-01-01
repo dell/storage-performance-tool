@@ -88,6 +88,17 @@ def load(op=None, count=0, **item):
     return {"load": {"op": op | ({"limit": {"count": count}} if count else {})}, "item": item}
 
 
+def repeated(op, count=0, **item):
+    settings = load(op, count, **item)
+    settings["load"]["op"]["recycle"] = {"mode": True}
+    return settings
+
+
+def limited(settings, **limit):
+    settings["load"]["op"].setdefault("limit", {}).update(limit)
+    return settings
+
+
 def weighted(op, weight, count=0, id=None, **item):
     settings = load(op, count, **item)
     settings["load"]["op"]["weight"] = weight
@@ -145,9 +156,9 @@ def each_object_goes_through_all_loads(run, work):
 
 @case
 def the_same_operation_can_come_twice(run, work):
-    r = run(script(work, "Pipeline", [load("create", 50), load("read"), load("read", 20)]))
-    assert r.code == 0 and r.succeeded() == [("CREATE", 50), ("READ", 50), ("READ", 20)], r.output
-    assert len(r.objects) == 50 and r.count["GET"] == 70
+    r = run(script(work, "Pipeline", [load("create", 50), load("read"), load("read")]))
+    assert r.code == 0 and r.succeeded() == [("CREATE", 50), ("READ", 50), ("READ", 50)], r.output
+    assert len(r.objects) == 50 and set(Counter(requests(r, "GET")).values()) == {2}
 
 
 @case
@@ -193,14 +204,98 @@ def a_short_handoff_slows_the_first_load(run, work):
 
 @case
 def the_last_load_starts_again_with_the_first_object(run, work):
-    again = load("read")
-    again["load"]["op"]["recycle"] = {"mode": True}
-    r = run(script(work, "Pipeline", [load("create", 20), again], limits={"time": "2s"}))
+    r = run(script(work, "Pipeline", [load("create", 20), repeated("read")], limits={"time": "2s"}))
     rows = r.succeeded()
     assert r.code == 0 and rows[0] == ("CREATE", 20) and rows[1][1] > 200, (r.output, rows)
     asked = Counter(requests(r, "GET"))
-    assert len(asked) == 20 and max(asked.values()) - min(asked.values()) <= 4, asked
+    assert len(asked) == 20 and max(asked.values()) < 1.2 * min(asked.values()), asked
     assert r.loads() == ["Exhausted", "Deadline"]
+
+
+@case
+def a_repeated_object_waits_for_its_time(run, work):
+    r = run(script(work, "Pipeline", [load("create", 1, output={"delay": "5s"}), repeated("read", 4)], limits={"time": "1s"}))
+    assert r.code == 0 and r.succeeded() == [("CREATE", 1), ("READ", 0)] and not requests(r, "GET"), r.output
+
+
+@case
+def an_object_that_fails_is_not_repeated(run, work):
+    """A load without any other object ends."""
+    gone = stored(3)
+    missing = listing(work, gone, gone, "missing")
+    r = run(script(work, "Weighted", [repeated("read", 2000, input=file(missing)), load("create", 20)]))
+    assert r.code == 0 and r.succeeded() == [("READ", 0), ("CREATE", 20)], r.output
+    assert sorted(requests(r, "GET")) == sorted(gone) and r.loads() == ["Exhausted"] * 2
+    # The first GET of each of the two objects fails or both of one do.
+    r = run(script(work, "Pipeline", [load("create", 2), repeated("read", 500), load("delete")]),
+            damage=lambda number, *_: "broken" if number <= 2 else None)
+    left, (kept,) = Counter(requests(r, "GET")), [int(row["CountFail"]) for row in r.rows() if row["OpType"] == "READ"]
+    assert r.code == 0 and kept == 2 and sum(left.values()) == (2 if len(left) == 2 else 500) and not requests(r, "DELETE"), left
+
+
+@case
+def a_repeated_object_is_listed_once(run, work):
+    objects, out = stored(6), work.with_name(work.name + "-out.csv")
+    pool, other = listing(work, objects, objects, "pool"), work.with_name(work.name + "-other.csv")
+    both = repeated("read", 24, input=file(pool), output=file(out)), weighted("create", 1, 30, output=file(other))
+    alone = ["--load-op-type=read", "--load-op-recycle-mode=true", "--load-op-limit-count=24",
+             f"--item-input-file={pool}", f"--item-output-file={out}"]
+    with fleet(work) as workers:
+        for more in ([], workers.args):
+            for kind, loads, args in (("Weighted", both, []), ("", [], alone), ("Pipeline", [
+                    load("read", input=file(pool)), repeated("read", 24, output=file(out))], [])):
+                [path.unlink(missing_ok=True) for path in (out, other)]
+                r = run(script(work, kind, loads, *args, *more), objects=objects)
+                assert r.code == 0 and ("READ", 24) in r.succeeded(), r.output
+                assert sorted(listed(out)) == sorted(objects) and r.custody()["listed"] == len(objects), listed(out)
+                assert kind != "Weighted" or sorted(listed(other)) == sorted(requests(r, "PUT")), listed(other)
+    # Its last operation has failed.
+    out.unlink()
+    r = run(script(work, "", [], *alone[:-1], f"--item-output-file={out}"), objects=objects,
+            damage=lambda number, path, *_: "broken" if number > 18 and path == min(objects) else None)
+    assert r.code == 0 and sorted(listed(out)) == sorted(objects)[1:], r.output
+
+
+@case
+def a_failure_limit_ends_the_step(run, work):
+    gone = stored(5)
+    read = limited(weighted("read", 50, input=file(listing(work, gone, gone, "missing"))), fail={"count": 1})
+    create = limited(weighted("create", 50, 300), rate=100)
+    for loads in ([read, create], [create, read]):
+        r = run(script(work, "Weighted", loads, "--storage-driver-limit-concurrency=1"))
+        assert r.code == 0 and r.count["GET"] == 2 and 0 < r.count["PUT"] < 100, (r.output, r.count)
+        assert r.loads() == ["FailureLimit"] * 2 and r.custody()["stop"] == "FailureLimit", r.custody()
+    loads = [limited(load("create", 300), rate=100), limited(load("read"), fail={"count": 1}), load("delete")]
+    r = run(script(work, "Pipeline", loads, "--storage-driver-limit-concurrency=1"), damage=lambda *_: "broken")
+    assert r.code == 0 and r.count["GET"] == 2 and r.count["DELETE"] == 0 and 2 <= r.count["PUT"] < 100, (r.output, r.count)
+    assert r.loads() == ["Exhausted", "FailureLimit", "Exhausted"], r.custody()
+
+
+@case
+def a_finished_load_ends_those_before_it(run, work):
+    """The one after it still gets what is finished."""
+    r = run(script(work, "Pipeline", [load("create"), load("read"), load("read", 30), load("delete")]))
+    created, read, *rest = r.succeeded()
+    assert r.code == 0 and rest == [("READ", 30), ("DELETE", 30)] and created[1] >= read[1] >= 30, r.output
+    assert r.loads() == ["Exhausted"] * 4 and len(r.objects) == created[1] - 30
+    # Also if its lanes wait, for room or for the rate limit.
+    for first in (load("create", 100_000, output={"queue": {"limit": 5}}), limited(load("create", 100_000), rate=20)):
+        begun = time.monotonic()
+        r = run(script(work, "Pipeline", [first, load("read", 10)]))
+        created, read = r.succeeded()
+        assert r.code == 0 and read[1] == 10 and created[1] < 1000 and time.monotonic() - begun < 20, r.output
+    with fleet(work) as workers:
+        r = run(script(work, "Pipeline", [load("create"), load("read", 30)], *workers.args))
+        assert r.code == 0 and r.succeeded()[1] == ("READ", 30), r.output
+
+
+@case
+def the_steady_window_lasts_until_the_last_operation_starts(run, work):
+    steady = {"output": {"metrics": {"steady": {"min": {"duration": 0, "turnovers": 1}}}}}
+    r = run(script(work, "Pipeline", [load("create", 8), limited(load("read"), rate=8)], **steady))
+    with (r.steps[0] / "metrics.steady.total.csv").open(newline="") as f:
+        (row,) = (row for row in csv.DictReader(f) if row["OpType"] == "READ")
+    assert r.code == 0 and int(row["CountSucc"]) >= 5 and float(row["StepDuration[s]"]) > 0.6, row
 
 
 @case
@@ -243,6 +338,13 @@ def a_weight_of_zero_never_runs(run, work):
     assert r.code == 0 and r.succeeded() == [("CREATE", 0), ("CREATE", 40)], r.output
     notes = (r.steps[0] / "messages.log").read_text()
     assert "Weights [0, 5]: the positive ones sum below 100, so the weight throttle uses [0, 100]" in notes, notes
+    # Nor does it create a bucket.
+    with fleet(work) as workers:
+        for more in ([], workers.args):
+            loads = [weighted("create", 0, 5, output={"path": "/new"}), weighted("create", 5, 40)]
+            r = run(script(work, "Weighted", loads, *more))
+            assert r.code == 0 and r.succeeded() == [("CREATE", 0), ("CREATE", 40)], r.output
+            assert len(r.objects) == 40 and "/new" not in [path for _, path, _ in r.log], r.log[:9]
 
 
 @case
@@ -279,6 +381,29 @@ def equal_settings_never_give_equal_names(run, work):
     r = run(script(work, "Weighted", [weighted("create", 50, 200, **naming), weighted("create", 50, 200, **naming)]))
     puts = requests(r, "PUT")
     assert r.code == 0 and len(puts) == len(set(puts)) == 400, r.output
+    # Nor do two steps with one load each.
+    steps = [requests(run(script(work, "Weighted", [weighted("create", 50, 20, **naming)])), "PUT") for _ in range(2)]
+    assert len(set(sum(steps, []))) == 40, steps
+
+
+@case
+def a_list_is_never_one_of_the_results(run, work):
+    """These are written last, and would replace it."""
+    first, last = weighted("create", 50, 5, id="first"), weighted("create", 50, 5, id="last")
+    for i, name in enumerate(["first/metrics.total.csv", "last/result.xml", "first/../last/metrics.csv", "several/Custody.json",
+                              "last/operation.lifecycle.node-000.csv", "first/objects.csv"]):
+        home = work / str(i)
+        out = home / "log" / name
+        if name.startswith("several"):
+            command = script(work, "", [], "--load-op-type=create", "--load-op-limit-count=5", f"--item-output-file={out}")
+        else:
+            last["item"]["output"] = file(out)
+            command = script(work, "Weighted", [first, last])
+        r = run(command, directory=home)
+        if name == "first/objects.csv":
+            assert r.code == 0 and len(listed(out)) == 5, r.output
+        else:
+            assert r.code == 1 and "cannot be a result file of the step" in r.output and not requests(r, "PUT"), (name, r.output)
 
 
 @case
@@ -286,16 +411,20 @@ def steps_that_cannot_work_are_refused(run, work):
     objects = stored(5)
     some = listing(work, objects, objects, "some")
     same = {"output": file(work / "same.csv")}
-    endless = load("read", input=file(some))
-    endless["load"]["op"]["recycle"] = {"mode": True}
+    endless = repeated("read", input=file(some))
     for kind, loads, more, reason in [
             ("Pipeline", [], {}, "needs 1 to 64 loads, add each with append()"),
             ("Weighted", [], {}, "needs 1 to 64 loads, add each with append()"),
             ("Pipeline", [load("create", 1)] * 65, {}, "needs 1 to 64 loads"),
             ("Pipeline", [load("create", 5), load("create")], {}, "load 2: only the first load of a pipeline can be a CREATE"),
             ("Pipeline", [load("create"), load("read")], {}, "load 1: specify a count, duration"),
-            ("Pipeline", [endless, load("delete")], {}, "load 1: specify a count, duration"),
+            ("Pipeline", [load("create"), limited(load("read"), fail={"count": 5})], {}, "load 1: specify a count, duration"),
+            # It would hand its objects over at its end.
+            ("Pipeline", [endless, load("delete", 1)], {}, "load 1: specify a count, duration"),
             ("Pipeline", [load("create", 5), load("blow")], {}, "load 2: "),
+            # Nobody could list what the last load has deleted.
+            ("Pipeline", [load("create", 3, naming={"prefix": "a,b"}), load("delete", output=file(work / "gone.csv"))], {},
+             "load 1: item.naming.prefix and item.output.path cannot have a comma"),
             ("Weighted", [weighted("create", 0, 5), weighted("create", -3, 5)], {}, "load.op.weight above 0"),
             ("Weighted", [weighted("create", 50, 5, **same), weighted("create", 50, 5, **same)], {}, "an item.output.file of its own"),
             ("Weighted", [weighted("create", 50, 5)], {"storage": {"integrity": {"mode": "metadata"}}}, "load 1: ")]:
@@ -359,6 +488,9 @@ def workers_share_every_load(run, work):
                     assert [(row["OpType"], int(row["CountSucc"])) for row in csv.DictReader(f)] == expected, step
             notes = (r.steps[0] / "messages.log").read_text()
             assert notes.count("Weights [5, 3, 2]: ") == notes.count("uses [50, 30, 20]") == 1, notes
+        # All loads belong to one run.
+        r = run(script(work, "Weighted", [weighted("create", 1, 9) | {"run": {"id": 78}}, weighted("create", 1, 9)], *workers.args))
+        assert r.code == 0 and r.succeeded() == [("CREATE", 9)] * 2, r.output
 
 
 @case

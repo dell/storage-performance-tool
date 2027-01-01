@@ -231,8 +231,12 @@ finished successfully.
 - `item.output.delay` of a load holds back each of its objects for that time.
   At most `item.output.queue.limit` objects wait for the next load. Then the
   load waits too.
-- A load with `load.op.recycle.mode` starts again with its first object when it
-  has done all. It hands its objects on only at the end.
+- A load with `load.op.recycle.mode` takes its objects again when it has had all
+  of them, but none on which an operation failed. It hands them on only at the
+  end.
+- A load that reaches a limit of its own also stops the loads before it. Those
+  after it still work on what it has finished. So a load without a limit can
+  come before one with `load.op.limit.count`.
 - The loads have the ID of the step, whatever their own settings say.
 
 In a **weighted** step, `load.op.weight` is the share of the operations that a
@@ -241,6 +245,7 @@ load can start.
 - If the weights add up to less than 100, they are scaled, and `messages.log`
   says to what. A load with a weight of zero or less never runs.
 - A load that has done its work leaves, and the others share the operations.
+  One that reaches `load.op.limit.fail.count` ends the step.
 - `storage.driver.limit.queue.input` is how far a load can be behind its share
   before the others wait for it.
 - A load with an ID of its own in `load.step.id` has its metrics and settings
@@ -263,10 +268,14 @@ These points differ from v5:
 
 - When a step stops, no load starts another operation while the others finish
   theirs.
+- A load of a pipeline that reaches its own limit stops those before it, and a
+  weighted load that reaches its failure limit ends the step. In v5 the others
+  go on.
 - A weighted load that can repeat its objects but has none left ends.
 - Each row shows the concurrency of its own load.
 - `messages.log` says how many objects each load of a pipeline got.
-- A step with a load ID whose directory already exists is refused.
+- A step with a load ID whose directory already exists is refused, and so is an
+  `item.output.file` with the place and the name of a result file.
 
 ## Run a distributed step
 

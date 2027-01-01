@@ -10,7 +10,10 @@ use std::{
     rc::Rc,
     sync::{
         Arc, OnceLock,
-        atomic::{AtomicBool, AtomicU64, Ordering::Relaxed},
+        atomic::{
+            AtomicBool, AtomicU64,
+            Ordering::{Acquire, Relaxed},
+        },
         mpsc,
     },
     thread,
@@ -80,15 +83,16 @@ pub trait Connection {
     /// hooks are compiled out of the ordinary driver loop.
     const DEFER_CLAIM: bool = false;
 
-    /// Only the sub-loads of a step wait for each other in [Self::admit].
-    /// This too is compiled out of the other loops.
+    /// Only the sub-loads of a step, which wait for each other, and ranged
+    /// reads use [Self::admit]. This too is compiled out of the other loops.
     const WAITS: bool = false;
 
     /// Wait until the next operation may start, for as long as the step is
-    /// not stopping. `false` ends the lane. The operation is not selected
-    /// yet, and the rate limit counts from the first one that is admitted.
-    fn admit(&mut self) -> impl Future<Output = bool> {
-        std::future::ready(true)
+    /// not stopping. The result takes the place of `index`, and None ends the
+    /// lane. The operation is not selected yet, and the rate limit counts from
+    /// the first one that is admitted.
+    fn admit(&mut self, index: u64) -> impl Future<Output = Option<u64>> {
+        std::future::ready(Some(index))
     }
 
     /// Secure the work of the next operation before it is claimed. `false`
@@ -254,7 +258,7 @@ async fn lane<W: Workload>(
             tokio::time::sleep(Duration::from_millis(10)).await;
             continue;
         }
-        let index = state.next.fetch_add(1, Relaxed);
+        let mut index = state.next.fetch_add(1, Relaxed);
         if state.limits.count.is_some_and(|n| index >= n) {
             break;
         }
@@ -262,12 +266,13 @@ async fn lane<W: Workload>(
         if W::Client::WAITS {
             let admitted = tokio::select! {
                 biased;
-                _=&mut closing=>false,
-                admitted=client.admit()=>admitted,
+                _=&mut closing=>None,
+                admitted=client.admit(index)=>admitted,
             };
-            if !admitted {
+            let Some(admitted) = admitted else {
                 break;
-            }
+            };
+            index = admitted;
             since = *state.paced.0.get_or_init(Instant::now);
             turn = state.paced.1.fetch_add(1, Relaxed);
         }
@@ -485,7 +490,8 @@ pub fn run_beside<W: Workload>(
         if state.fatal.load(Relaxed) {
             break Stop::Error;
         }
-        if cancel.load(Relaxed) {
+        // Whoever sets it can say why before that.
+        if cancel.load(Acquire) {
             break Stop::Cancelled;
         }
         if state.limit_reached() {

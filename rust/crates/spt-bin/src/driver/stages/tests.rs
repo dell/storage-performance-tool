@@ -78,12 +78,16 @@ fn only_finished_objects_reach_the_next_load_and_in_order() {
         assert_eq!(loads[0].admit().await, Some(Turn::Own));
         assert!(waits(loads[1].admit()).await);
         for (row, succeeded) in [(7, true), (8, false), (5, true)] {
-            loads[0].settle(row, succeeded);
+            loads[0].settle(row, row, succeeded);
         }
         assert_eq!(loads[1].admit().await, Some(Turn::Handed(7)));
+        loads[1].start();
         assert!(!loads[1].is_exhausted());
         loads[0].end();
         assert_eq!(loads[1].admit().await, Some(Turn::Handed(5)));
+        // It can still wait for the rate limit.
+        assert!(!loads[1].is_exhausted());
+        loads[1].start();
         assert!(loads[1].is_exhausted());
         assert_eq!(loads[1].admit().await, None);
         assert_eq!((loads[0].given(), loads[1].given()), (None, Some(2)));
@@ -92,7 +96,7 @@ fn only_finished_objects_reach_the_next_load_and_in_order() {
         loads[1].end();
         assert_eq!(loads[2].admit().await, None);
         // Nobody reads what the last one finishes.
-        loads[2].settle(5, true);
+        loads[2].settle(5, 5, true);
         loads[2].end();
     });
 }
@@ -107,17 +111,18 @@ fn an_object_waits_for_its_time_after_the_operation() {
     on(async {
         let loads = Stage::pipeline(&[slow, LOAD]);
         let start = Instant::now();
-        loads[0].settle(1, true);
+        loads[0].settle(1, 1, true);
         loads[0].end();
         // Whoever gives up does not count as waiting any longer.
         assert!(waits(loads[1].admit()).await);
         assert!(loads[1].is_exhausted());
         let loads = Stage::pipeline(&[slow, LOAD]);
-        loads[0].settle(1, true);
+        loads[0].settle(1, 1, true);
         loads[0].end();
         let first = async {
             assert_eq!(loads[1].admit().await, Some(Turn::Handed(1)));
             assert!(start.elapsed() >= DELAY);
+            loads[1].start();
         };
         let second = async {
             tokio::time::sleep(SOON).await;
@@ -126,6 +131,20 @@ fn an_object_waits_for_its_time_after_the_operation() {
         };
         tokio::join!(first, second);
         assert!(loads[1].is_exhausted());
+        // The end of a load that repeats its objects does not hold them back.
+        let again = Settings {
+            recycle: true,
+            ..slow
+        };
+        let loads = Stage::pipeline(&[again, LOAD]);
+        for row in [9, 4] {
+            loads[0].settle(row, row, true);
+        }
+        tokio::time::sleep(DELAY).await;
+        loads[0].settle(9, 9, true);
+        loads[0].end();
+        assert!(!waits(loads[1].admit()).await, "4 is old enough");
+        assert!(waits(loads[1].admit()).await);
     });
 }
 
@@ -136,7 +155,7 @@ fn a_full_handoff_holds_the_next_operation_back_and_not_a_finished_one() {
         let loads = Stage::pipeline(&[narrow, LOAD]);
         for row in 0..4 {
             assert!(!waits(loads[0].admit()).await || row >= 2);
-            loads[0].settle(row, true);
+            loads[0].settle(row, row, true);
         }
         let more = async {
             for _ in 0..2 {
@@ -150,15 +169,11 @@ fn a_full_handoff_holds_the_next_operation_back_and_not_a_finished_one() {
             assert!(loads[1].admit().await.is_some());
         };
         tokio::join!(more, less);
-        // Without a reader nothing has to wait.
-        loads[0].settle(4, true);
+        // Without a reader the load waits for its stop, and keeps nothing.
+        loads[1].end();
         assert!(waits(loads[0].admit()).await);
-        tokio::join!(
-            async { assert_eq!(loads[0].admit().await, Some(Turn::Own)) },
-            async { loads[1].end() }
-        );
-        loads[0].settle(5, true);
-        assert_eq!(loads[1].given(), Some(6));
+        loads[0].settle(4, 4, true);
+        assert_eq!(loads[1].given(), Some(4));
     });
 }
 
@@ -167,21 +182,83 @@ fn repeated_objects_are_handed_over_once_and_can_be_repeated_again() {
     on(async {
         let loads = Stage::pipeline(&[AGAIN, AGAIN, LOAD]);
         for (row, succeeded) in [(3, true), (1, true), (3, true), (1, false), (2, true)] {
-            loads[0].settle(row, succeeded);
+            loads[0].settle(row, row, succeeded);
         }
         assert!(waits(loads[1].admit()).await);
         loads[0].end();
-        let mut taken = Vec::new();
-        for _ in 0..5 {
-            taken.push(loads[1].admit().await.unwrap().index(0));
-        }
-        assert_eq!(taken, [2, 3, 2, 3, 2]);
+        let take = async || loads[1].admit().await.map(|turn| turn.index(0));
+        // The one that succeeded first comes first.
+        assert_eq!([take().await, take().await], [Some(3), Some(2)]);
+        // Both are in use.
+        assert!(waits(take()).await);
+        loads[1].start();
+        loads[1].start();
+        loads[1].settle(2, 2, true);
+        assert_eq!(take().await, Some(2));
+        loads[1].start();
+        loads[1].settle(2, 2, false);
+        assert!(waits(take()).await);
+        loads[1].settle(3, 3, true);
+        assert_eq!(take().await, Some(3));
         assert!(!loads[1].is_exhausted());
+        // Nothing is left once the last one has failed.
+        loads[1].start();
+        tokio::join!(async { assert_eq!(take().await, None) }, async {
+            loads[1].settle(3, 3, false)
+        });
+        loads[1].end();
+        assert_eq!(loads[2].admit().await, None);
         // Nothing came, so there is nothing to repeat.
         let loads = Stage::pipeline(&[AGAIN, AGAIN]);
         loads[0].end();
         assert_eq!(loads[1].admit().await, None);
     });
+}
+
+#[test]
+fn a_delayed_object_is_not_repeated_before_its_time() {
+    let slow = Settings {
+        delay: Duration::from_secs(3600),
+        ..LOAD
+    };
+    on(async {
+        let loads = Stage::pipeline(&[slow, AGAIN]);
+        loads[0].settle(1, 1, true);
+        loads[0].end();
+        let both = async { tokio::join!(loads[1].admit(), loads[1].admit()) };
+        assert!(waits(both).await);
+    });
+}
+
+#[test]
+fn own_objects_repeat_until_they_fail() {
+    on(async {
+        let weights = Arc::new(weights(&[(AGAIN, None, Some(2)), (LOAD, None, None)]));
+        let mut loads = Stage::weighted(&weights, 2);
+        loads[0].repeat(2);
+        let load = &loads[0];
+        let take = async || load.admit().await.map(|turn| turn.index(9));
+        assert_eq!([take().await, take().await], [Some(0), Some(1)]);
+        load.start();
+        // The index is not always the place of the object.
+        load.settle(0, 7, true);
+        // This lane ends, and so does not use its object.
+        load.give_up();
+        assert_eq!(take().await, Some(0));
+        load.start();
+        load.settle(0, 7, false);
+        assert_eq!(take().await, None);
+        assert_eq!(load.given(), None);
+    });
+}
+
+#[test]
+fn a_load_that_another_one_stops_was_not_cancelled() {
+    let loads = Stage::pipeline(&[LOAD, LOAD]);
+    loads[0].tell(Stop::Exhausted);
+    assert_eq!(loads[0].reason(Stop::Cancelled), Stop::Exhausted);
+    assert_eq!(loads[0].reason(Stop::Error), Stop::Error);
+    assert_eq!(loads[1].reason(Stop::Cancelled), Stop::Cancelled);
 }
 
 #[test]
@@ -200,7 +277,7 @@ fn threads_take_every_object_once() {
                             if row >= OBJECTS {
                                 break;
                             }
-                            loads[0].settle(row, true);
+                            loads[0].settle(row, row, true);
                         }
                     });
                 })

@@ -368,6 +368,7 @@ mod tests {
             ops: vec![op],
             concurrency: 1,
             output: None,
+            repeats: false,
             paths,
         }
     }
@@ -402,7 +403,7 @@ mod tests {
             failed: 1,
             unattempted: 1,
             unresolved: 1,
-            found: None,
+            ..Default::default()
         };
         let moved = Moved {
             counts,
