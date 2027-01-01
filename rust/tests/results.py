@@ -224,6 +224,29 @@ def a_run_that_ended_early_says_why(run, work):
 
 
 @case
+def a_time_limit_of_the_run_is_a_planned_end(run, work):
+    script = work.with_name("two.js")
+    script.write_text("""const more = {item: {data: {size: "1KB"}}, load: {op: {limit: {count: 20}}}};
+        PreconditionLoad.config(more).run();
+        java.lang.Thread.sleep(60000);""")
+    runs = [write(0, "-d", "60s"), ["--scenario", str(script)], write(0, "-d", "60s")]
+    with fleet(work, 2) as workers:
+        runs[2] += workers.args
+        for args in runs:
+            r = run([*args, "--auto-terminate-seconds=3"])
+            assert r.code == 0 and "the run was stopped at the 3 s deadline" in r.output, r.output
+            assert r.params()["lifecycle"]["workload"] == {"state": "STOPPED"}, r.params()
+            assert r.warnings() == ["The run was stopped before its end"], r.output
+    # It does not hide a failure, and nothing is proved before its end.
+    items = work.with_name("limit.csv")
+    items.write_text("fixture/none,0,1024,0/0\n")
+    r = run(["read", f"--items-file={items}", "-d", "60s", "--auto-terminate-seconds=3"])
+    assert r.code == 1 and r.count["GET"] > 1 and "0 succeeded" in r.output.splitlines()[-1], r.output
+    r = run(["write-verify", "-n", "5000000", "-o", "1KB", "--auto-terminate-seconds=3", "-b", "pair"])
+    assert r.code == 1 and "run cancelled" in r.output, r.output
+
+
+@case
 def a_refused_run_leaves_nothing(run, work):
     for args, code in ((write(5, "--engine-override=storage.net.timeoutMilliSec=-7"), 2), (["read", "--items-file=none.csv"], 1),
                        (["--scenario", "none.js"], 1)):

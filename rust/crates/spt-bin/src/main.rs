@@ -13,7 +13,7 @@ mod worker;
 
 use serde_json::json;
 use spt_api::{ApiConfig, Server};
-use spt_bin::{Scenario, StepError, build, validate_sizes};
+use spt_bin::{CANCELLED, Scenario, StepError, build, validate_sizes};
 use spt_config::Config;
 use std::{
     env, fs,
@@ -119,15 +119,12 @@ async fn signal() {
     let _ = tokio::signal::ctrl_c().await;
 }
 
-fn cancellation(rt: &Runtime, seconds: u64) -> Arc<AtomicBool> {
+/// What becomes true once the user wants an end.
+fn cancellation(rt: &Runtime) -> Arc<AtomicBool> {
     let flag = Arc::new(AtomicBool::new(false));
     let stop = flag.clone();
     rt.spawn(async move {
-        if seconds > 0 {
-            tokio::select! {_=signal()=>{},_=tokio::time::sleep(Duration::from_secs(seconds))=>{}}
-        } else {
-            signal().await;
-        }
+        signal().await;
         stop.store(true, Relaxed);
     });
     flag
@@ -149,8 +146,14 @@ fn read_script(path: &Path) -> Result<String, (u8, String)> {
 }
 
 fn script(s: &Scenario, source: &str) -> Result<(), String> {
-    s.script(source)
-        .map_err(|e| format!("scenario failed ({e})"))
+    s.script(source).map_err(script_error)
+}
+
+fn script_error(error: String) -> String {
+    match &*error {
+        CANCELLED | spt_js::CANCELLED => CANCELLED.into(),
+        _ => format!("scenario failed ({error})"),
+    }
 }
 
 fn init(config: &mut Config, id: i64) -> Result<(), String> {
@@ -182,7 +185,7 @@ fn workload(args: &[String]) -> Outcome {
         base,
         home: run.output.clone(),
         trusted: true,
-        cancel: cancellation(&rt, run.auto_terminate_seconds),
+        cancel: cancellation(&rt),
         publish: Arc::new(|_| {}),
     };
     notices::before(&scenario, &run);
@@ -208,6 +211,7 @@ fn workload(args: &[String]) -> Outcome {
     let display = Arc::new(spt_tui::Display::new(run.headless, run.minimal));
     let ui = display.clone();
     let ledger = Arc::new(results::Ledger::default());
+    ledger.stop_after(rt.handle(), run.auto_terminate_seconds, &scenario.cancel);
     let kept = ledger.clone();
     scenario.publish = Arc::new(move |row| {
         kept.keep(&row);
@@ -426,7 +430,7 @@ fn standalone(args: &[String], node: bool) -> Outcome {
         base,
         home: opts.home,
         trusted: true,
-        cancel: cancellation(&rt, 0),
+        cancel: cancellation(&rt),
         publish: Arc::new(|_| {}),
     };
     let path = scenario.base.values()["run"]["scenario"]

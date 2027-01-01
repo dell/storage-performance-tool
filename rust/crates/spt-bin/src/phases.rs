@@ -41,7 +41,7 @@ fn due(cancel: &AtomicBool, phase: &spt_cli::Step) -> Result<bool, (u8, String)>
     let start = Instant::now();
     while start.elapsed() < Duration::from_secs(phase.pause_seconds) {
         if cancel.load(Relaxed) {
-            return Err(failure("run cancelled".into()));
+            return Err(failure(CANCELLED.into()));
         }
         std::thread::sleep(Duration::from_millis(20));
     }

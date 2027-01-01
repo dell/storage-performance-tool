@@ -1,7 +1,7 @@
 //! `spt run delete` around its measured step: the user's list before it, and
 //! the objects that it has left after it.
 use super::{
-    Outcome, failure,
+    CANCELLED, Outcome, failure,
     verification::{self, Until},
 };
 use spt_cli::{
@@ -211,7 +211,7 @@ pub fn clean_up(
     let began = Instant::now();
     let result = execute();
     if result.is_err() && cancel.load(Relaxed) {
-        return Err(failure("run cancelled".into()));
+        return Err(failure(CANCELLED.into()));
     }
     let time = began.elapsed().as_millis();
     let step = run.output.join("log").join(id);

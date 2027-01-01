@@ -37,7 +37,7 @@ struct Input<'a> {
 impl Read for Input<'_> {
     fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
         if self.cancel.load(Ordering::Acquire) {
-            return Err(io::Error::other("scenario cancelled"));
+            return Err(io::Error::other(crate::CANCELLED));
         }
         self.file.read(buffer)
     }

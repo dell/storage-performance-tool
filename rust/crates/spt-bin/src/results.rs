@@ -20,7 +20,11 @@ pub const NAMES: [&str; 2] = [ENGINES, PARAMS];
 
 /// What only this process knows once the steps are over.
 #[derive(Default)]
-pub struct Ledger(Mutex<Found>);
+pub struct Ledger {
+    found: Mutex<Found>,
+    /// The time limit of the whole run has stopped it.
+    expired: Arc<AtomicBool>,
+}
 
 #[derive(Default)]
 struct Found {
@@ -46,6 +50,20 @@ struct Detail {
 }
 
 impl Ledger {
+    /// Stop the run after so many seconds, if any. The user can be faster.
+    pub fn stop_after(&self, rt: &tokio::runtime::Handle, seconds: u64, cancel: &Arc<AtomicBool>) {
+        if seconds == 0 {
+            return;
+        }
+        let (expired, cancel) = (self.expired.clone(), cancel.clone());
+        rt.spawn(async move {
+            tokio::time::sleep(Duration::from_secs(seconds)).await;
+            if !cancel.swap(true, Relaxed) {
+                expired.store(true, Relaxed);
+            }
+        });
+    }
+
     /// Look at what a step publishes. Only its end matters here.
     pub fn keep(&self, rows: &Value) {
         let rows = match rows {
@@ -90,12 +108,12 @@ impl Ledger {
         let steps = steps
             .into_iter()
             .map(|(id, detail)| (id.to_owned(), detail));
-        self.0.lock().unwrap().steps.extend(steps);
+        self.found.lock().unwrap().steps.extend(steps);
     }
 
     pub fn admit(&self, hosts: Vec<Host>, build: &spt_build_info::EngineBuildInfo) {
         let build = build.clone();
-        self.0.lock().unwrap().fleet = Some(Fleet { hosts, build });
+        self.found.lock().unwrap().fleet = Some(Fleet { hosts, build });
     }
 }
 
@@ -122,17 +140,20 @@ pub fn conclude(
     source: Option<&str>,
     result: Outcome,
 ) -> (Outcome, String) {
-    let found = std::mem::take(&mut *ledger.0.lock().unwrap());
+    let found = std::mem::take(&mut *ledger.found.lock().unwrap());
     let known: Vec<_> = found.steps.keys().cloned().collect();
     // Not from the files, as they can be missing or those of another run.
     let failures = found.steps.iter();
     let failures: Vec<_> = failures
         .flat_map(|(id, detail)| spt_results::failures(id, &detail.counts))
         .collect();
-    let result = match failures.is_empty() {
-        true => result,
-        false => result.and(Err(failure(failures.join("; ")))),
+    let judged = match failures.is_empty() {
+        true => Ok(()),
+        false => Err(failure(failures.join("; "))),
     };
+    let limited =
+        ledger.expired.load(Relaxed) && matches!(&result, Err((_, error)) if error == CANCELLED);
+    let result = result.and(judged.clone());
     // A step that has told its end did begin, whatever is left of its files.
     let found_any = || {
         let index = Index::look(&run.output, Some(run.id), &known, []);
@@ -143,7 +164,14 @@ pub fn conclude(
         return (result, proof.unwrap_or_default());
     }
     let stopped = cancel.load(Relaxed);
+    // The user has planned the end at the time limit, so the steps are judged
+    // as if they had ended there. A verification is not over before its end.
+    let result = match limited && run.verification.is_none() {
+        true => judged,
+        false => result,
+    };
     let (state, error) = match &result {
+        Ok(()) if limited => ("STOPPED", String::new()),
         Ok(()) => ("COMPLETED", String::new()),
         Err((_, error)) if stopped => ("STOPPED", error.clone()),
         Err((_, error)) => ("FAILED", error.clone()),
@@ -153,7 +181,14 @@ pub fn conclude(
     let described = describe(run, found, known, source)
         .map_err(|e| format!("the options of the run were not saved ({e})"));
     let (mut result, proof) = verification::conclude(rt, run, result);
-    let mut text = proof.unwrap_or_default();
+    let mut text = match limited {
+        true => format!(
+            "Auto-terminate: the run was stopped at the {} s deadline\n",
+            run.auto_terminate_seconds
+        ),
+        false => String::new(),
+    };
+    text += &proof.unwrap_or_default();
     // Without its own files, the numbers could be those of another run.
     match described.and_then(|()| summarize(run)) {
         Ok(summary) => text += &summary,

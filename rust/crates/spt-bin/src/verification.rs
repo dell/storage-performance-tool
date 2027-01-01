@@ -154,7 +154,7 @@ pub fn conclude(rt: &Runtime, run: &Run, result: Outcome) -> (Outcome, Option<St
     if result.is_err() && !evidence && spt_bin::damaged() == 0 {
         return (result, None);
     }
-    let cancel = cancellation(rt, 0);
+    let cancel = cancellation(rt);
     let mut end = Conclusion {
         root: &run.output,
         steps,

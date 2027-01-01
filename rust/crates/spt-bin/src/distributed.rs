@@ -281,6 +281,9 @@ impl Preflight<'_> {
         let (run, ledger) = run.unzip();
         let hosts = hosts(options);
         let results = rt.block_on(controller::launch(options, &scenario.cancel))?;
+        if let Some((run, ledger)) = run.zip(ledger) {
+            ledger.stop_after(rt, run.auto_terminate_seconds, &scenario.cancel);
+        }
         let mut members = Vec::new();
         let mut admitted = Vec::new();
         let mut reference = None;
@@ -407,7 +410,7 @@ impl Execution<'_> {
                     self.execute(plan)
                 },
             )
-            .map_err(|e| failure(format!("scenario failed ({e})")));
+            .map_err(|e| failure(script_error(e)));
         }
         let Some(run) = run else {
             let mut plans = prepared.into_iter();

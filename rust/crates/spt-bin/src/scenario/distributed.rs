@@ -362,7 +362,7 @@ impl<'a> DistributedStep<'a> {
             .transpose()?;
         let check = || {
             if cancel.load(Relaxed) {
-                Err("run cancelled".to_owned())
+                Err(CANCELLED.to_owned())
             } else if deadline.is_some_and(|end| Instant::now() >= end) {
                 Err("worker preparation timed out".to_owned())
             } else {
@@ -1014,7 +1014,7 @@ impl Collection {
             let error = if !complete {
                 "incomplete worker evidence"
             } else if stopped {
-                "run cancelled"
+                CANCELLED
             } else if self.deletes.is_some() && failed {
                 "a worker could not finish its deletes, and its log says why"
             } else if !all.end.reconciled {

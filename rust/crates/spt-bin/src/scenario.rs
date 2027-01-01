@@ -1,5 +1,5 @@
 use crate::{
-    artifacts,
+    CANCELLED, artifacts,
     driver::{
         self, Payloads, Plan, Step,
         buckets::Targets,
@@ -371,7 +371,7 @@ impl Scenario {
         appended: &[Value],
     ) -> Result<Resolved, StepError> {
         if self.cancel.load(Relaxed) {
-            return Err(StepError::Execution("run cancelled".into()));
+            return Err(StepError::Execution(CANCELLED.into()));
         }
         let mut config = self.base.for_step()?;
         let kind = match class {
@@ -800,7 +800,7 @@ impl ValidatedStep {
             .map_err(|_| StepError::Execution("cannot start NIC preparation".into()))?;
         loop {
             if cancel.load(Relaxed) {
-                return give_up("run cancelled");
+                return give_up(CANCELLED);
             }
             let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
                 return give_up("NIC preparation timed out");
@@ -1129,7 +1129,7 @@ impl PreparedStep {
         share: Option<Share<'_>>,
     ) -> Result<(), String> {
         if cancel.load(Relaxed) {
-            return Err("run cancelled".into());
+            return Err(CANCELLED.into());
         }
         let dir = artifacts::open(&self.home, &self.id, &self.documents)?;
         // A worker leaves the files of the loads to its controller.
@@ -1526,7 +1526,7 @@ impl Verdict {
             return Err(reason);
         }
         if self.cancelled {
-            return Err("run cancelled".into());
+            return Err(CANCELLED.into());
         }
         if !self.reconciled {
             return Err("step ended with unreconciled operations".into());

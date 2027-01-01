@@ -114,6 +114,9 @@ exactly the directory of the run. It has these files:
 - A run also exits 1 if its summary cannot be produced, for example because one
   of these files cannot be written. The files of its steps stay. The exit code
   of a run that was stopped does not depend on its summary.
+- `--auto-terminate-seconds N` stops the whole run after N seconds, or that long
+  after the workers have started. The run then exits 0 if none of its phases has only
+  failures. A verification exits 1, as it has not checked all objects.
 - A step that ended early says why, for example because of its failure limit.
   v6 takes the reason from `custody.json`. v5 infers it from the limits and counts.
 - With S3-RDMA, the phase has a line with the requests that moved their payload

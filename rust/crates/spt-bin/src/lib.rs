@@ -17,6 +17,10 @@ pub use scenario::{PreparedStep, Resolved, Scenario, StepError, ValidatedStep, d
 use spt_build_info::EngineBuildInfo;
 use spt_config::Config;
 
+/// Why a step has ended that nothing but the cancellation of its run has
+/// stopped.
+pub const CANCELLED: &str = "run cancelled";
+
 pub fn build() -> EngineBuildInfo {
     let features = [
         "dummy-mock",

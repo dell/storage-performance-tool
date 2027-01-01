@@ -95,6 +95,9 @@ pub fn execute(
     QuickJs.execute(source, config, home, trusted, cancel, &mut on_step)
 }
 
+/// The error of a script that its caller has cancelled between two steps.
+pub const CANCELLED: &str = "scenario cancelled";
+
 struct Budget {
     cancel: Arc<AtomicBool>,
     deadline: Cell<Instant>,
@@ -107,7 +110,7 @@ struct Budget {
 impl Budget {
     fn check(&self) -> Result<(), &'static str> {
         if self.cancel.load(Ordering::Acquire) {
-            Err("scenario cancelled")
+            Err(CANCELLED)
         } else if Instant::now() >= self.deadline.get() {
             Err("JavaScript execution time limit exceeded")
         } else if self.asynchronous.get() {
@@ -362,7 +365,7 @@ fn evaluate<'js>(ctx: &Ctx<'js>, host: Object<'js>, source: &str) -> rquickjs::R
 
 fn finish(context: &Context, budget: &Budget, result: Result<(), String>) -> Result<(), String> {
     if budget.cancel.load(Ordering::Acquire) {
-        return Err("scenario cancelled".into());
+        return Err(CANCELLED.into());
     }
     if Instant::now() >= budget.deadline.get() {
         return Err("JavaScript execution time limit exceeded".into());
