@@ -120,7 +120,9 @@ class Storage(ranges.Storage):
                 # The upload is there, but the client does not get all of the answer.
                 self.close_connection = True
                 if wrong != "lost":
-                    self.wfile.write(f"HTTP/1.1 200 OK\r\nContent-Length: {len(text) + 1}\r\n\r\n{text}".encode())
+                    # Even the last character is cut.
+                    text = text.encode() + "é".encode()[:1]
+                    self.wfile.write(f"HTTP/1.1 200 OK\r\nContent-Length: {len(text) + 1}\r\n\r\n".encode() + text)
                 if wrong == "held":
                     time.sleep(4)
                 return None
@@ -131,7 +133,7 @@ class Storage(ranges.Storage):
             upload = server.uploads[name]
             assert upload["path"] == path, upload
             version = []
-            if not wrong:
+            if wrong in (None, "noted"):
                 document = xml.fromstring(body)
                 assert document.tag == "CompleteMultipartUpload", body
                 named = [{child.tag: child.text for child in part} for part in document]
@@ -148,9 +150,11 @@ class Storage(ranges.Storage):
                     version = [("x-amz-version-id", number)] if number else []
         if wrong in REFUSALS:
             return self.reply(200, REFUSALS[wrong])
-        if wrong:
+        if wrong not in (None, "noted"):
             return self.refuse(wrong)
-        self.reply(200, b"<CompleteMultipartUploadResult><ETag>x</ETag></CompleteMultipartUploadResult>", version)
+        # A comment begins at the end of the client's buffer.
+        before = HEAD.ljust(65532) + b"<!-- ok -->" if wrong else b""
+        self.reply(200, before + b"<CompleteMultipartUploadResult><ETag>x</ETag></CompleteMultipartUploadResult>", version)
 
     def do_PUT(self):
         query, server = self.arguments(), self.server
@@ -445,6 +449,8 @@ def an_upload_that_is_not_completed_is_aborted(run, work):
             assert phases == {"INIT": 9, "PART": 36, "COMPLETE": 9, "ABORT": 3}, phases
             errors = (r.steps[0] / "errors.log").read_text()
             assert errors.count("answered 2xx with S3 error code InternalError") == (wrong in REFUSALS), errors
+        r = run(engine("create", 9, *more), damage=lambda kind, *_: "noted" if kind == "COMPLETE" else None)
+        assert r.code == 0 and r.done() == [(9, 0, 9 * 102400)] and not r.count["ABORT"], r.output
         # Nobody else knows of an upload whose abort has failed too.
         r = run(engine("create", 3, *more), left=1,
                 damage=lambda kind, n, *_: 500 if n == 1 and kind in ("COMPLETE", "ABORT") else None)
