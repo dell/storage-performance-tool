@@ -72,7 +72,7 @@ pub(crate) fn seconds(value: f64) -> String {
         ..60.0 => short(value) + "s",
         _ => {
             let minutes = (value / 60.0) as u64;
-            let rest = value - (minutes * 60) as f64;
+            let rest = value - minutes as f64 * 60.0;
             let mut text = match minutes {
                 ..60 => format!("{minutes}m"),
                 _ => format!("{}h {}m", minutes / 60, minutes % 60),
@@ -128,6 +128,8 @@ fn numbers_are_short() {
         "0 B", "1023 B", "1.00 KiB", "1.00 MiB", "1.50 GiB", "5.00 TiB",
     ];
     assert_eq!(all, expected);
+    // A damaged file can have any number.
+    assert!(seconds(1e300).ends_with('s'));
     let all = [0.0, 0.0125, 1.0, 59.996, 60.0, 90.5, 3600.0, 3725.25].map(seconds);
     let expected = [
         "0s",

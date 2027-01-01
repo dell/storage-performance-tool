@@ -79,9 +79,11 @@ impl Cells<'_> {
     fn count(&self, name: &str) -> Result<u64, String> {
         match self.text(name) {
             "" => Ok(0),
-            text => text
-                .parse()
-                .map_err(|_| format!("{name} has the value {text}")),
+            // So large that no sum of them fits is no count.
+            text => Some(text)
+                .and_then(|text| text.parse().ok())
+                .filter(|count: &u64| *count < 1 << 56)
+                .ok_or_else(|| format!("{name} has the value {text}")),
         }
     }
     fn number(&self, name: &str) -> Result<f64, String> {
@@ -202,7 +204,13 @@ impl Steady {
                 if window <= Window::Short && (empty("TPAvg[op/s]") || moved) {
                     return Err("a window has no rate".into());
                 }
-                let known = |name| cells.text(name).parse().ok();
+                let known = |name| {
+                    cells
+                        .text(name)
+                        .parse()
+                        .ok()
+                        .filter(|n: &f64| n.is_finite())
+                };
                 let (trend, variation) = (known("SteadyTrend[%]"), known("SteadyCV"));
                 Ok(Self {
                     operation,
@@ -397,6 +405,10 @@ mod tests {
             (
                 &format!("{header}\nREAD,x,0,0,0,0,0,0"),
                 "CountSucc has the value x",
+            ),
+            (
+                &format!("{header}\nREAD,9223372036854775808,0,0,0,0,0,0"),
+                "CountSucc has the value 9223372036854775808",
             ),
             (
                 &format!("{header}\nREAD,1,0,0,NaN,0,0,0"),

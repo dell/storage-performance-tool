@@ -50,7 +50,14 @@ impl Ledger {
             Value::Array(rows) => rows.as_slice(),
             row => std::slice::from_ref(row),
         };
-        if !rows.iter().any(|row| row["terminal"] == true) {
+        // Those of a step that has lost a worker are never terminal.
+        let partial = |row: &Value| {
+            row["partial"] == true && ["FAILED", "STOPPED"].iter().any(|end| row["state"] == *end)
+        };
+        if !rows
+            .iter()
+            .any(|row| row["terminal"] == true || partial(row))
+        {
             return;
         }
         let is_sum = |row: &&Value| row["scope"] == "fleet";
@@ -256,11 +263,12 @@ fn describe(
                 missing.push(format!("those of step {id} lack a worker"));
             }
             Some(stats) => drop(params.driver_stats.insert(id, stats)),
+            // A step without work has none.
+            None if run.rdma && detail.counts.values().any(|counts| *counts != (0, 0)) => {
+                missing.push(format!("step {id} has none"));
+            }
             None => {}
         }
-    }
-    if run.rdma && params.driver_stats.is_empty() && missing.is_empty() {
-        missing.push("the engine reported no driver statistics".into());
     }
     params.driver_stats_error = missing.join("; ");
     params.cli = Launcher {

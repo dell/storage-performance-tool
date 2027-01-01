@@ -200,6 +200,11 @@ def a_delete_has_its_details(run, work):
     assert r.value("Objects").startswith("selected 60, attempted 60, accepted 60") and not r.warnings(), r.text()
     # The terminal gets a part of it.
     assert r.text() not in r.output and "report truncated; see file for full details" in r.output, r.output
+    # Those of a step that has lost a worker are still worth a look.
+    with fleet(work) as workers:
+        r = run(["delete", "--label=lost", "-n", "1200", "-o", "1KB", "--threads=1", "--delete-batch-size=10", *workers.args],
+                storage=deletes.Storage, stop=lambda server: server.count["POST"] > 5, act=workers.kill_one)
+    assert r.code == 1 and len(r.params()["deleteMetrics"]) == 1 and "reconciled false" in r.value("Completion"), r.output
 
 
 @case

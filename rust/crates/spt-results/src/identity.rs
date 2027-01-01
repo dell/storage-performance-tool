@@ -1,5 +1,5 @@
 //! `engine.info.json`, which says what program each host of a run had.
-use crate::{ENGINES, Index, Params, regular, text::plural};
+use crate::{ENGINES, Index, PARAMS, Params, regular, text::plural};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 
@@ -148,6 +148,10 @@ impl Identity {
                     "{ENGINES} is not valid (its participants do not agree)"
                 ));
             }
+            let recorded = &params.engine_consistency;
+            if !recorded.is_empty() && recorded != one.status() {
+                return Err(format!("{ENGINES} disagrees with {PARAMS}"));
+            }
             Ok(one)
         }))
     }
@@ -202,7 +206,10 @@ impl Identity {
                     format!("{node_id}={collection_status}{reason}")
                 },
             );
-            let odd = odd.collect::<Vec<_>>().join(", ");
+            let mut odd = odd.collect::<Vec<_>>().join(", ");
+            if odd.is_empty() {
+                odd = "nobody knows all builds".into();
+            }
             notes.push(format!("WARNING: Engine identity indeterminate: {odd}"));
         }
         (line, notes)

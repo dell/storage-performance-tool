@@ -431,10 +431,10 @@ impl Reading<'_> {
                 plural(workers, "worker", "workers")
             ));
         }
-        let mut total = [0; crate::rows::RANGE_COUNTS.len()];
+        let mut total = [0u64; crate::rows::RANGE_COUNTS.len()];
         for row in &rows {
             for (sum, count) in total.iter_mut().zip(row.counts) {
-                *sum += count;
+                *sum = sum.saturating_add(count);
             }
         }
         Some(RangeReads {

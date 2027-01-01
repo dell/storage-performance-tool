@@ -240,8 +240,12 @@ pub fn clean_up(
 /// Whether a phase had nothing to do, as an earlier one has left it a list
 /// without any object.
 pub fn needless(phase: &spt_cli::Step, cancel: &AtomicBool) -> bool {
+    let empty = |list| -> Result<bool, Error> {
+        let mut rows = Manifest::new(verification::open(list, cancel)?)?;
+        Ok(rows.read()?.is_none())
+    };
     let list = phase.optional.as_deref();
-    list.is_some_and(|list| super::phases::is_empty(list) || matches!(count(list, cancel), Ok(0)))
+    list.is_some_and(|list| super::phases::is_empty(list) || empty(list).unwrap_or(false))
 }
 
 fn count(list: &Path, cancel: &AtomicBool) -> Result<u64, Error> {
