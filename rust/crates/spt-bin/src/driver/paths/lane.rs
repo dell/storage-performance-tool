@@ -448,12 +448,8 @@ impl Connection for Lane {
             } else if self.version.is_empty() {
                 client.request_connected(method, &self.path, data).await
             } else {
-                let object = Object {
-                    version: &self.version,
-                    ..Object::plain(&self.path)
-                };
                 client
-                    .request_object::<true>(method, object, data, &mut ())
+                    .request_version::<true>(method, &self.path, &self.version, data)
                     .await
             };
             sent.map_err(|reason| {

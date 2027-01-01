@@ -21,7 +21,7 @@ use serde_json::Value;
 use spt_api::Publisher;
 use spt_core::{OpType, StepKind, versions};
 use spt_data::{Items, SizeBounds};
-use spt_driver_s3::{Client, ClientConfig, Object, RequestError};
+use spt_driver_s3::{Client, ClientConfig, RequestError};
 use spt_engine::{Connection, Failure, Sample, Stop, Workload};
 use spt_metrics::native::{Meters, StepMetrics};
 use std::{
@@ -247,12 +247,8 @@ impl Connection for Lane {
                     OpType::Stat => ("HEAD", &[] as &[u8]),
                     OpType::Update => ("PUT", &[] as &[u8]),
                     OpType::Delete if !special && !self.version.is_empty() => {
-                        let object = Object {
-                            version: &self.version,
-                            ..Object::plain(&self.path)
-                        };
                         break 'sent client
-                            .request_object::<false>("DELETE", object, &[], &mut ())
+                            .request_version::<false>("DELETE", &self.path, &self.version, &[])
                             .await;
                     }
                     OpType::Delete => ("DELETE", &[] as &[u8]),
@@ -279,6 +275,13 @@ impl Connection for Lane {
                 first_byte_us: Some(client.ttfb_us()),
             }
         } else {
+            if plan.versions {
+                // Nothing asks for it, but a list still has it.
+                let (path, version) = (&mut self.path, &mut self.version);
+                let found = plan.items.versioned_path(row, path, version);
+                found.map_err(Failure::Fatal)?;
+                versions::add(path, version);
+            }
             Sample {
                 bytes: if matches!(plan.op, OpType::Create | OpType::Read) {
                     size as u64

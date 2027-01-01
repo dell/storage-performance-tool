@@ -75,7 +75,9 @@ impl Failures {
     fn count(&mut self, reason: RequestError) {
         *match reason {
             RequestError::Http(_) => &mut self.http,
-            RequestError::Range(_) => &mut self.invalid,
+            RequestError::Range(_) | RequestError::OtherVersion | RequestError::Unnamed => {
+                &mut self.invalid
+            }
             _ => &mut self.transport,
         } += 1;
     }

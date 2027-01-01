@@ -587,6 +587,9 @@ impl Collection {
                     }
                     self.withheld = observer.is_withheld();
                     let told = told.unwrap_or_else(|| self.tell(&observer));
+                    if result.is_err() {
+                        self.discard();
+                    }
                     return match result {
                         Ok(done) => told.map(|()| done),
                         Err(reason @ (BUCKETS | REJECTED)) => {
@@ -623,6 +626,19 @@ impl Collection {
                         }
                     }
                 }
+            }
+        }
+    }
+
+    /// Remove the item lists of a step that has no results. They are empty,
+    /// and would be in the way of another attempt.
+    fn discard(&mut self) {
+        for (load, output) in self.loads.iter().zip(&mut self.outputs) {
+            if let Some(Output::Items(file)) = output.take()
+                && let Some(path) = &load.output
+            {
+                drop(file);
+                let _ = std::fs::remove_file(path);
             }
         }
     }

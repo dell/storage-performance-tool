@@ -732,7 +732,7 @@ impl ValidatedLoad {
             recycle,
             batch,
             mock_root,
-            versions: target.is_some() && spt_core::versions::are_used(v),
+            versions: spt_core::versions::are_used(v),
             tags: target.is_some() && driver::special::has_tags(v),
             target,
             listed: output.is_some() || received.listed,
@@ -810,13 +810,14 @@ impl ValidatedStep {
         // They share the memory for payloads over RDMA.
         let moves = self.loads.iter().filter(|load| load.uses_buffers()).count();
         let group = self.kind.several().then(|| Group::new(moves));
-        let versions = self.loads.iter().any(|load| load.versions);
         // The later loads of a pipeline look at the objects of the first.
         let mut views = Vec::new();
         let passed_on = self.loads.last().is_some_and(|load| load.listed);
         let tags = self.loads.iter().any(|load| load.tags);
         for load in self.loads {
             let place = load.place;
+            // That of all loads of a pipeline.
+            let versions = load.versions;
             let tags = load.tags || (place.hands_over() && tags);
             // The last load of a pipeline lists the names of the first one.
             let listed = (load.listed && load.integrity.is_none())

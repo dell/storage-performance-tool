@@ -571,8 +571,8 @@ Rules and differences from v5:
 - `spt run delete --items-file` needs a manifest to delete certain versions. As in v5, it
   takes `~VERSION` in any other list for a part of the key.
 - A version cannot have `~`, `/` or `,`, because lists could not name it. An operation
-  fails if the service answers with such a version, or with another one than that in the
-  request.
+  fails if the service answers with such a version, with several ones, or with another one
+  than that in the request.
 - Objects that the first load of a pipeline creates never have the versions of the list
   that gave them their names. If it creates an object again, later loads use the last
   version.
