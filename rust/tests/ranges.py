@@ -6,6 +6,8 @@ else. `range.read.csv` has to be what the server counted.
 
 import csv
 import json
+import ssl
+import subprocess
 import time
 from collections import Counter
 
@@ -76,6 +78,10 @@ class Storage(stages.Storage):
 
 class Run(stages.Run):
     storage = Storage
+
+    def __init__(self, *args, storage=Storage, **settings):
+        self.storage = storage
+        super().__init__(*args, **settings)
 
     def ranges(self):
         """What the server was asked for."""
@@ -398,6 +404,41 @@ def paths_count_every_request(run, work):
         with next(r.steps[0].glob("nic.paths.*csv")).open(newline="") as f:
             end = next(row for row in csv.DictReader(f) if row["row"] == "end")
         assert (int(end["succeeded"]), int(end["failed"]), int(end["bytes"])) == (40, failed, 40000), end
+
+
+@case
+def a_path_forgets_a_connection_that_comes_too_late(run, work):
+    """The step ends while the second object waits for the connection of its next request."""
+    names = [str(work.with_name(f"{work.name}.{part}")) for part in ("crt", "key")]
+    subprocess.run(["openssl", "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256", "-nodes", "-days", "2",
+                    "-subj", "/CN=fixture", "-addext", "subjectAltName=IP:127.0.0.1",
+                    "-addext", "basicConstraints=critical,CA:FALSE", "-out", names[0], "-keyout", names[1]],
+                   check=True, capture_output=True, timeout=20)
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    context.load_cert_chain(*names)
+    opened = []
+
+    class Late(Storage):
+        def setup(self):
+            opened.append(time.monotonic())
+            # One connection looks for the bucket, and one reads both objects. The next one has no answer.
+            self.late = len(opened) == 3
+            if not self.late:
+                self.request = context.wrap_socket(self.request, server_side=True, do_handshake_on_connect=False)
+            super().setup()
+
+        def handle(self):
+            time.sleep(2) if self.late else super().handle()
+    objects = stored(2, 5000)
+    r = run(read(work, objects, "1000", "--storage-net-interfaces=lo", "--storage-net-ssl-enabled=true",
+                 "--storage-driver-limit-concurrency=1", "--load-op-wait-limit=5", retry=1, limits={"time": "1s"}),
+            objects=objects, damage=lambda n, path: "cut" if n == 2 else "", storage=Late, env={"SSL_CERT_FILE": names[0]})
+    (row,) = r.evidence()
+    assert r.code == 0 and len(opened) == 3 and r.seconds < 4, (r.output, opened)
+    assert (row["accepted"], row["failed"], row["unresolved"], row["transport_failures"]) == (1, 1, 0, 1), row
+    with next(r.steps[0].glob("nic.paths.*csv")).open(newline="") as f:
+        end = next(row for row in csv.DictReader(f) if row["row"] == "end")
+    assert [end[key] for key in ("attempts", "succeeded", "failed", "interrupted", "complete")] == ["2", "1", "1", "0", "true"], end
 
 
 @case

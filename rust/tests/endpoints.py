@@ -381,6 +381,14 @@ def an_item_that_is_refused_keeps_no_endpoint(run, work):
         r = run(engine("read", 2, STORE, LOOKS, server, f"--item-input-file={items}", "--load-op-limit-rate=5"), objects=objects)
     (row,) = r.rows()
     assert (row["CountSucc"], row["CountFail"]) == ("1", "1") and len(r.nodes("GET")) == 1 and len(asked) == 3, (r.output, row)
+    # No object has such a long name.
+    objects |= {"/fixture/" + "a" * 1025: objects[name]}
+    with names(turns) as (server, asked):
+        r = run(deletes.delete(work, objects, 1, STORE, LOOKS, server, threads=1), objects=objects, storage=deletes.Storage)
+    (row,) = r.rows()
+    assert (row["CountSucc"], row["CountFail"]) == ("1", "1") and len(r.nodes("DELETE")) == 1, (r.output, row)
+    # The first lookup is for the bucket, and the second one for the other object.
+    assert r.nodes() == [1, 3] and len(asked) == 3, (r.seen, asked)
 
 
 @case

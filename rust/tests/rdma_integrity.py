@@ -84,10 +84,10 @@ def fake(options):
 class Run(integrity.Run):
     storage = Storage
 
-    def __init__(self, options, work, args, fault="", device=None, **settings):
-        home, env = device or fake(options)
+    def __init__(self, options, work, args, fault="", device=None, env=None, **settings):
+        home, own = device or fake(options)
         super().__init__(options, work, args, handler=type("Handler", (self.storage,), {"directory": home}),
-                         env=env | {"SPT_RDMA_FAULT": fault}, **settings)
+                         env=own | {"SPT_RDMA_FAULT": fault} | (env or {}), **settings)
         events = home / "events"
         self.events = Counter([line.split()[1] for line in events.read_text().splitlines()] if events.exists() else [])
         for path in work.glob("log/*/*.*"):

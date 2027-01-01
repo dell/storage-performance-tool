@@ -315,12 +315,20 @@ impl Client {
         Ok(())
     }
 
-    /// Connect for the next request, which fails if this is not possible.
+    /// Connect for the next request. The last one can have left the connection
+    /// that it had selected, if there was nothing to send. That is not for this
+    /// one.
+    pub async fn open(&mut self) -> Result<(), String> {
+        if self.config.selection.is_some() {
+            self.refused = false;
+            self.connection.close();
+        }
+        self.connect().await
+    }
+
+    /// The same, but it is the request that fails if this is not possible.
     pub async fn prepare(&mut self) {
-        // The last operation can have ended without a request.
-        self.refused = false;
-        self.connection.close();
-        self.refused = self.connect().await.is_err();
+        self.refused = self.open().await.is_err();
     }
 
     #[cold]
