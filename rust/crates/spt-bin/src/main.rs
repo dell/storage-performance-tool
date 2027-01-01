@@ -4,6 +4,7 @@ mod distributed;
 mod nic_plan;
 mod notices;
 mod phases;
+mod results;
 mod scope;
 mod status;
 mod verification;
@@ -36,6 +37,7 @@ Usage: spt <command> [options]
   verify    Verify local or remote native worker sessions
   nic-plan  Inspect Linux network interfaces and plan IPv4 paths
   status    Show REST node readiness, run state and recent metrics
+  results   Show the summary of a run, or list the runs of a directory
   version   Print build metadata (also -v or --version)";
 
 fn main() -> ExitCode {
@@ -88,6 +90,8 @@ fn command(args: &[String]) -> Outcome {
         "nic-plan" => return nic_plan::run(args),
         "status" if help => println!("{}", spt_cli::status::help()),
         "status" => return status::run(args),
+        "results" if help => println!("{}", results::USAGE),
+        "results" => return results::show(rest),
         "engine" | "node" if help && !rest.iter().any(|s| s == "--worker-session") => println!(
             "Usage: spt {name} [--log-dir DIR] [--api-bind IP] [--api-port PORT] [--test-hosts LIST] [--cgroup-slice NAME.slice] [--key=value ...]\nUse --run-scenario=FILE.js or --load-op-limit-count=N for standalone execution.\nWith explicit --test-hosts, use --ssh-config FILE, --worker-stage-dir DIR, --min-hosts N or --cgroup-slice NAME.slice for workers. Node submissions support inline mock scenarios only.\nNon-loopback listeners require SPT_API_TOKEN.\n--cgroup-slice requires Linux with unified cgroup v2 and permission to create a system scope."
         ),
@@ -161,7 +165,7 @@ fn run_id() -> i64 {
 }
 
 fn workload(args: &[String]) -> Outcome {
-    let run = spt_cli::parse(args).map_err(argument)?;
+    let mut run = spt_cli::parse(args).map_err(argument)?;
     if !run.warnings.is_empty() {
         spt_tui::diagnostic(format!("Warning: {}", run.warnings.join("\nWarning: ")));
     }
@@ -171,8 +175,7 @@ fn workload(args: &[String]) -> Outcome {
     let mut base = Config::load_local().map_err(argument)?;
     base.apply_args(&run.engine_args).map_err(argument)?;
     validate_sizes(&base).map_err(argument)?;
-    let id = run.id;
-    init(&mut base, id).map_err(argument)?;
+    init(&mut base, run.id).map_err(argument)?;
     let source = run.script.as_deref().map(read_script).transpose()?;
     let rt = control()?;
     let mut scenario = Scenario {
@@ -183,9 +186,9 @@ fn workload(args: &[String]) -> Outcome {
         publish: Arc::new(|_| {}),
     };
     notices::before(&scenario, &run);
-    if let Some(options) = &run.fleet {
-        let result = distributed::run(&rt, &mut scenario, &run, id, options, source.as_deref());
-        notices::after(&run);
+    if let Some(options) = run.fleet.take() {
+        let source = source.as_deref();
+        let result = distributed::run(&rt, &mut scenario, &mut run, &options, source);
         rt.shutdown_timeout(Duration::from_secs(3));
         return result;
     }
@@ -200,14 +203,19 @@ fn workload(args: &[String]) -> Outcome {
         })
         .collect::<Result<Vec<_>, _>>()
         .map_err(step_error)?;
-    verification::stage(&run, id, &scenario.cancel)?;
+    verification::stage(&run, &scenario.cancel)?;
     let _input = deletion::stage(&run, &scenario.cancel)?;
     let display = Arc::new(spt_tui::Display::new(run.headless, run.minimal));
     let ui = display.clone();
-    scenario.publish = Arc::new(move |row| ui.update(&row));
+    let ledger = Arc::new(results::Ledger::default());
+    let kept = ledger.clone();
+    scenario.publish = Arc::new(move |row| {
+        kept.keep(&row);
+        ui.update(&row);
+    });
     let result = (|| -> Outcome {
-        if let Some(source) = source {
-            return script(&scenario, &source).map_err(failure);
+        if let Some(source) = &source {
+            return script(&scenario, source).map_err(failure);
         }
         phases::run(&run, &scenario.cancel, |i, settings| {
             let planned = &run.steps[i];
@@ -222,12 +230,13 @@ fn workload(args: &[String]) -> Outcome {
         })?;
         remove_temporary_items(&run)
     })();
-    let (result, report) = verification::conclude(&rt, &run, id, result);
+    let known = (&*ledger, &*scenario.cancel);
+    let source = source.as_deref();
+    let (result, report) = results::conclude(&rt, &mut run, known, source, result);
     display.finish(result.is_ok(), &run.output);
-    if let Some(report) = report {
+    if !report.is_empty() {
         spt_tui::report(report);
     }
-    notices::after(&run);
     result
 }
 
@@ -391,7 +400,6 @@ fn standalone(args: &[String], node: bool) -> Outcome {
                     return distributed::dispatch(
                         &tokio::runtime::Handle::current(),
                         &scenario,
-                        None,
                         workers,
                         request.scenario.as_deref(),
                     )

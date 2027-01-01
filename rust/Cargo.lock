@@ -3581,6 +3581,7 @@ dependencies = [
  "spt-metrics",
  "spt-nic",
  "spt-orchestrator",
+ "spt-results",
  "spt-tui",
  "tempfile",
  "time",
@@ -3605,6 +3606,7 @@ dependencies = [
  "http",
  "serde_json",
  "spt-core",
+ "spt-results",
  "time",
 ]
 

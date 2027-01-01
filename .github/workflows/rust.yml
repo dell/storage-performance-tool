@@ -184,6 +184,10 @@ jobs:
               python3 -m venv iceberg
               iceberg/bin/pip install --quiet "pyiceberg[pyarrow,sql-sqlite]==0.12.0"
               iceberg/bin/python rust/tests/iceberg.py "$binary"
+          - name: Results of a run
+            script: |
+              sudo prlimit --pid $$ --memlock=unlimited:unlimited
+              python3 rust/tests/results.py "$binary"
           - name: Same results as v5
             java: true
             script: |

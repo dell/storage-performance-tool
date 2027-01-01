@@ -63,6 +63,7 @@ enum Limit {
 }
 
 const MOST: u64 = i32::MAX as u64;
+const BUCKET: &str = "spt-tables";
 
 fn size(flag: &str, given: Option<&str>, default: u64) -> Result<u64, String> {
     let Some(text) = given else {
@@ -90,6 +91,10 @@ fn number(flag: &str, given: Option<u32>, default: u32) -> Result<u64, String> {
 }
 
 impl TableFlags {
+    pub fn bucket(&self) -> &str {
+        self.table_bucket.as_deref().map_or(BUCKET, str::trim)
+    }
+
     /// The first of them that a run of another workload has.
     pub fn given(&self) -> Option<&'static str> {
         [
@@ -261,7 +266,7 @@ impl Flags {
             json!(given.as_deref().map_or(default, str::trim))
         };
         let mut shared = json!({
-            "bucket": name(&flags.table_bucket, "spt-tables"),
+            "bucket": flags.bucket(),
             "namespace": name(&flags.namespace, "default"),
         });
         if vector == "catalog" {

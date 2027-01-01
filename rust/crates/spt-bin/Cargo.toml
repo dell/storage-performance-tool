@@ -45,6 +45,7 @@ spt-integrity = { path = "../spt-integrity" }
 spt-js = { path = "../spt-js" }
 spt-orchestrator = { path = "../spt-orchestrator", features = ["controller"] }
 spt-metrics = { path = "../spt-metrics" }
+spt-results = { path = "../spt-results" }
 spt-tui = { path = "../spt-tui" }
 
 tempfile = "3"

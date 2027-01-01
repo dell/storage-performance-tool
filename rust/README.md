@@ -34,7 +34,8 @@ Use plain `spt node` for REST.
 ./target/debug/spt run --scenario tests/differential/fixtures/handoff.js --log-dir handoff
 ```
 
-Use a fresh log directory when repeating a named step. Results live under
+Each `spt run` makes [its own results directory](#read-the-results-of-a-run).
+With `--log-dir`, use a fresh one when repeating a named step. Results live under
 `<log-dir>/log/<step-id>/`. The runner refuses to overwrite an existing step or
 item list. It closes the seed inventory before the next step opens it.
 `custody.json` reports selected, attempted, accepted, failed, unattempted and
@@ -72,6 +73,49 @@ MixedLoad and NoopLoad steps, and
 Java class loading are unavailable. Helpers support sleep, echo and limited
 CSV cleanup without a shell. File helpers require Unix. The 51 shipped source
 files are checked for syntax. Only the supported steps execute.
+
+## Read the results of a run
+
+`spt run` ends with a summary of its steps: what ran where and with which
+options, the rates, bandwidths, latencies and failures of each phase, and
+warnings about all that makes the numbers doubtful. In a terminal it prints a
+short one. The whole summary is always in the results directory.
+
+```sh
+spt results                    # The runs below ./results, the newest first
+spt results results/RUN        # The summary of one of them
+```
+
+`spt results` also reads the results directories of v5. Without a stored
+summary, for example after a crash, or for the steps of `spt engine`, it makes
+one from the files that are there.
+
+A run makes the directory `<label>-<timestamp>` in `./results`, or in the
+directory that `--results-dir` names. `--log-dir` and `SPT_LOG_DIR` name
+exactly the directory of the run. It has these files:
+
+| File | Content |
+| --- | --- |
+| `spt_<name>_results_summary.txt` | The summary |
+| `index.json` | Each step with its files, and the outcome of a [verification](#verify-object-integrity) |
+| `spt_run_params.json` | The options without secrets, the hosts, how the run ended, the details of deletes and the counters of the S3-RDMA driver |
+| `engine.info.json` | The [build](#engine-build-identity) of the engine |
+| `log/<step-id>/` | The files of each step |
+| A `.js` file | The script of a run with `--scenario` |
+
+- The names of files in `index.json` begin at the results directory. v5 has
+  the files of all steps side by side, as `<step-id>.<name>`.
+- Another run with the same `--log-dir` replaces these files, except those of a
+  verification. It then gets a warning and no summary.
+- A run exits 1 if one operation of a mixed workload has failures and no
+  success, as in v5.
+- If a results file cannot be written, SPT says so. This does not make the run
+  fail, as the files of its steps are complete.
+- A step that ended early says why, for example because of its failure limit.
+  v6 takes the reason from `custody.json`. v5 infers it from the limits and counts.
+- With S3-RDMA, the phase has a line with the requests that moved their payload
+  over RDMA and over HTTP. If a worker did not report its counters, a warning
+  takes the place of this line.
 
 ## Verify object integrity
 

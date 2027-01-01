@@ -37,7 +37,8 @@ pub struct Params {
     pub spt_image: String,
     #[serde(skip_serializing)]
     pub base_url: String,
-    #[serde(skip_serializing)]
+    /// A copy of the script of the run.
+    #[serde(skip_serializing_if = "String::is_empty")]
     pub scenario_stored_path: String,
     #[serde(skip_serializing)]
     pub results_options: Options,
@@ -106,6 +107,32 @@ pub struct Phase {
     pub state: String,
     #[serde(skip_serializing_if = "String::is_empty")]
     pub error: String,
+    /// What the engine of v5 said.
+    #[serde(rename = "failureMessage", skip_serializing)]
+    pub(crate) message: String,
+}
+
+impl Phase {
+    pub fn new(state: &str, error: String) -> Self {
+        Self {
+            state: state.into(),
+            error,
+            ..Self::default()
+        }
+    }
+
+    /// Why it has no results of a whole run, for its reader.
+    pub(crate) fn trouble(&self) -> Option<String> {
+        match &*self.state {
+            "STOPPED" => Some("The run was stopped before its end".into()),
+            "FAILED" => Some(match [&self.error, &self.message] {
+                [error, _] if !error.is_empty() => format!("The run failed: {error}"),
+                [_, error] if !error.is_empty() => format!("The run failed: {error}"),
+                _ => "The run failed".into(),
+            }),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -197,6 +224,21 @@ pub(crate) struct DataPath {
 }
 
 impl DriverStats {
+    /// Count what another driver of the same kind has done too.
+    pub fn add(&mut self, other: &Self) {
+        self.driver.clone_from(&other.driver);
+        for (all, more) in [
+            (&mut self.counters, &other.counters),
+            (&mut self.gauges, &other.gauges),
+        ] {
+            for (name, count) in more {
+                let all = all.entry(name.clone()).or_default();
+                *all = all.saturating_add(*count);
+            }
+        }
+        self.partial |= other.partial;
+    }
+
     /// None for another driver, and for a step without payloads and problems.
     pub(crate) fn data_path(&self) -> Option<DataPath> {
         let count = |name: &str| self.counters.get(name).copied().unwrap_or(0);

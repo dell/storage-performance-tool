@@ -49,9 +49,7 @@ impl Display {
                 let Ok(mut output) = display_output() else {
                     return;
                 };
-                let interactive = !headless
-                    && output.get_ref().is_terminal()
-                    && std::env::var("TERM").as_deref() != Ok("dumb");
+                let interactive = !headless && is_screen(output.get_ref());
                 let mut state = State {
                     screen: if interactive {
                         Screen::open(output.get_ref()).ok()
@@ -118,6 +116,16 @@ impl Display {
             let _ = ack.recv_timeout(OUTPUT_TIMEOUT);
         }
     }
+}
+
+/// Whether the output can show more than lines.
+fn is_screen(output: &File) -> bool {
+    output.is_terminal() && std::env::var("TERM").as_deref() != Ok("dumb")
+}
+
+/// Whether a display without `headless` takes the whole screen.
+pub fn interactive(headless: bool) -> bool {
+    !headless && display_output().is_ok_and(|output| is_screen(output.get_ref()))
 }
 
 // A blocked writer must not hold the global stdout lock or leave data in

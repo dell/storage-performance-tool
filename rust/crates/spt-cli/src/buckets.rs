@@ -58,6 +58,16 @@ impl Several {
         }
     }
 
+    /// Those of a list.
+    pub fn names(&self) -> impl Iterator<Item = &str> {
+        let names = self.setting["names"].as_array().into_iter().flatten();
+        names.filter_map(Value::as_str)
+    }
+
+    pub fn count(&self) -> usize {
+        self.count
+    }
+
     pub fn note(&self) -> String {
         let Self {
             first, last, count, ..

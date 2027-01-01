@@ -1,6 +1,6 @@
 //! Bind evidence to the authenticated session and the original step plan.
 use super::{
-    Load,
+    Load, counted,
     custody::{Counts, End},
     deletes::{Deletion, Removed},
     paths::Moved,
@@ -18,6 +18,7 @@ use spt_build_info::EngineBuildInfo;
 use spt_cluster::{fleet::Evidence, session::Artifact};
 use spt_core::{OpType, Stop};
 use spt_metrics::native::{Contribution, Measurement};
+use spt_results::DriverStats;
 use std::{
     fs::File,
     io::{Read, Seek},
@@ -74,6 +75,8 @@ pub(super) struct Receipt {
     /// The rows of the loads that read ranges, with the number of the worker.
     pub ranges: String,
     pub removed: Option<Removed>,
+    /// What its driver has counted, for each row.
+    pub counted: Vec<Option<DriverStats>>,
 }
 
 fn file(evidence: &mut Evidence, kind: Artifact) -> Result<File> {
@@ -184,6 +187,7 @@ impl Receipt {
                 proof: Proof::default(),
                 corrupt: 0,
                 removed: Removed::idle(expected),
+                counted: Vec::new(),
             });
         }
         let build: EngineBuildInfo =
@@ -253,6 +257,11 @@ impl Receipt {
         let measurement =
             Measurement::read(file(e, Artifact::Statistics)?, succeeded, counts.failed)?;
         measurement.check_terminal(rows, &ops)?;
+        let drivers = (0..n).map(|i| {
+            let rdma = expected.paths(i).is_some_and(|paths| paths.rdma.is_some());
+            (rdma, expected.loads[i].ops.len())
+        });
+        let counted = counted::read(rows, drivers).ok_or(INVALID)?;
         let mut moved = Vec::with_capacity(n);
         let mut kept = Vec::with_capacity(n);
         let mut others = rows;
@@ -336,6 +345,7 @@ impl Receipt {
             stalled,
             gap,
             removed,
+            counted,
         };
         let mut lifecycle = String::new();
         file(e, Artifact::Lifecycle)?

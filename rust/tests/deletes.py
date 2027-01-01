@@ -983,7 +983,7 @@ def a_seeded_run_deletes_only_its_own_objects(run, work):
             assert {row[2] for row in rows} == {"1024"} and all(bool(row[3]) == versioned for row in rows), rows[:3]
             assert list(setup(r)) == ["seedMillis"] and setup(r)["seedMillis"] < r.seconds * 1000, setup(r)
             assert "DELETE selection order: canonical" in r.output and "Verification disabled" not in r.output
-            assert [path.name for path in r.work.iterdir()] == ["log"], r.work
+            assert not r.extra(), r.work
 
 
 @case
@@ -1174,7 +1174,7 @@ def a_manifest_is_sorted_checked_and_capped(run, work):
         record = json.loads((r.steps[0] / "verify-input.complete.json").read_text())
         assert [record[f"{key}_record_count"] for key in ("source", "unique", "selected")] == [25, 24, n], record
         assert (record["producer_kind"], record["producer_id"]) == ("cli_stager", "spt-cli-items-stager-v1"), record
-        assert [path.name for path in r.work.iterdir()] == ["log"] and setup(r) == {}, list(r.work.iterdir())
+        assert not r.extra() and setup(r) == {}, list(r.work.iterdir())
     for reason, text, more in (
             ("it has objects of several buckets; use --delete-batch-size=1", text, ["-b", ""]),
             ('record 2 has the bucket "third", which does not match --bucket "fixture"', text, []),
@@ -1255,7 +1255,7 @@ def workers_run_every_phase(run, work):
             r = run(spt("--validate-inventory", *args, *workers.args), objects=others | held(40, "/fixture/x/"))
             total, ends = r.evidence(3)
             assert r.code == 0 and len(ends["accepted"]) == 40 and r.objects == others, (r.output, total)
-            assert total["batch_actual_requests"] == 6 and [path.name for path in r.work.iterdir()] == ["log"], total
+            assert total["batch_actual_requests"] == 6 and not r.extra(), total
         r = run(spt(listed(work, "/fixture/x\n"), *workers.args))
         assert r.code == 1 and "line 1 has 1 fields" in r.output and not r.log, r.output
 

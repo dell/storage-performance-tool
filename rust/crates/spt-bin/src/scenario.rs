@@ -259,12 +259,15 @@ fn rows(rows: &Value) -> &[Value] {
     }
 }
 
-fn set_state(rows: &mut Value, state: &str) {
-    let rows = match rows {
-        Value::Array(rows) => rows.as_mut_slice(),
+fn rows_mut(rows: &mut Value) -> &mut [Value] {
+    match rows {
+        Value::Array(rows) => rows,
         row => std::slice::from_mut(row),
-    };
-    for row in rows {
+    }
+}
+
+fn set_state(rows: &mut Value, state: &str) {
+    for row in rows_mut(rows) {
         row["state"] = json!(state);
     }
 }
@@ -1426,6 +1429,7 @@ impl PreparedStep {
             error: report.error,
         };
         set_state(&mut final_row, verdict.state());
+        counted::add(&mut final_row, std::iter::once((paths.as_deref(), 1)));
         publish(final_row);
         verdict.result()
     }
@@ -1537,6 +1541,7 @@ impl Verdict {
     }
 }
 
+mod counted;
 mod deletes;
 pub mod distributed;
 mod loads;

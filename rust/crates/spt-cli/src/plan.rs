@@ -1,4 +1,6 @@
-use crate::{Flags, Run, Step, Workload, delete, parts::Parts, storage::Target, verification};
+use crate::{
+    Flags, Run, Step, Workload, delete, params, parts::Parts, storage::Target, verification,
+};
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 
@@ -379,10 +381,7 @@ impl Plan<'_> {
 
     /// What an engine override sets for an option.
     pub fn given(&self, option: &str) -> Option<&str> {
-        self.run.engine_args.iter().rev().find_map(|arg| {
-            let value = arg.strip_prefix("--")?.strip_prefix(option)?;
-            value.strip_prefix('=')
-        })
+        params::setting(&self.run.engine_args, option)
     }
 
     /// The path of a file that the last phase writes with its results.

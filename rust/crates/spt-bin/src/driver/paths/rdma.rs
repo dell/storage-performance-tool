@@ -3,6 +3,7 @@
 use super::*;
 use crate::driver::integrity::Judge;
 use spt_nic::pool::{Kind, Operation, Request, Sizes, Step as Demand, Summary, Workload as Driver};
+use spt_results::DriverStats;
 
 /// Largest payload that one registered buffer can hold.
 pub(crate) const LARGEST: u64 = 1 << 30;
@@ -307,6 +308,13 @@ impl Stats {
         }
     }
 
+    /// Each request over RDMA has one of these ends.
+    fn sent(&self) -> u64 {
+        let declined = self.declined_over_http + self.declined_failed;
+        let failed = self.request_failed + self.protocol_error + self.timed_out;
+        self.transferred + declined + failed
+    }
+
     fn summary(&self) -> String {
         format!(
             "rdmaTransferred={} (bytesAssumed={}), rdmaDeclined={}, rdmaHttpError={}, rdmaProtocolError={}, rdmaTimedOut={}, httpRdmaUnavailable={}, httpBelowThreshold={}, httpOversize={}, httpFallback={}, prepareFailed={}",
@@ -461,6 +469,48 @@ impl Shared {
             .and_then(|pools| pools.get(nic))
             .copied()
             .unwrap_or_default()
+    }
+
+    /// The counts of the step, by the names that v5 gives them in its results.
+    pub(super) fn counted(&self) -> DriverStats {
+        let mut all = Stats::default();
+        let mut pool = Pool::default();
+        for nic in 0..self.stats.len() {
+            all.add(*self.stats[nic].lock().unwrap());
+            let one = self.pool(nic);
+            pool.created += one.created;
+            pool.hits += one.hits;
+            pool.exhausted += one.exhausted;
+        }
+        let counters = [
+            ("rdma_requests_sent", all.sent()),
+            ("rdma_transferred", all.transferred),
+            ("rdma_bytes_assumed", all.bytes_assumed),
+            ("rdma_declined_served_over_http", all.declined_over_http),
+            ("rdma_declined_failed", all.declined_failed),
+            ("rdma_request_failed", all.request_failed),
+            ("rdma_protocol_error", all.protocol_error),
+            ("rdma_timed_out", all.timed_out),
+            ("http_rdma_unavailable", all.unavailable),
+            ("http_below_threshold", all.below_threshold),
+            ("http_oversize", all.oversize),
+            ("http_fallback", all.fallback),
+            ("prepare_failed", all.prepare_failed),
+            ("registrations_pooled", pool.created),
+            ("pool_hits", pool.hits),
+            ("pool_exhausted", pool.exhausted),
+        ];
+        let gauges = [
+            ("drivers", 1),
+            ("transport_available", u64::from(self.available)),
+        ];
+        let named = |(name, count): (&str, u64)| (name.to_owned(), count);
+        DriverStats {
+            driver: "s3-rdma".into(),
+            counters: counters.map(named).into(),
+            gauges: gauges.map(named).into(),
+            ..DriverStats::default()
+        }
     }
 
     /// One line per NIC, then the step's total and any degraded behavior.

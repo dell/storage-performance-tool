@@ -445,6 +445,7 @@ impl PreparedStep {
             error,
         };
         set_state(&mut final_row, verdict.state());
+        counted::add(&mut final_row, std::iter::once((paths.as_deref(), 1)));
         publish(final_row);
         verdict.result()
     }

@@ -92,10 +92,9 @@ impl Flags {
         })
     }
 
-    /// Say where the storage is, and who asks. Requests over `bound` routes
-    /// need the port of each endpoint.
-    pub fn reach(&self, env: &Environment, run: &mut Run, bound: bool) -> Result<(), String> {
-        let endpoints: Vec<_> = if self.endpoints.is_empty() {
+    /// The endpoints as the user wrote them.
+    pub fn given_endpoints<'a>(&'a self, env: &'a Environment) -> Result<Vec<&'a str>, String> {
+        let all: Vec<_> = if self.endpoints.is_empty() {
             env.get("S3_ENDPOINTS")
                 .or(env.get("S3_ENDPOINT"))
                 .ok_or("missing --endpoints or S3_ENDPOINTS")?
@@ -104,10 +103,17 @@ impl Flags {
         } else {
             self.endpoints.iter().map(String::as_str).collect()
         };
+        let all = all.into_iter().map(str::trim);
+        Ok(all.filter(|one| !one.is_empty()).collect())
+    }
+
+    /// Say where the storage is, and who asks. Requests over `bound` routes
+    /// need the port of each endpoint.
+    pub fn reach(&self, env: &Environment, run: &mut Run, bound: bool) -> Result<(), String> {
+        let endpoints = self.given_endpoints(env)?;
         let (tls, nodes) = parse_nodes(&endpoints)?;
-        let given = endpoints.iter().filter(|e| !e.trim().is_empty());
         // Otherwise a repeated endpoint is the same one.
-        if nodes.len() < given.count() && !self.selection.settings()?.is_empty() {
+        if nodes.len() < endpoints.len() && !self.selection.settings()?.is_empty() {
             return Err(
                 "--endpoint-selection requires that no entry of --endpoints is there twice".into(),
             );

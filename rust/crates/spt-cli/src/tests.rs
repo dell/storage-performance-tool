@@ -58,9 +58,122 @@ fn mock_defaults_and_short_flags() {
 }
 
 #[test]
+fn each_run_has_its_own_results_directory() {
+    let output = |line: &str| run(line).output;
+    let is_below = |path: PathBuf, root: &str| {
+        let name = path.file_name().unwrap().to_str().unwrap().to_owned();
+        assert!(name.starts_with("x-20") && name.len() == 21, "{name}");
+        assert_eq!(path.parent().unwrap(), Path::new(root));
+    };
+    is_below(output("run mock --label x"), "./results");
+    is_below(
+        output("run mock --label x --results-dir some/where"),
+        "some/where",
+    );
+    assert_eq!(
+        output("run mock --label x --log-dir some/where"),
+        Path::new("some/where")
+    );
+    let env = |line: &str| {
+        let env = Environment([("SPT_LOG_DIR".into(), "from-env".into())].into());
+        resolve(line, env).unwrap().output
+    };
+    assert_eq!(env("run mock"), Path::new("from-env"));
+    is_below(env("run mock --label x --results-dir given"), "given");
+    for line in ["run mock --log-dir=", "run mock --results-dir="] {
+        assert!(resolve(line, s3_env()).is_err(), "{line}");
+    }
+}
+
+#[test]
+fn results_repeat_the_options_without_secrets() {
+    let params = |line: &str| {
+        let params = run(line).params;
+        let text = serde_json::to_string(&params).unwrap();
+        assert!(
+            !text.contains("sample-id") && !text.contains("sample-value"),
+            "{text}"
+        );
+        let given = serde_json::to_value(&params.scenario_params).unwrap();
+        assert!(given["RunID"].as_i64().unwrap() > 0);
+        (params.workload_type, given)
+    };
+    // Those that differ from a run without any.
+    let given = |line: &str| {
+        let (workload, given) = params(line);
+        let none = serde_json::to_value(spt_results::Workload::default()).unwrap();
+        let given = given.as_object().unwrap().clone().into_iter();
+        let given = given.filter(|(name, value)| name != "RunID" && *value != none[name]);
+        (workload, Value::Object(given.collect()))
+    };
+    let (workload, read) = given(
+        "run get -d 10s -t 8 -e https://a:9000,https://b:9000, --interfaces eth0,eth1 --slice-endpoints",
+    );
+    assert_eq!(workload, "read");
+    assert_eq!(
+        read,
+        json!({
+            "Endpoints": ["https://a:9000", "https://b:9000"], "Bucket": "sample-bucket", "Threads": 8, "S3Driver": "default",
+            "ObjectSize": "1MB", "Duration": "10s", "SliceEndpoints": true, "Interfaces": ["eth0", "eth1"],
+        })
+    );
+    assert_eq!(given("run read --range-size 4KiB").1["Cleanup"], true);
+    assert_eq!(given("run read --range-size 4KiB").1["RangeSize"], "4KiB");
+    let common = json!({"Endpoints": ["https://store.example"], "Bucket": "sample-bucket", "Threads": 1, "S3Driver": "default"});
+    let with = |more: Value| {
+        let mut all = common.clone();
+        all.as_object_mut()
+            .unwrap()
+            .extend(more.as_object().unwrap().clone());
+        all
+    };
+    for (line, more) in [
+        (
+            "run write -n 7 --bucket-count 3 --s3-driver aws",
+            json!({"ObjectSize": "1MB", "ObjectCount": 7, "BucketCount": 3, "S3Driver": "aws"}),
+        ),
+        (
+            "run write --cleanup --buckets one,two --use-rdma",
+            json!({"ObjectSize": "1MB", "Cleanup": true, "Bucket": "one", "BucketCount": 2, "BucketNames": ["one", "two"], "S3Driver": "rdma"}),
+        ),
+        (
+            "run read --items-file a.csv -n 3",
+            json!({"ObjectCount": 3}),
+        ),
+        (
+            "run read --items-file a.csv -n 3 -o 4KB",
+            json!({"ObjectCount": 3, "ObjectSize": "4KB"}),
+        ),
+        (
+            "run delete -n 300 --prefix a/ --cleanup",
+            json!({"ObjectSize": "1KB", "ObjectCount": 300, "Prefix": "a/", "Cleanup": true}),
+        ),
+        ("run list --prefix a/", json!({"Prefix": "a/"})),
+        (
+            "run mixed -d 5s --get-distrib 50 --stat-distrib 20 --put-distrib 30 --delete-distrib 0",
+            json!({"ObjectSize": "1MB", "Duration": "5s", "GetDistrib": 50, "StatDistrib": 20, "PutDistrib": 30}),
+        ),
+    ] {
+        assert_eq!(given(line).1, with(more), "{line}");
+    }
+    let (workload, tables) = given("run tables --table-bucket lake -t 4");
+    assert_eq!(
+        (&*workload, tables),
+        (
+            "tables",
+            json!({"Endpoints": ["https://store.example"], "Bucket": "lake"})
+        )
+    );
+    assert_eq!(
+        given("run mock -t 2").1,
+        json!({"Threads": 2, "ObjectSize": "1MB"})
+    );
+}
+
+#[test]
 fn seeded_read_reuses_exact_inventory_and_counts_past_seed() {
     let plan = run(
-        "run read --seed-objects 2 -n 5 --cleanup --results-dir out --read-phase-pause-seconds 1 --shuffle --shuffle-batch-size 12",
+        "run read --seed-objects 2 -n 5 --cleanup --log-dir out --read-phase-pause-seconds 1 --shuffle --shuffle-batch-size 12",
     );
     let pauses: Vec<_> = plan.steps.iter().map(|step| step.pause_seconds).collect();
     assert_eq!(pauses, [0, 1, 1]);
@@ -884,7 +997,7 @@ fn step_id(step: &Step) -> &str {
 #[test]
 fn write_verify_hands_its_objects_from_phase_to_phase() {
     use verification::Source;
-    let plan = run("run write-verify --results-dir out --prefix /a/b/ -t 3 --cleanup");
+    let plan = run("run write-verify --log-dir out --prefix /a/b/ -t 3 --cleanup");
     let [create, verify, delete] = &plan.steps[..] else {
         panic!("expected three phases")
     };
@@ -932,7 +1045,7 @@ fn write_verify_hands_its_objects_from_phase_to_phase() {
 fn read_verify_takes_a_manifest_or_lists_the_bucket() {
     use verification::{STAGER, Source};
     let plan = run(
-        "run read-verify --results-dir out --items-file some.csv --allow-empty-selection --prefix x",
+        "run read-verify --log-dir out --items-file some.csv --allow-empty-selection --prefix x",
     );
     let [verify] = &plan.steps[..] else {
         panic!("expected one phase")
@@ -953,7 +1066,7 @@ fn read_verify_takes_a_manifest_or_lists_the_bucket() {
     assert!(matches!(&spec.source, Source::Supplied(path) if path == Path::new("some.csv")));
     assert!(spec.allow_empty);
 
-    let plan = run("run read-verify --results-dir out --prefix /a/ --versions all -n 7");
+    let plan = run("run read-verify --log-dir out --prefix /a/ --versions all -n 7");
     let [list, verify] = &plan.steps[..] else {
         panic!("expected two phases")
     };
@@ -1045,7 +1158,7 @@ fn verification_refuses_what_would_change_its_meaning() {
 fn a_delete_consumes_a_list_that_is_complete_before() {
     let classes = |plan: &Run| -> Vec<_> { plan.steps.iter().map(|s| s.class.clone()).collect() };
     // Its own objects, and then what is left of them.
-    let plan = run("run delete --results-dir out --prefix /a/ -n 300 -o 2KB -t 2 --cleanup");
+    let plan = run("run delete --log-dir out --prefix /a/ -n 300 -o 2KB -t 2 --cleanup");
     assert_eq!(classes(&plan), ["CreateLoad", "DeleteLoad", "DeleteLoad"]);
     let [seed, delete, cleanup] = &plan.steps[..] else {
         panic!("expected three phases")
@@ -1077,7 +1190,7 @@ fn a_delete_consumes_a_list_that_is_complete_before() {
 
     // A time limit applies to the delete and not to its seeds.
     let plan = run(
-        "run delete --results-dir out -d 5s --seed-objects 9 --delete-batch-size 1 --validate-inventory --verification-timeout 1.5s --max-failure-percent 2.5 --failure-budget-grace 0",
+        "run delete --log-dir out -d 5s --seed-objects 9 --delete-batch-size 1 --validate-inventory --verification-timeout 1.5s --max-failure-percent 2.5 --failure-budget-grace 0",
     );
     let [seed, delete] = &plan.steps[..] else {
         panic!("expected two phases")
@@ -1095,7 +1208,7 @@ fn a_delete_consumes_a_list_that_is_complete_before() {
     assert_eq!(load["op"]["failureBudget"]["graceSeconds"], 0);
 
     // What is there. No setting for the whole run can leave out a part.
-    let plan = run("run delete --results-dir out --delete-existing --prefix a/b --verify");
+    let plan = run("run delete --log-dir out --delete-existing --prefix a/b --verify");
     assert_eq!(classes(&plan), ["Load", "DeleteLoad"]);
     let [list, delete] = &plan.steps[..] else {
         panic!("expected two phases")
@@ -1113,7 +1226,7 @@ fn a_delete_consumes_a_list_that_is_complete_before() {
     // The user's list, which can name the buckets.
     let mut env = s3_env();
     env.0.remove("S3_BUCKET");
-    let line = "run delete --results-dir out --items-file some.csv -n 7";
+    let line = "run delete --log-dir out --items-file some.csv -n 7";
     let plan = resolve(line, env).unwrap();
     assert_eq!(classes(&plan), ["DeleteLoad"]);
     assert_eq!(item_file(&plan.steps[0], "input"), "verify-input.csv");

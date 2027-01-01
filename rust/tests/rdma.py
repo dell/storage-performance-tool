@@ -355,6 +355,18 @@ class Run:
     def moved(self, rdma, http, step=-1):
         end = self.paths(step)["end"]
         assert (int(end["rdma_succeeded"]), int(end["http_succeeded"])) == (rdma, http), end
+        params = self.work / "spt_run_params.json"
+        if params.exists():
+            # The results have the numbers of the log.
+            stats = json.loads(params.read_text())["driverStats"][self.steps[step].name]["counters"]
+            told = self.summary(step)
+            for name, parts in {"rdmaTransferred": ["rdma_transferred"], "bytesAssumed": ["rdma_bytes_assumed"],
+                                "rdmaDeclined": ["rdma_declined_served_over_http", "rdma_declined_failed"],
+                                "rdmaHttpError": ["rdma_request_failed"], "rdmaProtocolError": ["rdma_protocol_error"],
+                                "rdmaTimedOut": ["rdma_timed_out"], "httpRdmaUnavailable": ["http_rdma_unavailable"],
+                                "httpBelowThreshold": ["http_below_threshold"], "httpOversize": ["http_oversize"],
+                                "httpFallback": ["http_fallback"], "prepareFailed": ["prepare_failed"]}.items():
+                assert sum(stats[part] for part in parts) == told[name], (name, stats, told)
 
     def log(self, name, step=-1):
         return (self.steps[step] / f"{name}{self.node}.log").read_text()

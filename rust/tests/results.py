@@ -1,0 +1,348 @@
+"""What a run leaves for its reader, by the unmodified binary.
+
+A loopback S3 server counts the requests, and the summary has to have the same
+numbers. Cases with workers start a private loopback sshd and need its client.
+"""
+
+import json
+import os
+import pty
+import re
+import stat
+import subprocess
+
+import deletes
+import integrity
+import mixed
+import rdma_integrity
+from integrity import SECRET, fleet
+from rdma_integrity import LO, fake, prepare
+
+CASES = {}
+
+
+def case(function):
+    CASES[function.__name__.replace("_", "-")] = function
+    return function
+
+
+class Run(rdma_integrity.Run):
+    def __init__(self, options, work, *args, **settings):
+        self.binary = options.binary
+        super().__init__(options, work, *args, **settings)
+
+    def sent(self):
+        """The requests by their method."""
+        return {name: count for name, count in self.count.items() if name.isupper()}
+
+    def json(self, name):
+        return json.loads((self.work / name).read_text())
+
+    def params(self):
+        return self.json("spt_run_params.json")
+
+    def text(self):
+        """The saved summary, which was printed too."""
+        text = self.report().read_text()
+        assert f"Auto-results: summary saved to {self.report()}" in self.output, self.output
+        assert SECRET not in text
+        return text
+
+    def value(self, label):
+        """What the summary says behind a label."""
+        (value,) = re.findall(rf"^  • {re.escape(label)} +(.*)$", self.text(), re.M)
+        return value
+
+    def rows(self, first):
+        """The cells of the table with this heading in its second column."""
+        tables = re.findall(r"^┌.*?^└", self.text(), re.M | re.S)
+        (table,) = [table for table in tables if first in table.split("\n")[1]]
+        rows = [[cell.strip() for cell in line.strip("│").split(" │ ")] for line in table.split("\n") if line[0] == "│"]
+        return {row[0]: dict(zip(rows[0], row)) for row in rows[1:]}
+
+    def warnings(self):
+        return re.findall(r"^  (?:⚠|•) (.*)$", self.text().partition("Warnings")[2], re.M)
+
+
+def write(n, *args, size="10KB"):
+    return ["write", "--label=pair", "-n", str(n), "-o", size, "--threads=2", *args]
+
+
+def spt(r, *args, code=0, cwd=None, env=()):
+    done = subprocess.run([r.binary, *map(str, args)], cwd=cwd or r.work.parent, stdout=subprocess.PIPE,
+                          stderr=subprocess.STDOUT, timeout=60, check=False,
+                          env={"HOME": str(r.work), "PATH": os.defpath, **dict(env)})
+    output = done.stdout.decode()
+    assert done.returncode == code, (args, done.returncode, output)
+    return output
+
+
+@case
+def a_run_is_summed_up(run, work):
+    r = run(write(30, "--cleanup", "--prefix=a/b"))
+    assert r.code == 0 and r.sent() == {"PUT": 30, "DELETE": 30}, r.output
+    text = r.text()
+    assert text in r.output and not r.warnings(), r.output
+    assert r.value("Workload") == "Write" and r.value("Object size") == "10.00 KiB (30 objects)", text
+    assert r.value("Bucket") == "fixture" and r.value("Options") == "cleanup" and r.value("Threads") == "2", text
+    assert r.value("Data moved") == "300.00 KiB" and "1 participant, consistency verified" in r.value("Engine"), text
+    rows = r.rows("Object Size")
+    assert [(name, row["Success"], row["Data Moved"], row["Failed"]) for name, row in rows.items()] == [
+        ("Create", "30", "300.00 KiB", "0"), ("Delete", "30 logical API requests", "—", "0")], rows
+    params, index, engine = r.params(), r.json("index.json"), r.json("engine.info.json")
+    steps = [step.name for step in r.steps]
+    assert steps == params["expectedStepIds"] == [step["stepId"] for step in index["steps"]], (steps, params, index)
+    for step, path in zip(index["steps"], r.steps):
+        files = {f["name"]: (f["size"], f["status"]) for f in step["files"]}
+        assert files == {f"log/{path.name}/{p.name}": (p.stat().st_size, "ok") for p in path.iterdir()}, files
+    assert {f["name"] for f in index["runFiles"]} == integrity.DESCRIPTION and "integrity" not in index, index
+    asked = params["scenarioParams"]
+    assert (asked["Bucket"], asked["Prefix"], asked["ObjectCount"], asked["Cleanup"]) == ("fixture", "a/b", 30, True), asked
+    assert params["lifecycle"] == {"workload": {"state": "COMPLETED"}} and params["workloadType"] == "write", params
+    assert params["resultsRoot"] == str(r.work) and asked["RunID"] == engine["run_id"], (params, engine)
+    (build,), (host,) = engine["builds"], engine["participants"]
+    assert (build["revision"], host["role"]) == (params["cli"]["revision"], "standalone"), engine
+    modes = {p.name: stat.S_IMODE(p.stat().st_mode) for p in r.work.iterdir() if p.is_file()}
+    assert modes.pop(r.report().name) == 0o644 and set(modes.values()) == {0o600} and not r.extra(), modes
+
+
+@case
+def each_run_makes_its_own_directory(run, work):
+    r = run(write(5))
+    home = r.work / "home"
+    home.mkdir()
+    mock = ["run", "mock", "-n", "20", "-o", "4KB", "--headless"]
+    assert "cannot read results" in spt(r, "results", cwd=home, code=1)
+    spt(r, *mock, cwd=home)
+    (first,) = (home / "results").iterdir()
+    spt(r, *mock, "--label=other", "--results-dir=results", cwd=home)
+    (second,) = set((home / "results").iterdir()) - {first}
+    assert first.name.startswith("mt-") and second.name.startswith("other-"), (first, second)
+    for listed in (spt(r, "results", cwd=home), spt(r, "results", home / "results")):
+        rows = [line.strip("│ ").split(" │ ") for line in listed.split("\n") if line.startswith("│")]
+        rows = [[cell.strip() for cell in row] for row in rows]
+        assert [(row[0], *row[2:]) for row in rows[1:]] == [
+            (second.name, "mock", "COMPLETED"), (first.name, "mock", "COMPLETED")], listed
+    (stored,) = second.glob("spt_*_results_summary.txt")
+    assert stored.name == f"spt_{second.name}_results_summary.txt"
+    text = stored.read_text()
+    assert spt(r, "results", second) == text and f"SPT Run Summary  •  {second.name}  •" in text, text
+    # It can be made again, also without the index.
+    stored.unlink()
+    assert spt(r, "results", second) == text
+    (second / "index.json").unlink()
+    assert spt(r, "results", second) == text
+    # This is how v5 has the files.
+    index = json.loads((first / "index.json").read_text())
+    text = spt(r, "results", first)
+    (first / f"spt_{first.name}_results_summary.txt").unlink()
+    for step in index["steps"]:
+        for file in step["files"]:
+            old = first / file["name"]
+            file["name"] = f"{step['stepId']}.{old.name}"
+            old.rename(first / file["name"])
+    (first / "index.json").write_text(json.dumps(index))
+    assert spt(r, "results", first) == text
+    assert "has no results of a run" in spt(r, "results", first / "log", code=1)
+    assert "Usage: spt results [DIR]" in spt(r, "results", "-x", code=2)
+    assert "Usage: spt results [DIR]" in spt(r, "results", "--help")
+    # An engine leaves no summary, but its files are enough for one.
+    spt(r, "engine", f"--log-dir={home / 'engine'}", "--load-op-limit-count=20", "--load-step-id=alone")
+    assert not (home / "engine/index.json").exists() and "│ Alone " in spt(r, "results", home / "engine")
+
+
+@case
+def a_read_has_a_seed(run, work):
+    r = run(["read", "--label=pair", "-n", "40", "--seed-objects=10", "-o", "10KB", "--threads=2", "--cleanup",
+             "--read-phase-pause-seconds=1"])
+    assert r.code == 0 and r.sent() == {"PUT": 10, "GET": 40, "DELETE": 10}, r.output
+    rows = r.rows("Object Size")
+    assert [(name, row["Success"]) for name, row in rows.items()] == [
+        ("Read", "40"), ("Delete", "10 logical API requests")], rows
+    assert len(r.params()["expectedStepIds"]) == len(r.json("index.json")["steps"]) == 3 and not r.warnings(), r.output
+
+
+@case
+def a_mixed_step_has_a_row_per_operation(run, work):
+    args = ["mixed", "--label=pair", "-d", "1s", "--seed-objects=20", "-o", "10KB", "--threads=2", "--get-distrib=40",
+            "--stat-distrib=30", "--put-distrib=20", "--delete-distrib=10"]
+    r = run(args, storage=mixed.Storage)
+    assert r.code == 0 and not r.warnings(), r.output
+    rows = r.rows("Configured")
+    counts = {name: (row["Configured"], int(row["Success"]), row["Failure"]) for name, row in rows.items()}
+    assert counts == {"READ": ("40%", r.count["GET"], "0"), "STAT": ("30%", r.count["HEAD"], "0"),
+                      "CREATE": ("20%", r.count["PUT"] - 20, "0"), "DELETE": ("10%", r.count["DELETE"], "0")}, (counts, r.count)
+    (total,) = r.rows("Object Size").values()
+    assert int(total["Success"]) == sum(count for _, count, _ in counts.values()), (total, counts)
+    asked = r.params()["scenarioParams"]
+    assert [asked[f"{name}Distrib"] for name in ("Get", "Stat", "Put", "Delete")] == [40, 30, 20, 10], asked
+    # v5 accepts no run of which one operation never worked.
+    r = run(args, storage=mixed.Storage, mode="seeds only")
+    failed = r.rows("Configured")["CREATE"]["Failure"]
+    assert r.code == 1 and f"every CREATE request of phase Mixed failed ({failed} failed, 0 succeeded)" in r.output, r.output
+    assert r.params()["lifecycle"]["workload"]["state"] == "COMPLETED" and len(r.warnings()) == 2, r.warnings()
+
+
+@case
+def a_delete_has_its_details(run, work):
+    r = run(["delete", "--label=pair", "-n", "60", "-o", "1KB", "--threads=2", "--delete-batch-size=20", "--verify"],
+            storage=deletes.Storage)
+    assert r.code == 0 and r.count["POST"] == 3, (r.count, r.output)
+    (step,), (found,) = zip(*r.params()["deleteMetrics"].items())
+    assert step == r.steps[1].name and found["objects"]["accepted"] == found["verification"]["verified_absent"] == 60, found
+    assert r.value("Requests").startswith("attempted 3, full success 3, partial 0, failed 0, unresolved 0"), r.text()
+    assert r.value("Objects").startswith("selected 60, attempted 60, accepted 60") and not r.warnings(), r.text()
+    # The terminal gets a part of it.
+    assert r.text() not in r.output and "report truncated; see file for full details" in r.output, r.output
+
+
+@case
+def a_run_that_ended_early_says_why(run, work):
+    r = run(write(0, "-d", "20s"), stop=lambda server: server.count["PUT"] > 50)
+    assert r.code == 1 and r.warnings() == ["The run was stopped before its end"], r.output
+    assert r.params()["lifecycle"]["workload"] == {"state": "STOPPED", "error": "run cancelled"}, r.params()
+    assert r.rows("Object Size")["Create"]["Success"] == str(r.total("CountSucc")) != "0", r.output
+    r = run(write(400, "--engine-override=load.op.limit.fail.count=3"), mode="refuse-some")
+    assert r.code == 0 and r.warnings()[0] == "Create: 4 requests failed", r.output
+    assert "stopped at its failure limit after 4 failed requests (load.op.limit.fail.count 3)" in r.warnings()[1], r.output
+    # A failure between the steps is one of the run.
+    r = run(write(5, "--provision-target-bucket=false", "-b", "gone"), storage=mixed.Storage)
+    assert r.code == 1 and r.warnings()[0].startswith('The run failed: target bucket "gone" does not exist'), r.output
+    assert r.rows("Object Size")["Create"]["Success"] == "—", r.output
+
+
+@case
+def a_refused_run_leaves_nothing(run, work):
+    for args, code in ((write(5, "--engine-override=storage.net.timeoutMilliSec=-7"), 2), (["read", "--items-file=none.csv"], 1),
+                       (["--scenario", "none.js"], 1)):
+        r = run(args)
+        assert r.code == code and not r.count and not [*r.work.iterdir()], (args, r.code, r.output, [*r.work.iterdir()])
+
+
+@case
+def a_script_is_kept(run, work):
+    script = work.with_name("steps.js")
+    source = """// A comment.
+        Load.config({"storage": {"driver": {"type": "dummy-mock"}}, "item": {"data": {"size": "1KB"}},
+                     "load": {"op": {"limit": {"count": 50}}, "step": {"id": "from-a-script"}}}).run();"""
+    script.write_text(source)
+    r = run(["--scenario", str(script)])
+    kept = r.work / "steps.js"
+    assert r.code == 0 and kept.read_text() == source and stat.S_IMODE(kept.stat().st_mode) == 0o600, r.output
+    assert r.value("Scenario file") == r.params()["scenarioStoredPath"] == str(kept) and r.value("Workload") == "Script", r.text()
+    assert r.rows("Object Size")["Script"]["Success"] == "50" and not r.warnings(), r.text()
+    assert {f["name"] for f in r.json("index.json")["runFiles"]} == integrity.DESCRIPTION | {"steps.js"}
+    # It can be there already, but another file stays.
+    script.write_text(source.replace("from-a-script", "another-one"))
+    r = run(["--scenario", str(script)], directory=r.work)
+    assert r.code == 0 and "Warning: the script was not copied to the results" in r.output, r.output
+    assert kept.read_text() == source and "scenarioStoredPath" not in r.params() and len(r.steps) == 2, r.params()
+    kept.write_text(source.replace("from-a-script", "a-third-one"))
+    r = run(["--scenario", str(kept)], directory=r.work)
+    assert r.code == 0 and "not copied" not in r.output and r.params()["scenarioStoredPath"] == str(kept), r.output
+    # These are the results of the last run only.
+    assert [step["stepId"] for step in r.json("index.json")["steps"]] == ["a-third-one"] and len(r.steps) == 3
+    assert list(r.rows("Object Size")) == ["One"], r.text()
+
+
+@case
+def evidence_of_a_verification_is_never_replaced(run, work):
+    first = run(integrity.write_verify(30, "--cleanup"),
+                damage=lambda n, path, data, meta: (data, {}) if n <= 5 else None)
+    assert first.code == 20 and integrity.counts(first.index()) == [30, 30, 25, 5, 5], first.output
+    assert first.value("Selection") == "selected 30, attempted 30, verified 25, remaining 5, corrupt 5", first.text()
+    assert first.output.index("Integrity artifacts") < first.output.index("SPT Run Summary"), first.output
+    assert first.params()["lifecycle"]["workload"]["state"] == "COMPLETED", first.params()
+    before = {p: p.read_bytes() for p in first.work.iterdir() if p.is_file()}
+    r = run(write(3), directory=first.work)
+    assert r.code == 0 and "this run gets no summary. Use a fresh one" in r.output and "Auto-results" not in r.output, r.output
+    assert before == {p: p.read_bytes() for p in first.work.iterdir() if p.is_file()}
+
+
+@case
+def a_file_that_cannot_be_written_is_a_warning(run, work):
+    for name, text, summed in (("index.json", "index.json was not saved", False),
+                               ("spt_run_params.json", "the options of the run were not saved", False),
+                               ("engine.info.json", "the options of the run were not saved", True)):
+        directory = work.with_name(f"{work.name}-{name}")
+        (directory / name).mkdir(parents=True)
+        r = run(write(3), directory=directory)
+        assert r.code == 0 and f"Warning: {text}" in r.output and len(r.objects) == 3, r.output
+        assert summed == r.report().exists() == ("SPT Run Summary" in r.output), r.output
+
+
+@case
+def a_terminal_gets_the_short_summary(run, work):
+    r = run(write(3))
+    main, side = pty.openpty()
+    home = r.work / "home"
+    home.mkdir()
+    process = subprocess.Popen([r.binary, "run", "mock", "-n", "20", "-o", "4KB", "--log-dir", str(home / "x")],
+                               cwd=home, stdin=side, stdout=side, stderr=side, close_fds=True,
+                               env={"HOME": str(home), "PATH": os.defpath, "TERM": "xterm"})
+    os.close(side)
+    shown = b""
+    try:
+        while data := os.read(main, 65536):
+            shown += data
+    except OSError:  # Nobody has the other side any more.
+        pass
+    os.close(main)
+    text = shown.decode().replace("\r", "")
+    assert process.wait(timeout=30) == 0 and "\nRun x (20" in text and "Totals: duration" in text, text
+    assert "SPT Run Summary" not in text and "SPT Run Summary" in (home / "x/spt_x_results_summary.txt").read_text(), text
+
+
+@case
+def workers_are_named(run, work):
+    with fleet(work) as workers:
+        r = run(write(41, *workers.args, "--interfaces=lo", "--host-interfaces=w1=none"))
+        assert r.code == 0 and r.rows("Object Size")["Create"]["Success"] == "41", r.output
+        params, engine = r.params(), r.json("engine.info.json")
+        assert params["hosts"] == [{"host": host, "original": host} for host in ("w0", "w1", "w2")], params
+        assert params["hostInterfaces"] == {"w1": "none"} and params["scenarioParams"]["Interfaces"] == ["lo"], params
+        assert [(one["node_id"], one["role"]) for one in engine["participants"]] == [
+            ("w0", "entry"), ("w1", "worker"), ("w2", "worker")], engine
+        assert r.value("Hosts (3)") == "w0, w1, w2" and "3 participants, consistency verified" in r.value("Engine"), r.text()
+        assert r.value("Interfaces") == "lo" and r.value("Host interfaces") == "w1=none" and not r.warnings(), r.text()
+        # One that is lost leaves the numbers of the others.
+        r = run(write(0, "-d", "20s", *workers.args), stop=lambda server: server.count["PUT"] > 50, act=workers.kill_one)
+        assert r.code == 1 and r.params()["lifecycle"]["workload"]["state"] == "FAILED", r.output
+        assert r.warnings()[0].startswith("The run failed: ") and "Artifact Health" in r.text(), r.text()
+
+
+class Lost(rdma_integrity.Storage):
+    """A worker can be gone before the service has its data."""
+    def receive(self):
+        self.directory = self.home
+        try:
+            return super().receive()
+        except AssertionError:
+            return b"", []
+
+
+@case
+def the_data_path_has_the_counters_of_rdma(run, work):
+    device = fake(Run.options)
+    with fleet(work, more=" ".join(f"{name}={value}" for name, value in device[1].items())) as workers:
+        for args in ([], workers.args):
+            r = run(write(40, *LO, *args), device=device)
+            assert r.code == 0 and r.count["token"] == 40 and not r.warnings(), r.output
+            (step,), (stats,) = zip(*r.params()["driverStats"].items())
+            counters = stats["counters"]
+            assert step == r.steps[0].name and stats["driver"] == "s3-rdma" and stats.get("reporting") == (3 if args else None), stats
+            assert counters["rdma_requests_sent"] == counters["rdma_transferred"] == 40 and "driverStatsError" not in r.params(), stats
+            assert stats["gauges"] == {"drivers": 3 if args else 1, "transport_available": 3 if args else 1}, stats
+            assert r.value("Requests") == "40 transfers reported over RDMA, 0 payload requests sent over HTTP", r.text()
+        # Nobody knows what a lost worker has sent.
+        r = run(write(0, "-d", "20s", *LO, *workers.args), storage=type("Handler", (Lost,), {"home": device[0]}),
+                stop=lambda server: server.count["PUT"] > 50, act=workers.kill_one)
+        assert r.code == 1 and "driverStats" not in r.params() and "RDMA Data Path" not in r.text(), r.params()
+        assert any(text.startswith("S3-RDMA driver statistics are not available") for text in r.warnings()), r.text()
+    r = run(write(5, *LO[:-1], "1MB"))
+    assert r.code == 0 and r.value("Requests") == "0 transfers reported over RDMA, 5 payload requests sent over HTTP", r.output
+    assert r.warnings() == ["Create: the S3-RDMA driver ran and no payload moved over RDMA"], r.text()
+
+
+if __name__ == "__main__":
+    integrity.main(CASES, prepare, Run)

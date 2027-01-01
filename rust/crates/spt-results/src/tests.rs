@@ -298,6 +298,13 @@ fn a_seed_says_what_it_has_left() {
         &[("config.yaml", &SEED.replace("count: 20, ", ""))],
     );
     assert!(run.load().warnings.is_empty());
+
+    // v5, which has no custody, counts the requests of uploads in parts.
+    let parts = format!("{SEED}item: {{data: {{ranges: {{threshold: 5MB}}}}}}\n");
+    run.step("mt-1-seed", &[("config.yaml", &parts)]);
+    assert_eq!(run.load().warnings, [text]);
+    fs::remove_file(run.0.path().join("log/mt-1-seed/custody.json")).unwrap();
+    assert!(run.load().warnings.is_empty());
 }
 
 #[test]
@@ -509,4 +516,38 @@ fn only_steps_of_the_run_are_in_its_index() {
     );
     let nothing = Index::look(&root.join("nowhere"), None, []).unwrap();
     assert!(nothing.steps.is_empty());
+}
+
+#[test]
+fn runs_are_listed_from_the_newest() {
+    let parent = tempfile::tempdir().unwrap();
+    let root = parent.path();
+    assert_eq!(runs(root).unwrap(), None);
+    for (name, file, text) in [
+        (
+            "old",
+            PARAMS,
+            r#"{"generatedAt":"2026-11-15T07:00:00-05:00","workloadType":"read","lifecycle":{"workload":{"state":"FAILED"}}}"#,
+        ),
+        ("new", INDEX, "{}"),
+        ("none", "other.json", "{}"),
+        ("direct/log/step", "engine.build.json", "{}"),
+    ] {
+        fs::create_dir_all(root.join(name)).unwrap();
+        fs::write(root.join(name).join(file), text).unwrap();
+    }
+    fs::write(root.join("a.txt"), "").unwrap();
+    let table = runs(root).unwrap().unwrap();
+    let rows: Vec<Vec<&str>> = table
+        .lines()
+        .filter(|line| line.starts_with('│'))
+        .map(|line| line.trim_matches('│').split(" │ ").map(str::trim).collect())
+        .collect();
+    assert_eq!(rows[0], ["Run", "Ended (UTC)", "Workload", "State"]);
+    let mut newest = [rows[1][0], rows[2][0]];
+    newest.sort();
+    assert_eq!(newest, ["direct", "new"]);
+    assert_eq!(rows[3], ["old", "2026-11-15 12:00:00", "read", "FAILED"]);
+    assert_eq!(rows.len(), 4);
+    assert!(!is_run(root) && is_run(&root.join("direct")));
 }

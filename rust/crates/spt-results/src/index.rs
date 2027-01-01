@@ -57,7 +57,7 @@ pub struct File {
 }
 
 /// The outcome of a verification.
-#[derive(Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Integrity {
     pub complete: bool,
@@ -78,7 +78,7 @@ pub struct Integrity {
     pub digest_performance: Digests,
 }
 
-#[derive(Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Digests {
     pub objects: u64,
@@ -92,7 +92,7 @@ pub struct Digests {
     pub phases: Vec<PhaseDigests>,
 }
 
-#[derive(Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct PhaseDigests {
     pub phase: String,
@@ -103,7 +103,8 @@ pub struct PhaseDigests {
     pub additional_payload_passes: u64,
 }
 
-fn stamp(time: SystemTime) -> String {
+/// As the files of a run have it.
+pub fn stamp(time: SystemTime) -> String {
     let time = OffsetDateTime::from(time).truncate_to_second();
     time.format(&Rfc3339).unwrap_or_default()
 }

@@ -1,8 +1,7 @@
 //! `write-verify` and `read-verify` as whole runs. Stage the user's manifest
 //! before the steps. After them, reconcile what they left into one set of
 //! files and an index, and judge whether the run proved its objects.
-use super::{Outcome, cancellation, failure};
-use serde::Serialize;
+use super::{Outcome, cancellation, failure, results};
 use spt_cli::{
     Run,
     verification::{INPUT, STAGER, Source, VERIFIED, Verification, WRITTEN},
@@ -18,20 +17,19 @@ use spt_integrity::{
     },
     validate, write_record,
 };
+use spt_results::{Digests, INDEX, Index, Integrity, PhaseDigests};
 use std::{
     fs::{self, File},
     io::{self, Read, Seek, Write},
     path::{Path, PathBuf},
     sync::atomic::{AtomicBool, Ordering::Relaxed},
-    time::{Duration, SystemTime},
+    time::Duration,
 };
-use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 use tokio::runtime::Runtime;
 
 /// Stored objects are damaged. Every other failure has the code 1.
 const CORRUPT: u8 = 20;
 const REMAINING: &str = "verify-remaining.csv";
-const INDEX: &str = "index.json";
 
 /// The files of a run, in the order of the index.
 fn files() -> impl Iterator<Item = String> {
@@ -56,7 +54,7 @@ fn files() -> impl Iterator<Item = String> {
 
 /// Refuse a directory with the evidence of another run, before any request.
 /// Copy a supplied manifest in canonical form beside the other results.
-pub fn stage(run: &Run, id: i64, cancel: &AtomicBool) -> Outcome {
+pub fn stage(run: &Run, cancel: &AtomicBool) -> Outcome {
     let Some(spec) = &run.verification else {
         return Ok(());
     };
@@ -65,7 +63,7 @@ pub fn stage(run: &Run, id: i64, cancel: &AtomicBool) -> Outcome {
     let Source::Supplied(path) = &spec.source else {
         return Ok(());
     };
-    canonical(path, &run.output, id, cancel)
+    canonical(path, &run.output, run.id, cancel)
         .map_err(|e| failure(format!("cannot use the manifest of --items-file: {e}")))
 }
 
@@ -115,7 +113,7 @@ fn canonical(source: &Path, root: &Path, id: i64, cancel: &AtomicBool) -> Result
 /// Reconcile a run whose steps have ended, and add what it proved to its
 /// result. The returned text is for the user. A new signal ends the work, so
 /// that a cancelled run still gets its evidence.
-pub fn conclude(rt: &Runtime, run: &Run, id: i64, result: Outcome) -> (Outcome, Option<String>) {
+pub fn conclude(rt: &Runtime, run: &Run, result: Outcome) -> (Outcome, Option<String>) {
     let Some(spec) = &run.verification else {
         return (result, None);
     };
@@ -131,11 +129,11 @@ pub fn conclude(rt: &Runtime, run: &Run, id: i64, result: Outcome) -> (Outcome, 
         root: &run.output,
         steps,
         spec,
-        id,
+        id: run.id,
         cancel: &cancel,
-        summary: Summary {
+        summary: Integrity {
             verification_deferred: spec.reader.is_none(),
-            ..Summary::default()
+            ..Integrity::default()
         },
         rows: 0,
         samples: Vec::new(),
@@ -164,101 +162,32 @@ pub fn conclude(rt: &Runtime, run: &Run, id: i64, result: Outcome) -> (Outcome, 
     (end.verdict(result), Some(end.report()))
 }
 
-/// The `integrity` object of the index. Names and order are those of v5.
-#[derive(Default, Serialize)]
-struct Summary {
-    complete: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    finalization_error: Option<String>,
-    selection_counts_valid: bool,
-    selection_source_count: u64,
-    selection_unique_count: u64,
-    selection_count: u64,
-    excluded_delete_marker_count: u64,
-    verification_attempted_count: u64,
-    verification_deferred: bool,
-    verified_count: u64,
-    corrupt_count: u64,
-    remaining_count: u64,
-    empty_selection: bool,
-    empty_allowed: bool,
-    digest_performance: Digests,
-}
-
-#[derive(Default, Serialize)]
-struct Digests {
-    objects: u64,
-    bytes: u64,
-    hash_worker_seconds: f64,
-    mean_worker_hash_mib_per_second: f64,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    initial_write_delay_seconds_max_node: Option<f64>,
-    additional_payload_passes: u64,
-    phases: Vec<PhaseDigests>,
-}
-
-#[derive(Serialize)]
-struct PhaseDigests {
-    phase: &'static str,
-    objects: u64,
-    bytes: u64,
-    hash_worker_seconds: f64,
-    mean_worker_hash_mib_per_second: f64,
-    additional_payload_passes: u64,
-}
-
-impl Digests {
-    /// Add all nodes of one phase.
-    fn add(&mut self, phase: Phase, nodes: &[Work]) {
-        let objects = nodes.iter().map(|work| work.objects).sum();
-        let bytes = nodes.iter().map(|work| work.bytes).sum();
-        let seconds = nodes.iter().map(|work| work.seconds).sum::<f64>();
-        let passes = nodes.iter().map(|work| work.passes).sum();
-        let delays = nodes.iter().filter_map(|work| work.first_request);
-        self.initial_write_delay_seconds_max_node = delays
-            .chain(self.initial_write_delay_seconds_max_node)
-            .reduce(f64::max);
-        self.objects += objects;
-        self.bytes += bytes;
-        self.hash_worker_seconds += seconds;
-        self.mean_worker_hash_mib_per_second =
-            rate(self.bytes, self.hash_worker_seconds).unwrap_or(0.0);
-        self.additional_payload_passes += passes;
-        if objects > 0 {
-            self.phases.push(PhaseDigests {
-                phase: phase.as_str(),
-                objects,
-                bytes,
-                hash_worker_seconds: seconds,
-                mean_worker_hash_mib_per_second: rate(bytes, seconds).unwrap_or(0.0),
-                additional_payload_passes: passes,
-            });
-        }
+/// Add all nodes of one phase.
+fn add(total: &mut Digests, phase: Phase, nodes: &[Work]) {
+    let objects = nodes.iter().map(|work| work.objects).sum();
+    let bytes = nodes.iter().map(|work| work.bytes).sum();
+    let seconds = nodes.iter().map(|work| work.seconds).sum::<f64>();
+    let passes = nodes.iter().map(|work| work.passes).sum();
+    let delays = nodes.iter().filter_map(|work| work.first_request);
+    total.initial_write_delay_seconds_max_node = delays
+        .chain(total.initial_write_delay_seconds_max_node)
+        .reduce(f64::max);
+    total.objects += objects;
+    total.bytes += bytes;
+    total.hash_worker_seconds += seconds;
+    total.mean_worker_hash_mib_per_second =
+        rate(total.bytes, total.hash_worker_seconds).unwrap_or(0.0);
+    total.additional_payload_passes += passes;
+    if objects > 0 {
+        total.phases.push(PhaseDigests {
+            phase: phase.as_str().into(),
+            objects,
+            bytes,
+            hash_worker_seconds: seconds,
+            mean_worker_hash_mib_per_second: rate(bytes, seconds).unwrap_or(0.0),
+            additional_payload_passes: passes,
+        });
     }
-}
-
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-struct Index<'a> {
-    output_dir: String,
-    generated_at: String,
-    run_files: Vec<RunFile>,
-    #[serde(rename = "integrity")]
-    summary: &'a Summary,
-}
-
-#[derive(Serialize)]
-struct RunFile {
-    name: String,
-    size: u64,
-    status: &'static str,
-    modified: String,
-    content_type: &'static str,
-}
-
-fn stamp(time: SystemTime) -> String {
-    let time = OffsetDateTime::from(time).truncate_to_second();
-    time.format(&Rfc3339).unwrap_or_default()
 }
 
 #[derive(Default)]
@@ -352,7 +281,7 @@ struct Conclusion<'a> {
     spec: &'a Verification,
     id: i64,
     cancel: &'a AtomicBool,
-    summary: Summary,
+    summary: Integrity,
     /// The failed objects that the evidence names, and some of them for the
     /// console.
     rows: u64,
@@ -560,7 +489,7 @@ impl Conclusion<'_> {
                     nodes.push(work);
                     Ok(())
                 })?;
-                total.add(phase, &nodes);
+                add(&mut total, phase, &nodes);
             }
             let mut staged = Staged::new(self.root)?;
             staged.file().write_all(&table).map_err(io)?;
@@ -573,35 +502,11 @@ impl Conclusion<'_> {
     }
 
     fn index(&self) -> Result<(), Error> {
-        let mut run_files = Vec::new();
-        for name in files() {
-            let Ok(data) = self.root.join(&name).metadata() else {
-                continue;
-            };
-            run_files.push(RunFile {
-                size: data.len(),
-                status: "ok",
-                modified: data.modified().map(stamp).unwrap_or_default(),
-                content_type: if name.ends_with(".csv") {
-                    "text/csv"
-                } else {
-                    "application/json"
-                },
-                name,
-            });
-        }
-        let index = Index {
-            output_dir: self.root.to_string_lossy().into_owned(),
-            generated_at: stamp(SystemTime::now()),
-            run_files,
-            summary: &self.summary,
-        };
-        let mut staged = Staged::new(self.root)?;
-        serde_json::to_writer_pretty(staged.file(), &index)
-            .map_err(io::Error::from)
-            .and_then(|()| staged.file().write_all(b"\n"))
-            .map_err(|e| Error::Io("write it", e))?;
-        staged.create(&self.root.join(INDEX))
+        let names = files().chain(results::NAMES.map(str::to_owned));
+        let index = Index::look(self.root, Some(self.id), names);
+        let mut index = index.map_err(|e| Error::Io("look for the files", e))?;
+        index.integrity = Some(self.summary.clone());
+        results::json(self.root, &index)?.create(&self.root.join(INDEX))
     }
 
     /// Corruption outranks every other failure, but hides none.

@@ -7,6 +7,7 @@ mod index;
 mod params;
 mod render;
 mod rows;
+mod runs;
 mod settings;
 mod summary;
 #[cfg(test)]
@@ -14,8 +15,9 @@ mod tests;
 mod text;
 
 pub use identity::{Build, Identity, Node};
-pub use index::{Digests, File, Index, Integrity, PhaseDigests, StepFiles};
+pub use index::{Digests, File, Index, Integrity, PhaseDigests, StepFiles, stamp};
 pub use params::{DriverStats, Host, Launcher, Lifecycle, Params, Phase, Workload};
+pub use runs::{is_run, runs};
 pub use summary::Summary;
 
 use std::path::{Path, PathBuf};

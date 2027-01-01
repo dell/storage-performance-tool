@@ -1,6 +1,6 @@
 //! The controller retains file access and script execution. Only the fixed
 //! set of admitted sessions can receive a private participant configuration.
-use super::*;
+use super::{results::Ledger, *};
 use spt_bin::{
     Resolved,
     distributed::{DistributedStep, Slices},
@@ -9,6 +9,7 @@ use spt_build_info::EngineBuildInfo;
 use spt_cli::{Run, verify::Verify};
 use spt_cluster::fleet::Fleet;
 use spt_orchestrator::RemoteWorker;
+use spt_results::Host;
 
 /// Resolve one step for the whole fleet, in launch order.
 fn resolve(
@@ -66,26 +67,30 @@ fn plans<'a>(
 pub fn run(
     rt: &Runtime,
     scenario: &mut Scenario,
-    run: &Run,
-    id: i64,
+    run: &mut Run,
     options: &Verify,
     source: Option<&str>,
 ) -> Outcome {
     let display = Arc::new(std::sync::OnceLock::new());
     let ui = display.clone();
     let (headless, minimal) = (run.headless, run.minimal);
+    let ledger = Arc::new(Ledger::default());
+    let kept = ledger.clone();
     scenario.publish = Arc::new(move |row| {
+        kept.keep(&row);
         ui.get_or_init(|| spt_tui::Display::new(headless, minimal))
             .update(&row);
     });
     let resolved = resolve_steps(scenario, Some(run), options, source)?;
     let ready = preflight(&resolved, scenario, options)?;
-    verification::stage(run, id, &scenario.cancel)?;
+    verification::stage(run, &scenario.cancel)?;
     let _input = deletion::stage(run, &scenario.cancel)?;
+    let who = Some((&*run, &*ledger));
     let result = ready
-        .dispatch(rt.handle(), scenario, Some(run), options, source)
+        .dispatch(rt.handle(), scenario, who, options, source)
         .and_then(|()| remove_temporary_items(run));
-    let (result, report) = verification::conclude(rt, run, id, result);
+    let known = (&*ledger, &*scenario.cancel);
+    let (result, report) = results::conclude(rt, run, known, source, result);
     if result.is_ok()
         || display.get().is_some()
         || (!matches!(result, Err((2, _))) && run.output.join("log").is_dir())
@@ -94,7 +99,7 @@ pub fn run(
             .get_or_init(|| spt_tui::Display::new(headless, minimal))
             .finish(result.is_ok(), &run.output);
     }
-    if let Some(report) = report {
+    if !report.is_empty() {
         spt_tui::report(report);
     }
     result
@@ -103,12 +108,11 @@ pub fn run(
 pub fn dispatch(
     rt: &tokio::runtime::Handle,
     scenario: &Scenario,
-    run: Option<&Run>,
     options: &Verify,
     source: Option<&str>,
 ) -> Outcome {
-    let resolved = resolve_steps(scenario, run, options, source)?;
-    preflight(&resolved, scenario, options)?.dispatch(rt, scenario, run, options, source)
+    let resolved = resolve_steps(scenario, None, options, source)?;
+    preflight(&resolved, scenario, options)?.dispatch(rt, scenario, None, options, source)
 }
 
 fn hosts(options: &Verify) -> Vec<&str> {
@@ -269,11 +273,12 @@ impl Preflight<'_> {
         self,
         rt: &tokio::runtime::Handle,
         scenario: &Scenario,
-        run: Option<&Run>,
+        run: Option<(&Run, &Ledger)>,
         options: &Verify,
         source: Option<&str>,
     ) -> Outcome {
         let Self { resolved, prepared } = self;
+        let (run, ledger) = run.unzip();
         let hosts = hosts(options);
         let results = rt.block_on(controller::launch(options, &scenario.cancel))?;
         let mut members = Vec::new();
@@ -290,6 +295,13 @@ impl Preflight<'_> {
                     spt_tui::diagnostic(format!("Worker {} unavailable: {reason}", host.label))
                 }
             }
+        }
+        if let Some((ledger, build)) = ledger.zip(reference.as_ref()) {
+            let hosts = admitted.iter().map(|&i| Host {
+                host: options.hosts[i].address.clone(),
+                original: options.hosts[i].label.clone(),
+            });
+            ledger.admit(hosts.collect(), build);
         }
         let mut fleet = Fleet::new(members);
         let mut spoiled = false;

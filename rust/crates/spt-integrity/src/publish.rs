@@ -76,6 +76,16 @@ impl Staged {
         sync_directory(path)
     }
 
+    /// Take the place of an existing file.
+    pub fn replace(mut self, path: &Path) -> Result<(), Error> {
+        self.sync()?;
+        self.0
+            .persist(path)
+            .map_err(|e| e.error)
+            .context("publish a file")?;
+        sync_directory(path)
+    }
+
     /// Like `create`, but accept an existing file with the same bytes. This
     /// lets an interrupted run be finished later.
     pub fn create_or_match(mut self, path: &Path) -> Result<(), Error> {

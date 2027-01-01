@@ -28,6 +28,8 @@ from urllib.parse import parse_qs, unquote_to_bytes, urlsplit
 from cluster_recovery import descendants, loopback
 
 SECRET = "unpublished-test-key"
+# Each `spt run` describes itself in these files.
+DESCRIPTION = {"engine.info.json", "spt_run_params.json"}
 META = "x-amz-meta-spt-integrity-"
 MANIFEST = ["bucket", "key", "size", "version_id"]
 FAILURES = ("timestamp,node,step,driver,key,requested_version_id,returned_version_id,request_id,reason,algorithm,"
@@ -296,13 +298,23 @@ class Run:
             assert not list(step.glob(".spt-*")), "staged files were left behind"
 
         assert not list(work.glob(".spt-*")), "staged files were left behind"
+        for path in work.iterdir():
+            assert not path.is_file() or SECRET not in path.read_text(), path
+
+    def report(self):
+        """Where the summary of a run is."""
+        return self.work / f"spt_{self.work.name}_results_summary.txt"
+
+    def extra(self):
+        """What lies beside the steps and not in each results directory."""
+        return {p.name for p in self.work.iterdir()} - {"log", "index.json", self.report().name, *DESCRIPTION}
 
     def index(self):
         """The integrity summary, once the listed files are the ones there."""
         index = json.loads((self.work / "index.json").read_text())
         files = {f["name"]: f["size"] for f in index["runFiles"]}
         assert files == {p.name: p.stat().st_size for p in self.work.iterdir()
-                         if p.is_file() and p.name != "index.json"}, files
+                         if p.is_file() and p not in (self.work / "index.json", self.report())}, files
         assert index["outputDir"] == str(self.work) and index["generatedAt"].endswith("Z")
         return index["integrity"]
 

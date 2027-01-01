@@ -347,6 +347,12 @@ impl Selection {
 }
 
 impl Paths {
+    /// What the lanes of a step with RDMA have done, once [`Self::release`]
+    /// has returned.
+    pub(crate) fn counted(&self) -> Option<spt_results::DriverStats> {
+        self.rdma.as_ref().map(rdma::Shared::counted)
+    }
+
     /// Return the registered memory and device handles once every lane has
     /// ended. A failure must not be reported as a clean step.
     pub(crate) fn release(&self) -> Result<(), String> {

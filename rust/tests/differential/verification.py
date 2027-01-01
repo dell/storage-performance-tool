@@ -248,8 +248,12 @@ class Pair:
         self.output = (result.stdout + result.stderr).decode()
         root = directory / "out"
         index = json.loads((root / "index.json").read_text())
-        files = {path.name: content(path) for path in root.iterdir() if path.is_file() and path.name != "index.json"}
+        files = {path.name: content(path) for path in root.iterdir()
+                 if path.is_file() and path.name not in ("index.json", "spt_out_results_summary.txt")}
         assert {f["name"] for f in index["runFiles"]} == set(files), index
+        # v5 writes them too, but not in the function that is compared here.
+        for name in integrity.DESCRIPTION:
+            del files[name]
         return result.returncode, {"verdict": verdict(index["integrity"]), "objects left": held(server),
                                    "objects stored": server.stored, "files": self.portable(files)}
 

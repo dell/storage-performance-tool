@@ -782,6 +782,7 @@ impl Collection {
         let mut stalled = false;
         let mut gap = false;
         let mut entry_row = None;
+        let mut drivers = counted::Fleet::default();
         let mut lifecycle = format!("{}\n", artifacts::HEADER);
         let mut range_rows = String::new();
         let mut uploads = Uploads::new(dir);
@@ -867,6 +868,7 @@ impl Collection {
             receipt.proof.keep(dir, i, manifest(&outputs))?;
             proofs.push((name.clone(), receipt.proof));
             corrupt += receipt.corrupt;
+            drivers.add(&receipt.counted);
             let file = worker
                 .as_mut()
                 .and_then(|e| e.files.remove(&Artifact::Buckets));
@@ -894,6 +896,7 @@ impl Collection {
             {
                 let mut row = m.node_json(engine, started);
                 set_state(&mut row, receipt.state);
+                counted::tell(&mut row, &receipt.counted);
                 entry_row = Some(row);
             }
             inputs.push((name, receipt.measurement));
@@ -1000,6 +1003,7 @@ impl Collection {
             "FAILED"
         };
         set_state(&mut row, state);
+        drivers.tell(&mut row, complete);
         publish(pair(entry_row, row));
         if let Some(reason) = unproven {
             return Ok(Err(reason));

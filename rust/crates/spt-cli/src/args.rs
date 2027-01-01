@@ -172,9 +172,10 @@ pub(super) struct Flags {
     pub attach_existing: bool,
     #[arg(long, default_value_t = 0)]
     pub auto_terminate_seconds: u64,
-    /// Root containing log/<step-id>/ (default ./results/<label>-<timestamp>).
+    /// Each run makes its directory <label>-<timestamp> in this one (default ./results).
     #[arg(long, conflicts_with = "log_dir", alias = "output")]
     pub results_dir: Option<PathBuf>,
+    /// Exactly this directory for the results of the run (SPT_LOG_DIR).
     #[arg(long)]
     pub log_dir: Option<PathBuf>,
     #[arg(long, default_value = "mt")]

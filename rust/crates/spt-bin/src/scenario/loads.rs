@@ -478,6 +478,8 @@ impl PreparedStep {
         }
         let mut row = loads.rows().json();
         set_state(&mut row, verdict.state());
+        let paths = loads.all.iter().map(|load| load.step.paths.as_deref());
+        counted::add(&mut row, paths.zip(std::iter::repeat(1)));
         publish(row);
         verdict.result()
     }

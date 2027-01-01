@@ -51,13 +51,18 @@ impl MixedFlags {
         )
     }
 
-    fn weights(&self, listed: bool) -> Result<[(&'static str, i32); 4], String> {
-        let weights = [
+    /// The percentages, which nobody has checked yet.
+    pub fn shares(&self) -> [(&'static str, i32); 4] {
+        [
             ("get", self.get_distrib.unwrap_or(45)),
             ("put", self.put_distrib.unwrap_or(15)),
             ("delete", self.delete_distrib.unwrap_or(10)),
             ("stat", self.stat_distrib.unwrap_or(30)),
-        ];
+        ]
+    }
+
+    fn weights(&self, listed: bool) -> Result<[(&'static str, i32); 4], String> {
+        let weights = self.shares();
         if let Some((name, n)) = weights.iter().find(|(_, n)| *n < 0) {
             return Err(format!(
                 "negative distribution value for --{name}-distrib ({n})"

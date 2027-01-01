@@ -46,6 +46,9 @@ fn due(cancel: &AtomicBool, phase: &spt_cli::Step) -> Result<bool, (u8, String)>
         std::thread::sleep(Duration::from_millis(20));
     }
     // A list that is gone is an error of the phase.
-    let empty = |list: &PathBuf| list.metadata().is_ok_and(|file| file.len() == 0);
-    Ok(!phase.optional.as_ref().is_some_and(empty))
+    Ok(!phase.optional.as_deref().is_some_and(is_empty))
+}
+
+pub fn is_empty(list: &Path) -> bool {
+    list.metadata().is_ok_and(|file| file.len() == 0)
 }

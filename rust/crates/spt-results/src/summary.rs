@@ -39,7 +39,8 @@ pub struct Summary {
     pub(crate) steps: Vec<Step>,
     /// Planned steps that are not in the results.
     pub(crate) absent: Vec<String>,
-    /// Sorted, and each only once.
+    /// How the run ended, if it did so early, and then the others, sorted and
+    /// each only once.
     pub(crate) warnings: Vec<String>,
 }
 
@@ -103,6 +104,13 @@ pub(crate) struct Sums {
     pub failed: u64,
     /// The steps that should have some.
     pub missing: Vec<String>,
+}
+
+/// A time in UTC, for a reader.
+pub(crate) fn short(time: OffsetDateTime) -> String {
+    let format = format_description!("[year]-[month]-[day] [hour]:[minute]:[second]");
+    let time = time.to_offset(UtcOffset::UTC).format(format);
+    time.unwrap_or_default()
 }
 
 pub(crate) fn capital(text: &str) -> String {
@@ -239,7 +247,7 @@ fn steady(
 }
 
 impl Params {
-    fn read(root: &Path) -> Result<Option<Self>, String> {
+    pub(crate) fn read(root: &Path) -> Result<Option<Self>, String> {
         match fs::read(root.join(PARAMS)) {
             Ok(text) => serde_json::from_slice(&text)
                 .map(Some)
@@ -678,6 +686,7 @@ impl Summary {
         }
         warnings.sort();
         warnings.dedup();
+        warnings.splice(..0, params.lifecycle.workload.trouble());
         let there = |id: &String| steps.iter().any(|step| step.id == *id);
         let mut absent: Vec<_> = params
             .expected_step_ids
@@ -690,8 +699,6 @@ impl Summary {
         let time = time
             .iter()
             .find_map(|text| OffsetDateTime::parse(text, &Rfc3339).ok());
-        let format = format_description!("[year]-[month]-[day] [hour]:[minute]:[second]");
-        let time = time.and_then(|time| time.to_offset(UtcOffset::UTC).format(format).ok());
         // The directory can have another name since the run.
         let name = Path::new(&params.results_root).file_name();
         Ok(Self {
@@ -699,7 +706,7 @@ impl Summary {
                 || run_name(root),
                 |name| name.to_string_lossy().into_owned(),
             ),
-            at: time.unwrap_or_default(),
+            at: time.map(short).unwrap_or_default(),
             identity: Identity::read(root, &index, &params),
             event_loops: evidence::event_loops(root, &index.steps),
             integrity: index.integrity,

@@ -10,6 +10,7 @@ workspace = true
 
 [dependencies]
 spt-core = { path = "../spt-core" }
+spt-results = { path = "../spt-results" }
 serde_json.workspace = true
 clap.workspace = true
 dotenvy.workspace = true

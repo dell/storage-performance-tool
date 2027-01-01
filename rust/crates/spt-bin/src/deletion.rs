@@ -237,6 +237,13 @@ pub fn clean_up(
     Ok(())
 }
 
+/// Whether a phase had nothing to do, as an earlier one has left it a list
+/// without any object.
+pub fn needless(phase: &spt_cli::Step, cancel: &AtomicBool) -> bool {
+    let list = phase.optional.as_deref();
+    list.is_some_and(|list| super::phases::is_empty(list) || matches!(count(list, cancel), Ok(0)))
+}
+
 fn count(list: &Path, cancel: &AtomicBool) -> Result<u64, Error> {
     let mut rows = Manifest::new(verification::open(list, cancel)?)?;
     let mut n = 0;

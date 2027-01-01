@@ -131,8 +131,9 @@ With `--range-size`, the read phase requests only a part of each object. See
   step to a fresh copy of those defaults. **Never print, archive, or forward
   these arguments to a subprocess.** They can contain credentials. Redact
   engine diagnostics and effective configuration before publishing them.
-- Use `output: PathBuf` as `home_dir`. An explicit `--log-dir` or
-  `--results-dir` chooses that exact directory. Each `Step` in `steps: Vec<Step>`
+- Use `output: PathBuf` as `home_dir`. `--log-dir` chooses that exact directory,
+  and `--results-dir` the one in which each run makes its own. `params` has the
+  options that the results repeat, none of them a secret. Each `Step` in `steps: Vec<Step>`
   has a `class: String` and a nested `overlay: serde_json::Value`. Run steps in
   order, closing the inventory before starting the next phase. Read
   `phase_pause_seconds: u64` between phases and honor

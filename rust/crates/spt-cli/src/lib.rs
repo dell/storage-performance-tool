@@ -5,6 +5,7 @@ pub mod delete;
 mod hosts;
 mod mixed;
 pub mod nic_plan;
+mod params;
 mod parts;
 mod plan;
 mod range;
@@ -20,6 +21,7 @@ use args::{Environment, Flags, Workload};
 use clap::{CommandFactory, Parser};
 use parts::{Parts, Whole};
 use serde_json::Value;
+use spt_results::Params;
 use std::path::{Path, PathBuf};
 
 pub const EXIT_SUCCESS: u8 = 0;
@@ -35,6 +37,8 @@ pub struct Run {
     pub host_interfaces: std::collections::HashMap<String, Vec<String>>,
     /// Native home_dir. The engine writes log/<step-id>/ below this directory.
     pub output: PathBuf,
+    /// What the results say about the run, as far as the options tell it.
+    pub params: Params,
     pub steps: Vec<Step>,
     /// Private config setters. Pass in process only, before merging the step overlays.
     pub engine_args: Vec<String>,
@@ -171,20 +175,26 @@ impl Flags {
                 })
                 .collect(),
         };
+        let given = self.log_dir.iter().chain(&self.results_dir);
+        if given.into_iter().any(|dir| dir.as_os_str().is_empty()) {
+            return Err("empty results directory".into());
+        }
+        let below = |root: &Path| root.join(format!("{label}-{stamp}"));
         let output = self
             .log_dir
             .take()
-            .or(self.results_dir.take())
+            .or_else(|| self.results_dir.take().map(|root| below(&root)))
             .or_else(|| env.get("SPT_LOG_DIR").map(PathBuf::from))
-            .unwrap_or_else(|| Path::new("./results").join(format!("{label}-{stamp}")));
-        if output.as_os_str().is_empty() {
-            return Err("empty results directory".into());
-        }
+            .unwrap_or_else(|| below(Path::new("./results")));
         let mut run = Run {
             id: (now.unix_timestamp_nanos() / 1_000_000) as i64,
             fleet,
             host_interfaces,
             output,
+            params: Params {
+                label: label.clone(),
+                ..Params::default()
+            },
             steps: vec![],
             engine_args: vec![],
             rdma: false,
@@ -215,6 +225,8 @@ impl Flags {
             }
             // No implicit S3 credentials or environment overrides for arbitrary scripts.
             run.engine_args = args::overrides(&self.engine_override)?;
+            run.params.workload_type = "script".into();
+            run.params.scenario_params.run_id = run.id;
             return Ok(run);
         }
         let workload = self.workload.ok_or(
@@ -222,6 +234,7 @@ impl Flags {
         )?;
         let verification = self.verification_options(workload, &env)?;
         let deletion = self.deletion_options(workload)?;
+        run.params.workload_type = workload.name();
         let threads = self
             .threads
             .or(env.parse("THREADS", self.threads.is_none())?)
@@ -288,6 +301,8 @@ impl Flags {
             return Err("choose either --host-interfaces or engine interface overrides".into());
         }
         run.engine_args.extend(overrides);
+        run.params.scenario_params =
+            self.describe(&env, &run, (workload, target.as_ref(), threads))?;
         self.plan(
             &mut run,
             workload,
@@ -303,6 +318,12 @@ impl Flags {
                 parts,
             },
         )?;
+        let cleans = |step: &Step| {
+            let after = step.id().is_some_and(|id| id.ends_with("-cleanup"));
+            after || (workload != Workload::Delete && step.class == "DeleteLoad")
+        };
+        run.params.scenario_params.cleanup = run.steps.iter().any(cleans)
+            || (workload == Workload::Mock && run.steps.iter().any(|step| !step.loads.is_empty()));
         Ok(run)
     }
 
