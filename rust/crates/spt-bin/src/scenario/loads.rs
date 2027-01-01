@@ -324,7 +324,11 @@ impl PreparedStep {
             clients[i] = target.map(|target| target.connect(cancel)).transpose()?;
         }
         let settings: Vec<_> = (loads.iter())
-            .map(|load| load.stage.expect("one of several loads"))
+            .map(|load| {
+                load.stage
+                    .expect("one of several loads")
+                    .repeating(load.repeats)
+            })
             .collect();
         let mut stages = if kind == StepKind::Pipeline {
             Stage::pipeline(&settings)
