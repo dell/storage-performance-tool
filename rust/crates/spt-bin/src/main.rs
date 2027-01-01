@@ -30,7 +30,7 @@ use tokio::runtime::Runtime;
 const HELP: &str = "Storage Performance Tool (native preview)
 Usage: spt <command> [options]
 
-  run       Local or distributed write, read, mixed, delete, mock or JavaScript scenario
+  run       Local or distributed write, read, mixed, delete, list, mock or JavaScript scenario
   engine    Run a step with --key=value engine flags and optional workers
   node      Start a REST listener with optional workers
   verify    Verify local or remote native worker sessions

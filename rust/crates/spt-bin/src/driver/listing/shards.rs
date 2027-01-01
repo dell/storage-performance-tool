@@ -35,6 +35,7 @@ struct Shard {
     objects: u64,
     time: Duration,
     active: bool,
+    /// When a lane first had it. Nobody hears of it before that, as in v5.
     first: u64,
     last: u64,
     warned: u64,
@@ -121,12 +122,8 @@ impl Shards {
     }
 
     fn divide(&self, prefixes: Vec<String>) {
-        let now = now();
         let shard = |prefix: &String| Shard {
             prefix: prefix.clone(),
-            active: true,
-            first: now,
-            last: now,
             ..Shard::default()
         };
         self.state().shards = prefixes.iter().map(shard).collect();
@@ -236,7 +233,22 @@ impl Shards {
         if state.over || state.open == 0 {
             return None;
         }
-        Some(state.waiting.pop_front())
+        let turn = state.waiting.pop_front();
+        if let Some(turn) = &turn
+            && let Some(shard) = state.shards.get_mut(turn.place)
+        {
+            shard.last = now();
+            if shard.first == 0 {
+                (shard.first, shard.active) = (shard.last, true);
+            }
+        }
+        Some(turn)
+    }
+
+    /// The lane that took the page has no way to ask for it. Another one may.
+    pub fn give_back(&self, turn: Turn) {
+        self.state().waiting.push_front(turn);
+        self.changed.notify_one();
     }
 
     /// Wait for the next page.
@@ -373,7 +385,8 @@ impl Shards {
 
     /// What the step says about its shards at its end.
     pub fn summary(&self) -> Option<Note> {
-        let shards = self.state().shards.len();
+        let listed = |shard: &&Shard| shard.first > 0;
+        let shards = self.state().shards.iter().filter(listed).count();
         (self.settings.summary && shards > 0).then(|| {
             let text =
                 format!("LIST sharding summary: no adaptive splits ({shards} shards observed)");
@@ -388,7 +401,8 @@ impl Shards {
         if state.shards.is_empty() {
             return;
         }
-        let shard = |shard: &Shard| {
+        let listed = state.shards.iter().filter(|shard| shard.first > 0);
+        let listed = listed.map(|shard| {
             json!({
                 "prefix": shard.prefix,
                 "pages": shard.pages,
@@ -408,7 +422,7 @@ impl Shards {
                 "last_split_reason": "NONE",
                 "last_split_children": 0,
             })
-        };
+        });
         row["list_shards"] = json!({
             "total_pages": state.pages,
             "total_objects": state.found.entries(),
@@ -417,7 +431,7 @@ impl Shards {
             "total_splits": 0,
             "max_depth": 0,
             "split_reasons": {},
-            "shards": state.shards.iter().map(shard).collect::<Vec<_>>(),
+            "shards": listed.collect::<Vec<_>>(),
         });
     }
 }
@@ -493,8 +507,13 @@ mod tests {
         let mut row = json!({});
         shards.describe(&mut row);
         assert_eq!((row, shards.summary()), (json!({}), None));
-        shards.divide(vec!["a/x".into(), "a/y".into()]);
+        // No lane ever gets to the last one.
+        shards.divide(["a/x", "a/y", "a/z"].map(str::to_owned).into());
         let first = shards.take().unwrap().unwrap();
+        // Another lane gets the page that this one cannot ask for.
+        shards.give_back(first);
+        let first = now_or_never(&shards).unwrap().unwrap();
+        assert_eq!(first.part.prefix, "a/x");
         let time = Duration::from_millis(3);
         shards.advance(first, page(&["a/x1", "a/x2"], &[], Some("t")), time);
         let second = shards.take().unwrap().unwrap();
@@ -518,6 +537,7 @@ mod tests {
         assert_eq!(of(0), expected);
         let expected = [json!("a/y"), json!(false), json!(1), json!(1), json!(0)];
         assert_eq!(of(1), expected);
+        assert_eq!(all["shards"].as_array().unwrap().len(), 2);
         assert!(shards.summary().unwrap().1.ends_with("(2 shards observed)"));
         // The second one has ended.
         let late = now() + 30_000;

@@ -4,6 +4,7 @@ The storage of `listing.py` answers the requests. Unlike the selection of a
 verification, such a step has only counts and times as its result.
 """
 
+import csv
 import json
 import socket
 import time
@@ -252,6 +253,24 @@ def other_routes_list_the_same(run, work):
         r = run(lists(SMALL, *more), objects=TREE, mode=lambda n, query, text: 503 if n == 9 else text)
         assert r.code == 0 and r.total("CountFail") == 1, r.output
     assert run(lists("--storage-net-interfaces=lo"), objects=TREE).steps[0].joinpath("nic.paths.csv").exists()
+
+
+@case
+def a_dead_path_gets_few_pages(run, work):
+    """Lanes that wait for a page have chosen a path before that, which may be avoided by then.
+    A debug build ends if one of them uses it all the same."""
+    # One of them gets a page once the others have paused, which takes some hundred of them.
+    objects = named([f"{c}{i:03}" for c in "abc" for i in range(400)])
+    few = ["--load-op-list-sharding-mode=static", "--load-op-list-sharding-charset=abc", "--load-op-list-max_keys=1"]
+    with socket.socket() as dead:
+        dead.bind(("127.0.0.1", 0))
+        paths = ["--storage-net-interfaces=lo", f"--storage-net-node-addrs=127.0.0.1:PORT,127.0.0.1:{dead.getsockname()[1]}"]
+        r = run(lists(*few, *paths, "--storage-driver-threads=1", threads=6), objects=objects)
+    with (r.steps[0] / "metrics.total.csv").open(newline="") as f:
+        (row,) = csv.DictReader(f)
+    failed, seconds = int(row["CountFail"]), float(row["StepDuration[s]"])
+    # The pauses are 0.1 s, 0.2 s and so on, and each attempt costs a shard.
+    assert r.code == 0 and 1 <= failed and seconds >= 0.1 * (2 ** (failed - 1) - 1), (row, r.output)
 
 
 @case

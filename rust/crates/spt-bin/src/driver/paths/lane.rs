@@ -18,6 +18,8 @@ struct Slot {
     counts: evidence::Counts,
 }
 
+const UNCHOSEN: &str = "a lane connects to a path that it has given up";
+
 pub(crate) struct Lane {
     plan: Arc<Plan>,
     paths: Arc<Paths>,
@@ -25,6 +27,9 @@ pub(crate) struct Lane {
     turn: usize,
     slots: Vec<Slot>,
     active: usize,
+    /// The active slot is for the next request. Without that, its path may
+    /// have been closed since somebody chose it.
+    chosen: bool,
     epoch: Option<u64>,
     pending: Option<Attempt>,
     /// Of the step, or in a mixed one that of the current item.
@@ -170,6 +175,7 @@ impl Lane {
             turn: 0,
             slots: Vec::new(),
             active: 0,
+            chosen: false,
             epoch: None,
             pending: None,
             op: work.step.plan.op,
@@ -257,6 +263,7 @@ impl Connection for Lane {
     fn try_acquire(&mut self) -> bool {
         let preferred = self.paths.choose(self.ordinal, &mut self.turn);
         if self.reserve(preferred) {
+            self.chosen = true;
             return true;
         }
         // An unavailable preference must not pin an item to a closed
@@ -268,10 +275,13 @@ impl Connection for Lane {
         } else {
             (0, self.paths.routes.len())
         };
-        (1..count).any(|offset| self.reserve(first + (preferred - first + offset) % count))
+        let mut others = (1..count).map(|offset| first + (preferred - first + offset) % count);
+        self.chosen = others.any(|route| self.reserve(route));
+        self.chosen
     }
 
     async fn prepare(&mut self, index: u64) -> Result<(), Failure> {
+        debug_assert!(self.chosen, "{UNCHOSEN}");
         self.pending = Some(Attempt::Queued);
         self.setup_error = None;
         let mut epoch = self.epoch.take();
@@ -578,6 +588,7 @@ impl Carrier for Lane {
     }
 
     async fn open(&mut self) -> Result<(), RequestError> {
+        debug_assert!(self.chosen, "{UNCHOSEN}");
         self.pending = Some(Attempt::Queued);
         let mut epoch = self.epoch.take();
         let slot = &mut self.slots[self.active];
@@ -598,6 +609,7 @@ impl Carrier for Lane {
     }
 
     fn leave(&mut self) {
+        self.chosen = false;
         // One that the pool of its NIC has counted is an attempt.
         if self.close() {
             self.slots[self.active].counts.interrupted += 1;

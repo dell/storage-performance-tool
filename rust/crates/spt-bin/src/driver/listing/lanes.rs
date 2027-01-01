@@ -5,7 +5,14 @@ use crate::{
     driver::{Plan, Step, by_bucket, carrier::Carrier},
 };
 use spt_engine::{ByteProgress, Connection, Failure, Sample, Stop, Workload};
-use std::{sync::Arc, time::Instant};
+use std::{
+    sync::Arc,
+    time::{Duration, Instant},
+};
+use tokio::time::sleep;
+
+/// How long a lane waits that has no usable route, as in the engine.
+const PAUSE: Duration = Duration::from_millis(10);
 
 pub(crate) struct Lane<C> {
     carrier: C,
@@ -55,9 +62,18 @@ impl<C: Carrier> Connection for Lane<C> {
         let shards = shards(&step.plan);
         self.turn = shards.take()?;
         if self.turn.is_none() {
-            // Another lane can have the route for that time.
+            // Another lane can have the route for that time, and nobody knows
+            // whether it still leads anywhere after it.
             self.carrier.leave();
-            self.turn = Some(shards.next().await?);
+        }
+        while self.turn.is_none() {
+            let turn = shards.next().await?;
+            if self.carrier.try_acquire() {
+                self.turn = Some(turn);
+            } else {
+                shards.give_back(turn);
+                sleep(PAUSE).await;
+            }
         }
         shards.pace().await.then_some(index)
     }

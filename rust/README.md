@@ -509,7 +509,7 @@ spt run write -b bench -t 16 -d 5m -e https://s3.example.com:9021 \
   `--dns-server`, SPT asks the name servers of `/etc/resolv.conf` on each worker.
   `--dns-timeout` (5s) limits one lookup.
 - `--endpoint-connect-timeout` (30s) limits each connection attempt of both modes.
-- The modes apply to HTTP requests of `write`, `read`, `mixed`, `delete`,
+- The modes apply to HTTP requests of `write`, `read`, `mixed`, `delete`, `list`,
   `write-verify` and `read-verify`, and to scripts that set
   `storage.net.endpoint`. They cannot be combined with `--interfaces`,
   `--use-rdma` or `--slice-endpoints`.
@@ -743,8 +743,8 @@ Verify the same trusted Linux hosts before issuing a workload.
 ./target/debug/spt run mock --test-hosts entry.example,worker.example -n 101 --headless
 ```
 
-For `write`, `read`, `mixed`, `write-verify`, `read-verify`, `delete`, `mock` and trusted
-linear JavaScript scenarios, `--test-hosts` and `HOSTS` follow the
+For `write`, `read`, `mixed`, `write-verify`, `read-verify`, `delete`, `list`, `mock` and
+trusted linear JavaScript scenarios, `--test-hosts` and `HOSTS` follow the
 [verification rules](#verify-native-worker-sessions).
 **Check your working directory and profiles before a run. Each admitted
 worker receives the resolved step settings, including S3 credentials.**
