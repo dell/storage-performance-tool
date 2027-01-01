@@ -10,7 +10,10 @@ use crate::{
 use spt_driver_s3::{Object, service::Kept};
 use std::{
     collections::HashSet,
-    sync::{Arc, PoisonError, atomic::Ordering::Relaxed},
+    sync::{
+        Arc, PoisonError,
+        atomic::Ordering::{Acquire, Relaxed, Release},
+    },
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use uuid::Uuid;
@@ -35,7 +38,7 @@ pub struct Known {
     tables: Vec<Arc<Table>>,
     /// The last state that somebody else has made.
     read: Option<Arc<Table>>,
-    /// Which table it is, once it has any metadata.
+    /// Which table it is, once any of its metadata is known.
     uuid: Option<String>,
     /// The manifests that this process has added, with their files.
     own: Vec<(Manifest, Vec<Entry>)>,
@@ -75,15 +78,18 @@ impl Lane {
     /// Make a file, for the time before the operation that appends it.
     pub async fn make_file(&mut self) -> Result<Made, Error> {
         let shared = self.shared.clone();
-        if shared.unfit.load(Relaxed) {
-            self.latest().await?;
-        }
         // No file gets into a table that this step cannot write to.
-        let warehouse = shared.warehouse.get_or_try_init(async || {
-            let (table, _) = self.latest().await?;
-            Ok::<_, Error>(table.warehouse().to_owned())
-        });
-        let place = format!("{}/data/{}.parquet", warehouse.await?, Uuid::new_v4());
+        if shared.unfit.load(Acquire) {
+            // A lane that finds one looks for all.
+            let _one = shared.looks.lock().await;
+            if shared.unfit.load(Acquire) {
+                self.latest().await?;
+            }
+        }
+        let Some(warehouse) = shared.warehouse.get() else {
+            unreachable!("a lane has found the table");
+        };
+        let place = format!("{warehouse}/data/{}.parquet", Uuid::new_v4());
         let size = shared.settings.target;
         let made = tokio::task::spawn_blocking(move || {
             let first = shared.rows.fetch_add(rows::count(size), Relaxed);
@@ -140,9 +146,9 @@ impl Lane {
             let list = self.get(list).await?;
             let list = manifest::read_list(&list).map_err(Error::new)?;
             let (files, _) = table.totals().map_err(Error::new)?;
-            if list.is_empty() && files.is_some_and(|files| files > 0) {
+            if list.is_empty() && files != Some(0) {
                 return Err(Error::new(
-                    "the manifest list of the table is empty, but the table has files",
+                    "the manifest list of the table is empty, but its snapshot does not say that it has no files",
                 ));
             }
             table.manifests = list.into_iter().map(Arc::new).collect();
@@ -152,18 +158,38 @@ impl Lane {
 
     /// The table as it is now, and the token for the next commit.
     async fn latest(&mut self) -> Result<(Arc<Table>, String), Error> {
-        let place = self.place().await?;
-        let table = self.state(&place).await;
-        self.shared.unfit.store(table.is_err(), Relaxed);
-        Ok((table?, place.token))
+        let found = self.seek().await;
+        self.shared.unfit.store(found.is_err(), Release);
+        found
     }
 
-    async fn state(&mut self, place: &Place) -> Result<Arc<Table>, Error> {
+    async fn seek(&mut self) -> Result<(Arc<Table>, String), Error> {
+        // An answer can be older than what another lane knows by now, but not
+        // the one to a question after that.
+        for _ in 0..2 {
+            let place = self.place().await?;
+            if let Some(table) = self.state(&place).await? {
+                return Ok((table, place.token));
+            }
+        }
+        Err(Error::new("another table has taken the place of this one"))
+    }
+
+    /// The table at a place, unless that is not the one of this step.
+    async fn state(&mut self, place: &Place) -> Result<Option<Arc<Table>>, Error> {
         let shared = self.shared.clone();
-        let replaced = || Error::new("another table has taken the place of this one");
-        let before = shared.warehouse.get();
-        if before.is_some_and(|before| *before != place.warehouse) {
-            return Err(replaced());
+        let first = shared.warehouse.get_or_init(|| place.warehouse.clone());
+        if *first != place.warehouse {
+            return Ok(None);
+        }
+        if place.metadata.is_empty() {
+            // Until a commit each lane has its own idea of the metadata.
+            if shared.known(|known| known.uuid.is_some()) {
+                return Ok(None);
+            }
+            let mut table = Table::empty(&place.warehouse);
+            table.fit().map_err(Error::new)?;
+            return Ok(Some(Arc::new(table)));
         }
         let found = shared.known(|known| {
             let mut tables = known.tables.iter().chain(&known.read);
@@ -174,28 +200,26 @@ impl Lane {
             // Somebody else has changed it.
             None => {
                 let mut table = self.read(place).await?;
+                let uuid = table.uuid().map_err(Error::new)?;
+                if !shared.known(|known| known.is(uuid)) {
+                    return Ok(None);
+                }
                 table.fit().map_err(Error::new)?;
                 self.read_list(&mut table).await?;
                 Arc::new(table)
             }
         };
-        let same = shared.known(|known| {
-            let same = match &known.uuid {
-                // Until then each lane has its own idea of the first metadata.
-                None => true,
-                Some(_) if place.metadata.is_empty() => false,
-                Some(uuid) => uuid.eq_ignore_ascii_case(table.uuid()),
-            };
-            if same && !place.metadata.is_empty() {
-                known.uuid.get_or_insert_with(|| table.uuid().to_owned());
+        let uuid = table.uuid().map_err(Error::new)?;
+        Ok(shared.known(|known| {
+            if !known.is(uuid) {
+                return None;
             }
-            if same && !known.tables.iter().any(|one| Arc::ptr_eq(one, &table)) {
+            if !known.tables.iter().any(|one| Arc::ptr_eq(one, &table)) {
                 known.outdate(table.sequence());
                 known.read = Some(table.clone());
             }
-            same
-        });
-        same.then_some(table).ok_or_else(replaced)
+            Some(table.clone())
+        }))
     }
 
     /// Whether a commit without an answer has taken effect, so far as anybody
@@ -216,8 +240,9 @@ impl Lane {
                 Err(other) => Some(other),
             };
         }
+        self.shared.doubts.fetch_add(1, Relaxed);
         Err(match trouble {
-            None => reason.with(", and the table did not have the file afterwards"),
+            None => reason.with(", and the table did not have the file yet, but can still get it"),
             Some(other) => reason.with(&format!(
                 ", and nobody knows whether the table has the file: {other}"
             )),
@@ -365,6 +390,12 @@ impl Lane {
 }
 
 impl Known {
+    /// Whether the table of this step has this UUID. The first one is its.
+    fn is(&mut self, uuid: &str) -> bool {
+        let own = self.uuid.get_or_insert_with(|| uuid.to_owned());
+        own.eq_ignore_ascii_case(uuid)
+    }
+
     fn remember(&mut self, table: &Arc<Table>) {
         self.outdate(table.sequence());
         self.tables.push(table.clone());
@@ -388,6 +419,9 @@ impl Known {
         merged: Option<(Merged, Vec<Entry>)>,
     ) {
         let sequence = next.sequence();
+        if let Ok(uuid) = next.uuid() {
+            self.is(uuid);
+        }
         if let Some((merged, files)) = merged {
             self.own.retain(|(one, _)| !merged.of.contains(&one.path));
             if files.len() < LARGE {

@@ -79,13 +79,17 @@ pub struct Tables {
     files: ClientConfig,
     arn: OnceCell<String>,
     /// Below it are the files of the table that the step has begun with.
-    warehouse: OnceCell<String>,
-    /// Whether the table was none to write to when a lane last looked at it.
+    warehouse: OnceLock<String>,
+    /// Whether no lane has found a table to write to when one last looked.
     unfit: AtomicBool,
+    /// For the one that looks before it makes a file.
+    looks: tokio::sync::Mutex<()>,
     known: Mutex<write::Known>,
     /// The number of the first row of the next file.
     rows: AtomicU64,
     retries: AtomicU64,
+    /// Failed commits that can have or get an effect.
+    doubts: AtomicU64,
     stopped: AtomicBool,
     /// Of all compactions that are over.
     seen: Mutex<Option<Evidence>>,
@@ -113,11 +117,13 @@ impl Tables {
             control,
             files,
             arn: OnceCell::new(),
-            warehouse: OnceCell::new(),
-            unfit: AtomicBool::new(false),
+            warehouse: OnceLock::new(),
+            unfit: AtomicBool::new(true),
+            looks: tokio::sync::Mutex::default(),
             known: Mutex::default(),
             rows: AtomicU64::new(0),
             retries: AtomicU64::new(0),
+            doubts: AtomicU64::new(0),
             stopped: AtomicBool::new(false),
             seen: Mutex::default(),
             notes: Mutex::default(),
@@ -162,6 +168,10 @@ impl Tables {
     pub fn summary(&self) -> Vec<Note> {
         let notes = self.notes.lock();
         let mut all = std::mem::take(&mut *notes.unwrap_or_else(PoisonError::into_inner));
+        let doubts = self.doubts.load(Relaxed);
+        if doubts > 0 {
+            all.push(("WARN", format!("{doubts} operations failed because nobody knows whether their commits had an effect, so the table can have their files")));
+        }
         all.extend(self.control.summary());
         all.extend(self.files.summary());
         all

@@ -24,10 +24,14 @@ impl Drop for Watch {
 
 impl Lane {
     /// The number of data files of the table, and how large they are, if it
-    /// says that.
-    async fn count(&mut self) -> Result<(u64, Option<u64>), Error> {
+    /// says that. No request begins after the deadline.
+    async fn count(&mut self, deadline: Option<Instant>) -> Result<(u64, Option<u64>), Error> {
         let place = self.place().await?;
         let mut table = self.read(&place).await?;
+        // Nothing could interrupt the work with its metadata.
+        if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+            return Err(Error::new("it is too late for another request"));
+        }
         let (number, size) = table.totals().map_err(Error::new)?;
         let number = match number {
             Some(number) => number,
@@ -47,7 +51,7 @@ impl Lane {
             shared: shared.clone(),
             seen: Evidence::default(),
         };
-        let (before, size) = self.count().await?;
+        let (before, size) = self.count(None).await?;
         if size.is_none() && settings.total == 0 {
             return Err(Error::new(
                 "the table does not say how large its files are, so this needs storage.s3tables.totalIngestBytes",
@@ -56,7 +60,16 @@ impl Lane {
         let goal = settings.goal(size.unwrap_or_default());
         let (began, start_ms) = (Instant::now(), now_ms() as u64);
         let deadline = began + settings.patience;
-        self.maintain().await?;
+        let late = |last: u64, failed: u64| {
+            let text = format!(
+                "compaction poll timed out after {}ms, last fileCount={last}, failed polls={failed}",
+                began.elapsed().as_millis()
+            );
+            shared.note("WARN", text.clone());
+            Error::new(text)
+        };
+        let asked = tokio::time::timeout_at(deadline.into(), self.maintain()).await;
+        asked.map_err(|_| late(before, 0))??;
         watch.seen = Evidence {
             start_ms,
             before,
@@ -70,14 +83,8 @@ impl Lane {
         }
         let (mut stable, mut last, mut failed) = (0, before, 0);
         loop {
-            let elapsed = began.elapsed();
-            if elapsed >= settings.patience {
-                let text = format!(
-                    "compaction poll timed out after {}ms, last fileCount={last}, failed polls={failed}",
-                    elapsed.as_millis()
-                );
-                shared.note("WARN", text.clone());
-                return Err(Error::new(text));
+            if Instant::now() >= deadline {
+                return Err(late(last, failed));
             }
             // At least a little, as a service has to do the work.
             let wait = settings.poll.max(Duration::from_millis(1));
@@ -97,8 +104,14 @@ impl Lane {
             if Instant::now() >= deadline {
                 continue;
             }
+            let found = self.count(Some(deadline));
+            let found = tokio::time::timeout_at(deadline.into(), found).await;
             // Nor does an answer count that comes after it.
-            last = match tokio::time::timeout_at(deadline.into(), self.count()).await {
+            let took = began.elapsed();
+            if took >= settings.patience {
+                continue;
+            }
+            last = match found {
                 Err(_) => continue,
                 Ok(Ok((number, _))) => number,
                 Ok(Err(reason)) => {
@@ -113,7 +126,6 @@ impl Lane {
             };
             watch.seen.after = last;
             stable = if last <= goal { stable + 1 } else { 0 };
-            let took = began.elapsed();
             if stable >= polls {
                 let took = took.as_millis() as u64;
                 // 0 is no end.

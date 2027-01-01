@@ -1,5 +1,6 @@
 """Steps of the s3-tables driver against a small service with both APIs, whose tables this reads as Iceberg does."""
 
+import copy
 import csv
 import json
 import re
@@ -107,7 +108,7 @@ def checked(r, files, commits=None):
     assert about["refs"] == {"main": {"snapshot-id": now["snapshot-id"], "type": "branch"}}, about["refs"]
     for before, after in zip(about["snapshots"], about["snapshots"][1:]):
         assert after["parent-snapshot-id"] == before["snapshot-id"] and after["sequence-number"] == before["sequence-number"] + 1
-    places = [one["metadata-file"] for one in about["metadata-log"]] + [table.metadata]
+    places = [one["metadata-file"] for one in about.get("metadata-log", ())] + [table.metadata]
     assert places[-len(table.commits):] == table.commits[-len(places):], places
     return found
 
@@ -154,6 +155,7 @@ def a_lost_answer_is_no_second_commit(run, work):
         assert r.count["UpdateTableMetadataLocation"] == 6, r.count
         if not there:
             assert f"First error: UpdateTableMetadataLocation: HTTP {reply}" in r.said("errors.log"), r.said("errors.log")
+            assert ("but can still get it" in r.said("errors.log")) == ("nobody knows whether" in r.said()) == (reply == 503), (reply, r.said())
     # Nor does it get lost if the table cannot be looked up at once.
     for looks, there in (1, True), (4, False):
         late = {("GetTableMetadataLocation", 3 + n): 503 for n in range(looks)}
@@ -164,6 +166,11 @@ def a_lost_answer_is_no_second_commit(run, work):
             assert r.total("LatencyAvg[us]") > 0, r.said("metrics.total.csv")
         else:
             assert "nobody knows whether the table has the file: GetTableMetadataLocation: HTTP 503" in r.said("errors.log"), r.said("errors.log")
+    # The log says so also if another operation has failed before.
+    late = {("GetTableMetadataLocation", 4 + n): 503 for n in range(4)}
+    r = run(step("tableWrite", 2, threads=1), mode=made(replies={("UpdateTableMetadataLocation", 1): 400, ("UpdateTableMetadataLocation", 2): (None,)} | late))
+    assert r.code == 1 and r.done()[:2] == (0, 2) and len(r.iceberg().files) == 1 and "HTTP 400" in r.said("errors.log"), (r.output, r.said("errors.log"))
+    assert "1 operations failed because nobody knows whether their commits had an effect" in r.said(), r.said()
 
 
 @case
@@ -185,7 +192,55 @@ def a_table_that_takes_the_place_of_another_gets_no_files(run, work):
         assert r.code == 0 and r.done()[:2] == (1, 3) and not r.table().commits, (begins, same, r.output, r.said("errors.log"))
         assert "another table has taken the place of this one" in r.said("errors.log"), r.said("errors.log")
         # A writer has its next file before it knows that, but makes no more of them.
-        assert sum(path.endswith(".parquet") for method, path, _ in r.files if method == "PUT") == 2, r.files
+        assert made_files(r) == 2, r.files
+    # The first commit says which table it is, and so does a table that is none to write to.
+    for begins, same in (False, False), (True, False), (True, True):
+        old = []
+        changes = {("UpdateTableMetadataLocation", 1): lambda server: old.append(server.table([ARN + "spt-tables", "default", "spt-bench"])),
+                   ("GetTableMetadataLocation", 3): replaces}
+        r = run(step("tableWrite", 4, threads=1), mode=made(changes=changes))
+        assert r.code == 0 and r.done()[:2] == (1, 3) and not r.table().commits and made_files(r) == 2, (begins, same, r.output, r.files)
+
+    def spoils(server):
+        (place,) = (key for key in server.objects if key.endswith(".metadata.json"))
+        server.objects[place] = json.dumps(json.loads(server.objects[place]) | {"format-version": 3}).encode()
+
+    begins = same = False
+    r = run(step("tableWrite", 4, threads=1), mode=made(first=True, changes={("GetTableMetadataLocation", 1): spoils, ("GetTableMetadataLocation", 2): replaces}))
+    assert r.code == 1 and r.done()[:2] == (0, 4) and not r.table().commits and not made_files(r), (r.output, r.files)
+
+
+def made_files(r):
+    """How many data files there are, whether the table has them or not."""
+    return sum(path.endswith(".parquet") for method, path, _ in r.files if method == "PUT")
+
+
+class Late(table_service.Service):
+    """One of the writers hears that the table has no metadata after another one has made two commits."""
+    def answer(self, status, **body):
+        server = self.server
+        if "warehouseLocation" in body and "metadataLocation" not in body:
+            with server.lock:
+                server.mode["new"] = new = server.mode.get("new", 0) + 1
+            end = time.monotonic() + 10
+            while new == 3 and server.count["UpdateTableMetadataLocation"] < 2 and time.monotonic() < end:
+                time.sleep(0.01)
+        super().answer(status, **body)
+
+
+@case
+def an_old_answer_is_about_the_same_table(run, work):
+    r = run(step("tableWrite", 3, threads=2), mode=made(), handler=Late)
+    assert r.code == 0 and r.done()[:2] == (3, 0) and r.server.mode["new"] == 3, (r.output, r.said("errors.log"))
+    checked(r, 3)
+
+
+@case
+def no_more_files_are_made_without_a_table(run, work):
+    for looks, there in (4, 1), (1, 4):
+        r = run(step("tableWrite", 5, threads=1), mode=made(replies={("GetTableMetadataLocation", 3 + n): 503 for n in range(looks)}))
+        assert r.code == 0 and r.done()[:2] == (there, 5 - there) and made_files(r) == there + 1, (looks, r.output, r.files)
+        checked(r, there)
 
 
 @case
@@ -282,6 +337,23 @@ def a_compaction_is_over_once_the_files_are_few(run, work):
     late = {"compactionPollTimeoutMs": 200, "compactionPollIntervalMs": 20000}
     r = run(step("tableCompactionPoll", 1, threads=1, **goal | late), mode=made(like=first.server))
     assert r.code == 1 and r.count["GetTableMetadataLocation"] == 1, (r.count, r.said("errors.log"))
+    # Nor does it wait longer for the service to accept the work.
+    slow = {("PutTableMaintenanceConfiguration", 1): lambda server: time.sleep(2)}
+    r = run(step("tableCompactionPoll", 1, threads=1, **goal | late), mode=made(like=first.server, changes=slow))
+    took = int(re.search("timed out after ([0-9]+)ms, last fileCount=20, failed polls=0", r.said("errors.log"))[1])
+    assert r.code == 1 and 200 <= took < 1500 and r.metrics()[1:3] == [0, 0], (took, r.metrics())
+
+    # The work with an answer can go on longer than that, and then the answer does not count.
+    def large(server, table):
+        server.replace(table)
+        place = "/" + table.metadata[5:]
+        metadata = json.loads(server.objects[place])
+        metadata["properties"] = {f"name-{n}": "value" for n in range(200000)}
+        server.objects[place], server.mode["compacts"] = json.dumps(metadata).encode(), None
+
+    late = {"compactionPollTimeoutMs": 20, "compactionPollIntervalMs": 3, "compactionStabilizationPolls": 1}
+    r = run(step("tableCompactionPoll", 1, threads=1, **goal | late), mode=made(like=first.server, compacts=large))
+    assert r.code == 1 or r.metrics()[3] < 20, (r.metrics(), r.said())
     # The evidence is that of all compactions of the step.
     r = run(step("tableCompactionPoll", 2, threads=1, **goal), mode=made(like=first.server, compacts=compacts(6)))
     _, start, end, took, before, after = r.metrics()
@@ -323,12 +395,17 @@ def other_tables_are_left_alone(run, work):
     partitioned = {"partition-specs": [{"spec-id": 0, "fields": [{"name": "d", "transform": "day", "source-id": 2, "field-id": 1000}]}]}
     columns = {"schemas": [{"type": "struct", "schema-id": 0, "fields": [{"id": 1, "name": "a", "required": True, "type": "long"}]}]}
     text_id = {"current-snapshot-id": str(good["current-snapshot-id"])}
+    unsaid = copy.deepcopy(good)
+    del unsaid["snapshots"][-1]["summary"]["total-data-files"]
     lists = first.iceberg()
     empty = table_service.written(lists.list.schema, [], lists.list.about)
     for change, text in ((partitioned, "partition"), (columns, "columns"), ({"format-version": 3}, "format"), ({"partition-specs": [[]]}, "SPT 5"),
-                         (text_id, "no valid current-snapshot-id"), (empty, "is empty, but the table has files")):
-        if change is empty:
-            first.objects |= {place: json.dumps(good).encode(), "/" + lists.snapshot["manifest-list"][5:]: empty}
+                         (text_id, "no valid current-snapshot-id"), ({"table-uuid": None}, "no valid table-uuid"), (None, "no valid table-uuid"),
+                         (good, "is empty, but"), (unsaid, "is empty, but")):
+        if change in (good, unsaid):
+            first.objects |= {place: json.dumps(change).encode(), "/" + lists.snapshot["manifest-list"][5:]: empty}
+        elif change is None:
+            first.objects[place] = json.dumps({name: value for name, value in good.items() if name != "table-uuid"}).encode()
         else:
             first.objects[place] = json.dumps(good | change).encode()
         r = run(step("tableWrite", 3), mode=made(like=first.server))
@@ -400,6 +477,7 @@ def settings_are_checked_before_the_first_request(run, work):
         (step("other", 1, op="create"), "Unsupported opMode: other"),
         (step("tableWrite", 1, tableName=""), "needs storage.s3tables.tableName"),
         (step("tableWrite", 1, commitFreqMs=-1), "storage.s3tables.commitFreqMs must be a whole number from 0"),
+        (step("tableCompactionPoll", 1, compactionPollTimeoutMs=0), "storage.s3tables.compactionPollTimeoutMs must be a whole number from 1"),
         (step("tableWrite", 1, targetFileSizeBytes=0), "storage.s3tables.targetFileSizeBytes must be a whole number from 1"),
         (step("tableWrite", 1, controlPlaneEndpoint="ftp://a"), "controlPlaneEndpoint is no HTTP endpoint"),
         (step("tableWrite", 1, controlPlaneEndpoint="http://a/b"), "controlPlaneEndpoint is no host with a port"),

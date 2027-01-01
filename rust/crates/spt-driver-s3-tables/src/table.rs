@@ -127,12 +127,10 @@ impl Table {
     }
 
     /// Which table it is, whatever its name is.
-    pub fn uuid(&self) -> &str {
-        self.metadata["table-uuid"].as_str().unwrap_or_default()
-    }
-
-    pub fn warehouse(&self) -> &str {
-        &self.warehouse
+    pub fn uuid(&self) -> Result<&str, String> {
+        let uuid = self.metadata.get("table-uuid").and_then(Value::as_str);
+        let uuid = uuid.filter(|uuid| !uuid.is_empty());
+        uuid.ok_or_else(|| "the metadata of the table has no valid table-uuid".into())
     }
 
     fn current(&self) -> Result<Option<&Value>, String> {
@@ -382,12 +380,16 @@ fn needed(metadata: &Map<String, Value>) -> HashSet<i64> {
             Some((one["snapshot-id"].as_i64()?, parent))
         })
         .collect();
-    let mut needed = HashSet::new();
+    let (mut needed, mut followed) = (HashSet::new(), HashSet::new());
     for (name, of) in metadata["refs"].as_object().into_iter().flatten() {
         let mut next = of["snapshot-id"].as_i64();
-        while let Some(id) = next.filter(|id| needed.insert(*id)) {
-            let goes_on = name != MAIN && of["type"] != "tag";
-            next = parents.get(&id).copied().flatten().filter(|_| goes_on);
+        needed.extend(next);
+        if name == MAIN || of["type"] == "tag" {
+            continue;
+        }
+        while let Some(id) = next.filter(|id| followed.insert(*id)) {
+            needed.insert(id);
+            next = parents.get(&id).copied().flatten();
         }
     }
     needed
@@ -593,6 +595,12 @@ mod tests {
         let all: Vec<_> = (1..=102).collect();
         let branch = json!({"snapshot-id": 2, "type": "branch"});
         assert_eq!(next(&|of| of["refs"]["other"] = branch.clone()), all);
+        // A tag needs no history, but hides none from a branch.
+        let refs = |of: &mut Map<String, Value>| {
+            of["refs"]["a"] = json!({"snapshot-id": 2, "type": "tag"});
+            of["refs"]["z"] = json!({"snapshot-id": 3, "type": "branch"});
+        };
+        assert_eq!(next(&refs), all);
         let rule = json!(86_400_000);
         assert_eq!(
             next(&|of| of["refs"][MAIN]["max-snapshot-age-ms"] = rule.clone()),
@@ -679,5 +687,13 @@ mod tests {
         own.metadata.insert("last-column-id".into(), 4.into());
         own.fit().unwrap();
         assert_eq!(array(&own.metadata, "schemas").len(), 1);
+
+        assert!(own.uuid().is_ok());
+        for wrong in [Value::Null, json!(7), json!("")] {
+            own.metadata.insert("table-uuid".into(), wrong);
+            assert!(own.uuid().is_err());
+        }
+        own.metadata.remove("table-uuid");
+        assert!(own.uuid().is_err());
     }
 }

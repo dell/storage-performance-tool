@@ -93,7 +93,11 @@ impl Settings {
             total: int("totalIngestBytes", 0..=MOST)?,
             pause: millis("commitFreqMs")?,
             poll: millis("compactionPollIntervalMs")?,
-            patience: millis("compactionPollTimeoutMs")?,
+            patience: int(
+                "compactionPollTimeoutMs",
+                i64::from(mode == Mode::Compact)..=MOST,
+            )
+            .map(Duration::from_millis)?,
             tolerance: tolerance
                 .filter(|factor| factor.is_finite() && *factor > 0.)
                 .ok_or_else(|| format!("{NAME}.compactionToleranceFactor must be positive"))?,
