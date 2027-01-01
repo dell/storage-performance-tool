@@ -291,9 +291,11 @@ def a_cancelled_step_waits_for_no_lookup(run, work):
 
 @case
 def lanes_keep_an_endpoint_unless_it_is_gone(run, work):
-    r = run(engine("create", 300, ALL, threads=6))
-    assert r.code == 0 and r.connections("PUT") == {1: 2, 2: 2, 3: 2} and not r.lines("connect to"), (r.output, r.connections())
-    assert r.hosts() == {(n, f"127.0.0.{n}") for n in (1, 2, 3)}
+    # Without RDMA, its driver does the same.
+    for args in [], ["--storage-driver-type=s3-rdma", "--storage-rdma-enabled=false"]:
+        r = run(engine("create", 300, ALL, *args, threads=6))
+        assert r.code == 0 and r.connections("PUT") == {1: 2, 2: 2, 3: 2} and not r.lines("connect to"), (r.output, r.connections())
+        assert r.hosts() == {(n, f"127.0.0.{n}") for n in (1, 2, 3)}
     r = run(engine("create", 300, "--storage-net-node-addrs=127.0.0.9,127.0.0.2,127.0.0.3", threads=6))
     assert r.code == 0 and r.succeeded() == [("CREATE", 300)] and r.connections("PUT") == {2: 4, 3: 2}, (r.output, r.connections())
     ((_, level, *_, text),) = r.lines("connect to")
@@ -358,6 +360,14 @@ def workers_take_their_own_turns(run, work):
             r = run(["write", "-n", "90", "-o", "10KB", "-t", "2", "-e", "http://s3.example.com:PORT", "--endpoint-selection",
                      "per-request-dns", "--dns-server", server.split("=")[1], *workers.args])
         assert r.code == 0 and len(asked) == len(r.seen) and len(r.nodes("PUT")) == 90, r.output
+
+
+@case
+def each_worker_can_have_its_own_endpoints(run, work):
+    with fleet(work, 3) as workers:
+        for args, nodes in ([], {1: 3}), (["--slice-endpoints"], {1: 1, 2: 1, 3: 1}):
+            r = run(["write", "-n", "90", "-o", "10KB", "-t", "1", *WHERE, *workers.args, *args])
+            assert r.code == 0 and r.connections("PUT") == nodes and len(r.objects) == 90, (r.output, r.connections("PUT"))
 
 
 @case
