@@ -228,11 +228,11 @@ pub(crate) fn finish(
             worker: 0,
             context,
         };
-        let (policy, totals) = (ranges.policy(), &load.report.totals);
+        let (policy, totals) = (ranges.settings().policy, &load.report.totals);
         let counts = ranges.counts();
         let terminal = totals.is_terminally_reconciled()
             && load.report.error.is_none()
-            && counts.match_reads(totals, policy.length());
+            && counts.match_reads(totals, ranges.settings());
         rows += &counts.row(&place, &policy, totals, terminal);
     }
     if !rows.is_empty() {

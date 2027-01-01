@@ -1,5 +1,5 @@
 //! `range.read.csv`, which has a row for each load that reads ranges.
-use super::{Counts, Failures, Policy};
+use super::{Counts, Failures, Policy, Settings};
 use spt_engine::CustodyTotals;
 
 pub(crate) const HEADER: &str = "schema_version,engine_run_id,step_id,worker_id,context_index,terminal,mode,size,fixed_offset_present,fixed_offset,alignment,selected,accepted,failed,unattempted,unresolved,terminal_results,generator_buffered,driver_queued,in_flight,attempted,requests_sent,successful_bytes,local_selection_errors,http_failures,response_validation_failures,transport_failures,http_attempt_failures,response_validation_attempt_failures,transport_attempt_failures,failed_received_bytes,unresolved_received_bytes,overflow";
@@ -17,29 +17,45 @@ pub(crate) struct Place<'a> {
 }
 
 impl Counts {
-    /// Whether they belong to reads of `length` bytes that ended like this.
-    pub fn match_reads(&self, totals: &CustodyTotals, length: u64) -> bool {
+    /// Whether reads with these `settings` that ended like this can have them.
+    pub fn match_reads(&self, totals: &CustodyTotals, settings: &Settings) -> bool {
         let Self {
             reads, attempts, ..
         } = self;
-        let failed = reads.sum().and_then(|n| n.checked_add(self.refused));
-        // Without a connection, nothing is sent. Every other failure is one of
-        // the last request or of one before it.
-        let answered = attempts.http.checked_add(attempts.invalid);
-        let answered = answered.and_then(|n| n.checked_add(totals.accepted));
-        let tried = attempts.sum();
-        let most = tried
-            .and_then(|n| n.checked_add(totals.accepted))
-            .and_then(|n| n.checked_add(totals.unresolved));
-        failed == Some(totals.failed)
-            && totals.accepted.checked_mul(length) == Some(self.bytes)
+        let (Some(failed), Some(tries)) = (reads.sum(), attempts.sum()) else {
+            return false;
+        };
+        let (accepted, unresolved) = (totals.accepted, totals.unresolved);
+        // None of the sums below is larger.
+        let ended = accepted.checked_add(unresolved);
+        if ended.and_then(|n| n.checked_add(tries)).is_none() {
+            return false;
+        }
+        // Every read can have failed so often before its last request. Without
+        // a request, one on a bound path can also lose its connection.
+        let most = u64::from(settings.retries)
+            .saturating_mul(failed.saturating_add(accepted + unresolved))
+            .saturating_add(failed)
+            .saturating_add(totals.unattempted);
+        // Each of these had a request. One without an answer may have had
+        // none, because there was no connection.
+        let answered = accepted + attempts.http + attempts.invalid;
+        let Some(other) = self.requests.checked_sub(answered) else {
+            return false;
+        };
+        let lost = self.wasted > 0 && attempts.http + attempts.invalid == 0;
+        let open = self.unresolved > 0;
+        failed.checked_add(self.refused) == Some(totals.failed)
+            && accepted.checked_mul(settings.policy.length()) == Some(self.bytes)
             && reads.http <= attempts.http
-            && reads.invalid <= attempts.invalid
+            // The same request would have the same answer.
+            && reads.invalid == attempts.invalid
             && reads.transport <= attempts.transport
-            && answered.is_some_and(|least| least <= self.requests)
-            && most.is_some_and(|most| self.requests <= most)
-            && (tried != Some(0) || self.wasted == 0)
-            && (totals.unresolved > 0 || self.unresolved == 0)
+            && tries <= most
+            && other <= attempts.transport + unresolved
+            && u64::from(lost) + u64::from(open) <= other
+            && (!lost || attempts.transport > 0)
+            && (!open || unresolved > 0)
     }
 
     fn cells(&self) -> [u64; 11] {
@@ -184,16 +200,25 @@ mod tests {
 
     #[test]
     fn the_numbers_have_to_belong_to_the_reads() {
+        let settings = |length, retries| Settings {
+            policy: Policy::new(length, None, 1).unwrap(),
+            retries,
+        };
+        let twice = settings(100, 2);
         let (counts, totals) = sample();
-        assert!(counts.match_reads(&totals, 100));
-        assert!(!counts.match_reads(&totals, 99));
-        assert!(Counts::default().match_reads(&Default::default(), 100));
-        let changes: [fn(&mut Counts); 8] = [
+        assert!(counts.match_reads(&totals, &twice));
+        assert!(!counts.match_reads(&totals, &settings(99, 2)));
+        // Eight failures of at most nine reads, and two without a request.
+        assert!(counts.match_reads(&totals, &settings(100, 1)));
+        assert!(!counts.match_reads(&totals, &settings(100, 0)));
+        assert!(Counts::default().match_reads(&Default::default(), &twice));
+        let changes: [fn(&mut Counts); 9] = [
             |c| c.bytes += 1,
             |c| c.refused = 0,
             |c| c.reads.http = 4,
             |c| c.reads.transport = u64::MAX,
             |c| c.attempts.invalid = 0,
+            |c| c.attempts.invalid = 2,
             |c| c.attempts.transport = u64::MAX,
             |c| c.requests = 8,
             |c| c.requests = 15,
@@ -201,26 +226,7 @@ mod tests {
         for (i, change) in changes.into_iter().enumerate() {
             let mut wrong = counts;
             change(&mut wrong);
-            assert!(!wrong.match_reads(&totals, 100), "{i}");
-        }
-        // A read that fails without a request has neither.
-        let refused = Counts {
-            refused: 1,
-            ..Default::default()
-        };
-        let totals = CustodyTotals {
-            selected: 1,
-            failed: 1,
-            ..Default::default()
-        };
-        assert!(refused.match_reads(&totals, 100));
-        for (requests, wasted) in [(1, 0), (0, 1)] {
-            let wrong = Counts {
-                requests,
-                wasted,
-                ..refused
-            };
-            assert!(!wrong.match_reads(&totals, 100));
+            assert!(!wrong.match_reads(&totals, &twice), "{i}");
         }
         let (counts, totals) = sample();
         let settled = CustodyTotals {
@@ -228,6 +234,50 @@ mod tests {
             unresolved: 0,
             ..totals
         };
-        assert!(!counts.match_reads(&settled, 100));
+        assert!(!counts.match_reads(&settled, &twice));
+    }
+
+    #[test]
+    fn one_read_has_only_what_its_requests_can_give() {
+        let ended = |accepted, failed, unresolved| CustodyTotals {
+            selected: accepted + failed + unresolved,
+            accepted,
+            failed,
+            unresolved,
+            ..Default::default()
+        };
+        let policy = Policy::new(100, None, 1).unwrap();
+        let fits = |totals: CustodyTotals, requests, change: fn(&mut Counts)| {
+            let mut counts = Counts {
+                requests,
+                bytes: 100 * totals.accepted,
+                ..Default::default()
+            };
+            change(&mut counts);
+            let settings = Settings { policy, retries: 1 };
+            counts.match_reads(&totals, &settings)
+        };
+        let (good, bad, open) = (ended(1, 0, 0), ended(0, 1, 0), ended(0, 0, 1));
+        // Another request follows only on what may pass.
+        assert!(fits(good, 2, |c| c.attempts.http = 1));
+        assert!(!fits(good, 2, |c| c.attempts.invalid = 1));
+        assert!(!fits(good, 3, |c| c.attempts.http = 2));
+        // Without an object there is no request.
+        assert!(fits(bad, 0, |c| c.refused = 1));
+        assert!(!fits(bad, 1, |c| c.refused = 1));
+        assert!(!fits(bad, 0, |c| (c.refused, c.wasted) = (1, 1)));
+        assert!(!fits(bad, 1, |c| (c.refused, c.attempts.http) = (1, 1)));
+        // No payload comes without a request.
+        let lost = |c: &mut Counts| {
+            (c.reads.transport, c.attempts.transport, c.wasted) = (1, 1, 7);
+        };
+        assert!(fits(bad, 1, lost));
+        assert!(!fits(bad, 0, lost));
+        assert!(fits(open, 1, |c| c.unresolved = 5));
+        assert!(!fits(open, 0, |c| c.unresolved = 5));
+        assert!(!fits(good, 2, |c| c.unresolved = 5));
+        assert!(!fits(open, 1, |c| {
+            (c.attempts.transport, c.wasted, c.unresolved) = (1, 7, 5);
+        }));
     }
 }

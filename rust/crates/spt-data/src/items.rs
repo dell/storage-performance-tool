@@ -1,5 +1,5 @@
 use crate::canonical::{Canonical, Origin, is_manifest};
-use crate::manifest::{Manifest, open_existing};
+use crate::manifest::{Manifest, has_path, open_existing};
 use crate::naming::{Naming, destinations};
 use crate::{
     CHUNK_SIZE, DEFAULT_LAYER_SIZE, DEFAULT_SEED, SeedRingBuffer, SizeBounds, fnv1a_64,
@@ -364,11 +364,9 @@ impl ItemPlan {
         Some(path)
     }
 
-    /// For the names of an item list: what comes before each, or for existing
-    /// objects before each that has no path of its own.
+    /// For new objects with the names of an item list: what comes before each.
     pub fn base_path(&self) -> Option<String> {
-        let listed = matches!(self.source, Input::File(_) | Input::Received(_));
-        if !listed && (self.ring.is_none() || !self.has_inventory()) {
+        if self.ring.is_none() || !self.has_inventory() {
             return None;
         }
         let mut path = String::new();
@@ -460,6 +458,20 @@ impl Items {
 
     pub fn is_empty(&self) -> bool {
         self.len() == Some(0)
+    }
+
+    /// What comes before the names of existing objects, if any of them needs
+    /// it.
+    pub fn base_path(&self) -> Option<String> {
+        match &self.source {
+            Source::File(file) if self.ring.is_none() && file.has_bare() => {
+                let mut path = String::new();
+                join(&mut path, &self.paths[0], "");
+                Some(path)
+            }
+            Source::Shared(items) => items.base_path(),
+            _ => None,
+        }
     }
 
     /// Configured size for generated items. File items carry their own sizes.
@@ -740,10 +752,9 @@ impl Items {
 }
 
 /// Replace the buffer with the request path of an object.
-// OperationImpl takes a path in a READ/DELETE row over input.path.
 #[inline]
 fn file_path(buf: &mut String, paths: &[String], create: bool, name: &str) {
-    let base = if !create && name.rfind('/').is_some_and(|i| i > 0) {
+    let base = if !create && has_path(name) {
         ""
     } else {
         &paths[0]

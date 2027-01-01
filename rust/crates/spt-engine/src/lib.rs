@@ -3,7 +3,7 @@
 mod affinity;
 
 use spt_core::AccountedState;
-use spt_lifecycle::ShardCustodySlab;
+use spt_lifecycle::{OpHandle, ShardCustodySlab};
 use std::{
     cell::RefCell,
     future::Future,
@@ -120,6 +120,13 @@ pub trait Connection {
     fn settled(&mut self, _result: Option<&Sample>) {}
 
     fn issue(&mut self, index: u64) -> impl Future<Output = Result<Sample, Failure>>;
+
+    /// Whether the operation that was dropped in [Self::issue] had failed
+    /// before that, and only waited. Otherwise nobody knows how it ended. Only
+    /// with [Self::WAITS].
+    fn has_failed(&mut self) -> bool {
+        false
+    }
 }
 
 /// One control-thread observation of successful payload bytes and all
@@ -224,13 +231,53 @@ impl<W> State<W> {
     }
 }
 
+/// The client of a lane and its current operation. If the drain ends while
+/// that only waits, this still says that it has failed.
+struct Held<W: Workload> {
+    client: W::Client,
+    state: Arc<State<W>>,
+    slab: Rc<RefCell<ShardCustodySlab>>,
+    shard: usize,
+    /// Only with [Connection::WAITS].
+    current: Option<(OpHandle, Instant)>,
+}
+
+impl<W: Workload> Drop for Held<W> {
+    fn drop(&mut self) {
+        if let Some((handle, before)) = self.current.take()
+            && self.client.has_failed()
+        {
+            let mut tracker = self.slab.borrow_mut();
+            assert!(tracker.complete(handle, AccountedState::Failed));
+            self.state.work.record(self.shard, elapsed_us(before), None);
+        }
+    }
+}
+
+/// Zero is reserved for missing timings. Preserve successful sub-microsecond
+/// requests in the first histogram bucket.
+#[inline(always)]
+fn elapsed_us(since: Instant) -> u64 {
+    since.elapsed().as_micros().max(1) as u64
+}
+
 async fn lane<W: Workload>(
     state: Arc<State<W>>,
     slab: Rc<RefCell<ShardCustodySlab>>,
     shard: usize,
-    mut client: W::Client,
+    client: W::Client,
     start: Instant,
 ) {
+    let mut held = Held {
+        client,
+        state: state.clone(),
+        slab: slab.clone(),
+        shard,
+        current: None,
+    };
+    let Held {
+        client, current, ..
+    } = &mut held;
     let mut batch = 0u8;
     // Register at most one waiter per lane, only if something blocks.
     // The receiver must subscribe before the first admission check.
@@ -340,13 +387,17 @@ async fn lane<W: Workload>(
                 .store(tracker.totals().selected, Relaxed);
             (h, Ok(()), Instant::now())
         };
+        if W::Client::WAITS {
+            *current = Some((handle, before));
+        }
         let result = match prepared {
             Ok(()) => client.issue(index).await,
             Err(error) => Err(error),
         };
-        // Zero is reserved for missing timings. Preserve successful
-        // sub-microsecond requests in the first histogram bucket.
-        let us = before.elapsed().as_micros().max(1) as u64;
+        if W::Client::WAITS {
+            *current = None;
+        }
+        let us = elapsed_us(before);
         let terminal = if result.is_ok() {
             AccountedState::Accepted
         } else {
@@ -406,11 +457,6 @@ async fn shard<W: Workload>(state: Arc<State<W>>, id: usize, start: Instant) -> 
         tokio::select! {
             biased;
             _=abort.wait_for(|flag| *flag)=>{
-                // A lane that only has to say how its operation ended does so
-                // without a drain. Each turn here runs more than 32 of them.
-                for _ in 0..=count / 32 {
-                    tokio::task::yield_now().await;
-                }
                 jobs.shutdown().await;
                 break;
             }

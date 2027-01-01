@@ -223,6 +223,9 @@ def new_objects_go_on_at_once_in_a_step_that_repeats(run, work):
     r = run(script(work, "Pipeline", [repeated("create"), repeated("read")], limits={"time": "2s"}))
     (_, created), (_, read) = r.succeeded()
     assert r.code == 0 and created > 0 and read > 0, r.output
+    # Then the limit of a later load ends it, as in any other step.
+    r = run(script(work, "Pipeline", [repeated("create"), repeated("read", 10)]))
+    assert r.code == 0 and r.succeeded()[1] == ("READ", 10), r.output
 
 
 @case
@@ -527,6 +530,24 @@ def steps_that_cannot_work_are_refused(run, work):
             ("Weighted", [weighted("create", 50, 5)], {"storage": {"integrity": {"mode": "metadata"}}}, "load 1: ")]:
         r = run(script(work, kind, loads, **more), objects=objects)
         assert r.code == 1 and reason in r.output and not r.log, (kind, loads[:2], r.code, r.output)
+
+
+@case
+def only_a_name_without_a_path_needs_the_input_path(run, work):
+    objects = stored(4)
+    items, out = (work.with_name(f"{work.name}-{name}.csv") for name in ("items", "out"))
+    rows = [f"{path},0,{len(v[-1][1])},0/0\n" for path, v in objects.items()]
+    with fleet(work) as workers:
+        for more in ([], workers.args):
+            for bare in (False, True):
+                out.unlink(missing_ok=True)
+                items.write_text("".join(rows) + "k,0,5,0/0\n" * bare)
+                step = ["--load-op-type=read", f"--item-input-file={items}", "--item-input-path=/fixture/a,b", f"--item-output-file={out}"]
+                r = run(script(work, "", [], *step, *more), objects=objects)
+                if bare:
+                    assert r.code == 1 and "item.input.path cannot have a comma" in r.output and not r.log, r.output
+                else:
+                    assert r.code == 0 and sorted(listed(out)) == sorted(objects), r.output
 
 
 @case

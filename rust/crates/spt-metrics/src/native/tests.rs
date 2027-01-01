@@ -421,6 +421,12 @@ fn loads_of_a_step_show_their_own_limits_and_one_progress() {
         assert_eq!(rows[1]["overall_completion_percent"], step);
         assert_eq!(rows[1]["overall_unbounded"], false);
     }
+    // Without any that takes part, nothing is left to do.
+    let mut metrics = loads(&[(none(), 0), (none(), 0)]);
+    for load in &mut metrics {
+        load.settings.left_out = true;
+    }
+    assert_eq!(Rows::of(&metrics).json()[0]["overall_unbounded"], false);
     // A single load of such a step is still one of several.
     assert!(Rows::of(&loads(&[(none(), 1)])).json().is_array());
 }

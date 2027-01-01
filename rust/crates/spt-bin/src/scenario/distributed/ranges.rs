@@ -14,7 +14,7 @@ pub(super) fn idle(expected: &Expected<'_>) -> String {
     let loads = expected.loads.iter().enumerate();
     let rows = loads.filter_map(|(context, load)| {
         let place = place(expected, expected.index, context);
-        Some(Counts::default().row(&place, &load.range?, &Default::default(), true))
+        Some(Counts::default().row(&place, &load.range?.policy, &Default::default(), true))
     });
     rows.collect()
 }
@@ -44,9 +44,10 @@ pub(super) fn check(
     let mut rows = String::new();
     let mut lines = text.split_inclusive('\n');
     for (context, (load, moved)) in expected.loads.iter().zip(moved).enumerate() {
-        let Some(policy) = &load.range else {
+        let Some(settings) = &load.range else {
             continue;
         };
+        let policy = &settings.policy;
         if rows.is_empty() && lines.next().and_then(|line| line.strip_suffix('\n')) != Some(HEADER)
         {
             return Err(INVALID);
@@ -60,10 +61,7 @@ pub(super) fn check(
         };
         let terminal = custody["terminally_reconciled"] == true;
         let row = |worker| counts.row(&place(expected, worker, context), policy, &totals, terminal);
-        if !counts.match_reads(&totals, policy.length())
-            || counts.bytes != moved.bytes
-            || line != row(0)
-        {
+        if !counts.match_reads(&totals, settings) || counts.bytes != moved.bytes || line != row(0) {
             return Err(INVALID);
         }
         moved.attempts = counts.attempts.sum();
@@ -82,7 +80,7 @@ mod tests {
         super::{Load, custody},
         *,
     };
-    use crate::driver::ranges::Failures;
+    use crate::driver::ranges::{Failures, Settings};
     use serde_json::json;
     use spt_core::{OpType, range::Policy};
     use std::io::{Seek, Write};
@@ -97,7 +95,10 @@ mod tests {
             repeats: false,
             endless: false,
             disabled: false,
-            range: range.map(|length| Policy::new(length, None, 1).unwrap()),
+            range: range.map(|length| Settings {
+                policy: Policy::new(length, None, 1).unwrap(),
+                retries: 2,
+            }),
             paths: (0..4).map(|_| None).collect(),
         }
     }
@@ -145,7 +146,7 @@ mod tests {
         let row = |context: usize, counts: Counts| {
             let totals = all[context].counts.totals();
             let place = place(&expected, 0, context);
-            counts.row(&place, &loads[context].range.unwrap(), &totals, true)
+            counts.row(&place, &loads[context].range.unwrap().policy, &totals, true)
         };
         let (one, other) = (row(0, first), row(2, Counts::default()));
         let verify = |text: &str, moved: &mut [Moved]| {

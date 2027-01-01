@@ -17,7 +17,7 @@ use spt_cluster::{
     fleet::Evidence,
     session::{Artifact, LoadInput, StepInput},
 };
-use spt_core::{WorkerFile, range::Policy};
+use spt_core::WorkerFile;
 use spt_integrity::{Completion, publish};
 use spt_metrics::native::{Contribution, FleetRow, FleetRows, StepMetrics};
 use std::{fs, io, path::Path};
@@ -56,7 +56,7 @@ struct Load {
     /// takes.
     endless: bool,
     /// Which part of each object it reads, if not all of it.
-    range: Option<Policy>,
+    range: Option<driver::ranges::Settings>,
     /// Beside the others it gets no operation.
     disabled: bool,
     /// For each participant, if it chooses the NICs of the load.
@@ -245,7 +245,7 @@ impl<'a> DistributedStep<'a> {
                         output: load.output.clone(),
                         repeats: load.recycle && load.items.has_inventory(),
                         endless: load.recycle && load.limits.duration.is_none(),
-                        range: load.ranges.map(|ranges| ranges.policy),
+                        range: load.ranges,
                         disabled: kind == StepKind::Weighted
                             && load.stage.is_some_and(|stage| !stage.has_weight()),
                         paths: Vec::new(),
@@ -253,6 +253,10 @@ impl<'a> DistributedStep<'a> {
                     objects.push(Objects::of(load, v));
                 }
                 loads[n].paths.push(paths);
+            }
+            if kind == StepKind::Pipeline && loads.last().is_some_and(|load| load.output.is_some())
+            {
+                objects[0].listed = true;
             }
             let given = slice.into_each().into_iter().zip(&loads);
             let given = given.map(|(config, load)| LoadInput {

@@ -225,7 +225,10 @@ def only_an_exact_answer_counts(run, work):
 @case
 def a_read_is_repeated_as_configured(run, work):
     objects = stored(6, 5000)
-    first = lambda kind: lambda n, path: kind if n <= 6 else ""
+
+    def first(kind):
+        seen = set()
+        return lambda n, path: "" if path in seen else seen.add(path) or kind
     for kind, column in ((503, "http"), (500, "http"), ("cut", "transport")):
         r = run(read(work, objects, "1000", retry=2), objects=objects, damage=first(kind))
         (row,) = r.evidence()
@@ -279,6 +282,17 @@ def a_read_that_waits_for_its_next_request_has_failed(run, work):
         (row,) = r.evidence()
         assert r.code == 0 and len(r.ranges()) == 2, r.output
         assert (row["accepted"], row["failed"], row["unresolved"], row["http_failures"]) == (1, 1, 0, 1), row
+
+
+@case
+def no_request_follows_when_no_object_is_left(run, work):
+    for more in ([], ["--storage-net-interfaces=lo"]):
+        r = run(read(work, stored(1), "1000", "--load-op-limit-rate=2", *more, repeat=True, count=100, retry=2), objects=stored(1),
+                damage=lambda n, path: time.sleep(0.7) or 503 if n == 1 else 404)
+        (row,) = r.evidence()
+        # The second read finds out that the object is gone.
+        assert r.code == 1 and len(r.ranges()) == row["requests_sent"] == 2, (r.output, row)
+        assert row["http_failures"] == row["http_attempt_failures"] == 2, row
 
 
 @case
