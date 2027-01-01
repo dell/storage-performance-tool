@@ -10,7 +10,7 @@ percent-encoding = "2"
 regex-lite = "0.1"
 serde.workspace = true
 serde_json.workspace = true
-spt-config = { path = "../spt-config" }
+spt-config = { path = "../spt-config", default-features = false }
 spt-core = { path = "../spt-core" }
 spt-js = { path = "../spt-js" }
 url = "2"
