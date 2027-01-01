@@ -37,15 +37,19 @@ impl Counts {
         let Some(other) = self.requests.checked_sub(answered) else {
             return false;
         };
+        // An answer with an error is not read any further.
+        let lost = self.wasted > 0 && attempts.invalid == 0;
         // On a bound path, a read can lose its connection before it starts.
-        let unsent = (attempts.transport).saturating_sub(other.saturating_sub(unresolved));
+        // These are the failures that reads which did start must have had.
+        let started = (other.saturating_sub(unresolved))
+            .max(reads.transport)
+            .max(u64::from(lost));
+        let unsent = attempts.transport.saturating_sub(started);
         // Every read can have failed so often before its last request.
         let most = u64::from(settings.retries)
             .saturating_mul(failed.saturating_add(accepted + unresolved))
             .saturating_add(failed)
             .saturating_add(unsent.min(totals.unattempted));
-        // An answer with an error is not read any further.
-        let lost = self.wasted > 0 && attempts.invalid == 0;
         let open = self.unresolved > 0;
         failed.checked_add(self.refused) == Some(totals.failed)
             && accepted.checked_mul(settings.policy.length()) == Some(self.bytes)
@@ -249,16 +253,17 @@ mod tests {
             ..Default::default()
         };
         let policy = Policy::new(100, None, 1).unwrap();
-        let fits = |totals: CustodyTotals, requests, change: fn(&mut Counts)| {
+        let fits_with = |retries, totals: CustodyTotals, requests, change: fn(&mut Counts)| {
             let mut counts = Counts {
                 requests,
                 bytes: 100 * totals.accepted,
                 ..Default::default()
             };
             change(&mut counts);
-            let settings = Settings { policy, retries: 1 };
+            let settings = Settings { policy, retries };
             counts.match_reads(&totals, &settings)
         };
+        let fits = |totals, requests, change| fits_with(1, totals, requests, change);
         let (good, bad, open) = (ended(1, 0, 0), ended(0, 1, 0), ended(0, 0, 1));
         // An answer with an error has no payload of a read.
         assert!(!fits(bad, 1, |c| {
@@ -274,6 +279,24 @@ mod tests {
         assert!(!fits(idle, 2, |c| c.attempts.transport = 4));
         assert!(!fits(idle, 3, |c| c.attempts.http = 2));
         assert!(!fits(idle, 3, |c| c.attempts.transport = 2));
+        // The failure that ended a read explains nothing else.
+        let one_of_each = CustodyTotals {
+            failed: 1,
+            unattempted: 1,
+            ..idle
+        };
+        let only_read: fn(&mut Counts) = |c| (c.reads.transport, c.attempts.transport) = (1, 1);
+        assert!(fits_with(0, one_of_each, 1, only_read));
+        assert!(!fits_with(0, one_of_each, 2, |c| {
+            (c.reads.transport, c.attempts.transport, c.attempts.http) = (1, 1, 1);
+        }));
+        let waiting = CustodyTotals {
+            selected: 2,
+            unattempted: 1,
+            ..open
+        };
+        let cut: fn(&mut Counts) = |c| (c.attempts.transport, c.wasted) = (1, 7);
+        assert!(fits_with(1, waiting, 1, cut) && !fits_with(0, waiting, 1, cut));
         // Another request follows only on what may pass.
         assert!(fits(good, 2, |c| c.attempts.http = 1));
         assert!(!fits(good, 2, |c| c.attempts.invalid = 1));
