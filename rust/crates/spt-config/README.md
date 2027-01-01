@@ -99,7 +99,8 @@ belong to admission.
 * Input and output are limited to 16 KiB per expression-bearing value,
   nesting to 24 levels and argument lists to 64 elements. Dynamic `${...}`
   and `#{...}` expressions and self-reference fail explicitly apart from the
-  shipped HTTP Date initializer. Evaluation starts no threads, runs no
+  shipped HTTP Date initializer. In a script, a later `config()` may still
+  replace a dynamic one. Evaluation starts no threads, runs no
   JavaScript and adds no per-operation work.
 
 ## Verification

@@ -228,8 +228,9 @@ fn generated_names_must_fit_the_storage_and_the_items_file() {
 
 #[test]
 fn only_the_last_driver_and_operation_count() {
+    let root = tempfile::tempdir().unwrap();
     let runner = Scenario {
-        home: std::env::temp_dir(),
+        home: root.path().to_owned(),
         trusted: true,
         base: Config::load().unwrap(),
         cancel: Arc::new(AtomicBool::new(false)),
@@ -243,7 +244,14 @@ fn only_the_last_driver_and_operation_count() {
     };
     assert_eq!(resolve([&retired, &mock]), "");
     assert!(resolve([&mock, &retired]).contains("retired"));
-    // The weights say what a mixed step does, but v5 knows this name only.
+    let script = |ops: [&str; 2]| {
+        let given = ops.map(|op| format!(".config({{load:{{op:{{type:'{op}'}}}}}})"));
+        runner.script(&format!("Load.config({mock}){}.run()", given.concat()))
+    };
+    script(["update", "create"]).unwrap();
+    let refused = script(["create", "update"]).unwrap_err();
+    assert!(refused.contains("load.op.type"), "{refused}");
+    // The weights say what a mixed step does, but v5 checks the name as well.
     for (name, known) in [("UPDATE", true), ("stat", true), ("get", false)] {
         let settings =
             json!({"storage-driver-type":"dummy-mock","load-op-limit-count":1,"load-op-type":name});

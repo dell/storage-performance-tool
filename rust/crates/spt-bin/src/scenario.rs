@@ -408,7 +408,7 @@ impl Scenario {
             loads,
         };
         for load in step.each() {
-            load.check_driver()?;
+            load.check()?;
         }
         Ok(step)
     }

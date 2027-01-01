@@ -49,6 +49,11 @@ impl Environment {
     }
 }
 
+/// Whether v5 evaluates the text again and again during a step.
+pub(super) fn dynamic(text: &str) -> bool {
+    text.contains("${") || text.contains("#{")
+}
+
 pub(super) fn resolve(input: &str, seed: bool, env: &Environment) -> Result<Value> {
     // The shipped HTTP Date has an asynchronous refresh and a constant
     // initializer. At configuration time only its initializer is due.
@@ -56,8 +61,9 @@ pub(super) fn resolve(input: &str, seed: bool, env: &Environment) -> Result<Valu
         "#{date:formatNowRfc1123()}%{date:formatNowRfc1123()}" => "%{date:formatNowRfc1123()}",
         _ => input,
     };
-    if rest.contains("${") || rest.contains("#{") {
-        return Err("unsupported dynamic configuration expression");
+    if dynamic(rest) {
+        // A later setting may still replace it. `Config::check` refuses it.
+        return Ok(Value::from(rest));
     }
     if !rest.contains("%{") {
         return if seed {
