@@ -14,6 +14,7 @@ from pathlib import Path
 
 class Storage(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
+    disable_nagle_algorithm = True  # A reply is more than one write.
 
     def handle(self):
         try:
