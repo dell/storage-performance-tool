@@ -126,6 +126,22 @@ impl Completion {
         Ok(())
     }
 
+    /// Publish the same commitment beside a copy of the manifest. Returns what
+    /// it says.
+    pub fn retain(&self, copy: &Path) -> Result<Self, Error> {
+        let record = Self {
+            artifact: publish::name(copy),
+            ..self.clone()
+        };
+        record.staged(copy)?.create(&Self::path(copy))?;
+        Ok(record)
+    }
+
+    /// The digest of the manifest.
+    pub fn sha256(&self) -> &str {
+        &self.manifest_sha256
+    }
+
     fn remember(&self) {
         let mut published = PUBLISHED.lock().unwrap();
         if !published.contains(self) {

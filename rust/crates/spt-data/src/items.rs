@@ -6,15 +6,15 @@ use crate::{
     generate_data, xor_shift,
 };
 use serde_json::Value;
-use spt_integrity::Record;
+use spt_integrity::{Completion, Record};
 use std::io::{self, Write};
 use std::sync::Arc;
 
-/// A step's indexed DATA source. Share it across shards. Indices are zero-based
-/// and refer to selection order, independent of dispatch and completion order.
 /// An items file has no way to write a name with one of these.
 pub const UNLISTED: [char; 3] = [',', '\r', '\n'];
 
+/// A step's indexed DATA source. Share it across shards. Indices are zero-based
+/// and refer to selection order, independent of dispatch and completion order.
 pub struct Items {
     source: Source,
     size: usize,
@@ -491,11 +491,29 @@ impl Items {
 
     /// The object and version of a canonical item.
     pub fn record(&self, index: u64) -> Result<Record, String> {
+        self.manifest()?.record(index)
+    }
+
+    fn manifest(&self) -> Result<&Canonical, String> {
         match &self.source {
-            Source::Canonical(manifest) => manifest.record(index),
-            Source::Shared(items) => items.record(index),
+            Source::Canonical(manifest) => Ok(manifest),
+            Source::Shared(items) => items.manifest(),
             _ => Err("only an integrity manifest names object versions".into()),
         }
+    }
+
+    /// Visit the objects in `rows` of a canonical item list, in this order.
+    pub fn visit(
+        &self,
+        rows: std::ops::Range<u64>,
+        visit: impl FnMut(Record) -> Result<(), String>,
+    ) -> Result<(), String> {
+        self.manifest()?.visit(rows, visit)
+    }
+
+    /// Commit a copy of the canonical item list at a free `path`.
+    pub fn retain(&self, path: &std::path::Path) -> Result<Completion, String> {
+        self.manifest()?.retain(path)
     }
 
     /// Replace the caller's buffer with the rooted request path.

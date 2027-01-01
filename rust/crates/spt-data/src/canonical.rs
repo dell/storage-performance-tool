@@ -4,12 +4,13 @@ use crate::manifest::{MAX_ROW, Starts, Storage, resident};
 use crate::{MANIFEST_HEADER, SizeBounds};
 use spt_integrity::{
     Completion, Error, Evidence, Producer, Proven, Record,
-    publish::{open as open_inventory, read_at, unnamed},
+    publish::{Staged, open as open_inventory, read_at, unnamed},
     record_length, scan,
 };
 use std::{
     fs::File,
-    io::{Read, Seek, copy},
+    io::{Read, Seek, Write, copy},
+    ops::Range,
     path::Path,
 };
 
@@ -24,6 +25,8 @@ pub(crate) struct Canonical {
     storage: Storage,
     starts: Starts,
     sizes: SizeBounds,
+    /// Who has committed it, if that was asked for.
+    claim: Option<Completion>,
 }
 
 /// Read what `origin` committed about the manifest at `path`, and open it.
@@ -135,10 +138,11 @@ impl Canonical {
             file = private(file, path, stop)?;
             bytes = length(&file)?;
         }
-        let (manifest, evidence) = Self::index(file, bytes, stop)?;
-        if let Some(claim) = claim {
+        let (mut manifest, evidence) = Self::index(file, bytes, stop)?;
+        if let Some(claim) = &claim {
             claim.matches(&evidence).map_err(uncommitted)?;
         }
+        manifest.claim = claim;
         Ok(manifest)
     }
 
@@ -179,6 +183,7 @@ impl Canonical {
             storage,
             starts,
             sizes,
+            claim: None,
         };
         Ok((manifest, evidence))
     }
@@ -188,29 +193,50 @@ impl Canonical {
     }
 
     pub(crate) fn record(&self, index: u64) -> Result<Record, String> {
-        if index >= self.sizes.items {
+        let mut found = None;
+        self.visit(index..index.saturating_add(1), |record| {
+            found = Some(record);
+            Ok(())
+        })?;
+        found.ok_or_else(|| "integrity manifest index out of range".into())
+    }
+
+    /// Visit the records in `rows`, in this order.
+    pub(crate) fn visit(
+        &self,
+        rows: Range<u64>,
+        mut visit: impl FnMut(Record) -> Result<(), String>,
+    ) -> Result<(), String> {
+        if rows.end > self.sizes.items {
             return Err("integrity manifest index out of range".into());
         }
-        let (mut offset, mut skip) = self.starts.find(index);
-        let changed = || "the integrity manifest changed while it was read".to_owned();
-        // Skip to the record in `bytes`, or return the length of what
-        // precedes the first incomplete one.
-        let mut find = |bytes: &[u8]| {
+        if rows.is_empty() {
+            return Ok(());
+        }
+        let (mut offset, skip) = self.starts.find(rows.start);
+        let mut row = rows.start - skip;
+        // Returns what precedes the first record that `bytes` has no end of,
+        // and whether all are visited.
+        let mut take = |bytes: &[u8]| {
             let mut start = 0;
-            while let Some(n) = record_length(&bytes[start..]) {
-                if skip == 0 {
-                    let record = Record::decode(&bytes[start..start + n], index + 2);
-                    return Ok(record.map_err(|e| e.to_string()));
+            while row < rows.end
+                && let Some(n) = record_length(&bytes[start..])
+            {
+                if row >= rows.start {
+                    let record = Record::decode(&bytes[start..start + n], row + 2);
+                    visit(record.map_err(|e| e.to_string())?)?;
                 }
-                skip -= 1;
+                row += 1;
                 start += n;
             }
-            Err(start)
+            Ok::<_, String>((start, row == rows.end))
         };
+        let changed = || Err("the integrity manifest changed while it was read".to_owned());
         match &self.storage {
-            Storage::Memory(bytes) => {
-                find(&bytes[offset as usize..]).unwrap_or_else(|_| Err(changed()))
-            }
+            Storage::Memory(bytes) => match take(&bytes[offset as usize..])? {
+                (_, true) => Ok(()),
+                _ => changed(),
+            },
             Storage::Disk(file) => {
                 let mut buf = [0; MAX_ROW];
                 let mut used = 0;
@@ -218,20 +244,51 @@ impl Canonical {
                     let n = read_at(file, &mut buf[used..], offset)
                         .map_err(|_| "cannot read the integrity manifest")?;
                     if n == 0 {
-                        return Err(changed());
+                        return changed();
                     }
                     offset += n as u64;
                     used += n;
-                    match find(&buf[..used]) {
-                        Ok(record) => return record,
-                        Err(start) => {
-                            buf.copy_within(start..used, 0);
-                            used -= start;
-                        }
+                    let (start, done) = take(&buf[..used])?;
+                    if done {
+                        return Ok(());
                     }
+                    buf.copy_within(start..used, 0);
+                    used -= start;
                 }
             }
         }
+    }
+
+    /// Commit a copy of the manifest at a free `path`, as its producer did.
+    pub(crate) fn retain(&self, path: &Path) -> Result<Completion, String> {
+        let claim = self.claim.as_ref().ok_or(
+            "a copy of the integrity manifest needs the completion record of its producer",
+        )?;
+        let mut staged = Staged::new(path.parent().unwrap_or(Path::new(".")))
+            .map_err(|e| format!("cannot keep the integrity manifest: {e}"))?;
+        let out = staged.file();
+        let written = match &self.storage {
+            // Only the records are kept as they are.
+            Storage::Memory(bytes) => out.write_all(MANIFEST_HEADER).and_then(|()| {
+                out.write_all(bytes.get(MANIFEST_HEADER.len()..).unwrap_or_default())
+            }),
+            Storage::Disk(file) => (|| {
+                let mut buf = vec![0; 64 << 10];
+                let mut offset = 0;
+                loop {
+                    match read_at(file, &mut buf, offset)? {
+                        0 => return Ok(()),
+                        n => out.write_all(&buf[..n])?,
+                    }
+                    offset = out.stream_position()?;
+                }
+            })(),
+        };
+        written.map_err(|e| format!("cannot keep the integrity manifest ({})", e.kind()))?;
+        staged
+            .create(path)
+            .and_then(|()| claim.retain(path))
+            .map_err(|e| format!("cannot keep the integrity manifest: {e}"))
     }
 }
 

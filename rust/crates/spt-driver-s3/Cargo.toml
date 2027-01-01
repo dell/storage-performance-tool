@@ -13,6 +13,7 @@ aws-lc-rs.workspace = true
 base64 = "0.22"
 hex.workspace = true
 httpdate = "1"
+md-5 = "0.10"
 quick-xml.workspace = true
 serde_json.workspace = true
 spt-core = { path = "../spt-core" }

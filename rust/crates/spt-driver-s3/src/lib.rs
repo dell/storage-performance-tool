@@ -3,6 +3,7 @@
 //! session state. Each client owns a single sequential HTTP connection.
 
 mod config;
+pub mod delete;
 pub mod list;
 pub mod range;
 #[cfg(feature = "rdma")]

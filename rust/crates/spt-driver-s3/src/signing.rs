@@ -67,6 +67,10 @@ pub(super) trait Payload {
     fn extra(&self, _out: &mut String, _end: &str) {}
     /// Headers that are not signed.
     fn unsigned(&self, _out: &mut String) {}
+    /// The digest of a payload that is not an object. This has to be signed.
+    fn document(&self) -> Option<&str> {
+        None
+    }
     /// What follows the path in the request line.
     fn query(&self) -> Option<Query<'_>> {
         None
@@ -111,6 +115,35 @@ pub(super) struct Extended<'a> {
     pub length: usize,
     pub query: Option<Query<'a>>,
     pub headers: &'a [(String, String)],
+}
+
+/// An XML document with its digest, for the operation that `query` names.
+pub(super) struct Document<'a> {
+    pub length: usize,
+    pub query: Query<'a>,
+    pub md5: &'a str,
+}
+
+const XML: &str = "application/xml";
+
+impl Payload for Document<'_> {
+    const EXTRA: bool = true;
+
+    fn length(&self) -> usize {
+        self.length
+    }
+
+    fn signed(&self) -> impl Display {
+        "content-md5;content-type;host;x-amz-content-sha256;x-amz-date"
+    }
+
+    fn document(&self) -> Option<&str> {
+        Some(self.md5)
+    }
+
+    fn query(&self) -> Option<Query<'_>> {
+        Some(self.query)
+    }
 }
 
 pub(super) struct Names<'a>(pub &'a [(String, String)]);
@@ -175,6 +208,9 @@ impl Signer {
                 " HTTP/1.1\r\nHost: {host}\r\nContent-Length: {length}\r\nUser-Agent: {agent}\r\n"
             )
             .unwrap();
+            if let Some(md5) = payload.document() {
+                write!(out, "Content-MD5: {md5}\r\nContent-Type: {XML}\r\n").unwrap();
+            }
             payload.extra(out, "\r\n");
             payload.unsigned(out);
         } else {
@@ -186,7 +222,8 @@ impl Signer {
             Secret::V2(secret) => {
                 let date = HttpDate::from(now);
                 if P::EXTRA {
-                    write!(buf, "{method}\n\n\n{date}\n").unwrap();
+                    let (md5, kind) = payload.document().map_or(("", ""), |md5| (md5, XML));
+                    write!(buf, "{method}\n{md5}\n{kind}\n{date}\n").unwrap();
                     payload.extra(buf, "\n");
                     buf.push_str(path);
                     if let Some(Query { resource, .. }) = query {
@@ -214,7 +251,15 @@ impl Signer {
                     if let Some(query) = query {
                         buf.push_str(query.encoded);
                     }
-                    write!(buf, "\nhost:{host}\nx-amz-content-sha256:{hash_header}\nx-amz-date:{timestamp}\n").unwrap();
+                    buf.push('\n');
+                    if let Some(md5) = payload.document() {
+                        write!(buf, "content-md5:{md5}\ncontent-type:{XML}\n").unwrap();
+                    }
+                    write!(
+                        buf,
+                        "host:{host}\nx-amz-content-sha256:{hash_header}\nx-amz-date:{timestamp}\n"
+                    )
+                    .unwrap();
                     payload.extra(buf, "\n");
                     write!(buf, "\n{signed}\n{hash_header}").unwrap();
                 } else {
@@ -270,6 +315,43 @@ mod tests {
             signer.headers(&credentials, "GET", "/b/k", 0, UNIX_EPOCH, &mut whole);
             assert!(ranged.contains("\r\nRange: bytes=3-9\r\n"));
             assert_eq!(ranged.replace("Range: bytes=3-9\r\n", ""), whole);
+        }
+    }
+
+    #[test]
+    fn a_document_is_signed_with_its_digest_and_type() {
+        // Derived independently with Python hashlib and hmac.
+        let time = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        let md5 = "1B2M2Y8AsgTpgAmY7PhCfg==";
+        for (version, expected) in [
+            (2, "AWS user:6LRc5ItSySPyOdW3OQHI4oc+ZWI=\r\n"),
+            (
+                4,
+                "5e792c7ebb963fd7168267e39b36fc8122a99fb52ceb6d140673bb3dbf83e0b9",
+            ),
+        ] {
+            let credentials = Credentials {
+                uid: "user".into(),
+                region: "us-east-1".into(),
+                host: "localhost:9000".into(),
+                agent: "spt".into(),
+                key: Secret::new(version, "secret").unwrap(),
+            };
+            let query = Query {
+                encoded: "delete=",
+                resource: ("?delete", ""),
+            };
+            let payload = Document {
+                length: 8,
+                query,
+                md5,
+            };
+            let mut out = String::new();
+            Signer::default().headers(&credentials, "POST", "/b", payload, time, &mut out);
+            assert!(out.starts_with("POST /b?delete= HTTP/1.1\r\n"), "{out}");
+            assert!(out.contains("\r\nContent-MD5: 1B2M2Y8AsgTpgAmY7PhCfg==\r\n"));
+            assert!(out.contains("\r\nContent-Type: application/xml\r\n"));
+            assert!(out.contains(expected), "{out}");
         }
     }
 

@@ -103,6 +103,58 @@ fn every_record_is_found_in_memory_and_on_disk() {
 }
 
 #[test]
+fn rows_are_visited_in_order() {
+    for (n, pad) in [(40, 0), (3000, 2000)] {
+        let records = unusual(n, pad);
+        let items = Input::new(&records).open(None).unwrap();
+        for rows in [0..n, 0..0, 7..8, 11..37, n - 9..n, n..n] {
+            let mut found = Vec::new();
+            let visit = |record| {
+                found.push(record);
+                Ok(())
+            };
+            items.visit(rows.clone(), visit).unwrap();
+            assert_eq!(found, records[rows.start as usize..rows.end as usize]);
+        }
+        assert!(items.visit(0..n + 1, |_| Ok(())).is_err());
+        let mut left = 3;
+        let stop = items.visit(0..n, |_| {
+            left -= 1;
+            if left == 0 {
+                Err("enough".into())
+            } else {
+                Ok(())
+            }
+        });
+        assert_eq!((stop, left), (Err("enough".into()), 0));
+    }
+}
+
+#[test]
+fn a_kept_copy_has_the_commitment_of_its_producer() {
+    for (n, pad) in [(0, 0), (40, 0), (3000, 2000)] {
+        let input = Input::new(&unusual(n, pad));
+        let copy = input.path.with_file_name("verify-input.csv");
+        assert!(input.open(None).unwrap().retain(&copy).is_err());
+        input.commit(n);
+        let items = input.open(origin(7, "create")).unwrap();
+        let kept = items.retain(&copy).unwrap();
+        assert!(fs::read(&copy).unwrap() == fs::read(&input.path).unwrap());
+        let found = Completion::verify(&copy, 7, Producer::EngineStep, "create").unwrap();
+        assert!(
+            found == kept
+                && found.sha256()
+                    == items
+                        .retain(&copy.with_extension("2.csv"))
+                        .unwrap()
+                        .sha256()
+        );
+        assert_eq!(found.counts(), Counts::all(n));
+        assert!(items.retain(&copy).is_err());
+    }
+}
+
+#[test]
 fn only_the_expected_producer_can_supply_the_input() {
     let input = Input::new(&unusual(3, 0));
     assert!(input.open(origin(7, "create")).is_err());

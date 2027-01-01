@@ -112,6 +112,16 @@ impl Visitor for Body {
 }
 
 impl Body {
+    pub fn clear(&mut self) {
+        self.text.clear();
+        self.too_long = false;
+    }
+
+    /// Everything, unless that is too long.
+    pub fn text(&self) -> Option<&[u8]> {
+        (!self.too_long).then_some(&*self.text)
+    }
+
     pub fn page(&self, request: &Request<'_>) -> Result<Page, &'static str> {
         if self.too_long {
             return Err("it is too long");
