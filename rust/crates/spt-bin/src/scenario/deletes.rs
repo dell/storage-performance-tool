@@ -176,6 +176,7 @@ impl Ending<'_> {
             began: findings.missing == 0,
             reconciled: self.known,
             wall: wall(settings, self.began),
+            lost: self.rows - parts().map(|part| part.marks.len()).sum::<u64>(),
         };
         Ok((summary, error))
     }

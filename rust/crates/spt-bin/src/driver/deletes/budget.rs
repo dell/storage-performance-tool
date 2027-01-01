@@ -148,8 +148,9 @@ impl Outcome {
     }
 }
 
-const EXCEEDED: &str =
-    "failed-object budget exceeded; scheduling must stop and dispatched requests drain";
+const EXCEEDED: &str = "failed-object budget exceeded; scheduling must stop and dispatched requests drain; the threshold is a stop trigger, not a hard cap";
+/// The same of a percentage that the last requests have made good again.
+const STICKY: &str = "failed-object budget exceeded; scheduling must stop and dispatched requests drain; the threshold is a stop trigger, not a hard cap; the failure remains sticky; final counters were captured after the coordinated drain";
 
 impl Policy {
     pub fn parse(v: &Value) -> Result<Self, String> {
@@ -213,10 +214,12 @@ impl Policy {
             "terminal object counters are incomplete or do not reconcile"
         } else if tally.unresolved > 0 {
             "unresolved object identities make the result inconclusive"
-        } else if stopped || self.is_exceeded(tally, None) {
+        } else if self.is_exceeded(tally, None) {
             EXCEEDED
         } else if tally.full == 0 || tally.accepted == 0 {
             "zero fully successful requests or zero accepted object deletes makes the run invalid"
+        } else if stopped {
+            STICKY
         } else if tally.refused > 0 {
             return (Outcome::WithinBudget, "completed within failure budget");
         } else {
@@ -232,8 +235,12 @@ impl Policy {
             Outcome::WithinBudget => "COMPLETED_WITHIN_BUDGET",
             Outcome::Failed => "FAILED",
         };
+        let trigger = match reason {
+            EXCEEDED | STICKY => "",
+            _ => "; the threshold is a stop trigger, not a hard cap",
+        };
         format!(
-            "{self}, operational failed objects={}, accepted objects={}, observed failure percent={:?}%, outcome={name}, reason={reason}; the threshold is a stop trigger, not a hard cap",
+            "{self}, operational failed objects={}, accepted objects={}, observed failure percent={:?}%, outcome={name}, reason={reason}{trigger}",
             tally.refused,
             tally.accepted,
             tally.percent(),
@@ -375,6 +382,20 @@ mod tests {
         ] {
             let (outcome, _) = policy.judge(&tally(7, 1), known, verified, stopped);
             assert_eq!(outcome, Outcome::Failed);
+        }
+        for (failed, stopped, end) in [
+            (6, true, "not a hard cap"),
+            (5, true, "after the coordinated drain"),
+            (
+                5,
+                false,
+                "within failure budget; the threshold is a stop trigger, not a hard cap",
+            ),
+        ] {
+            let tally = tally(6, failed);
+            let text = policy.explain(&tally, policy.judge(&tally, true, true, stopped));
+            assert!(text.ends_with(end), "{text}");
+            assert_eq!(text.matches("hard cap").count(), 1);
         }
         assert_eq!(
             policy.explain(&tally(6, 1), policy.judge(&tally(6, 1), true, true, false)),

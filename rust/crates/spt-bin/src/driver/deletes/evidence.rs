@@ -3,17 +3,18 @@ use super::{
     Settings,
     batches::Batches,
     budget::Tally,
-    files::{Digest, Output, Sorted},
+    files::{self, Digest, Output, Sorted},
     journal::{self, End, Entry},
     presence::{Fate, Marks, Phase, Presence},
 };
 use aws_lc_rs::digest::{Context, SHA256};
 use serde::{Serialize, Serializer, ser::SerializeMap};
+use serde_json::Value;
 use spt_data::Items;
 use spt_integrity::{Completion, HEADER, Record, write_record};
 use std::{
     fs::File,
-    io::{Seek, Write},
+    io::{BufReader, Seek, Write},
     ops::Range,
     path::Path,
 };
@@ -188,6 +189,19 @@ impl Rows {
 
 fn unwritten(error: std::io::Error) -> String {
     format!("cannot write the delete evidence ({})", error.kind())
+}
+
+/// Whether the step in `dir` has published what it left to delete, and that is
+/// still the same.
+pub fn has_left(dir: &Path) -> bool {
+    let left = || {
+        let complete = File::open(dir.join(COMPLETE)).ok()?;
+        let complete: Value = serde_json::from_reader(BufReader::new(complete)).ok()?;
+        let name = format!("{RESIDUAL}.csv");
+        let digest = files::digest(&dir.join(&name)).ok()?;
+        (complete["sha256"][name] == digest).then_some(())
+    };
+    left().is_some()
 }
 
 /// What a step that deletes leaves behind.

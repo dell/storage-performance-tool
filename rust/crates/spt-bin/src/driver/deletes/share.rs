@@ -121,9 +121,12 @@ impl Share {
     /// What the worker said last, if that can be.
     pub fn read(&self, bytes: &[u8]) -> Option<Done> {
         let done = Done::decode(bytes, self.places.len())?;
-        let tally = &done.tally;
-        (tally.attempted() <= self.selection.rows && tally.whole <= tally.requests())
-            .then_some(done)
+        let (tally, rows) = (&done.tally, self.selection.rows);
+        let sound = tally.attempted() <= rows
+            && tally.requests() <= tally.attempted()
+            && tally.whole <= tally.requests()
+            && done.buckets.iter().flatten().all(|n| *n <= rows);
+        sound.then_some(done)
     }
 
     /// The same, with all the buckets of the step.
@@ -184,7 +187,7 @@ mod tests {
 
     fn done(buckets: Vec<Bucket>) -> Done {
         Done {
-            tally: Tally::of([9, 8, 7, 6, 5, 4, 3, 2, 1]),
+            tally: Tally::of([3, 2, 1, 1, 5, 4, 3, 2, 1]),
             attempts: 11,
             times: Times {
                 elapsed: Some(Duration::from_millis(1500)),
@@ -250,12 +253,14 @@ mod tests {
         file.set_len(file.metadata().unwrap().len() - 1).unwrap();
         assert!(read(false, true, &file).is_err());
         for change in [
-            |tally: &mut Tally| tally.full = u64::MAX / 2,
-            |tally: &mut Tally| tally.accepted += 1,
-            |tally: &mut Tally| tally.whole = tally.requests() + 1,
+            |done: &mut Done| done.tally.full = u64::MAX / 2,
+            |done: &mut Done| done.tally.accepted += 1,
+            |done: &mut Done| done.tally.full += 4,
+            |done: &mut Done| done.tally.whole = done.tally.requests() + 1,
+            |done: &mut Done| done.buckets[0][1] = 11,
         ] {
             let mut impossible = one.clone();
-            change(&mut impossible.tally);
+            change(&mut impossible);
             assert!(read(false, true, &export(&impossible, &marks).unwrap()).is_err());
         }
     }

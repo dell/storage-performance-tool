@@ -208,7 +208,8 @@ pub fn clean_up(
     }
     let id = phase.id().unwrap_or_default();
     let list = phase.optional.as_deref().unwrap_or(Path::new(""));
-    if !own || !list.is_file() {
+    // The completion record of the delete is the last of its files.
+    if !own || !list.parent().is_some_and(spt_bin::has_left) {
         let text = "seeded DELETE cleanup skipped, as the delete did not leave its items.csv. The seeded objects can still be there";
         spt_tui::diagnostic(format!("Warning: {id}: {text}"));
         return Ok(());

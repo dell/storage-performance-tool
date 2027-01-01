@@ -445,7 +445,7 @@ def a_late_success_does_not_mend_the_budget(run, work):
         # A lane can send one more request before the controller notices.
         assert r.code == 1 and len(ends["failed"]) == 30 <= len(ends["accepted"]) <= 60, (r.output, total)
         line = r.log_line("Standalone DELETE")
-        assert "outcome=FAILED, reason=failed-object budget exceeded" in line, line
+        assert "outcome=FAILED, reason=failed-object budget exceeded" in line and "remains sticky" in line, line
 
 
 @case
@@ -901,7 +901,9 @@ def a_failed_seed_deletes_nothing(run, work):
 def a_cleanup_takes_no_list_of_others(run, work):
     others = held(2, "/fixture/a/")
     text = "bucket,key,size,version_id\nfixture,a/0000,10,\n"
-    steps = lambda name: [path for path in work.with_name(work.name.removesuffix("-files")).glob(f"*/log/*-{name}")]
+    runs = work.with_name(work.name.removesuffix("-files"))
+    # The last one comes last.
+    steps = lambda name: sorted(runs.glob(f"*/log/*-{name}"), key=lambda path: path.stat().st_ctime_ns)
 
     def before(op, *_):
         if op == "PUT":
@@ -929,6 +931,14 @@ def a_cleanup_takes_no_list_of_others(run, work):
     assert "verify-input.csv is not the list of this step any more" in r.output and "cleanup skipped" in r.output, r.output
     left = {path.name for path in r.steps[1].iterdir()}
     assert not left & {"items.csv", "delete.complete.json"} and "items.node-000.csv" in left, left
+
+    def beside(op, *_):
+        if op == "POST":
+            (steps("delete")[-1] / "items.csv").write_text(text)
+
+    r = run(spt("-n", "2", "--cleanup"), objects=others, damage=beside)
+    assert r.code == 1 and r.objects == others and not r.count["DELETE"] and r.count["POST"] == 1, (r.output, r.log)
+    assert "cleanup skipped" in r.output and not (r.steps[1] / "delete.complete.json").exists(), r.output
 
 
 @case

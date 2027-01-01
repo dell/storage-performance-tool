@@ -315,8 +315,8 @@ impl Preflight<'_> {
             }
         };
         let closed = rt.block_on(fleet.close()).map_err(|e| failure(e.into()));
-        // What went wrong in a phase that only tidies up is no reason to
-        // doubt the result.
+        // A worker that was lost in a phase that only tidies up is no reason
+        // to doubt the result.
         if closed.is_err() && (result.is_err() || spoiled) {
             spt_tui::diagnostic("Worker shutdown could not be confirmed.".to_owned());
             return result;
@@ -333,7 +333,7 @@ struct Execution<'a> {
     build: &'a EngineBuildInfo,
     hosts: &'a [&'a str],
     admitted: &'a [usize],
-    /// A phase has failed that may do so, and perhaps lost a worker.
+    /// A phase that may fail has lost a worker.
     spoiled: &'a mut bool,
 }
 
@@ -406,7 +406,7 @@ impl Execution<'_> {
             let Some(settings) = settings else {
                 let plan = plans[i].take().expect("a phase is executed once");
                 let result = self.execute(plan);
-                *self.spoiled |= result.is_err() && run.steps[i].best_effort;
+                *self.spoiled |= self.fleet.has_lost() && run.steps[i].best_effort;
                 return result.map_err(failure);
             };
             let phase = &run.steps[i];

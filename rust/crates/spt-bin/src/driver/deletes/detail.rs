@@ -84,6 +84,8 @@ pub(crate) struct Summary {
     pub reconciled: bool,
     /// Since everything began that belongs to this delete.
     pub wall: Duration,
+    /// So many objects had an engine that is lost. They have no outcome.
+    pub lost: u64,
 }
 
 /// Add the block to a row with the other metrics. All `engines` of the step
@@ -116,6 +118,7 @@ pub(crate) fn describe(
     let part = |n: u64, all: u64| if all == 0 { 0. } else { n as f64 / all as f64 };
     let (selected, attempted) = (selection.rows, tally.attempted());
     let (requests, reconciled) = (tally.requests(), end.is_some_and(|end| end.reconciled));
+    let known = selected - end.map_or(0, |end| end.lost);
     let findings = end.map_or_else(Findings::default, |end| end.findings);
     let skipped = s.after && end.is_some_and(|end| !end.began);
     let outcome = end.map(|end| end.outcome);
@@ -142,7 +145,7 @@ pub(crate) fn describe(
         },
         "objects": {
             "selected": selected, "attempted": attempted, "accepted": tally.accepted,
-            "failed": tally.refused + tally.broken, "unattempted": selected - attempted,
+            "failed": tally.refused + tally.broken, "unattempted": known - attempted,
             "unresolved": tally.unresolved, "per_second": rate(Tally::attempted),
         },
         "batches": {
@@ -153,7 +156,7 @@ pub(crate) fn describe(
         },
         "completion": {
             "request_percent": if requests > 0 || reconciled { 100. } else { 0. },
-            "object_percent": if selected > 0 { 100. } else { 0. },
+            "object_percent": part(known * 100, selected),
             "terminal_reconciled": reconciled,
         },
         "versions": {

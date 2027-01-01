@@ -215,15 +215,59 @@ impl Node {
     }
 }
 
-/// Whether the attributes of an element are well-formed. The reader does not
-/// look at them.
+pub(super) fn reader(text: &str) -> Reader<&[u8]> {
+    let mut reader = Reader::from_str(text);
+    let config = reader.config_mut();
+    (config.expand_empty_elements, config.check_comments) = (true, true);
+    reader
+}
+
+/// Whether XML allows such a name of an element or an attribute.
+fn is_name(name: &str) -> bool {
+    let starts = |c: char| {
+        matches!(c, ':' | '_' | 'A'..='Z' | 'a'..='z' | '\u{c0}'..='\u{d6}' | '\u{d8}'..='\u{f6}'
+            | '\u{f8}'..='\u{2ff}' | '\u{370}'..='\u{37d}' | '\u{37f}'..='\u{1fff}'
+            | '\u{200c}' | '\u{200d}' | '\u{2070}'..='\u{218f}' | '\u{2c00}'..='\u{2fef}'
+            | '\u{3001}'..='\u{d7ff}' | '\u{f900}'..='\u{fdcf}' | '\u{fdf0}'..='\u{fffd}'
+            | '\u{10000}'..='\u{effff}')
+    };
+    let goes_on = |c: char| {
+        starts(c)
+            || matches!(c, '-' | '.' | '0'..='9' | '\u{b7}' | '\u{300}'..='\u{36f}'
+                | '\u{203f}' | '\u{2040}')
+    };
+    name.starts_with(starts) && name.chars().all(goes_on)
+}
+
+/// Whether the tag of an element is well-formed. The reader only looks for its
+/// end and its name.
 pub(super) fn is_sound(tag: &BytesStart<'_>) -> bool {
-    tag.attributes().all(|attribute| {
+    const SPACE: [char; 4] = [' ', '\t', '\r', '\n'];
+    let mut rest = tag.attributes_raw();
+    while !rest.trim_start_matches(SPACE).is_empty() {
+        let Some((name, value)) = rest.split_once('=') else {
+            return false;
+        };
+        let value = value.trim_start_matches(SPACE);
+        let Some(quote) = value.chars().next().filter(|c| matches!(c, '"' | '\'')) else {
+            return false;
+        };
+        let Some((_, next)) = value[1..].split_once(quote) else {
+            return false;
+        };
+        if !name.starts_with(SPACE) || !is_name(name.trim_matches(SPACE)) {
+            return false;
+        }
+        rest = next;
+    }
+    // It also notices an attribute that is there twice.
+    let sound = tag.attributes().all(|attribute| {
         attribute.is_ok_and(|attribute| {
             let value = attribute.normalized_value(XmlVersion::Implicit1_0);
             !attribute.value.contains('<') && value.is_ok()
         })
-    })
+    });
+    sound && is_name(tag.name().into_inner())
 }
 
 impl Page {
@@ -231,8 +275,7 @@ impl Page {
     fn parse(text: &[u8], versions: bool, prefix: &str) -> Result<Self, &'static str> {
         const FORM: &str = "it is not well-formed XML";
         let text = std::str::from_utf8(text).map_err(|_| "it is not UTF-8")?;
-        let mut reader = Reader::from_str(text);
-        reader.config_mut().expand_empty_elements = true;
+        let mut reader = reader(text);
         let mut page = Self::default();
         let mut values: [Option<String>; FIELDS] = Default::default();
         let mut open: Vec<Node> = Vec::new();
@@ -553,9 +596,27 @@ mod tests {
                 "{end}"
             );
         }
-        for attributes in ["a='1' b=\"&lt;&#50;\"", "xmlns='x' xmlns:y='z'"] {
+        for attributes in [
+            "a='1' b=\"&lt;&#50;\"",
+            "xmlns='x' xmlns:y='z'",
+            "é.-1\t=\n'=\"'  _ = '' ",
+        ] {
             let text = good.replace("<IsTruncated>", &format!("<IsTruncated {attributes}>"));
             assert!(Page::parse(text.as_bytes(), false, "").is_ok(), "{text}");
+        }
+        for other in ["<O a='1'/>", "<O a='1' ></O >", "<!-- - a='1' -->"] {
+            let text = good.replace("</L", &format!("{other}</L"));
+            assert!(Page::parse(text.as_bytes(), false, "").is_ok(), "{text}");
+        }
+        for other in [
+            "<1/>",
+            "<O,/>",
+            "<Oa='1'/>",
+            "<O a='1'b='2'/>",
+            "<!-- -- -->",
+        ] {
+            let text = good.replace("</L", &format!("{other}</L"));
+            assert!(Page::parse(text.as_bytes(), false, "").is_err(), "{text}");
         }
         for attributes in [
             "a",
@@ -566,6 +627,11 @@ mod tests {
             "a='&b;'",
             "a='&'",
             "a='1' a='2'",
+            "a='1'b='2'",
+            "1a='1'",
+            "a b='1'",
+            "='1'",
+            "a='1' b",
         ] {
             let text = good.replace("<IsTruncated>", &format!("<IsTruncated {attributes}>"));
             assert!(Page::parse(text.as_bytes(), false, "").is_err(), "{text}");

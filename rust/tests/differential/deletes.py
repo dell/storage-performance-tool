@@ -7,11 +7,13 @@ limit ends a step early, chance decides the numbers.
 """
 
 import collections
+import copy
 import csv
 import importlib.util
 import json
 import re
 import shutil
+import time
 from pathlib import Path
 
 import verification
@@ -52,6 +54,13 @@ def wrong(change):
     return lambda op, n, entries, version: change(entries) if op == "ANSWER" and n == 2 else None
 
 
+def draining(op, n, path, version):
+    """Only the first of four requests fails, after the last one of a second has begun and before the others end."""
+    if op == "DELETE":
+        time.sleep(1.8 if n == 1 else 2.8)
+    return 403 if op == "DELETE" and n == 1 else None
+
+
 def head(kind):
     return lambda op, n, path, version: kind if op == "HEAD" and path.endswith("1") else None
 
@@ -77,6 +86,8 @@ case("cut", SEVEN, 3, told("cut"), threads=1, **AFTER)
 case("kept", SEVEN, 3, lambda op, n, path, version: "kept" if op == "POST" and path[-1] == "1" else None, code=1, **AFTER)
 case("unresolved-after", SEVEN, 3, head(500), code=1, **AFTER)
 case("within-a-percentage", MANY, 10, refuse("03"), budget=budget(percent=50), **AFTER)
+case("over-a-percentage-in-the-drain", MANY, 1, draining, code=1, threads=4, budget=budget(percent=50, grace=1),
+     limits={"time": "1s"}, chance=True)
 case("timed", MANY, 1, lambda op, *_: "slow" if op == "DELETE" else None, limits={"time": "2s"}, chance=True)
 case("timed-batches", MANY, 10, lambda op, *_: "slow" if op == "ANSWER" else None, limits={"time": "2s"}, chance=True)
 case("exhausted", SEVEN, 1, limits={"time": "5s"}, code=1)
@@ -118,13 +129,17 @@ class Pair(staged.Pair):
         work.mkdir()
 
     def java(self, directory, script, args):
-        for _ in range(10):
+        for left in reversed(range(10)):
             code = super().java(directory, script, args)
             # It can also end with 0 although it has logged that the step has failed, which is rare.
-            if LATE not in self.output and bool(code) == bool(self.case["code"] or self.case["fails"]):
-                break
+            good = LATE not in self.output and bool(code) == bool(self.case["code"] or self.case["fails"])
+            if good or not left:
+                return code
+            # Begin again with everything.
             shutil.rmtree(directory / "out")
-        return code
+            with self.server.lock:
+                self.server.objects = copy.deepcopy(self.case["objects"])
+                self.server.log.clear(), self.server.count.clear(), self.server.stored.clear()
 
     def script(self, directory, place):
         case = self.case
