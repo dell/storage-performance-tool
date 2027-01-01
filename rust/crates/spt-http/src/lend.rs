@@ -1,7 +1,7 @@
 //! Connections that a client gives away after each request on them.
 
 use super::{Connection, Fault, Response, Stream, Visitor, exchange};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -28,10 +28,20 @@ pub enum After {
     Share(Arc<Idle>, usize),
 }
 
-/// The connections to several places that no client has.
+/// The connections to several places that no client has. There is one for
+/// each client at most, and one to each place for each runtime, so that taking
+/// turns does not need new ones.
 pub struct Idle {
-    parked: Mutex<HashMap<(Id, usize), Vec<Parked>>>,
-    limit: AtomicUsize,
+    parked: Mutex<Lot>,
+    places: usize,
+    clients: AtomicUsize,
+}
+
+#[derive(Default)]
+struct Lot {
+    all: HashMap<(Id, usize), Vec<Parked>>,
+    len: usize,
+    runtimes: HashSet<Id>,
 }
 
 pub(super) struct Parked {
@@ -41,24 +51,27 @@ pub(super) struct Parked {
 }
 
 impl Idle {
-    pub fn new(limit: usize) -> Self {
+    pub fn new(places: usize) -> Self {
         Self {
             parked: Mutex::default(),
-            limit: limit.into(),
+            places,
+            clients: AtomicUsize::new(0),
         }
     }
 
-    /// Keep one more connection.
+    /// There is one more client.
     pub fn extend(&self) {
-        self.limit.fetch_add(1, Relaxed);
+        self.clients.fetch_add(1, Relaxed);
     }
 
     fn park(&self, place: usize, parked: Parked) {
-        let mut all = self.parked.lock().unwrap();
         // A connection belongs to the runtime that opened it.
-        if all.values().map(Vec::len).sum::<usize>() < self.limit.load(Relaxed) {
-            let place = (Handle::current().id(), place);
-            all.entry(place).or_default().push(parked);
+        let runtime = Handle::current().id();
+        let lot = &mut *self.parked.lock().unwrap();
+        lot.runtimes.insert(runtime);
+        if lot.len < self.clients.load(Relaxed) + self.places * lot.runtimes.len() {
+            lot.all.entry((runtime, place)).or_default().push(parked);
+            lot.len += 1;
         }
     }
 
@@ -66,8 +79,12 @@ impl Idle {
     pub(super) fn take(&self, place: usize) -> Option<Parked> {
         let place = (Handle::current().id(), place);
         loop {
-            let parked = self.parked.lock().unwrap().get_mut(&place)?.pop();
-            let mut parked = parked?;
+            let mut parked = {
+                let lot = &mut *self.parked.lock().unwrap();
+                let parked = lot.all.get_mut(&place)?.pop()?;
+                lot.len -= 1;
+                parked
+            };
             if !parked.stream.retired() {
                 return Some(parked);
             }

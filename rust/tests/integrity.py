@@ -196,15 +196,18 @@ class Server(ThreadingHTTPServer):
 
 
 class Run:
-    """One spt process, the objects it left and its files."""
+    """One spt process, the objects it left and its files. Its arguments have PORT for that of the server."""
+
+    service = Server
 
     def __init__(self, options, work, args, objects=None, mode="", versioned=False, damage=None, stop=None,
                  act=None, env=None, handler=Storage):
         self.work = work
-        with Server(dict(objects or {}), mode, versioned, damage, handler) as server:
+        with self.service(dict(objects or {}), mode, versioned, damage, handler) as server:
             thread = threading.Thread(target=server.serve_forever, args=(0.05,))
             thread.start()
             port = server.server_port
+            args = [arg.replace("PORT", str(port)) for arg in args]
             if args[0] == "engine":
                 command = ["engine", f"--log-dir={work}", "--storage-driver-type=s3",
                            "--storage-net-node-addrs=127.0.0.1", f"--storage-net-node-port={port}",
@@ -212,8 +215,8 @@ class Run:
                            "--storage-auth-version=4", *args[1:]]
             else:
                 # A script says itself where its objects are.
-                target = [] if "--scenario" in args else ["-e", f"http://127.0.0.1:{port}"]
-                target += ["-b", "fixture"] if target and "-b" not in args else []
+                target = [] if {"--scenario", "-e"} & set(args) else ["-e", f"http://127.0.0.1:{port}"]
+                target += ["-b", "fixture"] if not {"--scenario", "-b"} & set(args) else []
                 command = ["run", *args, "--headless", *target, "--log-dir", str(work)]
             started = time.monotonic()
             process = subprocess.Popen(
@@ -236,7 +239,7 @@ class Run:
                 thread.join()
             server.server_close()
             assert server.failure is None, server.failure
-            self.count, self.objects, self.log = server.count, server.objects, server.log
+            self.count, self.objects, self.log, self.server = server.count, server.objects, server.log, server
         self.code, self.pid, self.seconds = process.returncode, process.pid, time.monotonic() - started
         assert SECRET not in self.output
         # The names of the phases of one run have their number.

@@ -78,6 +78,7 @@ for name, more in {
 
 class Pair(verification.Pair):
     handler = mixed.Storage
+    service = integrity.Server
 
     def __init__(self, options, name, work):
         self.options, self.name, self.work, self.case = options, name, work, CASES[name]
@@ -105,6 +106,9 @@ class Pair(verification.Pair):
         finally:
             for name in others:
                 run.docker("rm", "-f", name, check=False)
+
+    def target(self, server):
+        return [f"--storage-net-node-addrs={self.options.gateway}", f"--storage-net-node-port={server.server_port}"]
 
     def output_of(self, name):
         result = run.docker("logs", name, check=False)
@@ -140,14 +144,13 @@ class Pair(verification.Pair):
         self.script(directory, directory / "staged" if native else Path("/tmp/staged"))
         case = self.case
         handler = type("Handler", (self.handler,), {"directory": directory})
-        server = integrity.Server(copy.deepcopy(case["objects"]), case["mode"], False, case.get("damage"), handler,
-                                  self.options.gateway)
+        server = self.service(copy.deepcopy(case["objects"]), case["mode"], False, case.get("damage"), handler,
+                              self.options.gateway)
         self.server = server
         with server:
             thread = threading.Thread(target=server.serve_forever, args=(0.05,))
             thread.start()
-            args = ["--run-id=77", "--storage-driver-type=s3", f"--storage-net-node-addrs={self.options.gateway}",
-                    f"--storage-net-node-port={server.server_port}", "--storage-auth-uid=fixture",
+            args = ["--run-id=77", "--storage-driver-type=s3", *self.target(server), "--storage-auth-uid=fixture",
                     f"--storage-auth-secret={SECRET}", "--storage-auth-version=4"]
             script = directory / "scenario.js"
             try:

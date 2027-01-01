@@ -170,3 +170,31 @@ repeated lists, a pipeline, two workers and refused settings.
 These differences are intended: `worker_id` is a number, a step without any
 success fails, and `selected` does not count objects that v5 has queued to read
 them again.
+
+## Pipelines, weighted steps and deletes
+
+```sh
+python3 -B rust/tests/differential/stages.py rust/target/debug/spt
+python3 -B rust/tests/differential/deletes.py rust/target/debug/spt
+```
+
+[stages.py](stages.py) compares the files, rows and requests of steps with several
+loads and of steps that take a manifest. [deletes.py](deletes.py) compares
+standalone deletes with all their evidence files, for scripts of its own and for
+those that v5's Go code generates. The [guide](../../README.md) lists the intended
+differences of both.
+
+## Endpoint selection
+
+```sh
+python3 -B rust/tests/differential/endpoints.py rust/target/debug/spt
+```
+
+The endpoints of [endpoints.py](endpoints.py) are ports of one server, which
+verifies the signature of each request. The test compares the order of the
+endpoints, `Host` headers, connections, lookups, and the lines that each load
+writes at its start and its end. It also answers lookups with errors, leaves one
+endpoint without a server, and checks the reasons for refused settings.
+
+- The bucket check of v5 takes the first turn of each load and is in its summary.
+- v5 closes every connection on which an operation failed.

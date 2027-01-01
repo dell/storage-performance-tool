@@ -73,10 +73,13 @@ impl ClientConfig {
         self.clone().connecting(true)
     }
 
-    /// For requests that are not part of a step. It selects on its own.
+    /// For requests that are not part of a step. Neither their turns nor what
+    /// they could not reach has anything to do with it.
     pub fn apart(&self) -> Self {
         let mut config = self.aside();
         config.selection = (config.selection).map(|selection| Arc::new(selection.again()));
+        config.next = Arc::default();
+        config.missed = Arc::new(Mutex::new(vec![0; config.targets.len()]));
         config
     }
 

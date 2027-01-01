@@ -423,6 +423,48 @@ These points differ from v5:
 - A step with a load ID whose directory already exists is refused, and so is an
   `item.output.file` with the place and the name of a result file.
 
+## Choose an endpoint for each request
+
+By default, each lane keeps one connection to one of the `--endpoints`. To spread
+the requests of a test over storage nodes, or to use a service that balances its
+load by DNS, let SPT choose an address for every request:
+
+```sh
+spt run write -b bench -t 16 -d 5m -e http://192.0.2.1:9020,http://192.0.2.2:9020 \
+  --endpoint-selection round-robin --endpoint-hostname s3.example.com
+spt run write -b bench -t 16 -d 5m -e https://s3.example.com:9021 \
+  --endpoint-selection per-request-dns --dns-server 192.0.2.53
+```
+
+- `round-robin` takes the IPv4 addresses of `--endpoints` one after the other, and
+  reuses idle connections to them. An address that cannot be reached is not
+  skipped: its requests fail. `--endpoint-hostname` sets the name for `Host`, the
+  signature and TLS.
+- `per-request-dns` looks the name up before each request, connects to the first
+  IPv4 address of the answer, and uses this connection once. Without
+  `--dns-server`, SPT asks the name servers of `/etc/resolv.conf` on each worker.
+  `--dns-timeout` (5s) limits one lookup.
+- `--endpoint-connect-timeout` (30s) limits each connection attempt of both modes.
+- The modes apply to HTTP requests of `write`, `read`, `mixed`, `delete`,
+  `write-verify` and `read-verify`, and to scripts that set
+  `storage.net.endpoint`. They cannot be combined with `--interfaces`,
+  `--use-rdma` or `--slice-endpoints`.
+
+Every load on every worker takes its own turns, beginning with the first address.
+Its `messages.log` has a summary of addresses, connections and lookups at the
+end. Latency and duration exclude the lookup and the connection setup. These
+modes place load and cost throughput, so do not compare their results with those of
+the default mode. The rules are those of the
+[v5 guide](../cli/docs/ENDPOINT_SELECTION.md), except for these points:
+
+- Checks of the bucket and of a delete's objects and listings go through the same
+  selection, but the summary counts only the requests of the load.
+- A complete answer with an error status leaves its connection usable.
+- Without a selection, a lane stays with its endpoint and moves on to the next one
+  only if it cannot connect. `messages.log` warns then.
+- TLS certificates are verified.
+- `mock` refuses these options.
+
 ## Run a distributed step
 
 Verify the same trusted Linux hosts before issuing a workload.

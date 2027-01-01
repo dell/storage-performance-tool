@@ -24,7 +24,8 @@ impl Server {
         };
         let (seen, ended) = (server.seen.clone(), server.ended.clone());
         tokio::spawn(async move {
-            for connection in 0.. {
+            let mut connection = 0;
+            loop {
                 let mut stream = BufReader::new(listener.accept().await.unwrap().0);
                 let (seen, ended) = (seen.clone(), ended.clone());
                 tokio::spawn(async move {
@@ -42,6 +43,7 @@ impl Server {
                         stream.write_all(answer.as_bytes()).await.unwrap();
                     }
                 });
+                connection += 1;
             }
         });
         server
