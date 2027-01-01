@@ -7,6 +7,7 @@ wrong answers. A selection has to name exactly what the server holds.
 import json
 import re
 import time
+from concurrent.futures import ThreadPoolExecutor
 from urllib.parse import parse_qsl, unquote, urlsplit
 from xml.sax.saxutils import escape
 
@@ -248,6 +249,26 @@ def a_listing_may_be_divided(run, work):
     r = run(discover(work, small, prefix="d1"), objects=objects,
             mode=lambda n, query, text: text.replace("d1/", "x/") if "delimiter" in query else text)
     assert r.code == 1 and "a common prefix outside the requested one" in r.output and nothing(path), r.output
+
+
+@case
+def names_seen_before_a_timeout_are_not_lost(run, work):
+    """The last of the requests that try to divide a listing never ends."""
+    objects = named(["a", "b"])
+
+    def go(hides):
+        def answer(n, query, text):
+            if n == 4:
+                time.sleep(31)
+            return text if n <= 4 else re.sub(f"<Contents><Key>{hides}</Key>.*?</Contents>", "", text)
+        directory = work.with_name(f"{work.name}-{hides}")
+        r = run(read_verify(), objects=objects, mode=answer, directory=directory)
+        assert r.count["LIST"] == 5 and "dividing the listing timed out" in (r.steps[0] / "messages.log").read_text()
+        return r
+    with ThreadPoolExecutor(2) as pool:
+        whole, short = pool.map(go, ["c", "b"])
+    assert whole.code == 0 and counts(whole.index()) == [2, 2, 2, 0, 0], whole.output
+    assert short.code == 1 and not short.index()["complete"] and "left out names" in short.output, short.output
 
 
 @case

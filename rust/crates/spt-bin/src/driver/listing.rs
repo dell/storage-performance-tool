@@ -196,10 +196,10 @@ impl Listing {
         if !wanted || settings.versions || !settings.delimiter.is_empty() {
             return Ok(notes);
         }
+        let mut names = Owed::default();
         let work = async {
             let mut client = config.client();
             let mut best = BTreeSet::new();
-            let mut names = Owed::default();
             for separator in settings.separators.chars() {
                 let mut text = [0; 4];
                 let request = Request {
@@ -231,13 +231,11 @@ impl Listing {
             {
                 best.clear();
             }
-            Ok((best, names))
+            Ok(best)
         };
         let late = "dividing the listing timed out";
         match super::control(PROBES, late, cancel, work) {
-            // However it goes on, it has to show these names again.
-            Ok((groups, names)) => {
-                *self.owed.lock().unwrap() = names;
+            Ok(groups) => {
                 if !groups.is_empty() && groups.len() >= lanes {
                     notes.push(("INFO", format!("listing {} prefixes", groups.len())));
                     self.divide(groups);
@@ -246,6 +244,9 @@ impl Listing {
             Err(reason) if reason == late => notes.push(("WARN", reason)),
             Err(reason) => return Err(reason),
         }
+        // Even if there was no time for all of them, the listing has to show
+        // these names again.
+        *self.owed.lock().unwrap() = names;
         Ok(notes)
     }
 

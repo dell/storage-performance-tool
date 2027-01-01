@@ -173,7 +173,7 @@ class Pair:
                 server.shutdown()
                 thread.join()
             assert server.failure is None, server.failure
-            left = held(server)
+            left, stored = held(server), dict(server.stored)
             requests = dict(server.count)
         steps = sorted(path for path in (directory / "out/log").iterdir() if path.name.startswith("pair-"))
         results = directory / "results"
@@ -184,7 +184,8 @@ class Pair:
                 shutil.copy(path, results / f"{step.name}.{path.name}")
         self.go("TestFinalize", directory, {**job, "Observed": [step.name for step in steps]})
         outcome = json.loads((directory / "outcome.json").read_text())
-        return {"engine failed": code != 0, "requests": requests, "objects left": left, "verdict": verdict(outcome),
+        return {"engine failed": code != 0, "requests": requests, "objects left": left, "objects stored": stored,
+                "verdict": verdict(outcome),
                 "samples": [{k: v for k, v in s.items() if k != "RequestID"} for s in outcome["Samples"] or []],
                 "steps": {step.name: evidence(step) for step in steps},
                 "results": {path.name: content(path) for path in results.iterdir()
@@ -248,7 +249,7 @@ class Pair:
         files = {path.name: content(path) for path in root.iterdir() if path.is_file() and path.name != "index.json"}
         assert {f["name"] for f in index["runFiles"]} == set(files), index
         return result.returncode, {"verdict": verdict(index["integrity"]), "objects left": held(server),
-                                   "files": self.portable(files)}
+                                   "objects stored": server.stored, "files": self.portable(files)}
 
     def portable(self, files):
         """The files of a run without the names that only it has."""
@@ -353,7 +354,7 @@ def compare(options, name, top):
     found = list(found.values())
     # `spt run` does all of it as the native engine and v5's CLI together.
     parts = {"verdict": native["verdict"], "objects left": native["objects left"],
-             "files": pair.portable(native["results"])}
+             "objects stored": native["objects stored"], "files": pair.portable(native["results"])}
     found += [text.replace("Java", "in parts") for _, text in differences(parts, whole, "spt run")]
     if code != pair.case["code"]:
         found.append(f"spt run: exit code {code}")
