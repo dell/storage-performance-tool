@@ -33,7 +33,9 @@ type Step<'a> = dyn FnMut(Load) -> Result<(), String> + 'a;
 #[derive(Clone, Debug, PartialEq)]
 pub struct Load {
     pub class: String,
-    pub config: Value,
+    /// The settings of each config(), in order. A later one wins, in whatever
+    /// form it names a setting.
+    pub config: Vec<Value>,
     /// What it appended, in order. Each stands on its own over `config`.
     pub appended: Vec<Value>,
 }
@@ -262,20 +264,10 @@ fn dispatch(
     if json.len() > MAX_SOURCE {
         return Err("scenario configuration exceeds 1 MiB");
     }
-    let (config, appended): (Value, Vec<Value>) =
+    let (config, appended): (Vec<Value>, Vec<Value>) =
         serde_json::from_str(&json).map_err(|_| "invalid scenario configuration")?;
-    for overlay in std::iter::once(&config).chain(&appended) {
-        if !overlay.is_object() {
-            return Err("expected a configuration object");
-        }
-        if let Some(op) = overlay.pointer("/load/op/type").and_then(Value::as_str)
-            && !matches!(
-                op.to_ascii_lowercase().as_str(),
-                "create" | "read" | "delete" | "list" | "noop"
-            )
-        {
-            return Err("unsupported load operation in the linear runtime");
-        }
+    if !config.iter().chain(&appended).all(Value::is_object) {
+        return Err("expected a configuration object");
     }
     if budget.steps.get() >= MAX_STEPS {
         budget.stopped.set(true);

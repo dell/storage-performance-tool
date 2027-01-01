@@ -12,6 +12,9 @@ use std::sync::Arc;
 
 /// A step's indexed DATA source. Share it across shards. Indices are zero-based
 /// and refer to selection order, independent of dispatch and completion order.
+/// An items file has no way to write a name with one of these.
+pub const UNLISTED: [char; 3] = [',', '\r', '\n'];
+
 pub struct Items {
     source: Source,
     size: usize,
@@ -351,6 +354,16 @@ impl ItemPlan {
         Ok(())
     }
 
+    /// For generated names: a path as long as any that they can give.
+    pub fn longest_path(&self) -> Option<String> {
+        let Input::Generated(names) = &self.source else {
+            return None;
+        };
+        let mut path = String::new();
+        names.longest(&self.paths, &mut path);
+        Some(path)
+    }
+
     pub fn has_inventory(&self) -> bool {
         !matches!(self.source, Input::Generated(_))
     }
@@ -657,7 +670,7 @@ impl Items {
         if let Source::Shared(items) = &self.source {
             return items.write_row(writer, index, path, size);
         }
-        if path.is_empty() || path.contains([',', '\r', '\n']) {
+        if path.is_empty() || path.contains(UNLISTED) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "unrepresentable items.csv name",

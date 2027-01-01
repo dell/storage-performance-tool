@@ -93,6 +93,12 @@ impl Naming {
     pub(crate) fn apart(mut self) -> Self {
         use std::hash::{BuildHasher, RandomState};
         let token = RandomState::new().hash_one(0u64);
+        // Zero follows itself, and would give all of them the same name.
+        if self.sequence.step.is_none() && self.sequence.seed == 0 {
+            let seed = (token >> 1 | 1) as i64;
+            self.sequence.seed = seed;
+            self.checkpoints = Mutex::new(Checkpoints::new(seed));
+        }
         let mut bytes = [0; u64::BITS as usize];
         // All have the same length, so none of them is the start of another.
         let start = digits(&mut bytes, token, 36, 13);
@@ -152,6 +158,14 @@ impl Naming {
     pub(crate) fn path(&self, index: u64, paths: &[String], buf: &mut String) {
         let id = self.id(index);
         join(buf, self.base(id, paths), &self.prefix);
+        buf.push_str(self.suffix(id, &mut [0; SUFFIX_BYTES]));
+    }
+
+    /// A path that is as long as any other.
+    pub(crate) fn longest(&self, paths: &[String], buf: &mut String) {
+        let base = paths.iter().max_by_key(|path| path.len());
+        join(buf, base.map_or("", String::as_str), &self.prefix);
+        let id = (self.sequence.modulus - 1) as u64;
         buf.push_str(self.suffix(id, &mut [0; SUFFIX_BYTES]));
     }
 

@@ -152,6 +152,8 @@ fn new_objects_do_not_replace_those_of_an_earlier_step() {
         ("serial", 5),
         // Names of positive and negative numbers can be the same.
         ("serial", -2500),
+        // Random numbers that start with zero stay there.
+        ("random", 0),
     ] {
         let v = settings(json!({"item-naming-seed":seed,"item-naming-type":naming,
             "load-op-weights-get":0,"load-op-weights-stat":0}));
@@ -170,7 +172,8 @@ fn new_objects_do_not_replace_those_of_an_earlier_step() {
         for lists in [(pool(), None), (None, pool())] {
             let (_, items) = Settings::parse(&v, lists.0, lists.1).unwrap();
             let after = names(items);
-            assert_eq!((after.len(), before.len()), (5000, 5000));
+            let different = if seed == 0 { 1 } else { 5000 };
+            assert_eq!((after.len(), before.len()), (5000, different));
             assert!(after.is_disjoint(&before), "{naming} {seed}");
             // Two mixed steps can have the same settings too.
             let (_, items) = Settings::parse(&v, pool(), None).unwrap();

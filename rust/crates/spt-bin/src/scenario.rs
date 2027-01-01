@@ -300,19 +300,19 @@ impl Scenario {
     }
 
     pub fn validate(&self, class: &str, overlay: &Value) -> Result<ValidatedStep, StepError> {
-        self.validated(&self.resolve(class, overlay, &[])?)
+        self.validated(&self.resolve(class, std::slice::from_ref(overlay), &[])?)
     }
 
     fn validated(&self, step: &Resolved) -> Result<ValidatedStep, StepError> {
         ValidatedStep::resolved(step, self.home.clone(), self.trusted, Vec::new())
     }
 
-    /// The settings of a step of `class`, which a script has given `overlay`
+    /// The settings of a step of `class`, which a script has given `overlays`
     /// and then `appended`.
     pub fn resolve(
         &self,
         class: &str,
-        overlay: &Value,
+        overlays: &[Value],
         appended: &[Value],
     ) -> Result<Resolved, StepError> {
         if self.cancel.load(Relaxed) {
@@ -338,7 +338,9 @@ impl Scenario {
         if let Some(name) = op {
             config.merge(&json!({"load":{"op":{"type":name}}}))?;
         }
-        config.merge(overlay)?;
+        for overlay in overlays {
+            config.merge(overlay)?;
+        }
         if kind == StepKind::Precondition {
             config.merge(&json!({"output":{"metrics":{"average":{"persist":false},"summary":{"persist":false},"trace":{"persist":false}}}}))?;
         }
@@ -558,6 +560,15 @@ impl ValidatedLoad {
             let mut prefix = String::new();
             items.preview_path(None, &mut prefix)?;
             driver::bucket_name(&prefix)?;
+        }
+        if let Some(longest) = items.longest_path() {
+            if target.is_some() {
+                driver::check_key(&longest)?;
+            }
+            let listed = output.is_some() && integrity.is_none();
+            if listed && longest.contains(spt_data::UNLISTED) {
+                return Err("item.naming.prefix and item.output.path cannot have a comma or a line break, because an item.output.file cannot list such objects".into());
+            }
         }
         let mock_root = (op == OpType::Create && v["storage"]["driver"]["type"] == "dummy-mock")
             .then(|| {

@@ -9,7 +9,7 @@ use std::path::Path;
 pub fn before(scenario: &Scenario, run: &Run) {
     let plain = |step: &spt_cli::Step| {
         scenario
-            .resolve(&step.class, &step.overlay, &[])
+            .resolve(&step.class, std::slice::from_ref(&step.overlay), &[])
             .is_ok_and(|step| {
                 step.each()
                     .iter()

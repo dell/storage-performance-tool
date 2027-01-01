@@ -174,6 +174,48 @@ fn arguments_and_runtime_failures_have_distinct_codes() {
 }
 
 #[test]
+fn generated_names_must_fit_the_storage_and_the_items_file() {
+    let root = tempfile::tempdir().unwrap();
+    let list = root.path().join("pool.csv");
+    std::fs::write(&list, "/bucket/a,0,1,0/0\n").unwrap();
+    let mut base = Config::load().unwrap();
+    base.merge(
+        &json!({"storage-auth-uid":"user","storage-auth-secret":"none","storage-driver-type":"s3","storage-net-node-addrs":["127.0.0.1"],
+        "load-op-limit-count":1000,"item-output-path":"/bucket"}),
+    )
+    .unwrap();
+    let runner = Scenario {
+        home: root.path().to_owned(),
+        trusted: true,
+        base,
+        cancel: Arc::new(AtomicBool::new(false)),
+        publish: Arc::new(|_| {}),
+    };
+    let refused = |class: &str, settings: serde_json::Value| {
+        let result = runner.validate(class, &settings);
+        result.err().map(StepError::message).unwrap_or_default()
+    };
+    // Twelve digits follow the prefix. A mixed step adds 14 characters of its own.
+    let prefix = |n: usize| "k".repeat(n);
+    let create = |prefix: String| refused("CreateLoad", json!({"item-naming-prefix":prefix}));
+    assert_eq!(create(prefix(1012)), "");
+    assert!(create(prefix(1013)).contains("up to 1025 bytes"));
+    let mixed = |prefix: String| {
+        let settings = json!({"item-naming-prefix":prefix,"item-input-file":list});
+        refused("MixedLoad", settings)
+    };
+    assert_eq!(mixed(prefix(998)), "");
+    assert!(mixed(prefix(999)).contains("up to 1025 bytes"));
+    for bad in ["a,b/", "a\n"] {
+        assert!(mixed(bad.into()).contains("a comma or a line break"));
+        assert_eq!(create(bad.into()), "");
+        let listed =
+            json!({"item-naming-prefix":bad,"item-output-file":root.path().join("new.csv")});
+        assert!(refused("CreateLoad", listed).contains("a comma or a line break"));
+    }
+}
+
+#[test]
 fn runner_checks_final_overlay_and_publishes_after_closing_files() {
     let root = tempfile::tempdir().unwrap();
     let step = root.path().join("log/in-process");
@@ -217,7 +259,8 @@ fn runner_checks_final_overlay_and_publishes_after_closing_files() {
         json!({"load-op-weights-put":9,"load-op-weights-get":1}),
         last,
     ];
-    let config = runner.resolve("MixedLoad", &step, &loads).unwrap().config;
+    let steps = std::slice::from_ref(&step);
+    let config = runner.resolve("MixedLoad", steps, &loads).unwrap().config;
     let load = &config.values()["load"];
     assert_eq!(load["step"]["id"], "mix");
     assert_eq!(load["step"]["limit"]["time"], "1m");
@@ -227,7 +270,22 @@ fn runner_checks_final_overlay_and_publishes_after_closing_files() {
         (&json!(5), &json!(45))
     );
     let wrong = [json!({"load-op-weights-post":1}), json!({})];
-    assert!(runner.resolve("MixedLoad", &step, &wrong).is_err());
+    assert!(runner.resolve("MixedLoad", steps, &wrong).is_err());
+    // The last one wins, in whatever form it names a setting.
+    let given = [
+        json!({"load-op-limit-count":5,"load-op-type":"read"}),
+        json!({"load":{"op":{"type":"create","limit":{"count":4}}}}),
+    ];
+    for (given, count, op) in [
+        ([&given[0], &given[1]], 4, "create"),
+        ([&given[1], &given[0]], 5, "read"),
+    ] {
+        let given = given.map(Clone::clone);
+        let config = runner.resolve("Load", &given, &[]).unwrap().config;
+        let op_settings = &config.values()["load"]["op"];
+        assert_eq!(op_settings["limit"]["count"], count);
+        assert_eq!(op_settings["type"], op);
+    }
     assert!(runner.script(r#"Load.config({"load-op-limit-count":3,"load-step-id":"denied","item-output-file":"escape"}).run()"#).is_err());
     assert!(!root.path().join("log").exists());
     assert!(snapshots.lock().unwrap().is_empty());

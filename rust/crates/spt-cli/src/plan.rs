@@ -235,6 +235,15 @@ impl Plan<'_> {
         step
     }
 
+    /// A naming prefix that only this run has, within the one that an engine
+    /// override asks for.
+    pub fn own_prefix(&self, name: &str) -> String {
+        let args = self.run.engine_args.iter().rev();
+        let given = args.filter_map(|arg| arg.strip_prefix("--item-naming-prefix="));
+        let given = given.into_iter().next().unwrap_or_default();
+        format!("{given}{name}-{}-", self.names.stamp)
+    }
+
     /// The path of a file that the last phase writes with its results.
     pub fn beside(&self, name: &str) -> PathBuf {
         let last = self.run.steps.last().expect("a phase was added");

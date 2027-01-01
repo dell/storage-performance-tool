@@ -15,32 +15,30 @@
         });
     }
 
-    // Each .config creates an independent snapshot. Arrays replace lists and
-    // objects merge by key, including when the same base is used in two phases.
-    function merge(base, patch) {
-        if (!isObject(patch)) throw new TypeError("Expected a configuration object");
-        const result = Object.assign(Object.create(null), base);
-        for (const [key, value] of Object.entries(patch)) {
-            result[key] = isObject(value) && isObject(result[key]) ? merge(result[key], value) : value;
-        }
-        return result;
+    // The caller may change its object later, or use it for two phases.
+    function snapshot(settings) {
+        if (!isObject(settings)) throw new TypeError("Expected a configuration object");
+        return JSON.parse(encode(settings));
     }
 
-    function load(name, supported, overlay = {}, appended = []) {
+    // Every config() and append() stays apart. Only the host knows that
+    // "load-op-type" and {load: {op: {type: ...}}} are the same setting, and
+    // has to apply them in this order.
+    function load(name, supported, configs = [], appended = []) {
         function unsupported() {
             throw new Error(name + " is unsupported by the linear scenario runtime");
         }
         function run() {
             if (!supported) unsupported();
-            step(name, encode([overlay, appended]));
+            step(name, encode([configs, appended]));
         }
         return Object.freeze({
             config(patch) {
                 if (appended.length) throw new Error(name + ": config() has to come before append()");
-                return load(name, supported, merge(overlay, JSON.parse(encode(patch))));
+                return load(name, supported, [...configs, snapshot(patch)]);
             },
             append: !["MixedLoad", "PipelineLoad", "WeightedLoad"].includes(name) ? unsupported :
-                patch => load(name, supported, overlay, [...appended, merge({}, JSON.parse(encode(patch)))]),
+                patch => load(name, supported, configs, [...appended, snapshot(patch)]),
             run,
             start() {
                 // Linear steps block until the engine has actually finished.
