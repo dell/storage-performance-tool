@@ -559,7 +559,8 @@ impl ValidatedLoad {
         if op == OpType::Delete && (!finite || recycle) {
             return Err("cleanup requires a finite item list without recycling".into());
         }
-        let ends = (finite || place.ended) && !recycle;
+        // New items never repeat.
+        let ends = if finite { !recycle } else { place.ended };
         if limits.count.is_none() && limits.duration.is_none() && !ends {
             if byte_limit.is_none() {
                 return Err("specify a count, duration, size limit or finite item input".into());

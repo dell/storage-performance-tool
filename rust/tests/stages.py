@@ -223,6 +223,9 @@ def new_objects_go_on_at_once_in_a_step_that_repeats(run, work):
     r = run(script(work, "Pipeline", [repeated("create"), repeated("read")], limits={"time": "2s"}))
     (_, created), (_, read) = r.succeeded()
     assert r.code == 0 and created > 0 and read > 0, r.output
+    # Then the limit of a later load ends it, as in any other step.
+    r = run(script(work, "Pipeline", [repeated("create"), repeated("read", 10)]))
+    assert r.code == 0 and r.succeeded()[1] == ("READ", 10), r.output
 
 
 @case
