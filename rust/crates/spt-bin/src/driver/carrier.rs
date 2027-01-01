@@ -23,6 +23,11 @@ pub(crate) trait Carrier: Connection {
     fn open(&mut self) -> impl Future<Output = Result<(), RequestError>>;
     /// There is nothing to request there any more.
     fn leave(&mut self) {}
+    /// Choose the route again that the lane has left, or another one if that
+    /// leads nowhere any more.
+    fn regain(&mut self) -> bool {
+        self.try_acquire()
+    }
     /// Send one request for the range of `reply` on this connection.
     fn read(
         &mut self,

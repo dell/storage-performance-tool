@@ -61,21 +61,27 @@ impl<C: Carrier> Connection for Lane<C> {
         let step = self.step.clone();
         let shards = shards(&step.plan);
         self.turn = shards.take()?;
-        if self.turn.is_none() {
-            // Another lane can have the route for that time, and nobody knows
-            // whether it still leads anywhere after it.
-            self.carrier.leave();
+        let mut is_due = !shards.has_rate();
+        if is_due && self.turn.is_some() {
+            return Some(index);
         }
-        while self.turn.is_none() {
-            let turn = shards.next().await?;
-            if self.carrier.try_acquire() {
-                self.turn = Some(turn);
-            } else {
-                shards.give_back(turn);
-                sleep(PAUSE).await;
+        // Another lane can have the route while this one waits, and nobody
+        // knows whether it still leads anywhere after that.
+        self.carrier.leave();
+        loop {
+            if self.turn.is_none() {
+                self.turn = Some(shards.next().await?);
             }
+            if !is_due && !shards.pace().await {
+                return None;
+            }
+            is_due = true;
+            if self.carrier.regain() {
+                return Some(index);
+            }
+            shards.give_back(self.turn.take()?);
+            sleep(PAUSE).await;
         }
-        shards.pace().await.then_some(index)
     }
 
     async fn prepare(&mut self, index: u64) -> Result<(), Failure> {

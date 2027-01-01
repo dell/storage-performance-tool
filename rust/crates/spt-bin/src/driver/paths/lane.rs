@@ -308,8 +308,6 @@ impl Connection for Lane {
         }
         if self.op == OpType::List {
             self.size = 0;
-            // For a shard of the names.
-            waited |= plan.shards.is_some();
             if let Some((_, subject)) = self.checked.as_deref_mut() {
                 *subject = Some(Subject::Page);
             }
@@ -619,6 +617,13 @@ impl Carrier for Lane {
             let route = self.slots[self.active].route;
             self.paths.routes[route].gate.lock().unwrap().abandon(epoch);
         }
+    }
+
+    /// The next path in the order would be that of another request.
+    fn regain(&mut self) -> bool {
+        let last = self.slots.get(self.active).map(|slot| slot.route);
+        self.chosen = last.is_some_and(|route| self.reserve(route));
+        self.chosen || self.try_acquire()
     }
 
     async fn read(
