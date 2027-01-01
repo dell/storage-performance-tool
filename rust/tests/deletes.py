@@ -1220,9 +1220,11 @@ def the_list_of_a_write_needs_no_conversion(run, work):
         r = run(spt(listed(work, text)), objects=held(3, "/fixture/k"))
         assert r.code == 1 and reason in r.output and not r.log and "/k" not in r.output, (reason, r.output)
     names = [f"b{i:02}" + "ü" * 40 for i in range(5)]
-    r = run(spt(listed(work, "".join(f"/{name}/k,0,1,0/0\n" for name in names)), "-b", "", "--delete-batch-size=1"))
-    assert r.code == 1 and f'buckets: "b00{"ü" * 30}"…, "b01' in r.output and '"…, ... (5 buckets)' in r.output, r.output
-    assert "invalid S3 bucket name" in r.output and not r.log, r.output
+    objects = {f"/{name}/k": b"x" for name in names}
+    r = run(spt(listed(work, "".join(f"{path},0,1,0/0\n" for path in objects)), "-b", "", "--delete-batch-size=1"), objects=objects)
+    assert f'buckets: "b00{"ü" * 30}"…, "b01' in r.output and '"…, ... (5 buckets)' in r.output, r.output
+    # The storage decides which bucket names there are.
+    assert r.code == 0 and not r.objects, r.output
 
 
 @case
