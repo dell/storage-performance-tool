@@ -283,7 +283,7 @@ impl PreparedStep {
             say(&directory, vec![("INFO", text)])?;
         }
         if settings.before && deletes.looked[Phase::Before as usize].get().is_none() {
-            let client = client.aside();
+            let client = client.apart();
             look(&client, &plan, Phase::Before, limits.concurrency, cancel)?;
         }
         warn()?;
@@ -377,7 +377,7 @@ impl PreparedStep {
         // A stop can also end the looks. What the step did still counts.
         let cancelled = || report.stop == Stop::Cancelled || cancel.load(Relaxed);
         let looked = if settings.after && !idle && !cancelled() {
-            let client = client.aside();
+            let client = client.apart();
             look(&client, &plan, Phase::After, limits.concurrency, cancel).and_then(|()| warn())
         } else {
             Ok(())

@@ -34,6 +34,8 @@ pub(crate) struct Selection {
     mode: Arc<Mode>,
     /// What to say before the first request.
     pub about: Arc<Vec<Note>>,
+    /// Only for the few requests beside the operations.
+    aside: bool,
     next: AtomicUsize,
     counts: Mutex<Counts>,
 }
@@ -101,36 +103,38 @@ impl Drop for Lookup<'_> {
 
 impl Selection {
     pub fn new(mode: Mode, about: Vec<Note>) -> Self {
-        Self::with(Arc::new(mode), Arc::new(about))
+        Self::with(Arc::new(mode), Arc::new(about), false)
     }
 
-    fn with(mode: Arc<Mode>, about: Arc<Vec<Note>>) -> Self {
+    fn with(mode: Arc<Mode>, about: Arc<Vec<Note>>, aside: bool) -> Self {
         Self {
             mode,
             about,
+            aside,
             next: AtomicUsize::new(0),
             counts: Mutex::default(),
         }
     }
 
-    /// The same from its start.
-    pub fn again(&self) -> Self {
-        Self::with(self.mode.clone(), self.about.clone())
+    /// The same from its start, for the few requests beside the operations.
+    pub fn aside(&self) -> Self {
+        Self::with(self.mode.clone(), self.about.clone(), true)
     }
 
     /// Another client can have a connection of its own.
     pub fn join(&self) {
-        if let Mode::RoundRobin(_, idle) = &*self.mode {
+        if let Mode::RoundRobin(_, idle) = &*self.mode
+            && !self.aside
+        {
             idle.extend();
         }
     }
 
     /// What a client does with its connections to the endpoint at `place`.
-    /// `aside` is for the few requests before and after the operations.
-    pub fn after(&self, place: usize, aside: bool) -> After {
+    pub fn after(&self, place: usize) -> After {
         match &*self.mode {
             Mode::Dns(..) => After::Leave,
-            Mode::RoundRobin(..) if aside => After::Close,
+            Mode::RoundRobin(..) if self.aside => After::Close,
             Mode::RoundRobin(_, idle) => After::Share(idle.clone(), place),
         }
     }
@@ -170,7 +174,7 @@ impl Selection {
             Mode::RoundRobin(..) => ROUND_ROBIN,
             Mode::Dns(..) => PER_REQUEST_DNS,
         };
-        // Each connection is closed by now.
+        // Each connection ends with the step.
         let mut text = format!(
             "endpoint selection {name} summary: selections {}; connections new={new} reused={reused} failed={failed} cancelled={cancelled} closed={new}",
             map(&counts.selections)
@@ -230,7 +234,7 @@ mod tests {
              connections new=2 reused=1 failed=1 cancelled=1 closed=2"
         );
         let none = "selections {}; connections new=0 reused=0 failed=0 cancelled=0 closed=0";
-        assert!(selection.again().summary().ends_with(none));
+        assert!(selection.aside().summary().ends_with(none));
     }
 
     #[test]

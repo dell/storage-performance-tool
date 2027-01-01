@@ -452,8 +452,9 @@ spt run write -b bench -t 16 -d 5m -e https://s3.example.com:9021 \
 
 Every load on every worker takes its own turns, beginning with the first address.
 Its `messages.log` has a summary of addresses, connections and lookups at the
-end. Latency and duration exclude the lookup and the connection setup. These
-modes place load and cost throughput, so do not compare their results with those of
+end. Latency and duration exclude the lookup and the connection setup. Only a
+ranged read that has to send another request includes them, like its pause, in its
+duration, which begins with the first request. These modes place load and cost throughput, so do not compare their results with those of
 the default mode. The rules are those of the
 [v5 guide](../cli/docs/ENDPOINT_SELECTION.md), except for these points:
 
@@ -729,7 +730,7 @@ spt run write --test-hosts client1,client2 --interfaces auto \
 ```
 
 Repeat `--host-interfaces HOST=LIST` for each exception. Use `HOST=none`
-for the kernel route, which requires one distinct endpoint on that worker.
+for the kernel route.
 The flag replaces `SPT_HOST_INTERFACES`, whose entries may be separated by
 semicolons or newlines. Every override must name a requested host.
 With a flexible minimum, overrides follow admitted host identities,

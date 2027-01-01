@@ -326,8 +326,11 @@ def every_workload_takes_turns(run, work):
     assert r.code == 0 and even(r.nodes("GET", "PUT", "DELETE", "HEAD"), 3), r.output
     r = run(["write-verify", "-n", "60", "-o", "10KB", *args])
     assert r.code == 0 and even(r.nodes("PUT")) and even(r.nodes("GET")), r.output
-    r = run(["delete", "-n", "60", "--delete-batch-size", "3", "--validate-inventory", *args], storage=deletes.Storage)
+    r = run(["delete", "-n", "60", "--delete-batch-size", "3", "--validate-inventory", "--verify", "--verification-timeout=1s",
+             *args], storage=deletes.Storage)
     assert r.code == 0 and even(r.nodes("POST")) and even(r.nodes("PUT")) and len(set(r.nodes("HEAD"))) == 3, r.output
+    # The looks at the objects have turns of their own.
+    assert r.summary()[0] == {1: 7, 2: 7, 3: 6} and r.nodes("HEAD").count(1) >= 40, r.summary()
 
 
 @case
@@ -344,9 +347,40 @@ def lists_and_ranges_take_turns_too(run, work):
     objects = stored(30)
     r = run(listing.read_verify(*WHERE, "--endpoint-selection=round-robin"), objects=objects, storage=listing.Storage)
     assert r.code == 0 and r.count["LIST"] > 0 and len(set(r.nodes("GET"))) == 3, (r.output, r.nodes("GET"))
+    assert r.summary()[0] == {1: 10, 2: 10, 3: 10}, r.summary()
     # An object of each range request, which has a turn of its own if it is sent again.
     r = run(ranges.read(work, objects, "1KB", ALL, TURNS), objects=objects, storage=ranges.Storage)
     assert r.code == 0 and len(r.nodes("GET")) == 30 and even(r.nodes("GET"), 0), (r.output, r.nodes("GET"))
+
+
+@case
+def no_request_follows_a_late_lookup(run, work):
+    objects = stored(2, 5000)
+    for wait, late in (0, None), (3, 1.5):
+        def answer(name, n):
+            # For the bucket, both objects, and the second one again.
+            if n == 3 and late:
+                time.sleep(late)
+            return turns(name, n) if n < 3 or late else None
+        with names(answer) as (server, asked):
+            r = run(ranges.read(work, objects, "1KB", STORE, LOOKS, server, "--storage-driver-limit-concurrency=1",
+                                f"--load-op-wait-limit={wait}", retry=1, limits={"time": "1s"}),
+                    objects=objects, storage=ranges.Storage, damage=lambda n, path: 503 if n == 2 else "")
+        (row,) = ranges.Run.evidence(r)
+        assert r.code == 0 and len(asked) == 4 and len(r.nodes("GET")) == 2, (r.output, r.seen)
+        assert (row["accepted"], row["failed"], row["unresolved"], row["http_failures"]) == (1, 1, 0, 1), row
+        assert r.summary()[2][:2] == (3, {"CANCELLED": 1}), r.summary()
+
+
+@case
+def an_item_that_is_refused_keeps_no_endpoint(run, work):
+    objects = stored(1)
+    (name,) = objects
+    items = mixed.listing(work, {**objects, "/fixture/": objects[name]}, ["/fixture/", name], "items")
+    with names(lambda name, n: 3 if n == 1 else turns(name, n)) as (server, asked):
+        r = run(engine("read", 2, STORE, LOOKS, server, f"--item-input-file={items}", "--load-op-limit-rate=5"), objects=objects)
+    (row,) = r.rows()
+    assert (row["CountSucc"], row["CountFail"]) == ("1", "1") and len(r.nodes("GET")) == 1 and len(asked) == 3, (r.output, row)
 
 
 @case
@@ -388,6 +422,9 @@ def settings_are_checked_before_any_request(run, work):
             ("needs storage.driver.type=s3 without NIC Sets", [TURNS, ALL, "--storage-driver-type=s3-rdma"])):
         r = run(engine("create", 5, *args))
         assert r.code == 2 and text in r.output and not r.seen, (text, r.code, r.output)
+    for op in "create", "noop":
+        r = run(engine(op, 5, TURNS, "--storage-driver-type=dummy-mock"))
+        assert r.code == 2 and "needs storage.driver.type=s3 without NIC Sets" in r.output, (r.code, r.output)
     for text, args in (
             ("is there twice", ["-e", "http://127.0.0.1:PORT,http://127.0.0.1:PORT", "--endpoint-selection=round-robin"]),
             ("must be IPv4 addresses", ["--endpoint-selection=round-robin", "-e", "http://localhost:PORT"]),

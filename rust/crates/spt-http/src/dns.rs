@@ -170,7 +170,8 @@ fn question(id: [u8; 2], name: &str) -> Option<Vec<u8>> {
     // The server may ask others. One question and one additional record.
     out.extend([1, 0, 0, 1, 0, 0, 0, 0, 0, 1]);
     for label in name.split('.') {
-        let length = u8::try_from(label.len()).ok().filter(|n| *n < 64)?;
+        let length = u8::try_from(label.len()).ok();
+        let length = length.filter(|n| (1..64).contains(n))?;
         out.push(length);
         out.extend(label.as_bytes());
     }
@@ -185,7 +186,8 @@ fn number(data: &[u8], at: usize) -> Option<u16> {
     Some(u16::from_be_bytes(data.get(at..at + 2)?.try_into().ok()?))
 }
 
-/// The name at a place, in lower case, and where the data after it begins.
+/// The name at a place, in lower case, and where the data after it begins. A
+/// label with a dot, which no host has, could be taken for two.
 fn name_at(data: &[u8], mut at: usize) -> Option<(String, usize)> {
     let mut name = String::new();
     let mut end = None;
@@ -197,6 +199,9 @@ fn name_at(data: &[u8], mut at: usize) -> Option<(String, usize)> {
             0 if length == 0 => return Some((name, end.unwrap_or(at + 1))),
             0 => {
                 let label = data.get(at + 1..at + 1 + length)?;
+                if label.contains(&b'.') {
+                    return None;
+                }
                 if !name.is_empty() {
                     name.push('.');
                 }
@@ -224,13 +229,18 @@ fn answers(data: &[u8], question: &[u8]) -> bool {
     let Some((asked, end)) = name_at(question, HEADER) else {
         return false;
     };
-    data.len() >= HEADER
-        && data[..2] == question[..2]
-        && data[2] >> 3 == 0x10
-        && number(data, 4) == Some(1)
-        && name_at(data, HEADER).is_some_and(|(name, at)| {
+    if data.len() < HEADER || data[..2] != question[..2] || data[2] >> 3 != 0x10 {
+        return false;
+    }
+    // A server that did not read or accept the question may leave it out.
+    let refuses = matches!(data[3] & 15, 1 | 2 | 4 | 5);
+    match number(data, 4) {
+        Some(0) => refuses,
+        Some(1) => name_at(data, HEADER).is_some_and(|(name, at)| {
             name == asked && data.get(at..at + 4) == question.get(end..end + 4)
-        })
+        }),
+        _ => false,
+    }
 }
 
 /// What an answer says about `name`.
@@ -261,7 +271,11 @@ fn read(data: &[u8], name: &str) -> Option<Reply> {
                 addresses.push((owner, Ipv4Addr::from(address)));
             }
             (INTERNET, CNAME) => {
-                aliases.entry(owner).or_insert(name_at(data, start)?.0);
+                let (alias, end) = name_at(data, start)?;
+                if end != start + length {
+                    return None;
+                }
+                aliases.entry(owner).or_insert(alias);
             }
             _ => {}
         }
