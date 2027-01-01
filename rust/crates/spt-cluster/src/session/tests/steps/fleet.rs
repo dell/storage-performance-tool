@@ -426,7 +426,8 @@ async fn nobody_works_if_one_participant_misses_something() {
         let (result, ()) = tokio::join!(timeout(LONG, run), async {
             if !withheld {
                 timeout(LONG, async {
-                    while of(&counts.started) < 2 || observer.details().iter().any(Option::is_none)
+                    while of(&counts.started) < 2
+                        || observer.details().1.iter().any(Option::is_none)
                     {
                         sleep(Duration::from_millis(2)).await;
                     }
@@ -449,8 +450,9 @@ async fn nobody_works_if_one_participant_misses_something() {
         assert_eq!(of(&counts.preparing), if look { 2 } else { 0 });
         if !withheld {
             // The last poll tells how it ended.
-            let last = observer.details();
+            let (heard, last) = observer.details();
             assert!(last.iter().all(|last| last.as_deref() == Some(&[1; 3][..])));
+            assert_eq!(heard, [u64::MAX; 2]);
         }
         fleet.close().await.unwrap();
     }

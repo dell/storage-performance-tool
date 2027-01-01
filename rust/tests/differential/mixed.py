@@ -142,6 +142,7 @@ class Pair(verification.Pair):
         handler = type("Handler", (self.handler,), {"directory": directory})
         server = integrity.Server(copy.deepcopy(case["objects"]), case["mode"], False, case.get("damage"), handler,
                                   self.options.gateway)
+        self.server = server
         with server:
             thread = threading.Thread(target=server.serve_forever, args=(0.05,))
             thread.start()

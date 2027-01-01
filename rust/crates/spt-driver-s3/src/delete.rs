@@ -3,12 +3,12 @@
 //! as `DeleteObjectsXmlHandler` and `DeleteRequestReconciler` of v5 have it.
 use super::{
     Client, RequestError,
-    list::{Body, is_sound},
+    list::{Body, is_sound, reader},
     signing,
 };
 use base64::{Engine, engine::general_purpose::STANDARD};
 use md5::{Digest, Md5};
-use quick_xml::{Reader, escape::resolve_predefined_entity, events::Event};
+use quick_xml::{escape::resolve_predefined_entity, events::Event};
 use std::{collections::HashMap, time::SystemTime};
 
 /// The most objects that S3 deletes at once.
@@ -216,8 +216,7 @@ fn entries(
     fields: &mut [Option<String>; FIELDS.len()],
     mut visit: impl FnMut(bool, &[Option<String>; FIELDS.len()]),
 ) -> Option<()> {
-    let mut reader = Reader::from_str(text);
-    reader.config_mut().expand_empty_elements = true;
+    let mut reader = reader(text);
     let mut node = Node::Document;
     let mut ended = false;
     let mut count = 0;

@@ -6,7 +6,7 @@ use spt_integrity::{
 };
 use std::{
     fs::File,
-    io::{self, BufWriter, Write},
+    io::{self, BufWriter, Read, Write},
     path::{Path, PathBuf},
 };
 
@@ -53,6 +53,18 @@ impl Output {
         let hashed = hashed.map_err(|e| write_failed(e.into_error()))?;
         hashed.staged.create(&self.path)?;
         Ok(hex::encode(hashed.digest.finish()))
+    }
+}
+
+/// The digest of a file, as [Output::finish] has it.
+pub(super) fn digest(path: &Path) -> io::Result<String> {
+    let (mut file, mut digest) = (File::open(path)?, Context::new(&SHA256));
+    let mut part = vec![0; 64 << 10];
+    loop {
+        match file.read(&mut part)? {
+            0 => return Ok(hex::encode(digest.finish())),
+            n => digest.update(&part[..n]),
+        }
     }
 }
 

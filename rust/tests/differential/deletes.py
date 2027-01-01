@@ -7,6 +7,7 @@ limit ends a step early, chance decides the numbers.
 """
 
 import collections
+import copy
 import csv
 import importlib.util
 import json
@@ -118,13 +119,17 @@ class Pair(staged.Pair):
         work.mkdir()
 
     def java(self, directory, script, args):
-        for _ in range(10):
+        for left in reversed(range(10)):
             code = super().java(directory, script, args)
             # It can also end with 0 although it has logged that the step has failed, which is rare.
-            if LATE not in self.output and bool(code) == bool(self.case["code"] or self.case["fails"]):
-                break
+            good = LATE not in self.output and bool(code) == bool(self.case["code"] or self.case["fails"])
+            if good or not left:
+                return code
+            # Begin again with everything.
             shutil.rmtree(directory / "out")
-        return code
+            with self.server.lock:
+                self.server.objects = copy.deepcopy(self.case["objects"])
+                self.server.log.clear(), self.server.count.clear(), self.server.stored.clear()
 
     def script(self, directory, place):
         case = self.case

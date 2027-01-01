@@ -575,9 +575,9 @@ impl Collection {
                 },
                 _ = tokio::time::sleep(period) => {
                     let Some(started) = observer.started() else { continue };
-                    let details = observer.details();
+                    let (heard, details) = observer.details();
                     if let Some(deletes) = &self.deletes
-                        && (deletes.is_over(&details, started.elapsed().unwrap_or_default())
+                        && (deletes.is_over((&heard, &details), started.elapsed().unwrap_or_default())
                             || deletes.is_dry(&details))
                     {
                         observer.end();
