@@ -29,6 +29,13 @@ fn shards(plan: &Plan) -> &Shards {
 }
 
 impl<C> Lane<C> {
+    /// The page goes out now, and counts from here on.
+    fn start(&self) {
+        if let Some(turn) = &self.turn {
+            shards(&self.step.plan).start(turn);
+        }
+    }
+
     fn fail(&mut self) {
         if let Some(turn) = self.turn.take() {
             shards(&self.step.plan).fail(&turn);
@@ -63,8 +70,7 @@ impl<C: Carrier> Connection for Lane<C> {
         let shards = shards(&step.plan);
         self.turn = shards.take()?;
         let mut is_due = !shards.has_rate();
-        if is_due && let Some(turn) = &self.turn {
-            shards.start(turn);
+        if is_due && self.turn.is_some() {
             return Some(index);
         }
         // Another lane can have the route while this one waits, and nobody
@@ -80,7 +86,6 @@ impl<C: Carrier> Connection for Lane<C> {
             is_due = true;
             let turn = self.turn.take()?;
             if self.carrier.regain() {
-                shards.start(&turn);
                 self.turn = Some(turn);
                 return Some(index);
             }
@@ -96,6 +101,7 @@ impl<C: Carrier> Connection for Lane<C> {
 
     fn claimed(&mut self) {
         self.carrier.claimed();
+        self.start();
         if C::TIME_FROM_CLAIM {
             self.began = Some(Instant::now());
         }
@@ -112,6 +118,9 @@ impl<C: Carrier> Connection for Lane<C> {
     }
 
     async fn issue(&mut self, _: u64) -> Result<Sample, Failure> {
+        if !C::DEFER_CLAIM {
+            self.start();
+        }
         let step = self.step.clone();
         let shards = shards(&step.plan);
         let part = &self.turn.as_ref().expect("an admitted page").part;
