@@ -262,7 +262,10 @@ impl State {
         ])
         .areas(frame.area());
         let operation = if mixed { "MIXED" } else { &s.operation };
-        let header = format!(" SPT   {operation}   {}   {:.1}s ", s.id, s.elapsed);
+        let mut header = format!(" SPT   {operation}   {}   {:.1}s ", s.id, s.elapsed);
+        if let Some((present, all)) = s.coverage {
+            header.push_str(&format!("  {present} of {all} workers "));
+        }
         frame.render_widget(Line::from(header).black().on_cyan().bold(), title);
         let errors = format!("    Failed  {}", s.fail);
         let mut lines = vec![
@@ -323,6 +326,8 @@ struct Sample {
     duration: Option<f64>,
     ttfb: Option<f64>,
     progress: Option<f64>,
+    /// How many of the workers the numbers are from, when some are missing.
+    coverage: Option<(usize, usize)>,
 }
 
 impl Sample {
@@ -363,7 +368,11 @@ impl Sample {
             }
         };
         let timing = &value["timing"];
+        let nodes = |key: &str| value[key].as_array().map(Vec::len);
         Some(Self {
+            coverage: nodes("contributors_present")
+                .zip(nodes("nodes_present"))
+                .filter(|(present, all)| present < all),
             latency: timing["latency_mean_us"].as_f64(),
             duration: timing["duration_mean_us"].as_f64(),
             ttfb: timing["ttfb"]["mean_us"].as_f64(),
@@ -425,6 +434,9 @@ impl Sample {
             line.push_str(" | ");
             line.push_str(&details);
         }
+        if let Some((present, all)) = self.coverage {
+            line.push_str(&format!(" | {present} of {all} workers"));
+        }
         line
     }
 }
@@ -470,15 +482,24 @@ mod tests {
         assert!(output.contains("mixed STAT 0.0s | success=7 failed=1") && output.contains("40%"));
         state.record(read());
         assert_eq!(state.history, [5, 5]);
+        state.last[0].coverage = Some((1, 2));
         for size in [(80, 16), (8, 2)] {
             let mut terminal = Terminal::new(TestBackend::new(size.0, size.1)).unwrap();
             terminal.draw(|frame| state.render(frame)).unwrap();
             let view = terminal.backend().to_string();
             assert!(
                 size.0 == 8
-                    || ["MIXED", "READ", "30", "STAT", "2.0 op/s", "40%"]
-                        .iter()
-                        .all(|text| view.contains(text)),
+                    || [
+                        "MIXED",
+                        "READ",
+                        "30",
+                        "STAT",
+                        "2.0 op/s",
+                        "40%",
+                        "1 of 2 workers"
+                    ]
+                    .iter()
+                    .all(|text| view.contains(text)),
                 "{view}"
             );
         }
@@ -503,6 +524,12 @@ mod tests {
             Sample::read(&value).unwrap().line(),
             "test-001 CREATE 2.0s | success=8 failed=1 active=4 bytes=256 | 3.5 op/s 2.75 MiB/s"
         );
+        let mut fleet = json!({"step_id":"s","op_type":"READ","count_succ":1,"count_fail":0,
+            "nodes_present":["a","b","c"],"contributors_present":["a","c"]});
+        let line = Sample::read(&fleet).unwrap().line();
+        assert!(line.ends_with("MiB/s | 2 of 3 workers"), "{line}");
+        fleet["contributors_present"] = fleet["nodes_present"].clone();
+        assert!(!Sample::read(&fleet).unwrap().line().contains("workers"));
         assert!(Sample::read(&json!({"secret":"private"})).is_none());
         assert_eq!(
             result_line(false, Path::new("out")),

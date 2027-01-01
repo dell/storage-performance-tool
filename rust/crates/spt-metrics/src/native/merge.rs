@@ -90,7 +90,7 @@ fn decode<T: DeserializeOwned>(bytes: &[u8]) -> Option<Vec<T>> {
 impl StepMetrics {
     /// Export the frozen histogram populations, including the cut difference.
     pub fn export(&self, mut writer: impl Write) -> Result<()> {
-        let cuts: Vec<_> = self.operations().map(|m| (m, m.snapshot())).collect();
+        let cuts: Vec<_> = self.snapshots().collect();
         if cuts.iter().any(|(_, (_, _, terminal))| !terminal) {
             return Err("step metrics still active");
         }
@@ -596,8 +596,7 @@ impl FleetMetrics {
         if self.present.len() != self.nodes.len() || self.metrics.settings.period.is_none() {
             return None;
         }
-        let rows = self.metrics.operations().map(|metrics| {
-            let (stats, _, _) = metrics.snapshot();
+        let rows = self.metrics.snapshots().map(|(metrics, (stats, _, _))| {
             metrics.csv_row(Some(&stats), None, true, self.nodes.len())
         });
         Some(rows.collect::<Vec<_>>().join("\n"))

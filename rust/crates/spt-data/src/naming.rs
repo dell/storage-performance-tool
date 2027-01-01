@@ -88,6 +88,22 @@ impl Naming {
         })
     }
 
+    /// Names that a step with the same settings does not give. It may have
+    /// created the objects that this one must not touch.
+    pub(crate) fn apart(mut self) -> Self {
+        const OTHER: i64 = 0x6d69_7865_6473;
+        let seq = &mut self.sequence;
+        seq.seed = match seq.step {
+            Some(_) => seq.seed.wrapping_add(seq.modulus / 2),
+            None => match seq.seed ^ OTHER {
+                0 => -1, // Zero would repeat itself.
+                seed => seed,
+            },
+        };
+        self.checkpoints = Mutex::new(Checkpoints::new(seq.seed));
+        self
+    }
+
     pub(crate) fn id(&self, index: u64) -> u64 {
         let seq = self.sequence;
         // After the first signed step, a nonnegative, non-overflowing

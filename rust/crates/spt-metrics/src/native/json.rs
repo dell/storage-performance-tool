@@ -80,8 +80,9 @@ impl StepMetrics {
     /// One node row, or for a mixed step an array with a row for each
     /// operation. The HTTP responder wraps a single row in an array.
     pub fn json(&self) -> Value {
+        let now = self.started.elapsed();
         self.rows(|metrics| {
-            let (stats, steady, terminal) = metrics.snapshot();
+            let (stats, steady, terminal) = metrics.snapshot(now);
             Some(metrics.render(&stats, steady.as_deref(), terminal))
         })
         .expect("every operation has a row")

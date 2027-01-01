@@ -487,14 +487,18 @@ impl ValidatedStep {
                         StepError::Configuration(e)
                     }
                 })?;
+                let mut buckets = vec![bucket];
                 for list in mix.iter().flat_map(mixed::Mix::lists) {
-                    driver::first_bucket(list).map_err(StepError::Execution)?;
+                    let other = driver::first_bucket(list).map_err(StepError::Execution)?;
+                    if !buckets.contains(&other) {
+                        buckets.push(other);
+                    }
                 }
                 let payloads = match &mix {
                     Some(mix) => mix.payloads(&items),
                     None => vec![(op, items.sizes())],
                 };
-                t.resolve(bucket, &payloads, &mut limits, stop)
+                t.resolve(buckets, &payloads, &mut limits, stop)
             })
             .transpose()?;
         let plan = Plan {

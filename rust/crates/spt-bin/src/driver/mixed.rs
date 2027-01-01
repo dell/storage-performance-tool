@@ -167,7 +167,7 @@ impl Settings {
             return Err(NO_POOL.into());
         }
         let items = if settings.has(OpType::Create) {
-            ItemPlan::generated(v)?
+            ItemPlan::generated(v, pool.is_some() || settings.deletes.is_some())?
         } else {
             // Two weights and no PUT, so there is a GET or a STAT.
             pool.take().ok_or(NO_POOL)?

@@ -203,6 +203,13 @@ fn runner_checks_final_overlay_and_publishes_after_closing_files() {
             Err(StepError::Configuration(_))
         ));
     }
+    // None of the lists of a mixed step may come from a file of the host.
+    for file in ["item-input-file", "load-op-delete-input-file"] {
+        let overlay = json!({(file):"/etc/hostname","load-op-limit-count":1,
+            "load-op-weights-get":0,"load-op-weights-stat":0});
+        let error = runner.prepare("MixedLoad", &overlay).err().unwrap();
+        assert!(error.message().contains("without host files"), "{file}");
+    }
     assert!(runner.script(r#"Load.config({"load-op-limit-count":3,"load-step-id":"denied","item-output-file":"escape"}).run()"#).is_err());
     assert!(!root.path().join("log").exists());
     assert!(snapshots.lock().unwrap().is_empty());

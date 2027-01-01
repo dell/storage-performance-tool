@@ -36,7 +36,7 @@ class Storage(rdma_integrity.Storage):
 
     def do_HEAD(self):
         if "/" not in self.target()[0][1:]:
-            return self.reply(200)
+            return self.reply(404 if self.target()[0] == "/gone" else 200)
         path = self.note()
         self.reply(200 if path in self.server.objects else 404)
 
@@ -52,28 +52,37 @@ class Storage(rdma_integrity.Storage):
         super().do_PUT()
 
     def do_DELETE(self):
-        path = self.note()
+        path, version = self.note(), self.target()[1]
         with self.server.lock:
-            there = self.server.objects.pop(path, None)
-            self.server.log.append(("REMOVED" if there else "ABSENT", path, ""))
+            # Without a version, all of them. A marker would only hide them.
+            held = self.server.objects.pop(path, [])
+            left = [entry for entry in held if version and entry[0] != version]
+            if left:
+                self.server.objects[path] = left
+            self.server.log.append(("REMOVED" if len(left) < len(held) else "ABSENT", path, ""))
         self.reply(204)
 
 
 class Run(rdma_integrity.Run):
     storage = Storage
 
+    def __init__(self, *args, **settings):
+        super().__init__(*args, **settings)
+        replaced = {path for kind, path, _ in self.log if kind in ("PUT", "REFUSED")} & set(settings.get("objects") or {})
+        assert not replaced, f"wrote to objects that it only reads or deletes: {replaced}"
+
     def rows(self, step=-1):
         """The totals of each operation, once all files agree on them."""
         step = self.steps[step]
         with (step / "metrics.total.csv").open(newline="") as f:
-            rows = {row["OpType"]: row for row in csv.DictReader(f)}
-        assert list(rows) == [op for op in NAMES if op in rows], list(rows)
+            lines = list(csv.DictReader(f))
+        rows = {row["OpType"]: row for row in lines}
+        assert [row["OpType"] for row in lines] == [op for op in NAMES if op in rows], lines
         if (step / "metrics.csv").exists():
             with (step / "metrics.csv").open(newline="") as f:
                 assert {row["OpType"] for row in csv.DictReader(f)} == set(rows)
-        results = [result.attrib.get("type") or result.attrib.get("operation")
-                   for result in xml.fromstring((step / "result.xml").read_text()).iter("result")]
-        assert len([name for name in results if name]) in (0, len(rows)), results
+        results = xml.fromstring((step / "result.xml").read_text()).findall("result")
+        assert [result.attrib["operation"] for result in results] == list(rows), results
         # One row for each host, whatever the number of operations.
         with (step / "operation.lifecycle.csv").open(newline="") as f:
             assert {str(len(list(csv.DictReader(f))))} == {row["NodeCount"] for row in rows.values()}
@@ -192,6 +201,8 @@ def only_a_delete_names_a_version(run, work):
                 for kind in ("GET", "HEAD", "DELETE")}
     assert versions == {"GET": {""}, "HEAD": {""}, "DELETE": {"old/+="}}, versions
     assert {version for k, path, version in r.log if k == "DELETE" and path not in objects} == {""}
+    for path in set(requests(r, "REMOVED")) & set(objects):
+        assert r.objects[path] == objects[path][1:], r.objects[path]
 
 
 @case
@@ -204,6 +215,44 @@ def a_refused_object_is_never_deleted(run, work):
     assert not set(refused) & set(requests(r, "DELETE")) and not requests(r, "ABSENT")
     assert sorted(r.created()) == sorted(created) and set(r.objects) <= set(created)
     assert "HTTP 503" in (r.steps[0] / "errors.log").read_text()
+
+
+@case
+def a_refused_payload_never_reaches_an_object_to_read(run, work):
+    """One lane does all of it, so a GET follows many of the refused PUTs."""
+    device = fake(Run.options)
+    objects = stored(3, 20000)
+    for route in ([], ["--storage-net-interfaces=lo"], rdma_integrity.ENGINE):
+        pool = listing(work, objects, objects, "pool")
+        r = run(script(work, {"get": 50, "put": 50}, {}, "--load-op-limit-count=200", *route, rdma_integrity.ONE, pool=pool),
+                objects=objects, mode="refuse-some", device=device if route is rdma_integrity.ENGINE else None)
+        assert r.code == 0, r.output
+        done, created, refused = r.succeeded(), requests(r, "PUT"), requests(r, "REFUSED")
+        assert done == {"READ": r.count["GET"], "CREATE": len(created)}, (done, r.count)
+        assert sum(done.values()) + len(refused) == 200 and len(refused) > 20 and sorted(r.created()) == sorted(created)
+        assert all(r.objects[path] == objects[path] for path in objects)
+
+
+@case
+def a_fixed_naming_seed_leaves_the_seeded_objects(run, work):
+    for naming in ("random", "serial"):
+        r = run(["mixed", "-d", "1s", "--seed-objects", "20", "-t", "4", "-o", "1KB", "--engine-override=item.naming.seed=5",
+                 f"--engine-override=item.naming.type={naming}"])
+        assert r.code == 0, r.output
+        puts, rows = requests(r, "PUT"), r.rows()
+        assert len(set(puts)) == len(puts) == 20 + int(rows["CREATE"]["CountSucc"]) > 20, rows
+        assert not set(puts[:20]) & set(requests(r, "DELETE")) and not requests(r, "ABSENT")
+        assert all(int(row["CountFail"]) == 0 for row in rows.values()), rows
+
+
+@case
+def every_bucket_is_checked_before_the_first_operation(run, work):
+    objects = stored(5)
+    gone = work.with_name(work.name + "-gone.csv")
+    gone.write_text("/gone/a,0,1,0/0\n")
+    r = run(script(work, {"get": 50, "delete": 50}, {}, "--load-op-limit-count=10",
+                   pool=listing(work, objects, objects, "pool"), deletes=gone), objects=objects)
+    assert r.code == 1 and "target bucket does not exist" in r.output and not r.log, (r.output, r.log)
 
 
 @case
@@ -220,16 +269,16 @@ def lists_are_checked_before_any_request(run, work):
     objects = stored(5)
     some, none = listing(work, objects, objects, "some"), listing(work, objects, [], "none")
     reads, writes = {"get": 50, "put": 50}, {"put": 50, "delete": 50}
-    for weights, args, code, reason in [
-            (reads, {}, 2, "an engine has no seed items"),
-            (reads, {"pool": none}, 1, "an engine has no seed items"),
-            (reads, {"pool": work / "gone.csv"}, 1, "seed items file"),
-            (writes, {"deletes": none}, 1, "delete items file has no items"),
-            (writes, {"deletes": work / "gone.csv"}, 1, "delete items file"),
-            ({"get": 100}, {"pool": some}, 2, "at least 2 non-zero op weights"),
-            ({"get": "many", "put": 50}, {"pool": some}, 1, "invalid int for load-op-weights-get")]:
+    for weights, args, reason in [
+            (reads, {}, "an engine has no seed items"),
+            (reads, {"pool": none}, "an engine has no seed items"),
+            (reads, {"pool": work / "gone.csv"}, "seed items file"),
+            (writes, {"deletes": none}, "delete items file has no items"),
+            (writes, {"deletes": work / "gone.csv"}, "delete items file"),
+            ({"get": 100}, {"pool": some}, "at least 2 non-zero op weights"),
+            ({"get": "many", "put": 50}, {"pool": some}, "invalid int for load-op-weights-get")]:
         r = run(script(work, weights, {}, "--load-op-limit-count=10", **args), objects=objects)
-        assert r.code in (1, 2) and reason in r.output, (weights, args, r.code, r.output)
+        assert r.code == 1 and reason in r.output, (weights, args, r.code, r.output)
         assert not r.log, (weights, args, r.log[:3])
 
 

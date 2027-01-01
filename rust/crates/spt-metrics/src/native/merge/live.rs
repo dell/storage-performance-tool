@@ -15,7 +15,7 @@ impl StepMetrics {
     /// The worker manager takes a provisional cut at display cadence.
     /// Concurrent bucket and counter reads can straddle an operation.
     pub fn progress(&self) -> Option<Vec<u8>> {
-        let cuts: Vec<_> = self.operations().map(|m| (m, m.snapshot())).collect();
+        let cuts: Vec<_> = self.snapshots().collect();
         let progress: Vec<_> = cuts
             .iter()
             .map(|(metrics, (stats, _, finished))| Progress {

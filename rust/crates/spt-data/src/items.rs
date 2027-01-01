@@ -121,13 +121,19 @@ impl ItemPlan {
     }
 
     /// The new objects of a mixed step, which has an input file for its other
-    /// operations.
-    pub fn generated(config: &Value) -> Result<Self, ItemError> {
+    /// operations. With `apart` they have other names than the objects that an
+    /// ordinary step creates, whose naming seed can be the same.
+    pub fn generated(config: &Value, apart: bool) -> Result<Self, ItemError> {
         let mut config = config.clone();
         if let Some(file) = config.pointer_mut("/item/input/file") {
             file.take();
         }
-        Self::parse(&config, "CREATE")
+        let mut plan = Self::parse(&config, "CREATE")?;
+        plan.source = match plan.source {
+            Input::Generated(names) if apart => Input::Generated(names.apart()),
+            source => source,
+        };
+        Ok(plan)
     }
 
     /// The existing objects of a mixed step in `file`, which is an item file

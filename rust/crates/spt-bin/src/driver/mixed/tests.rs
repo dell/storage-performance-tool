@@ -30,7 +30,9 @@ fn listed(content: &str) -> ItemPlan {
 fn mix(weights: &[(OpType, u32)], pool: Option<&str>, deletes: Option<&str>) -> (Items, Mix) {
     let open = |content: &str| listed(content).open().unwrap();
     let mix = Mix::new(weights, pool.map(open), deletes.map(open));
-    let items = ItemPlan::generated(&settings(json!({}))).unwrap().open();
+    let items = ItemPlan::generated(&settings(json!({})), false)
+        .unwrap()
+        .open();
     (items.unwrap(), mix.with_shards(2))
 }
 
@@ -141,6 +143,36 @@ fn a_step_without_new_objects_reads_its_own_items() {
         "MixedLoad: 2 active ops, concurrency 4, schedule {READ=1, DELETE=1}"
     );
     assert!(mix.notes[1].starts_with("MixedLoad: loaded 1 seed items from "));
+}
+
+#[test]
+fn new_objects_do_not_replace_those_of_an_earlier_step() {
+    for (naming, seed) in [
+        ("random", 5i64),
+        ("random", 0x6d69_7865_6473),
+        ("serial", 5),
+    ] {
+        let v = settings(json!({"item-naming-seed":seed,"item-naming-type":naming,
+            "load-op-weights-get":0,"load-op-weights-stat":0}));
+        let names = |items: ItemPlan| -> HashSet<_> {
+            let items = items.open().unwrap();
+            let mut path = String::new();
+            (0..5000)
+                .map(|row| items.path(row, &mut path).map(|_| path.clone()).unwrap())
+                .collect()
+        };
+        let before = names(ItemPlan::parse(&v, "CREATE").unwrap());
+        // Without existing objects they have the names that v5 gives.
+        let alone = Settings::parse(&v, None, None).unwrap().1;
+        assert_eq!(names(alone), before);
+        let pool = || Some(listed("/bucket/a,0,7,0/0\n"));
+        for lists in [(pool(), None), (None, pool())] {
+            let (_, items) = Settings::parse(&v, lists.0, lists.1).unwrap();
+            let after = names(items);
+            assert_eq!((after.len(), before.len()), (5000, 5000));
+            assert!(after.is_disjoint(&before), "{naming} {seed}");
+        }
+    }
 }
 
 #[test]

@@ -174,10 +174,13 @@ spt run mixed -b bench -e https://store.example -t 16 -d 2m --read-items-file it
   with at least two above zero. The step repeats a shuffled schedule of 1000
   operations, so every 1000 of them have these shares.
 - GET and STAT pick any seeded object, or any of `--read-items-file`.
-- DELETE never touches those. It removes the objects of `--delete-items-file`,
-  then the ones that PUT has created, the oldest first. While there is
-  nothing to delete, another operation takes its turn. That is why DELETE may have a
-  higher percentage than PUT only with such a file.
+- DELETE removes the objects of `--delete-items-file`, then the ones that PUT
+  has created, the oldest first. While there is nothing to delete, another
+  operation takes its turn. That is why DELETE may have a higher percentage
+  than PUT only with such a file.
+- PUT and DELETE never touch what GET and STAT read, as long as no object is in
+  both files. New objects get other names than those of an earlier step, even
+  with a fixed `item.naming.seed`.
 - `put-remaining.csv` in the step directory lists every object that the step
   created, as in v5. This includes those that it deleted again.
 - `--cleanup` deletes the seeded and the created objects. It cannot be

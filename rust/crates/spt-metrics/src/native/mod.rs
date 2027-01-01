@@ -133,6 +133,9 @@ struct Snapshot {
     timings: Timings,
 }
 
+/// A cut, the steady window once it is closed, and whether the step is over.
+type View = (Arc<Snapshot>, Option<Arc<Steady>>, bool);
+
 /// Parsed before output or provisioning. Start the measurement clock only
 /// after the driver is ready, just before admission.
 #[derive(Clone)]
@@ -354,17 +357,17 @@ impl StepMetrics {
 
     /// Freeze the whole step once, after all workers have settled.
     pub fn finish(&self) {
+        let now = self.started.elapsed();
         for metrics in self.operations() {
-            metrics.freeze();
+            metrics.freeze(now);
         }
     }
 
-    fn freeze(&self) {
+    fn freeze(&self, now: Duration) {
         let mut state = self.state.lock().unwrap();
         if state.terminal.is_some() {
             return;
         }
-        let now = self.started.elapsed();
         self.close(&mut state, now, "step finish", 0);
         state.gauge.update(now, 0, true);
         state.rates.update(Sample {
@@ -378,8 +381,14 @@ impl StepMetrics {
         self.start_wall + Duration::from_millis(elapsed.as_millis() as u64)
     }
 
+    /// Every operation at the same time, which the rates of each divide by.
+    fn snapshots(&self) -> impl Iterator<Item = (&StepMetrics, View)> {
+        let now = self.started.elapsed();
+        self.operations().map(move |m| (m, m.snapshot(now)))
+    }
+
     // The manager lock never covers live histogram reads, formatting or I/O.
-    fn snapshot(&self) -> (Arc<Snapshot>, Option<Arc<Steady>>, bool) {
+    fn snapshot(&self, now: Duration) -> View {
         let state = self.state.lock().unwrap();
         let result = state.window.result.clone();
         if let Some(snapshot) = &state.terminal {
@@ -387,10 +396,6 @@ impl StepMetrics {
         }
         let (gauge, last) = (state.gauge, state.rates.last);
         drop(state);
-        (
-            Arc::new(self.read(self.started.elapsed(), gauge, last)),
-            result,
-            false,
-        )
+        (Arc::new(self.read(now, gauge, last)), result, false)
     }
 }

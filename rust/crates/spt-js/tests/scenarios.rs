@@ -211,6 +211,17 @@ fn failure_is_terminal_even_if_caught() {
 }
 
 #[test]
+fn a_mixed_step_merges_what_is_appended() {
+    let script = "MixedLoad.config({load:{op:{limit:{count:16},weights:{put:60}}}})
+        .append({load:{op:{limit:{count:10}}}}).append({load:{op:{weights:{delete:40}}}}).run()";
+    let steps = collect(script, false).unwrap();
+    let load = json!({"load":{"op":{"limit":{"count":10},"weights":{"put":60,"delete":40}}}});
+    assert_eq!(steps, [("MixedLoad".to_owned(), load)]);
+    let error = collect("ReadLoad.append({}).run()", false).unwrap_err();
+    assert!(error.contains("ReadLoad"), "{error}");
+}
+
+#[test]
 fn diagnostics_and_resource_bounds() {
     for (script, expected) in [
         ("Java.type('example.Unknown')", "Java.type"),

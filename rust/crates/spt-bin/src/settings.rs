@@ -156,11 +156,13 @@ pub fn verify(v: &Value, trusted: bool) -> Result<(), String> {
         {
             return Err("node request exceeds native worker resource limits".into());
         }
+        let deletes = &v["load"]["op"]["delete"]["input"]["file"];
         // A node request cannot choose a host file, reuse daemon credentials
         // against another endpoint, or cause outbound traffic.
         if v["storage"]["driver"]["type"] != "dummy-mock"
             || !v["item"]["input"]["file"].is_null()
             || !v["item"]["output"]["file"].is_null()
+            || !(deletes.is_null() || deletes == "")
             || !v["run"]["scenario"].is_null()
         {
             return Err("node requests support inline mock scenarios without host files".into());

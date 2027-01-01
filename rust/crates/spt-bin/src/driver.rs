@@ -265,7 +265,8 @@ pub struct Target {
     pub deadline: Option<Instant>,
     pub paths: Option<Arc<paths::Paths>>,
     config: ClientConfig,
-    bucket: String,
+    /// The one that the step writes to comes first.
+    buckets: Vec<String>,
     checked: bool,
     create: bool,
 }
@@ -354,7 +355,7 @@ impl TargetSettings {
 
     pub fn resolve(
         self,
-        bucket: String,
+        buckets: Vec<String>,
         payloads: &[(OpType, SizeBounds)],
         limits: &mut spt_engine::Limits,
         stop: &dyn Fn() -> bool,
@@ -374,7 +375,7 @@ impl TargetSettings {
             deadline: None,
             paths,
             config,
-            bucket,
+            buckets,
             checked: false,
             create: self.create,
         })
@@ -397,12 +398,13 @@ impl Target {
             None => Duration::from_secs(30),
         }
         .min(Duration::from_secs(30));
-        let bucket = self.bucket.as_str();
-        let create = provision && self.create;
         control(budget, "target bucket check timed out", cancel, async {
             let mut client = self.config.client();
-            if !client.bucket_exists(bucket).await? {
-                if !create {
+            for (i, bucket) in self.buckets.iter().enumerate() {
+                if client.bucket_exists(bucket).await? {
+                    continue;
+                }
+                if !(provision && self.create && i == 0) {
                     return Err("target bucket does not exist".into());
                 }
                 if cancel.load(Relaxed) {

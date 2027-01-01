@@ -158,7 +158,7 @@ impl StepMetrics {
         if last.is_some_and(|previous| now - previous < period) {
             return Ok(());
         }
-        let cuts: Vec<_> = self.operations().map(|m| (m, m.snapshot())).collect();
+        let cuts: Vec<_> = self.snapshots().collect();
         if cuts[0].1.2 && last.is_some() {
             return Ok(());
         }
@@ -200,8 +200,7 @@ impl StepMetrics {
         let mut total = format!("{header}\n");
         let mut window = format!("{header},{STEADY_COLUMNS}\n");
         let mut xml = String::from("<result>\n");
-        for metrics in self.operations() {
-            let (stats, steady, _) = metrics.snapshot();
+        for (metrics, (stats, steady, _)) in self.snapshots() {
             let steady = steady.expect("finish closes the steady window");
             total += &metrics.csv_row(Some(&stats), None, false, nodes);
             total.push('\n');

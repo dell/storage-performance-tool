@@ -253,7 +253,7 @@ fn artifact_columns_and_xml_match_one_frozen_step() {
     assert_eq!(row["TtfbQ_0.999[us]"], "");
     assert!(steady.starts_with(total.lines().next().unwrap()));
     let row = read_row(&steady);
-    let window = m.snapshot().1.unwrap();
+    let window = m.snapshot(Duration::ZERO).1.unwrap();
     let end = window.start.unwrap() + window.stats.as_ref().unwrap().sample.time;
     assert_eq!(
         row["DateTimeISO8601"].trim_start_matches('"'),

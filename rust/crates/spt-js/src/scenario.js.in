@@ -34,9 +34,11 @@
             if (!supported) unsupported();
             step(name, encode(overlay));
         }
+        const config = patch => load(name, supported, merge(overlay, JSON.parse(encode(patch))));
         return Object.freeze({
-            config: patch => load(name, supported, merge(overlay, JSON.parse(encode(patch)))),
-            append: unsupported,
+            config,
+            // As in v5, a mixed step is one load, whatever it is made of.
+            append: name === "MixedLoad" ? config : unsupported,
             run,
             start() {
                 // Linear steps block until the engine has actually finished.

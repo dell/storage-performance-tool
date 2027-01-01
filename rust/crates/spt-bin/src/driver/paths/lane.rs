@@ -266,6 +266,9 @@ impl Connection for Lane {
                 .path(self.index, &mut self.path)
                 .map_err(Failure::Fatal)?;
         }
+        // A failed PUT can leave its payload. An operation without one of its
+        // own would send that to the object that it only wants to read.
+        self.payload = None;
         if self.op == OpType::Create {
             let body = plan
                 .items

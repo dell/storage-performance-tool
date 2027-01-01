@@ -157,7 +157,7 @@ fn rates_and_steady_indicators_follow_java_contributor_rules() {
         win.stats.as_mut().unwrap().sample.time = Duration::from_millis(millis);
     }
     let result = aggregate(vec![("alpha", a), ("beta", b)]).unwrap();
-    let (total, steady, _) = result.metrics.snapshot();
+    let (total, steady, _) = result.metrics.snapshot(Duration::ZERO);
     assert_eq!(total.mean.success, 50.);
     let steady = steady.unwrap();
     assert_eq!(steady.status, Status::Short);
@@ -199,7 +199,7 @@ fn recompute_rates_and_window_quality_before_combining_workers() {
     let bytes = serde_json::to_vec(&wire).unwrap();
     let worker = Measurement::read(bytes.as_slice(), 4, 0).unwrap();
     let fleet = aggregate(vec![("first", Contribution::Measured(worker))]).unwrap();
-    let (total, steady, _) = fleet.metrics.snapshot();
+    let (total, steady, _) = fleet.metrics.snapshot(Duration::ZERO);
     assert_eq!(total.mean.success, 4. / 2.5);
     let steady = steady.unwrap();
     assert_eq!(steady.status, Status::Short);
@@ -439,6 +439,22 @@ fn each_operation_of_a_mixed_step_is_combined_on_its_own() {
     // A node on its own is a fleet of one.
     assert_eq!(numbers(&first.fleet_json()), numbers(&first.json()));
     assert_eq!(first.fleet_json()[1]["nodes_count"], 1);
+}
+
+#[test]
+fn a_mixed_step_has_lasted_as_long_for_every_operation() {
+    let metrics = MetricsConfig::parse(&json!({})).unwrap();
+    // The cut of an operation reads every shard, which takes a while.
+    let metrics = metrics.start_mixed("mix", &MIX, 2, 64);
+    let times = || {
+        let cuts = metrics
+            .snapshots()
+            .map(|(_, (stats, _, _))| stats.sample.time);
+        cuts.collect::<HashSet<_>>().len()
+    };
+    assert_eq!(times(), 1);
+    metrics.finish();
+    assert_eq!(times(), 1);
 }
 
 #[test]
