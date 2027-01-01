@@ -192,3 +192,89 @@ fn loads_beside_each_other_take_further_processors() {
         assert_eq!(report.totals.accepted, 9);
     }
 }
+
+/// The first operation has failed and waits for another try. The second has
+/// its answer shortly after the drain is over.
+struct Late {
+    closed: watch::Sender<bool>,
+    recorded: Mutex<Vec<bool>>,
+}
+
+struct LateClient {
+    closed: watch::Receiver<bool>,
+    failed: bool,
+}
+
+impl Connection for LateClient {
+    const WAITS: bool = true;
+
+    async fn issue(&mut self, index: u64) -> Result<Sample, Failure> {
+        if index == 0 {
+            self.failed = true;
+            std::future::pending::<()>().await;
+        }
+        self.closed.wait_for(|closed| *closed).await.unwrap();
+        // The manager asks for the end in this time, and a few turns later
+        // nothing is left that could have an answer.
+        std::thread::sleep(Duration::from_millis(50));
+        for _ in 0..4 {
+            tokio::task::yield_now().await;
+        }
+        Ok(Sample {
+            bytes: 1,
+            latency_us: 1,
+            first_byte_us: None,
+        })
+    }
+
+    fn has_failed(&mut self) -> bool {
+        self.failed
+    }
+}
+
+impl Workload for Late {
+    type Client = LateClient;
+    fn connect(&self, _: usize, _: usize) -> Result<LateClient, String> {
+        Ok(LateClient {
+            closed: self.closed.subscribe(),
+            failed: false,
+        })
+    }
+    fn record(&self, _: usize, _: u64, sample: Option<&Sample>) {
+        self.recorded.lock().unwrap().push(sample.is_some());
+    }
+    fn byte_progress(&self) -> Option<spt_engine::ByteProgress> {
+        None
+    }
+    fn tick(&self, _: u64, _: bool) -> Result<(), String> {
+        Ok(())
+    }
+    fn close_window(&self, _: Stop, active: u64) {
+        assert_eq!(active, 2);
+        self.closed.send_replace(true);
+    }
+}
+
+#[test]
+fn an_operation_ends_with_the_drain_or_not_at_all() {
+    let work = Arc::new(Late {
+        closed: watch::channel(false).0,
+        recorded: Mutex::default(),
+    });
+    let limits = Limits {
+        concurrency: 256,
+        shards: 1,
+        count: Some(2),
+        duration: Some(Duration::from_millis(100)),
+        drain: Duration::ZERO,
+        ..limits()
+    };
+    let report = run(work.clone(), limits, &AtomicBool::new(false)).unwrap();
+    let totals = report.totals;
+    assert_eq!(report.stop, Stop::Deadline);
+    assert_eq!(
+        (totals.accepted, totals.failed, totals.unresolved),
+        (0, 1, 1)
+    );
+    assert_eq!(*work.recorded.lock().unwrap(), [false]);
+}

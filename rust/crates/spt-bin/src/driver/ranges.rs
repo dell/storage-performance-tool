@@ -4,7 +4,7 @@ use super::*;
 use spt_core::range::{Policy, Span};
 use spt_driver_s3::range::Reply;
 use spt_engine::Limits;
-use std::sync::atomic::AtomicU64;
+use std::{future::pending, sync::atomic::AtomicU64};
 use tokio::{
     sync::watch,
     task::yield_now,
@@ -21,7 +21,7 @@ const REFUSALS: Duration = Duration::from_millis(1);
 pub(crate) struct Settings {
     pub policy: Policy,
     /// How many further requests a read can have after one without an answer.
-    retries: u32,
+    pub retries: u32,
 }
 
 impl Settings {
@@ -241,8 +241,8 @@ impl Ranges {
         *self.counts.lock().unwrap()
     }
 
-    pub fn policy(&self) -> Policy {
-        self.settings.policy
+    pub fn settings(&self) -> &Settings {
+        &self.settings
     }
 
     /// Wait until another read can fail without a request. A list of objects
@@ -258,24 +258,33 @@ impl Ranges {
         sleep_until(at.into()).await;
     }
 
-    /// `false` if the step stops before the end of `wait`.
-    async fn unless_closed(&self, wait: impl Future<Output = ()>) -> bool {
+    /// `false` if the step stops before the end of `wait`, or has no object
+    /// left that it can read.
+    async fn unless_over(&self, wait: impl Future<Output = ()>) -> bool {
         let mut closed = self.closed.subscribe();
+        let mut all = self.gone.as_ref().map(|gone| gone.all.subscribe());
+        let nothing_left = async {
+            match &mut all {
+                Some(all) => drop(all.wait_for(|all| *all).await),
+                None => pending().await,
+            }
+        };
         tokio::select! {
             biased;
             _ = closed.wait_for(|closed| *closed) => false,
+            () = nothing_left => false,
             () = wait => true,
         }
     }
 
     /// Wait before another request for the same range. `false` if the read has
-    /// failed, also because the step stops.
+    /// failed, also because the step ends.
     async fn again(&self, tries: u32, wait: f64) -> bool {
         let wait = async {
             sleep(backoff(tries, wait)).await;
             self.pace.turn().await;
         };
-        tries < self.settings.retries && self.unless_closed(wait).await
+        tries < self.settings.retries && self.unless_over(wait).await
     }
 }
 
@@ -356,6 +365,8 @@ pub(crate) struct Lane<C> {
     opened: Option<Result<(), RequestError>>,
     /// Of a request that has not ended.
     reply: Option<Reply>,
+    /// How the last request failed, while another one may follow.
+    waiting: Option<RequestError>,
     counts: Counts,
 }
 
@@ -390,9 +401,11 @@ impl<C: Carrier> Lane<C> {
     async fn read(&mut self, span: Span) -> Result<(), RequestError> {
         let mut tries = 0;
         loop {
+            self.waiting = None;
             let Err(reason) = self.attempt(span).await else {
                 return Ok(());
             };
+            self.waiting = Some(reason);
             let wait = self.rng.f64();
             if !passes(reason) || !self.ranges().again(tries, wait).await {
                 return Err(reason);
@@ -400,7 +413,7 @@ impl<C: Carrier> Lane<C> {
             tries += 1;
             while !self.carrier.try_acquire() {
                 let wait = sleep(Duration::from_millis(10));
-                if !self.ranges().unless_closed(wait).await {
+                if !self.ranges().unless_over(wait).await {
                     return Err(reason);
                 }
             }
@@ -435,7 +448,7 @@ impl<C: Carrier> Connection for Lane<C> {
             Ok(size) => {
                 self.size = size;
                 let draw = |bound| self.rng.u64(..bound);
-                match ranges.policy().select(size as u64, draw) {
+                match ranges.settings.policy.select(size as u64, draw) {
                     Ok(span) => Choice::Span(span),
                     Err(reason) => {
                         ranges.refuse().await;
@@ -466,6 +479,7 @@ impl<C: Carrier> Connection for Lane<C> {
             Choice::Span(span) => {
                 let span = *span;
                 let result = self.read(span).await;
+                self.waiting = None;
                 if let Err(reason) = result {
                     self.counts.reads.count(reason);
                 }
@@ -495,6 +509,15 @@ impl<C: Carrier> Connection for Lane<C> {
             latency_us,
             first_byte_us: Some(first_byte_us),
         })
+    }
+
+    fn has_failed(&mut self) -> bool {
+        let Some(reason) = self.waiting.take() else {
+            return false;
+        };
+        self.counts.reads.count(reason);
+        self.plan.storage_error.get_or_init(|| reason);
+        true
     }
 }
 
@@ -529,6 +552,7 @@ impl<W: Workload<Client: Carrier>> Workload for Ranged<W> {
             choice: Choice::Nothing(""),
             opened: None,
             reply: None,
+            waiting: None,
             counts: Counts::default(),
         })
     }
