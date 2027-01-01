@@ -142,7 +142,7 @@ final class S3EndpointSelectionRoundRobinTest {
 						0, OpType.CREATE, item, null, "/bucket", CREDENTIAL, null, 0, ITEM_SIZE);
 
 		assertTrue(run.driver().put(upload));
-		final var result = awaitMultipart(run);
+		final var result = awaitComposite(run);
 
 		assertEquals(Operation.Status.SUCC, result.status());
 		final var phases = requests.stream()
@@ -345,7 +345,7 @@ final class S3EndpointSelectionRoundRobinTest {
 						0, OpType.CREATE, item, null, "/bucket", CREDENTIAL, null, 0, ITEM_SIZE);
 
 		assertTrue(run.driver().put(upload));
-		final var result = awaitMultipart(run);
+		final var result = awaitComposite(run);
 
 		assertEquals(Operation.Status.SUCC, result.status());
 		final var parts = requests.stream().filter(r -> r.query() != null && r.query().contains("partNumber="))
@@ -370,7 +370,7 @@ final class S3EndpointSelectionRoundRobinTest {
 						0, OpType.CREATE, item, null, "/bucket", CREDENTIAL, null, 0, ITEM_SIZE);
 
 		assertTrue(run.driver().put(upload));
-		final var result = awaitMultipart(run);
+		final var result = awaitComposite(run);
 
 		assertEquals(Operation.Status.SUCC, result.status());
 		final var parts = requests.stream().filter(r -> r.query() != null && r.query().contains("partNumber="))
@@ -679,17 +679,18 @@ final class S3EndpointSelectionRoundRobinTest {
 	}
 
 	/**
-	 * Composite operations publish intermediate snapshots; the finished upload is the composite result
-	 * published after the listener received the completion request.
+	 * Composite operations publish intermediate snapshots; the finished operation is the last composite
+	 * result, once nothing is in flight. It need not be the last result: a part that ended on another
+	 * event loop can still be published after it.
 	 */
 	private Operation<?> awaitComposite(final Run run) throws InterruptedException {
 		final var deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(RESULT_TIMEOUT_SECONDS);
-		Operation<?> last = null;
+		CompositeDataOperationImpl<?> last = null;
 		while (System.nanoTime() < deadline) {
 			final var result = run.results().poll();
-			if (result != null) {
-				last = result;
-			} else if (last instanceof CompositeDataOperationImpl<?> composite && composite.allSubOperationsDone()) {
+			if (result instanceof CompositeDataOperationImpl<?> composite) {
+				last = composite;
+			} else if (result == null && last != null && last.allSubOperationsDone() && run.driver().activeOpCount() == 0) {
 				return last;
 			}
 		}
@@ -702,19 +703,6 @@ final class S3EndpointSelectionRoundRobinTest {
 			Thread.sleep(10);
 		}
 		assertEquals(count, requests.size(), () -> "requests: " + requests);
-	}
-
-	private Operation<?> awaitMultipart(final Run run) throws InterruptedException {
-		final var deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(RESULT_TIMEOUT_SECONDS);
-		while (System.nanoTime() < deadline) {
-			final var result = run.results().poll();
-			final var completed = requests.stream()
-							.anyMatch(r -> "POST".equals(r.method()) && r.query() != null && !r.query().contains("uploads"));
-			if (result != null && completed) {
-				return result;
-			}
-		}
-		throw new AssertionError("multipart upload did not finish: " + requests);
 	}
 
 	/** Nothing more arrives after the {@code count} requests already recorded. */
