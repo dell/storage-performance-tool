@@ -544,8 +544,15 @@ def a_read_that_is_cut_has_not_failed(run, work):
         # That says nothing about the reads before it.
         two, out = stored(2, 300000), work.with_name(work.name + "-out.csv")
         out.unlink(missing_ok=True)
+        seen = set()
+
+        def damage(kind, _, *part):
+            # The target is slow once it has sent both of them.
+            if kind == "RANGE" and part in seen and len(seen) == 2 * 10:
+                time.sleep(0.7)
+            seen.add(part)
         r = run(read(work, two, "--load-step-limit-time=1s", "--load-op-recycle-mode=true", f"--item-output-file={out}", *more),
-                objects=two, damage=lambda kind, n, *_: time.sleep(0.7) if n > 20 else None)
+                objects=two, damage=damage)
         counts = r.custody()
         assert r.code == 0 and counts["failed"] == 0 < counts["cut"] and counts["accepted"] >= 2, (r.output, counts)
         assert sorted(listed(out)) == sorted(two) and counts["listed"] == 2, (listed(out), counts)
