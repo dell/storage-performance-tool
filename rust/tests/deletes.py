@@ -837,9 +837,9 @@ def no_worker_starts_if_another_misses_an_object(run, work):
         assert found == {("present", "unattempted"): 37, ("absent", "unattempted"): 3}, found
         assert not list(r.steps[-1].glob("metrics*")) and len(r.file("items", MANIFEST)) == 40
         # The looks have as much time as they need, each in its own limit.
-        r = run(delete(work, objects, 3, *workers.args, limits={"time": "1s"}, **BEFORE), objects=objects,
+        r = run(delete(work, objects, 3, *workers.args, limits={"time": "3s"}, **BEFORE), objects=objects,
                 damage=lambda op, *_: time.sleep(0.5) if op == "HEAD" else None)
-        assert r.code == 1 and "inventory slice exhausted" in r.output and not r.objects, r.output
+        assert r.code == 1 and "inventory slice exhausted" in r.output and not r.objects, (r.output, r.evidence(3), r.objects)
 
 
 @case

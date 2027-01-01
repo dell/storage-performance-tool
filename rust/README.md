@@ -344,6 +344,10 @@ These points differ from v5:
 - The time of the step ends with its last request, and not with the verification.
   `operation.lifecycle.csv` exists for these steps too.
 - Workers verify their own objects as soon as their deletes are over.
+- With workers, the controller adds up what they had done at the same moments, ten
+  times a second. It tells these from the time that their answers take, so it can
+  miss a percentage that is over its limit for less than about 50 ms plus half the
+  time of a worker's fastest answer. The percentage at the end always counts.
 
 ## Run several loads in one step
 
