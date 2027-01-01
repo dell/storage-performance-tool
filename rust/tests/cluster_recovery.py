@@ -48,13 +48,8 @@ def child(args, home, env, **options):
                     raise
 
 
-@contextmanager
-def loopback(home, env, more=""):
-    for name in ("server", "client"):
-        subprocess.run(
-            ["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", "fixture", "-f", name],
-            check=True, cwd=home, env=env, timeout=10,
-        )
+def configure(home, more):
+    """Write the files of an sshd on a port that is free now."""
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
         port = sock.getsockname()[1]
@@ -89,10 +84,25 @@ Subsystem sftp internal-sftp
  UserKnownHostsFile {home}/known
  GlobalKnownHostsFile /dev/null
 """)
-    with child(["/usr/sbin/sshd", "-D", "-f", config], home, env) as server:
-        wait((home / "sshd.pid").exists, "loopback sshd", 5)
-        assert server.poll() is None
-        yield server
+    return config
+
+
+@contextmanager
+def loopback(home, env, more=""):
+    for name in ("server", "client"):
+        subprocess.run(
+            ["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", "fixture", "-f", name],
+            check=True, cwd=home, env=env, timeout=10,
+        )
+    ready = (home / "sshd.pid").exists
+    for _ in range(5):
+        with child(["/usr/sbin/sshd", "-D", "-f", configure(home, more)], home, env) as server:
+            # A case that runs beside this one can take the port first. Then sshd ends at once.
+            wait(lambda: ready() or server.poll() is not None, "loopback sshd", 15)
+            if server.poll() is None:
+                yield server
+                return
+    raise AssertionError("no port for the loopback sshd")
 
 
 def descendants(pid):
