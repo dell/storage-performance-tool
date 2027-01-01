@@ -174,14 +174,14 @@ pub struct Reply {
     /// The header and the element of the checksum that a part has.
     wanted: Option<(&'static str, &'static str)>,
     body: Vec<u8>,
-    /// The status says that the request has failed.
-    failed: bool,
+    /// A status that says that the request has failed.
+    failed: Option<u16>,
     refusal: Option<Refusal>,
 }
 
 impl Visitor for Reply {
     fn status(&mut self, status: u16) {
-        self.failed = !(200..300).contains(&status);
+        self.failed = (!(200..300).contains(&status)).then_some(status);
     }
 
     fn header(&mut self, name: &str, raw: &[u8]) {
@@ -259,10 +259,17 @@ impl Reply {
         text.chars().take(EXCERPT).collect()
     }
 
+    /// What the target has said so far about a request that it refuses.
+    pub fn failure(&self) -> Option<RequestError> {
+        self.failed.map(RequestError::Http)
+    }
+
     /// The ID of the upload that was started.
     pub fn upload(&self) -> Result<String, RequestError> {
-        let id = upload_id(&self.body).filter(|id| !self.failed && !id.trim().is_empty());
-        id.ok_or(RequestError::NoUpload)
+        // [Self::make_room] can have left something odd before the document.
+        let id = element(skip(&self.body), "UploadId");
+        id.filter(|id| self.failed.is_none() && !id.trim().is_empty())
+            .ok_or(RequestError::NoUpload)
     }
 
     /// Only after [RequestError::Refused].
@@ -273,18 +280,18 @@ impl Reply {
 
 /// The text of the first element with this name. What follows it may be
 /// missing or cut in the middle of a character.
-fn upload_id(text: &[u8]) -> Option<String> {
+fn element(text: &[u8], name: &str) -> Option<String> {
     let mut reader = reader(text.utf8_chunks().next()?.valid());
-    let mut id: Option<String> = None;
+    let mut found: Option<String> = None;
     loop {
         let part = match next(&mut reader)? {
-            Event::Start(tag) if id.is_none() => {
-                if tag.local_name().into_inner() == "UploadId" {
-                    id = Some(String::new());
+            Event::Start(tag) if found.is_none() => {
+                if tag.local_name().into_inner() == name {
+                    found = Some(String::new());
                 }
                 continue;
             }
-            Event::End(_) if id.is_some() => return id,
+            Event::End(_) if found.is_some() => return found,
             Event::Start(_) | Event::Eof => return None,
             Event::Text(text) => text.xml10_content(),
             Event::CData(text) => text.xml10_content(),
@@ -294,8 +301,8 @@ fn upload_id(text: &[u8]) -> Option<String> {
             },
             _ => continue,
         };
-        if let Some(id) = &mut id {
-            id.push_str(&part);
+        if let Some(found) = &mut found {
+            found.push_str(&part);
         }
     }
 }
@@ -339,45 +346,30 @@ fn refusal(body: &[u8]) -> Option<Refusal> {
         code: "(unreadable)".into(),
         passes: true,
     };
-    let Some(rest) = root(body) else {
+    let Some(document) = root(body) else {
         return Some(unreadable());
     };
-    let rest = rest.strip_prefix(b"<")?;
+    let rest = document.strip_prefix(b"<")?;
     let Some(end) = rest.iter().position(|b| b" \t\r\n/>".contains(b)) else {
         return Some(unreadable());
     };
-    let (name, rest) = rest.split_at(end);
-    if local(name) != b"Error" {
+    let name = &rest[..end];
+    if name.rsplit(|b| *b == b':').next() != Some(b"Error") {
         return None;
     }
-    let rest = &rest[..ERROR_BYTES.min(rest.len())];
-    // Without an element that may be cut.
-    let rest = &rest[..rest.iter().rposition(|b| *b == b'<').unwrap_or_default()];
-    let code = rest.split(|b| *b == b'<').find_map(|element| {
-        let end = element.iter().position(|b| *b == b'>')?;
-        let value = element[end + 1..].trim_ascii();
-        let found = local(&element[..end]) == b"Code" && !value.is_empty();
-        found.then(|| String::from_utf8_lossy(value))
-    });
-    let passes = code
-        .as_ref()
-        .is_none_or(|code| PASSING.contains(&code.as_ref()));
+    let document = &document[..ERROR_BYTES.min(document.len())];
+    let code = element(document, "Code").unwrap_or_default();
+    let code = code.trim();
     let plain = |c: char| c.is_ascii_alphanumeric() || "._-".contains(c);
-    let code = match code {
-        None => "(missing)".into(),
-        Some(code) if code.len() <= MAX_CODE && code.chars().all(plain) => code.into_owned(),
-        Some(_) => "(unreadable)".into(),
+    let (code, passes) = match code {
+        "" => ("(missing)", true),
+        _ if code.len() <= MAX_CODE && code.chars().all(plain) => (code, PASSING.contains(&code)),
+        _ => ("(unreadable)", false),
     };
-    Some(Refusal { code, passes })
-}
-
-/// The name of an element without its prefix, or nothing for its end.
-fn local(name: &[u8]) -> &[u8] {
-    match name.iter().rposition(|b| *b == b':') {
-        _ if name.starts_with(b"/") => &[],
-        Some(at) => &name[at + 1..],
-        None => name,
-    }
+    Some(Refusal {
+        code: code.into(),
+        passes,
+    })
 }
 
 fn find(text: &[u8], what: &[u8]) -> Option<usize> {
@@ -541,6 +533,13 @@ mod tests {
             Some("1")
         );
         assert_eq!(id(b"<a><UploadId>\xC3"), None);
+        // Whatever a long comment has where the buffer is full.
+        let comments = (0..3).map(|n| format!("<!--{}é!-->", "x".repeat(MAX_BYTES - 8 + n)));
+        let other = format!("<?s {}   ?>", "x".repeat(MAX_BYTES - 7));
+        for start in comments.chain([other]) {
+            let text = root("<UploadId>1</UploadId>").replace("<?xml version=\"1.0\"?>", &start);
+            assert_eq!(id(text.as_bytes()).as_deref(), Some("1"));
+        }
         // No upload has started, whatever it says.
         assert_eq!(answer(500, b"<a><UploadId>1</UploadId></a>"), None);
     }
@@ -591,6 +590,10 @@ mod tests {
             (
                 "<e:Error><e:Code></e:Code>a<b/></e:Error>",
                 found("(missing)", true),
+            ),
+            (
+                "<s3:Error xmlns:s3='urn:s3'><!-- <s3:Code>Wrong</s3:Code> --><s3:Code xmlns:s3='urn:s3'>AccessDenied</s3:Code></s3:Error>",
+                found("AccessDenied", false),
             ),
             ("<Error><Code>Cut", found("(missing)", true)),
             (
