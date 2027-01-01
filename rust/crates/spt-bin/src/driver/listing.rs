@@ -1,8 +1,13 @@
 //! Finds the objects of a LIST step. The requested names are divided into
 //! parts before the step starts, and one lane follows a part page by page.
-//! What the parts name together is either everything or not a result.
+//! What the parts name together is either everything or not a result. A step
+//! that only measures the pages has [shards] instead.
+pub(crate) mod lanes;
+pub(crate) mod shards;
+
 use crate::artifacts::Note;
 use serde_json::{Value, json};
+use spt_core::StepKind;
 use spt_driver_s3::{
     ClientConfig, RequestError,
     list::{MAX_KEYS, Page, Position, Request},
@@ -36,7 +41,15 @@ pub(crate) struct Settings {
     division: Division,
     /// Each character may separate the names into groups.
     separators: String,
+    /// The names of a step that only measures can start with each of them.
+    starts: Vec<char>,
+    summary: bool,
+    /// Whether the step has a size limit.
+    pub sized: bool,
 }
+
+/// The characters that v5 expects names to start with.
+const STARTS: &str = "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ";
 
 impl Settings {
     pub fn parse(v: &Value) -> Result<Self, String> {
@@ -65,6 +78,30 @@ impl Settings {
         if separators.is_empty() {
             separators = "/-_.".into();
         }
+        let mut starts = Vec::new();
+        let charset = text(&sharding["charset"], "sharding.charset")?;
+        let all = if charset.is_empty() { STARTS } else { &charset };
+        for start in all.chars() {
+            if !starts.contains(&start) {
+                starts.push(start);
+            }
+        }
+        let radix = match &sharding["radix"] {
+            Value::Null => 0,
+            value => value
+                .as_i64()
+                .or_else(|| value.as_str()?.parse().ok())
+                .ok_or("invalid load.op.list.sharding.radix")?,
+        };
+        if radix > starts.len() as i64 {
+            return Err(format!(
+                "load.op.list.sharding.radix is {radix}, and the charset has only {} characters",
+                starts.len()
+            ));
+        }
+        if radix > 0 {
+            starts.truncate(radix as usize);
+        }
         Ok(Self {
             delimiter: text(&list["delimiter"], "delimiter")?,
             versions: list["include_versions"] == true,
@@ -74,8 +111,32 @@ impl Settings {
             },
             division,
             separators,
+            starts,
+            summary: sharding["summary"] == true,
+            sized: false,
         })
     }
+}
+
+/// Whether a step without metadata mode can list.
+pub(crate) fn validate(v: &Value, kind: StepKind) -> Result<(), String> {
+    if kind.several() || kind == StepKind::Mixed {
+        return Err(
+            "only a step of its own can be a LIST without storage.integrity.mode=metadata".into(),
+        );
+    }
+    if !spt_core::uses_s3(v) {
+        return Err("a LIST step requires the s3 or s3-rdma storage driver".into());
+    }
+    if v["item"]["output"]["file"]
+        .as_str()
+        .is_some_and(|file| !file.is_empty())
+    {
+        return Err(
+            "a LIST step has an item.output.file only with storage.integrity.mode=metadata".into(),
+        );
+    }
+    Ok(())
 }
 
 /// What a listing has named.
@@ -124,6 +185,35 @@ impl Part {
             passed: Position::Start,
             pages: 0,
         }
+    }
+
+    pub fn request<'a>(&'a self, settings: &'a Settings) -> Request<'a> {
+        Request {
+            prefix: &self.prefix,
+            delimiter: &settings.delimiter,
+            versions: settings.versions,
+            max_keys: settings.max_keys,
+            position: &self.position,
+        }
+    }
+
+    /// Whether a page leads on.
+    pub fn check(&self, page: &Page) -> Result<(), RequestError> {
+        if let Some(next) = &page.next
+            && (*next == self.position || *next == self.passed)
+        {
+            return Err(RequestError::Listing("its next page was there before"));
+        }
+        Ok(())
+    }
+
+    /// Go on from `next`, which the last page named.
+    fn advance(&mut self, next: Position) {
+        self.pages += 1;
+        if self.pages.is_power_of_two() {
+            self.passed = next.clone();
+        }
+        self.position = next;
     }
 }
 
@@ -266,23 +356,7 @@ impl Listing {
     }
 
     pub fn request<'a>(&'a self, part: &'a Part) -> Request<'a> {
-        Request {
-            prefix: &part.prefix,
-            delimiter: &self.settings.delimiter,
-            versions: self.settings.versions,
-            max_keys: self.settings.max_keys,
-            position: &part.position,
-        }
-    }
-
-    /// Whether a page leads on.
-    pub fn check(part: &Part, page: &Page) -> Result<(), RequestError> {
-        if let Some(next) = &page.next
-            && (*next == part.position || *next == part.passed)
-        {
-            return Err(RequestError::Listing("its next page was there before"));
-        }
-        Ok(())
+        part.request(&self.settings)
     }
 
     /// Count a page, and return what is left of its part.
@@ -296,11 +370,7 @@ impl Listing {
         self.delete_markers.fetch_add(found.delete_markers, Relaxed);
         let rest = match page.next {
             Some(position) => {
-                part.pages += 1;
-                if part.pages.is_power_of_two() {
-                    part.passed = position.clone();
-                }
-                part.position = position;
+                part.advance(position);
                 Some(part)
             }
             None => {
@@ -387,15 +457,15 @@ fn reaches(groups: &BTreeSet<String>, prefix: &str) -> bool {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use spt_driver_s3::list::Entry;
 
-    fn settings(list: Value) -> Result<Settings, String> {
+    pub fn settings(list: Value) -> Result<Settings, String> {
         Settings::parse(&json!({"load":{"op":{"list":list}}}))
     }
 
-    fn page(keys: &[&str], prefixes: &[&str], next: Option<&str>) -> Page {
+    pub fn page(keys: &[&str], prefixes: &[&str], next: Option<&str>) -> Page {
         Page {
             entries: keys
                 .iter()
@@ -431,9 +501,20 @@ mod tests {
             json!({"delimiter":1}),
             json!({"sharding":{"mode":"some"}}),
             json!({"sharding":{"delimiters":["/"]}}),
+            json!({"sharding":{"radix":63}}),
+            json!({"sharding":{"radix":"some"}}),
+            json!({"sharding":{"charset":"aba", "radix":3}}),
         ] {
             assert!(settings(bad.clone()).is_err(), "{bad}");
         }
+        let starts = |sharding| {
+            let settings = settings(json!({"sharding":sharding})).unwrap();
+            settings.starts.into_iter().collect::<String>()
+        };
+        assert_eq!(starts(Value::Null), STARTS);
+        assert_eq!(starts(json!({"charset":"", "radix":11})), "0123456789a");
+        assert_eq!(starts(json!({"charset":"caéca", "radix":-1})), "caé");
+        assert_eq!(starts(json!({"charset":"caéca", "radix":"2"})), "ca");
     }
 
     #[test]
@@ -474,7 +555,7 @@ mod tests {
         assert!(rest.is_none() && listing.gap().is_some());
         let (_, rest) = listing.advance(first, page(&["a/x1"], &[], Some("t")));
         let rest = rest.unwrap();
-        let check = |page| Listing::check(&rest, &page).is_ok();
+        let check = |page| rest.check(&page).is_ok();
         assert!(check(page(&["a/x2"], &[], Some("u"))));
         assert!(!check(page(&["a/x2"], &[], Some("t"))));
         assert!(listing.gap().is_some());
@@ -518,7 +599,7 @@ mod tests {
         for pages in 0.. {
             n = next(n);
             let page = page(&["a"], &[], Some(&n.to_string()));
-            if Listing::check(&part, &page).is_err() {
+            if part.check(&page).is_err() {
                 assert!((12..32).contains(&pages), "{pages}");
                 break;
             }

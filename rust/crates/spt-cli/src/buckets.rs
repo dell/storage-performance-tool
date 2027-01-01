@@ -212,6 +212,7 @@ impl Flags {
                 Some("delete --delete-existing, which discovers objects in a single bucket")
             }
             Workload::ReadVerify => Some("read-verify, which lists a single bucket"),
+            Workload::List => Some("list, which lists a single bucket"),
             Workload::Mock => Some("mock workload"),
             _ => None,
         };

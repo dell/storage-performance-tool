@@ -52,7 +52,7 @@ def element(name, *children):
 def current(objects, query):
     """The newest version of each key, unless that is a delete marker."""
     prefix, delimiter = query.get("prefix", ""), query.get("delimiter")
-    after = query.get("continuation-token", "").removeprefix("after+/= ")
+    after = query.get("continuation-token", "").removeprefix("after+/= ") or query.get("start-after", "")
     keys = sorted((k for k, v in objects.items() if v[-1][1] is not None and k.startswith(prefix)),
                   key=lambda k: k.encode())
     names = {}
@@ -506,7 +506,7 @@ def settings_are_checked_before_any_request(run, work):
         (["--load-op-limit-count=5"], "requires load.op.limit.count=0"),
         (["--load-step-limit-time=5s"], "requires load.step.limit.time=0"),
         (["--load-step-limit-size=5MB"], "requires load.step.limit.size=0"),
-        (["--storage-integrity-mode=none"], "without storage.integrity.mode=metadata is unavailable"),
+        (["--storage-integrity-mode=none"], "item.output.file only with storage.integrity.mode=metadata"),
         (["--load-op-recycle-mode=true"], "recycling is outside integrity metadata"),
         (["--item-type=data"], "requires item.type=path"),
         (["--item-input-path=/fixture/a"], "requires a bucket in item.input.path"),

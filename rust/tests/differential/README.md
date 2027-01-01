@@ -239,3 +239,14 @@ objects that the server puts together, and the rows about uploads, also after fa
 Names and times are left out. The intended differences are in the
 [guide](../../README.md#store-and-read-objects-in-parts). No case stops a step early,
 because v5 then leaves uploads open.
+
+## Listings
+
+```sh
+python3 -B rust/tests/differential/lists.py rust/target/debug/spt
+```
+
+[lists.py](lists.py) compares the queries of all requests, the counts, and what each
+engine says about the groups into which it divides the names. v5 looks at a count limit
+from time to time and asks for more pages in the meantime, so only one case has such a
+limit. The [guide](../../README.md#measure-listings) lists the other differences.

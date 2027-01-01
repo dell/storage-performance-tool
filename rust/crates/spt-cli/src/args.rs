@@ -23,6 +23,8 @@ pub(super) enum Workload {
     ReadVerify,
     /// Delete objects of a fixed list, which a seed phase, a file or a prefix provides.
     Delete,
+    /// List the objects of a bucket, or those below a prefix.
+    List,
 }
 
 impl Workload {
@@ -87,7 +89,7 @@ pub(super) struct Flags {
     pub secret_key: Option<String>,
     #[command(flatten)]
     pub bucket_set: super::buckets::BucketFlags,
-    /// Key prefix, including any trailing slash. For read-verify and --delete-existing, the objects to list.
+    /// Key prefix, including any trailing slash. For list, read-verify and --delete-existing, the objects to list.
     #[arg(long)]
     pub prefix: Option<String>,
     /// Prefix directories (default -1 for the total concurrency, 0 disables).

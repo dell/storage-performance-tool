@@ -23,11 +23,16 @@ impl Flags {
         let read = workload == Workload::Read;
         let mock = workload == Workload::Mock;
         let mixed = workload == Workload::Mixed;
-        if self.prefix.is_some() && workload != Workload::Write && !workload.verifies() && !deletes
-        {
+        let lists = workload == Workload::List;
+        let has_prefix = workload == Workload::Write || workload.verifies() || deletes || lists;
+        if self.prefix.is_some() && !has_prefix {
             return Err(
-                "--prefix is only supported on write, write-verify, read-verify and delete".into(),
+                "--prefix is only supported on write, write-verify, read-verify, delete and list"
+                    .into(),
             );
+        }
+        if lists && self.cleanup == Some(true) {
+            return Err("--cleanup is not supported for list, which creates no objects".into());
         }
         if !read
             && (self.shuffle
@@ -118,10 +123,17 @@ impl Flags {
         }
         let hosts = run.fleet.as_ref().map_or(1, |fleet| fleet.hosts.len());
         let shards = match self.prefix_shards.unwrap_or(-1) {
-            -1 if mock || (from_file && !mixed) || workload == Workload::ReadVerify || deletes => 0,
+            -1 if mock
+                || (from_file && !mixed)
+                || workload == Workload::ReadVerify
+                || deletes
+                || lists =>
+            {
+                0
+            }
             -1 => i32::try_from(u64::from(threads) * hosts as u64)
                 .map_err(|_| "--threads is too high for automatic prefix shards")?,
-            n if n < 0 || (n > 0 && (mock || (from_file && !mixed) || deletes)) => {
+            n if n < 0 || (n > 0 && (mock || (from_file && !mixed) || deletes || lists)) => {
                 return Err("invalid --prefix-shards for this workload".into());
             }
             n => n,
@@ -150,6 +162,10 @@ impl Flags {
         if let Some(options) = deletion {
             let lanes = u64::from(threads) * hosts as u64;
             return self.deletes(plan, options, bucket, lanes);
+        }
+        if lists {
+            self.list(&mut plan, bucket.as_deref().unwrap_or_default());
+            return Ok(());
         }
         if read || mixed || cleanup {
             plan.pause_seconds = self.read_phase_pause_seconds.unwrap_or(10);
@@ -217,6 +233,22 @@ impl Flags {
             }
         }
         Ok(())
+    }
+
+    /// One phase lists all there is, unless it reaches a limit before.
+    fn list(&self, plan: &mut Plan<'_>, bucket: &str) {
+        let step = plan.push("list", "Load", "list");
+        step["storage"]["targetBucket"]["provision"] = json!(false);
+        // The bucket is what to list, not where to write.
+        step["item"] = json!({"type":"path","input":{"path":format!("/{bucket}")}});
+        let prefix = self.prefix.as_deref().unwrap_or_default().trim();
+        let prefix = prefix.trim_start_matches('/');
+        if !prefix.is_empty() {
+            step["item"]["naming"]["prefix"] = json!(prefix);
+        }
+        if self.duration.is_some() || self.object_count > 0 {
+            self.limit(step, 0);
+        }
     }
 
     pub(super) fn object_size(&self, workload: Workload) -> &str {

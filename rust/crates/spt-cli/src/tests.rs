@@ -1154,6 +1154,69 @@ fn a_delete_refuses_what_could_mean_something_else() {
 }
 
 #[test]
+fn a_list_needs_a_bucket_and_creates_nothing() {
+    let plan = run("run list -t 3");
+    let [step] = &plan.steps[..] else { panic!() };
+    assert_eq!(step.class, "Load");
+    let mut settings = step.overlay.clone();
+    let id = settings["load"]["step"]["id"].take();
+    assert!(id.as_str().is_some_and(|id| id.ends_with("-list")), "{id}");
+    assert_eq!(
+        settings,
+        json!({
+            "storage":{
+                "driver":{"type":"s3","limit":{"concurrency":3}},
+                "targetBucket":{"provision":false}
+            },
+            "item":{"type":"path","input":{"path":"/sample-bucket"}},
+            "load":{"op":{"type":"list"},"step":{"id":null}}
+        })
+    );
+    let shards = |run: &Run| setting(run, "item-naming-shards").is_some();
+    assert!(!shards(&plan) && plan.warnings.is_empty());
+    for (line, limit) in [
+        ("-n 7", json!({"op":{"count":7},"step":null})),
+        ("-d 9s", json!({"op":null,"step":{"time":"9s"}})),
+    ] {
+        let plan = run(&format!("run list --prefix=//logs/2025/ {line}"));
+        let step = &plan.steps[0].overlay;
+        assert_eq!(step["item"]["naming"], json!({"prefix":"logs/2025/"}));
+        let load = &step["load"];
+        let limits = json!({"op":load["op"]["limit"],"step":load["step"]["limit"]});
+        assert_eq!(limits, limit);
+    }
+    assert!(run("run list --prefix=/").steps[0].overlay["item"]["naming"].is_null());
+    assert!(
+        run("run list --prefix-shards=0 --cleanup=false")
+            .warnings
+            .is_empty()
+    );
+    for (line, reason) in [
+        ("--cleanup", "--cleanup is not supported for list"),
+        ("--prefix-shards=4", "invalid --prefix-shards"),
+        (
+            "--bucket-count=2",
+            "not supported for list, which lists a single bucket",
+        ),
+        (
+            "--buckets=a1b,a2b",
+            "not supported for list, which lists a single bucket",
+        ),
+        (
+            "-n 7 -d 9s",
+            "cannot specify both --object-count and --duration",
+        ),
+    ] {
+        let error = resolve(&format!("run list {line}"), s3_env()).err();
+        let error = error.unwrap_or_else(|| panic!("{line} is accepted"));
+        assert!(error.contains(reason), "{line}: {error}");
+    }
+    let ignored = run("run list --part-size=4MiB --save-items --items-file=a.csv --seed-objects=9");
+    assert_eq!(ignored.warnings.len(), 4, "{:?}", ignored.warnings);
+    assert_eq!(ignored.steps.len(), 1);
+}
+
+#[test]
 fn mixed_seeds_mixes_and_removes_only_its_own_objects() {
     let plan = run("run mixed -d 2m -t 4 -o 4KiB --cleanup --log-dir out");
     let classes: Vec<_> = plan.steps.iter().map(|step| step.class.as_str()).collect();
@@ -1296,7 +1359,7 @@ fn mixed_refuses_what_v5_refuses() {
         ),
         (
             "-d 1s --prefix a/",
-            "--prefix is only supported on write, write-verify, read-verify and delete",
+            "--prefix is only supported on write, write-verify, read-verify, delete and list",
         ),
         (
             "-d 1s --shuffle",

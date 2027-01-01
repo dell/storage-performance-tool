@@ -56,8 +56,8 @@ object sizes, signature versions 2 and 4 and verified TLS with the system roots
 or `SSL_CERT_FILE`. PQC modes are `off`, `prefer` and `require`. Choose an
 explicit inventory for reads or let the CLI seed one. Keep input files immutable
 during the run. The engine caches small lists and uses a bounded index for large
-ones. A CSV row may contain at most 8192 bytes. LIST workloads and
-optional drivers are outside this preview. [Configuration](crates/spt-config/README.md) documents the full
+ones. A CSV row may contain at most 8192 bytes. Optional
+drivers are outside this preview. [Configuration](crates/spt-config/README.md) documents the full
 schema and expression subset. Schema visibility alone does not imply execution
 support.
 
@@ -131,9 +131,9 @@ The rules and files are those of the
   cause this, `--engine-override=load.op.list.sharding.mode=none` avoids it.
   Every worker lists all objects, as in v5, so
   `selection_source_count` counts each object once per worker.
-- LIST steps are available only for this purpose. `ListLoad` in a script needs
-  `storage.integrity.mode=metadata`, `item.type=path` and the bucket in
-  `item.input.path`.
+- `ListLoad` in a script selects objects with `storage.integrity.mode=metadata`,
+  `item.type=path` and the bucket in `item.input.path`. Without that mode it
+  [measures the listing](#measure-listings).
 
 The results directory holds these files, and the directory of each step its
 own part:
@@ -349,6 +349,63 @@ These points differ from v5:
   times a second. It tells these from the time that their answers take, so it can
   miss a percentage that is over its limit for less than about 50 ms plus half the
   time of a worker's fastest answer. The percentage at the end always counts.
+
+## Measure listings
+
+```sh
+./target/debug/spt run list -b bucket --prefix logs/2025/ -t 8
+```
+
+`list` measures how fast a service lists objects, and changes nothing. It asks for
+pages of 1000 names until it has all of them below `--prefix` or in the bucket.
+`--object-count` or `--duration` can end it earlier. In a script, `ListLoad` needs
+`item.type=path`, the bucket in `item.input.path` and the prefix in `item.naming.prefix`.
+
+- As in v5, each name is a successful operation, so the rates are names per second.
+  The latencies are those of the pages. `custody.json` counts the requests, and
+  `listed_objects` and `listed_delete_markers` of the names.
+- With several lanes, SPT divides the names. It asks which of the characters `/-_.`
+  forms the most groups, and lists each group on its own if there are as many as
+  lanes. Otherwise it lists the names that begin with each digit and letter.
+  `messages.log` says which way it was.
+- **Lanes can miss names**, as in v5: those that are in none of the groups, those
+  after the first 1000 groups, and those that begin with another character. Only `-t 1`
+  lists everything for certain.
+- Each lane waits for a page of any group. The pages of a group follow each other, so
+  more lanes than groups do not help.
+- `--object-count N` stops at the page with which N names are there, and after N pages
+  at the latest.
+- A page that fails ends the listing of its group and counts as one failure. The
+  other groups go on, and their names count.
+- With [workers](#run-a-distributed-step), each one lists everything, as in v5, and the
+  counts are sums. A limit is shared among them.
+- There can only be one bucket, and `--cleanup` is refused.
+
+These settings are for scripts and `--engine-override`:
+
+| Setting below `load.op.list` | Effect |
+| --- | --- |
+| `max_keys` | Names per page, up to 1000. |
+| `include_versions=true` | List all versions and delete markers. Each is a name. |
+| `delimiter` | Ask the service to leave out the names with this text after the prefix. The groups that it returns instead do not count. |
+| `sharding.mode` | `none` uses one lane, `static` divides the names even for one lane, and `auto` only for several. |
+| `sharding.delimiters` | The characters to look for instead of `/-_.`. |
+| `sharding.charset`, `sharding.radix` | The first characters to list if there are not enough groups, and how many of them. |
+| `sharding.summary=true` | Add the number of groups to `messages.log`. |
+
+While the step runs, `list_shards` in the JSON metrics describes the pages and names of
+each group. A warning in `messages.log` names a group that had no page for 30 seconds.
+
+These points differ from v5:
+
+- An answer that is no listing is a failure, and so is a page that leads back to an
+  earlier one. v5 counts the first as a success without names.
+- v5 sends more requests after it has reached `--object-count`.
+- Engine overrides of these settings work for `spt run list`. Its script replaces
+  them in v5.
+- `load.op.list.sharding.split` has no effect. It has none in v5 either, although v5
+  describes it.
+- `item.input.file` and `item.output.file` are refused, as v5 does not use them.
 
 ## Run several loads in one step
 

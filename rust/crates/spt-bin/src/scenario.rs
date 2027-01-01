@@ -578,15 +578,14 @@ impl ValidatedLoad {
         let split = split::Settings::parse(v, op, kind)?;
         let deletes = removal::Settings::parse(v, op, kind)?;
         let mut integrity = integrity::Settings::parse(v, op, kind)?;
-        if op == OpType::List && integrity.is_none() {
-            return Err(
-                "a LIST step without storage.integrity.mode=metadata is unavailable in this build"
-                    .into(),
-            );
-        }
-        let listing = (op == OpType::List)
+        let mut listing = (op == OpType::List)
             .then(|| listing::Settings::parse(v))
             .transpose()?;
+        // Otherwise it only measures them.
+        let selects = listing.is_some() && integrity.is_some();
+        if listing.is_some() && !selects {
+            listing::validate(v, kind)?;
+        }
         let stage = kind.several().then(|| stages::Settings::parse(v));
         let stage = stage.transpose()?;
         let never = kind == StepKind::Weighted && stage.is_some_and(|stage| !stage.has_weight());
@@ -618,7 +617,9 @@ impl ValidatedLoad {
         };
         // The lists of a mixed step never end, and its items are always new.
         let finite = items.has_inventory() && mixed.is_none();
-        let recycle = v["load"]["op"]["recycle"]["mode"] == true && mixed.is_none();
+        // So do those of a LIST step.
+        let recycle =
+            v["load"]["op"]["recycle"]["mode"] == true && mixed.is_none() && listing.is_none();
         let mut limits = settings::limits(v)?;
         if mixed.is_some() {
             limits.rate = 0.;
@@ -628,14 +629,18 @@ impl ValidatedLoad {
             limits.fail_limit = None;
         }
         let bytes = settings::byte_limit(v)?;
-        let byte_limit = (bytes > 0).then_some(bytes);
+        // Pages have no size.
+        let byte_limit = (bytes > 0 && (listing.is_none() || selects)).then_some(bytes);
+        if let Some(listing) = listing.as_mut().filter(|_| bytes > 0) {
+            listing.sized = true;
+        }
         // A listing that ends early would pass for a complete selection.
         for (limited, key) in [
             (limits.count.is_some(), "load.op.limit.count"),
             (limits.duration.is_some(), "load.step.limit.time"),
             (byte_limit.is_some(), "load.step.limit.size"),
         ] {
-            if listing.is_some() && limited {
+            if selects && limited {
                 return Err(format!(
                     "a metadata-mode LIST requires {key}=0. Use storage.integrity.selection.maxCount to select fewer objects"
                 )
@@ -1026,8 +1031,15 @@ impl ValidatedLoad {
         } else {
             items
         };
+        let mut listing = listing;
+        let place = items.listed().filter(|_| integrity.is_none());
+        let shards = place.and_then(|place| {
+            let settings = listing.take()?;
+            Some(listing::shards::Shards::new(settings, place, limits.count))
+        });
         let plan = Plan {
             ranges,
+            shards,
             split: payloads.split.map(split::Split::new),
             parts: split,
             items,
@@ -1194,6 +1206,11 @@ impl PreparedStep {
             artifacts::note(&directory, &id, &notes)
                 .map_err(|_| "cannot write listing evidence")?;
         }
+        if let Some((shards, client)) = plan.shards.as_ref().zip(client.as_ref()) {
+            let notes = shards.seed(&client.apart(), limits.concurrency, cancel)?;
+            artifacts::note(&directory, &id, &notes)
+                .map_err(|_| "cannot write the notes of the step")?;
+        }
         let metrics = match &plan.mix {
             Some(mix) => {
                 let notes = mix.notes.iter().map(|note| ("INFO", note.clone()));
@@ -1250,10 +1267,11 @@ impl PreparedStep {
         };
         // The measured time ends before the devices are released.
         step.metrics.finish();
-        if let Some(client) = &step.client {
-            artifacts::note(&step.directory, &id, &client.summary())
-                .map_err(|_| "cannot write the notes of the step")?;
-        }
+        let notes = step.client.iter().flat_map(|client| client.summary());
+        let shards = step.plan.shards.as_ref();
+        let notes: Vec<_> = notes.chain(shards.and_then(|s| s.summary())).collect();
+        artifacts::note(&step.directory, &id, &notes)
+            .map_err(|_| "cannot write the notes of the step")?;
         if let Some(paths) = &paths
             && let Err(reason) = paths.release()
         {
@@ -1266,7 +1284,8 @@ impl PreparedStep {
         }
         let flushed = step.plan.conclude();
         let listing = evidence.as_ref().and_then(|e| e.listing.as_ref());
-        let found = listing.map(listing::Listing::found);
+        let pages = || Some(step.plan.shards.as_ref()?.found());
+        let found = listing.map(listing::Listing::found).or_else(pages);
         let load = artifacts::Finished {
             step: &step,
             redacted: &redacted,
@@ -1323,7 +1342,7 @@ impl PreparedStep {
         if let Err(reason) = proven {
             report.error.get_or_insert(reason);
         }
-        let mut final_row = step.metrics.json();
+        let mut final_row = step.row();
         if let Some(path) = created.filter(|_| whole && !cancelled && !shared) {
             mixed::conclude(&step.directory, &id, &path, &final_row)?;
         }
@@ -1400,6 +1419,15 @@ impl Alone<'_> {
         }
         if step.plan.ranges.is_some() {
             let work = ranges::Ranged(work, step.plan.clone());
+            return by_bucket::run(step, Arc::new(work), limits, cancel, 0);
+        }
+        if step.plan.shards.is_some() {
+            let work = listing::lanes::Listed {
+                work,
+                step: step.clone(),
+                id: id.to_owned(),
+                started: Instant::now(),
+            };
             return by_bucket::run(step, Arc::new(work), limits, cancel, 0);
         }
         by_bucket::run(step, work, limits, cancel, 0)

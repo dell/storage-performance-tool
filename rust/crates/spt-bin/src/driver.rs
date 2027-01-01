@@ -59,6 +59,8 @@ pub struct Plan {
     pub ranges: Option<ranges::Ranges>,
     /// Only for a step that deletes many objects with one request.
     pub deletes: Option<deletes::Deletes>,
+    /// Only for a step that measures the pages of a listing.
+    pub shards: Option<listing::shards::Shards>,
     /// Only if the step sends large objects in parts.
     pub split: Option<split::Split>,
     /// How it would do that, also if it has no such objects.
@@ -377,6 +379,9 @@ impl Step {
         let mut row = self.metrics.json();
         if let Some(deletes) = &self.plan.deletes {
             deletes.describe(&mut row);
+        }
+        if let Some(shards) = &self.plan.shards {
+            shards.describe(&mut row);
         }
         row
     }

@@ -173,6 +173,7 @@ impl Whole {
             Workload::Delete if existing => ("delete", NOTHING),
             Workload::Delete => ("delete", "its seed sends single PUTs"),
             Workload::Mock => ("mock", NOTHING),
+            Workload::List => ("list", NOTHING),
             _ => return None,
         };
         Some(Self {

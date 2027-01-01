@@ -135,7 +135,9 @@ jobs:
               python3 rust/tests/rdma.py "$binary"
               python3 rust/tests/rdma_integrity.py "$binary"
           - name: Listings
-            script: python3 rust/tests/listing.py "$binary"
+            script: |
+              python3 rust/tests/listing.py "$binary"
+              python3 rust/tests/lists.py "$binary"
           - name: Integrity
             script: python3 rust/tests/integrity.py "$binary"
           - name: Mixed workloads
@@ -204,6 +206,9 @@ jobs:
           - name: Same objects in parts as v5
             java: true
             script: python3 rust/tests/differential/multipart.py "$binary" --jobs 4
+          - name: Same listings as v5
+            java: true
+            script: python3 rust/tests/differential/lists.py "$binary" --jobs 4
     defaults:
       run:
         working-directory: .

@@ -298,6 +298,8 @@ impl Connection for Lane {
         }
         if self.op == OpType::List {
             self.size = 0;
+            // For a shard of the names.
+            waited |= plan.shards.is_some();
             if let Some((_, subject)) = self.checked.as_deref_mut() {
                 *subject = Some(Subject::Page);
             }
@@ -678,6 +680,15 @@ impl Carrier for Lane {
         let result = slot.client.manage_upload::<true>(path, action, reply).await;
         self.carried(result.is_ok(), 0);
         result
+    }
+
+    async fn list(
+        &mut self,
+        bucket: &str,
+        request: list::Request<'_>,
+    ) -> Result<list::Page, RequestError> {
+        let client = &mut self.slots[self.active].client;
+        client.list::<true>(bucket, request).await
     }
 
     fn assign(&mut self, choice: Choice) {

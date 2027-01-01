@@ -89,7 +89,7 @@ pub fn parse(args: &[String]) -> Result<Run, String> {
 fn flags(args: &[String]) -> Result<Flags, String> {
     if args.first().map(String::as_str) != Some("run") {
         return Err(
-            "expected spt run write, read, mixed, write-verify, read-verify, delete, mock or --scenario FILE.js"
+            "expected spt run write, read, mixed, write-verify, read-verify, delete, list, mock or --scenario FILE.js"
                 .into(),
         );
     }
@@ -217,7 +217,7 @@ impl Flags {
             return Ok(run);
         }
         let workload = self.workload.ok_or(
-            "expected write, read, mixed, write-verify, read-verify, delete, mock or --scenario FILE.js",
+            "expected write, read, mixed, write-verify, read-verify, delete, list, mock or --scenario FILE.js",
         )?;
         let verification = self.verification_options(workload, &env)?;
         let deletion = self.deletion_options(workload)?;

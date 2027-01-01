@@ -2,7 +2,7 @@
 //! or to delete several ones.
 use super::{deletes::Request, integrity::Checker, mixed::Choice};
 use spt_driver_s3::{
-    Client, RequestError,
+    Client, RequestError, list,
     multipart::{self, Action, Part},
     range,
 };
@@ -47,6 +47,13 @@ pub(crate) trait Carrier: Connection {
         action: Action<'_>,
         reply: &mut multipart::Reply,
     ) -> impl Future<Output = Result<(), RequestError>>;
+    /// Get a page of a listing, which is an operation of the lane itself. It
+    /// went through [Connection::prepare] like any other one.
+    fn list(
+        &mut self,
+        bucket: &str,
+        request: list::Request<'_>,
+    ) -> impl Future<Output = Result<list::Page, RequestError>>;
     /// The last answer's latency and time to its first byte.
     fn times(&self) -> [u64; 2];
     /// What the next operation of a mixed step does, which is not one of a
@@ -109,6 +116,14 @@ impl<C: Direct> Carrier for C {
     ) -> Result<(), RequestError> {
         let client = self.client_mut();
         client.manage_upload::<true>(path, action, reply).await
+    }
+
+    async fn list(
+        &mut self,
+        bucket: &str,
+        request: list::Request<'_>,
+    ) -> Result<list::Page, RequestError> {
+        self.client_mut().list::<false>(bucket, request).await
     }
 
     fn times(&self) -> [u64; 2] {

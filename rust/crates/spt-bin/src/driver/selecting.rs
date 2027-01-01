@@ -10,7 +10,7 @@ use super::{
     mixed::Choice,
 };
 use spt_driver_s3::{
-    RequestError,
+    RequestError, list,
     multipart::{self, Action, Part},
     range::Reply,
 };
@@ -109,6 +109,14 @@ impl<C: Carrier> Carrier for Lane<C> {
         reply: &mut multipart::Reply,
     ) -> Result<(), RequestError> {
         self.0.manage(path, action, reply).await
+    }
+
+    async fn list(
+        &mut self,
+        bucket: &str,
+        request: list::Request<'_>,
+    ) -> Result<list::Page, RequestError> {
+        self.0.list(bucket, request).await
     }
 
     fn assign(&mut self, choice: Choice) {

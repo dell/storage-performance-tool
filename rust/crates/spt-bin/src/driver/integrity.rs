@@ -1181,7 +1181,7 @@ impl Checker {
         let page = transport
             .list(&listing.bucket, listing.request(&part))
             .await
-            .and_then(|page| Listing::check(&part, &page).map(|()| page))
+            .and_then(|page| part.check(&page).map(|()| page))
             .map_err(|reason| {
                 self.gave_up();
                 self.failed((Failure::Storage, reason))
