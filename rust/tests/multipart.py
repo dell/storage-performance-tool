@@ -104,7 +104,7 @@ class Storage(ranges.Storage):
             meta = {k.lower(): v for k, v in self.headers.items() if k.lower().startswith("x-amz-meta-")}
             assert set(meta) <= set(self.signed()), self.signed()
             with self.noted("INIT", path) as wrong:
-                if not isinstance(wrong, int) and wrong not in ("cut", "gone"):
+                if not isinstance(wrong, int) and wrong not in ("cut", "gone", "denied", "denied late"):
                     with server.lock:
                         server.started += 1
                         name = self.upload.format(server.started)
@@ -114,6 +114,14 @@ class Storage(ranges.Storage):
                         server.uploads[name] = {"path": path, "meta": meta, "parts": {}, "algorithm": algorithm}
             if isinstance(wrong, int) or wrong in ("cut", "gone"):
                 return self.refuse(wrong)
+            if wrong in ("denied", "denied late"):
+                # An ID means nothing there, even if the answer has no end.
+                self.close_connection = True
+                text = b"<Error><Code>AccessDenied</Code><UploadId>x</UploadId>"
+                self.wfile.write(f"HTTP/1.1 403 Forbidden\r\nContent-Length: {len(text) + 9}\r\n\r\n".encode() + text)
+                if wrong == "denied late":
+                    time.sleep(4)
+                return None
             name = {"no-id": "", "blank-id": "<UploadId> </UploadId>"}.get(wrong, f"<UploadId>{escape(name)}</UploadId>")
             text = f"<?xml version='1.0'?><Result xmlns='http://s3.amazonaws.com/doc/2006-03-01/'><Key>k</Key>{name}</Result>"
             if wrong in ("lost", "broken", "held"):
@@ -410,7 +418,7 @@ def a_part_is_sent_again(run, work):
 @case
 def an_upload_that_does_not_start_has_failed(run, work):
     for more in ([], LO):
-        for wrong in (503, "cut", "no-id", "blank-id", "lost", "broken"):
+        for wrong in (503, "cut", "denied", "no-id", "blank-id", "lost", "broken"):
             strange, known = "id" in str(wrong), 9 if wrong == "broken" else 7
             r = run(engine("create", 9, *more), left=2 if strange or wrong == "lost" else 0,
                     damage=lambda kind, n, *_: wrong if kind == "INIT" and n in (2, 5) else None)
@@ -422,7 +430,7 @@ def an_upload_that_does_not_start_has_failed(run, work):
             assert errors.count("Upload id not found in the multipart initiation response") == strange, errors
             phases = Counter(row["Phase"] for row in r.parts())
             assert phases["INIT"] == known and phases["ABORT"] == known - 7, phases
-            lost = {path for path, _ in r.about("INIT")} - set(r.objects) if wrong not in (503, "broken") else set()
+            lost = {path for path, _ in r.about("INIT")} - set(r.objects) if wrong not in (503, "denied", "broken") else set()
             assert len(r.open()) == len(lost) and all(any(path in who for who, _ in r.open()) for path in lost), (wrong, errors)
         r = run(engine("create", 5, *more), damage=lambda *_: 403)
         assert r.code == 1 and r.done() == [(0, 5, 0)] and r.count == {"INIT": 5}, (r.output, r.count)
@@ -610,6 +618,9 @@ def an_id_that_has_arrived_is_known(run, work):
         assert r.code == 1 and who.split(": ")[-1].startswith("the upload 1/+ &=~ of /fixture/"), (r.output, who)
         assert why == "the step ended before the upload could be aborted", why
         assert [(row["Phase"], row["UploadId"]) for row in r.parts()] == [("INIT", "1/+ &=~")], r.parts()
+        r = run(engine("create", 1, "--load-step-limit-time=1s", "--load-op-wait-limit=1", *more),
+                damage=lambda kind, *_: "denied late" if kind == "INIT" else None)
+        assert r.code == 1 and not r.open() and not (r.steps[0] / PARTS).exists(), (r.output, r.open())
 
 
 @case
@@ -810,6 +821,34 @@ def all_parts_are_of_one_version(run, work):
             assert r.code == 0 and r.done()[0][:2] == (12 - lost, lost), (r.output, r.done())
             assert {part[2] for _, part in r.about("RANGE")} == {""} and set(listed(out)) <= set(both), r.about("RANGE")
             out.unlink()
+
+
+class Replaced(Storage):
+    """Somebody else writes to an object just before it is read."""
+
+    def do_GET(self):
+        with self.server.lock:
+            versions = self.server.objects.get(self.target()[0])
+            if versions and versions[-1][0] != "new":
+                versions.append(("new", b"x" * 777, {}))
+        super().do_GET()
+
+
+@case
+def a_pipeline_reads_the_versions_that_it_made(run, work):
+    """Whether they have parts or not."""
+    items, out = (work.with_name(work.name + end) for end in ("-made.csv", "-out.csv"))
+    sizes = {f"{size}-{i}": size for i in range(6) for size in (1024, 4096)}
+    items.write_text("".join(f"{name},0,{size},0/0\n" for name, size in sizes.items()))
+    parts = {"data": {"ranges": {"threshold": "2KB"}}, "output": {"path": "/fixture"}}
+    for more in ([], LO, ["--storage-net-endpoint-selection=round-robin"]):
+        r = run(script(work, "Pipeline", [load("create", input=file(items)), load("read", output=file(out))],
+                       "--storage-object-versioning=true", *more, item=parts), versioned=True, mode="listed", storage=Replaced)
+        assert r.code == 0 and r.done() == [(12, 0, 6 * 5120)] * 2, (r.output, r.done())
+        assert r.count["RANGE"] == 12 and r.count["GET"] == 6, r.count
+        made = {path: versions[0][0] for path, versions in r.objects.items()}
+        assert sorted(listed(out)) == sorted(f"{path}~{version}" for path, version in made.items()), listed(out)
+        out.unlink()
 
 
 @case

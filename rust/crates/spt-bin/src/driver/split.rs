@@ -304,6 +304,8 @@ impl Shared {
             Some(Ending::Concludes) => {
                 (left, "the step ended before the target had answered".into())
             }
+            // There is none.
+            None if upload.is_none() && matches!(end.how, How::Failed(_)) => return Ok(()),
             None if upload.is_none() => (
                 left,
                 "the step ended before the target had answered the request that starts it".into(),
@@ -394,9 +396,12 @@ struct Starting<'a> {
 
 impl Drop for Starting<'_> {
     fn drop(&mut self) {
-        if !self.answered
-            && let Ok(id) = self.reply.upload()
-        {
+        if self.answered {
+            return;
+        }
+        if let Some(reason) = self.reply.failure() {
+            self.shared.board.deny(self.serial, reason);
+        } else if let Ok(id) = self.reply.upload() {
             self.shared.board.name(self.serial, &id);
             let timing = self.clock.stop(0);
             // If this fails, so does the end of the file.
@@ -498,10 +503,21 @@ impl<C: Carrier + by_bucket::Located> Lane<C> {
             |choice| (choice.op, choice.row),
         );
         let settings = &shared.split().settings;
-        let size = match settings.splits(op) {
-            true => self.locate(plan, choice.as_ref(), op, row),
+        let mut size = match settings.splits(op) {
+            true => self.locate(plan, choice.as_ref(), op, row, false),
             false => Ok(0),
         };
+        if size
+            .as_ref()
+            .is_ok_and(|size| *size as u64 <= settings.threshold)
+        {
+            board.pass();
+            return self.plain(desk, index, row, choice, turn).await;
+        }
+        if plan.versions {
+            // This can only be found once, so not for the other lane above.
+            size = size.and_then(|_| self.locate(plan, choice.as_ref(), op, row, true));
+        }
         let size = match size {
             Ok(size) => size as u64,
             Err(reason) => {
@@ -511,10 +527,6 @@ impl<C: Carrier + by_bucket::Located> Lane<C> {
                 return;
             }
         };
-        if size <= settings.threshold {
-            board.pass();
-            return self.plain(desk, index, row, choice, turn).await;
-        }
         let object = Object {
             // As those that a mixed step creates have their own order.
             index: if choice.is_some() { row } else { index },
@@ -541,19 +553,21 @@ impl<C: Carrier + by_bucket::Located> Lane<C> {
         }
     }
 
-    /// Replace the path and the version by those of an object.
+    /// Replace the path and the version by those of an object, or only the
+    /// path if nobody needs its version.
     fn locate(
         &mut self,
         plan: &Plan,
         choice: Option<&Choice>,
         op: OpType,
         row: u64,
+        versions: bool,
     ) -> Result<usize, String> {
         let (path, version) = (&mut self.path, &mut self.version);
         version.clear();
         match choice.zip(plan.mix.as_ref()) {
-            Some((choice, mix)) => mix.locate(&plan.items, choice, plan.versions, path, version),
-            None if plan.versions => plan.items.locate(op, row, path, version),
+            Some((choice, mix)) => mix.locate(&plan.items, choice, versions, path, version),
+            None if versions => plan.items.locate(op, row, path, version),
             None => plan.items.path(row, path),
         }
     }
@@ -703,7 +717,9 @@ impl<C: Carrier + by_bucket::Located> Lane<C> {
             (None, Err(RequestError::NoUpload)) => journal
                 .unnamed(&object, &starting.reply)
                 .and(journal.open(&object, None, "the answer that started it has no ID")),
-            (None, Err(RequestError::Transport)) if answer.sent => {
+            (None, Err(RequestError::Transport))
+                if answer.sent && starting.reply.failure().is_none() =>
+            {
                 let why = "the request that starts it got no complete answer";
                 journal.open(&object, None, why)
             }

@@ -578,6 +578,13 @@ impl Board {
         }
     }
 
+    /// Likewise, that it does not start one.
+    pub fn deny(&self, serial: u64, reason: RequestError) {
+        if let Some(progress) = self.state().started.get_mut(&serial) {
+            progress.failure = Some(reason);
+        }
+    }
+
     /// The object could not be started. There may be an `upload` all the same.
     pub fn refuse(&self, serial: u64, reason: RequestError, upload: Option<String>) -> Option<End> {
         let mut state = self.state();
