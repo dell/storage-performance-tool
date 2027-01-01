@@ -1091,6 +1091,19 @@ def a_smaller_selection_hides_no_object(run, work):
         os.close(pipe)
 
 
+def pause(pid, seconds):
+    """The process stands still, and its connections stay."""
+    os.kill(pid, signal.SIGSTOP)
+    threading.Timer(seconds, os.kill, (pid, signal.SIGCONT)).start()
+
+
+def link_of(path):
+    try:
+        return os.readlink(path)
+    except FileNotFoundError:
+        return ""
+
+
 class Fleet:
     """Workers under a private sshd. The first one is the entry."""
 
@@ -1100,12 +1113,23 @@ class Fleet:
         self.args = ["--test-hosts=" + ",".join(f"w{i}" for i in range(n)), f"--ssh-config={home}/config",
                      f"--worker-stage-dir={self.stage}"]
 
-    def kill_one(self, _):
+    def workers(self):
         # A shell waits for each of them.
         found = [pid for pid in descendants(self.server.pid)
                  if Path(os.readlink(f"/proc/{pid}/exe")).is_relative_to(self.stage)]
         assert len(found) == len(self.nodes), found
-        os.kill(found[-1], signal.SIGKILL)
+        return found
+
+    def kill_one(self, _):
+        os.kill(self.workers()[-1], signal.SIGKILL)
+
+    def worker_at(self, port):
+        """The one whose connection to the storage has this port."""
+        rows = [row.split() for row in Path("/proc/net/tcp").read_text().splitlines()[1:]]
+        sockets = {f"socket:[{row[9]}]" for row in rows if int(row[1].split(":")[1], 16) == port}
+        ((worker, _),) = [(pid, link) for pid in self.workers() for link in map(link_of, Path(f"/proc/{pid}/fd").iterdir())
+                          if link in sockets]
+        return worker
 
     def silence_one(self, seconds):
         """One of them works on, but nobody hears from it."""
@@ -1113,8 +1137,7 @@ class Fleet:
         links = [pid for pid in descendants(self.server.pid)
                  if "sshd" in Path(f"/proc/{pid}/comm").read_text() and not [*descendants(pid)]]
         assert len(links) == len(self.nodes), links
-        os.kill(links[-1], signal.SIGSTOP)
-        threading.Timer(seconds, os.kill, (links[-1], signal.SIGCONT)).start()
+        pause(links[-1], seconds)
 
     def hashed(self, run, phase, step, driver="s3"):
         """What each worker states about its hashing."""

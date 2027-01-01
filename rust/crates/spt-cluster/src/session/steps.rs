@@ -7,7 +7,7 @@ pub use files::Finished;
 use super::wire::{Phase, StepReply, StepRequest, step_request::Action};
 use crate::inventory::Inventory;
 use spt_core::StepKind;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use std::{
     sync::{
         Arc,
@@ -335,6 +335,7 @@ impl Steps {
                 progress: polled.map(Progress::take).unwrap_or_default(),
                 missing,
                 details: polled.map(Progress::details).unwrap_or_default(),
+                clock: super::clock(Instant::now()).as_micros() as u64,
             }));
         }
         // Wake the supervisor before joining a possibly blocked step.

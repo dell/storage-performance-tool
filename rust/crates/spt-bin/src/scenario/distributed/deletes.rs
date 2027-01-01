@@ -141,7 +141,7 @@ impl Deletion {
                 if let Some(report) = details
                     && let Some(done) = given.share.read(&report.details)
                 {
-                    heard.hear(done, report);
+                    heard.hear(done, report.zero);
                 }
                 if given.share.selection.rows > 0 {
                     all.push(&*heard);
@@ -400,14 +400,14 @@ mod tests {
             buckets,
             attempts: 0,
             moments: Default::default(),
+            said: Duration::from_secs(2),
         };
         // All of them have started at the same time.
         let now = Instant::now();
         let report = |details: Vec<u8>| {
             Some(Report {
                 details: details.into(),
-                asked: now,
-                heard: now,
+                zero: now,
             })
         };
         let sample = |done: &Done| report(done.encode());

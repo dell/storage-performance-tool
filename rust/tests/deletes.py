@@ -20,7 +20,7 @@ from xml.sax.saxutils import escape
 
 import integrity
 import stages
-from integrity import MANIFEST, fleet, manifest, sha
+from integrity import MANIFEST, fleet, manifest, pause, sha
 from rdma_integrity import prepare
 
 NAMESPACE = "{http://s3.amazonaws.com/doc/2006-03-01/}"
@@ -470,24 +470,82 @@ def a_percentage_just_above_the_limit_ends_the_step(run, work):
 
 @case
 def a_percentage_at_the_very_end_counts(run, work):
-    """Nothing has succeeded for the first 300 ms. Then it is half of the objects, and the step is over."""
+    """Nothing has succeeded for the first 450 ms. Then it is half of the objects, and the step is over."""
     together = threading.Barrier(2)
+    with fleet(work, 2) as workers:
+        # The controller can hear of all that only after the end.
+        for silence in (0, 1.6):
+            def damage(op, n, path, version):
+                # The first 20 objects are in the first request of each worker.
+                if op == "ANSWER":
+                    if path[0][1] >= "a b/o0020":
+                        time.sleep(0.45)
+                    elif together.wait(20) == 0 and silence:
+                        workers.silence_one(silence)
+                elif op == "POST" and path < "/fixture/a b/o0020":
+                    return "AccessDenied", "no"
+                return None
+            objects = held(40)
+            r = run(delete(work, objects, 10, *workers.args, threads=1, budget=budget(percent=60)), objects=objects, damage=damage)
+            total, ends = r.evidence(2)
+            assert r.code == 1 and len(ends["failed"]) == len(r.objects) == 20, (silence, r.output, total)
+            assert "observed failure percent=50.0%, outcome=FAILED" in r.log_line("Standalone DELETE")
+
+
+@case
+def a_controller_that_stands_still_invents_no_failures(run, work):
+    """One worker is done at once, and everything of the other one fails later. That is never more than half."""
+    still = threading.Event()
     def damage(op, n, path, version):
-        # The first 20 objects are in the first request of each worker.
         if op == "ANSWER":
-            if path[0][1] < "a b/o0020":
-                together.wait(20)
-            else:
-                time.sleep(0.3)
-        elif op == "POST" and path < "/fixture/a b/o0020":
+            first = path[0][1] < "a b/o0020"
+            assert still.wait(20)
+            if path[0][0] == "Error":
+                time.sleep(0.35 if first else 1.9)
+        elif op == "POST" and int(path[-1]) % 2:
             return "AccessDenied", "no"
         return None
+    def act(process):
+        pause(process.pid, 1.4)
+        still.set()
     objects = held(40)
     with fleet(work, 2) as workers:
-        r = run(delete(work, objects, 10, *workers.args, threads=1, budget=budget(percent=60)), objects=objects, damage=damage)
+        r = run(delete(work, objects, 10, *workers.args, threads=1, budget=budget(percent=60)), objects=objects,
+                damage=damage, stop=lambda server: server.count["POST"] == 2, act=act)
     total, ends = r.evidence(2)
-    assert r.code == 1 and len(ends["failed"]) == len(r.objects) == 20, (r.output, total)
-    assert "observed failure percent=50.0%, outcome=FAILED" in r.log_line("Standalone DELETE")
+    assert r.code == 0 and len(ends["failed"]) == len(ends["accepted"]) == 20, (r.output, total)
+    assert "observed failure percent=50.0%, outcome=COMPLETED_WITHIN_BUDGET" in r.log_line("Standalone DELETE")
+
+
+@case
+def nothing_hides_failures_while_a_worker_has_not_started(run, work):
+    """One worker fails at all its objects and is over, before the other one starts to delete all of its own."""
+    other, looked = [], threading.Semaphore(0)
+    with fleet(work, 2) as workers:
+        class Known(Storage):
+            def do_HEAD(self):
+                if self.target()[0].endswith("01"):
+                    other.append(workers.worker_at(self.client_address[1]))
+                return super().do_HEAD()
+
+        def damage(op, n, path, version):
+            if op == "HEAD" and path.endswith("38"):
+                assert all(looked.acquire(timeout=20) for _ in range(39))
+                time.sleep(0.5)
+                # The other one has nothing to look for any more, and has said so.
+                pause(*other, 2.5)
+            elif op == "HEAD":
+                looked.release()
+            elif op == "POST" and int(path[-1]) % 2 == 0:
+                return "AccessDenied", "no"
+            return None
+        objects = held(40)
+        r = run(delete(work, objects, 10, *workers.args, threads=1, budget=budget(percent=75, grace=1), **BEFORE), objects=objects,
+                damage=damage, storage=Known)
+    total, ends = r.evidence(2)
+    times = [time for kind, _, time in r.log if kind == "POST"]
+    assert times[2] - times[1] > 1.5 and len(ends["failed"]) == len(ends["accepted"]) == 20, (times, total)
+    assert r.code == 1 and "observed failure percent=50.0%, outcome=FAILED" in r.log_line("Standalone DELETE"), r.output
 
 
 @case

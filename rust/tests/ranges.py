@@ -79,10 +79,6 @@ class Storage(stages.Storage):
 class Run(stages.Run):
     storage = Storage
 
-    def __init__(self, *args, storage=Storage, **settings):
-        self.storage = storage
-        super().__init__(*args, **settings)
-
     def ranges(self):
         """What the server was asked for."""
         return [(path, *span[:2]) for kind, path, span in self.log if kind == "RANGE"]
@@ -430,15 +426,18 @@ def a_path_forgets_a_connection_that_comes_too_late(run, work):
         def handle(self):
             time.sleep(2) if self.late else super().handle()
     objects = stored(2, 5000)
-    r = run(read(work, objects, "1000", "--storage-net-interfaces=lo", "--storage-net-ssl-enabled=true",
-                 "--storage-driver-limit-concurrency=1", "--load-op-wait-limit=5", retry=1, limits={"time": "1s"}),
-            objects=objects, damage=lambda n, path: "cut" if n == 2 else "", storage=Late, env={"SSL_CERT_FILE": names[0]})
-    (row,) = r.evidence()
-    assert r.code == 0 and len(opened) == 3 and r.seconds < 4, (r.output, opened)
-    assert (row["accepted"], row["failed"], row["unresolved"], row["transport_failures"]) == (1, 1, 0, 1), row
-    with next(r.steps[0].glob("nic.paths.*csv")).open(newline="") as f:
-        end = next(row for row in csv.DictReader(f) if row["row"] == "end")
-    assert [end[key] for key in ("attempts", "succeeded", "failed", "interrupted", "complete")] == ["2", "1", "1", "0", "true"], end
+    # Without time to end it, the engine drops the read.
+    for wait in (5, 0):
+        opened.clear()
+        r = run(read(work, objects, "1000", "--storage-net-interfaces=lo", "--storage-net-ssl-enabled=true",
+                     "--storage-driver-limit-concurrency=1", f"--load-op-wait-limit={wait}", retry=1, limits={"time": "1s"}),
+                objects=objects, damage=lambda n, path: "cut" if n == 2 else "", storage=Late, env={"SSL_CERT_FILE": names[0]})
+        (row,) = r.evidence()
+        assert r.code == 0 and len(opened) == 3 and r.seconds < 4, (wait, r.output, opened)
+        assert (row["accepted"], row["failed"], row["unresolved"], row["transport_failures"]) == (1, 1, 0, 1), row
+        with next(r.steps[0].glob("nic.paths.*csv")).open(newline="") as f:
+            end = next(row for row in csv.DictReader(f) if row["row"] == "end")
+        assert [end[key] for key in ("attempts", "succeeded", "failed", "interrupted", "complete")] == ["2", "1", "1", "0", "true"], end
 
 
 @case

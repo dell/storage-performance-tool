@@ -3,12 +3,9 @@
 use super::{
     Bucket, MAX_BUCKETS, Selection, Tally, batches::Run, presence::Marks, settings::Settings, slot,
 };
-use spt_cluster::{
-    fleet::{Report, SILENCE},
-    session::DETAILS_LIMIT,
-};
+use spt_cluster::{fleet::SILENCE, session::DETAILS_LIMIT};
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, VecDeque},
     fs::File,
     io::{self, Read, Write},
     time::{Duration, Instant},
@@ -62,45 +59,89 @@ pub(crate) const PACE: Duration = Duration::from_millis(100);
 /// How many of them an engine repeats, so that none is missing however late an
 /// answer is.
 pub(super) const KEPT: usize = (SILENCE.as_millis() / PACE.as_millis()) as usize + 4;
-/// How many its controller keeps. Engines can start and answer that late.
+/// How many its controller keeps and looks at. Engines can start and answer
+/// that late.
 const HEARD: usize = 600;
 
 /// The objects of an engine whose end was known at one moment. Only numbers of
 /// the same time make a percentage.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Moment {
-    /// The time from the start, in units of [PACE]. Zero is no moment.
+    /// The time from the start, in units of [PACE]. Zero is the start.
     pub number: u64,
     pub accepted: u64,
     pub refused: u64,
 }
 
-fn moment_at(number: u64) -> Option<Duration> {
-    PACE.checked_mul(u32::try_from(number).ok()?)
+/// How many moments there were in this time.
+fn moments_in(time: Duration) -> u64 {
+    (time.as_nanos() / PACE.as_nanos()) as u64
+}
+
+/// What one thread of an engine has done at the last moments.
+#[derive(Default)]
+pub(super) struct History(VecDeque<Moment>);
+
+impl History {
+    /// Some time after the start, the thread has done as much as `tally` says,
+    /// and had done what this knows until then.
+    pub fn add(&mut self, elapsed: Duration, tally: &Tally) {
+        let moment = Moment {
+            number: moments_in(elapsed) + 1,
+            accepted: tally.accepted,
+            refused: tally.refused,
+        };
+        match self.0.back_mut() {
+            Some(last) if last.number >= moment.number => *last = moment,
+            _ => {
+                // One more tells what it had done before the others.
+                if self.0.len() > KEPT {
+                    self.0.pop_front();
+                }
+                self.0.push_back(moment);
+            }
+        }
+    }
+
+    /// The last moments until now. So much is over by then, as far as the
+    /// threads that this asks next have done it.
+    pub fn until(elapsed: Duration) -> Vec<Moment> {
+        let last = moments_in(elapsed);
+        let first = (last + 1).saturating_sub(KEPT as u64).max(1);
+        let moment = |number| Moment {
+            number,
+            ..Moment::default()
+        };
+        (first..=last).map(moment).collect()
+    }
+
+    /// Add what this thread had done to `all` moments.
+    pub fn sum(&self, all: &mut [Moment]) {
+        let mut own = self.0.iter().peekable();
+        let mut last = Moment::default();
+        for moment in all {
+            while let Some(next) = own.next_if(|next| next.number <= moment.number) {
+                last = *next;
+            }
+            moment.accepted += last.accepted;
+            moment.refused += last.refused;
+        }
+    }
 }
 
 /// What an engine has done so far.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Done {
     pub tally: Tally,
-    /// The last ones, in any order.
+    /// The last ones, without a gap.
     pub moments: Vec<Moment>,
     /// Requests that failed on their route.
     pub attempts: u64,
+    /// What its [clock](spt_cluster::session::clock) showed when it said this.
+    pub said: Duration,
     pub times: Times,
     /// In the order of the list of the objects.
     pub buckets: Vec<Bucket>,
-}
-
-/// When an engine started, by the clock of its controller.
-#[derive(Clone, Copy)]
-struct Start {
-    at: Instant,
-    /// How long the answer took that tells it. The start can be half of it
-    /// earlier or later.
-    took: Duration,
-    /// When that was.
-    heard: Instant,
 }
 
 /// What a controller has heard from an engine.
@@ -108,61 +149,50 @@ struct Start {
 pub(crate) struct Heard {
     last: Done,
     moments: BTreeMap<u64, Moment>,
-    start: Option<Start>,
-    /// How many answers have told the start.
-    answers: u32,
-    /// When the last one came.
-    until: Option<Instant>,
+    /// When the engine said the last, by the clock of this process.
+    said: Option<Instant>,
 }
 
 impl Heard {
-    /// `done` is from `report`, which can come again and again.
-    pub fn hear(&mut self, done: Done, report: &Report) {
-        if self.until.replace(report.heard) == Some(report.heard) {
-            return;
-        }
-        self.time(done.times.elapsed, report);
+    /// The same can come again and again. The clock of the engine was at
+    /// `zero` then.
+    pub fn hear(&mut self, done: Done, zero: Instant) {
         self.moments
             .extend(done.moments.iter().map(|moment| (moment.number, *moment)));
         while self.moments.len() > HEARD {
             self.moments.pop_first();
         }
+        self.said = zero.checked_add(done.said);
         self.last = done;
     }
 
-    /// The engine said after `report.asked` and before `report.heard` that it
-    /// had started so long ago. The fastest answer tells that best.
-    fn time(&mut self, elapsed: Option<Duration>, report: &Report) {
-        /// Two clocks can differ by this part of the time in between.
-        const DRIFT: u32 = 10_000;
-        let took = report.heard.saturating_duration_since(report.asked);
-        let Some(at) = elapsed.and_then(|e| (report.asked + took / 2).checked_sub(e)) else {
-            return;
-        };
-        self.answers += 1;
-        let worse = |start: Start| {
-            let age = report.heard.saturating_duration_since(start.heard);
-            took <= start.took + age / DRIFT
-        };
-        if self.start.is_none_or(worse) {
-            let heard = report.heard;
-            self.start = Some(Start { at, took, heard });
-        }
-    }
-
-    /// Unless nobody can tell yet to which moment of another engine one of this
-    /// engine belongs. An answer can be late, but hardly all of them.
     fn start(&self) -> Option<Instant> {
-        const ENOUGH: u32 = 10;
-        let start = self.start?;
-        (start.took <= PACE || self.answers >= ENOUGH).then_some(start.at)
+        self.said?.checked_sub(self.last.times.elapsed?)
     }
 
-    /// What the engine had done at this moment, if that is still known.
-    fn at(&self, number: u64) -> Option<Tally> {
-        if number == 0 {
-            return Some(Tally::default());
+    /// How many moments after `first` the engine had certainly done nothing.
+    fn late(&self, first: Instant) -> u64 {
+        let since = |time: Instant| time.saturating_duration_since(first);
+        match self.start() {
+            Some(start) => moments_in(since(start) + PACE / 2),
+            None => self.said.map_or(0, |said| moments_in(since(said))),
         }
+    }
+
+    /// The last moment after its start that the engine has told.
+    fn last(&self) -> u64 {
+        let last = self.moments.last_key_value();
+        last.map_or(0, |(number, _)| *number)
+    }
+
+    fn is_over(&self) -> bool {
+        let times = &self.last.times;
+        times.scheduled.is_some() && times.drain.is_some()
+    }
+
+    /// What the engine had done at a moment after its start. Nothing changes
+    /// after the last request.
+    fn at(&self, number: u64) -> Option<Tally> {
         if let Some(moment) = self.moments.get(&number) {
             return Some(Tally {
                 accepted: moment.accepted,
@@ -170,37 +200,37 @@ impl Heard {
                 ..Tally::default()
             });
         }
-        // Nothing has changed after the last request. An earlier moment can be
-        // missing because this engine was late.
-        let times = &self.last.times;
-        let end = times.scheduled? + times.drain?;
-        (moment_at(number)? >= end).then_some(self.last.tally)
+        (self.is_over() && number > self.last()).then_some(self.last.tally)
     }
 
-    /// The moments that are known of `all` engines, with the sum of them. An
-    /// engine can start later than another one, and has done nothing until
-    /// then. The time is since the start of the first one.
+    /// What `all` engines had done together at each of the last moments for
+    /// which that is known. An engine can start later than another one. The
+    /// time is since the start of the first one.
     pub fn together(all: &[&Self]) -> Vec<(Duration, Tally)> {
-        let starts: Option<Vec<_>> = all.iter().map(|engine| engine.start()).collect();
-        let starts = starts.unwrap_or_default();
-        let Some(first) = starts.iter().min() else {
+        let Some(first) = all.iter().filter_map(|engine| engine.start()).min() else {
             return Vec::new();
         };
-        let late = starts.iter().map(|start| {
-            let late = start.duration_since(*first) + PACE / 2;
-            (late.as_nanos() / PACE.as_nanos()) as u64
+        let all: Vec<_> = all.iter().map(|e| (*e, e.late(first))).collect();
+        // By the next moment, an engine that is over has done everything.
+        let last = all.iter().map(|(engine, late)| {
+            let next = u64::from(engine.is_over());
+            late.saturating_add(engine.last()).saturating_add(next)
         });
-        let all: Vec<_> = all.iter().zip(late).collect();
-        let numbers = (all.iter())
-            .flat_map(|(engine, late)| engine.moments.keys().map(|n| n.saturating_add(*late)));
-        let numbers: BTreeSet<_> = numbers.collect();
+        let last = last.max().unwrap_or_default();
         let sum = |number: u64| {
-            let tallies: Option<Vec<_>> = (all.iter())
-                .map(|(engine, late)| engine.at(number.saturating_sub(*late)))
-                .collect();
-            Some((moment_at(number)?, Tally::sum(tallies?)?))
+            let tallies = all.iter().map(|(engine, late)| {
+                if number <= *late {
+                    Some(Tally::default())
+                } else {
+                    engine.at(number - late)
+                }
+            });
+            let tallies: Option<Vec<_>> = tallies.collect();
+            let time = PACE.checked_mul(u32::try_from(number).ok()?)?;
+            Some((time, Tally::sum(tallies?)?))
         };
-        numbers.into_iter().filter_map(sum).collect()
+        let numbers = last.saturating_sub(HEARD as u64)..last;
+        numbers.filter_map(|number| sum(number + 1)).collect()
     }
 }
 
@@ -209,12 +239,12 @@ impl Done {
     const MOMENT: usize = Self::size(0, 1) - Self::size(0, 0);
 
     const fn size(buckets: usize, moments: usize) -> usize {
-        8 * (15 + 3 * (buckets + moments))
+        8 * (16 + 3 * (buckets + moments))
     }
 
     pub fn encode(&self) -> Vec<u8> {
         let numbers = (self.tally.cells().into_iter())
-            .chain([self.attempts])
+            .chain([self.attempts, self.said.as_micros() as u64])
             .chain(self.times.cells())
             .chain(self.buckets.iter().flatten().copied())
             .chain((self.moments.iter()).flat_map(|m| [m.number, m.accepted, m.refused]));
@@ -234,6 +264,7 @@ impl Done {
         Some(Self {
             tally,
             attempts: next(),
+            said: Duration::from_micros(next()),
             times: Times::of(std::array::from_fn(|_| next())),
             buckets: (0..buckets)
                 .map(|_| std::array::from_fn(|_| next()))
@@ -354,6 +385,7 @@ mod tests {
         Done {
             tally: Tally::of([3, 2, 1, 1, 5, 4, 3, 2, 1]),
             attempts: 11,
+            said: Duration::from_millis(2500),
             times: Times {
                 elapsed: Some(Duration::from_millis(1500)),
                 drain: Some(Duration::ZERO),
@@ -439,23 +471,76 @@ mod tests {
         }
     }
 
-    /// Each has so many `every` time, until the `last` one.
+    #[test]
+    fn a_thread_knows_what_it_had_done_at_each_moment() {
+        let ms = Duration::from_millis;
+        let tally = |accepted, refused| Tally {
+            accepted,
+            refused,
+            ..Tally::default()
+        };
+        let mut history = History::default();
+        let told = |history: &History, now| {
+            let mut all = History::until(now);
+            history.sum(&mut all);
+            all
+        };
+        assert_eq!(told(&history, ms(99)), []);
+        history.add(ms(20), &tally(1, 0));
+        history.add(ms(99), &tally(1, 1));
+        // This is already after the first moment.
+        history.add(ms(100), &tally(2, 1));
+        history.add(ms(350), &tally(3, 5));
+        let expected = [
+            moment(1, 1, 1),
+            moment(2, 2, 1),
+            moment(3, 2, 1),
+            moment(4, 3, 5),
+        ];
+        assert_eq!(told(&history, ms(99)), []);
+        assert_eq!(told(&history, ms(100)), expected[..1]);
+        assert_eq!(told(&history, ms(450)), expected);
+        // Another thread has done something too.
+        let mut other = History::default();
+        other.add(ms(210), &tally(10, 0));
+        let mut all = told(&history, ms(450));
+        other.sum(&mut all);
+        assert_eq!(all[1..3], [moment(2, 2, 1), moment(3, 12, 1)]);
+        // Both keep what they need for the last moments, however long it takes.
+        let kept = KEPT as u64;
+        for n in 1..=2 * kept {
+            history.add(PACE * (10 + n) as u32, &tally(3 + n, 5));
+        }
+        let all = told(&history, PACE * (10 + 2 * kept) as u32);
+        assert_eq!(all.len(), KEPT);
+        assert_eq!(all[0], moment(11 + kept, 3 + kept, 5));
+        assert_eq!(all[KEPT - 1], moment(10 + 2 * kept, 2 + 2 * kept, 5));
+        assert_eq!(history.0.len(), KEPT + 1);
+        let all = told(&other, PACE * 2000);
+        assert_eq!((all[0].number, all[0].accepted), (2001 - kept, 10));
+    }
+
+    /// Each has so many `every` time, until the `last` one. It can be over soon
+    /// after that.
     fn engine(last: u64, every: [u64; 2], over: bool) -> Done {
         let [accepted, refused] = every;
-        let numbers = (last + 1).saturating_sub(KEPT as u64).max(1)..=last;
-        let now = last + 1;
+        let time = PACE * last as u32 + PACE / 2;
+        let mut moments = History::until(time);
+        for moment in &mut moments {
+            moment.accepted = moment.number * accepted;
+            moment.refused = moment.number * refused;
+        }
         Done {
             tally: Tally {
-                accepted: now * accepted,
-                refused: now * refused,
+                accepted: (last + 1) * accepted,
+                refused: (last + 1) * refused,
                 ..Tally::default()
             },
-            moments: numbers
-                .map(|n| moment(n, n * accepted, n * refused))
-                .collect(),
+            moments,
+            said: time,
             times: Times {
-                elapsed: moment_at(now),
-                scheduled: moment_at(now).filter(|_| over),
+                elapsed: Some(time),
+                scheduled: over.then_some(time),
                 drain: over.then_some(Duration::ZERO),
                 ..Times::default()
             },
@@ -463,21 +548,13 @@ mod tests {
         }
     }
 
-    /// What it says if it has started at `start`, where each answer takes some
-    /// milliseconds from the engine and to it.
-    fn heard(start: Instant, all: &[(Done, [u64; 2])]) -> Heard {
+    /// What it says if it has started at `start`, which its clock calls zero.
+    fn heard(start: Instant, all: &[Done]) -> Heard {
         let mut heard = Heard::default();
-        for (done, took) in all {
-            let now = start + done.times.elapsed.unwrap_or_default();
-            let [to, from] = took.map(Duration::from_millis);
-            let report = Report {
-                details: Default::default(),
-                asked: now - to,
-                heard: now + from,
-            };
-            heard.hear(done.clone(), &report);
+        for done in all {
+            heard.hear(done.clone(), start);
             // This changes nothing.
-            heard.hear(Done::default(), &report);
+            heard.hear(done.clone(), start);
         }
         heard
     }
@@ -492,45 +569,39 @@ mod tests {
     fn engines_are_compared_at_the_same_moments() {
         const LAST: u64 = KEPT as u64 + 4;
         let start = Instant::now() + Duration::from_secs(60);
-        let heard = |done: &[Done]| {
-            let all: Vec<_> = done.iter().map(|done| (done.clone(), [1, 1])).collect();
-            heard(start, &all)
-        };
-        let together = |all: [Done; 2]| {
-            let [one, two] = all.map(|done| heard(&[done]));
-            sums(&[&one, &two])
-        };
+        let together = |one: &[Done], two: &[Done]| sums(&[&heard(start, one), &heard(start, two)]);
         // One has said more already, and the sum is still even.
-        let found = together([engine(5, [0, 10], false), engine(3, [10, 0], false)]);
+        let found = together(&[engine(5, [0, 10], false)], &[engine(3, [10, 0], false)]);
         assert_eq!(found, [(100, 10, 10), (200, 20, 20), (300, 30, 30)]);
         // One that is over stays as it is.
-        let [ahead, mut over] = [engine(LAST, [0, 1], false), engine(LAST - 2, [1, 0], true)];
-        let found = together([ahead.clone(), over.clone()]);
+        let [ahead, over] = [engine(LAST, [0, 1], false), engine(LAST - 2, [1, 0], true)];
+        let ahead = [ahead];
+        let found = together(&ahead, &[over]);
         assert_eq!((found[0], found.len()), ((500, 5, 5), KEPT));
         let last = (u128::from(LAST) * 100, LAST - 1, LAST);
         assert_eq!(found.last(), Some(&last));
-        // What it did before its end is not known for each moment.
-        over.times.drain = Some(PACE);
-        let found = together([ahead.clone(), over]);
-        assert_eq!((found.len(), found.last()), (KEPT - 1, Some(&last)));
         // Nobody can say how they compare.
-        assert!(together([ahead.clone(), engine(2, [1, 0], false)]).is_empty());
-        assert!(together([ahead, Done::default()]).is_empty());
+        assert!(together(&ahead, &[engine(2, [1, 0], false)]).is_empty());
+        assert!(together(&ahead, &[Done::default()]).is_empty());
+        assert!(together(&ahead, &[]).is_empty() && together(&[], &[]).is_empty());
         // Unless one has said before what it did then.
-        let ahead = heard(&[engine(90, [0, 1], false), engine(180, [0, 1], false)]);
-        let late = heard(&[engine(2, [1, 0], false)]);
-        assert_eq!(sums(&[&ahead, &late]), [(100, 1, 1), (200, 2, 2)]);
+        let ahead = [engine(90, [0, 1], false), engine(180, [0, 1], false)];
+        let found = together(&ahead, &[engine(2, [1, 0], false)]);
+        assert_eq!(found, [(100, 1, 1), (200, 2, 2)]);
         let long: Vec<_> = (1..40).map(|i| engine(30 * i, [0, 1], false)).collect();
-        assert_eq!(heard(&long).moments.len(), HEARD);
+        assert_eq!(heard(start, &long).moments.len(), HEARD);
+        // Both were over before the first moment.
+        let found = together(&[engine(0, [0, 1], true)], &[engine(0, [2, 0], true)]);
+        assert_eq!(found, [(100, 2, 1)]);
     }
 
     #[test]
     fn an_engine_that_starts_later_is_compared_at_the_same_time() {
         let start = Instant::now() + Duration::from_secs(60);
-        let first = heard(start, &[(engine(6, [9, 1], false), [1, 1])]);
+        let first = heard(start, &[engine(6, [9, 1], false)]);
         // It had done nothing in the first 410 ms.
-        let begun = start + Duration::from_millis(410);
-        let second = |answers: &[(Done, [u64; 2])]| sums(&[&first, &heard(begun, answers)]);
+        let late = Duration::from_millis(410);
+        let second = heard(start + late, &[engine(3, [0, 10], false)]);
         let expected = [
             (100, 9, 1),
             (200, 18, 2),
@@ -539,22 +610,29 @@ mod tests {
             (500, 45, 15),
             (600, 54, 26),
         ];
-        let said = |last| engine(last, [0, 10], false);
-        assert_eq!(second(&[(said(3), [1, 1])]), expected);
-        // An answer that was late does not tell when that was. The next one
-        // does, and a later one cannot change it.
-        let late = (said(2), [5, 4000]);
-        assert!(second(std::slice::from_ref(&late)).is_empty());
-        let answers = [late, (said(45), [1, 1]), (said(50), [1, 2000])];
-        assert_eq!(second(&answers), expected);
-        // If all of them are late, the best one has to do.
-        let answers: Vec<_> = (1..=10).map(|n| (said(n), [90 + n, 90 + n])).collect();
-        assert!(second(&answers[1..]).is_empty());
-        assert_eq!(second(&answers), expected);
-        // After an hour, the clocks can differ by more than an answer takes.
-        let hour = (said(36_000), [20, 20]);
-        let all = heard(begun, &[(said(1), [1, 1]), hour]);
-        assert_eq!(all.start.unwrap().took, Duration::from_millis(40));
+        assert_eq!(sums(&[&first, &second]), expected);
+        assert_eq!(sums(&[&second, &first]), expected);
+        // The clock of an engine started long before its work.
+        let mut done = engine(3, [0, 10], false);
+        done.said += Duration::from_secs(50);
+        let second = heard(start + late - Duration::from_secs(50), &[done]);
+        assert_eq!(sums(&[&first, &second]), expected);
+        // One that waits has done nothing until now.
+        let waits = Done {
+            said: late,
+            ..Done::default()
+        };
+        assert_eq!(sums(&[&first, &heard(start, &[waits])]), expected[..4]);
+        // Nothing happens for a while between the work of two engines, and that
+        // is known too.
+        let first = heard(start, &[engine(1, [0, 1], true)]);
+        let second = heard(start + 10 * late, &[engine(1, [1, 0], false)]);
+        let found = sums(&[&first, &second]);
+        assert_eq!(
+            (found.len(), found[0], found[1]),
+            (42, (100, 0, 1), (200, 0, 2))
+        );
+        assert_eq!(found[40..], [(4100, 0, 2), (4200, 1, 2)]);
     }
 
     #[test]

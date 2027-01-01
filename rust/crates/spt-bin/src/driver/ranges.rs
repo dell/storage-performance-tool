@@ -534,6 +534,9 @@ impl<C: Carrier> Connection for Lane<C> {
         };
         self.counts.reads.count(reason);
         self.plan.storage_error.get_or_init(|| reason);
+        // The engine may have dropped the read while it opened a connection for
+        // its next request.
+        self.carrier.leave();
         true
     }
 }

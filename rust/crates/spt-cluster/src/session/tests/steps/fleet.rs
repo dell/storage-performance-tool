@@ -451,7 +451,11 @@ async fn nobody_works_if_one_participant_misses_something() {
             // The last poll tells how it ended.
             let last = observer.details();
             for last in last.into_iter().map(Option::unwrap) {
-                assert!(last.details[..] == [1; 3] && last.asked < last.heard);
+                // All of them share the clock of this process.
+                let now = std::time::Instant::now();
+                let told = last.zero + crate::session::clock(now);
+                let off = told.max(now) - told.min(now);
+                assert!(last.details[..] == [1; 3] && off.as_secs() == 0);
             }
         }
         fleet.close().await.unwrap();
