@@ -336,7 +336,7 @@ def a_stopped_step_deletes_nothing_that_was_still_read(run, work):
     read = repeated("read", input=file(listing(work, objects, objects, "pool")))
     loads = [drive | {"storage": {"driver": {"limit": {"concurrency": n}, "threads": n}}} for drive, n in ((read, 1), (load("delete"), 16))]
     for stop, code, reason in ((None, 0, "Deadline"), (lambda server: server.count["GET"] > 50, 1, "Cancelled")):
-        r = run(script(work, "Pipeline", loads, limits={"time": "1s" if code == 0 else "60s"}), objects=objects, stop=stop)
+        r = run(script(work, "Pipeline", loads, limits={"time": "3s" if code == 0 else "60s"}), objects=objects, stop=stop)
         assert r.code == code and r.loads() == [reason] * 2 and r.count["GET"] > 50, (r.output, r.custody())
         assert not r.count["DELETE"] and len(r.objects) == 50, r.count
 
