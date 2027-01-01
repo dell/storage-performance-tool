@@ -216,9 +216,10 @@ fn a_failed_object_stays_one_without_its_last_answer() {
     assert!(board.fail(&bad, RequestError::Http(500)).1.unwrap().early);
     board.close();
     let left = board.conclude();
-    let [(end, None)] = &left.started[..] else {
+    let [Open { end, .. }] = &left.started[..] else {
         panic!("{}", left.started.len());
     };
+    assert_eq!(left.started[0].ending, None);
     assert!(end.told && matches!(end.how, How::Failed(RequestError::Http(500))));
 }
 
@@ -229,8 +230,27 @@ fn an_id_from_half_an_answer_is_kept() {
     board.began(serial, Instant::now());
     board.name(serial, "x");
     let left = board.conclude();
-    let (end, ending) = &left.started[0];
+    let Open { end, ending, .. } = &left.started[0];
     assert!(end.upload.as_deref() == Some("x") && ending.is_none() && !end.told);
+}
+
+#[test]
+fn a_refusal_without_an_end_is_no_failure() {
+    for lanes in [1, 2] {
+        let board = Board::new(1, 1, lanes, false, true);
+        let (serial, _) = fetch(&board, object(1, 1, true)).unwrap();
+        board.began(serial, Instant::now());
+        board.close();
+        board.deny(serial);
+        // Another lane can look at the rest after that.
+        if lanes > 1 {
+            assert!(board.sweep().is_none());
+        }
+        let left = board.conclude();
+        let open = &left.started[0];
+        assert!(open.denied && open.ending.is_none() && open.end.upload.is_none());
+        assert!(!open.end.told && matches!(open.end.how, How::Cut));
+    }
 }
 
 #[test]
@@ -314,7 +334,7 @@ fn a_stop_cuts_what_is_not_complete() {
     // Whoever wanted to end that one did not get far.
     let left = board.conclude();
     assert_eq!(left.waiting, 1);
-    let [(end, ending)] = &left.started[..] else {
+    let [Open { end, ending, .. }] = &left.started[..] else {
         panic!("{}", left.started.len());
     };
     assert!(*ending == Some(Ending::Concludes) && end.object.index == 3);
@@ -349,7 +369,10 @@ fn an_object_that_does_not_start_has_no_upload() {
     board.drops(serial, false, "why");
     let left = board.conclude();
     let why = "why".into();
-    assert_eq!(left.started[0].1, Some(Ending::Drops { stops: false, why }));
+    assert_eq!(
+        left.started[0].ending,
+        Some(Ending::Drops { stops: false, why })
+    );
     // The step stopped first.
     let (serial, _) = fetch(&board, object(2, 1, true)).unwrap();
     board.close();

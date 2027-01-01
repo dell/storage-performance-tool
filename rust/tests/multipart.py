@@ -9,6 +9,7 @@ import csv
 import hashlib
 import json
 import socket
+import threading
 import time
 import xml.etree.ElementTree as xml
 from collections import Counter
@@ -585,15 +586,18 @@ def a_failed_part_decides_at_once(run, work):
     """Another part of the object takes longer than the step, which has to count the failure all the same."""
     for more in ([], LO):
         # The first operations are not always the first objects that get here.
-        bad = {}
+        bad, both = {}, {}
 
         def damage(kind, n, path, part):
             if kind == "INIT":
-                bad[path] = n <= 2
+                bad[path], both[path] = n <= 2, threading.Event()
             if kind != "PART" or not bad[path]:
                 return None
             if part == 1:
+                # Without the other part under way, the upload could be aborted in time.
+                both[path].wait(5)
                 return 503
+            both[path].set()
             time.sleep(2.5)
             return "cut"
         for limit, stop in ((1, "FailureLimit"), (9, "Deadline")):

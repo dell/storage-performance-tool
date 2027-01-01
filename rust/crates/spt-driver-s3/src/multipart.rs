@@ -14,8 +14,6 @@ use std::{fmt::Display, fmt::Write, time::SystemTime};
 const MAX_BYTES: usize = 64 << 10;
 /// So much of it is enough to recognize it.
 const EXCERPT: usize = 200;
-/// So much of it can say that an upload was not completed after all.
-const ERROR_BYTES: usize = 4 << 10;
 /// The longest code that a log shows.
 const MAX_CODE: usize = 64;
 /// Errors that can go away by themselves.
@@ -259,9 +257,9 @@ impl Reply {
         text.chars().take(EXCERPT).collect()
     }
 
-    /// What the target has said so far about a request that it refuses.
-    pub fn failure(&self) -> Option<RequestError> {
-        self.failed.map(RequestError::Http)
+    /// The target has begun to say that it refuses the request.
+    pub fn is_refused(&self) -> bool {
+        self.failed.is_some()
     }
 
     /// The ID of the upload that was started.
@@ -357,7 +355,6 @@ fn refusal(body: &[u8]) -> Option<Refusal> {
     if name.rsplit(|b| *b == b':').next() != Some(b"Error") {
         return None;
     }
-    let document = &document[..ERROR_BYTES.min(document.len())];
     let code = element(document, "Code").unwrap_or_default();
     let code = code.trim();
     let plain = |c: char| c.is_ascii_alphanumeric() || "._-".contains(c);
@@ -605,9 +602,9 @@ mod tests {
         }
         let long = format!("<Error><Code>{}</Code></Error>", "a".repeat(65));
         assert_eq!(of(&long), found("(unreadable)", false));
-        let late = " ".repeat(ERROR_BYTES);
+        let gap = " ".repeat(4 << 10);
         for start in ["", "<?xml version=\"1.0\"?>"] {
-            let late = format!("{start}{late}<Error><Code>a</Code></Error>");
+            let late = format!("{start}{gap}<Error>{gap}<Code>a</Code></Error>");
             assert_eq!(of(&late), found("a", false));
         }
         // However long it takes, and however the answer comes.
