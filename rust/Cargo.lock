@@ -3789,11 +3789,14 @@ dependencies = [
 name = "spt-js"
 version = "6.0.0-alpha.0"
 dependencies = [
+ "fastrand",
+ "regex-lite",
  "rquickjs",
  "rustix",
  "serde",
  "serde_json",
  "spt-core",
+ "tempfile",
 ]
 
 [[package]]

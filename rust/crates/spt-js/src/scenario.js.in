@@ -1,7 +1,7 @@
 // Private host bindings. Only the curated globals below are scenario API.
 (host => {
     "use strict";
-    const { step, exec, sleep, home, env, lookup, nanoTime, print } = host;
+    const { step, exec, sleep, home, env, lookup, nanoTime, print, recording } = host;
     const stringify = JSON.stringify;
     const isObject = value => value !== null && typeof value === "object" && !Array.isArray(value);
 
@@ -41,6 +41,7 @@
                 patch => load(name, supported, configs, [...appended, snapshot(patch)]),
             run,
             start() {
+                if (recording) throw new Error("parallel scenarios are not implemented for replay");
                 // Linear steps block until the engine has actually finished.
                 run();
                 let closed = false;
@@ -63,7 +64,7 @@
         globalThis[name] = load(name, true);
     }
     for (const name of ["ReadVerifyLoad", "ReadRandomRangeLoad", "ReadVerifyRandomRangeLoad", "UpdateRandomRangeLoad"]) {
-        globalThis[name] = load(name, false);
+        globalThis[name] = load(name, recording); // only its reader can refuse it
     }
 
     const environment = Object.assign(Object.create(null), env);

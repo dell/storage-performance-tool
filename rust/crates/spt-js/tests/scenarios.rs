@@ -1,5 +1,5 @@
 use serde_json::{Value, json};
-use spt_js::{Load, execute, validate, validate_path};
+use spt_js::{Event, Load, Output, execute, validate, validate_path};
 use std::{
     fs,
     path::{Path, PathBuf},
@@ -458,4 +458,159 @@ fn local_commands_stream_redirect_and_stay_inside_home() {
     run("new java.lang.ProcessBuilder('sh','-c','rm -f data/items.csv').inheritIO().start().waitFor()").unwrap();
     assert!(!home.join("data/items.csv").exists());
     fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+#[cfg(unix)]
+fn item_files_can_be_prepared_without_a_shell() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("home");
+    fs::create_dir_all(home.join("log/a")).unwrap();
+    let file = |name: &str| home.join("log/a").join(name);
+    let text = |name: &str| fs::read_to_string(file(name)).unwrap();
+    let run = |source: &str| {
+        let source = format!(
+            "const at = {{cwd: 'log/a'}}, to = (path, key = 'to') => ({{...at, stdout: {{[key]: spt.homeDir() + '/log/a/' + path}}}}); {source}"
+        );
+        execute(&source, &json!({}), &home, true, Arc::default(), |_| Ok(()))
+    };
+    fs::write(file("items.csv"), "one\ntwo\nthree\nfour\nfive").unwrap();
+    run("spt.exec(['cp', 'items.csv', 'a'], at);
+         spt.exec(['cat', 'a', 'a'], to('b'));
+         spt.exec(['cat', 'a'], to('b', 'appendTo'));
+         spt.exec(['rm', 'a'], at);
+         spt.exec(['sed', '/^.\\\\{4\\\\}$/d', spt.homeDir() + '/log/a/items.csv'], to('c'));
+         spt.exec(['sed', '-r', '/^.{,4}$/d', 'items.csv'], to('d'));
+         spt.exec(['shuf', 'items.csv'], to('e'));
+         spt.exec(['split', '-l', '2', 'items.csv'], at);
+         spt.exec(['mv', 'xaa', 'items.csv'], at)")
+    .unwrap();
+    assert_eq!(text("b"), "one\ntwo\nthree\nfour\nfive".repeat(3));
+    assert_eq!(
+        (text("c").as_str(), text("d").as_str()),
+        ("one\ntwo\nthree\n", "three\n")
+    );
+    let mixed = text("e");
+    let mut lines: Vec<_> = mixed.lines().collect();
+    lines.sort_unstable();
+    assert_eq!(lines, ["five", "four", "one", "three", "two"]);
+    assert_eq!(
+        [text("items.csv"), text("xab"), text("xac")],
+        ["one\ntwo\n", "three\nfour\n", "five"]
+    );
+    assert!(!file("xaa").exists() && !file("xad").exists() && !file("a").exists());
+    std::os::unix::fs::symlink("/etc/hostname", file("link")).unwrap();
+    fs::write(dir.path().join("outside"), "x").unwrap();
+    for (command, reason) in [
+        ("['rm', 'a']", "there is no such file"),
+        ("['cat', 'a'], to('b')", "No such file"),
+        (
+            "['cat', 'b', 'c'], to('b', 'appendTo')",
+            "b is input and output",
+        ),
+        ("['shuf', 'b'], to('b')", "b is input and output"),
+        ("['cp', 'b', 'b'], at", "b is input and output"),
+        ("['cat', 'b'], at", "needs a file for its output"),
+        ("['cat', 'link'], to('c')", "cannot access helper path"),
+        ("['mv', 'link', 'c'], at", "is no file"),
+        (
+            "['cp', 'b', '../../../outside'], at",
+            "cannot access helper path",
+        ),
+        (
+            "['cat', '/etc/hostname'], to('c')",
+            "cannot access helper path",
+        ),
+        ("['mv', '-f', 'b', 'c'], at", "unsupported scenario command"),
+        ("['split', '-l', '0', 'b'], at", "needs a number of lines"),
+        ("['sed', 'w x', 'b'], to('c')", "unsupported sed script"),
+    ] {
+        let command = match command.contains("], ") {
+            true => command.to_owned(),
+            false => format!("{command}, at"),
+        };
+        let error = run(&format!("spt.exec({command})")).unwrap_err();
+        assert!(error.contains(reason), "{command}: {error}");
+    }
+    assert_eq!(text("c"), "one\ntwo\nthree\n");
+    assert_eq!(text("b").len(), 69);
+}
+
+#[test]
+fn a_recorded_script_does_nothing() {
+    let variables = [("N", "2"), ("RUN_TIME", "90"), ("S3_BUCKET", "old")];
+    let variables = variables.map(|(name, value)| (name.to_owned(), value.to_owned()));
+    let read = |source: &str| spt_js::record(source, &variables.clone().into(), "${HOME}");
+    let events = read(
+        r#"
+        const parent = {storage: {driver: {type: "s3"}}};
+        for (let i = 1; i <= Number(N); i++) {
+            Load.config(parent).config({"load-step-id": "s" + i, load: {step: {limit: {time: RUN_TIME}}}}).run();
+        }
+        print("nothing");
+        var cmd_1 = new java.lang.ProcessBuilder().command("/bin/sh", "-c", "sleep 5s").inheritIO().start();
+        cmd_1.waitFor();
+        java.lang.Thread.sleep(1500);
+        const file = new java.io.File(MONGOOSE_HOME = spt.homeDir(), "log/x");
+        file.getParentFile().mkdirs();
+        new java.lang.ProcessBuilder("cat", "x").directory(file.getParentFile())
+            .redirectOutput(java.lang.ProcessBuilder.Redirect.appendTo(file)).start().waitFor();
+        ReadVerifyLoad.run();
+        if (spt.env("S3_BUCKET") !== "old") throw new Error("no variable");
+    "#,
+    )
+    .unwrap();
+    let step = |class: &str, config: Vec<Value>| {
+        Event::Load(Load {
+            class: class.into(),
+            config,
+            appended: vec![],
+        })
+    };
+    let load = |id| {
+        let own = json!({"load-step-id": id, "load": {"step": {"limit": {"time": "90"}}}});
+        step(
+            "Load",
+            vec![json!({"storage": {"driver": {"type": "s3"}}}), own],
+        )
+    };
+    let argv = |args: &[&str]| args.iter().map(|arg| (*arg).to_owned()).collect();
+    assert_eq!(
+        events,
+        [
+            load("s1"),
+            load("s2"),
+            Event::Command(spt_js::Command {
+                argv: argv(&["/bin/sh", "-c", "sleep 5s"]),
+                ..Default::default()
+            }),
+            Event::Sleep(1500.0),
+            Event::Command(spt_js::Command {
+                argv: argv(&["cat", "x"]),
+                cwd: Some("${HOME}/log".into()),
+                output: Some(Output {
+                    path: "${HOME}/log/x".into(),
+                    append: true
+                }),
+            }),
+            step("ReadVerifyLoad", vec![]),
+        ]
+    );
+    for (source, reason) in [
+        (
+            "Load.start()",
+            "parallel scenarios are not implemented for replay",
+        ),
+        ("Load.config(NOBODY)", "NOBODY is not defined"),
+        (
+            "config.stringVal('item-data-size')",
+            "needs the setting item-data-size of its engine",
+        ),
+        ("while (true) {}", "time limit"),
+        ("while (true) Load.run()", "step limit"),
+        ("Promise.resolve()", "asynchronous"),
+    ] {
+        let error = read(source).unwrap_err();
+        assert!(error.contains(reason), "{source}: {error}");
+    }
 }

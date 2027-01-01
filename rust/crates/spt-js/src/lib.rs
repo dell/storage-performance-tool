@@ -4,6 +4,10 @@
 //! boundary and observe the same cancellation flag during long-running steps.
 
 mod helpers;
+mod record;
+
+pub use helpers::check_command;
+pub use record::{Command, Event, Output, record};
 
 use rquickjs::{
     CaughtError, Context, Ctx, Exception, Function, Object, Runtime, context::EvalOptions, qjs,
@@ -115,10 +119,14 @@ impl Budget {
         }
     }
 
+    /// The time of a helper is not that of the script.
+    fn excuse(&self, since: Instant) {
+        self.deadline.set(self.deadline.get() + since.elapsed());
+    }
+
     fn sleep(&self, millis: f64) -> Result<(), &'static str> {
         self.check()?;
-        let duration =
-            Duration::try_from_secs_f64(millis / 1000.).map_err(|_| "invalid sleep duration")?;
+        let duration = pause(millis)?;
         self.sleep_left.set(
             self.sleep_left
                 .get()
@@ -135,10 +143,18 @@ impl Budget {
     }
 }
 
+fn pause(millis: f64) -> Result<Duration, &'static str> {
+    Duration::try_from_secs_f64(millis / 1000.).map_err(|_| "invalid sleep duration")
+}
+
+/// A node request may sleep only so long. Nobody limits a local script.
+const REMOTE_SLEEP: Duration = Duration::from_secs(120);
+
 fn runtime(
     source: &str,
     cancel: Arc<AtomicBool>,
     script_time: Duration,
+    sleep: Duration,
 ) -> Result<(Context, Rc<Budget>), String> {
     if source.len() > MAX_SOURCE {
         return Err("JavaScript scenario exceeds 1 MiB".into());
@@ -149,7 +165,7 @@ fn runtime(
         stopped: Cell::new(false),
         asynchronous: Cell::new(false),
         steps: Cell::new(0),
-        sleep_left: Cell::new(Duration::from_secs(120)),
+        sleep_left: Cell::new(sleep),
     });
     budget.check()?;
     let rt = Runtime::new().map_err(|e| e.to_string())?;
@@ -169,7 +185,7 @@ fn runtime(
 
 impl ScenarioRuntime for QuickJs {
     fn validate(&self, source: &str) -> Result<(), String> {
-        let (context, _) = runtime(source, Arc::default(), SCRIPT_TIME)?;
+        let (context, _) = runtime(source, Arc::default(), SCRIPT_TIME, REMOTE_SLEEP)?;
         context.with(|ctx| {
             let mut input = source.as_bytes().to_vec();
             input.push(0);
@@ -213,7 +229,8 @@ impl ScenarioRuntime for QuickJs {
             let worker = thread::Builder::new()
                 .name("spt-js".into())
                 .spawn_scoped(scope, move || {
-                    let (context, budget) = runtime(source, cancel, SCRIPT_TIME)?;
+                    let sleep = if trusted { Duration::MAX } else { REMOTE_SLEEP };
+                    let (context, budget) = runtime(source, cancel, SCRIPT_TIME, sleep)?;
                     run(&context, budget, source, config, home, trusted, steps)
                 })
                 .map_err(|e| format!("cannot start scenario runtime: {e}"))?;
@@ -294,7 +311,7 @@ fn dispatch(
         budget.stopped.set(true);
         return Err("load step failed");
     }
-    budget.deadline.set(budget.deadline.get() + start.elapsed());
+    budget.excuse(start);
     budget.check()
 }
 
@@ -322,12 +339,7 @@ fn run(
                 )?,
             )?;
             helpers::install(&ctx, &host, budget.clone(), home, trusted, config)?;
-            let init: Function = ctx.eval(include_str!("scenario.js.in"))?;
-            init.call::<_, ()>((host,))?;
-            let mut options = EvalOptions::default();
-            options.strict = false; // shipped Nashorn scripts assign undeclared globals
-            options.filename = Some("scenario.js".into());
-            ctx.eval_with_options(source, options)
+            evaluate(&ctx, host, source)
         };
         eval().map_err(|e| {
             // Error.message and .stack may themselves be user-defined getters.
@@ -335,6 +347,20 @@ fn run(
             diagnostic(&ctx, e)
         })
     });
+    finish(context, &budget, result)
+}
+
+/// Run a script with the scenario API on top of these host functions.
+fn evaluate<'js>(ctx: &Ctx<'js>, host: Object<'js>, source: &str) -> rquickjs::Result<()> {
+    let init: Function = ctx.eval(include_str!("scenario.js.in"))?;
+    init.call::<_, ()>((host,))?;
+    let mut options = EvalOptions::default();
+    options.strict = false; // shipped Nashorn scripts assign undeclared globals
+    options.filename = Some("scenario.js".into());
+    ctx.eval_with_options(source, options)
+}
+
+fn finish(context: &Context, budget: &Budget, result: Result<(), String>) -> Result<(), String> {
     if budget.cancel.load(Ordering::Acquire) {
         return Err("scenario cancelled".into());
     }
@@ -367,7 +393,13 @@ mod tests {
     #[test]
     fn interrupts_without_cancellation() {
         let source = "while (true) {}";
-        let (context, budget) = runtime(source, Arc::default(), Duration::from_millis(50)).unwrap();
+        let (context, budget) = runtime(
+            source,
+            Arc::default(),
+            Duration::from_millis(50),
+            REMOTE_SLEEP,
+        )
+        .unwrap();
         let (tx, _rx) = mpsc::sync_channel(0);
         let result = run(
             &context,

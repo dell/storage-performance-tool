@@ -4,6 +4,7 @@
 use super::Budget;
 
 mod files;
+mod tools;
 use rquickjs::{Ctx, Exception, Function, Object};
 use serde::Deserialize;
 use serde_json::Value;
@@ -16,6 +17,7 @@ use std::{
     sync::{OnceLock, mpsc},
     time::{Duration, Instant},
 };
+use tools::Tool;
 
 const ENV: &str = "
     APPEND_COUNT BASE_ITEMS_COUNT CONCURRENCY_LEVEL COUNT_LIMIT FILE_NAME
@@ -194,7 +196,7 @@ pub(super) fn install<'js>(
                 ));
             }
             command(&budget, &home, &json, &output, &secrets)
-                .map_err(|e| Exception::throw_type(&ctx, e))
+                .map_err(|e| Exception::throw_type(&ctx, &e))
         })?,
     )?;
     Ok(())
@@ -210,22 +212,23 @@ fn charge(remaining: &Cell<usize>, n: usize) -> Result<(), &'static str> {
     Ok(())
 }
 
+/// What a script gives its helpers.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Command {
+pub(super) struct Command {
     #[serde(default)]
-    argv: Vec<String>,
-    cwd: Option<PathBuf>,
-    mkdir: Option<PathBuf>,
-    stdout: Option<Redirect>,
-    stderr: Option<Redirect>,
+    pub argv: Vec<String>,
+    pub cwd: Option<PathBuf>,
+    pub mkdir: Option<PathBuf>,
+    pub stdout: Option<Redirect>,
+    pub stderr: Option<Redirect>,
     #[serde(default)]
-    merge: bool,
+    pub merge: bool,
 }
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-enum Redirect {
+pub(super) enum Redirect {
     Inherit,
     To(PathBuf),
     AppendTo(PathBuf),
@@ -258,12 +261,33 @@ fn diagnostic(text: String) -> Result<(), &'static str> {
     }
 }
 
-fn redirect(home: &Path, target: Redirect, text: &str) -> Result<(), &'static str> {
-    match target {
-        Redirect::Inherit => diagnostic(text.to_owned()),
-        Redirect::To(path) => files::write(home, &path, false, text),
-        Redirect::AppendTo(path) => files::write(home, &path, true, text),
+fn redirect(home: &Path, target: Redirect, text: &str) -> Result<(), String> {
+    let (path, append) = match target {
+        Redirect::Inherit => return diagnostic(text.to_owned()).map_err(Into::into),
+        Redirect::To(path) => (path, false),
+        Redirect::AppendTo(path) => (path, true),
+    };
+    let mut file = files::create(home, &path)?.begin(append)?;
+    let written = file.write_all(text.as_bytes());
+    written.map_err(|e| format!("cannot write {}: {e}", path.display()))
+}
+
+/// Whether the command helper knows a command and its arguments. It may still
+/// fail on the files that they name.
+pub fn check_command(argv: &[String]) -> Result<(), String> {
+    let args: Vec<&str> = argv.iter().map(String::as_str).collect();
+    match args.as_slice() {
+        ["sleep", seconds] => seconds_of(seconds).map(drop),
+        ["echo", ..] => Ok(()),
+        _ => Tool::parse(&args).map(drop),
     }
+}
+
+fn seconds_of(text: &str) -> Result<f64, String> {
+    let seconds = text.strip_suffix('s').unwrap_or(text).parse::<f64>();
+    let seconds = seconds.map_err(|_| "invalid sleep duration")?;
+    super::pause(seconds * 1000.)?;
+    Ok(seconds)
 }
 
 fn command(
@@ -272,16 +296,16 @@ fn command(
     json: &str,
     output: &Cell<usize>,
     secrets: &Secrets,
-) -> Result<String, &'static str> {
+) -> Result<String, String> {
     budget.check()?;
     if json.len() > 16 * 1024 {
-        return Err("scenario command too long");
+        return Err("scenario command too long".into());
     }
-    let cmd: Command =
+    let mut cmd: Command =
         serde_json::from_str(json).map_err(|_| "invalid scenario command or options")?;
     if let Some(path) = cmd.mkdir {
         if !cmd.argv.is_empty() {
-            return Err("cannot combine mkdir and a scenario command");
+            return Err("cannot combine mkdir and a scenario command".into());
         }
         files::directory(home, &path, true)?;
         return Ok(String::new());
@@ -293,7 +317,7 @@ fn command(
         if line.contains([
             ';', '|', '&', '$', '`', '<', '>', '\n', '\r', '*', '?', '\\', '"', '\'',
         ]) {
-            return Err("unsupported shell syntax in scenario command");
+            return Err("unsupported shell syntax in scenario command".into());
         }
         args = line.split_whitespace().collect();
     }
@@ -302,32 +326,27 @@ fn command(
         files::directory(home, cwd, false)?;
     }
     match args.as_slice() {
-        ["sleep", seconds] => budget.sleep(
-            seconds
-                .parse::<f64>()
-                .map_err(|_| "invalid sleep duration")?
-                * 1000.,
-        )?,
+        ["sleep", seconds] => budget.sleep(seconds_of(seconds)? * 1000.)?,
         ["echo", words @ ..] => {
             stdout = words.join(" ") + "\n";
             charge(output, stdout.len())?;
         }
-        ["rm", "-f", paths @ ..] if !paths.is_empty() => {
-            for path in paths {
-                budget.check()?;
-                let path = Path::new(path);
-                if path.extension().is_none_or(|ext| ext != "csv") {
-                    return Err("cleanup is restricted to scenario CSV files");
-                }
-                let path = cmd
-                    .cwd
-                    .as_deref()
-                    .unwrap_or_else(|| Path::new(""))
-                    .join(path);
-                files::remove(home, &path)?;
+        _ => {
+            let tool = Tool::parse(&args)?;
+            let cwd = cmd.cwd.as_deref().unwrap_or(Path::new(""));
+            let start = Instant::now();
+            let output = match &cmd.stdout {
+                Some(Redirect::To(path)) => Some((&**path, false)),
+                Some(Redirect::AppendTo(path)) => Some((&**path, true)),
+                _ => None,
+            };
+            let writes = tool.writes();
+            tool.run(home, cwd, output, &budget.cancel)?;
+            budget.excuse(start);
+            if writes {
+                cmd.stdout = None;
             }
         }
-        _ => return Err("unsupported scenario command (allowed: sleep, echo, rm -f)"),
     }
     if let Some(target) = cmd.stdout {
         let safe = secrets.scrub(std::mem::take(&mut stdout), usize::MAX);
