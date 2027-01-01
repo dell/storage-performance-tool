@@ -116,10 +116,13 @@ impl Visitor for Named {
 }
 
 impl Named {
-    /// An answer to a request about a `version` has to be about that one.
+    /// An answer to a request about a `version` has to be about that one, and
+    /// any other answer about only one.
     fn check(&self, version: &str) -> Result<(), RequestError> {
         let named = self.0.as_deref().unwrap_or_default();
-        if version.is_empty() || named.is_empty() || named == version {
+        if version.is_empty() && named == AMBIGUOUS {
+            Err(RequestError::Unnamed)
+        } else if version.is_empty() || named.is_empty() || named == version {
             Ok(())
         } else {
             Err(RequestError::OtherVersion)
@@ -470,5 +473,12 @@ mod tests {
         assert_eq!(version, "v.1");
         let mut version = String::from("a~b");
         named("a~b").replace(&mut version).unwrap();
+        // Two different ones are never right.
+        let mut two = named("v.1");
+        two.header("x-amz-version-id", b"v.1");
+        assert_eq!((two.check(""), two.check("v.1")), (Ok(()), Ok(())));
+        two.header("x-amz-version-id", b"v.2");
+        assert_eq!(two.check(""), Err(RequestError::Unnamed));
+        assert_eq!(two.check("v.1"), Err(RequestError::OtherVersion));
     }
 }

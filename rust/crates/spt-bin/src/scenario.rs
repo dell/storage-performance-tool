@@ -814,6 +814,8 @@ impl ValidatedStep {
         let mut views = Vec::new();
         let passed_on = self.loads.last().is_some_and(|load| load.listed);
         let tags = self.loads.iter().any(|load| load.tags);
+        // Whether an earlier load of a pipeline looks at their buckets.
+        let mut trusted = false;
         for load in self.loads {
             let place = load.place;
             // That of all loads of a pipeline.
@@ -824,11 +826,12 @@ impl ValidatedStep {
                 || (place.hands_over() && place.index == 0 && passed_on);
             let op = load.op;
             let opened = load
-                .open(participant, views.pop(), group.as_ref(), stop)
+                .open(participant, views.pop(), trusted, group.as_ref(), stop)
                 .map_err(|error| place.explain(error))?;
             let Some(mut load) = opened else {
                 return Ok(None);
             };
+            trusted |= place.hands_over() && load.target.is_some();
             if listed {
                 let items = &load.plan.items;
                 let base = items.base_path().unwrap_or_default();
@@ -892,11 +895,12 @@ impl ValidatedLoad {
     }
 
     /// None if there is nothing to do. `handed` are the objects that the load
-    /// before this one works on.
+    /// before this one works on. Their buckets can be `trusted`.
     fn open(
         self,
         participant: bool,
         handed: Option<Items>,
+        trusted: bool,
         group: Option<&Group>,
         stop: &dyn Fn() -> bool,
     ) -> Result<Option<PreparedLoad>, StepError> {
@@ -989,9 +993,9 @@ impl ValidatedLoad {
                 let never = stage.is_some_and(|stage| !stage.has_weight());
                 if place.kind == StepKind::Weighted && never {
                     target.leave();
-                } else if place.handed() {
-                    // The first load has found or created the bucket, perhaps
-                    // on another storage node.
+                } else if trusted {
+                    // That load has found or created the bucket, perhaps on
+                    // another storage node.
                     target.trust();
                 }
                 Ok::<_, StepError>(target)

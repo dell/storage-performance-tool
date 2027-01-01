@@ -9,7 +9,7 @@ use spt_driver_s3::Versioning;
 /// How much of an unknown status a notice has.
 const QUOTED: usize = 64;
 /// For a worker that is lost, or has changed too much.
-pub(super) const UNSAID: &str = "a worker did not say which buckets it has changed; SPT may have enabled versioning on some that this log does not name";
+pub(super) const UNSAID: &str = "a worker did not say which buckets it has changed; SPT may have enabled versioning on any bucket of the step, whatever else this log says";
 
 /// What the step has found or done. As in v5, it goes on in any case.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

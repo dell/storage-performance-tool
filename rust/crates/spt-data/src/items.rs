@@ -479,11 +479,14 @@ impl Items {
     pub fn share(self, n: usize, versions: bool) -> Vec<Self> {
         let items = Arc::new(self);
         let versions = versions.then(Versions::new);
-        let view = |_| Self {
+        let view = |place| Self {
             size: items.size,
             paths: Vec::new(),
             ring: None,
-            source: Source::Shared(items.clone(), versions.clone()),
+            source: Source::Shared(
+                items.clone(),
+                versions.as_ref().map(|versions| versions.at(place)),
+            ),
         };
         (0..=n).map(view).collect()
     }
@@ -500,6 +503,13 @@ impl Items {
     pub fn set_version(&self, index: u64, row: u64, version: &str) {
         if let Source::Shared(_, Some(versions)) = &self.source {
             versions.set(index, row, version);
+        }
+    }
+
+    /// No later load gets the object at `row`.
+    pub fn forget_version(&self, row: u64) {
+        if let Source::Shared(_, Some(versions)) = &self.source {
+            versions.forget(row);
         }
     }
 
@@ -695,7 +705,7 @@ impl Items {
                 Ok(0)
             }
             Source::Versioned(file) => file.with_row(index, |row| {
-                let (name, _) = versions::split(row.name);
+                let (name, _) = split(&self.paths, row.name);
                 file_path(buf, &self.paths, self.ring.is_some(), name);
                 row.size
             }),
@@ -716,7 +726,7 @@ impl Items {
         match &self.source {
             _ if self.ring.is_some() => self.path(index, path),
             Source::Versioned(file) => file.with_row(index, |row| {
-                let (name, listed) = versions::split(row.name);
+                let (name, listed) = split(&self.paths, row.name);
                 version.push_str(listed);
                 path.clear();
                 file_path(path, &self.paths, false, name);
@@ -960,6 +970,15 @@ fn file_path(buf: &mut String, paths: &[String], create: bool, name: &str) {
         &paths[0]
     };
     join(buf, base, name);
+}
+
+/// A listed name without its version, and that. It does not have a path of the
+/// step yet, as what is a key of its own in the list is no version. A slash
+/// before such a key does not make it a bucket if a path comes before it.
+fn split<'a>(paths: &[String], name: &'a str) -> (&'a str, &'a str) {
+    let key = name.strip_prefix('/');
+    let key = key.filter(|_| !has_path(name) && !paths[0].is_empty());
+    versions::split(key.unwrap_or(name))
 }
 
 /// The same for a record of a manifest, which has the bucket of an existing

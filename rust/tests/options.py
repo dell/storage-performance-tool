@@ -4,6 +4,7 @@ The server derives the signature that each request needs from what it has
 received, by its own code, and the checksum of each object.
 """
 
+import csv
 import base64
 import hashlib
 import hmac
@@ -559,6 +560,43 @@ def new_objects_do_not_get_the_versions_of_a_list(run, work):
 
 
 @case
+def each_load_knows_what_the_one_before_it_has_found(run, work):
+    work.mkdir(exist_ok=True)
+    names = [f"/fixture/k{i}" for i in range(30)]
+    objects = {name: [(f"v{i}", b"x" * 16, {})] for i, name in enumerate(names)}
+    items, left = mixed.listing(work, objects, names, "items"), work / "left.csv"
+    # The answers about tags name no version, and this load takes the objects in another order.
+    first = stages.load("read", input=stages.file(items))
+    first["load"] |= {"batch": {"size": 10}}
+    first["load"]["op"] |= {"shuffle": True}
+    first["storage"] = {"object": {"tagging": {"enabled": True}}}
+    expected = sorted(f"{name}~v{i}" for i, name in enumerate(names))
+    for route in [], ["--storage-net-interfaces=lo"]:
+        r = run(stages.script(work, "Pipeline", [first, stages.load("read"), stages.load("delete")], VERSIONS, *route),
+                objects=objects, mode=Has(versioning="Enabled"))
+        assert r.code == 0 and r.named("DELETE") == expected, (r.output, r.named("DELETE"))
+    r = run(stages.script(work, "Pipeline", [first, stages.load("read"), stages.load("noop", output=stages.file(left))], VERSIONS),
+            objects=objects, mode=Has(versioning="Enabled"))
+    assert r.code == 0 and sorted(stages.listed(left)) == expected, (r.output, r.named())
+
+
+@case
+def a_load_without_requests_has_looked_at_no_bucket(run, work):
+    work.mkdir(exist_ok=True)
+    objects = {"/fixture/k": [("old", b"x" * 16, {})]}
+    items = work / "items.csv"
+    items.write_text("/fixture/k~old,0,16,0/0\n/missing/k~old,0,16,0/0\n")
+    first = stages.load("noop", input=stages.file(items))
+    with fleet(work, 2) as workers:
+        for route in [], workers.args:
+            r = run(stages.script(work, "Pipeline", [first, stages.load("noop"), stages.load("delete")], VERSIONS, *route), objects=objects, mode=Has())
+            assert r.code == 1 and 'target bucket "missing" does not exist' in r.output, r.output
+            assert not r.versioning() and not r.about(), (r.versioning(), r.about())
+            r = run(stages.script(work, "Pipeline", [first, stages.load("delete")], VERSIONS, *route), objects=objects, mode=Has(["fixture", "missing"]))
+            assert r.code == 0 and r.named("DELETE") == ["/fixture/k~old", "/missing/k~old"], (r.output, r.named())
+
+
+@case
 def no_operation_goes_to_another_version(run, work):
     work.mkdir(exist_ok=True)
     manifest, left = work / "manifest.csv", work / "left.csv"
@@ -635,17 +673,44 @@ def an_answer_about_another_version_is_a_failure(run, work):
             assert r.code == 1 and len(r.about()) == 1 and "another version of the object" in said, (args, r.output, said)
         r = run(args, objects=objects, mode=Has(versioning="Enabled"))
         assert r.code == 0 and "versionId=old" in r.about()[0].target, (args, r.output, r.about())
+    # Without one, the answer can be about any version, but only one.
+    plain = mixed.listing(work, objects, objects, "plain")
+    for storage, good in (Names, True), (NamesTwo, False):
+        r = run(engine("read", 1, *tagging(a=1), f"--item-input-file={plain}"), objects=objects, mode=Has(versioning="Enabled"), storage=storage)
+        assert (r.code == 0) == good and (good or "unusable name" in (r.steps[-1] / "errors.log").read_text()), (r.output, r.about())
     both = objects | {"/fixture/p": [("new", b"x" * 16, {})]}
     pool = mixed.listing(work, both, ["/fixture/p"], "pool")
     for route in [], [lo]:
-        r = run(mixed.script(work, {"delete": 50, "stat": 50}, {}, "--load-op-limit-count=2", *route, pool=pool, deletes=manifest),
+        r = run(mixed.script(work, {"delete": 50, "stat": 50}, {}, "--load-op-limit-count=40", *route, pool=pool, deletes=manifest),
                 objects=both, mode=Has(versioning="Enabled"), storage=Names)
         said = (r.steps[-1] / "errors.log").read_text()
         assert r.named("DELETE") == ["/fixture/k~old"] and "1 storage operations failed" in said and "another version" in said, (r.output, said)
-    r = run(batch(), objects=objects, mode=Has(versioning="Enabled"), storage=Names)
-    assert r.code == 1 and "another version of the object" in r.output + (r.steps[-1] / "errors.log").read_text(), r.output
+    # No budget allows that, and nothing else is deleted after it.
+    rows = lambda r, name: list(csv.DictReader((r.steps[-1] / name).read_text().splitlines()))
+    more = objects | {f"/fixture/l{i}": [("new", b"x" * 16, {})] for i in range(9)}
+    several = work / "several.csv"
+    several.write_text(manifest.read_text() + "".join(f"fixture,l{i},16,new\n" for i in range(9)))
+    for route in [], ["--interfaces=lo"]:
+        r = run(batch("-t", "1", "--items-file", str(several), *route), objects=more, mode=Has(versioning="Enabled"), storage=Names)
+        assert r.code == 1 and "another version of the object" in (r.steps[-1] / "errors.log").read_text(), r.output
+        (wrong,), (request,) = [row for row in rows(r, "delete.objects.csv") if row["request_id"]], rows(r, "delete.requests.csv")
+        assert wrong["key"] == "k" and wrong["error_classification"] == "protocol" and "another version" in wrong["error"], (wrong, r.output)
+        assert len(r.named("DELETE")) == 1 and int(request["duration_us"]) > 0, (r.named(), request)
     r = run(batch(), objects=objects, mode=Has(versioning="Enabled"))
     assert r.code == 0, r.output
+    # It does not prove that the selected one is there either.
+    r = run(batch("--validate-inventory"), objects=objects, mode=Has(versioning="Enabled"), storage=Names)
+    said = (r.steps[-1] / "messages.log").read_text()
+    assert r.code == 1 and "pre-validation failed for 1" in r.output and "another version of the object" in said and not r.named("DELETE"), (
+        r.output, said, r.named())
+    # Nor is it evidence.
+    for storage in Names, NamesTwo:
+        for route in [], [lo]:
+            left = work / f"{storage.__name__}{len(route)}.csv"
+            r = run(engine("delete", 1, VERSIONS, "--storage-integrity-mode=metadata", "--storage-integrity-input-provenance=external",
+                           given, f"--item-output-file={left}", *route), objects=objects, mode=Has(versioning="Enabled"), storage=storage)
+            said = (r.steps[-1] / "errors.log").read_text()
+            assert r.code == 1 and "another version of the object" in said and left.read_text().count("\n") == 1, (r.output, said)
     # Nobody knows which one a new object has.
     r = run(engine("create", 1, VERSIONS), mode=Has(versioning="Enabled"), storage=NamesTwo)
     assert r.code == 1 and "unusable name" in (r.steps[-1] / "errors.log").read_text(), r.output
@@ -717,6 +782,13 @@ def a_name_can_look_like_one_with_a_version(run, work):
     bare.write_text("~k0,0,1024,0/0\nk~v1,0,1024,0/0\n")
     r = run(engine("read", 2, VERSIONS, f"--item-input-file={bare}", "--item-input-path=/fixture/sub", path=""))
     assert sorted(r.named("GET")) == ["/fixture/sub/k~v1", "/fixture/sub/~k0"], (r.output, r.named("GET"))
+    # A slash before a key does not make it a bucket.
+    bare.write_text("/k~old,0,16,0/0\n")
+    objects = {"/fixture/k": [("old", b"x" * 16, {}), ("new", b"y" * 16, {})], "/fixture/k~old": [("new", b"z" * 16, {})]}
+    for args, target in ([], "k~old"), ([VERSIONS], "k?versionId=old"):
+        r = run(engine("delete", 1, *args, f"--item-input-file={bare}", "--item-input-path=/fixture", path=""),
+                objects=objects, mode=Has(versioning="Enabled"))
+        assert r.code == 0 and [seen.target for seen in r.about()] == [f"/fixture/{target}"], (r.output, r.about())
     # Nobody could find this one in a list.
     for names in "v~{}", "v/{}", "v,{}":
         work.with_name(f"{work.name}.csv").unlink(missing_ok=True)

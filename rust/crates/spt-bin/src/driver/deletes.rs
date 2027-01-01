@@ -555,6 +555,10 @@ impl<C: Carrier> Connection for Lane<C> {
             }
             Err(RequestError::Delete(REFUSED)) => (true, End::Answered(refused.into())),
             Err(RequestError::Delete(reason)) => (true, End::Broken(reason.into())),
+            // It has deleted something else, or nobody knows what.
+            Err(reason @ (RequestError::OtherVersion | RequestError::Unnamed)) => {
+                (true, End::Broken(reason.to_string().into()))
+            }
             Err(RequestError::Http(_)) => (true, End::Failed(FAILED.into())),
             Err(_) => (false, End::Failed(FAILED.into())),
         };

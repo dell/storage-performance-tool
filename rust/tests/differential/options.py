@@ -61,7 +61,7 @@ for version in 2, 4:
 unknown = options.VERSIONING.format("<Status>On hold</Status>").encode()
 for name, (versioning, replies) in {"never": (None, ()), "suspended": ("Suspended", ()), "unknown": (unknown, ()),
                                     "unreadable": (b"<Error/>", ()), "closed": (None, {("GET", "fixture?versioning"): 403}),
-                                    "fixed": (None, {("PUT", "fixture?versioning"): 503})}.items():
+                                    "fixed": (None, {("PUT", "fixture?versioning"): 403})}.items():
     case(f"bucket-{name}", [load("create", 20)], [20], VERSIONS, *SERIAL, versioning=versioning, replies=replies)
 for name in options.CHECKSUMS:
     case(f"checksum-{name}", [load("create", 20)], [20], *SERIAL, *options.checksum(name))
