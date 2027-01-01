@@ -31,7 +31,9 @@ import java.util.List;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.BooleanSupplier;
+import java.util.function.IntConsumer;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
@@ -49,6 +51,7 @@ class PartialBatchAdmissionTest {
 	private static final String ERROR = "error";
 	private static final String TERMINAL = "terminal";
 	private static final String EXCEPTION = "exception";
+	private static final int QUEUE_CAPACITY = 16;
 
 	/** Scripts {@code requestNewPath}: an uncached path, as after a failed connect, or a failure. */
 	private static final class ScriptedPathDriver extends CoopStorageDriverMock<DataItem, Operation<DataItem>> {
@@ -77,6 +80,45 @@ class PartialBatchAdmissionTest {
 				throw new IntegrityTerminalException(IntegrityTerminalException.Category.EXECUTION, "terminal");
 			}
 			return path;
+		}
+	}
+
+	/**
+	 * Runs a hook before it prepares each operation, with the count of those prepared before it.
+	 * Nothing leaves its input queue: it has no dispatch task.
+	 */
+	private static final class HookedPrepareDriver extends CoopStorageDriverMock<DataItem, Operation<DataItem>> {
+		private IntConsumer beforePrepare = n -> {};
+		private int prepared;
+
+		HookedPrepareDriver(final Config config) throws Exception {
+			super("hooked-prepare", dataInput(), config, false, 4);
+		}
+
+		@Override
+		protected void doStart() {}
+
+		@Override
+		protected boolean prepare(final Operation<DataItem> op) {
+			beforePrepare.accept(prepared++);
+			return super.prepare(op);
+		}
+
+		long queued() {
+			return operationLifecycle().snapshot().driverQueued();
+		}
+	}
+
+	/** Counts how often the lock is taken, without the nested holds of a thread that has it. */
+	private static final class CountingLock extends ReentrantLock {
+		private int holds;
+
+		@Override
+		public void lock() {
+			super.lock();
+			if (getHoldCount() == 1) {
+				holds++;
+			}
 		}
 	}
 
@@ -215,6 +257,109 @@ class PartialBatchAdmissionTest {
 		}
 	}
 
+	/** The lock is shared with every event loop: one hold per operation parked the generator behind them. */
+	@Test
+	void aBatchTakesTheAdmissionLockOncePerRunOfOperations() throws Exception {
+		final int runs = 2;
+		final int count = runs * CoopStorageDriverBase.OPS_QUEUED_PER_LOCK;
+		try (var driver = new HookedPrepareDriver(config(count, "none"))) {
+			final var lock = new CountingLock();
+			for (final var name : List.of("dispatchLock", "admissionLock")) {
+				final var field = CoopStorageDriverBase.class.getDeclaredField(name);
+				field.setAccessible(true);
+				field.set(driver, lock);
+			}
+			driver.start();
+			final int before = lock.holds;
+			assertEquals(count, driver.put(ops(count), 0, count));
+			assertEquals(runs, lock.holds - before);
+			assertEquals(count, driver.queued());
+		}
+	}
+
+	/** Preparing may hash an object or request a bucket, so a stop must not wait for the whole run. */
+	@Test
+	void aStopEndsTheRunBeforeItsNextOperationIsPrepared() throws Exception {
+		try (var driver = new HookedPrepareDriver(config())) {
+			driver.start();
+			driver.beforePrepare = n -> {
+				if (n == 2) {
+					driver.closeAdmission();
+				}
+			};
+			assertEquals(0, driver.put(ops(8), 0, 8));
+			assertEquals(3, driver.prepared, "none after the operation that was being prepared at the stop");
+			assertEquals(0, driver.queued());
+		}
+	}
+
+	@Test
+	void theDispatchDeadlineEndsTheRunBeforeItsNextOperationIsPrepared() throws Exception {
+		try (var driver = new HookedPrepareDriver(config())) {
+			driver.start();
+			driver.beforePrepare = n -> {
+				if (n == 2) {
+					driver.operationLifecycle().enforceDispatchDeadline(System.nanoTime() - 1);
+				}
+			};
+			assertEquals(0, driver.put(ops(8), 0, 8));
+			assertEquals(3, driver.prepared, "none after the operation that was being prepared at the deadline");
+			assertEquals(0, driver.queued());
+		}
+	}
+
+	@Test
+	void aTerminalFailureIsThrownWhenAdmissionClosesBeforeItsRunIsQueued() throws Exception {
+		try (var driver = new HookedPrepareDriver(config())) {
+			driver.start();
+			driver.beforePrepare = n -> {
+				if (n == 1) {
+					driver.closeAdmission();
+					throw new IntegrityTerminalException(IntegrityTerminalException.Category.EXECUTION, "terminal");
+				}
+			};
+			assertThrows(IntegrityTerminalException.class, () -> driver.put(ops(4), 0, 4));
+			assertEquals(0, driver.queued());
+		}
+	}
+
+	/** Another producer, such as a retry, leaves room for one of the two operations already prepared. */
+	@Test
+	void anErrorIsThrownWhenTheQueueTakesOnlyPartOfItsRun() throws Exception {
+		try (var driver = new HookedPrepareDriver(config())) {
+			driver.start();
+			final var others = ops(QUEUE_CAPACITY - 1);
+			driver.beforePrepare = n -> {
+				if (n == 2) {
+					driver.beforePrepare = other -> {};
+					for (final var other : others) {
+						assertTrue(driver.put(other));
+					}
+					throw new LinkageError("attempted duplicate class definition");
+				}
+			};
+			assertThrows(LinkageError.class, () -> driver.put(ops(4), 0, 4));
+			assertEquals(QUEUE_CAPACITY, driver.queued());
+			assertEquals(QUEUE_CAPACITY, driver.scheduledOpCount(), "the accepted prefix is counted");
+		}
+	}
+
+	/** Hashing a large object takes long enough for event loops to run out of work. */
+	@Test
+	void withIntegrityMetadataEachObjectIsQueuedBeforeTheNextIsHashed() throws Exception {
+		try (var driver = new HookedPrepareDriver(config(QUEUE_CAPACITY, "metadata"))) {
+			driver.start();
+			final var queuedBefore = new ArrayList<Long>();
+			driver.beforePrepare = n -> queuedBefore.add(driver.queued());
+			final var ops = ops(4);
+			assertEquals(4, driver.put(ops, 0, 4));
+			assertEquals(List.of(0L, 1L, 2L, 3L), queuedBefore);
+			for (final var op : ops) {
+				assertNotNull(op.integrityMetadata());
+			}
+		}
+	}
+
 	private static void assertEachOnce(final List<Operation<DataItem>> ops, final List<Operation<DataItem>> results)
 					throws InterruptedException {
 		Thread.sleep(100);
@@ -299,6 +444,10 @@ class PartialBatchAdmissionTest {
 	}
 
 	private static Config config() {
+		return config(QUEUE_CAPACITY, "none");
+	}
+
+	private static Config config(final int queueCapacity, final String integrityMode) {
 		final var storage = mock(Config.class);
 		final var driver = mock(Config.class);
 		final var limit = mock(Config.class);
@@ -310,14 +459,15 @@ class PartialBatchAdmissionTest {
 		when(storage.stringVal("namespace")).thenReturn("test-ns");
 		when(storage.configVal("auth")).thenReturn(auth);
 		when(storage.configVal("integrity")).thenReturn(integrity);
-		when(integrity.stringVal("mode")).thenReturn("none");
+		when(integrity.stringVal("mode")).thenReturn(integrityMode);
 		when(integrity.stringVal("algorithm")).thenReturn("sha256");
 		when(integrity.configVal("input")).thenReturn(input);
 		when(input.stringVal("provenance")).thenReturn("none");
 		when(input.stringVal("expectedProducerId")).thenReturn("");
 		when(auth.stringVal("uid")).thenReturn("user");
 		when(auth.stringVal("secret")).thenReturn("secret");
-		when(storage.intVal("driver-limit-queue-input")).thenReturn(16);
+		when(storage.stringVal("driver-type")).thenReturn("s3");
+		when(storage.intVal("driver-limit-queue-input")).thenReturn(queueCapacity);
 		when(limit.intVal("concurrency")).thenReturn(2);
 		return storage;
 	}
