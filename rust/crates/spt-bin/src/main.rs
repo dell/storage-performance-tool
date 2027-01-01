@@ -4,6 +4,7 @@ mod distributed;
 mod nic_plan;
 mod notices;
 mod phases;
+mod replay;
 mod results;
 mod scope;
 mod status;
@@ -35,6 +36,7 @@ Usage: spt <command> [options]
   engine    Run a step with --key=value engine flags and optional workers
   node      Start a REST listener with optional workers
   verify    Verify local or remote native worker sessions
+  replay    Repeat the workload of an archived run on the S3 storage of today
   nic-plan  Inspect Linux network interfaces and plan IPv4 paths
   status    Show REST node readiness, run state and recent metrics
   results   Show the summary of a run, or list the runs of a directory
@@ -83,7 +85,9 @@ fn command(args: &[String]) -> Outcome {
         "version" if help => println!("Usage: spt version [--json]"),
         "help" | "--help" | "-h" => println!("{HELP}"),
         "run" if help => println!("{}", spt_cli::help()),
-        "run" => return workload(args),
+        "run" => return execute(spt_cli::parse(args).map_err(argument)?),
+        "replay" if help => println!("{}", spt_cli::replay::help()),
+        "replay" => return replay::run(args),
         "verify" if help => println!("{}", spt_cli::verify::help()),
         "verify" => return verify::run(args),
         "nic-plan" if help => println!("{}", spt_cli::nic_plan::help()),
@@ -167,18 +171,23 @@ fn run_id() -> i64 {
         .as_millis() as i64
 }
 
-fn workload(args: &[String]) -> Outcome {
-    let mut run = spt_cli::parse(args).map_err(argument)?;
+/// The settings that all steps of a run share.
+fn configure(run: &spt_cli::Run) -> Result<Config, (u8, String)> {
+    let mut base = Config::load_local().map_err(argument)?;
+    base.apply_args(&run.engine_args).map_err(argument)?;
+    validate_sizes(&base).map_err(argument)?;
+    init(&mut base, run.id).map_err(argument)?;
+    Ok(base)
+}
+
+fn execute(mut run: spt_cli::Run) -> Outcome {
     if !run.warnings.is_empty() {
         spt_tui::diagnostic(format!("Warning: {}", run.warnings.join("\nWarning: ")));
     }
     if !run.notes.is_empty() {
         spt_tui::diagnostic(run.notes.join("\n"));
     }
-    let mut base = Config::load_local().map_err(argument)?;
-    base.apply_args(&run.engine_args).map_err(argument)?;
-    validate_sizes(&base).map_err(argument)?;
-    init(&mut base, run.id).map_err(argument)?;
+    let base = configure(&run)?;
     let source = run.script.as_deref().map(read_script).transpose()?;
     let rt = control()?;
     let mut scenario = Scenario {
@@ -262,6 +271,7 @@ struct Options {
 
 fn options(args: &[String]) -> Result<Options, String> {
     let mut home = env::var_os("SPT_LOG_DIR")
+        .filter(|dir| !dir.is_empty())
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("results"));
     let mut bind = Ipv4Addr::LOCALHOST.into();

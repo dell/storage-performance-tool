@@ -301,14 +301,15 @@ fn describe(
     params.scenario_stored_path = stored.unwrap_or_default();
     params.generated_at = now;
     params.results_root = run.output.to_string_lossy().into_owned();
-    let planned = run
-        .steps
-        .iter()
-        .filter(|step| !deletion::needless(step, &AtomicBool::new(false)))
-        .filter_map(|step| Some(step.id()?.to_owned()));
-    params.expected_step_ids = planned.collect();
-    // Nobody knows the steps of a script before it has run.
-    if run.steps.is_empty() {
+    if !run.steps.is_empty() {
+        let planned = run
+            .steps
+            .iter()
+            .filter(|step| !deletion::needless(step, &AtomicBool::new(false)))
+            .filter_map(|step| Some(step.id()?.to_owned()));
+        params.expected_step_ids = planned.collect();
+    } else if params.expected_step_ids.is_empty() {
+        // Nobody knows the steps of a script of the user before it has run.
         params.expected_step_ids = known;
     }
     let chosen = names
@@ -376,7 +377,9 @@ fn index(run: &Run) -> Result<(), Error> {
     // That of another run can be there and have the same name.
     let script = Path::new(&run.params.scenario_stored_path).file_name();
     let script = script.map(|name| name.to_string_lossy().into_owned());
-    let names = NAMES.map(str::to_owned).into_iter().chain(script);
+    let replay = (run.params.workload_type == spt_cli::replay::NAME).then_some(replay::METADATA);
+    let names = NAMES.into_iter().chain(replay).map(str::to_owned);
+    let names = names.chain(script);
     let known = &run.params.expected_step_ids;
     let index = Index::look(&run.output, Some(run.id), known, names);
     let index = index.map_err(|e| Error::Io("look for the files", e))?;

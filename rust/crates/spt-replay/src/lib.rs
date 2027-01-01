@@ -198,11 +198,42 @@ impl Replay {
         self.steps.iter().map(|step| &*step.step_id)
     }
 
-    /// The concurrency of all steps, if each has the same.
-    pub fn concurrency(&self) -> Option<u32> {
-        let mut all = self.steps.iter().map(|step| step.concurrency);
-        let first = all.next().filter(|n| *n > 0)?;
-        let first = all.all(|n| n == first).then_some(first)?;
-        u32::try_from(first).ok()
+    pub fn shape(&self) -> Shape {
+        fn common<T: Clone + Default + PartialEq>(steps: &[Step], of: impl Fn(&Step) -> &T) -> T {
+            let mut all = steps.iter().map(of);
+            let first = all.next().cloned().unwrap_or_default();
+            match all.all(|one| *one == first) {
+                true => first,
+                false => T::default(),
+            }
+        }
+        let steps = &self.steps[..];
+        let (size, concurrency) = (
+            common(steps, |step| &step.size),
+            common(steps, |step| &step.concurrency),
+        );
+        let mut shape = Shape {
+            size,
+            concurrency: u32::try_from(concurrency).unwrap_or(0),
+            ..Shape::default()
+        };
+        // Neither tells how long a step takes that has both.
+        if steps.iter().all(|step| step.count == 0) {
+            shape.duration = common(steps, |step| &step.duration);
+        }
+        if steps.iter().all(|step| step.duration.is_empty()) {
+            shape.count = common(steps, |step| &step.count);
+        }
+        shape
     }
+}
+
+/// What all steps have in common, as the archive has it. The rest is empty
+/// or 0.
+#[derive(Debug, Default, PartialEq)]
+pub struct Shape {
+    pub size: String,
+    pub concurrency: u32,
+    pub duration: String,
+    pub count: u64,
 }

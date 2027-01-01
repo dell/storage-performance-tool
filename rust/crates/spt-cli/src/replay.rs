@@ -28,6 +28,9 @@ struct Options {
     run: Flags,
 }
 
+/// The workload type in the results of a replay.
+pub const NAME: &str = "replay";
+
 /// The options of a run that a replay has too. The archive decides the rest.
 fn is_option(name: &str) -> bool {
     const KNOWN: [&str; 27] = [
@@ -79,7 +82,7 @@ fn command() -> Command {
         "workload" => Arg::new("workload")
             .value_parser(value_parser!(args::Workload))
             .hide(true),
-        "label" => arg.default_value("replay"),
+        "label" => arg.default_value(NAME),
         name if is_option(name) => arg,
         _ => arg.hide(true),
     };
@@ -146,8 +149,11 @@ pub struct Workload {
     pub script: PathBuf,
     pub bucket: String,
     pub step_ids: Vec<String>,
-    /// That of all steps.
-    pub concurrency: Option<u32>,
+    /// What all steps have in common. The rest is empty or 0.
+    pub size: String,
+    pub concurrency: u32,
+    pub duration: String,
+    pub count: u64,
     /// What the user has not chosen.
     pub selection: Selection,
 }
@@ -176,7 +182,7 @@ fn resolve(options: Options, env: Environment) -> Result<Replay, String> {
         return Err("empty --output-dir".into());
     }
     let (mut run, stamp) = flags.begin(&env)?;
-    run.params.workload_type = "replay".into();
+    run.params.workload_type = NAME.into();
     let mut missing = Vec::new();
     if generate_only {
         // Nobody uses them, and no file has them.
@@ -248,13 +254,16 @@ impl Replay {
             "--output-metrics-bucket-enabled=false".into(),
             "--item-data-dedupable=true".into(),
         ]);
-        let threads = workload.concurrency.unwrap_or(1);
+        let threads = workload.concurrency.max(1);
         run.engine_args
             .push(format!("--storage-driver-limit-concurrency={threads}"));
         let mut given = spt_results::Workload {
             run_id: run.id,
-            threads: workload.concurrency.unwrap_or(0).into(),
+            threads: workload.concurrency.into(),
             bucket: workload.bucket,
+            object_size: workload.size,
+            object_count: workload.count,
+            duration: workload.duration,
             ..Default::default()
         };
         flags.describe_storage(&env, &run, driver, &mut given)?;
@@ -291,7 +300,10 @@ mod tests {
             script: "replay-scenario.js".into(),
             bucket: "then".into(),
             step_ids: vec!["replay-1-create".into()],
-            concurrency: Some(8),
+            size: "1KB".into(),
+            concurrency: 8,
+            duration: String::new(),
+            count: 5,
             selection: Selection::default(),
         }
     }

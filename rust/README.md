@@ -70,9 +70,10 @@ CreateLoad, PreconditionLoad, ReadLoad, UpdateLoad, StatLoad, DeleteLoad, ListLo
 MixedLoad and NoopLoad steps, and
 [PipelineLoad and WeightedLoad](#run-several-loads-in-one-step).
 `.start()` blocks until the step finishes. Async and general
-Java class loading are unavailable. Helpers support sleep, echo and limited
-CSV cleanup without a shell. File helpers require Unix. The 51 shipped source
-files are checked for syntax. Only the supported steps execute.
+Java class loading are unavailable. Helpers support sleep, echo and
+[a few commands for item files](#commands-of-scripts) without a shell. File helpers
+require Unix. The 51 shipped source files are checked for syntax. Only the
+supported steps execute.
 
 ## Read the results of a run
 
@@ -122,6 +123,66 @@ exactly the directory of the run. It has these files:
 - With S3-RDMA, the phase has a line with the requests that moved their payload
   over RDMA and over HTTP. If a worker did not report its counters, a warning
   takes the place of this line.
+
+## Run an archived workload again
+
+`spt replay` takes the launch script and the scenario of an old run of SPT or
+Mongoose from a web server, turns them into a scenario for the storage of
+today and runs that. First look at what it would do:
+
+```sh
+spt replay --from https://archive.example.com/results/42/ --generate-only -O preview
+spt replay --from https://archive.example.com/results/42/ --bucket mine --headless
+```
+
+- The folder needs a listing with links to the files, a launch script (`.sh`)
+  and the scenario that this script names. A results directory of
+  `spt run` has no launch script, so its scenario is for `spt run --scenario`.
+- Endpoints, credentials, workers and the network options come from the same flags
+  and variables as for `spt run`, never from the archive. Without `--bucket` and
+  `S3_BUCKET`, the bucket has the name of the old one.
+- The archive decides sizes, limits, concurrency and the order of the steps. SPT
+  refuses options such as `--threads`, and changes no concurrency if there are more or
+  fewer endpoints or workers than in the archive.
+- Each step gets a new ID, `<label>-<number>-<timestamp>-<operation>`, and paths
+  of item files follow it.
+- SPT never runs a command of an archive. It knows `sleep`, `echo`, `rm`, `cat`,
+  `cp`, `mv`, `shuf`, `split -l` and `sed /REGEX/d` on item files, and refuses
+  others.
+- The report before the start has the source, the target, all steps, the
+  commands and warnings. In a terminal, SPT then waits for Enter.
+  If any step cannot run, nothing starts, and a line
+  `Replay failure class: <class>` names the reason for programs, as in v5.
+- The results directory also gets `replay-scenario.js` and `replay-metadata.json`.
+  With `-O`, they go there instead, together with `defaults.yaml`, which has the
+  settings of the run without its secrets.
+- Downloads follow `HTTPS_PROXY`, `HTTP_PROXY` and `NO_PROXY`. A file can have up to 16 MiB.
+
+Differences from v5:
+
+- A JavaScript archive runs in a recorder that only notes its steps and
+  commands, so variables, loops and functions work, and a name that
+  the program puts together is not missed. Other Java classes are refused.
+- Replays over RDMA run. Rate and size limits of JSON archives
+  and bucket counts of JavaScript archives are kept.
+- A step that reads the objects below a path, without an item file, is refused, and so is a URL
+  with credentials or a query.
+- Settings of a JavaScript archive that SPT does not know are refused by name,
+  and the other ones of v5's `spt replay` that belong to Docker or the Java engine are gone.
+
+### Commands of scripts
+
+Any trusted script can use the same commands without a shell:
+
+```javascript
+const list = spt.homeDir() + "/log/first/items.csv";
+spt.exec(["cat", list, list], {stdout: {to: spt.homeDir() + "/twice.csv"}});
+spt.exec(["shuf", "twice.csv"], {cwd: spt.homeDir(), stdout: {appendTo: "more.csv"}});
+spt.sleep(1500);
+```
+
+Files have to be in the results directory of the run, and a command cannot
+read the file that it writes. A failure ends the scenario.
 
 ## Verify object integrity
 

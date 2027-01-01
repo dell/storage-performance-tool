@@ -188,6 +188,7 @@ jobs:
             script: |
               sudo prlimit --pid $$ --memlock=unlimited:unlimited
               python3 rust/tests/results.py "$binary"
+              python3 rust/tests/replay.py "$binary"
           - name: Same results as v5
             java: true
             script: |

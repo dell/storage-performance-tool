@@ -1,5 +1,5 @@
 //! Archived runs as a user gives them, without a network.
-use spt_replay::{Problem, Replay, Selection, Target, class, convert, fetch, problem};
+use spt_replay::{Problem, Replay, Selection, Shape, Target, class, convert, fetch, problem};
 use std::collections::BTreeMap;
 
 const STAMP: &str = "20260605.121400.000";
@@ -139,7 +139,13 @@ fn a_scenario_in_javascript_is_replayed() {
     assert_eq!(metadata["sourceUrl"], "http://results.example/runs/42/");
     assert_eq!(metadata["steps"][1]["archiveId"], "MAX-R10KB");
     assert_eq!(metadata["steps"][1]["concurrency"], 160);
-    assert_eq!(replay.concurrency(), None);
+    assert_eq!(
+        replay.shape(),
+        Shape {
+            size: "10KB".into(),
+            ..Shape::default()
+        }
+    );
     assert_eq!(replay.step_ids().count(), 2);
 }
 
@@ -161,7 +167,13 @@ fn files_of_the_archive_get_new_places() {
             r#"spt.exec(["rm", "a"]);"#,
         ],
     );
-    assert_eq!(replay.concurrency(), Some(20));
+    let shape = Shape {
+        size: "10MB".into(),
+        concurrency: 20,
+        duration: "60s".into(),
+        count: 0,
+    };
+    assert_eq!(replay.shape(), shape);
 
     let replay = self::replay("sed.json", include_str!("archives/sed_fileprep.json"));
     has(

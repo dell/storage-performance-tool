@@ -156,6 +156,17 @@ pub fn resolve_steps(
         .map_err(step_error)
 }
 
+/// Refuse the steps that a script would run, before it contacts any host.
+pub fn check(scenario: &Scenario, run: &Run, options: &Verify, loads: &[spt_js::Load]) -> Outcome {
+    let hosts = hosts(options);
+    let steps = loads.iter().map(|load| {
+        let (config, appended) = (&load.config, &load.appended);
+        resolve(scenario, Some(run), &hosts, &load.class, config, appended)
+    });
+    let steps = steps.collect::<Result<Vec<_>, _>>().map_err(step_error)?;
+    preflight(&steps, scenario, options).map(drop)
+}
+
 /// Reassign resolved steps to the hosts at `kept`, in launch order.
 fn reassign(steps: &[Resolved], kept: &[usize]) -> Result<Vec<Resolved>, (u8, String)> {
     steps

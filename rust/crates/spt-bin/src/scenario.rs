@@ -358,7 +358,8 @@ impl Scenario {
         self.validated(&self.resolve(class, std::slice::from_ref(overlay), loads)?)
     }
 
-    fn validated(&self, step: &Resolved) -> Result<ValidatedStep, StepError> {
+    /// Nothing is used or created yet.
+    pub fn validated(&self, step: &Resolved) -> Result<ValidatedStep, StepError> {
         ValidatedStep::resolved(step, self.home.clone(), self.trusted, Vec::new())
     }
 

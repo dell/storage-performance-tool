@@ -45,8 +45,10 @@ spt-integrity = { path = "../spt-integrity" }
 spt-js = { path = "../spt-js" }
 spt-orchestrator = { path = "../spt-orchestrator", features = ["controller"] }
 spt-metrics = { path = "../spt-metrics" }
+spt-replay = { path = "../spt-replay" }
 spt-results = { path = "../spt-results" }
 spt-tui = { path = "../spt-tui" }
+spt-web = { path = "../spt-web" }
 
 tempfile = "3"
 serde.workspace = true

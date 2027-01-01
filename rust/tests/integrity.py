@@ -263,8 +263,9 @@ class Run:
             else:
                 # A script says itself where its objects are.
                 target = [] if {"--scenario", "-e"} & set(args) else ["-e", f"http://127.0.0.1:{port}"]
-                target += ["-b", "fixture"] if not {"--scenario", "-b", "--buckets"} & set(args) else []
-                command = ["run", *args, "--headless", *target, "--log-dir", str(work)]
+                target += ["-b", "fixture"] if not {"--scenario", "-b", "--buckets", "replay"} & set(args) else []
+                command = ["run"] if args[0] != "replay" else []
+                command += [*args, "--headless", *target, "--log-dir", str(work)]
             started = time.monotonic()
             process = subprocess.Popen(
                 [options.binary, *command], cwd=work, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
