@@ -24,6 +24,8 @@ import deletes  # noqa: E402  (this file is not found, because the path to the o
 from deletes import AFTER, BEFORE, BOTH, budget, held, refuse, told  # noqa: E402
 
 CASES = {}
+# v5 gives its workers 100 ms for their first counters, and sends nothing if one of them is later.
+LATE = "failed-object counters are unavailable from a participant"
 
 
 def case(name, objects, batch, damage=None, gone=(), code=0, refused=False, chance=False, threads=2, nodes=1, limits=None,
@@ -114,6 +116,14 @@ class Pair(staged.Pair):
     def __init__(self, options, name, work):
         self.options, self.name, self.work, self.case = options, name, work, CASES[name]
         work.mkdir()
+
+    def java(self, directory, script, args):
+        for _ in range(10):
+            code = super().java(directory, script, args)
+            if LATE not in self.output:
+                break
+            shutil.rmtree(directory / "out")
+        return code
 
     def script(self, directory, place):
         case = self.case
