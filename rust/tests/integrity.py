@@ -823,6 +823,7 @@ def unusable_manifests_are_refused_before_any_request(run, work):
         (lambda t: t + "fixture,o000,1,\n", "conflicting sizes"),
         (lambda t: t + "fixture,o009,-1,\n", "invalid size"),
         (lambda t: t + "fixture/o,009,1,\n", "record 5 has a slash in its bucket"),
+        (lambda t: t + "..,fixture/o009,1,\n", "record 5 has only dots for its bucket"),
         (lambda t: "", "manifest must start with the header"),
     ]:
         path.write_text(change(text))

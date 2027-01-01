@@ -295,16 +295,20 @@ The rules and files are those of the [v5 guide](../cli/docs/S3_DELETE.md).
   are looked for until that time is over.
 - The step stops and fails when more than `--max-failed-objects` (100000) objects
   have failed, or more than `--max-failure-percent`. A positive percentage applies
-  after `--failure-budget-grace` (30s), and at the end. Within that budget, failed
-  objects do not change the exit code. An answer that does not name exactly the
-  requested objects stops the step whatever the budget is.
+  after `--failure-budget-grace` (30s), and at the end. A step that the budget has
+  stopped has failed, even if its last requests succeed and the percentage is lower
+  then. Within that budget, failed objects do not change the exit code. An answer
+  that does not name exactly the requested objects stops the step whatever the
+  budget is.
 - `--cleanup` deletes what is left of the run's own objects, for example after a
-  time limit. It does not change the result of the run, and a cancelled run has
-  none.
+  time limit. Its errors are warnings and do not change the exit code, even if a
+  worker is lost. Only if you stop it does the run exit with 1. A cancelled run has
+  no cleanup, and neither has one whose delete left no list of its own.
 - With [workers](#run-a-distributed-step), each one gets its share of the list and
   forms its own requests. The controller applies the budget to their sum.
   `--interfaces` and [`--use-rdma`](#run-s3-over-rdma) apply to all phases, but
-  deletes always use HTTP.
+  deletes always use HTTP, and [listings and checks](#bind-a-local-s3-workload)
+  the kernel route.
 
 The directory of the delete step has these files. With workers, the files of each
 one are beside them as `*.node-NNN.csv`.
@@ -647,7 +651,8 @@ Use `auto`, names or IPv4 addresses. An explicit empty list clears
 `SPT_INTERFACES`. For a standalone engine or trusted script use
 `storage.net.interfaces`. A NIC Set can serve multiple endpoints. Each
 step resolves the endpoints and probes device and source binding before
-bucket setup. Bucket administration uses the first endpoint on the kernel
+bucket setup. Bucket administration, listings and the checks of `delete` before
+and after its measurement use the first endpoint on the kernel
 route. Object connections bind the selected interface and source, including
 on reconnect. The original endpoint name still identifies the host for TLS
 and signing. A failed connection never falls back to an unbound socket.

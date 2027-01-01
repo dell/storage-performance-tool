@@ -104,7 +104,7 @@ impl Marks {
         }
     }
 
-    pub(super) fn see(&self, row: u64, phase: Phase, presence: Presence) {
+    pub(crate) fn see(&self, row: u64, phase: Phase, presence: Presence) {
         self.set(row, 2 + 2 * phase as u32, presence as u8);
     }
 

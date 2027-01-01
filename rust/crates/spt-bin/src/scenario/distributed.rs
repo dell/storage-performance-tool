@@ -576,9 +576,8 @@ impl Collection {
                 _ = tokio::time::sleep(period) => {
                     let Some(started) = observer.started() else { continue };
                     let details = observer.details();
-                    let done = self.deletes.as_ref().map(|deletes| deletes.live(&details));
-                    if let Some((deletes, done)) = self.deletes.as_ref().zip(done.as_ref())
-                        && (deletes.is_over(done, started.elapsed().unwrap_or_default())
+                    if let Some(deletes) = &self.deletes
+                        && (deletes.is_over(&details, started.elapsed().unwrap_or_default())
                             || deletes.is_dry(&details))
                     {
                         observer.end();
@@ -590,10 +589,10 @@ impl Collection {
                     let cuts: Vec<_> = updates.iter().map(|rx| rx.borrow().clone()).collect();
                     if let Some((mut row, periodic)) = metrics.observe_fleet(&nodes, &cuts, started) {
                         let mut entry = self.entry.as_ref().and_then(|m| m.live_node(cuts[0].as_deref()?));
-                        if let Some((deletes, done)) = self.deletes.as_ref().zip(done) {
-                            deletes.describe(&mut row, &done, None);
+                        if let Some(deletes) = &self.deletes {
+                            deletes.describe(&mut row, &deletes.live(&details), None);
                             if let Some((entry, done)) = entry.as_mut().zip(deletes.entry(&details)) {
-                                deletes.describe_entry(entry, done, None);
+                                deletes.describe_entry(entry, done);
                             }
                         }
                         publish(pair(entry, row));
@@ -855,7 +854,7 @@ impl Collection {
             let mut end = end.map_err(io::Error::other)?;
             deletes.describe(&mut row, &end.done, Some(&end.summary));
             if let Some((entry, removed)) = entry_row.as_mut().zip(removed[0].as_ref()) {
-                deletes.describe_entry(entry, removed.done.clone(), Some(&end.summary));
+                deletes.conclude_entry(entry, removed, &end.summary);
             }
             ok = complete && !stopped && !failed && end.is_good();
             if complete

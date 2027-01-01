@@ -34,7 +34,7 @@ pub struct Supplied {
 
 #[derive(clap::Args)]
 pub(super) struct DeleteFlags {
-    /// delete, objects per request (default 100). 1 uses DeleteObject, 2 to 1000 use DeleteObjects.
+    /// delete, objects per request, up to 1000 (default 100). A request for one object uses DeleteObject, and others use DeleteObjects.
     #[arg(long, allow_negative_numbers = true)]
     pub delete_batch_size: Option<i64>,
     /// delete, DESTRUCTIVE: take the objects that are under --prefix now, whoever created them.

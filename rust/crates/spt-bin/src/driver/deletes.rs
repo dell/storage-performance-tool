@@ -108,6 +108,8 @@ pub(crate) struct Deletes {
     journal: OnceLock<Journal>,
     /// Too much has failed to go on.
     over: AtomicBool,
+    /// It was more than the failure budget, which a later success cannot mend.
+    exceeded: AtomicBool,
     /// The step has other engines too, and their controller can end it.
     pub controller: Option<spt_cluster::session::Progress>,
     started: OnceLock<Instant>,
@@ -140,6 +142,7 @@ impl Deletes {
             shards: [].into(),
             journal: OnceLock::new(),
             over: AtomicBool::new(false),
+            exceeded: AtomicBool::new(false),
             controller: None,
             started: OnceLock::new(),
             closed: OnceLock::new(),
@@ -241,9 +244,17 @@ impl Deletes {
         let policy = &self.settings.policy;
         let alone = self.controller.is_none() || !policy.percentage;
         let exceeded = alone && policy.is_exceeded(&tally, Some(elapsed.unwrap_or_default()));
+        if exceeded {
+            self.exceeded.store(true, Relaxed);
+        }
         if tally.broken > 0 || exceeded {
             self.over.store(true, Relaxed);
         }
+    }
+
+    /// Whether the failure budget has ended the step.
+    pub fn is_exceeded(&self) -> bool {
+        self.exceeded.load(Relaxed)
     }
 
     fn is_over(&self) -> bool {

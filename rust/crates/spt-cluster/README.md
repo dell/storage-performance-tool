@@ -296,7 +296,8 @@ worker resolves and probes all its paths, and returns a zero-attempt CSV.
 The session protocol has a typed `NicPaths` artifact with a context for each load of the worker.
 The controller checks identities, endpoints, counts, bytes and completeness,
 then writes each admitted worker's ordinal into its own path file. Per worker,
-the item list, periodic samples and corrupt objects each allow 64 GiB. Statistics use
+the item list, periodic samples, corrupt objects and the two files about deletes
+each allow 64 GiB. Statistics use
 at most 2 MiB per load. Other files each
 allow 16 MiB. Provide temporary storage on both ends for the active step.
 Call `Fleet::close` even after errors to confirm shutdown of surviving

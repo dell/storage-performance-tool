@@ -292,6 +292,7 @@ impl Preflight<'_> {
             }
         }
         let mut fleet = Fleet::new(members);
+        let mut spoiled = false;
         let result = if admitted.len() < options.minimum {
             Err(failure("too few workers admitted".into()))
         } else {
@@ -304,6 +305,7 @@ impl Preflight<'_> {
                 hosts: &hosts,
                 admitted: &admitted,
                 monitor: run.is_none(),
+                spoiled: &mut spoiled,
             };
             if prepared.len() == resolved.len() && admitted.len() == hosts.len() {
                 execution.phases(run, source, prepared)
@@ -313,8 +315,11 @@ impl Preflight<'_> {
             }
         };
         let closed = rt.block_on(fleet.close()).map_err(|e| failure(e.into()));
-        if result.is_err() && closed.is_err() {
+        // What went wrong in a phase that only tidies up is no reason to
+        // doubt the result.
+        if closed.is_err() && (result.is_err() || spoiled) {
             spt_tui::diagnostic("Worker shutdown could not be confirmed.".to_owned());
+            return result;
         }
         result.and(closed)
     }
@@ -328,6 +333,8 @@ struct Execution<'a> {
     build: &'a EngineBuildInfo,
     hosts: &'a [&'a str],
     admitted: &'a [usize],
+    /// A phase has failed that may do so, and perhaps lost a worker.
+    spoiled: &'a mut bool,
 }
 
 impl Execution<'_> {
@@ -398,7 +405,9 @@ impl Execution<'_> {
         phases::run(run, &scenario.cancel, |i, settings| {
             let Some(settings) = settings else {
                 let plan = plans[i].take().expect("a phase is executed once");
-                return self.execute(plan).map_err(failure);
+                let result = self.execute(plan);
+                *self.spoiled |= result.is_err() && run.steps[i].best_effort;
+                return result.map_err(failure);
             };
             let phase = &run.steps[i];
             let overlay = std::slice::from_ref(&settings);

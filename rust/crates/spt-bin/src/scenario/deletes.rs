@@ -87,6 +87,8 @@ pub(super) struct Ending<'a> {
     /// Every object is accounted for.
     pub known: bool,
     pub cancelled: bool,
+    /// More had failed than the step may fail.
+    pub exceeded: bool,
     /// An engine had requested all its objects.
     pub exhausted: bool,
     /// How long requests could take after a stop.
@@ -103,11 +105,11 @@ impl Ending<'_> {
         let findings = parts().map(|part| Findings::of(part.marks, settings.before));
         let findings = Findings::sum(findings);
         let tally = Tally::sum(parts().map(|part| part.tally)).ok_or("impossible delete counts")?;
-        let judged = (settings.policy).judge(&tally, self.known, findings.is_good());
+        let good = findings.is_good();
+        let judged = (settings.policy).judge(&tally, self.known, good, self.exceeded);
         Evidence {
             dir: self.directory,
             settings,
-            after: self.times.looked[Phase::After as usize].is_some(),
             selected: self.selected,
             rows: self.rows,
             parts: self.parts,
@@ -171,6 +173,7 @@ impl Ending<'_> {
         let summary = Summary {
             findings,
             outcome: judged.0,
+            began: findings.missing == 0,
             reconciled: self.known,
             wall: wall(settings, self.began),
         };
@@ -398,6 +401,7 @@ impl PreparedStep {
                 times: deletes.done().times,
                 known,
                 cancelled,
+                exceeded: deletes.is_exceeded(),
                 exhausted: report.stop == Stop::Exhausted,
                 drain: limits.drain,
                 began,
