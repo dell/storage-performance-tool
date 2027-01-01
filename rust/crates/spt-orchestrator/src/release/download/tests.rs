@@ -122,7 +122,7 @@ async fn checksums_are_fresh_even_when_the_archive_is_cached() {
     }
     assert_eq!(
         fetch(&client, dir.path()).await.err(),
-        Some("ambiguous worker archive checksum")
+        Some("ambiguous release checksum")
     );
     let base = format!("GET /dell/storage-performance-tool/releases/download/v{VERSION}");
     let manifest = format!("{base}/SHA256SUMS HTTP/1.1");
@@ -163,7 +163,7 @@ async fn stale_bytes_do_not_authorize_execution_or_replacement() {
     fetch(&client, dir.path()).await.unwrap();
     assert_eq!(
         fetch(&client, dir.path()).await.err(),
-        Some("worker archive checksum mismatch")
+        Some("release checksum mismatch")
     );
     assert_eq!(server.await.unwrap().len(), 4);
     assert_eq!(fs::read(file).unwrap(), b"unrelated");

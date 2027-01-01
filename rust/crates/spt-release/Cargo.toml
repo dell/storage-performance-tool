@@ -1,0 +1,19 @@
+[package]
+name = "spt-release"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+aws-lc-rs.workspace = true
+flate2 = "1"
+hex.workspace = true
+semver = "1"
+serde.workspace = true
+serde_json.workspace = true
+spt-web = { path = "../spt-web" }
+tempfile = "3"
+
+[lints]
+workspace = true

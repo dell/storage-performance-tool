@@ -189,6 +189,12 @@ jobs:
               sudo prlimit --pid $$ --memlock=unlimited:unlimited
               python3 rust/tests/results.py "$binary"
               python3 rust/tests/replay.py "$binary"
+          - name: Updates
+            script: |
+              python3 rust/tests/update.py "$binary"
+              # Only a release replaces itself.
+              SPT_BUILD_RELEASE=true cargo build --locked --manifest-path rust/Cargo.toml -p spt-bin
+              python3 rust/tests/update.py "$binary"
           - name: Same results as v5
             java: true
             script: |

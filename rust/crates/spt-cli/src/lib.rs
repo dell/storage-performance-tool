@@ -15,6 +15,7 @@ mod selection;
 pub mod status;
 mod storage;
 mod tables;
+pub mod update;
 pub mod verification;
 pub mod verify;
 

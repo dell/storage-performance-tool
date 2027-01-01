@@ -37,15 +37,14 @@ park, including the engine shards. Build the executable separately with
    Node record for the [session check](../spt-cluster/README.md#worker-session)
    and retain each participant's record for the fleet assessment.
 
-The [asset names](../../../cli/internal/update/artifact.go) and
-[extraction bounds](../../../cli/internal/update/archive.go) follow the
-Go updater. The archive checksum and the executable digest cover
+The asset names and [extraction bounds](../spt-release/src/archive.rs) are those of
+`spt update`. The archive checksum and the executable digest cover
 different bytes. A version match alone cannot establish either digest.
 
 ## Download a Linux release
 
 The library fetches `SHA256SUMS` on each call, even on a cache hit.
-It uses direct HTTPS without credentials. The process environment's
+It uses HTTPS without credentials, through the HTTP proxy of the environment if there is one. The process environment's
 `SSL_CERT_FILE` or `SSL_CERT_DIR` overrides the platform trust store.
 Use trusted paths. The downloader accepts up to four redirects per asset
 with exact HTTPS authorities among `github.com`,

@@ -8,6 +8,7 @@ mod replay;
 mod results;
 mod scope;
 mod status;
+mod update;
 mod verification;
 mod verify;
 mod worker;
@@ -40,6 +41,7 @@ Usage: spt <command> [options]
   nic-plan  Inspect Linux network interfaces and plan IPv4 paths
   status    Show REST node readiness, run state and recent metrics
   results   Show the summary of a run, or list the runs of a directory
+  update    Replace this executable with the latest release on GitHub
   version   Print build metadata (also -v or --version)";
 
 fn main() -> ExitCode {
@@ -47,7 +49,9 @@ fn main() -> ExitCode {
     match command(&args) {
         Ok(()) => ExitCode::SUCCESS,
         Err((code, message)) => {
-            spt_tui::diagnostic(format!("spt: {message}"));
+            if !message.is_empty() {
+                spt_tui::diagnostic(format!("spt: {message}"));
+            }
             ExitCode::from(code)
         }
     }
@@ -96,6 +100,8 @@ fn command(args: &[String]) -> Outcome {
         "status" => return status::run(args),
         "results" if help => println!("{}", results::USAGE),
         "results" => return results::show(rest),
+        "update" if help => println!("{}", spt_cli::update::help()),
+        "update" => return update::run(args),
         "engine" | "node" if help && !rest.iter().any(|s| s == "--worker-session") => println!(
             "Usage: spt {name} [--log-dir DIR] [--api-bind IP] [--api-port PORT] [--test-hosts LIST] [--cgroup-slice NAME.slice] [--key=value ...]\nUse --run-scenario=FILE.js or --load-op-limit-count=N for standalone execution.\nWith explicit --test-hosts, use --ssh-config FILE, --worker-stage-dir DIR, --min-hosts N or --cgroup-slice NAME.slice for workers. Node submissions support inline mock scenarios only.\nNon-loopback listeners require SPT_API_TOKEN.\n--cgroup-slice requires Linux with unified cgroup v2 and permission to create a system scope."
         ),

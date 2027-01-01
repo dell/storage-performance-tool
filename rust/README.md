@@ -1625,6 +1625,30 @@ python3 rust/tests/cluster_recovery.py rust/target/release/spt
 See [native dependencies](../docs/spec/NATIVE_DEPS.md) and the
 [Java reference cases](tests/differential/README.md) for prerequisites.
 
+## Update SPT
+
+```sh
+spt update --check
+spt update
+spt update --yes --output ./spt-new
+```
+
+`spt update` downloads the latest release for this platform from GitHub,
+compares it with the `SHA256SUMS` of the release, asks, and puts it in the place
+of the running executable. Nothing changes if any of that fails. `--check` only
+looks, and exits with 10 if there is a newer release. `--pre` takes prereleases too.
+
+- Workers need no update of their own, as each run brings its executable with it.
+- A development build does not replace itself, and Windows does not replace a
+  running program. Both can use `--output FILE`.
+- `--timeout` (30s) is the limit for the list of releases and another one
+  for the download.
+- If GitHub has had too many requests from your address, SPT asks again with the
+  token of `SPT_GITHUB_TOKEN` or `GITHUB_TOKEN`. It uses that of `--token` at once.
+- Downloads follow `HTTPS_PROXY` and `NO_PROXY`, and trust the certificates of the
+  system or of `SSL_CERT_FILE`. Unlike in v5, these variables do not come from `.env`.
+- Unlike in v5, wrong options exit with 2, and `SPT_IMAGE` plays no part.
+
 ## Engine Build Identity
 
 The native JSON record uses schema 2. It keeps the schema 1 fields and requires

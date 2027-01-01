@@ -93,7 +93,7 @@ fn exact_unique_checksum_required_before_decoding() {
     let spaced = format!("{hash}\u{00a0}*{ASSET}\n");
     assert_eq!(
         run(&format!("{valid}{spaced}")).err(),
-        Some("ambiguous worker archive checksum")
+        Some("ambiguous release checksum")
     );
     assert!(run(&spaced).is_ok());
     assert!(run(&format!("{hash} {ASSET}.extra\n{valid}")).is_ok());
@@ -109,7 +109,7 @@ fn exact_unique_checksum_required_before_decoding() {
     }
     assert_eq!(
         Payload::release(LinuxAmd64, VERSION, &valid, b"not a gzip").err(),
-        Some("worker archive checksum mismatch")
+        Some("release checksum mismatch")
     );
 }
 
@@ -123,7 +123,7 @@ fn archive_and_checksum_input_caps_are_inclusive() {
     sums.push('\n');
     assert_eq!(
         Payload::release(LinuxAmd64, VERSION, &sums, &archive).err(),
-        Some("worker release asset too large")
+        Some("release asset too large")
     );
 
     // At the compressed limit proceed to checksum validation. One more byte
@@ -131,11 +131,11 @@ fn archive_and_checksum_input_caps_are_inclusive() {
     let bytes = vec![0; 100 * MIB + 1];
     assert_eq!(
         Payload::release(LinuxAmd64, VERSION, "", &bytes[..100 * MIB]).err(),
-        Some("missing worker archive checksum")
+        Some("missing release checksum")
     );
     assert_eq!(
         Payload::release(LinuxAmd64, VERSION, "", &bytes).err(),
-        Some("worker release asset too large")
+        Some("release asset too large")
     );
 }
 

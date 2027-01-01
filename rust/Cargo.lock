@@ -3581,6 +3581,7 @@ dependencies = [
  "spt-metrics",
  "spt-nic",
  "spt-orchestrator",
+ "spt-release",
  "spt-replay",
  "spt-results",
  "spt-tui",
@@ -3847,11 +3848,26 @@ dependencies = [
  "spt-build-info",
  "spt-cluster",
  "spt-core",
+ "spt-release",
  "spt-web",
  "tempfile",
  "tokio",
  "tokio-rustls",
  "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "spt-release"
+version = "6.0.0-alpha.0"
+dependencies = [
+ "aws-lc-rs",
+ "flate2",
+ "hex",
+ "semver",
+ "serde",
+ "serde_json",
+ "spt-web",
+ "tempfile",
 ]
 
 [[package]]

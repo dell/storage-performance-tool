@@ -1,7 +1,7 @@
 //! Only the official release supplies the archive checksum. The cache never does.
-use super::{MAX_CHECKSUMS, MAX_COMPRESSED, checksum};
 use crate::{Payload, Platform, payload::complete};
 use spt_build_info::EngineBuildInfo;
+use spt_release::{CHECKSUMS, MAX_ARCHIVE, MAX_CHECKSUMS, checksum};
 use std::{
     fs::File,
     io::{Read, Write},
@@ -48,7 +48,7 @@ async fn acquire(
 ) -> Result<Payload> {
     let base = format!("{ORIGIN}/v{version}");
     let sums = client
-        .get(&format!("{base}/SHA256SUMS"), MAX_CHECKSUMS)
+        .get(&format!("{base}/{CHECKSUMS}"), MAX_CHECKSUMS)
         .await?;
     let sums = String::from_utf8(sums).map_err(|_| "invalid release checksum list")?;
     let expected = checksum(&sums, asset)?;
@@ -69,9 +69,7 @@ async fn acquire(
             return Ok(payload);
         }
     }
-    let archive = client
-        .get(&format!("{base}/{asset}"), MAX_COMPRESSED)
-        .await?;
+    let archive = client.get(&format!("{base}/{asset}"), MAX_ARCHIVE).await?;
     spawn_blocking(move || {
         let payload = Payload::release(platform, &version, &sums, &archive)?;
         if let Some(file) = path {
@@ -87,7 +85,7 @@ async fn acquire(
 
 fn read_cache(path: &Path) -> Option<Vec<u8>> {
     let metadata = path.symlink_metadata().ok()?;
-    if !metadata.is_file() || metadata.len() > MAX_COMPRESSED as u64 {
+    if !metadata.is_file() || metadata.len() > MAX_ARCHIVE as u64 {
         return None;
     }
     let mut options = File::options();
@@ -100,11 +98,11 @@ fn read_cache(path: &Path) -> Option<Vec<u8>> {
     }
     let file = options.open(path).ok()?;
     let opened = file.metadata().ok()?;
-    if !opened.is_file() || opened.len() > MAX_COMPRESSED as u64 {
+    if !opened.is_file() || opened.len() > MAX_ARCHIVE as u64 {
         return None;
     }
     let mut data = Vec::new();
-    file.take(MAX_COMPRESSED as u64 + 1)
+    file.take(MAX_ARCHIVE as u64 + 1)
         .read_to_end(&mut data)
         .ok()?;
     Some(data)
