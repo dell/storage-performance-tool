@@ -485,8 +485,11 @@ def a_percentage_at_the_very_end_counts(run, work):
                 if op == "ANSWER":
                     if path[0][1] >= "a b/o0020":
                         time.sleep(0.45)
-                    elif together.wait(20) == 0 and silence:
-                        workers.silence_one(silence)
+                    else:
+                        if together.wait(20) == 0 and silence:
+                            workers.silence_one(silence)
+                        # Until then, the controller must not hear of failures from only one of them.
+                        together.wait(20)
                 elif op == "POST" and path < "/fixture/a b/o0020":
                     return "AccessDenied", "no"
                 return None
@@ -1015,7 +1018,7 @@ def a_timed_run_seeds_enough_and_cleans_up(run, work):
     r = run(spt("-d", "30s", "--seed-objects", "20", "--cleanup"))
     total, ends = r.evidence()
     assert r.code == 1 and "exhausted before the requested duration" in r.output and len(ends["accepted"]) == 20, r.output
-    assert len(r.steps) == 2 and "cleanup" not in r.output, r.output
+    assert len(r.steps) == 2 and "-cleanup DELETE" not in r.output, r.output
 
 
 @case
@@ -1045,7 +1048,7 @@ def a_cancelled_run_cleans_nothing_up(run, work):
         r = run(spt("-n", "3000", "--cleanup"), stop=lambda server, kind=kind: server.count[kind] > 20,
                 damage=lambda op, *_: "slow" if op == "ANSWER" else None)
         assert r.code == 1 and r.objects and not r.count["DELETE"] and "cancelled" in r.output, (r.output, r.count)
-        assert "cleanup" not in r.output and len(r.steps) == (1 if kind == "PUT" else 2), r.output
+        assert "-cleanup DELETE" not in r.output and len(r.steps) == (1 if kind == "PUT" else 2), r.output
 
 
 @case

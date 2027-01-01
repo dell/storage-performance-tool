@@ -330,10 +330,11 @@ def every_bucket_is_checked_before_the_first_operation(run, work):
 
 @case
 def a_cleanup_needs_nothing_to_clean(run, work):
-    """None of the PUTs may have succeeded."""
+    """None of the PUTs has succeeded, which fails the run but not its cleanup."""
     r = run(["mixed", "-d", "1s", "--seed-objects", "9", "-t", "4", "--cleanup", "--get-distrib", "40",
              "--stat-distrib", "30", "--put-distrib", "30", "--delete-distrib", "0"], mode="seeds only")
-    assert r.code == 0 and not r.objects and len(r.steps) == 3, r.output
+    assert r.code == 1 and not r.objects and len(r.steps) == 3, r.output
+    assert "every CREATE request of phase Mixed failed" in r.output, r.output
     assert r.created(1) == [] and int(r.rows(1)["CREATE"]["CountFail"]) > 0, r.rows(1)
 
 

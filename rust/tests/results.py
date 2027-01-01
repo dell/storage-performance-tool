@@ -317,7 +317,7 @@ class Lost(rdma_integrity.Storage):
         self.directory = self.home
         try:
             return super().receive()
-        except AssertionError:
+        except (AssertionError, OSError):
             return b"", []
 
 
