@@ -41,8 +41,12 @@ pub struct Report {
     pub zero: std::time::Instant,
 }
 
+type Hear = dyn Fn(usize, &Report) + Send + Sync;
+
 /// Follows a step while the fleet runs it, and can end it early.
 pub struct Observer {
+    /// Gets every report with the index of its participant.
+    hear: Option<Box<Hear>>,
     started: OnceLock<std::time::SystemTime>,
     details: Vec<std::sync::Mutex<Option<Report>>>,
     setups: Vec<OnceLock<Vec<u8>>>,
@@ -52,7 +56,21 @@ pub struct Observer {
 
 impl Observer {
     pub fn new(participants: usize) -> Arc<Self> {
+        Self::create(participants, None)
+    }
+
+    /// Have `hear` called for every report as soon as it comes, also if nobody
+    /// asks for the [details](Self::details) for a while. It must not block.
+    pub fn hearing(
+        participants: usize,
+        hear: impl Fn(usize, &Report) + Send + Sync + 'static,
+    ) -> Arc<Self> {
+        Self::create(participants, Some(Box::new(hear)))
+    }
+
+    fn create(participants: usize, hear: Option<Box<Hear>>) -> Arc<Self> {
         Arc::new(Self {
+            hear,
             started: OnceLock::new(),
             details: (0..participants).map(|_| Default::default()).collect(),
             setups: (0..participants).map(|_| OnceLock::new()).collect(),
@@ -75,6 +93,13 @@ impl Observer {
     /// What the setup of each participant has found, if it got that far.
     pub fn setups(&self) -> impl Iterator<Item = Option<&[u8]>> {
         self.setups.iter().map(|found| Some(&**found.get()?))
+    }
+
+    fn report(&self, index: usize, report: Report) {
+        if let Some(hear) = &self.hear {
+            hear(index, &report);
+        }
+        *self.details[index].lock().unwrap() = Some(report);
     }
 
     /// End the step on all participants as its own limit would.
@@ -709,8 +734,7 @@ impl Run<'_> {
                 && let Some(zero) = control.zero()
             {
                 let details = reply.details.into();
-                let report = Some(Report { details, zero });
-                *self.observer.details[self.index].lock().unwrap() = report;
+                self.observer.report(self.index, Report { details, zero });
             }
             match phase {
                 Phase::Running => sleep(POLL.min(control.lease() / 3)).await,

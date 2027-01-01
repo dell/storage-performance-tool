@@ -564,7 +564,10 @@ impl Collection {
         };
         let mut shown = Instant::now();
         let mut told = None;
-        let observer = Observer::new(inputs.len());
+        let observer = match &self.deletes {
+            Some(deletes) => Observer::hearing(inputs.len(), deletes.ear()),
+            None => Observer::new(inputs.len()),
+        };
         let watch = Some(observer.clone());
         let (run, updates) = fleet.observed_at(inputs, cancel, self.deadline, watch);
         tokio::pin!(run);

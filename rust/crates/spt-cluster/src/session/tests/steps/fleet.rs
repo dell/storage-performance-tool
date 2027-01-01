@@ -419,7 +419,11 @@ async fn nobody_works_if_one_participant_misses_something() {
         ([0, 2], false),
     ] {
         let (mut fleet, _pipes, counts) = searchers(missing).await;
-        let observer = crate::fleet::Observer::new(2);
+        let heard = Arc::new(std::sync::Mutex::new(vec![Vec::new(); 2]));
+        let all = heard.clone();
+        let observer = crate::fleet::Observer::hearing(2, move |index, report| {
+            all.lock().unwrap()[index].push(report.details.clone());
+        });
         let inputs = vec![deletes(look), deletes(look)];
         let (run, _) = fleet.observed_at(inputs, flag(), None, Some(observer.clone()));
         let withheld = look && missing != [0, 0];
@@ -450,7 +454,13 @@ async fn nobody_works_if_one_participant_misses_something() {
         if !withheld {
             // The last poll tells how it ended.
             let last = observer.details();
-            for last in last.into_iter().map(Option::unwrap) {
+            for (last, heard) in last
+                .into_iter()
+                .map(Option::unwrap)
+                .zip(&*heard.lock().unwrap())
+            {
+                // Every poll comes there, also if nobody asks for the last one.
+                assert!(heard.len() > 1 && heard.last() == Some(&last.details));
                 // All of them share the clock of this process.
                 let now = std::time::Instant::now();
                 let told = last.zero + crate::session::clock(now);
