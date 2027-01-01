@@ -277,6 +277,11 @@ impl Index {
         }
     }
 
+    /// Whether it can be that of this run. v5 does not say whose it is.
+    pub(crate) fn is_of(&self, run: i64) -> bool {
+        self.run_id == 0 || run == 0 || self.run_id == run
+    }
+
     /// The index of a run, or what is there if it has left none of its own.
     /// Also says what its reader has to know about it.
     pub(crate) fn of(
@@ -287,7 +292,7 @@ impl Index {
         let run = run.filter(|run| *run != 0);
         let mut note = None;
         if let Some(index) = Self::read(root)? {
-            if index.run_id == 0 || run.is_none_or(|run| run == index.run_id) {
+            if index.is_of(run.unwrap_or(0)) {
                 return Ok((index, None));
             }
             note = Some(format!("{} belongs to another run", super::INDEX));

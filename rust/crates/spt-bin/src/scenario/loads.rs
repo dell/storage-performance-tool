@@ -249,7 +249,9 @@ pub(super) fn open_beside<'a>(
     }
     let dirs = beside.iter().map(|(_, other)| &**other);
     let dirs: Vec<_> = dirs.chain([dir]).collect();
-    artifacts::check_outputs(&dirs, lists)?;
+    // It is <home>/log/<id>.
+    let home = dir.ancestors().nth(2).unwrap_or(dir);
+    artifacts::check_outputs(home, &dirs, lists)?;
     Ok(beside)
 }
 

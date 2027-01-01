@@ -264,7 +264,7 @@ fn steady(
 }
 
 impl Params {
-    pub(crate) fn read(root: &Path) -> Result<Option<Self>, String> {
+    pub fn read(root: &Path) -> Result<Option<Self>, String> {
         match crate::read(&root.join(PARAMS)) {
             Ok(text) => serde_json::from_slice(&text)
                 .map(Some)
@@ -275,7 +275,7 @@ impl Params {
     }
 
     /// Whether its index has to say what it has proved.
-    pub(crate) fn verifies(&self) -> bool {
+    pub fn verifies(&self) -> bool {
         self.workload_type.trim().ends_with("-verify")
     }
 

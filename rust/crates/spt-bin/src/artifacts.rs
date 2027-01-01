@@ -10,6 +10,7 @@ use serde_json::{Value, json};
 use spt_core::WorkerFile;
 use spt_engine::Report;
 use spt_metrics::native::{BUCKETS_STEADY, BUCKETS_TOTAL, BucketNotes, BucketSource, Rows};
+use spt_results::{ENGINES, INDEX, PARAMS};
 use std::{
     fs::{self, File},
     io::{self, Write},
@@ -80,17 +81,26 @@ pub fn open_beside(step: &Path, id: &str, settings: &[Value]) -> Result<PathBuf,
 }
 
 /// Refuse an item list that is a result file in one of the directories of a
-/// step, which are all there by now. Writing the result would replace the list.
+/// step, which are all there by now, or in the `home` of its run. Writing the
+/// result would replace the list.
 pub(crate) fn check_outputs<'a>(
+    home: &Path,
     dirs: &[&Path],
     lists: impl IntoIterator<Item = &'a Path>,
 ) -> Result<(), String> {
+    let summary = spt_results::stored(home);
+    let summary = summary.file_name().unwrap_or_default().to_string_lossy();
+    let of_run = [INDEX, PARAMS, ENGINES, &*summary];
     for list in lists {
         let name = list.file_name().unwrap_or_default().to_string_lossy();
+        let of_run = of_run.iter().any(|own| own.eq_ignore_ascii_case(&name));
         let name = name.to_ascii_lowercase();
-        if !RESULTS.contains(&&*name) && WorkerFile::registered(&name).is_none() {
-            continue;
-        }
+        let of_step = RESULTS.contains(&&*name) || WorkerFile::registered(&name).is_some();
+        let dirs = match (of_run, of_step) {
+            (true, _) => &[home][..],
+            (_, true) => dirs,
+            _ => continue,
+        };
         // An empty one is the working directory.
         let parent = Path::new(".").join(list.parent().unwrap_or(Path::new("")));
         let parent = parent.canonicalize();
@@ -98,7 +108,10 @@ pub(crate) fn check_outputs<'a>(
         for dir in dirs {
             let dir = dir.canonicalize();
             if dir.map_err(|_| "cannot find the step directory")? == parent {
-                return Err("item.output.file cannot be a result file of the step".into());
+                let whose = if of_run { "run" } else { "step" };
+                return Err(format!(
+                    "item.output.file cannot be a result file of the {whose}"
+                ));
             }
         }
     }

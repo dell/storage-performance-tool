@@ -8,19 +8,19 @@ use spt_cli::{
 };
 use spt_core::OpType;
 use spt_integrity::{
-    Completion, Counts, Error, Manifest, Producer, Proven, Sealed,
+    Completion, Counts, Error, HEADER, Manifest, Producer, Proven, Sealed,
     publish::Staged,
     sort, subtract,
     tables::{
-        FAILURES, PERFORMANCE, PERFORMANCE_HEADER, Phase, Work, rate, read_failures,
-        read_performance, write_header,
+        FAILURES, FAILURES_HEADER, PERFORMANCE, PERFORMANCE_HEADER, Phase, Work, rate,
+        read_failures, read_performance, write_header,
     },
     validate, write_record,
 };
 use spt_results::{Digests, INDEX, Index, Integrity, PhaseDigests};
 use std::{
     fs::{self, File},
-    io::{self, Read, Seek, Write},
+    io::{self, BufRead, BufReader, Read, Seek, Write},
     path::{Path, PathBuf},
     sync::atomic::{AtomicBool, Ordering::Relaxed},
     time::Duration,
@@ -71,14 +71,29 @@ fn first_of(files: &[PathBuf]) -> Option<&PathBuf> {
     files.iter().find(|path| path.symlink_metadata().is_ok())
 }
 
-/// The name of a file that only a verification can have left in `root`.
+/// The name of a file that only a verification can have left in `root`. An
+/// ordinary list of items can have the same name, but not the same header.
 pub fn evidence(root: &Path) -> Option<String> {
     // A delete run has the same name for its list.
     let input = Path::new(INPUT);
     let input = [input.to_owned(), Completion::path(input)];
     let files = files().map(PathBuf::from);
     let files = files.filter(|name| !input.contains(name));
-    let files: Vec<_> = files.map(|name| root.join(name)).collect();
+    let headers = [&HEADER[..], &FAILURES_HEADER, &PERFORMANCE_HEADER].map(|one| one.join(","));
+    let is_table = |path: &PathBuf| path.extension().is_some_and(|ext| ext == "csv");
+    let first = |path: &PathBuf| {
+        let mut line = String::new();
+        // A pipe may have no writer.
+        let file = path.is_file().then(|| File::open(path).ok())??;
+        let file = file.take(1 << 10);
+        BufReader::new(file).read_line(&mut line).ok()?;
+        Some(line)
+    };
+    let proof = |path: &PathBuf| {
+        let line = first(path).unwrap_or_default();
+        !is_table(path) || headers.iter().any(|header| header == line.trim_end())
+    };
+    let files: Vec<_> = files.map(|name| root.join(name)).filter(proof).collect();
     let name = first_of(&files)?.file_name()?;
     Some(name.to_string_lossy().into_owned())
 }

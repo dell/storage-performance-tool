@@ -116,7 +116,8 @@ impl Identity {
         let [build] = &self.builds[..] else {
             return false;
         };
-        if build.build_id.is_empty() || build.version.is_empty() && build.revision.is_empty() {
+        let empty = |text: &str| text.trim().is_empty();
+        if empty(&build.build_id) || empty(&build.version) && empty(&build.revision) {
             return false;
         }
         let same =

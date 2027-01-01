@@ -317,13 +317,32 @@ def evidence_of_a_verification_is_never_replaced(run, work):
     assert re.search(rf"│ {first.work.name} .*│ write-verify +│ FAILED ", spt(first, "results", first.work.parent))
     first.report().unlink()
     assert "The verification failed: it has left no index.json" in spt(first, "results", first.work)
+    # The index of another one proves nothing for it.
+    (first.work / "index.json").write_bytes((run(integrity.write_verify(30)).work / "index.json").read_bytes())
+    assert re.search(rf"│ {first.work.name} .*│ write-verify +│ FAILED ", spt(first, "results", first.work.parent))
+    (first.work / "index.json").unlink()
+    # It can have failed before it had any of its files.
+    for path in [*first.work.glob("*.csv"), *first.work.glob("*.complete.json")]:
+        path.unlink()
+    r = run(write(3), directory=first.work)
+    assert r.code == 1 and not r.count and "has the spt_run_params.json of a verification" in r.output, r.output
+    # Any run can give its list the name of one of them.
+    other = work.with_name("named")
+    for _ in range(2):
+        r = run(write(3, f"--engine-override=item.output.file={other}/written.csv"), directory=other)
+        assert r.code == 0 and len((other / "written.csv").read_text().splitlines()) == 3, r.output
+        (other / "written.csv").rename(other / "verified.csv")
+    # But not that of a file that each run has.
+    for name in ("index.json", "spt_named_results_summary.txt"):
+        r = run(write(3, f"--engine-override=item.output.file={other}/{name}"), directory=other)
+        assert r.code == 1 and "item.output.file cannot be a result file of the run" in r.output, r.output
 
 
 @case
 def a_phase_that_only_fails_fails_the_run(run, work):
     items = work.with_name("gone.csv")
     items.write_text("".join(f"{work}-gone-{i},{i},1024,0/0\n" for i in range(5)))
-    script = work.with_name("loads.js")
+    script = work.with_name("failing.js")
     for ids, reason in (((None, None), "every READ request of phase Several failed (5 failed, 0 succeeded)"),
                         (("one-put", "two-read"), "every request of phase Read failed (5 failed, 0 succeeded)")):
         loads = [stages.weighted("create", 50, 5, id=ids[0]), stages.weighted("read", 50, 5, id=ids[1], input=stages.file(items))]
@@ -356,11 +375,15 @@ def a_run_without_a_summary_fails(run, work):
         r = run(write(3), directory=first.work)
         assert r.code == 1 and f"spt: the results summary could not be produced: {text}" in r.output, r.output
         assert "SPT Run Summary" not in r.output and len(r.objects) == 3, r.output
+        assert f"still has the {name} of another run" in r.output, r.output
+        later = spt(first, "results", first.work, code=int(name == "spt_run_params.json"))
+        expected = {"spt_run_params.json": "cannot read", "engine.info.json": "these are the steps of"}
+        assert expected.get(name, "Data moved         30.00 KiB") in later, later
         old.rmdir()
         (first.work / "moved").rename(old)
     # The index of many steps is too large, but the results are not those of the run before.
     step = {"load": {"op": {"limit": {"count": 1}}}, "item": {"data": {"size": "1KB"}}, "storage": {"driver": {"type": "dummy-mock"}}}
-    script = work.with_name("steps.js")
+    script = work.with_name("many.js")
     script.write_text(f"for (let i = 0; i < 9; i++) Load.config({json.dumps(step)}).run();")
     first = run(write(5))
     few = ["prlimit", "--fsize=14000"]

@@ -29,6 +29,8 @@ impl Run {
         // The steps of a verification can end well and prove nothing.
         if state == "COMPLETED" && verifies {
             let index = Index::read(root).ok().flatten();
+            // That of another run proves nothing either.
+            let index = index.filter(|index| index.is_of(params.scenario_params.run_id));
             let proof = index.and_then(|index| index.integrity);
             if proof.is_none_or(|proof| proof.trouble().is_some()) {
                 state = "FAILED".into();

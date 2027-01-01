@@ -6,8 +6,8 @@ use serde_json::Value;
 use spt_cli::Run;
 use spt_integrity::{Error, publish::Staged};
 use spt_results::{
-    Build, DriverStats, ENGINES, Host, INDEX, Identity, Index, Launcher, PARAMS, Phase, Summary,
-    stamp, stored,
+    Build, DriverStats, ENGINES, Host, INDEX, Identity, Index, Launcher, PARAMS, Params, Phase,
+    Summary, stamp, stored,
 };
 use std::{
     collections::BTreeMap,
@@ -149,11 +149,8 @@ pub fn conclude(
         Err((_, error)) => ("FAILED", error.clone()),
     };
     run.params.lifecycle.workload = Phase::new(state, error);
-    let described = replaceable(run)
-        .and_then(|()| {
-            clear(run);
-            describe(run, found, known, source)
-        })
+    let old = clear(run);
+    let described = describe(run, found, known, source)
         .map_err(|e| format!("the options of the run were not saved ({e})"));
     let (mut result, proof) = verification::conclude(rt, run, result);
     let mut text = proof.unwrap_or_default();
@@ -161,7 +158,11 @@ pub fn conclude(
     match described.and_then(|()| summarize(run)) {
         Ok(summary) => text += &summary,
         Err(e) => {
-            let error = format!("the results summary could not be produced: {e}");
+            let mut error = format!("the results summary could not be produced: {e}");
+            if !old.is_empty() {
+                let old = old.join(", ");
+                error += &format!(". The results directory still has the {old} of another run");
+            }
             if result.is_ok() && !stopped {
                 result = Err(failure(error));
             } else {
@@ -190,14 +191,20 @@ fn summarize(run: &Run) -> Result<String, String> {
 }
 
 /// Remove what the run before has said about this directory. Nobody shall find
-/// it there if this run cannot save its own.
-fn clear(run: &Run) {
-    if run.verification.is_none() {
-        for path in [run.output.join(INDEX), stored(&run.output)] {
-            // What cannot be removed cannot be replaced either.
-            let _ = fs::remove_file(path);
-        }
+/// it there if this run cannot save its own. Returns what is still there.
+fn clear(run: &Run) -> Vec<String> {
+    if run.verification.is_some() {
+        return Vec::new();
     }
+    let files = [INDEX, PARAMS, ENGINES].map(|name| run.output.join(name));
+    let files = files.into_iter().chain([stored(&run.output)]);
+    let kept = files.filter(|path| {
+        // What cannot be removed cannot be replaced either.
+        let _ = fs::remove_file(path);
+        path.symlink_metadata().is_ok()
+    });
+    let name = |path: PathBuf| path.file_name().map(|name| name.to_string_lossy().into());
+    kept.filter_map(name).collect()
 }
 
 /// Refuse a results directory with the evidence of a verification, which no
@@ -207,14 +214,20 @@ pub fn replaceable(run: &Run) -> Result<(), Error> {
         return Ok(());
     }
     let reason = match Index::read(&run.output) {
-        Ok(index) => match index.and_then(|index| index.integrity) {
-            Some(_) => "the results directory has the index.json of a verification".into(),
+        Ok(index) => {
+            let proof = index.and_then(|index| index.integrity);
             // It can have failed before it had an index.
-            None => match verification::evidence(&run.output) {
+            let failed = || {
+                let params = Params::read(&run.output).ok().flatten();
+                let verifies = params.is_some_and(|params| params.verifies());
+                verification::evidence(&run.output).or(verifies.then(|| PARAMS.into()))
+            };
+            let name = proof.map(|_| INDEX.to_owned()).or_else(failed);
+            match name {
                 Some(name) => format!("the results directory has the {name} of a verification"),
                 None => return Ok(()),
-            },
-        },
+            }
+        }
         Err(e) => format!("the results directory has an index that nobody can read: {e}"),
     };
     Err(Error::Invalid(format!("{reason}. Use a fresh one")))
