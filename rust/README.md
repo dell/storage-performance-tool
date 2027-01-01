@@ -905,7 +905,8 @@ spt run tables --table-bucket bench --test-vector catalog --namespace-count 100 
   with a new manifest list and new metadata. `tables.metrics.log` counts that as
   `snapshot_commit_retries`. A commit without an answer is not repeated. SPT looks up to four
   times whether the table has it. If not, the operation fails, and `messages.log` says how
-  many failed operations can have a file in the table nevertheless.
+  many failed operations can have a file in the table nevertheless. With workers that is in
+  their own logs, `messages.node-NNN.log`.
 - `--commit-freq-ms` (500) is the time from one start of a writer to its next one. Use 0 to
   measure how many commits the table can take. The time that SPT needs for the data of a
   file and the pause are not part of the operation. Each writer has its next file in memory.
@@ -925,8 +926,10 @@ Runs with the same `--table-name` append to the same table. SPT only writes to t
 own four columns and without partitions, also if another program has made them or has changed
 their files. It stores no file before it has checked that, and none while it cannot find the
 table. If another table gets the same name during a step, the writers stop appending and their
-operations fail. The `compaction` step works with any table, and changes the target size of its
-compactions for good.
+operations fail. SPT knows a table by the location of its files and its UUID, which a table
+without metadata gets from its first commit. Each worker finds out for itself which table it
+is, and a writer cannot tell who made the metadata if the first commit got no answer. The
+`compaction` step works with any table, and changes the target size of its compactions for good.
 
 SPT removes no files: tables stay, and so do the files of commits that failed. Of the snapshots
 that it has made, a table lists the last 100, and those that a branch or tag needs. It lists all

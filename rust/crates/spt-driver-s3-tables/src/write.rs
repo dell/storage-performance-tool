@@ -23,6 +23,8 @@ const AGAIN: u32 = 64;
 /// How long it waits before that, in milliseconds, so that not all of them
 /// come back at once.
 const AWAY: std::ops::Range<u64> = 5..50;
+/// How often a writer looks whether another one has an answer.
+const HEAR: Duration = Duration::from_millis(2);
 /// Of the files with the metadata of a table, which grow with its history.
 const MOST: usize = 64 << 20;
 /// When a process merges its manifests, as Iceberg for Java does. Otherwise
@@ -40,10 +42,33 @@ pub struct Known {
     read: Option<Arc<Table>>,
     /// Which table it is, once any of its metadata is known.
     uuid: Option<String>,
+    /// Commits that would say that, and have no answer yet.
+    first: Vec<First>,
+    /// Metadata of another table with the same name.
+    other: Option<String>,
     /// The manifests that this process has added, with their files.
     own: Vec<(Manifest, Vec<Entry>)>,
     /// One lane merges them.
     merges: bool,
+    /// Of the latest look for the table that is over.
+    turn: u64,
+}
+
+/// A commit to a table without metadata, which makes its UUID.
+struct First {
+    snapshot: i64,
+    token: String,
+    uuid: String,
+}
+
+/// Until it is dropped, the commit with this snapshot has no answer.
+struct Waiting(Arc<Tables>, i64);
+
+impl Drop for Waiting {
+    fn drop(&mut self) {
+        self.0
+            .known(|known| known.first.retain(|one| one.snapshot != self.1));
+    }
 }
 
 /// The right to merge the manifests.
@@ -51,8 +76,7 @@ struct Merging(Arc<Tables>);
 
 impl Drop for Merging {
     fn drop(&mut self) {
-        let known = self.0.known.lock();
-        known.unwrap_or_else(PoisonError::into_inner).merges = false;
+        self.0.known(|known| known.merges = false);
     }
 }
 
@@ -145,10 +169,9 @@ impl Lane {
         if let Some(list) = table.list().map_err(Error::new)? {
             let list = self.get(list).await?;
             let list = manifest::read_list(&list).map_err(Error::new)?;
-            let (files, _) = table.totals().map_err(Error::new)?;
-            if list.is_empty() && files != Some(0) {
+            if list.is_empty() && table.claims_files().map_err(Error::new)? {
                 return Err(Error::new(
-                    "the manifest list of the table is empty, but its snapshot does not say that it has no files",
+                    "the manifest list of the table is empty, but its snapshot says that it has files",
                 ));
             }
             table.manifests = list.into_iter().map(Arc::new).collect();
@@ -158,8 +181,16 @@ impl Lane {
 
     /// The table as it is now, and the token for the next commit.
     async fn latest(&mut self) -> Result<(Arc<Table>, String), Error> {
+        let shared = self.shared.clone();
+        let turn = shared.turns.fetch_add(1, Relaxed);
         let found = self.seek().await;
-        self.shared.unfit.store(found.is_err(), Release);
+        shared.known(|known| {
+            // The answer to an earlier question can come after that to this.
+            if turn >= known.turn {
+                known.turn = turn;
+                shared.unfit.store(found.is_err(), Release);
+            }
+        });
         found
     }
 
@@ -175,6 +206,17 @@ impl Lane {
         Err(Error::new("another table has taken the place of this one"))
     }
 
+    /// Wait as long as a first commit without an answer can show that this
+    /// table is not the one of the step, unless it is `like` one of them.
+    async fn hear(&self, like: impl Fn(&First) -> bool) {
+        let open = |known: &mut Known| {
+            known.uuid.is_none() && !known.first.is_empty() && !known.first.iter().any(&like)
+        };
+        while self.shared.known(open) {
+            tokio::time::sleep(HEAR).await;
+        }
+    }
+
     /// The table at a place, unless that is not the one of this step.
     async fn state(&mut self, place: &Place) -> Result<Option<Arc<Table>>, Error> {
         let shared = self.shared.clone();
@@ -183,6 +225,7 @@ impl Lane {
             return Ok(None);
         }
         if place.metadata.is_empty() {
+            self.hear(|first| first.token == place.token).await;
             // Until a commit each lane has its own idea of the metadata.
             if shared.known(|known| known.uuid.is_some()) {
                 return Ok(None);
@@ -199,9 +242,21 @@ impl Lane {
             Some(table) => table,
             // Somebody else has changed it.
             None => {
+                if shared.known(|known| known.other.as_ref() == Some(&place.metadata)) {
+                    return Ok(None);
+                }
                 let mut table = self.read(place).await?;
                 let uuid = table.uuid().map_err(Error::new)?;
-                if !shared.known(|known| known.is(uuid)) {
+                self.hear(|first| first.uuid.eq_ignore_ascii_case(uuid))
+                    .await;
+                let own = shared.known(|known| {
+                    let own = known.is(uuid);
+                    if !own {
+                        known.other = Some(place.metadata.clone());
+                    }
+                    own
+                });
+                if !own {
                     return Ok(None);
                 }
                 table.fit().map_err(Error::new)?;
@@ -222,21 +277,29 @@ impl Lane {
         }))
     }
 
-    /// Whether a commit without an answer has taken effect, so far as anybody
-    /// can tell. Nothing else can once the table has another token.
+    /// Whether the commit that makes `next` of `table` has taken effect, so
+    /// far as anybody can tell without its answer. It cannot do so later if
+    /// the table has another token.
     async fn has_committed(
         &mut self,
-        snapshot: i64,
-        token: &str,
+        (snapshot, next): (i64, &Table),
+        (table, token): (&Table, &str),
         reason: Error,
     ) -> Result<bool, Error> {
         let mut trouble = None;
         for pause in [0, 50, 150, 450] {
             tokio::time::sleep(Duration::from_millis(pause)).await;
             trouble = match self.latest().await {
-                Ok((table, _)) if table.has(snapshot) => return Ok(true),
-                Ok((_, now)) if now != token => return Err(reason),
-                Ok(_) => None,
+                Ok((now, _)) if now.has(snapshot) || now.follows(next) => return Ok(true),
+                Ok((_, now)) if now == token => None,
+                // All commits since then are known.
+                Ok((now, _)) if now.follows(table) => return Err(reason),
+                Ok(_) => {
+                    self.shared.doubts.fetch_add(1, Relaxed);
+                    return Err(reason.with(
+                        ", and the table has changed since and does not say whether it got the file",
+                    ));
+                }
                 Err(other) => Some(other),
             };
         }
@@ -318,9 +381,21 @@ impl Lane {
             let next = Arc::new(next);
             // Other lanes can see the commit before this one hears of it.
             self.shared.known(|known| known.remember(&next));
+            let mut waiting = None;
+            if table.location.is_empty() {
+                let uuid = next.uuid().map_err(Error::new)?.to_owned();
+                waiting = Some(self.shared.begin(First {
+                    snapshot,
+                    token: token.clone(),
+                    uuid,
+                }));
+            }
             let committed = match self.commit(&next.location, &token).await {
                 Err(reason) if reason.leaves_doubt() => {
-                    self.has_committed(snapshot, &token, reason).await
+                    // Nobody can wait for an answer any more.
+                    drop(waiting.take());
+                    self.has_committed((snapshot, &next), (&table, &token), reason)
+                        .await
                 }
                 known => known,
             };
@@ -444,6 +519,12 @@ fn with_sequence(manifest: &Manifest, sequence: i64) -> Manifest {
 impl Tables {
     fn known<T>(&self, act: impl FnOnce(&mut Known) -> T) -> T {
         act(&mut self.known.lock().unwrap_or_else(PoisonError::into_inner))
+    }
+
+    fn begin(self: &Arc<Self>, first: First) -> Waiting {
+        let waiting = Waiting(self.clone(), first.snapshot);
+        self.known(|known| known.first.push(first));
+        waiting
     }
 
     /// The manifests of this process in `table` that one is to replace now,

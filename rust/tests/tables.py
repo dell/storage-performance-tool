@@ -171,6 +171,19 @@ def a_lost_answer_is_no_second_commit(run, work):
     r = run(step("tableWrite", 2, threads=1), mode=made(replies={("UpdateTableMetadataLocation", 1): 400, ("UpdateTableMetadataLocation", 2): (None,)} | late))
     assert r.code == 1 and r.done()[:2] == (0, 2) and len(r.iceberg().files) == 1 and "HTTP 400" in r.said("errors.log"), (r.output, r.said("errors.log"))
     assert "1 operations failed because nobody knows whether their commits had an effect" in r.said(), r.said()
+    # A compaction can hide whose files a table has, but not which metadata came before.
+    for forgets in False, True:
+        def compacted(server):
+            table = server.table([ARN + "spt-tables", "default", "spt-bench"])
+            server.replace(table)
+            place = "/" + table.metadata[5:]
+            about = json.loads(server.objects[place])
+            about |= {"snapshots": about["snapshots"][-1:]} | ({"metadata-log": []} if forgets else {})
+            server.objects[place] = json.dumps(about).encode()
+
+        r = run(step("tableWrite", 3, threads=1), mode=made(replies={("UpdateTableMetadataLocation", 2): (None,)}, changes={("GetTableMetadataLocation", 4): compacted}))
+        assert r.code == 0 and r.done()[:2] == (3 - forgets, forgets) and len(r.iceberg().files) == 2, (forgets, r.output, r.said("errors.log"))
+        assert ("does not say whether it got the file" in r.said("errors.log")) == ("1 operations failed because nobody knows" in r.said()) == forgets, r.said()
 
 
 @case
@@ -210,6 +223,38 @@ def a_table_that_takes_the_place_of_another_gets_no_files(run, work):
     assert r.code == 1 and r.done()[:2] == (0, 4) and not r.table().commits and not made_files(r), (r.output, r.files)
 
 
+class Held(table_service.Service):
+    """The answer to the first commit comes last."""
+    def answer(self, status, **body):
+        if body.get("metadataLocation") == self.server.mode.get("first commit", ""):
+            end = time.monotonic() + 1
+            while time.monotonic() < end and not self.server.mode["taken"]():
+                time.sleep(0.01)
+        super().answer(status, **body)
+
+
+@case
+def the_first_commit_says_which_table_it_is(run, work):
+    def commits(server):
+        def commit(table, place):
+            del server.commit
+            server.commit(table, place)
+            new = server.buckets["spt-tables"]["default"]["spt-bench"] = table_service.Table()
+            new.place = table.place
+            if begins:
+                server.begin(new)
+            server.mode |= {"first commit": place, "taken": lambda: new.commits}
+        server.commit = commit
+
+    for begins in True, False:
+        r = run(step("tableWrite", 6, threads=2, commitFreqMs=20), mode=made(changes={("UpdateTableMetadataLocation", 1): commits}), handler=Held)
+        assert r.code == 0 and r.done()[:2] == (1, 5) and not r.table().commits, (begins, r.output, r.table().commits)
+        assert "another table has taken the place of this one" in r.said("errors.log"), r.said("errors.log")
+        if begins:
+            # Each writer looks at it once at most.
+            assert 1 <= r.files.count(("GET", "/" + r.table().metadata[5:], 0)) <= 2, r.files
+
+
 def made_files(r):
     """How many data files there are, whether the table has them or not."""
     return sum(path.endswith(".parquet") for method, path, _ in r.files if method == "PUT")
@@ -235,12 +280,33 @@ def an_old_answer_is_about_the_same_table(run, work):
     checked(r, 3)
 
 
+class Old(table_service.Service):
+    """One of the writers hears of the table after the other one has not found it twice."""
+    def answer(self, status, **body):
+        server = self.server
+        if "warehouseLocation" in body:
+            with server.lock:
+                server.mode["found"] = found = server.mode.get("found", 0) + 1
+                before = server.count["GetTableMetadataLocation"]
+                if found == 2:
+                    del server.buckets["spt-tables"]["default"]["spt-bench"]
+            end = time.monotonic() + 10
+            while found == 2 and server.count["GetTableMetadataLocation"] < before + 3 and time.monotonic() < end:
+                time.sleep(0.01)
+            if found == 2:
+                server.mode["files"] = sum(path.endswith(".parquet") for method, path, _ in server.files if method == "PUT")
+        super().answer(status, **body)
+
+
 @case
 def no_more_files_are_made_without_a_table(run, work):
     for looks, there in (4, 1), (1, 4):
         r = run(step("tableWrite", 5, threads=1), mode=made(replies={("GetTableMetadataLocation", 3 + n): 503 for n in range(looks)}))
         assert r.code == 0 and r.done()[:2] == (there, 5 - there) and made_files(r) == there + 1, (looks, r.output, r.files)
         checked(r, there)
+    # An old answer does not change that.
+    r = run(step("tableWrite", 8, threads=2, commitFreqMs=200), mode=made(), handler=Old)
+    assert r.code == 1 and r.done()[:2] == (0, 8) and r.server.mode["files"] == made_files(r), (r.output, r.server.mode, r.files)
 
 
 @case
@@ -411,6 +477,11 @@ def other_tables_are_left_alone(run, work):
         r = run(step("tableWrite", 3), mode=made(like=first.server))
         assert r.code == 1 and text in r.said("errors.log") and not r.count["UpdateTableMetadataLocation"], (change, r.said("errors.log"))
         assert r.done() == (0, 3, 0) and not r.count["PUT"], (r.done(), r.files)
+    # A snapshot need not say how many files it has.
+    unsaid["snapshots"][-1]["summary"] = {"operation": "append"}
+    first.objects |= {place: json.dumps(unsaid).encode(), "/" + lists.snapshot["manifest-list"][5:]: empty}
+    r = run(step("tableWrite", 3), mode=made(like=first.server))
+    assert r.code == 0 and r.done()[:2] == (3, 0) and len(r.iceberg().files) == 3, (r.output, r.said("errors.log"))
 
 
 @case

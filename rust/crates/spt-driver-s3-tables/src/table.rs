@@ -175,6 +175,16 @@ impl Table {
         Ok((total("total-data-files"), total("total-files-size")))
     }
 
+    /// Whether the current snapshot says that the table has any.
+    pub fn claims_files(&self) -> Result<bool, String> {
+        let current = self.current()?;
+        let claims = |name: &str| {
+            let total = current.and_then(|current| current["summary"][name].as_str());
+            total.is_some_and(|total| total.parse() != Ok(0u64))
+        };
+        Ok(claims("total-data-files") || claims("total-delete-files") || claims("total-records"))
+    }
+
     /// The same number from its manifests.
     pub fn listed(&self) -> u64 {
         self.sum(|manifest| i64::from(manifest.files[0]) + i64::from(manifest.files[1]))
@@ -198,6 +208,15 @@ impl Table {
         // The table forgets its oldest snapshots, but not their files.
         with_id(snapshots, "snapshot-id", snapshot).is_some()
             || self.manifests.iter().any(|one| one.snapshot == snapshot)
+    }
+
+    /// Whether this table was the other one before, or still is, so far as it
+    /// says so itself.
+    pub fn follows(&self, other: &Self) -> bool {
+        let mut log = array(&self.metadata, "metadata-log").iter();
+        !other.location.is_empty()
+            && (self.location == other.location
+                || log.any(|one| one["metadata-file"] == other.location))
     }
 
     /// Check that files of SPT can belong to the table. One without any

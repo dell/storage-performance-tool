@@ -26,12 +26,17 @@ impl Lane {
     /// The number of data files of the table, and how large they are, if it
     /// says that. No request begins after the deadline.
     async fn count(&mut self, deadline: Option<Instant>) -> Result<(u64, Option<u64>), Error> {
+        // Nothing interrupts the work with an answer.
+        let in_time = || match deadline {
+            Some(deadline) if Instant::now() >= deadline => {
+                Err(Error::new("it is too late for another request"))
+            }
+            _ => Ok(()),
+        };
         let place = self.place().await?;
+        in_time()?;
         let mut table = self.read(&place).await?;
-        // Nothing could interrupt the work with its metadata.
-        if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
-            return Err(Error::new("it is too late for another request"));
-        }
+        in_time()?;
         let (number, size) = table.totals().map_err(Error::new)?;
         let number = match number {
             Some(number) => number,
