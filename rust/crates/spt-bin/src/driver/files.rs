@@ -1,0 +1,245 @@
+//! Loads whose objects are files. A system call about one can block for as long
+//! as a file system likes, so the lanes leave it to other threads, of which
+//! each operation in flight has its own.
+use super::{
+    Plan,
+    mixed::{Choice, Settings},
+    split,
+};
+use crate::artifacts::Note;
+use serde_json::Value;
+use spt_core::OpType;
+use spt_data::{ItemPlan, Items};
+use spt_driver_fs as fs;
+use spt_engine::{Failure, Sample};
+use std::{
+    io,
+    sync::{
+        Arc, OnceLock,
+        atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed},
+    },
+    time::{Duration, Instant},
+};
+
+/// How long the end of a load waits for files that nobody waits for any more.
+const LATE: Duration = Duration::from_secs(10);
+
+/// What the lanes of a load with files share.
+#[derive(Default)]
+pub(crate) struct Files {
+    /// The first thing that went wrong.
+    pub error: OnceLock<String>,
+    state: Arc<State>,
+}
+
+#[derive(Default)]
+struct State {
+    stop: AtomicBool,
+    /// Calls without an end.
+    running: AtomicUsize,
+}
+
+struct Running(Arc<State>);
+
+impl Running {
+    fn new(state: &Arc<State>) -> Self {
+        state.running.fetch_add(1, Relaxed);
+        Self(state.clone())
+    }
+}
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        self.0.running.fetch_sub(1, Relaxed);
+    }
+}
+
+pub(crate) fn are_used(v: &Value) -> bool {
+    v["storage"]["driver"]["type"] == "fs"
+}
+
+/// Refuse what nothing does to files, and what v5 ignores or never ends.
+pub(crate) fn validate(v: &Value, op: OpType) -> Result<(), String> {
+    if !are_used(v) {
+        return Ok(());
+    }
+    let object = &v["storage"]["object"];
+    let directory = v["item"]["output"]["path"].as_str();
+    let refusal = if matches!(op, OpType::Stat | OpType::Update | OpType::List) {
+        format!("has no {} operation", op.as_str())
+    } else if op == OpType::Create && directory.is_none_or(str::is_empty) {
+        "needs item.output.path, the directory of new files".into()
+    } else if split::are_asked(v, op)? {
+        "stores and reads whole files and needs item.data.ranges.threshold=0".into()
+    } else if object["versioning"] == true || object["tagging"]["enabled"] == true {
+        "has no versions or tags of objects".into()
+    } else {
+        return Ok(());
+    };
+    Err(format!("the fs storage driver {refusal}"))
+}
+
+/// Refuse operations on files that nobody has named, and those of a mixed step
+/// that files do not have.
+pub(crate) fn check(items: &ItemPlan, op: OpType, mix: Option<&Settings>) -> Result<(), String> {
+    if let Some(mix) = mix {
+        if mix.has(OpType::Stat) {
+            return Err("the fs storage driver has no stat operation".into());
+        }
+    } else if matches!(op, OpType::Read | OpType::Delete) && !items.has_inventory() {
+        let op = op.as_str();
+        return Err(format!(
+            "the fs storage driver needs item.input.file, a list of the files to {op}"
+        ));
+    }
+    Ok(())
+}
+
+impl Plan {
+    /// The items of an operation, which those of a mixed step choose.
+    fn source(&self, choice: Option<&Choice>) -> &Items {
+        let chosen = self.mix.as_ref().zip(choice);
+        chosen.map_or(&self.items, |(mix, choice)| mix.source(&self.items, choice))
+    }
+
+    /// For the log of the step.
+    pub(crate) fn first_error(&self) -> Option<String> {
+        let file = self.files.as_ref().and_then(|files| files.error.get());
+        let storage = || Some(self.storage_error.get()?.to_string());
+        file.cloned().or_else(storage)
+    }
+}
+
+/// Once the lanes of these loads have ended, some calls can still go on for
+/// operations that the step gave up. Wait for them, and say how many do not
+/// end.
+pub(crate) fn settle<'a>(plans: impl Iterator<Item = &'a Plan> + Clone) -> Option<Note> {
+    let states = plans.filter_map(|plan| Some(&plan.files.as_ref()?.state));
+    for state in states.clone() {
+        state.stop.store(true, Relaxed);
+    }
+    let since = Instant::now();
+    loop {
+        let left: usize = states
+            .clone()
+            .map(|state| state.running.load(Relaxed))
+            .sum();
+        if left == 0 {
+            return None;
+        }
+        if since.elapsed() >= LATE {
+            let seconds = LATE.as_secs();
+            let text = format!(
+                "{left} operations on files have not ended {seconds} s after the others, and nobody waits for them any more"
+            );
+            return Some(("WARN", text));
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// An operation on a file, with the buffers of its lane.
+struct Job {
+    plan: Arc<Plan>,
+    choice: Option<Choice>,
+    op: OpType,
+    row: u64,
+    size: u64,
+    path: String,
+    scratch: Vec<u8>,
+    began: Instant,
+    running: Running,
+}
+
+/// The bytes of a new file.
+struct Content<'a> {
+    items: &'a Items,
+    row: u64,
+    path: &'a str,
+    scratch: &'a mut Vec<u8>,
+}
+
+impl fs::Content for Content<'_> {
+    fn piece(&mut self, from: u64) -> io::Result<&[u8]> {
+        let piece = self.items.piece(self.row, self.path, from, self.scratch);
+        piece.map_err(io::Error::other)
+    }
+}
+
+impl Job {
+    fn run(&mut self) -> Result<Sample, fs::Error> {
+        let (path, stop) = (&*self.path, &self.running.0.stop);
+        let mut sample = Sample {
+            bytes: 0,
+            latency_us: 0,
+            first_byte_us: None,
+        };
+        match self.op {
+            OpType::Create => {
+                let mut content = Content {
+                    items: self.plan.source(self.choice.as_ref()),
+                    row: self.row,
+                    path,
+                    scratch: &mut self.scratch,
+                };
+                sample.bytes = fs::create(path, &mut content, stop)?;
+            }
+            OpType::Read => {
+                let scratch = &mut self.scratch;
+                let contents = fs::read(path, self.size, scratch, self.began, stop)?;
+                sample.bytes = contents.bytes;
+                // As in v5, an answer begins when all of it is there.
+                sample.latency_us = micros(self.began.elapsed());
+                sample.first_byte_us = contents.first.map(micros);
+            }
+            _ => fs::delete(path)?,
+        }
+        Ok(sample)
+    }
+}
+
+fn micros(time: Duration) -> u64 {
+    time.as_micros().max(1) as u64
+}
+
+/// Do an operation on the file at `row`, and replace `path` by its own.
+pub(crate) async fn perform(
+    plan: &Arc<Plan>,
+    files: &Files,
+    (op, row, choice): (OpType, u64, Option<Choice>),
+    path: &mut String,
+    scratch: &mut Vec<u8>,
+) -> Result<Sample, Failure> {
+    let items = plan.source(choice.as_ref());
+    let size = items.local_path(row, path).map_err(Failure::Fatal)?;
+    if op == OpType::Noop {
+        return Ok(Sample {
+            bytes: 0,
+            latency_us: 0,
+            first_byte_us: None,
+        });
+    }
+    let mut job = Job {
+        plan: plan.clone(),
+        choice,
+        op,
+        row,
+        size: size as u64,
+        path: std::mem::take(path),
+        scratch: std::mem::take(scratch),
+        began: Instant::now(),
+        running: Running::new(&files.state),
+    };
+    let done = tokio::task::spawn_blocking(move || {
+        let result = job.run();
+        (result, job.path, job.scratch)
+    });
+    let (result, own, buffer) = done
+        .await
+        .map_err(|_| Failure::Fatal("an operation on a file broke off".into()))?;
+    (*path, *scratch) = (own, buffer);
+    result.map_err(|reason| {
+        files.error.get_or_init(|| reason.to_string());
+        Failure::Storage
+    })
+}

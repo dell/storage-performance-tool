@@ -321,6 +321,86 @@ fn assembled(items: &Items, index: u64, part: usize) -> (Vec<u8>, Vec<u8>) {
 }
 
 #[test]
+fn pieces_make_up_the_object_with_its_stamps() {
+    let config = json!({"item":{
+        "output":{"path":"bucket"},
+        "naming":{"type":"serial","seed":-1},
+        "data":{"size":10_000,"input":{"layer":{"size":4099},"compressibility":40}},
+    }});
+    let check = |items: &Items, index| {
+        let mut path = String::new();
+        let size = items.local_path(index, &mut path).unwrap();
+        let (mut scratch, mut pieces) = (vec![], vec![]);
+        let whole = items.payload(index, &path, &mut scratch).unwrap().to_vec();
+        loop {
+            let from = pieces.len() as u64;
+            let piece = items.piece(index, &path, from, &mut scratch).unwrap();
+            if piece.is_empty() {
+                break;
+            }
+            pieces.extend_from_slice(piece);
+        }
+        assert!(pieces.len() == size && pieces == whole, "{index}");
+    };
+    for (layer, dedupable) in [(4099, true), (4099, false), (100, false), (10_000, false)] {
+        let mut config = config.clone();
+        config["item"]["data"]["input"]["layer"]["size"] = json!(layer);
+        config["item"]["data"]["dedupable"] = json!(dedupable);
+        let items = Items::from_config(&config, "CREATE").unwrap();
+        [0, 7, 4098].iter().for_each(|index| check(&items, *index));
+        let file = Input::new(b"bucket/a,fff,9000,3/0\nb,1,0,0/0\n");
+        let mut listed = file.config();
+        listed["item"]["data"] = config["item"]["data"].clone();
+        let items = Items::from_config(&listed, "CREATE").unwrap();
+        [0, 1].iter().for_each(|index| check(&items, *index));
+    }
+}
+
+#[test]
+fn files_have_the_paths_of_v5() {
+    let path = |items: &Items, index| {
+        let mut path = String::from("replaced");
+        items.local_path(index, &mut path).unwrap();
+        path
+    };
+    for (base, prefix, expected) in [
+        ("/data", "", "/data/1"),
+        ("/data/", "a/", "/data/a/1"),
+        ("data", "/a", "data/a1"),
+        ("./data", "", "./data/1"),
+        ("/data", "/data/a", "/data/a1"),
+        // Another directory, and one that only begins with the same text.
+        ("/data", "data/a", "/data/data/a1"),
+        ("/data", "/database/", "/data/database/1"),
+        ("/", "a", "/a1"),
+        ("", "a/", "a/1"),
+    ] {
+        let config =
+            json!({"item":{"output":{"path":base},"naming":{"type":"serial","prefix":prefix}}});
+        let items = Items::from_config(&config, "CREATE").unwrap();
+        assert_eq!(path(&items, 0), expected, "{base} {prefix}");
+        let views = items.share(1, false);
+        assert_eq!(path(&views[1], 0), expected);
+    }
+    let file = Input::new(b"/data/a,0,1,0/0\nsub/b,0,2,0/0\nc,0,3,0/0\n/d,0,4,0/0\n");
+    let mut config = file.config();
+    let of = |config: &Value, op| {
+        let items = Items::from_config(config, op).unwrap();
+        [0, 1, 2, 3].map(|index| path(&items, index))
+    };
+    assert_eq!(of(&config, "READ"), ["/data/a", "sub/b", "c", "/d"]);
+    config["item"]["input"]["path"] = json!("data");
+    assert_eq!(
+        of(&config, "READ"),
+        ["/data/a", "sub/b", "/data/c", "/data/d"]
+    );
+    config["item"]["input"]["path"] = Value::Null;
+    config["item"]["output"]["path"] = json!("/data");
+    let expected = ["/data/a", "/data/sub/b", "/data/c", "/data/d"];
+    assert_eq!(of(&config, "CREATE"), expected);
+}
+
+#[test]
 fn parts_make_up_the_object_except_for_stamps() {
     let mut config = json!({"item":{
         "output":{"path":"/bucket"},

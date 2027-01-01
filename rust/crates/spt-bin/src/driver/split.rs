@@ -32,7 +32,7 @@ mod board;
 mod journal;
 mod settings;
 pub(crate) use journal::{LIFECYCLE, LIFECYCLE_HEADER, PARTS, PARTS_HEADER};
-pub(crate) use settings::Settings;
+pub(crate) use settings::{Settings, are_asked};
 
 /// How long a lane waits if no route is free.
 const PAUSE: Duration = Duration::from_millis(10);

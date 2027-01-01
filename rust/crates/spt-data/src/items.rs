@@ -4,7 +4,7 @@ use crate::manifest::{Manifest, first_segment, has_path, open_existing};
 use crate::names::Versions;
 use crate::naming::Naming;
 use crate::payload::{Content, PreparedPayload};
-use crate::{DEFAULT_LAYER_SIZE, DEFAULT_SEED, SeedRingBuffer, SizeBounds, fnv1a_64};
+use crate::{CHUNK_SIZE, DEFAULT_LAYER_SIZE, DEFAULT_SEED, SeedRingBuffer, SizeBounds, fnv1a_64};
 use serde_json::Value;
 use spt_core::{OpType, buckets::Buckets, versions};
 use spt_integrity::{Completion, Record, publish::open};
@@ -714,6 +714,46 @@ impl Items {
         }
     }
 
+    /// The same for an object that is a file, whose path can be relative. A
+    /// name that begins with the path of the step is the whole path.
+    pub fn local_path(&self, index: u64, buf: &mut String) -> Result<usize, String> {
+        buf.clear();
+        let create = self.ring.is_some();
+        match &self.source {
+            Source::Generated(names) => {
+                let start = local_base(buf, &self.paths[0]);
+                names.name(index, buf);
+                local_join(buf, start);
+                Ok(self.size)
+            }
+            Source::File(file) | Source::Versioned(file) => file.with_row(index, |row| {
+                if create {
+                    let start = local_base(buf, &self.paths[0]);
+                    buf.push_str(row.name);
+                    local_join(buf, start);
+                } else if has_path(row.name) || self.paths[0].is_empty() {
+                    buf.push_str(row.name);
+                } else {
+                    file_path(buf, &self.paths, false, row.name);
+                }
+                row.size
+            }),
+            Source::Canonical(manifest) => {
+                let record = manifest.record(index)?;
+                if create {
+                    let start = local_base(buf, &self.paths[0]);
+                    buf.push_str(&record.key);
+                    local_join(buf, start);
+                } else {
+                    record.path(buf);
+                }
+                usize::try_from(record.size).map_err(|_| "unsupported object size".into())
+            }
+            Source::Listing(_) => Err("files cannot be listed".into()),
+            Source::Shared(items, _) => items.local_path(index, buf),
+        }
+    }
+
     /// Like [Self::path], and replace `version` with that of the object. It is
     /// empty for the latest one. A list only has the versions of existing
     /// objects, and never that of a new one with the same name.
@@ -792,6 +832,33 @@ impl Items {
         let (ring, mut content) = self.content(index, path)?;
         content.offset = content.offset.wrapping_add(from);
         content.size = size;
+        Ok(content.fill(ring, scratch)?.0)
+    }
+
+    /// The bytes of a new object from `from` on, or the first ones of them, for
+    /// a target that takes an object of any size bit by bit. Together they are
+    /// the same as [Self::payload].
+    pub fn piece<'a>(
+        &'a self,
+        index: u64,
+        path: &str,
+        from: u64,
+        scratch: &'a mut Vec<u8>,
+    ) -> Result<&'a [u8], String> {
+        let (ring, mut content) = self.content(index, path)?;
+        let left = content.size.saturating_sub(from as usize);
+        if left == 0 {
+            return Ok(&[]);
+        }
+        content.offset = content.offset.wrapping_add(from);
+        content.size = if content.layer == 0 && content.stamp.is_none() {
+            // What the ring has without a break.
+            ring.len() - (content.offset % ring.len() as u64) as usize
+        } else {
+            // Each stamp is at the start of a chunk of the object.
+            (ring.len() / CHUNK_SIZE).max(1) * CHUNK_SIZE
+        }
+        .min(left);
         Ok(content.fill(ring, scratch)?.0)
     }
 
@@ -952,6 +1019,27 @@ fn file_path(buf: &mut String, paths: &[String], create: bool, name: &str) {
         &paths[0]
     };
     join(buf, base, name);
+}
+
+/// Put a path before the name of a file that comes next, and say where that
+/// starts.
+fn local_base(buf: &mut String, path: &str) -> usize {
+    buf.push_str(path);
+    if !path.is_empty() && !path.ends_with('/') {
+        buf.push('/');
+    }
+    buf.len()
+}
+
+/// As in v5, the path goes if the name has it. Unlike in a request, both have to
+/// be absolute or relative.
+fn local_join(buf: &mut String, start: usize) {
+    let (base, name) = buf.split_at(start);
+    if name.starts_with(base) {
+        buf.drain(..start);
+    } else if !base.is_empty() && name.starts_with('/') {
+        buf.remove(start);
+    }
 }
 
 /// A listed name without its version, and that. It does not have a path of the

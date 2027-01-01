@@ -2674,6 +2674,7 @@ dependencies = [
  "spt-config",
  "spt-core",
  "spt-data",
+ "spt-driver-fs",
  "spt-driver-rdma",
  "spt-driver-s3",
  "spt-engine",
@@ -2771,6 +2772,14 @@ dependencies = [
  "spt-integrity",
  "tempfile",
  "thiserror",
+]
+
+[[package]]
+name = "spt-driver-fs"
+version = "6.0.0-alpha.0"
+dependencies = [
+ "libc",
+ "tempfile",
 ]
 
 [[package]]

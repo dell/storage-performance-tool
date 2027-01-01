@@ -3,6 +3,7 @@ pub(crate) mod buckets;
 pub(crate) mod by_bucket;
 pub(crate) mod carrier;
 pub(crate) mod deletes;
+pub(crate) mod files;
 pub(crate) mod integrity;
 pub(crate) mod listing;
 pub(crate) mod mixed;
@@ -53,6 +54,8 @@ pub struct Plan {
     /// Lists of the objects name their versions.
     pub versions: bool,
     pub storage_error: OnceLock<RequestError>,
+    /// Only if the objects are files.
+    pub files: Option<files::Files>,
     pub mix: Option<mixed::Mix>,
     /// Only if the step has several loads.
     pub stage: Option<stages::Stage>,
@@ -143,7 +146,10 @@ impl Plan {
         let (mut path, mut version) = (String::new(), String::new());
         let written = succeeded(&latest)
             .try_for_each(|row| {
-                let size = self.items.last_path(row, &mut path, &mut version);
+                let size = match &self.files {
+                    Some(_) => self.items.local_path(row, &mut path),
+                    None => self.items.last_path(row, &mut path, &mut version),
+                };
                 let size = size.map_err(io::Error::other)?;
                 if self.versions {
                     versions::add(&mut path, &version);
@@ -262,7 +268,7 @@ impl Connection for Lane {
         } else {
             plan.items.path(row, &mut self.path)
         };
-        let size = size.map_err(Failure::Fatal)?;
+        let mut size = size.map_err(Failure::Fatal)?;
         let sample = if let Some(client) = &mut self.client {
             let sent = 'sent: {
                 let (method, data) = match plan.op {
@@ -303,6 +309,15 @@ impl Connection for Lane {
                 latency_us: client.latency_us(),
                 first_byte_us: Some(client.ttfb_us()),
             }
+        } else if let Some(files) = &plan.files {
+            let work = (plan.op, row, None);
+            let (path, scratch) = (&mut self.path, &mut self.scratch);
+            let sample = files::perform(plan, files, work, path, scratch).await?;
+            if plan.op == OpType::Read {
+                // It may have been cut since somebody listed it.
+                size = sample.bytes as usize;
+            }
+            sample
         } else {
             if plan.versions {
                 // Nothing asks for it, but a list still has it.
@@ -571,7 +586,7 @@ impl TargetSettings {
             );
         }
         match v["storage"]["driver"]["type"].as_str() {
-            Some("dummy-mock") => return Ok(None),
+            Some("dummy-mock" | "fs") => return Ok(None),
             _ if s3 && op == OpType::Noop => return Ok(None),
             _ if s3 => {}
             _ => return Err("driver unavailable in the native single-node build".into()),

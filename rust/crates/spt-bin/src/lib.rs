@@ -20,6 +20,7 @@ use spt_config::Config;
 pub fn build() -> EngineBuildInfo {
     let features = [
         "dummy-mock",
+        "fs",
         "js",
         "s3",
         #[cfg(all(

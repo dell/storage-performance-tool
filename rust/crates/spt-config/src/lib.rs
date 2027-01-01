@@ -407,7 +407,7 @@ impl Config {
 
 fn check(values: &Value) -> Result<(), String> {
     let missing = match values["storage"]["driver"]["type"].as_str() {
-        Some("s3" | "dummy-mock" | "mock" | "http" | "fs") => None,
+        Some("s3" | "dummy-mock" | "mock" | "fs") => None,
         Some("s3-rdma") => (!cfg!(feature = "rdma")).then_some("rdma"),
         Some("s3-aws") => (!cfg!(feature = "s3-aws")).then_some("s3-aws"),
         Some("s3-tables") => (!cfg!(feature = "s3-tables")).then_some("s3-tables"),

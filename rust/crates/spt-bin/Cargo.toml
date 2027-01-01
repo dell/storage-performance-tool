@@ -34,6 +34,7 @@ spt-api = { path = "../spt-api" }
 spt-cli = { path = "../spt-cli" }
 spt-core = { path = "../spt-core" }
 spt-data = { path = "../spt-data" }
+spt-driver-fs = { path = "../spt-driver-fs" }
 spt-driver-s3 = { path = "../spt-driver-s3" }
 spt-engine = { path = "../spt-engine" }
 spt-integrity = { path = "../spt-integrity" }

@@ -52,13 +52,18 @@ fn whole(v: &Value, op: OpType) -> Option<&'static str> {
     }
 }
 
+/// Whether the settings of this load ask for objects in parts.
+pub(crate) fn are_asked(v: &Value, op: OpType) -> Result<bool, String> {
+    Ok(threshold(v)? > 0 && matches!(op, OpType::Create | OpType::Read))
+}
+
 impl Settings {
     /// None for a load whose objects are never in parts.
     pub fn parse(v: &Value, op: OpType, kind: StepKind) -> Result<Option<Self>, String> {
-        let threshold = threshold(v)?;
-        if threshold == 0 || !matches!(op, OpType::Create | OpType::Read) {
+        if !are_asked(v, op)? {
             return Ok(None);
         }
+        let threshold = threshold(v)?;
         if Policy::from_config(v)?.is_some() {
             return Err("load.op.read.range conflicts with active item.data.ranges fixed, random or threshold settings".into());
         }

@@ -712,7 +712,7 @@ pub fn run_beside<W: Workload>(
         error: std::sync::Mutex::new(None),
         fatal: AtomicBool::new(false),
     });
-    let cpus = affinity::allowed_cpus();
+    let cpus: Arc<[usize]> = affinity::allowed_cpus().into();
     let (tx, rx) = mpsc::channel();
     let start = Instant::now();
     let mut workers = Vec::new();
@@ -723,13 +723,23 @@ pub fn run_beside<W: Workload>(
         let worker = state.clone();
         let cpu = cpus.get((taken + id) % cpus.len().max(1)).copied();
         let tx = tx.clone();
+        let cpus = cpus.clone();
         let result = thread::Builder::new()
             .name(format!("spt-io-{id}"))
             .spawn(move || {
                 if let Some(cpu) = cpu {
                     let _ = affinity::pin_current_thread(cpu);
                 }
-                let runtime = match Builder::new_current_thread().enable_all().build() {
+                let mut runtime = Builder::new_current_thread();
+                // Calls that block have threads of their own, as many as there
+                // can be operations. They start with the CPU of this one.
+                runtime
+                    .enable_all()
+                    .max_blocking_threads(worker.limits.concurrency.max(512))
+                    .on_thread_start(move || {
+                        let _ = affinity::keep_current_thread(&cpus);
+                    });
+                let runtime = match runtime.build() {
                     Ok(rt) => rt,
                     Err(_) => {
                         worker.fail("cannot create I/O runtime".into());

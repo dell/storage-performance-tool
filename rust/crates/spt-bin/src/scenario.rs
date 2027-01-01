@@ -200,6 +200,8 @@ struct ValidatedLoad {
     mock_root: Option<String>,
     /// The name of an object can have its version.
     versions: bool,
+    /// The objects are files.
+    files: bool,
     /// The requests are for the tags of objects.
     tags: bool,
     target: Option<driver::TargetSettings>,
@@ -573,6 +575,7 @@ impl ValidatedLoad {
         }
         driver::buckets::validate(v, op, kind)?;
         driver::special::validate(v, op, kind)?;
+        driver::files::validate(v, op)?;
         metrics = driver::buckets::measure(metrics, v)?;
         let ranges = ranges::Settings::parse(v, op, kind)?;
         let split = split::Settings::parse(v, op, kind)?;
@@ -605,6 +608,9 @@ impl ValidatedLoad {
             }
             _ => ItemPlan::parse(elsewhere.as_ref().unwrap_or(v), op.as_str())?,
         };
+        if driver::files::are_used(v) {
+            driver::files::check(&items, op, mixed.as_ref())?;
+        }
         if deletes.is_some() {
             // It has evidence of its own.
             integrity = None;
@@ -743,6 +749,7 @@ impl ValidatedLoad {
             mock_root,
             versions: spt_core::versions::are_used(v),
             tags: target.is_some() && driver::special::has_tags(v),
+            files: driver::files::are_used(v),
             target,
             listed: output.is_some() || received.listed,
             output,
@@ -930,6 +937,7 @@ impl ValidatedLoad {
             batch,
             mock_root,
             versions,
+            files,
             target,
             output,
             tags: _,
@@ -1057,6 +1065,7 @@ impl ValidatedLoad {
             mock_root,
             versions,
             storage_error: OnceLock::new(),
+            files: files.then(Default::default),
             mix: mix.map(|mix| mix.with_shards(limits.shards)),
             stage: None,
             deletes: deletes.map(|deletes| deletes.with_shards(limits.shards)),
@@ -1274,9 +1283,11 @@ impl PreparedStep {
         };
         // The measured time ends before the devices are released.
         step.metrics.finish();
+        let late = driver::files::settle(std::iter::once(&*step.plan));
         let notes = step.client.iter().flat_map(|client| client.summary());
         let shards = step.plan.shards.as_ref();
-        let notes: Vec<_> = notes.chain(shards.and_then(|s| s.summary())).collect();
+        let notes = notes.chain(shards.and_then(|s| s.summary()));
+        let notes: Vec<_> = notes.chain(late).collect();
         artifacts::note(&step.directory, &id, &notes)
             .map_err(|_| "cannot write the notes of the step")?;
         if let Some(paths) = &paths
@@ -1353,7 +1364,7 @@ impl PreparedStep {
         if let Some(path) = created.filter(|_| whole && !cancelled && !shared) {
             mixed::conclude(&step.directory, &id, &path, &final_row)?;
         }
-        if let Some(reason) = step.plan.storage_error.get() {
+        if let Some(reason) = step.plan.first_error() {
             let text = format!("{failed} storage operations failed. First error: {reason}");
             artifacts::complain(&step.directory, &text)
                 .map_err(|_| "cannot write storage failure evidence")?;

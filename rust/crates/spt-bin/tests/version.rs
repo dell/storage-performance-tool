@@ -26,7 +26,7 @@ fn version_forms_share_one_build() {
     assert!(output.status.success());
     assert!(output.stderr.is_empty());
     let record: EngineBuildInfo = serde_json::from_slice(&output.stdout).unwrap();
-    let mut features = vec!["dummy-mock".into(), "js".into(), "s3".into()];
+    let mut features = vec!["dummy-mock".into(), "fs".into(), "js".into(), "s3".into()];
     if cfg!(all(
         target_os = "linux",
         any(target_arch = "x86_64", target_arch = "aarch64")

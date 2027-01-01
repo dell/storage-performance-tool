@@ -2,6 +2,7 @@
 resolver = "3"
 members = [
     "crates/spt-api",
+    "crates/spt-driver-fs",
     "crates/spt-driver-s3",
     "crates/spt-driver-rdma",
     "crates/spt-http",

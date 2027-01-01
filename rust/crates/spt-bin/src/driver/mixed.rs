@@ -507,6 +507,15 @@ impl Mix {
         }
     }
 
+    /// Where the chosen object comes from.
+    pub fn source<'a>(&'a self, items: &'a Items, choice: &Choice) -> &'a Items {
+        match choice.source {
+            Source::New | Source::Created => items,
+            Source::Pool => self.pool.as_ref().unwrap_or(items),
+            Source::Listed => self.deletes.as_ref().unwrap_or(items),
+        }
+    }
+
     /// The object now exists, so a later operation can delete it.
     pub fn created(&self, choice: &Choice) {
         if let Some((created, _)) = &self.created {
@@ -592,6 +601,10 @@ impl MixedLane {
                 latency_us: client.latency_us(),
                 first_byte_us: Some(client.ttfb_us()),
             }
+        } else if let Some(files) = &plan.files {
+            let work = (choice.op, choice.row, Some(*choice));
+            let (path, scratch) = (&mut self.path, &mut self.scratch);
+            files::perform(plan, files, work, path, scratch).await?
         } else {
             Sample {
                 bytes: match choice.op {

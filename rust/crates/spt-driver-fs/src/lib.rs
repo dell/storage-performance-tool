@@ -1,0 +1,239 @@
+//! Files as the objects of a load. Every call blocks until its file is done,
+//! so each operation in flight needs a thread.
+use std::{
+    fmt,
+    fs::{File, OpenOptions},
+    io::{self, Read, Write},
+    path::Path,
+    sync::atomic::{AtomicBool, Ordering::Relaxed},
+    time::{Duration, Instant},
+};
+
+/// How much of a file is read at once.
+pub const PIECE: usize = 1 << 20;
+
+/// Why an operation on a file has failed.
+#[derive(Debug)]
+pub struct Error {
+    act: &'static str,
+    path: String,
+    reason: io::Error,
+}
+
+impl Error {
+    /// Nobody waits for the operation any more.
+    pub fn is_interrupted(&self) -> bool {
+        self.reason.kind() == io::ErrorKind::Interrupted
+    }
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "cannot {} {}: {}", self.act, self.path, self.reason)
+    }
+}
+
+impl std::error::Error for Error {}
+
+/// Say what has failed.
+fn to<'a>(act: &'static str, path: &'a str) -> impl FnOnce(io::Error) -> Error + 'a {
+    move |reason| Error {
+        act,
+        path: path.to_owned(),
+        reason,
+    }
+}
+
+fn go_on(stop: &AtomicBool) -> io::Result<()> {
+    if stop.load(Relaxed) {
+        return Err(io::ErrorKind::Interrupted.into());
+    }
+    Ok(())
+}
+
+/// Where the content of a new file comes from.
+pub trait Content {
+    /// The bytes from `from` on, or the first ones of them. Empty at the end.
+    fn piece(&mut self, from: u64) -> io::Result<&[u8]>;
+}
+
+/// Write a file, over one that is there. As in v5, a directory that is missing
+/// is created. Without `stop`, all of the content is there at the end, as far
+/// as the file system can tell without a sync.
+pub fn create(path: &str, content: &mut impl Content, stop: &AtomicBool) -> Result<u64, Error> {
+    let mut file = open(path.as_ref()).map_err(to("open", path))?;
+    let mut done = 0;
+    loop {
+        let next = go_on(stop).and_then(|()| content.piece(done));
+        let piece = next.map_err(to("write", path))?;
+        if piece.is_empty() {
+            break;
+        }
+        file.write_all(piece).map_err(to("write", path))?;
+        done += piece.len() as u64;
+    }
+    // A network file system can have waited until now to say that it is full.
+    close(file).map_err(to("close", path))?;
+    Ok(done)
+}
+
+fn open(path: &Path) -> io::Result<File> {
+    let open = || {
+        OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(path)
+    };
+    match open() {
+        Err(reason) if reason.kind() == io::ErrorKind::NotFound => {
+            let Some(parent) = path
+                .parent()
+                .filter(|parent| !parent.as_os_str().is_empty())
+            else {
+                return Err(reason);
+            };
+            std::fs::create_dir_all(parent)?;
+            open()
+        }
+        opened => opened,
+    }
+}
+
+#[cfg(unix)]
+fn close(file: File) -> io::Result<()> {
+    use std::os::fd::IntoRawFd;
+    // SAFETY: nobody else has the descriptor, which is not used after this.
+    match unsafe { libc::close(file.into_raw_fd()) } {
+        0 => Ok(()),
+        _ => Err(io::Error::last_os_error()),
+    }
+}
+
+#[cfg(not(unix))]
+fn close(file: File) -> io::Result<()> {
+    drop(file);
+    Ok(())
+}
+
+/// What was read of a file.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Contents {
+    pub bytes: u64,
+    /// The first of them, after the start of the operation.
+    pub first: Option<Duration>,
+}
+
+/// Read the first `size` bytes of a file. As in v5, a shorter one is not an
+/// error. `began` is the start of the operation.
+pub fn read(
+    path: &str,
+    size: u64,
+    buffer: &mut Vec<u8>,
+    began: Instant,
+    stop: &AtomicBool,
+) -> Result<Contents, Error> {
+    let mut file = File::open(path).map_err(to("open", path))?;
+    let room = size.min(PIECE as u64) as usize;
+    if buffer.len() < room {
+        buffer.resize(room, 0);
+    }
+    let mut contents = Contents::default();
+    while contents.bytes < size {
+        go_on(stop).map_err(to("read", path))?;
+        let left = (size - contents.bytes).min(buffer.len() as u64) as usize;
+        match file.read(&mut buffer[..left]) {
+            Ok(0) => break,
+            Ok(n) => {
+                contents.first.get_or_insert_with(|| began.elapsed());
+                contents.bytes += n as u64;
+            }
+            // By a signal, which is not about this file.
+            Err(reason) if reason.kind() == io::ErrorKind::Interrupted => {}
+            Err(reason) => return Err(to("read", path)(reason)),
+        }
+    }
+    Ok(contents)
+}
+
+pub fn delete(path: &str) -> Result<(), Error> {
+    std::fs::remove_file(path).map_err(to("delete", path))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct Pieces(Vec<&'static [u8]>, u64);
+
+    impl Content for Pieces {
+        fn piece(&mut self, from: u64) -> io::Result<&[u8]> {
+            assert_eq!(from, self.1);
+            if self.0.is_empty() {
+                return Ok(&[]);
+            }
+            let piece = self.0.remove(0);
+            self.1 += piece.len() as u64;
+            Ok(piece)
+        }
+    }
+
+    fn pieces(all: &[&'static [u8]]) -> Pieces {
+        Pieces(all.to_vec(), 0)
+    }
+
+    #[test]
+    fn files_come_and_go() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a/b/c");
+        let path = path.to_str().unwrap();
+        let go = AtomicBool::new(false);
+        assert_eq!(create(path, &mut pieces(&[b"abc", b"de"]), &go).unwrap(), 5);
+        assert_eq!(std::fs::read(path).unwrap(), b"abcde");
+        // A shorter one leaves nothing of the one before.
+        assert_eq!(create(path, &mut pieces(&[b"xyz"]), &go).unwrap(), 3);
+        assert_eq!(std::fs::read(path).unwrap(), b"xyz");
+        let began = Instant::now();
+        let mut buffer = Vec::new();
+        let mut size = |size| read(path, size, &mut buffer, began, &go).unwrap();
+        assert_eq!([2, 3, 9].map(|n| size(n).bytes), [2, 3, 3]);
+        assert!(size(1).first.is_some());
+        assert_eq!(size(0), Contents::default());
+        delete(path).unwrap();
+        let text = delete(path).unwrap_err().to_string();
+        assert!(
+            text.starts_with(&format!("cannot delete {path}: ")),
+            "{text}"
+        );
+        let text = read(path, 1, &mut buffer, began, &go)
+            .unwrap_err()
+            .to_string();
+        assert!(text.starts_with(&format!("cannot open {path}: ")), "{text}");
+        assert_eq!(create(path, &mut pieces(&[]), &go).unwrap(), 0);
+    }
+
+    #[test]
+    fn nothing_goes_on_after_a_stop() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a");
+        let path = path.to_str().unwrap();
+        let stop = AtomicBool::new(true);
+        let error = create(path, &mut pieces(&[b"a"]), &stop).unwrap_err();
+        assert!(error.is_interrupted());
+        std::fs::write(path, "a").unwrap();
+        let error = read(path, 1, &mut Vec::new(), Instant::now(), &stop).unwrap_err();
+        assert!(error.is_interrupted());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_full_file_system_fails_the_file() {
+        let go = AtomicBool::new(false);
+        let error = create("/dev/full", &mut pieces(&[b"a"]), &go).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .starts_with("cannot write /dev/full: No space left")
+        );
+    }
+}

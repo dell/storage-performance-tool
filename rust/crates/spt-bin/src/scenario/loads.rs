@@ -408,6 +408,8 @@ impl PreparedStep {
         let mut reports = reports?;
         // The measured time ends before the devices are released.
         loads.rows().finish();
+        let plans = loads.all.iter().map(|load| &*load.step.plan);
+        let late = driver::files::settle(plans);
         for (load, report) in loads.all.iter().zip(&mut reports) {
             if let Some(paths) = &load.step.paths
                 && let Err(reason) = paths.release()
@@ -437,6 +439,8 @@ impl PreparedStep {
         artifacts::finish(dir, &id, &finished, &total, None)
             .map_err(|_| "cannot write terminal evidence")?;
         flushed.map_err(|_| "cannot flush item handoff")?;
+        artifacts::note(dir, &id, late.as_slice())
+            .map_err(|_| "cannot write the notes of the step")?;
         loads
             .explain(&id, &reports)
             .map_err(|_| "cannot write the notes of the step")?;
@@ -507,7 +511,7 @@ impl Loads<'_> {
             if let Some(client) = &load.step.client {
                 artifacts::note(self.dir, &load.id, &client.summary())?;
             }
-            if let Some(reason) = load.step.plan.storage_error.get() {
+            if let Some(reason) = load.step.plan.first_error() {
                 let failed = report.totals.failed;
                 let text =
                     format!("Load {n}: {failed} storage operations failed. First error: {reason}");

@@ -162,6 +162,12 @@ impl Naming {
         buf.push_str(self.suffix(id, &mut [0; SUFFIX_BYTES]));
     }
 
+    /// Only the name, as v5 gives it to an object.
+    pub(crate) fn name(&self, index: u64, buf: &mut String) {
+        buf.push_str(&self.prefix);
+        buf.push_str(self.suffix(self.id(index), &mut [0; SUFFIX_BYTES]));
+    }
+
     /// A path that is as long as any other, or any of the first `count`.
     pub(crate) fn longest(&self, paths: &[String], count: Option<u64>, buf: &mut String) {
         let base = paths.iter().max_by_key(|path| path.len());
