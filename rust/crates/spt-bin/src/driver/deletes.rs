@@ -671,4 +671,7 @@ impl<W: Workload<Client: Carrier>> Workload for Deleting<W> {
         self.deletes().closed.get_or_init(Instant::now);
         self.0.close_window(stop, in_flight);
     }
+    fn is_measuring(&self) -> bool {
+        self.1.is_cutting()
+    }
 }

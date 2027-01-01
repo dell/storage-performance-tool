@@ -136,8 +136,12 @@ fn both_files_have_a_row_for_every_bucket() {
     }
     record(&step, 1, "/b2/x", 0, 0);
     record(&step, 1, "/other/x", 5, 10);
+    let cutting = || step.buckets().unwrap().is_cutting();
+    assert!(!cutting());
     step.close_window("stop", 0);
-    thread::sleep(Duration::from_millis(200));
+    while cutting() {
+        thread::sleep(Duration::from_millis(1));
+    }
     record(&step, 2, "/b2/x", 1 << 20, 1000);
     step.finish();
     let nodes = ["n1".to_owned()];
@@ -171,7 +175,7 @@ fn both_files_have_a_row_for_every_bucket() {
     let number = |row: &HashMap<String, String>, name: &str| row[name].parse::<f64>().unwrap();
     for row in total {
         let seconds = number(row, "StepDuration[s]");
-        assert!(seconds >= 0.4);
+        assert!(seconds >= 0.2);
         assert!((number(row, "TPAvg[op/s]") * seconds - number(row, "CountSucc")).abs() < 1e-9);
         let bytes = number(row, "BWAvg[MiB/s]") * seconds * MIB;
         assert!((bytes - number(row, "Size")).abs() < 1e-3);
@@ -283,6 +287,12 @@ fn workers_add_up_what_they_did_in_each_bucket() {
     ] {
         assert_eq!(write(vec![file(&first), file(wrong)]).unwrap_err(), INVALID);
     }
+    // Not even if it is possible.
+    let (_, other) = worker([2, 3, 0], true);
+    let sources = vec![file(&first), file(&other)];
+    let error = both.write_buckets(&dir.join("none"), &[], sources);
+    let error = error.unwrap_err();
+    assert!(error.contains("do not add up"));
 }
 
 #[test]

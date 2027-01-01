@@ -16,7 +16,7 @@ use receipt::{Expected, Receipt};
 use spt_build_info::EngineBuildInfo;
 use spt_cluster::{
     LinearPlan,
-    fleet::{BUCKETS, Evidence, Observer},
+    fleet::{BUCKETS, Evidence, Observer, REJECTED},
     session::{Artifact, LoadInput, StepInput},
 };
 use spt_core::WorkerFile;
@@ -586,7 +586,9 @@ impl Collection {
                     let told = told.unwrap_or_else(|| self.tell(&observer));
                     return match result {
                         Ok(done) => told.map(|()| done),
-                        Err(BUCKETS) => Err(self.refused(&nodes, &observer)?),
+                        Err(reason @ (BUCKETS | REJECTED)) => {
+                            Err(self.refused(reason, &nodes, &observer)?)
+                        }
                         Err(reason) => Err(reason.into()),
                     };
                 },
@@ -634,17 +636,23 @@ impl Collection {
         })
     }
 
-    /// Why the workers could not use a bucket, which the log gets too.
-    fn refused(&self, nodes: &[String], observer: &Observer) -> Result<String, String> {
+    /// Why the workers could not prepare the step or use a bucket, which the
+    /// log gets too. `reason` is what the fleet knows of it.
+    fn refused(
+        &self,
+        reason: &str,
+        nodes: &[String],
+        observer: &Observer,
+    ) -> Result<String, String> {
         let reports = observer.setups().zip(nodes).enumerate();
         let mut refusals = reports.filter_map(|(i, (report, node))| {
-            let refusal = buckets::Report::decode(report?)?.refusal?;
+            let refusal = buckets::Report::decode(report?)?.why()?;
             Some(match i {
-                0 => refusal.to_string(),
+                0 => refusal,
                 _ => format!("{refusal} (worker {node})"),
             })
         });
-        let reason = refusals.next().unwrap_or_else(|| BUCKETS.into());
+        let reason = refusals.next().unwrap_or_else(|| reason.into());
         artifacts::complain(&self.dir, &reason).map_err(|_| "cannot write the log of the step")?;
         Ok(reason)
     }

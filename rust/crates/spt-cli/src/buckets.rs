@@ -91,19 +91,17 @@ impl Flags {
             .filter(|count| (1..=MOST).contains(count))
             .ok_or_else(|| format!("--bucket-count must be between 1 and {MOST}, got {count}"))?;
         let single = flags.bucket.is_some() || flags.bucket_count.is_some();
-        let (source, names) = match (&flags.buckets[..], &flags.buckets_file) {
+        let source = match (&flags.buckets[..], &flags.buckets_file) {
             ([_, ..], Some(_)) => {
                 return Err(
                     "--buckets and --buckets-file cannot be used together; list the buckets once"
                         .into(),
                 );
             }
-            (names @ [_, ..], None) => ("--buckets", trimmed(names.iter().map(String::as_str))),
-            (_, Some(file)) => ("--buckets-file", in_file(file)?),
-            _ => match env.get(LIST) {
-                Some(list) if !single => (LIST, trimmed(list.split(','))),
-                _ => return self.one_base(env, workload, count),
-            },
+            ([_, ..], None) => "--buckets",
+            (_, Some(_)) => "--buckets-file",
+            _ if env.get(LIST).is_some() && !single => LIST,
+            _ => return self.one_base(env, workload, count),
         };
         if flags.bucket_count.is_some() {
             return Err(format!(
@@ -115,6 +113,11 @@ impl Flags {
                 "{source} and --bucket cannot be used together: a list names every bucket of the set"
             ));
         }
+        let names = match &flags.buckets_file {
+            Some(file) => in_file(file)?,
+            None if source == LIST => trimmed(env.get(LIST).unwrap_or_default().split(',')),
+            None => trimmed(flags.buckets.iter().map(String::as_str)),
+        };
         check(&names).map_err(|problem| format!("{source}: {problem}"))?;
         let profile = source == LIST;
         if profile && env.get("S3_BUCKET").is_some() {
@@ -137,6 +140,19 @@ impl Flags {
         self.allow(workload, several, bucket)
     }
 
+    /// A mock run has no buckets, so it cannot have several. It does not care
+    /// about one, or about those of the environment.
+    pub(super) fn check_mock_buckets(&self) -> Result<(), String> {
+        let flags = &self.bucket_set;
+        let several = flags.bucket_count.is_some()
+            || !flags.buckets.is_empty()
+            || flags.buckets_file.is_some();
+        if several {
+            self.choose_buckets(&Environment::default(), Workload::Mock, &mut Vec::new())?;
+        }
+        Ok(())
+    }
+
     /// `count` buckets with the name of `--bucket`.
     fn one_base(
         &self,
@@ -149,8 +165,7 @@ impl Flags {
         // A delete may take the lack of a bucket as leave to use all of them,
         // so a slash alone is an error.
         let bucket = given.trim_start_matches('/');
-        let plain = |b: u8| b.is_ascii_alphanumeric() || b".-_".contains(&b);
-        if !given.is_empty() && (matches!(bucket, "" | "." | "..") || !bucket.bytes().all(plain)) {
+        if !given.is_empty() && listed_problem(bucket).is_some() {
             return Err(INVALID.into());
         }
         let bucket = Some(bucket).filter(|name| !name.is_empty());
@@ -197,6 +212,7 @@ impl Flags {
                 Some("delete --delete-existing, which discovers objects in a single bucket")
             }
             Workload::ReadVerify => Some("read-verify, which lists a single bucket"),
+            Workload::Mock => Some("mock workload"),
             _ => None,
         };
         if let Some(reason) = reason {

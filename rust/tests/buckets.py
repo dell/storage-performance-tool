@@ -8,6 +8,8 @@ import csv
 import json
 import math
 import re
+import signal
+import threading
 import time
 from collections import Counter
 
@@ -218,6 +220,53 @@ def a_bucket_that_cannot_be_used_prevents_the_step(run, work):
 
 
 @case
+def an_expression_has_to_name_a_bucket(run, work):
+    """Otherwise a directory of the objects would take its place."""
+    refused = "the initialization expression in the bucket segment of item.output.path must yield one bucket name"
+    for given in "%{string:format('')}", "%{string:format('x/y')}", "x%{string:format('/')}y":
+        for path in f"/{given}/archive", f"{given}/archive", f"/{given}":
+            for args in [], [count(2)]:
+                r = run(engine("create", 5, *args, path=path), mode=Has(["archive"]))
+                assert r.code == 2 and refused in r.output and not r.asked() and not r.objects, (path, r.output, r.asked())
+        # A list names the buckets, so nobody needs this one.
+        r = run(engine("create", 10, listed("b", "a"), path=f"/{given}/archive"), mode=Has())
+        assert r.code == 0 and set(r.spread()) <= {"a", "b"}, (r.output, r.spread())
+        assert all(path.split("/")[2] == "archive" for path in r.objects) and len(r.objects) == 10, r.objects
+    r = run(engine("create", 10, count(2), path="/%{string:format('p')}s/%{string:format('x/y')}/z"), mode=Has())
+    assert r.code == 0 and set(r.spread()) <= set(numbered(2)), (r.output, r.spread())
+    assert all(path.split("/")[2:5] == ["x", "y", "z"] for path in r.objects), r.objects
+    r = run(engine("create", 5, "--storage-driver-type=dummy-mock", path="/%{string:format('')}/archive"))
+    assert r.code == 0, r.output
+
+
+@case
+def a_cancelled_step_creates_no_more_buckets(run, work):
+    for kind, after in ("HEAD", ["HEAD"]), ("PUT", ["HEAD", "PUT"]):
+        goes_on = threading.Event()
+        def reply(n):
+            assert goes_on.wait(20)
+            return 404 if kind == "HEAD" else 503
+        def act(process):
+            process.send_signal(signal.SIGINT)
+            time.sleep(0.3)
+            goes_on.set()
+        r = run(engine("create", 30, count(3)), mode=Has((), {(kind, "ps-0"): reply}),
+                stop=lambda server: server.count[kind, "ps-0"] == 1, act=act)
+        assert r.code and r.asked() == [(kind, "ps-0") for kind in after] and not r.objects, (r.output, r.asked())
+
+
+@case
+def objects_of_a_list_can_be_created_where_they_were(run, work):
+    """Without a path for new objects, the list names their buckets."""
+    names = ["b", "a", "c"]
+    paths = [f"/{names[i % 3]}/o{i:03}" for i in range(30)]
+    items = mixed.listing(work, dict(zip(paths, stored(30).values())), paths, "items")
+    r = run(engine("create", 30, f"--item-input-file={items}", path=""), mode=Has(["a"]))
+    assert r.code == 0 and sorted(r.objects) == sorted(paths), (r.output, r.objects.keys())
+    assert r.asked() == [(kind, name) for name in names for kind in ("HEAD", "PUT") if (kind, name) != ("PUT", "a")], r.asked()
+
+
+@case
 def steps_use_the_buckets_of_their_objects(run, work):
     names = ["b", "a", "c"]
     objects = {f"/{names[i % 3]}/o{i:03}": held for i, held in enumerate(stored(30).values())}
@@ -254,6 +303,16 @@ def each_load_of_a_step_has_its_buckets(run, work):
     weighted = [stages.weighted("create", 50, 20), stages.weighted("create", 50, 20, output={"path": "/other"})]
     r = run(stages.script(work, "Weighted", weighted, **several), mode=Has())
     assert r.code == 0 and set(r.spread()) == {*numbered(3, "fixture"), *numbered(3, "other")}, (r.output, r.spread())
+    # Nothing is created if another load misses a bucket.
+    objects = stored(20)
+    items = mixed.listing(work, objects, objects, "items")
+    reading = stages.weighted("read", 50, 20, input=stages.file(items))
+    for loads in [weighted[1], reading], [reading, weighted[1]]:
+        script = stages.script(work, "Weighted", loads, **several)
+        r = run(script, objects=objects, mode=Has())
+        assert r.code == 1 and r.asked() == [("HEAD", "fixture")] and r.count["GET"] == 0, (r.output, r.asked())
+        r = run(script, objects=objects, mode=Has(["fixture"]))
+        assert r.code == 0 and r.asked()[0] == ("HEAD", "fixture") and len(r.asked()) == 7, (r.output, r.asked())
 
 
 @case
@@ -389,6 +448,20 @@ def every_way_to_work_measures_the_buckets(run, work):
 
 
 @case
+def the_load_goes_on_until_every_bucket_is_measured(run, work):
+    """Otherwise the last ones of a large set would seem to be slow."""
+    names = numbered(1000)
+    window = [f"--output-metrics-steady-{name}=0" for name in ("min-duration", "min-turnovers")]
+    r = run(engine("create", 0, count(1000), *window, "--load-step-limit-time=1s"), mode=Has(names))
+    (total,), (steady,) = r.measured(names)
+    assert r.code == 0 and sum(counted(steady).values()) > 100, r.output
+    for name, row in steady.items():
+        end = float(row["SteadyStart[s]"]) + float(row["StepDuration[s]"])
+        # Some of these times have only whole milliseconds.
+        assert 1 <= end <= float(total[name]["StepDuration[s]"]) + 0.002, (row, total[name])
+
+
+@case
 def workers_measure_the_buckets_together(run, work):
     names, each = numbered(4), ["--item-naming-type=serial", "--output-metrics-steady-min-duration=0"]
     with fleet(work) as workers:
@@ -455,6 +528,9 @@ def only_several_buckets_have_files(run, work):
     r = run(["write", "-n", "10", "-o", "1KB", "--bucket-count", "2"], mode=Has())
     (total,), _ = r.measured(numbered(2, "fixture"))
     assert r.code == 0 and counted(total) == r.spread(), (r.output, total)
+    r = run(engine("create", 10, count(2), path="//ps/a"), mode=Has())
+    (total,), _ = r.measured(numbered(2))
+    assert r.code == 0 and counted(total) == r.spread(), (r.output, total)
 
 
 @case
@@ -475,9 +551,15 @@ def settings_are_checked_before_any_request(run, work):
              engine("create", 5, count(2), "--storage-driver-type=dummy-mock")),
             ("the bucket count applies only to newly generated objects", engine("create", 3, count(2), items)),
             ("storage.targetBucket.names (2 names) cannot be combined with item.input.path in a CREATE step",
-             engine("create", 3, listed("a", "b"), "--item-input-path=/old"))):
+             engine("create", 3, listed("a", "b"), "--item-input-path=/old")),
+            ('the target bucket cannot be ".."', engine("create", 3, path="/../a")),
+            ("--bucket-count 3 is not supported for mock workload", ["mock", "-n", "3", "--bucket-count", "3"]),
+            ("--buckets with 2 buckets is not supported for mock workload", ["mock", "-n", "3", "--buckets", "a,b"])):
         r = run(args, mode=Has(["fixture"]))
         assert r.code == 2 and text in r.output and not r.asked(), (text, r.code, r.output)
+    for args in [], ["--bucket-count", "1"], ["--buckets", "a"]:
+        r = run(["mock", "-n", "3", *args], env={"S3_BUCKETS": "a,b"})
+        assert r.code == 0 and not r.asked(), (args, r.output)
 
 
 if __name__ == "__main__":

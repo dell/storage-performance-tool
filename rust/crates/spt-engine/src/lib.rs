@@ -191,6 +191,11 @@ pub trait Workload: Send + Sync + 'static {
     fn gives_up(&self) -> bool;
     fn tick(&self, in_flight: u64, exhausted: bool) -> Result<(), String>;
     fn close_window(&self, stop: Stop, in_flight: u64);
+    /// Whether parts of the window end a little later, until which the load has
+    /// to go on. The outermost wrapper has to know.
+    fn is_measuring(&self) -> bool {
+        false
+    }
 }
 
 // Keep updates local to one cache line per worker. A reserved rate permit
@@ -611,20 +616,37 @@ pub fn run_beside<W: Workload>(
             Err(mpsc::RecvTimeoutError::Timeout) => {}
         }
     };
+    // A step that went wrong stops at once.
+    let orderly = matches!(
+        stop,
+        Stop::Deadline | Stop::ByteLimit | Stop::NoByteProgress
+    );
+    let go_on = || orderly && state.work.is_measuring();
+    let wait = || {
+        while go_on() && !cancel.load(Relaxed) && !state.fatal.load(Relaxed) {
+            thread::sleep(Duration::from_millis(1));
+        }
+    };
     if let Some(wake) = &state.admission {
         // Keep the steady cut before admission closes. A lane finishing
         // during the cut cannot admit a fresh operation or claim a wait.
-        let guards: Vec<_> = state
-            .gauges
-            .iter()
-            .map(|g| g.admission.lock().unwrap())
-            .collect();
+        let hold = || -> Vec<_> {
+            let gauges = state.gauges.iter();
+            gauges.map(|g| g.admission.lock().unwrap()).collect()
+        };
+        let mut guards = hold();
         state.work.close_window(stop, state.in_flight());
+        if go_on() {
+            drop(guards);
+            wait();
+            guards = hold();
+        }
         state.stopping.store(true, Relaxed);
         drop(guards);
         wake.send_replace(true);
     } else {
         state.work.close_window(stop, state.in_flight());
+        wait();
         state.stopping.store(true, Relaxed);
     }
     let until = Instant::now() + limits.drain;

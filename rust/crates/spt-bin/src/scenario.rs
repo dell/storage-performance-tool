@@ -788,6 +788,12 @@ impl ValidatedStep {
         if participant && loads.iter().all(|load| load.plan.items.is_empty()) {
             return Ok(None);
         }
+        // Each operation of a mixed step has meters of its own.
+        let measured = loads.iter().flat_map(|load| {
+            let rows = (load.plan.mix.as_ref()).map_or(1, |mix| mix.operations().len());
+            std::iter::repeat_n((&load.metrics, load.limits.shards), rows)
+        });
+        driver::buckets::afford(measured).map_err(StepError::Execution)?;
         loads::bound(
             self.kind,
             loads
@@ -1032,7 +1038,7 @@ impl PreparedStep {
             listing,
             integrity,
             output,
-            target,
+            mut target,
             limits,
             byte_limit,
             metrics,
@@ -1064,8 +1070,14 @@ impl PreparedStep {
             plan.list(file, repeats);
         }
         let paths = target.as_ref().and_then(|target| target.paths.clone());
-        let client = target.map(|t| t.connect(&directory, &redacted, cancel));
-        let client = client.transpose()?;
+        driver::settle(
+            target.iter_mut().collect(),
+            &directory,
+            &id,
+            &redacted,
+            cancel,
+        )?;
+        let client = target.map(driver::Target::connect);
         if let Some(client) = &client {
             artifacts::note(&directory, &id, &client.introduction())
                 .map_err(|_| "cannot write the notes of the step")?;
@@ -1076,8 +1088,6 @@ impl PreparedStep {
             artifacts::note(&directory, &id, &notes)
                 .map_err(|_| "cannot write listing evidence")?;
         }
-        let rows = plan.mix.as_ref().map_or(1, |mix| mix.operations().len());
-        driver::buckets::afford((0..rows).map(|_| (&metrics, limits.shards)))?;
         let metrics = match &plan.mix {
             Some(mix) => {
                 let notes = mix.notes.iter().map(|note| ("INFO", note.clone()));

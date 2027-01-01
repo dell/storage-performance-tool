@@ -31,6 +31,7 @@ pub const SILENCE: Duration = crate::session::LEASE
 const LOST: &str = "worker session lost";
 /// An [Observer] can know more about it.
 pub const BUCKETS: &str = "worker target bucket check failed";
+pub const REJECTED: &str = "worker rejected step preparation";
 
 /// What a participant said about its step.
 #[derive(Clone, Debug)]
@@ -90,7 +91,7 @@ impl Observer {
         details.map(|last| last.lock().unwrap().clone()).collect()
     }
 
-    /// What the setup of each participant has found, if it got that far.
+    /// What the setup of each participant has found, or why it is not prepared.
     pub fn setups(&self) -> impl Iterator<Item = Option<&[u8]>> {
         self.setups.iter().map(|found| Some(&**found.get()?))
     }
@@ -587,8 +588,9 @@ async fn prepare<S: Session>(
         .flat_map(|input| &input.loads)
         .any(|load| spt_core::uses_s3(load.config.values()));
     let mut tasks = JoinSet::new();
-    for (member, input) in members.iter().zip(inputs) {
+    for (index, (member, input)) in members.iter().zip(inputs).enumerate() {
         let ordinal = member.ordinal;
+        let observer = observer.clone();
         let session = member.session.clone();
         let admission = admission.clone();
         tasks.spawn(async move {
@@ -599,13 +601,12 @@ async fn prepare<S: Session>(
                 admission.check()?;
                 return Err(reason);
             }
-            wait_prepared(
-                control,
-                ordinal,
-                &admission,
-                "worker rejected step preparation",
-            )
-            .await
+            let reply = prepared(control, ordinal, &admission).await?;
+            if reply.phase() == Phase::Prepared {
+                return Ok(());
+            }
+            let _ = observer.setups[index].set(reply.setup);
+            Err(REJECTED)
         });
     }
     votes(&mut tasks, admission).await?;

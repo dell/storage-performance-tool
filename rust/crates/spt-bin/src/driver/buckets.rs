@@ -134,9 +134,45 @@ struct Wanted {
     written: bool,
 }
 
-/// The buckets of a step. Those that it only uses come first, so that nothing
-/// is created if one of them is missing.
+/// The buckets of a load. Those that it only uses come first.
 pub(crate) struct Targets(Vec<Wanted>);
+
+pub(crate) const LATE: &str =
+    "the check of the target buckets took longer than load.step.preparation.timeout";
+
+/// Who checks the buckets, and for how long.
+pub(crate) struct Errand<'a> {
+    pub client: Client,
+    /// Whether the step may create a bucket, and this engine is the one to do
+    /// it.
+    pub create: bool,
+    pub first: bool,
+    pub deadline: Option<Instant>,
+    pub cancel: &'a AtomicBool,
+}
+
+impl Errand<'_> {
+    /// Whether there is still time for another request.
+    fn go_on(&self) -> Result<(), String> {
+        if self.cancel.load(Relaxed) {
+            return Err("cancelled".into());
+        }
+        if self.deadline.is_some_and(|end| Instant::now() >= end) {
+            return Err(LATE.into());
+        }
+        Ok(())
+    }
+
+    async fn exists(&mut self, path: &str) -> Result<Result<bool, Cause>, String> {
+        self.go_on()?;
+        Ok(within(self.client.bucket_exists(path)).await)
+    }
+
+    async fn create(&mut self, path: &str) -> Result<Result<u64, Cause>, String> {
+        self.go_on()?;
+        Ok(within(self.client.request_typed("PUT", path, &[])).await)
+    }
+}
 
 impl Targets {
     /// Of a step with these `items`, and those of a mixed step with its lists.
@@ -157,6 +193,10 @@ impl Targets {
         if all.iter().any(|bucket| bucket.name.is_empty()) {
             return Err("missing target bucket".into());
         }
+        if let Some(bucket) = all.iter().find(|b| matches!(&*b.name, "." | "..")) {
+            let name = &bucket.name;
+            return Err(format!("the target bucket cannot be \"{name}\""));
+        }
         if all.iter().any(|bucket| bucket.name.len() > MAX_BUCKET) {
             return Err(format!(
                 "the name of a target bucket is longer than {MAX_BUCKET} bytes"
@@ -165,40 +205,40 @@ impl Targets {
         Ok(Self(all))
     }
 
-    /// Check all of them with `client`. `create` says whether the step may
-    /// create one, and `first` whether this engine is the one to do it.
-    pub async fn check(
-        &self,
-        client: &mut Client,
-        [create, first]: [bool; 2],
-        deadline: Option<Instant>,
-        cancel: &AtomicBool,
-    ) -> Result<Report, String> {
+    /// The names of those in which the load creates objects.
+    pub fn written(&self) -> impl Iterator<Item = &str> {
+        let written = self.0.iter().filter(|bucket| bucket.written);
+        written.map(|bucket| &*bucket.name)
+    }
+
+    /// Those that are not in `others`, which stay here.
+    pub fn apart(&mut self, others: &HashSet<String>) -> Self {
+        let all = std::mem::take(&mut self.0);
+        let (stay, go) = (all.into_iter()).partition(|bucket| others.contains(&bucket.name));
+        self.0 = stay;
+        Self(go)
+    }
+
+    pub async fn check(&self, mut errand: Errand<'_>) -> Result<Report, String> {
         let mut report = Report::default();
         for Wanted { name, written } in &self.0 {
-            if cancel.load(Relaxed) {
-                return Err("cancelled".into());
-            }
-            if deadline.is_some_and(|end| Instant::now() >= end) {
-                return Err("NIC preparation timed out".into());
-            }
             let path = format!("/{name}");
-            let problem = match within(client.bucket_exists(&path)).await {
+            let problem = match errand.exists(&path).await? {
                 Ok(true) => {
                     report.found.push((name.clone(), false));
                     continue;
                 }
                 Ok(false) if !written => Problem::Missing,
-                Ok(false) if !first => Problem::Unseen,
-                Ok(false) if !create => Problem::Barred,
-                Ok(false) => match within(client.request_typed("PUT", &path, &[])).await {
+                Ok(false) if !errand.first => Problem::Unseen,
+                Ok(false) if !errand.create => Problem::Barred,
+                Ok(false) => match errand.create(&path).await? {
                     Ok(_) => {
                         report.found.push((name.clone(), true));
                         continue;
                     }
                     // Another client may have created it since. Never send the
                     // request again, and look only once.
-                    Err(create) => match within(client.bucket_exists(&path)).await {
+                    Err(create) => match errand.exists(&path).await? {
                         Ok(true) => {
                             report.found.push((name.clone(), false));
                             continue;
@@ -302,9 +342,28 @@ pub(crate) struct Report {
     found: Vec<(String, bool)>,
     /// What ended the check.
     pub refusal: Option<Refusal>,
+    /// Why a worker could not even prepare the step.
+    #[serde(default)]
+    pub reason: Option<String>,
 }
 
 impl Report {
+    /// How long a [Report::reason] can be.
+    const REASON: usize = 1 << 10;
+
+    /// There is no step for this reason.
+    pub fn rejection(reason: String) -> Self {
+        Self {
+            reason: Some(reason).filter(|reason| reason.len() <= Self::REASON),
+            ..Self::default()
+        }
+    }
+
+    pub fn why(&self) -> Option<String> {
+        let refusal = self.refusal.as_ref().map(Refusal::to_string);
+        refusal.or_else(|| self.reason.clone())
+    }
+
     /// What the check of another load has found, after this one.
     pub fn add(&mut self, other: Self) {
         self.found.extend(other.found);
@@ -324,6 +383,11 @@ impl Report {
 
     pub fn decode(report: &[u8]) -> Option<Self> {
         let report: Self = serde_json::from_slice(report).ok()?;
+        if let Some(reason) = &report.reason
+            && (reason.len() > Self::REASON || reason.contains(char::is_control))
+        {
+            return None;
+        }
         let found = report.found.iter().map(|(name, _)| name);
         let refused = report.refusal.iter().map(|refusal| &refusal.bucket);
         found

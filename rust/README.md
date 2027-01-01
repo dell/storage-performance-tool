@@ -499,7 +499,9 @@ for these points:
 
 - A step looks at the buckets of existing objects first, so it creates none if one of
   those is missing. Each load of a weighted step, and each worker, looks only at the
-  buckets that it uses.
+  buckets that it uses. In a distributed run, the entry node creates the buckets before
+  the other workers look at theirs, so a bucket that only another worker misses does not
+  prevent that.
 - An engine override cannot replace the whole map `storage.targetBucket`.
 - The bucket metrics of a step can take up to 40% of the memory of the host or of the
   container. There is no Java heap.
