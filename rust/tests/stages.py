@@ -551,6 +551,20 @@ def only_a_name_without_a_path_needs_the_input_path(run, work):
 
 
 @case
+def the_path_of_a_mock_is_not_in_its_item_list(run, work):
+    items, out = (work.with_name(f"{work.name}-{name}.csv") for name in ("items", "out"))
+    items.write_text("".join(f"k{i},0,10,0/0\n" for i in range(6)))
+    with fleet(work) as workers:
+        for more in ([], workers.args):
+            for names in ("--load-op-limit-count=6", f"--item-input-file={items}"):
+                out.unlink(missing_ok=True)
+                item = {"data": {"size": "10KB"}, "output": {"path": "/fixture/a,b", "file": str(out)}}
+                r = run(script(work, "", [], names, *more, item=item, storage={"driver": {"type": "dummy-mock"}}))
+                assert r.code == 0 and len(listed(out)) == 6, (names, r.output)
+                assert not any("/" in name for name in listed(out)), listed(out)
+
+
+@case
 def bound_paths_do_the_same(run, work):
     device = fake(Run.options)
     objects = stored(20, 20000)
