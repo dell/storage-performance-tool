@@ -20,8 +20,6 @@ impl Flags {
         run: &mut Run,
         workload: Workload,
     ) -> Result<Target, String> {
-        let driver = Driver::selected(self.s3_driver.as_deref(), &self.rdma, env)?;
-        let rdma = driver == Driver::Rdma;
         let Chosen { bucket, several } = self.choose_buckets(env, workload, &mut run.warnings)?;
         let named = workload == Workload::Delete && self.items_file.is_some();
         if bucket.is_none() && !named {
@@ -30,6 +28,18 @@ impl Flags {
         if let Some(several) = &several {
             run.notes.push(several.note());
         }
+        let driver = self.connect(env, run)?;
+        Ok(Target {
+            bucket,
+            several,
+            driver: driver.name(),
+        })
+    }
+
+    /// Choose the driver, and say how it gets to which endpoints.
+    pub fn connect(&self, env: &Environment, run: &mut Run) -> Result<Driver, String> {
+        let driver = Driver::selected(self.s3_driver.as_deref(), &self.rdma, env)?;
+        let rdma = driver == Driver::Rdma;
         let mut interfaces = self
             .interfaces
             .as_deref()
@@ -85,11 +95,7 @@ impl Flags {
             "--storage-targetBucket-provision={}",
             self.provision_target_bucket
         ));
-        Ok(Target {
-            bucket,
-            several,
-            driver: driver.name(),
-        })
+        Ok(driver)
     }
 
     /// The endpoints as the user wrote them.

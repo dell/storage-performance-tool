@@ -47,24 +47,15 @@ impl Flags {
             },
             object_count: if tables { 0 } else { self.object_count },
             duration: text(&self.duration),
-            slice_endpoints: self.slice_endpoints,
             range_size: text(&self.range.range_size),
             ..Given::default()
         };
         if let Some(target) = target {
-            let endpoints = self.given_endpoints(env)?;
-            given.endpoints = endpoints.into_iter().map(str::to_owned).collect();
+            self.describe_storage(env, run, target.driver, &mut given)?;
             given.bucket = target.bucket.clone().unwrap_or_default();
             let names = target.several.iter().flat_map(|several| several.names());
             given.bucket_names = names.map(str::to_owned).collect();
             given.bucket_count = target.several.as_ref().map_or(0, |several| several.count());
-            given.s3_driver = match target.driver {
-                "s3" => "default".into(),
-                name => name.trim_start_matches("s3-").into(),
-            };
-            let interfaces = setting(&run.engine_args, "storage-net-interfaces");
-            let interfaces = interfaces.into_iter().flat_map(|list| list.split(','));
-            given.interfaces = interfaces.map(str::to_owned).collect();
         }
         if tables {
             given.bucket = self.tables.bucket().into();
@@ -82,5 +73,26 @@ impl Flags {
             }
         }
         Ok(given)
+    }
+
+    /// Where the storage is, and how requests get there.
+    pub(super) fn describe_storage(
+        &self,
+        env: &Environment,
+        run: &Run,
+        driver: &str,
+        given: &mut Given,
+    ) -> Result<(), String> {
+        let endpoints = self.given_endpoints(env)?;
+        given.endpoints = endpoints.into_iter().map(str::to_owned).collect();
+        given.slice_endpoints = self.slice_endpoints;
+        given.s3_driver = match driver {
+            "s3" => "default".into(),
+            name => name.trim_start_matches("s3-").into(),
+        };
+        let interfaces = setting(&run.engine_args, "storage-net-interfaces");
+        let interfaces = interfaces.into_iter().flat_map(|list| list.split(','));
+        given.interfaces = interfaces.map(str::to_owned).collect();
+        Ok(())
     }
 }

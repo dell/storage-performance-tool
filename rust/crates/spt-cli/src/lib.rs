@@ -10,6 +10,7 @@ mod parts;
 mod plan;
 mod range;
 mod rdma;
+pub mod replay;
 mod selection;
 pub mod status;
 mod storage;
@@ -98,24 +99,27 @@ fn flags(args: &[String]) -> Result<Flags, String> {
                 .into(),
         );
     }
-    // Clap errors can quote unknown flags, values and positional arguments.
-    Flags::try_parse_from(args).map_err(|err| {
-        let arg = err
-            .get(clap::error::ContextKind::InvalidArg)
-            .map(ToString::to_string);
-        if let Some(name) = arg.as_deref().and_then(|s| s.split_whitespace().next())
-            && Flags::command()
-                .get_arguments()
-                .any(|a| a.get_long() == name.strip_prefix("--") && a.get_long().is_some())
-        {
-            return format!("invalid or missing value for {name}, see spt run --help");
-        }
-        "invalid run arguments, see spt run --help".into()
-    })
+    Flags::try_parse_from(args).map_err(|e| refused(&e, &Flags::command(), "run"))
+}
+
+/// Clap errors can quote unknown flags, values and positional arguments.
+fn refused(error: &clap::Error, command: &clap::Command, name: &str) -> String {
+    let arg = error
+        .get(clap::error::ContextKind::InvalidArg)
+        .map(ToString::to_string);
+    if let Some(flag) = arg.as_deref().and_then(|s| s.split_whitespace().next())
+        && command
+            .get_arguments()
+            .any(|a| a.get_long() == flag.strip_prefix("--") && a.get_long().is_some())
+    {
+        return format!("invalid or missing value for {flag}, see spt {name} --help");
+    }
+    format!("invalid {name} arguments, see spt {name} --help")
 }
 
 impl Flags {
-    fn resolve(mut self, env: Environment) -> Result<Run, String> {
+    /// A run without any step yet, and the time in the names of its steps.
+    fn begin(&mut self, env: &Environment) -> Result<(Run, String), String> {
         if self.spt_image.is_some() || self.skip_image_pull.is_some() || self.network_mode.is_some()
         {
             return Err(
@@ -142,12 +146,12 @@ impl Flags {
                 "use --test-hosts to select workers explicitly instead of WORKER_HOSTS".into(),
             );
         }
-        let workers = verify::resolve(std::mem::take(&mut self.workers), &env)?;
+        let workers = verify::resolve(std::mem::take(&mut self.workers), env)?;
         let local = workers.hosts.len() == 1 && workers.hosts[0].local && workers.slice.is_none();
-        let host_interfaces = if self.workload.is_some_and(|w| w != Workload::Mock) {
-            verify::host_overrides(&self.host_interfaces, &env, &workers.hosts)?
-        } else {
+        let host_interfaces = if self.scenario.is_some() || self.workload == Some(Workload::Mock) {
             Default::default()
+        } else {
+            verify::host_overrides(&self.host_interfaces, env, &workers.hosts)?
         };
         let fleet = (!local).then_some(workers);
         let now = time::OffsetDateTime::now_utc();
@@ -192,13 +196,13 @@ impl Flags {
             host_interfaces,
             output,
             params: Params {
-                label: label.clone(),
+                label,
                 ..Params::default()
             },
             steps: vec![],
             engine_args: vec![],
             rdma: false,
-            script: self.scenario.take(),
+            script: None,
             temporary_items: None,
             verification: None,
             deletion: None,
@@ -213,6 +217,12 @@ impl Flags {
                 "native runs always write results locally, ignoring --auto-results=false".into(),
             );
         }
+        Ok((run, stamp))
+    }
+
+    fn resolve(mut self, env: Environment) -> Result<Run, String> {
+        let (mut run, stamp) = self.begin(&env)?;
+        run.script = self.scenario.take();
         if let Some(path) = &run.script {
             if path
                 .extension()
@@ -303,6 +313,7 @@ impl Flags {
         run.engine_args.extend(overrides);
         run.params.scenario_params =
             self.describe(&env, &run, (workload, target.as_ref(), threads))?;
+        let label = run.params.label.clone();
         self.plan(
             &mut run,
             workload,

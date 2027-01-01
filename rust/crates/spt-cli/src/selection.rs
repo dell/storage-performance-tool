@@ -1,9 +1,9 @@
 //! How each request gets to one of the endpoints.
-use crate::delete::duration;
+use crate::{delete::duration, replay::Selection};
 
 const MODES: &str = "--endpoint-selection round-robin or per-request-dns";
 
-#[derive(clap::Args)]
+#[derive(clap::Args, Default)]
 pub(super) struct SelectionFlags {
     /// Endpoint of each request: default keeps connections, round-robin takes the next IPv4 address of --endpoints, per-request-dns looks up its single hostname.
     #[arg(long, value_name = "MODE")]
@@ -34,6 +34,36 @@ fn millis(flag: &str, text: &str) -> Result<i32, String> {
 }
 
 impl SelectionFlags {
+    /// What they say that an archived run can have said too.
+    pub fn known(&self) -> Result<Selection, String> {
+        let limit = |flag: &str, text: &Option<String>| {
+            let text = text.as_deref().map(str::trim);
+            text.map(|text| millis(flag, text)).transpose()
+        };
+        Ok(Selection {
+            mode: self.endpoint_selection.clone(),
+            dns_timeout: limit("--dns-timeout", &self.dns_timeout)?,
+            connect_timeout: limit("--endpoint-connect-timeout", &self.endpoint_connect_timeout)?,
+        })
+    }
+
+    /// Take what they do not say from an archived run.
+    pub fn add(&mut self, more: Selection) {
+        let limit = |limit: Option<i32>| limit.map(|millis| format!("{millis}ms"));
+        for (flag, value) in [
+            (&mut self.endpoint_selection, more.mode),
+            (&mut self.dns_timeout, limit(more.dns_timeout)),
+            (
+                &mut self.endpoint_connect_timeout,
+                limit(more.connect_timeout),
+            ),
+        ] {
+            if flag.is_none() {
+                *flag = value;
+            }
+        }
+    }
+
     /// The settings that the flags stand for, if there is a selection. The
     /// engine checks them together with the endpoints.
     pub fn settings(&self) -> Result<Vec<String>, String> {

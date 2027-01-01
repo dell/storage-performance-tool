@@ -164,7 +164,7 @@ impl Flags {
     }
 
     /// `count` buckets with the name of `--bucket`.
-    fn one_base(
+    pub(super) fn one_base(
         &self,
         env: &Environment,
         workload: Workload,
