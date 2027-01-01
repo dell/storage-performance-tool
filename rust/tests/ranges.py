@@ -14,7 +14,7 @@ import stages
 from integrity import fleet, stored
 from mixed import listing
 from rdma_integrity import prepare
-from stages import file, listed, load, script, weighted
+from stages import file, limited, listed, load, script, weighted
 
 RANGE = "range.read.csv"
 NUMBERS = ("size alignment selected accepted failed unattempted unresolved terminal_results generator_buffered "
@@ -282,6 +282,22 @@ def a_read_that_waits_for_its_next_request_has_failed(run, work):
         (row,) = r.evidence()
         assert r.code == 0 and len(r.ranges()) == 2, r.output
         assert (row["accepted"], row["failed"], row["unresolved"], row["http_failures"]) == (1, 1, 0, 1), row
+
+
+@case
+def one_of_several_loads_fails_the_same_way(run, work):
+    objects = stored(4, 5000)
+    items = file(listing(work, objects, sorted(objects), "items"))
+    reads = lambda: limited(ranged("1000", retry=2, input=items), rate=1.5)
+    heavy = reads()
+    heavy["load"]["op"]["weight"] = 1
+    for kind, loads in (("Pipeline", [reads(), load("read")]), ("Weighted", [heavy, weighted("create", 1, 1)])):
+        for more in ([], ["--storage-net-interfaces=lo"]):
+            r = run(script(work, kind, loads, "--storage-driver-limit-concurrency=1", "--load-op-wait-limit=0", *more, limits={"time": "1s"}),
+                    objects=objects, damage=lambda n, path, *whole: 503 if n == 2 and not whole else None)
+            (row,) = r.evidence()
+            assert r.code == 0 and len(r.ranges()) == 2, (kind, r.output)
+            assert (row["accepted"], row["failed"], row["unresolved"], row["http_failures"]) == (1, 1, 0, 1), (kind, row)
 
 
 @case

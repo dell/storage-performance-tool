@@ -123,10 +123,9 @@ pub trait Connection {
 
     /// Whether the operation that was dropped in [Self::issue] had failed
     /// before that, and only waited. Otherwise nobody knows how it ended. Only
-    /// with [Self::WAITS].
-    fn has_failed(&mut self) -> bool {
-        false
-    }
+    /// used with [Self::WAITS], but without a default, which a client around
+    /// another one could take for its own.
+    fn has_failed(&mut self) -> bool;
 }
 
 /// One control-thread observation of successful payload bytes and all
