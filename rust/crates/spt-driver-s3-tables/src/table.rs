@@ -401,6 +401,7 @@ mod tests {
             snapshot: n,
             files: [1, 0, 0],
             rows: [10, 0, 0],
+            partitions: Vec::new(),
             key: None,
         };
         Append {

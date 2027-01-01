@@ -19,6 +19,7 @@ from pyiceberg.table import StaticTable  # noqa: E402
 
 import integrity  # noqa: E402
 import table_service  # noqa: E402
+from table_service import Iceberg  # noqa: E402
 from tables import Run, made, step  # noqa: E402
 
 CASES = {}
@@ -124,6 +125,30 @@ def the_driver_goes_on_with_tables_of_others(run, work):
                 now = StaticTable.from_metadata(r.table().metadata, others)
                 read(now, files + 5, rows + more, started)
                 assert now.metadata.table_uuid == table.metadata.table_uuid and now.properties == table.properties, now.metadata
+
+
+@case
+def what_was_known_about_partitions_stays(run, work):
+    first = run(step("tableWrite", 1, threads=1), mode=made())
+    with served(first.server) as (server, settings):
+        written = StaticTable.from_metadata(first.table().metadata, settings)
+        data = written.scan().to_arrow()
+        catalog = InMemoryCatalog("other", **settings)
+        catalog.create_namespace("default")
+        kept = server.buckets["spt-tables"]["default"]["spt-bench"]
+        table = catalog.create_table("default.one", written.schema(), location=kept.warehouse)
+        # The table gets a file with partitions, and has none afterwards.
+        table.update_spec().add_identity("value").commit()
+        table.append(data.set_column(2, data.schema.field("value"), pyarrow.array([0.5] * len(data))))
+        table.update_spec().remove_field("value").commit()
+        kept.metadata = table.metadata_location
+        (before,) = Iceberg(server.objects, kept.metadata).manifests
+        r = run(step("tableWrite", 1, threads=1), mode=made(like=server))
+    assert r.code == 0, (r.output, r.said("errors.log"))
+    manifests = {one["partition_spec_id"]: one for one in r.iceberg().manifests}
+    after = manifests.pop(before["partition_spec_id"])
+    assert before["partitions"][0]["lower_bound"] and after["partitions"] == before["partitions"], (before, after)
+    assert [one["partitions"] for one in manifests.values()] == [[]], manifests
 
 
 if __name__ == "__main__":

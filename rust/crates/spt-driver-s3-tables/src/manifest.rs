@@ -1,12 +1,13 @@
 //! What a snapshot names: a list of manifests, each of which has files.
 use apache_avro::{
     Codec, Reader, Schema, Writer,
-    types::Value::{self, Array, Bytes, Int, Long, Null, Record, Union},
+    schema::RecordSchema,
+    types::Value::{self, Array, Boolean, Bytes, Int, Long, Null, Record, Union},
 };
 use serde_json::json;
 use std::{collections::HashMap, sync::Arc, sync::LazyLock};
 
-/// A manifest as the list has it, without what only partitions need.
+/// A manifest as the list has it.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Manifest {
     pub path: String,
@@ -21,8 +22,14 @@ pub struct Manifest {
     /// Added, existing and deleted ones.
     pub files: [i32; 3],
     pub rows: [i64; 3],
+    /// For each field that its files are partitioned by. SPT makes none, but a
+    /// table can have had some, and readers look for what belongs to them.
+    pub partitions: Vec<Partition>,
     pub key: Option<Vec<u8>>,
 }
+
+/// What a field has in a manifest: the values of [PARTITION].
+pub type Partition = [Value; 4];
 
 /// A data file of a table.
 #[derive(Clone, Debug, PartialEq)]
@@ -50,6 +57,12 @@ pub struct About {
     pub spec: i32,
 }
 
+const PARTITION: [(i64, &str); 4] = [
+    (509, "contains_null"),
+    (518, "contains_nan"),
+    (510, "lower_bound"),
+    (511, "upper_bound"),
+];
 const ADDED: i32 = 1;
 const EXISTING: i32 = 0;
 
@@ -73,12 +86,14 @@ fn parsed(schema: serde_json::Value) -> Schema {
 }
 
 static LIST: LazyLock<Schema> = LazyLock::new(|| {
-    let bound = [
-        (509, "contains_null", json!("boolean")),
-        (518, "contains_nan", optional("boolean")),
-        (510, "lower_bound", optional("bytes")),
-        (511, "upper_bound", optional("bytes")),
+    let kinds = [
+        json!("boolean"),
+        optional("boolean"),
+        optional("bytes"),
+        optional("bytes"),
     ];
+    let mut kinds = kinds.into_iter();
+    let bound = PARTITION.map(|(id, name)| (id as i32, name, kinds.next().expect("one for each")));
     let bounds = json!({"type": "array", "items": schema("r508", &bound), "element-id": 508});
     parsed(schema(
         "manifest_file",
@@ -162,6 +177,19 @@ fn record(schema: &Schema, values: Vec<Value>) -> Value {
     Record(names.zip(values).collect())
 }
 
+fn bounds(partition: &Partition) -> Value {
+    let names = PARTITION.iter().map(|(_, name)| (*name).to_owned());
+    let values = partition.iter().map(|value| match value {
+        Null => maybe(None),
+        Boolean(_) | Bytes(_) => some(value.clone()),
+        _ => unreachable!("read_list lets nothing else pass"),
+    });
+    let mut all: Vec<_> = names.zip(values).collect();
+    // Only this one always has a value.
+    all[0].1 = partition[0].clone();
+    Record(all)
+}
+
 /// The list of the manifests of a snapshot.
 pub fn list<'a>(
     manifests: impl Iterator<Item = &'a Manifest>,
@@ -193,7 +221,7 @@ pub fn list<'a>(
             Long(rows[0]),
             Long(rows[1]),
             Long(rows[2]),
-            some(Array(Vec::new())),
+            some(Array(manifest.partitions.iter().map(bounds).collect())),
             maybe(manifest.key.clone().map(Bytes)),
         ];
         record(&LIST, values)
@@ -243,6 +271,49 @@ pub fn manifest(about: &About, entries: &[Entry]) -> Result<Vec<u8>, String> {
     file(&MANIFEST, &header, records)
 }
 
+/// The places of fields by their numbers.
+fn places(schema: &RecordSchema) -> HashMap<i64, usize> {
+    let fields = schema.fields.iter().enumerate();
+    fields
+        .filter_map(|(place, field)| {
+            Some((field.custom_attributes.get("field-id")?.as_i64()?, place))
+        })
+        .collect()
+}
+
+/// Likewise of those of the records in a list.
+fn inner_places(schema: &Schema) -> Option<HashMap<i64, usize>> {
+    match schema {
+        Schema::Union(union) => union.variants().iter().find_map(inner_places),
+        Schema::Array(array) => inner_places(&array.items),
+        Schema::Record(record) => Some(places(record)),
+        _ => None,
+    }
+}
+
+/// The value with this number, whether it is optional or not.
+fn take(values: &mut [(String, Value)], places: &HashMap<i64, usize>, id: i64) -> Option<Value> {
+    let value = std::mem::replace(&mut values.get_mut(*places.get(&id)?)?.1, Null);
+    match value {
+        Union(_, inner) => Some(*inner),
+        value => Some(value),
+    }
+}
+
+fn partition(value: Value, places: &HashMap<i64, usize>) -> Option<Partition> {
+    let Record(mut values) = value else {
+        return None;
+    };
+    let [nulls, nans, lowest, highest] =
+        PARTITION.map(|(id, _)| take(&mut values, places, id).unwrap_or(Null));
+    let valid = matches!(nulls, Boolean(_))
+        && matches!(nans, Boolean(_) | Null)
+        && [&lowest, &highest]
+            .iter()
+            .all(|one| matches!(one, Bytes(_) | Null));
+    valid.then_some([nulls, nans, lowest, highest])
+}
+
 /// Read a list, which any writer can have made. Its fields have the numbers
 /// that Iceberg gives them, but not always these names.
 pub fn read_list(data: &[u8]) -> Result<Vec<Manifest>, String> {
@@ -251,25 +322,16 @@ pub fn read_list(data: &[u8]) -> Result<Vec<Manifest>, String> {
     let Schema::Record(schema) = reader.writer_schema() else {
         return Err(wrong("has no records"));
     };
-    let fields = schema.fields.iter().enumerate();
-    let places: HashMap<i64, usize> = fields
-        .filter_map(|(place, field)| {
-            Some((field.custom_attributes.get("field-id")?.as_i64()?, place))
-        })
-        .collect();
+    let places = places(schema);
+    let parts = places.get(&507).map(|place| &schema.fields[*place].schema);
+    let parts = parts.and_then(inner_places).unwrap_or_default();
     let mut all = Vec::new();
     for value in reader {
         let value = value.map_err(|err| wrong(&format!("is not readable: {err}")))?;
         let Record(mut values) = value else {
             return Err(wrong("has no records"));
         };
-        let mut take = |id: i64| {
-            let value = std::mem::replace(&mut values.get_mut(*places.get(&id)?)?.1, Null);
-            match value {
-                Union(_, inner) => Some(*inner),
-                value => Some(value),
-            }
-        };
+        let mut take = |id: i64| take(&mut values, &places, id);
         let mut number = |id: i64| match take(id) {
             Some(Int(n)) => Ok(i64::from(n)),
             Some(Long(n)) => Ok(n),
@@ -290,6 +352,14 @@ pub fn read_list(data: &[u8]) -> Result<Vec<Manifest>, String> {
                 small(number(506)?)?,
             ],
             rows: [number(512)?, number(513)?, number(514)?],
+            partitions: match take(507) {
+                Some(Array(all)) => {
+                    let all = all.into_iter().map(|one| partition(one, &parts));
+                    let all = all.collect::<Option<_>>();
+                    all.ok_or_else(|| wrong("has unknown bounds of partitions"))?
+                }
+                _ => Vec::new(),
+            },
             key: match take(519) {
                 Some(Bytes(key)) => Some(key),
                 _ => None,
@@ -318,6 +388,13 @@ pub mod tests {
             snapshot: i64::MAX - 1,
             files: [n, 1, 2],
             rows: [10, 20, 30],
+            partitions: match n {
+                4 => vec![
+                    [Boolean(true), Null, Bytes(vec![1]), Bytes(vec![2])],
+                    [Boolean(false), Boolean(true), Null, Null],
+                ],
+                _ => Vec::new(),
+            },
             key: (n > 1).then(|| vec![1, 2, 3]),
         }
     }

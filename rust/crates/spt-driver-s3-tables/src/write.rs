@@ -89,6 +89,7 @@ impl Lane {
     async fn put(&mut self, uri: &str, data: &[u8]) -> Result<(), Error> {
         let path = object(uri)?;
         let put = self.files.request_typed("PUT", &path, data).await;
+        self.took = (self.files.latency_us(), self.files.ttfb_us());
         put.map_err(|reason| Error::request("PUT of a file of the table", reason))?;
         Ok(())
     }
@@ -102,6 +103,7 @@ impl Lane {
             .files
             .request_object::<false>("GET", object, &[], &mut kept);
         let got = got.await;
+        self.took = (self.files.latency_us(), self.files.ttfb_us());
         if kept.is_too_long() {
             return Err(Error::new(format!("{NAME}: it has more than {MOST} bytes")));
         }
@@ -219,20 +221,21 @@ impl Lane {
             let next = Arc::new(next);
             // Other lanes can see the commit before this one hears of it.
             self.shared.known(|known| known.remember(&next));
-            let took = match self.commit(&next.location, &token).await {
-                Ok(committed) => committed,
+            let committed = match self.commit(&next.location, &token).await {
                 // Nobody knows what has become of it.
                 Err(reason) if reason.leaves_doubt() => {
                     let took = self.took;
-                    let (table, _) = self.latest().await.map_err(|_| reason.clone())?;
-                    if !table.has(snapshot) {
-                        return Err(reason);
-                    }
+                    let latest = self.latest().await;
                     self.took = took;
-                    true
+                    let found = latest.is_ok_and(|(table, _)| table.has(snapshot));
+                    found.then_some(true).ok_or(reason)
                 }
-                Err(reason) => return Err(reason),
+                known => known,
             };
+            if committed.is_err() {
+                self.shared.known(|known| known.forget(&next));
+            }
+            let took = committed?;
             // Whoever drops the first part must not hold the lock.
             let (_merging, merged_files) = match merged.take_if(|_| took) {
                 Some((merging, merged, files)) => (Some(merging), Some((merged, files))),
@@ -247,7 +250,7 @@ impl Lane {
                     };
                     known.settle(&next, (manifest, new), merged_files);
                 } else {
-                    known.tables.retain(|one| !Arc::ptr_eq(one, &next));
+                    known.forget(&next);
                 }
             });
             if took {
@@ -288,6 +291,7 @@ impl Lane {
             snapshot,
             files: number,
             rows,
+            partitions: Vec::new(),
             key: None,
         })
     }
@@ -295,7 +299,17 @@ impl Lane {
 
 impl Known {
     fn remember(&mut self, table: &Arc<Table>) {
+        self.outdate(table.sequence());
         self.tables.push(table.clone());
+    }
+
+    fn forget(&mut self, table: &Arc<Table>) {
+        self.tables.retain(|one| !Arc::ptr_eq(one, table));
+    }
+
+    /// Other lanes can still be at work with the table before this one.
+    fn outdate(&mut self, sequence: i64) {
+        self.tables.retain(|one| one.sequence() + 1 >= sequence);
     }
 
     /// The table has become `next`, with a new manifest, and perhaps with one
@@ -306,9 +320,7 @@ impl Known {
         (manifest, entry): (&Manifest, Entry),
         merged: Option<(Merged, Vec<Entry>)>,
     ) {
-        // Other lanes can still be at work with the one before this one.
         let sequence = next.sequence();
-        self.tables.retain(|one| one.sequence() + 1 >= sequence);
         if let Some((merged, files)) = merged {
             self.own.retain(|(one, _)| !merged.of.contains(&one.path));
             if files.len() < LARGE {

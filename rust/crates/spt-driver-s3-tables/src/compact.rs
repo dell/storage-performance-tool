@@ -71,8 +71,9 @@ impl Lane {
             };
             record(0, 0, last);
             stable = if last <= goal { stable + 1 } else { 0 };
-            if stable >= polls {
-                let took = began.elapsed().as_millis() as u64;
+            let took = began.elapsed();
+            if stable >= polls && took <= settings.patience {
+                let took = took.as_millis() as u64;
                 record(start_ms + took as i64, took, last);
                 shared.note(
                     "INFO",

@@ -238,6 +238,26 @@ def a_compaction_is_over_once_the_files_are_few(run, work):
     assert r.code == 0 and "so this measures no compaction" in r.said(), r.said()
 
 
+class Slow(table_service.Service):
+    def store(self, path, data):
+        if self.command == "GET":
+            time.sleep(0.16)
+        return super().store(path, data)
+
+
+@case
+def the_last_answer_counts_for_times(run, work):
+    first = run(step("tableWrite", 1, threads=1), mode=made())
+    for patience, code in (5000, 0), (100, 1):
+        polls = {"compactionPollIntervalMs": 10, "compactionStabilizationPolls": 1, "compactionPollTimeoutMs": patience}
+        r = run(step("tableCompactionPoll", 1, threads=1, **polls), mode=made(like=first.server), handler=Slow)
+        assert r.code == code and r.done() == (1 - code, code, 0), (patience, r.output, r.said("errors.log"))
+        if code:
+            assert "timed out after" in r.said("errors.log") and r.metrics()[2:4] == [0, 0], (r.said("errors.log"), r.metrics())
+        else:
+            assert r.total("LatencyAvg[us]") >= 160000 and 160 <= r.metrics()[3] < 3000, (r.total("LatencyAvg[us]"), r.metrics())
+
+
 @case
 def other_tables_are_left_alone(run, work):
     first = run(step("tableWrite", 2), mode=made())
