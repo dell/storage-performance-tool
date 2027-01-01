@@ -464,12 +464,6 @@ impl TargetSettings {
         if paths::nic_set(v) && (!s3 || op == OpType::Noop) {
             return Err("NIC Sets require an S3 object workload".into());
         }
-        match v["storage"]["driver"]["type"].as_str() {
-            Some("dummy-mock") => return Ok(None),
-            _ if s3 && op == OpType::Noop => return Ok(None),
-            _ if s3 => {}
-            _ => return Err("driver unavailable in the native single-node build".into()),
-        }
         if spt_core::selects_endpoint(v)
             && (paths::requested(v) || v["storage"]["driver"]["type"] != "s3")
         {
@@ -477,6 +471,12 @@ impl TargetSettings {
                 "storage.net.endpoint.selection needs storage.driver.type=s3 without NIC Sets"
                     .into(),
             );
+        }
+        match v["storage"]["driver"]["type"].as_str() {
+            Some("dummy-mock") => return Ok(None),
+            _ if s3 && op == OpType::Noop => return Ok(None),
+            _ if s3 => {}
+            _ => return Err("driver unavailable in the native single-node build".into()),
         }
         let route = if paths::requested(v) {
             Route::Planned(paths::Selection::parse(v)?)
@@ -520,7 +520,10 @@ impl TargetSettings {
         stop: &dyn Fn() -> bool,
     ) -> Result<Target, crate::StepError> {
         let (config, paths) = match self.route {
-            Route::Default(config) => (config, None),
+            Route::Default(config) => {
+                config.ready().map_err(crate::StepError::Configuration)?;
+                (config, None)
+            }
             Route::Planned(selection) => {
                 let (control, paths) = selection.resolve(paths::Work {
                     payloads,

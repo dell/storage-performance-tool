@@ -312,7 +312,7 @@ pub(crate) trait Carrier: Connection {
     /// Connect to where the route leads, which [Connection::try_acquire] has
     /// chosen.
     fn open(&mut self) -> impl Future<Output = Result<(), RequestError>>;
-    /// There is nothing to request there.
+    /// There is nothing to request there any more.
     fn leave(&mut self) {}
     /// Send one request on this connection.
     fn read(
@@ -329,7 +329,7 @@ pub(crate) trait Carrier: Connection {
 
 impl Carrier for super::Lane {
     async fn open(&mut self) -> Result<(), RequestError> {
-        let connected = self.client.as_mut().expect("an S3 load").connect().await;
+        let connected = self.client.as_mut().expect("an S3 load").open().await;
         connected.map_err(|_| RequestError::Transport)
     }
 
@@ -374,7 +374,7 @@ pub(crate) struct Lane<C> {
     opened: Option<Result<(), RequestError>>,
     /// Of a request that has not ended.
     reply: Option<Reply>,
-    /// How the last request failed, while another one may follow.
+    /// How the last request failed, until another one goes out.
     waiting: Option<RequestError>,
     counts: Counts,
 }
@@ -410,7 +410,6 @@ impl<C: Carrier> Lane<C> {
     async fn read(&mut self, span: Span) -> Result<(), RequestError> {
         let mut tries = 0;
         loop {
-            self.waiting = None;
             let Err(reason) = self.attempt(span).await else {
                 return Ok(());
             };
@@ -426,6 +425,14 @@ impl<C: Carrier> Lane<C> {
                     return Err(reason);
                 }
             }
+            let plan = self.plan.clone();
+            let ranges = plan.ranges.as_ref().expect("a load with ranges");
+            let open = async { self.opened = Some(self.carrier.open().await) };
+            if !ranges.unless_over(open).await {
+                self.carrier.leave();
+                return Err(reason);
+            }
+            self.waiting = None;
         }
     }
 }

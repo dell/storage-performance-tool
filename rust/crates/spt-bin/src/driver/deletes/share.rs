@@ -3,10 +3,15 @@
 use super::{
     Bucket, MAX_BUCKETS, Selection, Tally, batches::Run, presence::Marks, settings::Settings, slot,
 };
+use spt_cluster::{
+    fleet::{Report, SILENCE},
+    session::DETAILS_LIMIT,
+};
 use std::{
+    collections::{BTreeMap, BTreeSet},
     fs::File,
     io::{self, Read, Write},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 /// How long everything took until now.
@@ -54,11 +59,14 @@ impl Times {
 
 /// The time between two [Moment]s. v5 looks at the numbers as often.
 pub(crate) const PACE: Duration = Duration::from_millis(100);
-/// How many of them an engine keeps, in case its controller hears of them late.
-pub(super) const KEPT: usize = 32;
+/// How many of them an engine repeats, so that none is missing however late an
+/// answer is.
+pub(super) const KEPT: usize = (SILENCE.as_millis() / PACE.as_millis()) as usize + 4;
+/// How many its controller keeps. Engines can start and answer that late.
+const HEARD: usize = 600;
 
-/// The objects of an engine whose end was known at one moment. All engines
-/// count at the same moments, and only such numbers make a percentage.
+/// The objects of an engine whose end was known at one moment. Only numbers of
+/// the same time make a percentage.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Moment {
     /// The time from the start, in units of [PACE]. Zero is no moment.
@@ -76,7 +84,7 @@ fn moment_at(number: u64) -> Option<Duration> {
 pub(crate) struct Done {
     pub tally: Tally,
     /// The last ones, in any order.
-    pub moments: [Moment; KEPT],
+    pub moments: Vec<Moment>,
     /// Requests that failed on their route.
     pub attempts: u64,
     pub times: Times,
@@ -84,11 +92,78 @@ pub(crate) struct Done {
     pub buckets: Vec<Bucket>,
 }
 
-impl Done {
-    /// What it had done at this moment, if that is still known.
+/// When an engine started, by the clock of its controller.
+#[derive(Clone, Copy)]
+struct Start {
+    at: Instant,
+    /// How long the answer took that tells it. The start can be half of it
+    /// earlier or later.
+    took: Duration,
+    /// When that was.
+    heard: Instant,
+}
+
+/// What a controller has heard from an engine.
+#[derive(Default)]
+pub(crate) struct Heard {
+    last: Done,
+    moments: BTreeMap<u64, Moment>,
+    start: Option<Start>,
+    /// How many answers have told the start.
+    answers: u32,
+    /// When the last one came.
+    until: Option<Instant>,
+}
+
+impl Heard {
+    /// `done` is from `report`, which can come again and again.
+    pub fn hear(&mut self, done: Done, report: &Report) {
+        if self.until.replace(report.heard) == Some(report.heard) {
+            return;
+        }
+        self.time(done.times.elapsed, report);
+        self.moments
+            .extend(done.moments.iter().map(|moment| (moment.number, *moment)));
+        while self.moments.len() > HEARD {
+            self.moments.pop_first();
+        }
+        self.last = done;
+    }
+
+    /// The engine said after `report.asked` and before `report.heard` that it
+    /// had started so long ago. The fastest answer tells that best.
+    fn time(&mut self, elapsed: Option<Duration>, report: &Report) {
+        /// Two clocks can differ by this part of the time in between.
+        const DRIFT: u32 = 10_000;
+        let took = report.heard.saturating_duration_since(report.asked);
+        let Some(at) = elapsed.and_then(|e| (report.asked + took / 2).checked_sub(e)) else {
+            return;
+        };
+        self.answers += 1;
+        let worse = |start: Start| {
+            let age = report.heard.saturating_duration_since(start.heard);
+            took <= start.took + age / DRIFT
+        };
+        if self.start.is_none_or(worse) {
+            let heard = report.heard;
+            self.start = Some(Start { at, took, heard });
+        }
+    }
+
+    /// Unless nobody can tell yet to which moment of another engine one of this
+    /// engine belongs. An answer can be late, but hardly all of them.
+    fn start(&self) -> Option<Instant> {
+        const ENOUGH: u32 = 10;
+        let start = self.start?;
+        (start.took <= PACE || self.answers >= ENOUGH).then_some(start.at)
+    }
+
+    /// What the engine had done at this moment, if that is still known.
     fn at(&self, number: u64) -> Option<Tally> {
-        let moment = self.moments.iter().find(|moment| moment.number == number);
-        if let Some(moment) = moment {
+        if number == 0 {
+            return Some(Tally::default());
+        }
+        if let Some(moment) = self.moments.get(&number) {
             return Some(Tally {
                 accepted: moment.accepted,
                 refused: moment.refused,
@@ -97,38 +172,59 @@ impl Done {
         }
         // Nothing has changed after the last request. An earlier moment can be
         // missing because this engine was late.
-        let end = self.times.scheduled? + self.times.drain?;
-        (moment_at(number)? >= end).then_some(self.tally)
+        let times = &self.last.times;
+        let end = times.scheduled? + times.drain?;
+        (moment_at(number)? >= end).then_some(self.last.tally)
     }
 
-    /// The moments that all engines still know, with the sum of them.
-    pub fn together(all: &[Self]) -> impl Iterator<Item = (Duration, Tally)> {
-        let numbers = all.iter().flat_map(|done| done.moments.map(|m| m.number));
-        let numbers: std::collections::BTreeSet<_> = numbers.filter(|n| *n > 0).collect();
-        numbers.into_iter().filter_map(|number| {
-            let tallies: Option<Vec<_>> = all.iter().map(|done| done.at(number)).collect();
+    /// The moments that are known of `all` engines, with the sum of them. An
+    /// engine can start later than another one, and has done nothing until
+    /// then. The time is since the start of the first one.
+    pub fn together(all: &[&Self]) -> Vec<(Duration, Tally)> {
+        let starts: Option<Vec<_>> = all.iter().map(|engine| engine.start()).collect();
+        let starts = starts.unwrap_or_default();
+        let Some(first) = starts.iter().min() else {
+            return Vec::new();
+        };
+        let late = starts.iter().map(|start| {
+            let late = start.duration_since(*first) + PACE / 2;
+            (late.as_nanos() / PACE.as_nanos()) as u64
+        });
+        let all: Vec<_> = all.iter().zip(late).collect();
+        let numbers = (all.iter())
+            .flat_map(|(engine, late)| engine.moments.keys().map(|n| n.saturating_add(*late)));
+        let numbers: BTreeSet<_> = numbers.collect();
+        let sum = |number: u64| {
+            let tallies: Option<Vec<_>> = (all.iter())
+                .map(|(engine, late)| engine.at(number.saturating_sub(*late)))
+                .collect();
             Some((moment_at(number)?, Tally::sum(tallies?)?))
-        })
+        };
+        numbers.into_iter().filter_map(sum).collect()
     }
+}
 
-    /// Without the buckets.
-    const CELLS: usize = 15 + 3 * KEPT;
+impl Done {
+    /// The size of one.
+    const MOMENT: usize = Self::size(0, 1) - Self::size(0, 0);
 
-    fn size(buckets: usize) -> usize {
-        8 * (Self::CELLS + 3 * buckets)
+    const fn size(buckets: usize, moments: usize) -> usize {
+        8 * (15 + 3 * (buckets + moments))
     }
 
     pub fn encode(&self) -> Vec<u8> {
         let numbers = (self.tally.cells().into_iter())
             .chain([self.attempts])
             .chain(self.times.cells())
-            .chain((self.moments.iter()).flat_map(|m| [m.number, m.accepted, m.refused]))
-            .chain(self.buckets.iter().flatten().copied());
+            .chain(self.buckets.iter().flatten().copied())
+            .chain((self.moments.iter()).flat_map(|m| [m.number, m.accepted, m.refused]));
         numbers.flat_map(u64::to_le_bytes).collect()
     }
 
     fn decode(bytes: &[u8], buckets: usize) -> Option<Self> {
-        if bytes.len() != Self::size(buckets) {
+        let rest = bytes.len().checked_sub(Self::size(buckets, 0))?;
+        let moments = rest / Self::MOMENT;
+        if !rest.is_multiple_of(Self::MOMENT) || moments > KEPT {
             return None;
         }
         let mut numbers = bytes.as_chunks().0.iter().copied().map(u64::from_le_bytes);
@@ -139,17 +235,22 @@ impl Done {
             tally,
             attempts: next(),
             times: Times::of(std::array::from_fn(|_| next())),
-            moments: std::array::from_fn(|_| Moment {
-                number: next(),
-                accepted: next(),
-                refused: next(),
-            }),
             buckets: (0..buckets)
                 .map(|_| std::array::from_fn(|_| next()))
+                .collect(),
+            moments: (0..moments)
+                .map(|_| Moment {
+                    number: next(),
+                    accepted: next(),
+                    refused: next(),
+                })
                 .collect(),
         })
     }
 }
+
+// Longer details do not arrive.
+const _: () = assert!(Done::size(MAX_BUCKETS + 1, KEPT) <= DETAILS_LIMIT);
 
 /// The objects of one of several workers, who take those of a list in turn.
 pub(crate) struct Share {
@@ -196,10 +297,10 @@ impl Share {
         }
     }
 
-    /// Read what [export] has written.
+    /// Read what [export] has written, which has no moments.
     pub fn import(&self, settings: &Settings, mut file: File) -> io::Result<(Done, Marks)> {
         let invalid = || io::Error::from(io::ErrorKind::InvalidData);
-        let (head, rows) = (Done::size(self.places.len()), self.selection.rows);
+        let (head, rows) = (Done::size(self.places.len(), 0), self.selection.rows);
         if file.metadata()?.len() != head as u64 + rows {
             return Err(invalid());
         }
@@ -215,8 +316,9 @@ impl Share {
 }
 
 /// Write down what the controller cannot know from a journal.
-pub(crate) fn export(done: &Done, marks: &Marks) -> io::Result<File> {
+pub(crate) fn export(mut done: Done, marks: &Marks) -> io::Result<File> {
     let mut file = tempfile::tempfile()?;
+    done.moments.clear();
     file.write_all(&done.encode())?;
     file.write_all(&marks.looks())?;
     Ok(file)
@@ -240,6 +342,14 @@ mod tests {
         }
     }
 
+    fn moment(number: u64, accepted: u64, refused: u64) -> Moment {
+        Moment {
+            number,
+            accepted,
+            refused,
+        }
+    }
+
     fn done(buckets: Vec<Bucket>) -> Done {
         Done {
             tally: Tally::of([3, 2, 1, 1, 5, 4, 3, 2, 1]),
@@ -250,11 +360,7 @@ mod tests {
                 looked: [None, Some(Duration::from_secs(3))],
                 ..Times::default()
             },
-            moments: std::array::from_fn(|i| Moment {
-                number: i as u64,
-                accepted: 4,
-                refused: 3,
-            }),
+            moments: Vec::new(),
             buckets,
         }
     }
@@ -270,9 +376,15 @@ mod tests {
         for share in &shares {
             let buckets = share.selection.places();
             assert_eq!(buckets, 76);
-            let one = done(vec![[1, 0, 0]; buckets]);
+            let mut one = done(vec![[1, 0, 0]; buckets]);
+            one.moments = vec![moment(1, 4, 3); KEPT];
             assert_eq!(share.read(&one.encode()), Some(one.clone()));
             assert_eq!(share.read(&one.encode()[8..]), None);
+            one.moments[1].refused = 4;
+            assert_eq!(share.read(&one.encode()), None);
+            one.moments = vec![moment(1, 4, 3); KEPT + 1];
+            assert_eq!(share.read(&one.encode()), None);
+            one.moments.clear();
             let placed = share.place(&one, &all);
             assert_eq!(placed.tally, one.tally);
             for (sum, bucket) in sum.iter_mut().zip(&placed.buckets) {
@@ -292,7 +404,8 @@ mod tests {
         let marks = Marks::new(10);
         marks.settle(1, Fate::Accepted);
         marks.see(1, Phase::After, Presence::Absent);
-        let one = done(vec![[4, 4, 0]]);
+        let mut one = done(vec![[4, 4, 0]]);
+        one.moments = vec![moment(1, 4, 3)];
         let read = |before, after, file: &File| {
             let mut file = file.try_clone().unwrap();
             file.rewind().unwrap();
@@ -303,7 +416,8 @@ mod tests {
             };
             share.import(&settings, file)
         };
-        let file = export(&one, &marks).unwrap();
+        let file = export(one.clone(), &marks).unwrap();
+        one.moments.clear();
         let (again, looks) = read(false, true, &file).unwrap();
         assert_eq!(again, one);
         // The journal has the rest.
@@ -318,59 +432,129 @@ mod tests {
             |done: &mut Done| done.tally.full += 4,
             |done: &mut Done| done.tally.whole = done.tally.requests() + 1,
             |done: &mut Done| done.buckets[0][1] = 11,
-            |done: &mut Done| done.moments[1].refused = 4,
         ] {
             let mut impossible = one.clone();
             change(&mut impossible);
-            assert!(read(false, true, &export(&impossible, &marks).unwrap()).is_err());
+            assert!(read(false, true, &export(impossible, &marks).unwrap()).is_err());
         }
+    }
+
+    /// Each has so many `every` time, until the `last` one.
+    fn engine(last: u64, every: [u64; 2], over: bool) -> Done {
+        let [accepted, refused] = every;
+        let numbers = (last + 1).saturating_sub(KEPT as u64).max(1)..=last;
+        let now = last + 1;
+        Done {
+            tally: Tally {
+                accepted: now * accepted,
+                refused: now * refused,
+                ..Tally::default()
+            },
+            moments: numbers
+                .map(|n| moment(n, n * accepted, n * refused))
+                .collect(),
+            times: Times {
+                elapsed: moment_at(now),
+                scheduled: moment_at(now).filter(|_| over),
+                drain: over.then_some(Duration::ZERO),
+                ..Times::default()
+            },
+            ..Done::default()
+        }
+    }
+
+    /// What it says if it has started at `start`, where each answer takes some
+    /// milliseconds from the engine and to it.
+    fn heard(start: Instant, all: &[(Done, [u64; 2])]) -> Heard {
+        let mut heard = Heard::default();
+        for (done, took) in all {
+            let now = start + done.times.elapsed.unwrap_or_default();
+            let [to, from] = took.map(Duration::from_millis);
+            let report = Report {
+                details: Default::default(),
+                asked: now - to,
+                heard: now + from,
+            };
+            heard.hear(done.clone(), &report);
+            // This changes nothing.
+            heard.hear(Done::default(), &report);
+        }
+        heard
+    }
+
+    fn sums(all: &[&Heard]) -> Vec<(u128, u64, u64)> {
+        let all = Heard::together(all).into_iter();
+        all.map(|(time, tally)| (time.as_millis(), tally.accepted, tally.refused))
+            .collect()
     }
 
     #[test]
     fn engines_are_compared_at_the_same_moments() {
-        // Each has so many every time.
-        let engine = |last: u64, accepted, refused, over: bool| {
-            let mut done = Done::default();
-            for number in last.saturating_sub(KEPT as u64 - 1)..=last {
-                done.moments[number as usize % KEPT] = Moment {
-                    number,
-                    accepted: number * accepted,
-                    refused: number * refused,
-                };
-            }
-            let now = last + 1;
-            (done.tally.accepted, done.tally.refused) = (now * accepted, now * refused);
-            done.times.scheduled = over.then(|| moment_at(now).unwrap());
-            done.times.drain = over.then_some(Duration::ZERO);
-            done
+        const LAST: u64 = KEPT as u64 + 4;
+        let start = Instant::now() + Duration::from_secs(60);
+        let heard = |done: &[Done]| {
+            let all: Vec<_> = done.iter().map(|done| (done.clone(), [1, 1])).collect();
+            heard(start, &all)
         };
-        let together = |all: &[Done]| -> Vec<_> {
-            let all = Done::together(all);
-            all.map(|(time, tally)| (time.as_millis(), tally.accepted, tally.refused))
-                .collect()
+        let together = |all: [Done; 2]| {
+            let [one, two] = all.map(|done| heard(&[done]));
+            sums(&[&one, &two])
         };
         // One has said more already, and the sum is still even.
-        let all = [engine(5, 0, 10, false), engine(3, 10, 0, false)];
-        assert_eq!(
-            together(&all),
-            [(100, 10, 10), (200, 20, 20), (300, 30, 30)]
-        );
+        let found = together([engine(5, [0, 10], false), engine(3, [10, 0], false)]);
+        assert_eq!(found, [(100, 10, 10), (200, 20, 20), (300, 30, 30)]);
         // One that is over stays as it is.
-        let all = [engine(36, 0, 1, false), engine(34, 1, 0, true)];
-        let found = together(&all);
-        assert_eq!(found[0], (500, 5, 5));
-        assert_eq!(
-            found[29..],
-            [(3400, 34, 34), (3500, 35, 35), (3600, 35, 36)]
-        );
+        let [ahead, mut over] = [engine(LAST, [0, 1], false), engine(LAST - 2, [1, 0], true)];
+        let found = together([ahead.clone(), over.clone()]);
+        assert_eq!((found[0], found.len()), ((500, 5, 5), KEPT));
+        let last = (u128::from(LAST) * 100, LAST - 1, LAST);
+        assert_eq!(found.last(), Some(&last));
         // What it did before its end is not known for each moment.
-        let [one, mut late] = all;
-        late.times.drain = Some(PACE);
-        let found = together(&[one, late]);
-        assert_eq!(found[29..], [(3400, 34, 34), (3600, 35, 36)]);
+        over.times.drain = Some(PACE);
+        let found = together([ahead.clone(), over]);
+        assert_eq!((found.len(), found.last()), (KEPT - 1, Some(&last)));
         // Nobody can say how they compare.
-        assert!(together(&[engine(36, 0, 1, false), engine(2, 1, 0, false)]).is_empty());
-        assert!(together(&[engine(36, 0, 1, false), Done::default()]).is_empty());
+        assert!(together([ahead.clone(), engine(2, [1, 0], false)]).is_empty());
+        assert!(together([ahead, Done::default()]).is_empty());
+        // Unless one has said before what it did then.
+        let ahead = heard(&[engine(90, [0, 1], false), engine(180, [0, 1], false)]);
+        let late = heard(&[engine(2, [1, 0], false)]);
+        assert_eq!(sums(&[&ahead, &late]), [(100, 1, 1), (200, 2, 2)]);
+        let long: Vec<_> = (1..40).map(|i| engine(30 * i, [0, 1], false)).collect();
+        assert_eq!(heard(&long).moments.len(), HEARD);
+    }
+
+    #[test]
+    fn an_engine_that_starts_later_is_compared_at_the_same_time() {
+        let start = Instant::now() + Duration::from_secs(60);
+        let first = heard(start, &[(engine(6, [9, 1], false), [1, 1])]);
+        // It had done nothing in the first 410 ms.
+        let begun = start + Duration::from_millis(410);
+        let second = |answers: &[(Done, [u64; 2])]| sums(&[&first, &heard(begun, answers)]);
+        let expected = [
+            (100, 9, 1),
+            (200, 18, 2),
+            (300, 27, 3),
+            (400, 36, 4),
+            (500, 45, 15),
+            (600, 54, 26),
+        ];
+        let said = |last| engine(last, [0, 10], false);
+        assert_eq!(second(&[(said(3), [1, 1])]), expected);
+        // An answer that was late does not tell when that was. The next one
+        // does, and a later one cannot change it.
+        let late = (said(2), [5, 4000]);
+        assert!(second(std::slice::from_ref(&late)).is_empty());
+        let answers = [late, (said(45), [1, 1]), (said(50), [1, 2000])];
+        assert_eq!(second(&answers), expected);
+        // If all of them are late, the best one has to do.
+        let answers: Vec<_> = (1..=10).map(|n| (said(n), [90 + n, 90 + n])).collect();
+        assert!(second(&answers[1..]).is_empty());
+        assert_eq!(second(&answers), expected);
+        // After an hour, the clocks can differ by more than an answer takes.
+        let hour = (said(36_000), [20, 20]);
+        let all = heard(begun, &[(said(1), [1, 1]), hour]);
+        assert_eq!(all.start.unwrap().took, Duration::from_millis(40));
     }
 
     #[test]

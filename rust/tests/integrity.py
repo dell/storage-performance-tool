@@ -1107,6 +1107,15 @@ class Fleet:
         assert len(found) == len(self.nodes), found
         os.kill(found[-1], signal.SIGKILL)
 
+    def silence_one(self, seconds):
+        """One of them works on, but nobody hears from it."""
+        # A connection without a command has the calls to a worker.
+        links = [pid for pid in descendants(self.server.pid)
+                 if "sshd" in Path(f"/proc/{pid}/comm").read_text() and not [*descendants(pid)]]
+        assert len(links) == len(self.nodes), links
+        os.kill(links[-1], signal.SIGSTOP)
+        threading.Timer(seconds, os.kill, (links[-1], signal.SIGCONT)).start()
+
     def hashed(self, run, phase, step, driver="s3"):
         """What each worker states about its hashing."""
         rows = run.table("integrity.performance.csv", PERFORMANCE, step)

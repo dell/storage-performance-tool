@@ -96,6 +96,8 @@ fn a_question_has_the_name_and_room_for_a_large_answer() {
     let long = "a".repeat(63);
     assert!(question(ID, &long).is_some());
     assert_eq!(question(ID, &format!("{long}a")), None);
+    // The root, which an alias can lead to.
+    assert_eq!(question(ID, ""), None);
 }
 
 #[test]
@@ -107,6 +109,8 @@ fn a_name_may_point_back_but_never_ahead() {
     assert_eq!(name_at(b"\xc0\x00", 0), None);
     assert_eq!(name_at(b"\x01a\xc0\x00", 0), None);
     assert_eq!(name_at(b"\x05abc", 0), None);
+    // One label that looks like two.
+    assert_eq!(name_at(b"\x03a.b\x00", 0), None);
     assert_eq!(name_at(b"\x80", 0), None);
     assert_eq!(name_at(b"", 0), None);
 }
@@ -134,6 +138,11 @@ fn only_the_answer_to_the_question_counts() {
     }
     for size in 0..good.len() {
         assert!(!answers(&good[..size], &asked), "{size}");
+    }
+    // Only a server that refuses the question does not repeat it.
+    for code in 0..16 {
+        let bare = [7, 9, 0x81, 0x80 | code, 0, 0, 0, 0, 0, 0, 0, 0];
+        assert_eq!(answers(&bare, &asked), [1, 2, 4, 5].contains(&code));
     }
 }
 
@@ -183,6 +192,14 @@ fn an_answer_has_the_first_address_of_the_name() {
     // A record that is not whole.
     assert_eq!(said(FINE, &[record("s3.example", A, &[1, 2, 3])]), None);
     assert_eq!(said(FINE, &[labels("s3.example")]), None);
+    // More or less than the alias.
+    let mut long = labels("a.example");
+    long.push(0);
+    assert_eq!(said(FINE, &[record("s3.example", CNAME, &long)]), None);
+    long.truncate(long.len() - 2);
+    let mut short = record("s3.example", CNAME, &long);
+    short.push(0);
+    assert_eq!(said(FINE, &[short]), None);
 }
 
 #[test]

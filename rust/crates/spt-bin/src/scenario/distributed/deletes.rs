@@ -7,12 +7,12 @@ use crate::{
         Batches, Done, Findings, Outcome, Selection, Settings, Summary, Tally, Times, describe,
         evidence::{self, Part},
         presence::Marks,
-        share::Share,
+        share::{Heard, Share},
     },
     scenario::deletes::Ending,
 };
 use serde_json::Value;
-use spt_cluster::{LinearPlan, fleet::Sample, inventory::Inventory};
+use spt_cluster::{LinearPlan, fleet::Report, inventory::Inventory};
 use spt_config::Config;
 use spt_core::Stop;
 use spt_data::{ItemPlan, Items};
@@ -20,7 +20,10 @@ use spt_integrity::Completion;
 use std::{
     fs::File,
     path::Path,
-    sync::atomic::{AtomicBool, Ordering::Relaxed},
+    sync::{
+        Mutex,
+        atomic::{AtomicBool, Ordering::Relaxed},
+    },
     time::{Duration, Instant},
 };
 
@@ -45,6 +48,8 @@ pub(super) struct Deletion {
     /// Keeps the whole list for the evidence.
     list: Option<Items>,
     selected: Option<Completion>,
+    /// What each worker has said of its objects.
+    heard: Mutex<Vec<Heard>>,
     /// More has failed than the step may fail. Later successes do not count.
     exceeded: AtomicBool,
 }
@@ -60,6 +65,7 @@ impl Deletion {
             given: Vec::new(),
             list: None,
             selected: None,
+            heard: Mutex::default(),
             exceeded: AtomicBool::new(false),
         }
     }
@@ -110,10 +116,10 @@ impl Deletion {
     }
 
     /// What the workers say while the step runs.
-    pub fn live(&self, details: &[Sample]) -> Vec<Done> {
+    pub fn live(&self, details: &[Option<Report>]) -> Vec<Done> {
         let all = self.given.iter().zip(details);
         let all = all.filter_map(|(given, details)| {
-            let done = given.share.read(details.as_ref()?)?;
+            let done = given.share.read(&details.as_ref()?.details)?;
             Some(given.share.place(&done, &self.selection))
         });
         all.collect()
@@ -121,20 +127,28 @@ impl Deletion {
 
     /// Whether more has failed than the step may fail, or an answer could not
     /// be right.
-    pub fn is_over(&self, details: &[Sample]) -> bool {
+    pub fn is_over(&self, details: &[Option<Report>]) -> bool {
         let policy = &self.settings.policy;
         let tally = Tally::sum(self.live(details).iter().map(|done| done.tally));
         let tally = tally.unwrap_or_default();
         let exceeded = if policy.percentage && policy.max_percent > 0. {
             // The last numbers of the workers are not about the same moment.
             // Together they can show a percentage that there never was.
-            let all = self.given.iter().zip(details);
-            let all = all.filter(|(given, _)| given.share.selection.rows > 0);
-            let all: Option<Vec<_>> = all
-                .map(|(given, details)| given.share.read(details.as_ref()?))
-                .collect();
-            Done::together(&all.unwrap_or_default())
-                .any(|(time, tally)| policy.is_exceeded(&tally, Some(time)))
+            let mut heard = self.heard.lock().unwrap();
+            heard.resize_with(self.given.len(), Heard::default);
+            let mut all = Vec::new();
+            for ((given, details), heard) in self.given.iter().zip(details).zip(&mut *heard) {
+                if let Some(report) = details
+                    && let Some(done) = given.share.read(&report.details)
+                {
+                    heard.hear(done, report);
+                }
+                if given.share.selection.rows > 0 {
+                    all.push(&*heard);
+                }
+            }
+            (Heard::together(&all).iter())
+                .any(|(time, tally)| policy.is_exceeded(tally, Some(*time)))
         } else {
             policy.is_exceeded(&tally, Some(Duration::MAX))
         };
@@ -147,9 +161,9 @@ impl Deletion {
 
     /// Whether a worker has no object left. A timed step has failed then, and
     /// the others need not go on.
-    pub fn is_dry(&self, details: &[Sample]) -> bool {
-        let dry = |(given, details): (&Given, &Sample)| {
-            let done = || given.share.read(details.as_ref()?);
+    pub fn is_dry(&self, details: &[Option<Report>]) -> bool {
+        let dry = |(given, details): (&Given, &Option<Report>)| {
+            let done = || given.share.read(&details.as_ref()?.details);
             let rows = given.share.selection.rows;
             rows == 0 || done().is_some_and(|done| done.tally.attempted() == rows)
         };
@@ -179,8 +193,8 @@ impl Deletion {
         describe(row, &self.settings, selection, &[done], Some(&own));
     }
 
-    pub fn entry(&self, details: &[Sample]) -> Option<Done> {
-        self.given[0].share.read(details[0].as_ref()?)
+    pub fn entry(&self, details: &[Option<Report>]) -> Option<Done> {
+        self.given[0].share.read(&details[0].as_ref()?.details)
     }
 
     /// Judge the step by what all workers `removed`, as far as they came back,
@@ -387,7 +401,16 @@ mod tests {
             attempts: 0,
             moments: Default::default(),
         };
-        let sample = |done: &Done| Some(done.encode().into());
+        // All of them have started at the same time.
+        let now = Instant::now();
+        let report = |details: Vec<u8>| {
+            Some(Report {
+                details: details.into(),
+                asked: now,
+                heard: now,
+            })
+        };
+        let sample = |done: &Done| report(done.encode());
         // The second worker has no object of the first bucket.
         let one = done(3, 3, 0, vec![[1, 1, 0], [5, 2, 3]]);
         let two = |refused, broken| {
@@ -471,7 +494,7 @@ mod tests {
         assert!(!step.is_dry(&[None, some]) && step.is_dry(&[None, all]));
 
         // Nothing is known of a worker that has not begun, or talks nonsense.
-        let nonsense = Some(vec![1; 9].into());
+        let nonsense = report(vec![1; 9]);
         assert_eq!(step.live(&[None, nonsense]), []);
         step.exceeded = AtomicBool::new(false);
         assert!(!step.is_over(&[None, None]));
@@ -482,13 +505,12 @@ mod tests {
         step.settings.policy.grace = 2 * PACE;
         let then = |done: Done, accepted: &[u64], refused| {
             let mut done = done;
-            for (number, accepted) in accepted.iter().enumerate() {
-                done.moments[number] = Moment {
-                    number: number as u64 + 1,
-                    accepted: *accepted,
-                    refused,
-                };
-            }
+            let moments = (1..).zip(accepted).map(|(number, accepted)| Moment {
+                number,
+                accepted: *accepted,
+                refused,
+            });
+            done.moments = moments.collect();
             sample(&done)
         };
         let one = then(one, &[3, 3, 3], 3);
@@ -500,6 +522,7 @@ mod tests {
             (then(two(0, 0), &[0, 0, 4], 0), true),
             (then(two(0, 0), &[4, 4, 4], 0), true),
         ] {
+            step.heard = Mutex::default();
             assert_eq!(step.is_over(&[one.clone(), last]), over);
         }
         step.given[1].share = Share::new(&Selection::default(), 1, 2, 0);

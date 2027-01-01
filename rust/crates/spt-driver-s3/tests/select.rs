@@ -120,17 +120,17 @@ async fn clients_share_the_connections_to_each_address() {
         "{text}"
     );
 
-    // What does not belong to the operations has connections of its own. It
-    // counts and turns with them, or not even that.
-    let mut aside = config.aside().client();
-    get(&mut aside).await;
-    get(&mut aside).await;
+    // What does not belong to the operations has connections, turns and counts
+    // of its own.
     let apart = config.apart();
-    get(&mut apart.client()).await;
+    let mut client = apart.client();
+    get(&mut client).await;
+    get(&mut client).await;
+    get(&mut client).await;
     assert_eq!(servers[0].connections(), [0, 0, 0, 1, 2]);
     assert_eq!(servers[1].connections(), [0, 0, 0, 1]);
-    assert!(summary(&config).contains("new=4 reused=4 "));
-    assert!(summary(&apart).contains("new=1 reused=0 "));
+    assert!(summary(&config).contains("new=2 reused=4 "));
+    assert!(summary(&apart).contains("new=3 reused=0 "));
 }
 
 #[tokio::test]
@@ -147,15 +147,50 @@ async fn an_address_that_cannot_be_reached_is_not_skipped() {
         get(&mut client).await;
         assert!(client.request("GET", "/bucket/object", b"").await.is_err());
     }
+    // An attempt that no request has used has no effect on later ones.
+    get(&mut client).await;
+    client.prepare().await;
+    client.prepare().await;
+    get(&mut client).await;
     // The server closes each connection, and all have the same name.
-    assert_eq!(server.connections(), [0, 1]);
+    assert_eq!(server.connections(), [0, 1, 2, 3]);
     assert_eq!(
         server.header("Host"),
-        vec![format!("s3.example:{}", server.port); 2]
+        vec![format!("s3.example:{}", server.port); 4]
     );
     let text = summary(&config);
     assert!(
-        text.ends_with("; connections new=2 reused=0 failed=2 cancelled=0 closed=2"),
+        text.ends_with("; connections new=4 reused=0 failed=3 cancelled=0 closed=4"),
+        "{text}"
+    );
+}
+
+#[tokio::test]
+async fn a_request_goes_to_the_endpoint_that_it_has_selected() {
+    // The first node closes each connection before it gets a request.
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        loop {
+            drop(listener.accept().await.unwrap());
+        }
+    });
+    let server = Server::new(FINE).await;
+    let addrs = [port, server.port].map(|port| format!("127.0.0.1:{port}"));
+    let config = config(&addrs, json!({"selection":"round-robin"}));
+    let mut client = config.client();
+    for _ in 0..2 {
+        client.prepare().await;
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(client.request("GET", "/bucket/object", b"").await.is_err());
+        client.prepare().await;
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        get(&mut client).await;
+    }
+    assert_eq!(server.connections(), [0, 0]);
+    let text = summary(&config);
+    assert!(
+        text.ends_with("; connections new=3 reused=1 failed=0 cancelled=0 closed=3"),
         "{text}"
     );
 }

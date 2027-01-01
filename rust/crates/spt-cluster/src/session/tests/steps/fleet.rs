@@ -450,7 +450,9 @@ async fn nobody_works_if_one_participant_misses_something() {
         if !withheld {
             // The last poll tells how it ended.
             let last = observer.details();
-            assert!(last.iter().all(|last| last.as_deref() == Some(&[1; 3][..])));
+            for last in last.into_iter().map(Option::unwrap) {
+                assert!(last.details[..] == [1; 3] && last.asked < last.heard);
+            }
         }
         fleet.close().await.unwrap();
     }

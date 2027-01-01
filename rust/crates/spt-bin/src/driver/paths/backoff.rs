@@ -84,8 +84,16 @@ pub(super) async fn connect(
     failing: &AtomicUsize,
     epoch: u64,
 ) -> bool {
-    // Cancellation only drops this future when the entire step stops.
+    struct Attempt<'a>(&'a Mutex<Backoff>, u64);
+    impl Drop for Attempt<'_> {
+        fn drop(&mut self) {
+            self.0.lock().unwrap().abandon(self.1);
+        }
+    }
+    // If this is dropped with its load, others can still use the path.
+    let attempt = Attempt(gate, epoch);
     let connected = client.connect().await.is_ok();
+    std::mem::forget(attempt);
     gate.lock().unwrap().complete(epoch, connected, failing);
     connected
 }

@@ -453,9 +453,6 @@ async fn flexible_fleets_are_planned_before_any_host_is_contacted() {
         "--storage-net-interfaces=lo",
         "--storage-net-nodeInterfaces-second=none",
     ];
-    // No selection of the required size can run these.
-    run(&mut engine("first,second,third", "3", &sliced), 2).await;
-    run(&mut engine("first,second,third", "3", &ends), 2).await;
     // A setting that no host can run, with many different selections.
     let names: Vec<_> = (0..12).map(|i| format!("h{i}")).collect();
     let own: Vec<_> = (0..12)
@@ -492,12 +489,14 @@ async fn flexible_fleets_are_planned_before_any_host_is_contacted() {
         ("first,second,third", "2", &drawn),
         ("first,second,third", "2", &drawn),
         ("first,second,third", "2", &drawn),
-        // Two of three hosts can take one endpoint each. The files stay with
-        // the controller.
+        // Two of three hosts can take one endpoint each, and three share
+        // both. The files stay with the controller.
         ("first,second,third", "2", &sliced),
+        ("first,second,third", "3", &sliced),
         ("first,second,third", "2", &files),
-        // Without a NIC Set, the second host cannot use two endpoints.
+        // The second host uses both endpoints without a NIC Set.
         ("first,second,third", "2", &ends),
+        ("first,second,third", "3", &ends),
     ] {
         run(&mut engine(hosts, minimum, flags), 1).await;
         contacts += hosts.split(',').count();

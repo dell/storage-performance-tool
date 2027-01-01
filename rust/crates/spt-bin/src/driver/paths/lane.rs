@@ -492,6 +492,7 @@ impl Carrier for Lane {
     }
 
     fn leave(&mut self) {
+        self.pending = None;
         if let Some(epoch) = self.epoch.take() {
             let route = self.slots[self.active].route;
             self.paths.routes[route].gate.lock().unwrap().abandon(epoch);

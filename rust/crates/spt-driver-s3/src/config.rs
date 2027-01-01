@@ -223,6 +223,8 @@ struct Places {
     /// What the nodes are called, if that is not how they are reached.
     hostname: Option<String>,
     mode: Option<(Mode, Vec<Note>)>,
+    /// What this host does not have for that.
+    lacking: Option<Arc<str>>,
 }
 
 impl<'a> Storage<'a> {
@@ -279,6 +281,7 @@ impl<'a> Storage<'a> {
                 nodes,
                 hostname: None,
                 mode: None,
+                lacking: None,
             });
         }
         if self.flag("net.node.slice", false)? {
@@ -286,6 +289,7 @@ impl<'a> Storage<'a> {
                 "storage.net.node.slice (--slice-endpoints) cannot be combined with {mode} selection"
             ));
         }
+        let mut lacking = None;
         let (mode, name, notes) = if mode == ROUND_ROBIN {
             let mut all = Vec::with_capacity(nodes.len());
             for (host, port) in &nodes {
@@ -326,7 +330,10 @@ impl<'a> Storage<'a> {
             )?;
             let servers = match server {
                 Some(server) => vec![dns_server(server)?],
-                None => host_servers()?,
+                None => host_servers().unwrap_or_else(|reason| {
+                    lacking = Some(reason.into());
+                    Vec::new()
+                }),
             };
             let source = ["explicit", "host-configured"][usize::from(server.is_none())];
             let list = servers.iter().map(ToString::to_string).collect::<Vec<_>>();
@@ -347,6 +354,7 @@ impl<'a> Storage<'a> {
             nodes,
             hostname: name,
             mode: Some((mode, notes)),
+            lacking,
         })
     }
 }
@@ -487,7 +495,9 @@ impl ClientConfig {
         let targets = targets.collect::<Result<_, _>>()?;
         let selection = (places.mode).map(|(mode, notes)| Selection::new(mode, notes));
         let location = location.into_bytes().into();
-        Ok(Self::new(targets, location, selection))
+        let mut config = Self::new(targets, location, selection);
+        config.lacking = places.lacking;
+        Ok(config)
     }
 }
 

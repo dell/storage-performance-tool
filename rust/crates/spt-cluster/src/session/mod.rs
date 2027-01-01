@@ -33,7 +33,7 @@ const PROTOCOL: u32 = 16;
 pub const NIC_REPORT_UNAVAILABLE: &[u8] = b"null";
 const NIC_REPORT_LIMIT: usize = 1024 * 1024;
 const MESSAGE_LIMIT: usize = 16 * 1024;
-const DETAILS_LIMIT: usize = 8 * 1024;
+pub const DETAILS_LIMIT: usize = 8 * 1024;
 /// The longest report of a [Prepared::setup].
 pub const SETUP_LIMIT: usize = 1024 * 1024;
 const REPLY_LIMIT: usize = MESSAGE_LIMIT + spt_core::WORKER_STATISTICS_LIMIT as usize;

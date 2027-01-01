@@ -213,7 +213,8 @@ impl Stream {
         match self {
             Self::Plain(s) => Pin::new(s).poll_read(&mut cx, &mut buf).is_ready(),
             Self::Tls(s) => Pin::new(s.as_mut()).poll_read(&mut cx, &mut buf).is_ready(),
-            Self::Lent(s) => s.retired(),
+            // It goes with the request that it is for.
+            Self::Lent(_) => false,
         }
     }
 }

@@ -1065,7 +1065,7 @@ impl PreparedStep {
         }
         let listing = evidence.as_ref().and_then(|e| e.listing.as_ref());
         if let Some((listing, client)) = listing.zip(client.as_ref()) {
-            let notes = listing.seed(&client.aside(), limits.concurrency, cancel)?;
+            let notes = listing.seed(&client.apart(), limits.concurrency, cancel)?;
             artifacts::note(&directory, &id, &notes)
                 .map_err(|_| "cannot write listing evidence")?;
         }

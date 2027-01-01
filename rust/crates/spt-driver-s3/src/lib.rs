@@ -45,6 +45,8 @@ pub struct ClientConfig {
     missed: Arc<Mutex<Vec<u64>>>,
     /// Only if each request selects its target.
     selection: Option<Arc<Selection>>,
+    /// What this host lacks for that.
+    lacking: Option<Arc<str>>,
 }
 
 impl ClientConfig {
@@ -55,34 +57,38 @@ impl ClientConfig {
             location,
             next: Arc::default(),
             selection: selection.map(Arc::new),
+            lacking: None,
         };
-        config.connecting(false)
+        config.connecting()
     }
 
     /// With what the selection does with each connection.
-    fn connecting(mut self, aside: bool) -> Self {
+    fn connecting(mut self) -> Self {
         if let Some(selection) = &self.selection {
             for (place, target) in Arc::make_mut(&mut self.targets).iter_mut().enumerate() {
-                let after = selection.after(place, aside);
+                let after = selection.after(place);
                 target.endpoint = target.endpoint.clone().after(after);
             }
         }
         self
     }
 
-    /// For the few requests of a step beside its operations.
-    pub fn aside(&self) -> Self {
-        self.clone().connecting(true)
-    }
-
-    /// For requests that are not part of a step. Neither their turns nor what
-    /// they could not reach has anything to do with it.
+    /// For the few requests beside the operations of a step. Neither their
+    /// turns nor what they could not reach has anything to do with those.
     pub fn apart(&self) -> Self {
-        let mut config = self.aside();
-        config.selection = (config.selection).map(|selection| Arc::new(selection.again()));
+        let mut config = self.clone();
+        config.selection = (config.selection).map(|selection| Arc::new(selection.aside()));
         config.next = Arc::default();
         config.missed = Arc::new(Mutex::new(vec![0; config.targets.len()]));
-        config
+        config.connecting()
+    }
+
+    /// Whether this host can send the requests. Another one may be able to if
+    /// this is not.
+    pub fn ready(&self) -> Result<(), String> {
+        self.lacking
+            .as_ref()
+            .map_or(Ok(()), |reason| Err(reason.to_string()))
     }
 
     /// Whether each request selects its endpoint, and so can need a lookup or
@@ -311,9 +317,20 @@ impl Client {
         Ok(())
     }
 
-    /// Connect for the next request, which fails if this is not possible.
+    /// Connect for the next request. The last one can have left the connection
+    /// that it had selected, if there was nothing to send. That is not for this
+    /// one.
+    pub async fn open(&mut self) -> Result<(), String> {
+        if self.config.selection.is_some() {
+            self.refused = false;
+            self.connection.close();
+        }
+        self.connect().await
+    }
+
+    /// The same, but it is the request that fails if this is not possible.
     pub async fn prepare(&mut self) {
-        self.refused = self.connect().await.is_err();
+        self.refused = self.open().await.is_err();
     }
 
     #[cold]
