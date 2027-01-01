@@ -800,9 +800,11 @@ spt engine --storage-driver-type=fs --load-op-type=read --item-input-file=/tmp/f
   in `item.input.path`, for a list with plain names, has to be absolute.
 - A step without a time limit waits for a call that does not return, as on a network mount
   whose server is away. Ctrl-C ends it, and so does `load.step.limit.time`.
-- Pipelines, weighted and mixed steps work, without STAT. SPT refuses lists, tags, versions,
-  ranges, parts, checksums and `storage.integrity.mode=metadata`. Other settings of
-  `storage.net`, `storage.auth` and the like have no effect on files.
+- Pipelines, weighted and mixed steps work, without STAT. The first load of a pipeline
+  names the files, so it needs `fs` as well if a later one has that.
+- SPT refuses lists, tags, versions, ranges, parts, checksums and
+  `storage.integrity.mode=metadata`. Other settings of `storage.net`, `storage.auth` and the
+  like have no effect on files.
 - The duration of a CREATE ends when the file is closed. Nothing is synced, so the system can
   still have the data in memory. A READ can find it there, too.
 - Files have the same names and contents as in v5 with the same settings.
