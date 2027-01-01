@@ -7,7 +7,7 @@ use crate::{
         Batches, Done, Findings, Outcome, Selection, Settings, Summary, Tally, Times, describe,
         evidence::{self, Part},
         presence::Marks,
-        share::{Heard, Share},
+        share::{Share, Together},
     },
     scenario::deletes::Ending,
 };
@@ -21,7 +21,7 @@ use std::{
     fs::File,
     path::Path,
     sync::{
-        Mutex,
+        Arc, Mutex,
         atomic::{AtomicBool, Ordering::Relaxed},
     },
     time::{Duration, Instant},
@@ -31,7 +31,7 @@ const INVALID: &str = "inconsistent worker delete evidence";
 
 /// What a worker has to delete.
 struct Given {
-    share: Share,
+    share: Arc<Share>,
     /// The same list that it gets.
     list: File,
 }
@@ -49,7 +49,7 @@ pub(super) struct Deletion {
     list: Option<Items>,
     selected: Option<Completion>,
     /// What each worker has said of its objects.
-    heard: Mutex<Vec<Heard>>,
+    heard: Arc<Mutex<Together>>,
     /// More has failed than the step may fail. Later successes do not count.
     exceeded: AtomicBool,
 }
@@ -65,7 +65,7 @@ impl Deletion {
             given: Vec::new(),
             list: None,
             selected: None,
-            heard: Mutex::default(),
+            heard: Arc::default(),
             exceeded: AtomicBool::new(false),
         }
     }
@@ -99,13 +99,32 @@ impl Deletion {
             .map(|(i, (list, exact))| {
                 let share = Share::new(&self.selection, i as u64, n as u64, exact);
                 Ok::<_, String>(Given {
-                    share,
+                    share: Arc::new(share),
                     list: list.copy()?,
                 })
             });
         self.given = given.collect::<Result<_, _>>()?;
         self.list = Some(list);
+        self.listen();
         Ok(lists)
+    }
+
+    fn listen(&mut self) {
+        let rows = |i: &usize| self.given[*i].share.selection.rows;
+        let with = (0..self.given.len()).filter(|i| rows(i) > 0);
+        self.heard = Arc::new(Mutex::new(Together::new(with)));
+    }
+
+    /// What has to get every report of a worker. Nobody may wait for the time
+    /// to look at them, as a worker does not repeat itself for long.
+    pub fn ear(&self) -> impl Fn(usize, &Report) + Send + Sync + 'static {
+        let shares: Vec<_> = self.given.iter().map(|given| given.share.clone()).collect();
+        let heard = self.heard.clone();
+        move |index, report| {
+            if let Some(done) = shares.get(index).and_then(|s| s.read(&report.details)) {
+                heard.lock().unwrap().hear(index, done, report.zero);
+            }
+        }
     }
 
     /// Keep the whole list among the results.
@@ -134,21 +153,8 @@ impl Deletion {
         let exceeded = if policy.percentage && policy.max_percent > 0. {
             // The last numbers of the workers are not about the same moment.
             // Together they can show a percentage that there never was.
-            let mut heard = self.heard.lock().unwrap();
-            heard.resize_with(self.given.len(), Heard::default);
-            let mut all = Vec::new();
-            for ((given, details), heard) in self.given.iter().zip(details).zip(&mut *heard) {
-                if let Some(report) = details
-                    && let Some(done) = given.share.read(&report.details)
-                {
-                    heard.hear(done, report.zero);
-                }
-                if given.share.selection.rows > 0 {
-                    all.push(&*heard);
-                }
-            }
-            (Heard::together(&all).iter())
-                .any(|(time, tally)| policy.is_exceeded(tally, Some(*time)))
+            let moments = self.heard.lock().unwrap().look();
+            (moments.iter()).any(|(time, tally)| policy.is_exceeded(tally, Some(*time)))
         } else {
             policy.is_exceeded(&tally, Some(Duration::MAX))
         };
@@ -243,7 +249,7 @@ impl Deletion {
             })
             .collect();
         let here = || removed.iter().flatten();
-        let gap = self.heard.lock().unwrap().iter().any(|heard| heard.gap);
+        let gap = self.heard.lock().unwrap().misses();
         let ending = Ending {
             directory,
             id,
@@ -380,7 +386,7 @@ mod tests {
         }
         step.given = (0..2)
             .map(|i| Given {
-                share: Share::new(&step.selection, i, 2, 0),
+                share: Arc::new(Share::new(&step.selection, i, 2, 0)),
                 list: tempfile::tempfile().unwrap(),
             })
             .collect();
@@ -515,6 +521,7 @@ mod tests {
             sample(&done)
         };
         let one = then(one, &[3, 3, 3], 3);
+        assert!(!step.is_over(std::slice::from_ref(&one)));
         for (last, over) in [
             (None, false),
             (sample(&two(0, 0)), false),
@@ -523,10 +530,17 @@ mod tests {
             (then(two(0, 0), &[0, 0, 4], 0), true),
             (then(two(0, 0), &[4, 4, 4], 0), true),
         ] {
-            step.heard = Mutex::default();
-            assert_eq!(step.is_over(&[one.clone(), last]), over);
+            step.listen();
+            let (hear, details) = (step.ear(), [one.clone(), last]);
+            for (i, report) in details.iter().enumerate() {
+                report.iter().for_each(|report| hear(i, report));
+            }
+            assert_eq!(step.is_over(&details), over);
         }
-        step.given[1].share = Share::new(&Selection::default(), 1, 2, 0);
-        assert!(step.is_dry(&[None, None]));
+        // Nobody waits for a worker without objects.
+        step.given[1].share = Arc::new(Share::new(&Selection::default(), 1, 2, 0));
+        step.listen();
+        step.ear()(0, one.as_ref().unwrap());
+        assert!(step.is_dry(&[None, None]) && step.is_over(&[one, None]));
     }
 }

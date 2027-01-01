@@ -238,8 +238,8 @@ impl Deletes {
         let times = self.times(now);
         let mut done = Done {
             buckets: vec![Bucket::default(); self.selection.places()],
-            moments: match times.elapsed {
-                Some(elapsed) if self.changes() => History::until(elapsed),
+            moments: match times.worked() {
+                Some(time) if self.changes() => History::until(time),
                 _ => Vec::new(),
             },
             said: spt_cluster::session::clock(now),

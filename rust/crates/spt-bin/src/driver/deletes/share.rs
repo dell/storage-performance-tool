@@ -36,6 +36,13 @@ impl Times {
         all.unwrap_or_default()
     }
 
+    /// Since requests could start, until the last one was over. Nothing changes
+    /// after that.
+    pub fn worked(&self) -> Option<Duration> {
+        let end = self.scheduled.zip(self.drain).map(|(a, b)| a + b);
+        Some(self.elapsed?.min(end.unwrap_or(Duration::MAX)))
+    }
+
     fn cells(&self) -> [u64; 5] {
         let [before, after] = self.looked;
         [self.elapsed, self.scheduled, self.drain, before, after]
@@ -59,9 +66,9 @@ pub(crate) const PACE: Duration = Duration::from_millis(100);
 /// How many of them an engine repeats, so that none is missing however late its
 /// controller asks.
 pub(super) const KEPT: usize = (SILENCE.as_millis() / PACE.as_millis()) as usize + 4;
-/// How many its controller keeps and looks at. Engines can start and answer
-/// that late.
-const HEARD: usize = 600;
+/// How many its controller looks at again and again, as it gets to know the
+/// clocks of the engines better.
+const AGAIN: u64 = 600;
 
 /// The objects of an engine whose end was known at one moment. Only numbers of
 /// the same time make a percentage.
@@ -155,27 +162,26 @@ pub(crate) struct Done {
 
 /// What a controller has heard from an engine.
 #[derive(Default)]
-pub(crate) struct Heard {
+struct Heard {
     last: Done,
     moments: BTreeMap<u64, Moment>,
     /// When the engine said the last, by the clock of this process.
     said: Option<Instant>,
     /// It did not say what it had done at some moments. Too much could have
     /// failed then.
-    pub gap: bool,
+    gap: bool,
 }
 
 impl Heard {
     /// The same can come again and again. The clock of the engine was at
     /// `zero` then.
-    pub fn hear(&mut self, done: Done, zero: Instant) {
-        let first = done.moments.first();
-        self.gap |= first.is_some_and(|first| first.number > self.last() + 1);
+    fn hear(&mut self, done: Done, zero: Instant) {
+        let (first, last) = (done.moments.first(), self.last());
+        self.gap |= first.is_some_and(|first| first.number > last + 1);
+        // What it has done by one moment does not change any more.
+        let new = done.moments.iter().filter(|moment| moment.number > last);
         self.moments
-            .extend(done.moments.iter().map(|moment| (moment.number, *moment)));
-        while self.moments.len() > HEARD {
-            self.moments.pop_first();
-        }
+            .extend(new.map(|moment| (moment.number, *moment)));
         self.said = zero.checked_add(done.said);
         self.last = done;
     }
@@ -216,15 +222,47 @@ impl Heard {
         }
         (self.is_over() && number > self.last()).then_some(self.last.tally)
     }
+}
 
-    /// What `all` engines had done together at each of the last moments for
-    /// which that is known. An engine can start later than another one. The
-    /// time is since the start of the first one.
-    pub fn together(all: &[&Self]) -> Vec<(Duration, Tally)> {
-        let Some(first) = all.iter().filter_map(|engine| engine.start()).min() else {
+/// What a controller has heard from all engines of a step that have objects.
+#[derive(Default)]
+pub(crate) struct Together {
+    all: BTreeMap<usize, Heard>,
+    /// How many moments after the start of the first engine it has looked at.
+    /// It keeps the others, however late another engine starts.
+    seen: u64,
+}
+
+impl Together {
+    /// Of these engines.
+    pub fn new(engines: impl IntoIterator<Item = usize>) -> Self {
+        Self {
+            all: engines.into_iter().map(|i| (i, Heard::default())).collect(),
+            seen: 0,
+        }
+    }
+
+    /// Engine `index` said this. Its clock was at `zero` then.
+    pub fn hear(&mut self, index: usize, done: Done, zero: Instant) {
+        if let Some(engine) = self.all.get_mut(&index) {
+            engine.hear(done, zero);
+        }
+    }
+
+    /// Whether nobody knows what an engine had done at some moment.
+    pub fn misses(&self) -> bool {
+        self.all.values().any(|engine| engine.gap)
+    }
+
+    /// What all engines had done together at each moment for which that is
+    /// known now, without those that this has returned long ago. An engine can
+    /// start later than another one. The time is since the start of the first.
+    pub fn look(&mut self) -> Vec<(Duration, Tally)> {
+        let starts = self.all.values().filter_map(Heard::start);
+        let Some(first) = starts.min() else {
             return Vec::new();
         };
-        let all: Vec<_> = all.iter().map(|e| (*e, e.late(first))).collect();
+        let all: Vec<_> = self.all.values().map(|e| (e, e.late(first))).collect();
         // By the next moment, an engine that is over has done everything.
         let last = all.iter().map(|(engine, late)| {
             let next = u64::from(engine.is_over());
@@ -243,8 +281,19 @@ impl Heard {
             let time = PACE.checked_mul(u32::try_from(number).ok()?)?;
             Some((time, Tally::sum(tallies?)?))
         };
-        let numbers = last.saturating_sub(HEARD as u64)..last;
-        numbers.filter_map(|number| sum(number + 1)).collect()
+        let numbers = self.seen.saturating_sub(AGAIN)..last;
+        let found = numbers.filter_map(|number| sum(number + 1)).collect();
+        let open = all.iter().filter(|(engine, _)| !engine.is_over());
+        let known = open.map(|(engine, late)| late.saturating_add(engine.last()));
+        self.seen = known.min().unwrap_or(last);
+        let old = self.seen.saturating_sub(AGAIN);
+        let late: Vec<_> = all.iter().map(|(_, late)| *late).collect();
+        for (engine, late) in self.all.values_mut().zip(late) {
+            // The last one tells what comes next.
+            let keep = old.saturating_sub(late).min(engine.last());
+            engine.moments = engine.moments.split_off(&keep);
+        }
+        found
     }
 }
 
@@ -590,8 +639,13 @@ mod tests {
         assert!(heard(start, &[one(5), one(kept + 6), one(kept + 7)]).gap);
     }
 
-    fn sums(all: &[&Heard]) -> Vec<(u128, u64, u64)> {
-        let all = Heard::together(all).into_iter();
+    fn sums(all: impl IntoIterator<Item = Heard>) -> Vec<(u128, u64, u64)> {
+        let all = all.into_iter().enumerate().collect();
+        look(&mut Together { all, seen: 0 })
+    }
+
+    fn look(together: &mut Together) -> Vec<(u128, u64, u64)> {
+        let all = together.look().into_iter();
         all.map(|(time, tally)| (time.as_millis(), tally.accepted, tally.refused))
             .collect()
     }
@@ -600,7 +654,7 @@ mod tests {
     fn engines_are_compared_at_the_same_moments() {
         const LAST: u64 = KEPT as u64 + 4;
         let start = Instant::now() + Duration::from_secs(60);
-        let together = |one: &[Done], two: &[Done]| sums(&[&heard(start, one), &heard(start, two)]);
+        let together = |one: &[Done], two: &[Done]| sums([heard(start, one), heard(start, two)]);
         // One has said more already, and the sum is still even.
         let found = together(&[engine(5, [0, 10], false)], &[engine(3, [10, 0], false)]);
         assert_eq!(found, [(100, 10, 10), (200, 20, 20), (300, 30, 30)]);
@@ -622,20 +676,68 @@ mod tests {
         ];
         let found = together(&ahead, &[engine(2, [1, 0], false)]);
         assert_eq!(found, [(100, 1, 1), (200, 2, 2)]);
-        let long: Vec<_> = (1..40).map(|i| engine(30 * i, [0, 1], false)).collect();
-        assert_eq!(heard(start, &long).moments.len(), HEARD);
         // Both were over before the first moment.
         let found = together(&[engine(0, [0, 1], true)], &[engine(0, [2, 0], true)]);
         assert_eq!(found, [(100, 2, 1)]);
     }
 
+    /// However late another engine starts, and however seldom somebody looks.
+    #[test]
+    fn a_controller_keeps_what_it_has_not_compared() {
+        let start = Instant::now() + Duration::from_secs(9000);
+        let mut both = Together::new([0, 2]);
+        // No engine but these has objects.
+        both.hear(1, engine(3, [1, 1], false), start);
+        let last = 5 * AGAIN;
+        for i in 1..=last / 100 {
+            both.hear(0, engine(100 * i, [0, 1], false), start);
+            // The other one has not said anything until now.
+            assert_eq!(look(&mut both), []);
+        }
+        let late = PACE * last as u32;
+        both.hear(2, engine(3, [1, 0], false), start + late);
+        assert!(!both.misses());
+        let found = look(&mut both);
+        assert_eq!(found.len() as u64, last);
+        assert_eq!((found[0], found[1]), ((100, 0, 1), (200, 0, 2)));
+        // It needs only the last ones again.
+        let again = look(&mut both);
+        assert_eq!(again[..], found[found.len() - AGAIN as usize..]);
+        assert_eq!(both.all[&0].moments.len() as u64, AGAIN + 1);
+        both.hear(0, engine(last + 3, [0, 1], false), start);
+        both.hear(2, engine(4, [1, 0], true), start + late);
+        let found = look(&mut both);
+        assert_eq!(found.len() as u64, AGAIN + 3);
+        assert_eq!(
+            found.last(),
+            Some(&(u128::from(last + 3) * 100, 3, last + 3))
+        );
+        // One that is over does not hold up the others.
+        both.hear(0, engine(last + 150, [0, 1], false), start);
+        assert_eq!(look(&mut both).len() as u64, AGAIN + 147);
+        assert_eq!(both.seen, last + 150);
+    }
+
+    #[test]
+    fn an_engine_has_no_moments_after_its_last_request() {
+        let ms = Duration::from_millis;
+        let mut times = Times::default();
+        assert_eq!(times.worked(), None);
+        times.elapsed = Some(ms(500));
+        assert_eq!(times.worked(), Some(ms(500)));
+        times.scheduled = Some(ms(300));
+        assert_eq!(times.worked(), Some(ms(500)));
+        times.drain = Some(ms(50));
+        assert_eq!(times.worked(), Some(ms(350)));
+    }
+
     #[test]
     fn an_engine_that_starts_later_is_compared_at_the_same_time() {
         let start = Instant::now() + Duration::from_secs(60);
-        let first = heard(start, &[engine(6, [9, 1], false)]);
+        let first = || heard(start, &[engine(6, [9, 1], false)]);
         // It had done nothing in the first 410 ms.
         let late = Duration::from_millis(410);
-        let second = heard(start + late, &[engine(3, [0, 10], false)]);
+        let second = || heard(start + late, &[engine(3, [0, 10], false)]);
         let expected = [
             (100, 9, 1),
             (200, 18, 2),
@@ -644,24 +746,24 @@ mod tests {
             (500, 45, 15),
             (600, 54, 26),
         ];
-        assert_eq!(sums(&[&first, &second]), expected);
-        assert_eq!(sums(&[&second, &first]), expected);
+        assert_eq!(sums([first(), second()]), expected);
+        assert_eq!(sums([second(), first()]), expected);
         // The clock of an engine started long before its work.
         let mut done = engine(3, [0, 10], false);
         done.said += Duration::from_secs(50);
         let second = heard(start + late - Duration::from_secs(50), &[done]);
-        assert_eq!(sums(&[&first, &second]), expected);
+        assert_eq!(sums([first(), second]), expected);
         // One that waits has done nothing until now.
         let waits = Done {
             said: late,
             ..Done::default()
         };
-        assert_eq!(sums(&[&first, &heard(start, &[waits])]), expected[..4]);
+        assert_eq!(sums([first(), heard(start, &[waits])]), expected[..4]);
         // Nothing happens for a while between the work of two engines, and that
         // is known too.
         let first = heard(start, &[engine(1, [0, 1], true)]);
         let second = heard(start + 10 * late, &[engine(1, [1, 0], false)]);
-        let found = sums(&[&first, &second]);
+        let found = sums([first, second]);
         assert_eq!(
             (found.len(), found[0], found[1]),
             (42, (100, 0, 1), (200, 0, 2))
