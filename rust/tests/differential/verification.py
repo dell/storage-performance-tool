@@ -186,7 +186,9 @@ class Pair:
         outcome = json.loads((directory / "outcome.json").read_text())
         return {"engine failed": code != 0, "requests": requests, "objects left": left, "objects stored": stored,
                 "verdict": verdict(outcome),
-                "samples": [{k: v for k, v in s.items() if k != "RequestID"} for s in outcome["Samples"] or []],
+                # v5 does not always write its failures in the order of the requests.
+                "samples": sorted(({k: v for k, v in s.items() if k != "RequestID"} for s in outcome["Samples"] or []),
+                                  key=lambda sample: sorted(sample.items())),
                 "steps": {step.name: evidence(step) for step in steps},
                 "results": {path.name: content(path) for path in results.iterdir()
                             if not path.name.startswith("pair-") and path.name != "index.json"}}
@@ -303,6 +305,9 @@ def differences(a, b, path=""):
     if isinstance(a, dict) and isinstance(b, dict):
         for key in sorted({*a, *b}, key=str):
             yield from differences(a.get(key), b.get(key), f"{path}/{key}")
+    elif isinstance(a, list) and isinstance(b, list) and len(a) == len(b) and path == "/samples":
+        for i, (left, right) in enumerate(zip(a, b)):
+            yield from differences(left, right, f"{path}/{i}")
     elif a != b:
         yield path, f"{path}: Java {a!r:.600} native {b!r:.600}"
 
