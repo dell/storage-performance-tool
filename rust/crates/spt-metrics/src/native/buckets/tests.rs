@@ -302,11 +302,12 @@ fn workers_add_up_what_they_did_in_each_bucket() {
         assert_eq!(write(vec![file(&first), file(wrong)]).unwrap_err(), INVALID);
     }
     // Not even if it is possible.
-    let (_, other) = worker([2, 3, 0], true);
-    let sources = vec![file(&first), file(&other)];
+    let other = String::from_utf8(second).unwrap();
+    let other = other.replacen("\"success\":4", "\"success\":3", 1);
+    let sources = vec![file(&first), file(other.as_bytes())];
     let error = both.write_buckets(&dir.join("none"), &[], sources);
     let error = error.unwrap_err();
-    assert!(error.contains("do not add up"));
+    assert!(error.contains("do not add up"), "{error}");
 }
 
 #[test]
