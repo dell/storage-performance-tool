@@ -376,8 +376,10 @@ mod tests {
             done.iter().for_each(|done| heard.hear(done.clone()));
             heard
         };
-        let together =
-            |[one, two]: &[Done; 2]| sums(&[&heard(&[one.clone()]), &heard(&[two.clone()])]);
+        let together = |all: &[Done; 2]| {
+            let [one, two] = [&all[..1], &all[1..]].map(heard);
+            sums(&[&one, &two])
+        };
         // One has said more already, and the sum is still even.
         let all = [engine(5, 0, 10, false), engine(3, 10, 0, false)];
         assert_eq!(
