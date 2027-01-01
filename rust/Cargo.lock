@@ -3856,6 +3856,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "spt-replay"
+version = "6.0.0-alpha.0"
+dependencies = [
+ "percent-encoding",
+ "regex-lite",
+ "serde",
+ "serde_json",
+ "spt-config",
+ "spt-core",
+ "spt-js",
+ "url",
+]
+
+[[package]]
 name = "spt-results"
 version = "6.0.0-alpha.0"
 dependencies = [

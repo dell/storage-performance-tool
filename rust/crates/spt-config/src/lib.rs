@@ -9,6 +9,7 @@ pub use expression::Template;
 use serde_json::{Value, json};
 use spt_core::buckets;
 use std::{
+    borrow::Cow,
     collections::{HashMap, HashSet},
     sync::Arc,
 };
@@ -52,6 +53,26 @@ enum NamingSeed {
     Default(Arc<str>),
     Expression(Arc<str>),
     Literal,
+}
+
+/// What a patch gives one setting.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Setting {
+    /// Its name in the schema, also if the patch has an alias.
+    pub path: String,
+    /// Only for an entry of a map.
+    pub key: Option<String>,
+    pub value: Value,
+}
+
+/// Where a name leads to.
+struct Place<'a> {
+    path: String,
+    schema: &'a Value,
+    /// The entry of a map, if the name goes on.
+    key: Option<&'a str>,
+    /// Some aliases stand for a value too.
+    input: Cow<'a, Value>,
 }
 
 /// A private snapshot for one scenario step. Clones share immutable schema and expression inputs.
@@ -323,35 +344,59 @@ impl Config {
         check(&self.values)
     }
 
-    fn set(
-        &self,
-        root: &mut Value,
-        name: &str,
-        input: &Value,
-        seed: &mut NamingSeed,
-    ) -> Result<(), String> {
+    /// The settings that such an object names, with the values as they are
+    /// there. Later ones replace earlier ones.
+    pub fn settings(&self, patch: &Value) -> Result<Vec<Setting>, String> {
+        let mut all = Vec::new();
+        let fields = patch.as_object().ok_or("expected configuration object")?;
+        for (name, value) in fields {
+            self.list(name, value, &mut all)?;
+        }
+        Ok(all)
+    }
+
+    fn list(&self, name: &str, input: &Value, all: &mut Vec<Setting>) -> Result<(), String> {
+        let place = self.find(name, input)?;
+        let (path, schema) = (place.path, place.schema);
+        let setting = |key: Option<&str>, value: &Value| Setting {
+            path: path.clone(),
+            key: key.map(str::to_owned),
+            value: value.clone(),
+        };
+        if place.key.is_some() || !(schema == "map" || schema.is_object()) {
+            all.push(setting(place.key, &place.input));
+            return Ok(());
+        }
+        let fields = place.input.as_object();
+        for (key, value) in fields.ok_or_else(|| format!("{path} requires an object"))? {
+            if schema == "map" {
+                all.push(setting(Some(key), value));
+            } else {
+                self.list(&format!("{path}-{key}"), value, all)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn find<'a>(&'a self, name: &'a str, input: &'a Value) -> Result<Place<'a>, String> {
         // Resolve aliases against the shipped table only. Never let input supply a
         // replacement table, which would also make diagnostics attacker-controlled.
         let aliases = self.values["aliasing"]
             .as_array()
             .ok_or("missing alias table")?;
-        let fixed;
         let (name, input) = if let Some(alias) = aliases.iter().find(|a| a["name"] == name) {
             let target = alias["target"].as_str().ok_or_else(|| {
                 let reason = alias["reason"].as_str().unwrap_or("no longer supported");
                 format!("--{name} is unsupported. {reason}")
             })?;
-            if let Some((key, value)) = target.split_once('=') {
-                fixed = Value::from(value);
-                (key, &fixed)
-            } else {
-                (target, input)
+            match target.split_once('=') {
+                Some((key, value)) => (key, Cow::Owned(Value::from(value))),
+                None => (target, Cow::Borrowed(input)),
             }
         } else {
-            (name, input)
+            (name, Cow::Borrowed(input))
         };
         let mut schema = self.schema();
-        let mut dst = &mut *root;
         let mut path = String::new();
         let mut rest = name;
         // Only descend through schema branches. The entire suffix of a map is
@@ -371,12 +416,34 @@ impl Config {
                 path.push('-');
             }
             path.push_str(part);
-            dst = &mut dst[part];
-            let Some(tail) = tail else { break };
-            if schema == "map" {
-                return map_entry(dst, &path, tail, input, &self.environment);
+            if let Some(tail) = tail
+                && schema != "map"
+            {
+                rest = tail;
+                continue;
             }
-            rest = tail;
+            return Ok(Place {
+                path,
+                schema,
+                key: tail,
+                input,
+            });
+        }
+    }
+
+    fn set(
+        &self,
+        root: &mut Value,
+        name: &str,
+        input: &Value,
+        seed: &mut NamingSeed,
+    ) -> Result<(), String> {
+        let place = self.find(name, input)?;
+        let (path, schema, input) = (place.path, place.schema, &*place.input);
+        let parts = path.split('-');
+        let dst = parts.fold(&mut *root, |dst, part| &mut dst[part]);
+        if let Some(key) = place.key {
+            return map_entry(dst, &path, key, input, &self.environment);
         }
         if path == "aliasing" {
             return Err("aliasing is read-only".into());

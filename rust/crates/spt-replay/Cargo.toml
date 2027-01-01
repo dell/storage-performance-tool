@@ -1,0 +1,19 @@
+[package]
+name = "spt-replay"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+percent-encoding = "2"
+regex-lite = "0.1"
+serde.workspace = true
+serde_json.workspace = true
+spt-config = { path = "../spt-config" }
+spt-core = { path = "../spt-core" }
+spt-js = { path = "../spt-js" }
+url = "2"
+
+[lints]
+workspace = true

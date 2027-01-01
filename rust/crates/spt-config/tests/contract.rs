@@ -392,3 +392,40 @@ fn step_seeds_refresh_the_default_and_preserve_explicit_choices() {
         -100
     );
 }
+
+#[test]
+fn a_patch_lists_its_settings() {
+    let config = Config::load().unwrap();
+    let patch = json!({
+        "load-op-limit-count": 5,
+        "item": {"data": {"size": "${SIZE}"}},
+        "test-step-id": "old",
+        "read": true,
+        "storage": {"net": {"http": {"headers": {"X-A-B": 1}}}},
+        "storage-net-http-uri-args-a-b": "c",
+    });
+    let mut settings = config.settings(&patch).unwrap();
+    settings.sort_by(|a, b| a.path.cmp(&b.path));
+    let settings: Vec<_> = settings
+        .iter()
+        .map(|one| (&*one.path, one.key.as_deref(), &one.value))
+        .collect();
+    assert_eq!(
+        settings,
+        [
+            ("item-data-size", None, &json!("${SIZE}")),
+            ("load-op-limit-count", None, &json!(5)),
+            ("load-op-type", None, &json!("read")),
+            ("load-step-id", None, &json!("old")),
+            ("storage-net-http-headers", Some("X-A-B"), &json!(1)),
+            ("storage-net-http-uri-args", Some("a-b"), &json!("c")),
+        ]
+    );
+    for (patch, reason) in [
+        (json!({"item": 1}), "item requires an object"),
+        (json!({"no": 1}), "unknown configuration option"),
+        (json!({"item": {"no": 1}}), "unknown option under item"),
+    ] {
+        assert_eq!(config.settings(&patch).unwrap_err(), reason);
+    }
+}

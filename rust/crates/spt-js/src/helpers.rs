@@ -273,13 +273,13 @@ fn redirect(home: &Path, target: Redirect, text: &str) -> Result<(), String> {
 }
 
 /// Whether the command helper knows a command and its arguments. It may still
-/// fail on the files that they name.
-pub fn check_command(argv: &[String]) -> Result<(), String> {
+/// fail on the files that they name. True if it does nothing but write its output.
+pub fn check_command(argv: &[String]) -> Result<bool, String> {
     let args: Vec<&str> = argv.iter().map(String::as_str).collect();
     match args.as_slice() {
-        ["sleep", seconds] => seconds_of(seconds).map(drop),
-        ["echo", ..] => Ok(()),
-        _ => Tool::parse(&args).map(drop),
+        ["sleep", seconds] => seconds_of(seconds).map(|_| false),
+        ["echo", ..] => Ok(true),
+        _ => Ok(Tool::parse(&args)?.writes()),
     }
 }
 
