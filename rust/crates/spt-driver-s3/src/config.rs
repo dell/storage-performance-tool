@@ -5,6 +5,7 @@ use super::{ClientConfig, Credentials, Target};
 use crate::options::{Arguments, Checksum, Options as Extras, Users};
 use crate::select::{Mode, Note, PER_REQUEST_DNS, ROUND_ROBIN, Selection};
 use crate::signing::Secret;
+use crate::special::{Special, Tags};
 use serde_json::Value;
 use spt_http::{
     Endpoint, Idle, Options, Tls,
@@ -96,15 +97,8 @@ impl<'a> Storage<'a> {
                 return Err(format!("unsupported storage.{path}"));
             }
         }
-        for path in [
-            "object.tagging.enabled",
-            "object.versioning",
-            "net.http.versioning",
-            "net.interestOpQueued",
-        ] {
-            if self.flag(path, false)? {
-                return Err(format!("unsupported storage.{path}"));
-            }
+        if self.flag("net.interestOpQueued", false)? {
+            return Err("unsupported storage.net.interestOpQueued".into());
         }
         if self.int("net.node.connAttemptsLimit", 0)? != 0 {
             return Err("connection retries are unsupported".into());
@@ -241,6 +235,36 @@ impl<'a> Storage<'a> {
             extras.users = Some(users);
         }
         Ok((extras, notes))
+    }
+
+    /// Whether the step is about tags or versions of objects, which its log
+    /// has to say.
+    fn special(&self, notes: &mut Vec<Note>) -> Result<Option<Arc<Special>>, String> {
+        let mut special = Special::default();
+        if self.flag("object.tagging.enabled", false)? {
+            let wrong = || "expected texts by name at storage.object.tagging.tags".to_owned();
+            let all = match self.get("object.tagging.tags")? {
+                None | Some(Value::Null) => Vec::new(),
+                Some(all) => (all.as_object().ok_or_else(wrong)?.iter())
+                    .map(|(name, value)| match value {
+                        Value::String(text) => Ok((name.as_str(), text.clone())),
+                        Value::Number(_) | Value::Bool(_) => Ok((name.as_str(), value.to_string())),
+                        _ => Err(wrong()),
+                    })
+                    .collect::<Result<_, _>>()?,
+            };
+            special.tags = Some(Tags::new(&all)?);
+            notes.push(("INFO", "S3 Object Tagging Mode Enabled".into()));
+        }
+        let former = self.flag("net.http.versioning", false)?;
+        if former {
+            notes.push(("WARN", "The argument \"storage-net-http-versioning\" is the Mongoose name for S3 versioning, use \"storage-object-versioning\" instead".into()));
+        }
+        if self.flag("object.versioning", false)? || former {
+            special.versions = true;
+            notes.push(("INFO", "Versioning is enabled. Make sure that if you use input items list it has version ids".into()));
+        }
+        Ok((special.versions || special.tags.is_some()).then(|| Arc::new(special)))
     }
 
     fn options(&self) -> Result<Options, String> {
@@ -536,7 +560,8 @@ impl ClientConfig {
         );
         s.validate()?;
         let version = s.int("auth.version", 2)?;
-        let (mut extras, notes) = s.extras(version)?;
+        let (mut extras, mut notes) = s.extras(version)?;
+        let special = s.special(&mut notes)?;
         let text = |path| Ok::<_, String>(s.text(path)?.is_some());
         let named = text("auth.uid")? || text("auth.secret")?;
         let (uid, key) = if let (Some(users), false) = (&extras.users, named) {
@@ -609,6 +634,7 @@ impl ClientConfig {
         let mut config = Self::new(targets, location, selection);
         config.lacking = places.lacking;
         config.notes = notes.into();
+        config.special = special;
         Ok(config)
     }
 }
@@ -730,7 +756,15 @@ mod tests {
                 "/checksum",
                 json!({"enabled": true, "algorithm": "private"}),
             ),
-            ("/object/versioning", json!(true)),
+            (
+                "/object/tagging",
+                json!({"enabled": true, "tags": {"a": "<private"}}),
+            ),
+            (
+                "/object/tagging",
+                json!({"enabled": true, "tags": ["private"]}),
+            ),
+            ("/net/interestOpQueued", json!(true)),
             ("/region", json!("private\r\nInjected:")),
             ("/net/http/headers", json!({"Host":"private"})),
             ("/net/http/headers", json!({"Date":"private"})),

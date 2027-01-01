@@ -1,4 +1,5 @@
 //! Convert the merged Java-compatible tree once, before opening a driver.
+use crate::driver::special::is_bodyless;
 use serde_json::Value;
 use spt_core::{OpType, StepKind};
 use spt_engine::Limits;
@@ -28,6 +29,8 @@ pub fn operation(v: &Value, kind: StepKind) -> Result<OpType, String> {
         "noop" => Ok(OpType::Noop),
         "delete" => Ok(OpType::Delete),
         "list" => Ok(OpType::List),
+        "stat" => Ok(OpType::Stat),
+        "update" => Ok(OpType::Update),
         _ => Err("unsupported native load.op.type".into()),
     }
 }
@@ -48,7 +51,10 @@ pub fn byte_limit(v: &Value) -> Result<u64, String> {
 
 /// Whether a load of a pipeline ends after some number of its objects.
 pub fn is_limited(v: &Value) -> bool {
-    let reads = || operation(v, StepKind::Pipeline) == Ok(OpType::Read);
+    let reads = || {
+        let op = operation(v, StepKind::Pipeline);
+        op == Ok(OpType::Read) && !is_bodyless(v, OpType::Read)
+    };
     limits(v).is_ok_and(|limits| limits.count.is_some())
         || (byte_limit(v).is_ok_and(|limit| limit > 0) && reads())
 }

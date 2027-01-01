@@ -313,12 +313,12 @@ fn transports(row: &StringRecord, rdma: Option<&PlannedRdma>, ops: &[OpType]) ->
     }
     let moved = [number(25)?, number(26)?];
     let sum = moved[0].checked_add(moved[1]).ok_or(INVALID)?;
-    // A DELETE has no payload, and a listing counts none. A mixed step does
-    // not say what a path did.
+    // Only data of objects is a payload, and a listing counts none. A mixed
+    // step does not say what a path did.
     let done = number(18)?;
     let possible = match ops {
-        [OpType::Delete | OpType::List] => sum == 0,
-        [_] => sum == done,
+        [OpType::Create | OpType::Read] => sum == done,
+        [_] => sum == 0,
         _ => sum <= done,
     };
     if !possible || (&row[5] == "path" && !device && moved[0] > 0) {
@@ -524,8 +524,8 @@ mod tests {
             check(&expected, file(data), &[moved])
         };
         let verify = |data: &str, loads: &[Load]| match &*loads[0].ops {
-            [OpType::Delete | OpType::List] => with(data, loads, 0, 0),
-            [_] => with(data, loads, 48, 3),
+            [OpType::Create | OpType::Read] => with(data, loads, 48, 3),
+            [_] => with(data, loads, 0, 0),
             _ => with(data, loads, 48, 2),
         };
         assert_eq!(
@@ -582,7 +582,7 @@ mod tests {
         assert!(verify(&pooled, &loads).is_err());
         loads[0].paths = vec![Some(planned(false, true))];
         // A listing moves no object, whatever its replies hold.
-        for op in [OpType::Delete, OpType::List] {
+        for op in [OpType::Delete, OpType::List, OpType::Stat] {
             loads[0].ops = vec![op];
             assert!(verify(&data, &loads).is_err());
             let bodyless = data

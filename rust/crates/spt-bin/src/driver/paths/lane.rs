@@ -7,7 +7,7 @@ use crate::driver::{
 };
 use spt_core::range::Span;
 use spt_data::PreparedPayload;
-use spt_driver_s3::{list, range::Reply};
+use spt_driver_s3::{Named, list, range::Reply};
 
 struct Slot {
     route: usize,
@@ -95,6 +95,33 @@ impl Transport for Route<'_> {
     ) -> Result<list::Page, RequestError> {
         self.client.list::<true>(bucket, request).await
     }
+}
+
+/// Offer an object that has versions, or a new one that gets one.
+async fn send_named(
+    lane: &mut rdma::LaneState,
+    shared: &rdma::Shared,
+    nic: usize,
+    client: &mut Client,
+    new: bool,
+    path: &mut String,
+) -> Option<Result<u64, (Failure, RequestError)>> {
+    let (name, version) = if new {
+        (&**path, "")
+    } else {
+        client.divide(path)
+    };
+    let end = name.len();
+    let object = Object {
+        version,
+        ..Object::plain(name)
+    };
+    let mut named = Named::default();
+    let sent = lane.send(shared, nic, client, object, &mut named).await?;
+    Some(sent.and_then(|bytes| match named.name(path, end) {
+        Ok(()) => Ok(bytes),
+        Err(reason) => Err((Failure::Storage, reason)),
+    }))
 }
 
 #[derive(Clone, Copy)]
@@ -381,16 +408,20 @@ impl Connection for Lane {
             });
         }
         let mut moved = None;
+        let special = client.is_special();
         if let Some((lane, shared)) = &mut rdma {
             let nic = self.paths.routes[slot.route].nic;
-            moved = lane
-                .send(shared, nic, client, Object::plain(&self.path), &mut ())
-                .await
-                .transpose()
-                .map_err(|(failure, reason)| {
-                    plan.storage_error.get_or_init(|| reason);
-                    failure
-                })?;
+            let sent = if special {
+                let new = self.op == OpType::Create;
+                Box::pin(send_named(lane, shared, nic, client, new, &mut self.path)).await
+            } else {
+                lane.send(shared, nic, client, Object::plain(&self.path), &mut ())
+                    .await
+            };
+            moved = sent.transpose().map_err(|(failure, reason)| {
+                plan.storage_error.get_or_init(|| reason);
+                failure
+            })?;
         }
         let bytes = if let Some(bytes) = moved {
             self.payload = None;
@@ -405,9 +436,14 @@ impl Connection for Lane {
                 OpType::Read => ("GET", &[] as &[u8]),
                 OpType::Delete => ("DELETE", &[] as &[u8]),
                 OpType::Stat => ("HEAD", &[] as &[u8]),
+                OpType::Update => ("PUT", &[] as &[u8]),
                 _ => return Err(Failure::Fatal("unsupported operation".into())),
             };
-            let sent = if self.version.is_empty() {
+            let sent = if special {
+                let sent =
+                    client.request_special::<true>(method, &mut self.path, &self.version, data);
+                Box::pin(sent).await
+            } else if self.version.is_empty() {
                 client.request_connected(method, &self.path, data).await
             } else {
                 let object = Object {
@@ -430,7 +466,9 @@ impl Connection for Lane {
         if self.op == OpType::Create
             && let Some((mix, _, choice)) = self.mixed.as_ref().and_then(|t| t.gauge(plan))
         {
-            mix.created(choice);
+            mix.created(&plan.items, choice, &self.path);
+        } else if special && self.mixed.is_none() {
+            plan.items.rename(self.index, &self.path);
         }
         Ok(Sample {
             bytes,

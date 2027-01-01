@@ -34,7 +34,8 @@ fn mix(weights: &[(OpType, u32)], pool: Option<&str>, deletes: Option<&str>) -> 
     let items = ItemPlan::generated(&settings(json!({})), false)
         .unwrap()
         .open();
-    (items.unwrap(), mix.with_shards(2))
+    let items = items.unwrap().share(0, true).remove(0);
+    (items, mix.with_shards(2))
 }
 
 fn path(items: &Items, mix: &Mix, choice: &Choice) -> (String, String) {
@@ -90,11 +91,12 @@ fn deletes_take_the_list_first_and_then_the_oldest_created_objects() {
     assert!(names.iter().all(|name| name.starts_with("/bucket/new-")));
     // They count from the moment when the storage has them.
     assert_eq!(delete(), None);
-    for i in [2, 0] {
-        mix.created(&made[i]);
+    for (i, version) in [(2, "~v7"), (0, "")] {
+        // The answer can name the version of the new object.
+        let name = path(&items, &mix, &made[i]).0 + version;
+        mix.created(&items, &made[i], &name);
+        assert_eq!(delete().unwrap().0, name);
     }
-    assert_eq!(delete().unwrap().0, path(&items, &mix, &made[2]).0);
-    assert_eq!(delete().unwrap().0, path(&items, &mix, &made[0]).0);
     assert_eq!(delete(), None);
 }
 

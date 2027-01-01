@@ -195,6 +195,8 @@ struct ValidatedLoad {
     recycle: bool,
     batch: Option<u64>,
     mock_root: Option<String>,
+    /// The name of an object can have its version.
+    versions: bool,
     target: Option<driver::TargetSettings>,
     output: Option<PathBuf>,
     limits: spt_engine::Limits,
@@ -514,11 +516,12 @@ impl ValidatedLoad {
         let id = step_id(config)?;
         let mut metrics = MetricsConfig::parse(v).map_err(|e| e.to_string())?;
         let op = settings::operation(v, kind)?;
-        if place.handed() && !matches!(op, OpType::Read | OpType::Delete | OpType::Noop) {
+        if place.handed() && matches!(op, OpType::Create | OpType::List) {
             let op = op.as_str();
             return Err(format!("only the first load of a pipeline can be a {op}").into());
         }
         driver::buckets::validate(v, op, kind)?;
+        driver::special::validate(v, op, kind)?;
         metrics = driver::buckets::measure(metrics, v)?;
         let ranges = ranges::Settings::parse(v, op, kind)?;
         let deletes = removal::Settings::parse(v, op, kind)?;
@@ -583,7 +586,8 @@ impl ValidatedLoad {
                 .into());
             }
         }
-        if op == OpType::Delete && (!finite || recycle) {
+        let removes = op == OpType::Delete && !driver::special::has_tags(v);
+        if removes && (!finite || recycle) {
             return Err("cleanup requires a finite item list without recycling".into());
         }
         // New items never repeat.
@@ -600,7 +604,7 @@ impl ValidatedLoad {
                 Some(mixed) => {
                     !mixed.has(OpType::Read) && (generated_empty || op != OpType::Create)
                 }
-                None => matches!(op, OpType::Noop | OpType::Delete) || generated_empty,
+                None => driver::special::is_bodyless(v, op) || generated_empty,
             };
             if bodyless {
                 return Err("a bodyless step needs a count, duration or finite item input".into());
@@ -679,6 +683,7 @@ impl ValidatedLoad {
             recycle,
             batch,
             mock_root,
+            versions: target.is_some() && driver::special::has_versions(v),
             target,
             output,
             limits,
@@ -754,6 +759,7 @@ impl ValidatedStep {
         // They share the memory for payloads over RDMA.
         let moves = self.loads.iter().filter(|load| load.uses_buffers()).count();
         let group = self.kind.several().then(|| Group::new(moves));
+        let versions = self.loads.iter().any(|load| load.versions);
         // The later loads of a pipeline look at the objects of the first.
         let mut views = Vec::new();
         let passed_on = self.loads.last().is_some_and(|load| load.output.is_some());
@@ -779,7 +785,7 @@ impl ValidatedStep {
                 check_listed(worst, op).map_err(|reason| place.explain(reason.into()))?;
             }
             if place.hands_over() && place.index == 0 {
-                views = load.plan.items.share(n - 1);
+                views = load.plan.items.share(n - 1, versions);
                 load.plan.items = views.pop().expect("the view of the first load");
             }
             loads.push(load);
@@ -842,6 +848,7 @@ impl ValidatedLoad {
             recycle,
             batch,
             mock_root,
+            versions,
             target,
             output,
             mut limits,
@@ -924,6 +931,17 @@ impl ValidatedLoad {
             let rows = items.len().filter(|_| repeats && stage.is_none());
             ranges::Ranges::new(settings, &mut limits, rows)
         });
+        // A later operation on an object needs to know its version.
+        let passes_on = mix.as_ref().is_some_and(mixed::Mix::passes_on);
+        let alone = !place.handed() && !place.hands_over();
+        let mut items = if versions && alone && (repeats || passes_on) {
+            items.share(0, true).remove(0)
+        } else {
+            items
+        };
+        if !place.hands_over() && !repeats {
+            items.end();
+        }
         let plan = Plan {
             ranges,
             items,

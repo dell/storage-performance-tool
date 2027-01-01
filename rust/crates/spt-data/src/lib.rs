@@ -8,6 +8,7 @@ mod manifest;
 mod manifest_size;
 pub use manifest::MAX_ROW as MAX_ITEM_ROW;
 pub use manifest_size::{MANIFEST_HEADER, manifest_size};
+mod names;
 mod naming;
 
 pub use bounds::{SizeBounds, size_exponent};

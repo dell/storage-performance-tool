@@ -1,6 +1,7 @@
 use crate::bucket_set::BucketSet;
 use crate::canonical::{Canonical, Origin, is_manifest};
 use crate::manifest::{Manifest, first_segment, has_path, open_existing};
+use crate::names::Renamed;
 use crate::naming::Naming;
 use crate::{
     CHUNK_SIZE, DEFAULT_LAYER_SIZE, DEFAULT_SEED, SeedRingBuffer, SizeBounds, fnv1a_64,
@@ -34,8 +35,9 @@ enum Source {
     File(Manifest),
     Canonical(Canonical),
     Listing(String),
-    /// Those of another load of the same step.
-    Shared(Arc<Items>),
+    /// Those of another load of the same step, with the names that they get
+    /// if they can get any.
+    Shared(Arc<Items>, Option<Renamed>),
 }
 
 /// Keep bad settings distinct from a failing or malformed inventory.
@@ -265,7 +267,10 @@ impl ItemPlan {
         op: &str,
         received: Option<Manifest>,
     ) -> Result<Self, ItemError> {
-        if !matches!(op, "CREATE" | "READ" | "DELETE" | "NOOP") {
+        if !matches!(
+            op,
+            "CREATE" | "READ" | "DELETE" | "NOOP" | "STAT" | "UPDATE"
+        ) {
             return Err("unsupported data operation".into());
         }
         // serde_json indexing through a scalar returns Null. Reject malformed
@@ -461,16 +466,54 @@ fn without_input(config: &Value) -> Value {
 
 impl Items {
     /// These items and another view of them, which has the same indices, for
-    /// each of `n` further loads.
-    pub fn share(self, n: usize) -> Vec<Self> {
+    /// each of `n` further loads. With `names` they can get other ones.
+    pub fn share(self, n: usize, names: bool) -> Vec<Self> {
         let items = Arc::new(self);
-        let view = || Self {
+        let names = names.then(Renamed::new);
+        let view = |index| Self {
             size: items.size,
             paths: Vec::new(),
             ring: None,
-            source: Source::Shared(items.clone()),
+            source: Source::Shared(
+                items.clone(),
+                match &names {
+                    // Only the first load can create objects.
+                    Some(names) if index == 0 && items.ring.is_some() => {
+                        Some(names.clone().creator())
+                    }
+                    names => names.clone(),
+                },
+            ),
         };
-        (0..=n).map(|_| view()).collect()
+        (0..=n).map(view).collect()
+    }
+
+    /// Nobody needs an object again after an operation on it.
+    pub fn end(&mut self) {
+        if let Source::Shared(_, Some(names)) = &mut self.source {
+            names.end();
+        }
+    }
+
+    /// The object has another name from now on, unless a manifest names the
+    /// version of it that is to be deleted.
+    pub fn rename(&self, index: u64, name: &str) {
+        if let Source::Shared(items, Some(names)) = &self.source
+            && !names.is_last()
+            && items.version(index).is_ok_and(|version| version.is_empty())
+        {
+            names.set(index, name);
+        }
+    }
+
+    /// Like [Self::path] with the last name of the object, also for the load
+    /// that has created it. Nobody can ask for it again.
+    pub fn last_path(&self, index: u64, buf: &mut String) -> Result<usize, String> {
+        let size = self.path(index, buf)?;
+        if let Source::Shared(_, Some(names)) = &self.source {
+            names.current(index, buf, true);
+        }
+        Ok(size)
     }
 
     /// A finite source returns its row count, even for an empty file.
@@ -479,7 +522,7 @@ impl Items {
             Source::Generated(_) | Source::Listing(_) => None,
             Source::File(file) => Some(file.len()),
             Source::Canonical(manifest) => Some(manifest.sizes().items),
-            Source::Shared(items) => items.len(),
+            Source::Shared(items, _) => items.len(),
         }
     }
 
@@ -495,7 +538,7 @@ impl Items {
         let mut buckets = Buckets::default();
         match &self.source {
             Source::Generated(names) => return places(&self.paths, names),
-            Source::Shared(items) => return items.buckets(),
+            Source::Shared(items, _) => return items.buckets(),
             Source::Listing(_) => buckets.add(base()),
             Source::Canonical(manifest) if self.ring.is_none() => {
                 return manifest.buckets().clone();
@@ -522,7 +565,7 @@ impl Items {
                 join(&mut path, &self.paths[0], "");
                 Some(path)
             }
-            Source::Shared(items) => items.base_path(),
+            Source::Shared(items, _) => items.base_path(),
             _ => None,
         }
     }
@@ -532,7 +575,7 @@ impl Items {
     pub fn has_unlisted(&self) -> bool {
         match &self.source {
             Source::Canonical(manifest) => manifest.has_unlisted(),
-            Source::Shared(items) => items.has_unlisted(),
+            Source::Shared(items, _) => items.has_unlisted(),
             _ => false,
         }
     }
@@ -542,7 +585,7 @@ impl Items {
     pub fn version(&self, index: u64) -> Result<String, String> {
         match &self.source {
             Source::Canonical(manifest) => Ok(manifest.record(index)?.version),
-            Source::Shared(items) => items.version(index),
+            Source::Shared(items, _) => items.version(index),
             _ => Ok(String::new()),
         }
     }
@@ -562,7 +605,7 @@ impl Items {
             Source::File(file) => file.sizes().clone(),
             Source::Canonical(manifest) => manifest.sizes().clone(),
             Source::Listing(_) => SizeBounds::default(),
-            Source::Shared(items) => items.sizes(),
+            Source::Shared(items, _) => items.sizes(),
         }
     }
 
@@ -582,7 +625,7 @@ impl Items {
     fn manifest(&self) -> Result<&Canonical, String> {
         match &self.source {
             Source::Canonical(manifest) => Ok(manifest),
-            Source::Shared(items) => items.manifest(),
+            Source::Shared(items, _) => items.manifest(),
             _ => Err("only an integrity manifest names object versions".into()),
         }
     }
@@ -624,7 +667,13 @@ impl Items {
                 buf.push_str(prefix);
                 Ok(0)
             }
-            Source::Shared(items) => items.path(index, buf),
+            Source::Shared(items, names) => {
+                let size = items.path(index, buf)?;
+                if let Some(names) = names {
+                    names.apply(index, buf);
+                }
+                Ok(size)
+            }
         }
     }
 
@@ -639,7 +688,11 @@ impl Items {
         version.clear();
         let manifest = match &self.source {
             Source::Canonical(manifest) => manifest,
-            Source::Shared(items) => return items.versioned_path(index, path, version),
+            Source::Shared(items, None) => return items.versioned_path(index, path, version),
+            Source::Shared(items, Some(_)) => {
+                *version = items.version(index)?;
+                return self.path(index, path);
+            }
             _ => return self.path(index, path),
         };
         let record = manifest.record(index)?;
@@ -676,7 +729,7 @@ impl Items {
     #[cold]
     fn shared(&self) -> &Self {
         match &self.source {
-            Source::Shared(items) => items,
+            Source::Shared(items, _) => items,
             _ => panic!("payload requires CREATE"),
         }
     }
@@ -701,7 +754,7 @@ impl Items {
     ) -> Result<(&'a [u8], PreparedPayload), String> {
         let Some(ring) = &self.ring else {
             return match &self.source {
-                Source::Shared(items) => items.build_payload(index, path, scratch),
+                Source::Shared(items, _) => items.build_payload(index, path, scratch),
                 _ => Err("payload requires CREATE".into()),
             };
         };
@@ -725,7 +778,7 @@ impl Items {
                 let stamp = (!ring.is_dedupable()).then(|| fnv1a_64(record.key.as_bytes()));
                 (0, size, 0, stamp)
             }
-            Source::Listing(_) | Source::Shared(_) => {
+            Source::Listing(_) | Source::Shared(..) => {
                 return Err("payload requires generated items".into());
             }
         };
@@ -788,7 +841,7 @@ impl Items {
         path: &str,
         size: usize,
     ) -> io::Result<()> {
-        if let Source::Shared(items) = &self.source {
+        if let Source::Shared(items, _) = &self.source {
             return items.write_row(writer, index, path, size);
         }
         if path.is_empty() || path.contains(UNLISTED) {
@@ -811,12 +864,13 @@ impl Items {
             Source::File(file) => file
                 .with_row(index, |row| {
                     // OperationImpl splits a relative source at the last slash.
-                    // Its result joins it back in the same form as the input.
+                    // Its result joins it back in the same form as the input,
+                    // which has no first slash.
                     let path = if self.ring.is_none()
                         && !row.name.starts_with('/')
                         && row.name.contains('/')
                     {
-                        row.name
+                        path.strip_prefix('/').unwrap_or(path)
                     } else {
                         path
                     };
@@ -825,7 +879,7 @@ impl Items {
                 .map_err(io::Error::other)?,
             // Such a row has no place for a version.
             Source::Canonical(_) => writeln!(writer, "{path},0,{size},0/0"),
-            Source::Listing(_) | Source::Shared(_) => {
+            Source::Listing(_) | Source::Shared(..) => {
                 Err(io::Error::other("items need the canonical format"))
             }
         }

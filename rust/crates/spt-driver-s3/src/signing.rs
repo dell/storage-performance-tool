@@ -101,6 +101,10 @@ pub(super) trait Payload {
     fn document(&self) -> Option<&str> {
         None
     }
+    /// The content type of such a payload, if the request has to name it.
+    fn kind(&self) -> Option<&str> {
+        None
+    }
     /// What follows the path in the request line.
     fn query(&self) -> Option<Query<'_>> {
         None
@@ -178,6 +182,10 @@ impl Payload for Document<'_> {
 
     fn document(&self) -> Option<&str> {
         Some(self.md5)
+    }
+
+    fn kind(&self) -> Option<&str> {
+        Some(XML)
     }
 
     fn query(&self) -> Option<Query<'_>> {
@@ -258,7 +266,10 @@ impl Signer {
             )
             .unwrap();
             if let Some(md5) = payload.document() {
-                write!(out, "Content-MD5: {md5}\r\nContent-Type: {XML}\r\n").unwrap();
+                write!(out, "Content-MD5: {md5}\r\n").unwrap();
+            }
+            if let Some(kind) = payload.kind() {
+                write!(out, "Content-Type: {kind}\r\n").unwrap();
             }
             payload.extra(out, "\r\n");
             payload.unsigned(out);
@@ -275,7 +286,8 @@ impl Signer {
             Secret::V2(secret) => {
                 let date = HttpDate::from(now);
                 if P::EXTRA {
-                    let (md5, kind) = payload.document().map_or(("", ""), |md5| (md5, XML));
+                    let md5 = payload.document().unwrap_or_default();
+                    let kind = payload.kind().unwrap_or_default();
                     write!(buf, "{method}\n{md5}\n{kind}\n{date}\n").unwrap();
                     payload.extra(buf, "\n");
                     buf.push_str(path);
@@ -306,7 +318,10 @@ impl Signer {
                     }
                     buf.push('\n');
                     if let Some(md5) = payload.document() {
-                        write!(buf, "content-md5:{md5}\ncontent-type:{XML}\n").unwrap();
+                        writeln!(buf, "content-md5:{md5}").unwrap();
+                    }
+                    if let Some(kind) = payload.kind() {
+                        writeln!(buf, "content-type:{kind}").unwrap();
                     }
                     write!(
                         buf,
@@ -385,11 +400,10 @@ impl Signer {
         } else {
             method
         };
-        let kind = match payload.document() {
-            Some(_) => Some(XML),
-            None => options.content_type.as_deref(),
-        };
-        let checksum = options.checksum.filter(|_| object && method == "PUT");
+        let kind = payload.kind().or(options.content_type.as_deref());
+        // Of the data of an object, and not of what a request says about it.
+        let data = object && method == "PUT" && payload.document().is_none();
+        let checksum = options.checksum.filter(|_| data);
         let checksum = checksum.map(|kind| {
             let text = kind.of(payload.content(), payload.sha256());
             (kind.header(), text)

@@ -4,6 +4,7 @@ pub mod buckets;
 pub mod range;
 pub mod redaction;
 mod stop;
+pub mod versions;
 mod worker_file;
 pub use stop::Stop;
 pub use worker_file::WorkerFile;

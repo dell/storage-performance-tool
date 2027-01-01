@@ -790,6 +790,7 @@ pub(crate) trait Judge: Visitor {
 }
 
 impl Judge for () {}
+impl Judge for spt_driver_s3::Named {}
 impl Judge for Seen {}
 
 /// Sends a request in metadata mode on one of the routes.

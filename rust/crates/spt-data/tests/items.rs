@@ -119,7 +119,7 @@ fn items_know_their_buckets() {
     let config = list(&["/c/1", "a/2/3", "4", "/c/5", "/6"]);
     let items = Items::from_config(&config, "READ").unwrap();
     assert_eq!(items.buckets().names(), ["c", "a", "given"]);
-    let copies = items.share(1);
+    let copies = items.share(1, false);
     assert_eq!(copies[1].buckets().names(), ["c", "a", "given"]);
     // The names of an item list go into the output path, whatever they are.
     let mut config = list(&["/c/1", "a/2"]);
@@ -135,6 +135,49 @@ fn items_know_their_buckets() {
     let config = json!({"item":{"input":{"file":file}}});
     let items = Items::from_config(&config, "READ").unwrap();
     assert_eq!(items.buckets().names(), ["y", "z"]);
+}
+
+#[test]
+fn loads_share_the_names_that_objects_get() {
+    let config = json!({"item":{"output":{"path":"/b"},"naming":{"type":"serial"}}});
+    let items = Items::from_config(&config, "CREATE").unwrap();
+    let mut views = items.share(2, true);
+    views[2].end();
+    let [creator, reader, last] = views.as_slice() else {
+        unreachable!()
+    };
+    let name = |items: &Items, index| item(items, index).0;
+    creator.rename(1, "/b/2~one");
+    assert_eq!(name(creator, 1), "/b/2");
+    assert_eq!(name(reader, 1), "/b/2~one");
+    assert_eq!(name(reader, 2), "/b/3");
+    reader.rename(1, "/b/2~two");
+    last.rename(1, "/b/2~unused");
+    assert_eq!(name(last, 1), "/b/2~two");
+    // Nobody needs it any more.
+    assert_eq!(name(reader, 1), "/b/2");
+    creator.rename(3, "/b/4~x");
+    let mut path = String::new();
+    creator.last_path(3, &mut path).unwrap();
+    assert_eq!(path, "/b/4~x");
+    creator.last_path(3, &mut path).unwrap();
+    assert_eq!(path, "/b/4");
+
+    let file = Input::new(b"/b/a,0,1,0/0\nb/c,0,1,0/0\n");
+    let items = Items::from_config(&file.config(), "READ").unwrap();
+    let view = items.share(0, true).remove(0);
+    view.rename(1, "/b/c~v");
+    assert_eq!(name(&view, 1), "/b/c~v");
+    // In the form of the input.
+    assert_eq!(row(&view, 1), "b/c~v,0,1,0/0\n");
+    let file = Input::new(b"bucket,key,size,version_id\nb,a,1,\nb,c,1,own\n");
+    let items = Items::from_config(&file.config(), "DELETE").unwrap();
+    let view = items.share(0, true).remove(0);
+    view.rename(0, "/b/a~v");
+    view.rename(1, "/b/c~v");
+    assert_eq!(name(&view, 0), "/b/a~v");
+    assert_eq!(name(&view, 1), "/b/c");
+    assert_eq!(view.version(1).unwrap(), "own");
 }
 
 #[test]

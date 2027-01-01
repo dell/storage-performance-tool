@@ -484,7 +484,8 @@ impl Mix {
     ) -> Result<usize, String> {
         version.clear();
         match choice.source {
-            Source::New | Source::Created => items.path(choice.row, path),
+            Source::New => items.path(choice.row, path),
+            Source::Created => items.last_path(choice.row, path),
             Source::Pool => self.pool.as_ref().unwrap_or(items).path(choice.row, path),
             Source::Listed => self
                 .deletes
@@ -494,11 +495,18 @@ impl Mix {
         }
     }
 
-    /// The object now exists, so a later operation can delete it.
-    pub fn created(&self, choice: &Choice) {
+    /// The object now exists, so a later operation can delete it. `path` names
+    /// its version, if it has one.
+    pub fn created(&self, items: &Items, choice: &Choice, path: &str) {
         if let Some((created, _)) = &self.created {
+            items.rename(choice.row, path);
             let _ = created.send(choice.row);
         }
+    }
+
+    /// Whether the step deletes what it creates.
+    pub fn passes_on(&self) -> bool {
+        self.created.is_some()
     }
 
     pub fn begin(&self, shard: usize, choice: &Choice) {
@@ -552,7 +560,11 @@ impl MixedLane {
                 &[]
             };
             let method = choice.method();
-            let sent = if self.version.is_empty() {
+            let sent = if client.is_special() {
+                let sent =
+                    client.request_special::<false>(method, &mut self.path, &self.version, data);
+                Box::pin(sent).await
+            } else if self.version.is_empty() {
                 client.request_typed(method, &self.path, data).await
             } else {
                 let object = Object {
@@ -585,7 +597,7 @@ impl MixedLane {
             if let Some(output) = &plan.output {
                 plan.keep(output, choice.row, choice.row, &self.path, size)?;
             }
-            mix.created(choice);
+            mix.created(&plan.items, choice, &self.path);
         }
         Ok(sample)
     }

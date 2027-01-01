@@ -11,11 +11,14 @@ pub mod range;
 pub mod rdma;
 mod select;
 mod signing;
+mod special;
 
 pub use select::Note;
 use select::Selection;
 use serde_json::Value;
 use signing::{Credentials, Extended, Query, Signer};
+use special::Special;
+pub use special::{Named, Versioning};
 pub use spt_http::{SharedTrust, Visitor};
 use std::fmt;
 use std::sync::{
@@ -50,6 +53,8 @@ pub struct ClientConfig {
     lacking: Option<Arc<str>>,
     /// What the settings mean for the requests.
     notes: Arc<[Note]>,
+    /// Only for the steps about tags or versions of objects.
+    special: Option<Arc<Special>>,
 }
 
 impl ClientConfig {
@@ -62,6 +67,7 @@ impl ClientConfig {
             selection: selection.map(Arc::new),
             lacking: None,
             notes: Arc::default(),
+            special: None,
         };
         config.connecting()
     }
@@ -123,6 +129,16 @@ impl ClientConfig {
                 ("WARN", text)
             })
             .collect()
+    }
+
+    /// Whether the objects have versions, and their names can have these.
+    pub fn versions(&self) -> bool {
+        (self.special.as_ref()).is_some_and(|special| special.versions)
+    }
+
+    /// Whether the requests are for the tags of the objects.
+    pub fn tags(&self) -> bool {
+        (self.special.as_ref()).is_some_and(|special| special.tags.is_some())
     }
 
     /// Of the first endpoint.
@@ -268,6 +284,8 @@ pub enum RequestError {
     Transport,
     /// The server answered with another version than the requested one.
     WrongVersion,
+    /// The server named a version that an item list cannot have.
+    Unnamed,
     /// The object is intact, but it is not the one that was selected.
     WrongSize,
     /// A page of a listing that cannot be trusted, and why.
@@ -293,6 +311,7 @@ impl fmt::Display for RequestError {
             Self::Http(status) => write!(f, "HTTP {status}"),
             Self::Transport => f.write_str("transport failure"),
             Self::WrongVersion => f.write_str("the server returned another object version"),
+            Self::Unnamed => f.write_str("the version of the object has an unusable name"),
             Self::WrongSize => f.write_str("the object has another size than in its manifest"),
             Self::Listing(reason) => write!(f, "invalid object listing, {reason}"),
             Self::Range(reason) => write!(f, "invalid answer to a ranged read, {reason}"),

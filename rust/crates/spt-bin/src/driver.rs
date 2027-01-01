@@ -15,6 +15,7 @@ pub(crate) mod mixed;
 pub(crate) mod paths;
 pub(crate) mod ranges;
 pub(crate) mod selecting;
+pub(crate) mod special;
 pub(crate) mod stages;
 use serde_json::Value;
 use spt_api::Publisher;
@@ -122,7 +123,8 @@ impl Plan {
         let mut path = String::new();
         let written = succeeded(&latest)
             .try_for_each(|row| {
-                let size = self.items.path(row, &mut path).map_err(io::Error::other)?;
+                let size = self.items.last_path(row, &mut path);
+                let size = size.map_err(io::Error::other)?;
                 let name = listed_name(&path, self.mock_root.as_deref());
                 self.items.write_row(&mut *output, row, name, size)
             })
@@ -212,6 +214,7 @@ impl Connection for Lane {
             .map_err(Failure::Fatal)?;
         let sample = if let Some(client) = &mut self.client {
             let sent = 'sent: {
+                let special = client.is_special();
                 let (method, data) = match plan.op {
                     OpType::Create => (
                         "PUT",
@@ -220,22 +223,27 @@ impl Connection for Lane {
                             .map_err(Failure::Fatal)?,
                     ),
                     OpType::Read => ("GET", &[] as &[u8]),
+                    OpType::Stat => ("HEAD", &[] as &[u8]),
+                    OpType::Update => ("PUT", &[] as &[u8]),
                     OpType::Delete => {
                         // As in v5, only a DELETE names the version of a manifest.
                         let version = plan.items.version(row).map_err(Failure::Fatal)?;
                         if !version.is_empty() {
-                            let object = Object {
-                                version: &version,
-                                ..Object::plain(&self.path)
-                            };
-                            break 'sent client
-                                .request_object::<false>("DELETE", object, &[], &mut ())
-                                .await;
+                            break 'sent remove(client, &mut self.path, &version).await;
                         }
                         ("DELETE", &[] as &[u8])
                     }
                     _ => return Err(Failure::Fatal("unsupported operation".into())),
                 };
+                if special {
+                    let path = &mut self.path;
+                    let sent = client.request_special::<false>(method, path, "", data);
+                    let sent = Box::pin(sent).await;
+                    if sent.is_ok() {
+                        plan.items.rename(row, path);
+                    }
+                    break 'sent sent;
+                }
                 client.request_typed(method, &self.path, data).await
             };
             let bytes = sent.map_err(|reason| {
@@ -264,6 +272,25 @@ impl Connection for Lane {
         std::mem::forget(unfinished);
         Ok(sample)
     }
+}
+
+/// Delete this version of an object, or its tags.
+async fn remove(
+    client: &mut Client,
+    path: &mut String,
+    version: &str,
+) -> Result<u64, RequestError> {
+    if client.is_special() {
+        let sent = client.request_special::<false>("DELETE", path, version, &[]);
+        return Box::pin(sent).await;
+    }
+    let object = Object {
+        version,
+        ..Object::plain(path)
+    };
+    client
+        .request_object::<false>("DELETE", object, &[], &mut ())
+        .await
 }
 
 /// Connect for the next request. If this fails, so does the request.
