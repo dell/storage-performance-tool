@@ -202,6 +202,7 @@ fn map<K: std::fmt::Display>(counts: &BTreeMap<K, u64>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::task::Poll;
 
     fn wait<T>(work: impl Future<Output = T>) -> T {
         tokio::runtime::Builder::new_current_thread()
@@ -272,8 +273,10 @@ mod tests {
         assert!(text.contains("DNS lookups=1 failures={} latency"), "{text}");
         let silent = name("store.example");
         wait(async {
-            let late = tokio::time::timeout(Duration::from_millis(1), silent.next());
-            assert!(late.await.is_err());
+            let mut given_up = Box::pin(silent.next());
+            let begun = std::future::poll_fn(|cx| Poll::Ready(given_up.as_mut().poll(cx)));
+            assert!(begun.await.is_pending());
+            drop(given_up);
             assert!(silent.next().await.is_err());
         });
         let text = silent.summary();
