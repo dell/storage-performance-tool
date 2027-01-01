@@ -1189,3 +1189,89 @@ fn only_the_read_phase_has_a_range() {
     }
     assert!(resolve("run --scenario a.js --range-size 1", s3_env()).is_err());
 }
+
+#[test]
+fn several_endpoints_share_a_port_or_have_their_own() {
+    let plan = run("run write -n 4 -e http://a:9020,http://b:9020 -e ,http://a:9020");
+    assert_eq!(setting(&plan, "net-node-addrs"), Some("a,b"));
+    assert_eq!(setting(&plan, "net-node-port"), Some("9020"));
+    assert_eq!(setting(&plan, "net-endpoint-selection"), None);
+    let plan = run("run write -n 4 -e https://a,https://b:9020");
+    assert_eq!(setting(&plan, "net-node-addrs"), Some("a:443,b:9020"));
+    assert_eq!(setting(&plan, "net-node-port"), None);
+    let plan = run("run write -n 4 -e http://a,http://b --slice-endpoints --test-hosts x,y");
+    assert_eq!(setting(&plan, "net-node-slice"), Some("true"));
+}
+
+#[test]
+fn a_selection_has_its_own_settings() {
+    let plan = run(
+        "run write -n 4 -e http://192.0.2.1:9020,http://192.0.2.2:9020 \
+         --endpoint-selection round-robin --endpoint-hostname s3.example \
+         --endpoint-connect-timeout 1.5s",
+    );
+    assert_eq!(
+        setting(&plan, "net-node-addrs"),
+        Some("192.0.2.1,192.0.2.2")
+    );
+    for (name, value) in [
+        ("selection", Some("round-robin")),
+        ("hostname", Some("s3.example")),
+        ("connect-timeoutMilliSec", Some("1500")),
+        ("dns-server", None),
+        ("dns-timeoutMilliSec", None),
+    ] {
+        assert_eq!(setting(&plan, &format!("net-endpoint-{name}")), value);
+    }
+    let plan = run(
+        "run read -n 4 -e https://s3.example --endpoint-selection per-request-dns \
+         --dns-server 192.0.2.53 --dns-timeout 250ms",
+    );
+    assert_eq!(
+        setting(&plan, "net-endpoint-dns-server"),
+        Some("192.0.2.53")
+    );
+    assert_eq!(
+        setting(&plan, "net-endpoint-dns-timeoutMilliSec"),
+        Some("250")
+    );
+    let plan = run("run write -n 4 --endpoint-selection default");
+    assert_eq!(setting(&plan, "net-endpoint-selection"), None);
+
+    for (line, reason) in [
+        ("--dns-server 192.0.2.53", "--dns-server requires"),
+        (
+            "--endpoint-selection default --endpoint-hostname a",
+            "--endpoint-hostname requires",
+        ),
+        (
+            "--endpoint-selection round-robin --dns-timeout 1s",
+            "--dns-timeout requires --endpoint-selection per-request-dns",
+        ),
+        (
+            "--endpoint-selection per-request-dns --dns-timeout 0s",
+            "--dns-timeout must be a whole number",
+        ),
+        (
+            "--endpoint-selection round-robin --slice-endpoints",
+            "cannot be combined",
+        ),
+        (
+            "--endpoint-selection round-robin --interfaces lo",
+            "cannot be combined",
+        ),
+        (
+            "--endpoint-selection round-robin --s3-driver rdma",
+            "cannot be combined",
+        ),
+        (
+            "--endpoint-selection round-robin -e http://192.0.2.1,http://192.0.2.1:80",
+            "is there twice",
+        ),
+    ] {
+        let error = resolve(&format!("run write -n 4 {line}"), s3_env()).err();
+        let error = error.unwrap_or_else(|| panic!("{line} is accepted"));
+        assert!(error.contains(reason), "{line}: {error}");
+    }
+    assert!(resolve("run mock --endpoint-selection round-robin", s3_env()).is_err());
+}
