@@ -5,6 +5,7 @@ mod summary;
 
 pub use demand::*;
 use serde::Serialize;
+use std::sync::Arc;
 pub use summary::{Reason, Summary};
 
 const RESERVE_BYTES: u64 = 4 << 30;
@@ -59,6 +60,32 @@ impl Capacity {
             reserve_bytes,
             budget_bytes,
         })
+    }
+}
+
+/// Drivers that work at the same time, and so divide the budget of a process.
+#[derive(Clone, Debug)]
+pub struct Group {
+    id: Arc<()>,
+    parts: u64,
+}
+
+impl Group {
+    /// `users` of the drivers need buffers.
+    pub fn new(users: usize) -> Self {
+        Self {
+            id: Arc::default(),
+            parts: users.max(1) as u64,
+        }
+    }
+
+    pub fn is(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.id, &other.id)
+    }
+
+    /// What each user gets of `bytes`.
+    pub fn part(&self, bytes: u64) -> u64 {
+        bytes / self.parts
     }
 }
 

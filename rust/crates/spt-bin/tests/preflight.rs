@@ -192,7 +192,7 @@ fn generated_names_must_fit_the_storage_and_the_items_file() {
         publish: Arc::new(|_| {}),
     };
     let refused = |class: &str, settings: serde_json::Value| {
-        let result = runner.validate(class, &settings);
+        let result = runner.validate(class, &settings, &[]);
         result.err().map(StepError::message).unwrap_or_default()
     };
     // Twelve digits follow the prefix. A mixed step adds 14 characters of its own.

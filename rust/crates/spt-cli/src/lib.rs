@@ -45,6 +45,8 @@ pub struct Run {
 pub struct Step {
     pub class: String,
     pub overlay: Value,
+    /// What its loads add to these settings, if the class has several.
+    pub loads: Vec<Value>,
     /// Before it starts.
     pub pause_seconds: u64,
     /// There is nothing to do if this list, which an earlier phase wrote, is

@@ -77,9 +77,14 @@ impl Flags {
         }
         let default_read = read && self.duration.is_none() && self.object_count == 0;
         let cleanup = self.cleanup.unwrap_or(default_read && !from_file);
-        if mock && cleanup {
-            return Err("mock --cleanup requires PipelineLoad, unavailable in this build".into());
+        // Such a run deletes while it creates. As in v5, one with a time limit
+        // does not.
+        let pipeline = mock && cleanup && self.duration.is_none();
+        if mock && cleanup && !pipeline {
+            run.warnings
+                .push("ignoring --cleanup, a mock run with --duration leaves nothing".into());
         }
+        let cleanup = cleanup && !mock;
         let mut shared = json!({
             "storage":{"driver":{"type":target.as_ref().map_or("dummy-mock", |t| t.driver), "limit":{"concurrency":threads}}},
             "item":{"data":{"size":object_size}}
@@ -125,9 +130,15 @@ impl Flags {
         }
         let mut items = self.items_file.clone().unwrap_or_default();
         if !from_file {
-            let name = if read { "seed" } else { "create" };
+            let name = match () {
+                _ if read => "seed",
+                _ if pipeline => "create-delete",
+                _ => "create",
+            };
             let class = if read {
                 "PreconditionLoad"
+            } else if pipeline {
+                "PipelineLoad"
             } else if cleanup {
                 "CreateLoad"
             } else {
@@ -141,6 +152,10 @@ impl Flags {
                 step["load"]["op"]["limit"]["count"] = json!(self.seed_objects.unwrap_or(2500));
             } else {
                 self.limit(step, if mock { 100 } else { 1000 });
+            }
+            if pipeline {
+                let delete = json!({"load":{"op":{"type":"delete","limit":{"count":0}}}});
+                plan.run.steps.last_mut().unwrap().loads = vec![json!({}), delete];
             }
             if read || cleanup || (save_items && !mock) {
                 items = plan.save("items.csv");
@@ -217,6 +232,7 @@ impl Plan<'_> {
         self.run.steps.push(Step {
             class: class.into(),
             overlay,
+            loads: Vec::new(),
             pause_seconds,
             optional: None,
         });

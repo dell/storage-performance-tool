@@ -368,7 +368,7 @@ impl TargetSettings {
         };
         let (_, paths) = selection.resolve(paths::Work {
             payloads: &[],
-            waits: false,
+            group: None,
             limits,
             stop,
         })?;
@@ -377,12 +377,12 @@ impl TargetSettings {
         Ok(Some(paths))
     }
 
-    /// `waits` if an operation can wait for others after it has a path.
+    /// `group` is that of all loads, if the step has several.
     pub fn resolve(
         self,
         buckets: Vec<String>,
         payloads: &[(OpType, SizeBounds)],
-        waits: bool,
+        group: Option<&spt_nic::pool::Group>,
         limits: &mut spt_engine::Limits,
         stop: &dyn Fn() -> bool,
     ) -> Result<Target, crate::StepError> {
@@ -391,7 +391,7 @@ impl TargetSettings {
             Route::Planned(selection) => {
                 let (control, paths) = selection.resolve(paths::Work {
                     payloads,
-                    waits,
+                    group,
                     limits,
                     stop,
                 })?;

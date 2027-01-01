@@ -366,6 +366,7 @@ impl Shared {
     /// request may be sent before this succeeds.
     pub(super) fn admit(
         settings: Settings,
+        group: &Group,
         inventory: &spt_nic::Inventory,
         plan: &spt_nic::Plan,
         permits: usize,
@@ -373,7 +374,7 @@ impl Shared {
         stop: &dyn Fn() -> bool,
     ) -> Result<Self, Box<(Settings, Refused)>> {
         let demand = settings.demand("step", permits, payloads);
-        match fabric::Fabric::open(&settings, inventory, plan, &demand, stop) {
+        match fabric::Fabric::open(&settings, group, inventory, plan, &demand, stop) {
             Ok(fabric) => {
                 let mtu = |nic| fabric.active_mtu(nic);
                 let mut shared = Self::new(settings, plan.nic_set.len());
@@ -690,7 +691,8 @@ impl LaneState {
 ))]
 mod fabric {
     use super::{
-        Client, Duration, Judge, Object, Pages, Pool, Refused, Request, RequestError, Settings,
+        Client, Duration, Group, Judge, Object, Pages, Pool, Refused, Request, RequestError,
+        Settings,
     };
     use spt_driver_rdma::{self as native, Admission, Admitted, Engine, Policy as Warmup, Refusal};
     use spt_driver_s3::rdma::{Error, Policy, Receipt};
@@ -713,6 +715,7 @@ mod fabric {
     impl Fabric {
         pub fn open(
             settings: &Settings,
+            group: &Group,
             inventory: &spt_nic::Inventory,
             plan: &spt_nic::Plan,
             demand: &Request,
@@ -723,10 +726,11 @@ mod fabric {
                 Pages::Huge2MiB => native::Pages::Huge2MiB,
                 Pages::Huge1GiB => native::Pages::Huge1GiB,
             };
-            let engine = Engine::open(settings.budget, pages).map_err(|reason| Refused {
-                reason: reason.into(),
-                unavailable: false,
-            })?;
+            let engine =
+                Engine::open_in(group, settings.budget, pages).map_err(|reason| Refused {
+                    reason: reason.into(),
+                    unavailable: false,
+                })?;
             let step = Admission {
                 inventory,
                 plan,
@@ -889,7 +893,7 @@ mod fabric {
     any(target_arch = "x86_64", target_arch = "aarch64")
 )))]
 mod fabric {
-    use super::{Client, Judge, Object, Pool, Refused, Request, RequestError, Settings};
+    use super::{Client, Group, Judge, Object, Pool, Refused, Request, RequestError, Settings};
 
     pub enum Fabric {}
     pub enum Transfer {}
@@ -915,6 +919,7 @@ mod fabric {
     impl Fabric {
         pub fn open(
             _: &Settings,
+            _: &Group,
             _: &spt_nic::Inventory,
             _: &spt_nic::Plan,
             _: &Request,

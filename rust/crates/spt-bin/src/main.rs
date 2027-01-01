@@ -189,7 +189,7 @@ fn workload(args: &[String]) -> Outcome {
     let steps = run
         .steps
         .iter()
-        .map(|step| scenario.validate(&step.class, &step.overlay))
+        .map(|step| scenario.validate(&step.class, &step.overlay, &step.loads))
         .collect::<Result<Vec<_>, _>>()
         .map_err(step_error)?;
     verification::stage(&run, id, &scenario.cancel)?;

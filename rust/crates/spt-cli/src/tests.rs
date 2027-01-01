@@ -267,6 +267,24 @@ fn scripts_only_get_explicit_setters() {
 }
 
 #[test]
+fn a_mock_run_deletes_what_it_creates() {
+    for (line, count) in [("run mock --cleanup", 100), ("run mock --cleanup -n 7", 7)] {
+        let plan = run(line);
+        let [step] = &*plan.steps else {
+            panic!("one step")
+        };
+        assert_eq!(step.class, "PipelineLoad");
+        assert_eq!(step.overlay["load"]["op"]["limit"]["count"], count);
+        let types = step.loads.iter().map(|load| &load["load"]["op"]["type"]);
+        assert_eq!(types.collect::<Vec<_>>(), [&json!(null), &json!("delete")]);
+        assert!(plan.warnings.is_empty());
+    }
+    let plan = run("run mock --cleanup -d 2s");
+    assert_eq!((plan.steps.len(), &*plan.steps[0].class), (1, "Load"));
+    assert!(plan.steps[0].loads.is_empty() && plan.warnings.len() == 1);
+}
+
+#[test]
 fn invalid_arguments_never_echo_values() {
     for line in [
         "run mock -n 1 -d 2s",
@@ -274,7 +292,6 @@ fn invalid_arguments_never_echo_values() {
         "run mock -d 0s",
         "run mock -d 9w",
         "run mock -o 9EiB",
-        "run mock --cleanup",
         "run read --prefix private",
         "run read --shuffle-batch-size 3",
         "run write --s3-driver aws",

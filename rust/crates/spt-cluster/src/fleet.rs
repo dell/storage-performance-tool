@@ -247,15 +247,19 @@ impl<S: Session> Fleet<S> {
         // Low-level callers can bypass controller scatter. In that case
         // apply the same limit starting here, never extending a supplied cutoff.
         let mut deadline = deadline;
-        let preparation_start = std::time::Instant::now();
+        let mut wanted = None;
         for load in inputs.iter().flat_map(|input| &input.loads) {
             let values = load.config.values();
             if spt_core::uses_rdma(values) || !crate::step_interfaces(values)?.is_empty() {
-                let end = preparation_start
-                    .checked_add(preparation_timeout(values)?)
-                    .ok_or("invalid preparation timeout")?;
-                deadline = Some(deadline.map_or(end, |current| current.min(end)));
+                // The loads of a step prepare one after the other.
+                wanted = wanted.max(Some(preparation_timeout(values)?));
             }
+        }
+        if let Some(wanted) = wanted {
+            let end = std::time::Instant::now()
+                .checked_add(wanted)
+                .ok_or("invalid preparation timeout")?;
+            deadline = Some(deadline.map_or(end, |current| current.min(end)));
         }
         let n = inputs.len();
         let budgets = inputs.iter().map(stop_budget).collect::<Vec<_>>();

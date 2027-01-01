@@ -10,6 +10,7 @@ use spt_core::{MOST_LOADS, OpType, StepKind};
 use spt_data::{ItemError, ItemPlan, Items};
 use spt_engine::Stop;
 use spt_metrics::native::MetricsConfig;
+use spt_nic::pool::Group;
 use std::{
     fs::File,
     io::{BufWriter, Write},
@@ -304,11 +305,18 @@ impl Scenario {
     }
 
     pub fn prepare(&self, class: &str, overlay: &Value) -> Result<PreparedStep, StepError> {
-        self.validate(class, overlay)?.prepare_until(&self.cancel)
+        self.validate(class, overlay, &[])?
+            .prepare_until(&self.cancel)
     }
 
-    pub fn validate(&self, class: &str, overlay: &Value) -> Result<ValidatedStep, StepError> {
-        self.validated(&self.resolve(class, std::slice::from_ref(overlay), &[])?)
+    /// A step that the command line has planned.
+    pub fn validate(
+        &self,
+        class: &str,
+        overlay: &Value,
+        loads: &[Value],
+    ) -> Result<ValidatedStep, StepError> {
+        self.validated(&self.resolve(class, std::slice::from_ref(overlay), loads)?)
     }
 
     fn validated(&self, step: &Resolved) -> Result<ValidatedStep, StepError> {
@@ -677,12 +685,15 @@ impl ValidatedStep {
     ) -> Result<Option<PreparedStep>, StepError> {
         let n = self.loads.len();
         let mut loads: Vec<PreparedLoad> = Vec::with_capacity(n);
+        // They share the memory for payloads over RDMA.
+        let moves = self.loads.iter().filter(|load| load.uses_buffers()).count();
+        let group = self.kind.several().then(|| Group::new(moves));
         // The later loads of a pipeline look at the objects of the first.
         let mut views = Vec::new();
         for load in self.loads {
             let place = load.place;
             let opened = load
-                .open(participant, views.pop(), stop)
+                .open(participant, views.pop(), group.as_ref(), stop)
                 .map_err(|error| place.explain(error))?;
             let Some(mut load) = opened else {
                 return Ok(None);
@@ -708,12 +719,20 @@ impl ValidatedStep {
 }
 
 impl ValidatedLoad {
+    /// Whether RDMA moves its payloads.
+    fn uses_buffers(&self) -> bool {
+        let planned = self.target.as_ref().and_then(|target| target.planned());
+        planned.is_some_and(|paths| paths.rdma.is_some())
+            && matches!(self.op, OpType::Create | OpType::Read)
+    }
+
     /// None if there is nothing to do. `handed` are the objects that the load
     /// before this one works on.
     fn open(
         self,
         participant: bool,
         handed: Option<Items>,
+        group: Option<&Group>,
         stop: &dyn Fn() -> bool,
     ) -> Result<Option<PreparedLoad>, StepError> {
         let Self {
@@ -795,8 +814,7 @@ impl ValidatedLoad {
                     Some(mix) => mix.payloads(&items),
                     None => vec![(op, items.sizes())],
                 };
-                let waits = place.kind.several();
-                let mut target = t.resolve(buckets, &payloads, waits, &mut limits, stop)?;
+                let mut target = t.resolve(buckets, &payloads, group, &mut limits, stop)?;
                 if place.handed() {
                     // The first load has found or created the bucket, perhaps
                     // on another storage node.

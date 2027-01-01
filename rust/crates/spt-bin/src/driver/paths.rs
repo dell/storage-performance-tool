@@ -5,6 +5,7 @@ use crate::driver::integrity::Evidence;
 use crate::scenario::StepError;
 use spt_driver_s3::Object;
 use spt_engine::Limits;
+use spt_nic::pool::Group;
 use std::{net::Ipv4Addr, sync::atomic::AtomicUsize};
 
 mod backoff;
@@ -45,8 +46,9 @@ pub(crate) struct Work<'a> {
     /// The sizes that each operation can have. None for a participant without
     /// any items of its own.
     pub payloads: &'a [(OpType, SizeBounds)],
-    /// An operation can wait for others after it has a path.
-    pub waits: bool,
+    /// The drivers that the other loads of the step have. An operation can
+    /// then wait for others after it has a path.
+    pub group: Option<&'a Group>,
     pub limits: &'a mut Limits,
     pub stop: &'a dyn Fn() -> bool,
 }
@@ -189,10 +191,12 @@ impl Selection {
         };
         let Work {
             payloads,
-            waits,
+            group,
             limits,
             stop,
         } = work;
+        let alone = Group::new(1);
+        let (waits, group) = (group.is_some(), group.unwrap_or(&alone));
         let permits = limits.concurrency;
         let (plan, rdma) = match self.rdma.take() {
             None => (select(&self.interfaces, false)?, None),
@@ -214,7 +218,7 @@ impl Selection {
                 let admitted = match planned {
                     Ok(plan) => {
                         selected = true;
-                        rdma::Shared::admit(settings, &inv, &plan, permits, payloads, stop)
+                        rdma::Shared::admit(settings, group, &inv, &plan, permits, payloads, stop)
                             .map(|shared| (plan, shared))
                     }
                     Err(reason) => Err(Box::new((settings, rdma::Refused::unavailable(reason)))),

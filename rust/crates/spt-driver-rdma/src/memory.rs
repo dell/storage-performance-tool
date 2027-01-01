@@ -1,5 +1,5 @@
 //! One account shared by all NICs until the last mapping has been unmapped.
-use spt_nic::pool::{Budget, mapping_bytes};
+use spt_nic::pool::{Budget, Group, mapping_bytes};
 use std::{
     ptr::NonNull,
     sync::{
@@ -64,6 +64,7 @@ struct Account {
     budget: Budget,
     memlock: u64,
     pages: Pages,
+    group: Group,
     // Signalled when a mapping ends, whichever pool it belonged to.
     refunded: Arc<Notify>,
 }
@@ -72,34 +73,49 @@ struct Account {
 static RESERVED: AtomicU64 = AtomicU64::new(0);
 
 pub struct Engine(Arc<Account>);
-static ACTIVE: Mutex<Weak<Account>> = Mutex::new(Weak::new());
+static ACTIVE: Mutex<Vec<Weak<Account>>> = Mutex::new(Vec::new());
 
 impl Engine {
     /// Recheck capacity in the final worker scope. A second independent
     /// process budget must never coexist with a live pool or mapping.
     pub fn open(requested: Option<u64>, pages: Pages) -> Result<Self> {
+        Self::open_in(&Group::new(1), requested, pages)
+    }
+
+    /// The same for one driver of a group. Each gets a part of its own, so
+    /// that none waits for memory that an idle one keeps.
+    pub fn open_in(group: &Group, requested: Option<u64>, pages: Pages) -> Result<Self> {
         super::healthy()?;
         let mut active = ACTIVE
             .lock()
             .map_err(|_| "RDMA process budget unavailable")?;
-        if active.upgrade().is_some() {
+        active.retain(|account| account.strong_count() > 0);
+        let mut others = active.iter().filter_map(Weak::upgrade);
+        if !others.all(|other| other.group.is(group)) {
             return Err("RDMA process budget already active");
         }
-        let budget = spt_nic::linux::capacity()?.budget(requested)?;
+        let mut budget = spt_nic::linux::capacity()?.budget(requested)?;
+        budget.budget_bytes = group.part(budget.budget_bytes);
         let memlock = rustix::process::getrlimit(rustix::process::Resource::Memlock)
             .current
-            .unwrap_or(u64::MAX);
-        let engine = Self::new(budget, memlock, pages);
-        *active = Arc::downgrade(&engine.0);
+            .map_or(u64::MAX, |bytes| group.part(bytes));
+        let engine = Self::new_in(group, budget, memlock, pages);
+        active.push(Arc::downgrade(&engine.0));
         Ok(engine)
     }
 
+    #[cfg(test)]
     pub(crate) fn new(budget: Budget, memlock: u64, pages: Pages) -> Self {
+        Self::new_in(&Group::new(1), budget, memlock, pages)
+    }
+
+    fn new_in(group: &Group, budget: Budget, memlock: u64, pages: Pages) -> Self {
         Self(Arc::new(Account {
             total: Counter::new(memlock.min(budget.budget_bytes)),
             budget,
             memlock,
             pages,
+            group: group.clone(),
             refunded: Arc::default(),
         }))
     }

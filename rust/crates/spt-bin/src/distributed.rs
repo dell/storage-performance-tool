@@ -138,7 +138,14 @@ pub fn resolve_steps(
         .iter()
         .map(|step| {
             let overlay = std::slice::from_ref(&step.overlay);
-            resolve(scenario, Some(run), &hosts, &step.class, overlay, &[])
+            resolve(
+                scenario,
+                Some(run),
+                &hosts,
+                &step.class,
+                overlay,
+                &step.loads,
+            )
         })
         .collect::<Result<_, _>>()
         .map_err(step_error)
