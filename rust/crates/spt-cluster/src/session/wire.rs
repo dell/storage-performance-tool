@@ -322,6 +322,8 @@ pub enum Artifact {
     DeleteJournal = 18,
     DeleteMarks = 19,
     Buckets = 20,
+    Multipart = 21,
+    MultipartLifecycle = 22,
 }
 impl Artifact {
     /// String value of the enum field names used in the ProtoBuf definition.
@@ -351,6 +353,8 @@ impl Artifact {
             Self::DeleteJournal => "DELETE_JOURNAL",
             Self::DeleteMarks => "DELETE_MARKS",
             Self::Buckets => "BUCKETS",
+            Self::Multipart => "MULTIPART",
+            Self::MultipartLifecycle => "MULTIPART_LIFECYCLE",
         }
     }
     /// Creates an enum from field names used in the ProtoBuf definition.
@@ -377,6 +381,8 @@ impl Artifact {
             "DELETE_JOURNAL" => Some(Self::DeleteJournal),
             "DELETE_MARKS" => Some(Self::DeleteMarks),
             "BUCKETS" => Some(Self::Buckets),
+            "MULTIPART" => Some(Self::Multipart),
+            "MULTIPART_LIFECYCLE" => Some(Self::MultipartLifecycle),
             _ => None,
         }
     }

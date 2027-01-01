@@ -455,7 +455,8 @@ async fn an_object_can_go_up_in_parts() {
     let (part, mut reply) = (Part { number: 2, upload }, multipart::Reply::default());
     let sent = client.put_part::<false>(path, part, b"Hello world", &mut reply);
     assert_eq!(sent.await, Ok(11));
-    let receipt = reply.receipt().unwrap();
+    assert_eq!(reply.check_part(), Ok(()));
+    let receipt = reply.receipt();
     assert_eq!(
         multipart::document([(2, &receipt)].into_iter()),
         "<CompleteMultipartUpload>\n\t<Part>\n\t\t<PartNumber>2</PartNumber>\n\t\t<ETag>\"e\"</ETag>\n\t\t<ChecksumCRC32>i9aeUg==</ChecksumCRC32>\n\t</Part>\n</CompleteMultipartUpload>"

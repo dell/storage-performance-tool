@@ -1,5 +1,5 @@
 //! Validate a worker's terminal accounting before using any counts.
-use crate::driver::listing::Found;
+use crate::driver::{listing::Found, split};
 use crate::scenario::loads::worst;
 use serde_json::{Value, json};
 use spt_core::Stop;
@@ -19,6 +19,34 @@ pub(super) struct Counts {
     pub found: Option<Found>,
     /// Only for a load that repeats the items that it lists.
     pub listed: Option<u64>,
+    /// The unresolved ones that the end of the step has cut short, with nothing
+    /// left to do about them.
+    pub cut: u64,
+    /// Only for a load with objects in parts.
+    pub requests: Option<split::Requests>,
+}
+
+/// Whether nothing is open.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct End {
+    /// Every operation has ended.
+    pub terminal: bool,
+    /// Only those have not that the end of the step has cut short.
+    pub reconciled: bool,
+}
+
+impl End {
+    pub fn read(custody: &Value) -> Result<Self> {
+        let terminal = custody["terminally_reconciled"].as_bool().ok_or(INVALID)?;
+        let reconciled = match &custody["cut"] {
+            Value::Null => terminal,
+            _ => custody["reconciled"].as_bool().ok_or(INVALID)?,
+        };
+        Ok(Self {
+            terminal,
+            reconciled,
+        })
+    }
 }
 
 impl Counts {
@@ -48,9 +76,8 @@ impl Counts {
     pub fn of_step(value: &Value, loads: usize, idle: bool) -> Result<(Self, Vec<Self>)> {
         let exact = |value: &Value| -> Result<_> {
             let counts = Self::read(value, idle)?;
-            let terminal = value["terminally_reconciled"] == true;
             let stop = value["stop"].as_str().ok_or(INVALID)?;
-            Ok((counts.json(terminal, stop), counts))
+            Ok((counts.json(End::read(value)?, stop), counts))
         };
         let (mut known, counts) = exact(value)?;
         if idle || loads == 1 {
@@ -78,7 +105,7 @@ impl Counts {
         known["loads"] = value["loads"].clone();
         if all.len() != loads
             || sum.counts != counts
-            || sum.terminal != (value["terminally_reconciled"] == true)
+            || sum.end != End::read(value)?
             || value["stop"] != stop
             || known != *value
         {
@@ -97,21 +124,31 @@ impl Counts {
             unresolved: number("unresolved")?,
             found: Found::read(value),
             listed: value["listed"].as_u64(),
+            cut: match &value["cut"] {
+                Value::Null => 0,
+                cut => cut.as_u64().filter(|cut| *cut > 0).ok_or(INVALID)?,
+            },
+            requests: match &value["requests"] {
+                Value::Null => None,
+                requests => Some(split::Requests::read(requests).ok_or(INVALID)?),
+            },
         };
         let attempted = counts
             .accepted
             .checked_add(counts.failed)
             .and_then(|n| n.checked_add(counts.unresolved))
             .ok_or(INVALID)?;
-        let terminal = value["terminally_reconciled"].as_bool().ok_or(INVALID)?;
+        let end = End::read(value)?;
         let stop = value["stop"].as_str().ok_or(INVALID)?;
         if attempted.checked_add(counts.unattempted) != Some(counts.selected)
             || attempted != number("attempted")?
             || number("in_custody")? != 0
             || counts.listed > Some(counts.accepted)
-            || (terminal && counts.unresolved != 0)
+            || counts.cut > counts.unresolved
+            || (end.terminal && counts.unresolved != 0)
+            || (end.reconciled && counts.unresolved != counts.cut)
             || if idle {
-                stop != "Idle" || counts.selected != 0 || !terminal
+                stop != "Idle" || counts.selected != 0 || !end.terminal
             } else {
                 Stop::from_name(stop).is_none()
             }
@@ -131,6 +168,10 @@ impl Counts {
         self.failed += c.failed;
         self.unattempted += c.unattempted;
         self.unresolved += c.unresolved;
+        self.cut += c.cut;
+        if let Some(requests) = c.requests {
+            self.requests = Some(self.requests.unwrap_or_default().add(requests));
+        }
         if let Some(listed) = c.listed {
             // No more than the accepted ones.
             *self.listed.get_or_insert_default() += listed;
@@ -144,11 +185,11 @@ impl Counts {
         Ok(())
     }
 
-    pub fn json(&self, reconciled: bool, stop: &str) -> Value {
+    pub fn json(&self, end: End, stop: &str) -> Value {
         let mut custody = json!({
             "selected":self.selected, "attempted":self.selected-self.unattempted,
             "accepted":self.accepted, "failed":self.failed, "unattempted":self.unattempted,
-            "unresolved":self.unresolved, "terminally_reconciled":reconciled,
+            "unresolved":self.unresolved, "terminally_reconciled":end.terminal,
             "in_custody":0, "stop":stop
         });
         if let Some(found) = self.found {
@@ -157,6 +198,13 @@ impl Counts {
         if let Some(listed) = self.listed {
             custody["listed"] = json!(listed);
         }
+        if self.cut > 0 {
+            custody["cut"] = json!(self.cut);
+            custody["reconciled"] = json!(end.reconciled);
+        }
+        if let Some(requests) = self.requests {
+            custody["requests"] = requests.json();
+        }
         custody
     }
 }
@@ -164,7 +212,7 @@ impl Counts {
 /// What the workers say together, of a step or of one of its loads.
 pub(super) struct Sum {
     pub counts: Counts,
-    pub terminal: bool,
+    pub end: End,
     /// Why those stopped that had something to do.
     pub cause: Option<String>,
 }
@@ -173,7 +221,10 @@ impl Default for Sum {
     fn default() -> Self {
         Self {
             counts: Counts::default(),
-            terminal: true,
+            end: End {
+                terminal: true,
+                reconciled: true,
+            },
             cause: None,
         }
     }
@@ -183,7 +234,9 @@ impl Sum {
     /// Add what `custody` says, which has these counts.
     pub fn include(&mut self, counts: &Counts, custody: &Value) -> Result<()> {
         self.counts.include(counts)?;
-        self.terminal &= custody["terminally_reconciled"] == true;
+        let end = End::read(custody)?;
+        self.end.terminal &= end.terminal;
+        self.end.reconciled &= end.reconciled;
         let stop = custody["stop"].as_str().ok_or(INVALID)?;
         if stop != "Idle" {
             self.cause = Some(match self.cause.take() {
@@ -196,13 +249,78 @@ impl Sum {
 
     pub fn json(&self) -> Value {
         let stop = self.cause.as_deref().unwrap_or("Idle");
-        self.counts.json(self.terminal, stop)
+        self.counts.json(self.end, stop)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const DONE: End = End {
+        terminal: true,
+        reconciled: true,
+    };
+    const OPEN: End = End {
+        terminal: false,
+        reconciled: false,
+    };
+
+    #[test]
+    fn a_stop_can_cut_operations_short() {
+        let counts = |unresolved, cut, succeeded| Counts {
+            selected: 7,
+            accepted: 7 - unresolved,
+            unresolved,
+            cut,
+            requests: Some(split::Requests {
+                succeeded,
+                failed: 1,
+                payloads: 2,
+            }),
+            ..Default::default()
+        };
+        let settled = End {
+            terminal: false,
+            reconciled: true,
+        };
+        let row = counts(2, 2, 9).json(settled, "Deadline");
+        assert_eq!(End::read(&row), Ok(settled));
+        let (read, loads) = Counts::of_step(&row, 1, false).unwrap();
+        assert_eq!(read, counts(2, 2, 9));
+        assert_eq!(loads, std::slice::from_ref(&read));
+        // None of the other unresolved ones is settled.
+        assert!(Counts::read(&counts(2, 1, 9).json(OPEN, "Deadline"), false).is_ok());
+        for bad in [
+            counts(2, 1, 9).json(settled, "Deadline"),
+            counts(1, 2, 9).json(OPEN, "Deadline"),
+            counts(2, 2, 9).json(DONE, "Deadline"),
+        ] {
+            assert!(Counts::read(&bad, false).is_err(), "{bad}");
+        }
+        for (key, value) in [
+            ("cut", json!(0)),
+            ("reconciled", json!(null)),
+            ("requests", json!({"succeeded": 1})),
+        ] {
+            let mut bad = row.clone();
+            bad[key] = value;
+            assert!(Counts::of_step(&bad, 1, false).is_err(), "{key}");
+        }
+        // Together with a worker that had none of them.
+        let mut sum = Sum::default();
+        let plain = Counts {
+            selected: 3,
+            accepted: 3,
+            ..Default::default()
+        };
+        for (counts, end) in [(&read, settled), (&plain, DONE)] {
+            let row = counts.json(end, "Deadline");
+            sum.include(counts, &row).unwrap();
+        }
+        assert_eq!(sum.end, settled);
+        assert_eq!((sum.counts.cut, sum.counts.requests), (2, read.requests));
+    }
 
     #[test]
     fn the_loads_of_a_worker_must_add_up_to_its_step() {
@@ -215,10 +333,10 @@ mod tests {
         };
         let mut both = part(5, 0);
         both.include(&part(3, 1)).unwrap();
-        let mut row = both.json(false, "Deadline");
+        let mut row = both.json(OPEN, "Deadline");
         row["loads"] = json!([
-            part(5, 0).json(true, "Exhausted"),
-            part(3, 1).json(false, "Deadline")
+            part(5, 0).json(DONE, "Exhausted"),
+            part(3, 1).json(OPEN, "Deadline")
         ]);
         let read = |row: &Value, loads| Counts::of_step(row, loads, false);
         assert_eq!(read(&row, 2).unwrap(), (both, vec![part(5, 0), part(3, 1)]));
@@ -229,7 +347,7 @@ mod tests {
             ("/loads/1/stop", json!("ByteLimit")),
             ("/loads/0/accepted", json!(4)),
             ("/loads/1/terminally_reconciled", json!(true)),
-            ("/loads/0", part(4, 0).json(true, "Exhausted")),
+            ("/loads/0", part(4, 0).json(DONE, "Exhausted")),
             ("/loads/0/stop", json!("Idle")),
             ("/loads", json!(null)),
         ] {
@@ -239,7 +357,7 @@ mod tests {
         }
         row["loads"][0]["more"] = json!(1);
         assert!(read(&row, 2).is_err());
-        let idle = Counts::default().json(true, "Idle");
+        let idle = Counts::default().json(DONE, "Idle");
         let (counts, loads) = Counts::of_step(&idle, 2, true).unwrap();
         assert_eq!((counts.selected, loads.len()), (0, 0));
     }
@@ -254,7 +372,7 @@ mod tests {
             unresolved: 1,
             ..Default::default()
         };
-        let row = counts.json(false, "Cancelled");
+        let row = counts.json(OPEN, "Cancelled");
         assert_eq!(Counts::read(&row, false).unwrap().selected, 6);
         for (key, value) in [
             ("selected", json!(5)),
@@ -269,7 +387,7 @@ mod tests {
             bad[key] = value;
             assert!(Counts::read(&bad, false).is_err());
         }
-        let empty = Counts::default().json(true, "Idle");
+        let empty = Counts::default().json(DONE, "Idle");
         assert!(Counts::read(&empty, true).is_ok());
         assert!(Counts::read(&empty, false).is_err());
         let mut total = Counts::default();
@@ -296,7 +414,7 @@ mod tests {
         };
         let mut total = Counts::default();
         for (objects, delete_markers) in [(7, 3), (0, 0), (5, 1)] {
-            let row = found(objects, delete_markers).json(true, "Exhausted");
+            let row = found(objects, delete_markers).json(DONE, "Exhausted");
             total.include(&Counts::read(&row, false).unwrap()).unwrap();
         }
         assert_eq!((total.accepted, total.rows()), (6, 12));

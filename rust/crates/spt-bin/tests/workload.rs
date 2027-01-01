@@ -144,7 +144,6 @@ fn unsupported_workloads_fail_before_creating_steps() {
     let temp = tempfile::tempdir().unwrap();
     let home = temp.path();
     for option in [
-        "--item-data-ranges-threshold=256KB",
         "--item-output-delay=2",
         "--load-op-limit-fail-rate=true",
         "--load-op-output-duplicates=true",

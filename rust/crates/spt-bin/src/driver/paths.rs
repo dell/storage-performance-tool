@@ -43,9 +43,7 @@ pub(crate) struct PlannedRdma {
 
 /// What a driver has to know about the step before it can admit its NICs.
 pub(crate) struct Work<'a> {
-    /// The sizes that each operation can have. None for a participant without
-    /// any items of its own.
-    pub payloads: &'a [(OpType, SizeBounds)],
+    pub payloads: &'a Payloads,
     /// The drivers that the other loads of the step have. An operation can
     /// then wait for others after it has a path.
     pub group: Option<&'a Group>,

@@ -1,6 +1,6 @@
 //! A step that deletes what an integrity manifest lists, many objects with one
 //! request. It accounts for each object, and not only for its requests.
-use super::{ranges::Carrier, *};
+use super::{carrier::Carrier, *};
 use spt_driver_s3::delete::{Answer, Batch};
 use std::{
     ops::Range,

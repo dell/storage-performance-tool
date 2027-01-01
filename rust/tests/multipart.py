@@ -1,0 +1,751 @@
+"""Large objects in parts, stored and read by the unmodified binary against a loopback S3 server.
+
+The server keeps the uploads and notes every request. It puts an object
+together only from the parts that the client names, in their order, and no
+upload may be left open.
+"""
+
+import csv
+import hashlib
+import json
+import time
+import xml.etree.ElementTree as xml
+from collections import Counter
+from contextlib import contextmanager
+from urllib.parse import parse_qs, urlsplit
+from xml.sax.saxutils import escape
+
+import buckets
+import integrity
+import ranges
+import stages
+from integrity import describe, fleet, stored
+from mixed import listing
+from options import CHECKSUMS, VERSIONING
+from rdma_integrity import ENGINE, fake, prepare
+from stages import file, listed, load, script, weighted
+
+PARTS, FATES = "parts.upload.csv", "multipart.lifecycle.csv"
+PARTS_HEADER = "Phase,ItemPath,UploadId,PartNumber,StartTs,Duration[us],Latency[us],Bytes".split(",")
+FATES_HEADER = "timestamp,node,step,driver,bucket,key,upload_id,state,abort_attempted,abort_succeeded,error".split(",")
+LO = ["--storage-net-interfaces=lo"]
+
+
+class Server(integrity.Server):
+    def __init__(self, *args, **settings):
+        super().__init__(*args, **settings)
+        # What the other servers do with this is for whole objects.
+        self.trouble, self.damage = self.damage, None
+        self.uploads, self.flying, self.most = {}, Counter(), Counter()
+        self.started = self.completed = 0
+        self.algorithms = set()
+        if self.mode == "listed":
+            self.version = "v{}.+="  # Lists have none with a slash.
+
+    def begin(self, *names):
+        for name in names:
+            self.flying[name] += 1
+            kind = name[0]
+            self.most[kind] = max(self.most[kind], self.flying[name])
+
+    def end(self, *names):
+        for name in names:
+            self.flying[name] -= 1
+
+
+class Storage(ranges.Storage):
+    def arguments(self):
+        return parse_qs(urlsplit(self.path).query, keep_blank_values=True)
+
+    @contextmanager
+    def noted(self, kind, path, part=None):
+        """What is wrong with the request, which is over before the client has an answer."""
+        server, names = self.server, [("all",), ("object", path)]
+        with server.lock:
+            server.count[kind] += 1
+            number = server.count[kind]
+            server.log.append((kind, path, part, time.monotonic()))
+            server.begin(*names)
+        try:
+            yield server.trouble(kind, number, path, part) if server.trouble else None
+        finally:
+            with server.lock:
+                server.end(*names)
+
+    def refuse(self, wrong):
+        """Answer with this status, or close the connection."""
+        if wrong == "cut":
+            self.close_connection = True
+        else:
+            self.reply(wrong, b"<Error><Code>Fixture</Code></Error>")
+
+    def checksums(self, data):
+        found = [(name, value, own) for name, own in CHECKSUMS.values() if (value := self.headers.get(name))]
+        assert all(value == own(data) for _, value, own in found), found
+        return [(name, value) for name, value, _ in found]
+
+    def do_POST(self):
+        path, query, server = self.target()[0], self.arguments(), self.server
+        body = self.rfile.read(int(self.headers["Content-Length"]))
+        if "uploads" in query:
+            assert set(query) == {"uploads"} and not body, self.path
+            meta = {k.lower(): v for k, v in self.headers.items() if k.lower().startswith("x-amz-meta-")}
+            assert set(meta) <= set(self.signed()), self.signed()
+            with self.noted("INIT", path) as wrong:
+                if not isinstance(wrong, int) and wrong != "cut":
+                    with server.lock:
+                        server.started += 1
+                        name = f"{server.started}/+ &=~"
+                        server.begin(("uploads",))
+                        algorithm = self.headers.get("x-amz-checksum-algorithm")
+                        server.algorithms.add(algorithm)
+                        server.uploads[name] = {"path": path, "meta": meta, "parts": {}, "algorithm": algorithm}
+            if isinstance(wrong, int) or wrong == "cut":
+                return self.refuse(wrong)
+            name = {"no-id": "", "blank-id": "<UploadId> </UploadId>"}.get(wrong, f"<UploadId>{escape(name)}</UploadId>")
+            text = f"<?xml version='1.0'?><Result xmlns='http://s3.amazonaws.com/doc/2006-03-01/'><Key>k</Key>{name}</Result>"
+            return self.reply(200, text.encode())
+        assert set(query) == {"uploadId"}, self.path
+        (name,) = query["uploadId"]
+        with self.noted("COMPLETE", path) as wrong:
+            upload = server.uploads[name]
+            assert upload["path"] == path, upload
+            version = []
+            if not wrong:
+                document = xml.fromstring(body)
+                assert document.tag == "CompleteMultipartUpload", body
+                named = [{child.tag: child.text for child in part} for part in document]
+                expected = [{"PartNumber": str(number), **names} for number, (_, names) in sorted(upload["parts"].items())]
+                assert named == expected, (named, expected)
+                data = b"".join(data for _, (data, _) in sorted(upload["parts"].items()))
+                with server.lock:
+                    del server.uploads[name]
+                    server.end(("uploads",))
+                    versions = server.objects.setdefault(path, [])
+                    server.completed += 1
+                    number = server.version.format(server.completed) if server.versioned else ""
+                    versions.append((number, data, upload["meta"]))
+                    version = [("x-amz-version-id", number)] if number else []
+        if wrong == "refused":
+            # S3 can find out after it has begun its answer.
+            return self.reply(200, b"<?xml version='1.0'?>\n   <Error><Code>InternalError</Code></Error>")
+        if wrong:
+            return self.refuse(wrong)
+        self.reply(200, b"<CompleteMultipartUploadResult><ETag>x</ETag></CompleteMultipartUploadResult>", version)
+
+    def do_PUT(self):
+        query, server = self.arguments(), self.server
+        if "partNumber" not in query:
+            with server.lock:
+                server.count["WHOLE"] += 1
+            return super().do_PUT()
+        assert set(query) == {"partNumber", "uploadId"}, self.path
+        (path, _), (number,), (name,) = self.target(), query["partNumber"], query["uploadId"]
+        data, headers = self.receive()
+        assert not any(header.lower().startswith("x-amz-meta-") for header in self.headers), self.headers
+        number, sums = int(number), self.checksums(data)
+        with self.noted("PART", path, number) as wrong:
+            tag = f'"{hashlib.md5(data).hexdigest()}"'
+            upload = server.uploads[name]
+            assert upload["path"] == path and bool(upload["algorithm"]) == bool(sums), upload
+            if wrong in (None, "no-tag"):
+                element = {name: f"Checksum{key.upper().replace('-', '')}" for key, (name, _) in CHECKSUMS.items()}
+                names = {"ETag": tag} | {element[name]: value for name, value in sums}
+                with server.lock:
+                    upload["parts"][number] = data, names
+        if wrong not in (None, "no-tag", "blank-tag"):
+            return self.refuse(wrong)
+        tags = {"no-tag": [], "blank-tag": [("ETag", " ")]}.get(wrong, [("ETag", tag)])
+        self.reply(200, headers=[*headers, *tags, *sums])
+
+    def do_DELETE(self):
+        query, server = self.arguments(), self.server
+        if "uploadId" not in query:
+            return super().do_DELETE()
+        (name,), (path, _) = query["uploadId"], self.target()
+        with self.noted("ABORT", path) as wrong:
+            if not wrong:
+                with server.lock:
+                    assert server.uploads.pop(name)["path"] == path
+                    server.end(("uploads",))
+        if wrong:
+            return self.refuse(wrong)
+        self.reply(204)
+
+    def do_GET(self):
+        if "versioning" in self.arguments():
+            return self.reply(200, VERSIONING.format("<Status>Enabled</Status>" if self.server.versioned else "").encode())
+        wanted = self.headers.get("Range")
+        if wanted is None:
+            return super().do_GET()
+        first, last = map(int, wanted.removeprefix("bytes=").split("-"))
+        path, version = self.target()
+        with self.noted("RANGE", path, (first, last, version)) as wrong:
+            with self.server.lock:
+                found = [v for v in self.server.objects.get(path, []) if not version or v[0] == version]
+        if not found:
+            return self.refuse(404)
+        returned, data, _ = found[-1]
+        if wrong and wrong not in ("short", "other"):
+            return self.refuse(wrong)
+        part = data[first:last + 1]
+        if not part:
+            return self.refuse(416)
+        headers = [("Content-Range", f"bytes {first}-{first + len(part) - 1}/{len(data)}")]
+        if returned:
+            headers.append(("x-amz-version-id", "other" if wrong == "other" else returned))
+        self.reply(206, part[:-1] if wrong == "short" else part, headers)
+
+
+class Run(stages.Run):
+    storage, service = Storage, Server
+
+    def __init__(self, *args, left=0, **settings):
+        super().__init__(*args, **settings)
+        if left is not None:
+            assert len(self.server.uploads) == left, (self.server.uploads.keys(), self.output)
+            assert not +self.server.flying - Counter({("uploads",): left}), self.server.flying
+
+    def custody(self, step=-1):
+        """What has become of the operations, of which a stop can leave some unfinished."""
+        counts = json.loads((self.steps[step] / "custody.json").read_text())
+        for count in [counts, *counts.get("loads", [])]:
+            if "cut" in count:
+                assert count["reconciled"] and count["cut"] == count["unresolved"] > 0, counts
+                assert not count["terminally_reconciled"], counts
+            else:
+                assert count["terminally_reconciled"] and "reconciled" not in count, counts
+        return counts
+
+    def about(self, kind):
+        return [(path, part) for name, path, part, *_ in self.log if name == kind]
+
+    def parts(self, step=-1, name=PARTS):
+        """The rows of the log, which has every upload that has started."""
+        rows = self.table(name, PARTS_HEADER, step)
+        for row in rows:
+            assert (row["PartNumber"] == "-1") == (row["Phase"] != "PART"), row
+            assert int(row["Duration[us]"]) > 0 and int(row["Latency[us]"]) <= int(row["Duration[us]"]), row
+            assert abs(int(row["StartTs"]) / 1000 - time.time()) < 300, row
+        uploads = Counter(row["UploadId"] for row in rows if row["Phase"] == "INIT")
+        assert set(uploads.values()) <= {1} and {row["UploadId"] for row in rows} == set(uploads), rows
+        return rows
+
+    def fates(self, step=-1, name=FATES):
+        rows = self.table(name, FATES_HEADER, step)
+        assert len({row["upload_id"] for row in rows}) == len(rows), rows
+        return rows
+
+    def done(self, step=-1):
+        """The successes, failures and bytes of each load."""
+        return [(int(row["CountSucc"]), int(row["CountFail"]), int(row["Size"])) for row in self.rows(step)]
+
+    def paths(self, step=-1):
+        """The sums of the requests on NICs, which the engine has compared with its own."""
+        with (self.steps[step] / "nic.paths.csv").open(newline="") as f:
+            end = [row for row in csv.DictReader(f) if row["row"] == "end"][-1]
+        assert end["complete"] == "true", end
+        return {key: int(end[key]) for key in ("succeeded", "failed", "unresolved", "bytes")}
+
+
+CASES = {}
+
+
+def case(function):
+    CASES[function.__name__.replace("_", "-")] = function
+    return function
+
+
+def engine(op, count, *args, size="100KB", part="30KB"):
+    return ["engine", f"--load-op-type={op}", f"--load-op-limit-count={count}", "--load-step-id=parts", "--run-id=77",
+            "--storage-driver-limit-concurrency=4", "--output-metrics-average-period=0", "--item-output-path=/fixture",
+            f"--item-data-size={size}", f"--item-data-ranges-threshold={part}", *args]
+
+
+def read(work, objects, *args, part="30KB", names=None):
+    items = listing(work, objects, names or sorted(objects), "items")
+    return [arg for arg in engine("read", 0, f"--item-input-file={items}", *args, part=part) if "output-path" not in arg]
+
+
+@case
+def an_object_is_stored_in_parts(run, work):
+    serial = "--item-naming-type=serial", "--item-naming-seed=5"
+    whole = run(engine("create", 30, *serial, part=0))
+    assert whole.code == 0 and whole.count["PUT"] == 30 and not whole.count["INIT"], whole.output
+    for more in ([], LO, ["--storage-net-endpoint-selection=round-robin"]):
+        r = run(engine("create", 30, *serial, *more))
+        assert r.code == 0 and r.count["INIT"] == r.count["COMPLETE"] == 30 and r.count["PART"] == 120, (r.output, r.count)
+        assert not r.count["PUT"] and not r.count["ABORT"], r.count
+        # Nobody can see from an object how it came.
+        content = lambda run: [[data for _, data, _ in versions] for _, versions in sorted(run.objects.items())]
+        assert content(r) == content(whole) and len(r.objects) == 30
+        assert r.done() == [(30, 0, 30 * 102400)], r.rows()
+        assert r.custody()["requests"] == {"succeeded": 180, "failed": 0, "payloads": 120}, r.custody()
+        rows = r.parts()
+        assert Counter(row["Phase"] for row in rows) == {"INIT": 30, "PART": 120, "COMPLETE": 30}, rows
+        sizes = Counter((row["PartNumber"], row["Bytes"]) for row in rows if row["Phase"] == "PART")
+        assert sizes == {(str(n), "30720" if n < 4 else "10240"): 30 for n in range(1, 5)}, sizes
+        notes = (r.steps[0] / "messages.log").read_text()
+        assert ("effective MPU scheduling: mpu_enabled=true, service_threads=4, parts_per_object=4, active_mpu_objects=1, "
+                "part_window_per_object=4, explicit_object_limit=false, explicit_part_limit=false") in notes, notes
+        assert not (r.steps[0] / FATES).exists() and not (r.steps[0] / "errors.log").read_text()
+        if more == LO:
+            assert r.paths() == {"succeeded": 180, "failed": 0, "unresolved": 0, "bytes": 30 * 102400}
+
+
+@case
+def an_object_is_read_in_parts(run, work):
+    objects = stored(20, 100000)
+    for more in ([], LO):
+        out = work.with_name(work.name + "-out.csv")
+        out.unlink(missing_ok=True)
+        r = run(read(work, objects, f"--item-output-file={out}", *more), objects=objects)
+        assert r.code == 0 and not r.count["GET"] and r.done() == [(20, 0, sum(len(v[0][1]) for v in objects.values()))], r.output
+        for path, versions in objects.items():
+            spans = sorted(part[:2] for name, part in r.about("RANGE") if name == path)
+            size = len(versions[0][1])
+            assert spans == [(at, min(at + 30720, size) - 1) for at in range(0, size, 30720)], (path, spans)
+        assert sorted(listed(out)) == sorted(objects) and not (r.steps[0] / PARTS).exists()
+        with out.open(newline="") as f:
+            assert {row[0]: int(row[2]) for row in csv.reader(f)} == {path: len(v[0][1]) for path, v in objects.items()}
+
+
+@case
+def only_larger_objects_have_parts(run, work):
+    r = run(engine("create", 40, size="30KB"))
+    assert r.code == 0 and r.count["WHOLE"] == 40 and not r.count["INIT"], (r.output, r.count)
+    assert "MPU" not in (r.steps[0] / "messages.log").read_text()
+    # A list can have both.
+    sizes = {f"/fixture/o{i:03}": [1, 30720, 30721, 0, 100000][i % 5] for i in range(40)}
+    objects = {path: [("", b"x" * size, {})] for path, size in sizes.items()}
+    for more in ([], LO):
+        r = run(read(work, objects, *more), objects=objects)
+        large = {path for path, size in sizes.items() if size > 30720}
+        assert r.code == 0 and r.count["GET"] == 40 - len(large) and {path for path, _ in r.about("RANGE")} == large, r.output
+        assert r.done() == [(40, 0, sum(sizes.values()))] and r.custody()["requests"]["succeeded"] == 24 + 8 * 2 + 8 * 4
+
+
+@case
+def the_limits_bound_what_is_under_way(run, work):
+    def slow(kind, *_):
+        time.sleep(0.01)
+    eight = "--storage-driver-limit-concurrency=8"
+    limit = "--storage-driver-limit-multipart-{}".format
+    idle = "explicit MPU limits allow at most 6 in-flight parts for 8 service threads; some threads may be idle"
+    more = "explicit MPU limits allow up to 12 ready parts for 8 service threads; extra work may increase queue pressure"
+    for args, objects, window, warning in (
+            ([], 2, 4, ""), ([limit("objects=1")], 1, 4, "explicit MPU limits allow at most 4"),
+            ([limit("parts=2")], 4, 2, ""), ([limit("objects=8")], 8, 1, ""),
+            ([limit("objects=2"), limit("parts=3")], 2, 3, idle), ([limit("objects=4"), limit("parts=3")], 4, 3, more)):
+        r = run(engine("create", 40, eight, *args), damage=slow)
+        assert r.code == 0 and r.done()[0][:2] == (40, 0), r.output
+        most = r.server.most
+        assert most["uploads"] == objects and most["object"] == window and most["all"] <= 8, (args, most)
+        notes = (r.steps[0] / "messages.log").read_text()
+        assert f"active_mpu_objects={objects}, part_window_per_object={window}, " in notes, notes
+        assert (warning in notes) if warning else "explicit MPU limits" not in notes, notes
+    # All lanes have something to do, so the last parts of one object and the first ones of the next go together.
+    r = run(engine("create", 12, eight, limit("objects=2"), size="240KB"), damage=slow)
+    assert r.code == 0 and r.server.most["all"] == 8, (r.output, r.server.most)
+
+
+@case
+def a_part_is_sent_again(run, work):
+    """Three times at most, and then the whole object has failed."""
+    for more in ([], LO):
+        for wrong in (503, 403, "cut", "no-tag", "blank-tag"):
+            r = run(engine("create", 9, *more), damage=lambda kind, n, *_: wrong if kind == "PART" and n <= 3 else None)
+            assert r.code == 0 and r.done() == [(9, 0, 9 * 102400)], (wrong, r.output)
+            assert r.count["PART"] == 39 and r.custody()["requests"]["failed"] == 3, (wrong, r.count)
+            errors = (r.steps[0] / "errors.log").read_text()
+            assert "3 requests for parts of objects failed and were repeated. The first one failed with: " in errors, errors
+            assert ("ETag not found in the multipart part upload response" in errors) == ("tag" in str(wrong)), errors
+        bad = set()
+
+        def damage(kind, n, path, part):
+            if kind == "PART" and part == 2 and (len(bad) < 2 or path in bad):
+                bad.add(path)
+                return 500
+        r = run(engine("create", 9, *more), damage=damage)
+        assert r.code == 0 and r.done()[0][:2] == (7, 2) and len(r.objects) == 7, r.output
+        assert r.count["ABORT"] == 2 and {path for path, _ in r.about("ABORT")} == bad and not bad & set(r.objects)
+        assert Counter(part for path, part in r.about("PART") if path in bad)[2] == 8, r.about("PART")
+        # What came before counts as moved, as in v5.
+        assert 7 * 102400 <= r.done()[0][2] <= 9 * 102400 - 2 * 30720, r.done()
+        assert Counter(row["Phase"] for row in r.parts())["ABORT"] == 2
+        assert "2 storage operations failed. First error: " in (r.steps[0] / "errors.log").read_text()
+
+
+@case
+def an_upload_that_does_not_start_has_failed(run, work):
+    for more in ([], LO):
+        for wrong in (503, "cut", "no-id", "blank-id"):
+            strange = "id" in str(wrong)
+            r = run(engine("create", 9, *more), left=2 if strange else 0,
+                    damage=lambda kind, n, *_: wrong if kind == "INIT" and n in (2, 5) else None)
+            assert r.code == 0 and r.done() == [(7, 2, 7 * 102400)] and r.count["INIT"] == 9, (wrong, r.output)
+            assert r.count["PART"] == 28 and not r.count["ABORT"], r.count
+            errors = (r.steps[0] / "errors.log").read_text()
+            assert errors.count("Upload id not found in the multipart initiation response") == strange, errors
+            assert len([row for row in r.parts() if row["Phase"] == "INIT"]) == 7
+        r = run(engine("create", 5, *more), damage=lambda *_: 403)
+        assert r.code == 1 and r.done() == [(0, 5, 0)] and r.count == {"INIT": 5}, (r.output, r.count)
+        assert not (r.steps[0] / PARTS).exists()
+
+
+@case
+def an_upload_that_is_not_completed_is_aborted(run, work):
+    for more in ([], LO):
+        for wrong in (500, "cut", "refused"):
+            r = run(engine("create", 9, *more), damage=lambda kind, n, *_: wrong if kind == "COMPLETE" and n in (1, 2, 7) else None)
+            assert r.code == 0 and r.done() == [(6, 3, 9 * 102400)] and len(r.objects) == 6, (wrong, r.output)
+            assert r.count["ABORT"] == 3 and r.count["COMPLETE"] == 9, r.count
+            phases = Counter(row["Phase"] for row in r.parts())
+            assert phases == {"INIT": 9, "PART": 36, "COMPLETE": 9, "ABORT": 3}, phases
+            errors = (r.steps[0] / "errors.log").read_text()
+            assert errors.count("answered 2xx with S3 error code InternalError") == (wrong == "refused"), errors
+        # Nobody else knows of an upload whose abort has failed too.
+        r = run(engine("create", 3, *more), left=1,
+                damage=lambda kind, n, *_: 500 if n == 1 and kind in ("COMPLETE", "ABORT") else None)
+        assert r.code == 0 and r.done()[0][:2] == (2, 1), r.output
+
+
+@case
+def a_read_needs_all_its_parts(run, work):
+    objects = stored(9, 100000)
+    for more in ([], LO):
+        for wrong in (503, "cut", "short"):
+            r = run(read(work, objects, *more), objects=objects, damage=lambda kind, n, *_: wrong if n in (2, 9) else None)
+            assert r.code == 0 and r.done()[0][:2] == (9, 0) and r.count["RANGE"] == 38, (wrong, r.output, r.count)
+        gone = sorted(objects)[3]
+        left = {path: v for path, v in objects.items() if path != gone}
+        r = run(read(work, objects, *more), objects=left)
+        assert r.code == 0 and r.done()[0][:2] == (8, 1), r.output
+        # The other parts of it are not worth any request.
+        assert len([path for path, _ in r.about("RANGE") if path == gone]) <= 4 * 4, r.about("RANGE")
+        # The last byte is missing, so nobody can have all of them.
+        small = {path: [("", v[0][1][:-1], {})] for path, v in objects.items()}
+        r = run(read(work, objects, *more), objects=small)
+        assert r.code == 1 and r.done()[0][:2] == (0, 9), r.output
+
+
+def drawn_out(seconds):
+    """Every part takes this long."""
+    return lambda kind, *_: time.sleep(seconds) if kind in ("PART", "RANGE") else None
+
+
+@case
+def a_stop_leaves_no_upload_open(run, work):
+    """What was sent completely counts, and the rest is aborted without having failed."""
+    endless = lambda *args, **settings: [arg for arg in engine("create", 0, *args, **settings)]
+    limited = ["--load-step-limit-time=1s", "--storage-driver-limit-concurrency=6", "--storage-driver-limit-multipart-objects=3"]
+    for more in ([], LO, ["--storage-net-endpoint-selection=round-robin"]):
+        r = run(endless(*limited, *more, size="300KB"), damage=drawn_out(0.07))
+        counts = r.custody()
+        assert r.code == 0 and counts["accepted"] == len(r.objects) > 5 and counts["failed"] == 0, (r.output, counts)
+        assert 0 < counts["cut"] == r.count["ABORT"] <= 3 and counts["stop"] == "Deadline", (counts, r.count)
+        assert r.count["INIT"] == counts["accepted"] + counts["cut"] and r.seconds < 4, (counts, r.count)
+        assert all(len(v[0][1]) == 300 * 1024 for v in r.objects.values())
+        assert "storage operations failed" not in (r.steps[0] / "errors.log").read_text()
+        assert "0,0,0\n" not in (r.steps[0] / "operation.lifecycle.csv").read_text().splitlines()[1]
+        if more == LO:
+            assert r.paths()["unresolved"] == 0
+        # All parts are on their way when the time is over.
+        r = run(endless("--load-step-limit-time=1s", *more), damage=lambda kind, *_: time.sleep(1.5) if kind == "PART" else None)
+        counts = r.custody()
+        assert r.code == 0 and counts["accepted"] == 1 == r.count["COMPLETE"] and "cut" not in counts, (r.output, counts)
+    # An operator gets the same, and the step has not ended by itself.
+    r = run(endless(*limited, size="300KB"), damage=drawn_out(0.07), stop=lambda server: server.count["COMPLETE"] > 5)
+    counts = r.custody()
+    assert r.code == 1 and counts["stop"] == "Cancelled" and counts["cut"] == r.count["ABORT"] > 0, (r.output, counts)
+
+
+@case
+def a_read_that_is_cut_has_not_failed(run, work):
+    objects = stored(40, 300000)
+    for more in ([], LO):
+        r = run(read(work, objects, "--load-step-limit-time=1s", "--storage-driver-limit-multipart-objects=2", *more),
+                objects=objects, damage=drawn_out(0.08))
+        counts = r.custody()
+        assert r.code == 0 and counts["failed"] == 0 and counts["cut"] == 2 and counts["accepted"] > 2, (r.output, counts)
+        assert counts["unattempted"] >= 0 and not r.count["ABORT"]
+
+
+@case
+def what_has_no_answer_in_time_stays_open(run, work):
+    """Then somebody has to look after the upload, and the log says so."""
+    def damage(kind, n, *_):
+        if kind == "COMPLETE" and n == 4:
+            time.sleep(4)
+    for more in ([], LO):
+        r = run(engine("create", 0, "--load-step-limit-time=1s", "--load-op-wait-limit=1", "--storage-driver-limit-multipart-objects=4",
+                       "--storage-integrity-mode=metadata", *more), damage=damage)
+        counts = json.loads((r.steps[0] / "custody.json").read_text())
+        assert r.code == 1 and counts["unresolved"] - counts.get("cut", 0) == 1 and not counts["terminally_reconciled"], (r.output, counts)
+        states = Counter((row["state"], row["abort_attempted"]) for row in r.fates())
+        assert states["stop_orphaned", "false"] == 1, states
+
+
+@case
+def parts_go_through_several_loads(run, work):
+    size = {"data": {"size": "100KB", "ranges": {"threshold": "30KB"}}, "output": {"path": "/fixture"}}
+    for more in ([], LO, ["--storage-net-endpoint-selection=round-robin"]):
+        r = run(script(work, "Pipeline", [load("create", 40), load("read"), load("delete")], *more, item=size))
+        assert r.code == 0 and not r.objects, r.output
+        assert r.done() == [(40, 0, 40 * 102400), (40, 0, 40 * 102400), (40, 0, 0)], r.rows()
+        assert r.count["PART"] == r.count["RANGE"] == 160 and r.count["DELETE"] == 40, r.count
+        each = [count.get("requests", {}).get("payloads") for count in r.custody()["loads"]]
+        assert each == [160, 160, None] and r.custody()["requests"]["payloads"] == 320, r.custody()
+        places = {}
+        for i, (kind, path, *_) in enumerate(r.log):
+            places.setdefault((kind, path), []).append(i)
+        for (kind, path), at in places.items():
+            if kind == "COMPLETE":
+                assert at[0] < places["RANGE", path][0] and places["RANGE", path][-1] < places["DELETE", path][0], path
+        # An object that is not whole goes nowhere.
+        r = run(script(work, "Pipeline", [load("create", 40), load("read")], *more, item=size),
+                damage=lambda kind, n, path, part: 503 if kind == "COMPLETE" and n <= 5 or kind == "PART" and n % 3 == 0 else None)
+        (made, lost, _), (read, missed, _) = r.done()
+        assert r.code == 0 and made + lost == 40 and lost >= 5 and (read, missed) == (made, 0), (r.output, r.done())
+        objects = stored(20, 100000)
+        items = file(listing(work, objects, sorted(objects), "items"))
+        loads = [weighted("read", 30, 60, input=items), weighted("create", 70, 60)]
+        loads[0]["load"]["op"]["recycle"] = {"mode": True}
+        r = run(script(work, "Weighted", loads, *more, item=size), objects=objects)
+        assert r.code == 0 and [done[:2] for done in r.done()] == [(60, 0)] * 2 and r.count["PART"] == 240, r.output
+        assert set(Counter(path for path, _ in r.about("RANGE")).values()) == {12}, r.about("RANGE")
+        # The time is over for all of them at once.
+        r = run(script(work, "Pipeline", [load("create"), load("read")], *more, item=size, limits={"time": "1s"}), damage=drawn_out(0.04))
+        loads = r.custody()["loads"]
+        assert r.code == 0 and all(count["accepted"] > 0 == count["failed"] for count in loads), (r.output, loads)
+        assert sum(count.get("cut", 0) for count in loads) == r.custody().get("cut", 0), loads
+
+
+@case
+def a_mixed_step_has_parts_too(run, work):
+    import mixed
+    objects = stored(30, 10000)
+    pool = listing(work, objects, sorted(objects), "pool")
+    weights = {"get": 40, "put": 40, "delete": 10, "stat": 10}
+    for more in ([], LO):
+        r = run(mixed.script(work, weights, {}, "--load-op-limit-count=200", "--item-data-ranges-threshold=3KB", *more, pool=pool),
+                objects=objects)
+        rows = {row["OpType"]: int(row["CountSucc"]) for row in r.rows()}
+        assert r.code == 0 and sum(rows.values()) == 200 and min(rows.values()) > 0, (r.output, rows)
+        assert r.count["PART"] == 4 * rows["CREATE"] and r.count["RANGE"] == 4 * rows["READ"], (r.count, rows)
+        assert not r.count["GET"] + r.count["PUT"], r.count
+        sizes = {row["OpType"]: int(row["Size"]) for row in r.rows()}
+        assert sizes["CREATE"] == rows["CREATE"] * 10240 and sizes["DELETE"] == sizes["STAT"] == 0, sizes
+        assert r.custody()["requests"]["payloads"] == r.count["PART"] + r.count["RANGE"], r.custody()
+
+
+@case
+def integrity_metadata_covers_all_parts(run, work):
+    parted = ["--item-data-ranges-threshold=30KB"]
+    for more in ([], LO):
+        for versioned in (False, True):
+            r = run(integrity.create(work, 20, *parted, *more, size="100KB"), versioned=versioned)
+            path = work.with_name(work.name + ".csv")
+            assert r.code == 0 and r.count["INIT"] == 20 and r.count["PART"] == 80, (r.output, r.count)
+            rows = integrity.committed(path, "create")
+            assert rows == sorted(("fixture", key[9:], "102400", version) for key, versions in r.objects.items()
+                                  for version, _, _ in versions), rows
+            assert all(meta == describe(data) for (_, data, meta), in r.objects.values())
+            assert r.performance("write_prehash") == (20, 20 * 102400)
+            fates = r.fates()
+            assert {(row["state"], row["abort_attempted"], row["error"]) for row in fates} == {("completed", "false", "")}, fates
+            assert {("/" + row["bucket"] + "/" + row["key"]) for row in fates} == set(r.objects)
+            assert {(row["node"], row["step"], row["driver"]) for row in fates} == {("fixture-node", "create", "s3")}
+            # Only the whole object can prove itself.
+            objects = r.objects
+            r = run(integrity.read(path, *parted, *more, "--item-data-size=100KB"), objects=objects)
+            assert r.code == 0 and r.count["GET"] == 20 and not r.count["RANGE"], (r.output, r.count)
+            note = "item.data.ranges.threshold has no effect here, each object is read whole to verify it"
+            assert note in (r.steps[0] / "messages.log").read_text() and r.performance("read_verify") == (20, 20 * 102400)
+            integrity.discard(path), integrity.discard(path.with_name(path.name + ".out.csv"))
+        bad = lambda kind, n, path, part: 500 if kind == "COMPLETE" and n == 2 or kind == "ABORT" and n == 1 else None
+        r = run(integrity.create(work, 9, *parted, *more, size="100KB"), damage=bad, left=1)
+        path = work.with_name(work.name + ".csv")
+        assert r.code == 0 and len(integrity.committed(path, "create")) == 8, r.output
+        (row,) = [row for row in r.fates() if row["state"] != "completed"]
+        assert (row["state"], row["abort_attempted"], row["abort_succeeded"]) == ("failed_orphaned", "true", "false"), row
+        assert row["error"].startswith("completion failed: ") and "; abort failed: " in row["error"], row
+        integrity.discard(path)
+
+
+@case
+def every_part_has_its_checksum(run, work):
+    """And so has the document that puts the object together, which the server compares."""
+    device = fake(Run.options)
+    for name in CHECKSUMS:
+        for more in ([], LO, ENGINE):
+            checksum = ["--storage-checksum-enabled=true", f"--storage-checksum-algorithm={name}"]
+            asked = []
+            def look(kind, n, path, part):
+                asked.append(kind)
+            r = run(engine("create", 5, *checksum, *more), damage=look, device=device if more is ENGINE else None)
+            assert r.code == 0 and r.done() == [(5, 0, 5 * 102400)] and len(asked) == 30, (name, more, r.output)
+            assert r.server.algorithms == {name.upper().replace("-", "")} or name == "md5", r.server.algorithms
+
+
+@case
+def parts_go_over_rdma(run, work):
+    device = fake(Run.options)
+    serial = "--item-naming-type=serial", "--item-naming-seed=5"
+    whole = run(engine("create", 20, *serial, part=0))
+    content = lambda run: {path: data for path, ((_, data, _),) in run.objects.items()}
+    r = run(engine("create", 20, *serial, *ENGINE))
+    assert r.code == 0 and r.count["token"] == r.count["PART"] == 80 and not r.count["ABORT"], (r.output, r.count)
+    assert content(r) == content(whole) and len(r.objects) == 20
+    requests = r.custody()["requests"]
+    assert requests == {"succeeded": 120, "failed": 0, "payloads": 80}, requests
+    assert r.events["reg"] == 4, r.events
+    assert "rdmaTransferred=80 (bytesAssumed=0), rdmaDeclined=0" in (r.steps[0] / "messages.log").read_text()
+    bad = lambda kind, n, *_: {"PART": 503 if n in (3, 9) else None, "COMPLETE": 500 if n == 4 else None}.get(kind)
+    r = run(engine("create", 20, *ENGINE), device=device, damage=bad)
+    assert r.code == 0 and r.done()[0][:2] == (19, 1) and r.count["PART"] == 82 and r.count["ABORT"] == 1, (r.output, r.count)
+    r = run(engine("create", 0, *ENGINE, "--load-step-limit-time=1s", size="300KB"), device=device, damage=drawn_out(0.07))
+    assert r.code == 0 and r.custody()["failed"] == 0 and r.custody()["cut"] == r.count["ABORT"] > 0, r.output
+    # Ranges come over HTTP, as in v5.
+    objects = stored(20, 100000)
+    r = run(read(work, objects, *ENGINE), objects=objects, device=device)
+    assert r.code == 0 and r.count["RANGE"] == 80 and not r.count["token"], (r.output, r.count)
+
+
+class InBuckets(Storage, buckets.Storage):
+    pass
+
+
+@case
+def each_bucket_has_its_objects(run, work):
+    names = buckets.numbered(3, "fixture")
+    for more in ([], LO, ["--storage-net-endpoint-selection=round-robin"]):
+        r = run(engine("create", 30, "--storage-targetBucket-count=3", "--item-naming-type=serial", *more),
+                storage=InBuckets, mode=buckets.Has(), damage=lambda kind, n, *_: 500 if kind == "COMPLETE" and n == 4 else None)
+        (total,), _ = buckets.Run.measured(r, names)
+        assert r.code == 0 and sum(buckets.counted(total).values()) == 29, (r.output, total)
+        assert sum(buckets.counted(total, "CountFail").values()) == 1, total
+        assert buckets.counted(total, "Size") == {name: 1024000 for name in names}, total
+        objects = r.objects
+        args = [*read(work, objects, "--storage-targetBucket-count=3", *more), "--item-output-path=/fixture"]
+        r = run(args, objects=objects, storage=InBuckets, mode=buckets.Has(names))
+        (total,), _ = buckets.Run.measured(r, names)
+        assert r.code == 0 and sum(buckets.counted(total).values()) == 29 and r.count["RANGE"] == 116, (r.output, total)
+
+
+@case
+def all_parts_are_of_one_version(run, work):
+    """Somebody else can write to an object while its parts are read."""
+    named = ["--storage-object-versioning=true"]
+    out = work.with_name(work.name + "-out.csv")
+    for more in ([], LO):
+        r = run(engine("create", 12, *named, f"--item-output-file={out}", *more), versioned=True, mode="listed")
+        objects = r.objects
+        names = [f"{path}~{versions[0][0]}" for path, versions in objects.items()]
+        assert r.code == 0 and sorted(row[0] for row in csv.reader(out.open())) == sorted(names), r.output
+        out.unlink()
+        both = {path: [*versions, ("new", b"x" * 102400, {})] for path, versions in objects.items()}
+        items = work.with_name(work.name + "-versions.csv")
+        with items.open("w") as f:
+            csv.writer(f).writerows([name, "0", "102400", "0/0"] for name in names)
+        args = [arg for arg in engine("read", 0, f"--item-input-file={items}", *more) if "output-path" not in arg]
+        r = run([*args, *named], objects=both, versioned=True)
+        asked = {path: {part[2] for name, part in r.about("RANGE") if name == path} for path in objects}
+        assert r.code == 0 and asked == {path: {versions[0][0]} for path, versions in objects.items()}, (r.output, asked)
+        # The first answer says which one it is, if nobody else does.
+        plain = read(work, both, "--storage-driver-limit-multipart-parts=1", *named, *more)
+        r = run(plain, objects=both, versioned=True)
+        asked = Counter(part[2] for _, part in r.about("RANGE"))
+        assert r.code == 0 and set(asked) == {"", "new"} and asked["new"] > 0, (r.output, asked)
+        r = run([*args, *named], objects=both, versioned=True, damage=lambda kind, n, *_: "other" if n == 6 else None)
+        assert r.code == 0 and r.done()[0][:2] == (12, 0) and r.count["RANGE"] == 49, (r.output, r.done())
+
+
+@case
+def a_limit_counts_objects(run, work):
+    slow = lambda kind, *_: time.sleep(0.01)
+    for more in ([], LO):
+        r = run(engine("create", 0, "--load-step-limit-time=2s", "--load-op-limit-rate=20", *more), damage=slow)
+        counts = r.custody()
+        assert r.code == 0 and 35 <= counts["accepted"] + counts.get("cut", 0) <= 41, (r.output, counts)
+        r = run(engine("create", 0, "--load-step-limit-size=1MB", *more), damage=slow)
+        counts = r.custody()
+        assert r.code == 0 and counts["stop"] == "ByteLimit" and 10 <= counts["accepted"] <= 16, (r.output, counts)
+        # Parts that are sent again are no failures.
+        failures = ["--load-op-limit-fail-count=5"]
+        r = run(engine("create", 30, *failures, *more), damage=lambda kind, n, *_: 503 if kind == "PART" and n % 5 == 0 else None)
+        assert r.code == 0 and r.done()[0][:2] == (30, 0) and r.custody()["requests"]["failed"] > 20, (r.output, r.custody())
+        r = run(engine("create", 0, "--load-step-limit-time=9s", *failures, *more), damage=lambda kind, n, *_: 503 if kind == "COMPLETE" and n % 2 else None)
+        counts = r.custody()
+        assert r.code == 0 and counts["stop"] == "FailureLimit" and 6 <= counts["failed"] <= 10, (r.output, counts)
+        objects = stored(3, 100000)
+        r = run(read(work, objects, "--load-op-recycle-mode=true", "--load-op-limit-count=30", *more), objects=objects)
+        assert r.code == 0 and r.done()[0][:2] == (30, 0) and r.count["RANGE"] == 120, (r.output, r.count)
+
+
+@case
+def workers_have_logs_of_their_own(run, work):
+    with fleet(work) as workers:
+        for more in ([], LO):
+            r = run(engine("create", 60, *more, *workers.args), damage=lambda kind, n, *_: 500 if kind == "COMPLETE" and n == 4 else None)
+            assert r.code == 0 and r.done() == [(59, 1, 60 * 102400)], (r.output, r.rows())
+            assert r.custody()["requests"] == {"succeeded": 360, "failed": 1, "payloads": 240}, r.custody()
+            every = [r.parts(name=f"parts.upload.node-{i:03}.csv") for i in range(3)]
+            assert sum(every, []) == r.parts() and all(len(own) >= 20 * 6 for own in every), [len(own) for own in every]
+            assert not list(r.steps[0].glob("multipart.lifecycle*"))
+            objects = r.objects
+            r = run(read(work, objects, *more, *workers.args), objects=objects)
+            assert r.code == 0 and r.done() == [(59, 0, 59 * 102400)] and r.count["RANGE"] == 236, r.output
+            assert not list(r.steps[0].glob("parts.upload*"))
+            # Every one of them is cut short.
+            slow = ["--load-step-limit-time=1s", "--storage-driver-limit-multipart-objects=2"]
+            r = run(engine("create", 0, *slow, *more, *workers.args, size="300KB"), damage=drawn_out(0.07))
+            counts = r.custody()
+            assert r.code == 0 and counts["cut"] == r.count["ABORT"] >= 3 and counts["failed"] == 0, (r.output, counts)
+            r = run(integrity.create(work, 30, "--item-data-ranges-threshold=30KB", *more, *workers.args, size="100KB"), versioned=True)
+            path = work.with_name(work.name + ".csv")
+            assert r.code == 0 and len(integrity.committed(path, "create")) == 30, r.output
+            fates = r.fates()
+            assert Counter(row["node"] for row in fates) == {node: 10 for node in workers.nodes}, fates
+            assert {row["state"] for row in fates} == {"completed"}
+            own = [r.fates(name=f"multipart.lifecycle.node-{i:03}.csv") for i in range(3)]
+            assert [len(rows) for rows in own] == [10] * 3, own
+            integrity.discard(path)
+        sizes = {"data": {"size": "100KB", "ranges": {"threshold": "30KB"}}, "output": {"path": "/fixture"}}
+        r = run(script(work, "Pipeline", [load("create", 60), load("read"), load("delete")], *workers.args, item=sizes))
+        assert r.code == 0 and not r.objects and r.done() == [(60, 0, 60 * 102400)] * 2 + [(60, 0, 0)], (r.output, r.rows())
+        # Nobody can say what has become of the uploads of this one.
+        r = run(engine("create", 0, "--load-step-limit-time=4s", *workers.args), damage=drawn_out(0.02), left=None,
+                stop=lambda server: server.count["COMPLETE"] > 20, act=workers.kill_one)
+        assert r.code == 1 and len(list(r.steps[0].glob("parts.upload.node-*.csv"))) == 2, r.output
+
+
+@case
+def settings_are_checked_before_any_request(run, work):
+    limit = "--storage-driver-limit-multipart-{}".format
+    for args, why in (
+            ([limit("objects=-1")], "storage.driver.limit.multipart.objects requires a non-negative integer"),
+            ([limit("parts=x")], "invalid int for storage-driver-limit-multipart-parts"),
+            (["--item-data-ranges-threshold=some"], "item.data.ranges.threshold"),
+            (["--item-data-size=100GB", "--item-data-ranges-threshold=1"], "item.data.ranges.threshold is too small"),
+            (["--storage-driver-type=fs"], "")):
+        r = run(engine("create", 5, *args))
+        assert r.code == 2 and why in r.output and not r.count, (args, r.code, r.output)
+    objects = stored(3, 100000)
+    r = run(read(work, objects, "--load-op-read-range-size=10KB"), objects=objects)
+    assert r.code == 2 and "load.op.read.range conflicts with active item.data.ranges" in r.output and not r.count, r.output
+    # Whatever has no data in parts says so.
+    for args, why in (
+            (["--storage-net-http-read-metadata-only=true"], "these reads do not ask for the content of objects"),
+            (["--storage-object-tagging-enabled=true"], "these reads do not ask for the content of objects"),
+            (["--storage-driver-type=dummy-mock"], "no data goes anywhere")):
+        r = run(read(work, objects, *args), objects=objects)
+        notes = (r.steps[0] / "messages.log").read_text()
+        assert r.code == 0 and f"item.data.ranges.threshold has no effect here, {why}" in notes, (args, r.output, notes)
+        assert not r.count["RANGE"], r.count
+    r = run(engine("create", 5, part="0"))
+    assert r.code == 0 and r.count["PUT"] == 5 and not r.count["INIT"], r.output
+
+
+if __name__ == "__main__":
+    integrity.main(CASES, prepare, Run)

@@ -2,9 +2,19 @@
 //! there, such as a lookup or a new connection, is no part of the operation's
 //! time, as in v5. An operation that has not got there when the step stops was
 //! never attempted.
-use super::{by_bucket::Located, ranges::Carrier};
+use super::{
+    by_bucket::Located,
+    carrier::{Carrier, Trouble},
+    deletes::Request,
+    integrity::Checker,
+    mixed::Choice,
+};
 use spt_core::range::Span;
-use spt_driver_s3::{RequestError, range::Reply};
+use spt_driver_s3::{
+    RequestError,
+    multipart::{self, Action, Part},
+    range::Reply,
+};
 use spt_engine::{ByteProgress, Connection, Failure, Sample, Stop, Workload};
 use std::sync::Arc;
 
@@ -58,6 +68,10 @@ impl<C: Connection> Connection for Lane<C> {
 }
 
 impl<C: Carrier> Carrier for Lane<C> {
+    async fn load(&mut self, data: &[u8]) -> Result<(), Trouble> {
+        self.0.load(data).await
+    }
+
     async fn open(&mut self) -> Result<(), RequestError> {
         self.0.open().await
     }
@@ -76,8 +90,35 @@ impl<C: Carrier> Carrier for Lane<C> {
         self.0.read(path, version, span, reply).await
     }
 
-    async fn remove(&mut self, request: &mut super::deletes::Request) -> Result<(), RequestError> {
+    async fn remove(&mut self, request: &mut Request) -> Result<(), RequestError> {
         self.0.remove(request).await
+    }
+
+    async fn put(
+        &mut self,
+        path: &str,
+        part: Part<'_>,
+        data: &[u8],
+        reply: &mut multipart::Reply,
+    ) -> Result<(), Trouble> {
+        self.0.put(path, part, data, reply).await
+    }
+
+    async fn manage(
+        &mut self,
+        path: &str,
+        action: Action<'_>,
+        reply: &mut multipart::Reply,
+    ) -> Result<(), RequestError> {
+        self.0.manage(path, action, reply).await
+    }
+
+    fn assign(&mut self, choice: Choice) {
+        self.0.assign(choice);
+    }
+
+    fn checker(&mut self) -> Option<&mut Checker> {
+        self.0.checker()
     }
 
     fn times(&self) -> [u64; 2] {

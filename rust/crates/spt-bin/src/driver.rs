@@ -1,6 +1,7 @@
 //! One immutable plan per step, one mutable client per lane.
 pub(crate) mod buckets;
 pub(crate) mod by_bucket;
+pub(crate) mod carrier;
 pub(crate) mod deletes;
 pub(crate) mod integrity;
 pub(crate) mod listing;
@@ -16,6 +17,7 @@ pub(crate) mod paths;
 pub(crate) mod ranges;
 pub(crate) mod selecting;
 pub(crate) mod special;
+pub(crate) mod split;
 pub(crate) mod stages;
 use serde_json::Value;
 use spt_api::Publisher;
@@ -57,6 +59,8 @@ pub struct Plan {
     pub ranges: Option<ranges::Ranges>,
     /// Only for a step that deletes many objects with one request.
     pub deletes: Option<deletes::Deletes>,
+    /// Only if the step sends large objects in parts.
+    pub split: Option<split::Split>,
 }
 
 impl Plan {
@@ -182,6 +186,16 @@ pub(crate) fn listed_name<'a>(path: &'a str, mock_root: Option<&str>) -> &'a str
         .unwrap_or(path)
 }
 
+/// The data that a load moves.
+#[derive(Default)]
+pub(crate) struct Payloads {
+    /// The sizes that each operation can have. None for a participant without
+    /// any items of its own.
+    pub sizes: Vec<(OpType, SizeBounds)>,
+    /// If some of them are so large that they have parts.
+    pub split: Option<split::Settings>,
+}
+
 pub struct Step {
     pub plan: Arc<Plan>,
     pub client: Option<ClientConfig>,
@@ -207,6 +221,16 @@ pub struct Lane {
 impl by_bucket::Located for Lane {
     fn path(&self) -> &str {
         &self.path
+    }
+}
+
+impl carrier::Direct for Lane {
+    fn client(&self) -> &Client {
+        self.client.as_ref().expect("an S3 load")
+    }
+
+    fn client_mut(&mut self) -> &mut Client {
+        self.client.as_mut().expect("an S3 load")
     }
 }
 
@@ -571,7 +595,7 @@ impl TargetSettings {
             return Ok(None);
         };
         let (_, paths) = selection.resolve(paths::Work {
-            payloads: &[],
+            payloads: &Payloads::default(),
             group: None,
             limits,
             stop,
@@ -585,7 +609,7 @@ impl TargetSettings {
     pub fn resolve(
         self,
         buckets: buckets::Targets,
-        payloads: &[(OpType, SizeBounds)],
+        payloads: &Payloads,
         group: Option<&spt_nic::pool::Group>,
         limits: &mut spt_engine::Limits,
         stop: &dyn Fn() -> bool,

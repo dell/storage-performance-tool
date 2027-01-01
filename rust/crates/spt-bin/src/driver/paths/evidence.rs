@@ -1,4 +1,5 @@
 use super::*;
+use spt_engine::CustodyTotals;
 use std::io::{self, Write};
 use std::path::Path;
 
@@ -31,29 +32,54 @@ impl Counts {
     }
 
     fn matches(&self, end: &End<'_>) -> bool {
-        let &End {
-            report,
-            bytes,
-            attempts,
-        } = end;
-        let c = report.totals;
-        if let Some(failed) = attempts {
-            // A read that waits for its next request has none.
-            return self.succeeded == c.accepted
-                && self.failed == failed
-                && self.bytes == bytes
-                && self.unresolved <= c.unresolved
-                && self.unresolved + self.interrupted <= c.unresolved + c.unattempted;
-        }
+        let sums = [
+            self.succeeded,
+            self.failed,
+            self.interrupted,
+            self.unresolved,
+        ];
+        agree(sums, &end.report.totals, end.requests)
+            && self.bytes == end.bytes
+            && self.over_rdma + self.over_http <= self.succeeded
+    }
+}
+
+/// The requests of a load, if its operations can have more than one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Requests {
+    /// The last one of an operation decides about it. As many have failed.
+    Repeated(u64),
+    /// For the parts of objects, and others.
+    Parts(split::Requests),
+}
+
+/// Whether the requests on the paths of a load belong to its operations. Of
+/// these, some have succeeded, some have failed, some were interrupted before
+/// they went out, and the last ones have no answer.
+pub(crate) fn agree(
+    [succeeded, failed, interrupted, unresolved]: [u64; 4],
+    c: &CustodyTotals,
+    requests: Option<Requests>,
+) -> bool {
+    let unfinished = unresolved.saturating_add(interrupted);
+    let left = c.unresolved.saturating_add(c.unattempted);
+    match requests {
         // A queued generation can be stopped before the prepare future's
         // first poll. It has no NIC permit and therefore no Request Attempt.
-        self.succeeded == c.accepted
-            && self.failed == c.failed
-            && self.bytes == bytes
-            && self.unresolved == c.unresolved
-            && self.interrupted <= c.unattempted
-            && self.attempts() <= c.selected
-            && self.over_rdma + self.over_http <= self.succeeded
+        None => {
+            (succeeded, failed, unresolved) == (c.accepted, c.failed, c.unresolved)
+                && interrupted <= c.unattempted
+        }
+        // A read that waits for its next request has none.
+        Some(Requests::Repeated(others)) => {
+            (succeeded, failed) == (c.accepted, others)
+                && unresolved <= c.unresolved
+                && unfinished <= left
+        }
+        // An object can have several of them under way.
+        Some(Requests::Parts(all)) => {
+            (succeeded, failed) == (all.succeeded, all.failed) && (unfinished == 0 || left > 0)
+        }
     }
 }
 
@@ -156,8 +182,7 @@ pub(crate) struct End<'a> {
     pub report: &'a spt_engine::Report,
     /// What it moved.
     pub bytes: u64,
-    /// How many requests failed, if an operation can have several.
-    pub attempts: Option<u64>,
+    pub requests: Option<Requests>,
 }
 
 /// The place of a load in its step, its paths, and how it ended.

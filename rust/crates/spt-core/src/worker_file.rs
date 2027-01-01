@@ -15,6 +15,8 @@ pub enum WorkerFile {
     IntegrityFailures,
     IntegrityPerformance,
     RangeRead,
+    Multipart,
+    MultipartLifecycle,
 }
 
 impl WorkerFile {
@@ -33,6 +35,8 @@ impl WorkerFile {
             Self::IntegrityFailures => ("integrity.failures", "csv"),
             Self::IntegrityPerformance => ("integrity.performance", "csv"),
             Self::RangeRead => ("range.read", "csv"),
+            Self::Multipart => ("parts.upload", "csv"),
+            Self::MultipartLifecycle => ("multipart.lifecycle", "csv"),
         }
     }
 
@@ -60,6 +64,8 @@ impl WorkerFile {
             Self::IntegrityFailures,
             Self::IntegrityPerformance,
             Self::RangeRead,
+            Self::Multipart,
+            Self::MultipartLifecycle,
         ]
         .into_iter()
         .find(|kind| kind.parts() == (stem, ext))?;

@@ -6,6 +6,7 @@ mod objects;
 mod paths;
 mod ranges;
 mod receipt;
+mod uploads;
 
 use super::*;
 use crate::driver::{buckets, ranges::evidence::HEADER as RANGES};
@@ -23,6 +24,7 @@ use spt_core::WorkerFile;
 use spt_integrity::{Completion, publish};
 use spt_metrics::native::{BucketSource, Contribution, FleetRow, FleetRows, StepMetrics};
 use std::{fs, io, path::Path, time::Duration};
+use uploads::Uploads;
 
 pub struct DistributedStep<'a> {
     timeout: Option<Duration>,
@@ -61,6 +63,8 @@ struct Load {
     endless: bool,
     /// Which part of each object it reads, if not all of it.
     range: Option<driver::ranges::Settings>,
+    /// It sends large objects in parts.
+    splits: bool,
     /// Beside the others it gets no operation.
     disabled: bool,
     /// For each participant, if it chooses the NICs of the load.
@@ -258,6 +262,7 @@ impl<'a> DistributedStep<'a> {
                         repeats: load.recycle && load.items.has_inventory(),
                         endless: load.recycle && load.limits.duration.is_none(),
                         range: load.ranges,
+                        splits: load.split.is_some(),
                         disabled: kind == StepKind::Weighted
                             && load.stage.is_some_and(|stage| !stage.has_weight()),
                         paths: Vec::new(),
@@ -779,6 +784,7 @@ impl Collection {
         let mut entry_row = None;
         let mut lifecycle = format!("{}\n", artifacts::HEADER);
         let mut range_rows = String::new();
+        let mut uploads = Uploads::new(dir);
         let mut in_buckets = Vec::with_capacity(slots.len());
         for (i, ((name, idle), slot)) in planned.into_iter().zip(slots).enumerate() {
             let expected = Expected {
@@ -833,6 +839,9 @@ impl Collection {
                 fs::write(path, format!("{RANGES}\n{}", receipt.ranges))?;
                 range_rows += &receipt.ranges;
             }
+            if let Some(evidence) = &mut worker {
+                uploads.add(i, &name, evidence)?;
+            }
             if let Some(mut events) = receipt.events {
                 events["worker_id"] = json!(i.to_string());
                 persist(&dir.join(WorkerFile::EventLoops.name(i)), &events)?;
@@ -885,6 +894,7 @@ impl Collection {
             }
             inputs.push((name, receipt.measurement));
         }
+        uploads.finish()?;
         for output in outputs.iter_mut().flatten() {
             if let Output::Items(out) = output {
                 out.flush()?;
@@ -898,7 +908,7 @@ impl Collection {
             }
         };
         let totals = &all.counts;
-        let whole = complete && all.terminal && !stopped && !stalled && !gap;
+        let whole = complete && all.end.reconciled && !stopped && !stalled && !gap;
         let mut ok = whole && (totals.accepted > 0 || all.cause.is_none());
         let mut row = metrics.json();
         if complete {
@@ -996,7 +1006,7 @@ impl Collection {
                 "run cancelled"
             } else if self.deletes.is_some() && failed {
                 "a worker could not finish its deletes, and its log says why"
-            } else if !all.terminal {
+            } else if !all.end.reconciled {
                 "step ended with unreconciled operations"
             } else if stalled {
                 NO_PROGRESS

@@ -1,7 +1,7 @@
 //! Bind evidence to the authenticated session and the original step plan.
 use super::{
     Load,
-    custody::Counts,
+    custody::{Counts, End},
     deletes::{Deletion, Removed},
     paths::Moved,
     ranges,
@@ -10,7 +10,7 @@ use crate::{
     artifacts::{HEADER, event_route, event_source},
     driver::{
         integrity::{Proof, Settings},
-        paths::Planned,
+        paths::{Planned, evidence::Requests},
     },
 };
 use serde_json::Value;
@@ -156,6 +156,7 @@ impl Receipt {
         let custody = json(e, Artifact::Custody)?;
         let n = expected.loads.len();
         let (counts, loads) = Counts::of_step(&custody, n, expected.idle)?;
+        let end = End::read(&custody)?;
         let op = expected.loads[0].op;
         // Such a step has no other load.
         if counts.found.is_some() != (op == OpType::List) {
@@ -205,7 +206,7 @@ impl Receipt {
             && state == "FAILED"
             && custody["stop"] == Stop::Exhausted.name()
             && counts.accepted > 0
-            && custody["terminally_reconciled"] == true;
+            && end.terminal;
         // Only the controller judges what became of the objects.
         let removes = expected.deletes.is_some();
         let withheld = expected.withheld && counts.selected == 0;
@@ -215,18 +216,14 @@ impl Receipt {
                     && !stalled
                     && !expected.withheld
                     && (counts.accepted > 0 || removes)
-                    && custody["terminally_reconciled"] == true =>
+                    && end.reconciled =>
             {
                 "COMPLETED"
             }
             Some("STOPPED") if !e.success => "STOPPED",
             Some("FAILED")
                 if !e.success
-                    && (stalled
-                        || gap
-                        || removes
-                        || counts.accepted == 0
-                        || custody["terminally_reconciled"] == false) =>
+                    && (stalled || gap || removes || counts.accepted == 0 || !end.reconciled) =>
             {
                 "FAILED"
             }
@@ -249,9 +246,7 @@ impl Receipt {
             || events.as_object().is_none_or(|o| o.len() != 7)
             || !valid_contexts(&events, expected)
             || (custody["stop"] == Stop::Cancelled.name() && state != "STOPPED")
-            || (custody["stop"] == Stop::Error.name()
-                && custody["terminally_reconciled"] == true
-                && !withheld)
+            || (custody["stop"] == Stop::Error.name() && end.reconciled && !withheld)
         {
             return Err(INVALID);
         }
@@ -269,6 +264,9 @@ impl Receipt {
                 let rows = rows.filter(move |(_, op)| wanted.contains(op));
                 sum(rows.map(|(row, _)| row), "/operations/success_count")
             };
+            if counts.requests.is_some() && !load.splits {
+                return Err(INVALID);
+            }
             let once = load.output.is_some() && load.repeats && expected.integrity.is_none();
             if counts.listed.is_some() != once
                 || Some(sum(rows, "/operations/success_count")?) != counts.succeeded()
@@ -280,8 +278,11 @@ impl Receipt {
                 counts: counts.clone(),
                 bytes: sum(rows, "/bandwidth/bytes_total")?,
                 // Nothing else has a payload.
-                payloads: of(&[OpType::Create, OpType::Read])?,
-                attempts: None,
+                payloads: match &counts.requests {
+                    Some(requests) => requests.payloads,
+                    None => of(&[OpType::Create, OpType::Read])?,
+                },
+                requests: counts.requests.map(Requests::Parts),
             });
             kept.push(match &load.output {
                 None => 0,
@@ -297,7 +298,7 @@ impl Receipt {
         let files = kinds.map(|kind| e.files.remove(&kind));
         let removed = Removed::check(expected, files, &counts, &custody["stop"])?;
         if let Some(removed) = &removed {
-            moved[0].attempts = Some(removed.done.attempts);
+            moved[0].requests = Some(Requests::Repeated(removed.done.attempts));
         }
         let mut proof = Proof {
             rows: None,
@@ -311,7 +312,7 @@ impl Receipt {
                     settings,
                     op,
                     [counts.accepted, counts.failed, corrupt],
-                    custody["terminally_reconciled"] == true,
+                    end.terminal,
                 )
                 .map_err(|_| INVALID)?;
             if expected.lists() {

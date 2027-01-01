@@ -1,8 +1,9 @@
 //! A step with several loads, which all run at the same time.
 use super::*;
 use crate::driver::{
+    carrier::Carrier,
     paths::Bound,
-    ranges::{Carrier, Ranged},
+    ranges::Ranged,
     stages::{Stage, Staged, Weights},
 };
 use spt_engine::{Limits, Report};
@@ -105,6 +106,9 @@ impl Load {
     {
         let (limits, stop) = (self.limits, self.stage().stop());
         let plan = self.step.plan.clone();
+        if plan.split.is_some() {
+            return split::run(&self.step, work, &self.id, None, limits, stop, taken);
+        }
         if plan.ranges.is_some() {
             let work = Arc::new(Ranged(work, plan.clone()));
             let work = Arc::new(Staged(work, plan));
@@ -328,6 +332,7 @@ impl PreparedStep {
                 artifacts::note(dir, &load.id, &client.introduction())
                     .map_err(|_| "cannot write the notes of the step")?;
             }
+            split::note(dir, &load.id, &load.redacted, load.plan.op, kind)?;
         }
         let settings: Vec<_> = (loads.iter())
             .map(|load| {

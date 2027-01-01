@@ -146,11 +146,7 @@ pub fn verify(v: &Value, trusted: bool, kind: StepKind) -> Result<(), String> {
             return Err(format!("unsupported native setting {key}"));
         }
     }
-    for key in [
-        "/item/data/ranges/threshold",
-        "/item/output/delay",
-        "/output/metrics/threshold",
-    ] {
+    for key in ["/item/output/delay", "/output/metrics/threshold"] {
         // The delay is for the next load. The last one has the setting of
         // the step, but nothing to delay.
         if kind == StepKind::Pipeline && key == "/item/output/delay" {

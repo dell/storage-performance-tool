@@ -1,12 +1,13 @@
 use crate::{
     artifacts,
     driver::{
-        self, Plan, Step,
+        self, Payloads, Plan, Step,
         buckets::Targets,
         by_bucket::{self, Located},
+        carrier::Carrier,
         deletes as removal, integrity, listing, mixed, ranges,
         selecting::Selecting,
-        stages,
+        split, stages,
     },
     settings,
 };
@@ -191,6 +192,7 @@ struct ValidatedLoad {
     integrity: Option<integrity::Settings>,
     mixed: Option<mixed::Settings>,
     ranges: Option<ranges::Settings>,
+    split: Option<split::Settings>,
     deletes: Option<removal::Settings>,
     op: OpType,
     recycle: bool,
@@ -573,6 +575,7 @@ impl ValidatedLoad {
         driver::special::validate(v, op, kind)?;
         metrics = driver::buckets::measure(metrics, v)?;
         let ranges = ranges::Settings::parse(v, op, kind)?;
+        let split = split::Settings::parse(v, op, kind)?;
         let deletes = removal::Settings::parse(v, op, kind)?;
         let mut integrity = integrity::Settings::parse(v, op, kind)?;
         if op == OpType::List && integrity.is_none() {
@@ -727,6 +730,7 @@ impl ValidatedLoad {
             integrity,
             mixed,
             ranges,
+            split,
             deletes,
             op,
             recycle,
@@ -914,6 +918,7 @@ impl ValidatedLoad {
             integrity,
             mixed,
             ranges,
+            split,
             deletes,
             op,
             recycle,
@@ -976,6 +981,17 @@ impl ValidatedLoad {
             )?),
             _ => None,
         };
+        let mut payloads = Payloads {
+            sizes: match &mix {
+                Some(mix) => mix.payloads(&items),
+                None => vec![(op, items.sizes())],
+            },
+            split: None,
+        };
+        // The requests of the others are their operations.
+        if let Some(split) = split {
+            payloads.split = split.fit(&payloads.sizes)?;
+        }
         let target = target
             .map(|t| {
                 let buckets = Targets::of(&items, op, mix.as_ref()).map_err(|e| {
@@ -985,10 +1001,6 @@ impl ValidatedLoad {
                         StepError::Configuration(e)
                     }
                 })?;
-                let payloads = match &mix {
-                    Some(mix) => mix.payloads(&items),
-                    None => vec![(op, items.sizes())],
-                };
                 let mut target = t.resolve(buckets, &payloads, group, &mut limits, stop)?;
                 let never = stage.is_some_and(|stage| !stage.has_weight());
                 if place.kind == StepKind::Weighted && never {
@@ -1016,6 +1028,7 @@ impl ValidatedLoad {
         };
         let plan = Plan {
             ranges,
+            split: payloads.split.map(split::Split::new),
             items,
             shuffle,
             op,
@@ -1173,6 +1186,7 @@ impl PreparedStep {
             artifacts::note(&directory, &id, &client.introduction())
                 .map_err(|_| "cannot write the notes of the step")?;
         }
+        split::note(&directory, &id, &redacted, plan.op, kind)?;
         let listing = evidence.as_ref().and_then(|e| e.listing.as_ref());
         if let Some((listing, client)) = listing.zip(client.as_ref()) {
             let notes = listing.seed(&client.apart(), limits.concurrency, cancel)?;
@@ -1204,21 +1218,20 @@ impl PreparedStep {
             last_publish: Mutex::new(Instant::now()),
             kind,
         });
-        let ranged = step.plan.ranges.is_some();
+        let load = Alone {
+            step: &step,
+            id: &id,
+            evidence: evidence.as_deref(),
+            limits,
+            cancel,
+        };
         let mut report = if let Some(paths) = paths.clone() {
-            let work = driver::paths::Bound {
+            load.run(Arc::new(driver::paths::Bound {
                 step: step.clone(),
                 paths,
                 shards: limits.shards,
                 evidence: evidence.clone(),
-            };
-            let work = Arc::new(work);
-            if ranged {
-                let work = ranges::Ranged(work, step.plan.clone());
-                by_bucket::run(&step, Arc::new(work), limits, cancel, 0)?
-            } else {
-                by_bucket::run(&step, work, limits, cancel, 0)?
-            }
+            }))?
         } else if let Some(evidence) = &evidence {
             let work = integrity::Checked {
                 step: step.clone(),
@@ -1227,20 +1240,12 @@ impl PreparedStep {
             if step.plan.items.is_empty() {
                 spt_engine::Report::idle()
             } else {
-                engage(&step, Arc::new(work), limits, cancel)?
+                load.engage(Arc::new(work))?
             }
         } else if step.plan.mix.is_some() {
-            let work = mixed::Mixed(step.clone());
-            engage(&step, Arc::new(work), limits, cancel)?
-        } else if ranged && step.selects() {
-            let work = Arc::new(Selecting(step.clone()));
-            let work = ranges::Ranged(work, step.plan.clone());
-            by_bucket::run(&step, Arc::new(work), limits, cancel, 0)?
-        } else if ranged {
-            let work = ranges::Ranged(step.clone(), step.plan.clone());
-            by_bucket::run(&step, Arc::new(work), limits, cancel, 0)?
+            load.engage(Arc::new(mixed::Mixed(step.clone())))?
         } else {
-            engage(&step, step.clone(), limits, cancel)?
+            load.engage(step.clone())?
         };
         // The measured time ends before the devices are released.
         step.metrics.finish();
@@ -1353,17 +1358,49 @@ impl PreparedStep {
     }
 }
 
-/// Run `work` on the default route, where its requests may `select` their
-/// endpoints.
-fn engage<W: Workload<Client: Located>>(
-    step: &Arc<Step>,
-    work: Arc<W>,
+/// The only load of a step.
+struct Alone<'a> {
+    step: &'a Arc<Step>,
+    id: &'a str,
+    evidence: Option<&'a integrity::Evidence>,
     limits: spt_engine::Limits,
-    cancel: &AtomicBool,
-) -> Result<spt_engine::Report, String> {
-    if step.selects() {
-        by_bucket::run(step, Arc::new(Selecting(work)), limits, cancel, 0)
-    } else {
+    cancel: &'a AtomicBool,
+}
+
+impl Alone<'_> {
+    /// Run `work` on the default route, where its requests may select their
+    /// endpoints.
+    fn engage<W>(self, work: Arc<W>) -> Result<spt_engine::Report, String>
+    where
+        W: Workload<Client: Carrier + Located>,
+    {
+        if self.step.selects() {
+            self.run(Arc::new(Selecting(work)))
+        } else {
+            self.run(work)
+        }
+    }
+
+    /// Run `work`, whose lanes know their route.
+    fn run<W>(self, work: Arc<W>) -> Result<spt_engine::Report, String>
+    where
+        W: Workload<Client: Carrier + Located>,
+    {
+        let Self {
+            step,
+            id,
+            evidence,
+            limits,
+            cancel,
+        } = self;
+        if step.plan.split.is_some() {
+            let identity = evidence.map(integrity::Evidence::identity);
+            return split::run(step, work, id, identity, limits, cancel, 0);
+        }
+        if step.plan.ranges.is_some() {
+            let work = ranges::Ranged(work, step.plan.clone());
+            return by_bucket::run(step, Arc::new(work), limits, cancel, 0);
+        }
         by_bucket::run(step, work, limits, cancel, 0)
     }
 }

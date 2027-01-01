@@ -1,7 +1,7 @@
 //! A step that mixes operations by weight. GET and STAT take any object of
 //! a pool, PUT creates objects, and DELETE removes the oldest of those,
 //! after the ones that a file of its own names.
-use super::*;
+use super::{carrier::Direct, *};
 use crate::StepError;
 use spt_data::{ItemError, ItemPlan, SizeBounds};
 use std::{
@@ -320,6 +320,11 @@ pub(crate) struct Choice {
 }
 
 impl Choice {
+    /// The place of its operation in [Mix::operations].
+    pub fn slot(&self) -> usize {
+        usize::from(self.slot)
+    }
+
     pub fn method(&self) -> &'static str {
         match self.op {
             OpType::Create => "PUT",
@@ -545,6 +550,8 @@ pub(crate) struct MixedLane {
     client: Option<Client>,
     shard: usize,
     rng: fastrand::Rng,
+    /// What the next operation does, if somebody else has chosen it.
+    next: Option<Choice>,
     path: String,
     version: String,
     scratch: Vec<u8>,
@@ -612,6 +619,20 @@ impl by_bucket::Located for MixedLane {
     }
 }
 
+impl Direct for MixedLane {
+    fn client(&self) -> &Client {
+        self.client.as_ref().expect("an S3 load")
+    }
+
+    fn client_mut(&mut self) -> &mut Client {
+        self.client.as_mut().expect("an S3 load")
+    }
+
+    fn assign(&mut self, choice: Choice) {
+        self.next = Some(choice);
+    }
+}
+
 impl Connection for MixedLane {
     async fn prepare(&mut self, _: u64) -> Result<(), Failure> {
         super::prepare(&mut self.client).await
@@ -624,7 +645,10 @@ impl Connection for MixedLane {
     async fn issue(&mut self, index: u64) -> Result<Sample, Failure> {
         let plan = self.plan.clone();
         let mix = plan.mix.as_ref().expect("a mixed step");
-        let choice = mix.choose(&plan.items, index, &mut self.rng);
+        let choice = match self.next.take() {
+            Some(choice) => choice,
+            None => mix.choose(&plan.items, index, &mut self.rng),
+        };
         mix.begin(self.shard, &choice);
         let result = self.perform(mix, &choice).await;
         mix.end(self.shard, &choice);
@@ -640,6 +664,7 @@ impl Workload for Mixed {
             client: self.0.client.as_ref().map(ClientConfig::client),
             shard,
             rng: fastrand::Rng::new(),
+            next: None,
             path: String::with_capacity(128),
             version: String::new(),
             scratch: Vec::new(),

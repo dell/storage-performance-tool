@@ -1,6 +1,6 @@
 //! Reads of a part of each object. Every read draws its own range, or all use
 //! the same one. Only an answer with exactly that range counts.
-use super::{deletes::Request, *};
+use super::{carrier::Carrier, *};
 use spt_core::range::{Policy, Span};
 use spt_driver_s3::range::Reply;
 use spt_engine::Limits;
@@ -307,57 +307,6 @@ fn passes(reason: RequestError) -> bool {
         RequestError::Http(507) => false,
         RequestError::Http(status) => matches!(status, 413 | 414 | 500.. | ..100),
         _ => false,
-    }
-}
-
-/// The lane of a route that takes the requests of others, for ranges or to
-/// delete objects.
-pub(crate) trait Carrier: Connection {
-    /// Connect to where the route leads, which [Connection::try_acquire] has
-    /// chosen.
-    fn open(&mut self) -> impl Future<Output = Result<(), RequestError>>;
-    /// There is nothing to request there any more.
-    fn leave(&mut self) {}
-    /// Send one request on this connection.
-    fn read(
-        &mut self,
-        path: &str,
-        version: &mut String,
-        span: Span,
-        reply: &mut Reply,
-    ) -> impl Future<Output = Result<(), RequestError>>;
-    /// Likewise, to delete objects.
-    fn remove(&mut self, request: &mut Request) -> impl Future<Output = Result<(), RequestError>>;
-    /// The last answer's latency and time to its first byte.
-    fn times(&self) -> [u64; 2];
-}
-
-impl Carrier for super::Lane {
-    async fn open(&mut self) -> Result<(), RequestError> {
-        let connected = self.client.as_mut().expect("an S3 load").open().await;
-        connected.map_err(|_| RequestError::Transport)
-    }
-
-    async fn read(
-        &mut self,
-        path: &str,
-        version: &mut String,
-        span: Span,
-        reply: &mut Reply,
-    ) -> Result<(), RequestError> {
-        let client = self.client.as_mut().expect("an S3 load");
-        client.read_range(path, version, span, reply).await
-    }
-
-    async fn remove(&mut self, request: &mut Request) -> Result<(), RequestError> {
-        request
-            .send(self.client.as_mut().expect("an S3 load"))
-            .await
-    }
-
-    fn times(&self) -> [u64; 2] {
-        let client = self.client.as_ref().expect("an S3 load");
-        [client.latency_us(), client.ttfb_us()]
     }
 }
 

@@ -3,7 +3,7 @@ use super::{
     PreparedStep, Received, Resolved, Share, StepError, ValidatedStep, driver, integrity, listing,
     settings,
 };
-use crate::driver::buckets;
+use crate::driver::{buckets, split};
 use spt_cluster::{
     inventory::Inventory,
     session::{Artifact, Finished, Prepared, Progress, SETUP_LIMIT, StepInput},
@@ -295,6 +295,8 @@ impl Participant {
             (Artifact::IntegrityFailures, FAILURES),
             (Artifact::IntegrityPerformance, PERFORMANCE),
             (Artifact::RangeRead, "range.read.csv"),
+            (Artifact::Multipart, split::PARTS),
+            (Artifact::MultipartLifecycle, split::LIFECYCLE),
         ] {
             // The controller knows which integrity evidence it needs.
             let optional = matches!(
@@ -306,6 +308,8 @@ impl Participant {
                     | Artifact::IntegrityFailures
                     | Artifact::IntegrityPerformance
                     | Artifact::RangeRead
+                    | Artifact::Multipart
+                    | Artifact::MultipartLifecycle
             );
             match File::open(directory.join(name)) {
                 Ok(file) => result.attach(kind, file).ok()?,

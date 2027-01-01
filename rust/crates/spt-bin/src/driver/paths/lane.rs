@@ -1,13 +1,17 @@
 use super::*;
 use crate::driver::{
+    carrier::{Carrier, Trouble},
     deletes::Request,
     integrity::{Checker, Judge, Subject, Transport},
     mixed::{Choice, Mix},
-    ranges::Carrier,
 };
 use spt_core::range::Span;
 use spt_data::PreparedPayload;
-use spt_driver_s3::{Named, list, range::Reply};
+use spt_driver_s3::{
+    Named, list,
+    multipart::{self, Action, Part},
+    range::Reply,
+};
 
 struct Slot {
     route: usize,
@@ -49,6 +53,8 @@ pub(crate) struct Lane {
 struct Turn {
     rng: fastrand::Rng,
     shard: usize,
+    /// What the next operation does, if somebody else has chosen it.
+    next: Option<Choice>,
     choice: Option<Choice>,
 }
 
@@ -122,6 +128,8 @@ async fn send_named(
 enum Attempt {
     Queued,
     Claimed,
+    /// It belongs to an operation of somebody else.
+    Carried,
 }
 
 impl Paths {
@@ -187,6 +195,7 @@ impl Lane {
                 Box::new(Turn {
                     rng: fastrand::Rng::new(),
                     shard: ordinal % work.shards,
+                    next: None,
                     choice: None,
                 })
             }),
@@ -270,9 +279,11 @@ impl Connection for Lane {
         let plan = &self.plan;
         let mut waited = self.paths.throttled;
         if let Some((turn, mix)) = self.mixed.as_deref_mut().zip(plan.mix.as_ref()) {
-            let choice = turn
-                .choice
-                .insert(mix.choose(&plan.items, index, &mut turn.rng));
+            let choice = match turn.next.take() {
+                Some(choice) => choice,
+                None => mix.choose(&plan.items, index, &mut turn.rng),
+            };
+            let choice = turn.choice.insert(choice);
             (self.op, self.index) = (choice.op, choice.row);
             self.size = mix
                 .locate(
@@ -512,9 +523,52 @@ impl Connection for Lane {
     }
 }
 
+impl Lane {
+    /// The request of somebody else has ended.
+    fn carried(&mut self, good: bool, bytes: u64) {
+        self.pending = None;
+        let counts = &mut self.slots[self.active].counts;
+        if good {
+            counts.succeeded += 1;
+            counts.bytes += bytes;
+        } else {
+            counts.failed += 1;
+        }
+    }
+
+    /// Give back the memory of a request that is not sent.
+    fn withdraw(&mut self) -> Result<(), Failure> {
+        let Some((lane, shared)) = self.rdma.as_deref_mut().zip(self.paths.rdma.as_ref()) else {
+            return Ok(());
+        };
+        // Without a slot, nothing was ever prepared.
+        self.slots.get(self.active).map_or(Ok(()), |slot| {
+            lane.withdraw(shared, self.paths.routes[slot.route].nic)
+        })
+    }
+}
+
 /// Each request of a ranged read is an attempt on its path, and may be on
-/// another one than the request before it. So is each that deletes objects.
+/// another one than the request before it. So is each that deletes objects or
+/// is about a part of one.
 impl Carrier for Lane {
+    async fn load(&mut self, data: &[u8]) -> Result<(), Trouble> {
+        let Some((lane, shared)) = self.rdma.as_deref_mut().zip(self.paths.rdma.as_ref()) else {
+            return Ok(());
+        };
+        self.pending = Some(Attempt::Queued);
+        let nic = self.paths.routes[self.slots[self.active].route].nic;
+        let size = data.len();
+        let ready = lane.prepare(shared, nic, OpType::Create, size, Some(data), false);
+        let Err(failure) = ready.await else {
+            return Ok(());
+        };
+        lane.unprepared(shared, nic);
+        self.leave();
+        self.carried(false, 0);
+        Err((failure, RequestError::RdmaPreparation))
+    }
+
     async fn open(&mut self) -> Result<(), RequestError> {
         self.pending = Some(Attempt::Queued);
         let mut epoch = self.epoch.take();
@@ -527,8 +581,9 @@ impl Carrier for Lane {
         if let Some(epoch) = epoch
             && !backoff::connect(&mut slot.client, gate, &self.paths.failing, epoch).await
         {
-            self.pending = None;
-            slot.counts.failed += 1;
+            self.carried(false, 0);
+            // If that fails, so does the next preparation.
+            let _ = self.withdraw();
             return Err(RequestError::Transport);
         }
         Ok(())
@@ -536,6 +591,7 @@ impl Carrier for Lane {
 
     fn leave(&mut self) {
         self.pending = None;
+        let _ = self.withdraw();
         if let Some(epoch) = self.epoch.take() {
             let route = self.slots[self.active].route;
             self.paths.routes[route].gate.lock().unwrap().abandon(epoch);
@@ -549,29 +605,87 @@ impl Carrier for Lane {
         span: Span,
         reply: &mut Reply,
     ) -> Result<(), RequestError> {
-        self.pending = Some(Attempt::Claimed);
+        self.pending = Some(Attempt::Carried);
         let slot = &mut self.slots[self.active];
         let result = slot.client.read_range(path, version, span, reply).await;
-        self.pending = None;
-        if result.is_ok() {
-            slot.counts.succeeded += 1;
-            slot.counts.bytes += span.length();
-        } else {
-            slot.counts.failed += 1;
+        self.carried(result.is_ok(), span.length());
+        if result.is_ok() && self.rdma.is_some() {
+            self.slots[self.active].counts.over_http += 1;
         }
         result
     }
 
     async fn remove(&mut self, request: &mut Request) -> Result<(), RequestError> {
-        self.pending = Some(Attempt::Claimed);
+        self.pending = Some(Attempt::Carried);
         let slot = &mut self.slots[self.active];
         let result = request.send(&mut slot.client).await;
-        self.pending = None;
-        *match result {
-            Ok(()) => &mut slot.counts.succeeded,
-            Err(_) => &mut slot.counts.failed,
-        } += 1;
+        self.carried(result.is_ok(), 0);
         result
+    }
+
+    async fn put(
+        &mut self,
+        path: &str,
+        part: Part<'_>,
+        data: &[u8],
+        reply: &mut multipart::Reply,
+    ) -> Result<(), Trouble> {
+        self.pending = Some(Attempt::Carried);
+        let slot = &mut self.slots[self.active];
+        let client = &mut slot.client;
+        let mut offered = None;
+        if let Some((lane, shared)) = self.rdma.as_deref_mut().zip(self.paths.rdma.as_ref()) {
+            client.expect_part(reply);
+            let object = Object {
+                part: Some(part),
+                ..Object::plain(path)
+            };
+            let nic = self.paths.routes[slot.route].nic;
+            offered = lane.send(shared, nic, client, object, reply).await;
+        }
+        let result = match offered {
+            Some(result) => result,
+            None => {
+                let sent = client.put_part::<true>(path, part, data, reply).await;
+                sent.map_err(|reason| (Failure::Storage, reason))
+            }
+        };
+        let result = result.and_then(|_| {
+            let named = reply.check_part();
+            named.map_err(|reason| (Failure::Storage, reason))
+        });
+        self.carried(result.is_ok(), data.len() as u64);
+        let counts = &mut self.slots[self.active].counts;
+        if let (Ok(()), Some(lane)) = (&result, &self.rdma) {
+            match lane.moved {
+                rdma::Moved::Rdma => counts.over_rdma += 1,
+                _ => counts.over_http += 1,
+            }
+        }
+        result
+    }
+
+    async fn manage(
+        &mut self,
+        path: &str,
+        action: Action<'_>,
+        reply: &mut multipart::Reply,
+    ) -> Result<(), RequestError> {
+        self.pending = Some(Attempt::Carried);
+        let slot = &mut self.slots[self.active];
+        let result = slot.client.manage_upload::<true>(path, action, reply).await;
+        self.carried(result.is_ok(), 0);
+        result
+    }
+
+    fn assign(&mut self, choice: Choice) {
+        if let Some(turn) = self.mixed.as_deref_mut() {
+            turn.next = Some(choice);
+        }
+    }
+
+    fn checker(&mut self) -> Option<&mut Checker> {
+        Some(&mut self.checked.as_deref_mut()?.0)
     }
 
     fn times(&self) -> [u64; 2] {
@@ -588,11 +702,9 @@ impl Drop for Lane {
                 Attempt::Queued => counts.interrupted += 1,
                 Attempt::Claimed => {
                     counts.unresolved += 1;
-                    // A read of a range does that itself.
-                    if self.plan.ranges.is_none() {
-                        self.plan.lose(self.number, self.index);
-                    }
+                    self.plan.lose(self.number, self.index);
                 }
+                Attempt::Carried => counts.unresolved += 1,
             }
         }
         // A reserved route that the lane did not use any more.

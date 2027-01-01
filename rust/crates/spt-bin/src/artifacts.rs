@@ -1,8 +1,9 @@
 use crate::driver::{
-    Plan, Step,
+    Step,
     listing::Found,
-    paths::evidence::{self, End},
+    paths::evidence::{self, End, Requests},
     ranges::evidence as ranges,
+    split::{self, Split},
 };
 use serde_json::{Value, json};
 use spt_core::WorkerFile;
@@ -18,7 +19,7 @@ use std::{
 pub(crate) const HEADER: &str = "schema_version,engine_run_id,step_id,worker_id,contexts,terminal,selected,accepted,failed,unattempted,unresolved,terminal_results,generator_buffered,driver_queued,in_flight";
 
 /// What a step writes into its directory, beside the files of its workers.
-const RESULTS: [&str; 17] = [
+const RESULTS: [&str; 19] = [
     "config.yaml",
     "custody.json",
     "engine.build.json",
@@ -33,7 +34,9 @@ const RESULTS: [&str; 17] = [
     "metrics.steady.total.csv",
     "metrics.total.csv",
     "nic.paths.csv",
+    split::LIFECYCLE,
     "operation.lifecycle.csv",
+    split::PARTS,
     "range.read.csv",
     "result.xml",
 ];
@@ -220,16 +223,24 @@ pub(crate) struct Finished<'a> {
     pub report: &'a Report,
 }
 
-/// Where the operations of a load or a step are, and the number of items that
-/// it `listed`, if that is not each success.
-fn custody(report: &Report, listed: Option<u64>) -> Value {
+/// Where the operations of a load or a step are, the number of items that it
+/// `listed`, if that is not each success, and its requests, if it has objects
+/// in parts.
+fn custody(report: &Report, listed: Option<u64>, parts: Option<split::Requests>) -> Value {
     let c = report.totals;
     let mut custody = json!({"selected":c.selected,"attempted":c.attempted(),"accepted":c.accepted,"failed":c.failed,
       "unattempted":c.unattempted,"unresolved":c.unresolved,"in_custody":c.in_custody,
       "terminally_reconciled":c.is_terminally_reconciled() && report.error.is_none(),
       "stop":report.stop.name()});
+    if report.cut > 0 {
+        custody["cut"] = json!(report.cut);
+        custody["reconciled"] = json!(report.is_reconciled() && report.error.is_none());
+    }
     if let Some(listed) = listed {
         custody["listed"] = json!(listed);
+    }
+    if let Some(parts) = parts {
+        custody["requests"] = parts.json();
     }
     custody
 }
@@ -312,17 +323,17 @@ pub(crate) fn finish(
     serde_json::to_writer(File::create_new(dir.join("event.loops.json"))?, &events)?;
     let bound: Vec<_> = (loads.iter().enumerate())
         .filter_map(|(i, load)| {
-            let Plan {
-                ranges, deletes, ..
-            } = &*load.step.plan;
-            let attempts = match deletes {
-                Some(deletes) => Some(deletes.attempts()),
-                None => (ranges.as_ref()).and_then(|ranges| ranges.counts().attempts.sum()),
+            let plan = &load.step.plan;
+            let ranges = || plan.ranges.as_ref()?.counts().attempts.sum();
+            let parts = || plan.split.as_ref().map(Split::requests);
+            let requests = match &plan.deletes {
+                Some(deletes) => Some(Requests::Repeated(deletes.attempts())),
+                None => (ranges().map(Requests::Repeated)).or_else(|| parts().map(Requests::Parts)),
             };
             let end = End {
                 report: load.report,
                 bytes: load.step.metrics.totals().2,
-                attempts,
+                requests,
             };
             Some((i, &**load.step.paths.as_ref()?, Some(end)))
         })
@@ -351,12 +362,18 @@ pub(crate) fn finish(
         note(dir, id, &notes)?;
     }
     let listed = loads.iter().filter_map(|load| load.step.plan.listed());
-    let mut total = custody(report, listed.reduce(|sum, n| sum + n));
+    let parts = |load: &Finished<'_>| load.step.plan.split.as_ref().map(Split::requests);
+    let mut total = custody(
+        report,
+        listed.reduce(|sum, n| sum + n),
+        loads.iter().filter_map(parts).reduce(split::Requests::add),
+    );
     if let Some(found) = found {
         found.describe(&mut total);
     }
     if let [_, _, ..] = loads {
-        let custody = |load: &Finished<'_>| custody(load.report, load.step.plan.listed());
+        let custody =
+            |load: &Finished<'_>| custody(load.report, load.step.plan.listed(), parts(load));
         total["loads"] = loads.iter().map(custody).collect();
     }
     serde_json::to_writer(File::create_new(dir.join("custody.json"))?, &total)?;

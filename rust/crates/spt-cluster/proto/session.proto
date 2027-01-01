@@ -153,6 +153,8 @@ enum Artifact {
   DELETE_JOURNAL = 18;
   DELETE_MARKS = 19;
   BUCKETS = 20;
+  MULTIPART = 21;
+  MULTIPART_LIFECYCLE = 22;
 }
 message Fetch {
   Artifact artifact = 1;

@@ -1,6 +1,9 @@
 //! Validate the worker-local contexts before assigning a controller ordinal.
 use super::{Expected, custody::Counts};
-use crate::driver::paths::{LARGEST, PORT, Planned, PlannedRdma, evidence::HEADER};
+use crate::driver::paths::{
+    LARGEST, PORT, Planned, PlannedRdma,
+    evidence::{HEADER, Requests, agree},
+};
 use csv::StringRecord;
 use spt_core::OpType;
 use std::{
@@ -41,8 +44,7 @@ pub(super) struct Moved {
     pub bytes: u64,
     /// The successful operations that had a payload.
     pub payloads: u64,
-    /// How many requests failed, if an operation can have several.
-    pub attempts: Option<u64>,
+    pub requests: Option<Requests>,
 }
 
 /// The rows of a load, and then their sums.
@@ -89,7 +91,8 @@ impl<'a> Context<'a> {
     /// Check the next row. The result is whether it was the last one.
     fn row(&mut self, row: &StringRecord, values: [u64; 6]) -> Result<bool> {
         let rdma = self.planned.rdma.as_ref();
-        let moved = transports(row, rdma, self.ops)?;
+        let parts = matches!(self.moved.requests, Some(Requests::Parts(_)));
+        let moved = transports(row, rdma, self.ops, parts)?;
         let sum = values[1..5].iter().try_fold(0u64, |a, b| a.checked_add(*b));
         if row[4] != self.index
             || !row[23].is_empty()
@@ -162,26 +165,12 @@ impl<'a> Context<'a> {
     /// Compare the sums with the other evidence.
     fn finish(&self) -> Result<()> {
         let [_, succeeded, failed, interrupted, unresolved, bytes] = self.totals;
-        let counts = &self.moved.counts;
+        let moved = self.moved;
+        let sums = [succeeded, failed, interrupted, unresolved];
         let [rdma, http] = self.routes;
-        // See [crate::driver::paths::evidence].
-        let (wanted, rest) = match self.moved.attempts {
-            Some(attempts) => (
-                attempts,
-                unresolved > counts.unresolved
-                    || unresolved.saturating_add(interrupted)
-                        > counts.unresolved.saturating_add(counts.unattempted),
-            ),
-            None => (
-                counts.failed,
-                interrupted > counts.unattempted || unresolved != counts.unresolved,
-            ),
-        };
-        if succeeded != counts.accepted
-            || failed != wanted
-            || rest
-            || bytes != self.moved.bytes
-            || (self.planned.rdma.is_some() && rdma.checked_add(http) != Some(self.moved.payloads))
+        if !agree(sums, &moved.counts.totals(), moved.requests)
+            || bytes != moved.bytes
+            || (self.planned.rdma.is_some() && rdma.checked_add(http) != Some(moved.payloads))
         {
             return Err(INVALID);
         }
@@ -287,8 +276,14 @@ pub(super) fn check(
     Ok(Some(writer.into_inner().map_err(|_| INVALID)?))
 }
 
-/// Payloads by transport. Plain S3 leaves every RDMA column empty.
-fn transports(row: &StringRecord, rdma: Option<&PlannedRdma>, ops: &[OpType]) -> Result<[u64; 2]> {
+/// Payloads by transport. Plain S3 leaves every RDMA column empty. The requests
+/// about objects in `parts` do not all have one.
+fn transports(
+    row: &StringRecord,
+    rdma: Option<&PlannedRdma>,
+    ops: &[OpType],
+    parts: bool,
+) -> Result<[u64; 2]> {
     let empty = |cells: std::ops::Range<usize>| cells.into_iter().all(|i| row[i].is_empty());
     let number = |i: usize| row[i].parse::<u64>().map_err(|_| INVALID);
     let nic = matches!(&row[5], "path" | "nic");
@@ -317,7 +312,8 @@ fn transports(row: &StringRecord, rdma: Option<&PlannedRdma>, ops: &[OpType]) ->
     // step does not say what a path did.
     let done = number(18)?;
     let possible = match ops {
-        [OpType::Create | OpType::Read] => sum == done,
+        [OpType::Create | OpType::Read] if !parts => sum == done,
+        [OpType::Create | OpType::Read] => sum <= done,
         [_] => sum == 0,
         _ => sum <= done,
     };
@@ -370,6 +366,7 @@ fn buffers(row: &StringRecord, rdma: &PlannedRdma, [attempts, moved]: [u64; 2]) 
 #[cfg(test)]
 mod tests {
     use super::{super::Load, *};
+    use crate::driver::split;
     use std::io::Seek;
 
     /// A load of which only the worker at `index` chooses its NICs.
@@ -385,6 +382,7 @@ mod tests {
             repeats: false,
             endless: false,
             range: None,
+            splits: false,
             disabled: false,
             paths,
         }
@@ -428,7 +426,7 @@ mod tests {
             counts,
             bytes: 16,
             payloads: 1,
-            attempts: None,
+            requests: None,
         };
         let path =
             "2,9,read,0,0,path,lo,127.0.0.1,,,,,,1,host,127.0.0.1,9000,4,1,1,1,1,16,,,,,,,,,";
@@ -469,7 +467,25 @@ mod tests {
             (2, "6,1,3,1,1,16", false),
         ] {
             let moved = Moved {
-                attempts: Some(attempts),
+                requests: Some(Requests::Repeated(attempts)),
+                ..moved.clone()
+            };
+            let data = data.replace("4,1,1,1,1,16", values);
+            let result = check(&expected, file(&data), std::slice::from_ref(&moved));
+            assert_eq!(result.is_ok(), fits, "{values}");
+        }
+        // Parts have their own numbers.
+        for (values, fits) in [
+            ("9,5,2,0,2,16", true),
+            ("9,4,3,0,2,16", false),
+            ("9,5,2,0,2,15", false),
+        ] {
+            let moved = Moved {
+                requests: Some(Requests::Parts(split::Requests {
+                    succeeded: 5,
+                    failed: 2,
+                    payloads: 3,
+                })),
                 ..moved.clone()
             };
             let data = data.replace("4,1,1,1,1,16", values);
@@ -519,7 +535,7 @@ mod tests {
                 counts: counts.clone(),
                 bytes,
                 payloads,
-                attempts: None,
+                requests: None,
             };
             check(&expected, file(data), &[moved])
         };
@@ -625,7 +641,7 @@ mod tests {
             },
             bytes,
             payloads: accepted,
-            attempts: None,
+            requests: None,
         };
         let moved = [did(2, 32), did(5, 80), did(1, 8)];
         let rows = |context: usize, n: u64, bytes: u64| {

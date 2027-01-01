@@ -4,12 +4,13 @@
 //! none of this code.
 use super::{
     Plan, Step, by_bucket,
+    carrier::Direct,
     listing::{Found, Listing, Part},
 };
 use serde_json::Value;
 use spt_core::{OpType, StepKind, WorkerFile};
 use spt_data::Origin;
-use spt_driver_s3::{Client, Object, RequestError, Visitor, list};
+use spt_driver_s3::{Client, Object, RequestError, Visitor, list, multipart};
 use spt_engine::{Connection, Failure, Sample, Stop, Workload};
 use spt_integrity::{
     ALGORITHM, Completion, Counts, Manifest, Producer, Proven, Record, Sealed, Writer,
@@ -59,10 +60,10 @@ struct Selection {
 }
 
 #[derive(Clone)]
-struct Identity {
-    node: String,
-    step: String,
-    driver: String,
+pub(crate) struct Identity {
+    pub node: String,
+    pub step: String,
+    pub driver: String,
 }
 
 fn choice<'a>(value: &Value, allowed: &[&'a str], path: &str) -> Result<&'a str, String> {
@@ -375,6 +376,10 @@ impl Evidence {
             corrupt: AtomicU64::new(0),
             unnamed: AtomicU64::new(0),
         })
+    }
+
+    pub fn identity(&self) -> Identity {
+        self.settings.identity.clone()
     }
 
     fn succeeded(&self, record: &Record) -> Result<(), Failure> {
@@ -791,6 +796,7 @@ pub(crate) trait Judge: Visitor {
 
 impl Judge for () {}
 impl Judge for spt_driver_s3::Named {}
+impl Judge for multipart::Reply {}
 impl Judge for Seen {}
 
 /// Sends a request in metadata mode on one of the routes.
@@ -983,6 +989,31 @@ impl Checker {
         metadata
     }
 
+    /// Likewise for the next piece of a payload that comes in several ones.
+    pub fn add(&self, pieces: &mut Observer, piece: &[u8]) {
+        self.evidence.first_hash.get_or_init(Instant::now);
+        pieces.update(piece);
+    }
+
+    /// All of them have come.
+    pub fn described(&mut self, pieces: Observer) -> Metadata {
+        let (metadata, time) = pieces.metadata();
+        self.hashing.add(Hashing {
+            objects: 1,
+            bytes: metadata.size,
+            time,
+        });
+        metadata
+    }
+
+    /// The first request about an object that was hashed goes out.
+    pub fn requests(&self) {
+        if let Some(start) = self.evidence.first_hash.get() {
+            let first = &self.evidence.first_request;
+            first.get_or_init(|| start.elapsed());
+        }
+    }
+
     pub async fn perform(
         &mut self,
         op: OpType,
@@ -1014,10 +1045,7 @@ impl Checker {
         metadata: &Metadata,
     ) -> Result<u64, Failure> {
         let mut seen = Seen::default();
-        if let Some(start) = self.evidence.first_hash.get() {
-            let first = &self.evidence.first_request;
-            first.get_or_init(|| start.elapsed());
-        }
+        self.requests();
         let object = Object {
             headers: &metadata.headers(),
             sha256: Some(&metadata.sha256),
@@ -1027,22 +1055,22 @@ impl Checker {
             .exchange("PUT", object, payload, &mut seen)
             .await
             .map_err(|reason| self.failed(reason))?;
-        self.created(path, metadata.size, seen)?;
+        let version = (!seen.ambiguous).then_some(seen.version);
+        self.created(path, metadata.size, version)?;
         Ok(bytes)
     }
 
-    /// Record a stored object under the version that the service returned.
-    fn created(&self, path: &str, size: u64, seen: Seen) -> Result<(), Failure> {
-        let version = seen.version;
+    /// Record a stored object under the version that the service returned,
+    /// which is None if nobody can tell what it means.
+    pub fn created(&self, path: &str, size: u64, version: Option<String>) -> Result<(), Failure> {
         let (bucket, key) = path
             .strip_prefix('/')
             .and_then(|path| path.split_once('/'))
             .ok_or_else(|| Failure::Fatal("missing target bucket".into()))?;
-        if seen.ambiguous || version.len() > MAX_VERSION {
-            return Err(Failure::Fatal(
-                "the service returned an invalid object version".into(),
-            ));
-        }
+        let version = version.filter(|version| version.len() <= MAX_VERSION);
+        let version = version.ok_or_else(|| {
+            Failure::Fatal("the service returned an invalid object version".into())
+        })?;
         self.evidence.succeeded(&Record {
             bucket: bucket.into(),
             key: key.into(),
@@ -1180,6 +1208,20 @@ pub(crate) struct Lane {
 impl by_bucket::Located for Lane {
     fn path(&self) -> &str {
         &self.path
+    }
+}
+
+impl Direct for Lane {
+    fn client(&self) -> &Client {
+        &self.client
+    }
+
+    fn client_mut(&mut self) -> &mut Client {
+        &mut self.client
+    }
+
+    fn checker(&mut self) -> Option<&mut Checker> {
+        Some(&mut self.checker)
     }
 }
 

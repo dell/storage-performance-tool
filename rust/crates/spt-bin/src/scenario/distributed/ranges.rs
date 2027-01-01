@@ -1,8 +1,11 @@
 //! Check what a worker says about the loads that read ranges.
 use super::{Expected, paths::Moved};
-use crate::driver::ranges::{
-    Counts,
-    evidence::{HEADER, Place},
+use crate::driver::{
+    paths::evidence::Requests,
+    ranges::{
+        Counts,
+        evidence::{HEADER, Place},
+    },
 };
 use serde_json::Value;
 use std::{fs::File, io::Read};
@@ -64,7 +67,7 @@ pub(super) fn check(
         if !counts.match_reads(&totals, settings) || counts.bytes != moved.bytes || line != row(0) {
             return Err(INVALID);
         }
-        moved.attempts = counts.attempts.sum();
+        moved.requests = counts.attempts.sum().map(Requests::Repeated);
         rows += &row(expected.index);
     }
     // Nothing else can be in the file.
@@ -94,6 +97,7 @@ mod tests {
             output: None,
             repeats: false,
             endless: false,
+            splits: false,
             disabled: false,
             range: range.map(|length| Settings {
                 policy: Policy::new(length, None, 1).unwrap(),
@@ -127,7 +131,7 @@ mod tests {
             },
             bytes,
             payloads: accepted,
-            attempts: None,
+            requests: None,
         };
         let all = [moved(2, 1, 16), moved(5, 0, 9), moved(0, 0, 0)];
         let first = Counts {
@@ -165,8 +169,12 @@ mod tests {
             format!("{one}{other}").replace("parts,0,", "parts,3,")
         );
         assert_eq!(
-            checked.map(|moved| moved.attempts),
-            [Some(3), None, Some(0)]
+            checked.map(|moved| moved.requests),
+            [
+                Some(Requests::Repeated(3)),
+                None,
+                Some(Requests::Repeated(0))
+            ]
         );
         for bad in [
             format!("{HEADER}\n{one}"),

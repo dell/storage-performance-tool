@@ -1,0 +1,128 @@
+//! Lanes of a route that carry the requests of others, for a part of an object
+//! or to delete several ones.
+use super::{deletes::Request, integrity::Checker, mixed::Choice};
+use spt_core::range::Span;
+use spt_driver_s3::{
+    Client, RequestError,
+    multipart::{self, Action, Part},
+    range,
+};
+use spt_engine::{Connection, Failure};
+use std::future::{Future, ready};
+
+/// Why a request has failed, and whether the step can go on.
+pub(crate) type Trouble = (Failure, RequestError);
+
+pub(crate) trait Carrier: Connection {
+    /// Get the data of the next request ready to be sent, which may have to
+    /// wait for memory.
+    fn load(&mut self, _data: &[u8]) -> impl Future<Output = Result<(), Trouble>> {
+        ready(Ok(()))
+    }
+    /// Connect to where the route leads, which [Connection::try_acquire] has
+    /// chosen.
+    fn open(&mut self) -> impl Future<Output = Result<(), RequestError>>;
+    /// There is nothing to request there any more.
+    fn leave(&mut self) {}
+    /// Send one request on this connection.
+    fn read(
+        &mut self,
+        path: &str,
+        version: &mut String,
+        span: Span,
+        reply: &mut range::Reply,
+    ) -> impl Future<Output = Result<(), RequestError>>;
+    /// Likewise, to delete objects.
+    fn remove(&mut self, request: &mut Request) -> impl Future<Output = Result<(), RequestError>>;
+    /// Likewise, to store a part of an object. [Self::load] had the same data.
+    fn put(
+        &mut self,
+        path: &str,
+        part: Part<'_>,
+        data: &[u8],
+        reply: &mut multipart::Reply,
+    ) -> impl Future<Output = Result<(), Trouble>>;
+    /// Likewise, to start or to end an object with parts.
+    fn manage(
+        &mut self,
+        path: &str,
+        action: Action<'_>,
+        reply: &mut multipart::Reply,
+    ) -> impl Future<Output = Result<(), RequestError>>;
+    /// The last answer's latency and time to its first byte.
+    fn times(&self) -> [u64; 2];
+    /// What the next operation of a mixed step does, which is not one of a
+    /// carried request.
+    fn assign(&mut self, _choice: Choice) {}
+    /// Only in metadata mode.
+    fn checker(&mut self) -> Option<&mut Checker> {
+        None
+    }
+}
+
+/// A lane with a single client, whose connection leads to where that wants.
+pub(crate) trait Direct: Connection {
+    fn client(&self) -> &Client;
+    fn client_mut(&mut self) -> &mut Client;
+    fn assign(&mut self, _choice: Choice) {}
+    fn checker(&mut self) -> Option<&mut Checker> {
+        None
+    }
+}
+
+impl<C: Direct> Carrier for C {
+    async fn open(&mut self) -> Result<(), RequestError> {
+        let connected = self.client_mut().open().await;
+        connected.map_err(|_| RequestError::Transport)
+    }
+
+    async fn read(
+        &mut self,
+        path: &str,
+        version: &mut String,
+        span: Span,
+        reply: &mut range::Reply,
+    ) -> Result<(), RequestError> {
+        let client = self.client_mut();
+        client.read_range(path, version, span, reply).await
+    }
+
+    async fn remove(&mut self, request: &mut Request) -> Result<(), RequestError> {
+        request.send(self.client_mut()).await
+    }
+
+    async fn put(
+        &mut self,
+        path: &str,
+        part: Part<'_>,
+        data: &[u8],
+        reply: &mut multipart::Reply,
+    ) -> Result<(), Trouble> {
+        let client = self.client_mut();
+        let sent = client.put_part::<true>(path, part, data, reply).await;
+        sent.and_then(|_| reply.check_part())
+            .map_err(|reason| (Failure::Storage, reason))
+    }
+
+    async fn manage(
+        &mut self,
+        path: &str,
+        action: Action<'_>,
+        reply: &mut multipart::Reply,
+    ) -> Result<(), RequestError> {
+        let client = self.client_mut();
+        client.manage_upload::<true>(path, action, reply).await
+    }
+
+    fn times(&self) -> [u64; 2] {
+        [self.client().latency_us(), self.client().ttfb_us()]
+    }
+
+    fn assign(&mut self, choice: Choice) {
+        Direct::assign(self, choice);
+    }
+
+    fn checker(&mut self) -> Option<&mut Checker> {
+        Direct::checker(self)
+    }
+}

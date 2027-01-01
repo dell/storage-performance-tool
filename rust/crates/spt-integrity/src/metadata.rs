@@ -177,18 +177,19 @@ impl Observer {
         self.hashing += start.elapsed();
     }
 
-    /// Of everything that has come, such as all parts of a new object.
-    pub fn metadata(self) -> Metadata {
-        Metadata {
+    /// Of everything that has come, such as all parts of a new object, and the
+    /// time that it took.
+    pub fn metadata(self) -> (Metadata, Duration) {
+        let start = Instant::now();
+        let metadata = Metadata {
             sha256: self.hash.finish().as_ref().try_into().expect("SHA-256"),
             size: self.size,
-        }
+        };
+        (metadata, self.hashing + start.elapsed())
     }
 
     pub fn finish(self, headers: &Headers, content_length: Option<u64>) -> Verdict {
-        let (start, mut hashing) = (Instant::now(), self.hashing);
-        let actual = self.metadata();
-        hashing += start.elapsed();
+        let (actual, hashing) = self.metadata();
         let expected = headers.decode();
         let failure = match expected {
             Err(reason) => Some(reason),

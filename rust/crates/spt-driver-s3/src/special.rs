@@ -138,6 +138,11 @@ impl Named {
         result
     }
 
+    /// It is empty if the answer names none, and None if nobody can tell.
+    pub fn version(self) -> Option<String> {
+        (!self.unclear).then(|| self.version.unwrap_or_default())
+    }
+
     /// Replace `version` by this one, if there is one. An item list has to be
     /// able to have it. If the request named a version, it has to be that one.
     pub fn replace(self, version: &mut String) -> Result<(), RequestError> {

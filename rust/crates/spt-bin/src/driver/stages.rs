@@ -722,11 +722,18 @@ impl<C> StagedLane<C> {
 
     fn settle(&mut self, succeeded: bool) {
         self.state = Operation::None;
-        if !succeeded && self.stage().passes_on() {
-            self.plan.items.forget_version(self.row);
-        }
-        self.stage().settle(self.index, self.row, succeeded);
+        settle(&self.plan, self.index, self.row, succeeded);
     }
+}
+
+/// The operation with this `index`, which was on the object at `row`, has ended
+/// or never will. Nothing happens if the step has only one load.
+pub(crate) fn settle(plan: &Plan, index: u64, row: u64, succeeded: bool) {
+    let Some(stage) = &plan.stage else { return };
+    if !succeeded && stage.passes_on() {
+        plan.items.forget_version(row);
+    }
+    stage.settle(index, row, succeeded);
 }
 
 impl<C> Drop for StagedLane<C> {

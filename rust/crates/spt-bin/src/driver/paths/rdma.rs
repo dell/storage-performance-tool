@@ -168,14 +168,17 @@ impl Settings {
     }
 
     /// Pool Demand of the one driver in this step.
-    fn demand(&self, id: &str, permits: usize, payloads: &[(OpType, SizeBounds)]) -> Request {
+    fn demand(&self, id: &str, permits: usize, payloads: &Payloads) -> Request {
+        let Payloads { sizes, split } = payloads;
         let operation = |(op, sizes): &(OpType, SizeBounds)| Operation {
             kind: match op {
                 OpType::Create => Kind::Create,
                 OpType::Read => Kind::Read,
                 _ => Kind::Other,
             },
-            part_bytes: 0,
+            part_bytes: (split.as_ref())
+                .filter(|split| split.splits(*op))
+                .map_or(0, |split| split.threshold),
             ranged: false,
             sizes: Sizes {
                 listed: Some(Summary::listed("step items", sizes.clone())),
@@ -183,7 +186,7 @@ impl Settings {
             },
         };
         // A participant without items still proves that its devices open.
-        if payloads.is_empty() {
+        if sizes.is_empty() {
             return Request {
                 steps: vec![Demand {
                     id: id.into(),
@@ -197,9 +200,9 @@ impl Settings {
                 drivers: vec![Driver {
                     concurrency: permits as u32,
                     threshold_bytes: self.threshold,
-                    multipart_objects: 0,
-                    multipart_parts: 0,
-                    operations: payloads.iter().map(operation).collect(),
+                    multipart_objects: split.map_or(0, |split| split.objects as u32),
+                    multipart_parts: split.map_or(0, |split| split.parts as u32),
+                    operations: sizes.iter().map(operation).collect(),
                 }],
             }],
         }
@@ -363,7 +366,7 @@ impl Shared {
         inventory: &spt_nic::Inventory,
         plan: &spt_nic::Plan,
         permits: usize,
-        payloads: &[(OpType, SizeBounds)],
+        payloads: &Payloads,
         stop: &dyn Fn() -> bool,
     ) -> Result<Self, Box<(Settings, Refused)>> {
         let demand = settings.demand("step", permits, payloads);

@@ -12,6 +12,8 @@ use std::{fmt::Display, fmt::Write, time::SystemTime};
 
 /// What an answer says is at its start. The rest does not matter.
 const MAX_BYTES: usize = 64 << 10;
+/// So much of it is enough to recognize it.
+const EXCERPT: usize = 200;
 /// So much of it can say that an upload was not completed after all.
 const ERROR_BYTES: usize = 4 << 10;
 /// The longest code that a log shows.
@@ -167,6 +169,7 @@ pub struct Refusal {
 pub struct Reply {
     pub named: Named,
     etag: Option<String>,
+    tagged: bool,
     checksum: Option<String>,
     /// The header and the element of the checksum that a part has.
     wanted: Option<(&'static str, &'static str)>,
@@ -178,7 +181,7 @@ impl Visitor for Reply {
     fn header(&mut self, name: &str, raw: &[u8]) {
         let text = || String::from_utf8_lossy(raw.trim_ascii()).into_owned();
         if name.eq_ignore_ascii_case("etag") {
-            self.etag = Some(text());
+            (self.etag, self.tagged) = (Some(text()), true);
         } else if self
             .wanted
             .is_some_and(|(header, _)| name.eq_ignore_ascii_case(header))
@@ -196,14 +199,31 @@ impl Visitor for Reply {
 }
 
 impl Reply {
+    /// Whether the target has said what its name for a part is. Without one,
+    /// nobody can complete the upload.
+    pub fn check_part(&self) -> Result<(), RequestError> {
+        let named = self.etag.as_ref().is_some_and(|etag| !etag.is_empty());
+        named.then_some(()).ok_or(RequestError::NoETag)
+    }
+
     /// What completing the upload needs to know about the part.
-    pub fn receipt(&mut self) -> Result<Receipt, RequestError> {
-        let etag = self.etag.take().filter(|etag| !etag.is_empty());
+    pub fn receipt(&mut self) -> Receipt {
         let checksum = self.checksum.take();
-        Ok(Receipt {
-            etag: etag.ok_or(RequestError::NoETag)?,
+        Receipt {
+            etag: self.etag.take().unwrap_or_default(),
             checksum: self.wanted.map(|(_, element)| element).zip(checksum),
-        })
+        }
+    }
+
+    /// Whether there was an ETag at all, for [RequestError::NoETag].
+    pub fn has_etag(&self) -> bool {
+        self.tagged
+    }
+
+    /// For [RequestError::NoUpload].
+    pub fn beginning(&self) -> String {
+        let text = String::from_utf8_lossy(self.body.trim_ascii_start());
+        text.chars().take(EXCERPT).collect()
     }
 
     /// The ID of the upload that was started.
@@ -475,14 +495,14 @@ mod tests {
             wanted: Some(("x-amz-checksum-sha1", "ChecksumSHA1")),
             ..Reply::default()
         };
-        reply.header("x-amz-checksum-sha1", b" s ");
-        assert_eq!(reply.receipt(), Err(RequestError::NoETag));
+        assert_eq!(reply.check_part(), Err(RequestError::NoETag));
         reply.header("ETAG", b"  ");
-        assert_eq!(reply.receipt(), Err(RequestError::NoETag));
+        assert_eq!(reply.check_part(), Err(RequestError::NoETag));
         reply.header("ETag", b" \"a\" ");
+        assert_eq!(reply.check_part(), Ok(()));
         reply.header("X-Amz-Checksum-SHA1", b" s ");
         reply.header("x-amz-checksum-crc32", b"c");
-        let receipt = reply.receipt().unwrap();
+        let receipt = reply.receipt();
         assert_eq!(receipt.etag, "\"a\"");
         assert_eq!(receipt.checksum, Some(("ChecksumSHA1", "s".into())));
     }
