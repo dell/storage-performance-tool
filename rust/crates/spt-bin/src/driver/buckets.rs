@@ -147,8 +147,10 @@ fn fits(bytes: u64, meters: usize, memory: u64) -> Result<(), String> {
 /// A bucket that a step uses.
 struct Wanted {
     name: String,
-    /// The step creates objects in it.
+    /// The step creates objects in it, and can create it.
     written: bool,
+    /// Only the prefix of new names has it.
+    prefix: bool,
 }
 
 /// The buckets of a load. Those that it only uses come first.
@@ -201,12 +203,19 @@ impl Targets {
             let others = found.names().iter().filter(|name| !own.has(name));
             others.for_each(|name| used.add(name));
         }
-        let wanted = |names: &Buckets, written| -> Vec<_> {
+        let wanted = |names: &Buckets, written, prefix| -> Vec<_> {
             let names = names.names().iter().cloned();
-            names.map(|name| Wanted { name, written }).collect()
+            let wanted = |name| Wanted {
+                name,
+                written,
+                prefix,
+            };
+            names.map(wanted).collect()
         };
-        let mut all = wanted(&used, false);
-        all.extend(wanted(&own, op == OpType::Create && !items.keep_places()));
+        let mut all = wanted(&used, false, false);
+        let (creates, kept) = (op == OpType::Create, items.keep_places());
+        let prefix = creates && kept && items.is_generated();
+        all.extend(wanted(&own, creates && !kept, prefix));
         if all.iter().any(|bucket| bucket.name.is_empty()) {
             return Err("missing target bucket".into());
         }
@@ -260,13 +269,15 @@ impl Targets {
 
     pub async fn check(&self, mut errand: Errand<'_>) -> Result<Report, String> {
         let mut report = Report::default();
-        for Wanted { name, written } in &self.0 {
+        for bucket in &self.0 {
+            let Wanted { name, written, .. } = bucket;
             let path = format!("/{name}");
             let problem = match errand.exists(&path).await? {
                 Ok(true) => {
                     report.found.push((name.clone(), false));
                     continue;
                 }
+                Ok(false) if bucket.prefix => Problem::Unnamed,
                 Ok(false) if !written => Problem::Missing,
                 Ok(false) if !errand.first => Problem::Unseen,
                 Ok(false) if !errand.create => Problem::Barred,
@@ -332,6 +343,8 @@ enum Problem {
     Closed(Cause),
     /// The step only uses existing objects.
     Missing,
+    /// The settings have no path for the new objects.
+    Unnamed,
     /// The step may not create a bucket.
     Barred,
     /// Another engine has just found or created it.
@@ -357,6 +370,10 @@ impl fmt::Display for Refusal {
             Problem::Missing => write!(
                 f,
                 "target bucket \"{bucket}\" does not exist; this step uses existing objects only and never creates a bucket"
+            ),
+            Problem::Unnamed => write!(
+                f,
+                "target bucket \"{bucket}\" does not exist; it comes from item.naming.prefix, and a step only creates one that item.output.path names"
             ),
             Problem::Barred => write!(
                 f,

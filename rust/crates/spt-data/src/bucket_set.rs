@@ -1,6 +1,5 @@
 //! The buckets that a step spreads its new objects over.
 use crate::items::{integer, setting};
-use crate::manifest::first_segment;
 use serde_json::Value;
 use spt_core::buckets;
 use std::collections::HashSet;
@@ -128,23 +127,24 @@ impl BucketSet {
             .map_err(|e| format!("storage.targetBucket.count {count}: {e}"))
     }
 
-    /// The buckets in order, if there are several. None of them is known for
-    /// a step that names no path to derive them from.
-    pub fn members(&self, config: &Value) -> Result<Vec<String>, String> {
+    /// The buckets in order, if there are several. The list is empty for a step
+    /// that has no path to derive them from, so that nobody knows them.
+    pub fn members(&self, config: &Value) -> Result<Option<Vec<String>>, String> {
         if !self.has_several() {
-            return Ok(Vec::new());
+            return Ok(None);
         }
         let item = &config["item"];
         let mut path = setting(&item["output"]["path"], "")?;
         if path.is_empty() {
             path = setting(&item["input"]["path"], "")?;
         }
-        let base = first_segment(path.trim_start_matches('/'));
+        let path = path.trim_start_matches('/');
+        let (base, _) = buckets::divide(path);
         // Only a step that creates objects evaluates expressions.
-        if !self.is_listed() && (base.is_empty() || buckets::has_marker(path)) {
-            return Ok(Vec::new());
+        if !self.is_listed() && (base.is_empty() || buckets::is_dynamic(path)) {
+            return Ok(Some(Vec::new()));
         }
-        self.names(base)
+        self.names(base).map(Some)
     }
 }
 
@@ -228,28 +228,29 @@ mod tests {
     fn members_are_known_without_new_objects() {
         let members = |item: Value, target: Value| {
             let config = json!({"item":item, "storage":{"targetBucket":target}});
-            BucketSet::parse(&config).unwrap().members(&config)
+            let members = BucketSet::parse(&config).unwrap().members(&config);
+            members.unwrap().map(|names| names.join(" "))
         };
         let two = json!({"count":2});
         let output = json!({"output":{"path":"/b/x"}, "input":{"path":"/c"}});
-        assert_eq!(members(output, two.clone()).unwrap(), ["b-0", "b-1"]);
+        assert_eq!(members(output, two.clone()).unwrap(), "b-0 b-1");
         // Nobody has evaluated this one.
         let raw = json!({"output":{"path":"/%{x}/a"}, "input":{"path":"/c"}});
-        assert!(members(raw.clone(), two.clone()).unwrap().is_empty());
-        assert_eq!(
-            members(raw, json!({"names":["a","b"]})).unwrap(),
-            ["a", "b"]
-        );
+        assert_eq!(members(raw.clone(), two.clone()).unwrap(), "");
+        assert_eq!(members(raw, json!({"names":["a","b"]})).unwrap(), "a b");
+        // It does not matter below the bucket.
+        let below = json!({"output":{"path":"/b/%{x/y}"}});
+        assert_eq!(members(below, two.clone()).unwrap(), "b-0 b-1");
         let input = json!({"input":{"path":"/c"}});
-        assert_eq!(members(input.clone(), two.clone()).unwrap(), ["c-0", "c-1"]);
-        assert!(members(input, json!({"count":1})).unwrap().is_empty());
-        assert!(members(json!({}), two).unwrap().is_empty());
+        assert_eq!(members(input.clone(), two.clone()).unwrap(), "c-0 c-1");
+        assert_eq!(members(input, json!({"count":1})), None);
+        assert_eq!(members(json!({}), two).unwrap(), "");
         let listed = json!({"names":["a","b"]});
-        assert_eq!(members(json!({}), listed).unwrap(), ["a", "b"]);
+        assert_eq!(members(json!({}), listed).unwrap(), "a b");
         // They are those that have the new objects.
         let output = json!({"output":{"path":"//b/x"}});
-        assert_eq!(members(output, json!({"count":2})).unwrap(), ["b-0", "b-1"]);
+        assert_eq!(members(output, json!({"count":2})).unwrap(), "b-0 b-1");
         let input = json!({"input":{"path":"//c/x"}});
-        assert_eq!(members(input, json!({"count":2})).unwrap(), ["c-0", "c-1"]);
+        assert_eq!(members(input, json!({"count":2})).unwrap(), "c-0 c-1");
     }
 }

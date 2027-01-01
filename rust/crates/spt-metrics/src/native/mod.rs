@@ -195,9 +195,9 @@ impl MetricsConfig {
 
     /// Measure each of the buckets with these names too, and the operations in
     /// all others together.
-    pub fn with_buckets(mut self, names: Vec<String>) -> Self {
-        let wanted = !names.is_empty() && self.0.summary;
-        self.0.buckets = wanted.then(|| Arc::new(buckets::Members::new(names)));
+    pub fn with_buckets(mut self, names: Option<Vec<String>>) -> Self {
+        let names = names.filter(|_| self.0.summary);
+        self.0.buckets = names.map(|names| Arc::new(buckets::Members::new(names)));
         self
     }
 

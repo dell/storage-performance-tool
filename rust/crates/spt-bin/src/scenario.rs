@@ -403,9 +403,10 @@ impl Scenario {
         let step = &config.values()["load"]["step"];
         let (id, time) = (step["id"].clone(), step["limit"]["time"].clone());
         let mut loads = Vec::with_capacity(appended.len());
+        let mut own = Vec::with_capacity(appended.len());
         for settings in appended {
-            let mut load = config.clone();
-            load.merge(settings)?;
+            let (mut load, has_path) = config.with(settings)?;
+            own.push(has_path);
             load.merge(&json!({"load":{"step":{"limit":{"time":time}}},"run":{"id":run}}))?;
             if kind != StepKind::Weighted {
                 load.merge(&json!({"load":{"step":{"id":id}}}))?;
@@ -431,17 +432,26 @@ impl Scenario {
         // The others do not need it.
         let creates =
             |config: &Config| settings::operation(config.values(), kind) == Ok(OpType::Create);
-        let given = config.values()["item"]["output"]["path"].clone();
-        if loads.is_empty() && creates(&config) {
+        let mut others = Vec::new();
+        if !loads.is_empty() {
+            others.push(&mut config);
+        } else if creates(&config) {
             config.settle_output(&mut known)?;
         }
-        // As in v5, loads share only the path that the step gives them.
-        for load in loads.iter_mut().rev().filter(|load| creates(load)) {
-            if load.values()["item"]["output"]["path"] == given {
-                load.settle_output(&mut known)?;
-                config.share_output(load);
-            } else {
-                load.settle_output(&mut HashMap::new())?;
+        // As in v5, loads share only the path that the step gives them. Once one
+        // of them has evaluated it, the step and the others have it too.
+        for (load, own) in loads.iter_mut().zip(own) {
+            match (creates(load), own) {
+                (true, true) => load.settle_output(&mut HashMap::new())?,
+                (true, false) => load.settle_output(&mut known)?,
+                (false, true) => {}
+                (false, false) => others.push(load),
+            }
+        }
+        if !known.is_empty() {
+            for config in others {
+                // It can lack a name that the load has from a list of buckets.
+                let _ = config.settle_output(&mut known);
             }
         }
         let step = Resolved {

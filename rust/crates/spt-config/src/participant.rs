@@ -162,7 +162,7 @@ mod tests {
         assert_eq!(decoded.redacted()["storage"]["auth"]["secret"], "***");
         assert!(
             decoded
-                .merge(&json!({"item-output-path":"%{env:get('S3_BUCKET')}"}))
+                .merge(&json!({"item-naming-prefix":"%{env:get('S3_BUCKET')}"}))
                 .is_err()
         );
         let mut wire: Value = serde_json::from_slice(&bytes).unwrap();

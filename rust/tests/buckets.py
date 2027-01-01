@@ -291,8 +291,10 @@ def only_new_objects_need_the_output_path(run, work):
     for path in wrong, "/%{string:format('')}/archive", "/%{string:format('a')}":
         for op in "read", "READ":
             r = run(engine(op, 20, count(2), f"--item-input-file={items}", path=path), objects=objects, mode=Has(numbered(2)))
+            assert r.code == 0 and r.count["GET"] == 20, (path, r.output)
             # As in v5, nobody knows which buckets the set has.
-            assert r.code == 0 and r.count["GET"] == 20 and not (r.steps[0] / TOTAL).exists(), (path, r.output)
+            (total,), _ = r.measured([])
+            assert total[""]["CountSucc"] == "20", total
             assert f"path: {path}\n" in (r.steps[0] / "config.yaml").read_text(), path
     weights = {"get": 50, "stat": 50, "put": 0, "delete": 0}
     for put, code in (0, 0), (10, 1):
@@ -310,6 +312,53 @@ def only_new_objects_need_the_output_path(run, work):
     each = {"output": {"path": "/b%{rnd.nextInt(1000000000)}/c"}}
     r = run(stages.script(work, "Weighted", [stages.weighted("create", 50, 20, **each), stages.weighted("create", 50, 20, **each)]), mode=Has())
     assert r.code == 0 and len(r.spread()) == 2, (r.output, r.spread())
+
+
+@case
+def every_load_measures_the_same_buckets(run, work):
+    objects = {f"/ps-{i % 2}/o{i:03}": held for i, held in enumerate(stored(20).values())}
+    items = mixed.listing(work, objects, objects, "items")
+    loads = [stages.load("create", 6), stages.load("read"), stages.load("delete")]
+    serial = "--item-naming-type=serial"
+    for path in "/ps/a", "/p%{string:format('s')}/a", "%{string:format('ps')}":
+        r = run(stages.script(work, "Pipeline", loads, serial, item={"output": {"path": path}}, storage={"targetBucket": {"count": 2}}), mode=Has())
+        assert r.code == 0 and r.count["DELETE"] == 6, (path, r.output)
+        totals, _ = r.measured(numbered(2))
+        assert [{name: row["CountSucc"] for name, row in total.items()} for total in totals] == [{"ps-0": "3", "ps-1": "3", "": "0"}] * 3, totals
+    # What an expression gives can look like another one.
+    path = "/ps/%{env:get('ITEM_OUTPUT_PATH')}"
+    r = run(engine("create", 20, count(2), serial, path=path), mode=Has(), env={"ITEM_OUTPUT_PATH": "%{1+1}"})
+    assert r.code == 0 and {path.split("/")[2] for path in r.objects} == {"%{1+1}"}, (r.output, r.objects)
+    assert r.measured(numbered(2))[0][0]["ps-1"]["CountSucc"] == "10"
+    # A step that only reads does not need it, whatever is wrong with it.
+    for path in "/ps/%{rnd.nextInt(env:get('COUNT_LIMIT'))}", "/ps/%{nothing}":
+        r = run(engine("read", 20, count(2), f"--item-input-file={items}", path=path), objects=objects, mode=Has(numbered(2)))
+        assert r.code == 0 and r.measured(numbered(2))[0][0]["ps-1"]["CountSucc"] == "10", (path, r.output)
+        r = run(engine("create", 20, count(2), path=path), mode=Has())
+        assert r.code == 2 and "in item-output-path" in r.output and not r.asked(), (path, r.output)
+    # Loads that have the path of the step themselves do not share what it gives.
+    each = {"output": {"path": "/b%{rnd.nextInt(1000000000)}/c"}}
+    loads = [stages.weighted("create", 50, 20, **item) for item in (each, each, {}, {})]
+    r = run(stages.script(work, "Weighted", loads, item=each), mode=Has())
+    assert r.code == 0 and sorted(r.spread().values()) == [20, 20, 40], (r.output, r.spread())
+    # Only the load that has a list of its own goes by it.
+    loads = [stages.weighted("create", 0, 20) | {"storage": {"targetBucket": {"names": ["unused"]}}}, stages.weighted("create", 50, 20)]
+    r = run(stages.script(work, "Weighted", loads, item={"output": {"path": "/%{string:format('real')}/c"}}), mode=Has())
+    assert r.code == 0 and r.spread() == {"real": 20}, (r.output, r.spread())
+    paths = re.findall(r"^ +path: (/\S+)$", (r.steps[0] / "config.yaml").read_text(), re.M)
+    assert paths == ["/real/c", "/unused/c", "/real/c"], paths
+
+
+@case
+def only_a_path_makes_a_step_create_a_bucket(run, work):
+    for path in "", "/":
+        for given in "archive/", "%{env:get('S3_BUCKET')}/archive/":
+            args = engine("create", 5, f"--item-naming-prefix={given}", path=path)
+            r = run(args, mode=Has())
+            assert r.code == 1 and r.asked() == [("HEAD", "archive")] and not r.objects, (r.output, r.asked())
+            assert 'target bucket "archive" does not exist; it comes from item.naming.prefix' in r.output
+            r = run(args, mode=Has(["archive"]))
+            assert r.code == 0 and r.spread() == {"archive": 5}, (r.output, r.objects)
 
 
 @case

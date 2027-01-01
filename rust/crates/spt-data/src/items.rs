@@ -555,12 +555,27 @@ impl Items {
         buckets
     }
 
-    /// Whether new objects go where the list with their names says, as there
-    /// is no path for them. As in v5, the step does not create those buckets.
+    /// Whether new objects go where their names say, which a list or the prefix
+    /// has, as there is no path for them. As in v5, the step does not create
+    /// those buckets.
     pub fn keep_places(&self) -> bool {
         match &self.source {
-            Source::File(_) => self.ring.is_some() && matches!(&*self.paths[0], "" | "/"),
+            Source::Generated(_) => self.has_no_path(),
+            Source::File(_) => self.ring.is_some() && self.has_no_path(),
             Source::Shared(items, _) => items.keep_places(),
+            _ => false,
+        }
+    }
+
+    fn has_no_path(&self) -> bool {
+        matches!(&*self.paths[0], "" | "/")
+    }
+
+    /// Whether the step gives its objects new names.
+    pub fn is_generated(&self) -> bool {
+        match &self.source {
+            Source::Generated(_) => true,
+            Source::Shared(items, _) => items.is_generated(),
             _ => false,
         }
     }

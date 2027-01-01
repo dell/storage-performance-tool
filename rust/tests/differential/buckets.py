@@ -35,13 +35,13 @@ SERIAL = ("--item-naming-type=serial", "--item-naming-radix=10", SEED)
 CASES = {}
 
 
-def case(name, loads, rows, *args, there=(), replies=(), fails=None, nodes=1, threads=4, objects=None, kind=None):
+def case(name, loads, rows, *args, there=(), replies=(), fails=None, nodes=1, threads=4, objects=None, kind=None, path="/fixture"):
     """The server has the buckets `there`, and gives the `replies` to requests about buckets. Both engines give the
-    reason `fails` if they refuse the step."""
+    reason `fails` if they refuse the step, whose loads share the `path`."""
     CASES[name] = {"kind": kind or ("Pipeline" if len(loads) > 1 else loads[0]["load"]["op"]["type"].capitalize()),
                    "loads": loads, "rows": rows, "objects": objects or {}, "limits": {}, "chance": False,
                    "has": (there, replies), "fails": fails, "nodes": nodes, "threads": threads, "queue": 0,
-                   "manifest": False, "args": args}
+                   "manifest": False, "args": args, "path": path}
 
 
 def spread(names, n):
@@ -66,6 +66,9 @@ case("below-a-path", [load("create", 90, output={"path": "/fixture/a/b"})], [90]
 case("list-of-results", [load("create", 90, output=LEFT)], [90], count(4), *SERIAL)
 case("only-existing", [load("create", 90)], [90], count(4), KEEP, *SERIAL, there=FOUR)
 case("several-loads", [load("create", 120), load("read"), load("delete")], [120] * 3, count(4), *SERIAL)
+case("create-with-an-expression", [load("create", 120)], [120], count(4), *SERIAL, path="/fix%{string:format('ture')}")
+case("read-of-unknown-buckets", [load("read", input=OLD)], [60], count(2), there="abc", objects=spread("abc", 60),
+     path="/%{string:format('a')}")
 case("on-workers", [load("create", 400)], [400], count(4), *SERIAL, nodes=2, there=FOUR[:1])
 case("several-loads-on-workers", [load("create", 200), load("read"), load("delete")], [200] * 3, count(4), *SERIAL, nodes=2)
 case("refused-objects", [load("create", 120)], [108], count(4), *SERIAL, replies={REFUSED: "7"})
