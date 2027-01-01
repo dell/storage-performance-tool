@@ -35,7 +35,7 @@ impl Settings {
             Some("needs load.op.type=read")
         } else if storage["driver"]["type"] != "s3" {
             Some("needs storage.driver.type=s3")
-        } else if storage["integrity"]["mode"] != "none" {
+        } else if spt_core::in_metadata_mode(v) {
             Some("does not verify objects and needs storage.integrity.mode=none")
         } else if spt_core::reads_metadata_only(v) {
             Some("needs the content of objects and storage.net.http.read.metadata.only=false")
@@ -643,6 +643,9 @@ mod tests {
             let settings = parse(&config, OpType::Read).ok().flatten();
             assert_eq!(settings.map(|settings| settings.retries), retries);
         }
+        let mut upper = config();
+        upper["storage"]["integrity"]["mode"] = json!("NONE");
+        assert!(parse(&upper, OpType::Read).is_ok());
         assert!(parse(&config(), OpType::Create).is_err());
         assert!(Settings::parse(&config(), OpType::Read, StepKind::Mixed).is_err());
         for (path, value) in [

@@ -626,6 +626,18 @@ def a_name_can_look_like_one_with_a_version(run, work):
         objects = {path: [(version or "null", data, meta) for version, data, meta in held] for path, held in r.objects.items()}
         r = run(engine("read", 10, VERSIONS, f"--item-input-file={left}"), objects=objects, mode=Has(versioning=state))
         assert r.code == 0 and r.named("GET") == sorted(names) and r.total("CountSucc") == 10, (r.output, r.named("GET"))
+    # What a key starts with is no version, whatever path comes before it.
+    for state in "Suspended", "Enabled":
+        left.unlink(missing_ok=True)
+        r = run(engine("create", 10, VERSIONS, "--item-naming-prefix=~k", f"--item-output-file={left}"), mode=Has(versioning=state))
+        names = sorted(r.objects)
+        assert r.code == 0 and len(names) == 10 and all(name.startswith("/fixture/~k") for name in names), (r.output, names)
+        r = run(engine("create", 10, VERSIONS, f"--item-input-file={left}", path="/copy"), mode=Has(versioning=state))
+        assert r.code == 0 and sorted(r.objects) == ["/copy" + name for name in names], (r.output, sorted(r.objects))
+    bare = work.with_name(f"{work.name}-bare.csv")
+    bare.write_text("~k0,0,1024,0/0\nk~v1,0,1024,0/0\n")
+    r = run(engine("read", 2, VERSIONS, f"--item-input-file={bare}", "--item-input-path=/fixture/sub", path=""))
+    assert sorted(r.named("GET")) == ["/fixture/sub/k~v1", "/fixture/sub/~k0"], (r.output, r.named("GET"))
     # Nobody could find this one in a list.
     for names in "v~{}", "v/{}", "v,{}":
         work.with_name(f"{work.name}.csv").unlink(missing_ok=True)

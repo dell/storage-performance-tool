@@ -193,6 +193,24 @@ fn loads_share_the_versions_that_objects_get() {
 }
 
 #[test]
+fn a_path_of_the_step_makes_no_version() {
+    let file = Input::new(b"/b/~a,0,1,0/0\n~c,0,1,0/0\nd~v,0,1,0/0\n");
+    let mut config = file.config();
+    config["storage"] = json!({"driver":{"type":"s3"},"object":{"versioning":true}});
+    config["item"]["input"]["path"] = json!("/b/in");
+    let items = Items::from_config(&config, "READ").unwrap();
+    assert_eq!(version(&items, 0), pair("/b/~a", ""));
+    assert_eq!(version(&items, 1), pair("/b/in/~c", ""));
+    assert_eq!(version(&items, 2), pair("/b/in/d", "v"));
+    config["item"]["input"]["path"] = json!("");
+    config["item"]["output"]["path"] = json!("/out");
+    let items = Items::from_config(&config, "CREATE").unwrap();
+    for (row, path) in ["/out/b/~a", "/out/~c", "/out/d"].into_iter().enumerate() {
+        assert_eq!(version(&items, row as u64), pair(path, ""));
+    }
+}
+
+#[test]
 fn listed_objects_have_their_versions() {
     let file = Input::new(b"/b/a~1,0,1,0/0\nb/c~v,0,1,0/0\nb/d,0,1,0/0\n");
     let mut config = file.config();

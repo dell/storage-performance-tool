@@ -695,8 +695,8 @@ impl Items {
                 Ok(0)
             }
             Source::Versioned(file) => file.with_row(index, |row| {
-                file_path(buf, &self.paths, self.ring.is_some(), row.name);
-                buf.truncate(versions::split(buf).0.len());
+                let (name, _) = versions::split(row.name);
+                file_path(buf, &self.paths, self.ring.is_some(), name);
                 row.size
             }),
             Source::Shared(items, _) => items.path(index, buf),
@@ -716,11 +716,10 @@ impl Items {
         match &self.source {
             _ if self.ring.is_some() => self.path(index, path),
             Source::Versioned(file) => file.with_row(index, |row| {
-                path.clear();
-                file_path(path, &self.paths, false, row.name);
-                let (object, listed) = versions::split(path);
+                let (name, listed) = versions::split(row.name);
                 version.push_str(listed);
-                path.truncate(object.len());
+                path.clear();
+                file_path(path, &self.paths, false, name);
                 row.size
             }),
             Source::Canonical(manifest) => {
