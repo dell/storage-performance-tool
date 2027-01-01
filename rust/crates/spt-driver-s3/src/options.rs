@@ -67,6 +67,9 @@ impl Arguments {
         parts.sort_unstable();
         for (name, value) in &parts {
             let name = String::from_utf8_lossy(name);
+            if OWN.iter().any(|own| own.eq_ignore_ascii_case(&name)) {
+                return Err("has an argument that only SPT itself sends");
+            }
             if SUBRESOURCES.contains(&&*name) {
                 resource.push(if resource.is_empty() { '?' } else { '&' });
                 resource.push_str(&name);
@@ -128,6 +131,19 @@ const SUBRESOURCES: [&str; 35] = [
     "versioning",
     "versions",
     "website",
+];
+
+/// With one of these, a request is about something else than the object that
+/// SPT counts it for. SPT sends them where a step needs them.
+const OWN: [&str; 8] = [
+    "delete",
+    "partNumber",
+    "tagging",
+    "uploadId",
+    "uploads",
+    "versionId",
+    "versioning",
+    "versions",
 ];
 
 /// Decoded as far as that is possible.
@@ -342,7 +358,7 @@ mod tests {
         assert_eq!(all.signed, "a=0&a=~%2F%25zz&b=x%2Fy%2Bz&c=1");
         assert_eq!(all.resource, "");
         let all = of(&[
-            ("versionId", "x%2By"),
+            ("website", "x%2By"),
             ("aclx", "1"),
             ("acl", ""),
             ("response-trace", "1"),
@@ -351,12 +367,22 @@ mod tests {
         let all = all.unwrap().unwrap();
         assert_eq!(
             all.signed,
-            "acl=&aclx=1&response-expires=1&response-trace=1&versionId=x%2By"
+            "acl=&aclx=1&response-expires=1&response-trace=1&website=x%2By"
         );
-        assert_eq!(all.resource, "?acl&response-expires=1&versionId=x+y");
+        assert_eq!(all.resource, "?acl&response-expires=1&website=x+y");
         for bad in ["a b", "a#b", "ü", "a\r\nb"] {
             assert!(of(&[("a", bad)]).is_err());
             assert!(of(&[(bad, "a")]).is_err());
+        }
+        // Those that change what a request is about.
+        for (name, value) in [
+            ("versionId", "1"),
+            ("versionid", "1"),
+            ("version%49d", "1"),
+            ("a", "1&tagging"),
+            ("uploadId", "1"),
+        ] {
+            assert!(of(&[(name, value)]).is_err(), "{name}={value}");
         }
     }
 

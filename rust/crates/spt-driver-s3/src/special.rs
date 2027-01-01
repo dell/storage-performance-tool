@@ -95,20 +95,21 @@ impl Payload for About<'_> {
     }
 }
 
-/// The version that an answer names. If it names several ones, there is no such
-/// version.
+/// The version that an answer names.
 #[derive(Debug, Default)]
-pub struct Named(Option<String>);
-
-const AMBIGUOUS: &str = "\u{fffd}";
+pub struct Named {
+    version: Option<String>,
+    /// It names several ones, or one that is not a text.
+    unclear: bool,
+}
 
 impl Visitor for Named {
     fn header(&mut self, name: &str, raw: &[u8]) {
         if name.eq_ignore_ascii_case("x-amz-version-id") {
-            let version = String::from_utf8_lossy(raw.trim_ascii());
-            match &mut self.0 {
-                Some(other) if *other != version => AMBIGUOUS.clone_into(other),
-                _ => self.0 = Some(version.into_owned()),
+            match (std::str::from_utf8(raw.trim_ascii()), &self.version) {
+                (Ok(version), None) => self.version = Some(version.into()),
+                (Ok(version), Some(other)) if version == other => {}
+                _ => self.unclear = true,
             }
         }
     }
@@ -119,25 +120,33 @@ impl Named {
     /// An answer to a request about a `version` has to be about that one, and
     /// any other answer about only one.
     fn check(&self, version: &str) -> Result<(), RequestError> {
-        let named = self.0.as_deref().unwrap_or_default();
-        if version.is_empty() && named == AMBIGUOUS {
-            Err(RequestError::Unnamed)
-        } else if version.is_empty() || named.is_empty() || named == version {
-            Ok(())
-        } else {
-            Err(RequestError::OtherVersion)
+        let named = self.version.as_deref().unwrap_or_default();
+        match version {
+            "" if self.unclear => Err(RequestError::Unnamed),
+            "" => Ok(()),
+            _ if !self.unclear && (named.is_empty() || named == version) => Ok(()),
+            _ => Err(RequestError::OtherVersion),
         }
+    }
+
+    /// Likewise for what came of a request. That another version is missing or
+    /// protected says nothing about this one.
+    fn judge(&self, version: &str, result: Result<u64, RequestError>) -> Result<u64, RequestError> {
+        if let Ok(_) | Err(RequestError::Http(_)) = result {
+            self.check(version)?;
+        }
+        result
     }
 
     /// Replace `version` by this one, if there is one. An item list has to be
     /// able to have it. If the request named a version, it has to be that one.
     pub fn replace(self, version: &mut String) -> Result<(), RequestError> {
         self.check(version)?;
-        let Some(named) = self.0.filter(|named| !named.is_empty()) else {
+        let Some(named) = self.version.filter(|named| !named.is_empty()) else {
             return Ok(());
         };
         if version.is_empty() {
-            if !versions::can_be_listed(&named) || named.contains(AMBIGUOUS) {
+            if !versions::can_be_listed(&named) {
                 return Err(RequestError::Unnamed);
             }
             *version = named;
@@ -241,22 +250,21 @@ impl Client {
     ) -> Result<u64, RequestError> {
         let special = self.config.special.clone().unwrap_or_default();
         let mut named = Named::default();
-        let bytes = if let Some(tags) = &special.tags {
+        let result = if let Some(tags) = &special.tags {
             let tags = (method == "PUT").then_some(tags);
             self.request_tags::<ACQUIRED>(method, path, version, tags, &mut named)
-                .await?
+                .await
         } else {
             let object = Object {
                 version,
                 ..Object::plain(path)
             };
             self.request_object::<ACQUIRED>(method, object, body, &mut named)
-                .await?
+                .await
         };
+        let bytes = named.judge(version, result)?;
         if special.versions {
             named.replace(version)?;
-        } else {
-            named.check(version)?;
         }
         Ok(bytes)
     }
@@ -275,11 +283,10 @@ impl Client {
             ..Object::plain(path)
         };
         let mut named = Named::default();
-        let bytes = self
+        let result = self
             .request_object::<ACQUIRED>(method, object, body, &mut named)
-            .await?;
-        named.check(version)?;
-        Ok(bytes)
+            .await;
+        named.judge(version, result)
     }
 
     /// As in v5, tags do not count as bytes.
@@ -480,5 +487,24 @@ mod tests {
         two.header("x-amz-version-id", b"v.2");
         assert_eq!(two.check(""), Err(RequestError::Unnamed));
         assert_eq!(two.check("v.1"), Err(RequestError::OtherVersion));
+        // No version is equal to one that is not a text.
+        let mut other = Named::default();
+        other.header("x-amz-version-id", b"\xff");
+        assert_eq!(other.check(""), Err(RequestError::Unnamed));
+        assert_eq!(other.check("\u{fffd}"), Err(RequestError::OtherVersion));
+        named("\u{fffd}").check("\u{fffd}").unwrap();
+    }
+
+    #[test]
+    fn no_status_makes_another_version_the_right_one() {
+        let mut named = Named::default();
+        named.header("x-amz-version-id", b"v.1");
+        for result in [Ok(1), Err(RequestError::Http(404))] {
+            assert_eq!(named.judge("", result), result);
+            assert_eq!(named.judge("v.1", result), result);
+            assert_eq!(named.judge("v.2", result), Err(RequestError::OtherVersion));
+        }
+        let lost = Err(RequestError::Transport);
+        assert_eq!(named.judge("v.2", lost), lost);
     }
 }
