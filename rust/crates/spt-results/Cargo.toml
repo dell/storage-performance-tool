@@ -1,0 +1,20 @@
+[package]
+name = "spt-results"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+csv = "1.4"
+serde.workspace = true
+serde_json.workspace = true
+serde_yaml_ng = "0.10"
+spt-core = { path = "../spt-core" }
+time = { workspace = true, features = ["macros", "parsing"] }
+
+[dev-dependencies]
+tempfile = "3"
+
+[lints]
+workspace = true

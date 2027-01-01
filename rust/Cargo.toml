@@ -23,6 +23,7 @@ members = [
     "crates/spt-lifecycle",
     "crates/spt-metrics",
     "crates/spt-nic",
+    "crates/spt-results",
     "crates/spt-bakeoff",
     "crates/spt-bakeoff-stub",
 ]

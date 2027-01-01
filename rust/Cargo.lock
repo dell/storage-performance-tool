@@ -3851,6 +3851,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "spt-results"
+version = "6.0.0-alpha.0"
+dependencies = [
+ "csv",
+ "serde",
+ "serde_json",
+ "serde_yaml_ng",
+ "spt-core",
+ "tempfile",
+ "time",
+]
+
+[[package]]
 name = "spt-tui"
 version = "6.0.0-alpha.0"
 dependencies = [
