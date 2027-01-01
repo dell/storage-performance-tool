@@ -84,9 +84,10 @@ def fake(options):
 class Run(integrity.Run):
     storage = Storage
 
-    def __init__(self, options, work, args, fault="", device=None, env=None, **settings):
+    def __init__(self, options, work, args, fault="", device=None, env=None, storage=None, **settings):
         home, own = device or fake(options)
-        super().__init__(options, work, args, handler=type("Handler", (self.storage,), {"directory": home}),
+        handler = type("Handler", (storage or self.storage,), {"directory": home})
+        super().__init__(options, work, args, handler=handler,
                          env=own | {"SPT_RDMA_FAULT": fault} | (env or {}), **settings)
         events = home / "events"
         self.events = Counter([line.split()[1] for line in events.read_text().splitlines()] if events.exists() else [])

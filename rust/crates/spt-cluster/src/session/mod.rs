@@ -1,5 +1,6 @@
 //! Single-use control sessions. Run on a control runtime, never on an I/O shard.
 mod client;
+mod clock;
 mod rpc;
 mod server;
 mod steps;
@@ -20,6 +21,7 @@ use tokio::time::timeout;
 use tonic::metadata::{Ascii, MetadataValue};
 
 pub use client::{Controller, corrupt};
+pub use clock::clock;
 pub use server::{Stop, Worker};
 
 /// Idle shutdown and preparation use this deadline. Engine steps can
@@ -27,7 +29,7 @@ pub use server::{Stop, Worker};
 pub const BASE_DRAIN: Duration = Duration::from_secs(30);
 pub const IDLE_EXIT_TIMEOUT: Duration = Duration::from_secs(BASE_DRAIN.as_secs() + 5);
 
-const PROTOCOL: u32 = 16;
+const PROTOCOL: u32 = 17;
 /// An explicit negative reply from a worker with an inspector. It is
 /// informational only for a listing, never sufficient for plan admission.
 pub const NIC_REPORT_UNAVAILABLE: &[u8] = b"null";

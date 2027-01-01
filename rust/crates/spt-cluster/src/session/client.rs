@@ -1,7 +1,7 @@
 use std::{
     io,
     sync::atomic::{AtomicU64, Ordering},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use hyper_util::rt::TokioIo;
@@ -16,6 +16,7 @@ use tonic::{
     transport::{Channel, ClientTlsConfig, Endpoint},
 };
 
+use super::clock::Zero;
 use super::wire::{Command, OpenRequest, worker_client::WorkerClient};
 use super::{
     AUTH, Contact, LaunchKey, MESSAGE_LIMIT, PROTOCOL, RPC_TIMEOUT, check_peer, encode, valid_lease,
@@ -70,6 +71,7 @@ pub struct Controller {
     lease: Duration,
     worker: EngineBuildInfo,
     corrupt: u64,
+    zero: Option<Zero>,
 }
 
 static CORRUPT: AtomicU64 = AtomicU64::new(0);
@@ -137,6 +139,7 @@ impl Controller {
             lease,
             worker,
             corrupt: 0,
+            zero: None,
         })
     }
 
@@ -146,6 +149,12 @@ impl Controller {
 
     pub fn lease(&self) -> Duration {
         self.lease
+    }
+
+    /// When the clock of the worker was at zero, by that of this process. Only
+    /// a worker that has not answered a step yet has none.
+    pub fn zero(&self) -> Option<Instant> {
+        self.zero.map(|zero| zero.at)
     }
 
     pub async fn heartbeat(&mut self) -> Result<(), &'static str> {
@@ -238,11 +247,15 @@ impl Controller {
             step,
             action: Some(action),
         });
+        let asked = Instant::now();
         let reply = timeout(self.lease.min(RPC_TIMEOUT), self.client.step(request))
             .await
             .map_err(|_| "worker step timed out")?
             .map_err(|_| "worker step command failed")?
             .into_inner();
+        let zero = Zero::of(reply.clock, asked, Instant::now());
+        let zero = zero.ok_or("impossible worker clock")?;
+        self.zero = Some(self.zero.map_or(zero, |last| last.or(zero)));
         let phase = reply.phase();
         if inspect != (phase == super::Phase::Inspected)
             || inspect == reply.nic_report.is_empty()

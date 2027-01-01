@@ -176,8 +176,11 @@ pub struct StepReply {
     /// Poll only. What a step that deletes has done so far.
     #[prost(bytes = "vec", tag = "9")]
     pub details: ::prost::alloc::vec::Vec<u8>,
+    /// The clock of this worker when it answered, in microseconds.
+    #[prost(uint64, tag = "10")]
+    pub clock: u64,
     /// Poll only. What Setup has found, once.
-    #[prost(bytes = "vec", tag = "10")]
+    #[prost(bytes = "vec", tag = "11")]
     pub setup: ::prost::alloc::vec::Vec<u8>,
 }
 #[allow(clippy::all)]

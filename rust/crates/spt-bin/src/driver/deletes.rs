@@ -6,7 +6,6 @@ use spt_driver_s3::{
     delete::{Answer, Batch},
 };
 use std::{
-    collections::VecDeque,
     ops::Range,
     time::{SystemTime, UNIX_EPOCH},
 };
@@ -28,7 +27,7 @@ use journal::{End, Entry, Journal};
 use presence::Marks;
 pub(crate) use settings::Settings;
 pub(crate) use share::{Done, Times};
-use share::{KEPT, Moment, PACE};
+use share::{History, PACE};
 
 /// As v5 explains every object of a request that failed as a whole.
 const FAILED: &str = "S3 DELETE request failed at the transport or service boundary";
@@ -94,6 +93,8 @@ struct Live {
     timed: Option<[u64; 2]>,
     /// Entries that are not in the journal yet.
     entries: Vec<u8>,
+    /// What the controller needs for a percentage.
+    history: History,
 }
 
 #[derive(Default)]
@@ -114,9 +115,6 @@ pub(crate) struct Deletes {
     exceeded: AtomicBool,
     /// The step has other engines too, and their controller can end it.
     pub controller: Option<spt_cluster::session::Progress>,
-    /// What it needs for a percentage.
-    /// The last [KEPT] ones.
-    moments: Mutex<VecDeque<Moment>>,
     started: OnceLock<Instant>,
     closed: OnceLock<Instant>,
     /// The last request was over.
@@ -133,12 +131,10 @@ pub(crate) struct Watch(Arc<Plan>, Option<std::thread::JoinHandle<()>>);
 
 impl Watch {
     pub fn new(plan: &Arc<Plan>) -> std::io::Result<Self> {
-        let of = |plan: &Arc<Plan>| {
-            let policy = plan.deletes.as_ref().map(|deletes| deletes.settings.policy);
-            policy.is_some_and(|policy| policy.percentage && policy.max_percent > 0.)
-        };
         let mut watch = Self(plan.clone(), None);
-        if of(plan) {
+        // The controller looks at that of several engines.
+        let alone = |deletes: &Deletes| deletes.controller.is_none() && deletes.changes();
+        if plan.deletes.as_ref().is_some_and(alone) {
             let plan = plan.clone();
             let thread = std::thread::Builder::new().name("failure budget".into());
             watch.1 = Some(thread.spawn(move || plan.deletes.iter().for_each(Deletes::watch))?);
@@ -179,7 +175,6 @@ impl Deletes {
             over: AtomicBool::new(false),
             exceeded: AtomicBool::new(false),
             controller: None,
-            moments: Mutex::default(),
             started: OnceLock::new(),
             closed: OnceLock::new(),
             ended: OnceLock::new(),
@@ -238,13 +233,21 @@ impl Deletes {
 
     /// What has become of the requests and their objects until now.
     pub fn done(&self) -> Done {
+        // The threads tell what they have done after this, and not before.
+        let now = Instant::now();
+        let times = self.times(now);
         let mut done = Done {
             buckets: vec![Bucket::default(); self.selection.places()],
-            times: self.times(),
-            moments: self.moments.lock().unwrap().iter().copied().collect(),
+            moments: match times.elapsed {
+                Some(elapsed) if self.changes() => History::until(elapsed),
+                _ => Vec::new(),
+            },
+            said: spt_cluster::session::clock(now),
+            times,
             ..Done::default()
         };
         for live in self.live() {
+            live.history.sum(&mut done.moments);
             done.tally = Tally::sum([done.tally, live.tally]).unwrap_or_default();
             done.attempts += live.attempts;
             for (sum, bucket) in done.buckets.iter_mut().zip(&live.buckets) {
@@ -254,12 +257,12 @@ impl Deletes {
         done
     }
 
-    fn times(&self) -> Times {
+    fn times(&self, now: Instant) -> Times {
         let between = |from: &OnceLock<Instant>, to: &OnceLock<Instant>| {
             Some(to.get()?.saturating_duration_since(*from.get()?))
         };
         Times {
-            elapsed: self.started.get().map(Instant::elapsed),
+            elapsed: (self.started.get()).map(|start| now.saturating_duration_since(*start)),
             scheduled: between(&self.started, &self.closed),
             drain: between(&self.closed, &self.ended),
             looked: self.looked.each_ref().map(|looked| looked.get().copied()),
@@ -270,6 +273,12 @@ impl Deletes {
     pub fn describe(&self, row: &mut Value) {
         let (done, end) = (self.done(), self.summary.get());
         describe(row, &self.settings, &self.selection, &[done], end);
+    }
+
+    /// Whether the step fails by a percentage, which changes all the time.
+    fn changes(&self) -> bool {
+        let policy = &self.settings.policy;
+        policy.percentage && policy.max_percent > 0.
     }
 
     /// Stop if more has failed than the step may fail. An answer that cannot
@@ -305,23 +314,7 @@ impl Deletes {
                 }
                 std::thread::park_timeout(left);
             }
-            if self.controller.is_none() {
-                self.judge();
-            } else {
-                let tally = self.tally();
-                // Later than that, the numbers are those of another moment.
-                if at.elapsed() < PACE / 4 {
-                    let mut moments = self.moments.lock().unwrap();
-                    if moments.len() == KEPT {
-                        moments.pop_front();
-                    }
-                    moments.push_back(Moment {
-                        number: number.into(),
-                        accepted: tally.accepted,
-                        refused: tally.refused,
-                    });
-                }
-            }
+            self.judge();
         }
     }
 
@@ -350,6 +343,12 @@ impl Deletes {
         let mut live = self.shards[shard].0.lock().unwrap();
         let live = &mut *live;
         let [accepted, lost] = live.tally.count(&entry.end, objects, self.settings.batch);
+        if self.controller.is_some()
+            && self.changes()
+            && let Some(started) = self.started.get()
+        {
+            live.history.add(started.elapsed(), &live.tally);
+        }
         let bucket = &mut live.buckets[slot(run)];
         bucket[0] += objects;
         bucket[1] += accepted;

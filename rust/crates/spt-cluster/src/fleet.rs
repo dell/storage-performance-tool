@@ -32,13 +32,13 @@ const LOST: &str = "worker session lost";
 /// An [Observer] can know more about it.
 pub const BUCKETS: &str = "worker target bucket check failed";
 
-/// What a participant said about its step at some time after its controller
-/// had `asked`, and before it was `heard`.
+/// What a participant said about its step.
 #[derive(Clone, Debug)]
 pub struct Report {
     pub details: Arc<[u8]>,
-    pub asked: std::time::Instant,
-    pub heard: std::time::Instant,
+    /// When its [clock](crate::session::clock) was at zero, by that of this
+    /// process.
+    pub zero: std::time::Instant,
 }
 
 /// Follows a step while the fleet runs it, and can end it early.
@@ -700,19 +700,17 @@ impl Run<'_> {
             if deadline.is_some_and(|end| Instant::now() >= end) {
                 return Err("worker step drain timed out");
             }
-            let asked = std::time::Instant::now();
             let reply = control.ask(step).await?;
             let phase = reply.phase();
             if !reply.progress.is_empty() && !self.tx.is_closed() {
                 self.tx.send_replace(Some(reply.progress.into()));
             }
-            if !reply.details.is_empty() {
-                let report = Report {
-                    details: reply.details.into(),
-                    asked,
-                    heard: std::time::Instant::now(),
-                };
-                *self.observer.details[self.index].lock().unwrap() = Some(report);
+            if !reply.details.is_empty()
+                && let Some(zero) = control.zero()
+            {
+                let details = reply.details.into();
+                let report = Some(Report { details, zero });
+                *self.observer.details[self.index].lock().unwrap() = report;
             }
             match phase {
                 Phase::Running => sleep(POLL.min(control.lease() / 3)).await,

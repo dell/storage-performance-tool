@@ -109,8 +109,10 @@ message StepReply {
   uint64 missing = 8;
   // Poll only. What a step that deletes has done so far.
   bytes details = 9;
+  // The clock of this worker when it answered, in microseconds.
+  uint64 clock = 10;
   // Poll only. What Setup has found, once.
-  bytes setup = 10;
+  bytes setup = 11;
 }
 enum Phase {
   UNSPECIFIED = 0;
