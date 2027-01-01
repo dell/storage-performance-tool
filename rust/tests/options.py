@@ -71,8 +71,20 @@ def signature(request, secret, user):
     return f"AWS4-HMAC-SHA256 Credential={user}/{scope}, SignedHeaders={signed}, Signature={key.hex()}"
 
 
+class Has(buckets.Has):
+    """`Has(["ab"], {"user": "secret"}, "Enabled")` has the secret of each further user, and what the service says about
+    the versions of a bucket: the status, None if there never was one, or the whole answer."""
+
+    def __init__(self, there=("fixture",), replies=(), versioning=None):
+        super().__init__(there, replies)
+        self.versioning = versioning
+
+
+VERSIONING = '<VersioningConfiguration xmlns="http://s3.amazonaws.com/doc/2006-03-01/">{}</VersioningConfiguration>'
+
+
 class Storage(buckets.Storage):
-    """Its `mode` has the buckets and the secret of each further user."""
+    """It also keeps the tags of each object and the versioning of its buckets, which is the same for all of them."""
 
     def parse_request(self):
         if not super().parse_request():
@@ -93,22 +105,64 @@ class Storage(buckets.Storage):
         self.seen.data, headers = super().receive()
         return self.seen.data, headers
 
+    def about(self, name):
+        """Whether the request has this subresource."""
+        return name in dict(parse_qsl(self.path.partition("?")[2], keep_blank_values=True))
+
+    def versioning(self):
+        """A request about the versioning of a bucket."""
+        name, server = self.target()[0][1:], self.server
+        state = server.mode.versioning
+        status = server.mode.get((self.command, f"{name}?versioning"))
+        if self.command == "PUT":
+            body = self.receive()[0]
+            assert body == VERSIONING.format("<Status>Enabled</Status>").encode(), body
+            if not status:
+                with server.lock:
+                    server.mode.versioning, server.versioned = "Enabled", True
+        elif isinstance(state, bytes):
+            return self.reply(200, state)
+        self.reply(status or 200, VERSIONING.format(f"<Status>{state}</Status>" if state else "").encode())
+
+    def tagging(self):
+        path, server = self.target()[0], self.server
+        body = self.receive()[0] if self.command == "PUT" else None
+        with server.lock:
+            there = path in server.objects
+            if body is not None and there:
+                assert self.headers["Content-MD5"] == hashed("md5")(body), self.headers.items()
+                server.tags[path] = body
+            tags = server.tags.pop(path, b"") if self.command == "DELETE" else server.tags.get(path, b"")
+        self.reply(404 if not there else 204 if self.command == "DELETE" else 200, tags if self.command == "GET" and there else b"")
+
+    def do_GET(self):
+        self.tagging() if self.about("tagging") else self.versioning() if self.about("versioning") else super().do_GET()
+
+    def do_PUT(self):
+        self.tagging() if self.about("tagging") else self.versioning() if self.about("versioning") else super().do_PUT()
+
+    def do_DELETE(self):
+        self.tagging() if self.about("tagging") else super().do_DELETE()
+
     def signed(self):
         """All of the headers that a PUT has to sign, which was checked already."""
         return [name.lower() for name in self.headers]
 
 
 class Server(integrity.Server):
+    version = "v{}.+="  # An item can only name one without a slash.
+
     def __init__(self, *args):
         super().__init__(*args)
-        self.seen = []
+        self.seen, self.tags = [], {}
+        self.versioned = self.mode.versioning == "Enabled"
 
 
 class Run(buckets.Run):
     service, storage = Server, Storage
 
     def __init__(self, *args, mode=None, **settings):
-        super().__init__(*args, mode=buckets.Has(["fixture"]) if mode is None else mode, **settings)
+        super().__init__(*args, mode=Has() if mode is None else mode, **settings)
         self.seen = self.server.seen
 
     def about(self, *methods, objects=True):
@@ -151,7 +205,7 @@ def headers_go_with_every_request(run, work):
     for version in 2, 4:
         for command, methods in ((engine("create", 20, *args, version=version), {"PUT": 20}),
                                  ([*stages.script(work, "Pipeline", pipeline), *args], {"PUT": 20, "GET": 20, "DELETE": 20})):
-            r = run(command, mode=buckets.Has())
+            r = run(command, mode=Has(there=()))
             assert r.code == 0 and Counter(seen.method for seen in r.about()) == methods, r.output
             # Also with those about the bucket.
             assert [seen.method for seen in r.about(objects=False)] == ["HEAD", "PUT"], r.seen
@@ -245,7 +299,7 @@ def each_path_has_its_user(run, work):
     users.write_text("/fixture/a,one,first,secret\nfixture/a/b,two,second\n\n/fixture/c d,three,third\n")
     secrets = {"one": "first,secret", "two": "second", "three": "third"}
     auth = f"--storage-auth-file={users}"
-    has = lambda: buckets.Has(["fixture"], secrets)
+    has = lambda: Has(replies=secrets)
     for version in 2, 4:
         for path, user in {"/fixture/a": "one", "/fixture/a/b/x": "two", "/fixture/c d": "three", "/fixture/e": None}.items():
             r = run(engine("create", 10, auth, version=version, path=path), mode=has())

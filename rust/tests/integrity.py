@@ -128,7 +128,7 @@ class Storage(BaseHTTPRequestHandler):
             else:
                 status = 200
                 versions = server.objects.setdefault(path, [])
-                version = f"v{server.count['PUT']}/+=" if server.versioned else ""
+                version = server.version.format(server.count["PUT"]) if server.versioned else ""
                 versions.append((version, data, meta))
                 server.stored[path] = sha(data)
         if server.mode == "slow":
@@ -183,6 +183,7 @@ class Server(ThreadingHTTPServer):
     failure = None
     # Clients other than the native one may sort the query only for its signature.
     sorts = True
+    version = "v{}/+="  # What the service calls the version that a PUT with this number leaves.
 
     def __init__(self, objects, mode, versioned, damage, handler, host="127.0.0.1"):
         super().__init__((host, 0), handler)
