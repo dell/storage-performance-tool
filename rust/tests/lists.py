@@ -175,6 +175,9 @@ def metrics_describe_the_shards(run, work):
     assert shards(run, work, SMALL, "--storage-driver-limit-concurrency=1", objects=TREE) is None
     r = run(lists(SMALL, "--load-op-list-sharding-summary=true"), objects=TREE)
     assert "INFO | StorageDriver | main | list: LIST sharding summary: no adaptive splits (6 shards observed)" in r.messages()
+    # The other lanes have shards, and the limit is reached before their pages are due.
+    r = run(lists(SMALL, "--load-op-list-sharding-summary=true", "--load-op-limit-count=4", "--load-op-limit-rate=2"), objects=TREE)
+    assert r.pages() == 1 and "(1 shards observed)" in r.messages(), r.messages()
 
 
 @case

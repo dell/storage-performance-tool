@@ -50,7 +50,8 @@ impl<C: Carrier> Connection for Lane<C> {
     const WAITS: bool = true;
 
     fn ready(&mut self) -> bool {
-        self.carrier.ready()
+        // Without a usable route, nobody else would say so.
+        !shards(&self.step.plan).is_over() && self.carrier.ready()
     }
 
     fn try_acquire(&mut self) -> bool {
@@ -62,7 +63,8 @@ impl<C: Carrier> Connection for Lane<C> {
         let shards = shards(&step.plan);
         self.turn = shards.take()?;
         let mut is_due = !shards.has_rate();
-        if is_due && self.turn.is_some() {
+        if is_due && let Some(turn) = &self.turn {
+            shards.start(turn);
             return Some(index);
         }
         // Another lane can have the route while this one waits, and nobody
@@ -76,10 +78,13 @@ impl<C: Carrier> Connection for Lane<C> {
                 return None;
             }
             is_due = true;
+            let turn = self.turn.take()?;
             if self.carrier.regain() {
+                shards.start(&turn);
+                self.turn = Some(turn);
                 return Some(index);
             }
-            shards.give_back(self.turn.take()?);
+            shards.give_back(turn);
             sleep(PAUSE).await;
         }
     }

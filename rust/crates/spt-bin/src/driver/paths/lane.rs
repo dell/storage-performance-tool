@@ -28,7 +28,7 @@ pub(crate) struct Lane {
     slots: Vec<Slot>,
     active: usize,
     /// The active slot is for the next request. Without that, its path may
-    /// have been closed since somebody chose it.
+    /// have been closed since somebody chose it. Only debug builds use this.
     chosen: bool,
     epoch: Option<u64>,
     pending: Option<Attempt>,
@@ -281,7 +281,7 @@ impl Connection for Lane {
     }
 
     async fn prepare(&mut self, index: u64) -> Result<(), Failure> {
-        debug_assert!(self.chosen, "{UNCHOSEN}");
+        debug_assert!(std::mem::take(&mut self.chosen), "{UNCHOSEN}");
         self.pending = Some(Attempt::Queued);
         self.setup_error = None;
         let mut epoch = self.epoch.take();
@@ -586,7 +586,7 @@ impl Carrier for Lane {
     }
 
     async fn open(&mut self) -> Result<(), RequestError> {
-        debug_assert!(self.chosen, "{UNCHOSEN}");
+        debug_assert!(std::mem::take(&mut self.chosen), "{UNCHOSEN}");
         self.pending = Some(Attempt::Queued);
         let mut epoch = self.epoch.take();
         let slot = &mut self.slots[self.active];

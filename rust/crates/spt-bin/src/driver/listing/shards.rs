@@ -223,7 +223,8 @@ impl Shards {
 
     /// Whether no other page is listed.
     pub fn is_over(&self) -> bool {
-        self.state().over
+        let state = self.state();
+        state.over || state.open == 0
     }
 
     /// The next page, if there is one right now. None if there will never be
@@ -233,16 +234,17 @@ impl Shards {
         if state.over || state.open == 0 {
             return None;
         }
-        let turn = state.waiting.pop_front();
-        if let Some(turn) = &turn
-            && let Some(shard) = state.shards.get_mut(turn.place)
-        {
+        Some(state.waiting.pop_front())
+    }
+
+    /// The page goes out now.
+    pub fn start(&self, turn: &Turn) {
+        if let Some(shard) = self.state().shards.get_mut(turn.place) {
             shard.last = now();
             if shard.first == 0 {
                 (shard.first, shard.active) = (shard.last, true);
             }
         }
-        Some(turn)
     }
 
     /// The lane that took the page has no way to ask for it. Another one may.
@@ -508,17 +510,21 @@ mod tests {
         let mut row = json!({});
         shards.describe(&mut row);
         assert_eq!((row, shards.summary()), (json!({}), None));
-        // No lane ever gets to the last one.
+        // No lane ever asks for a page of the last one.
         shards.divide(["a/x", "a/y", "a/z"].map(str::to_owned).into());
         let first = shards.take().unwrap().unwrap();
         // Another lane gets the page that this one cannot ask for.
         shards.give_back(first);
         let first = now_or_never(&shards).unwrap().unwrap();
         assert_eq!(first.part.prefix, "a/x");
+        shards.start(&first);
         let time = Duration::from_millis(3);
         shards.advance(first, page(&["a/x1", "a/x2"], &[], Some("t")), time);
         let second = shards.take().unwrap().unwrap();
+        shards.start(&second);
         shards.advance(second, page(&["a/y1"], &[], None), time * 2);
+        let third = shards.take().unwrap().unwrap();
+        shards.give_back(third);
         let mut row = json!({});
         shards.describe(&mut row);
         let all = &row["list_shards"];
