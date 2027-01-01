@@ -144,7 +144,10 @@ impl Selection {
                 return Err("NIC Sets require IPv4 endpoints".into());
             }
             settings["storage"]["net"]["node"]["addrs"] = serde_json::json!([endpoint]);
-            clients.push(ClientConfig::from_config(&settings)?);
+            clients.push(match clients.first() {
+                Some(first) => ClientConfig::beside(first, &settings)?,
+                None => ClientConfig::from_config(&settings)?,
+            });
         }
         Ok(Self {
             interfaces,

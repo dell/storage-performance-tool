@@ -207,7 +207,7 @@ impl Client {
             part,
             SystemTime::now(),
             &mut self.head,
-        );
+        )?;
         reply.sent = true;
         let result = self
             .connection

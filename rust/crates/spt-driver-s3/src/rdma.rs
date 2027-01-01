@@ -2,6 +2,7 @@
 //! transport owns the registration for the lifetime of the request.
 use super::{
     Client, Object, Visitor,
+    signing::Unmade,
     signing::{Extended, Names, Payload, Query},
 };
 use std::{fmt, time::SystemTime};
@@ -32,6 +33,14 @@ pub enum Error {
     Http(u16),
     Declined,
     Protocol,
+    /// See [RequestError::Expression](crate::RequestError::Expression).
+    Expression(&'static str),
+}
+
+impl From<Unmade> for Error {
+    fn from(Unmade(what): Unmade) -> Self {
+        Self::Expression(what)
+    }
 }
 
 /// A remote memory capability. Keep it out of diagnostics, including Debug.
@@ -214,7 +223,7 @@ impl Client {
             },
             SystemTime::now(),
             &mut self.head,
-        );
+        )?;
         let mut reply = Reply {
             status: None,
             bytes: None,

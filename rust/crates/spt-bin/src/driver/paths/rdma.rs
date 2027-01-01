@@ -849,6 +849,9 @@ mod fabric {
                 Some(Err(Error::Protocol)) => {
                     return Outcome::Failed(RequestError::RdmaProtocol);
                 }
+                Some(Err(Error::Expression(what))) => {
+                    return Outcome::Failed(RequestError::Expression(what));
+                }
                 Some(Err(Error::Transport | Error::InvalidPath)) => {
                     return Outcome::Failed(RequestError::Transport);
                 }

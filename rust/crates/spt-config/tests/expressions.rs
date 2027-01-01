@@ -1,6 +1,6 @@
 //! Initialization expressions through the same getters, flags and overlays as the engine.
 use serde_json::json;
-use spt_config::Config;
+use spt_config::{Config, Template};
 use std::collections::HashMap;
 use std::{collections::BTreeSet, process::Command};
 
@@ -239,5 +239,66 @@ fn malformed_or_oversized_values_leave_the_snapshot_unchanged() {
             "{body}"
         );
         assert_eq!(config.values(), original.values());
+    }
+}
+
+#[test]
+fn a_template_is_evaluated_for_each_use() {
+    let uses = |text: &str| {
+        let template = Template::parse(text).unwrap();
+        [(); 3].map(|()| template.now())
+    };
+    for (text, values) in [
+        ("plain", ["plain"; 3]),
+        ("${this.last() + 1}%{41}", ["42", "43", "44"]),
+        // Without an initial value there is nothing at first, which counts as 0.
+        ("${this.last() + 1}", ["1", "2", "3"]),
+        ("${this.last()}", [""; 3]),
+        (
+            "a%{1 + 1}b${2 * this.last()}%{3}-%{'x'}",
+            ["a2b6-x", "a2b12-x", "a2b24-x"],
+        ),
+        (
+            "${string:join('/', this.last(), 'a')}%{'é'}",
+            ["é/a", "é/a/a", "é/a/a/a"],
+        ),
+        (
+            "${int64:xorShift(this.last())}%{-345}",
+            ["11188311255", "389169941639432743", "-3238630585996613119"],
+        ),
+        // Nothing of these is an expression.
+        ("${} $ {1} %{} #{ ${1", ["${} $ {1} %{} #{ ${1"; 3]),
+        // It has a value at first, and its later ones are empty.
+        (
+            "<${1000 div (this.last() - 1)}%{1001}>",
+            ["<1.0>", "<>", "<>"],
+        ),
+    ] {
+        assert_eq!(uses(text), values, "{text}");
+    }
+    for (text, kinds) in [("${rnd.nextLong()}", 2), ("%{rnd.nextLong()}", 1)] {
+        assert_eq!(BTreeSet::from(uses(text)).len().min(2), kinds, "{text}");
+    }
+    // This one changes with the time and not with each use.
+    let often = Template::parse("#{this.last() + 1}%{0}").unwrap();
+    let now = std::time::Instant::now();
+    let mut last = String::new();
+    while now.elapsed().as_millis() < 20 {
+        last = often.now();
+    }
+    assert!((2..=21).contains(&last.parse().unwrap()), "{last}");
+    for bad in [
+        "${canary}",
+        "a${1 +}",
+        "%{this.last()}",
+        "${env:get('canary')}",
+        "${1}%{1 / 0}",
+        "${1 / 0}",
+    ] {
+        let reason = Template::parse(bad).err().unwrap();
+        assert!(
+            reason.contains("expression") && !reason.contains("canary"),
+            "{bad}"
+        );
     }
 }

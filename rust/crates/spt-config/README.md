@@ -74,13 +74,16 @@ belong to admission.
   element. Shipped lists keep their YAML types. A map takes an arbitrary
   key after its final path separator, including dashes. Header names must
   be HTTP tokens. Nested or null map entries fail before reporting.
-* Only initialization expressions are evaluated. Naming seeds take an
+* Loading evaluates only initialization expressions. Naming seeds take an
   integer or a single integer expression. Local steps keep an explicitly
   resolved seed. The [distributed planner](../spt-cluster/README.md)
   re-evaluates explicit RANDOM expressions per generator using the original
   environment snapshot. Participant copies retain neither that snapshot nor
   the seed expression. Naming prefixes, output paths,
   HTTP header values and URI arguments accept composite `%{...}` strings.
+  Headers and arguments with `${...}` or `#{...}` stay as they were given. A
+  driver makes a `Template` of each, which gives the text for one request after
+  the other.
   An output path stays as it was given until `Config::settle_output` evaluates
   it for one step, whose loads share the result.
   The shipped HTTP Date resolves its initial value once. Refreshing Date
@@ -99,11 +102,11 @@ belong to admission.
   the full JUEL language and arbitrary Java method calls are unsupported.
   Numeric edge cases and random streams can differ from the JVM.
 * Input and output are limited to 16 KiB per expression-bearing value,
-  nesting to 24 levels and argument lists to 64 elements. Dynamic `${...}`
-  and `#{...}` expressions and self-reference fail explicitly apart from the
-  shipped HTTP Date initializer. In a script, a later `config()` may still
-  replace a dynamic one. Evaluation starts no threads, runs no
-  JavaScript and adds no per-operation work.
+  nesting to 24 levels and argument lists to 64 elements. Outside of headers
+  and arguments, dynamic `${...}` and `#{...}` expressions and self-reference
+  fail explicitly. In a script, a later `config()` may still
+  replace a dynamic one. Evaluation starts no threads and runs no JavaScript.
+  Only steps with a `Template` evaluate anything for an operation.
 
 ## Verification
 

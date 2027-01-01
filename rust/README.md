@@ -585,7 +585,7 @@ engine do the rest. Put them into a script, or behind `--engine-override`:
 
 | Setting | Effect |
 |---|---|
-| `storage.net.http.headers.NAME` | Send this header with every request. |
+| `storage.net.http.headers.NAME` | Send this header with every request. Its value can [change](#headers-and-arguments-that-change). |
 | `storage.net.http.uri.args.NAME` | Add `NAME=VALUE` to the requests for whole objects, and to those that look at or create a bucket. Both need percent-encoding where a URL does. As in v5, requests with a query of their own do not have it: for versions, tags, lists and the deletion of many objects. Arguments that only SPT itself sends are refused, as a request with one is about something else than the object: `versionId`, `tagging`, `partNumber`, `uploadId`, `uploads`, `delete`, `versioning` and `versions`. |
 | `storage.net.http.read.metadata.only=true` | READ sends HEAD requests, and moves no data. |
 | `storage.auth.file` | Lines with a path, a user and a secret, separated by commas. The user of the longest path that has the object signs its requests. Nobody signs those of other objects. |
@@ -611,10 +611,50 @@ for each bucket whose versioning SPT has turned on, or could not turn on.
 If it was on already, `messages.log` says so. SPT never turns on what somebody has
 suspended, and never turns it off again.
 
-Rules and differences from v5:
+### Headers and arguments that change
 
-- Values of headers, arguments and tags are fixed. Expressions that give a new one for
-  each request are not supported yet. SPT refuses headers that it sets itself.
+Names and values of headers and arguments can have the
+[expressions of v5](../engine/core/spt-base/src/main/java/com/dell/spt/base/config/el/README.md),
+so that each request gets its own:
+
+| Expression | Evaluated |
+|---|---|
+| `%{...}` | Once, when the step starts |
+| `${...}` | For each request |
+| `#{...}` | When a request needs it, but at most once per millisecond |
+
+`%{...}` directly behind one of the others is its first value, and `this.last()` is the
+value before. This step numbers its requests in the header `X-Request`, and sends the
+time in `X-Sent`:
+
+```javascript
+Load.config({
+    "load": {"op": {"limit": {"count": 1000}}},
+    "storage": {"net": {"http": {"headers": {
+        "X-Request": "${this.last() + 1}%{0}",
+        "X-Sent": "#{date:formatNowIso8601()}%{date:formatNowIso8601()}"
+    }}}}
+}).run();
+```
+
+All requests of a step on one host share the values, also those that look at the bucket.
+Two headers with the same text share them as well. Each worker evaluates texts with
+`${...}` or `#{...}` for itself. Differences from v5:
+
+- Each `${...}` value goes to exactly one request. In v5, two requests at the same time can
+  get the same one.
+- An expression needs a value when the step starts. Otherwise the step is refused, while v5
+  sends an empty text. Write a first value behind an expression with `this.last()`.
+- If a later evaluation fails, `${...}` is empty, as in v5, and `#{...}` keeps its value.
+- A request fails, and is not sent, if an expression gives it a header or argument that
+  SPT sets itself, that is there already, or that HTTP does not permit. `errors.log` names
+  the reason.
+- Comparisons and `?:` are not supported, and `env:get` only knows the
+  [names of the settings](crates/spt-config/README.md#expression-environment).
+
+### Rules and differences from v5
+
+- SPT refuses headers that it sets itself. Values of tags are fixed.
 - Only requests that write an object have its checksum.
 - Tagging needs steps of their own with `storage.driver.type=s3`. It does not go with
   CREATE, mixed steps, ranged reads or integrity verification. UPDATE has no other use:

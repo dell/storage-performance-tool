@@ -4,6 +4,7 @@ mod participant;
 pub use participant::LIMIT as PARTICIPANT_BYTES;
 
 use expression::Environment;
+pub use expression::Template;
 
 use serde_json::{Value, json};
 use spt_core::buckets;
@@ -31,8 +32,10 @@ const HEADERS: &str = "storage-net-http-headers";
 const QUERY: &str = "storage-net-http-uri-args";
 const SEED: &str = "item-naming-seed";
 const OUTPUT: &str = "item-output-path";
-/// The settings that can be expressions.
+/// The settings that can be expressions. A step can only evaluate those of
+/// [REPEATED] again and again.
 const EXPRESSIONS: [&str; 5] = [SEED, "item-naming-prefix", OUTPUT, HEADERS, QUERY];
+const REPEATED: [&str; 2] = [HEADERS, QUERY];
 
 /// Name, type and default under `storage.rdma`. See ADR 0012.
 const NATIVE_RDMA: [(&str, &str, &str); 2] = [
@@ -421,11 +424,9 @@ fn check(values: &Value) -> Result<(), String> {
             "storage driver unavailable in this build profile, rebuild with --features {feature}"
         ));
     }
-    for path in EXPRESSIONS {
+    for path in EXPRESSIONS.iter().filter(|path| !REPEATED.contains(path)) {
         let value = path.split('-').fold(values, |value, part| &value[part]);
-        let dynamic = |value: &Value| value.as_str().is_some_and(expression::dynamic);
-        let entries = value.as_object().into_iter().flat_map(|map| map.values());
-        if dynamic(value) || entries.into_iter().any(dynamic) {
+        if value.as_str().is_some_and(expression::dynamic) {
             return Err(format!(
                 "unsupported dynamic configuration expression in {path}"
             ));
@@ -469,6 +470,7 @@ fn valid_map_key(path: &str, key: &str) -> bool {
     !key.is_empty()
         && !key.chars().any(char::is_control)
         && (path != HEADERS
+            || buckets::has_marker(key)
             || key
                 .bytes()
                 .all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b)))

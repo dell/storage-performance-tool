@@ -2808,6 +2808,7 @@ dependencies = [
  "rcgen",
  "rustls",
  "serde_json",
+ "spt-config",
  "spt-core",
  "spt-http",
  "tokio",

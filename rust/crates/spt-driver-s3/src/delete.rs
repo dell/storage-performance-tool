@@ -319,7 +319,7 @@ impl Client {
             payload,
             SystemTime::now(),
             &mut self.head,
-        );
+        )?;
         match self.exchange(body, &mut answer.body).await?.status {
             200..300 => Ok(()),
             status => Err(RequestError::Http(status)),

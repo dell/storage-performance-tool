@@ -333,7 +333,7 @@ impl Client {
             payload,
             SystemTime::now(),
             &mut self.head,
-        );
+        )?;
         let body = tags.map_or("", |tags| &tags.text).as_bytes();
         let response = self.exchange(body, visit).await?;
         Self::transferred(method, &[], response).map(|_| 0)
@@ -392,7 +392,7 @@ impl Client {
             payload,
             SystemTime::now(),
             &mut self.head,
-        );
+        )?;
         let body = document.map_or("", |document| &document.text).as_bytes();
         Ok(self.exchange(body, visit).await?.status)
     }

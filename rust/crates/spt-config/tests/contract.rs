@@ -351,10 +351,6 @@ fn invalid_or_unbounded_expressions_fail_closed() {
             json!({"item-naming-seed":"${1}"}),
             json!({"item-naming-seed":1}),
         ),
-        (
-            json!({"storage-net-http-headers":{"X-Test":"#{date:now()}"}}),
-            json!({"storage-net-http-headers-X-Test":"a"}),
-        ),
     ] {
         let mut step = c.clone();
         step.merge(&given).unwrap();
@@ -363,6 +359,18 @@ fn invalid_or_unbounded_expressions_fail_closed() {
         step.merge(&last).unwrap();
         step.check().unwrap();
     }
+    // A running step evaluates these, and the driver looks at them first.
+    let text = "${this.last() + 1}%{0}";
+    for path in [
+        "storage-net-http-headers-X-Test",
+        "storage-net-http-uri-args-x",
+    ] {
+        c.merge(&json!({path: text})).unwrap();
+        c.check().unwrap();
+    }
+    let http = &c.values()["storage"]["net"]["http"];
+    assert_eq!(http["headers"]["X-Test"], text);
+    assert_eq!(http["uri"]["args"]["x"], text);
 }
 
 #[test]

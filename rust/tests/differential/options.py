@@ -58,6 +58,15 @@ for version in 2, 4:
     case(f"update-tags-v{version}", [load("update", input=OLD)], [40], *TAGS, objects=40, version=version)
     case(f"versions-v{version}", [load("create", 40), load("read"), load("delete")], [40] * 3, VERSIONS, *SERIAL,
          versioning="Enabled", version=version)
+# One request after the other, as v5 can use a value twice. Headers with the same text share its values.
+for version in 2, 4:
+    case(f"expressions-v{version}", [load("create", 40)], [40], *SERIAL, version=version, *[
+        f"--storage-net-http-{name}={value}" for name, value in {
+            "headers-x-amz-meta-n": "no ${this.last() + 1}%{0}", "headers-X-%{'own'}-${'a'}": "${int64:xorShift(this.last())}%{7}",
+            "headers-X-1": "<${this.last() * 2}%{1}>", "headers-X-2": "<${this.last() * 2}%{1}>", "headers-Content-Type": "text/${'plain'}",
+            "headers-X-Empty": "<${1 mod this.last()}%{1}>", "uri-args-n": "${this.last() + 1}", "uri-args-b": "x%2F${'z'}",
+        }.items()])
+    CASES[f"expressions-v{version}"]["threads"] = 1
 unknown = options.VERSIONING.format("<Status>On hold</Status>").encode()
 for name, (versioning, replies) in {"never": (None, ()), "suspended": ("Suspended", ()), "unknown": (unknown, ()),
                                     "unreadable": (b"<Error/>", ()), "closed": (None, {("GET", "fixture?versioning"): 403}),
@@ -103,7 +112,8 @@ class Pair(steps.Pair):
         about = lambda seen: (seen.method, options.unquote(seen.target.partition("?")[0]),
                               sorted((name, "its own" if name == "versionId" else value) for name, value in
                                      parse_qsl(seen.target.partition("?")[2], keep_blank_values=True)), seen.user,
-                              sorted({(name.lower(), value) for name, value in seen.headers.items() if name.lower() not in
+                              # Which of these two comes first is up to a hash map in v5.
+                              sorted({(re.sub("^x-[12]$", "x-1-2", name.lower()), value) for name, value in seen.headers.items() if name.lower() not in
                                       (*OWN, *(["content-md5"] if digested(seen) else []))} - {empty}),
                               sorted(seen.data.split(b"\n")) if tagged(seen) else hashlib.sha256(seen.data or b"").hexdigest())
         entries = list(map(about, server.seen))

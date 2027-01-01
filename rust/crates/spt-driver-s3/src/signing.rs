@@ -1,7 +1,7 @@
 //! Path-style S3 signing. The request target and Host are final before
 //! signing. Only the daily V4 key changes on a connection.
 
-use crate::options::{Checksum, Options};
+use crate::options::{Checksum, Made, Options};
 use aws_lc_rs::{digest, hmac};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use httpdate::HttpDate;
@@ -67,6 +67,11 @@ fn hex256(value: &[u8]) -> [u8; 64] {
     hex::encode_to_slice(value, &mut out).expect("SHA-256 is 32 bytes");
     out
 }
+
+/// Why a request cannot be made. Only expressions in the settings can have
+/// such a value.
+#[derive(Debug)]
+pub(super) struct Unmade(pub &'static str);
 
 /// Ordinary requests specialize to a byte count with no extra headers.
 pub(super) trait Payload {
@@ -248,7 +253,7 @@ impl Signer {
         payload: P,
         now: SystemTime,
         out: &mut String,
-    ) {
+    ) -> Result<(), Unmade> {
         let Credentials {
             uid,
             region,
@@ -347,6 +352,7 @@ impl Signer {
                 write!(out, "x-amz-date: {timestamp}\r\nx-amz-content-sha256: {hash_header}\r\nAuthorization: AWS4-HMAC-SHA256 Credential={uid}/{date}/{region}/s3/aws4_request, SignedHeaders={signed}, Signature={signature}\r\n\r\n").unwrap();
             }
         }
+        Ok(())
     }
 }
 
@@ -392,7 +398,7 @@ impl Signer {
         payload: &P,
         now: SystemTime,
         out: &mut String,
-    ) {
+    ) -> Result<(), Unmade> {
         let Credentials {
             region,
             host,
@@ -402,14 +408,22 @@ impl Signer {
         let length = payload.length();
         let query = payload.query();
         let object = path[1..].contains('/');
-        let arguments = options.arguments.as_ref();
+        let (mut made, mut own) = (Made::default(), None);
+        if let Some(live) = &options.live {
+            if P::WHOLE && query.is_none() {
+                own = live.arguments().map_err(Unmade)?;
+            }
+            made = live.headers().map_err(Unmade)?;
+        }
+        let arguments = own.as_ref().or(options.arguments.as_ref());
         let arguments = arguments.filter(|_| P::WHOLE && query.is_none());
         let method = if options.head && P::WHOLE && object && method == "GET" {
             "HEAD"
         } else {
             method
         };
-        let kind = payload.kind().or(options.content_type.as_deref());
+        let kind = made.content_type.as_ref().or(options.content_type.as_ref());
+        let kind = payload.kind().or(kind.map(String::as_str));
         // Of the data of an object, and not of what a request says about it.
         let data = object && method == "PUT" && payload.document().is_none();
         let checksum = options.checksum.filter(|_| data);
@@ -436,7 +450,8 @@ impl Signer {
         }
         write!(
             out,
-            " HTTP/1.1\r\nHost: {host}\r\nContent-Length: {length}\r\n{fixed}"
+            " HTTP/1.1\r\nHost: {host}\r\nContent-Length: {length}\r\n{fixed}{}",
+            made.lines
         )
         .unwrap();
         for (name, value) in [("Content-MD5", md5), ("Content-Type", kind)] {
@@ -452,7 +467,8 @@ impl Signer {
 
         // As `x-amz-*`, by which version 2 knows them.
         let mut signed: Vec<(&str, &str)> = Vec::with_capacity(16);
-        signed.extend(options.signed.iter().map(|(k, v)| (k.as_str(), v.as_str())));
+        let own = options.signed.iter().chain(&made.signed);
+        signed.extend(own.map(|(k, v)| (k.as_str(), v.as_str())));
         payload.each(&mut |name, value| signed.push((name, value)));
         signed.extend(checksum.map(|(name, value)| (*name, value.as_str())));
 
@@ -466,7 +482,7 @@ impl Signer {
             // As in v5, nobody signs for a path that has no user.
             Some(None) => {
                 write!(out, "Date: {}\r\n\r\n", HttpDate::from(now)).unwrap();
-                return;
+                return Ok(());
             }
         };
         let buf = &mut self.scratch;
@@ -522,14 +538,20 @@ impl Signer {
                 write!(out, "x-amz-date: {timestamp}\r\nx-amz-content-sha256: {hash_header}\r\nAuthorization: AWS4-HMAC-SHA256 Credential={uid}/{date}/{region}/s3/aws4_request, SignedHeaders={names}, Signature={signature}\r\n\r\n").unwrap();
             }
         }
+        Ok(())
     }
 }
 
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use crate::options::{Arguments, Users};
+    use crate::options::{Arguments, Live, Rules, Users};
     use std::time::{Duration, UNIX_EPOCH};
+
+    fn joined(all: &[(&str, &str)]) -> String {
+        let all: Vec<_> = all.iter().map(|(k, v)| format!("{k}={v}")).collect();
+        all.join("&")
+    }
 
     /// A step without options sends the same with the code for those.
     pub(crate) fn both<P: Payload + Copy>(
@@ -550,8 +572,12 @@ pub(crate) mod tests {
             options: Some(Arc::default()),
         };
         let mut other = String::new();
-        signer.headers(&with_options, method, path, payload, now, &mut other);
-        signer.headers(credentials, method, path, payload, now, out);
+        signer
+            .headers(&with_options, method, path, payload, now, &mut other)
+            .unwrap();
+        signer
+            .headers(credentials, method, path, payload, now, out)
+            .unwrap();
         assert_eq!(*out, other);
     }
 
@@ -591,59 +617,90 @@ pub(crate) mod tests {
                 options: Some(Arc::new(Options {
                     signed: own.map(|(k, v)| (k.into(), v.into())).into(),
                     content_type: Some("text/plain".into()),
-                    arguments: Arguments::new(arguments.into_iter()).unwrap(),
+                    arguments: Some(Arguments::new(joined(&arguments)).unwrap()),
                     checksum: Some(checksum),
                     users,
+                    live: None,
                     head: true,
                 })),
             };
-            let plain = credentials(Checksum::Crc32, None);
-            let created = Extended {
-                body: b"Hello world",
-                sha256: None,
-                query: None,
-                headers: &meta,
+            // The same, as what expressions give.
+            let lively = |mut fixed: Credentials| {
+                let options = Arc::get_mut(fixed.options.as_mut().unwrap()).unwrap();
+                let headers = [
+                    ("x-amz-%{'acl'}", "${'private'}"),
+                    ("X-Amz-Storage-Class", "A #{'B'}"),
+                    ("content-type", "text/${'plain'}"),
+                ];
+                let arguments = Some("b=${'x/y'}&a=${this.last()}%{1}");
+                let rules = Rules::new(version, true);
+                options.live = Some(Arc::new(Live::parse(&headers, arguments, &rules).unwrap()));
+                (options.signed, options.content_type, options.arguments) = Default::default();
+                fixed
             };
-            let object = "/bucket/k%20ey";
-            signer.headers(&plain, "PUT", object, created, time, &mut out);
-            assert!(out.starts_with("PUT /bucket/k%20ey?b=x/y&a=1 HTTP/1.1\r\n"));
-            assert!(out.contains("\r\nContent-Type: text/plain\r\n"));
-            assert!(out.contains("\r\nContent-Length: 11\r\n"));
-            assert!(out.contains("\r\nx-amz-checksum-crc32:i9aeUg==\r\n"));
-            assert!(out.contains("\r\nx-amz-meta-a:1\r\n"));
-            assert!(
-                out.ends_with(&format!("{}\r\n\r\n", signatures[0])),
-                "{out}"
-            );
+            for plain in [
+                credentials(Checksum::Crc32, None),
+                lively(credentials(Checksum::Crc32, None)),
+            ] {
+                let created = Extended {
+                    body: b"Hello world",
+                    sha256: None,
+                    query: None,
+                    headers: &meta,
+                };
+                let object = "/bucket/k%20ey";
+                signer
+                    .headers(&plain, "PUT", object, created, time, &mut out)
+                    .unwrap();
+                assert!(out.starts_with("PUT /bucket/k%20ey?b=x/y&a=1 HTTP/1.1\r\n"));
+                assert!(out.contains("\r\nContent-Type: text/plain\r\n"));
+                assert!(out.contains("\r\nContent-Length: 11\r\n"));
+                assert!(out.contains("\r\nx-amz-checksum-crc32:i9aeUg==\r\n"));
+                assert!(out.contains("\r\nx-amz-meta-a:1\r\n"));
+                assert!(
+                    out.ends_with(&format!("{}\r\n\r\n", signatures[0])),
+                    "{out}"
+                );
 
-            let none = &[][..];
-            signer.headers(&plain, "GET", object, none, time, &mut out);
-            assert!(out.starts_with("HEAD /bucket/k%20ey?b=x/y&a=1 HTTP/1.1\r\n"));
-            assert!(!out.contains("checksum"));
-            assert!(
-                out.ends_with(&format!("{}\r\n\r\n", signatures[1])),
-                "{out}"
-            );
-            signer.headers(&plain, "GET", "/bucket", none, time, &mut out);
-            assert!(out.starts_with("GET /bucket?b=x/y&a=1 HTTP/1.1\r\n"));
-            let part = Part {
-                first: 0,
-                last: 4,
-                query: None,
-            };
-            signer.headers(&plain, "GET", object, part, time, &mut out);
-            assert!(out.starts_with("GET /bucket/k%20ey HTTP/1.1\r\n"));
+                let none = &[][..];
+                signer
+                    .headers(&plain, "GET", object, none, time, &mut out)
+                    .unwrap();
+                assert!(out.starts_with("HEAD /bucket/k%20ey?b=x/y&a=1 HTTP/1.1\r\n"));
+                assert!(!out.contains("checksum"));
+                assert!(
+                    out.ends_with(&format!("{}\r\n\r\n", signatures[1])),
+                    "{out}"
+                );
+                signer
+                    .headers(&plain, "GET", "/bucket", none, time, &mut out)
+                    .unwrap();
+                assert!(out.starts_with("GET /bucket?b=x/y&a=1 HTTP/1.1\r\n"));
+                let part = Part {
+                    first: 0,
+                    last: 4,
+                    query: None,
+                };
+                signer
+                    .headers(&plain, "GET", object, part, time, &mut out)
+                    .unwrap();
+                assert!(out.starts_with("GET /bucket/k%20ey HTTP/1.1\r\n"));
+            }
 
             let users = Users::parse("bucket/u,example,other", version).unwrap();
             let several = credentials(Checksum::Md5, Some(users));
             let body = &b"Hello world"[..];
-            signer.headers(&several, "PUT", "/bucket/u/k", body, time, &mut out);
+            signer
+                .headers(&several, "PUT", "/bucket/u/k", body, time, &mut out)
+                .unwrap();
             assert!(out.contains("\r\nContent-MD5: PiWWCnnbxptnTNTsZ6csYg==\r\n"));
             assert!(
                 out.ends_with(&format!("{}\r\n\r\n", signatures[2])),
                 "{out}"
             );
-            signer.headers(&several, "PUT", "/bucket/v", body, time, &mut out);
+            signer
+                .headers(&several, "PUT", "/bucket/v", body, time, &mut out)
+                .unwrap();
             assert!(!out.contains("Authorization"));
             assert!(out.ends_with("\r\nDate: Tue, 14 Nov 2023 22:13:20 GMT\r\n\r\n"));
         }
@@ -665,13 +722,15 @@ pub(crate) mod tests {
             fixed: "User-Agent: spt\r\n".into(),
             key: Secret::new(2, "sample").unwrap(),
             options: Some(Arc::new(Options {
-                arguments: Arguments::new(arguments.into_iter()).unwrap(),
+                arguments: Some(Arguments::new(joined(&arguments)).unwrap()),
                 ..Options::default()
             })),
         };
         let time = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
         let (path, mut out) = ("/bucket/k", String::new());
-        Signer::default().headers(&credentials, "GET", path, &[][..], time, &mut out);
+        Signer::default()
+            .headers(&credentials, "GET", path, &[][..], time, &mut out)
+            .unwrap();
         assert!(out.starts_with(
             "GET /bucket/k?website=x%2By&own=1&response-content-type=a/b&acl= HTTP/1.1\r\n"
         ));

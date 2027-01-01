@@ -1,7 +1,12 @@
-//! A bounded interpreter for initialization expressions. No JavaScript, reflection,
-//! ambient environment lookup, background refresh tasks or per-operation evaluation.
+//! A bounded interpreter for the expressions in settings. No JavaScript, reflection,
+//! ambient environment lookup or background tasks. Most are for the start of a
+//! step. A [Template] has those that are evaluated again and again.
 use serde_json::Value;
-use std::{collections::BTreeMap, sync::OnceLock, time::Instant};
+use std::{
+    collections::BTreeMap,
+    sync::{Mutex, OnceLock},
+    time::{Duration, Instant},
+};
 use time::OffsetDateTime;
 
 pub(super) const LIMIT: usize = 16 * 1024;
@@ -78,11 +83,7 @@ pub(super) fn resolve(input: &str, seed: bool, env: &Environment) -> Result<Valu
     let mut out = String::new();
     while let Some((prefix, tail)) = rest.split_once("%{") {
         let (body, suffix) = tail.split_once('}').ok_or(INVALID)?;
-        let mut parser = Parser(body, env);
-        let result = parser.expr(0, 0)?;
-        if !parser.0.trim().is_empty() {
-            return Err(INVALID);
-        }
+        let result = evaluate(body, env, None)?;
         if seed {
             return match result {
                 El::Int(i) if prefix.is_empty() && suffix.is_empty() => Ok(Value::from(i)),
@@ -103,7 +104,117 @@ pub(super) fn resolve(input: &str, seed: bool, env: &Environment) -> Result<Valu
     Ok(Value::String(out))
 }
 
+fn evaluate(body: &str, env: &Environment, last: Option<&El>) -> Result<El> {
+    let mut parser = Parser(body, env, last);
+    let result = parser.expr(0, 0)?;
+    if !parser.0.trim().is_empty() {
+        return Err(INVALID);
+    }
+    Ok(result)
+}
+
+/// A text with expressions whose values can differ each time that it is used:
+/// `${...}` is evaluated for each use, and `#{...}` for the first one after
+/// a millisecond, as in v5, where a background task does that. An initial value
+/// `%{...}` can follow either. Alone, it is evaluated once.
+pub struct Template {
+    pieces: Vec<Piece>,
+    environment: Environment,
+}
+
+enum Piece {
+    Text(String),
+    Live(Live),
+}
+
+struct Live {
+    body: String,
+    every: Duration,
+    /// The last value, and when it was evaluated.
+    state: Mutex<(El, Option<Instant>)>,
+}
+
+/// The body of an expression with this mark at the start of `text`, and what
+/// follows it.
+fn expression<'a>(text: &'a str, mark: &str) -> Option<(&'a str, &'a str)> {
+    let found = text.strip_prefix(mark)?.split_once('}')?;
+    (!found.0.is_empty()).then_some(found)
+}
+
+impl Template {
+    /// Each expression has to have a value now. Later one without is empty.
+    pub fn parse(text: &str) -> Result<Self> {
+        if text.len() > LIMIT {
+            return Err(TOO_LARGE);
+        }
+        let environment = Environment::local();
+        let mut pieces = Vec::new();
+        let mut plain = String::new();
+        let mut rest = text;
+        while let Some(next) = rest.chars().next() {
+            let live = [("${", Duration::ZERO), ("#{", Duration::from_millis(1))];
+            let live =
+                (live.iter()).find_map(|(mark, every)| Some((expression(rest, mark)?, *every)));
+            if live.is_none() && expression(rest, "%{").is_none() {
+                plain.push(next);
+                rest = &rest[next.len_utf8()..];
+                continue;
+            }
+            let ((body, tail), every) = live.map_or((("", rest), None), |(a, b)| (a, Some(b)));
+            rest = tail;
+            let mut initial = El::Null;
+            if let Some((body, tail)) = expression(rest, "%{") {
+                initial = evaluate(body, &environment, None)?;
+                rest = tail;
+            }
+            let Some(every) = every else {
+                plain.push_str(&initial.text()?);
+                continue;
+            };
+            evaluate(body, &environment, Some(&initial))?.text()?;
+            pieces.push(Piece::Text(std::mem::take(&mut plain)));
+            pieces.push(Piece::Live(Live {
+                body: body.into(),
+                every,
+                state: Mutex::new((initial, None)),
+            }));
+        }
+        pieces.push(Piece::Text(plain));
+        Ok(Self {
+            pieces,
+            environment,
+        })
+    }
+
+    pub fn now(&self) -> String {
+        let mut out = String::new();
+        for piece in &self.pieces {
+            match piece {
+                Piece::Text(text) => out.push_str(text),
+                Piece::Live(live) => {
+                    let mut state = live.state.lock().unwrap();
+                    let (last, when) = &mut *state;
+                    if when.is_none_or(|when| when.elapsed() >= live.every) {
+                        *when = Some(Instant::now());
+                        match evaluate(&live.body, &self.environment, Some(last)) {
+                            Ok(value) => *last = value,
+                            // As in v5. The next one still knows the last value.
+                            Err(_) if live.every.is_zero() => continue,
+                            Err(_) => {}
+                        }
+                    }
+                    out.push_str(&last.text().unwrap_or_default());
+                }
+            }
+        }
+        out
+    }
+}
+
+#[derive(Clone)]
 enum El {
+    /// There was no value yet.
+    Null,
     Int(i64),
     Float(f64),
     Single(f32),
@@ -131,6 +242,7 @@ fn decimal<T: std::fmt::Debug + std::fmt::UpperExp + Into<f64> + Copy>(f: T) -> 
 impl El {
     fn text(&self) -> Result<String> {
         match self {
+            Self::Null => Ok(String::new()),
             Self::Int(i) => Ok(i.to_string()),
             Self::Float(f) => Ok(decimal(*f)),
             Self::Single(f) => Ok(decimal(*f)),
@@ -142,6 +254,7 @@ impl El {
 
     fn integer(&self) -> Result<i64> {
         match self {
+            Self::Null => Ok(0),
             Self::Int(i) => Ok(*i),
             Self::Float(f) => Ok(*f as i64),
             Self::Single(f) => Ok(*f as i64),
@@ -162,6 +275,7 @@ impl El {
 
     fn float(&self) -> Result<f64> {
         match self {
+            Self::Null => Ok(0.0),
             Self::Int(i) => Ok(*i as f64),
             Self::Float(f) => Ok(*f),
             Self::Single(f) => Ok(*f as f64),
@@ -188,7 +302,8 @@ impl El {
     }
 
     fn integral_operand(&self) -> bool {
-        matches!(self, Self::Int(_)) || matches!(self, Self::Str(s) if !s.contains(['.', 'e','E']))
+        matches!(self, Self::Int(_) | Self::Null)
+            || matches!(self, Self::Str(s) if !s.contains(['.', 'e','E']))
     }
 
     fn binary(&self, op: u8, other: &Self) -> Result<Self> {
@@ -214,7 +329,8 @@ impl El {
     }
 }
 
-struct Parser<'a>(&'a str, &'a Environment);
+/// The rest of the text, and the last value if the expression can have one.
+struct Parser<'a>(&'a str, &'a Environment, Option<&'a El>);
 
 impl<'a> Parser<'a> {
     fn take(&mut self, token: &str) -> bool {
@@ -330,6 +446,9 @@ impl<'a> Parser<'a> {
                     return Err(INVALID);
                 }
             }
+        }
+        if let ("this.last", [], Some(last)) = (name, &args[..], self.2) {
+            return Ok(last.clone());
         }
         let value = call(name, &args, self.1)?;
         if let El::Pattern(pattern) = value {

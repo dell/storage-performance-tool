@@ -315,6 +315,40 @@ def arguments_go_with_objects_and_buckets(run, work):
 
 
 @case
+def expressions_give_each_request_its_own(run, work):
+    count = "${this.last() + 1}%{0}"
+    args = [f"--storage-net-http-headers-{name}={value}" for name, value in {
+        "x-amz-meta-n": f"no  {count}", "X-%{'own'}": "a${'b'}#{'c'}%{'d'}", "Content-Type": "text/${'plain'}",
+        "User-Agent": "mine/${1}", "X-Day": "#{date:formatNowRfc1123()}"}.items()]
+    args += [f"--storage-net-http-uri-args-{given}" for given in (f"n={count}", "fixed=1")]
+    objects = stored(20)
+    items = f"--item-input-file={mixed.listing(work, objects, objects, 'items')}"
+    for version, more in (2, []), (4, []), (4, ["--storage-net-interfaces=lo"]), (4, ["--storage-net-endpoint-selection=round-robin"]):
+        for op, method in ("create", "PUT"), ("read", "GET"):
+            r = run(engine(op, 20, *args, *more, *[items] * (op == "read"), version=version), objects=objects if op == "read" else {})
+            assert r.code == 0 and len(r.about(method)) == 20, r.output
+            # The counter goes on from the requests about the bucket.
+            numbers = sorted(int(seen.headers["x-amz-meta-n"].removeprefix("no  ")) for seen in r.seen)
+            assert numbers == list(range(1, len(r.seen) + 1)), (more, numbers)
+            assert sorted(int(dict(parse_qsl(seen.target.partition("?")[2]))["n"]) for seen in r.seen) == numbers, r.seen
+            for seen in r.seen:
+                assert (seen.headers["X-own"], seen.headers["Content-Type"], seen.headers["User-Agent"]) == ("abc", "text/plain", "mine/1")
+                assert len(seen.headers.get_all("User-Agent")) == 1 and seen.headers["X-Day"].endswith(" GMT"), seen.headers.items()
+                assert seen.target.partition("?")[2].startswith("fixed=1&n="), seen.target
+            assert count in (r.steps[0] / "config.yaml").read_text()
+
+
+@case
+def a_request_that_cannot_be_made_has_failed(run, work):
+    header = "--storage-net-http-headers"
+    for more in [], ["--storage-net-interfaces=lo"]:
+        r = run(engine("create", 10, f"{header}-X-${{this.last() + 1}}%{{0}}=any", f"{header}-x-5=own", *more))
+        assert r.code == 0 and (len(r.about("PUT")), r.total("CountSucc"), r.total("CountFail")) == (9, 9, 1), (r.output, r.seen)
+        text = (r.steps[0] / "errors.log").read_text()
+        assert "a header or argument with an expression is there twice" in text, text
+
+
+@case
 def each_object_has_its_checksum(run, work):
     for name, (header, expected) in CHECKSUMS.items():
         for version in 2, 4:
@@ -937,7 +971,10 @@ def settings_are_checked_before_any_request(run, work):
             ("storage.net.http.headers.User-Agent is too long", [f"{header}-User-Agent={'a' * 513}"]),
             ("storage.net.http.headers.x-amz-checksum-crc32 cannot be combined", [f"{header}-x-amz-checksum-crc32=1", *checksum("sha1")]),
             ("storage.net.http.headers.X-Own has characters that a header cannot have", [f"{header}-X-Own=\u00fc"]),
-            ("unsupported dynamic configuration expression in storage-net-http-headers", [f"{header}-X-Own=#{{date:formatNowRfc1123()}}"]),
+            ("unsupported configuration expression in storage.net.http.headers.X-Own", [f"{header}-X-Own=#{{date:now()}}"]),
+            ("a header in storage.net.http.headers is set by SPT itself", [f"{header}-X-Amz-Date=${{1}}"]),
+            ("unsupported configuration expression in storage.net.http.uri.args", ["--storage-net-http-uri-args-a=${b}"]),
+            ("storage.net.http.uri.args has an argument that only SPT itself sends", ["--storage-net-http-uri-args-a=${'1&tagging'}"]),
             ("storage.net.http.uri.args needs percent-encoded names and values", ["--storage-net-http-uri-args-a=b c"]),
             # The evidence would be about another object, or about more than what the request did.
             *(("storage.net.http.uri.args has an argument that only SPT itself sends", [f"--storage-net-http-uri-args-{given}"])

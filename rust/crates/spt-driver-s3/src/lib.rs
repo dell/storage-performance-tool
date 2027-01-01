@@ -17,7 +17,7 @@ mod special;
 pub use select::Note;
 use select::Selection;
 use serde_json::Value;
-use signing::{Credentials, Extended, Query, Signer};
+use signing::{Credentials, Extended, Query, Signer, Unmade};
 use special::Special;
 pub use special::{Named, Versioning};
 pub use spt_http::{SharedTrust, Visitor};
@@ -211,6 +211,7 @@ impl ClientConfig {
             path: String::with_capacity(256),
             query: String::new(),
             head: String::with_capacity(768),
+            unmade: None,
         }
     }
 }
@@ -229,6 +230,8 @@ pub struct Client {
     path: String,
     query: String,
     head: String,
+    /// Why [Self::send] did not send the last request.
+    unmade: Option<Unmade>,
 }
 
 /// The query for a version of an object, which the latest one does not need.
@@ -326,6 +329,15 @@ pub enum RequestError {
     RdmaTimeout,
     /// No registered buffer for the operation.
     RdmaPreparation,
+    /// What an expression in the settings gave for the request. It was not
+    /// sent.
+    Expression(&'static str),
+}
+
+impl From<Unmade> for RequestError {
+    fn from(Unmade(what): Unmade) -> Self {
+        Self::Expression(what)
+    }
 }
 
 impl fmt::Display for RequestError {
@@ -352,6 +364,7 @@ impl fmt::Display for RequestError {
             Self::RdmaProtocol => f.write_str("invalid RDMA reply"),
             Self::RdmaTimeout => f.write_str("RDMA request timed out"),
             Self::RdmaPreparation => f.write_str("RDMA buffer preparation failed"),
+            Self::Expression(what) => write!(f, "a header or argument with an expression {what}"),
         }
     }
 }
@@ -448,7 +461,7 @@ impl Client {
     /// redirects or an unavailable target into a provisioning attempt.
     pub async fn bucket_exists(&mut self, path: &str) -> Result<bool, RequestError> {
         let response = self.send::<false>("HEAD", path, &[]).await;
-        match response.map_err(|_| RequestError::Transport)?.status {
+        match response.map_err(|_| self.trouble())?.status {
             200..300 => Ok(true),
             404 => Ok(false),
             status => Err(RequestError::Http(status)),
@@ -507,7 +520,7 @@ impl Client {
             object.extend(body, &mut self.query),
             SystemTime::now(),
             &mut self.head,
-        );
+        )?;
         let response = self.exchange(body, visit).await?;
         Self::transferred(method, body, response)
     }
@@ -539,7 +552,7 @@ impl Client {
             payload,
             SystemTime::now(),
             &mut self.head,
-        );
+        )?;
         let mut body = list::Body::default();
         match self.exchange(&[], &mut body).await?.status {
             200 => body.page(&request).map_err(RequestError::Listing),
@@ -579,8 +592,14 @@ impl Client {
     ) -> Result<u64, RequestError> {
         match self.send::<ACQUIRED>(method, path, body).await {
             Ok(response) => Self::transferred(method, body, response),
-            Err(_) => Err(RequestError::Transport),
+            Err(_) => Err(self.trouble()),
         }
+    }
+
+    /// Why [Self::send] has failed.
+    fn trouble(&mut self) -> RequestError {
+        let unmade = self.unmade.take();
+        unmade.map_or(RequestError::Transport, Into::into)
     }
 
     #[inline(always)]
@@ -613,7 +632,7 @@ impl Client {
         } else {
             body
         };
-        self.signer.headers(
+        let made = self.signer.headers(
             &self.credentials,
             method,
             &self.path,
@@ -621,6 +640,10 @@ impl Client {
             SystemTime::now(),
             &mut self.head,
         );
+        if let Err(Unmade(what)) = made {
+            self.unmade = Some(Unmade(what));
+            return Err(what.into());
+        }
         let response = self
             .connection
             .request_connected(self.head.as_bytes(), payload)

@@ -6,7 +6,9 @@ use aws_lc_rs::digest;
 use base64::{Engine, engine::general_purpose::STANDARD};
 use crc_fast::{CrcAlgorithm, checksum};
 use md5::{Digest, Md5};
+use spt_config::Template;
 use std::collections::HashMap;
+use std::sync::Arc;
 
 #[derive(Default)]
 pub(super) struct Options {
@@ -19,6 +21,8 @@ pub(super) struct Options {
     pub arguments: Option<Arguments>,
     pub checksum: Option<Checksum>,
     pub users: Option<Users>,
+    /// Headers and arguments that can be different for each request.
+    pub live: Option<Arc<Live>>,
     /// Ask for the headers of an object instead of all of it.
     pub head: bool,
 }
@@ -40,20 +44,14 @@ impl Options {
             && self.arguments.is_none()
             && self.checksum.is_none()
             && self.users.is_none()
+            && self.live.is_none()
             && !self.head
     }
 }
 
 impl Arguments {
-    /// None without any.
-    pub fn new<'a>(
-        all: impl Iterator<Item = (&'a str, &'a str)>,
-    ) -> Result<Option<Self>, &'static str> {
-        let all: Vec<_> = all.map(|(name, value)| format!("{name}={value}")).collect();
-        if all.is_empty() {
-            return Ok(None);
-        }
-        let sent = all.join("&");
+    /// The names and values as they are sent.
+    pub fn new(sent: String) -> Result<Self, &'static str> {
         if !sent.bytes().all(|b| b.is_ascii_graphic() && b != b'#') {
             return Err("needs percent-encoded names and values");
         }
@@ -85,11 +83,201 @@ impl Arguments {
         parts.sort_unstable();
         let parts: Vec<_> = parts.iter().map(|(k, v)| format!("{k}={v}")).collect();
         let signed = parts.join("&");
-        Ok(Some(Self {
+        Ok(Self {
             sent,
             signed,
             resource,
-        }))
+        })
+    }
+}
+
+/// What a header of the settings is for a request.
+pub(super) enum Header<'a> {
+    /// The signer has its own.
+    Known,
+    Agent(&'a str),
+    /// The type of the content, as it is signed.
+    Type(String),
+    /// The value to send, and the name and the value to sign if it is signed.
+    Other(&'a str, Option<(String, String)>),
+}
+
+/// What has to be true of the headers of a request.
+#[derive(Clone)]
+pub(super) struct Rules {
+    version: i32,
+    /// SPT sends one of its own.
+    has_checksum: bool,
+    /// In lower case.
+    names: Vec<String>,
+}
+
+pub(super) const SHIPPED_DATE: &str = "#{date:formatNowRfc1123()}%{date:formatNowRfc1123()}";
+
+/// In lower case, as those with one of the prefixes in [PREFIXES].
+const SET_BY_SPT: [&str; 11] = [
+    "authorization",
+    "connection",
+    "content-length",
+    "content-md5",
+    "date",
+    "expect",
+    "host",
+    "range",
+    "transfer-encoding",
+    "x-amz-content-sha256",
+    "x-amz-date",
+];
+const PREFIXES: [&str; 2] = ["x-amz-rdma-", "x-amz-meta-spt-integrity-"];
+
+/// Whether it can be what the shipped value of this header becomes.
+fn is_date(text: &str) -> bool {
+    let parses = |text: &str| httpdate::parse_http_date(text).is_ok();
+    parses(text)
+        || (text.len() == 28
+            && text.is_ascii()
+            && text.as_bytes()[6] == b' '
+            && parses(&format!("{}0{}", &text[..5], &text[5..])))
+}
+
+impl Rules {
+    pub fn new(version: i32, has_checksum: bool) -> Self {
+        Self {
+            version,
+            has_checksum,
+            names: Vec::new(),
+        }
+    }
+
+    /// SPT has one of its own with this name.
+    pub fn reserve(&mut self, name: &str) {
+        self.names.push(name.to_owned());
+    }
+
+    pub fn check<'a>(&mut self, name: &str, value: &'a str) -> Result<Header<'a>, &'static str> {
+        const OWN: &str = "is set by SPT itself";
+        let lower = name.to_ascii_lowercase();
+        if self.names.contains(&lower) {
+            return Err("is there twice");
+        }
+        let token = |b: u8| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b);
+        if name.is_empty()
+            || !name.bytes().all(token)
+            || value.len() > 8192
+            || !(value.bytes()).all(|b| b.is_ascii_graphic() || b" \t".contains(&b))
+        {
+            return Err("has characters that a header cannot have");
+        }
+        let value = value.trim();
+        let plain = || value.split_ascii_whitespace().collect::<Vec<_>>().join(" ");
+        let header = match lower.as_str() {
+            "connection" if value.eq_ignore_ascii_case("keep-alive") => Header::Known,
+            // The signer has the time of each request.
+            "date" if is_date(value) => Header::Known,
+            "user-agent" if value.len() > 512 => return Err("is too long"),
+            "user-agent" => Header::Agent(value),
+            // What is signed for it does not depend on further spaces.
+            "content-type" => Header::Type(plain()),
+            own if SET_BY_SPT.contains(&own)
+                || PREFIXES.iter().any(|prefix| lower.starts_with(prefix)) =>
+            {
+                return Err(OWN);
+            }
+            own if own.starts_with("x-amz-checksum-") && self.has_checksum => {
+                return Err("cannot be combined with storage.checksum.enabled");
+            }
+            own if own.starts_with("x-amz-") => {
+                let signed = if self.version == 4 {
+                    plain()
+                } else {
+                    value.into()
+                };
+                Header::Other(value, Some((lower.clone(), signed)))
+            }
+            _ => Header::Other(value, None),
+        };
+        self.names.push(lower);
+        Ok(header)
+    }
+}
+
+pub(super) const ARGUMENTS: &str = "storage.net.http.uri.args";
+
+/// Headers and arguments with expressions. They are evaluated for each request.
+pub(super) struct Live {
+    headers: Vec<(Template, Arc<Template>)>,
+    arguments: Option<Template>,
+    /// With the names of the other headers.
+    rules: Rules,
+}
+
+/// What they are for one request.
+#[derive(Default)]
+pub(super) struct Made {
+    /// All headers except the type of the content.
+    pub lines: String,
+    pub signed: Vec<(String, String)>,
+    pub content_type: Option<String>,
+}
+
+impl Live {
+    pub fn parse(
+        headers: &[(&str, &str)],
+        arguments: Option<&str>,
+        rules: &Rules,
+    ) -> Result<Self, String> {
+        // As in v5, headers with the same value take turns in its sequence.
+        let mut known = HashMap::new();
+        let headers = headers.iter().map(|&(name, value)| {
+            let wrong = |what| format!("{what} in storage.net.http.headers.{name}");
+            let name = Template::parse(name).map_err(wrong)?;
+            if !known.contains_key(value) {
+                known.insert(value, Arc::new(Template::parse(value).map_err(wrong)?));
+            }
+            Ok((name, known[value].clone()))
+        });
+        let wrong = |what| format!("{what} in {ARGUMENTS}");
+        Ok(Self {
+            headers: headers.collect::<Result<_, String>>()?,
+            arguments: arguments.map(Template::parse).transpose().map_err(wrong)?,
+            rules: rules.clone(),
+        })
+    }
+
+    /// Whether they can be sent as they are now.
+    pub fn check(&self) -> Result<(), String> {
+        (self.headers()).map_err(|what| format!("a header in storage.net.http.headers {what}"))?;
+        let arguments = self.arguments();
+        arguments.map_err(|what| format!("{ARGUMENTS} {what}"))?;
+        Ok(())
+    }
+
+    pub fn headers(&self) -> Result<Made, &'static str> {
+        let mut rules = self.rules.clone();
+        let mut made = Made::default();
+        for (name, value) in &self.headers {
+            let (name, value) = (name.now(), value.now());
+            let value = match rules.check(&name, &value)? {
+                Header::Known => continue,
+                Header::Type(value) => {
+                    made.content_type = Some(value);
+                    continue;
+                }
+                Header::Agent(value) => value,
+                Header::Other(value, signed) => {
+                    made.signed.extend(signed);
+                    value
+                }
+            };
+            made.lines.extend([&name, ": ", value, "\r\n"]);
+        }
+        Ok(made)
+    }
+
+    /// Only requests for objects and buckets themselves have them.
+    pub fn arguments(&self) -> Result<Option<Arguments>, &'static str> {
+        let arguments = self.arguments.as_ref().map(|all| Arguments::new(all.now()));
+        arguments.transpose()
     }
 }
 
@@ -352,10 +540,12 @@ mod tests {
 
     #[test]
     fn arguments_are_sent_as_they_are_and_signed_in_order() {
-        let of = |all: &[(&'static str, &'static str)]| Arguments::new(all.iter().copied());
-        assert!(of(&[]).unwrap().is_none());
+        let of = |all: &[(&'static str, &'static str)]| {
+            let all: Vec<_> = all.iter().map(|(k, v)| format!("{k}={v}")).collect();
+            Arguments::new(all.join("&"))
+        };
         let all = of(&[("b", "x/y+z"), ("a", "%7e%2f%zz"), ("c", "1&a=0")]);
-        let all = all.unwrap().unwrap();
+        let all = all.unwrap();
         assert_eq!(all.sent, "b=x/y+z&a=%7e%2f%zz&c=1&a=0");
         assert_eq!(all.signed, "a=0&a=~%2F%25zz&b=x%2Fy%2Bz&c=1");
         assert_eq!(all.resource, "");
@@ -366,7 +556,7 @@ mod tests {
             ("response-trace", "1"),
             ("response-expires", "1"),
         ]);
-        let all = all.unwrap().unwrap();
+        let all = all.unwrap();
         assert_eq!(
             all.signed,
             "acl=&aclx=1&response-expires=1&response-trace=1&website=x%2By"
@@ -414,5 +604,53 @@ mod tests {
             let reason = Users::parse(bad, 2).err().unwrap();
             assert!(!reason.contains(",s"), "{reason}");
         }
+    }
+
+    #[test]
+    fn expressions_follow_the_rules_of_the_other_headers() {
+        let mut rules = Rules::new(4, false);
+        rules.check("X-Fixed", "1").unwrap();
+        fn live(headers: &[(&str, &str)], arguments: &str, rules: &Rules) -> Result<Live, String> {
+            let arguments = Some(arguments).filter(|all| !all.is_empty());
+            Live::parse(headers, arguments, rules)
+        }
+        let count = "${this.last() + 1}%{0}";
+        let (own, signed) = (format!("a  {count}"), format!("b   {count} "));
+        let headers = [
+            ("X-%{'n'}", own.as_str()),
+            ("x-amz-meta-n", signed.as_str()),
+            ("content-type", "text/${string:format('%s', 'plain')}"),
+        ];
+        let all = live(&headers, &format!("n={count}&a=b"), &rules).unwrap();
+        for n in 1..=2 {
+            let made = all.headers().unwrap();
+            assert_eq!(
+                made.lines,
+                format!("X-n: a  {n}\r\nx-amz-meta-n: b   {n}\r\n")
+            );
+            let signed = ("x-amz-meta-n".to_owned(), format!("b {n}"));
+            assert_eq!(made.signed, [signed]);
+            assert_eq!(made.content_type.as_deref(), Some("text/plain"));
+            let arguments = all.arguments().unwrap().unwrap();
+            assert_eq!(arguments.sent, format!("n={n}&a=b"));
+            assert_eq!(arguments.signed, format!("a=b&n={n}"));
+        }
+        for (name, value) in [
+            ("X-${'Fixed'}", "1"),
+            ("X-${' '}", "1"),
+            ("${'Host'}", "a"),
+            ("X-Amz-Date", "${1}"),
+            ("X-A", "a${lineSep}X-B: b"),
+            ("X-A", "${'\u{e9}'}"),
+        ] {
+            let all = live(&[(name, value)], "", &rules).unwrap();
+            assert!(all.headers().is_err(), "{name}: {value}");
+            assert!(all.check().is_err());
+        }
+        for bad in ["a=${' '}", "${'upload'}s=1", "a=${'1&tagging'}"] {
+            assert!(live(&[], bad, &rules).unwrap().check().is_err(), "{bad}");
+        }
+        let wrong = live(&[("X-A", "${b}")], "", &rules).err().unwrap();
+        assert!(wrong.contains("storage.net.http.headers.X-A"), "{wrong}");
     }
 }

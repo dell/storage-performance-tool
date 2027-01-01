@@ -442,7 +442,7 @@ impl Client {
             errand,
             SystemTime::now(),
             &mut self.head,
-        );
+        )?;
         match self.exchange(body.as_bytes(), reply).await?.status {
             200..300 => {}
             status => return Err(RequestError::Http(status)),

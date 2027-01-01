@@ -2,11 +2,14 @@
 //! never their values. The runtime owns driver routing and workload limits.
 
 use super::{ClientConfig, Credentials, Target};
-use crate::options::{Arguments, Checksum, Options as Extras, Users};
+use crate::options::{
+    ARGUMENTS, Arguments, Checksum, Header, Live, Options as Extras, Rules, SHIPPED_DATE, Users,
+};
 use crate::select::{Mode, Note, PER_REQUEST_DNS, ROUND_ROBIN, Selection};
 use crate::signing::Secret;
 use crate::special::{Document, Special};
 use serde_json::Value;
+use spt_core::buckets::has_marker;
 use spt_http::{
     Endpoint, Idle, Options, Tls,
     dns::{self, Resolver},
@@ -132,54 +135,67 @@ impl<'a> Storage<'a> {
     }
 
     /// The lines that every request has. `extras` gets what else is to be
-    /// known of them.
-    fn headers(&self, version: i32, extras: &mut Extras) -> Result<String, String> {
-        let mut agent = "spt-storage-driver-http/4.2.6";
+    /// known of them. `live` is that of another endpoint of the same step.
+    fn headers(
+        &self,
+        version: i32,
+        extras: &mut Extras,
+        live: Option<Arc<Live>>,
+    ) -> Result<String, String> {
+        let mut agent = Some("spt-storage-driver-http/4.2.6");
         let mut lines = String::new();
-        let mut names = Vec::new();
+        let mut all = Rules::new(version, extras.checksum.is_some());
+        let mut changing = Vec::new();
         for (name, value) in self.entries("net.http.headers")? {
-            let lower = name.to_ascii_lowercase();
             let wrong = |what| format!("storage.net.http.headers.{name} {what}");
-            if names.contains(&lower) {
-                return Err(wrong("is there twice"));
+            // The signer has the time of each request.
+            if name.eq_ignore_ascii_case("date") && value == SHIPPED_DATE {
+                continue;
             }
-            let token = |b: u8| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b);
-            if name.is_empty()
-                || !name.bytes().all(token)
-                || value.len() > 8192
-                || !(value.bytes()).all(|b| b.is_ascii_graphic() || b" \t".contains(&b))
-            {
-                return Err(wrong("has characters that a header cannot have"));
+            if has_marker(name) || has_marker(value) {
+                if name.eq_ignore_ascii_case("user-agent") {
+                    agent = None;
+                }
+                changing.push((name, value));
+                continue;
             }
-            let value = value.trim();
-            let plain = || value.split_ascii_whitespace().collect::<Vec<_>>().join(" ");
-            match lower.as_str() {
-                "connection" if value.eq_ignore_ascii_case("keep-alive") => {}
-                // The signer has the time of each request.
-                "date" if is_date(value) => {}
-                "user-agent" if value.len() > 512 => return Err(wrong("is too long")),
-                "user-agent" => agent = value,
-                // What is signed for it does not depend on further spaces.
-                "content-type" => extras.content_type = Some(plain()),
-                own if SET_BY_SPT.contains(&own)
-                    || OWN.iter().any(|own| lower.starts_with(own)) =>
-                {
-                    return Err(wrong("is set by SPT itself"));
-                }
-                own if own.starts_with("x-amz-checksum-") && extras.checksum.is_some() => {
-                    return Err(wrong("cannot be combined with storage.checksum.enabled"));
-                }
-                _ => {
+            match all.check(name, value).map_err(wrong)? {
+                Header::Known => {}
+                Header::Agent(value) => agent = Some(value),
+                Header::Type(value) => extras.content_type = Some(value),
+                Header::Other(value, signed) => {
                     lines.push_str(&format!("{name}: {value}\r\n"));
-                    if lower.starts_with("x-amz-") {
-                        let value = if version == 4 { plain() } else { value.into() };
-                        extras.signed.push((lower.clone(), value));
-                    }
+                    extras.signed.extend(signed);
                 }
             }
-            names.push(lower);
         }
-        Ok(format!("User-Agent: {agent}\r\n{lines}"))
+        let arguments = self.entries("net.http.uri.args")?;
+        let arguments: Vec<_> = (arguments.iter())
+            .map(|(name, value)| format!("{name}={value}"))
+            .collect();
+        let arguments = Some(arguments.join("&")).filter(|all| !all.is_empty());
+        let (own, arguments) = arguments.map_or((None, None), |all| match has_marker(&all) {
+            true => (Some(all), None),
+            false => (None, Some(all)),
+        });
+        let wrong = |what| format!("{ARGUMENTS} {what}");
+        extras.arguments = (arguments.map(Arguments::new).transpose()).map_err(wrong)?;
+        if agent.is_some() {
+            all.reserve("user-agent");
+        }
+        if !changing.is_empty() || own.is_some() {
+            let parse = || Live::parse(&changing, own.as_deref(), &all);
+            extras.live = match live {
+                None => {
+                    // What they are now must not change what they will be.
+                    parse()?.check()?;
+                    Some(Arc::new(parse()?))
+                }
+                known => known,
+            };
+        }
+        let agent = agent.map(|agent| format!("User-Agent: {agent}\r\n"));
+        Ok(agent.unwrap_or_default() + &lines)
     }
 
     /// What only some steps add to their requests, and what their log says
@@ -223,9 +239,6 @@ impl<'a> Storage<'a> {
             extras.checksum = Some(*kind);
             notes.push(("INFO", format!("Checksum algorithm: {name}")));
         }
-        let arguments = self.entries("net.http.uri.args")?;
-        extras.arguments = Arguments::new(arguments.into_iter())
-            .map_err(|what| format!("storage.net.http.uri.args {what}"))?;
         if let Some(file) = self.text("auth.file")? {
             let text = std::fs::read_to_string(file)
                 .map_err(|error| format!("cannot read storage.auth.file: {error}"))?;
@@ -315,33 +328,6 @@ impl<'a> Storage<'a> {
             tls,
         })
     }
-}
-
-/// In lower case, as those with one of the prefixes in [OWN].
-const SET_BY_SPT: [&str; 11] = [
-    "authorization",
-    "connection",
-    "content-length",
-    "content-md5",
-    "date",
-    "expect",
-    "host",
-    "range",
-    "transfer-encoding",
-    "x-amz-content-sha256",
-    "x-amz-date",
-];
-const OWN: [&str; 2] = ["x-amz-rdma-", "x-amz-meta-spt-integrity-"];
-
-/// Whether it can be what the shipped value of this header becomes.
-fn is_date(text: &str) -> bool {
-    let parses = |text: &str| httpdate::parse_http_date(text).is_ok();
-    text == "#{date:formatNowRfc1123()}%{date:formatNowRfc1123()}"
-        || parses(text)
-        || (text.len() == 28
-            && text.is_ascii()
-            && text.as_bytes()[6] == b' '
-            && parses(&format!("{}0{}", &text[..5], &text[5..])))
 }
 
 /// What a request can have as its user and as its secret.
@@ -558,6 +544,16 @@ impl ClientConfig {
     /// disable, prefer (default), or require X25519MLKEM768 with TLS 1.3.
     /// No connection is opened until Client::connect or the first request.
     pub fn from_config(config: &Value) -> Result<Self, String> {
+        Self::build(config, None)
+    }
+
+    /// For another endpoint of the step that `first` has one of.
+    pub fn beside(first: &Self, config: &Value) -> Result<Self, String> {
+        let options = first.targets[0].credentials.options.as_ref();
+        Self::build(config, options.and_then(|options| options.live.clone()))
+    }
+
+    fn build(config: &Value, live: Option<Arc<Live>>) -> Result<Self, String> {
         let s = Storage(
             config
                 .get("storage")
@@ -612,7 +608,7 @@ impl ClientConfig {
         } else {
             String::new()
         };
-        let mut fixed = s.headers(version, &mut extras)?;
+        let mut fixed = s.headers(version, &mut extras, live)?;
         if matches!(places.mode, Some((Mode::Dns(..), _))) {
             fixed.push_str("Connection: close\r\n");
         }

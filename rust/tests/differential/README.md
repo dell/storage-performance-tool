@@ -224,7 +224,10 @@ python3 -B rust/tests/differential/options.py rust/target/debug/spt
 [options.py](options.py) compares the headers, queries and bodies of all requests, the
 names in the lists of objects, and what each engine says about the versioning of a
 bucket. The server calculates each signature and checksum itself. The intended
-differences are in the [guide](../../README.md#use-checksums-tags-and-versions). Tags are
+differences are in the [guide](../../README.md#use-checksums-tags-and-versions). Steps
+with [expressions](../../README.md#headers-and-arguments-that-change) run with one lane,
+as v5 can give a value to two requests at once. Which of two headers with the same text gets
+the first value is up to a hash map in v5. Tags are
 sent in the order of their names, requests without content say so with
 `Content-Length: 0`, and the one that turns on versioning has a digest.
 
