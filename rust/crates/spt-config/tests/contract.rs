@@ -246,6 +246,29 @@ fn the_path_of_a_step_names_a_bucket() {
 }
 
 #[test]
+fn settings_on_top_can_have_a_path_of_their_own() {
+    let mut c = Config::load().unwrap();
+    c.merge(&json!({"item-output-path":"/a"})).unwrap();
+    for (overlay, path, own) in [
+        (json!({}), json!("/a"), false),
+        (json!({"item":{"output":{"delay":1}}}), json!("/a"), false),
+        (json!({"item-output-path":"/a"}), json!("/a"), true),
+        (json!({"item":{"output":{"path":"/b"}}}), json!("/b"), true),
+        (
+            json!({"item":{"output":{"path":false}}}),
+            json!("false"),
+            true,
+        ),
+        (json!({"item":{"output":{"path":null}}}), Value::Null, true),
+    ] {
+        let (with, has_path) = c.with(&overlay).unwrap();
+        assert_eq!(with.values()["item"]["output"]["path"], path, "{overlay}");
+        assert_eq!(has_path, own, "{overlay}");
+        assert_eq!(c.values()["item"]["output"]["path"], "/a");
+    }
+}
+
+#[test]
 fn loads_share_what_an_expression_gave() {
     let mut c = Config::load().unwrap();
     c.merge(&json!({"item-output-path":"/%{rnd.nextInt(1000000)}/%{rnd.nextInt(1000000)}"}))
@@ -307,7 +330,12 @@ fn invalid_or_unbounded_expressions_fail_closed() {
         &format!("%{{{}1{}}}", "(".repeat(500), ")".repeat(500)),
         &format!("%{{{}}}", "1".repeat(20000)),
     ] {
-        let msg = flags(&mut c, &[&format!("--item-output-path={body}")]).unwrap_err();
+        let msg = flags(&mut c, &[&format!("--item-naming-prefix={body}")]).unwrap_err();
+        assert!(msg.contains("expression") && !msg.contains("canary") && msg.len() < 128);
+        // Not every step needs this one.
+        let mut step = c.clone();
+        let given = flags(&mut step, &[&format!("--item-output-path={body}")]);
+        let msg = given.and_then(|_| settled(&step)).unwrap_err();
         assert!(msg.contains("expression") && !msg.contains("canary") && msg.len() < 128);
     }
     for seed in ["%{1}2", "%{1}%{2}", "%{'x'}", "no", "%{pi}", "${1}"] {

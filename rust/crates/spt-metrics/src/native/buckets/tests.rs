@@ -6,7 +6,9 @@ const STEP: &str = "s1";
 
 fn config(names: &[&str], settings: Value) -> MetricsConfig {
     let names = names.iter().map(|name| (*name).to_owned()).collect();
-    MetricsConfig::parse(&settings).unwrap().with_buckets(names)
+    MetricsConfig::parse(&settings)
+        .unwrap()
+        .with_buckets(Some(names))
 }
 
 fn start(names: &[&str]) -> StepMetrics {
@@ -114,7 +116,7 @@ fn threads_share_the_meters_of_a_large_set() {
     let names: Vec<_> = (0..1000).map(|n| format!("b{n}")).collect();
     let config = MetricsConfig::parse(&quick()).unwrap();
     assert_eq!(config.bucket_memory(64), (0, 0));
-    let (bytes, meters) = config.with_buckets(names).bucket_memory(64);
+    let (bytes, meters) = config.with_buckets(Some(names)).bucket_memory(64);
     assert_eq!((meters, bytes), (1001, 1001 * Shard::SIZE));
     let off = json!({"output": {"metrics": {"summary": {"persist": false}}}});
     assert_eq!(config_memory(off), (0, 0));

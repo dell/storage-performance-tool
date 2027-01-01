@@ -210,3 +210,7 @@ compares the bucket of every object, which buckets each engine looks at and crea
 what it says about them, the counts of each bucket, and the reasons for refused
 settings. The order and the number of the looks differ on purpose: v5 follows the order
 of first use, and the native engine looks first at the buckets that it does not create.
+
+If the shared path of a pipeline is an expression, v5 knows the buckets of the loads that
+create objects only. Its other loads have one row for all buckets, so no case compares
+them.

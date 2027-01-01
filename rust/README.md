@@ -504,7 +504,9 @@ for these points:
   prevent that.
 - An engine override cannot replace the whole map `storage.targetBucket`.
 - `item.output.path` can have an initialization expression after the name of the base
-  bucket.
+  bucket. Only steps that create objects evaluate it. All loads of a step that share
+  the path then have a row for each of its buckets.
+- A bucket that only `item.naming.prefix` names has to exist. v5 does not look for it.
 - The windows of all buckets end with that of the step.
 - The bucket metrics of a step can take up to 40% of the memory of the host or of the
   container. There is no Java heap.

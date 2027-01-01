@@ -106,7 +106,7 @@ class Pair(mixes.Pair):
                 for key, ((version, data, _), _) in sorted(case["objects"].items())]
         (directory / "staged/old.csv").write_text("".join(rows))
         limit = {"concurrency": case["threads"]} | ({"queue": {"input": case["queue"]}} if case["queue"] else {})
-        config = {"item": {"data": {"size": "10KB"}, "output": {"path": "/fixture"}},
+        config = {"item": {"data": {"size": "10KB"}, "output": {"path": case.get("path", "/fixture")}},
                   "load": {"step": {"id": "pair-step", "limit": case["limits"]}}, "storage": {"driver": {"limit": limit}}}
         # A step with one load has no others to append.
         word = "append" if case["kind"] in ("Pipeline", "Weighted") else "config"

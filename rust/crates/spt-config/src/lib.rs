@@ -191,6 +191,26 @@ impl Config {
         Ok(())
     }
 
+    /// The same with such an object on top, and whether that has a path for new
+    /// objects itself.
+    pub fn with(&self, overlay: &Value) -> Result<(Self, bool), String> {
+        // No setting has such a value, which merging would replace.
+        const NONE: Value = Value::Bool(false);
+        let mut config = self.clone();
+        let given = std::mem::replace(config.output_path(), NONE);
+        config.merge(overlay)?;
+        let path = config.output_path();
+        let own = *path != NONE;
+        if !own {
+            *path = given;
+        }
+        Ok((config, own))
+    }
+
+    fn output_path(&mut self) -> &mut Value {
+        &mut self.values["item"]["output"]["path"]
+    }
+
     /// Unmasked typed values for engine use only.
     pub fn values(&self) -> &Value {
         &self.values
@@ -261,13 +281,8 @@ impl Config {
             }
         };
         let path = format!("{slashes}{name}{}", give(rest)?);
-        self.values["item"]["output"]["path"] = path.into();
+        *self.output_path() = path.into();
         Ok(())
-    }
-
-    /// Take the path for new objects that the same text gave a load.
-    pub fn share_output(&mut self, load: &Self) {
-        self.values["item"]["output"]["path"] = load.values["item"]["output"]["path"].clone();
     }
 
     fn commit(&mut self, next: Value, seed: NamingSeed) -> Result<(), String> {
@@ -523,12 +538,11 @@ fn convert(schema: &Value, path: &str, input: &Value, env: &Environment) -> Resu
 }
 
 fn resolve(path: &str, s: &str, env: &Environment) -> Result<Value, String> {
-    if !EXPRESSIONS.contains(&path) {
+    // Only some steps need the path, see [Config::settle_output].
+    if !EXPRESSIONS.contains(&path) || path == OUTPUT {
         return Ok(Value::from(s));
     }
-    let value = evaluate(path, s, env)?;
-    // Each step does this again, see [Config::settle_output].
-    Ok(if path == OUTPUT { s.into() } else { value })
+    evaluate(path, s, env)
 }
 
 fn evaluate(path: &str, s: &str, env: &Environment) -> Result<Value, String> {

@@ -201,8 +201,12 @@ fn local_environment_is_explicit_and_isolated() {
         "SPT_API_TOKEN",
     ] {
         let error = local
-            .apply_args(&[format!("--item-output-path=%{{env:get('{blocked}')}}")])
+            .apply_args(&[format!("--item-naming-prefix=%{{env:get('{blocked}')}}")])
             .unwrap_err();
+        assert!(!error.contains(blocked) && !error.contains("marker"));
+        let path = json!({"item-output-path":format!("%{{env:get('{blocked}')}}")});
+        let (mut step, _) = local.with(&path).unwrap();
+        let error = step.settle_output(&mut HashMap::new()).unwrap_err();
         assert!(!error.contains(blocked) && !error.contains("marker"));
     }
     assert!(
@@ -230,7 +234,7 @@ fn malformed_or_oversized_values_leave_the_snapshot_unchanged() {
     ] {
         assert!(
             config
-                .apply_args(&[format!("--item-output-path=%{{{body}}}")])
+                .apply_args(&[format!("--item-naming-prefix=%{{{body}}}")])
                 .is_err(),
             "{body}"
         );
