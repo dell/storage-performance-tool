@@ -142,13 +142,19 @@ def what_was_known_about_partitions_stays(run, work):
         table.append(data.set_column(2, data.schema.field("value"), pyarrow.array([0.5] * len(data))))
         table.update_spec().remove_field("value").commit()
         kept.metadata = table.metadata_location
-        (before,) = Iceberg(server.objects, kept.metadata).manifests
-        r = run(step("tableWrite", 1, threads=1), mode=made(like=server))
-    assert r.code == 0, (r.output, r.said("errors.log"))
-    manifests = {one["partition_spec_id"]: one for one in r.iceberg().manifests}
-    after = manifests.pop(before["partition_spec_id"])
-    assert before["partitions"][0]["lower_bound"] and after["partitions"] == before["partitions"], (before, after)
-    assert [one["partitions"] for one in manifests.values()] == [[]], manifests
+        now = Iceberg(server.objects, kept.metadata)
+        (before,) = now.manifests
+        assert before["partitions"][0]["lower_bound"], before
+        for known in before["partitions"], None:
+            # A writer does not have to say anything about them.
+            listed = table_service.written(now.list.schema, [before | {"partitions": known}], now.list.about)
+            server.objects["/" + now.snapshot["manifest-list"][5:]] = listed
+            r = run(step("tableWrite", 1, threads=1), mode=made(like=server))
+            assert r.code == 0, (r.output, r.said("errors.log"))
+            manifests = {one["partition_spec_id"]: one for one in r.iceberg().manifests}
+            after = manifests.pop(before["partition_spec_id"])
+            assert after["partitions"] == known, (known, after)
+            assert [one["partitions"] for one in manifests.values()] == [[]], manifests
 
 
 if __name__ == "__main__":

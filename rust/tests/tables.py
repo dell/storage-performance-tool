@@ -2,6 +2,7 @@
 
 import csv
 import json
+import re
 import time
 from collections import Counter
 
@@ -153,6 +154,38 @@ def a_lost_answer_is_no_second_commit(run, work):
         assert r.count["UpdateTableMetadataLocation"] == 6, r.count
         if not there:
             assert f"First error: UpdateTableMetadataLocation: HTTP {reply}" in r.said("errors.log"), r.said("errors.log")
+    # Nor does it get lost if the table cannot be looked up at once.
+    for looks, there in (1, True), (4, False):
+        late = {("GetTableMetadataLocation", 3 + n): 503 for n in range(looks)}
+        r = run(step("tableWrite", 1, threads=1), mode=made(replies={("UpdateTableMetadataLocation", 1): (None,)} | late))
+        assert r.code == 1 - there and r.done()[:2] == (there, 1 - there) and len(r.iceberg().files) == 1, (looks, r.output)
+        assert r.count["UpdateTableMetadataLocation"] == 1, r.count
+        if there:
+            assert r.total("LatencyAvg[us]") > 0, r.said("metrics.total.csv")
+        else:
+            assert "nobody knows whether the table has the file: GetTableMetadataLocation: HTTP 503" in r.said("errors.log"), r.said("errors.log")
+
+
+@case
+def a_table_that_takes_the_place_of_another_gets_no_files(run, work):
+    def replaces(server):
+        server.buckets["spt-tables"]["default"]["spt-bench"] = table = table_service.Table()
+        if begins:
+            server.begin(table)
+            if same:
+                table.place = place = old[0].place
+                table.metadata = re.sub("s3://[^/]*", f"s3://{place}", table.metadata)
+                server.objects["/" + table.metadata[5:]] = server.objects.pop(next(key for key in server.objects if key.endswith(table.metadata.rsplit("/", 1)[1])))
+
+    for begins, same in (False, False), (True, False), (True, True):
+        old = []
+        changes = {("UpdateTableMetadataLocation", 1): lambda server: old.append(server.table([ARN + "spt-tables", "default", "spt-bench"])),
+                   ("UpdateTableMetadataLocation", 2): replaces}
+        r = run(step("tableWrite", 4, threads=1), mode=made(changes=changes))
+        assert r.code == 0 and r.done()[:2] == (1, 3) and not r.table().commits, (begins, same, r.output, r.said("errors.log"))
+        assert "another table has taken the place of this one" in r.said("errors.log"), r.said("errors.log")
+        # A writer has its next file before it knows that, but makes no more of them.
+        assert sum(path.endswith(".parquet") for method, path, _ in r.files if method == "PUT") == 2, r.files
 
 
 @case
@@ -245,6 +278,21 @@ def a_compaction_is_over_once_the_files_are_few(run, work):
     # Nothing is left to do for the service.
     r = run(step("tableCompactionPoll", 1, threads=1), mode=made(like=first.server))
     assert r.code == 0 and "so this measures no compaction" in r.said(), r.said()
+    # Nobody asks for the table once it is too late.
+    late = {"compactionPollTimeoutMs": 200, "compactionPollIntervalMs": 20000}
+    r = run(step("tableCompactionPoll", 1, threads=1, **goal | late), mode=made(like=first.server))
+    assert r.code == 1 and r.count["GetTableMetadataLocation"] == 1, (r.count, r.said("errors.log"))
+    # The evidence is that of all compactions of the step.
+    r = run(step("tableCompactionPoll", 2, threads=1, **goal), mode=made(like=first.server, compacts=compacts(6)))
+    _, start, end, took, before, after = r.metrics()
+    assert r.code == 0 and (before, after, end) == (20, 1, start + took) and took >= 400, (r.metrics(), r.said())
+    # A table that does not say how large it is gives no goal.
+    place = "/" + first.table().metadata[5:]
+    metadata = json.loads(first.objects[place])
+    del metadata["snapshots"][-1]["summary"]["total-files-size"]
+    first.objects[place] = json.dumps(metadata).encode()
+    r = run(step("tableCompactionPoll", 1, threads=1, totalIngestBytes=0), mode=made(like=first.server))
+    assert r.code == 1 and "so this needs storage.s3tables.totalIngestBytes" in r.said("errors.log") and not r.table().maintenance, r.said("errors.log")
 
 
 class Slow(table_service.Service):
@@ -274,11 +322,18 @@ def other_tables_are_left_alone(run, work):
     good, place = metadata(), "/" + first.table().metadata[5:]
     partitioned = {"partition-specs": [{"spec-id": 0, "fields": [{"name": "d", "transform": "day", "source-id": 2, "field-id": 1000}]}]}
     columns = {"schemas": [{"type": "struct", "schema-id": 0, "fields": [{"id": 1, "name": "a", "required": True, "type": "long"}]}]}
-    for change, text in ((partitioned, "partition"), (columns, "columns"), ({"format-version": 3}, "format"), ({"partition-specs": [[]]}, "SPT 5")):
-        first.objects[place] = json.dumps(good | change).encode()
-        r = run(step("tableWrite", 1), mode=made(like=first.server))
+    text_id = {"current-snapshot-id": str(good["current-snapshot-id"])}
+    lists = first.iceberg()
+    empty = table_service.written(lists.list.schema, [], lists.list.about)
+    for change, text in ((partitioned, "partition"), (columns, "columns"), ({"format-version": 3}, "format"), ({"partition-specs": [[]]}, "SPT 5"),
+                         (text_id, "no valid current-snapshot-id"), (empty, "is empty, but the table has files")):
+        if change is empty:
+            first.objects |= {place: json.dumps(good).encode(), "/" + lists.snapshot["manifest-list"][5:]: empty}
+        else:
+            first.objects[place] = json.dumps(good | change).encode()
+        r = run(step("tableWrite", 3), mode=made(like=first.server))
         assert r.code == 1 and text in r.said("errors.log") and not r.count["UpdateTableMetadataLocation"], (change, r.said("errors.log"))
-    first.objects[place] = json.dumps(good).encode()
+        assert r.done() == (0, 3, 0) and not r.count["PUT"], (r.done(), r.files)
 
 
 @case
@@ -330,6 +385,10 @@ def workers_share_the_work(run, work):
         each = [r.metrics(name=f"tables.metrics.node-{i:03}.log") for i in range(3)]
         assert r.code == 0 and r.done() == (3, 0, 0) and r.metrics()[4:] == [20, 1], (r.output, r.metrics())
         assert r.metrics()[1:3] == [min(one[1] for one in each), max(one[2] for one in each)], (r.metrics(), each)
+        # One of them fails before it can wait for anything.
+        r = run(step("tableCompactionPoll", 3, *workers.args, threads=1, **goal),
+                mode=made(like=r.server, replies={("PutTableMaintenanceConfiguration", 2): 503}))
+        assert r.done() == (2, 1, 0) and r.metrics()[1] > 0 and r.metrics()[2:4] == [0, 0], (r.output, r.metrics())
 
 
 @case
@@ -358,6 +417,8 @@ def settings_are_checked_before_the_first_request(run, work):
         (step("tableWrite", 1, "--storage-net-endpoint-selection=round-robin"), "needs storage.driver.type=s3"),
         (step("tableWrite", 1, "--storage-targetBucket-count=2"), "requires the s3, s3-rdma or s3-aws storage driver"),
         (step("tableWrite", 0), "specify a count, duration"),
+        (step("tableWrite", 1, "--item-data-ranges-threshold=1KB", op="noop"), "needs item.data.ranges.threshold=0"),
+        (step("catalogSeed", 1, "--item-naming-type=serial", "--item-naming-seed=-1"), "needs item.naming.seed of 0 or more"),
     ]:
         r = run(args)
         assert r.code == 2 and text in r.output and not r.steps and not r.calls, (args, r.code, r.output)
@@ -370,8 +431,9 @@ def a_run_has_the_phases_of_each_vector(run, work):
     assert [step.name.rsplit("-", 1)[1] for step in r.steps] == ["provision", "write"], r.steps
     assert r.done(0) == (1, 0, 0) and r.done()[0] > 5 and len(r.iceberg(name="t_1").files) >= r.done()[0], r.done()
     assert all((step / "tables.metrics.log").exists() for step in r.steps)
-    r = run(["tables", "--duration=1s", "--commit-freq-ms=20", "--target-file-size=10KB", "--range-size=1KB", "--get-distrib=50"])
-    assert r.code == 0 and "--range-size, --get-distrib" in r.output, r.output
+    other = ["--range-size=1KB", "--get-distrib=50", "--put-distrib=50", "--total-ingest=1MB", "--provision-target-bucket=false"]
+    r = run(["tables", "--duration=1s", "--commit-freq-ms=20", "--target-file-size=10KB", *other])
+    assert r.code == 0 and ", ".join(name.split("=")[0] for name in other) + "=false" in r.output, r.output
     few = ["--concurrent-writers=2", "--ingest-file-size=10KB", "--total-ingest=200KB", "--target-file-size=1MB"]
     r = run(["tables", "--test-vector=compaction", *few, "--engine-override=storage.s3tables.compactionPollIntervalMs=50"],
             mode={"compacts": compacts(25)})

@@ -24,7 +24,8 @@ pub struct Manifest {
     pub rows: [i64; 3],
     /// For each field that its files are partitioned by. SPT makes none, but a
     /// table can have had some, and readers look for what belongs to them.
-    pub partitions: Vec<Partition>,
+    /// None if the writer of the list did not say anything.
+    pub partitions: Option<Vec<Partition>>,
     pub key: Option<Vec<u8>>,
 }
 
@@ -221,7 +222,9 @@ pub fn list<'a>(
             Long(rows[0]),
             Long(rows[1]),
             Long(rows[2]),
-            some(Array(manifest.partitions.iter().map(bounds).collect())),
+            maybe(
+                (manifest.partitions.as_ref()).map(|all| Array(all.iter().map(bounds).collect())),
+            ),
             maybe(manifest.key.clone().map(Bytes)),
         ];
         record(&LIST, values)
@@ -355,10 +358,10 @@ pub fn read_list(data: &[u8]) -> Result<Vec<Manifest>, String> {
             partitions: match take(507) {
                 Some(Array(all)) => {
                     let all = all.into_iter().map(|one| partition(one, &parts));
-                    let all = all.collect::<Option<_>>();
-                    all.ok_or_else(|| wrong("has unknown bounds of partitions"))?
+                    let all: Option<_> = all.collect();
+                    Some(all.ok_or_else(|| wrong("has unknown bounds of partitions"))?)
                 }
-                _ => Vec::new(),
+                _ => None,
             },
             key: match take(519) {
                 Some(Bytes(key)) => Some(key),
@@ -389,11 +392,12 @@ pub mod tests {
             files: [n, 1, 2],
             rows: [10, 20, 30],
             partitions: match n {
-                4 => vec![
+                4 => Some(vec![
                     [Boolean(true), Null, Bytes(vec![1]), Bytes(vec![2])],
                     [Boolean(false), Boolean(true), Null, Null],
-                ],
-                _ => Vec::new(),
+                ]),
+                5 => None,
+                _ => Some(Vec::new()),
             },
             key: (n > 1).then(|| vec![1, 2, 3]),
         }

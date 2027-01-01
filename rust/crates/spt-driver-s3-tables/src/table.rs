@@ -4,7 +4,10 @@ use crate::{
     rows,
 };
 use serde_json::{Map, Value, json};
-use std::{collections::HashSet, sync::Arc};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::Arc,
+};
 use uuid::Uuid;
 
 /// Who has made a snapshot.
@@ -123,9 +126,31 @@ impl Table {
         })
     }
 
+    /// Which table it is, whatever its name is.
+    pub fn uuid(&self) -> &str {
+        self.metadata["table-uuid"].as_str().unwrap_or_default()
+    }
+
+    pub fn warehouse(&self) -> &str {
+        &self.warehouse
+    }
+
     fn current(&self) -> Result<Option<&Value>, String> {
-        let id = self.metadata.get("current-snapshot-id");
-        let Some(id) = id.and_then(Value::as_i64).filter(|id| *id != -1) else {
+        // A table that only seems to be empty would lose its files.
+        let valid = |id: &Value| {
+            let id = id.as_i64();
+            id.ok_or("the metadata of the table has no valid current-snapshot-id")
+        };
+        let given = |id: Option<&Value>| id.filter(|id| !id.is_null()).map(valid).transpose();
+        let id = given(self.metadata.get("current-snapshot-id"))?.filter(|id| *id != -1);
+        let main = self
+            .metadata
+            .get("refs")
+            .map(|refs| &refs[MAIN]["snapshot-id"]);
+        if given(main)?.is_some_and(|main| Some(main) != id) {
+            return Err("the metadata of the table names two current snapshots".into());
+        }
+        let Some(id) = id else {
             return Ok(None);
         };
         let found = with_id(array(&self.metadata, "snapshots"), "snapshot-id", id);
@@ -347,25 +372,54 @@ fn same_columns(given: &Value, fields: &Value) -> bool {
     given.len() == fields.len() && given.iter().zip(fields).all(same)
 }
 
-/// Drop what a commit would carry along forever: the oldest snapshots that SPT
-/// has made, unless a branch or tag names them, and old entries of the logs.
-fn forget(metadata: &mut Map<String, Value>) {
-    let named: HashSet<i64> = (metadata["refs"].as_object().into_iter())
-        .flat_map(|refs| refs.values())
-        .filter_map(|one| one["snapshot-id"].as_i64())
+/// The snapshots that a table needs besides those that lead to its current
+/// one: what a tag names, and the whole history of each other branch.
+fn needed(metadata: &Map<String, Value>) -> HashSet<i64> {
+    let all = array(metadata, "snapshots").iter();
+    let parents: HashMap<i64, Option<i64>> = all
+        .filter_map(|one| {
+            let parent = one["parent-snapshot-id"].as_i64();
+            Some((one["snapshot-id"].as_i64()?, parent))
+        })
         .collect();
+    let mut needed = HashSet::new();
+    for (name, of) in metadata["refs"].as_object().into_iter().flatten() {
+        let mut next = of["snapshot-id"].as_i64();
+        while let Some(id) = next.filter(|id| needed.insert(*id)) {
+            let goes_on = name != MAIN && of["type"] != "tag";
+            next = parents.get(&id).copied().flatten().filter(|_| goes_on);
+        }
+    }
+    needed
+}
+
+/// Whether somebody has said how long the table keeps its history.
+fn has_rules(metadata: &Map<String, Value>) -> bool {
+    const RULES: [&str; 2] = ["min-snapshots-to-keep", "max-snapshot-age-ms"];
+    let main = &metadata["refs"][MAIN];
+    let properties = metadata.get("properties").and_then(Value::as_object);
+    RULES.iter().any(|rule| !main[*rule].is_null())
+        || (properties.into_iter().flatten()).any(|(name, _)| name.starts_with("history.expire."))
+}
+
+/// Drop what a commit would carry along forever: the oldest snapshots that SPT
+/// has made, unless the table needs them, and old entries of the logs.
+fn forget(metadata: &mut Map<String, Value>) {
+    let needed = needed(metadata);
     let own = |one: &Value| {
         let id = one["snapshot-id"].as_i64();
-        one["summary"]["engine-name"] == ENGINE && id.is_none_or(|id| !named.contains(&id))
+        let number = one["sequence-number"].as_i64();
+        let own = one["summary"]["engine-name"] == ENGINE;
+        number.filter(|_| own && id.is_none_or(|id| !needed.contains(&id)))
     };
+    let keeps_all = has_rules(metadata);
     if let Some(Value::Array(all)) = metadata.get_mut("snapshots") {
-        // The current one has a name.
-        let mut old = (all.iter().filter(|one| own(one)).count() + 1).saturating_sub(KEPT);
-        all.retain(|one| {
-            let drops = old > 0 && own(one);
-            old -= usize::from(drops);
-            !drops
-        });
+        // Their order in the metadata says nothing.
+        let mut numbers: Vec<_> = all.iter().filter_map(own).collect();
+        numbers.sort_unstable_by(|one, other| other.cmp(one));
+        // The current one is one of those that the table needs.
+        let least = numbers.get(KEPT - 2).filter(|_| !keeps_all).copied();
+        all.retain(|one| own(one).is_none_or(|number| least.is_none_or(|least| number >= least)));
         let left = all.iter().filter_map(|one| one["snapshot-id"].as_i64());
         let left: HashSet<i64> = left.collect();
         if let Some(Value::Array(log)) = metadata.get_mut("snapshot-log") {
@@ -404,7 +458,7 @@ mod tests {
             snapshot: n,
             files: [1, 0, 0],
             rows: [10, 0, 0],
-            partitions: Vec::new(),
+            partitions: Some(Vec::new()),
             key: None,
         };
         Append {
@@ -514,6 +568,67 @@ mod tests {
         assert_eq!((log.len(), &log[0]["snapshot-id"]), (100, &json!(151)));
         assert_eq!(array(&table.metadata, "metadata-log").len(), 100);
         assert_eq!(table.manifests.len(), 250);
+    }
+
+    fn snapshots(table: &Table) -> Vec<i64> {
+        let all = array(&table.metadata, "snapshots").iter();
+        all.map(|one| one["snapshot-id"].as_i64().unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn a_table_keeps_the_history_that_it_needs() {
+        let mut table = Table::empty("s3://place");
+        table.fit().unwrap();
+        for n in 1..=100 {
+            table = table.append(&append(n, None)).unwrap().table;
+        }
+        let next = |change: &dyn Fn(&mut Map<String, Value>)| {
+            let mut table = table.clone();
+            change(&mut table.metadata);
+            let table = table.append(&append(101, None)).unwrap().table;
+            snapshots(&table.append(&append(102, None)).unwrap().table)
+        };
+        assert_eq!(next(&|_| ()), (3..=102).collect::<Vec<_>>());
+        let all: Vec<_> = (1..=102).collect();
+        let branch = json!({"snapshot-id": 2, "type": "branch"});
+        assert_eq!(next(&|of| of["refs"]["other"] = branch.clone()), all);
+        let rule = json!(86_400_000);
+        assert_eq!(
+            next(&|of| of["refs"][MAIN]["max-snapshot-age-ms"] = rule.clone()),
+            all
+        );
+        let rule = json!({"history.expire.min-snapshots-to-keep": "200"});
+        assert_eq!(next(&|of| of["properties"] = rule.clone()), all);
+        // Another writer can have another order.
+        let mut reversed = next(&|of| of["snapshots"].as_array_mut().unwrap().reverse());
+        reversed.sort_unstable();
+        assert_eq!(reversed, (3..=102).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn a_table_with_files_never_seems_empty() {
+        let mut table = Table::empty("s3://place");
+        table.fit().unwrap();
+        let full = table.append(&append(1, None)).unwrap().table;
+        assert!(full.list().unwrap().is_some());
+        for (id, text) in [
+            (json!("1"), "no valid"),
+            (json!(-1), "two"),
+            (Value::Null, "two"),
+        ] {
+            let mut table = full.clone();
+            table.metadata.insert("current-snapshot-id".into(), id);
+            assert!(table.list().unwrap_err().contains(text));
+            assert!(table.append(&append(2, None)).is_err());
+        }
+        let mut table = full.clone();
+        table.metadata.remove("refs");
+        assert!(table.list().unwrap().is_some());
+        table
+            .metadata
+            .insert("current-snapshot-id".into(), json!(-1));
+        assert!(table.list().unwrap().is_none());
     }
 
     #[test]

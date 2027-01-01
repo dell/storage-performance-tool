@@ -28,8 +28,8 @@ pub(super) struct MixedFlags {
 }
 
 impl MixedFlags {
-    /// The first flag that only a mixed run uses.
-    pub fn given(&self) -> Option<&'static str> {
+    /// The flags that only a mixed run uses.
+    pub fn given(&self) -> impl Iterator<Item = &'static str> {
         [
             ("--get-distrib", self.get_distrib.is_some()),
             ("--stat-distrib", self.stat_distrib.is_some()),
@@ -38,7 +38,7 @@ impl MixedFlags {
             ("--delete-items-file", self.delete_items_file.is_some()),
         ]
         .into_iter()
-        .find_map(|(name, given)| given.then_some(name))
+        .filter_map(|(name, given)| given.then_some(name))
     }
 
     /// What its objects do if they have no parts.

@@ -36,28 +36,21 @@ impl Evidence {
         [retries, start_ms, complete_ms, duration_ms, before, after]
     }
 
-    /// Of a step with another participant. They wait for the same table, and
-    /// the compaction is over when the last of them has seen that.
+    /// Of a step with another participant or compaction. They wait for the same
+    /// table, and that is over when the last of them has seen it. One without a
+    /// start has failed before that.
     pub fn join(self, other: Self) -> Self {
-        let retries = self.retries + other.retries;
-        let (one, other) = match (self.start_ms, other.start_ms) {
-            (0, _) => (other, None),
-            (_, 0) => (self, None),
-            _ => (self, Some(other)),
-        };
-        let Some(other) = other else {
-            return Self { retries, ..one };
-        };
-        let start_ms = one.start_ms.min(other.start_ms);
-        let ended = one.complete_ms > 0 && other.complete_ms > 0;
-        let complete_ms = [0, one.complete_ms.max(other.complete_ms)][usize::from(ended)];
+        let starts = [self.start_ms, other.start_ms].into_iter();
+        let start_ms = starts.filter(|start| *start > 0).min().unwrap_or(0);
+        let ended = self.complete_ms > 0 && other.complete_ms > 0;
+        let complete_ms = [0, self.complete_ms.max(other.complete_ms)][usize::from(ended)];
         Self {
-            retries,
+            retries: self.retries + other.retries,
             start_ms,
             complete_ms,
             duration_ms: complete_ms.saturating_sub(start_ms),
-            before: one.before.max(other.before),
-            after: one.after.max(other.after),
+            before: self.before.max(other.before),
+            after: self.after.max(other.after),
         }
     }
 }
@@ -122,7 +115,27 @@ mod tests {
             retries: 3,
             ..Evidence::default()
         };
-        assert_eq!(writer.join(one), Evidence { retries: 4, ..one });
+        assert_eq!(
+            writer.join(writer).to_string(),
+            Evidence {
+                retries: 6,
+                ..writer
+            }
+            .to_string()
+        );
+        // A participant that failed before its start never saw the end.
+        let (failed, unfinished) = (
+            Evidence::default(),
+            Evidence {
+                complete_ms: 0,
+                duration_ms: 0,
+                ..one
+            },
+        );
+        assert_eq!(
+            (failed.join(one), one.join(failed)),
+            (unfinished, unfinished)
+        );
         let late = Evidence {
             start_ms: 1,
             complete_ms: 11,

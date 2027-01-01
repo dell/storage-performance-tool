@@ -25,6 +25,9 @@ use std::{
 };
 use tokio::sync::OnceCell;
 
+/// How many messages about its compactions a step has.
+const NOTES: usize = 1000;
+
 /// Why an operation has failed, for the log of the step.
 #[derive(Clone, Debug)]
 pub struct Error {
@@ -55,6 +58,11 @@ impl Error {
     fn leaves_doubt(&self) -> bool {
         self.doubt
     }
+
+    fn with(self, more: &str) -> Self {
+        let text = format!("{}{more}", self.text);
+        Self { text, ..self }
+    }
 }
 
 impl fmt::Display for Error {
@@ -70,13 +78,17 @@ pub struct Tables {
     control: ClientConfig,
     files: ClientConfig,
     arn: OnceCell<String>,
+    /// Below it are the files of the table that the step has begun with.
     warehouse: OnceCell<String>,
+    /// Whether the table was none to write to when a lane last looked at it.
+    unfit: AtomicBool,
     known: Mutex<write::Known>,
     /// The number of the first row of the next file.
     rows: AtomicU64,
     retries: AtomicU64,
     stopped: AtomicBool,
-    seen: Mutex<Evidence>,
+    /// Of all compactions that are over.
+    seen: Mutex<Option<Evidence>>,
     notes: Mutex<Vec<Note>>,
     error: OnceLock<Error>,
 }
@@ -102,6 +114,7 @@ impl Tables {
             files,
             arn: OnceCell::new(),
             warehouse: OnceCell::new(),
+            unfit: AtomicBool::new(false),
             known: Mutex::default(),
             rows: AtomicU64::new(0),
             retries: AtomicU64::new(0),
@@ -169,17 +182,21 @@ impl Tables {
     }
 
     pub fn evidence(&self) -> Evidence {
-        let seen = self.seen.lock();
+        let seen = *self.seen.lock().unwrap_or_else(PoisonError::into_inner);
         Evidence {
             retries: self.retries.load(Relaxed),
-            ..*seen.unwrap_or_else(PoisonError::into_inner)
+            ..seen.unwrap_or_default()
         }
     }
 
     fn note(&self, level: &'static str, text: String) {
         let notes = self.notes.lock();
         let mut notes = notes.unwrap_or_else(PoisonError::into_inner);
-        notes.push((level, text));
+        if notes.len() < NOTES {
+            notes.push((level, text));
+        } else if notes.len() == NOTES {
+            notes.push(("WARN", "the step has more messages like these".into()));
+        }
     }
 }
 

@@ -1,17 +1,31 @@
 //! Waiting for the service to merge the files of a table.
-use crate::{Error, Evidence, Lane, write::now_ms};
+use crate::{Error, Evidence, Lane, Tables, write::now_ms};
 use std::{
-    sync::{PoisonError, atomic::Ordering::Relaxed},
+    sync::{Arc, PoisonError, atomic::Ordering::Relaxed},
     time::{Duration, Instant},
 };
 
 /// How soon a wait notices that the step stops.
 const LOOK: Duration = Duration::from_millis(100);
 
+/// What a compaction knows, which the step gets however that ends.
+struct Watch {
+    shared: Arc<Tables>,
+    seen: Evidence,
+}
+
+impl Drop for Watch {
+    fn drop(&mut self) {
+        let all = self.shared.seen.lock();
+        let mut all = all.unwrap_or_else(PoisonError::into_inner);
+        *all = Some(all.map_or(self.seen, |all| all.join(self.seen)));
+    }
+}
+
 impl Lane {
     /// The number of data files of the table, and how large they are, if it
     /// says that.
-    async fn count(&mut self) -> Result<(u64, u64), Error> {
+    async fn count(&mut self) -> Result<(u64, Option<u64>), Error> {
         let place = self.place().await?;
         let mut table = self.read(&place).await?;
         let (number, size) = table.totals().map_err(Error::new)?;
@@ -22,29 +36,33 @@ impl Lane {
                 table.listed()
             }
         };
-        Ok((number, size.unwrap_or_default()))
+        Ok((number, size))
     }
 
     /// Ask for a compaction, and wait until the table has few enough files.
     pub async fn compact(&mut self) -> Result<(), Error> {
         let shared = self.shared.clone();
         let settings = &shared.settings;
-        let (before, size) = self.count().await?;
-        let goal = settings.goal(size);
-        let (began, start_ms) = (Instant::now(), now_ms());
-        let record = |complete_ms: i64, duration_ms: u64, after: u64| {
-            let seen = shared.seen.lock();
-            *seen.unwrap_or_else(PoisonError::into_inner) = Evidence {
-                retries: 0,
-                start_ms: start_ms as u64,
-                complete_ms: complete_ms as u64,
-                duration_ms,
-                before,
-                after,
-            };
+        let mut watch = Watch {
+            shared: shared.clone(),
+            seen: Evidence::default(),
         };
+        let (before, size) = self.count().await?;
+        if size.is_none() && settings.total == 0 {
+            return Err(Error::new(
+                "the table does not say how large its files are, so this needs storage.s3tables.totalIngestBytes",
+            ));
+        }
+        let goal = settings.goal(size.unwrap_or_default());
+        let (began, start_ms) = (Instant::now(), now_ms() as u64);
+        let deadline = began + settings.patience;
         self.maintain().await?;
-        record(0, 0, before);
+        watch.seen = Evidence {
+            start_ms,
+            before,
+            after: before,
+            ..watch.seen
+        };
         let polls = settings.polls;
         shared.note("INFO", format!("compaction triggered, polling for convergence (targetFileCount={goal}, stabilizationPolls={polls}), the table has {before} files"));
         if before <= goal {
@@ -63,7 +81,7 @@ impl Lane {
             }
             // At least a little, as a service has to do the work.
             let wait = settings.poll.max(Duration::from_millis(1));
-            let until = Instant::now() + wait.min(settings.patience - elapsed);
+            let until = (Instant::now() + wait).min(deadline);
             loop {
                 if shared.stopped.load(Relaxed) {
                     return Err(Error::new(
@@ -76,9 +94,14 @@ impl Lane {
                 }
                 tokio::time::sleep(rest.min(LOOK)).await;
             }
-            last = match self.count().await {
-                Ok((number, _)) => number,
-                Err(reason) => {
+            if Instant::now() >= deadline {
+                continue;
+            }
+            // Nor does an answer count that comes after it.
+            last = match tokio::time::timeout_at(deadline.into(), self.count()).await {
+                Err(_) => continue,
+                Ok(Ok((number, _))) => number,
+                Ok(Err(reason)) => {
                     failed += 1;
                     // There can be very many of them.
                     if failed == 1 {
@@ -88,12 +111,14 @@ impl Lane {
                     continue;
                 }
             };
-            record(0, 0, last);
+            watch.seen.after = last;
             stable = if last <= goal { stable + 1 } else { 0 };
             let took = began.elapsed();
-            if stable >= polls && took <= settings.patience {
+            if stable >= polls {
                 let took = took.as_millis() as u64;
-                record(start_ms + took as i64, took, last);
+                // 0 is no end.
+                watch.seen.complete_ms = start_ms + took;
+                watch.seen.duration_ms = took;
                 shared.note(
                     "INFO",
                     format!("compaction converged in {took}ms, fileCount={last} (was {before})"),

@@ -171,9 +171,49 @@ impl Flags {
         .filter_map(|(name, given)| given.then_some(name))
         .chain(self.mixed.given())
         .collect();
-        if vector == "compaction" && self.duration.is_some() {
-            all.push("--duration");
-        }
+        let flags = &self.tables;
+        let (commits, compaction) = (vector != "catalog", vector == "compaction");
+        let own = [
+            (
+                !compaction && flags.ingest_file_size.is_some(),
+                "--ingest-file-size",
+            ),
+            (
+                !compaction && flags.total_ingest.is_some(),
+                "--total-ingest",
+            ),
+            (
+                !compaction && flags.compaction_timeout.is_some(),
+                "--compaction-timeout",
+            ),
+            (
+                !commits && flags.target_file_size.is_some(),
+                "--target-file-size",
+            ),
+            (
+                vector != "tps" && flags.commit_freq_ms.is_some(),
+                "--commit-freq-ms",
+            ),
+            (
+                commits && flags.namespace_count.is_some(),
+                "--namespace-count",
+            ),
+            (commits && flags.tables_per_ns.is_some(), "--tables-per-ns"),
+            (
+                commits && flags.read_concurrency.is_some(),
+                "--read-concurrency",
+            ),
+            (compaction && self.duration.is_some(), "--duration"),
+            (
+                !self.provision_target_bucket,
+                "--provision-target-bucket=false",
+            ),
+        ];
+        all.extend(
+            own.iter()
+                .filter(|(given, _)| *given)
+                .map(|(_, name)| *name),
+        );
         all
     }
 

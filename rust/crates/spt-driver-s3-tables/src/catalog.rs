@@ -247,11 +247,12 @@ impl Lane {
         Ok(Some(reply.status) != CONFLICT)
     }
 
-    /// Ask for files of the target size.
+    /// Ask for files of the target size. Rounding it down could leave more of
+    /// them than [Settings::goal] allows.
     pub async fn maintain(&mut self) -> Result<(), Error> {
         const NAME: &str = "PutTableMaintenanceConfiguration";
         let path = self.of_table(&["maintenance", "icebergCompaction"]).await?;
-        let size = (self.shared.settings.target / MIB).max(1);
+        let size = self.shared.settings.target.div_ceil(MIB);
         let settings = json!({"icebergCompaction": {"targetFileSizeMB": size}});
         let body = json!({"value": {"status": "enabled", "settings": settings}});
         let reply = self.ask(NAME, ("PUT", &path, ""), Some(body)).await?;

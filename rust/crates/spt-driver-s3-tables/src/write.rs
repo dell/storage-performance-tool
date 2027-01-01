@@ -31,8 +31,12 @@ const LARGE: usize = 10_000;
 /// What the lanes of a step know about their table.
 #[derive(Default)]
 pub struct Known {
-    /// Its latest states, and what lanes want to make of it.
+    /// What lanes have made of it or want to make of it.
     tables: Vec<Arc<Table>>,
+    /// The last state that somebody else has made.
+    read: Option<Arc<Table>>,
+    /// Which table it is, once it has any metadata.
+    uuid: Option<String>,
     /// The manifests that this process has added, with their files.
     own: Vec<(Manifest, Vec<Entry>)>,
     /// One lane merges them.
@@ -64,15 +68,21 @@ pub fn now_ms() -> i64 {
 /// The path of a request for the object with this URI.
 fn object(uri: &str) -> Result<String, Error> {
     let path = uri.strip_prefix("s3://").map(|rest| format!("/{rest}"));
-    path.ok_or_else(|| Error::new(format!("{uri} is no object of S3")))
+    path.ok_or_else(|| Error::new("the table has a file that is no object of S3"))
 }
 
 impl Lane {
     /// Make a file, for the time before the operation that appends it.
     pub async fn make_file(&mut self) -> Result<Made, Error> {
         let shared = self.shared.clone();
-        let warehouse = (shared.warehouse)
-            .get_or_try_init(async || self.place().await.map(|place| place.warehouse));
+        if shared.unfit.load(Relaxed) {
+            self.latest().await?;
+        }
+        // No file gets into a table that this step cannot write to.
+        let warehouse = shared.warehouse.get_or_try_init(async || {
+            let (table, _) = self.latest().await?;
+            Ok::<_, Error>(table.warehouse().to_owned())
+        });
         let place = format!("{}/data/{}.parquet", warehouse.await?, Uuid::new_v4());
         let size = shared.settings.target;
         let made = tokio::task::spawn_blocking(move || {
@@ -129,6 +139,12 @@ impl Lane {
         if let Some(list) = table.list().map_err(Error::new)? {
             let list = self.get(list).await?;
             let list = manifest::read_list(&list).map_err(Error::new)?;
+            let (files, _) = table.totals().map_err(Error::new)?;
+            if list.is_empty() && files.is_some_and(|files| files > 0) {
+                return Err(Error::new(
+                    "the manifest list of the table is empty, but the table has files",
+                ));
+            }
             table.manifests = list.into_iter().map(Arc::new).collect();
         }
         Ok(())
@@ -137,20 +153,75 @@ impl Lane {
     /// The table as it is now, and the token for the next commit.
     async fn latest(&mut self) -> Result<(Arc<Table>, String), Error> {
         let place = self.place().await?;
-        let found = self.shared.known(|known| {
-            let mut tables = known.tables.iter();
+        let table = self.state(&place).await;
+        self.shared.unfit.store(table.is_err(), Relaxed);
+        Ok((table?, place.token))
+    }
+
+    async fn state(&mut self, place: &Place) -> Result<Arc<Table>, Error> {
+        let shared = self.shared.clone();
+        let replaced = || Error::new("another table has taken the place of this one");
+        let before = shared.warehouse.get();
+        if before.is_some_and(|before| *before != place.warehouse) {
+            return Err(replaced());
+        }
+        let found = shared.known(|known| {
+            let mut tables = known.tables.iter().chain(&known.read);
             tables.find(|one| one.location == place.metadata).cloned()
         });
-        if let Some(table) = found {
-            return Ok((table, place.token));
+        let table = match found {
+            Some(table) => table,
+            // Somebody else has changed it.
+            None => {
+                let mut table = self.read(place).await?;
+                table.fit().map_err(Error::new)?;
+                self.read_list(&mut table).await?;
+                Arc::new(table)
+            }
+        };
+        let same = shared.known(|known| {
+            let same = match &known.uuid {
+                // Until then each lane has its own idea of the first metadata.
+                None => true,
+                Some(_) if place.metadata.is_empty() => false,
+                Some(uuid) => uuid.eq_ignore_ascii_case(table.uuid()),
+            };
+            if same && !place.metadata.is_empty() {
+                known.uuid.get_or_insert_with(|| table.uuid().to_owned());
+            }
+            if same && !known.tables.iter().any(|one| Arc::ptr_eq(one, &table)) {
+                known.outdate(table.sequence());
+                known.read = Some(table.clone());
+            }
+            same
+        });
+        same.then_some(table).ok_or_else(replaced)
+    }
+
+    /// Whether a commit without an answer has taken effect, so far as anybody
+    /// can tell. Nothing else can once the table has another token.
+    async fn has_committed(
+        &mut self,
+        snapshot: i64,
+        token: &str,
+        reason: Error,
+    ) -> Result<bool, Error> {
+        let mut trouble = None;
+        for pause in [0, 50, 150, 450] {
+            tokio::time::sleep(Duration::from_millis(pause)).await;
+            trouble = match self.latest().await {
+                Ok((table, _)) if table.has(snapshot) => return Ok(true),
+                Ok((_, now)) if now != token => return Err(reason),
+                Ok(_) => None,
+                Err(other) => Some(other),
+            };
         }
-        // Somebody else has changed it.
-        let mut table = self.read(&place).await?;
-        table.fit().map_err(Error::new)?;
-        self.read_list(&mut table).await?;
-        let table = Arc::new(table);
-        self.shared.known(|known| known.remember(&table));
-        Ok((table, place.token))
+        Err(match trouble {
+            None => reason.with(", and the table did not have the file afterwards"),
+            Some(other) => reason.with(&format!(
+                ", and nobody knows whether the table has the file: {other}"
+            )),
+        })
     }
 
     /// Append a file to the table. The number is that of its bytes.
@@ -223,13 +294,8 @@ impl Lane {
             // Other lanes can see the commit before this one hears of it.
             self.shared.known(|known| known.remember(&next));
             let committed = match self.commit(&next.location, &token).await {
-                // Nobody knows what has become of it.
                 Err(reason) if reason.leaves_doubt() => {
-                    let took = self.took;
-                    let latest = self.latest().await;
-                    self.took = took;
-                    let found = latest.is_ok_and(|(table, _)| table.has(snapshot));
-                    found.then_some(true).ok_or(reason)
+                    self.has_committed(snapshot, &token, reason).await
                 }
                 known => known,
             };
@@ -292,7 +358,7 @@ impl Lane {
             snapshot,
             files: number,
             rows,
-            partitions: Vec::new(),
+            partitions: Some(Vec::new()),
             key: None,
         })
     }

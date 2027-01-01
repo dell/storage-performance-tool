@@ -325,7 +325,7 @@ impl Flags {
                     "ignoring --read-items-file outside mixed. Use --items-file for read".into(),
                 );
             }
-            if let Some(flag) = self.mixed.given() {
+            if let Some(flag) = self.mixed.given().next() {
                 run.warnings.push(format!("ignoring {flag} outside mixed"));
             }
         }

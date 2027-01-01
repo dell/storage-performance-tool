@@ -78,7 +78,12 @@ impl Settings {
         let naming = &config["item"]["naming"];
         let serial = naming["type"].as_str();
         let serial = serial.is_some_and(|kind| kind.eq_ignore_ascii_case("serial"));
-        let first = naming["seed"].as_u64().filter(|_| serial).unwrap_or(0);
+        let first = match &naming["seed"] {
+            Value::Number(seed) if serial && mode == Mode::Seed => {
+                (seed.as_u64()).ok_or("catalogSeed needs item.naming.seed of 0 or more")?
+            }
+            _ => 0,
+        };
         let settings = Self {
             mode,
             bucket: text("bucket")?,

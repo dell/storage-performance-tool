@@ -903,13 +903,16 @@ spt run tables --table-bucket bench --test-vector catalog --namespace-count 100 
 - Each writer stores a Parquet file of `--target-file-size` (64MB), and then commits it to the
   table. That is one operation. If another writer was faster, only the commit is done again,
   with a new manifest list and new metadata. `tables.metrics.log` counts that as
-  `snapshot_commit_retries`. A commit without an answer is looked up in the table and not
-  repeated.
+  `snapshot_commit_retries`. A commit without an answer is not repeated. SPT looks up to four
+  times whether the table has it. If not, the operation fails, and `errors.log` says if the
+  file can be in the table nevertheless.
 - `--commit-freq-ms` (500) is the time from one start of a writer to its next one. Use 0 to
   measure how many commits the table can take. The time that SPT needs for the data of a
   file and the pause are not part of the operation. Each writer has its next file in memory.
-- An operation fails after 64 conflicts in a row, as in v5. Many writers without a pause can
-  get there.
+- An operation fails if its commit still has a conflict after 64 repetitions, as in v5. Many
+  writers without a pause can get there.
+- The duration of an operation ends with the answer to its last request, and the latency and
+  the time to the first byte are those of that request only.
 - A `compaction` run appends files of `--ingest-file-size` (100KB) until the table got
   `--total-ingest` (1GB). Then it asks the service to merge them into files of
   `--target-file-size`, and reads the number of files until it is as low as that size allows
@@ -920,7 +923,13 @@ spt run tables --table-bucket bench --test-vector catalog --namespace-count 100 
 
 Runs with the same `--table-name` append to the same table. SPT only writes to tables with its
 own four columns and without partitions, also if another program has made them or has changed
-their files. It removes nothing: tables stay, and so do the files of commits that failed.
+their files. It stores no file before it has checked that. If another table gets the same name
+during a step, the writers stop appending and their operations fail. The `compaction` step works
+with any table, and changes the target size of its compactions for good.
+
+SPT removes no files: tables stay, and so do the files of commits that failed. Of the snapshots
+that it has made, a table lists the last 100, and those that a branch or tag needs. It lists all
+of them if it has settings about that, which are `history.expire.*` or those of its main branch.
 
 Scripts and `spt engine` use `storage.driver.type=s3-tables`, and `storage.s3tables.opMode` says
 what an operation does: `provision`, `tableWrite`, `tableCompactionPoll`, `catalogSeed` or
@@ -955,8 +964,11 @@ These points differ from v5:
   and the default `--table-name`, `spt_bench` instead of `spt-bench`. The setting
   `storage.s3tables.tableName` still has the default of v5.
 - Several workers make each table of a catalog once.
-- `tables.metrics.log` has one line for each step. With workers it has their sum, and the lines
-  of each are in `tables.metrics.node-NNN.log`.
+- `tables.metrics.log` has one line for each step. With workers the lines of each are in
+  `tables.metrics.node-NNN.log`, and that of the step has the sum of their retries, the first
+  start and the last end of a compaction, and the highest numbers of files. The end is 0 if the
+  compaction was not over for one of them.
+- The `compaction` run has its small files made with `--ingest-file-size`, which v5 ignores.
 - A table bucket that does not exist is an error, and `--total-ingest` can be 2GB or more.
 
 ## Run a distributed step

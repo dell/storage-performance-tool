@@ -412,7 +412,8 @@ def weights_share_the_operations(run, work):
             objects=objects)
     (_, puts), (_, gets) = r.succeeded()
     assert r.code == 0 and puts == r.count["PUT"] and gets == r.count["GET"] and puts > 100, (r.output, puts, gets)
-    assert 3.7 < gets / puts < 4.3, (puts, gets)
+    # The step can end within a round of 100 operations.
+    assert abs(gets - 4 * puts) <= 100, (puts, gets)
     assert set(requests(r, "GET")) == set(objects) and not set(requests(r, "PUT")) & set(objects)
     assert "Weights" not in (r.steps[0] / "messages.log").read_text()
 

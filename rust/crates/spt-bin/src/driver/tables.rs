@@ -36,7 +36,7 @@ pub(crate) fn validate(v: &Value, op: OpType, kind: StepKind) -> Result<(), Stri
         "needs load.op.type=create or noop, and storage.s3tables.opMode says what that does"
     } else if has_list("input") || has_list("output") {
         "has no objects for item.input.file or item.output.file"
-    } else if split::are_asked(v, op)? {
+    } else if split::are_asked(v, OpType::Create)? {
         "writes whole files and needs item.data.ranges.threshold=0"
     } else if versions.iter().any(|on| **on == true) || object["tagging"]["enabled"] == true {
         "has no versions or tags of objects"

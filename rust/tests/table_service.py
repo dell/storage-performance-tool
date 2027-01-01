@@ -131,7 +131,7 @@ class Service(integrity.Storage):
 class Server(integrity.Server):
     """`mode` is a dict: `there` are the names of table buckets that exist, `tables` what they have, `first` whether a new table has metadata,
     `replies` the answers for the n-th call of a name, `like` a server with the same tables, `compacts` what a service does for a table after its
-    maintenance was asked for, and `page` how many entries a list has at most."""
+    maintenance was asked for, `changes` what happens before the n-th call of a name, and `page` how many entries a list has at most."""
 
     def __init__(self, *args):
         super().__init__(*args)
@@ -149,6 +149,8 @@ class Server(integrity.Server):
     def act(self, name, given, query, body):
         number = self.count[name]
         reply = self.mode.get("replies", {}).get((name, number)) or self.mode.get("replies", {}).get((name, None))
+        if change := self.mode.get("changes", {}).get((name, number)):
+            change(self)
         # What a client does not hear about can have happened.
         if reply and not isinstance(reply, tuple):
             return reply, {"message": "refused"}
