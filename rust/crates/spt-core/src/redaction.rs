@@ -4,6 +4,13 @@ use serde_json::Value;
 
 pub const MASK: &str = "***";
 
+/// Whether a character of somebody else could end a line, command a terminal
+/// or change the direction of the text around it.
+pub fn is_disruptive(c: char) -> bool {
+    c.is_control()
+        || matches!(c, '\u{61c}' | '\u{200e}' | '\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+}
+
 /// Match whole keys, including HTTP names with embedded dashes.
 pub fn is_credential(key: &str) -> bool {
     matches!(

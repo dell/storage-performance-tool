@@ -503,6 +503,9 @@ for these points:
   the other workers look at theirs, so a bucket that only another worker misses does not
   prevent that.
 - An engine override cannot replace the whole map `storage.targetBucket`.
+- `item.output.path` can have an initialization expression after the name of the base
+  bucket.
+- The windows of all buckets end with that of the step.
 - The bucket metrics of a step can take up to 40% of the memory of the host or of the
   container. There is no Java heap.
 - If a worker is lost, the run has no bucket files, as it has no totals.

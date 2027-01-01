@@ -501,8 +501,7 @@ impl Items {
                 return manifest.buckets().clone();
             }
             Source::Canonical(_) => buckets.add(base()),
-            // Without a path for new objects, their names have the bucket.
-            _ if self.ring.is_some() && !base().is_empty() => buckets.add(base()),
+            _ if self.ring.is_some() && !self.keep_places() => buckets.add(base()),
             Source::File(file) => {
                 buckets = file.buckets().clone();
                 if file.has_bare() {
@@ -511,6 +510,16 @@ impl Items {
             }
         }
         buckets
+    }
+
+    /// Whether new objects go where the list with their names says, as there
+    /// is no path for them. As in v5, the step does not create those buckets.
+    pub fn keep_places(&self) -> bool {
+        match &self.source {
+            Source::File(_) => self.ring.is_some() && self.paths[0].trim_matches('/').is_empty(),
+            Source::Shared(items) => items.keep_places(),
+            _ => false,
+        }
     }
 
     /// What comes before the names of existing objects, if any of them needs

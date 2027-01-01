@@ -646,10 +646,12 @@ impl Collection {
     ) -> Result<String, String> {
         let reports = observer.setups().zip(nodes).enumerate();
         let mut refusals = reports.filter_map(|(i, (report, node))| {
-            let refusal = buckets::Report::decode(report?)?.why()?;
-            Some(match i {
-                0 => refusal,
-                _ => format!("{refusal} (worker {node})"),
+            let report = buckets::Report::decode(report?)?;
+            let why = report.why()?;
+            // What it says of a bucket is true for the whole step.
+            Some(match (i, report.refusal) {
+                (0, Some(_)) => why,
+                _ => format!("{why} (worker {node})"),
             })
         });
         let reason = refusals.next().unwrap_or_else(|| reason.into());

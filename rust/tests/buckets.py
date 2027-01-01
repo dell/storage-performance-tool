@@ -224,7 +224,7 @@ def an_expression_has_to_name_a_bucket(run, work):
     """Otherwise a directory of the objects would take its place."""
     refused = "the initialization expression in the bucket segment of item.output.path must yield one bucket name"
     for given in "%{string:format('')}", "%{string:format('x/y')}", "x%{string:format('/')}y":
-        for path in f"/{given}/archive", f"{given}/archive", f"/{given}":
+        for path in f"/{given}/archive", f"{given}/archive", f"/{given}", f"//{given}/archive":
             for args in [], [count(2)]:
                 r = run(engine("create", 5, *args, path=path), mode=Has(["archive"]))
                 assert r.code == 2 and refused in r.output and not r.asked() and not r.objects, (path, r.output, r.asked())
@@ -237,6 +237,15 @@ def an_expression_has_to_name_a_bucket(run, work):
     assert all(path.split("/")[2:5] == ["x", "y", "z"] for path in r.objects), r.objects
     r = run(engine("create", 5, "--storage-driver-type=dummy-mock", path="/%{string:format('')}/archive"))
     assert r.code == 0, r.output
+    # A script can choose the storage afterwards.
+    script = work.with_name("later.js")
+    script.write_text('CreateLoad.config({storage: {driver: {type: "s3"}}}).run();')
+    args = ["--storage-driver-type=dummy-mock", f"--run-scenario={script}"]
+    r = run(engine("create", 5, *args, path="/%{string:format('x/y')}/archive"), mode=Has(["x"]))
+    assert r.code == 1 and refused in r.output and not r.asked() and not r.objects, (r.output, r.asked())
+    for path in "/%{foo}/archive", "${foo}", "/a#{foo}/b":
+        r = run(engine("read", 5, f"--item-input-path={path}", path=""), mode=Has())
+        assert r.code == 2 and "the bucket segment of item.input.path must be static" in r.output and not r.asked(), r.output
 
 
 @case
@@ -257,13 +266,23 @@ def a_cancelled_step_creates_no_more_buckets(run, work):
 
 @case
 def objects_of_a_list_can_be_created_where_they_were(run, work):
-    """Without a path for new objects, the list names their buckets."""
+    """Without a path for new objects, the list names their buckets. Those have to be there."""
     names = ["b", "a", "c"]
     paths = [f"/{names[i % 3]}/o{i:03}" for i in range(30)]
     items = mixed.listing(work, dict(zip(paths, stored(30).values())), paths, "items")
-    r = run(engine("create", 30, f"--item-input-file={items}", path=""), mode=Has(["a"]))
-    assert r.code == 0 and sorted(r.objects) == sorted(paths), (r.output, r.objects.keys())
-    assert r.asked() == [(kind, name) for name in names for kind in ("HEAD", "PUT") if (kind, name) != ("PUT", "a")], r.asked()
+    for path in "", "/":
+        args = engine("create", 30, f"--item-input-file={items}", path=path)
+        r = run(args, mode=Has(names))
+        assert r.code == 0 and sorted(r.objects) == sorted(paths), (r.output, r.objects.keys())
+        assert r.asked() == [("HEAD", name) for name in names], r.asked()
+        r = run(args, mode=Has(names[:2]))
+        assert r.code == 1 and r.asked() == [("HEAD", name) for name in names] and not r.objects, (r.output, r.asked())
+        assert 'target bucket "c" does not exist; this step uses existing objects only and never creates a bucket' in r.output
+    # Otherwise the path has to name one.
+    r = run(engine("create", 30, f"--item-input-file={items}", path="//dest/dir"), mode=Has())
+    assert r.code == 1 and "missing target bucket" in r.output and not r.asked() and not r.objects, (r.output, r.asked())
+    r = run(engine("create", 30, f"--item-input-file={items}", path="/dest/dir"), mode=Has())
+    assert r.code == 0 and r.asked() == [("HEAD", "dest"), ("PUT", "dest")] and r.spread() == {"dest": 30}, (r.output, r.asked())
 
 
 @case
@@ -313,6 +332,11 @@ def each_load_of_a_step_has_its_buckets(run, work):
         assert r.code == 1 and r.asked() == [("HEAD", "fixture")] and r.count["GET"] == 0, (r.output, r.asked())
         r = run(script, objects=objects, mode=Has(["fixture"]))
         assert r.code == 0 and r.asked()[0] == ("HEAD", "fixture") and len(r.asked()) == 7, (r.output, r.asked())
+    # A load that may not create the bucket does not help it.
+    keeping = stages.weighted("create", 50, 20) | {"storage": {"targetBucket": {"provision": False}}}
+    for loads in [weighted[1], reading, keeping], [keeping, weighted[1]]:
+        r = run(stages.script(work, "Weighted", loads, ), objects=objects, mode=Has())
+        assert r.code == 1 and r.asked() == [("HEAD", "fixture")] and r.count["PUT"] == 0, (r.output, r.asked())
 
 
 @case
@@ -448,8 +472,8 @@ def every_way_to_work_measures_the_buckets(run, work):
 
 
 @case
-def the_load_goes_on_until_every_bucket_is_measured(run, work):
-    """Otherwise the last ones of a large set would seem to be slow."""
+def the_last_cuts_change_nothing(run, work):
+    """Those of many buckets take a while, in which the load neither goes on nor seems to be slow."""
     names = numbered(1000)
     window = [f"--output-metrics-steady-{name}=0" for name in ("min-duration", "min-turnovers")]
     r = run(engine("create", 0, count(1000), *window, "--load-step-limit-time=1s"), mode=Has(names))
@@ -459,6 +483,14 @@ def the_load_goes_on_until_every_bucket_is_measured(run, work):
         end = float(row["SteadyStart[s]"]) + float(row["StepDuration[s]"])
         # Some of these times have only whole milliseconds.
         assert 1 <= end <= float(total[name]["StepDuration[s]"]) + 0.002, (row, total[name])
+        assert 0 <= float(row["EndDelay[ms]"]) < 20, row
+    puts = [at for kind, _, at in r.log if kind == "PUT AT"]
+    assert puts[-1] - puts[0] < 1.05, puts[-1] - puts[0]
+    # A lane that has 2 KB does not go on either.
+    slow = ["--load-step-limit-size=2KB", "--load-op-limit-rate=100"]
+    r = run(engine("create", 0, count(1000), *slow, threads=1), mode=Has(names))
+    (total,), _ = r.measured(names)
+    assert r.code == 0 and 2 <= sum(counted(total).values()) <= 4, (r.output, counted(total))
 
 
 @case

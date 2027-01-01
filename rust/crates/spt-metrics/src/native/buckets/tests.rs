@@ -23,10 +23,11 @@ fn quick() -> Value {
 
 fn record(step: &StepMetrics, shard: usize, path: &str, bytes: u64, duration: u64) {
     let buckets = step.buckets().unwrap();
-    let (meters, at) = buckets.at(buckets.place(path), shard);
-    for (meters, at) in [(step.meters(), shard), (meters, at)] {
+    let act = move |meters: &Meters, at| {
         meters.record(at, bytes > 0, bytes, duration, duration / 2);
-    }
+    };
+    act(step.meters(), shard);
+    buckets.add(buckets.place(path), shard, act);
 }
 
 fn cells(line: &str) -> Vec<String> {
@@ -136,13 +137,10 @@ fn both_files_have_a_row_for_every_bucket() {
     }
     record(&step, 1, "/b2/x", 0, 0);
     record(&step, 1, "/other/x", 5, 10);
-    let cutting = || step.buckets().unwrap().is_cutting();
-    assert!(!cutting());
     step.close_window("stop", 0);
-    while cutting() {
-        thread::sleep(Duration::from_millis(1));
-    }
+    // It does not matter when the last cuts come.
     record(&step, 2, "/b2/x", 1 << 20, 1000);
+    thread::sleep(Duration::from_millis(50));
     step.finish();
     let nodes = ["n1".to_owned()];
     let all = step.together();

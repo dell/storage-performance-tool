@@ -637,10 +637,9 @@ impl ValidatedLoad {
         }
         let mock_root = (op == OpType::Create && v["storage"]["driver"]["type"] == "dummy-mock")
             .then(|| {
-                let base = v["item"]["output"]["path"]
-                    .as_str()
-                    .unwrap_or("")
-                    .trim_matches('/');
+                let base = v["item"]["output"]["path"].as_str().unwrap_or("");
+                let base = spt_core::buckets::given(base);
+                let base = base.trim_matches('/');
                 if base.is_empty() {
                     "/".into()
                 } else {
