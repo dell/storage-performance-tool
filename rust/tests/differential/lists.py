@@ -76,6 +76,10 @@ class Server(listing.integrity.Server):
         self.seen = []
 
 
+class Missed(AssertionError):
+    """Fewer names were counted than listed."""
+
+
 class Pair(mixes.Pair):
     handler, service = Storage, Server
 
@@ -97,7 +101,10 @@ class Pair(mixes.Pair):
 
     def balance(self, server, found):
         (row,) = found["steps"]["pair-list"]["metrics.total.csv"]
-        assert (int(row["CountSucc"]), int(row["CountFail"])) == (self.case["listed"], self.case["failed"]), row
+        listed, failed = int(row["CountSucc"]), int(row["CountFail"])
+        if failed == self.case["failed"] and listed < self.case["listed"]:
+            raise Missed(f"{listed} instead of {self.case['listed']} names")
+        assert (listed, failed) == (self.case["listed"], self.case["failed"]), row
 
     def asked(self, server):
         return {"requests": sorted(server.seen)}
@@ -111,8 +118,16 @@ class Pair(mixes.Pair):
 
 
 def compare(options, name, top):
-    pair = Pair(options, name, top / name)
-    java, java_output = pair.engine(False), pair.output + pair.log
+    for again in range(1, 6):
+        pair = Pair(options, name, top / f"{name}-{again}")
+        try:
+            java, java_output = pair.engine(False), pair.output + pair.log
+            break
+        except Missed as error:
+            # v5 hands on the operation of a page before it reads its counts, so the next page may have cleared them.
+            if again == 5:
+                raise
+            print(f"{name}: v5 counted {error}, once more", flush=True)
     native, native_output = pair.engine(True), pair.output + pair.log
     step = native["steps"]["pair-list"]
     for extra in set(step) - set(java["steps"]["pair-list"]):
