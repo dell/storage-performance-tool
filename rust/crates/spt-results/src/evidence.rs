@@ -3,11 +3,11 @@ use crate::{index::StepFiles, text::plural};
 use serde::Deserialize;
 use serde_json::Value;
 use spt_core::Stop;
-use std::{fs, path::Path};
+use std::path::Path;
 
 /// A JSON document of a step, if there is a readable one.
 pub(crate) fn document(root: &Path, step: &StepFiles, name: &str) -> Option<Value> {
-    let text = fs::read(step.find(root, name)?).ok()?;
+    let text = crate::read(&step.find(root, name)?).ok()?;
     serde_json::from_slice(&text).ok()
 }
 

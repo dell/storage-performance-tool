@@ -1,7 +1,7 @@
 //! `engine.info.json`, which says what program each host of a run had.
 use crate::{ENGINES, Index, Params, regular, text::plural};
 use serde::{Deserialize, Serialize};
-use std::{fs, path::Path};
+use std::path::Path;
 
 const COLLECTED: &str = "collected";
 const CONSISTENT: &str = "consistent";
@@ -111,6 +111,16 @@ impl Identity {
         &self.consistency.status
     }
 
+    /// Whether all participants have said that they are the same program.
+    fn proves_it(&self) -> bool {
+        let Some(build) = self.builds.first() else {
+            return false;
+        };
+        let same =
+            |node: &Node| node.collection_status == COLLECTED && node.build_id == build.build_id;
+        !self.participants.is_empty() && self.participants.iter().all(same)
+    }
+
     /// None if the run has recorded no identity.
     pub(crate) fn read(
         root: &Path,
@@ -125,16 +135,21 @@ impl Identity {
         let Some(path) = path else {
             return Some(Err(format!("{ENGINES} is missing")));
         };
-        let found = fs::read(path).map_err(|e| e.to_string());
+        let found = crate::read(&path).map_err(|e| e.to_string());
         let found = found.and_then(|text| serde_json::from_slice(&text).map_err(|e| e.to_string()));
         let found: Result<Self, _> = found.map_err(|e| format!("{ENGINES} is not valid ({e})"));
         let expected = params.scenario_params.run_id;
-        Some(
-            found.and_then(|one| match one.run_id == expected || expected == 0 {
-                true => Ok(one),
-                false => Err(format!("{ENGINES} belongs to another run")),
-            }),
-        )
+        Some(found.and_then(|one| {
+            if one.run_id != expected && expected != 0 {
+                return Err(format!("{ENGINES} belongs to another run"));
+            }
+            if one.status() == CONSISTENT && !one.proves_it() {
+                return Err(format!(
+                    "{ENGINES} is not valid (its participants do not agree)"
+                ));
+            }
+            Ok(one)
+        }))
     }
 
     /// What a report says about the programs that did the work, and what its

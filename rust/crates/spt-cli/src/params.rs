@@ -23,6 +23,8 @@ impl Flags {
         let tables = workload == Workload::Tables;
         let listed = self.items_file.is_some() && !matches!(workload, Workload::Write);
         // The objects have a size of their own.
+        let listed =
+            listed || workload == Workload::ReadVerify || self.delete.delete_existing == Some(true);
         let found = workload == Workload::List || (listed && self.object_size.is_none());
         let mut given = Given {
             run_id: run.id,

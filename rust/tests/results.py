@@ -15,6 +15,7 @@ import deletes
 import integrity
 import mixed
 import rdma_integrity
+import stages
 from integrity import SECRET, fleet
 from rdma_integrity import LO, fake, prepare
 
@@ -179,8 +180,13 @@ def a_mixed_step_has_a_row_per_operation(run, work):
     # v5 accepts no run of which one operation never worked.
     r = run(args, storage=mixed.Storage, mode="seeds only")
     failed = r.rows("Configured")["CREATE"]["Failure"]
-    assert r.code == 1 and f"every CREATE request of phase Mixed failed ({failed} failed, 0 succeeded)" in r.output, r.output
-    assert r.params()["lifecycle"]["workload"]["state"] == "COMPLETED" and len(r.warnings()) == 2, r.warnings()
+    reason = f"every CREATE request of phase Mixed failed ({failed} failed, 0 succeeded)"
+    assert r.code == 1 and r.warnings()[0] == f"The run failed: {reason}", r.output
+    assert r.params()["lifecycle"]["workload"] == {"state": "FAILED", "error": reason}, r.params()
+    # Nobody needs the files of the step for that.
+    r = run([*args, "--engine-override=output.metrics.summary.persist=false"], storage=mixed.Storage, mode="seeds only")
+    assert r.code == 1 and "every CREATE request of phase Mixed failed" in r.output, r.output
+    assert r.value("Data moved") == "unavailable", r.text()
 
 
 @case
@@ -246,6 +252,41 @@ def a_script_is_kept(run, work):
 
 
 @case
+def loads_that_do_the_same_are_all_counted(run, work):
+    script = work.with_name("loads.js")
+    mock = {"storage": {"driver": {"type": "dummy-mock"}}, "item": {"data": {"size": "1KB"}}}
+
+    def run_loads(ids, **settings):
+        loads = [stages.weighted("create", 50, n, id=id) for n, id in zip((30, 40), ids)]
+        step = {"load": {"step": {"id": "several"}}} | mock
+        script.write_text(f"WeightedLoad.config({json.dumps(step)})" + "".join(f".append({json.dumps(load)})" for load in loads) + ".run();")
+        return run(["--scenario", str(script)], **settings)
+
+    first = run_loads((None, None))
+    assert first.code == 0 and first.rows("Object Size")["Several"]["Success"] == "70", first.output
+    assert first.value("Data moved") == "70.00 KiB" and not first.warnings(), first.text()
+    # Those with an ID of their own are steps for the reader.
+    r = run_loads(("one-put", "two-put"), directory=first.work)
+    assert r.code == 0 and r.value("Data moved") == "70.00 KiB", r.output
+    rows = {name: row["Success"] for name, row in r.rows("Object Size").items()}
+    assert {"Put (one-put)": "30", "Put (two-put)": "40"}.items() <= rows.items() and "Several" not in rows, rows
+    # The results of one run can be told from those of another, also without the index.
+    text = r.text()
+    r.report().unlink()
+    (r.work / "index.json").unlink()
+    assert spt(r, "results", r.work) == text
+    (r.work / "index.json").write_text(json.dumps({"runId": 5, "steps": [{"stepId": "several"}]}))
+    other = spt(r, "results", r.work)
+    assert "index.json belongs to another run" in other and "│ Put (one-put) " in other and "70.00 KiB" in other, other
+    (r.work / "index.json").unlink()
+    (r.work / "spt_run_params.json").unlink()
+    assert "these are the steps of 2 runs" in spt(r, "results", r.work)
+    # A pipe has no end.
+    os.mkfifo(r.work / "index.json")
+    assert "cannot read index.json (it is no file of a run)" in spt(r, "results", r.work, code=1)
+
+
+@case
 def evidence_of_a_verification_is_never_replaced(run, work):
     first = run(integrity.write_verify(30, "--cleanup"),
                 damage=lambda n, path, data, meta: (data, {}) if n <= 5 else None)
@@ -253,22 +294,33 @@ def evidence_of_a_verification_is_never_replaced(run, work):
     assert first.value("Selection") == "selected 30, attempted 30, verified 25, remaining 5, corrupt 5", first.text()
     assert first.output.index("Integrity artifacts") < first.output.index("SPT Run Summary"), first.output
     assert first.params()["lifecycle"]["workload"]["state"] == "COMPLETED", first.params()
-    before = {p: p.read_bytes() for p in first.work.iterdir() if p.is_file()}
-    r = run(write(3), directory=first.work)
-    assert r.code == 0 and "this run gets no summary. Use a fresh one" in r.output and "Auto-results" not in r.output, r.output
-    assert before == {p: p.read_bytes() for p in first.work.iterdir() if p.is_file()}
+    assert first.warnings()[0] == "The verification failed: 5 objects are corrupt", first.text()
+    assert re.search(rf"│ {first.work.name} .*│ write-verify +│ FAILED ", spt(first, "results", first.work.parent))
+    evidence = (first.work / "index.json").read_bytes()
+    for content, reason in ((evidence, "has the index.json of a verification"),
+                            (evidence[:-20], "has an index that nobody can read: index.json is not valid")):
+        (first.work / "index.json").write_bytes(content)
+        before = {p: p.read_bytes() for p in first.work.iterdir() if p.is_file()}
+        r = run(write(3), directory=first.work)
+        assert r.code == 1 and not r.count and reason in r.output and "Use a fresh one" in r.output, r.output
+        assert before == {p: p.read_bytes() for p in first.work.iterdir() if p.is_file()}
 
 
 @case
-def a_file_that_cannot_be_written_is_a_warning(run, work):
-    for name, text, summed in (("index.json", "index.json was not saved", False),
-                               ("spt_run_params.json", "the options of the run were not saved", False),
-                               ("engine.info.json", "the options of the run were not saved", True)):
-        directory = work.with_name(f"{work.name}-{name}")
-        (directory / name).mkdir(parents=True)
-        r = run(write(3), directory=directory)
-        assert r.code == 0 and f"Warning: {text}" in r.output and len(r.objects) == 3, r.output
-        assert summed == r.report().exists() == ("SPT Run Summary" in r.output), r.output
+def a_run_without_a_summary_fails(run, work):
+    first = run(write(5))
+    for name, text in (("spt_run_params.json", "the options of the run were not saved"),
+                       ("engine.info.json", "the options of the run were not saved"),
+                       (first.report().name, "it was not saved")):
+        # Nobody takes the numbers of the run before for those of this one.
+        old = first.work / name
+        old.rename(first.work / "moved")
+        old.mkdir()
+        r = run(write(3), directory=first.work)
+        assert r.code == 1 and f"spt: the results summary could not be produced: {text}" in r.output, r.output
+        assert "SPT Run Summary" not in r.output and len(r.objects) == 3, r.output
+        old.rmdir()
+        (first.work / "moved").rename(old)
 
 
 @case

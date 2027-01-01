@@ -1,7 +1,7 @@
 //! What a summary reads from the `config.yaml` of a step.
 use serde::Deserialize;
 use serde_yaml_ng::{Deserializer, Value};
-use std::{fs, path::Path};
+use std::path::Path;
 
 /// Zero or none is a limit that is off.
 #[derive(Debug, Default, Clone, PartialEq)]
@@ -71,7 +71,9 @@ fn is_size(value: &Value) -> bool {
 
 impl Settings {
     pub(crate) fn read(path: &Path) -> Self {
-        fs::read_to_string(path).map_or_else(|_| Self::default(), |text| Self::parse(&text))
+        let text = crate::read(path).ok();
+        let text = text.and_then(|text| String::from_utf8(text).ok());
+        text.map(|text| Self::parse(&text)).unwrap_or_default()
     }
 
     fn parse(text: &str) -> Self {

@@ -5,6 +5,8 @@ use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 
 struct Run {
     at: OffsetDateTime,
+    /// Runs can end in the same second.
+    changed: SystemTime,
     name: String,
     workload: String,
     state: String,
@@ -17,15 +19,26 @@ impl Run {
         }
         // Another run may be writing it, or has left it without an end.
         let params = Params::read(root).ok().flatten().unwrap_or_default();
-        let changed = root.metadata().and_then(|data| data.modified());
+        let changed = |path: &Path| path.metadata().and_then(|data| data.modified());
+        let changed = changed(&root.join(PARAMS)).or_else(|_| changed(root));
         let changed = changed.unwrap_or(SystemTime::UNIX_EPOCH);
         let at = OffsetDateTime::parse(&params.generated_at, &Rfc3339);
         let or_none = |text: String| if text.is_empty() { "-".into() } else { text };
+        let mut state = params.lifecycle.workload.state;
+        // The steps of a verification can end well and prove nothing.
+        if state == "COMPLETED"
+            && params.workload_type.ends_with("-verify")
+            && let Ok(Some(index)) = Index::read(root)
+            && index.integrity.is_some_and(|one| one.trouble().is_some())
+        {
+            state = "FAILED".into();
+        }
         Some(Self {
+            changed,
             at: at.unwrap_or_else(|_| changed.into()),
             name: root.file_name()?.to_string_lossy().into_owned(),
             workload: or_none(params.workload_type),
-            state: or_none(params.lifecycle.workload.state),
+            state: or_none(state),
         })
     }
 }
@@ -36,7 +49,7 @@ pub fn is_run(root: &Path) -> bool {
     has(INDEX)
         || has(PARAMS)
         || stored(root).is_file()
-        || Index::look(root, None, []).is_ok_and(|index| !index.steps.is_empty())
+        || Index::look(root, None, &[], []).is_ok_and(|index| !index.steps.is_empty())
 }
 
 /// A table of the runs in the directories of `parent`, with the newest first.
@@ -46,7 +59,7 @@ pub fn runs(parent: &Path) -> io::Result<Option<String>> {
     for entry in fs::read_dir(parent)? {
         runs.extend(Run::read(&entry?.path()));
     }
-    runs.sort_by(|a, b| (b.at, &b.name).cmp(&(a.at, &a.name)));
+    runs.sort_by(|a, b| (b.at, b.changed, &b.name).cmp(&(a.at, a.changed, &a.name)));
     let rows: Vec<_> = runs
         .into_iter()
         .map(|run| {

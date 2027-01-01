@@ -1,7 +1,7 @@
 //! The tables that an engine writes: totals of a step, its steady window, and
 //! the counts of each worker.
 use csv::{ReaderBuilder, StringRecord};
-use std::{collections::HashMap, fs::File, path::Path};
+use std::{collections::HashMap, path::Path};
 
 /// Operations in the order of a report.
 pub(crate) const MIXED: [&str; 4] = ["READ", "STAT", "CREATE", "DELETE"];
@@ -25,11 +25,11 @@ struct Table {
 
 impl Table {
     fn read(path: &Path) -> Result<Self, String> {
-        let file = File::open(path).map_err(|e| e.to_string())?;
+        let text = crate::read(path).map_err(|e| e.to_string())?;
         let mut source = ReaderBuilder::new()
             .has_headers(false)
             .flexible(true)
-            .from_reader(file);
+            .from_reader(&*text);
         let mut rows = source
             .records()
             .collect::<Result<Vec<_>, _>>()
@@ -38,6 +38,9 @@ impl Table {
             return Err("it is empty".into());
         }
         let header = rows.remove(0);
+        if rows.iter().any(|row| row.len() < header.len()) {
+            return Err("a row is cut off".into());
+        }
         let columns = header
             .iter()
             .enumerate()
@@ -118,10 +121,12 @@ const COLUMNS: [&str; 6] = [
     "LatencyAvg[us]",
 ];
 
+/// Older engines have another name for the same number.
+const BANDWIDTH: [&str; 2] = ["BWAvg[MiB/s]", "BWAvg[MB/s]"];
+
 impl Totals {
     fn parse(cells: &Cells) -> Result<Self, String> {
-        // Older engines have another name for the same number.
-        let bandwidth = ["BWAvg[MiB/s]", "BWAvg[MB/s]"]
+        let bandwidth = BANDWIDTH
             .into_iter()
             .find(|name| cells.0.columns.contains_key(*name))
             .ok_or("it has no column BWAvg[MiB/s]")?;
@@ -192,7 +197,9 @@ impl Steady {
                     other => return Err(format!("SteadyStatus has the value {other}")),
                 };
                 // An empty cell is no measured zero.
-                if window <= Window::Short && cells.text("TPAvg[op/s]").is_empty() {
+                let empty = |name| cells.text(name).is_empty();
+                let moved = BANDWIDTH.iter().all(|name| empty(name));
+                if window <= Window::Short && (empty("TPAvg[op/s]") || moved) {
                     return Err("a window has no rate".into());
                 }
                 let known = |name| cells.text(name).parse().ok();

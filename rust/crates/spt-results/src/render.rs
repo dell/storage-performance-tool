@@ -551,7 +551,7 @@ impl Report {
         let sums = summary.sums();
         let absent: Vec<_> = summary.absent.iter().map(|id| label(id)).collect();
         let missing = sums.missing.len();
-        let known = sums.counted > 0 || missing + absent.len() == 0;
+        let known = sums.counted > 0 || missing + absent.len() + sums.quiet.len() == 0;
         let part = match missing {
             0 => String::new(),
             _ => format!(" ({} of {} phases)", sums.counted, sums.counted + missing),
@@ -567,6 +567,12 @@ impl Report {
         let mut uncounted = Vec::new();
         if missing > 0 {
             uncounted.push(format!("{} (metrics unavailable)", labels(&sums.missing)));
+        }
+        if !known && !sums.quiet.is_empty() {
+            uncounted.push(format!(
+                "{} (without metrics on purpose)",
+                labels(&sums.quiet)
+            ));
         }
         if !known && !absent.is_empty() {
             uncounted.push(format!("{} (not in results)", labels(&absent)));

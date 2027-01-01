@@ -130,6 +130,8 @@ impl Phase {
                 [_, error] if !error.is_empty() => format!("The run failed: {error}"),
                 _ => "The run failed".into(),
             }),
+            // v5 has refused it before its first step.
+            "rejected" => Some(format!("The run was rejected: {}", self.error)),
             _ => None,
         }
     }

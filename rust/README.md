@@ -105,12 +105,14 @@ exactly the directory of the run. It has these files:
 
 - The names of files in `index.json` begin at the results directory. v5 has
   the files of all steps side by side, as `<step-id>.<name>`.
-- Another run with the same `--log-dir` replaces these files, except those of a
-  verification. It then gets a warning and no summary.
+- Another run with the same `--log-dir` replaces these files. If they are those
+  of a verification, or if nobody can read their `index.json`, SPT refuses the
+  run before it starts.
 - A run exits 1 if one operation of a mixed workload has failures and no
   success, as in v5.
-- If a results file cannot be written, SPT says so. This does not make the run
-  fail, as the files of its steps are complete.
+- A run also exits 1 if its summary cannot be produced, for example because one
+  of these files cannot be written. The files of its steps stay. The exit code
+  of a run that was stopped does not depend on its summary.
 - A step that ended early says why, for example because of its failure limit.
   v6 takes the reason from `custody.json`. v5 infers it from the limits and counts.
 - With S3-RDMA, the phase has a line with the requests that moved their payload

@@ -1,8 +1,9 @@
 //! `index.json`, which names the files of a run and says what a verification
 //! proved.
-use crate::{regular, settings::Settings};
+use crate::{Params, read, regular, settings::Settings, text::plural};
 use serde::{Deserialize, Deserializer, Serialize};
 use std::{
+    collections::BTreeSet,
     fs, io,
     path::{Path, PathBuf},
     time::SystemTime,
@@ -22,9 +23,16 @@ where
     Ok(Option::deserialize(source)?.unwrap_or_default())
 }
 
+fn is_zero(number: &i64) -> bool {
+    *number == 0
+}
+
 #[derive(Debug, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct Index {
+    /// Zero if it is not known. v5 does not say it.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub run_id: i64,
     pub output_dir: String,
     pub generated_at: String,
     /// In the order in which they started.
@@ -163,33 +171,65 @@ impl StepFiles {
         regular(root, path)
     }
 
-    fn look(root: &Path, id: &str) -> io::Result<Self> {
+    /// What is there of a step, and since when.
+    fn look(root: &Path, id: &str) -> io::Result<(Option<SystemTime>, Self)> {
         let dir = root.join("log").join(id);
         let mut files = Vec::new();
+        let mut first = None::<SystemTime>;
         let mut last = SystemTime::UNIX_EPOCH;
         for entry in fs::read_dir(&dir)? {
             let entry = entry?;
             let name = format!("log/{id}/{}", entry.file_name().to_string_lossy());
             if let Some((file, modified)) = File::describe(name, &entry.path()) {
                 files.push(file);
+                first = Some(first.map_or(modified, |first| first.min(modified)));
                 last = last.max(modified);
             }
         }
         files.sort_by(|a, b| a.name.cmp(&b.name));
-        Ok(Self {
+        let step = Self {
             step_id: id.into(),
             completed_at: stamp(last),
             files,
+        };
+        Ok((first, step))
+    }
+}
+
+impl Integrity {
+    /// Why the verification has not proved what it should, if it has not.
+    pub(crate) fn trouble(&self) -> Option<String> {
+        let (corrupt, left) = (self.corrupt_count, self.remaining_count);
+        Some(if corrupt > 0 {
+            format!(
+                "{corrupt} {} corrupt",
+                plural(corrupt, "object is", "objects are")
+            )
+        } else if let Some(error) = &self.finalization_error {
+            error.clone()
+        } else if !self.complete {
+            "it was not finished".into()
+        } else if left > 0 {
+            format!(
+                "{left} {} not verified",
+                plural(left, "object is", "objects are")
+            )
+        } else if self.empty_selection && !self.empty_allowed {
+            "it had no objects".into()
+        } else {
+            return None;
         })
     }
 }
 
 impl Index {
     /// The steps that an engine has left below `root`, of one run or of all.
-    /// `names` are the files that a run can have beside them.
+    /// `known` are IDs of steps that belong to the run, whatever its files
+    /// say, and `names` the files that it can have beside them.
     pub fn look(
         root: &Path,
         run: Option<i64>,
+        known: &[String],
         names: impl IntoIterator<Item = String>,
     ) -> io::Result<Self> {
         let mut steps = Vec::new();
@@ -200,42 +240,68 @@ impl Index {
         };
         for entry in entries.into_iter().flatten() {
             let entry = entry?;
-            // Loads with an ID of their own have a directory without it.
-            let Ok(build) = entry.path().join(BUILD).metadata() else {
-                continue;
-            };
-            let other = |run| Settings::read(&entry.path().join("config.yaml")).run != Some(run);
-            if run.is_some_and(other) {
-                continue;
-            }
             let id = entry.file_name().to_string_lossy().into_owned();
-            steps.push((build.modified()?, id));
+            let own = || {
+                // Loads with an ID of their own have a directory without it.
+                let other =
+                    |run| Settings::read(&entry.path().join("config.yaml")).run != Some(run);
+                entry.path().join(BUILD).is_file() && !run.is_some_and(other)
+            };
+            if known.contains(&id) || own() {
+                steps.push(StepFiles::look(root, &id)?);
+            }
         }
-        steps.sort();
-        let steps = steps.iter().map(|(_, id)| StepFiles::look(root, id));
+        steps.sort_by(|(at, a), (then, b)| (at, &a.step_id).cmp(&(then, &b.step_id)));
         let found = |name: String| {
             let path = root.join(&name);
             Some(File::describe(name, &path)?.0)
         };
         Ok(Self {
+            run_id: run.unwrap_or(0),
             output_dir: root.to_string_lossy().into_owned(),
             generated_at: stamp(SystemTime::now()),
-            steps: steps.collect::<Result<_, _>>()?,
+            steps: steps.into_iter().map(|(_, step)| step).collect(),
             run_files: names.into_iter().filter_map(found).collect(),
             integrity: None,
         })
     }
 
-    /// The index of a run, or what is there if it has left none.
-    pub(crate) fn read(root: &Path) -> Result<Self, String> {
-        match fs::read(root.join(super::INDEX)) {
+    /// That of a results directory, if it has one.
+    pub fn read(root: &Path) -> Result<Option<Self>, String> {
+        match read(&root.join(super::INDEX)) {
             Ok(text) => serde_json::from_slice(&text)
+                .map(Some)
                 .map_err(|e| format!("{} is not valid ({e})", super::INDEX)),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                Self::look(root, None, [super::ENGINES.to_owned()])
-                    .map_err(|e| format!("cannot read the results directory ({e})"))
-            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
             Err(e) => Err(format!("cannot read {} ({e})", super::INDEX)),
         }
+    }
+
+    /// The index of a run, or what is there if it has left none of its own.
+    /// Also says what its reader has to know about it.
+    pub(crate) fn of(
+        root: &Path,
+        params: Option<&Params>,
+    ) -> Result<(Self, Option<String>), String> {
+        let run = params.map(|params| params.scenario_params.run_id);
+        let run = run.filter(|run| *run != 0);
+        let mut note = None;
+        if let Some(index) = Self::read(root)? {
+            if index.run_id == 0 || run.is_none_or(|run| run == index.run_id) {
+                return Ok((index, None));
+            }
+            note = Some(format!("{} belongs to another run", super::INDEX));
+        }
+        let known = params.map_or(&[][..], |params| &params.expected_step_ids);
+        let index = Self::look(root, run, known, [super::ENGINES.to_owned()])
+            .map_err(|e| format!("cannot read the results directory ({e})"))?;
+        if run.is_none() {
+            let of = |step: &StepFiles| Settings::read(&step.find(root, "config.yaml")?).run;
+            let runs: BTreeSet<_> = index.steps.iter().filter_map(of).collect();
+            if runs.len() > 1 {
+                note = Some(format!("these are the steps of {} runs", runs.len()));
+            }
+        }
+        Ok((index, note))
     }
 }

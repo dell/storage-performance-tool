@@ -57,7 +57,7 @@ impl Run {
 
     fn load(&self) -> Summary {
         let root = self.0.path();
-        let mut index = Index::look(root, None, []).unwrap();
+        let mut index = Index::look(root, None, &[], []).unwrap();
         // Steps of a test can begin within the same moment.
         index.steps.sort_by(|a, b| a.step_id.cmp(&b.step_id));
         let mut index = serde_json::to_value(&index).unwrap();
@@ -97,7 +97,6 @@ Warnings:
 ";
     let summary = run.load();
     assert_eq!(summary.compact(), expected);
-    assert!(summary.failures().is_empty());
 
     let build = Build {
         version: "6.0.0".into(),
@@ -137,7 +136,7 @@ Warnings:
     run.totals("mt-1-seed", &CREATED.replace(",2,", ",0,"))
         .totals("mt-2-read", READ)
         .step("mt-2-read", &[("metrics.steady.total.csv", &steady)]);
-    let index = Index::look(&root, None, [ENGINES.to_owned(), "other".into()]).unwrap();
+    let index = Index::look(&root, None, &[], [ENGINES.to_owned(), "other".into()]).unwrap();
     assert_eq!(index.run_files.len(), 1);
     fs::write(root.join(INDEX), json!(index).to_string()).unwrap();
     fs::write(root.join(PARAMS), json!(run.1).to_string()).unwrap();
@@ -386,22 +385,88 @@ fn a_mixed_step_has_all_operations() {
     }
     let places = MIXED.map(|name| text.find(&format!("\n│ {name} ")).unwrap());
     assert!(places.is_sorted());
-    let text = "every STAT request of phase Mixed failed (7 failed, 0 succeeded)";
-    assert_eq!(summary.failures(), [text]);
 }
 
 #[test]
-fn a_phase_without_successes_has_failed() {
-    let run = Run::new("read", &[]);
-    for id in ["mt-1-read", "mt-2-list", "mt-3-delete", "mt-4-cleanup"] {
-        let name = id[5..].replace("cleanup", "delete").to_uppercase();
-        run.totals(id, &format!("{name},1,0,1,0,1,0,0,0,0,0"));
+fn an_operation_that_only_fails_is_a_failure_of_its_phase() {
+    let judge = |counts: &[(&str, u64, u64)]| {
+        let counts = counts
+            .iter()
+            .map(|(name, good, bad)| ((*name).to_owned(), (*good, *bad)));
+        failures("mt-2-mixed", &counts.collect())
+    };
+    let text = "every STAT request of phase Mixed failed (7 failed, 0 succeeded)";
+    assert_eq!(
+        judge(&[("READ", 1, 2), ("STAT", 0, 7), ("DELETE", 0, 0)]),
+        [text]
+    );
+    assert!(judge(&[("STAT", 0, 7)]).is_empty());
+}
+
+#[test]
+fn loads_that_do_the_same_add_up() {
+    let run = Run::new("script", &[]);
+    let rows = "CREATE,1,5,1,5120,2,2.5,0.5,1500,1000,0\nCREATE,1,9,0,9216,4,4.5,1.5,1500,2000,0";
+    run.totals("one-create", rows).totals("two-create", rows);
+    let text = run.load().full();
+    for part in [
+        "│ Create (one-create) │ 7.00 ops/s │ n/a (missing) │    2.00 MiB/s │",
+        "│ Create (two-create) │ 1.00 MiB    │      14 │  14.00 KiB │     2.00 ms │",
+        "  • Duration           8s\n  • Data moved         28.00 KiB\n",
+    ] {
+        assert!(text.contains(part), "{part}\n{text}");
     }
-    let expected = [
-        "every request of phase Read failed (1 failed, 0 succeeded)",
-        "phase List found no objects and 1 request failed",
-    ];
-    assert_eq!(run.load().failures(), expected);
+}
+
+#[test]
+fn what_is_left_of_several_runs_is_not_one() {
+    let mut run = Run::new("read", &[]);
+    for (id, number) in [("a-1", 7), ("b-1", 8), ("c-1", 9)] {
+        run.totals(id, READ)
+            .step(id, &[("config.yaml", &format!("run: {{id: {number}}}\n"))]);
+    }
+    let root = run.0.path().to_owned();
+    let ids = |summary: &Summary| {
+        let ids = summary.steps.iter().map(|step| step.id.clone());
+        ids.collect::<Vec<_>>()
+    };
+    let nobody = Summary::load(&root).unwrap();
+    assert_eq!(ids(&nobody).len(), 3);
+    assert_eq!(nobody.warnings, ["these are the steps of 3 runs"]);
+    // The third one has an ID of its own, which only the run itself knew.
+    run.1.scenario_params.run_id = 7;
+    run.1.expected_step_ids = vec!["a-1".into(), "c-1".into()];
+    fs::write(root.join(PARAMS), json!(run.1).to_string()).unwrap();
+    assert_eq!(ids(&Summary::load(&root).unwrap()), ["a-1", "c-1"]);
+    let index = Index::look(&root, Some(8), &[], []).unwrap();
+    fs::write(root.join(INDEX), json!(index).to_string()).unwrap();
+    let summary = Summary::load(&root).unwrap();
+    assert_eq!(ids(&summary), ["a-1", "c-1"]);
+    assert_eq!(summary.warnings, ["index.json belongs to another run"]);
+}
+
+#[test]
+fn a_phase_without_metrics_is_no_empty_one() {
+    let run = Run::new("mock", &["mt-1-create"]);
+    let quiet = "output: {metrics: {summary: {persist: false}}}\n";
+    run.step("mt-1-create", &[("config.yaml", quiet)]);
+    let text = run.load().full();
+    for part in [
+        "  • Data moved         unavailable\n",
+        "Create (without metrics on purpose)",
+    ] {
+        assert!(text.contains(part), "{part}\n{text}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_pipe_is_no_result() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join(INDEX);
+    let made = std::process::Command::new("mkfifo").arg(&path).status();
+    assert!(made.unwrap().success());
+    assert!(Index::read(dir.path()).is_err());
 }
 
 #[test]
@@ -490,14 +555,14 @@ fn only_steps_of_the_run_are_in_its_index() {
     // Loads of a step have directories beside it.
     fs::create_dir(root.join("log/c-1")).unwrap();
     let ids = |run| {
-        let index = Index::look(root, run, []).unwrap();
+        let index = Index::look(root, run, &[], []).unwrap();
         let mut ids: Vec<_> = index.steps.into_iter().map(|step| step.step_id).collect();
         ids.sort();
         ids
     };
     assert_eq!(ids(None), ["a-1", "b-1"]);
     assert_eq!(ids(Some(8)), ["b-1"]);
-    let index = Index::look(root, Some(7), []).unwrap();
+    let index = Index::look(root, Some(7), &[], []).unwrap();
     let index: Value = json!(index);
     let file = &index["steps"][0]["files"][0];
     assert_eq!(
@@ -514,7 +579,7 @@ fn only_steps_of_the_run_are_in_its_index() {
             .unwrap()
             .ends_with('Z')
     );
-    let nothing = Index::look(&root.join("nowhere"), None, []).unwrap();
+    let nothing = Index::look(&root.join("nowhere"), None, &[], []).unwrap();
     assert!(nothing.steps.is_empty());
 }
 
@@ -530,6 +595,16 @@ fn runs_are_listed_from_the_newest() {
             r#"{"generatedAt":"2026-11-15T07:00:00-05:00","workloadType":"read","lifecycle":{"workload":{"state":"FAILED"}}}"#,
         ),
         ("new", INDEX, "{}"),
+        (
+            "unproved",
+            PARAMS,
+            r#"{"generatedAt":"2026-11-14T07:00:00-05:00","workloadType":"read-verify","lifecycle":{"workload":{"state":"COMPLETED"}}}"#,
+        ),
+        (
+            "unproved",
+            INDEX,
+            r#"{"integrity":{"complete":true,"empty_selection":true}}"#,
+        ),
         ("none", "other.json", "{}"),
         ("direct/log/step", "engine.build.json", "{}"),
     ] {
@@ -548,6 +623,7 @@ fn runs_are_listed_from_the_newest() {
     newest.sort();
     assert_eq!(newest, ["direct", "new"]);
     assert_eq!(rows[3], ["old", "2026-11-15 12:00:00", "read", "FAILED"]);
-    assert_eq!(rows.len(), 4);
+    assert_eq!(rows[4][2..], ["read-verify", "FAILED"]);
+    assert_eq!(rows.len(), 5);
     assert!(!is_run(root) && is_run(&root.join("direct")));
 }

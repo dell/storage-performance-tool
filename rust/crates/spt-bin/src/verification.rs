@@ -56,7 +56,7 @@ fn files() -> impl Iterator<Item = String> {
 /// Copy a supplied manifest in canonical form beside the other results.
 pub fn stage(run: &Run, cancel: &AtomicBool) -> Outcome {
     let Some(spec) = &run.verification else {
-        return Ok(());
+        return results::replaceable(run).map_err(|e| failure(e.to_string()));
     };
     let names = files().chain([INDEX.to_owned()]);
     fresh(&names.map(|name| run.output.join(name)).collect::<Vec<_>>())?;
@@ -503,7 +503,7 @@ impl Conclusion<'_> {
 
     fn index(&self) -> Result<(), Error> {
         let names = files().chain(results::NAMES.map(str::to_owned));
-        let index = Index::look(self.root, Some(self.id), names);
+        let index = Index::look(self.root, Some(self.id), &[], names);
         let mut index = index.map_err(|e| Error::Io("look for the files", e))?;
         index.integrity = Some(self.summary.clone());
         results::json(self.root, &index)?.create(&self.root.join(INDEX))

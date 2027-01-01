@@ -34,9 +34,11 @@ struct Fleet {
     build: spt_build_info::EngineBuildInfo,
 }
 
-/// What the last rows of a step say and none of its files does.
+/// What the last rows of a step say. A step can also leave no files.
 #[derive(Default)]
 struct Detail {
+    /// The successes and failures of each operation.
+    counts: BTreeMap<String, (u64, u64)>,
     delete: Option<Value>,
     driver: Option<DriverStats>,
 }
@@ -59,6 +61,11 @@ impl Ledger {
                 continue;
             };
             let detail = steps.entry(id).or_default();
+            let count = |name| row["operations"][name].as_u64().unwrap_or(0);
+            let operation = row["op_type"].as_str().unwrap_or_default();
+            let counts = detail.counts.entry(operation.to_owned()).or_default();
+            counts.0 += count("success_count");
+            counts.1 += count("failed_count");
             if let Some(delete) = row.get("delete").filter(|delete| delete.is_object()) {
                 detail.delete = Some(delete.clone());
             }
@@ -105,67 +112,89 @@ pub fn conclude(
     source: Option<&str>,
     result: Outcome,
 ) -> (Outcome, String) {
-    let began = Index::look(&run.output, Some(run.id), []);
-    let began = began.is_ok_and(|index| !index.steps.is_empty());
-    let kept = run.verification.is_none() && belongs_to_a_verification(&run.output);
-    if began && kept {
-        warn(&format!(
-            "the results directory has the {INDEX} of a verification, so this run gets no summary. Use a fresh one"
-        ));
-    }
-    if !began || kept {
+    let found = std::mem::take(&mut *ledger.0.lock().unwrap());
+    let known: Vec<_> = found.steps.keys().cloned().collect();
+    // Not from the files, as they can be missing or those of another run.
+    let failures = found.steps.iter();
+    let failures: Vec<_> = failures
+        .flat_map(|(id, detail)| spt_results::failures(id, &detail.counts))
+        .collect();
+    let result = match failures.is_empty() {
+        true => result,
+        false => result.and(Err(failure(failures.join("; ")))),
+    };
+    let began = Index::look(&run.output, Some(run.id), &known, []);
+    if !began.is_ok_and(|index| !index.steps.is_empty()) {
         let (result, proof) = verification::conclude(rt, run, result);
         return (result, proof.unwrap_or_default());
     }
+    let stopped = cancel.load(Relaxed);
     let (state, error) = match &result {
         Ok(()) => ("COMPLETED", String::new()),
-        Err((_, error)) if cancel.load(Relaxed) => ("STOPPED", error.clone()),
+        Err((_, error)) if stopped => ("STOPPED", error.clone()),
         Err((_, error)) => ("FAILED", error.clone()),
     };
     run.params.lifecycle.workload = Phase::new(state, error);
-    if let Err(e) = describe(run, ledger, source) {
-        warn(&format!("the options of the run were not saved: {e}"));
-    }
+    let described = replaceable(run)
+        .and_then(|()| describe(run, found, known, source))
+        .map_err(|e| format!("the options of the run were not saved ({e})"));
     let (mut result, proof) = verification::conclude(rt, run, result);
-    if run.verification.is_none()
-        && let Err(e) = index(run)
-    {
-        warn(&format!("{INDEX} was not saved: {e}"));
-    }
     let mut text = proof.unwrap_or_default();
-    match Summary::load(&run.output) {
-        Ok(summary) => {
-            let failures = summary.failures();
-            if result.is_ok() && !failures.is_empty() {
-                result = Err(failure(failures.join("; ")));
-            }
-            text += &if spt_tui::interactive(run.headless) {
-                summary.compact()
+    // Without its own files, the numbers could be those of another run.
+    match described.and_then(|()| summarize(run)) {
+        Ok(summary) => text += &summary,
+        Err(e) => {
+            let error = format!("the results summary could not be produced: {e}");
+            if result.is_ok() && !stopped {
+                result = Err(failure(error));
             } else {
-                summary.console()
-            };
-            let path = stored(&run.output);
-            match save(&path, &summary.full()) {
-                Ok(()) => {
-                    text += &format!("Auto-results: summary saved to {}\n", path.display());
-                }
-                Err(e) => warn(&format!("the summary of the run was not saved: {e}")),
+                warn(&error);
             }
         }
-        Err(e) => warn(&format!("the run has no summary: {e}")),
     }
     (result, text)
 }
 
-fn belongs_to_a_verification(root: &Path) -> bool {
-    let index = fs::read(root.join(INDEX)).ok();
-    let index = index.and_then(|text| serde_json::from_slice::<Index>(&text).ok());
-    index.is_some_and(|index| index.integrity.is_some())
+/// Save the index and the summary of a run. Returns what the user gets of it.
+fn summarize(run: &Run) -> Result<String, String> {
+    if run.verification.is_none() {
+        index(run).map_err(|e| format!("{INDEX} was not saved ({e})"))?;
+    }
+    let summary = Summary::load(&run.output)?;
+    let path = stored(&run.output);
+    save(&path, &summary.full()).map_err(|e| format!("it was not saved ({e})"))?;
+    let shown = if spt_tui::interactive(run.headless) {
+        summary.compact()
+    } else {
+        summary.console()
+    };
+    let path = path.display();
+    Ok(format!("{shown}Auto-results: summary saved to {path}\n"))
+}
+
+/// Refuse a results directory with the evidence of a verification, which no
+/// other run may replace. Nobody knows what an unreadable index was.
+pub fn replaceable(run: &Run) -> Result<(), Error> {
+    if run.verification.is_some() {
+        return Ok(());
+    }
+    let reason = match Index::read(&run.output) {
+        Ok(index) => match index.and_then(|index| index.integrity) {
+            Some(_) => "the results directory has the index.json of a verification".into(),
+            None => return Ok(()),
+        },
+        Err(e) => format!("the results directory has an index that nobody can read: {e}"),
+    };
+    Err(Error::Invalid(format!("{reason}. Use a fresh one")))
 }
 
 /// Save who took part and with what options.
-fn describe(run: &mut Run, ledger: &Ledger, source: Option<&str>) -> Result<(), Error> {
-    let found = std::mem::take(&mut *ledger.0.lock().unwrap());
+fn describe(
+    run: &mut Run,
+    found: Found,
+    known: Vec<String>,
+    source: Option<&str>,
+) -> Result<(), Error> {
     let own = build();
     let now = stamp(SystemTime::now());
     let (hosts, engine) = match found.fleet {
@@ -192,12 +221,16 @@ fn describe(run: &mut Run, ledger: &Ledger, source: Option<&str>) -> Result<(), 
     params.scenario_stored_path = stored.unwrap_or_default();
     params.generated_at = now;
     params.results_root = run.output.to_string_lossy().into_owned();
-    params.expected_step_ids = run
+    let planned = run
         .steps
         .iter()
         .filter(|step| !deletion::needless(step, &AtomicBool::new(false)))
-        .filter_map(|step| Some(step.id()?.to_owned()))
-        .collect();
+        .filter_map(|step| Some(step.id()?.to_owned()));
+    params.expected_step_ids = planned.collect();
+    // Nobody knows the steps of a script before it has run.
+    if run.steps.is_empty() {
+        params.expected_step_ids = known;
+    }
     let chosen = names
         .iter()
         .filter_map(|host| run.host_interfaces.get_key_value(host));
@@ -257,10 +290,12 @@ fn copy_script(root: &Path, path: &Path, source: &str) -> Option<String> {
 }
 
 fn index(run: &Run) -> Result<(), Error> {
-    let script = run.script.as_ref().and_then(|path| path.file_name());
+    // That of another run can be there and have the same name.
+    let script = Path::new(&run.params.scenario_stored_path).file_name();
     let script = script.map(|name| name.to_string_lossy().into_owned());
     let names = NAMES.map(str::to_owned).into_iter().chain(script);
-    let index = Index::look(&run.output, Some(run.id), names);
+    let known = &run.params.expected_step_ids;
+    let index = Index::look(&run.output, Some(run.id), known, names);
     let index = index.map_err(|e| Error::Io("look for the files", e))?;
     json(&run.output, &index)?.replace(&run.output.join(INDEX))
 }
@@ -292,9 +327,11 @@ pub fn show(args: &[String]) -> Outcome {
     };
     let unreadable = |e| failure(format!("cannot read {}: {e}", root.display()));
     let text = if spt_results::is_run(root) {
-        match fs::read_to_string(stored(root)) {
-            Ok(text) => text,
-            Err(_) => Summary::load(root).map_err(failure)?.full(),
+        let text = spt_results::read(&stored(root)).ok();
+        let text = text.and_then(|text| String::from_utf8(text).ok());
+        match text.filter(|text| !text.trim().is_empty()) {
+            Some(text) => text,
+            None => Summary::load(root).map_err(failure)?.full(),
         }
     } else {
         let runs = spt_results::runs(root).map_err(unreadable)?;

@@ -18,9 +18,12 @@ pub use identity::{Build, Identity, Node};
 pub use index::{Digests, File, Index, Integrity, PhaseDigests, StepFiles, stamp};
 pub use params::{DriverStats, Host, Launcher, Lifecycle, Params, Phase, Workload};
 pub use runs::{is_run, runs};
-pub use summary::Summary;
+pub use summary::{Summary, failures};
 
-use std::path::{Path, PathBuf};
+use std::{
+    fs, io,
+    path::{Path, PathBuf},
+};
 
 pub const INDEX: &str = "index.json";
 pub const PARAMS: &str = "spt_run_params.json";
@@ -36,6 +39,17 @@ fn run_name(root: &Path) -> String {
     let name = root.canonicalize().unwrap_or_else(|_| root.to_owned());
     let name = name.file_name().unwrap_or(root.as_os_str());
     name.to_string_lossy().into_owned()
+}
+
+/// The content of a file of a run. A pipe in its place could have no end, and
+/// nothing that a run writes for its summary is that large.
+pub fn read(path: &Path) -> io::Result<Vec<u8>> {
+    const MOST: u64 = 64 << 20;
+    let data = path.metadata()?;
+    if !data.is_file() || data.len() > MOST {
+        return Err(io::Error::other("it is no file of a run"));
+    }
+    fs::read(path)
 }
 
 /// A file below `root` that an index or a setting names. None if the name

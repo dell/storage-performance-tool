@@ -10,7 +10,11 @@ use crate::{
     text::{bytes, plural, seconds},
 };
 use serde_json::Value;
-use std::{collections::BTreeSet, fs, io, path::Path};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    io,
+    path::Path,
+};
 use time::{
     OffsetDateTime, UtcOffset, format_description::well_known::Rfc3339, macros::format_description,
 };
@@ -99,6 +103,8 @@ pub(crate) struct RangeReads {
 #[derive(Debug, Default)]
 pub(crate) struct Sums {
     pub counted: usize,
+    /// Those that write no metrics on purpose.
+    pub quiet: Vec<String>,
     pub seconds: f64,
     pub bytes: u64,
     pub failed: u64,
@@ -162,7 +168,7 @@ fn size(text: &str) -> Option<u64> {
         _ => return None,
     };
     let number: f64 = number.parse().ok()?;
-    Some((number * 1024_f64.powi(power)).round() as u64)
+    Some((number * 1024_f64.powi(power)) as u64)
 }
 
 impl Metrics {
@@ -248,7 +254,7 @@ fn steady(
 
 impl Params {
     pub(crate) fn read(root: &Path) -> Result<Option<Self>, String> {
-        match fs::read(root.join(PARAMS)) {
+        match crate::read(&root.join(PARAMS)) {
             Ok(text) => serde_json::from_slice(&text)
                 .map(Some)
                 .map_err(|e| format!("{PARAMS} is not valid ({e})")),
@@ -331,10 +337,8 @@ impl Reading<'_> {
                 kinds.push(&row.operation);
             }
         }
-        let known = kinds.iter().all(|kind| MIXED.contains(kind));
-        let mixed = kinds.len() > 1 && (operation == "MIXED" || self.params.is("mixed") || known);
         let mut parts = Vec::new();
-        let (mut all, used): (_, BTreeSet<usize>) = if mixed {
+        let (mut all, used): (_, BTreeSet<usize>) = if kinds.len() > 1 {
             *operation = "MIXED".into();
             let place = |kind: &str| {
                 MIXED
@@ -357,25 +361,21 @@ impl Reading<'_> {
                 .filter(|(_, row)| !row.operation.is_empty());
             (Metrics::sum(&rows, size), used.map(|(i, _)| i).collect())
         } else {
-            let same = totals.iter().position(|row| row.operation == *operation);
-            let most = || (0..totals.len()).rev().max_by_key(|i| totals[*i].succeeded);
-            let at = same.or_else(most).unwrap_or(0);
-            let row = &totals[at];
-            let mut one = Metrics::sum(&[row], size);
-            if one.latency <= 0.0 {
+            // Several loads can do the same.
+            let rows: Vec<_> = totals.iter().collect();
+            let mut one = Metrics::sum(&rows, size);
+            if let [row] = totals
+                && one.latency <= 0.0
+            {
                 one.latency = row.mean_latency;
             }
             // Parts of objects have a size of their own.
-            if size.is_none()
-                && row.operation == "READ"
-                && !ranged
-                && row.succeeded > 0
-                && row.bytes > 0
+            if size.is_none() && kinds == ["READ"] && !ranged && one.succeeded > 0 && one.bytes > 0
             {
-                let mean = (row.bytes as f64 / row.succeeded as f64).round();
+                let mean = (one.bytes as f64 / one.succeeded as f64).round();
                 one.size = format!("{} avg", bytes(mean as u64));
             }
-            (one, [at].into())
+            (one, (0..totals.len()).collect())
         };
         let (rates, note) = match self.table("metrics.steady.total.csv", Steady::read) {
             None => (Err("missing"), None),
@@ -562,7 +562,7 @@ impl Reading<'_> {
         let latency = latency.filter(|stat| stat["count"].as_u64() > Some(0));
         let record = |name: &str| document(root, files, name);
         Step {
-            label: label(&id),
+            label: self.name.clone(),
             quiet: settings.quiet && metrics.is_none(),
             data_path: self
                 .params
@@ -621,8 +621,8 @@ impl Limits {
 impl Summary {
     /// Read what a run has left in its results directory.
     pub fn load(root: &Path) -> Result<Self, String> {
-        let index = Index::read(root)?;
         let params = Params::read(root)?;
+        let (index, note) = Index::of(root, params.as_ref())?;
         if params.is_none() && index.steps.is_empty() {
             return Err(format!("{} has no results of a run", root.display()));
         }
@@ -640,7 +640,7 @@ impl Summary {
         let cleanup = (params.is("delete") && params.scenario_params.cleanup)
             .then(cleanup)
             .flatten();
-        let mut warnings = Vec::new();
+        let mut warnings = Vec::from_iter(note);
         let mut steps = Vec::new();
         for (i, files) in index.steps.iter().enumerate() {
             let label = &labels[i];
@@ -686,7 +686,10 @@ impl Summary {
         }
         warnings.sort();
         warnings.dedup();
-        warnings.splice(..0, params.lifecycle.workload.trouble());
+        let proof = index.integrity.as_ref().and_then(Integrity::trouble);
+        let proof = proof.map(|text| format!("The verification failed: {text}"));
+        let trouble = params.lifecycle.workload.trouble();
+        warnings.splice(..0, trouble.into_iter().chain(proof));
         let there = |id: &String| steps.iter().any(|step| step.id == *id);
         let mut absent: Vec<_> = params
             .expected_step_ids
@@ -727,43 +730,28 @@ impl Summary {
                     sums.bytes += one.bytes;
                     sums.failed += one.failed;
                 }
-                None if step.quiet => {}
+                None if step.quiet => sums.quiet.push(step.label.clone()),
                 None => sums.missing.push(step.label.clone()),
             }
         }
         sums
     }
+}
 
-    /// What has measured nothing because all its requests failed: a phase, or
-    /// one operation of a mixed phase. The clean-up of a run may fail, and a
-    /// delete workload judges itself.
-    pub fn failures(&self) -> Vec<String> {
-        let nothing = |one: &Metrics| one.succeeded == 0 && one.failed > 0;
-        let mut all = Vec::new();
-        for step in &self.steps {
-            let phase = &step.label;
-            for (operation, one) in step.parts.iter().filter(|(_, one)| nothing(one)) {
-                all.push(format!(
-                    "every {operation} request of phase {phase} failed ({} failed, 0 succeeded)",
-                    one.failed
-                ));
-            }
-            let Some(one) = step.metrics.as_ref().filter(|one| nothing(one)) else {
-                continue;
-            };
-            match &*step.operation {
-                "MIXED" | "DELETE" => {}
-                "LIST" => all.push(format!(
-                    "phase {phase} found no objects and {} {} failed",
-                    one.failed,
-                    plural(one.failed, "request", "requests")
-                )),
-                _ => all.push(format!(
-                    "every request of phase {phase} failed ({} failed, 0 succeeded)",
-                    one.failed
-                )),
-            }
-        }
-        all
-    }
+/// The operations of a phase that have only failed while others of it have
+/// not: READ, STAT, … with their successes and failures. A phase with one
+/// operation judges itself.
+pub fn failures(step: &str, counts: &BTreeMap<String, (u64, u64)>) -> Vec<String> {
+    let several = counts.len() > 1;
+    let nothing = counts
+        .iter()
+        .filter(|(_, (succeeded, failed))| several && *succeeded == 0 && *failed > 0);
+    let phase = label(step);
+    nothing
+        .map(|(operation, (_, failed))| {
+            format!(
+                "every {operation} request of phase {phase} failed ({failed} failed, 0 succeeded)"
+            )
+        })
+        .collect()
 }
