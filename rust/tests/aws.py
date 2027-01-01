@@ -1,9 +1,14 @@
 """Steps whose requests the AWS SDK sends, run by the unmodified binary against a loopback S3 server.
 
-The server derives the signature of each request by its own code.
+The server derives the signature of each request by its own code. Many cases are those of other suites, as the driver
+changes neither what a step does nor its files.
 """
 
 import functools
+import json
+import re
+import select
+import time
 from collections import Counter
 
 import buckets
@@ -14,16 +19,45 @@ import mixed
 import multipart
 import options
 import stages
-from options import Has, engine
+from integrity import fleet
+from options import CHECKSUMS, checksum, engine
 from rdma_integrity import prepare
 
 
-def by_sdk(kind):
-    class Run(kind):
+class Faulty:
+    """A server where `wrong(method, number, attempt)` has what happens to an attempt of a request about an object: a
+    status, "cut" for a connection that closes, or the seconds until it does."""
+
+    def parse_request(self):
+        if not super().parse_request():
+            return False
+        server, call = self.server, self.headers["amz-sdk-invocation-id"]
+        if not call:
+            return True
+        attempt, most = map(int, re.fullmatch(r"attempt=(\d); max=(\d)", self.headers["amz-sdk-request"]).groups())
+        with server.lock:
+            number = server.calls.setdefault(call, len(server.calls) + 1)
+            server.attempts.append((self.command, number, attempt))
+        assert attempt <= most == 3, (attempt, most)
+        wrong = server.wrong(self.command, number, attempt)
+        if wrong is None:
+            return True
+        self.rfile.read(int(self.headers["Content-Length"] or 0))
+        if isinstance(wrong, int):
+            self.reply(wrong, b"<Error><Code>Fixture</Code></Error>")
+        else:
+            # Or until the client does.
+            select.select([self.connection], [], [], 0 if wrong == "cut" else wrong)
+            self.close_connection = True
+        return False
+
+
+def by_sdk(suite, wrong=None):
+    """How the runs of a suite work with this driver, which knows neither NICs nor turns."""
+    class Run(suite.Run):
         driver = "s3-aws"
 
         def __init__(self, options, work, args, *more, **settings):
-            # It knows neither NICs nor turns.
             others = "--storage-net-interfaces=", "--storage-net-endpoint-selection="
             args = [arg for arg in args if not arg.startswith(others)]
             if "--interfaces" in args:
@@ -31,10 +65,24 @@ def by_sdk(kind):
                 del args[at:at + 2]
             super().__init__(options, work, args, *more, **settings)
 
+    if wrong is None:
+        return Run
+
+    class Server(Run.service):
+        again = True
+
+        def __init__(self, *args):
+            super().__init__(*args)
+            self.calls, self.attempts, self.wrong = {}, [], wrong
+
+    class Storage(Faulty, Run.storage):
+        pass
+
+    Run.service, Run.storage = Server, Storage
     return Run
 
 
-Run = by_sdk(options.Run)
+Run = by_sdk(options)
 CASES = {}
 
 
@@ -47,15 +95,261 @@ def launch(*args, kind=Run, **settings):
     return kind(*args, **settings)
 
 
-def same(suite, *names):
-    """What holds for the requests of SPT itself holds for those of the SDK."""
-    kind = by_sdk(suite.Run)
-    for name in names:
-        CASES[f"{suite.__name__}-{name}"] = lambda run, work, case=suite.CASES[name]: case(functools.partial(run, kind=kind), work)
+SERIAL = "--item-naming-type=serial", "--item-naming-seed=5"
 
 
+def said(run):
+    return (run.steps[0] / "messages.log").read_text()
+
+
+def content(run):
+    return {path: [data for _, data, _ in versions] for path, versions in run.objects.items()}
+
+
+@case
+def the_sdk_sends_the_requests_of_a_step(run, work):
+    native = run(engine("create", 30, *SERIAL, size="10KB"), kind=options.Run)
+    r = run(engine("create", 30, *SERIAL, size="10KB", version=2))
+    assert native.code == r.code == 0 and content(r) == content(native) and len(r.objects) == 30, r.output
+    assert r.lines("AWS SDK") == ["Using AWS SDK S3 driver (s3-aws)."], r.lines("")
+    header, expected = CHECKSUMS["crc32"]
+    for seen in r.about("PUT"):
+        assert seen.headers["User-Agent"].startswith("aws-sdk-rust/") and seen.headers[header] == expected(seen.data), seen.headers.items()
+    objects = r.objects
+    items = f"--item-input-file={mixed.listing(work, objects, objects, 'items')}"
+    for op, method, size in ("read", "GET", 30 * 10240), ("stat", "HEAD", 0), ("delete", "DELETE", 0):
+        r = run(engine(op, 30, items), objects=objects)
+        # v5 asks for the size of each object before it reads it.
+        assert r.code == 0 and Counter(seen.method for seen in r.about()) == {method: 30}, (r.output, r.seen)
+        assert (r.total("CountSucc"), r.total("CountFail"), r.total("Size")) == (30, 0, size), r.output
+        assert len(r.objects) == (0 if op == "delete" else 30)
+    with fleet(work) as workers:
+        r = run(engine("create", 31, *workers.args))
+        assert r.code == 0 and r.total("CountSucc") == 31 == len(r.about("PUT")) == len(r.objects), r.output
+    for given in ["--s3-driver", "aws"], ["--s3-driver=AWS"]:
+        r = run(["write", "-n", "20", "-o", "2KB", "-t", "2", *given], env={"SPT_S3_DRIVER": ""})
+        assert r.code == 0 and all("aws-sdk-rust" in seen.headers["User-Agent"] for seen in r.about("PUT")), r.output
+        assert len(r.about("PUT")) == 20 and r.lines("AWS SDK"), r.seen
+
+
+@case
+def an_object_has_the_chosen_checksum(run, work):
+    for name in CHECKSUMS:
+        r = run(engine("create", 12, *checksum(name), size="10KB"))
+        assert r.code == 0 and len(r.about("PUT")) == 12, r.output
+        if name == "md5":
+            # As v5 says. The SDK still adds one of its own.
+            assert r.lines("Unsupported checksum algorithm 'md5' for s3-aws driver") and not r.lines("Checksum algorithm"), r.lines("")
+        else:
+            assert r.lines("Checksum") == [f"Checksum algorithm: {name}"], r.lines("")
+        header, expected = CHECKSUMS["crc32" if name == "md5" else name]
+        for seen in r.about("PUT"):
+            found = {key.lower() for key in seen.headers if key.lower().startswith("x-amz-checksum-")}
+            assert found == {header.lower()} and seen.headers[header] == expected(seen.data), (name, seen.headers.items())
+        r = run(multipart.engine("create", 3, *checksum(name)), kind=by_sdk(multipart))
+        assert r.code == 0 and r.server.algorithms == {"CRC32" if name == "md5" else name.upper().replace("-", "")}, r.server.algorithms
+
+
+@case
+def a_new_object_can_have_tags(run, work):
+    tags = ["--storage-object-tagging-enabled=true", "--storage-object-tagging-tags-b.c=2", "--storage-object-tagging-tags-a=x & y"]
+    asked = []
+
+    class Tagged(multipart.Storage):
+        def parse_request(self):
+            good = super().parse_request()
+            if good and self.command != "HEAD":
+                asked.append((self.command, "uploads" in self.path, self.headers["x-amz-tagging"]))
+            return good
+
+    text = "a=x%20%26%20y&b.c=2"
+    for args in ["--storage-crt-minimumPartSizeBytes=30000"], ["--item-data-ranges-threshold=30KB"], ["--storage-crt-minimumPartSizeBytes=200000"]:
+        asked.clear()
+        r = run([*multipart.engine("create", 4, part=0), *tags, *args], kind=by_sdk(multipart), storage=Tagged)
+        assert r.code == 0 and "S3-AWS driver tagging enabled with 2 tags" in said(r), (r.output, said(r))
+        new = [given for method, starts, given in asked if starts or (method == "PUT" and "200000" in args[0])]
+        assert new == [text] * 4 and sum(given is not None for *_, given in asked) == 4, asked
+    objects = r.objects
+    items = f"--item-input-file={mixed.listing(work, objects, objects, 'items')}"
+    r = run(engine("read", 4, *tags, items), objects=objects)
+    assert r.code == 0 and r.lines("tags") == ["the s3-aws storage driver gives tags only to new objects (CREATE)"], r.lines("")
+
+
+@case
+def a_long_object_is_an_upload_of_parts(run, work):
+    small = "--storage-crt-minimumPartSizeBytes=30000"
+    new = lambda n, *args: [arg for arg in multipart.engine("create", n, *args, part=0)]
+    whole = run(new(12, *SERIAL), kind=multipart.Run)
+    r = run(new(12, *SERIAL, small), kind=by_sdk(multipart))
+    assert r.code == 0 and r.done() == [(12, 0, 12 * 102400)] and content(r) == content(whole), r.output
+    assert (r.count["INIT"], r.count["PART"], r.count["COMPLETE"], r.count["PUT"]) == (12, 48, 12, 0), r.count
+    # These are requests of the SDK and not parts of the step.
+    assert not (r.steps[0] / multipart.PARTS).exists() and "requests" not in r.custody(), r.custody()
+    r = run(new(3, "--storage-crt-minimumPartSizeBytes=102400"), kind=by_sdk(multipart))
+    assert r.code == 0 and r.count["PUT"] == 3 and not r.count["INIT"], r.count
+    for kind in "INIT", "PART", "COMPLETE":
+        for wrong in (403, *["refused"] * (kind == "COMPLETE")):
+            r = run(new(9, small), kind=by_sdk(multipart), damage=lambda what, n, *_: wrong if (what, n) == (kind, 3) else None)
+            assert r.code == 0 and r.done() == [(8, 1, 8 * 102400)] and len(r.objects) == 8, (kind, wrong, r.output)
+            assert r.count["ABORT"] == (kind != "INIT"), r.count
+            errors = (r.steps[0] / "errors.log").read_text()
+            assert ("HTTP 403" if wrong == 403 else "did not complete the upload, although its status said so") in errors, errors
+    # Nobody waits for the parts when the step stops, and the end of the step aborts what that leaves.
+    halt = new(0, small, "--load-step-limit-time=1s", "--storage-crt-stopTimeoutMs=500")
+    r = run(halt, kind=by_sdk(multipart, lambda method, *_: 9.0 if method == "PUT" else None))
+    assert r.code == 1 and r.count["ABORT"] == r.count["INIT"] == 4 and not r.objects, (r.output, r.count)
+    assert "may still be open" not in said(r), said(r)
+    r = run(halt, kind=by_sdk(multipart, lambda method, *_: {"PUT": 9.0, "DELETE": 403}.get(method)), left=4)
+    assert "4 multipart upload(s) may still be open at the target" in said(r), said(r)
+
+
+@case
+def the_sdk_sends_a_request_again(run, work):
+    def wrong(method, number, attempt):
+        return {3: {1: 503, 2: 500}, 5: dict.fromkeys((1, 2, 3), 503), 7: {1: "cut"}, 9: {1: 403}}.get(number, {}).get(attempt)
+
+    r = run(engine("create", 12), kind=by_sdk(options, wrong))
+    assert r.code == 0 and (r.total("CountSucc"), r.total("CountFail")) == (10, 2) and len(r.objects) == 10, r.output
+    attempts = Counter(number for _, number, _ in r.server.attempts)
+    assert attempts == dict.fromkeys(range(1, 13), 1) | {3: 3, 5: 3, 7: 2}, attempts
+    errors = (r.steps[0] / "errors.log").read_text()
+    assert re.search("2 storage operations failed. First error: HTTP (503|403)", errors), errors
+    assert r.lines("sent") == ["the AWS SDK has sent 5 request(s) again, which the results count as part of the first one"], r.lines("")
+    # A request that nobody answers at all.
+    r = run(engine("create", 4), kind=by_sdk(options, lambda method, number, _: "cut" if number == 2 else None))
+    errors = (r.steps[0] / "errors.log").read_text()
+    assert r.code == 0 and r.total("CountFail") == 1 and "First error: transport failure" in errors, errors
+    assert "1 request(s) had no complete answer, the first one: " in said(r), said(r)
+
+
+@case
+def an_upload_that_nobody_knows_is_told(run, work):
+    """The first answer does not arrive, and the SDK starts another upload."""
+    for args in ["--storage-crt-minimumPartSizeBytes=30000"], ["--item-data-ranges-threshold=30KB"]:
+        for attempts, failed, open_ in ((1,), 0, 1), ((1, 2, 3), 1, 3):
+            class Lossy(multipart.Storage):
+                def do_POST(self):
+                    self.lost = self.headers["amz-sdk-invocation-id"] == self.first() and "uploads" in self.path \
+                        and int(self.headers["amz-sdk-request"][8]) in attempts
+                    super().do_POST()
+
+                def first(self):
+                    with self.server.lock:
+                        self.server.again = True
+                        return self.server.stored.setdefault("first", self.headers["amz-sdk-invocation-id"])
+
+                def reply(self, *args, **settings):
+                    if getattr(self, "lost", False):
+                        self.close_connection = True
+                    else:
+                        super().reply(*args, **settings)
+
+            r = run([*multipart.engine("create", 5, part=0), *args], kind=by_sdk(multipart), storage=Lossy, left=open_)
+            errors = (r.steps[0] / "errors.log").read_text()
+            assert r.code == 0 and r.done()[0][:2] == (5 - failed, failed), (r.output, r.done())
+            # The step itself knows of the last one if it is its own.
+            own = failed if "threshold" in args[0] else 0
+            assert f"{open_ - own} multipart upload(s) may still be open at the target" in said(r), (args, said(r))
+            assert errors.count("whose ID is not known, may still be open") == own, errors
+
+
+@case
+def time_limits_are_those_of_v5(run, work):
+    silent = lambda *numbers: lambda method, number, attempt: 6.0 if (number, attempt) in numbers else None
+    r = run(engine("create", 8, "--storage-crt-socketTimeoutMs=2000"), kind=by_sdk(options, silent((2, 1))))
+    assert r.code == 0 and r.total("CountSucc") == 8, r.output
+    assert 2 <= float(r.rows()[0]["StepDuration[s]"]) < 4.5, r.rows()
+    assert "1 attempt(s) ended as their connection moved no data for storage.crt.socketTimeoutMs=2000" in said(r), said(r)
+    r = run(engine("create", 8, "--storage-crt-requestTimeoutMs=700"), kind=by_sdk(options, silent((2, 1))))
+    assert r.code == 0 and (r.total("CountSucc"), r.total("CountFail")) == (7, 1), r.output
+    assert "1 request(s) ended after storage.crt.requestTimeoutMs=700" in said(r), said(r)
+    for stop, least, most in ("1000", 2, 4), ("0", 5, 9):
+        r = run(engine("create", 0, "--load-step-limit-time=1s", f"--storage-crt-stopTimeoutMs={stop}"),
+                kind=by_sdk(options, lambda method, number, attempt: 6.0 if number == 2 and attempt == 1 else None))
+        assert least <= r.seconds < most and json.loads((r.steps[0] / "custody.json").read_text())["unresolved"] == (stop != "0"), (stop, r.seconds, r.output)
+
+
+@case
+def each_lane_has_an_endpoint(run, work):
+    r = run([*engine("create", 40), "--storage-net-node-addrs=127.0.0.1,localhost", "--storage-driver-threads=2"])
+    hosts = Counter(seen.headers["Host"].partition(":")[0] for seen in r.about("PUT"))
+    assert r.code == 0 and set(hosts) == {"127.0.0.1", "localhost"} and sum(hosts.values()) == 40, (r.output, hosts)
+
+
+@case
+def damaged_content_is_a_failure(run, work):
+    class Damaged(options.Storage):
+        def deliver(self, data, headers):
+            assert self.headers["x-amz-checksum-mode"] == "ENABLED", self.headers.items()
+            known = CHECKSUMS["crc32"][1](b"other" if self.path.endswith("3") else data)
+            super().deliver(data, [*headers, ("x-amz-checksum-crc32", known)])
+
+    objects = {f"/fixture/k{n}": versions for n, versions in enumerate(integrity.stored(6).values())}
+    items = f"--item-input-file={mixed.listing(work, objects, objects, 'items')}"
+    r = run(engine("read", 6, items), objects=objects, storage=Damaged)
+    assert r.code == 0 and (r.total("CountSucc"), r.total("CountFail")) == (5, 1), r.output
+    assert "1 answer(s) had content with another checksum than they said" in said(r), said(r)
+
+
+@case
+def what_the_driver_does_not_have_is_said(run, work):
+    unused = ["--storage-net-http-headers-X-Own=1", "--storage-net-http-uri-args-a=b", "--storage-auth-token=hidden-token",
+              "--storage-crt-maxConcurrency=7"]
+    r = run(engine("create", 3, *unused))
+    text = ("the s3-aws storage driver makes no use of storage.net.http.headers.X-Own, storage.net.http.uri.args, "
+            "storage.auth.token, storage.crt.maxConcurrency")
+    assert r.code == 0 and text in said(r) and "hidden" not in r.output, r.output
+    assert all("X-Own" not in seen.headers and "?" not in seen.target for seen in r.seen), r.seen
+    objects = integrity.stored(3)
+    items = f"--item-input-file={mixed.listing(work, objects, objects, 'items')}"
+    new, crt = engine("create", 3), "--storage-crt-"
+    for args, text in [
+        (engine("update", 3, items), "the s3-aws storage driver has no UPDATE operation"),
+        (engine("read", 3, items, "--load-op-read-range-size=4"), "load.op.read.range needs storage.driver.type=s3"),
+        (engine("read", 3, items, options.HEAD), "storage.net.http.read.metadata.only=true needs storage.driver.type=s3"),
+        ([*new, "--storage-net-ssl-pqcMode=require"], "cannot require storage.net.ssl.pqcMode=require"),
+        ([*new, "--storage-auth-secret="], "needs storage.auth.secret, the secret key"),
+        ([*new, "--storage-auth-uid="], "needs storage.auth.uid, the access key"),
+        ([*new, f"{crt}connectionTimeoutMs=0"], "storage.crt.connectionTimeoutMs must be a positive number of milliseconds, got 0"),
+        ([*new, f"{crt}socketTimeoutMs=1999"], "storage.crt.socketTimeoutMs must be 0 (stalled requests are not detected) or at least 2000"),
+        ([*new, f"{crt}requestTimeoutMs=-1"], "storage.crt.requestTimeoutMs must be 0 (requests are waited for without bound)"),
+        ([*new, f"{crt}stopTimeoutMs=-1"], "storage.crt.stopTimeoutMs must be 0 (requests in flight are not cancelled"),
+        ([*new, f"{crt}minimumPartSizeBytes=0"], "storage.crt.minimumPartSizeBytes must be a positive number of bytes"),
+        ([*new, *checksum("other")], "Invalid checksum algorithm at storage.checksum.algorithm"),
+    ]:
+        r = run(args, objects=objects)
+        assert r.code == 2 and text in r.output and not r.seen, (text, r.code, r.output)
+    for args, text in [
+        (["write", "--range-size", "1KB"], "--range-size"),
+        (["write", "--s3-driver", "aws", "--use-rdma"], "--use-rdma conflicts with the selected --s3-driver or SPT_S3_DRIVER"),
+    ]:
+        r = run(args)
+        assert r.code == 2 and text in r.output and not r.seen, (text, r.code, r.output)
+
+
+# What needs NICs, RDMA, UPDATE, ranged or metadata-only reads, or the headers and arguments of the native client.
+OTHERS = {
+    buckets: ["every-way-to-work-measures-the-buckets"],
+    integrity: ["a-nic-set-proves-the-same"],
+    lists: ["other-routes-list-the-same", "a-dead-path-gets-few-pages", "a-page-without-a-connection-was-not-asked-for",
+            "a-lane-that-waits-takes-all-paths"],
+    mixed: ["bound-paths-do-the-same", "a-refused-payload-never-reaches-an-object-to-read"],
+    multipart: ["parts-go-over-rdma", "the-command-stores-and-reads-parts", "settings-are-checked-before-any-request",
+                "every-part-has-its-checksum",
+                # The SDK shows an answer only when it is complete.
+                "an-id-that-has-arrived-is-known"],
+    options: ["headers-go-with-every-request", "arguments-go-with-objects-and-buckets", "expressions-give-each-request-its-own",
+              "a-request-that-cannot-be-made-has-failed", "each-object-has-its-checksum", "other-routes-send-the-same",
+              "each-path-has-its-user", "a-read-can-leave-the-content", "what-has-no-effect-is-said", "a-step-can-work-with-tags",
+              "tags-need-a-step-of-their-own", "each-operation-is-on-the-listed-version", "no-operation-goes-to-another-version",
+              "an-answer-about-another-version-is-a-failure", "steps-with-tags-take-versions-from-a-manifest",
+              "settings-are-checked-before-any-request"],
+    stages: ["bound-paths-do-the-same"],
+}
 for suite in buckets, deletes, integrity, lists, mixed, multipart, options, stages:
-    same(suite, *suite.CASES)
+    for name in suite.CASES.keys() - set(OTHERS.get(suite, ())):
+        CASES[f"{suite.__name__}-{name}"] = functools.partial(
+            lambda case, kind, run, work: case(functools.partial(run, kind=kind), work), suite.CASES[name], by_sdk(suite))
 
 
 if __name__ == "__main__":

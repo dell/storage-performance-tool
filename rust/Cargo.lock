@@ -3464,6 +3464,7 @@ dependencies = [
  "bytes",
  "futures-util",
  "http-body",
+ "hyper-util",
  "serde_json",
  "spt-core",
  "spt-driver-s3",

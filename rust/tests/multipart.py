@@ -120,12 +120,14 @@ class Storage(ranges.Storage):
                 # An ID means nothing there, even if the answer has no end.
                 self.close_connection = True
                 text = b"<Error><Code>AccessDenied</Code><UploadId>x</UploadId>"
+                self.fails(403, text + b"</Error>")
                 self.wfile.write(f"HTTP/1.1 403 Forbidden\r\nContent-Length: {len(text) + 9}\r\n\r\n".encode() + text)
                 if wrong == "denied late":
                     time.sleep(4)
                 return None
             name = {"no-id": "", "blank-id": "<UploadId> </UploadId>"}.get(wrong, f"<UploadId>{escape(name)}</UploadId>")
-            text = f"<?xml version='1.0'?><Result xmlns='http://s3.amazonaws.com/doc/2006-03-01/'><Key>k</Key>{name}</Result>"
+            root = "InitiateMultipartUploadResult"
+            text = f"<?xml version='1.0'?><{root} xmlns='http://s3.amazonaws.com/doc/2006-03-01/'><Key>k</Key>{name}</{root}>"
             if wrong in ("lost", "broken", "held"):
                 # The upload is there, but the client does not get all of the answer.
                 self.close_connection = True
@@ -160,6 +162,7 @@ class Storage(ranges.Storage):
                     versions.append((number, data, upload["meta"]))
                     version = [("x-amz-version-id", number)] if number else []
         if wrong in REFUSALS:
+            self.fails(200, REFUSALS[wrong])
             return self.reply(200, REFUSALS[wrong])
         if wrong not in (None, "noted"):
             return self.refuse(wrong)
@@ -422,6 +425,8 @@ def a_part_is_sent_again(run, work):
 def an_upload_that_does_not_start_has_failed(run, work):
     for more in ([], LO):
         for wrong in (503, "cut", "denied", "no-id", "blank-id", "lost", "broken"):
+            if wrong == "broken" and r.driver != "s3":
+                continue  # It asks again, and only the last answer counts.
             strange, known = "id" in str(wrong), 9 if wrong == "broken" else 7
             r = run(engine("create", 9, *more), left=2 if strange or wrong == "lost" else 0,
                     damage=lambda kind, n, *_: wrong if kind == "INIT" and n in (2, 5) else None)
@@ -445,7 +450,7 @@ def an_upload_that_does_not_start_has_failed(run, work):
                     damage=lambda name, n, *_: "gone" if name == kind and n == 2 else 500 if n < 2 else None, left=None)
             requests = r.custody()["requests"]
             assert requests["failed"] >= 2 and r.custody()["stop"] == "FailureLimit", (r.output, r.custody())
-            if more == LO:
+            if more == LO and r.driver == "s3":
                 assert r.paths()["failed"] == requests["failed"], (r.paths(), requests)
 
 
@@ -475,6 +480,8 @@ def an_upload_that_is_not_completed_is_aborted(run, work):
         assert r.code == 0 and r.done()[0][:2] == (2, 1) and not r.open(), r.output
         (row,) = [row for row in r.fates() if row["state"] != "completed"]
         assert row["state"] == "failed_aborted" and row["error"] == "completion failed: HTTP 500; abort failed: HTTP 404", row
+        if r.driver != "s3":
+            continue
         # Nobody sends a request with a header that cannot be sent. Here that are the last two, after one for the bucket and five others.
         header = "--storage-net-http-headers-X"
         r = run(engine("create", 1, f"{header}-${{this.last() + 1}}%{{0}}=any", f"{header}-7=own", f"{header}-8=own",
@@ -697,6 +704,8 @@ def a_mixed_step_has_parts_too(run, work):
         assert sizes["CREATE"] == rows["CREATE"] * 10240 and sizes["DELETE"] == sizes["STAT"] == 0, sizes
         assert r.custody()["requests"]["payloads"] == r.count["PART"] + r.count["RANGE"], r.custody()
         # An answer without any content is no payload.
+        if r.driver != "s3":
+            continue
         r = run(mixed.script(work, weights, {}, "--load-op-limit-count=200", "--item-data-ranges-threshold=3KB",
                              "--storage-net-http-read-metadata-only=true", *more, pool=pool), objects=objects)
         assert r.code == 0 and not r.count["RANGE"] and r.custody()["requests"]["payloads"] == r.count["PART"] > 0, (r.output, r.custody())

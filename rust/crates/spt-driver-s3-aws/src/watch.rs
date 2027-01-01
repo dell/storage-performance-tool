@@ -17,9 +17,10 @@ use aws_smithy_runtime_api::{
 use aws_smithy_types::body::SdkBody;
 use bytes::Bytes;
 use http_body::{Body, Frame, SizeHint};
+use hyper_util::client::legacy;
 use spt_http::Response;
 use std::{
-    fmt,
+    error, fmt,
     pin::Pin,
     sync::{
         Arc, Mutex, MutexGuard,
@@ -74,9 +75,19 @@ pub struct State {
     /// Nor that of this answer.
     keeps: bool,
     attempts: u64,
+    /// The target may have done what the last attempt asks for, and nobody
+    /// knows.
+    pub doubt: bool,
+    /// How many attempts before the last one ended like that.
+    pub doubts: u64,
 }
 
 impl State {
+    /// All of the answer is there.
+    fn end(&mut self) {
+        (self.whole, self.doubt) = (true, false);
+    }
+
     /// The answer, whose payload had so many bytes.
     pub fn response(&self, bytes: u64) -> Response {
         let after = |start: Option<Instant>| {
@@ -153,7 +164,7 @@ impl fmt::Display for Stalled {
     }
 }
 
-impl std::error::Error for Stalled {}
+impl error::Error for Stalled {}
 
 impl HttpConnector for Watched {
     fn call(&self, mut request: HttpRequest) -> HttpConnectorFuture {
@@ -169,6 +180,8 @@ impl HttpConnector for Watched {
             if state.attempts > 1 {
                 self.counts.repeated.fetch_add(1, Relaxed);
             }
+            state.doubts += u64::from(state.doubt);
+            state.doubt = true;
             (state.status, state.whole, state.keeps) = (0, false, state.always);
             state.headers = Headers::new();
             state.body.clear();
@@ -191,7 +204,9 @@ impl HttpConnector for Watched {
         HttpConnectorFuture::new(async move {
             let response = tokio::select! {
                 biased;
-                response = call => response?,
+                response = call => response.inspect_err(|error| {
+                    exchange.state().doubt = !never_sent(error);
+                })?,
                 () = stall(&limits, &progress, begun) => {
                     counts.stalled.fetch_add(1, Relaxed);
                     return Err(ConnectorError::timeout(Stalled.into()));
@@ -203,7 +218,9 @@ impl HttpConnector for Watched {
                 state.status = response.status().as_u16();
                 state.headers = response.headers().clone();
                 state.whole = response.body().is_end_stream();
-                state.keeps |= !(200..300).contains(&state.status);
+                let refused = !(200..300).contains(&state.status);
+                state.keeps |= refused;
+                state.doubt = !refused && !state.whole;
             }
             let most = limits.stall;
             Ok(response.map(|body| {
@@ -216,6 +233,18 @@ impl HttpConnector for Watched {
             }))
         })
     }
+}
+
+/// Whether there was no connection for the request.
+fn never_sent(reason: &ConnectorError) -> bool {
+    let mut next = Some(reason as &dyn error::Error);
+    while let Some(error) = next {
+        if let Some(error) = error.downcast_ref::<legacy::Error>() {
+            return error.is_connect();
+        }
+        next = error.source();
+    }
+    false
 }
 
 /// Ends if the attempt that has `begun` then moves nothing for too long.
@@ -232,7 +261,8 @@ async fn stall(limits: &Limits, progress: &Progress, begun: Instant) {
         if late <= Instant::now() {
             return;
         }
-        tokio::time::sleep_until(late).await;
+        // It can begin to move something before that.
+        tokio::time::sleep_until(late.min(Instant::now() + most)).await;
     }
 }
 
@@ -313,12 +343,14 @@ impl Body for Answer {
         }
         let mut state = this.exchange.state();
         match &frame {
-            None => state.whole = true,
+            None => state.end(),
             Some(Ok(frame)) => {
                 if let Some(data) = frame.data_ref().filter(|_| state.keeps) {
                     state.body.extend_from_slice(data);
                 }
-                state.whole = this.body.is_end_stream();
+                if this.body.is_end_stream() {
+                    state.end();
+                }
             }
             Some(Err(_)) => {}
         }

@@ -41,6 +41,9 @@ fn version_forms_share_one_build() {
     )) {
         features.push("s3-rdma".into());
     }
+    if cfg!(feature = "s3-aws") {
+        features.push("s3-aws".into());
+    }
     assert_eq!(record, EngineBuildInfo::current(features));
     assert_eq!(record.schema_version, 2);
     let expected = format!(

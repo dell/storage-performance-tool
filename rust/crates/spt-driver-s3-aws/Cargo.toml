@@ -13,6 +13,7 @@ aws-smithy-types = { version = "1.10", features = ["http-body-1-x", "rt-tokio"] 
 bytes = "1"
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
 http-body = "1"
+hyper-util = { workspace = true, features = ["client-legacy"] }
 serde_json.workspace = true
 spt-core = { path = "../spt-core" }
 spt-driver-s3 = { path = "../spt-driver-s3" }

@@ -15,6 +15,7 @@ import signal
 import threading
 import time
 import xml.etree.ElementTree as xml
+import zlib
 from collections import Counter, defaultdict
 from xml.sax.saxutils import escape
 
@@ -89,7 +90,10 @@ class Storage(stages.Storage):
         bucket = self.path.split("?")[0]
         assert self.path.split("?")[1] in ("delete", "delete="), self.path
         body = self.rfile.read(int(self.headers["Content-Length"]))
-        assert self.headers["Content-MD5"] == base64.b64encode(hashlib.md5(body).digest()).decode(), self.headers
+        if self.server.driver == "s3":
+            assert self.headers["Content-MD5"] == base64.b64encode(hashlib.md5(body).digest()).decode(), self.headers
+        else:
+            assert self.headers["x-amz-checksum-crc32"] == base64.b64encode(zlib.crc32(body).to_bytes(4)).decode(), self.headers
         root = xml.fromstring(body)
         assert root.tag == NAMESPACE + "Delete" and root.find(NAMESPACE + "Quiet").text == "false", body
         text = lambda entry, name: entry.findtext(NAMESPACE + name) or ""

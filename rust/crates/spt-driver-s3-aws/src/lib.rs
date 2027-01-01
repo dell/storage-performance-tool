@@ -40,6 +40,7 @@ pub fn client(config: &Value) -> Result<ClientConfig, String> {
         late: AtomicU64::new(0),
         corrupt: AtomicU64::new(0),
         open: Mutex::default(),
+        unknown: AtomicU64::new(0),
         lost: AtomicU64::new(0),
         reason: OnceLock::new(),
         next: AtomicUsize::new(0),
@@ -62,6 +63,8 @@ struct Shared {
     /// The bucket, key and ID of uploads that the driver has started for single
     /// objects, and that it has to abort at the end of the step.
     open: Mutex<Vec<[String; 3]>>,
+    /// Uploads that requests without an answer may have started.
+    unknown: AtomicU64,
     /// Requests without an answer, and why the first one has none.
     lost: AtomicU64,
     reason: OnceLock<String>,
@@ -151,10 +154,10 @@ impl Sdk for Aws {
             let text = format!("{n} request(s) had no complete answer, the first one: {reason}");
             notes.push(("WARN", text));
         }
-        let open = lane::clean_up(shared);
+        let open = lane::clean_up(shared) as u64 + shared.unknown.load(Relaxed);
         if open > 0 {
             let text = format!(
-                "{open} multipart upload(s) that the driver has started for long objects may still be open at the target"
+                "{open} multipart upload(s) may still be open at the target, as the request that started or aborted each of them had no answer, or the abort failed"
             );
             notes.push(("WARN", text));
         }

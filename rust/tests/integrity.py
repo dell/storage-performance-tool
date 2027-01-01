@@ -70,7 +70,35 @@ class Storage(BaseHTTPRequestHandler):
         path, _, query = self.path.partition("?")
         query = "&".join(part for part in query.split("&") if not part.startswith("x-id="))
         self.path = path + f"?{query}" * bool(query)
-        return True
+        return self.server.driver != "s3-aws" or self.is_new()
+
+    def is_new(self):
+        """The AWS SDK sorts arguments only to sign them, and tries twice more after some failures. All of that is one
+        request here, which always fails in the same way."""
+        path, _, query = self.path.partition("?")
+        query = "&".join(sorted(part if "=" in part else part + "=" for part in query.split("&") if part))
+        # The same for a bucket, which has a slash at its end here.
+        self.path = (path[:-1] if path.count("/") == 2 and path.endswith("/") else path) + f"?{query}" * bool(query)
+        self.call, known = self.headers["amz-sdk-invocation-id"], self.server.failures
+        if not self.call or self.call not in known or self.server.again:
+            known[self.call] = None  # Unless there is an answer.
+            return True
+        self.rfile.read(int(self.headers["Content-Length"] or 0))
+        if known[self.call] is None:
+            self.close_connection = True
+        else:
+            Storage.reply(self, *known[self.call])
+        return False
+
+    def fails(self, *reply):
+        """Answer every attempt of this request like that."""
+        if self.server.driver == "s3-aws":
+            self.server.failures[self.call] = reply
+
+    def send_response(self, status, *more):
+        if self.server.driver == "s3-aws" and not self.server.failures.get(self.call):
+            self.server.failures.pop(self.call, None)
+        super().send_response(status, *more)
 
     def log_message(self, *args):
         pass
@@ -79,6 +107,8 @@ class Storage(BaseHTTPRequestHandler):
         with self.server.lock:
             self.server.requests += 1
             number = self.server.requests
+        if status >= 400:
+            self.fails(status, data, headers, length)
         self.send_response(status)
         self.send_header("x-amz-request-id", f"request-{number}")
         for name, value in headers:
@@ -193,6 +223,8 @@ class Server(ThreadingHTTPServer):
     failure = None
     # Clients other than the native one may sort the query only for its signature.
     sorts = True
+    driver = "s3"
+    again = False  # Whether another attempt of a request can have another answer.
     version = "v{}/+="  # What the service calls the version that a PUT with this number leaves.
 
     def __init__(self, objects, mode, versioned, damage, handler, host="127.0.0.1"):
@@ -201,6 +233,7 @@ class Server(ThreadingHTTPServer):
         self.count, self.requests, self.log = Counter(), 0, []
         self.objects, self.mode, self.versioned, self.damage = objects, mode, versioned, damage
         self.stored = {}  # What was written, whether or not it was deleted later.
+        self.failures = {}  # Of requests that come again.
 
     def handle_error(self, request, client_address):
         self.failure = self.failure or traceback.format_exc()
@@ -215,6 +248,7 @@ class Run:
                  act=None, env=None, handler=Storage):
         self.work = work
         with self.service(dict(objects or {}), mode, versioned, damage, handler) as server:
+            server.driver = self.driver
             thread = threading.Thread(target=server.serve_forever, args=(0.05,))
             thread.start()
             port = server.server_port
@@ -438,7 +472,9 @@ def another_version_proves_nothing(run, work):
         for route in ([], ["--interfaces", "lo"]):
             r = run(write_verify(8, "--cleanup", *route), versioned=True, mode=mode)
             assert r.code == 1 and len(r.objects) == 8 and not r.count["DELETE"], (mode, route, r.output)
-            assert "another object version" in (r.steps[1] / "errors.log").read_text()
+            # The AWS SDK does not read an answer with two of them at all.
+            errors = (r.steps[1] / "errors.log").read_text()
+            assert {"s3": "another object version"}.get(r.driver, "transport failure") in errors, (mode, route, errors)
     # Not even if the manifest asks for no version.
     objects = {key: [("v1", *held[0][1:])] for key, held in stored(4).items()}
     path = inventory(work, {key: [("", *held[0][1:])] for key, held in objects.items()})
@@ -1151,10 +1187,10 @@ class Fleet:
         assert len(links) == len(self.nodes), links
         pause(links[-1], seconds)
 
-    def hashed(self, run, phase, step, driver="s3"):
+    def hashed(self, run, phase, step, driver=None):
         """What each worker states about its hashing."""
         rows = run.table("integrity.performance.csv", PERFORMANCE, step)
-        assert all((row["phase"], row["driver"]) == (phase, driver) for row in rows)
+        assert all((row["phase"], row["driver"]) == (phase, driver or run.driver) for row in rows)
         assert [row["node"] for row in rows] == [node for node in self.nodes if node in {r["node"] for r in rows}]
         return {row["node"]: int(row["objects"]) for row in rows}
 

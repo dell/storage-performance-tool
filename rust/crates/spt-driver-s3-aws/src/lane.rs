@@ -9,7 +9,7 @@ use aws_sdk_s3::{
 };
 use aws_smithy_runtime_api::http::Headers;
 use bytes::Bytes;
-use futures_util::{StreamExt, TryStreamExt, stream};
+use futures_util::{StreamExt, stream};
 use spt_core::range::Span;
 use spt_driver_s3::{
     Checksum, RequestError,
@@ -21,7 +21,7 @@ use spt_driver_s3::{
 use spt_http::{Response, Visitor};
 use std::{
     error::Error,
-    sync::{Arc, atomic::Ordering::Relaxed},
+    sync::{Arc, OnceLock, atomic::Ordering::Relaxed},
     time::Duration,
 };
 use tokio::time::Instant;
@@ -180,6 +180,11 @@ impl Lane {
             }
             What::List(request) => self.list(bucket, request, &exchange).await,
             What::Start { headers } => {
+                let _start = Start {
+                    lane: self,
+                    exchange: &exchange,
+                    known: true,
+                };
                 (self.start(bucket, key, headers, &exchange).await).map(drop)
             }
             What::Complete { upload, parts } => {
@@ -213,8 +218,7 @@ impl Lane {
         visit: &mut dyn Visitor,
     ) -> Result<Response, RequestError> {
         let state = exchange.state();
-        if state.status == 0 || !state.whole {
-            drop(state);
+        if state.status == 0 {
             self.lost(&result.err());
             return Err(RequestError::Transport);
         }
@@ -224,6 +228,11 @@ impl Lane {
             if visit.refuses() {
                 return Err(RequestError::Transport);
             }
+        }
+        // What has arrived counts, and a refusal does not need its end.
+        if !state.whole && (200..300).contains(&state.status) {
+            self.lost(&result.err());
+            return Err(RequestError::Transport);
         }
         Ok(state.response(state.body.len() as u64))
     }
@@ -374,12 +383,17 @@ impl Lane {
     ) -> Result<Response, RequestError> {
         let begun = Instant::now();
         let exchange = Exchange::new(true);
-        let started = self.start(bucket, key, headers, &exchange).await;
-        let id = match started {
+        let mut start = Start {
+            lane: self,
+            exchange: &exchange,
+            known: false,
+        };
+        let id = match self.start(bucket, key, headers, &exchange).await {
             Ok(Some(id)) if !id.is_empty() => id,
             Ok(_) => return Err(RequestError::NoUpload),
             Err(error) => return self.failed(&exchange, error, visit),
         };
+        start.known = true;
         let mut upload = Upload {
             shared: self.shared.clone(),
             client: self.client.clone(),
@@ -423,26 +437,36 @@ impl Lane {
         };
         let kind = self.kind();
         let size = (self.shared.settings.part_size as usize).max(body.len().div_ceil(MOST_PARTS));
+        let first = OnceLock::new();
+        let failure = &first;
         let parts = body
             .chunks(size)
             .zip(1..)
             .map(|(piece, number)| async move {
+                if failure.get().is_some() {
+                    return None;
+                }
                 let exchange = Exchange::new(true);
                 let part = Part { number, upload: id };
                 match self.put_part(bucket, key, part, piece, &exchange).await {
                     Ok(answer) => {
                         let sum = checksum(&answer, kind);
                         let etag = answer.e_tag.as_deref().unwrap_or_default();
-                        Ok(completed(number, etag, kind, sum))
+                        Some(completed(number, etag, kind, sum))
                     }
-                    Err(error) => Err((exchange, error)),
+                    Err(error) => {
+                        let _ = failure.set((exchange, error));
+                        None
+                    }
                 }
             });
+        // A part that arrives after the abort could stay at the target, so all
+        // that are on their way have to end first.
         let parts = stream::iter(parts).buffer_unordered(PARTS_AT_ONCE);
-        let mut parts: Vec<_> = match parts.try_collect().await {
-            Ok(parts) => parts,
-            Err((exchange, error)) => return self.failed(&exchange, error, visit),
-        };
+        let mut parts: Vec<_> = parts.filter_map(std::future::ready).collect().await;
+        if let Some((exchange, error)) = first.into_inner() {
+            return self.failed(&exchange, error, visit);
+        }
         parts.sort_by_key(|part: &CompletedPart| part.part_number);
         let exchange = Exchange::new(true);
         match self.complete(bucket, key, id, parts, &exchange).await {
@@ -497,6 +521,23 @@ fn completed(number: u32, etag: &str, kind: Checksum, sum: Option<&str>) -> Comp
         Checksum::Sha256 => part.set_checksum_sha256(sum),
     };
     part.build()
+}
+
+/// The request for a new upload. Each of its attempts can have started one.
+struct Start<'a> {
+    lane: &'a Lane,
+    exchange: &'a Exchange,
+    /// Somebody knows what the last attempt has done.
+    known: bool,
+}
+
+impl Drop for Start<'_> {
+    fn drop(&mut self) {
+        let state = self.exchange.state();
+        let last = state.doubt || (200..300).contains(&state.status);
+        let unknown = state.doubts + u64::from(last && !self.known);
+        self.lane.shared.unknown.fetch_add(unknown, Relaxed);
+    }
 }
 
 /// An upload that somebody has to end. If its lane has no time for that, the
