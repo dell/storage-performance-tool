@@ -129,6 +129,7 @@ class Storage(BaseHTTPRequestHandler):
                 versions = server.objects.setdefault(path, [])
                 version = f"v{server.count['PUT']}/+=" if server.versioned else ""
                 versions.append((version, data, meta))
+                server.stored[path] = sha(data)
         if server.mode == "slow":
             time.sleep(0.02)
         if status == 200 and version:
@@ -185,6 +186,7 @@ class Server(ThreadingHTTPServer):
         self.lock = threading.Lock()
         self.count, self.requests, self.log = Counter(), 0, []
         self.objects, self.mode, self.versioned, self.damage = objects, mode, versioned, damage
+        self.stored = {}  # What was written, whether or not it was deleted later.
 
     def handle_error(self, request, client_address):
         self.failure = self.failure or traceback.format_exc()
@@ -1049,16 +1051,35 @@ def a_smaller_selection_hides_no_object(run, work):
         for name in ("verify-input.csv", "verify-input.complete.json"):
             (directory / name).unlink()
             os.mkfifo(directory / name)
-    replaced = "completion record was replaced after this run published it"
+
+    def hold(process):
+        """Leave a pipe with the right record, which can be read only once."""
+        record = directory / "verify-input.complete.json"
+        text = record.read_bytes()
+        record.unlink()
+        os.mkfifo(record)
+        pipes.append(os.open(record, os.O_RDONLY | os.O_NONBLOCK))
+        record.write_bytes(text)
+
+    def move(process):
+        """Do the same behind a link to the directory."""
+        moved = directory.with_name(directory.name + "-moved")
+        directory.rename(moved)
+        directory.symlink_to(moved)
+        forge(process)
+    replaced, pipes = "completion record was replaced after this run published it", []
     # The last run reads as many objects as the changed files name.
-    for args, act, reason in [([], forge, replaced), ([], block, "invalid completion record"),
-                              (["--engine-override=load.op.limit.count=5"], forge, replaced)]:
+    five = ["--engine-override=load.op.limit.count=5"]
+    for args, act, reason in [([], forge, replaced), ([], block, "not a regular file"),
+                              ([], hold, "not a regular file"), (five, forge, replaced), (five, move, replaced)]:
         directory = work.with_name(f"{work.name}-{act.__name__}{len(args)}")
         r = run(read_verify(path, "--threads=1", *args), objects=objects, directory=directory, act=act,
                 damage=lambda number, *_: time.sleep(1) if number == 5 else None,
                 stop=lambda server: server.count["GET"] == 5)
         index = json.loads((directory / "index.json").read_text())
         assert r.code == 1 and not index["integrity"]["complete"] and reason in r.output, r.output
+    for pipe in pipes:
+        os.close(pipe)
 
 
 class Fleet:

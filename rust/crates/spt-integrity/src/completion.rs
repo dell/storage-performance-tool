@@ -7,7 +7,6 @@ use crate::{
 };
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::HashMap,
     io::{Read, Write},
     path::{Path, PathBuf},
     sync::Mutex,
@@ -66,17 +65,9 @@ pub struct Completion {
     manifest_sha256: String,
 }
 
-/// What this process has published during its current run, by the path of the
-/// record. Another process can replace a manifest together with its record,
-/// and the two would agree.
-static PUBLISHED: Mutex<Option<HashMap<PathBuf, Completion>>> = Mutex::new(None);
-
-/// The one name of a file, whichever links lead to its directory.
-fn place(path: &Path) -> Option<PathBuf> {
-    let parent = path.parent().filter(|dir| !dir.as_os_str().is_empty());
-    let dir = parent.unwrap_or(Path::new(".")).canonicalize().ok()?;
-    Some(dir.join(path.file_name()?))
-}
+/// What this process has published during its current run. Another process can
+/// replace a manifest together with its record, and the two would agree.
+static PUBLISHED: Mutex<Vec<Completion>> = Mutex::new(Vec::new());
 
 impl Completion {
     /// `verified.csv` belongs to `verified.complete.json`.
@@ -123,7 +114,7 @@ impl Completion {
     /// Commit the manifest. A second commit is an error.
     pub fn publish(&self, manifest: &Path) -> Result<(), Error> {
         self.staged(manifest)?.create(&Self::path(manifest))?;
-        self.remember(manifest);
+        self.remember();
         Ok(())
     }
 
@@ -131,37 +122,38 @@ impl Completion {
     pub fn publish_or_match(&self, manifest: &Path) -> Result<(), Error> {
         self.staged(manifest)?
             .create_or_match(&Self::path(manifest))?;
-        self.remember(manifest);
+        self.remember();
         Ok(())
     }
 
-    fn remember(&self, manifest: &Path) {
-        if let Some(path) = place(&Self::path(manifest)) {
-            let mut published = PUBLISHED.lock().unwrap();
-            published.get_or_insert_default().insert(path, self.clone());
+    fn remember(&self) {
+        let mut published = PUBLISHED.lock().unwrap();
+        if !published.contains(self) {
+            published.push(self.clone());
         }
     }
 
     /// Forget what was published, because a new run begins. It may find files
     /// that others have put in the place of old ones.
     pub fn forget() {
-        *PUBLISHED.lock().unwrap() = None;
+        PUBLISHED.lock().unwrap().clear();
     }
 
-    /// Whether this can be the record that this process has published there.
-    /// A link can lead to that place, or have been put there.
-    fn known(&self, manifest: &Path) -> bool {
-        let path = Self::path(manifest);
-        let places = [place(&path), path.canonicalize().ok()];
+    /// Whether this can be a record that this process has published. What
+    /// counts is who claims to have made it, and not its path, because files
+    /// and directories can be moved and linked at any time.
+    fn known(&self) -> bool {
         let published = PUBLISHED.lock().unwrap();
-        let Some(published) = published.as_ref() else {
-            return true;
-        };
-        places
+        let mut own = published
             .iter()
-            .flatten()
-            .filter_map(|path| published.get(path))
-            .all(|record| record == self)
+            .filter(|record| {
+                record.run_id == self.run_id
+                    && record.producer_kind == self.producer_kind
+                    && record.producer_id == self.producer_id
+                    && record.artifact == self.artifact
+            })
+            .peekable();
+        own.peek().is_none() || own.any(|record| record == self)
     }
 
     fn staged(&self, manifest: &Path) -> Result<Staged, Error> {
@@ -178,9 +170,12 @@ impl Completion {
 
     pub fn read(path: &Path) -> Result<Self, Error> {
         let mut text = Vec::new();
-        publish::open(path)
-            .context("open a completion record")?
-            .take(MAX_BYTES + 1)
+        let file = publish::open(path).context("open a completion record")?;
+        let kind = file.metadata().context("inspect a completion record")?;
+        if !kind.is_file() {
+            return Err(Error::invalid("completion record is not a regular file"));
+        }
+        file.take(MAX_BYTES + 1)
             .read_to_end(&mut text)
             .context("read a completion record")?;
         if text.len() as u64 > MAX_BYTES {
@@ -212,7 +207,7 @@ impl Completion {
     ) -> Result<Self, Error> {
         let record = Self::read(&Self::path(manifest))?;
         record.check(run_id, producer_kind, producer_id, &publish::name(manifest))?;
-        if !record.known(manifest) {
+        if !record.known() {
             return Err(Error::invalid(
                 "completion record was replaced after this run published it",
             ));

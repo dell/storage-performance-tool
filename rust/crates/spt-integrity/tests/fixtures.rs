@@ -142,17 +142,36 @@ fn a_changed_manifest_invalidates_its_record() {
     fs::copy(&manifest, &source).unwrap();
     let foreign = Completion::new(&source, &found, RUN + 1, kind, "create", counts).unwrap();
     foreign.publish(&source).unwrap();
-    let mut paths = vec![manifest.clone(), kept.join("../written.csv")];
+    let paths = vec![manifest.clone(), kept.join("../written.csv")];
     #[cfg(unix)]
-    {
-        let link = |from: &Path, to: &Path| std::os::unix::fs::symlink(from, to).unwrap();
+    let link = |from: &Path, to: &Path| std::os::unix::fs::symlink(from, to).unwrap();
+    #[cfg(unix)]
+    let paths = {
         link(dir.path(), &kept.join("whole"));
         fs::create_dir(kept.join("files")).unwrap();
         for file in [&manifest, &path] {
             link(file, &kept.join("files").join(file.file_name().unwrap()));
         }
-        paths.extend(["whole/written.csv", "files/written.csv"].map(|name| kept.join(name)));
-    }
+        // A directory that has moved since, with a link in its old place.
+        let (run, moved) = (dir.path().join("run"), dir.path().join("moved"));
+        fs::create_dir(&run).unwrap();
+        let input = run.join("verify-input.csv");
+        fs::copy(&manifest, &input).unwrap();
+        let publish = Completion::new(&input, &found, RUN, kind, "create", counts).unwrap();
+        publish.publish(&input).unwrap();
+        fs::rename(&run, &moved).unwrap();
+        link(&moved, &run);
+        assert!(Completion::verify(&input, RUN, kind, "create").is_ok());
+        let fits = Completion::new(&input, &found, RUN, kind, "create", Counts::all(1)).unwrap();
+        fs::write(Completion::path(&input), serde_json::to_vec(&fits).unwrap()).unwrap();
+        let names = ["whole/written.csv", "files/written.csv"].map(|name| kept.join(name));
+        [
+            paths,
+            names.into(),
+            vec![input, moved.join("verify-input.csv")],
+        ]
+        .concat()
+    };
     for path in paths {
         let error = Completion::verify(&path, RUN, kind, "create").unwrap_err();
         assert!(
@@ -169,12 +188,42 @@ fn a_changed_manifest_invalidates_its_record() {
     Completion::forget();
     assert_eq!(verify().unwrap(), other);
     fs::remove_dir_all(&kept).unwrap();
+    #[cfg(unix)]
+    {
+        fs::remove_file(dir.path().join("run")).unwrap();
+        fs::remove_dir_all(dir.path().join("moved")).unwrap();
+    }
     let moved = dir.path().join("moved/written.csv");
     fs::create_dir(moved.parent().unwrap()).unwrap();
     fs::rename(&manifest, &moved).unwrap();
     fs::rename(&path, Completion::path(&moved)).unwrap();
     assert!(Completion::verify(&moved, RUN, kind, "create").is_ok());
     assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+}
+
+/// Reading it once would leave nothing for the next one.
+#[cfg(unix)]
+#[test]
+fn a_pipe_is_no_completion_record() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = shared("completion-v1/nonempty/verify-input.csv");
+    let manifest = dir.path().join("verify-input.csv");
+    fs::copy(&source, &manifest).unwrap();
+    let (path, text) = (
+        Completion::path(&manifest),
+        fs::read(Completion::path(&source)).unwrap(),
+    );
+    let verify = || Completion::verify(&manifest, RUN, Producer::EngineStep, LIST);
+    fs::write(&path, &text).unwrap();
+    assert!(verify().is_ok());
+    fs::remove_file(&path).unwrap();
+    let made = std::process::Command::new("mkfifo").arg(&path).status();
+    assert!(made.unwrap().success());
+    // What was written stays there as long as somebody has the pipe open.
+    let _kept = File::options().read(true).write(true).open(&path).unwrap();
+    fs::write(&path, text).unwrap();
+    let error = verify().unwrap_err().to_string();
+    assert!(error.contains("not a regular file"), "{error}");
 }
 
 fn record(i: u64) -> Record {
