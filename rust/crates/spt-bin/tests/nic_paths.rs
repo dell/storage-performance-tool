@@ -307,7 +307,9 @@ async fn local_timeout_covers_target_check_before_object_traffic() {
     .unwrap();
     let result = result.unwrap();
     assert_eq!(result.status.code(), Some(1), "{result:?}");
-    assert!(String::from_utf8_lossy(&result.stderr).contains("timed out"));
+    assert!(String::from_utf8_lossy(&result.stderr).contains(
+        "the check of the target buckets took longer than load.step.preparation.timeout"
+    ));
     assert!(
         timeout(Duration::from_millis(50), listener.accept())
             .await

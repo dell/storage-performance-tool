@@ -191,6 +191,8 @@ class Pair(steps.Pair):
                  if "target bucket" in line or "bucket-metrics" in line]
         nodes = lambda found: f"{found[1]}={found[2].count(', ') + 1} nodes"
         found["told"] = [(row[1], re.sub(r"\b(expected|received)=\[([^]]+)\]", nodes, row[-1])) for row in lines]
+        # Native checks what it only uses first, so that it creates nothing if that is missing.
+        found["told"].sort(key=lambda line: "using existing" not in line[1])
         return found
 
 
