@@ -550,7 +550,7 @@ struct Start<'a> {
 impl Drop for Start<'_> {
     fn drop(&mut self) {
         let state = self.exchange.state();
-        let last = state.doubt || (200..300).contains(&state.status);
+        let last = state.doubt() || (200..300).contains(&state.status);
         let unknown = state.doubts + u64::from(last && !self.known);
         self.lane.shared.unknown.fetch_add(unknown, Relaxed);
     }

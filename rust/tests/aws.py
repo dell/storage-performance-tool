@@ -9,6 +9,7 @@ import functools
 import json
 import re
 import select
+import socket
 import time
 from collections import Counter
 
@@ -318,6 +319,22 @@ def an_upload_that_nobody_knows_is_told(run, work):
             assert errors.count("whose ID is not known, may still be open") == own, errors
 
 
+class Crowded(multipart.Storage):
+    """Once the bucket is there, connections to the service neither succeed nor fail."""
+
+    def do_HEAD(self):
+        self.close_connection = True
+        self.server.shutdown()
+        self.server.socket.listen(0)
+        self.server.waiting = []
+        while True:
+            try:
+                self.server.waiting.append(socket.create_connection(self.server.server_address, timeout=0.3))
+            except TimeoutError:
+                break
+        super().do_HEAD()
+
+
 @case
 def a_start_without_a_connection_leaves_nothing(run, work):
     class Leaves(multipart.Storage):
@@ -330,10 +347,12 @@ def a_start_without_a_connection_leaves_nothing(run, work):
         errors = (r.steps[0] / "errors.log").read_text()
         assert r.code == 1 and not r.count["INIT"] and "First error: no connection to the service" in errors, (r.output, errors)
         assert "may still be open" not in said(r) + errors, (said(r), errors)
-        # The time limit ends the attempts to connect.
-        r = run([*multipart.engine("create", 1, part=0), *args, "--storage-crt-requestTimeoutMs=30"], kind=by_sdk(multipart), storage=Leaves)
-        assert r.code == 1 and not r.count["INIT"] and "1 request(s) ended after" in said(r), (r.output, said(r))
-        assert "may still be open" not in said(r) + (r.steps[0] / "errors.log").read_text(), said(r)
+        # A time limit ends the attempts to connect, and so does the end of the step for an upload of the driver itself.
+        ends = [["--storage-crt-requestTimeoutMs=700"], ["--load-step-limit-time=1s", "--storage-crt-stopTimeoutMs=300"]]
+        for more in ends[:2 if "crt" in args[0] else 1]:
+            r = run([*multipart.engine("create", 1, part=0), *args, *more], kind=by_sdk(multipart), storage=Crowded)
+            assert r.code == 1 and not r.count["INIT"], (r.output, r.count)
+            assert "may still be open" not in said(r) + (r.steps[0] / "errors.log").read_text(), said(r)
 
 
 @case

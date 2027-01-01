@@ -82,17 +82,25 @@ pub struct State {
     /// Nor that of this answer.
     keeps: bool,
     attempts: u64,
-    /// The target may have done what the last attempt asks for, and nobody
-    /// knows.
-    pub doubt: bool,
+    /// The last attempt has no answer yet, or none with an end.
+    open: bool,
+    /// That of the last attempt, once it has one.
+    connection: Option<CaptureSmithyConnection>,
     /// How many attempts before the last one ended like that.
     pub doubts: u64,
 }
 
 impl State {
+    /// The target may have done what the last attempt asks for, and nobody
+    /// knows.
+    pub fn doubt(&self) -> bool {
+        let connection = self.connection.as_ref();
+        self.open && connection.is_none_or(|connection| connection.get().is_some())
+    }
+
     /// What a request without an answer has come to.
     pub fn silence(&self) -> RequestError {
-        if self.doubt || self.doubts > 0 || self.status != 0 {
+        if self.doubt() || self.doubts > 0 || self.status != 0 {
             RequestError::Transport
         } else {
             RequestError::Unsent
@@ -101,7 +109,7 @@ impl State {
 
     /// All of the answer is there.
     fn end(&mut self) {
-        (self.whole, self.doubt) = (true, false);
+        (self.whole, self.open) = (true, false);
     }
 
     /// The answer, whose payload had so many bytes.
@@ -216,6 +224,14 @@ impl HttpConnector for Watched {
         };
         let progress = Arc::new(Progress::default());
         let begun = Instant::now();
+        let connection = match request.extension::<CaptureSmithyConnection>() {
+            Some(connection) => connection.clone(),
+            None => {
+                let connection = CaptureSmithyConnection::new();
+                request.add_extension(connection.clone());
+                connection
+            }
+        };
         {
             let mut state = exchange.state();
             state.begun.get_or_insert(begun);
@@ -223,8 +239,9 @@ impl HttpConnector for Watched {
             if state.attempts > 1 {
                 self.counts.repeated.fetch_add(1, Relaxed);
             }
-            state.doubts += u64::from(state.doubt);
-            state.doubt = true;
+            state.doubts += u64::from(state.doubt());
+            state.open = true;
+            state.connection = Some(connection.clone());
             (state.status, state.whole, state.keeps) = (0, false, state.always);
             state.headers = Headers::new();
             state.body.clear();
@@ -241,14 +258,6 @@ impl HttpConnector for Watched {
                 exchange: exchange.clone(),
             })
         };
-        let connection = match request.extension::<CaptureSmithyConnection>() {
-            Some(connection) => connection.clone(),
-            None => {
-                let connection = CaptureSmithyConnection::new();
-                request.add_extension(connection.clone());
-                connection
-            }
-        };
         let limits = self.limits.clone();
         let counts = self.counts.clone();
         let call = self.inner.call(request);
@@ -256,7 +265,7 @@ impl HttpConnector for Watched {
             let mut response = tokio::select! {
                 biased;
                 response = call => response.inspect_err(|error| {
-                    exchange.state().doubt = !never_sent(error);
+                    exchange.state().open = !never_sent(error);
                 })?,
                 () = stall(&limits, &progress, &connection, begun) => {
                     counts.stalled.fetch_add(1, Relaxed);
@@ -271,7 +280,7 @@ impl HttpConnector for Watched {
                 state.whole = response.body().is_end_stream();
                 let refused = !(200..300).contains(&state.status);
                 state.keeps |= refused;
-                state.doubt = !refused && !state.whole;
+                state.open = !refused && !state.whole;
             }
             // The SDK takes no answer that says the same twice.
             let versions: Vec<_> = response.headers().get_all(VERSION).collect();
