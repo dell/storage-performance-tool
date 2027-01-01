@@ -184,6 +184,13 @@ fn loads_share_the_versions_that_objects_get() {
     creator.last_path(2, &mut path, &mut found).unwrap();
     assert_eq!((path, found), pair("/b/3", "same"));
     assert_eq!(version(reader, 2), pair("/b/3", ""));
+    // That of the loads comes first. A load can shuffle its objects.
+    creator.set_version(9, 3, "first");
+    reader.set_version(3, 3, "second");
+    creator.set_version(9, 3, "first");
+    assert_eq!(version(reader, 3), pair("/b/4", "second"));
+    reader.forget_version(3);
+    assert_eq!(version(last, 3), pair("/b/4", ""));
 
     // Without versions nobody keeps any.
     let items = Items::from_config(&config, "CREATE").unwrap();
@@ -194,7 +201,7 @@ fn loads_share_the_versions_that_objects_get() {
 
 #[test]
 fn a_path_of_the_step_makes_no_version() {
-    let file = Input::new(b"/b/~a,0,1,0/0\n~c,0,1,0/0\nd~v,0,1,0/0\n");
+    let file = Input::new(b"/b/~a,0,1,0/0\n~c,0,1,0/0\nd~v,0,1,0/0\n/e~v,0,1,0/0\n/~f,0,1,0/0\n");
     let mut config = file.config();
     config["storage"] = json!({"driver":{"type":"s3"},"object":{"versioning":true}});
     config["item"]["input"]["path"] = json!("/b/in");
@@ -202,10 +209,13 @@ fn a_path_of_the_step_makes_no_version() {
     assert_eq!(version(&items, 0), pair("/b/~a", ""));
     assert_eq!(version(&items, 1), pair("/b/in/~c", ""));
     assert_eq!(version(&items, 2), pair("/b/in/d", "v"));
+    assert_eq!(version(&items, 3), pair("/b/in/e", "v"));
+    assert_eq!(version(&items, 4), pair("/b/in/~f", ""));
     config["item"]["input"]["path"] = json!("");
     config["item"]["output"]["path"] = json!("/out");
     let items = Items::from_config(&config, "CREATE").unwrap();
-    for (row, path) in ["/out/b/~a", "/out/~c", "/out/d"].into_iter().enumerate() {
+    let paths = ["/out/b/~a", "/out/~c", "/out/d", "/out/e", "/out/~f"];
+    for (row, path) in paths.into_iter().enumerate() {
         assert_eq!(version(&items, row as u64), pair(path, ""));
     }
 }

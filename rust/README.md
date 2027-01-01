@@ -299,8 +299,8 @@ The rules and files are those of the [v5 guide](../cli/docs/S3_DELETE.md).
   after `--failure-budget-grace` (30s), and at the end. A step that the budget has
   stopped has failed, even if its last requests succeed and the percentage is lower
   then. Within that budget, failed objects do not change the exit code. An answer
-  that does not name exactly the requested objects stops the step whatever the
-  budget is.
+  that does not name exactly the requested objects, or is about another version of
+  one, stops the step whatever the budget is.
 - `--cleanup` deletes what is left of the run's own objects, for example after a
   time limit. Its errors are warnings and do not change the exit code, even if a
   worker is lost. Only if you stop it does the run exit with 1. A cancelled run has

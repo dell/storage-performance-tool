@@ -1,7 +1,7 @@
 //! Look for every object of a delete step, before its first request or after
 //! its last one. This is not part of the measured work.
 use super::super::{Plan, control};
-use spt_driver_s3::{Client, ClientConfig, Object, RequestError};
+use spt_driver_s3::{Client, ClientConfig, RequestError};
 use std::{
     cell::{Cell, RefCell},
     rc::Rc,
@@ -165,12 +165,7 @@ impl Shared {
         let record = self.plan.items.record(row)?;
         let mut path = String::with_capacity(128);
         record.path(&mut path);
-        let object = Object {
-            version: &record.version,
-            ..Object::plain(&path)
-        };
-        let body = &mut ();
-        let answer = client.request_object::<false>("HEAD", object, &[], body);
+        let answer = client.request_version::<false>("HEAD", &path, &record.version, &[]);
         let (presence, cause) = match tokio::time::timeout(self.timeout, answer).await {
             Ok(Ok(_)) => (Presence::Present, None),
             Ok(Err(RequestError::Http(404))) => (Presence::Absent, None),

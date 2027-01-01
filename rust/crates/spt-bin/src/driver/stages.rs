@@ -571,6 +571,12 @@ impl Stage {
         }
     }
 
+    /// Whether a later load only gets an object right after an operation of
+    /// this one on it.
+    fn passes_on(&self) -> bool {
+        self.to.is_some() && self.latest.is_none()
+    }
+
     /// The operation with this `index` has ended, which was on the object at
     /// `row`, or never will.
     pub fn settle(&self, index: u64, row: u64, succeeded: bool) {
@@ -716,6 +722,9 @@ impl<C> StagedLane<C> {
 
     fn settle(&mut self, succeeded: bool) {
         self.state = Operation::None;
+        if !succeeded && self.stage().passes_on() {
+            self.plan.items.forget_version(self.row);
+        }
         self.stage().settle(self.index, self.row, succeeded);
     }
 }

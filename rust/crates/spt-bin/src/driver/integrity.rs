@@ -854,6 +854,15 @@ struct Seen {
     ambiguous: bool,
 }
 
+impl Seen {
+    /// Whether the answer can be about the `expected` version. Without one,
+    /// the current version may have any name, but only one.
+    fn can_be(&self, expected: &str) -> bool {
+        let named = !expected.is_empty() && !self.version.is_empty();
+        !self.ambiguous && (!named || self.version == expected)
+    }
+}
+
 impl Visitor for Seen {
     fn header(&mut self, name: &str, value: &[u8]) {
         let field = if name.eq_ignore_ascii_case("x-amz-version-id") {
@@ -1078,14 +1087,11 @@ impl Checker {
                 time: verdict.hashing,
             });
         }
-        // Its digest says nothing about the selected version. Without one,
-        // the current version may have any name, but only one.
-        let expected = &record.version;
-        let named = !expected.is_empty() && !seen.version.is_empty();
-        if seen.ambiguous || named && seen.version != *expected {
+        // Its digest says nothing about the selected version.
+        if !seen.can_be(&record.version) {
             return Err(self.failed((Failure::Storage, RequestError::WrongVersion)));
         }
-        if !expected.is_empty() && !named {
+        if !record.version.is_empty() && seen.version.is_empty() {
             self.evidence.unnamed.fetch_add(1, Relaxed);
         }
         if cut {
@@ -1116,10 +1122,14 @@ impl Checker {
             version: &record.version,
             ..Object::plain(path)
         };
+        let mut seen = Seen::default();
         let bytes = transport
-            .exchange("DELETE", object, &[], &mut Seen::default())
+            .exchange("DELETE", object, &[], &mut seen)
             .await
             .map_err(|reason| self.failed(reason))?;
+        if !seen.can_be(&record.version) {
+            return Err(self.failed((Failure::Storage, RequestError::OtherVersion)));
+        }
         self.evidence.succeeded(record)?;
         Ok(bytes)
     }
