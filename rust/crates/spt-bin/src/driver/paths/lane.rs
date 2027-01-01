@@ -589,9 +589,9 @@ impl Carrier for Lane {
     }
 
     fn leave(&mut self) {
-        // One that had its memory is an attempt.
-        let loaded = self.rdma.as_ref().is_some_and(|lane| lane.is_loaded());
-        if self.pending.take().is_some() && loaded {
+        // One that the pool of its NIC has counted is an attempt.
+        let counted = self.rdma.as_ref().is_some_and(|lane| lane.has_asked());
+        if self.pending.take().is_some() && counted {
             self.slots[self.active].counts.interrupted += 1;
         }
         let _ = self.withdraw();

@@ -93,6 +93,9 @@ struct Progress {
     /// Otherwise, what the first answer that names one says.
     seen: String,
     failure: Option<RequestError>,
+    /// Somebody counts the object as failed, which does not have to wait for
+    /// its other requests.
+    told: bool,
     ending: Option<Ending>,
     /// The step knows that the object has nothing more to send.
     spent: bool,
@@ -112,6 +115,7 @@ impl Progress {
             version: object.version.clone(),
             seen: String::new(),
             failure: None,
+            told: false,
             ending: None,
             spent: false,
             object,
@@ -198,7 +202,7 @@ pub(super) struct Part {
     pub first: bool,
 }
 
-/// What becomes of an object that has no request any more.
+/// What becomes of an object that has no request any more, or that has failed.
 #[derive(Debug)]
 pub(super) struct End {
     pub serial: u64,
@@ -211,8 +215,24 @@ pub(super) struct End {
     /// Its parts could go out.
     pub opened: bool,
     pub how: How,
+    /// Other requests of a failed object have no answer yet. Whoever gets this
+    /// only counts it, and the last answer leads to another one.
+    pub early: bool,
+    /// The step has counted it already.
+    pub told: bool,
     /// The step has to learn that this object sends nothing more.
     pub unspent: bool,
+}
+
+impl End {
+    /// What has failed, for a log.
+    pub fn trouble(&self, reason: RequestError) -> String {
+        let what = match self.opened {
+            true => "multipart part",
+            false => "multipart initiation",
+        };
+        format!("{what} failed: {reason}")
+    }
 }
 
 #[derive(Debug)]
@@ -286,11 +306,12 @@ impl State {
         part
     }
 
-    /// Decide about an object that may have no request any more.
+    /// Decide about an object that may have no request any more, or has failed.
     fn judge(&mut self, serial: u64) -> Option<End> {
         let closed = self.closed;
         let progress = self.started.get_mut(&serial)?;
-        if progress.ending.is_some() || progress.flying > 0 {
+        let early = progress.flying > 0;
+        if progress.ending.is_some() || (early && (progress.failure.is_none() || progress.told)) {
             return None;
         }
         let object = progress.object.clone();
@@ -304,7 +325,11 @@ impl State {
         } else {
             return None;
         };
-        progress.ending = Some(Ending::Concludes);
+        if !early {
+            progress.ending = Some(Ending::Concludes);
+        }
+        let told = progress.told;
+        progress.told = early;
         let end = End {
             serial,
             object,
@@ -314,6 +339,8 @@ impl State {
             version: std::mem::take(&mut progress.version),
             opened: progress.next > 0,
             how,
+            early,
+            told,
             unspent: !std::mem::replace(&mut progress.spent, true),
         };
         self.ready.remove(&serial);
@@ -543,6 +570,14 @@ impl Board {
         Ok(part)
     }
 
+    /// The target has told the ID of an upload, although nobody got the whole
+    /// answer.
+    pub fn name(&self, serial: u64, upload: &str) {
+        if let Some(progress) = self.state().started.get_mut(&serial) {
+            progress.upload = Some(upload.into());
+        }
+    }
+
     /// The object could not be started. There may be an `upload` all the same.
     pub fn refuse(&self, serial: u64, reason: RequestError, upload: Option<String>) -> Option<End> {
         let mut state = self.state();
@@ -672,7 +707,9 @@ impl Board {
                 upload: progress.upload,
                 version: progress.version,
                 opened: progress.next > 0,
-                how: How::Cut,
+                how: progress.failure.map_or(How::Cut, How::Failed),
+                early: false,
+                told: progress.told,
                 unspent: false,
             };
             (end, progress.ending)

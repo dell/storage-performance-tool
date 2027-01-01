@@ -414,8 +414,8 @@ impl Signer {
         let data = object && method == "PUT" && payload.document().is_none();
         let checksum = options.checksum.filter(|_| data);
         let checksum = if payload.starts_upload() {
-            let kind = options.checksum;
-            kind.map(|kind| ("x-amz-checksum-algorithm", kind.algorithm().to_owned()))
+            let kind = options.checksum.and_then(Checksum::algorithm);
+            kind.map(|kind| ("x-amz-checksum-algorithm", kind.to_owned()))
         } else {
             checksum.map(|kind| {
                 let text = kind.of(payload.content(), payload.sha256());

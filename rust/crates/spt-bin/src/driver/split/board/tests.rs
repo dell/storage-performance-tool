@@ -189,15 +189,48 @@ fn a_failed_object_sends_nothing_more_and_ends_after_its_last_answer() {
         assert!(board.fail(&bad, RequestError::Http(500)).1.is_none());
         bad = part(&board);
     }
-    assert!(board.fail(&bad, RequestError::Http(500)).1.is_none());
+    // The step counts it at once.
+    let end = board.fail(&bad, RequestError::Http(500)).1.unwrap();
+    assert!(matches!(end.how, How::Failed(RequestError::Http(500))));
+    assert!(end.early && !end.told && end.unspent);
     board.end();
-    assert!(board.take().is_none());
+    assert!(board.take().is_none() && board.sweep().is_none());
     // Of the others, the first reason counts.
     let end = board.fail(&good, RequestError::Transport);
     assert!(!end.0);
     let end = end.1.unwrap();
     assert!(matches!(end.how, How::Failed(RequestError::Http(500))));
+    assert!(!end.early && end.told && !end.unspent);
     assert!(board.sweep().is_none());
+}
+
+#[test]
+fn a_failed_object_stays_one_without_its_last_answer() {
+    let board = Board::new(1, 2, 2, false, true);
+    let mut bad = start(&board, object(1, 2, true));
+    let _lost = part(&board);
+    for _ in 0..RETRIES {
+        board.fail(&bad, RequestError::Http(500));
+        bad = part(&board);
+    }
+    assert!(board.fail(&bad, RequestError::Http(500)).1.unwrap().early);
+    board.close();
+    let left = board.conclude();
+    let [(end, None)] = &left.started[..] else {
+        panic!("{}", left.started.len());
+    };
+    assert!(end.told && matches!(end.how, How::Failed(RequestError::Http(500))));
+}
+
+#[test]
+fn an_id_from_half_an_answer_is_kept() {
+    let board = Board::new(1, 1, 1, false, true);
+    let (serial, _) = fetch(&board, object(1, 1, true)).unwrap();
+    board.began(serial, Instant::now());
+    board.name(serial, "x");
+    let left = board.conclude();
+    let (end, ending) = &left.started[0];
+    assert!(end.upload.as_deref() == Some("x") && ending.is_none() && !end.told);
 }
 
 #[test]

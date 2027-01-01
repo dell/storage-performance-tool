@@ -51,8 +51,10 @@ pub(super) enum Fate {
     Stopped {
         dropped: bool,
     },
-    /// Likewise, and nobody has asked the target to drop it.
-    Left,
+    /// Nobody has asked the target to drop it when the step ended.
+    Left {
+        failed: bool,
+    },
 }
 
 impl Fate {
@@ -75,7 +77,8 @@ impl Fate {
             Self::Completed => ["completed", "false", ""],
             Self::Failed { dropped } => of("failed_aborted", "failed_orphaned", dropped),
             Self::Stopped { dropped } => of("stop_aborted", "stop_orphaned", dropped),
-            Self::Left => ["stop_orphaned", "false", ""],
+            Self::Left { failed: true } => ["failed_orphaned", "false", ""],
+            Self::Left { failed: false } => ["stop_orphaned", "false", ""],
         }
     }
 }
@@ -401,7 +404,8 @@ mod tests {
             (Fate::Failed { dropped: false }, &long),
             (Fate::Stopped { dropped: true }, "x"),
             (Fate::Stopped { dropped: false }, "x"),
-            (Fate::Left, "x"),
+            (Fate::Left { failed: false }, "x"),
+            (Fate::Left { failed: true }, "x"),
         ] {
             journal.end(&object("/b/k/1"), "id", fate, error).unwrap();
         }
@@ -417,6 +421,7 @@ mod tests {
             "stop_aborted,true,true,x",
             "stop_orphaned,true,false,x",
             "stop_orphaned,false,,x",
+            "failed_orphaned,false,,x",
         ];
         let rows: Vec<_> = rows
             .lines()

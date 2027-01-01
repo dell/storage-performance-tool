@@ -153,7 +153,7 @@ pub(crate) fn note(dir: &Path, id: &str, notes: &[Note]) -> io::Result<()> {
 /// Say in `errors.log` what went wrong.
 pub(crate) fn complain(dir: &Path, text: &str) -> io::Result<()> {
     let mut log = File::options().append(true).open(dir.join("errors.log"))?;
-    writeln!(log, "{text}")
+    log.write_all(format!("{text}\n").as_bytes())
 }
 
 /// Add lines from this part of the engine to a log.
@@ -166,7 +166,9 @@ pub(crate) fn log(
     let ts = spt_core::format_spt_iso8601_utc(SystemTime::now());
     let mut log = File::options().append(true).open(dir.join(name))?;
     for (level, text) in lines {
-        writeln!(log, "{ts} | {level} | {source} | main | {text}")?;
+        // At once, as other threads can have lines of their own.
+        let line = format!("{ts} | {level} | {source} | main | {text}\n");
+        log.write_all(line.as_bytes())?;
     }
     Ok(())
 }
@@ -381,4 +383,28 @@ pub(crate) fn finish(
     }
     serde_json::to_writer(File::create_new(dir.join("custody.json"))?, &total)?;
     Ok(())
+}
+
+#[test]
+fn threads_do_not_cut_the_lines_of_others() {
+    let dir = tempfile::tempdir().unwrap();
+    File::create(dir.path().join("errors.log")).unwrap();
+    std::thread::scope(|scope| {
+        for name in ["a", "b", "c", "d"] {
+            let dir = dir.path();
+            scope.spawn(move || {
+                for i in 0..200 {
+                    let line = ("WARN", format!("{name}{i}"));
+                    log(dir, "errors.log", "S", [line]).unwrap();
+                }
+            });
+        }
+    });
+    let text = std::fs::read_to_string(dir.path().join("errors.log")).unwrap();
+    let whole = |line: &&str| {
+        let fields: Vec<_> = line.split(" | ").collect();
+        fields.len() == 5 && fields[1..4] == ["WARN", "S", "main"]
+    };
+    assert_eq!(text.lines().filter(whole).count(), 800);
+    assert_eq!(text.lines().count(), 800);
 }

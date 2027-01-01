@@ -119,7 +119,7 @@ impl Visitor for Named {
 impl Named {
     /// An answer to a request about a `version` has to be about that one, and
     /// any other answer about only one.
-    fn check(&self, version: &str) -> Result<(), RequestError> {
+    pub(super) fn check(&self, version: &str) -> Result<(), RequestError> {
         let named = self.version.as_deref().unwrap_or_default();
         match version {
             "" if self.unclear => Err(RequestError::Unnamed),

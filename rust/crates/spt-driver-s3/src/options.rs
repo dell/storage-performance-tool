@@ -205,13 +205,13 @@ impl Checksum {
     }
 
     /// As the start of an upload names it, whose parts have it.
-    pub fn algorithm(self) -> &'static str {
-        self.element()
-            .map_or("MD5", |name| &name["Checksum".len()..])
+    pub fn algorithm(self) -> Option<&'static str> {
+        self.element().map(|name| &name["Checksum".len()..])
     }
 
-    /// Its element in the document that completes an upload, which has none for
-    /// MD5.
+    /// Its element in the document that completes an upload. MD5 only protects
+    /// each request with a header that every service knows, and the upload
+    /// knows nothing of it. One that names MD5 would need other headers.
     pub fn element(self) -> Option<&'static str> {
         Some(match self {
             Self::Md5 => return None,

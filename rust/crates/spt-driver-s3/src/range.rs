@@ -53,8 +53,8 @@ impl Reply {
         self.wanted
     }
 
-    /// The version that the answer to [Self::of_part] names. Empty if it names
-    /// none, or several ones.
+    /// The version that a good answer to [Self::of_part] names. Empty if it
+    /// names none.
     pub fn version(&mut self) -> String {
         let named = self.version.take().unwrap_or_default();
         named.version().unwrap_or_default()
@@ -218,8 +218,12 @@ impl Client {
             self.ttfb_us = response.ttfb_us;
         }
         let result = reply.judge(result).and_then(|()| {
-            let named = reply.version.take_if(|_| versions);
-            named.unwrap_or_default().replace(version)
+            if let Some(named) = reply.version.take_if(|_| versions) {
+                return named.replace(version);
+            }
+            // Parts of several versions are of no use.
+            let named = reply.version.as_ref();
+            named.map_or(Ok(()), |named| named.check(""))
         });
         if result.is_err() {
             self.connection.close();

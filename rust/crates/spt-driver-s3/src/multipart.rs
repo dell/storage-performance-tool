@@ -197,12 +197,27 @@ impl Visitor for Reply {
             // S3 keeps a connection open with spaces.
             part = part.trim_ascii_start();
         }
-        let room = MAX_BYTES - self.body.len();
-        self.body.extend_from_slice(&part[..part.len().min(room)]);
+        while !part.is_empty() {
+            if self.body.len() == MAX_BYTES && !self.make_room() {
+                return;
+            }
+            let room = MAX_BYTES - self.body.len();
+            let (now, rest) = part.split_at(part.len().min(room));
+            self.body.extend_from_slice(now);
+            part = rest;
+        }
     }
 }
 
 impl Reply {
+    /// Forget what is before the first element, which can be long. `false` if
+    /// there is nothing.
+    fn make_room(&mut self) -> bool {
+        let left = root(&self.body).map_or(MAX_BYTES, <[u8]>::len);
+        self.body.drain(..MAX_BYTES - left);
+        left < MAX_BYTES
+    }
+
     /// Whether the target has said what its name for a part is. Without one,
     /// nobody can complete the upload.
     pub fn check_part(&self) -> Result<(), RequestError> {
@@ -270,20 +285,44 @@ fn upload_id(text: &[u8]) -> Option<String> {
     }
 }
 
+/// A document from its first element on. None if it ends before that, or has
+/// something there that S3 never sends.
+fn root(text: &[u8]) -> Option<&[u8]> {
+    let mut rest = text;
+    loop {
+        rest = rest.trim_ascii_start();
+        rest = if let Some(rest) = rest.strip_prefix(b"\xEF\xBB\xBF") {
+            rest
+        } else if let Some(rest) = rest.strip_prefix(b"<?") {
+            &rest[find(rest, b"?>")? + 2..]
+        } else if let Some(rest) = rest.strip_prefix(b"<!--") {
+            &rest[find(rest, b"-->")? + 3..]
+        } else {
+            return (!rest.starts_with(b"<!")).then_some(rest);
+        };
+    }
+}
+
 /// Whether an answer with a good status is an error document. S3 can find out
 /// late that it cannot complete an upload, and keeps the connection open with
-/// spaces until then.
+/// spaces until then. As in v5, an answer without any element is a good one.
 fn refusal(body: &[u8]) -> Option<Refusal> {
-    let mut rest = body.trim_ascii_start();
-    if let Some(declaration) = rest.strip_prefix(b"<?xml") {
-        let end = find(declaration, b"?>")?;
-        rest = declaration[end + 2..].trim_ascii_start();
-    }
-    let rest = &rest[..rest.len().min(ERROR_BYTES)];
-    let rest = rest.strip_prefix(b"<Error")?;
-    if !matches!(rest.first()?, b'>' | b'/' | b' ' | b'\t' | b'\r' | b'\n') {
+    let unreadable = || Refusal {
+        code: "(unreadable)".into(),
+        passes: true,
+    };
+    let Some(rest) = root(body) else {
+        return Some(unreadable());
+    };
+    let rest = rest.strip_prefix(b"<")?;
+    let Some(end) = rest.iter().position(|b| b" \t\r\n/>".contains(b)) else {
+        return Some(unreadable());
+    };
+    // It can have a prefix.
+    if rest[..end].rsplit(|b| *b == b':').next() != Some(b"Error") {
         return None;
     }
+    let rest = &rest[end..][..ERROR_BYTES.min(rest.len() - end)];
     let code = find(rest, b"<Code>").and_then(|at| {
         let value = &rest[at + b"<Code>".len()..];
         let value = value[..find(value, b"<")?].trim_ascii();
@@ -467,8 +506,19 @@ mod tests {
                 None,
             ),
             ("<Errors><Code>InternalError</Code></Errors>", None),
-            ("<Error", None),
-            ("<?xml version=\"1.0\"", None),
+            ("OK", None),
+            ("<?xml version=\"1.0\"?>\n", None),
+            ("<a:ErrorResult/>", None),
+            // Nobody can tell what these are.
+            ("<Error", found("(unreadable)", true)),
+            ("<", found("(unreadable)", true)),
+            ("<?xml version=\"1.0\"", found("(unreadable)", true)),
+            ("<!-- <Error/>", found("(unreadable)", true)),
+            ("<!DOCTYPE html><html/>", found("(unreadable)", true)),
+            (
+                "\u{feff}<?xml version=\"1.0\"?><!-- > --><?a <b?>\n<!----> <s3:Error><Code>InvalidPart</Code></s3:Error>",
+                found("InvalidPart", false),
+            ),
             (
                 "  \r\n<?xml version=\"1.0\"?>\n<Error><Code> InternalError </Code></Error>",
                 found("InternalError", true),
@@ -499,13 +549,22 @@ mod tests {
             assert_eq!(of(&late), found("a", false));
         }
         // However long it takes, and however the answer comes.
-        let mut reply = Reply::default();
-        for _ in 0..3 {
-            reply.body(" ".repeat(MAX_BYTES).as_bytes());
+        for start in ["", "<?xml version=\"1.0\"?>", "<!-- a -->\n"] {
+            let mut reply = Reply::default();
+            reply.body(start.as_bytes());
+            for n in [MAX_BYTES, MAX_BYTES - 1, 3 * MAX_BYTES] {
+                reply.body(" ".repeat(n).as_bytes());
+            }
+            reply.body(b" \n<Err");
+            reply.body(b"or><Code>a</Code></Error>");
+            reply.body("b".repeat(MAX_BYTES).as_bytes());
+            assert_eq!(refusal(&reply.body).unwrap().code, "a", "{start}");
         }
-        reply.body(b" \n<Err");
-        reply.body(b"or><Code>a</Code></Error>");
-        assert_eq!(refusal(&reply.body).unwrap().code, "a");
+        let mut reply = Reply::default();
+        reply.body(b"<!--");
+        reply.body(" ".repeat(MAX_BYTES).as_bytes());
+        reply.body(b"--><CompleteMultipartUploadResult/>");
+        assert_eq!(refusal(&reply.body).unwrap().code, "(unreadable)");
     }
 
     #[test]

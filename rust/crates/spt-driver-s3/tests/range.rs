@@ -84,7 +84,7 @@ async fn a_part_belongs_to_an_object_of_its_size() {
         (
             "*",
             "x-amz-version-id: v1\r\nx-amz-version-id: v2\r\n",
-            Ok(()),
+            Err(RequestError::Unnamed),
             "",
         ),
         ("11", "", refused(SIZE), ""),

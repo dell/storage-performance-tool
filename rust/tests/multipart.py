@@ -32,6 +32,10 @@ PARTS_HEADER = "Phase,ItemPath,UploadId,PartNumber,StartTs,Duration[us],Latency[
 FATES_HEADER = "timestamp,node,step,driver,bucket,key,upload_id,state,abort_attempted,abort_succeeded,error".split(",")
 LO = ["--storage-net-interfaces=lo"]
 SPACES = b" " * 9000
+HEAD, REFUSED = b"<?xml version='1.0'?>", b"<Error><Code>InternalError</Code></Error>"
+# S3 can find out that it cannot complete an upload after it has begun its answer.
+REFUSALS = {"refused": HEAD + b"\n   " + REFUSED, "late": SPACES + HEAD + b"\n   " + SPACES + REFUSED,
+            "very late": HEAD + SPACES * 8 + REFUSED, "marked": b"\xef\xbb\xbf" + HEAD + b"<!-- > -->" + REFUSED}
 
 
 class Server(integrity.Server):
@@ -112,11 +116,13 @@ class Storage(ranges.Storage):
                 return self.refuse(wrong)
             name = {"no-id": "", "blank-id": "<UploadId> </UploadId>"}.get(wrong, f"<UploadId>{escape(name)}</UploadId>")
             text = f"<?xml version='1.0'?><Result xmlns='http://s3.amazonaws.com/doc/2006-03-01/'><Key>k</Key>{name}</Result>"
-            if wrong in ("lost", "broken"):
+            if wrong in ("lost", "broken", "held"):
                 # The upload is there, but the client does not get all of the answer.
                 self.close_connection = True
-                if wrong == "broken":
+                if wrong != "lost":
                     self.wfile.write(f"HTTP/1.1 200 OK\r\nContent-Length: {len(text) + 1}\r\n\r\n{text}".encode())
+                if wrong == "held":
+                    time.sleep(4)
                 return None
             return self.reply(200, text.encode())
         assert set(query) == {"uploadId"}, self.path
@@ -140,10 +146,8 @@ class Storage(ranges.Storage):
                     number = server.version.format(server.completed) if server.versioned else ""
                     versions.append((number, data, upload["meta"]))
                     version = [("x-amz-version-id", number)] if number else []
-        if wrong in ("refused", "late"):
-            # S3 can find out after it has begun its answer.
-            spaces = SPACES if wrong == "late" else b""
-            return self.reply(200, spaces + b"<?xml version='1.0'?>\n   " + spaces + b"<Error><Code>InternalError</Code></Error>")
+        if wrong in REFUSALS:
+            return self.reply(200, REFUSALS[wrong])
         if wrong:
             return self.refuse(wrong)
         self.reply(200, b"<CompleteMultipartUploadResult><ETag>x</ETag></CompleteMultipartUploadResult>", version)
@@ -162,11 +166,12 @@ class Storage(ranges.Storage):
         with self.noted("PART", path, number) as wrong:
             tag = f'"{hashlib.md5(data).hexdigest()}"'
             upload = server.uploads[name]
-            assert upload["path"] == path and bool(upload["algorithm"]) == bool(sums), upload
+            # MD5 protects only the request, and the upload does not know of it.
+            element = {name: f"Checksum{key.upper().replace('-', '')}" for key, (name, _) in CHECKSUMS.items() if key != "md5"}
+            named = {element[name]: value for name, value in sums if name in element}
+            assert upload["path"] == path and bool(upload["algorithm"]) == bool(named), upload
             if wrong in (None, "no-tag"):
-                # S3 knows no MD5 there.
-                element = {name: f"Checksum{key.upper().replace('-', '')}" for key, (name, _) in CHECKSUMS.items() if key != "md5"}
-                names = {"ETag": tag} | {element[name]: value for name, value in sums if name in element}
+                names = {"ETag": tag} | named
                 with server.lock:
                     upload["parts"][number] = data, names
         if wrong not in (None, "no-tag", "blank-tag"):
@@ -432,14 +437,14 @@ def an_upload_that_does_not_start_has_failed(run, work):
 @case
 def an_upload_that_is_not_completed_is_aborted(run, work):
     for more in ([], LO):
-        for wrong in (500, "cut", "refused", "late"):
+        for wrong in (500, "cut", *REFUSALS):
             r = run(engine("create", 9, *more), damage=lambda kind, n, *_: wrong if kind == "COMPLETE" and n in (1, 2, 7) else None)
             assert r.code == 0 and r.done() == [(6, 3, 9 * 102400)] and len(r.objects) == 6, (wrong, r.output)
             assert r.count["ABORT"] == 3 and r.count["COMPLETE"] == 9, r.count
             phases = Counter(row["Phase"] for row in r.parts())
             assert phases == {"INIT": 9, "PART": 36, "COMPLETE": 9, "ABORT": 3}, phases
             errors = (r.steps[0] / "errors.log").read_text()
-            assert errors.count("answered 2xx with S3 error code InternalError") == (wrong in ("refused", "late")), errors
+            assert errors.count("answered 2xx with S3 error code InternalError") == (wrong in REFUSALS), errors
         # Nobody else knows of an upload whose abort has failed too.
         r = run(engine("create", 3, *more), left=1,
                 damage=lambda kind, n, *_: 500 if n == 1 and kind in ("COMPLETE", "ABORT") else None)
@@ -448,9 +453,11 @@ def an_upload_that_is_not_completed_is_aborted(run, work):
         ((who, why),) = r.open()
         assert who.endswith(f"the upload 1/+ &=~ of {path}") and why == "completion failed: HTTP 500; abort failed: HTTP 500", (who, why)
         # It is gone if nobody knows it.
-        r = run(engine("create", 3, *more), left=1,
+        r = run(engine("create", 3, "--storage-integrity-mode=metadata", *more), left=1,
                 damage=lambda kind, n, *_: {"COMPLETE": 500, "ABORT": 404}.get(kind) if n == 1 else None)
         assert r.code == 0 and r.done()[0][:2] == (2, 1) and not r.open(), r.output
+        (row,) = [row for row in r.fates() if row["state"] != "completed"]
+        assert row["state"] == "failed_aborted" and row["error"] == "completion failed: HTTP 500; abort failed: HTTP 404", row
 
 
 @case
@@ -557,6 +564,46 @@ def what_has_no_answer_in_time_stays_open(run, work):
             assert len(left) == (bad or counts["cut"]) and {(row["abort_attempted"], row["abort_succeeded"]) for row in left} == {("true", "false")}, fates
             assert all(row["error"].endswith("; the step ended before the target had answered the abort") for row in left), left
             assert len(r.open()) == bad + counts["cut"], r.open()
+
+
+@case
+def a_failed_part_decides_at_once(run, work):
+    """Another part of the object takes longer than the step, which has to count the failure all the same."""
+    for more in ([], LO):
+        # The first operations are not always the first objects that get here.
+        bad = {}
+
+        def damage(kind, n, path, part):
+            if kind == "INIT":
+                bad[path] = n <= 2
+            if kind != "PART" or not bad[path]:
+                return None
+            if part == 1:
+                return 503
+            time.sleep(2.5)
+            return "cut"
+        for limit, stop in ((1, "FailureLimit"), (9, "Deadline")):
+            r = run(engine("create", 3, "--storage-driver-limit-multipart-objects=3", "--storage-driver-limit-multipart-parts=2",
+                           f"--load-op-limit-fail-count={limit}", "--load-step-limit-time=1s", "--load-op-wait-limit=1",
+                           "--storage-integrity-mode=metadata", *more, size="60KB"), damage=damage, left=None)
+            counts = r.custody()
+            assert counts["failed"] == r.done()[0][1] == 2 and counts["stop"] == stop, (r.output, counts)
+            assert counts["requests"]["failed"] == 8, counts
+            left = [row for row in r.fates() if row["state"] == "failed_orphaned"]
+            assert [(row["abort_attempted"], row["abort_succeeded"]) for row in left] == [("false", "")] * 2, r.fates()
+            why = "multipart part failed: HTTP 503; the step ended before the upload could be aborted"
+            assert {row["error"] for row in left} == {why} and len(r.open()) == 2, (left, r.open())
+
+
+@case
+def an_id_that_has_arrived_is_known(run, work):
+    for more in ([], LO):
+        r = run(engine("create", 1, "--load-step-limit-time=1s", "--load-op-wait-limit=1", *more), left=1,
+                damage=lambda kind, *_: "held" if kind == "INIT" else None)
+        ((who, why),) = r.open()
+        assert r.code == 1 and who.split(": ")[-1].startswith("the upload 1/+ &=~ of /fixture/"), (r.output, who)
+        assert why == "the step ended before the upload could be aborted", why
+        assert [(row["Phase"], row["UploadId"]) for row in r.parts()] == [("INIT", "1/+ &=~")], r.parts()
 
 
 @case
@@ -668,7 +715,7 @@ def every_part_has_its_checksum(run, work):
                 asked.append(kind)
             r = run(engine("create", 5, *checksum(name), *more), damage=look, device=device if more is ENGINE else None)
             assert r.code == 0 and r.done() == [(5, 0, 5 * 102400)] and len(asked) == 30, (name, more, r.output)
-            assert r.server.algorithms == {name.upper().replace("-", "")} or name == "md5", r.server.algorithms
+            assert r.server.algorithms == {None if name == "md5" else name.upper().replace("-", "")}, r.server.algorithms
 
 
 @case
@@ -689,6 +736,14 @@ def parts_go_over_rdma(run, work):
     assert r.code == 0 and r.done()[0][:2] == (19, 1) and r.count["PART"] == 82 and r.count["ABORT"] == 1, (r.output, r.count)
     r = run(engine("create", 0, *ENGINE, "--load-step-limit-time=1s", size="300KB"), device=device, damage=drawn_out())
     assert r.code == 0 and r.custody()["failed"] == 0 and r.custody()["cut"] == r.count["ABORT"] > 0, r.output
+    # A stop finds most lanes waiting for the only buffer. Each of these waits is an attempt too, which a controller checks.
+    few = ["--storage-rdma-poolBudget=1MB", "--storage-rdma-poolShortfall=warn", "--storage-driver-limit-concurrency=16"]
+    slow = lambda kind, *_: time.sleep(0.05) if kind == "PART" else None
+    r = run(engine("create", 0, *ENGINE, *few, "--load-step-limit-time=1s", size="40MB", part="1MB"), device=device, damage=slow)
+    with (r.steps[0] / "nic.paths.csv").open(newline="") as f:
+        rows = {row["row"]: row for row in csv.DictReader(f)}
+    waits, attempts = int(rows["nic"]["pool_exhausted"]), int(rows["end"]["attempts"])
+    assert r.custody()["failed"] == 0 < waits <= attempts and int(rows["end"]["interrupted"]) > 9, (r.output, rows)
     # Ranges come over HTTP, as in v5.
     objects = stored(20, 100000)
     r = run(read(work, objects, *ENGINE), objects=objects, device=device)

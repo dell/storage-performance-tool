@@ -280,13 +280,12 @@ impl Shared {
                 }
                 continue;
             }
-            if !matches!(ending, Some(Ending::Drops { .. })) {
+            if !end.told && !matches!(ending, Some(Ending::Drops { .. })) {
                 plan.lose(object.index, object.row);
                 stages::settle(plan, object.index, object.row, false);
             }
-            let upload = end.upload.as_deref();
             if object.creates {
-                self.leave_open(object, upload, ending)?;
+                self.leave_open(&end, ending)?;
             }
         }
         self.journal.finish()
@@ -294,29 +293,29 @@ impl Shared {
 
     /// The step has ended before the target has said what became of an upload,
     /// if there is one.
-    fn leave_open(
-        &self,
-        object: &Object,
-        upload: Option<&str>,
-        ending: Option<Ending>,
-    ) -> io::Result<()> {
+    fn leave_open(&self, end: &End, ending: Option<Ending>) -> io::Result<()> {
+        let (object, upload) = (&end.object, end.upload.as_deref());
+        let left = Fate::Left { failed: end.told };
         let (fate, why) = match ending {
             Some(Ending::Drops { stops, why }) => (
                 Fate::aborted(stops, false),
                 format!("{why}; the step ended before the target had answered the abort"),
             ),
-            Some(Ending::Concludes) => (
-                Fate::Left,
-                "the step ended before the target had answered".into(),
-            ),
+            Some(Ending::Concludes) => {
+                (left, "the step ended before the target had answered".into())
+            }
             None if upload.is_none() => (
-                Fate::Left,
+                left,
                 "the step ended before the target had answered the request that starts it".into(),
             ),
-            None => (
-                Fate::Left,
-                "the step ended before the upload could be aborted".into(),
-            ),
+            None => {
+                let early = "the step ended before the upload could be aborted";
+                let why = match end.how {
+                    How::Failed(reason) => format!("{}; {early}", end.trouble(reason)),
+                    _ => early.into(),
+                };
+                (left, why)
+            }
         };
         self.journal.open(object, upload, &why)?;
         upload.map_or(Ok(()), |id| self.journal.end(object, id, fate, &why))
@@ -378,9 +377,32 @@ struct Managed {
     /// There was a connection for it.
     sent: bool,
     result: Result<(), RequestError>,
-    reply: Reply,
     timing: Timing,
     ttfb: u64,
+}
+
+/// An upload that is being started. The step can end before the whole answer
+/// is there, but after its ID.
+struct Starting<'a> {
+    shared: &'a Shared,
+    serial: u64,
+    object: &'a Object,
+    clock: Clock,
+    reply: Reply,
+    answered: bool,
+}
+
+impl Drop for Starting<'_> {
+    fn drop(&mut self) {
+        if !self.answered
+            && let Ok(id) = self.reply.upload()
+        {
+            self.shared.board.name(self.serial, &id);
+            let timing = self.clock.stop(0);
+            // If this fails, so does the end of the file.
+            let _ = self.shared.journal.started(self.object, &id, &timing);
+        }
+    }
 }
 
 pub(crate) struct Lane<C> {
@@ -658,17 +680,28 @@ impl<C: Carrier + by_bucket::Located> Lane<C> {
         }
         board.began(serial, clock.at);
         let action = Action::Start { headers: &headers };
-        let answer = self.manage(desk, &object, action, clock, opened).await;
+        let mut starting = Starting {
+            shared: &shared,
+            serial,
+            object: &object,
+            clock,
+            reply: Reply::default(),
+            answered: false,
+        };
+        let reply = &mut starting.reply;
+        let answer = self.manage(desk, &object, action, clock, opened, reply);
+        let answer = answer.await;
+        starting.answered = true;
         let id = match answer.result {
             Err(RequestError::Http(_)) => None,
             // An answer that breaks off can still have the ID.
-            _ => answer.reply.upload().ok(),
+            _ => starting.reply.upload().ok(),
         };
         let journal = &shared.journal;
         let logged = match (&id, answer.result) {
             (Some(id), _) => journal.started(&object, id, &answer.timing),
             (None, Err(RequestError::NoUpload)) => journal
-                .unnamed(&object, &answer.reply)
+                .unnamed(&object, &starting.reply)
                 .and(journal.open(&object, None, "the answer that started it has no ID")),
             (None, Err(RequestError::Transport)) if answer.sent => {
                 let why = "the request that starts it got no complete answer";
@@ -730,12 +763,12 @@ impl<C: Carrier + by_bucket::Located> Lane<C> {
         action: Action<'_>,
         clock: Clock,
         opened: Result<(), RequestError>,
+        reply: &mut Reply,
     ) -> Managed {
-        let mut reply = Reply::default();
         let (shared, shard) = (self.shared.clone(), self.shard);
         shared.flies(shard, object.choice.as_ref(), true);
         let result = match opened {
-            Ok(()) => self.carrier.manage(&object.path, action, &mut reply).await,
+            Ok(()) => self.carrier.manage(&object.path, action, reply).await,
             Err(reason) => Err(reason),
         };
         shared.flies(shard, object.choice.as_ref(), false);
@@ -745,7 +778,6 @@ impl<C: Carrier + by_bucket::Located> Lane<C> {
         Managed {
             sent: opened.is_ok(),
             result,
-            reply,
             timing: clock.stop(latency),
             ttfb,
         }
@@ -757,6 +789,7 @@ impl<C: Carrier + by_bucket::Located> Lane<C> {
         desk: Desk<'_>,
         object: &Object,
         action: Action<'_>,
+        reply: &mut Reply,
     ) -> Managed {
         self.acquire(desk, true).await;
         let mut clock = Clock::start();
@@ -765,7 +798,8 @@ impl<C: Carrier + by_bucket::Located> Lane<C> {
         if C::TIME_FROM_CLAIM {
             clock = Clock::start();
         }
-        self.manage(desk, object, action, clock, opened).await
+        self.manage(desk, object, action, clock, opened, reply)
+            .await
     }
 
     /// The step stops before the part goes out.
@@ -903,7 +937,8 @@ impl<C: Carrier + by_bucket::Located> Lane<C> {
         }
     }
 
-    /// Do what is left to do about an object that has no request any more.
+    /// Do what is left to do about an object that has no request any more, or
+    /// count one that has failed.
     async fn finish(&mut self, desk: Desk<'_>, end: End) {
         let shared = self.shared.clone();
         let (plan, board) = (&shared.step.plan, &shared.board);
@@ -921,7 +956,7 @@ impl<C: Carrier + by_bucket::Located> Lane<C> {
         let mut logged = Ok(());
         // Why the target has to drop the upload.
         let mut trouble = String::new();
-        let result = match (end.how, &end.upload) {
+        let result = match (&end.how, &end.upload) {
             (How::Whole(_), None) => {
                 let [latency_us, ttfb] = end.first;
                 let sample = Sample {
@@ -929,7 +964,7 @@ impl<C: Carrier + by_bucket::Located> Lane<C> {
                     latency_us,
                     first_byte_us: Some(ttfb),
                 };
-                self.version = end.version;
+                self.version.clone_from(&end.version);
                 self.keep(&object).map(|()| sample).map_err(Some)
             }
             (How::Whole(sent), Some(upload)) => {
@@ -939,13 +974,14 @@ impl<C: Carrier + by_bucket::Located> Lane<C> {
                     upload,
                     document: &document,
                 };
-                let mut answer = self.manage_late(desk, &object, action).await;
+                let mut reply = Reply::default();
+                let answer = self.manage_late(desk, &object, action, &mut reply).await;
                 let (journal, timing) = (&shared.journal, &answer.timing);
                 duration = timing.duration;
                 self.version.clear();
                 match answer.result {
                     Ok(()) => {
-                        let kept = self.stored(&object, answer.reply);
+                        let kept = self.stored(&object, reply);
                         let version = &self.version;
                         logged = (journal)
                             .completed(&object, version, upload, &sent.parts, Some(timing))
@@ -960,7 +996,7 @@ impl<C: Carrier + by_bucket::Located> Lane<C> {
                     Err(reason) => {
                         let timing = answer.sent.then_some(timing);
                         logged = journal.completed(&object, "", upload, &sent.parts, timing);
-                        if let Some(refusal) = answer.reply.refusal() {
+                        if let Some(refusal) = reply.refusal() {
                             logged = logged.and(journal.refused(&object, &refusal));
                         }
                         trouble = format!("completion failed: {reason}");
@@ -968,12 +1004,8 @@ impl<C: Carrier + by_bucket::Located> Lane<C> {
                     }
                 }
             }
-            (How::Failed(reason), _) => {
-                let what = match end.opened {
-                    true => "multipart part",
-                    false => "multipart initiation",
-                };
-                trouble = format!("{what} failed: {reason}");
+            (&How::Failed(reason), _) => {
+                trouble = end.trouble(reason);
                 Err(Some((Failure::Storage, reason)))
             }
             (How::Cut, _) => {
@@ -989,7 +1021,7 @@ impl<C: Carrier + by_bucket::Located> Lane<C> {
             // What came of the object before still holds.
             stages::cut(plan, object.index);
             desk.cut();
-        } else {
+        } else if !end.told {
             stages::settle(plan, object.index, object.row, result.is_ok());
             if result.is_err() {
                 plan.lose(object.index, object.row);
@@ -1004,6 +1036,9 @@ impl<C: Carrier + by_bucket::Located> Lane<C> {
             if let Failure::Fatal(reason) = failure {
                 desk.fail(reason);
             }
+        }
+        if end.early {
+            return;
         }
         if let Some(upload) = &end.upload
             && !trouble.is_empty()
@@ -1027,9 +1062,12 @@ impl<C: Carrier + by_bucket::Located> Lane<C> {
         stops: bool,
     ) -> io::Result<()> {
         let action = Action::Abort { upload };
-        let answer = self.manage_late(desk, object, action).await;
+        let reply = &mut Reply::default();
+        let answer = self.manage_late(desk, object, action, reply).await;
         let journal = &self.shared.journal;
-        let fate = Fate::aborted(stops, answer.result.is_ok());
+        // The target has no such upload if it says 404.
+        let dropped = matches!(answer.result, Ok(()) | Err(RequestError::Http(404)));
+        let fate = Fate::aborted(stops, dropped);
         let text = match answer.result {
             Ok(()) => why.to_owned(),
             Err(reason) => format!("{why}; abort failed: {reason}"),
@@ -1037,8 +1075,7 @@ impl<C: Carrier + by_bucket::Located> Lane<C> {
         if answer.sent {
             journal.aborted(object, upload, &answer.timing)?;
         }
-        // The target has no such upload if it says 404.
-        if !matches!(answer.result, Ok(()) | Err(RequestError::Http(404))) {
+        if !dropped {
             journal.open(object, Some(upload), &text)?;
         }
         journal.end(object, upload, fate, &text)

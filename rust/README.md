@@ -617,8 +617,8 @@ the loads of a pipeline or a weighted step, and to a `read` with `--items-file`.
 - The rate limit counts objects. A limit on the count or the bytes is checked before an
   object starts.
 - A failed request for a part is sent again, up to three times for each part. If that
-  does not help, the object has failed, and SPT aborts its upload. `errors.log` has the
-  number of such repetitions.
+  does not help, the object has failed. SPT aborts its upload as soon as its other parts
+  have an answer. `errors.log` has the number of such repetitions.
 - The answer to a completion can have the status 200 and an error. Then the object has
   failed. So has one whose completion got no answer, although the service may have put it
   together.
@@ -626,8 +626,8 @@ the loads of a pipeline or a weighted step, and to a `read` with `--items-file`.
   ranges are of different versions.
 - Checksums, [integrity metadata](#verify-object-integrity), headers, tags, versions,
   bucket sets, endpoint selection, `--interfaces` and [workers](#run-a-distributed-step)
-  work as with whole objects. Each part has its own checksum, and the integrity metadata
-  are about the whole object. [RDMA](#run-s3-over-rdma) moves the parts of uploads that
+  work as with whole objects. Each part has its own checksum, which for `md5` is only the
+  header `Content-MD5`. The integrity metadata are about the whole object. [RDMA](#run-s3-over-rdma) moves the parts of uploads that
   reach its threshold. Ranges come over HTTP.
 - Integrity verification always reads whole objects. So do steps with
   `storage.integrity.mode=metadata`.
@@ -648,7 +648,8 @@ read whose ranges have all been requested finishes, and others are unresolved.
 
 `parts.upload.csv` in the step directory has the columns of v5. It has an `INIT` row for
 each upload whose ID is known, the `PART`s with their `COMPLETE`, and `ABORT`. The last
-two are there even if they failed, unless there was no connection for them. A step with
+two are there even if they failed, unless there was no connection for them or the step
+ended before the answer. A step with
 integrity metadata also writes `multipart.lifecycle.csv`, with the fate of each upload.
 With workers, both files have the rows of all of them, and each worker has its own, such
 as `parts.upload.node-001.csv`.
@@ -656,8 +657,10 @@ as `parts.upload.node-001.csv`.
 An upload can stay open on the service and take up space there, if its abort fails, if
 the drain ends first, or if the answer that started it was lost. `errors.log` has a
 warning with the object, and the ID if it is known, for each of the first 100 of them,
-and then their number. In `multipart.lifecycle.csv` they are `failed_orphaned` or
-`stop_orphaned`. A lifecycle rule of the bucket can delete such uploads.
+and then their number. That of a worker is in its own log, such as `errors.node-001.log`.
+In `multipart.lifecycle.csv` they are `failed_orphaned` or `stop_orphaned`. An upload
+that the service does not know when SPT aborts it (404) is not open. A lifecycle rule of
+the bucket can delete uploads that stay open.
 
 These points differ from v5:
 
@@ -669,6 +672,8 @@ These points differ from v5:
   object.
 - Every abort has a row, also that after a failed completion.
 - v5 logs a warning for each part that it sends again.
+- With `md5`, v5 names this algorithm when it starts an upload, although its parts have
+  only `Content-MD5`.
 
 ## Run a distributed step
 

@@ -526,6 +526,8 @@ pub(super) enum Moved {
 pub(super) struct LaneState {
     fabric: Option<Arc<fabric::Fabric>>,
     offer: Option<fabric::Transfer>,
+    // It waits for the buffer of an offer.
+    asked: bool,
     // The buffer of this offer no longer has its old content.
     altered: bool,
     // Reported once the operation is claimed, never for a withdrawn one.
@@ -540,6 +542,7 @@ impl LaneState {
         Self {
             fabric: shared.fabric.lock().unwrap().clone(),
             offer: None,
+            asked: false,
             altered: false,
             refused: None,
             way: Way::default(),
@@ -581,7 +584,10 @@ impl LaneState {
             return Ok(false);
         }
         let fabric = self.fabric.as_ref().unwrap();
-        match fabric.offer(nic, body, size as u32).await {
+        self.asked = true;
+        let offered = fabric.offer(nic, body, size as u32).await;
+        self.asked = false;
+        match offered {
             Ok(mut offer) => {
                 self.altered = judged && op == OpType::Read;
                 if self.altered {
@@ -615,13 +621,15 @@ impl LaneState {
         }
     }
 
-    /// Whether a buffer waits for its request.
-    pub(super) fn is_loaded(&self) -> bool {
-        self.offer.is_some()
+    /// Whether there is a buffer for the next request, or a wait for one that
+    /// the pool has counted.
+    pub(super) fn has_asked(&self) -> bool {
+        self.offer.is_some() || self.asked
     }
 
     /// The path's connection failed before the token was sent.
     pub(super) fn withdraw(&mut self, shared: &Shared, nic: usize) -> Result<(), Failure> {
+        self.asked = false;
         let (Some(fabric), Some(offer)) = (&self.fabric, self.offer.take()) else {
             return Ok(());
         };
