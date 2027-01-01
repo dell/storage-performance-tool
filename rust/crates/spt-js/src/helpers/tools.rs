@@ -1,6 +1,6 @@
 //! What a scenario can do with its item files. Each tool works like the
 //! program of the same name, and none of them starts a program.
-use super::files;
+use super::files::{self, Target};
 use regex_lite::Regex;
 use std::{
     fs::File,
@@ -28,7 +28,7 @@ pub(super) enum Tool<'a> {
     Filter(Regex, &'a str),
 }
 
-struct Input<'a> {
+pub(super) struct Input<'a> {
     name: &'a str,
     file: File,
     cancel: &'a AtomicBool,
@@ -40,6 +40,52 @@ impl Read for Input<'_> {
             return Err(io::Error::other(crate::CANCELLED));
         }
         self.file.read(buffer)
+    }
+}
+
+/// Where the output of a command goes. Only once all of its files are open and
+/// none of them is an input, it may lose what it has.
+pub(super) struct Outputs<'a> {
+    home: &'a Path,
+    /// Those that get nothing, and whether they keep what they have.
+    silent: Vec<(Target, bool)>,
+}
+
+impl<'a> Outputs<'a> {
+    pub(super) fn new(home: &'a Path) -> Self {
+        let silent = Vec::new();
+        Self { home, silent }
+    }
+
+    pub(super) fn add(&mut self, path: &Path, append: bool) -> Result<(), String> {
+        self.silent.push((files::create(self.home, path)?, append));
+        Ok(())
+    }
+
+    fn check(&self, inputs: &[Input], target: &Target) -> Result<(), String> {
+        match inputs.iter().find(|one| files::same(&one.file, target)) {
+            Some(input) => Err(format!("{} is input and output of a command", input.name)),
+            None => Ok(()),
+        }
+    }
+
+    pub(super) fn begin(&mut self, inputs: &[Input]) -> Result<(), String> {
+        let mut silent = self.silent.iter();
+        silent.try_for_each(|(target, _)| self.check(inputs, target))?;
+        let mut silent = self.silent.drain(..);
+        silent.try_for_each(|(target, append)| target.begin(append).map(drop))
+    }
+
+    fn create(
+        &mut self,
+        path: &Path,
+        append: bool,
+        inputs: &[Input],
+    ) -> Result<BufWriter<File>, String> {
+        let target = files::create(self.home, path)?;
+        self.check(inputs, &target)?;
+        self.begin(inputs)?;
+        Ok(BufWriter::new(target.begin(append)?))
     }
 }
 
@@ -85,21 +131,15 @@ impl<'a> Tool<'a> {
     /// it has. Paths are relative to `cwd`, except `output`.
     pub(super) fn run(
         self,
-        home: &Path,
         cwd: &Path,
         output: Option<(&Path, bool)>,
+        mut outputs: Outputs,
         cancel: &AtomicBool,
     ) -> Result<(), String> {
+        let home = outputs.home;
         let open = |name| {
             let file = files::open(home, &cwd.join(name))?;
             Ok::<_, String>(Input { name, file, cancel })
-        };
-        let create = |path: &Path, append, inputs: &[Input]| {
-            let target = files::create(home, path)?;
-            if let Some(input) = inputs.iter().find(|one| files::same(&one.file, &target)) {
-                return Err(format!("{} is input and output of a command", input.name));
-            }
-            Ok(BufWriter::new(target.begin(append)?))
         };
         let result = || {
             let (path, append) = output.ok_or("a command needs a file for its output")?;
@@ -107,23 +147,29 @@ impl<'a> Tool<'a> {
         };
         match self {
             Self::Remove(paths, force) => {
+                outputs.begin(&[])?;
                 for path in paths {
                     if !files::remove(home, &cwd.join(path))? && !force {
                         return Err(format!("cannot remove {path}: there is no such file"));
                     }
                 }
             }
-            Self::Move(from, to) => files::rename(home, &cwd.join(from), &cwd.join(to))?,
+            Self::Move(from, to) => {
+                if !outputs.silent.is_empty() {
+                    outputs.begin(&[open(from)?])?;
+                }
+                files::rename(home, &cwd.join(from), &cwd.join(to))?;
+            }
             Self::Copy(from, to) => {
                 let inputs = [open(from)?];
-                let output = create(&cwd.join(to), false, &inputs)?;
+                let output = outputs.create(&cwd.join(to), false, &inputs)?;
                 pour(inputs, output)?;
             }
             Self::Cat(paths) => {
                 let (path, append) = result()?;
                 let inputs = paths.into_iter().map(open);
                 let inputs = inputs.collect::<Result<Vec<_>, _>>()?;
-                let output = create(path, append, &inputs)?;
+                let output = outputs.create(path, append, &inputs)?;
                 pour(inputs, output)?;
             }
             Self::Shuffle(name) => {
@@ -132,22 +178,23 @@ impl<'a> Tool<'a> {
                 let mut text = Vec::new();
                 let all = input.read_to_end(&mut text);
                 all.map_err(|e| failed(name, e))?;
-                let output = create(path, append, &[input])?;
+                let mut output = outputs.create(path, append, &[input])?;
                 let mut lines: Vec<_> = text.split_inclusive(|c| *c == b'\n').collect();
                 fastrand::shuffle(&mut lines);
-                write(lines.into_iter(), output)?;
+                let written = lines.into_iter().try_for_each(|one| line(one, &mut output));
+                written.and_then(|()| output.flush()).map_err(unwritten)?;
             }
             Self::Filter(pattern, name) => {
                 let (path, append) = result()?;
                 let input = open(name)?;
-                let mut output = create(path, append, std::slice::from_ref(&input))?;
+                let mut output = outputs.create(path, append, std::slice::from_ref(&input))?;
                 let mut input = BufReader::new(input);
-                let mut line = String::new();
-                while input.read_line(&mut line).map_err(|e| failed(name, e))? > 0 {
-                    if !pattern.is_match(line.trim_end_matches('\n')) {
-                        write([line.as_bytes()].into_iter(), &mut output)?;
+                let mut text = String::new();
+                while input.read_line(&mut text).map_err(|e| failed(name, e))? > 0 {
+                    if !pattern.is_match(text.trim_end_matches('\n')) {
+                        line(text.as_bytes(), &mut output).map_err(unwritten)?;
                     }
-                    line.clear();
+                    text.clear();
                 }
                 output.flush().map_err(unwritten)?;
             }
@@ -157,6 +204,7 @@ impl<'a> Tool<'a> {
                 prefix,
             } => {
                 let mut input = BufReader::new(open(name)?);
+                outputs.begin(std::slice::from_ref(input.get_ref()))?;
                 let mut part = 0;
                 while !input.fill_buf().map_err(|e| failed(name, e))?.is_empty() {
                     if part == PARTS {
@@ -165,7 +213,7 @@ impl<'a> Tool<'a> {
                     let letter = |n: usize| char::from(b'a' + n as u8);
                     let path = format!("{prefix}{}{}", letter(part / 26), letter(part % 26));
                     let inputs = std::slice::from_ref(input.get_ref());
-                    let mut output = create(&cwd.join(path), false, inputs)?;
+                    let mut output = outputs.create(&cwd.join(path), false, inputs)?;
                     let mut line = Vec::new();
                     for _ in 0..lines {
                         line.clear();
@@ -202,15 +250,13 @@ fn pour<'a>(
     output.flush().map_err(unwritten)
 }
 
-/// Each of `lines` gets an end, as the last line of a file can lack it.
-fn write<'a>(lines: impl Iterator<Item = &'a [u8]>, mut output: impl Write) -> Result<(), String> {
-    for line in lines {
-        output.write_all(line).map_err(unwritten)?;
-        if !line.ends_with(b"\n") {
-            output.write_all(b"\n").map_err(unwritten)?;
-        }
+/// The last line of a file can lack its end.
+fn line(text: &[u8], output: &mut impl Write) -> io::Result<()> {
+    output.write_all(text)?;
+    match text.ends_with(b"\n") {
+        true => Ok(()),
+        false => output.write_all(b"\n"),
     }
-    output.flush().map_err(unwritten)
 }
 
 /// The expression of a sed script that deletes lines. In a basic one, a

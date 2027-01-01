@@ -218,6 +218,36 @@ async fn whoever_gives_up_closes_the_connection() {
     assert_eq!(server.await.unwrap().len(), 1);
 }
 
+#[test]
+fn some_servers_need_no_proxy() {
+    let has = |list: &str, url: &str| {
+        let url = Url::parse(url).unwrap();
+        let port = url.port_or_known_default().unwrap();
+        Direct::new(list).has(&url.host().unwrap(), port)
+    };
+    for (list, url) in [
+        ("*", "http://192.0.2.1/"),
+        ("a.test, *", "http://[2001:db8::1]/"),
+        ("store.test:8443", "https://store.test:8443/"),
+        (".Store.test:80", "http://a.store.test/"),
+        ("*.store.test:80", "http://a.store.test/"),
+        ("192.0.2.1:9000,b", "http://192.0.2.1:9000/"),
+        ("[2001:db8::1]:443", "https://[2001:db8:0::1]/"),
+    ] {
+        assert!(has(list, url), "{list} {url}");
+    }
+    for (list, url) in [
+        ("", "http://192.0.2.1/"),
+        ("store.test:8443", "https://store.test/"),
+        ("store.test:443", "https://mystore.test/"),
+        ("192.0.2.1:9000", "http://192.0.2.10:9000/"),
+        ("2001:db8::1:443", "https://[2001:db8::1]/"),
+        ("store.test:port,:80", "http://store.test/"),
+    ] {
+        assert!(!has(list, url), "{list} {url}");
+    }
+}
+
 #[tokio::test]
 async fn a_proxy_gets_every_request_that_is_not_for_this_host() {
     let (acceptor, roots) = tls();

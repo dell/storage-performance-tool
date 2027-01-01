@@ -1,5 +1,5 @@
 use crate::{
-    CANCELLED, artifacts,
+    CANCELLED, UNRECONCILED, artifacts,
     driver::{
         self, Payloads, Plan, Step,
         buckets::Targets,
@@ -333,6 +333,7 @@ impl Scenario {
                     .and_then(|step| step.prepare_until(&self.cancel))
                     .map_err(StepError::message)?
                     .execute(&self.cancel, &self.publish)
+                    .map_err(crate::to_script)
             },
         )
     }
@@ -1526,19 +1527,32 @@ impl Verdict {
         if let Some(reason) = self.error {
             return Err(reason);
         }
-        if self.cancelled {
-            return Err(CANCELLED.into());
-        }
         if !self.reconciled {
-            return Err("step ended with unreconciled operations".into());
+            return Err(unreconciled(self.cancelled).into());
         }
         if self.stalled {
             return Err(NO_PROGRESS.into());
         }
-        if ok == 0 && !self.nothing {
+        // The end of a run that was planned can come as a cancellation, which
+        // hides no failure.
+        let nothing = match self.cancelled {
+            true => failed == 0,
+            false => self.nothing,
+        };
+        if ok == 0 && !nothing {
             return Err(format!("step failed ({ok} succeeded, {failed} failed)"));
         }
+        if self.cancelled {
+            return Err(CANCELLED.into());
+        }
         Ok(())
+    }
+}
+
+fn unreconciled(cancelled: bool) -> &'static str {
+    match cancelled {
+        true => UNRECONCILED,
+        false => "step ended with unreconciled operations",
     }
 }
 

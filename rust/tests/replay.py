@@ -13,6 +13,7 @@ import re
 import subprocess
 import termios
 import threading
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import integrity
@@ -249,6 +250,35 @@ def what_cannot_run_is_refused(run, work):
     assert "Usage: spt replay" in spt(r, "replay", "--help")
 
 
+class Gone(integrity.Storage):
+    """It deletes what it never had."""
+
+    def do_DELETE(self):
+        self.server.count["DELETE"] += 1
+        self.reply(204)
+
+
+@case
+def a_list_of_this_host_leads_to_no_other_bucket(run, work):
+    items = work.with_name("external.csv")
+    step = load("D", "delete", count=2)
+    step["config"]["item"] = {"input": {"file": str(items)}}
+    with archive("old.json", steps(step)) as source:
+        for text, reason in ((None, "was not found"), ("fixture/a,0,1,0/0\nother/b,0,1,0/0\n",
+                             'names objects of the bucket "other", and this replay is for "fixture"')):
+            if text:
+                items.write_text(text)
+            r = run(replay(source, "-b", "fixture"))
+            assert r.code == 1 and "Replay failure class: unsupported_setting\n" in r.output, r.output
+            assert f"spt: the list {items} {reason}" in r.output and not r.count, (r.count, r.output)
+            assert f"- step D uses {items}, a file of this host that is not in the archive\n" in r.output, r.output
+        r = run(replay(source, "-b", "fixture", "--generate-only", "-O", "preview"))
+        assert r.code == 0 and f"- this host cannot run the scenario: the list {items} names" in r.output, r.output
+        items.write_text("fixture/a,0,1,0/0\n/fixture/b,0,1,0/0\n")
+        r = run(replay(source, "-b", "fixture"), storage=Gone)
+    assert r.code == 0 and r.sent() == {"DELETE": 2}, r.output
+
+
 @case
 def nothing_of_a_verification_is_replaced(run, work):
     old = run(integrity.write_verify(5), versioned=True)
@@ -273,12 +303,30 @@ def workers_share_an_archived_run(run, work):
     assert r.code == 1 and "Replay failure class: unsupported_setting" in r.output and not r.count, r.output
 
 
+class Kept(integrity.Storage):
+    """It deletes nothing."""
+
+    def do_DELETE(self):
+        self.server.count["DELETE"] += 1
+        time.sleep(0.05)
+        self.reply(403, b"<Error><Code>AccessDenied</Code></Error>")
+
+
 @case
 def a_time_limit_ends_it_well(run, work):
     with archive("old.json", steps(load("W", "create", seconds=60))) as source:
         r = run(replay(source, "-b", "fixture", "--auto-terminate-seconds=2"))
     assert r.code == 0 and "the run was stopped at the 2 s deadline" in r.output and r.seconds < 30, r.output
     assert r.count["PUT"] > 2 and r.params()["lifecycle"]["workload"]["state"] == "STOPPED", r.params()
+    # It hides no step that has only failed.
+    items = work.with_name("kept.csv")
+    items.write_text("".join(f"fixture/{n},0,1,0/0\n" for n in range(5000)))
+    step = load("D", "delete", seconds=60)
+    step["config"]["item"] = {"input": {"file": str(items)}}
+    with archive("old.json", steps(step)) as source, fleet(work, 2) as workers:
+        for more, text in (([], "step failed (0 succeeded, "), (workers.args, "no successful operations")):
+            r = run(replay(source, "-b", "fixture", "--auto-terminate-seconds=2", *more), storage=Kept)
+            assert r.code == 1 and text in r.output.splitlines()[-1] and 2 < r.count["DELETE"] < 5000, r.output
 
 
 @case
@@ -307,7 +355,9 @@ def a_terminal_is_asked_first(run, work):
 
     with archive("old.json", steps(load("W", "create", count=3))) as source:
         for answer, reason in ((b"q\n", "aborted by user"), (b"\x1b\n", "aborted by user"),
-                               (b"no\n", "aborted; press Enter to start or q/Esc to abort")):
+                               (b"no\n", "aborted; press Enter to start or q/Esc to abort"),
+                               # Only the end of the input.
+                               (b"\x04", "aborted; press Enter to start or q/Esc to abort")):
             code, shown, directory = ask(answer, f"no-{len(answer)}-{answer[0]}")
             assert code == 1 and f"spt: replay {reason}" in shown and "Launching" not in shown, shown
             assert not (directory / "log").exists() and (directory / "replay-scenario.js").is_file()

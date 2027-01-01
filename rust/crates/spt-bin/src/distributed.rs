@@ -343,7 +343,8 @@ impl Preflight<'_> {
         let closed = rt.block_on(fleet.close()).map_err(|e| failure(e.into()));
         // A worker that was lost in a phase that only tidies up is no reason
         // to doubt the result.
-        if closed.is_err() && (result.is_err() || spoiled) {
+        let expired = || ledger.is_some_and(|ledger| ledger.is_expired(&result));
+        if closed.is_err() && (result.is_err() || spoiled) && !expired() {
             spt_tui::diagnostic("Worker shutdown could not be confirmed.".to_owned());
             return result;
         }
@@ -418,7 +419,7 @@ impl Execution<'_> {
                     let step = admitted(&step, self.admitted)?;
                     let plan = DistributedStep::validate(&step, &scenario.home)
                         .map_err(StepError::message)?;
-                    self.execute(plan)
+                    self.execute(plan).map_err(spt_bin::to_script)
                 },
             )
             .map_err(|e| failure(script_error(e)));

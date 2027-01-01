@@ -224,6 +224,11 @@ impl ScenarioRuntime for QuickJs {
         cancel: Arc<AtomicBool>,
         on_step: &mut Step<'_>,
     ) -> Result<(), String> {
+        // Its files can be named from any directory.
+        let home = match trusted {
+            true => &std::path::absolute(home).map_err(|_| "cannot find the scenario home")?,
+            false => home,
+        };
         // QuickJS owns its host functions for the runtime lifetime. Rendezvous
         // with the caller so the engine can borrow local state without unsafe
         // lifetime extension, Send bounds or queuing steps ahead of execution.
@@ -247,8 +252,10 @@ impl ScenarioRuntime for QuickJs {
             let script = worker.join().map_err(|_| "JavaScript runtime failed")?;
             // Mask before truncating so a credential spanning the cut cannot
             // leak a prefix. Host errors never flow back to JavaScript.
-            result.and(script).map_err(|error| {
-                helpers::Secrets::new(config, trusted).scrub(error, MAX_DIAGNOSTIC)
+            result.and(script).map_err(|error| match &*error {
+                // Its caller looks for this one, whatever the credentials are.
+                CANCELLED => error,
+                _ => helpers::Secrets::new(config, trusted).scrub(error, MAX_DIAGNOSTIC),
             })
         })
     }

@@ -246,6 +246,27 @@ def a_time_limit_of_the_run_is_a_planned_end(run, work):
     assert r.code == 1 and "run cancelled" in r.output, r.output
 
 
+class Silent(integrity.Storage):
+    """It takes objects without an answer."""
+
+    def do_PUT(self):
+        if self.target()[0].count("/") < 2:
+            return super().do_PUT()
+        self.rfile.read(int(self.headers["Content-Length"]))
+        self.rfile.read(1)  # Until the client gives up.
+        self.close_connection = True
+
+
+@case
+def the_end_of_the_run_hides_no_failure(run, work):
+    late = write(0, "-d", "60s", "--engine-override=load.op.wait.limit=1", "--auto-terminate-seconds=2")
+    with fleet(work, 2) as workers:
+        for args in (late, [*late, *workers.args]):
+            r = run(args, storage=Silent)
+            assert r.code == 1 and "run cancelled with unreconciled operations" in r.output.splitlines()[-1], r.output
+            assert r.params()["lifecycle"]["workload"]["state"] == "STOPPED", r.params()
+
+
 @case
 def a_refused_run_leaves_nothing(run, work):
     for args, code in ((write(5, "--engine-override=storage.net.timeoutMilliSec=-7"), 2), (["read", "--items-file=none.csv"], 1),

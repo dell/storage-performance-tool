@@ -1013,15 +1013,15 @@ impl Collection {
         } else {
             let error = if !complete {
                 "incomplete worker evidence"
-            } else if stopped {
-                CANCELLED
             } else if self.deletes.is_some() && failed {
                 "a worker could not finish its deletes, and its log says why"
             } else if !all.end.reconciled {
-                "step ended with unreconciled operations"
+                super::unreconciled(stopped)
             } else if stalled {
                 NO_PROGRESS
-            } else if gap {
+            } else if stopped && (totals.accepted > 0 || totals.failed == 0) {
+                CANCELLED
+            } else if gap && !stopped {
                 "the listing of a worker is not whole, and its log says why"
             } else {
                 "no successful operations"

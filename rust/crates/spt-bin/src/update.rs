@@ -35,7 +35,14 @@ pub fn run(args: &[String]) -> Outcome {
         println!("spt is already up to date: current={current} latest={latest}");
         return Ok(());
     }
-    let target = match request.output {
+    let target = match &request.output {
+        // That needs the checks and the question of an update.
+        Some(path) if Target::running().is_ok_and(|running| running.is(path)) => {
+            return Err(failure(format!(
+                "{} is the running executable. Leave out --output to update it",
+                path.display()
+            )));
+        }
         Some(_) => None,
         None => Some(target(&build)?),
     };
@@ -119,7 +126,8 @@ fn target(build: &spt_build_info::EngineBuildInfo) -> Result<Target, (u8, String
                 .into(),
         ));
     }
-    if build.development {
+    // Nobody could tell whether a release is newer than one without a version.
+    if build.development || spt_release::parse_version(&build.version).is_none() {
         return Err(failure(format!(
             "cannot self-update this build ({}): local or snapshot build cannot self-update",
             build.version

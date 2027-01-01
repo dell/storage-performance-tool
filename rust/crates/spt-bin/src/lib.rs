@@ -21,6 +21,18 @@ use spt_config::Config;
 /// stopped.
 pub const CANCELLED: &str = "run cancelled";
 
+/// The same with operations that have neither succeeded nor failed.
+const UNRECONCILED: &str = "run cancelled with unreconciled operations";
+
+/// The error of a step for its script, which has a text of its own for a
+/// cancellation.
+pub fn to_script(error: String) -> String {
+    match &*error {
+        CANCELLED => spt_js::CANCELLED.into(),
+        _ => error,
+    }
+}
+
 pub fn build() -> EngineBuildInfo {
     let features = [
         "dummy-mock",

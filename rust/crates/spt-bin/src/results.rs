@@ -12,7 +12,10 @@ use spt_results::{
 use std::{
     collections::BTreeMap,
     io::{self, Write},
-    sync::Mutex,
+    sync::{
+        Mutex,
+        atomic::{Ordering::SeqCst, fence},
+    },
 };
 
 /// Those beside the index that every run has.
@@ -58,10 +61,19 @@ impl Ledger {
         let (expired, cancel) = (self.expired.clone(), cancel.clone());
         rt.spawn(async move {
             tokio::time::sleep(Duration::from_secs(seconds)).await;
-            if !cancel.swap(true, Relaxed) {
-                expired.store(true, Relaxed);
+            // Whoever sees the end has to see its reason.
+            if !cancel.load(Relaxed) {
+                expired.store(true, SeqCst);
+                cancel.swap(true, SeqCst);
             }
         });
+    }
+
+    /// Whether a run has ended with this result only because its time was over.
+    pub fn is_expired(&self, result: &Outcome) -> bool {
+        fence(SeqCst);
+        let cancelled = matches!(result, Err((_, error)) if error == CANCELLED);
+        cancelled && self.expired.load(SeqCst)
     }
 
     /// Look at what a step publishes. Only its end matters here.
@@ -151,8 +163,7 @@ pub fn conclude(
         true => Ok(()),
         false => Err(failure(failures.join("; "))),
     };
-    let limited =
-        ledger.expired.load(Relaxed) && matches!(&result, Err((_, error)) if error == CANCELLED);
+    let limited = ledger.is_expired(&result);
     let result = result.and(judged.clone());
     // A step that has told its end did begin, whatever is left of its files.
     let found_any = || {

@@ -86,6 +86,7 @@ impl<T: AsyncRead + AsyncWrite + Send + Unpin> Stream for T {}
 pub struct Client {
     agent: String,
     proxies: Matcher,
+    direct: Direct,
     roots: Option<RootCertStore>,
     tls: OnceCell<TlsConnector>,
     address: Option<SocketAddr>,
@@ -97,6 +98,7 @@ impl Client {
         Self {
             agent: agent.into(),
             proxies: Matcher::from_env(),
+            direct: Direct::from_env(),
             roots: None,
             tls: OnceCell::new(),
             address: None,
@@ -108,6 +110,7 @@ impl Client {
     pub fn local(agent: &str, roots: RootCertStore, address: SocketAddr) -> Self {
         Self {
             proxies: Matcher::builder().build(),
+            direct: Direct::default(),
             roots: Some(roots),
             address: Some(address),
             ..Self::new(agent)
@@ -167,14 +170,15 @@ impl Client {
             .parse()
             .map_err(|_| Error::Protocol)?;
         let host = url.host().ok_or(Error::Protocol)?;
+        let port = url.port_or_known_default().ok_or(Error::Protocol)?;
         let proxy = match host {
             Host::Domain("localhost") => None,
             Host::Ipv4(ip) if ip.is_loopback() => None,
             Host::Ipv6(ip) if ip.is_loopback() => None,
+            _ if self.direct.has(&host, port) => None,
             _ => self.proxies.intercept(&uri),
         };
         let secure = url.scheme() == "https";
-        let port = url.port_or_known_default().ok_or(Error::Protocol)?;
         // Without brackets, and the same for a name and for TLS.
         let host = match host {
             Host::Domain(name) => name.to_owned(),
@@ -252,6 +256,52 @@ impl Client {
             true => self.encrypt(stream, host).await,
             false => Ok(stream),
         }
+    }
+}
+
+/// What of `NO_PROXY` the matcher does not know: a star for all hosts, also
+/// those without a name, and entries with a port.
+#[derive(Default)]
+struct Direct {
+    all: bool,
+    ports: Vec<(String, u16)>,
+}
+
+impl Direct {
+    fn from_env() -> Self {
+        let list = ["NO_PROXY", "no_proxy"].map(|name| std::env::var(name).ok());
+        let mut list = list.into_iter().flatten().filter(|list| !list.is_empty());
+        list.next().map(|list| Self::new(&list)).unwrap_or_default()
+    }
+
+    fn new(list: &str) -> Self {
+        let entries = list.split(',').map(str::trim);
+        let ports = entries.clone().filter_map(|entry| {
+            let (host, port) = entry.rsplit_once(':')?;
+            // The other colons of an IPv6 address are in brackets.
+            let host = match host.strip_prefix('[') {
+                Some(host) => host.strip_suffix(']')?,
+                None if host.contains(':') => return None,
+                None => host.trim_start_matches("*.").trim_start_matches('.'),
+            };
+            Some((host.to_ascii_lowercase(), port.parse().ok()?))
+        });
+        Self {
+            all: entries.clone().any(|entry| entry == "*"),
+            ports: ports.filter(|(host, _)| !host.is_empty()).collect(),
+        }
+    }
+
+    fn has(&self, host: &Host<&str>, port: u16) -> bool {
+        let is = |entry: &str| match host {
+            Host::Domain(name) => {
+                let parent = name.strip_suffix(entry);
+                parent.is_some_and(|rest| rest.is_empty() || rest.ends_with('.'))
+            }
+            Host::Ipv4(ip) => entry.parse() == Ok(*ip),
+            Host::Ipv6(ip) => entry.parse() == Ok(*ip),
+        };
+        self.all || (self.ports.iter()).any(|(entry, known)| *known == port && is(entry))
     }
 }
 

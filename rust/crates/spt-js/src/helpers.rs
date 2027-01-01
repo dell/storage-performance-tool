@@ -17,7 +17,7 @@ use std::{
     sync::{OnceLock, mpsc},
     time::{Duration, Instant},
 };
-use tools::Tool;
+use tools::{Outputs, Tool};
 
 const ENV: &str = "
     APPEND_COUNT BASE_ITEMS_COUNT CONCURRENCY_LEVEL COUNT_LIMIT FILE_NAME
@@ -234,6 +234,17 @@ pub(super) enum Redirect {
     AppendTo(PathBuf),
 }
 
+impl Redirect {
+    /// The file, and whether it keeps what it has.
+    fn file(&self) -> Option<(&Path, bool)> {
+        match self {
+            Self::Inherit => None,
+            Self::To(path) => Some((path, false)),
+            Self::AppendTo(path) => Some((path, true)),
+        }
+    }
+}
+
 // One writer per process, even if successive node requests encounter a full
 // stderr pipe. A slow consumer may miss diagnostics, never file redirects.
 fn diagnostic(text: String) -> Result<(), &'static str> {
@@ -262,12 +273,10 @@ fn diagnostic(text: String) -> Result<(), &'static str> {
 }
 
 fn redirect(home: &Path, target: Redirect, text: &str) -> Result<(), String> {
-    let (path, append) = match target {
-        Redirect::Inherit => return diagnostic(text.to_owned()).map_err(Into::into),
-        Redirect::To(path) => (path, false),
-        Redirect::AppendTo(path) => (path, true),
+    let Some((path, append)) = target.file() else {
+        return diagnostic(text.to_owned()).map_err(Into::into);
     };
-    let mut file = files::create(home, &path)?.begin(append)?;
+    let mut file = files::create(home, path)?.begin(append)?;
     let written = file.write_all(text.as_bytes());
     written.map_err(|e| format!("cannot write {}: {e}", path.display()))
 }
@@ -321,43 +330,57 @@ fn command(
         }
         args = line.split_whitespace().collect();
     }
-    let mut stdout = String::new();
     if let Some(cwd) = &cmd.cwd {
         files::directory(home, cwd, false)?;
     }
-    match args.as_slice() {
-        ["sleep", seconds] => budget.sleep(seconds_of(seconds)? * 1000.)?,
-        ["echo", words @ ..] => {
-            stdout = words.join(" ") + "\n";
-            charge(output, stdout.len())?;
+    let work = match args.as_slice() {
+        ["sleep", seconds] => Work::Sleep(seconds_of(seconds)?),
+        ["echo", words @ ..] => Work::Echo(words.join(" ") + "\n"),
+        _ => Work::Tool(Tool::parse(&args)?),
+    };
+    let writes = match &work {
+        Work::Sleep(_) => false,
+        Work::Echo(_) => true,
+        Work::Tool(tool) => tool.writes(),
+    };
+    // No command has anything for these. As in a shell, they are empty before
+    // it starts, so they can be the file that it writes.
+    let silent = [
+        cmd.stderr.filter(|_| !cmd.merge),
+        if writes { None } else { cmd.stdout.take() },
+    ];
+    let mut outputs = Outputs::new(home);
+    for (path, append) in silent.iter().flatten().filter_map(Redirect::file) {
+        outputs.add(path, append)?;
+    }
+    match work {
+        Work::Sleep(seconds) => {
+            outputs.begin(&[])?;
+            budget.sleep(seconds * 1000.)?;
         }
-        _ => {
-            let tool = Tool::parse(&args)?;
+        Work::Echo(text) => {
+            charge(output, text.len())?;
+            outputs.begin(&[])?;
+            let Some(target) = cmd.stdout else {
+                return Ok(text);
+            };
+            redirect(home, target, &secrets.scrub(text, usize::MAX))?;
+        }
+        Work::Tool(tool) => {
             let cwd = cmd.cwd.as_deref().unwrap_or(Path::new(""));
             let start = Instant::now();
-            let output = match &cmd.stdout {
-                Some(Redirect::To(path)) => Some((&**path, false)),
-                Some(Redirect::AppendTo(path)) => Some((&**path, true)),
-                _ => None,
-            };
-            let writes = tool.writes();
-            tool.run(home, cwd, output, &budget.cancel)?;
+            let output = cmd.stdout.as_ref().and_then(Redirect::file);
+            tool.run(cwd, output, outputs, &budget.cancel)?;
             budget.excuse(start);
-            if writes {
-                cmd.stdout = None;
-            }
         }
     }
-    if let Some(target) = cmd.stdout {
-        let safe = secrets.scrub(std::mem::take(&mut stdout), usize::MAX);
-        redirect(home, target, &safe)?;
-    }
-    if let Some(target) = cmd.stderr
-        && !cmd.merge
-    {
-        redirect(home, target, "")?;
-    }
-    Ok(stdout)
+    Ok(String::new())
+}
+
+enum Work<'a> {
+    Sleep(f64),
+    Echo(String),
+    Tool(Tool<'a>),
 }
 
 #[cfg(test)]

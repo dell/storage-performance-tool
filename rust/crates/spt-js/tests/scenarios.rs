@@ -317,9 +317,10 @@ fn cancellation_during_javascript_and_host_sleep() {
         thread::scope(|scope| {
             let err = execute(
                 script,
-                &json!({}),
+                // This is no text to hide.
+                &json!({"storage": {"auth": {"secret": "cancel"}}}),
                 Path::new("."),
-                false,
+                true,
                 cancel.clone(),
                 |_| {
                     scope.spawn(|| {
@@ -499,6 +500,14 @@ fn item_files_can_be_prepared_without_a_shell() {
         ["one\ntwo\n", "three\nfour\n", "five"]
     );
     assert!(!file("xaa").exists() && !file("xad").exists() && !file("a").exists());
+    // As in a shell, files for the output and for errors are emptied before.
+    run("const both = {stdout: {to: 'log/a/f'}, stderr: {to: 'log/a/f'}};
+         spt.exec(['cat', 'log/a/c'], both);
+         spt.exec(['cp', 'log/a/c', 'log/a/g'], {stdout: {to: 'log/a/g'}, stderr: {to: 'log/a/b'}, merge: true});
+         spt.exec(['echo', 'x'], {stdout: {to: 'log/a/h'}, stderr: {to: 'log/a/h'}})")
+    .unwrap();
+    assert_eq!((text("f"), text("g")), (text("c"), text("c")));
+    assert_eq!((text("h"), text("b").len()), ("x\n".into(), 69));
     std::os::unix::fs::symlink("/etc/hostname", file("link")).unwrap();
     fs::write(dir.path().join("outside"), "x").unwrap();
     for (command, reason) in [
@@ -510,6 +519,19 @@ fn item_files_can_be_prepared_without_a_shell() {
         ),
         ("['shuf', 'b'], to('b')", "b is input and output"),
         ("['cp', 'b', 'b'], at", "b is input and output"),
+        (
+            "['cat', 'b'], {...to('k'), stderr: {to: 'log/a/b'}}",
+            "b is input and output",
+        ),
+        (
+            "['cp', 'b', 'k'], {...at, stderr: {to: 'log/a/b'}}",
+            "b is input and output",
+        ),
+        ("['mv', 'b', 'k'], to('b')", "b is input and output"),
+        (
+            "['split', '-l', '9', 'b'], to('b')",
+            "b is input and output",
+        ),
         ("['cat', 'b'], at", "needs a file for its output"),
         ("['cat', 'link'], to('c')", "cannot access helper path"),
         ("['mv', 'link', 'c'], at", "is no file"),
@@ -534,6 +556,27 @@ fn item_files_can_be_prepared_without_a_shell() {
     }
     assert_eq!(text("c"), "one\ntwo\nthree\n");
     assert_eq!(text("b").len(), 69);
+}
+
+#[test]
+#[cfg(unix)]
+fn a_relative_home_is_found_from_every_directory() {
+    let here = std::env::current_dir().unwrap();
+    let dir = tempfile::tempdir_in(&here).unwrap();
+    fs::create_dir_all(dir.path().join("log/a")).unwrap();
+    fs::write(dir.path().join("log/a/one"), "1").unwrap();
+    let home = dir.path().strip_prefix(&here).unwrap();
+    execute(
+        "const a = spt.homeDir() + '/log/a';
+         spt.exec(['cp', a + '/one', 'two'], {cwd: a, stderr: {to: a + '/log'}})",
+        &json!({}),
+        home,
+        true,
+        Arc::default(),
+        |_| Ok(()),
+    )
+    .unwrap();
+    assert_eq!(fs::read(dir.path().join("log/a/two")).unwrap(), b"1");
 }
 
 #[test]

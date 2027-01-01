@@ -117,7 +117,8 @@ exactly the directory of the run. It has these files:
   of a run that was stopped does not depend on its summary.
 - `--auto-terminate-seconds N` stops the whole run after N seconds, or that long
   after the workers have started. The run then exits 0 if none of its phases has only
-  failures. A verification exits 1, as it has not checked all objects.
+  failures and every request got its result within the drain time. A verification exits 1,
+  as it has not checked all objects.
 - A step that ended early says why, for example because of its failure limit.
   v6 takes the reason from `custody.json`. v5 infers it from the limits and counts.
 - With S3-RDMA, the phase has a line with the requests that moved their payload
@@ -139,8 +140,11 @@ spt replay --from https://archive.example.com/results/42/ --bucket mine --headle
   and the scenario that this script names. A results directory of
   `spt run` has no launch script, so its scenario is for `spt run --scenario`.
 - Endpoints, credentials, workers and the network options come from the same flags
-  and variables as for `spt run`, never from the archive. Without `--bucket` and
-  `S3_BUCKET`, the bucket has the name of the old one.
+  and variables as for `spt run`, never from the archive. The exception is an archived
+  setting that turns TLS on or off, and a warning says if the endpoints disagree with it.
+  Without `--bucket` and `S3_BUCKET`, the bucket has the name of the old one.
+- If a step names an item file of this host by its absolute path, the file has to be
+  there, and SPT refuses the replay if it names an object of another bucket.
 - The archive decides sizes, limits, concurrency and the order of the steps. SPT
   refuses options such as `--threads`, and changes no concurrency if there are more or
   fewer endpoints or workers than in the archive.
@@ -182,7 +186,8 @@ spt.sleep(1500);
 ```
 
 Files have to be in the results directory of the run, and a command cannot
-read the file that it writes. A failure ends the scenario.
+read the file that it writes. A failure is an error, which ends a scenario that does
+not catch it.
 
 ## Verify object integrity
 
@@ -1633,18 +1638,20 @@ spt update
 spt update --yes --output ./spt-new
 ```
 
-`spt update` downloads the latest release for this platform from GitHub,
-compares it with the `SHA256SUMS` of the release, asks, and puts it in the place
-of the running executable. Nothing changes if any of that fails. `--check` only
+`spt update` finds the latest release for this platform on GitHub, asks, downloads it,
+compares it with the `SHA256SUMS` of the release, and puts it in the place
+of the running executable, with the same owner and permissions. Nothing changes if any
+of that fails, or if somebody else has replaced the executable in the meantime. `--check` only
 looks, and exits with 10 if there is a newer release. `--pre` takes prereleases too.
 
 - Workers need no update of their own, as each run brings its executable with it.
 - A development build does not replace itself, and Windows does not replace a
-  running program. Both can use `--output FILE`.
+  running program. Both can use `--output FILE`, but not for the running executable.
 - `--timeout` (30s) is the limit for the list of releases and another one
   for the download.
 - If GitHub has had too many requests from your address, SPT asks again with the
-  token of `SPT_GITHUB_TOKEN` or `GITHUB_TOKEN`. It uses that of `--token` at once.
+  token of `SPT_GITHUB_TOKEN` or `GITHUB_TOKEN`. It uses that of `--token` at once. Only the
+  API of GitHub gets the token.
 - Downloads follow `HTTPS_PROXY` and `NO_PROXY`, and trust the certificates of the
   system or of `SSL_CERT_FILE`. Unlike in v5, these variables do not come from `.env`.
 - Unlike in v5, wrong options exit with 2, and `SPT_IMAGE` plays no part.

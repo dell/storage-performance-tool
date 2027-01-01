@@ -33,15 +33,19 @@ pub fn only_entry<'a>(archive: &'a [u8], name: &str) -> Result<Entry<'a>, &'stat
     // Only a comment can follow the end of the directory.
     let last = archive.len().checked_sub(END_SIZE).ok_or(BROKEN)?;
     let end = (last.saturating_sub(usize::from(u16::MAX))..=last).rev();
-    let mut end = end.map(|at| &archive[at..]);
-    let end = end
-        .find(|end| end.starts_with(&END) && END_SIZE + short(end, 20) == end.len())
+    let mut end = end.map(|at| (at, &archive[at..]));
+    let (after, end) = end
+        .find(|(_, end)| end.starts_with(&END) && END_SIZE + short(end, 20) == end.len())
         .ok_or(BROKEN)?;
     if [4, 6].iter().any(|at| short(end, *at) != 0) || [8, 10].iter().any(|at| short(end, *at) != 1)
     {
         return Err("the release archive must have exactly one file");
     }
     let at = position(long(end, 16))?;
+    // Otherwise something else is in front of it.
+    if at.checked_add(position(long(end, 12))?) != Some(after) {
+        return Err(BROKEN);
+    }
     let directory = part(archive, at, 46)?;
     let named = part(archive, at + 46, short(directory, 28))?;
     if !directory.starts_with(b"PK\x01\x02") || named != name.as_bytes() {
@@ -162,6 +166,7 @@ pub mod tests {
             for end in 0..good.len() {
                 assert!(read(&good[..end]).is_err(), "{end}");
             }
+            assert_eq!(read(&good.repeat(2)), Err(BROKEN));
             // No byte makes it read out of its bounds, or gives other content.
             for at in 0..good.len() {
                 let mut broken = good.clone();

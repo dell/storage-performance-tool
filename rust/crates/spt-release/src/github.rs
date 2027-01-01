@@ -1,5 +1,5 @@
 //! What GitHub knows of the releases.
-use crate::{MAX_ARCHIVE, Version};
+use crate::{CHECKSUMS, MAX_ARCHIVE, MAX_CHECKSUMS, Version};
 use serde::Deserialize;
 use spt_web::{Answer, Client, Get, StatusCode, Url, headers};
 use std::fmt;
@@ -81,7 +81,7 @@ pub fn latest(releases: Vec<Release>, prereleases: bool) -> Option<(Version, Rel
     known.reduce(|best, next| if next.0 > best.0 { next } else { best })
 }
 
-/// SPT never sends a token to another server.
+/// Only the API ever gets the token.
 pub struct GitHub {
     client: Client,
     token: Option<String>,
@@ -98,20 +98,9 @@ impl GitHub {
         Self { token, ..self }
     }
 
-    fn headers<'a>(&'a self, accept: &'a str) -> Vec<(headers::HeaderName, &'a str)> {
-        let token = self.token.as_deref();
-        let token = token.map(|token| (headers::AUTHORIZATION, token));
-        let accept = (headers::ACCEPT, accept);
-        let version = headers::HeaderName::from_static("x-github-api-version");
-        [accept, (version, "2022-11-28")]
-            .into_iter()
-            .chain(token)
-            .collect()
-    }
-
     pub async fn releases(&self) -> Result<Vec<Release>, Error> {
         let other = |text: &str| Error::Other(text.to_owned());
-        let headers = self.headers("application/vnd.github+json");
+        let headers = headers("application/vnd.github+json", self.token.as_deref());
         let mut releases = Vec::new();
         let mut page = Url::parse(RELEASES).map_err(|_| other("invalid URL"))?;
         for _ in 0..MAX_PAGES {
@@ -145,20 +134,24 @@ impl GitHub {
 
     /// Only what the release says about the size of a file is believed.
     pub async fn download(&self, asset: &Asset) -> Result<Vec<u8>, String> {
-        let url = match &self.token {
-            Some(_) if !asset.url.is_empty() => &asset.url,
-            _ => &asset.browser_download_url,
+        let known = self.token.is_some() && !asset.url.is_empty();
+        let (url, token) = match known {
+            true => (&asset.url, self.token.as_deref()),
+            false => (&asset.browser_download_url, None),
         };
         let url = Url::parse(url).map_err(|_| "it has no valid download URL")?;
+        if known && !is_at(&url, |host| host == API) {
+            return Err("its URL for a token is not one of the GitHub API".into());
+        }
         let size = usize::try_from(asset.size).unwrap_or(usize::MAX);
-        let most = if size == 0 {
-            MAX_ARCHIVE
-        } else {
-            size.min(MAX_ARCHIVE)
+        let most = match &*asset.name {
+            CHECKSUMS => MAX_CHECKSUMS,
+            _ => MAX_ARCHIVE,
         };
+        let most = if size == 0 { most } else { size.min(most) };
         let get = Get {
             url: &url,
-            headers: &self.headers("application/octet-stream"),
+            headers: &headers("application/octet-stream", token),
             most,
             redirects: REDIRECTS,
             allowed: &|url| {
@@ -169,11 +162,25 @@ impl GitHub {
             },
         };
         let answer = self.client.get(&get).await.map_err(|e| e.to_string())?;
-        if !answer.status.is_success() {
+        // Another success can have a part of the file.
+        if answer.status != StatusCode::OK {
             return Err(format!("HTTP {}", answer.status));
+        }
+        if asset.size != 0 && answer.body.len() != size {
+            let got = answer.body.len();
+            return Err(format!("it has {got} bytes, and the release says {size}"));
         }
         Ok(answer.body)
     }
+}
+
+fn headers<'a>(accept: &'a str, token: Option<&'a str>) -> Vec<(headers::HeaderName, &'a str)> {
+    let token = token.map(|token| (headers::AUTHORIZATION, token));
+    let version = headers::HeaderName::from_static("x-github-api-version");
+    [(headers::ACCEPT, accept), (version, "2022-11-28")]
+        .into_iter()
+        .chain(token)
+        .collect()
 }
 
 fn is_at(url: &Url, known: impl Fn(&str) -> bool) -> bool {

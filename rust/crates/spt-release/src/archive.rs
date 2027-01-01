@@ -46,9 +46,54 @@ pub fn verify(asset: &str, sums: &str, archive: &[u8]) -> Result<(), &'static st
     Ok(())
 }
 
-/// Write the only file of a verified archive.
+/// Write the only file of a verified archive, which is an executable for the
+/// platform in its name.
 pub fn extract(asset: &str, archive: &[u8], to: &mut impl Write) -> Result<(), &'static str> {
-    unpack(asset, archive, to, MAX_EXECUTABLE)
+    let mut to = Begin {
+        to,
+        bytes: Vec::new(),
+    };
+    unpack(asset, archive, &mut to, MAX_EXECUTABLE)?;
+    match runs(asset, &to.bytes) {
+        true => Ok(()),
+        false => Err("the release archive has no executable for its platform"),
+    }
+}
+
+/// Keeps what is written first.
+struct Begin<'a, W> {
+    to: &'a mut W,
+    bytes: Vec<u8>,
+}
+
+/// So much of a file tells its kind.
+const HEADER: usize = 20;
+
+impl<W: Write> Write for Begin<'_, W> {
+    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        let written = self.to.write(data)?;
+        let missing = HEADER - self.bytes.len();
+        self.bytes.extend(data[..written].iter().take(missing));
+        Ok(written)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.to.flush()
+    }
+}
+
+fn runs(asset: &str, header: &[u8]) -> bool {
+    const ELF: &[u8] = b"\x7fELF\x02\x01\x01";
+    const MACH_O: &[u8] = b"\xcf\xfa\xed\xfe";
+    let (format, at, machine): (&[u8], _, &[u8]) = match asset.rsplit_once("-") {
+        Some((name, "amd64.gz")) if name.ends_with("linux") => (ELF, 18, &[62, 0]),
+        Some((name, "arm64.gz")) if name.ends_with("linux") => (ELF, 18, &[183, 0]),
+        Some((name, "amd64.gz")) if name.ends_with("darwin") => (MACH_O, 4, &[7, 0, 0, 1]),
+        Some((name, "arm64.gz")) if name.ends_with("darwin") => (MACH_O, 4, &[12, 0, 0, 1]),
+        Some((name, "amd64.zip")) if name.ends_with("windows") => (b"MZ", 0, b"MZ"),
+        _ => return false,
+    };
+    header.starts_with(format) && header.get(at..at + machine.len()) == Some(machine)
 }
 
 fn unpack(asset: &str, archive: &[u8], to: &mut impl Write, most: u64) -> Result<(), &'static str> {
@@ -95,6 +140,35 @@ mod tests {
             assert!(unpack("a.zip", &archive, 4).is_err());
             assert!(unpack("b.zip", &archive, 5).is_err());
         }
+    }
+
+    #[test]
+    fn an_executable_is_for_its_platform() {
+        let linux = |machine| [&b"\x7fELF\x02\x01\x01"[..], &[0; 11], &[machine, 0, 1]].concat();
+        let mac = |machine| [&b"\xcf\xfa\xed\xfe"[..], &[machine, 0, 0, 1], &[0; 20]].concat();
+        let files = [
+            ("linux", "x86_64", linux(62)),
+            ("linux", "aarch64", linux(183)),
+            ("macos", "x86_64", mac(7)),
+            ("macos", "aarch64", mac(12)),
+            ("windows", "x86_64", b"MZ and more".to_vec()),
+        ];
+        for (os, arch, _) in &files {
+            let asset = crate::asset_name("6.0.0", os, arch).unwrap();
+            let log = b"error: no such target".to_vec();
+            for (one, other, file) in files.iter().chain([&("no", "program", log)]) {
+                let archive = match asset.strip_suffix(".zip") {
+                    Some(name) => zip::tests::archive(&[(&format!("{name}.exe"), file)], true),
+                    None => gzip(file),
+                };
+                let mut out = Vec::new();
+                let fits = (os, arch) == (one, other);
+                let extracted = extract(&asset, &archive, &mut out);
+                assert_eq!(extracted.is_ok(), fits, "{asset} {one} {other}");
+                assert_eq!(out, *file);
+            }
+        }
+        assert!(!runs("spt-6.0.0-linux-amd64.gz", b"\x7fELF\x02\x01\x01"));
     }
 
     #[test]

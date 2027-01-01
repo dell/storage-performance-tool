@@ -10,6 +10,7 @@ import gzip
 import hashlib
 import json
 import os
+import pathlib
 import platform
 import pty
 import shutil
@@ -26,7 +27,8 @@ API, WEB, FILES = "api.github.com", "github.com", "objects.githubusercontent.com
 LIST = "/repos/dell/storage-performance-tool/releases?per_page=100&page=1"
 NEW = "99.1.0"
 ARCHIVE = f"spt-{NEW}-linux-{ {'x86_64': 'amd64', 'aarch64': 'arm64'}[platform.machine()]}.gz"
-BINARY = b"#!/bin/sh\necho the new one\n" * 5000
+# Any program of this platform. What comes after it is not run.
+BINARY = pathlib.Path("/bin/true").read_bytes() + b"the new one\n" * 5000
 
 
 def case(function):
@@ -177,6 +179,7 @@ def the_file_of_a_release_is_verified(run, work):
         ("release checksum mismatch", github(sums=good.replace(good[:3], "abc" if good[:3] != "abc" else "abd"))),
         ("missing release checksum", github(sums="")), ("ambiguous release checksum", github(sums=good * 2)),
         ("cannot extract", github(archive=b"no archive")), ("expected one executable", github(archive=archive * 2)),
+        ("has no executable for its platform", github(archive=gzip.compress(b"#!/bin/sh\necho the new one\n"))),
     ):
         (r.work / "new").write_bytes(b"old")
         again = run(["--output", str(path)], files=files)
@@ -190,6 +193,9 @@ def the_file_of_a_release_is_verified(run, work):
     says(run(["--output=new"], files=files), 1, "SPT does not follow the URL or its redirect")
     del files[WEB, r.paths()[1][1]]
     says(run(["--output=new"], files=files), 1, f"failed to download {ARCHIVE}: HTTP 404 Not Found")
+    files = github()
+    files[FILES, "/1?signed"] = (206, {}, files[FILES, "/1?signed"][2])
+    says(run(["--output=new"], files=files), 1, "failed to download SHA256SUMS: HTTP 206 Partial Content")
     lost = {(API, LIST): (200, {}, json.dumps([release(NEW)]).encode())}
     says(run(["--output=new"], files=lost), 1, f'release asset "{ARCHIVE}" not found')
     says(run(["--output=none/new"], files=github()), 1, "failed to write none/new: No such file")
@@ -235,6 +241,25 @@ def tokens_help_against_the_limit(run, work):
 
 
 @case
+def only_the_api_gets_a_token(run, work):
+    def assets(url):
+        files = github()
+        releases = json.loads(files[API, LIST][2])
+        for one in releases[1]["assets"]:
+            one["url"] = url
+        files[API, LIST] = (200, {}, json.dumps(releases).encode())
+        return files
+
+    r = run(["--output=new", "--token=secret-good"], files=assets(""))
+    says(r, 0, "Wrote spt")
+    tokens = [(host, "authorization" in headers) for host, _, headers in r.seen]
+    assert tokens == [(API, True), (WEB, False), (FILES, False), (WEB, False), (FILES, False)], tokens
+    r = run(["--output=new", "--token=secret-good"], files=assets(f"https://{FILES}/0?signed"))
+    says(r, 1, f"failed to download {ARCHIVE}: its URL for a token is not one of the GitHub API\n")
+    assert len(r.seen) == 1, r.seen
+
+
+@case
 def releases_have_pages(run, work):
     def pages(count):
         files = {}
@@ -277,6 +302,20 @@ def trouble_has_a_reason(run, work):
 
 
 @case
+def no_output_replaces_the_running_executable(run, work):
+    work.mkdir()
+    binary, link = work / "spt", work / "link"
+    shutil.copyfile(run(["--help"]).binary, binary)
+    binary.chmod(0o755)
+    link.symlink_to("spt")
+    old = binary.read_bytes()
+    for path in (binary, link):
+        r = run(["--yes", "--output", str(path)], files=github(), binary=binary)
+        says(r, 1, f"{path} is the running executable. Leave out --output to update it\n")
+        assert binary.read_bytes() == old and len(r.seen) == 1, r.seen
+
+
+@case
 def only_a_release_replaces_itself(run, work):
     if Update.build["development"]:
         r = run(["--yes"], files=github())
@@ -308,7 +347,7 @@ def only_a_release_replaces_itself(run, work):
     says(r, 0, f"Update complete: installed spt {NEW} at {binary}. Re-run spt to use the new version.\n")
     assert binary.read_bytes() == BINARY and binary.stat().st_mode & 0o777 == 0o511 and link.is_symlink()
     assert {path.name for path in work.iterdir()} == {"spt", "link"}
-    assert subprocess.run([link], check=True, stdout=subprocess.PIPE).stdout.startswith(b"the new one\n")
+    subprocess.run([link], check=True)
 
 
 if __name__ == "__main__":

@@ -7,6 +7,7 @@ use spt_replay::{Archive, Problem, Replay, Target, class, problem};
 use spt_results::stamp;
 use spt_web::{Client, Get, StatusCode, Url};
 use std::{
+    collections::HashSet,
     fs::File,
     io::{BufRead, BufReader, Read, Write},
 };
@@ -39,7 +40,7 @@ pub fn run(args: &[String]) -> Outcome {
         .map_err(|e| refused(Some(&replay), problem(class::ENDPOINT_SELECTION, e)))?;
     let base = configure(&run)?;
     // No step may begin if a later one cannot.
-    if let Err(e) = check(&run, &base, &script) {
+    if let Err(e) = check(&run, &base, &script, &replay.bucket) {
         let e = problem(class::SETTING, e);
         if !generate_only {
             return Err(refused(Some(&replay), e));
@@ -159,9 +160,15 @@ fn workload(replay: &Replay) -> Workload {
 }
 
 /// Whether SPT can run every step of the scenario.
-fn check(run: &spt_cli::Run, base: &Config, script: &str) -> Result<(), String> {
+fn check(run: &spt_cli::Run, base: &Config, script: &str, bucket: &str) -> Result<(), String> {
     let home = run.output.to_string_lossy();
     let events = spt_js::record(script, &Default::default(), &home)?;
+    let commands = events
+        .iter()
+        .any(|event| matches!(event, Event::Command(_)));
+    if cfg!(not(unix)) && (commands || script.contains(".mkdirs();")) {
+        return Err("it prepares item files, which needs Linux or macOS".into());
+    }
     let loads = events.into_iter().filter_map(|event| match event {
         Event::Load(load) => Some(load),
         Event::Command(_) | Event::Sleep(_) => None,
@@ -175,13 +182,57 @@ fn check(run: &spt_cli::Run, base: &Config, script: &str) -> Result<(), String> 
         publish: Arc::new(|_| {}),
     };
     if let Some(fleet) = &run.fleet {
-        return distributed::check(&scenario, run, fleet, &loads).map_err(|(_, e)| e);
+        distributed::check(&scenario, run, fleet, &loads).map_err(|(_, e)| e)?;
+    } else {
+        loads.iter().try_for_each(|load| {
+            let step = scenario.resolve(&load.class, &load.config, &load.appended);
+            let step = step.and_then(|step| scenario.validated(&step));
+            step.map(drop).map_err(StepError::message)
+        })?;
     }
-    loads.iter().try_for_each(|load| {
-        let step = scenario.resolve(&load.class, &load.config, &load.appended);
-        let step = step.and_then(|step| scenario.validated(&step));
-        step.map(drop).map_err(StepError::message)
-    })
+    loads
+        .iter()
+        .flat_map(|load| &load.config)
+        .try_for_each(|settings| stays(settings, bucket, base, &run.output))
+}
+
+/// Refuse lists of this host that lead to another bucket than that of the
+/// user. An archive can name any file, and a step could delete its objects.
+fn stays(
+    settings: &serde_json::Value,
+    bucket: &str,
+    base: &Config,
+    home: &Path,
+) -> Result<(), String> {
+    let count = settings["storage"]["targetBucket"]["count"].as_u64();
+    let count = count.and_then(|count| usize::try_from(count).ok());
+    let several = count.filter(|count| *count > 1).map(|count| {
+        let names = spt_core::buckets::generated(bucket, count);
+        names.map(|names| names.into_iter().collect::<HashSet<_>>())
+    });
+    let several = several.transpose()?.unwrap_or_default();
+    let item = &settings["item"]["input"]["file"];
+    for list in [item, &settings["load"]["op"]["delete"]["input"]["file"]] {
+        // The steps before it make those of the run.
+        let Some(list) = list
+            .as_str()
+            .filter(|list| !Path::new(list).starts_with(home))
+        else {
+            continue;
+        };
+        let items = spt_data::ItemPlan::existing(base.values(), list)
+            .and_then(spt_data::ItemPlan::open)
+            .map_err(|e| format!("the list {list} {e}"))?;
+        let buckets = items.buckets();
+        let own = |name: &str| matches!(name, "") || name == bucket || several.contains(name);
+        if let Some(other) = buckets.names().iter().find(|name| !own(name)) {
+            return Err(format!(
+                "the list {list} names objects of the bucket {other:?}, and this replay is for \
+                 {bucket:?}"
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// A private directory that stays.
@@ -247,7 +298,8 @@ fn confirm() -> Result<(), String> {
         .read_until(b'\n', &mut line)
         .map_err(|e| format!("read replay confirmation: {e}"))?;
     match line.trim_ascii() {
-        b"" => Ok(()),
+        // Without the key, the terminal has only closed its input.
+        b"" if line.ends_with(b"\n") => Ok(()),
         b"q" | b"Q" | b"\x1b" => Err("replay aborted by user".into()),
         _ => Err("replay aborted; press Enter to start or q/Esc to abort".into()),
     }

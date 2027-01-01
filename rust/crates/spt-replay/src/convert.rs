@@ -548,7 +548,14 @@ impl Conversion<'_> {
                 ),
                 "storage-targetBucket-count" => match given.parse::<u32>() {
                     Ok(1) => drop(kept.remove(&(path, None))),
-                    Ok(2..) => drop(kept.insert((path, None), value)),
+                    Ok(2..) => {
+                        let bucket = &self.replay.bucket;
+                        let text = format!(
+                            "step {name} uses {given} buckets, whose names begin with {bucket}-"
+                        );
+                        self.replay.warn(text);
+                        kept.insert((path, None), value);
+                    }
                     _ => {
                         let text = format!(
                             "sets storage.targetBucket.count to {given:?}, which is not a whole \
@@ -677,7 +684,11 @@ impl Conversion<'_> {
             );
             return Err(problem(class::ITEMS, text));
         }
-        // One with the objects of the user stays where it is.
+        if absolute {
+            self.replay.warn(format!(
+                "step {step} uses {raw}, a file of this host that is not in the archive"
+            ));
+        }
         Ok((!absolute).then(|| join(HOME, raw)))
     }
 
