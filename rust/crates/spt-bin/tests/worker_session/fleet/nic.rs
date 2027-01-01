@@ -1,6 +1,6 @@
 use super::*;
 use serde_json::json;
-use spt_bin::distributed::DistributedStep;
+use spt_bin::{Resolved, distributed::DistributedStep};
 use tokio::net::TcpListener;
 
 #[tokio::test]
@@ -17,11 +17,11 @@ async fn expired_bucket_setup_closes_the_session_and_marks_missing_paths() {
             .unwrap();
         let mut fleet = Fleet::new(vec![Member::new(launch(home.path()).await)]);
         let cancel = Arc::new(AtomicBool::new(false));
-        let (inputs, mut collection) =
-            DistributedStep::validate(&config, home.path(), StepKind::Ordinary)
-                .unwrap()
-                .prepare(&spt_bin::build(), &cancel)
-                .unwrap();
+        let step = Resolved::ordinary(config.clone());
+        let (inputs, mut collection) = DistributedStep::validate(&step, home.path())
+            .unwrap()
+            .prepare(&spt_bin::build(), &cancel)
+            .unwrap();
         let publish: spt_api::Publisher = Arc::new(|_| panic!("unexpected metrics"));
         let (result, _pending) = tokio::join!(
             collection.observe(&mut fleet, inputs, cancel, &publish),
@@ -75,11 +75,11 @@ async fn idle_cleanup_still_checks_each_selected_interface() {
                 .unwrap();
             let cancel = Arc::new(AtomicBool::new(false));
             let publish: spt_api::Publisher = Arc::new(|_| {});
-            let (inputs, mut collection) =
-                DistributedStep::validate(&config, home.path(), StepKind::Ordinary)
-                    .unwrap()
-                    .prepare(&spt_bin::build(), &cancel)
-                    .unwrap();
+            let step = Resolved::ordinary(config.clone());
+            let (inputs, mut collection) = DistributedStep::validate(&step, home.path())
+                .unwrap()
+                .prepare(&spt_bin::build(), &cancel)
+                .unwrap();
             let result = collection
                 .observe(&mut fleet, inputs, cancel, &publish)
                 .await;

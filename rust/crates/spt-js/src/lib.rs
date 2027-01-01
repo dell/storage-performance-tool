@@ -254,6 +254,8 @@ fn dispatch(
             | "ListLoad"
             | "NoopLoad"
             | "MixedLoad"
+            | "PipelineLoad"
+            | "WeightedLoad"
     ) {
         return Err("unsupported load class in the linear runtime");
     }

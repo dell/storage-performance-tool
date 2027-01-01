@@ -10,7 +10,11 @@ pub fn before(scenario: &Scenario, run: &Run) {
     let plain = |step: &spt_cli::Step| {
         scenario
             .resolve(&step.class, &step.overlay, &[])
-            .is_ok_and(|(config, _)| !spt_core::uses_rdma(config.values()))
+            .is_ok_and(|step| {
+                step.each()
+                    .iter()
+                    .all(|load| !spt_core::uses_rdma(load.values()))
+            })
     };
     if run.rdma && run.steps.iter().any(plain) {
         warn("S3-RDMA is disabled by an engine override. Payloads use HTTP".into());

@@ -39,7 +39,7 @@
                 if (appended.length) throw new Error(name + ": config() has to come before append()");
                 return load(name, supported, merge(overlay, JSON.parse(encode(patch))));
             },
-            append: name !== "MixedLoad" ? unsupported :
+            append: !["MixedLoad", "PipelineLoad", "WeightedLoad"].includes(name) ? unsupported :
                 patch => load(name, supported, overlay, [...appended, merge({}, JSON.parse(encode(patch)))]),
             run,
             start() {
@@ -61,11 +61,10 @@
         });
     }
     for (const name of ["Load", "PreconditionLoad", "CreateLoad", "ReadLoad", "DeleteLoad", "ListLoad", "NoopLoad",
-        "MixedLoad"]) {
+        "MixedLoad", "PipelineLoad", "WeightedLoad"]) {
         globalThis[name] = load(name, true);
     }
-    for (const name of ["PipelineLoad", "WeightedLoad", "UpdateLoad",
-        "StatLoad", "ReadVerifyLoad", "ReadRandomRangeLoad", "ReadVerifyRandomRangeLoad",
+    for (const name of ["UpdateLoad", "StatLoad", "ReadVerifyLoad", "ReadRandomRangeLoad", "ReadVerifyRandomRangeLoad",
         "UpdateRandomRangeLoad"]) {
         globalThis[name] = load(name, false);
     }

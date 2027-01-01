@@ -1,0 +1,424 @@
+//! A step with several loads, which all run at the same time.
+use super::*;
+use crate::driver::{
+    paths::Bound,
+    stages::{Stage, Staged, Weights},
+};
+use spt_engine::{Limits, Report, Workload};
+use spt_metrics::native::{Rows, StepMetrics};
+use std::{collections::HashSet, path::Path, thread, time::Duration};
+
+/// What only all loads together can get wrong.
+pub(super) fn check(loads: &[ValidatedLoad]) -> Result<(), StepError> {
+    let weighted = |load: &ValidatedLoad| load.place.kind == StepKind::Weighted;
+    if loads.iter().all(weighted) {
+        let has_weight = |load: &ValidatedLoad| load.stage.is_some_and(|s| s.has_weight());
+        if !loads.iter().any(has_weight) {
+            return Err("no load of the step has a load.op.weight above 0".into());
+        }
+    }
+    let mut files = HashSet::new();
+    for file in loads.iter().filter_map(|load| load.output.as_ref()) {
+        if !files.insert(file) {
+            return Err("every load of a step needs an item.output.file of its own".into());
+        }
+    }
+    Ok(())
+}
+
+struct Load {
+    id: String,
+    redacted: Value,
+    limits: Limits,
+    step: Arc<Step>,
+}
+
+impl Load {
+    fn stage(&self) -> &Stage {
+        self.step.plan.stage.as_ref().expect("one of several loads")
+    }
+
+    /// The other loads have `taken` threads on the first processors.
+    fn run(&self, stop: &AtomicBool, taken: usize) -> Result<Report, String> {
+        /// Nothing may wait for a load that has ended, however it did.
+        struct End<'a>(&'a Stage, &'a AtomicBool);
+        impl Drop for End<'_> {
+            fn drop(&mut self) {
+                self.0.end();
+                if thread::panicking() {
+                    self.1.store(true, Relaxed);
+                }
+            }
+        }
+        let _end = End(self.stage(), stop);
+        let step = self.step.clone();
+        let result = match step.paths.clone() {
+            _ if step.plan.items.is_empty() => Ok(Report {
+                stop: Stop::Exhausted,
+                totals: Default::default(),
+                error: None,
+            }),
+            Some(paths) => self.engage(
+                Bound {
+                    step,
+                    paths,
+                    shards: self.limits.shards,
+                    evidence: None,
+                },
+                stop,
+                taken,
+            ),
+            None => {
+                let plan = step.plan.clone();
+                let work = Arc::new(Staged(step, plan));
+                spt_engine::run_beside(work, self.limits, stop, taken)
+            }
+        };
+        if !matches!(&result, Ok(report) if report.error.is_none()) {
+            // Without it, the step cannot succeed any more.
+            stop.store(true, Relaxed);
+        }
+        result
+    }
+
+    fn engage<W: Workload>(
+        &self,
+        work: W,
+        stop: &AtomicBool,
+        taken: usize,
+    ) -> Result<Report, String> {
+        let work = Arc::new(Staged(Arc::new(work), self.step.plan.clone()));
+        spt_engine::run_beside(work, self.limits, stop, taken)
+    }
+}
+
+struct Loads<'a> {
+    all: Vec<Load>,
+    /// Of the step.
+    dir: &'a Path,
+}
+
+impl Loads<'_> {
+    fn rows(&self) -> Rows<'_> {
+        Rows::of(self.metrics())
+    }
+
+    fn metrics(&self) -> impl Iterator<Item = &StepMetrics> {
+        self.all.iter().map(|load| &load.step.metrics)
+    }
+
+    /// Run all of them until the last one has ended.
+    fn run(
+        &self,
+        cancel: &AtomicBool,
+        mut observe: impl FnMut(Rows<'_>),
+    ) -> Vec<Result<Report, String>> {
+        let stop = AtomicBool::new(false);
+        thread::scope(|scope| {
+            let mut taken = 0;
+            let mut runs = Vec::with_capacity(self.all.len());
+            for load in &self.all {
+                let (before, stop) = (taken, &stop);
+                runs.push(scope.spawn(move || load.run(stop, before)));
+                taken += load.limits.shards;
+            }
+            let mut failure = None;
+            let mut observed = Instant::now();
+            while !runs.iter().all(|run| run.is_finished()) {
+                if cancel.load(Relaxed) {
+                    stop.store(true, Relaxed);
+                }
+                for (load, run) in self.all.iter().zip(&runs) {
+                    // Nobody else tells its rows that time goes on.
+                    if run.is_finished() {
+                        load.step.metrics.mark_scheduling_ended();
+                        load.step.metrics.tick(0, 0);
+                    }
+                }
+                if failure.is_none() && self.rows().write_periodic(self.dir).is_err() {
+                    failure = Some("cannot write periodic metrics");
+                    stop.store(true, Relaxed);
+                }
+                if observed.elapsed() >= Duration::from_millis(500) {
+                    observe(self.rows());
+                    observed = Instant::now();
+                }
+                thread::sleep(Duration::from_millis(10));
+            }
+            let mut results: Vec<_> = runs
+                .into_iter()
+                .map(|run| run.join().unwrap_or_else(|_| Err("a load panicked".into())))
+                .collect();
+            if let (Some(reason), Some(Ok(first))) = (failure, results.first_mut()) {
+                first.stop = Stop::Error;
+                first.error.get_or_insert(reason.into());
+            }
+            results
+        })
+    }
+}
+
+/// How a step has ended whose loads ended like this. What went wrong in one
+/// of them went wrong in the step.
+fn together(reports: &[Report]) -> Report {
+    let severity = |stop: Stop| match stop {
+        Stop::Error => 6,
+        Stop::Cancelled => 5,
+        Stop::Deadline => 4,
+        Stop::FailureLimit => 3,
+        Stop::NoByteProgress => 2,
+        Stop::ByteLimit => 1,
+        Stop::Exhausted => 0,
+    };
+    let stops = reports.iter().map(|report| report.stop);
+    let mut all = Report {
+        stop: stops
+            .max_by_key(|stop| severity(*stop))
+            .unwrap_or(Stop::Exhausted),
+        totals: Default::default(),
+        error: reports.iter().find_map(|report| report.error.clone()),
+    };
+    for report in reports {
+        all.totals.add_assign(report.totals);
+    }
+    all
+}
+
+impl PreparedStep {
+    /// Run all loads of a step at the same time.
+    pub(super) fn run_several(
+        self,
+        dir: &Path,
+        cancel: &AtomicBool,
+        publish: &Publisher,
+        mut share: Option<Share<'_>>,
+    ) -> Result<(), String> {
+        let Self {
+            id,
+            documents,
+            kind,
+            mut loads,
+            ..
+        } = self;
+        // A weighted load can have an ID of its own, and so a directory. A
+        // worker leaves that to its controller.
+        let mut beside: Vec<(String, PathBuf)> = Vec::new();
+        for load in loads.iter().filter(|load| share.is_none() && load.id != id) {
+            if beside.iter().all(|(other, _)| *other != load.id) {
+                let path = artifacts::open_beside(dir, &load.id, &documents)?;
+                beside.push((load.id.clone(), path));
+            }
+        }
+        let mut received = share.as_mut().map(|share| std::mem::take(&mut share.items));
+        for (i, load) in loads.iter_mut().enumerate() {
+            let file = match &mut received {
+                Some(files) => files[i].take(),
+                None => (load.output.as_ref())
+                    .map(|path| {
+                        File::create_new(path).map_err(|_| "cannot create fresh item output")
+                    })
+                    .transpose()?,
+            };
+            load.plan.output = file.map(|file| Mutex::new(BufWriter::new(file)));
+        }
+        let paths: Vec<_> = (loads.iter())
+            .map(|load| load.target.as_ref().and_then(|target| target.paths.clone()))
+            .collect();
+        // First those that can create a bucket. The others may need it.
+        let creates =
+            |load: &PreparedLoad| load.target.as_ref().is_some_and(driver::Target::creates);
+        let mut order: Vec<_> = (0..loads.len()).collect();
+        order.sort_by_key(|&i| !creates(&loads[i]));
+        let mut clients: Vec<_> = loads.iter().map(|_| None).collect();
+        for i in order {
+            let target = loads[i].target.take();
+            clients[i] = target.map(|target| target.connect(cancel)).transpose()?;
+        }
+        let settings: Vec<_> = (loads.iter())
+            .map(|load| load.stage.expect("one of several loads"))
+            .collect();
+        let stages = if kind == StepKind::Pipeline {
+            Stage::pipeline(&settings)
+        } else {
+            let weights = Arc::new(weights(&loads));
+            if let Some(note) = weights.note().filter(|_| share.is_none()) {
+                artifacts::log(dir, "messages.log", stages::WEIGHTED, [("INFO", note)])
+                    .map_err(|_| "cannot write the notes of the step")?;
+            }
+            Stage::weighted(&weights, loads.len())
+        };
+        let metrics = MetricsConfig::start_loads(loads.iter().map(|load| {
+            let PreparedLoad { limits, plan, .. } = load;
+            (
+                load.metrics.clone(),
+                &*load.id,
+                plan.op,
+                limits.concurrency,
+                limits.shards,
+            )
+        }));
+        let parts = loads
+            .into_iter()
+            .zip(stages)
+            .zip(clients)
+            .zip(paths)
+            .zip(metrics);
+        let all = parts.map(|((((mut load, stage), client), paths), metrics)| {
+            load.plan.stage = Some(stage);
+            Load {
+                id: load.id,
+                redacted: load.redacted,
+                limits: load.limits,
+                step: Arc::new(Step {
+                    plan: Arc::new(load.plan),
+                    client,
+                    paths,
+                    metrics,
+                    byte_limit: load.byte_limit,
+                    directory: dir.to_owned(),
+                    publish: publish.clone(),
+                    progress: None,
+                    last_publish: Mutex::new(Instant::now()),
+                    kind,
+                }),
+            }
+        });
+        let loads = Loads {
+            all: all.collect(),
+            dir,
+        };
+        let observe = |rows: Rows<'_>| match &share {
+            Some(share) => {
+                if let Some(cut) = rows.progress() {
+                    share.progress.publish(cut);
+                }
+            }
+            None => publish(rows.json()),
+        };
+        let reports: Result<Vec<_>, _> = loads.run(cancel, observe).into_iter().collect();
+        let mut reports = reports?;
+        // The measured time ends before the devices are released.
+        loads.rows().finish();
+        for (load, report) in loads.all.iter().zip(&mut reports) {
+            if let Some(paths) = &load.step.paths
+                && let Err(reason) = paths.release()
+            {
+                report.error.get_or_insert(reason);
+            }
+        }
+        if share.is_some() {
+            observe(loads.rows());
+        }
+        let mut flushed = Ok(());
+        for output in loads
+            .all
+            .iter()
+            .filter_map(|load| load.step.plan.output.as_ref())
+        {
+            flushed = flushed.and(output.lock().unwrap().flush());
+        }
+        let total = together(&reports);
+        let finished: Vec<_> = loads
+            .all
+            .iter()
+            .zip(&reports)
+            .map(|(load, report)| artifacts::Finished {
+                step: &load.step,
+                redacted: &load.redacted,
+                shards: load.limits.shards,
+                report,
+            })
+            .collect();
+        artifacts::finish(dir, &id, &finished, &total, None)
+            .map_err(|_| "cannot write terminal evidence")?;
+        flushed.map_err(|_| "cannot flush item handoff")?;
+        loads
+            .explain(&id, &reports)
+            .map_err(|_| "cannot write the notes of the step")?;
+        loads
+            .write_rows(&id, &beside)
+            .map_err(|_| "cannot write step results")?;
+        if let Some(share) = share {
+            loads.rows().export(share.statistics)?;
+        }
+        let counted = loads.metrics().map(StepMetrics::totals);
+        let reconciled = counted.zip(&reports).all(|((ok, failed, _), report)| {
+            let totals = report.totals;
+            totals.is_terminally_reconciled() && (ok, failed) == (totals.accepted, totals.failed)
+        });
+        let verdict = Verdict {
+            cancelled: total.stop == Stop::Cancelled || cancel.load(Relaxed),
+            stalled: reports.iter().any(|r| r.stop == Stop::NoByteProgress),
+            reconciled,
+            succeeded: total.totals.accepted,
+            failed: total.totals.failed,
+            nothing: false,
+            error: total.error,
+        };
+        if verdict.stalled {
+            artifacts::complain(dir, NO_PROGRESS)
+                .map_err(|_| "cannot write byte progress failure evidence")?;
+        }
+        let mut row = loads.rows().json();
+        set_state(&mut row, verdict.state());
+        publish(row);
+        verdict.result()
+    }
+}
+
+fn weights(loads: &[PreparedLoad]) -> Weights {
+    let shares: Vec<_> = loads
+        .iter()
+        .map(|load| {
+            let items = load.plan.items.len();
+            let count = if items == Some(0) {
+                items
+            } else {
+                load.limits.count
+            };
+            let settings = load.stage.expect("one of several loads");
+            (settings, count, items, load.limits.concurrency)
+        })
+        .collect();
+    Weights::new(&shares)
+}
+
+impl Loads<'_> {
+    /// Say what each load got from the one before it, and what went wrong.
+    fn explain(&self, id: &str, reports: &[Report]) -> std::io::Result<()> {
+        for (i, (load, report)) in self.all.iter().zip(reports).enumerate() {
+            let n = i + 1;
+            if let Some(given) = load.stage().given() {
+                let tried = report.totals.attempted();
+                let note = format!(
+                    "{id}: load {n} got {given} objects from load {i} and attempted {tried} operations"
+                );
+                artifacts::log(self.dir, "messages.log", stages::PIPELINE, [("INFO", note)])?;
+            }
+            if let Some(reason) = load.step.plan.storage_error.get() {
+                let failed = report.totals.failed;
+                let text =
+                    format!("Load {n}: {failed} storage operations failed. First error: {reason}");
+                artifacts::complain(self.dir, &text)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Each row goes to the directory with its ID. The observations over time
+    /// are in that of the step.
+    fn write_rows(&self, id: &str, beside: &[(String, PathBuf)]) -> std::io::Result<()> {
+        self.rows().write_periodic(self.dir)?;
+        let of = |wanted: &str| {
+            let loads = self.all.iter().filter(move |load| load.id == wanted);
+            Rows::of(loads.map(|load| &load.step.metrics))
+        };
+        if beside.is_empty() {
+            return self.rows().write_summary(self.dir, 1);
+        }
+        of(id).write_summary(self.dir, 1)?;
+        beside
+            .iter()
+            .try_for_each(|(id, dir)| of(id).write_summary(dir, 1))
+    }
+}

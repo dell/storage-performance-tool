@@ -82,7 +82,7 @@ pub fn limits(v: &Value) -> Result<Limits, String> {
     Ok(limits)
 }
 
-pub fn verify(v: &Value, trusted: bool) -> Result<(), String> {
+pub fn verify(v: &Value, trusted: bool, kind: StepKind) -> Result<(), String> {
     // Cargo unifies the configuration crate's optional schema profiles when
     // testing the whole workspace. Only dispatch drivers linked in this binary.
     if !matches!(
@@ -132,6 +132,11 @@ pub fn verify(v: &Value, trusted: bool) -> Result<(), String> {
         "/item/output/delay",
         "/output/metrics/threshold",
     ] {
+        // The delay is for the next load. The last one has the setting of
+        // the step, but nothing to delay.
+        if kind == StepKind::Pipeline && key == "/item/output/delay" {
+            continue;
+        }
         if let Some(value) = v.pointer(key)
             && value.as_f64() != Some(0.0)
             && value != "0"

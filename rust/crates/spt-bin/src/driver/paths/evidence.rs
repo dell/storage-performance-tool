@@ -46,6 +46,8 @@ impl Counts {
 
 struct Csv<'a> {
     out: BufWriter<File>,
+    /// The place of the load in its step.
+    context: usize,
     run: i64,
     id: &'a str,
     rdma: Option<&'a rdma::Shared>,
@@ -68,7 +70,7 @@ impl Csv<'_> {
             fields[5] = "end".into();
             fields[23] = complete.to_string();
         } else {
-            fields[4] = "0".into();
+            fields[4] = self.context.to_string();
             fields[5] = if path.is_some() {
                 "path"
             } else if nic.is_some() {
@@ -135,32 +137,27 @@ impl Csv<'_> {
     }
 }
 
-impl Paths {
-    pub(crate) fn clients(&self) -> impl Iterator<Item = &ClientConfig> {
-        self.routes.iter().map(|r| &r.client)
-    }
+/// The place of a load in its step, its paths, and how it ended with the bytes
+/// that it moved.
+pub(crate) type Load<'a> = (usize, &'a Paths, Option<(&'a spt_engine::Report, u64)>);
 
-    pub(crate) fn write(
-        &self,
-        dir: &Path,
-        run: i64,
-        id: &str,
-        terminal: Option<(&spt_engine::Report, u64)>,
-    ) -> io::Result<()> {
-        let file = File::create_new(dir.join("nic.paths.csv"))?;
-        let complete = self.write_csv(file, run, id, |total| {
-            terminal.is_some_and(|(report, bytes)| total.matches(report, bytes))
-        })?;
-        let mut messages = File::options()
-            .append(true)
-            .open(dir.join("messages.log"))?;
-        writeln!(messages, "NIC paths recorded in nic.paths.csv")?;
-        for code in &self.warnings {
+/// Write what the paths of every load of a step did.
+pub(crate) fn write(dir: &Path, run: i64, id: &str, loads: &[Load<'_>]) -> io::Result<()> {
+    let file = File::create_new(dir.join("nic.paths.csv"))?;
+    let complete = write_csv(file, run, id, loads, |total, terminal| {
+        terminal.is_some_and(|(report, bytes)| total.matches(report, bytes))
+    })?;
+    let mut messages = File::options()
+        .append(true)
+        .open(dir.join("messages.log"))?;
+    writeln!(messages, "NIC paths recorded in nic.paths.csv")?;
+    for (_, paths, _) in loads {
+        for code in &paths.warnings {
             writeln!(messages, "NIC plan warning: {code}")?;
         }
-        if let Some(rdma) = &self.rdma {
+        if let Some(rdma) = &paths.rdma {
             let ts = spt_core::format_spt_iso8601_utc(std::time::SystemTime::now());
-            let names = self.nics.iter().map(|nic| nic.name.as_str());
+            let names = paths.nics.iter().map(|nic| nic.name.as_str());
             for line in rdma.report(names) {
                 writeln!(
                     messages,
@@ -168,12 +165,60 @@ impl Paths {
                 )?;
             }
         }
-        if !complete && terminal.is_some() {
-            return Err(io::Error::other(
-                "NIC paths disagree with operation custody",
-            ));
+    }
+    if !complete && loads.iter().all(|(.., terminal)| terminal.is_some()) {
+        return Err(io::Error::other(
+            "NIC paths disagree with operation custody",
+        ));
+    }
+    Ok(())
+}
+
+fn write_csv(
+    file: File,
+    run: i64,
+    id: &str,
+    loads: &[Load<'_>],
+    check: impl Fn(&Counts, Option<(&spt_engine::Report, u64)>) -> bool,
+) -> io::Result<bool> {
+    let mut csv = Csv {
+        out: BufWriter::new(file),
+        context: 0,
+        run,
+        id,
+        rdma: None,
+    };
+    writeln!(csv.out, "{HEADER}")?;
+    let mut total = Counts::default();
+    let mut complete = true;
+    for (context, paths, terminal) in loads {
+        csv.context = *context;
+        csv.rdma = paths.rdma.as_ref();
+        let mut sum = Counts::default();
+        for (i, nic) in paths.nics.iter().enumerate() {
+            for path in &paths.routes[nic.first..nic.first + nic.count] {
+                let counts = path.totals.lock().unwrap();
+                csv.row(Some((i, nic)), Some(path), &counts, None)?;
+                sum.add(&counts);
+            }
         }
-        Ok(())
+        for nic in paths.nics.iter().enumerate() {
+            csv.row(Some(nic), None, &Counts::default(), None)?;
+        }
+        csv.row(None, None, &Counts::default(), None)?;
+        complete &= check(&sum, *terminal);
+        total.add(&sum);
+    }
+    // One load over RDMA is enough for its columns.
+    csv.rdma = loads.iter().find_map(|(_, paths, _)| paths.rdma.as_ref());
+    csv.row(None, None, &total, Some(complete))?;
+    csv.out.flush()?;
+    Ok(complete)
+}
+
+impl Paths {
+    pub(crate) fn clients(&self) -> impl Iterator<Item = &ClientConfig> {
+        self.routes.iter().map(|r| &r.client)
     }
 
     #[cfg(all(
@@ -182,39 +227,13 @@ impl Paths {
     ))]
     pub(crate) fn idle_csv(&self, run: i64, id: &str) -> io::Result<File> {
         let file = tempfile::tempfile()?;
-        self.write_csv(file.try_clone()?, run, id, |total| total.attempts() == 0)?;
-        Ok(file)
-    }
-
-    fn write_csv(
-        &self,
-        file: File,
-        run: i64,
-        id: &str,
-        check: impl FnOnce(&Counts) -> bool,
-    ) -> io::Result<bool> {
-        let mut csv = Csv {
-            out: BufWriter::new(file),
+        write_csv(
+            file.try_clone()?,
             run,
             id,
-            rdma: self.rdma.as_ref(),
-        };
-        writeln!(csv.out, "{HEADER}")?;
-        let mut total = Counts::default();
-        for (i, nic) in self.nics.iter().enumerate() {
-            for path in &self.routes[nic.first..nic.first + nic.count] {
-                let counts = path.totals.lock().unwrap();
-                csv.row(Some((i, nic)), Some(path), &counts, None)?;
-                total.add(&counts);
-            }
-        }
-        for nic in self.nics.iter().enumerate() {
-            csv.row(Some(nic), None, &Counts::default(), None)?;
-        }
-        csv.row(None, None, &Counts::default(), None)?;
-        let complete = check(&total);
-        csv.row(None, None, &total, Some(complete))?;
-        csv.out.flush()?;
-        Ok(complete)
+            &[(0, self, None)],
+            |total, _| total.attempts() == 0,
+        )?;
+        Ok(file)
     }
 }

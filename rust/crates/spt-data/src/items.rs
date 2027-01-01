@@ -129,12 +129,17 @@ impl ItemPlan {
     /// operations. With `apart` they have names that no other step gives, even
     /// if its naming seed is the same.
     pub fn generated(config: &Value, apart: bool) -> Result<Self, ItemError> {
-        let mut plan = Self::parse(&without_input(config), "CREATE")?;
-        plan.source = match plan.source {
-            Input::Generated(names) if apart => Input::Generated(names.apart()),
+        let plan = Self::parse(&without_input(config), "CREATE")?;
+        Ok(if apart { plan.apart() } else { plan })
+    }
+
+    /// Give new objects names that no other step or load gives.
+    pub fn apart(mut self) -> Self {
+        self.source = match self.source {
+            Input::Generated(names) if self.ring.is_some() => Input::Generated(names.apart()),
             source => source,
         };
-        Ok(plan)
+        self
     }
 
     /// The objects that the load before this one in a pipeline finishes. What

@@ -1,5 +1,7 @@
 //! Dedicated authenticated worker entry point. No scenario or CLI parsing.
-use super::{PreparedStep, Received, Share, ValidatedStep, driver, integrity, listing, settings};
+use super::{
+    PreparedStep, Received, Resolved, Share, ValidatedStep, driver, integrity, listing, settings,
+};
 use spt_cluster::{
     inventory::Inventory,
     session::{Artifact, Finished, Prepared, Progress, StepInput},
@@ -35,7 +37,7 @@ pub fn prepare(input: StepInput, stop: &AtomicBool, workspace: &Path) -> Option<
     let (kind, idle) = (input.kind, input.idle());
     let config = input.config;
     config.check_participant().ok()?;
-    settings::verify(config.values(), true).ok()?;
+    settings::verify(config.values(), true, kind).ok()?;
     let op = settings::operation(config.values(), kind).ok()?;
     let canonical = integrity::Settings::parse(config.values(), op, kind)
         .ok()?
@@ -58,22 +60,21 @@ pub fn prepare(input: StepInput, stop: &AtomicBool, workspace: &Path) -> Option<
         .permissions(std::fs::Permissions::from_mode(0o700))
         .tempdir_in(workspace)
         .ok()?;
-    let mut validated =
-        ValidatedStep::resolved(&config, root.path().to_owned(), true, kind, received).ok()?;
+    let run = config.values()["run"]["id"].as_i64()?;
+    let resolved = Resolved::received(kind, vec![config])?;
+    let home = root.path().to_owned();
+    let mut validated = ValidatedStep::resolved(&resolved, home, true, vec![received]).ok()?;
     // An empty shard has no object from which to infer a bucket. It
     // still has to resolve and bind every path before voting Prepared.
     let mut idle_paths = None;
     if idle
-        && let Some(target) = validated.target.take()
+        && let Some(load) = validated.loads.first_mut()
+        && let Some(target) = load.target.take()
         && let Some(paths) = target
-            .idle_paths(&mut validated.limits, &|| stop.load(Ordering::Acquire))
+            .idle_paths(&mut load.limits, &|| stop.load(Ordering::Acquire))
             .ok()?
     {
-        idle_paths = Some(
-            paths
-                .idle_csv(config.values()["run"]["id"].as_i64()?, &validated.id)
-                .ok()?,
-        );
+        idle_paths = Some(paths.idle_csv(run, &validated.id).ok()?);
     }
     let step = validated
         .open(true, &|| stop.load(Ordering::Acquire))
@@ -95,7 +96,7 @@ pub fn prepare(input: StepInput, stop: &AtomicBool, workspace: &Path) -> Option<
 
 impl Prepared for Participant {
     fn setup(mut self, provision: bool, stop: &AtomicBool) -> Option<Self> {
-        if let Some(target) = self.step.as_mut().and_then(|step| step.target.as_mut()) {
+        for target in self.step.iter_mut().flat_map(PreparedStep::targets) {
             target.check(provision, stop).ok()?;
         }
         Some(self)
@@ -106,7 +107,8 @@ impl Prepared for Participant {
     }
 
     fn operation_wait(&self) -> Option<u64> {
-        self.step.as_ref().map(|step| step.limits.drain.as_secs())
+        let loads = &self.step.as_ref()?.loads;
+        loads.iter().map(|load| load.limits.drain.as_secs()).max()
     }
 
     fn execute(self, stop: &AtomicBool) -> Finished {
@@ -143,7 +145,8 @@ impl Participant {
             finished.attach(Artifact::Custody, evidence).ok()?;
             return Some(finished);
         };
-        let bound = step.target.as_ref().is_some_and(|t| t.paths.is_some());
+        let targets = step.loads.iter().filter_map(|load| load.target.as_ref());
+        let bound = targets.into_iter().any(|target| target.paths.is_some());
         let directory = root.path().join("log").join(&step.id);
         let last = Arc::new(Mutex::new(None));
         let row = last.clone();
@@ -155,7 +158,7 @@ impl Participant {
             .ok()?;
         let share = Share {
             statistics: &mut statistics,
-            items: items.as_ref().map(File::try_clone).transpose().ok()?,
+            items: vec![items.as_ref().map(File::try_clone).transpose().ok()?],
             progress,
         };
         let outcome = step.execute_share(stop, &publish, Some(share));

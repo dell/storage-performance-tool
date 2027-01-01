@@ -115,6 +115,11 @@ impl Settings {
                 "storage.integrity.mode=metadata needs storage.driver.type s3 or s3-rdma".into(),
             );
         }
+        if kind.several() {
+            return Err(
+                "storage.integrity.mode=metadata is unavailable in a step of several loads".into(),
+            );
+        }
         let known = matches!(
             op,
             OpType::Create | OpType::Read | OpType::List | OpType::Delete

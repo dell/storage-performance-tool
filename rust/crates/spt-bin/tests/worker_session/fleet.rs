@@ -374,7 +374,7 @@ async fn halt_keeps_evidence_past_the_default_exit_timeout() {
 
 #[tokio::test]
 async fn verified_receipts_create_complete_or_partial_results_in_plan_order() {
-    use spt_bin::distributed::DistributedStep;
+    use spt_bin::{Resolved, distributed::DistributedStep};
     use std::sync::Mutex;
     use std::time::SystemTime;
     if spt_bin::build().status() != RecordStatus::Complete {
@@ -433,7 +433,8 @@ async fn verified_receipts_create_complete_or_partial_results_in_plan_order() {
                     .merge(&serde_json::json!({"item-input-file":items}))
                     .unwrap();
             }
-            let plan = DistributedStep::validate(&config, home.path(), StepKind::Ordinary).unwrap();
+            let step = Resolved::ordinary(config.clone());
+            let plan = DistributedStep::validate(&step, home.path()).unwrap();
             let (inputs, collection) = plan.prepare(&spt_bin::build(), &cancel).unwrap();
             for input in &inputs {
                 let wire = String::from_utf8(input.config.encode_participant().unwrap()).unwrap();
@@ -534,7 +535,7 @@ async fn verified_receipts_create_complete_or_partial_results_in_plan_order() {
 
 #[tokio::test]
 async fn verified_receipts_preserve_unresolved_custody_on_halt() {
-    use spt_bin::distributed::DistributedStep;
+    use spt_bin::{Resolved, distributed::DistributedStep};
     use std::time::SystemTime;
     if spt_bin::build().status() != RecordStatus::Complete {
         return;
@@ -548,7 +549,8 @@ async fn verified_receipts_preserve_unresolved_custody_on_halt() {
         base.merge(&serde_json::json!({"load-op-wait-limit":1,"item-output-file":dest}))
             .unwrap();
         let cancel = Arc::new(AtomicBool::new(false));
-        let plan = DistributedStep::validate(&base, home.path(), StepKind::Ordinary).unwrap();
+        let step = Resolved::ordinary(base.clone());
+        let plan = DistributedStep::validate(&step, home.path()).unwrap();
         let (inputs, collection) = plan.prepare(&spt_bin::build(), &cancel).unwrap();
         let started = SystemTime::now();
         let (slots, _socket) = tokio::join!(fleet.run(inputs, cancel.clone()), async {
@@ -581,7 +583,7 @@ async fn verified_receipts_preserve_unresolved_custody_on_halt() {
 
 #[tokio::test]
 async fn progress_precedes_verified_receipts_on_real_workers() {
-    use spt_bin::distributed::DistributedStep;
+    use spt_bin::{Resolved, distributed::DistributedStep};
     use std::sync::Mutex;
     if spt_bin::build().status() != RecordStatus::Complete {
         return;
@@ -603,7 +605,8 @@ async fn progress_precedes_verified_receipts_on_real_workers() {
                 "output-metrics-average-period":"1s"
             }))
             .unwrap();
-        let plan = DistributedStep::validate(&config, home.path(), StepKind::Ordinary).unwrap();
+        let step = Resolved::ordinary(config.clone());
+        let plan = DistributedStep::validate(&step, home.path()).unwrap();
         let (inputs, mut collection) = plan.prepare(&spt_bin::build(), &cancel).unwrap();
 
         let execution = collection
@@ -703,7 +706,7 @@ async fn only_entry_provisions_and_a_peer_bucket_failure_prevents_object_request
 
 #[tokio::test]
 async fn losing_a_running_worker_is_a_failure_even_when_the_survivor_halts() {
-    use spt_bin::distributed::DistributedStep;
+    use spt_bin::{Resolved, distributed::DistributedStep};
     use std::sync::Mutex;
     if spt_bin::build().status() != RecordStatus::Complete {
         return;
@@ -738,7 +741,8 @@ async fn losing_a_running_worker_is_a_failure_even_when_the_survivor_halts() {
                 "item-output-file":home.path().join("survivors.csv")
             }))
             .unwrap();
-        let plan = DistributedStep::validate(&config, home.path(), StepKind::Ordinary).unwrap();
+        let step = Resolved::ordinary(config.clone());
+        let plan = DistributedStep::validate(&step, home.path()).unwrap();
         let (inputs, mut collection) = plan.prepare(&spt_bin::build(), &cancel).unwrap();
 
         let execution = collection
@@ -780,34 +784,35 @@ async fn losing_a_running_worker_is_a_failure_even_when_the_survivor_halts() {
 #[tokio::test]
 async fn bad_fleet_inputs_fail_before_artifacts_or_transfer() {
     use serde_json::json;
-    use spt_bin::distributed::DistributedStep;
+    use spt_bin::{Resolved, distributed::DistributedStep};
     use std::fs;
     let home = tempfile::tempdir().unwrap();
     let file = home.path().join("out.csv");
     let mut base = sample("create", 6).config;
     base.merge(&json!({"load-step-node-addrs":["other"],"item-output-file":file,"item-naming-type":"random","item-naming-seed":42})).unwrap();
-    assert!(DistributedStep::validate(&base, home.path(), StepKind::Ordinary).is_err());
+    assert!(DistributedStep::validate(&Resolved::ordinary(base.clone()), home.path()).is_err());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let mut s3 = s3_input(&listener).config;
     s3.merge(&json!({"item-output-path":"","item-output-file":file}))
         .unwrap();
-    assert!(DistributedStep::validate(&s3, home.path(), StepKind::Ordinary).is_err());
+    assert!(DistributedStep::validate(&Resolved::ordinary(s3.clone()), home.path()).is_err());
     let mut sharded = s3.clone();
     sharded.merge(&json!({"item-naming-shards":4})).unwrap();
-    assert!(DistributedStep::validate(&sharded, home.path(), StepKind::Ordinary).is_err());
+    assert!(DistributedStep::validate(&Resolved::ordinary(sharded.clone()), home.path()).is_err());
     sharded
         .merge(&json!({"item-naming-prefix":"bucket/key-"}))
         .unwrap();
-    DistributedStep::validate(&sharded, home.path(), StepKind::Ordinary).unwrap();
+    DistributedStep::validate(&Resolved::ordinary(sharded.clone()), home.path()).unwrap();
     sharded
         .merge(&json!({"item-naming-prefix":"","item-output-path":"/bucket"}))
         .unwrap();
-    DistributedStep::validate(&sharded, home.path(), StepKind::Ordinary).unwrap();
+    DistributedStep::validate(&Resolved::ordinary(sharded.clone()), home.path()).unwrap();
     let source = home.path().join("source.csv");
     fs::write(&source, "/bucket/valid,0,1024,0/0\nbucketless,0,1024,0/0\n").unwrap();
     s3.merge(&json!({"load-op-type":"read","item-input-file":source,"item-input-path":""}))
         .unwrap();
-    let plan = DistributedStep::validate(&s3, home.path(), StepKind::Ordinary).unwrap();
+    let step = Resolved::ordinary(s3.clone());
+    let plan = DistributedStep::validate(&step, home.path()).unwrap();
     let build = spt_build_info::EngineBuildInfo {
         revision: "a".repeat(40),
         source_dirty: Some(false),
@@ -824,7 +829,7 @@ async fn bad_fleet_inputs_fail_before_artifacts_or_transfer() {
     let mut invalid = build.clone();
     invalid.schema_version = 1;
     assert!(
-        DistributedStep::validate(&base, home.path(), StepKind::Ordinary)
+        DistributedStep::validate(&Resolved::ordinary(base.clone()), home.path())
             .unwrap()
             .prepare(&invalid, &AtomicBool::new(false))
             .is_err()
@@ -832,7 +837,7 @@ async fn bad_fleet_inputs_fail_before_artifacts_or_transfer() {
     assert!(!file.exists());
     fs::write(&file, "preserve").unwrap();
     assert!(
-        DistributedStep::validate(&base, home.path(), StepKind::Ordinary)
+        DistributedStep::validate(&Resolved::ordinary(base.clone()), home.path())
             .unwrap()
             .prepare(&build, &AtomicBool::new(false))
             .is_err()

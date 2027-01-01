@@ -1,13 +1,13 @@
 use crate::{
     artifacts,
-    driver::{self, Plan, Step, integrity, listing, mixed},
+    driver::{self, Plan, Step, integrity, listing, mixed, stages},
     settings,
 };
 use serde_json::{Value, json};
 use spt_api::Publisher;
 use spt_config::Config;
 use spt_core::{OpType, StepKind};
-use spt_data::{ItemError, ItemPlan};
+use spt_data::{ItemError, ItemPlan, Items};
 use spt_engine::Stop;
 use spt_metrics::native::MetricsConfig;
 use std::{
@@ -58,12 +58,115 @@ impl From<ItemError> for StepError {
     }
 }
 
+/// The settings of a step.
+pub struct Resolved {
+    pub config: Config,
+    pub kind: StepKind,
+    /// The complete settings of each load, if the step has several.
+    pub loads: Vec<Config>,
+}
+
+impl Resolved {
+    pub fn ordinary(config: Config) -> Self {
+        Self {
+            config,
+            kind: StepKind::Ordinary,
+            loads: Vec::new(),
+        }
+    }
+
+    /// What the step runs: its loads, or only itself.
+    pub fn each(&self) -> &[Config] {
+        if self.kind.several() {
+            &self.loads
+        } else {
+            std::slice::from_ref(&self.config)
+        }
+    }
+
+    fn each_mut(&mut self) -> &mut [Config] {
+        if self.kind.several() {
+            &mut self.loads
+        } else {
+            std::slice::from_mut(&mut self.config)
+        }
+    }
+
+    /// The loads that a worker got. As in `Scenario::resolve`, the last one
+    /// names the step.
+    fn received(kind: StepKind, mut loads: Vec<Config>) -> Option<Self> {
+        let config = if kind.several() {
+            loads.last()?.clone()
+        } else {
+            loads.pop()?
+        };
+        Some(Self {
+            config,
+            kind,
+            loads,
+        })
+    }
+
+    /// What config.yaml shows. As in v5, only weighted loads are in it.
+    fn documents(&self) -> Vec<Value> {
+        let weighted = self.kind == StepKind::Weighted;
+        let loads = self.loads.iter().filter(|_| weighted);
+        std::iter::once(&self.config)
+            .chain(loads)
+            .map(Config::redacted)
+            .collect()
+    }
+}
+
+/// The place of a load in its step.
+#[derive(Clone, Copy)]
+struct Place {
+    kind: StepKind,
+    index: usize,
+    loads: usize,
+}
+
+impl Place {
+    /// The load before this one finds its objects.
+    fn handed(self) -> bool {
+        self.kind == StepKind::Pipeline && self.index > 0
+    }
+
+    /// Objects that it finishes go to the next load, and not to a file.
+    fn hands_over(self) -> bool {
+        self.kind == StepKind::Pipeline && self.index + 1 < self.loads
+    }
+
+    fn explain(self, error: StepError) -> StepError {
+        let say = |reason| match self.kind.several() {
+            true => format!("load {}: {reason}", self.index + 1),
+            false => reason,
+        };
+        match error {
+            StepError::Configuration(reason) => StepError::Configuration(say(reason)),
+            StepError::Execution(reason) => StepError::Execution(say(reason)),
+        }
+    }
+}
+
 /// All static checks have passed. Opening a generated inventory must wait
 /// until its producing step has closed the file.
 pub struct ValidatedStep {
     id: String,
     home: PathBuf,
+    documents: Vec<Value>,
+    preparation_timeout: Option<std::time::Duration>,
+    kind: StepKind,
+    /// A step has one, unless its kind says otherwise.
+    loads: Vec<ValidatedLoad>,
+}
+
+struct ValidatedLoad {
+    /// Of the step, unless a weighted load has its own.
+    id: String,
     redacted: Value,
+    place: Place,
+    stage: Option<stages::Settings>,
     items: ItemPlan,
     listing: Option<listing::Settings>,
     integrity: Option<integrity::Settings>,
@@ -73,18 +176,24 @@ pub struct ValidatedStep {
     batch: Option<u64>,
     mock_root: Option<String>,
     target: Option<driver::TargetSettings>,
-    preparation_timeout: Option<std::time::Duration>,
     output: Option<PathBuf>,
     limits: spt_engine::Limits,
     byte_limit: Option<u64>,
     metrics: MetricsConfig,
-    kind: StepKind,
 }
 
 pub struct PreparedStep {
     id: String,
     home: PathBuf,
+    documents: Vec<Value>,
+    kind: StepKind,
+    loads: Vec<PreparedLoad>,
+}
+
+struct PreparedLoad {
+    id: String,
     redacted: Value,
+    stage: Option<stages::Settings>,
     plan: Plan,
     listing: Option<listing::Settings>,
     integrity: Option<integrity::Settings>,
@@ -93,7 +202,6 @@ pub struct PreparedStep {
     limits: spt_engine::Limits,
     byte_limit: Option<u64>,
     metrics: MetricsConfig,
-    kind: StepKind,
 }
 
 /// Existing objects that a worker got from its controller.
@@ -126,7 +234,8 @@ fn set_state(rows: &mut Value, state: &str) {
 /// nothing else can change them.
 struct Share<'a> {
     statistics: &'a mut File,
-    items: Option<File>,
+    /// For each load, if it lists its objects.
+    items: Vec<Option<File>>,
     progress: spt_cluster::session::Progress,
 }
 
@@ -139,10 +248,21 @@ pub struct Scenario {
 }
 
 impl Scenario {
-    /// Check request policy before adding the administrator's worker list.
-    pub fn check_submission(&self, config: &Config) -> Result<(), StepError> {
+    /// Check the request policy of the settings that all steps start from.
+    /// What not every kind of step allows is judged with the steps.
+    pub fn check_base(&self) -> Result<(), StepError> {
         if !self.trusted {
-            settings::verify(config.values(), false)?;
+            settings::verify(self.base.values(), false, StepKind::Pipeline)?;
+        }
+        Ok(())
+    }
+
+    /// Check request policy before adding the administrator's worker list.
+    pub fn check_submission(&self, step: &Resolved) -> Result<(), StepError> {
+        if !self.trusted {
+            for load in step.each() {
+                settings::verify(load.values(), false, step.kind)?;
+            }
         }
         Ok(())
     }
@@ -160,10 +280,8 @@ impl Scenario {
             self.trusted,
             self.cancel.clone(),
             |load| {
-                let (config, kind) = self
-                    .resolve(&load.class, &load.config, &load.appended)
-                    .map_err(StepError::message)?;
-                self.validated(&config, kind)
+                self.resolve(&load.class, &load.config, &load.appended)
+                    .and_then(|step| self.validated(&step))
                     .and_then(|step| step.prepare_until(&self.cancel))
                     .map_err(StepError::message)?
                     .execute(&self.cancel, &self.publish)
@@ -182,13 +300,11 @@ impl Scenario {
     }
 
     pub fn validate(&self, class: &str, overlay: &Value) -> Result<ValidatedStep, StepError> {
-        let (config, kind) = self.resolve(class, overlay, &[])?;
-        self.validated(&config, kind)
+        self.validated(&self.resolve(class, overlay, &[])?)
     }
 
-    fn validated(&self, config: &Config, kind: StepKind) -> Result<ValidatedStep, StepError> {
-        let received = Received::default();
-        ValidatedStep::resolved(config, self.home.clone(), self.trusted, kind, received)
+    fn validated(&self, step: &Resolved) -> Result<ValidatedStep, StepError> {
+        ValidatedStep::resolved(step, self.home.clone(), self.trusted, Vec::new())
     }
 
     /// The settings of a step of `class`, which a script has given `overlay`
@@ -198,7 +314,7 @@ impl Scenario {
         class: &str,
         overlay: &Value,
         appended: &[Value],
-    ) -> Result<(Config, StepKind), StepError> {
+    ) -> Result<Resolved, StepError> {
         if self.cancel.load(Relaxed) {
             return Err(StepError::Execution("run cancelled".into()));
         }
@@ -206,10 +322,12 @@ impl Scenario {
         let kind = match class {
             "PreconditionLoad" => StepKind::Precondition,
             "MixedLoad" => StepKind::Mixed,
+            "PipelineLoad" => StepKind::Pipeline,
+            "WeightedLoad" => StepKind::Weighted,
             _ => StepKind::Ordinary,
         };
         let op = match class {
-            "Load" | "MixedLoad" => None,
+            "Load" | "MixedLoad" | "PipelineLoad" | "WeightedLoad" => None,
             "PreconditionLoad" | "CreateLoad" => Some("create"),
             "ReadLoad" => Some("read"),
             "DeleteLoad" => Some("delete"),
@@ -231,37 +349,113 @@ impl Scenario {
                 .as_nanos();
             config.merge(&json!({"load":{"step":{"id":format!("step-{ns}")}}}))?;
         }
-        // As in v5, a mixed step runs the last load that it is given. That one
-        // takes nothing from those before it, and the step stays as it is.
-        let base = config.clone();
-        let step = &base.values()["load"]["step"];
-        for settings in appended {
-            config = base.clone();
-            config.merge(settings)?;
-            config.merge(
-                &json!({"load":{"step":{"id":step["id"],"limit":{"time":step["limit"]["time"]}}}}),
-            )?;
+        if kind.several() && !(1..=stages::MOST).contains(&appended.len()) {
+            let most = stages::MOST;
+            return Err(format!("{class} needs 1 to {most} loads, add each with append()").into());
         }
-        Ok((config, kind))
+        // Each load lies over the settings of the step alone. As in v5, the
+        // time limit is that of the step, and only weighted loads can have
+        // IDs of their own.
+        let step = &config.values()["load"]["step"];
+        let (id, time) = (step["id"].clone(), step["limit"]["time"].clone());
+        let mut loads = Vec::with_capacity(appended.len());
+        for settings in appended {
+            let mut load = config.clone();
+            load.merge(settings)?;
+            load.merge(&json!({"load":{"step":{"limit":{"time":time}}}}))?;
+            if kind != StepKind::Weighted {
+                load.merge(&json!({"load":{"step":{"id":id}}}))?;
+            }
+            loads.push(load);
+        }
+        match kind {
+            // As in v5, a mixed step runs the last load that it is given.
+            StepKind::Mixed => config = loads.pop().unwrap_or(config),
+            // Likewise, the last load names the step.
+            StepKind::Weighted => {
+                let last = loads
+                    .last()
+                    .map(|load| &load.values()["load"]["step"]["id"]);
+                config.merge(&json!({"load":{"step":{"id":last}}}))?;
+            }
+            _ => {}
+        }
+        if !kind.several() {
+            loads.clear();
+        }
+        Ok(Resolved {
+            config,
+            kind,
+            loads,
+        })
     }
 }
 
+fn step_id(config: &Config) -> Result<String, StepError> {
+    let id = config.values()["load"]["step"]["id"]
+        .as_str()
+        .ok_or("invalid load.step.id")?;
+    spt_config::validate_step_id(id)?;
+    Ok(id.to_owned())
+}
+
 impl ValidatedStep {
+    /// On a worker, `received` has the existing objects of each load.
     fn resolved(
-        config: &Config,
+        step: &Resolved,
         home: PathBuf,
         trusted: bool,
-        kind: StepKind,
+        received: Vec<Received>,
+    ) -> Result<Self, StepError> {
+        let configs = step.each();
+        let mut received = received.into_iter();
+        let mut loads = Vec::with_capacity(configs.len());
+        let mut preparation_timeout = None;
+        for (index, config) in configs.iter().enumerate() {
+            let place = Place {
+                kind: step.kind,
+                index,
+                loads: configs.len(),
+            };
+            let received = received.next().unwrap_or_default();
+            let load = ValidatedLoad::resolved(config, &home, trusted, place, received)
+                .map_err(|error| place.explain(error))?;
+            if driver::paths::requested(config.values()) {
+                let timeout = spt_cluster::fleet::preparation_timeout(config.values())?;
+                preparation_timeout = preparation_timeout.max(Some(timeout));
+            }
+            loads.push(load);
+        }
+        loads::check(&loads)?;
+        Ok(Self {
+            id: step_id(&step.config)?,
+            home,
+            documents: step.documents(),
+            preparation_timeout,
+            kind: step.kind,
+            loads,
+        })
+    }
+}
+
+impl ValidatedLoad {
+    fn resolved(
+        config: &Config,
+        home: &std::path::Path,
+        trusted: bool,
+        place: Place,
         received: Received,
     ) -> Result<Self, StepError> {
         let v = config.values();
-        settings::verify(v, trusted)?;
-        let id = v["load"]["step"]["id"]
-            .as_str()
-            .ok_or("invalid load.step.id")?;
-        spt_config::validate_step_id(id)?;
+        let kind = place.kind;
+        settings::verify(v, trusted, kind)?;
+        let id = step_id(config)?;
         let metrics = MetricsConfig::parse(v).map_err(|e| e.to_string())?;
         let op = settings::operation(v, kind)?;
+        if place.handed() && !matches!(op, OpType::Read | OpType::Delete | OpType::Noop) {
+            let op = op.as_str();
+            return Err(format!("only the first load of a pipeline can be a {op}").into());
+        }
         let mut integrity = integrity::Settings::parse(v, op, kind)?;
         if op == OpType::List && integrity.is_none() {
             return Err(
@@ -280,11 +474,18 @@ impl ValidatedStep {
                 items
             }
             (Some(items), _) => items,
+            _ if place.handed() => ItemPlan::handed(v, op.as_str())?,
             _ if listing.is_some() => ItemPlan::listing(v)?,
             (None, Some(integrity)) if op != OpType::Create => {
                 ItemPlan::canonical(v, op.as_str(), integrity.origin.take())?
             }
             _ => ItemPlan::parse(v, op.as_str())?,
+        };
+        // The loads beside it can have the same naming settings, or work on
+        // objects that an earlier step with these settings has created.
+        let items = match kind {
+            StepKind::Weighted if place.loads > 1 => items.apart(),
+            _ => items,
         };
         // The lists of a mixed step never end, and its items are always new.
         let finite = items.has_inventory() && mixed.is_none();
@@ -330,7 +531,7 @@ impl ValidatedStep {
             }
         }
         let batch = if v["load"]["op"]["shuffle"] == true && mixed.is_none() {
-            if op != OpType::Read || !finite {
+            if op != OpType::Read || !finite || place.handed() {
                 return Err("native shuffle requires a read with an item list".into());
             }
             let batch = v["load"]["batch"]["size"].as_u64().unwrap_or_default();
@@ -348,9 +549,9 @@ impl ValidatedStep {
         let output = match kind {
             StepKind::Mixed if op != OpType::Create => None,
             StepKind::Mixed => {
-                output.or_else(|| Some(home.join("log").join(id).join(mixed::OUTPUT)))
+                output.or_else(|| Some(home.join("log").join(&id).join(mixed::OUTPUT)))
             }
-            _ => output,
+            _ => output.filter(|_| !place.hands_over()),
         };
         let target = driver::TargetSettings::from_config(v, op)?;
         if target.is_some() && !items.has_inventory() {
@@ -370,13 +571,12 @@ impl ValidatedStep {
                     format!("/{base}/")
                 }
             });
-        Ok(ValidatedStep {
-            id: id.to_owned(),
-            home,
+        let several = kind.several();
+        Ok(Self {
+            id,
             redacted: config.redacted(),
-            preparation_timeout: driver::paths::requested(v)
-                .then(|| spt_cluster::fleet::preparation_timeout(v))
-                .transpose()?,
+            place,
+            stage: several.then(|| stages::Settings::parse(v)).transpose()?,
             items,
             listing,
             integrity,
@@ -390,7 +590,6 @@ impl ValidatedStep {
             limits,
             byte_limit,
             metrics,
-            kind,
         })
     }
 }
@@ -433,7 +632,7 @@ impl ValidatedStep {
             match rx.recv_timeout(remaining.min(std::time::Duration::from_millis(50))) {
                 Ok(result) => {
                     let mut step = result?;
-                    if let Some(target) = &mut step.target {
+                    for target in step.targets() {
                         target.deadline = Some(deadline);
                     }
                     return Ok(step);
@@ -456,10 +655,52 @@ impl ValidatedStep {
         participant: bool,
         stop: &dyn Fn() -> bool,
     ) -> Result<Option<PreparedStep>, StepError> {
+        let n = self.loads.len();
+        let mut loads: Vec<PreparedLoad> = Vec::with_capacity(n);
+        // The later loads of a pipeline look at the objects of the first.
+        let mut views = Vec::new();
+        for load in self.loads {
+            let place = load.place;
+            let opened = load
+                .open(participant, views.pop(), stop)
+                .map_err(|error| place.explain(error))?;
+            let Some(mut load) = opened else {
+                return Ok(None);
+            };
+            if place.hands_over() && place.index == 0 {
+                views = load.plan.items.share(n - 1);
+                load.plan.items = views.pop().expect("the view of the first load");
+            }
+            loads.push(load);
+        }
+        // A worker may have nothing for any of the weighted loads.
+        if participant && loads.iter().all(|load| load.plan.items.is_empty()) {
+            return Ok(None);
+        }
+        Ok(Some(PreparedStep {
+            id: self.id,
+            home: self.home,
+            documents: self.documents,
+            kind: self.kind,
+            loads,
+        }))
+    }
+}
+
+impl ValidatedLoad {
+    /// None if there is nothing to do. `handed` are the objects that the load
+    /// before this one works on.
+    fn open(
+        self,
+        participant: bool,
+        handed: Option<Items>,
+        stop: &dyn Fn() -> bool,
+    ) -> Result<Option<PreparedLoad>, StepError> {
         let Self {
             id,
-            home,
             redacted,
+            place,
+            stage,
             items,
             listing,
             integrity,
@@ -472,20 +713,25 @@ impl ValidatedStep {
             output,
             mut limits,
             byte_limit,
-            preparation_timeout: _,
             metrics,
-            kind,
         } = self;
         let inventory = items.has_inventory();
-        let (items, mix) = match mixed {
-            Some(mixed) => {
+        let (items, mix) = match (mixed, handed) {
+            (Some(mixed), _) => {
                 let (items, mix) = mixed.open(items, participant, limits.concurrency, stop)?;
                 (items, Some(mix))
             }
-            None => (items.open_until(stop)?, None),
+            (None, Some(items)) => (items, None),
+            (None, None) => (items.open_until(stop)?, None),
         };
-        // Nothing to verify is a result that the run itself has to judge.
-        let nothing = items.is_empty() && integrity.is_some() && !participant;
+        // Nothing to verify is a result that the run itself has to judge. Of
+        // weighted loads, a worker runs those that it has objects for.
+        let nothing = items.is_empty()
+            && if participant {
+                place.kind == StepKind::Weighted
+            } else {
+                integrity.is_some()
+            };
         if items.is_empty() && !nothing {
             if participant && recycle && limits.duration.is_none() {
                 return Err(
@@ -529,7 +775,14 @@ impl ValidatedStep {
                     Some(mix) => mix.payloads(&items),
                     None => vec![(op, items.sizes())],
                 };
-                t.resolve(buckets, &payloads, &mut limits, stop)
+                let waits = place.kind.several();
+                let mut target = t.resolve(buckets, &payloads, waits, &mut limits, stop)?;
+                if place.handed() {
+                    // The first load has found or created the bucket, perhaps
+                    // on another storage node.
+                    target.trust();
+                }
+                Ok::<_, StepError>(target)
             })
             .transpose()?;
         let plan = Plan {
@@ -542,10 +795,10 @@ impl ValidatedStep {
             mix: mix.map(|mix| mix.with_shards(limits.shards)),
             stage: None,
         };
-        Ok(Some(PreparedStep {
+        Ok(Some(PreparedLoad {
             id,
-            home,
             redacted,
+            stage,
             plan,
             listing,
             integrity,
@@ -554,12 +807,16 @@ impl ValidatedStep {
             limits,
             byte_limit,
             metrics,
-            kind,
         }))
     }
 }
 
 impl PreparedStep {
+    fn targets(&mut self) -> impl Iterator<Item = &mut driver::Target> {
+        let targets = self.loads.iter_mut().map(|load| load.target.as_mut());
+        targets.flatten()
+    }
+
     pub fn execute(self, cancel: &AtomicBool, publish: &Publisher) -> Result<(), String> {
         self.execute_share(cancel, publish, None)
     }
@@ -573,20 +830,32 @@ impl PreparedStep {
         if cancel.load(Relaxed) {
             return Err("run cancelled".into());
         }
-        let dir = artifacts::open(&self.home, &self.id, &self.redacted)?;
-        let paths = self.target.as_ref().and_then(|target| target.paths.clone());
-        let run = self.redacted["run"]["id"].as_i64();
+        let dir = artifacts::open(&self.home, &self.id, &self.documents)?;
+        let bound: Vec<_> = (self.loads.iter().enumerate())
+            .filter_map(|(i, load)| Some((i, load.target.as_ref()?.paths.clone()?)))
+            .collect();
+        let run = self.documents[0]["run"]["id"].as_i64();
         let id = self.id.clone();
-        let result = self.run(dir.clone(), cancel, publish, share);
+        let result = if self.kind.several() {
+            self.run_several(&dir, cancel, publish, share)
+        } else {
+            self.run(dir.clone(), cancel, publish, share)
+        };
         if result.is_err()
-            && let (Some(paths), Some(run)) = (paths, run)
+            && let Some(run) = run
+            && !bound.is_empty()
             && !dir.join("nic.paths.csv").exists()
         {
             // The step already failed. A cleanup failure also quarantines
             // the process, so the next RDMA step reports it.
-            let _ = paths.release();
-            paths
-                .write(&dir, run, &id, None)
+            for (_, paths) in &bound {
+                let _ = paths.release();
+            }
+            let contexts: Vec<_> = bound
+                .iter()
+                .map(|(i, paths)| (*i, &**paths, None))
+                .collect();
+            driver::paths::evidence::write(&dir, run, &id, &contexts)
                 .map_err(|_| "cannot write NIC path evidence")?;
         }
         if result.is_err()
@@ -600,14 +869,16 @@ impl PreparedStep {
         result
     }
 
+    /// Run the only load of a step.
     fn run(
-        self,
+        mut self,
         directory: PathBuf,
         cancel: &AtomicBool,
         publish: &Publisher,
         mut share: Option<Share<'_>>,
     ) -> Result<(), String> {
-        let Self {
+        let kind = self.kind;
+        let PreparedLoad {
             id,
             redacted,
             mut plan,
@@ -618,10 +889,9 @@ impl PreparedStep {
             limits,
             byte_limit,
             metrics,
-            kind,
-            ..
-        } = self;
-        let items = share.as_mut().and_then(|share| share.items.take());
+            stage: _,
+        } = self.loads.pop().expect("a step has a load");
+        let items = share.as_mut().and_then(|share| share.items.pop().flatten());
         let created = output.clone().filter(|_| plan.mix.is_some());
         let mut output = items
             .map(integrity::Destination::Share)
@@ -725,7 +995,13 @@ impl PreparedStep {
             .transpose();
         let listing = evidence.as_ref().and_then(|e| e.listing.as_ref());
         let found = listing.map(listing::Listing::found);
-        artifacts::finish(&step, &redacted, &id, limits.shards, &report, found)
+        let load = artifacts::Finished {
+            step: &step,
+            redacted: &redacted,
+            shards: limits.shards,
+            report: &report,
+        };
+        artifacts::finish(&step.directory, &id, &[load], &report, found)
             .map_err(|_| "cannot write terminal evidence")?;
         flushed.map_err(|_| "cannot flush item handoff")?;
         let (ok, failed, _) = step.metrics.totals();
@@ -777,62 +1053,81 @@ impl PreparedStep {
             mixed::conclude(&step.directory, &id, &path, &final_row)?;
         }
         if let Some(reason) = step.plan.storage_error.get() {
-            File::options()
-                .append(true)
-                .open(step.directory.join("errors.log"))
-                .and_then(|mut log| {
-                    writeln!(
-                        log,
-                        "{failed} storage operations failed. First error: {reason}"
-                    )
-                })
+            let text = format!("{failed} storage operations failed. First error: {reason}");
+            artifacts::complain(&step.directory, &text)
                 .map_err(|_| "cannot write storage failure evidence")?;
         }
         if corrupt > 0 {
-            File::options()
-                .append(true)
-                .open(step.directory.join("errors.log"))
-                .and_then(|mut log| {
-                    let read = totals.accepted + totals.failed;
-                    writeln!(log, "{}", integrity::damage(corrupt, read))
-                })
+            let read = totals.accepted + totals.failed;
+            artifacts::complain(&step.directory, &integrity::damage(corrupt, read))
                 .map_err(|_| "cannot write integrity failure evidence")?;
         }
-        if report.stop == Stop::NoByteProgress {
-            File::options()
-                .append(true)
-                .open(step.directory.join("errors.log"))
-                .and_then(|mut log| writeln!(log, "{NO_PROGRESS}"))
+        if stalled {
+            artifacts::complain(&step.directory, NO_PROGRESS)
                 .map_err(|_| "cannot write byte progress failure evidence")?;
         }
         // No objects can be the right answer of a listing.
         let nothing = step.plan.items.is_empty() || (found.is_some() && totals.accepted > 0);
         drop(step);
-        // A reconciled partial result still feeds the successful inventory
-        // to subsequent phases. Qualification independently requires zero failures.
-        let succeeded = whole && report.error.is_none() && (ok > 0 || nothing);
-        let state = if cancelled {
+        let verdict = Verdict {
+            cancelled,
+            stalled,
+            reconciled,
+            succeeded: ok,
+            failed,
+            nothing,
+            error: report.error,
+        };
+        set_state(&mut final_row, verdict.state());
+        publish(final_row);
+        verdict.result()
+    }
+}
+
+/// How a step has ended. A reconciled partial result still feeds the
+/// successful inventory to subsequent phases. Qualification independently
+/// requires zero failures.
+struct Verdict {
+    cancelled: bool,
+    stalled: bool,
+    reconciled: bool,
+    succeeded: u64,
+    failed: u64,
+    /// No success can be right.
+    nothing: bool,
+    error: Option<String>,
+}
+
+impl Verdict {
+    fn state(&self) -> &'static str {
+        if self.cancelled {
             "STOPPED"
-        } else if succeeded {
+        } else if !self.stalled
+            && self.reconciled
+            && self.error.is_none()
+            && (self.succeeded > 0 || self.nothing)
+        {
             "COMPLETED"
         } else {
             "FAILED"
-        };
-        set_state(&mut final_row, state);
-        publish(final_row);
-        if let Some(msg) = report.error {
-            return Err(msg);
         }
-        if cancelled {
+    }
+
+    fn result(self) -> Result<(), String> {
+        let (ok, failed) = (self.succeeded, self.failed);
+        if let Some(reason) = self.error {
+            return Err(reason);
+        }
+        if self.cancelled {
             return Err("run cancelled".into());
         }
-        if !reconciled {
+        if !self.reconciled {
             return Err("step ended with unreconciled operations".into());
         }
-        if stalled {
+        if self.stalled {
             return Err(NO_PROGRESS.into());
         }
-        if ok == 0 && !nothing {
+        if ok == 0 && !self.nothing {
             return Err(format!("step failed ({ok} succeeded, {failed} failed)"));
         }
         Ok(())
@@ -840,6 +1135,7 @@ impl PreparedStep {
 }
 
 pub mod distributed;
+mod loads;
 #[cfg(all(
     target_os = "linux",
     any(target_arch = "x86_64", target_arch = "aarch64")

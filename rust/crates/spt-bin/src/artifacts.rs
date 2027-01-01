@@ -1,4 +1,4 @@
-use crate::driver::{Step, listing::Found};
+use crate::driver::{Step, listing::Found, paths::evidence};
 use serde_json::{Value, json};
 use spt_engine::Report;
 use std::{
@@ -10,14 +10,16 @@ use std::{
 
 pub(crate) const HEADER: &str = "schema_version,engine_run_id,step_id,worker_id,contexts,terminal,selected,accepted,failed,unattempted,unresolved,terminal_results,generator_buffered,driver_queued,in_flight";
 
-pub fn open(home: &Path, id: &str, redacted: &Value) -> Result<PathBuf, String> {
-    open_for_engine(home, id, redacted, &crate::build())
+/// Create the directory of a step with its settings, of which a step with
+/// several loads can have more than one document.
+pub fn open(home: &Path, id: &str, settings: &[Value]) -> Result<PathBuf, String> {
+    open_for_engine(home, id, settings, &crate::build())
 }
 
 pub fn open_for_engine(
     home: &Path,
     id: &str,
-    redacted: &Value,
+    settings: &[Value],
     build: &spt_build_info::EngineBuildInfo,
 ) -> Result<PathBuf, String> {
     let root = home.join("log");
@@ -28,19 +30,38 @@ pub fn open_for_engine(
     let dir = root.join(id);
     fs::create_dir(&dir).map_err(|_| "cannot create step directory, use a fresh step id")?;
     let create = || -> io::Result<()> {
-        File::create_new(dir.join("errors.log"))?;
-        let mut messages = File::create_new(dir.join("messages.log"))?;
-        let rdma = redacted["storage"]["driver"]["type"] == "s3-rdma";
-        if rdma && !spt_core::uses_rdma(redacted) {
-            writeln!(messages, "RDMA disabled by configuration, using HTTP")?;
-        }
-        serde_yaml_ng::to_writer(File::create_new(dir.join("config.yaml"))?, redacted)
-            .map_err(io::Error::other)?;
+        describe(&dir, settings)?;
         serde_json::to_writer_pretty(File::create_new(dir.join("engine.build.json"))?, build)?;
         Ok(())
     };
     create().map_err(|_| "cannot save step configuration")?;
     Ok(dir)
+}
+
+/// The directory of a load with an ID of its own, beside that of the step.
+pub fn open_beside(step: &Path, id: &str, settings: &[Value]) -> Result<PathBuf, String> {
+    let dir = step.with_file_name(id);
+    fs::create_dir(&dir).map_err(|_| "cannot create load directory, use a fresh step id")?;
+    describe(&dir, settings).map_err(|_| "cannot save load configuration")?;
+    Ok(dir)
+}
+
+fn describe(dir: &Path, settings: &[Value]) -> io::Result<()> {
+    File::create_new(dir.join("errors.log"))?;
+    let mut messages = File::create_new(dir.join("messages.log"))?;
+    let disabled =
+        |v: &Value| v["storage"]["driver"]["type"] == "s3-rdma" && !spt_core::uses_rdma(v);
+    if settings.iter().any(disabled) {
+        writeln!(messages, "RDMA disabled by configuration, using HTTP")?;
+    }
+    let mut config = File::create_new(dir.join("config.yaml"))?;
+    for (i, v) in settings.iter().enumerate() {
+        if i > 0 {
+            writeln!(config, "---")?;
+        }
+        serde_yaml_ng::to_writer(&mut config, v).map_err(io::Error::other)?;
+    }
+    Ok(())
 }
 
 // The names that v5 gives in event.loops.json.
@@ -66,6 +87,12 @@ pub(crate) fn note(dir: &Path, id: &str, notes: &[Note]) -> io::Result<()> {
     log(dir, "messages.log", "StorageDriver", lines)
 }
 
+/// Say in `errors.log` what went wrong.
+pub(crate) fn complain(dir: &Path, text: &str) -> io::Result<()> {
+    let mut log = File::options().append(true).open(dir.join("errors.log"))?;
+    writeln!(log, "{text}")
+}
+
 /// Add lines from this part of the engine to a log.
 pub(crate) fn log(
     dir: &Path,
@@ -81,20 +108,37 @@ pub(crate) fn log(
     Ok(())
 }
 
+/// A load that has ended.
+pub(crate) struct Finished<'a> {
+    pub step: &'a Step,
+    pub redacted: &'a Value,
+    pub shards: usize,
+    pub report: &'a Report,
+}
+
+/// Where the operations of a load or a step are.
+fn custody(report: &Report) -> Value {
+    let c = report.totals;
+    json!({"selected":c.selected,"attempted":c.attempted(),"accepted":c.accepted,"failed":c.failed,
+      "unattempted":c.unattempted,"unresolved":c.unresolved,"in_custody":c.in_custody,
+      "terminally_reconciled":c.is_terminally_reconciled() && report.error.is_none(),
+      "stop":report.stop.name()})
+}
+
+/// Account for the operations of a step. `report` is that of all its loads.
 pub(crate) fn finish(
-    step: &Step,
-    v: &Value,
+    dir: &Path,
     id: &str,
-    shards: usize,
+    loads: &[Finished<'_>],
     report: &Report,
     found: Option<Found>,
 ) -> io::Result<()> {
-    let dir = &step.directory;
-    let run = &v["run"]["id"];
+    let run = &loads[0].redacted["run"]["id"];
     let c = report.totals;
     let terminal = c.is_terminally_reconciled() && report.error.is_none();
+    let contexts = loads.len();
     let row = format!(
-        "{HEADER}\n1,{run},{id},0,1,{terminal},{},{},{},{},{},{},0,0,{}\n",
+        "{HEADER}\n1,{run},{id},0,{contexts},{terminal},{},{},{},{},{},{},0,0,{}\n",
         c.selected,
         c.accepted,
         c.failed,
@@ -109,62 +153,68 @@ pub(crate) fn finish(
     ] {
         fs::write(dir.join(name), &row)?;
     }
-    let threads = &v["storage"]["driver"]["threads"];
-    let threads = threads
-        .as_u64()
-        .or_else(|| threads.as_str()?.parse().ok())
-        .unwrap_or_default();
-    let route = event_route(step.paths.is_some());
-    let source = event_source(threads);
-    let contexts = if step.client.is_some() {
-        vec![
-            json!({"context_index":0,"route":route,"driver_threads":threads,"source":source,"event_loops":shards}),
-        ]
-    } else {
-        Vec::new()
-    };
+    let mut contexts = Vec::new();
+    let mut total = 0;
+    for (i, load) in loads.iter().enumerate() {
+        if load.step.client.is_none() {
+            continue;
+        }
+        let threads = &load.redacted["storage"]["driver"]["threads"];
+        let threads = threads
+            .as_u64()
+            .or_else(|| threads.as_str()?.parse().ok())
+            .unwrap_or_default();
+        let route = event_route(load.step.paths.is_some());
+        let source = event_source(threads);
+        contexts.push(
+            json!({"context_index":i,"route":route,"driver_threads":threads,
+            "source":source,"event_loops":load.shards}),
+        );
+        total += load.shards;
+    }
     let events = json!({"schema_version":1,"engine_run_id":run,"step_id":id,"worker_id":"0",
         "hardware_threads":std::thread::available_parallelism().map_or(1,usize::from),
-        "event_loops":if contexts.is_empty(){0}else{shards},"contexts":contexts});
+        "event_loops":total,"contexts":contexts});
     serde_json::to_writer(File::create_new(dir.join("event.loops.json"))?, &events)?;
-    if let Some(paths) = &step.paths {
-        paths.write(
-            dir,
-            run.as_i64()
-                .ok_or_else(|| io::Error::other("invalid run id"))?,
-            id,
-            Some((report, step.metrics.totals().2)),
-        )?;
+    let bound: Vec<_> = (loads.iter().enumerate())
+        .filter_map(|(i, load)| {
+            let terminal = (load.report, load.step.metrics.totals().2);
+            Some((i, &**load.step.paths.as_ref()?, Some(terminal)))
+        })
+        .collect();
+    if !bound.is_empty() {
+        let run = run
+            .as_i64()
+            .ok_or_else(|| io::Error::other("invalid run id"))?;
+        evidence::write(dir, run, id, &bound)?;
     }
-    let negotiations = step
-        .client
-        .iter()
-        .chain(step.paths.iter().flat_map(|p| p.clients()))
-        .flat_map(|cfg| cfg.tls_evidence())
-        .collect::<std::collections::BTreeSet<_>>();
-    for evidence in negotiations {
-        let ts = spt_core::format_spt_iso8601_utc(SystemTime::now());
-        let mode = v["storage"]["net"]["ssl"]["pqcMode"]
+    let mut negotiations = std::collections::BTreeSet::new();
+    for Finished { step, redacted, .. } in loads {
+        let mode = redacted["storage"]["net"]["ssl"]["pqcMode"]
             .as_str()
             .unwrap_or("prefer");
-        let mut messages = File::options()
-            .append(true)
-            .open(dir.join("messages.log"))?;
-        writeln!(
-            messages,
-            "{ts} | INFO | StorageDriver | main | {id}: SSL/TLS PQC mode: {mode}"
-        )?;
-        writeln!(
-            messages,
-            "{ts} | INFO | StorageDriver | main | {id}: {evidence}"
-        )?;
+        let paths = step.paths.iter().flat_map(|p| p.clients());
+        let evidence = step.client.iter().chain(paths);
+        negotiations.extend(
+            evidence
+                .flat_map(|cfg| cfg.tls_evidence())
+                .map(|e| (mode, e)),
+        );
     }
-    let mut custody = json!({"selected":c.selected,"attempted":c.attempted(),"accepted":c.accepted,"failed":c.failed,
-      "unattempted":c.unattempted,"unresolved":c.unresolved,"in_custody":c.in_custody,
-      "terminally_reconciled":terminal,"stop":report.stop.name()});
+    for (mode, evidence) in negotiations {
+        let notes = [
+            ("INFO", format!("SSL/TLS PQC mode: {mode}")),
+            ("INFO", evidence.to_string()),
+        ];
+        note(dir, id, &notes)?;
+    }
+    let mut total = custody(report);
     if let Some(found) = found {
-        found.describe(&mut custody);
+        found.describe(&mut total);
     }
-    serde_json::to_writer(File::create_new(dir.join("custody.json"))?, &custody)?;
+    if let [_, _, ..] = loads {
+        total["loads"] = loads.iter().map(|load| custody(load.report)).collect();
+    }
+    serde_json::to_writer(File::create_new(dir.join("custody.json"))?, &total)?;
     Ok(())
 }

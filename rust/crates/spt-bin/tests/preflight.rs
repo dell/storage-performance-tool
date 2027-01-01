@@ -217,7 +217,7 @@ fn runner_checks_final_overlay_and_publishes_after_closing_files() {
         json!({"load-op-weights-put":9,"load-op-weights-get":1}),
         last,
     ];
-    let (config, _) = runner.resolve("MixedLoad", &step, &loads).unwrap();
+    let config = runner.resolve("MixedLoad", &step, &loads).unwrap().config;
     let load = &config.values()["load"];
     assert_eq!(load["step"]["id"], "mix");
     assert_eq!(load["step"]["limit"]["time"], "1m");

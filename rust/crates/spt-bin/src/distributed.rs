@@ -1,11 +1,13 @@
 //! The controller retains file access and script execution. Only the fixed
 //! set of admitted sessions can receive a private participant configuration.
 use super::*;
-use spt_bin::distributed::{DistributedStep, fits};
+use spt_bin::{
+    Resolved,
+    distributed::{DistributedStep, Slices},
+};
 use spt_build_info::EngineBuildInfo;
 use spt_cli::{Run, verify::Verify};
 use spt_cluster::fleet::Fleet;
-use spt_core::StepKind;
 use spt_orchestrator::RemoteWorker;
 
 /// Resolve one step for the whole fleet, in launch order.
@@ -16,17 +18,18 @@ fn resolve(
     class: &str,
     overlay: &serde_json::Value,
     appended: &[serde_json::Value],
-) -> Result<(Config, StepKind), StepError> {
-    let (mut config, kind) = scenario.resolve(class, overlay, appended)?;
-    scenario.check_submission(&config)?;
-    let node = &config.values()["load"]["step"]["node"];
+) -> Result<Resolved, StepError> {
+    let mut step = scenario.resolve(class, overlay, appended)?;
+    scenario.check_submission(&step)?;
+    let node = &step.config.values()["load"]["step"]["node"];
     let workers = &node["addrs"];
     if !workers.is_null() && !workers.as_array().is_some_and(Vec::is_empty) {
         return Err("use --test-hosts to select workers outside the scenario".into());
     }
     let port = node["port"].clone();
+    let mut changes = json!({});
     if hosts.len() > 1 {
-        config.merge(&json!({"load-step-node-addrs":&hosts[1..]}))?;
+        changes["load-step-node-addrs"] = json!(&hosts[1..]);
     }
     for (i, host) in hosts.iter().enumerate() {
         let Some(list) = run.and_then(|run| run.host_interfaces.get(*host)) else {
@@ -42,20 +45,21 @@ fn resolve(
         } else {
             list.join(",")
         };
-        config.merge(&json!({(format!("storage-net-nodeInterfaces-{key}")):value}))?;
+        changes[format!("storage-net-nodeInterfaces-{key}")] = json!(value);
     }
-    Ok((config, kind))
+    for config in std::iter::once(&mut step.config).chain(&mut step.loads) {
+        config.merge(&changes)?;
+    }
+    Ok(step)
 }
 
 fn plans<'a>(
-    steps: &'a [(Config, StepKind)],
+    steps: &'a [Resolved],
     scenario: &Scenario,
 ) -> Result<Vec<DistributedStep<'a>>, (u8, String)> {
     steps
         .iter()
-        .map(|(config, kind)| {
-            DistributedStep::validate(config, &scenario.home, *kind).map_err(step_error)
-        })
+        .map(|step| DistributedStep::validate(step, &scenario.home).map_err(step_error))
         .collect()
 }
 
@@ -120,7 +124,7 @@ pub fn resolve_steps(
     run: Option<&Run>,
     options: &Verify,
     source: Option<&str>,
-) -> Result<Vec<(Config, StepKind)>, (u8, String)> {
+) -> Result<Vec<Resolved>, (u8, String)> {
     let hosts = hosts(options);
     if source.is_some() {
         return Ok(Vec::new());
@@ -138,19 +142,27 @@ pub fn resolve_steps(
 }
 
 /// Reassign resolved steps to the hosts at `kept`, in launch order.
-fn reassign(
-    steps: &[(Config, StepKind)],
-    kept: &[usize],
-) -> Result<Vec<(Config, StepKind)>, (u8, String)> {
+fn reassign(steps: &[Resolved], kept: &[usize]) -> Result<Vec<Resolved>, (u8, String)> {
     steps
         .iter()
-        .map(|(config, kind)| Ok((spt_cluster::admitted(config, kept)?, *kind)))
-        .collect::<Result<_, &str>>()
+        .map(|step| admitted(step, kept))
+        .collect::<Result<_, _>>()
         .map_err(|e| argument(e.into()))
 }
 
+fn admitted(step: &Resolved, kept: &[usize]) -> Result<Resolved, &'static str> {
+    let loads = step.loads.iter();
+    Ok(Resolved {
+        config: spt_cluster::admitted(&step.config, kept)?,
+        kind: step.kind,
+        loads: loads
+            .map(|load| spt_cluster::admitted(load, kept))
+            .collect::<Result<_, _>>()?,
+    })
+}
+
 pub struct Preflight<'a> {
-    resolved: &'a [(Config, StepKind)],
+    resolved: &'a [Resolved],
     prepared: Vec<DistributedStep<'a>>,
 }
 
@@ -180,16 +192,16 @@ fn select(
 
 /// Whether some allowed selection of hosts can run every step. What a host
 /// receives depends on the size of the fleet, its place and its NIC Set.
-fn viable(steps: &[(Config, StepKind)], scenario: &Scenario, minimum: usize) -> bool {
-    let Ok(interfaces) = steps
-        .iter()
-        .map(|(config, _)| spt_cluster::participant_interfaces(config))
+fn viable(steps: &[Resolved], scenario: &Scenario, minimum: usize) -> bool {
+    let loads = steps.iter().flat_map(Resolved::each);
+    let Ok(interfaces) = loads
+        .map(spt_cluster::participant_interfaces)
         .collect::<Result<Vec<_>, _>>()
     else {
         return false;
     };
     let hosts = interfaces.first().map_or(0, Vec::len);
-    let same = |a: usize, b: usize| interfaces.iter().all(|step| step.get(a) == step.get(b));
+    let same = |a: usize, b: usize| interfaces.iter().all(|load| load.get(a) == load.get(b));
     let kinds: Vec<usize> = (0..hosts)
         .map(|host| (0..host).find(|&other| same(host, other)).unwrap_or(host))
         .collect();
@@ -198,28 +210,21 @@ fn viable(steps: &[(Config, StepKind)], scenario: &Scenario, minimum: usize) -> 
         let Ok(fleet) = reassign(steps, &first) else {
             return false;
         };
-        let Ok(plans) = fleet
-            .iter()
-            .map(|(config, _)| spt_cluster::LinearPlan::new(config))
-            .collect::<Result<Vec<_>, _>>()
-        else {
+        let Ok(plans) = fleet.iter().map(Slices::new).collect::<Result<Vec<_>, _>>() else {
             return false;
         };
         let kept = select(&kinds, n, |place, host| {
+            let mut sets = interfaces.iter().map(|load| &*load[host]);
             plans
                 .iter()
-                .zip(steps)
-                .zip(&interfaces)
-                .all(|((plan, (_, kind)), step)| {
-                    fits(plan, place, &step[host], &scenario.home, *kind)
-                })
+                .all(|step| step.fits(place, &mut sets, &scenario.home))
         });
         // Repeated seeds depend on the number of hosts only.
         kept.and_then(|kept| reassign(steps, &kept).ok())
             .is_some_and(|fleet| {
                 fleet
                     .iter()
-                    .all(|(config, kind)| DistributedStep::possible(config, &scenario.home, *kind))
+                    .all(|step| DistributedStep::possible(step, &scenario.home))
             })
     })
 }
@@ -228,7 +233,7 @@ fn viable(steps: &[(Config, StepKind)], scenario: &Scenario, minimum: usize) -> 
 /// smaller fleet may be able to run a step that the whole fleet cannot,
 /// for example one operation. The admitted fleet is planned again.
 pub fn preflight<'a>(
-    resolved: &'a [(Config, StepKind)],
+    resolved: &'a [Resolved],
     scenario: &Scenario,
     options: &Verify,
 ) -> Result<Preflight<'a>, (u8, String)> {
@@ -357,7 +362,7 @@ impl Execution<'_> {
                 scenario.trusted,
                 scenario.cancel.clone(),
                 |load| {
-                    let (config, kind) = resolve(
+                    let step = resolve(
                         scenario,
                         run,
                         self.hosts,
@@ -366,8 +371,8 @@ impl Execution<'_> {
                         &load.appended,
                     )
                     .map_err(StepError::message)?;
-                    let config = spt_cluster::admitted(&config, self.admitted)?;
-                    let plan = DistributedStep::validate(&config, &scenario.home, kind)
+                    let step = admitted(&step, self.admitted)?;
+                    let plan = DistributedStep::validate(&step, &scenario.home)
                         .map_err(StepError::message)?;
                     self.execute(plan)
                 },

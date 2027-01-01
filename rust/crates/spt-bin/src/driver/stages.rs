@@ -460,20 +460,35 @@ impl Stage {
     }
 }
 
-/// A load of such a step on the default route.
-pub(crate) struct Staged(pub Arc<Step>);
+/// A load of such a step, on any route.
+pub(crate) struct Staged<W>(pub Arc<W>, pub Arc<Plan>);
 
-pub(crate) struct StagedLane {
-    lane: Lane,
+pub(crate) struct StagedLane<C> {
+    lane: C,
+    plan: Arc<Plan>,
     turn: Turn,
+    row: u64,
 }
 
-impl Connection for StagedLane {
+impl<C> StagedLane<C> {
+    fn stage(&self) -> &Stage {
+        self.plan.stage.as_ref().expect("one of several loads")
+    }
+
+    /// A load with handed objects neither repeats nor shuffles by index.
+    fn index(&mut self, index: u64) -> u64 {
+        let index = self.turn.index(index);
+        self.row = self.plan.row(index);
+        index
+    }
+}
+
+impl<C: Connection> Connection for StagedLane<C> {
+    const DEFER_CLAIM: bool = C::DEFER_CLAIM;
     const WAITS: bool = true;
 
     async fn admit(&mut self) -> bool {
-        let stage = self.lane.plan.stage.as_ref().expect("one of several loads");
-        match stage.admit().await {
+        match self.stage().admit().await {
             Some(turn) => {
                 self.turn = turn;
                 true
@@ -482,23 +497,47 @@ impl Connection for StagedLane {
         }
     }
 
+    fn ready(&mut self) -> bool {
+        self.lane.ready()
+    }
+
+    fn try_acquire(&mut self) -> bool {
+        self.lane.try_acquire()
+    }
+
+    async fn prepare(&mut self, index: u64) -> Result<(), Failure> {
+        let index = self.index(index);
+        self.lane.prepare(index).await
+    }
+
+    fn claimed(&mut self) {
+        self.lane.claimed();
+    }
+
+    /// Only for a deferred claim, which can fail before it is issued.
+    fn settled(&mut self, result: Option<&Sample>) {
+        self.lane.settled(result);
+        self.stage().settle(self.row, result.is_some());
+    }
+
     async fn issue(&mut self, index: u64) -> Result<Sample, Failure> {
-        // A load with handed objects neither repeats nor shuffles by index.
-        let index = self.turn.index(index);
+        let index = self.index(index);
         let result = self.lane.issue(index).await;
-        let plan = &self.lane.plan;
-        let stage = plan.stage.as_ref().expect("one of several loads");
-        stage.settle(plan.row(index), result.is_ok());
+        if !C::DEFER_CLAIM {
+            self.stage().settle(self.row, result.is_ok());
+        }
         result
     }
 }
 
-impl Workload for Staged {
-    type Client = StagedLane;
-    fn connect(&self, shard: usize, lane: usize) -> Result<StagedLane, String> {
+impl<W: Workload> Workload for Staged<W> {
+    type Client = StagedLane<W::Client>;
+    fn connect(&self, shard: usize, lane: usize) -> Result<Self::Client, String> {
         Ok(StagedLane {
             lane: self.0.connect(shard, lane)?,
+            plan: self.1.clone(),
             turn: Turn::Own,
+            row: 0,
         })
     }
     fn record(&self, shard: usize, duration: u64, result: Option<&Sample>) {

@@ -386,9 +386,7 @@ fn standalone(args: &[String], node: bool) -> Outcome {
                 if let Some(workers) = &opts.fleet {
                     // Reject disallowed base settings before opening any worker channel.
                     // The final overlay is checked again for every script step.
-                    scenario
-                        .check_submission(&scenario.base)
-                        .map_err(StepError::message)?;
+                    scenario.check_base().map_err(StepError::message)?;
                     if let Some(source) = request.scenario.as_deref() {
                         spt_js::validate(source)
                             .map_err(|_| "JavaScript scenario failed (syntax error)")?;

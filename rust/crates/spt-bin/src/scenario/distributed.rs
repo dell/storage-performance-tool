@@ -21,7 +21,7 @@ use std::{fs, io, path::Path};
 pub struct DistributedStep<'a> {
     paths: Vec<Option<driver::paths::Planned>>,
     timeout: Option<std::time::Duration>,
-    plan: LinearPlan<'a>,
+    slices: Slices<'a>,
     inputs: Vec<StepInput>,
     /// The lists of existing objects: the input of the step, and what a
     /// mixed step deletes.
@@ -47,53 +47,86 @@ pub struct DistributedStep<'a> {
     kind: StepKind,
 }
 
-/// Check one participant's slice with the driver and runtime limits. The
-/// controller keeps every path of its own, and judges how many objects all
-/// workers have together.
-fn participant(
-    slice: &mut Config,
-    home: &Path,
+/// How the loads of a step are split over its participants.
+pub struct Slices<'a> {
     kind: StepKind,
-) -> Result<ValidatedStep, StepError> {
-    let received = Received::default();
-    let checked = ValidatedStep::resolved(slice, home.to_owned(), true, kind, received)?;
-    slice.merge(
-        &json!({"item-input-file":null,"item-output-file":null,"run-scenario":null,
-        "load-op-delete-input-file":null,
-        "storage-integrity-output-requireExactCount":false,
-        "storage-integrity-selection-requireNonEmpty":false}),
-    )?;
-    slice.check_participant()?;
-    Ok(checked)
+    loads: Vec<LinearPlan<'a>>,
 }
 
-/// Whether a host with this NIC Set can take the place `index` in a plan. An
-/// exact count can leave the last places without work.
-pub fn fits(
-    plan: &LinearPlan,
-    index: usize,
-    interfaces: &[String],
-    home: &Path,
-    kind: StepKind,
-) -> bool {
-    index >= plan.participants().len()
-        || plan
-            .slice_with(index, interfaces)
-            .is_ok_and(|mut slice| participant(&mut slice, home, kind).is_ok())
+impl<'a> Slices<'a> {
+    pub fn new(step: &'a Resolved) -> Result<Self, StepError> {
+        let loads = step.each().iter().map(LinearPlan::new);
+        let loads = loads.collect::<Result<Vec<_>, _>>()?;
+        let same = |load: &LinearPlan| load.participants() == loads[0].participants();
+        if !loads.iter().all(same) {
+            return Err("every load of a step needs the same load.step.node.addrs".into());
+        }
+        Ok(Self {
+            kind: step.kind,
+            loads,
+        })
+    }
+
+    fn participants(&self) -> &[String] {
+        self.loads[0].participants()
+    }
+
+    /// Check one participant's slices with the driver and runtime limits. The
+    /// controller keeps every path of its own, and judges how many objects all
+    /// workers have together.
+    fn participant(
+        &self,
+        slices: Vec<Config>,
+        home: &Path,
+    ) -> Result<(Resolved, ValidatedStep), StepError> {
+        let mut step = Resolved::received(self.kind, slices).ok_or("invalid step input")?;
+        let checked = ValidatedStep::resolved(&step, home.to_owned(), true, Vec::new())?;
+        for slice in step.each_mut() {
+            slice.merge(
+                &json!({"item-input-file":null,"item-output-file":null,"run-scenario":null,
+                "load-op-delete-input-file":null,
+                "storage-integrity-output-requireExactCount":false,
+                "storage-integrity-selection-requireNonEmpty":false}),
+            )?;
+            slice.check_participant()?;
+        }
+        Ok((step, checked))
+    }
+
+    /// Whether a host can take the place `index`. Each load takes its NIC Set
+    /// from `sets`. An exact count can leave the last places without work.
+    pub fn fits<'s>(
+        &self,
+        index: usize,
+        sets: impl Iterator<Item = &'s [String]>,
+        home: &Path,
+    ) -> bool {
+        // Always take them, the next step needs those that follow.
+        let sets: Vec<_> = sets.take(self.loads.len()).collect();
+        if index >= self.participants().len() {
+            return true;
+        }
+        let slices = self.loads.iter().zip(sets);
+        let slices = slices.map(|(load, set)| load.slice_with(index, set));
+        slices
+            .collect::<Result<_, _>>()
+            .is_ok_and(|slices| self.participant(slices, home).is_ok())
+    }
 }
 
 impl<'a> DistributedStep<'a> {
-    pub fn validate(config: &'a Config, home: &Path, kind: StepKind) -> Result<Self, StepError> {
-        let step = Self::plan(config, home, kind)?;
+    pub fn validate(step: &'a Resolved, home: &Path) -> Result<Self, StepError> {
+        let step = Self::plan(step, home)?;
         step.check_seeds()?;
         Ok(step)
     }
 
     /// Like `validate`, but do not judge seeds that an expression draws. The
     /// admitted fleet draws new ones.
-    pub fn possible(config: &'a Config, home: &Path, kind: StepKind) -> bool {
-        Self::plan(config, home, kind)
-            .is_ok_and(|step| step.plan.draws_seeds() || step.check_seeds().is_ok())
+    pub fn possible(step: &'a Resolved, home: &Path) -> bool {
+        Self::plan(step, home).is_ok_and(|step| {
+            step.slices.loads.iter().any(LinearPlan::draws_seeds) || step.check_seeds().is_ok()
+        })
     }
 
     fn check_seeds(&self) -> Result<(), &'static str> {
@@ -104,8 +137,12 @@ impl<'a> DistributedStep<'a> {
         spt_cluster::fleet::validate(&self.inputs)
     }
 
-    fn plan(config: &'a Config, home: &Path, kind: StepKind) -> Result<Self, StepError> {
-        let plan = LinearPlan::new(config)?;
+    fn plan(step: &'a Resolved, home: &Path) -> Result<Self, StepError> {
+        if step.kind.several() {
+            return Err("a step of several loads cannot use workers in this build".into());
+        }
+        let slices = Slices::new(step)?;
+        let (config, kind) = (&step.config, step.kind);
         let v = config.values();
         let run = v["run"]["id"].as_i64().ok_or("invalid run id")?;
         let id = v["load"]["step"]["id"]
@@ -125,9 +162,11 @@ impl<'a> DistributedStep<'a> {
         let mut inputs = Vec::new();
         let mut concurrency = 0;
         let mut paths = Vec::new();
-        for i in 0..plan.participants().len() {
-            let mut slice = plan.slice(i)?;
-            let checked = participant(&mut slice, home, kind)?;
+        for i in 0..slices.participants().len() {
+            let parts = slices.loads.iter().map(|load| load.slice(i));
+            let (slice, mut checked) =
+                slices.participant(parts.collect::<Result<_, _>>()?, home)?;
+            let checked = checked.loads.pop().expect("a step has a load");
             paths.push(
                 checked
                     .target
@@ -155,7 +194,7 @@ impl<'a> DistributedStep<'a> {
                 output = checked.output;
             }
             inputs.push(StepInput {
-                config: slice,
+                config: slice.config,
                 inventory: None,
                 deletes: None,
                 output: output.is_some(),
@@ -176,7 +215,7 @@ impl<'a> DistributedStep<'a> {
             each_reads,
             warning,
             ops,
-            plan,
+            slices,
             inputs,
             home: home.to_owned(),
             id,
@@ -229,7 +268,7 @@ impl<'a> DistributedStep<'a> {
             let Some((source, items)) = source.as_ref().zip(items.as_ref()) else {
                 continue;
             };
-            let shares = self.plan.scatter_existing(source, items, cancel, |path| {
+            let shares = self.slices.loads[0].scatter_existing(source, items, cancel, |path| {
                 check()?;
                 if self.buckets {
                     driver::bucket_name(path)?;
@@ -270,9 +309,8 @@ impl<'a> DistributedStep<'a> {
             };
             let shards = if let Some(integrity) = &mut self.integrity {
                 let origin = integrity.origin.take();
-                let scattered = self
-                    .plan
-                    .scatter_manifest(&source, origin.as_ref(), |record| {
+                let scattered =
+                    self.slices.loads[0].scatter_manifest(&source, origin.as_ref(), |record| {
                         check()?;
                         record.path(&mut path);
                         one_bucket(&path)
@@ -282,7 +320,7 @@ impl<'a> DistributedStep<'a> {
             } else {
                 let file = spt_data::open_inventory(&source)
                     .map_err(|_| "cannot open controller inventory")?;
-                self.plan.scatter_checked(file, cancel, |index, row| {
+                self.slices.loads[0].scatter_checked(file, cancel, |index, row| {
                     check()?;
                     if self.buckets
                         && let Some(items) = &self.lists[0]
@@ -299,13 +337,13 @@ impl<'a> DistributedStep<'a> {
         }
         check()?;
         let slots = self
-            .plan
+            .slices
             .participants()
             .iter()
             .zip(&self.inputs)
             .map(|(name, input)| (name.clone(), input.idle()))
             .collect();
-        let dir = artifacts::open_for_engine(&self.home, &self.id, &self.redacted, build)?;
+        let dir = artifacts::open_for_engine(&self.home, &self.id, &[self.redacted], build)?;
         if let Some(warning) = &self.warning {
             mixed::warn(&dir, &self.id, warning)?;
         }
@@ -770,7 +808,8 @@ mod tests {
             "run-scenario":"plan.js","item-data-size":"1KiB"
         }))
         .unwrap();
-        let plan = DistributedStep::validate(&base, home.path(), StepKind::Ordinary).unwrap();
+        let step = Resolved::ordinary(base);
+        let plan = DistributedStep::validate(&step, home.path()).unwrap();
         assert!(!home.path().join("log").exists());
         fs::write(&file, "object,0,1024,0/0\n").unwrap();
         // Source archives lack Git metadata. Use an explicit complete fixture.

@@ -213,6 +213,13 @@ impl Workload for Step {
             self.metrics.mark_scheduling_ended();
         }
         self.each_operation(in_flight, |metrics, in_flight| metrics.tick(in_flight, 0));
+        if let Some(stage) = &self.plan.stage {
+            // The step writes and publishes the rows of all its loads.
+            if stage.is_exhausted() {
+                self.metrics.mark_scheduling_ended();
+            }
+            return Ok(());
+        }
         if self.kind != StepKind::Precondition {
             self.metrics
                 .write_periodic(&self.directory)
@@ -348,6 +355,7 @@ impl TargetSettings {
         };
         let (_, paths) = selection.resolve(paths::Work {
             payloads: &[],
+            waits: false,
             limits,
             stop,
         })?;
@@ -356,10 +364,12 @@ impl TargetSettings {
         Ok(Some(paths))
     }
 
+    /// `waits` if an operation can wait for others after it has a path.
     pub fn resolve(
         self,
         buckets: Vec<String>,
         payloads: &[(OpType, SizeBounds)],
+        waits: bool,
         limits: &mut spt_engine::Limits,
         stop: &dyn Fn() -> bool,
     ) -> Result<Target, crate::StepError> {
@@ -368,6 +378,7 @@ impl TargetSettings {
             Route::Planned(selection) => {
                 let (control, paths) = selection.resolve(paths::Work {
                     payloads,
+                    waits,
                     limits,
                     stop,
                 })?;
@@ -386,6 +397,16 @@ impl TargetSettings {
 }
 
 impl Target {
+    /// Somebody else has checked the buckets.
+    pub fn trust(&mut self) {
+        self.checked = true;
+    }
+
+    /// Whether this can create its bucket, so that others have to wait for it.
+    pub fn creates(&self) -> bool {
+        self.create && !self.checked
+    }
+
     pub fn connect(mut self, cancel: &AtomicBool) -> Result<ClientConfig, String> {
         if !self.checked {
             self.check(true, cancel)?;

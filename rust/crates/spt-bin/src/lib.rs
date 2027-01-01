@@ -13,7 +13,7 @@ pub use driver::integrity::damaged;
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
 pub use scenario::participant;
-pub use scenario::{PreparedStep, Scenario, StepError, ValidatedStep, distributed};
+pub use scenario::{PreparedStep, Resolved, Scenario, StepError, ValidatedStep, distributed};
 use spt_build_info::EngineBuildInfo;
 use spt_config::Config;
 

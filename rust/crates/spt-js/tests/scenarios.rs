@@ -261,7 +261,6 @@ fn diagnostics_and_resource_bounds() {
             "asynchronous",
         ),
         ("throw {}", "uncaught JavaScript value"),
-        ("PipelineLoad.append({}).run()", "PipelineLoad"),
         ("ReadVerifyLoad.run()", "ReadVerifyLoad"),
         (
             "Load.config({load:{op:{type:'update'}}}).run()",

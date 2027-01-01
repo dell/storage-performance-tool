@@ -211,7 +211,8 @@ impl Rows<'_> {
         self.write_summary(step_dir, 1)
     }
 
-    pub(super) fn write_summary(&self, step_dir: &Path, nodes: usize) -> io::Result<()> {
+    /// Only the totals of a step that [Self::finish] has frozen.
+    pub fn write_summary(&self, step_dir: &Path, nodes: usize) -> io::Result<()> {
         if !self.all.iter().any(|metrics| metrics.settings.summary) {
             return Ok(());
         }

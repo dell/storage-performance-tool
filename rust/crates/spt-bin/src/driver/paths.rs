@@ -45,6 +45,8 @@ pub(crate) struct Work<'a> {
     /// The sizes that each operation can have. None for a participant without
     /// any items of its own.
     pub payloads: &'a [(OpType, SizeBounds)],
+    /// An operation can wait for others after it has a path.
+    pub waits: bool,
     pub limits: &'a mut Limits,
     pub stop: &'a dyn Fn() -> bool,
 }
@@ -187,6 +189,7 @@ impl Selection {
         };
         let Work {
             payloads,
+            waits,
             limits,
             stop,
         } = work;
@@ -322,7 +325,7 @@ impl Selection {
                 routes,
                 next_nic: AtomicUsize::new(0),
                 failing: AtomicUsize::new(0),
-                throttled: limits.rate > 0.0,
+                throttled: waits || limits.rate > 0.0,
                 warnings,
             }),
         ))
