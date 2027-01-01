@@ -587,9 +587,12 @@ def a_late_report_hides_no_failures(run, work):
     with fleet(work, 2) as workers:
         def damage(op, n, path, version):
             if op == "ANSWER":
-                if n <= 2 and together.wait(20) == 0:
-                    workers.silence_one(4.2)
-                    begun.append(time.monotonic())
+                if n <= 2:
+                    if together.wait(20) == 0:
+                        workers.silence_one(4.2)
+                        begun.append(time.monotonic())
+                    # Until then, the controller must not hear of failures from only one of them.
+                    together.wait(20)
                 time.sleep(0.03)
             elif op == "POST" and (not begun or time.monotonic() < begun[0] + 0.5):
                 return "AccessDenied", "no"
