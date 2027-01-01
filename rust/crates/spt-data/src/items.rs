@@ -354,13 +354,13 @@ impl ItemPlan {
         Ok(())
     }
 
-    /// For generated names: a path as long as any that they can give.
-    pub fn longest_path(&self) -> Option<String> {
+    /// For generated names: a path as long as any that `count` of them have.
+    pub fn longest_path(&self, count: Option<u64>) -> Option<String> {
         let Input::Generated(names) = &self.source else {
             return None;
         };
         let mut path = String::new();
-        names.longest(&self.paths, &mut path);
+        names.longest(&self.paths, count, &mut path);
         Some(path)
     }
 

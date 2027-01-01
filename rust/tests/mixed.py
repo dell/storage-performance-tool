@@ -263,12 +263,15 @@ def seeds_leave_the_objects_to_delete(run, work):
     """An earlier run with the same naming settings has created them."""
     objects = {f"/fixture/a/{n}": body for n, body in zip(range(6, 16), stored(10).values())}
     naming = {"type": "serial", "seed": 5, "prefix": "a/"}
-    r = run(["mixed", "-d", "1s", "-t", "2", "-o", "1KiB", "--seed-objects", "10", "--prefix-shards", "0",
-             f"--delete-items-file={listing(work, objects, objects, 'old')}", "--engine-override=load.op.limit.count=200",
-             *(f"--engine-override=item.naming.{key}={value}" for key, value in naming.items())], objects=objects)
-    puts, rows = requests(r, "PUT"), r.rows()
-    assert r.code == 0 and all(int(row["CountFail"]) == 0 for row in rows.values()), (r.output, rows)
-    assert set(requests(r, "GET", "HEAD")) <= set(puts[:10]) and all(path.startswith("/fixture/a/") for path in puts), puts
+    old = listing(work, objects, objects, "old")
+    for given in "--delete-items-file", "--engine-override=load.op.delete.input.file":
+        r = run(["mixed", "-d", "1s", "-t", "2", "-o", "1KiB", "--seed-objects", "10", "--prefix-shards", "0",
+                 f"{given}={old}", "--engine-override=load.op.limit.count=200",
+                 *(f"--engine-override=item.naming.{key}={value}" for key, value in naming.items())], objects=objects)
+        puts, rows = requests(r, "PUT"), r.rows()
+        assert r.code == 0 and all(int(row["CountFail"]) == 0 for row in rows.values()), (r.output, rows)
+        assert set(requests(r, "GET", "HEAD")) <= set(puts[:10]) and not set(puts) & set(objects), puts
+        assert all(path.startswith("/fixture/a/") for path in puts), puts
 
 
 @case

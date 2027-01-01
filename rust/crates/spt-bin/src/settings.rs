@@ -7,15 +7,22 @@ use std::time::Duration;
 /// The operation of the step. A mixed one has several, and the other settings
 /// apply to the objects that it creates, or reads when it creates none.
 pub fn operation(v: &Value, kind: StepKind) -> Result<OpType, String> {
-    if kind == StepKind::Mixed {
-        return crate::driver::mixed::operation(v);
-    }
-    match v["load"]["op"]["type"]
+    let name = v["load"]["op"]["type"]
         .as_str()
         .unwrap_or("")
-        .to_ascii_lowercase()
-        .as_str()
-    {
+        .to_ascii_lowercase();
+    if kind == StepKind::Mixed {
+        // The weights say what the step does, but v5 checks the name as well.
+        const NAMES: [&str; 7] = ["create", "read", "update", "delete", "list", "stat", "noop"];
+        if !NAMES.contains(&name.as_str()) {
+            return Err(format!(
+                "MixedLoad: load.op.type must be one of {}",
+                NAMES.join(", ")
+            ));
+        }
+        return crate::driver::mixed::operation(v);
+    }
+    match name.as_str() {
         "create" => Ok(OpType::Create),
         "read" => Ok(OpType::Read),
         "noop" => Ok(OpType::Noop),

@@ -200,6 +200,14 @@ fn generated_names_must_fit_the_storage_and_the_items_file() {
     let create = |prefix: String| refused("CreateLoad", json!({"item-naming-prefix":prefix}));
     assert_eq!(create(prefix(1012)), "");
     assert!(create(prefix(1013)).contains("up to 1025 bytes"));
+    // Serial names are as short as the number of objects allows.
+    let serial = |count: u64| {
+        let settings = json!({"item-naming-prefix":prefix(1022),"item-naming-type":"serial","item-naming-seed":0,"load-op-limit-count":count});
+        refused("CreateLoad", settings)
+    };
+    assert_eq!(serial(36 * 36 - 1), "");
+    assert!(serial(36 * 36).contains("up to 1025 bytes"));
+    assert!(serial(0).contains("specify a count"));
     let mixed = |prefix: String| {
         let settings = json!({"item-naming-prefix":prefix,"item-input-file":list});
         refused("MixedLoad", settings)
@@ -212,6 +220,40 @@ fn generated_names_must_fit_the_storage_and_the_items_file() {
         let listed =
             json!({"item-naming-prefix":bad,"item-output-file":root.path().join("new.csv")});
         assert!(refused("CreateLoad", listed).contains("a comma or a line break"));
+    }
+    // The mock leaves the destination out of its lists.
+    let mock = json!({"storage-driver-type":"dummy-mock","item-output-path":"/a,b","item-output-file":root.path().join("new.csv")});
+    assert_eq!(refused("CreateLoad", mock), "");
+}
+
+#[test]
+fn only_the_last_driver_and_operation_count() {
+    let runner = Scenario {
+        home: std::env::temp_dir(),
+        trusted: true,
+        base: Config::load().unwrap(),
+        cancel: Arc::new(AtomicBool::new(false)),
+        publish: Arc::new(|_| {}),
+    };
+    let [mock, retired] = ["dummy-mock", "swift"]
+        .map(|driver| json!({"storage-driver-type":driver,"load-op-limit-count":1}));
+    let resolve = |given: [&serde_json::Value; 2]| {
+        let result = runner.resolve("CreateLoad", &given.map(Clone::clone), &[]);
+        result.err().map(StepError::message).unwrap_or_default()
+    };
+    assert_eq!(resolve([&retired, &mock]), "");
+    assert!(resolve([&mock, &retired]).contains("retired"));
+    // The weights say what a mixed step does, but v5 knows this name only.
+    for (name, known) in [("UPDATE", true), ("stat", true), ("get", false)] {
+        let settings =
+            json!({"storage-driver-type":"dummy-mock","load-op-limit-count":1,"load-op-type":name});
+        let result = runner.validate("MixedLoad", &settings, &[]);
+        let refused = result.err().map(StepError::message).unwrap_or_default();
+        assert_eq!(
+            refused.contains("load.op.type must be one of"),
+            !known,
+            "{refused}"
+        );
     }
 }
 

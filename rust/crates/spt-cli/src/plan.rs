@@ -254,10 +254,16 @@ impl Plan<'_> {
     /// A naming prefix that only this run has, within the one that an engine
     /// override asks for.
     pub fn own_prefix(&self, name: &str) -> String {
-        let args = self.run.engine_args.iter().rev();
-        let given = args.filter_map(|arg| arg.strip_prefix("--item-naming-prefix="));
-        let given = given.into_iter().next().unwrap_or_default();
+        let given = self.given("item-naming-prefix").unwrap_or_default();
         format!("{given}{name}-{}-", self.names.stamp)
+    }
+
+    /// What an engine override sets for an option.
+    pub fn given(&self, option: &str) -> Option<&str> {
+        self.run.engine_args.iter().rev().find_map(|arg| {
+            let value = arg.strip_prefix("--")?.strip_prefix(option)?;
+            value.strip_prefix('=')
+        })
     }
 
     /// The path of a file that the last phase writes with its results.

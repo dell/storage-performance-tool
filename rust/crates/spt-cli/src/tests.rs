@@ -920,6 +920,22 @@ fn mixed_seeds_do_not_replace_the_objects_to_delete() {
     assert!(own.starts_with("seed-2") && own.ends_with('-'), "{own}");
     let given = prefix("--delete-items-file old.csv --engine-override item.naming.prefix=a/");
     assert!(given.unwrap().starts_with("a/seed-2"));
+    // The override does the same as the flag.
+    let list = "--engine-override load.op.delete.input.file=";
+    assert!(prefix(&format!("{list}old.csv")).is_some());
+    assert!(
+        prefix(&format!(
+            "{list}old.csv --put-distrib 5 --delete-distrib 20"
+        ))
+        .is_some()
+    );
+    assert_eq!(prefix(&format!("{list}old.csv {list}")), None);
+    let cleanup = format!("run mixed -d 1m --cleanup {list}old.csv");
+    let refused = resolve(&cleanup, s3_env()).err().unwrap();
+    assert!(
+        refused.contains("spt did not create those objects"),
+        "{refused}"
+    );
 }
 
 #[test]

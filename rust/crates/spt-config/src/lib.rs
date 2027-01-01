@@ -170,6 +170,8 @@ impl Config {
     }
 
     /// Merge a scenario .config() object. A failed merge leaves this snapshot intact.
+    /// Another one may still replace the driver, so `check_driver` has to follow
+    /// the last.
     pub fn merge(&mut self, overlay: &Value) -> Result<(), String> {
         let fields = overlay.as_object().ok_or("expected configuration object")?;
         let mut next = self.values.clone();
@@ -177,7 +179,9 @@ impl Config {
         for (name, value) in fields {
             self.set(&mut next, name, value, &mut seed)?;
         }
-        self.commit(next, seed)
+        self.seed = seed;
+        self.values = next;
+        Ok(())
     }
 
     /// Unmasked typed values for engine use only.
@@ -198,24 +202,15 @@ impl Config {
     }
 
     fn commit(&mut self, next: Value, seed: NamingSeed) -> Result<(), String> {
-        let missing = match next["storage"]["driver"]["type"].as_str() {
-            Some("s3" | "dummy-mock" | "mock" | "http" | "fs") => None,
-            Some("s3-rdma") => (!cfg!(feature = "rdma")).then_some("rdma"),
-            Some("s3-aws") => (!cfg!(feature = "s3-aws")).then_some("s3-aws"),
-            Some("s3-tables") => (!cfg!(feature = "s3-tables")).then_some("s3-tables"),
-            Some("swift" | "atmos") => {
-                return Err("retired storage driver, unavailable in native SPT".into());
-            }
-            _ => return Err("unknown storage-driver-type".into()),
-        };
-        if let Some(feature) = missing {
-            return Err(format!(
-                "storage driver unavailable in this build profile, rebuild with --features {feature}"
-            ));
-        }
+        available(&next)?;
         self.seed = seed;
         self.values = next;
         Ok(())
+    }
+
+    /// Whether this build has the driver of these settings.
+    pub fn check_driver(&self) -> Result<(), String> {
+        available(&self.values)
     }
 
     fn set(
@@ -301,6 +296,25 @@ impl Config {
         }
         Ok(())
     }
+}
+
+fn available(values: &Value) -> Result<(), String> {
+    let missing = match values["storage"]["driver"]["type"].as_str() {
+        Some("s3" | "dummy-mock" | "mock" | "http" | "fs") => None,
+        Some("s3-rdma") => (!cfg!(feature = "rdma")).then_some("rdma"),
+        Some("s3-aws") => (!cfg!(feature = "s3-aws")).then_some("s3-aws"),
+        Some("s3-tables") => (!cfg!(feature = "s3-tables")).then_some("s3-tables"),
+        Some("swift" | "atmos") => {
+            return Err("retired storage driver, unavailable in native SPT".into());
+        }
+        _ => return Err("unknown storage-driver-type".into()),
+    };
+    if let Some(feature) = missing {
+        return Err(format!(
+            "storage driver unavailable in this build profile, rebuild with --features {feature}"
+        ));
+    }
+    Ok(())
 }
 
 // Shipped lists (quantiles and the alias table in particular) have native
