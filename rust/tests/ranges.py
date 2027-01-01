@@ -340,6 +340,7 @@ def steps_that_cannot_work_are_refused(run, work):
         (ranged("10", offset="5", align="2", input=items), [], "a multiple of the alignment"),
         (ranged("10", offset="9223372036854775807", input=items), [], "exceeds 2^63-1"),
         (retry, [], "unsupported native setting /load/op/retry"),
+        (ranged("1KB", input=items, retry=-1), [], "load.op.retryLimit needs a whole number that is not negative"),
     ):
         r = run(alone(work, settings, *more), objects=objects)
         assert r.code == 1 and reason in r.output and not r.log, (reason, r.output)

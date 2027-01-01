@@ -7,6 +7,7 @@ use spt_engine::Limits;
 use std::sync::atomic::AtomicU64;
 use tokio::{
     sync::watch,
+    task::yield_now,
     time::{sleep, sleep_until},
 };
 
@@ -45,14 +46,15 @@ impl Settings {
             return Err(format!("load.op.read.range {reason}"));
         }
         let op = &v["load"]["op"];
-        let limit = op["retryLimit"]
-            .as_i64()
-            .ok_or("load.op.retryLimit requires an integer")?;
-        let retries = u32::try_from(limit.max(0)).unwrap_or(u32::MAX);
-        Ok(Some(Self {
-            policy,
-            retries: if op["retry"] == true { retries } else { 0 },
-        }))
+        let retries = if op["retry"] == true {
+            let limit = op["retryLimit"].as_i64().filter(|limit| *limit >= 0);
+            let limit =
+                limit.ok_or("load.op.retryLimit needs a whole number that is not negative")?;
+            u32::try_from(limit).unwrap_or(u32::MAX)
+        } else {
+            0
+        };
+        Ok(Some(Self { policy, retries }))
     }
 }
 
@@ -188,11 +190,17 @@ impl Gone {
     }
 
     /// The next index whose row is not gone.
-    fn next(&self, row: impl Fn(u64) -> u64) -> Option<u64> {
+    async fn next(&self, row: impl Fn(u64) -> u64) -> Option<u64> {
+        let mut skipped = 0u32;
         while self.left.load(Relaxed) > 0 {
             let index = self.turn.fetch_add(1, Relaxed);
             if !self.has(row(index)) {
                 return Some(index);
+            }
+            skipped += 1;
+            if skipped.is_multiple_of(1024) {
+                // The other lanes have to answer in between.
+                yield_now().await;
             }
         }
         None
@@ -413,7 +421,7 @@ impl<C: Carrier> Connection for Lane<C> {
         let ranges = plan.ranges.as_ref()?;
         let index = match &ranges.gone {
             Some(gone) if !gone.turn(&ranges.pace).await => return None,
-            Some(gone) => gone.next(|index| plan.row(index))?,
+            Some(gone) => gone.next(|index| plan.row(index)).await?,
             None => {
                 ranges.pace.turn().await;
                 index
@@ -558,12 +566,13 @@ mod tests {
         let parse = |v: &Value, op| Settings::parse(v, op, StepKind::Ordinary);
         let settings = parse(&config(), OpType::Read).unwrap().unwrap();
         assert_eq!((settings.policy.length(), settings.retries), (1024, 0));
-        for (limit, retries) in [(json!(3), 3), (json!(0), 0), (json!(-1), 0)] {
+        for (limit, retries) in [(json!(3), Some(3)), (json!(0), Some(0)), (json!(-1), None)] {
             let mut config = config();
-            config["load"]["op"]["retry"] = json!(true);
             config["load"]["op"]["retryLimit"] = limit;
-            let settings = parse(&config, OpType::Read).unwrap().unwrap();
-            assert_eq!(settings.retries, retries);
+            assert!(parse(&config, OpType::Read).is_ok());
+            config["load"]["op"]["retry"] = json!(true);
+            let settings = parse(&config, OpType::Read).ok().flatten();
+            assert_eq!(settings.map(|settings| settings.retries), retries);
         }
         assert!(parse(&config(), OpType::Create).is_err());
         assert!(Settings::parse(&config(), OpType::Read, StepKind::Mixed).is_err());
@@ -596,19 +605,20 @@ mod tests {
         assert_eq!(backoff(u32::MAX, 0.5), Duration::from_millis(500));
     }
 
-    #[test]
-    fn what_is_gone_is_left_out_until_nothing_is_left() {
+    #[tokio::test]
+    async fn what_is_gone_is_left_out_until_nothing_is_left() {
         let gone = Gone::new(70);
         let row = |index| index % 70;
         for lost in (0..70).filter(|row| ![3, 69].contains(row)) {
             gone.add(lost);
             gone.add(lost);
         }
-        let next: Vec<_> = (0..4).map(|_| gone.next(row)).collect();
-        assert_eq!(next, [Some(3), Some(69), Some(73), Some(139)]);
+        for next in [3, 69, 73, 139] {
+            assert_eq!(gone.next(row).await, Some(next));
+        }
         gone.add(3);
-        assert_eq!(gone.next(row), Some(209));
+        assert_eq!(gone.next(row).await, Some(209));
         gone.add(69);
-        assert_eq!(gone.next(row), None);
+        assert_eq!(gone.next(row).await, None);
     }
 }
