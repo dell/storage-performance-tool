@@ -22,6 +22,10 @@ NUMBERS = ("size alignment selected accepted failed unattempted unresolved termi
            "response_validation_failures transport_failures http_attempt_failures "
            "response_validation_attempt_failures transport_attempt_failures failed_received_bytes "
            "unresolved_received_bytes").split()
+# Four lanes share the last objects of a list that starts again. Until the first
+# read of an object fails, the others can begin one of it too: all of them on the
+# very last object, one less on the one before it, and so on.
+AT_ONCE = 3 + 2 + 1
 
 
 class Storage(stages.Storage):
@@ -198,8 +202,7 @@ def an_object_without_such_a_range_is_not_requested(run, work):
     for repeat in (False, True):
         r = run(read(work, many, "100", repeat=repeat, limits={"time": "30s"}), objects=many)
         (row,) = r.evidence()
-        # The last ones can be in use by two lanes at once.
-        assert r.code == 1 and 1000 <= row["local_selection_errors"] == row["selected"] < 1004, (r.output, row)
+        assert r.code == 1 and 1000 <= row["local_selection_errors"] == row["selected"] <= 1000 + AT_ONCE, (r.output, row)
     assert 2 < time.monotonic() - started < 20
 
 
@@ -255,7 +258,7 @@ def an_object_that_cannot_be_read_is_not_repeated(run, work):
     # Without any object that can be read, the load ends.
     r = run(read(work, objects, "1000", repeat=True, limits={"time": "20s"}), objects={})
     (row,) = r.evidence()
-    assert r.code == 1 and 20 <= row["failed"] == len(r.ranges()) < 24, (r.output, row)
+    assert r.code == 1 and 20 <= row["failed"] == len(r.ranges()) <= 20 + AT_ONCE, (r.output, row)
 
 
 @case
