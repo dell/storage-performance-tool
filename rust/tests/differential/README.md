@@ -250,3 +250,13 @@ python3 -B rust/tests/differential/lists.py rust/target/debug/spt
 engine says about the groups into which it divides the names. v5 looks at a count limit
 from time to time and asks for more pages in the meantime, so only one case has such a
 limit. The [guide](../../README.md#measure-listings) lists the other differences.
+
+## Files
+
+```sh
+python3 -B rust/tests/differential/files.py rust/target/debug/spt
+```
+
+[files.py](files.py) has both engines create, read and delete files with the same script, and
+compares the names and contents of what is left, the lists and the counts. The
+[guide](../../README.md#create-read-and-delete-files) lists the differences.

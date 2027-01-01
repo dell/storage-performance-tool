@@ -10,7 +10,7 @@ cargo build --locked -p spt-bin
 ```
 
 The text commands print the same three lines as the Go CLI. Both build profiles
-include `dummy-mock`, `js` and `s3`. On Linux x86-64 and arm64 they also report
+include `dummy-mock`, `fs`, `js` and `s3`. On Linux x86-64 and arm64 they also report
 `worker-session`. On Linux glibc, the default build also includes
 [`s3-rdma`](crates/spt-driver-rdma/README.md). Build `spt-bin`
 with `--no-default-features` to omit the RDMA runtime. The shipped Go
@@ -733,6 +733,43 @@ These points differ from v5:
 - v5 logs a warning for each part that it sends again.
 - With `md5`, v5 names this algorithm when it starts an upload, although its parts have
   only `Content-MD5`.
+
+## Create, read and delete files
+
+With `storage.driver.type=fs`, the objects of a step are files. There is no command for
+that, as in v5. Use a script or the engine's options:
+
+```sh
+spt engine --storage-driver-type=fs --load-op-type=create --item-output-path=/mnt/bench \
+  --item-data-size=1MB --load-op-limit-count=10000 --storage-driver-limit-concurrency=64 \
+  --item-output-file=/tmp/files.csv
+spt engine --storage-driver-type=fs --load-op-type=read --item-input-file=/tmp/files.csv \
+  --storage-driver-limit-concurrency=64
+```
+
+- CREATE writes files below `item.output.path`, and directories that are missing. It
+  replaces a file that is there. DELETE removes files, but no directories.
+- READ and DELETE need `item.input.file`. A file that is shorter than its list says is read
+  to its end without an error, and `item.output.file` gets its real size.
+- A relative path is below the working directory of the process. Use absolute paths with
+  [workers](#run-a-distributed-step). Each works on the file system that it sees.
+- Pipelines, weighted and mixed steps work, without STAT. There are no lists, tags, versions,
+  ranges, parts, checksums or `storage.integrity.mode=metadata`, nor any network setting.
+- The duration of a CREATE ends when the file is closed. Nothing is synced, so the system can
+  still have the data in memory. A READ can find it there, too.
+- Files have the same names and contents as in v5 with the same settings.
+
+These points differ from v5:
+
+- Each operation in flight has a thread of its own, so `storage.driver.limit.concurrency` is
+  what the file system sees. v5 has at most one thread per processor.
+- A file that cannot be closed, as on a network file system without room, is a failure and
+  counts in the duration. v5 only warns.
+- `errors.log` names the first file with a problem and the reason.
+- A step without a list for READ or DELETE, or without a directory for CREATE, is refused. v5
+  never ends a READ of a name without a directory.
+- A call that does not return keeps the step for 10 seconds after its end. `messages.log` has
+  a warning then.
 
 ## Run a distributed step
 

@@ -84,10 +84,10 @@ pub(crate) fn validate(v: &Value, op: OpType) -> Result<(), String> {
 pub(crate) fn check(items: &ItemPlan, op: OpType, mix: Option<&Settings>) -> Result<(), String> {
     if let Some(mix) = mix {
         if mix.has(OpType::Stat) {
-            return Err("the fs storage driver has no stat operation".into());
+            return Err("the fs storage driver has no STAT operation".into());
         }
     } else if matches!(op, OpType::Read | OpType::Delete) && !items.has_inventory() {
-        let op = op.as_str();
+        let op = op.as_str().to_lowercase();
         return Err(format!(
             "the fs storage driver needs item.input.file, a list of the files to {op}"
         ));
