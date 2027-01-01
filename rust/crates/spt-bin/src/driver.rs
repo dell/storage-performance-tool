@@ -17,7 +17,7 @@ use serde_json::Value;
 use spt_api::Publisher;
 use spt_core::{OpType, StepKind};
 use spt_data::{Items, SizeBounds};
-use spt_driver_s3::{Client, ClientConfig, RequestError};
+use spt_driver_s3::{Client, ClientConfig, Object, RequestError};
 use spt_engine::{Connection, Failure, Sample, Stop, Workload};
 use spt_metrics::native::StepMetrics;
 use std::{
@@ -197,24 +197,37 @@ impl Connection for Lane {
             .path(row, &mut self.path)
             .map_err(Failure::Fatal)?;
         let sample = if let Some(client) = &mut self.client {
-            let (method, data) = match plan.op {
-                OpType::Create => (
-                    "PUT",
-                    plan.items
-                        .payload(row, &self.path, &mut self.scratch)
-                        .map_err(Failure::Fatal)?,
-                ),
-                OpType::Read => ("GET", &[] as &[u8]),
-                OpType::Delete => ("DELETE", &[] as &[u8]),
-                _ => return Err(Failure::Fatal("unsupported operation".into())),
+            let sent = 'sent: {
+                let (method, data) = match plan.op {
+                    OpType::Create => (
+                        "PUT",
+                        plan.items
+                            .payload(row, &self.path, &mut self.scratch)
+                            .map_err(Failure::Fatal)?,
+                    ),
+                    OpType::Read => ("GET", &[] as &[u8]),
+                    OpType::Delete => {
+                        // As in v5, only a DELETE names the version of a manifest.
+                        let version = plan.items.version(row).map_err(Failure::Fatal)?;
+                        if !version.is_empty() {
+                            let object = Object {
+                                version: &version,
+                                ..Object::plain(&self.path)
+                            };
+                            break 'sent client
+                                .request_object::<false>("DELETE", object, &[], &mut ())
+                                .await;
+                        }
+                        ("DELETE", &[] as &[u8])
+                    }
+                    _ => return Err(Failure::Fatal("unsupported operation".into())),
+                };
+                client.request_typed(method, &self.path, data).await
             };
-            let bytes = client
-                .request_typed(method, &self.path, data)
-                .await
-                .map_err(|reason| {
-                    plan.storage_error.get_or_init(|| reason);
-                    Failure::Storage
-                })?;
+            let bytes = sent.map_err(|reason| {
+                plan.storage_error.get_or_init(|| reason);
+                Failure::Storage
+            })?;
             Sample {
                 bytes,
                 latency_us: client.latency_us(),

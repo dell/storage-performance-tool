@@ -73,30 +73,20 @@ impl Inventory {
         )
     }
 
-    /// The existing objects of a mixed step, in either format.
-    pub fn prepare_existing(
-        self,
-        config: &spt_config::Config,
-        stop: &AtomicBool,
-    ) -> Result<ItemPlan, spt_data::ItemError> {
-        ItemPlan::from_existing(config.values(), self.file, self.description.rows, &|| {
-            stop.load(Ordering::Acquire)
-        })
-    }
-
     /// Index the received file cooperatively, including disk-backed shards.
+    /// It is a part of an item file or of a manifest.
     pub fn prepare_until(
         self,
         config: &spt_config::Config,
         op: spt_core::OpType,
         stop: &AtomicBool,
     ) -> Result<ItemPlan, spt_data::ItemError> {
-        ItemPlan::from_inventory(
+        ItemPlan::from_either(
             config.values(),
             op.as_str(),
             self.file,
             self.description.rows,
-            || stop.load(Ordering::Acquire),
+            &|| stop.load(Ordering::Acquire),
         )
     }
 }
@@ -219,45 +209,64 @@ impl LinearPlan<'_> {
     /// Scatter once, independent of reader batch size. No participant receives
     /// any data until the entire source and all local writes have succeeded.
     pub fn scatter(&self, source: File, cancel: &AtomicBool) -> Result<Vec<Inventory>, String> {
-        self.scatter_checked(source, cancel, |_, _| Ok(()))
+        let shares = self.divide(source, cancel, |_, _| Ok(()))?;
+        self.enough(shares)
     }
 
-    /// Like [Self::scatter_checked] for a list of existing objects of a
-    /// mixed step, in either format. `validate` judges the path that `items`
-    /// gives to each of them, and the caller a list without any.
+    /// Like [Self::scatter] for an item file or a manifest. `validate` judges
+    /// the path that `items` gives to each object before it is copied.
+    pub fn scatter_checked(
+        &self,
+        source: &std::path::Path,
+        items: &ItemPlan,
+        cancel: &AtomicBool,
+        validate: impl FnMut(&str) -> Result<(), String>,
+    ) -> Result<Vec<Inventory>, String> {
+        let file =
+            spt_data::open_inventory(source).map_err(|_| "cannot open controller inventory")?;
+        self.enough(self.either(file, source, items, cancel, validate)?)
+    }
+
+    /// The same for the existing objects of a mixed step. The caller judges a
+    /// list without any.
     pub fn scatter_existing(
         &self,
         source: &std::path::Path,
         items: &ItemPlan,
         cancel: &AtomicBool,
-        mut validate: impl FnMut(&str) -> Result<(), String>,
+        validate: impl FnMut(&str) -> Result<(), String>,
     ) -> Result<Vec<Inventory>, String> {
         let file = spt_data::open_existing(source)?;
-        let mut path = String::new();
-        let shares = if spt_data::is_manifest(&file) {
-            self.scatter_manifest(source, None, |record| {
-                record.path(&mut path);
-                validate(&path)
-            })
-            .map(|(shares, _)| shares)
-        } else {
-            self.divide(file, cancel, |index, row| {
-                items.preview_path(Some((index, row)), &mut path)?;
-                validate(&path)
-            })
-            .map(|(shares, _)| shares)
-        };
-        shares.map_err(|e| format!("could not be read: {e}"))
+        self.either(file, source, items, cancel, validate)
+            .map_err(|e| format!("could not be read: {e}"))
     }
 
-    /// Apply storage-specific checks to each validated row before copying it.
-    pub fn scatter_checked(
+    fn either(
         &self,
-        source: File,
+        file: File,
+        source: &std::path::Path,
+        items: &ItemPlan,
         cancel: &AtomicBool,
-        validate: impl FnMut(u64, &[u8]) -> Result<(), String>,
+        mut validate: impl FnMut(&str) -> Result<(), String>,
     ) -> Result<Vec<Inventory>, String> {
-        let (shares, rows) = self.divide(source, cancel, validate)?;
+        let mut path = String::new();
+        if !spt_data::is_manifest(&file) {
+            return self.divide(file, cancel, |index, row| {
+                items.preview_path(Some((index, row)), &mut path)?;
+                validate(&path)
+            });
+        }
+        let divided = self.scatter_manifest(source, None, |record| {
+            going_on(cancel)?;
+            items.record_path(record, &mut path);
+            validate(&path)
+        });
+        Ok(divided?.0)
+    }
+
+    /// Whether the participants can do their work with these shares.
+    fn enough(&self, shares: Vec<Inventory>) -> Result<Vec<Inventory>, String> {
+        let rows: u64 = shares.iter().map(|share| share.description.rows).sum();
         let n = self.participants().len() as u64;
         let load = &self.base.values()["load"];
         let op = &load["op"];
@@ -289,14 +298,8 @@ impl LinearPlan<'_> {
         source: File,
         cancel: &AtomicBool,
         mut validate: impl FnMut(u64, &[u8]) -> Result<(), String>,
-    ) -> Result<(Vec<Inventory>, u64), String> {
-        let check = || {
-            if cancel.load(Ordering::Acquire) {
-                Err("inventory preparation cancelled".to_string())
-            } else {
-                Ok(())
-            }
-        };
+    ) -> Result<Vec<Inventory>, String> {
+        let check = || going_on(cancel);
         let n = self.participants().len();
         let mut files = (0..n)
             .map(|_| {
@@ -304,7 +307,7 @@ impl LinearPlan<'_> {
                 Writer::new()
             })
             .collect::<Result<Vec<_>, _>>()?;
-        let rows = spt_data::visit_inventory(source, |index, row| {
+        spt_data::visit_inventory(source, |index, row| {
             check()?;
             validate(index, row)?;
             let shard = &mut files[(index % n as u64) as usize];
@@ -313,9 +316,15 @@ impl LinearPlan<'_> {
             Ok(())
         })?;
         check()?;
-        let files = files.into_iter().map(Writer::finish);
-        Ok((files.collect::<Result<_, _>>()?, rows))
+        files.into_iter().map(Writer::finish).collect()
     }
+}
+
+fn going_on(cancel: &AtomicBool) -> Result<(), String> {
+    if cancel.load(Ordering::Acquire) {
+        return Err("inventory preparation cancelled".into());
+    }
+    Ok(())
 }
 
 /// Own an unfinished transfer. On any append failure the temporary file is

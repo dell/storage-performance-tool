@@ -2,7 +2,7 @@ use super::*;
 use crate::inventory::CHUNK_BYTES;
 use serde_json::json;
 use spt_config::Config;
-use spt_core::StepKind;
+use spt_core::{OpType, StepKind};
 use std::{
     io::Write,
     sync::atomic::{AtomicU64, AtomicUsize},
@@ -374,7 +374,7 @@ fn list(rows: usize) -> crate::inventory::Inventory {
     base.merge(&json!({"load-op-type":"delete"})).unwrap();
     crate::LinearPlan::new(&base)
         .unwrap()
-        .scatter_checked(file, &AtomicBool::new(false), |_, _| Ok(()))
+        .scatter(file, &AtomicBool::new(false))
         .unwrap()
         .remove(0)
 }
@@ -391,7 +391,9 @@ async fn a_mixed_step_gets_both_of_its_lists() {
                 for (inventory, rows) in [(load.inventory, pool), (load.deletes, deletes)] {
                     assert_eq!(inventory.is_some(), rows > 0);
                     if let Some(inventory) = inventory {
-                        let plan = inventory.prepare_existing(&load.config, stop).ok()?;
+                        let plan = inventory
+                            .prepare_until(&load.config, OpType::Read, stop)
+                            .ok()?;
                         assert_eq!(plan.open().ok()?.len(), Some(rows as u64));
                     }
                 }

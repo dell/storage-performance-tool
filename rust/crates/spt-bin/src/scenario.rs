@@ -443,7 +443,7 @@ fn check_listed(name: &str, op: OpType) -> Result<(), String> {
         _ => "item.input.path",
     };
     Err(format!(
-        "{settings} cannot have a comma or a line break, because an item.output.file cannot list such objects"
+        "{settings} cannot have a comma or a line break, nor can a name in an integrity manifest, because an item.output.file cannot list such objects"
     ))
 }
 
@@ -758,8 +758,14 @@ impl ValidatedStep {
             let Some(mut load) = opened else {
                 return Ok(None);
             };
-            if listed && let Some(base) = load.plan.items.base_path() {
-                check_listed(&base, op).map_err(|reason| place.explain(reason.into()))?;
+            if listed {
+                let base = load.plan.items.base_path().unwrap_or_default();
+                let worst = if load.plan.items.has_unlisted() {
+                    ","
+                } else {
+                    &base
+                };
+                check_listed(worst, op).map_err(|reason| place.explain(reason.into()))?;
             }
             if place.hands_over() && place.index == 0 {
                 views = load.plan.items.share(n - 1);

@@ -24,7 +24,8 @@ fn listed(content: &str) -> ItemPlan {
     let mut file = tempfile::tempfile().unwrap();
     file.write_all(content.as_bytes()).unwrap();
     let rows = content.lines().filter(|line| !line.starts_with("bucket"));
-    ItemPlan::from_existing(&settings(json!({})), file, rows.count() as u64, &|| false).unwrap()
+    let rows = rows.count() as u64;
+    ItemPlan::from_either(&settings(json!({})), "READ", file, rows, &|| false).unwrap()
 }
 
 fn mix(weights: &[(OpType, u32)], pool: Option<&str>, deletes: Option<&str>) -> (Items, Mix) {

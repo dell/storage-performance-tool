@@ -6,7 +6,7 @@ use spt_cluster::{
     inventory::Inventory,
     session::{Artifact, Finished, Prepared, Progress, StepInput},
 };
-use spt_core::StepKind;
+use spt_core::{OpType, StepKind};
 use spt_integrity::tables::{FAILURES, PERFORMANCE};
 use std::{
     fs::File,
@@ -52,7 +52,7 @@ pub fn prepare(input: StepInput, stop: &AtomicBool, workspace: &Path) -> Option<
             .is_some();
         let prepare = |data: Option<Inventory>| {
             data.map(|data| match kind {
-                StepKind::Mixed => data.prepare_existing(&config, stop),
+                StepKind::Mixed => data.prepare_until(&config, OpType::Read, stop),
                 _ if canonical => data.prepare_manifest(&config, op, stop),
                 _ => data.prepare_until(&config, op, stop),
             })

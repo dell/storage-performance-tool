@@ -95,26 +95,20 @@ impl Objects {
             integrity.selected = Some(selected);
             shares
         } else {
-            let file =
-                spt_data::open_inventory(source).map_err(|_| "cannot open controller inventory")?;
-            plan.scatter_checked(file, cancel, |index, row| {
+            let items = self.lists[0].as_ref().ok_or("a load without a list")?;
+            plan.scatter_checked(source, items, cancel, |path| {
                 check()?;
-                if (self.buckets || self.listed)
-                    && let Some(items) = &self.lists[0]
-                {
-                    items.preview_path(Some((index, row)), &mut path)?;
-                    if self.buckets {
-                        one_bucket(&path)?;
+                if self.buckets {
+                    one_bucket(path)?;
+                }
+                if self.listed {
+                    let name = driver::listed_name(path, self.mock_root.as_deref());
+                    if name.is_empty() {
+                        return Err(
+                            "an item.output.file cannot list an object without a name".into()
+                        );
                     }
-                    if self.listed {
-                        let name = driver::listed_name(&path, self.mock_root.as_deref());
-                        if name.is_empty() {
-                            return Err(
-                                "an item.output.file cannot list an object without a name".into()
-                            );
-                        }
-                        check_listed(name, self.op)?;
-                    }
+                    check_listed(name, self.op)?;
                 }
                 Ok(())
             })?

@@ -210,11 +210,59 @@ fn a_private_copy_needs_the_announced_rows() {
     let items = open(json!({}), "DELETE", 3).unwrap();
     assert_eq!(items.record(2).unwrap(), records[4]);
     assert!(open(json!({}), "READ", 2).is_err());
-    assert!(open(json!({}), "CREATE", 3).is_err());
     assert!(open(json!({"item":{"input":{"file":"/x"}}}), "READ", 3).is_err());
     // The records are complete, so a path for other lists changes nothing.
     let items = open(json!({"item":{"input":{"path":"/x"}}}), "READ", 3).unwrap();
     assert_eq!(items.record(2).unwrap(), records[4]);
+}
+
+#[test]
+fn a_plain_step_takes_a_manifest_as_its_item_file() {
+    let mut records = [record("a/b".into(), 9), record("bucket/c".into(), 40)];
+    records[1].version = "v/+=".into();
+    let input = Input::new(&records);
+    let row = |items: &Items, index| {
+        let (mut path, mut out) = (String::new(), Vec::new());
+        let size = items.path(index, &mut path).unwrap();
+        items.write_row(&mut out, index, &path, size).unwrap();
+        String::from_utf8(out).unwrap()
+    };
+    for op in ["READ", "DELETE"] {
+        // A manifest has the whole path.
+        let mut config = input.config();
+        config["item"]["input"]["path"] = json!("/other");
+        let items = Items::from_config(&config, op).unwrap();
+        assert_eq!(items.len(), Some(2));
+        assert_eq!(row(&items, 0), "/bucket/a/b,0,9,0/0\n");
+        assert_eq!(row(&items, 1), "/bucket/bucket/c,0,40,0/0\n");
+        assert_eq!(
+            items.version(0).unwrap() + &items.version(1).unwrap(),
+            "v/+="
+        );
+        assert!(!items.has_unlisted());
+    }
+    // New objects only get the keys.
+    let mut config = input.config();
+    config["item"]["output"] = json!({"path":"new"});
+    let items = Items::from_config(&config, "CREATE").unwrap();
+    assert_eq!(row(&items, 0), "new/a/b,0,9,0/0\n");
+    let same = tempfile::NamedTempFile::new().unwrap();
+    fs::write(same.path(), "a/b,0,9,0/0\nbucket/c,0,40,0/0\n").unwrap();
+    config["item"]["input"]["file"] = json!(same.path().to_str().unwrap());
+    let same = Items::from_config(&config, "CREATE").unwrap();
+    for index in 0..2 {
+        let mut scratch = [vec![], vec![]];
+        let [own, other] = &mut scratch;
+        let payload = items.payload(index, "", own).unwrap();
+        assert_eq!(payload, same.payload(index, "", other).unwrap());
+        assert_eq!(payload.len() as u64, records[index as usize].size);
+    }
+    let input = Input::new(&unusual(5, 0));
+    assert!(
+        Items::from_config(&input.config(), "READ")
+            .unwrap()
+            .has_unlisted()
+    );
 }
 
 #[test]

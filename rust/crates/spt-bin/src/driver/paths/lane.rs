@@ -41,6 +41,8 @@ pub(crate) struct Lane {
     checked: Option<Box<(Checker, Option<Subject>)>>,
     // Likewise, only for a mixed step.
     mixed: Option<Box<Turn>>,
+    /// Of an object to delete. Empty means the latest.
+    version: String,
 }
 
 /// What a lane of a mixed step does next.
@@ -48,8 +50,6 @@ struct Turn {
     rng: fastrand::Rng,
     shard: usize,
     choice: Option<Choice>,
-    /// Of an object to delete. Empty means the latest.
-    version: String,
 }
 
 impl Turn {
@@ -167,9 +167,9 @@ impl Lane {
                     rng: fastrand::Rng::new(),
                     shard: ordinal % work.shards,
                     choice: None,
-                    version: String::new(),
                 })
             }),
+            version: String::new(),
         }
     }
 
@@ -248,7 +248,7 @@ impl Connection for Lane {
                 .insert(mix.choose(&plan.items, index, &mut turn.rng));
             (self.op, self.index) = (choice.op, choice.row);
             self.size = mix
-                .locate(&plan.items, choice, &mut self.path, &mut turn.version)
+                .locate(&plan.items, choice, &mut self.path, &mut self.version)
                 .map_err(Failure::Fatal)?;
         } else {
             (self.number, self.index) = (index, plan.row(index));
@@ -271,6 +271,9 @@ impl Connection for Lane {
                 .items
                 .path(self.index, &mut self.path)
                 .map_err(Failure::Fatal)?;
+            if self.op == OpType::Delete {
+                self.version = plan.items.version(self.index).map_err(Failure::Fatal)?;
+            }
         }
         // A failed PUT can leave its payload. An operation without one of its
         // own would send that to the object that it only wants to read.
@@ -398,17 +401,16 @@ impl Connection for Lane {
                 OpType::Stat => ("HEAD", &[] as &[u8]),
                 _ => return Err(Failure::Fatal("unsupported operation".into())),
             };
-            let sent = match self.mixed.as_deref() {
-                Some(Turn { version, .. }) if !version.is_empty() => {
-                    let object = Object {
-                        version,
-                        ..Object::plain(&self.path)
-                    };
-                    client
-                        .request_object::<true>(method, object, data, &mut ())
-                        .await
-                }
-                _ => client.request_connected(method, &self.path, data).await,
+            let sent = if self.version.is_empty() {
+                client.request_connected(method, &self.path, data).await
+            } else {
+                let object = Object {
+                    version: &self.version,
+                    ..Object::plain(&self.path)
+                };
+                client
+                    .request_object::<true>(method, object, data, &mut ())
+                    .await
             };
             sent.map_err(|reason| {
                 plan.storage_error.get_or_init(|| reason);

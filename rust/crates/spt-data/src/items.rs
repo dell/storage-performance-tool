@@ -6,7 +6,7 @@ use crate::{
     generate_data, xor_shift,
 };
 use serde_json::Value;
-use spt_integrity::{Completion, Record};
+use spt_integrity::{Completion, Record, publish::open};
 use std::io::{self, Write};
 use std::sync::Arc;
 
@@ -70,12 +70,13 @@ impl Items {
 
 enum Input {
     Generated(Naming),
+    /// An item file or a manifest, whichever is there.
     File(String),
     Received(Manifest),
     Canonical(String, Option<Origin>),
     Indexed(Canonical),
-    /// An item file or a manifest, whichever is there.
-    Either(String),
+    /// Like a [Self::File] of a mixed step.
+    Existing(String),
     /// The prefix to list. `paths` has the bucket.
     Listing(String),
     /// [Items::share] has them.
@@ -162,22 +163,23 @@ impl ItemPlan {
         let mut config = config.clone();
         config["item"]["input"]["file"] = file.into();
         let mut plan = Self::parse_source(&config, "READ", None)?;
-        plan.source = Input::Either(file.to_owned());
+        plan.source = Input::Existing(file.to_owned());
         Ok(plan)
     }
 
-    /// Like [Self::existing] for a private copy of such a file, or of every
-    /// n-th of its objects.
-    pub fn from_existing(
+    /// Bind a private copy of an item file or of a manifest, or of every n-th
+    /// of its objects.
+    pub fn from_either(
         config: &Value,
+        op: &str,
         file: std::fs::File,
         expected_rows: u64,
         stop: &dyn Fn() -> bool,
     ) -> Result<Self, ItemError> {
         if is_manifest(&file) {
-            Self::from_manifest(config, "READ", file, expected_rows, stop)
+            Self::from_manifest(config, op, file, expected_rows, stop)
         } else {
-            Self::from_inventory(config, "READ", file, expected_rows, stop)
+            Self::from_inventory(config, op, file, expected_rows, stop)
         }
     }
 
@@ -252,9 +254,6 @@ impl ItemPlan {
             return Err("received inventory cannot specify an input file".into());
         }
         let mut plan = Self::parse_source(&without_input(config), op, None)?;
-        if plan.ring.is_some() {
-            return Err("an integrity manifest cannot supply a CREATE".into());
-        }
         plan.source = Input::Indexed(manifest.0);
         Ok(plan)
     }
@@ -345,13 +344,19 @@ impl ItemPlan {
         buf.clear();
         match (&self.source, row) {
             (Input::Generated(names), None) => join(buf, &self.paths[0], names.prefix()),
-            (Input::File(_) | Input::Either(_), Some((index, bytes))) => {
+            (Input::File(_) | Input::Existing(_), Some((index, bytes))) => {
                 let row = crate::manifest::Row::parse(bytes, index)?;
                 file_path(buf, &self.paths, self.ring.is_some(), row.name);
             }
             _ => return Err("unexpected item source for preflight".into()),
         }
         Ok(())
+    }
+
+    /// The same for a record of a manifest.
+    pub fn record_path(&self, record: &Record, buf: &mut String) {
+        buf.clear();
+        record_path(buf, &self.paths, self.ring.is_some(), record);
     }
 
     /// For generated names: a path as long as any that `count` of them have.
@@ -390,17 +395,18 @@ impl ItemPlan {
         let source = match self.source {
             Input::Generated(names) => Source::Generated(names),
             Input::Received(inventory) => Source::File(inventory),
-            Input::File(file) => Source::File(Manifest::open(&file).map_err(ItemError::Inventory)?),
-            Input::Indexed(manifest) => Source::Canonical(manifest),
-            Input::Either(path) => {
-                let file = open_existing(path.as_ref()).map_err(ItemError::Inventory)?;
-                let list = if is_manifest(&file) {
-                    Canonical::open(path.as_ref(), None, stop).map(Source::Canonical)
-                } else {
-                    Manifest::from_file(file, stop).map(Source::File)
-                };
-                list.map_err(|e| ItemError::Inventory(format!("could not be read: {e}")))?
+            Input::File(path) => {
+                let file = open(path.as_ref());
+                file.map_err(|e| format!("cannot open items file ({})", e.kind()))
+                    .and_then(|file| either(file, &path, stop))
+                    .map_err(ItemError::Inventory)?
             }
+            Input::Indexed(manifest) => Source::Canonical(manifest),
+            Input::Existing(path) => open_existing(path.as_ref())
+                .and_then(|file| {
+                    either(file, &path, stop).map_err(|e| format!("could not be read: {e}"))
+                })
+                .map_err(ItemError::Inventory)?,
             Input::Listing(prefix) => Source::Listing(prefix),
             Input::Handed => return Err("a load of a pipeline needs the one before it".into()),
             Input::Canonical(file, origin) => Source::Canonical(
@@ -419,6 +425,16 @@ impl ItemPlan {
             paths: self.paths,
             ring,
         })
+    }
+}
+
+/// The objects in the open `file` at `path`. As in v5, its header tells a
+/// manifest from an item file.
+fn either(file: std::fs::File, path: &str, stop: &dyn Fn() -> bool) -> Result<Source, String> {
+    if is_manifest(&file) {
+        Canonical::open(path.as_ref(), None, stop).map(Source::Canonical)
+    } else {
+        Manifest::from_file(file, stop).map(Source::File)
     }
 }
 
@@ -471,6 +487,26 @@ impl Items {
             }
             Source::Shared(items) => items.base_path(),
             _ => None,
+        }
+    }
+
+    /// Whether a manifest has an object with a name that no item list can
+    /// have. An item file has none.
+    pub fn has_unlisted(&self) -> bool {
+        match &self.source {
+            Source::Canonical(manifest) => manifest.has_unlisted(),
+            Source::Shared(items) => items.has_unlisted(),
+            _ => false,
+        }
+    }
+
+    /// The version that a manifest names for an object. Empty means the
+    /// latest one.
+    pub fn version(&self, index: u64) -> Result<String, String> {
+        match &self.source {
+            Source::Canonical(manifest) => Ok(manifest.record(index)?.version),
+            Source::Shared(items) => items.version(index),
+            _ => Ok(String::new()),
         }
     }
 
@@ -542,7 +578,7 @@ impl Items {
             }),
             Source::Canonical(manifest) => {
                 let record = manifest.record(index)?;
-                record.path(buf);
+                record_path(buf, &self.paths, self.ring.is_some(), &record);
                 usize::try_from(record.size).map_err(|_| "unsupported object size".into())
             }
             Source::Listing(prefix) => {
@@ -646,7 +682,13 @@ impl Items {
                 let stamp = (!ring.is_dedupable()).then(|| fnv1a_64(row.name.as_bytes()));
                 (row.offset, row.size, row.layer, stamp)
             })?,
-            Source::Canonical(_) | Source::Listing(_) | Source::Shared(_) => {
+            Source::Canonical(manifest) => {
+                let record = manifest.record(index)?;
+                let size = usize::try_from(record.size).map_err(|_| "unsupported object size")?;
+                let stamp = (!ring.is_dedupable()).then(|| fnv1a_64(record.key.as_bytes()));
+                (0, size, 0, stamp)
+            }
+            Source::Listing(_) | Source::Shared(_) => {
                 return Err("payload requires generated items".into());
             }
         };
@@ -744,7 +786,9 @@ impl Items {
                     row.write(writer, path, size)
                 })
                 .map_err(io::Error::other)?,
-            Source::Canonical(_) | Source::Listing(_) | Source::Shared(_) => {
+            // Such a row has no place for a version.
+            Source::Canonical(_) => writeln!(writer, "{path},0,{size},0/0"),
+            Source::Listing(_) | Source::Shared(_) => {
                 Err(io::Error::other("items need the canonical format"))
             }
         }
@@ -760,6 +804,16 @@ fn file_path(buf: &mut String, paths: &[String], create: bool, name: &str) {
         &paths[0]
     };
     join(buf, base, name);
+}
+
+/// The same for a record of a manifest, which has the bucket of an existing
+/// object. A new one gets only its key.
+fn record_path(buf: &mut String, paths: &[String], create: bool, record: &Record) {
+    if create {
+        join(buf, &paths[0], &record.key);
+    } else {
+        record.path(buf);
+    }
 }
 
 // ItemNamePaths.holdsPath and join. Keep empty interior segments and the

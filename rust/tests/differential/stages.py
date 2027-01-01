@@ -1,4 +1,4 @@
-"""Compare pipelines and weighted steps of v5 and the native binary.
+"""Compare pipelines, weighted steps and steps with a manifest as their item list of v5 and the native binary.
 
 Both engines run the same script against the server of `tests/mixed.py`. They
 have to leave the same files with the same rows, and the same objects on the
@@ -8,6 +8,7 @@ the rest has to agree.
 
 import collections
 import csv
+import hashlib
 import importlib.util
 import json
 import re
@@ -31,10 +32,16 @@ def load(op=None, count=0, weight=None, id=None, **item):
     return {"load": {"op": settings} | ({"step": {"id": id}} if id else {}), "item": item}
 
 
-def case(name, kind, loads, rows, objects=0, limits=None, chance=False, mode="", fails=None, nodes=1, threads=4, queue=0):
-    """`rows` has the successes of each load. Without any, both engines have to refuse the step."""
-    CASES[name] = {"kind": kind, "loads": loads, "rows": rows, "objects": mixes.stored(objects), "limits": limits or {},
-                   "chance": chance, "mode": mode, "fails": fails, "nodes": nodes, "threads": threads, "queue": queue}
+def case(name, kind, loads, rows, objects=0, limits=None, chance=False, mode="", fails=None, nodes=1, threads=4, queue=0,
+         manifest=False):
+    """`rows` has the successes of each load. Without any, both engines have to refuse the step. A `manifest` lists the
+    first of two versions of each object."""
+    objects = mixes.stored(objects)
+    if manifest:
+        objects = {path: [("old/+=", data, {}), ("new", data[:9], {})] for path, ((_, data, _),) in objects.items()}
+    CASES[name] = {"kind": kind, "loads": loads, "rows": rows, "objects": objects, "limits": limits or {},
+                   "chance": chance, "mode": mode, "fails": fails, "nodes": nodes, "threads": threads, "queue": queue,
+                   "manifest": manifest}
 
 
 def again(**settings):
@@ -73,6 +80,16 @@ case("weighted-on-workers", "Weighted", [load("create", 60, 50, "pair-first"), l
      [60, 40], objects=40, nodes=2)
 case("no-loads", "Weighted", [], None)
 
+case("read-a-manifest", "Read", [load("read", input=OLD, output=LEFT)], [40], objects=40, manifest=True)
+case("delete-a-manifest", "Delete", [load("delete", input=OLD, output=LEFT)], [40], objects=40, manifest=True)
+case("create-from-a-manifest", "Create", [load("create", input=OLD, output=LEFT | {"path": "/fixture/a"})], [40], objects=40,
+     manifest=True)
+case("manifest-on-workers", "Delete", [load("delete", input=OLD, output=LEFT)], [41], objects=41, nodes=2, manifest=True)
+case("pipeline-from-a-manifest", "Pipeline", [load("read", input=OLD), load("delete", output=LEFT)], [40, 40], objects=40,
+     manifest=True)
+case("weighted-from-a-manifest", "Weighted", [load("create", 40, 50), load("delete", 0, 50, input=OLD, output=LEFT)], [40, 40],
+     objects=40, nodes=2, manifest=True)
+
 
 class Pair(mixes.Pair):
     def __init__(self, options, name, work):
@@ -83,11 +100,17 @@ class Pair(mixes.Pair):
     def script(self, directory, staged):
         case = self.case
         rows = [f"{key},0,{len(versions[-1][1])},0/0\n" for key, versions in sorted(case["objects"].items())]
+        if case["manifest"]:
+            rows = ["bucket,key,size,version_id\n"] + [
+                f"fixture,{key.split('/')[2]},{len(data)},{version}\n"
+                for key, ((version, data, _), _) in sorted(case["objects"].items())]
         (directory / "staged/old.csv").write_text("".join(rows))
         limit = {"concurrency": case["threads"]} | ({"queue": {"input": case["queue"]}} if case["queue"] else {})
         config = {"item": {"data": {"size": "10KB"}, "output": {"path": "/fixture"}},
                   "load": {"step": {"id": "pair-step", "limit": case["limits"]}}, "storage": {"driver": {"limit": limit}}}
-        loads = "".join(f".append({json.dumps(load)})" for load in case["loads"])
+        # A step with one load has no others to append.
+        word = "append" if case["kind"] in ("Pipeline", "Weighted") else "config"
+        loads = "".join(f".{word}({json.dumps(load)})" for load in case["loads"])
         loads = loads.replace("STAGED", str(staged)).replace("OUT", str(Path(staged).parent / "out"))
         (directory / "scenario.js").write_text(f"{case['kind']}Load.config({json.dumps(config)}){loads}.run();\n")
         self.out = directory / "out"
@@ -107,10 +130,11 @@ class Pair(mixes.Pair):
         for name in "left.csv", "more.csv":
             if (self.out / name).exists():
                 with (self.out / name).open(newline="") as f:
-                    listed = [row[0] for row in csv.reader(f)]
+                    rows = list(csv.reader(f))
+                listed = [row[0] for row in rows]
                 assert len(listed) == len(set(listed)), name
                 known = set(listed) <= set(self.case["objects"])
-                found[name] = sorted(listed) if known else len(listed)
+                found[name] = sorted(rows) if self.case["manifest"] else sorted(listed) if known else len(listed)
         if self.case["chance"]:
             del found["left"]
             for step in found["steps"].values():
@@ -119,11 +143,22 @@ class Pair(mixes.Pair):
 
     def asked(self, server):
         kinds = collections.Counter(kind for kind, *_ in server.log)
-        return {"kinds": sorted(kinds) if self.case["chance"] else dict(kinds), "left": len(server.objects),
-                "given left": sorted(set(self.case["objects"]) & set(server.objects))}
+        found = {"kinds": sorted(kinds) if self.case["chance"] else dict(kinds), "left": len(server.objects),
+                 "given left": sorted(set(self.case["objects"]) & set(server.objects))}
+        if self.case["manifest"]:
+            found["requests"] = sorted(entry for entry in server.log if entry[0] in ("GET", "DELETE")
+                                       and entry[1] in self.case["objects"])
+            # The names of new objects are random in a weighted step.
+            found["contents"] = {path: [hashlib.sha256(data).hexdigest() for _, data, _ in held]
+                                 for path, held in server.objects.items() if self.case["kind"] != "Weighted"}
+        return found
 
     def step(self, step, places):
         found = super().step(step, places)
+        if self.case["kind"] == "Delete":
+            # v5 does not account for the operations of such a step.
+            found["files"] = [name for name in found["files"] if not name.startswith("operation.lifecycle.")]
+            return {name: value for name, value in found.items() if not name.startswith("operation.lifecycle.")}
         if (step / "config.yaml").exists():
             text = (step / "config.yaml").read_text()
             found["config.yaml"] = len(re.findall(r'^"?load"?:', text, re.M)), re.findall(r'^ +id: "?(pair-[\w-]+)', text, re.M)

@@ -143,12 +143,6 @@ pub(crate) struct Manifest {
 }
 
 impl Manifest {
-    pub(crate) fn open(path: &str) -> Result<Self, String> {
-        let file =
-            open(path.as_ref()).map_err(|e| format!("cannot open items file ({})", e.kind()))?;
-        Self::from_file(file, || false)
-    }
-
     pub(crate) fn from_file(
         file: File,
         mut cancelled: impl FnMut() -> bool,
