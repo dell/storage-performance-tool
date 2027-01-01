@@ -1,7 +1,7 @@
 use crate::bucket_set::BucketSet;
 use crate::canonical::{Canonical, Origin, is_manifest};
 use crate::manifest::{Manifest, first_segment, has_path, open_existing};
-use crate::names::Versions;
+use crate::names::{Sizes, Versions};
 use crate::naming::Naming;
 use crate::payload::{Content, PreparedPayload};
 use crate::{CHUNK_SIZE, DEFAULT_LAYER_SIZE, DEFAULT_SEED, SeedRingBuffer, SizeBounds, fnv1a_64};
@@ -9,9 +9,8 @@ use serde_json::Value;
 use spt_core::{OpType, buckets::Buckets, versions};
 use spt_integrity::{Completion, Record, publish::open};
 use std::{
-    collections::HashMap,
     io::{self, Write},
-    sync::{Arc, Mutex},
+    sync::Arc,
 };
 
 /// An items file has no way to write a name with one of these.
@@ -24,9 +23,30 @@ pub struct Items {
     size: usize,
     paths: Vec<String>,
     ring: Option<SeedRingBuffer>,
-    /// The sizes of those that turned out not to have that of the list, which
-    /// only files can.
-    found: Mutex<HashMap<u64, usize>>,
+}
+
+/// What the loads of a step tell each other about the objects that they share.
+#[derive(Clone, Copy)]
+pub enum Told {
+    /// The versions that they get.
+    Versions,
+    /// The sizes that files really have.
+    Sizes,
+}
+
+enum Notes {
+    Versions(Versions),
+    Sizes(Sizes),
+}
+
+impl Notes {
+    /// For the load at this place.
+    fn at(&self, place: usize) -> Self {
+        match self {
+            Self::Versions(versions) => Self::Versions(versions.at(place)),
+            Self::Sizes(sizes) => Self::Sizes(sizes.at(place)),
+        }
+    }
 }
 
 enum Source {
@@ -36,9 +56,9 @@ enum Source {
     Versioned(Manifest),
     Canonical(Canonical),
     Listing(String),
-    /// Those of another load of the same step, with the versions that they get
-    /// if they can get any.
-    Shared(Arc<Items>, Option<Versions>),
+    /// Those of another load of the same step, and what the loads tell each
+    /// other about them.
+    Shared(Arc<Items>, Option<Notes>),
 }
 
 /// Keep bad settings distinct from a failing or malformed inventory.
@@ -456,7 +476,6 @@ impl ItemPlan {
             size: self.size,
             paths: self.paths,
             ring,
-            found: Mutex::default(),
         })
     }
 }
@@ -484,66 +503,62 @@ fn without_input(config: &Value) -> Value {
 impl Items {
     /// These items and another view of them, which has the same indices, for
     /// each of `n` further loads. With `versions` they can get other ones.
-    pub fn share(self, n: usize, versions: bool) -> Vec<Self> {
+    pub fn share(self, n: usize, told: Option<Told>) -> Vec<Self> {
         let items = Arc::new(self);
-        let versions = versions.then(Versions::new);
+        let notes = told.map(|told| match told {
+            Told::Versions => Notes::Versions(Versions::new()),
+            Told::Sizes => Notes::Sizes(Sizes::new()),
+        });
         let view = |place| Self {
             size: items.size,
             paths: Vec::new(),
             ring: None,
-            found: Mutex::default(),
-            source: Source::Shared(
-                items.clone(),
-                versions.as_ref().map(|versions| versions.at(place)),
-            ),
+            source: Source::Shared(items.clone(), notes.as_ref().map(|notes| notes.at(place))),
         };
         (0..=n).map(view).collect()
     }
 
     /// This load gets each object only once, and nobody needs it after that.
     pub fn end(&mut self) {
-        if let Source::Shared(_, Some(versions)) = &mut self.source {
-            versions.end();
+        match &mut self.source {
+            Source::Shared(_, Some(Notes::Versions(versions))) => versions.end(),
+            Source::Shared(_, Some(Notes::Sizes(sizes))) => sizes.end(),
+            _ => {}
         }
     }
 
     /// The operation with this `index` has given this version to the object at
     /// `row`. It is empty for a new object that did not get any.
     pub fn set_version(&self, index: u64, row: u64, version: &str) {
-        if let Source::Shared(_, Some(versions)) = &self.source {
+        if let Source::Shared(_, Some(Notes::Versions(versions))) = &self.source {
             versions.set(index, row, version);
         }
     }
 
-    /// Those with the list, of which the others have a share.
-    fn origin(&self) -> &Self {
-        match &self.source {
-            Source::Shared(items, _) => items.origin(),
-            _ => self,
-        }
-    }
-
-    /// The file at `row` has the size `found`, whatever its list says.
-    pub fn set_size(&self, row: u64, listed: usize, found: usize) {
-        let mut all = self.origin().found.lock().unwrap();
-        if listed == found {
-            all.remove(&row);
-        } else {
-            all.insert(row, found);
+    /// The operation with this `index` has found out the size of the file at
+    /// `row`, whatever its list says.
+    pub fn set_size(&self, index: u64, row: u64, size: usize) {
+        if let Source::Shared(_, Some(Notes::Sizes(sizes))) = &self.source {
+            sizes.set(index, row, size);
         }
     }
 
     /// The size of the file at `row`, which is the one of its list unless
     /// somebody knows better.
     pub fn found_size(&self, row: u64, listed: usize) -> usize {
-        let all = self.origin().found.lock().unwrap();
-        all.get(&row).copied().unwrap_or(listed)
+        let mut size = listed;
+        if let Source::Shared(_, Some(Notes::Sizes(sizes))) = &self.source {
+            sizes.find(row, false, |found| size = *found);
+        }
+        size
     }
 
     /// No later load gets the object at `row`.
-    pub fn forget_version(&self, row: u64) {
-        if let Source::Shared(_, Some(versions)) = &self.source {
-            versions.forget(row);
+    pub fn forget(&self, row: u64) {
+        match &self.source {
+            Source::Shared(_, Some(Notes::Versions(versions))) => versions.forget(row),
+            Source::Shared(_, Some(Notes::Sizes(sizes))) => sizes.forget(row),
+            _ => {}
         }
     }
 
@@ -555,8 +570,8 @@ impl Items {
         version: &mut String,
     ) -> Result<usize, String> {
         let size = self.versioned_path(index, path, version)?;
-        if let Source::Shared(_, Some(versions)) = &self.source {
-            versions.find(index, version, true);
+        if let Source::Shared(_, Some(Notes::Versions(versions))) = &self.source {
+            versions.find(index, true, |known| version.clone_from(known));
         }
         Ok(size)
     }
@@ -813,10 +828,10 @@ impl Items {
                 *version = record.version;
                 usize::try_from(record.size).map_err(|_| "unsupported object size".into())
             }
-            Source::Shared(items, known) => {
+            Source::Shared(items, notes) => {
                 let size = items.versioned_path(index, path, version)?;
-                if let Some(known) = known {
-                    known.find(index, version, false);
+                if let Some(Notes::Versions(versions)) = notes {
+                    versions.find(index, false, |known| version.clone_from(known));
                 }
                 Ok(size)
             }

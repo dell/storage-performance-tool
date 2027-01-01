@@ -619,7 +619,7 @@ so that each request gets its own:
 
 | Expression | Evaluated |
 |---|---|
-| `%{...}` | Once, when SPT reads the setting |
+| `%{...}` | Once, when SPT reads the setting. In a name, once for each load |
 | `${...}` | For each request |
 | `#{...}` | When a request needs it, but at most once per millisecond |
 
@@ -639,22 +639,23 @@ Load.config({
 
 All requests of a load on one host share the values, also those that look at the bucket.
 Two headers with the same text share them as well. Each worker evaluates texts with
-`${...}` or `#{...}` for itself, and so does each load of a pipeline or a weighted step, as
-in v5. The steps of a scenario share a `%{...}` in an option of the command line. Those
-in the script have their own. Differences from v5:
+`${...}` or `#{...}` and the names for itself, and so does each load of a pipeline or a
+weighted step, as in v5. The steps of a scenario share the value of a `%{...}` in an option
+of the command line. Those in the script have their own. Differences from v5:
 
 - Each `${...}` value goes to exactly one request. In v5, two requests at the same time can
   get the same one.
 - An expression needs a value when the step starts. Otherwise the step is refused, while v5
   sends an empty text. Write a first value behind an expression with `this.last()`.
+- SPT refuses an expression whose text is another one. v5 evaluates some of them again.
 - If a later evaluation fails, `${...}` is empty, as in v5, and `#{...}` keeps its value.
 - A request fails, and is not sent, if an expression gives it a header or argument that
   SPT sets itself, that is there already, or that HTTP does not permit. `errors.log` names
   the reason.
 - Comparisons and `?:` are not supported, and `env:get` only knows the
   [names of the settings](crates/spt-config/README.md#expression-environment). In a text
-  with `${...}` or `#{...}`, and in the name of a header, each worker gets the value from
-  its own environment, as in v5. Set the variable there as well.
+  with `${...}` or `#{...}`, and in the name of a header or argument, each worker gets the
+  value from its own environment, as in v5. Set the variable there as well.
 
 ### Rules and differences from v5
 
@@ -751,9 +752,8 @@ read whose ranges have all been requested finishes, and others are unresolved.
 
 `parts.upload.csv` in the step directory has the columns of v5. It has an `INIT` row for
 each upload whose ID is known, the `PART`s with their `COMPLETE`, and `ABORT`. The last
-two are there even if they failed, unless there was no connection for them or the step
-ended before the answer. A step with
-integrity metadata also writes `multipart.lifecycle.csv`, with the fate of each upload.
+two are there even if they failed, unless SPT could not send them or the step ended before
+the answer. A step with integrity metadata also writes `multipart.lifecycle.csv`, with the fate of each upload.
 With workers, both files have the rows of all of them, and each worker has its own, such
 as `parts.upload.node-001.csv`.
 
@@ -802,9 +802,10 @@ spt engine --storage-driver-type=fs --load-op-type=read --item-input-file=/tmp/f
   whose server is away. Ctrl-C ends it, and so does `load.step.limit.time`.
 - Pipelines, weighted and mixed steps work, without STAT. The first load of a pipeline
   names the files, so it needs `fs` as well if a later one has that.
-- SPT refuses lists, tags, versions, ranges, parts, checksums and
-  `storage.integrity.mode=metadata`. Other settings of `storage.net`, `storage.auth` and the
-  like have no effect on files.
+- SPT refuses lists, tags, versions, ranges, parts, checksums, metadata-only reads and
+  `storage.integrity.mode=metadata`, as well as a choice of NICs or endpoints. With workers
+  it also refuses `storage.auth.file`. Other settings of `storage.net`, `storage.auth` and
+  the like have no effect on files.
 - The duration of a CREATE ends when the file is closed. Nothing is synced, so the system can
   still have the data in memory. A READ can find it there, too.
 - Files have the same names and contents as in v5 with the same settings.

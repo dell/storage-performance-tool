@@ -311,15 +311,16 @@ impl Connection for Lane {
                 first_byte_us: Some(client.ttfb_us()),
             }
         } else if let Some(files) = &plan.files {
+            if plan.op != OpType::Create {
+                size = plan.items.found_size(row, size);
+            }
             let work = (plan.op, row, None);
             let (path, scratch) = (&mut self.path, &mut self.scratch);
             let sample = files::perform(plan, files, work, path, scratch).await?;
             if plan.op == OpType::Read {
                 // It may have been cut since somebody listed it.
-                plan.items.set_size(row, size, sample.bytes as usize);
-            }
-            if plan.op != OpType::Create {
-                size = plan.items.found_size(row, size);
+                size = sample.bytes as usize;
+                plan.items.set_size(index, row, size);
             }
             sample
         } else {
