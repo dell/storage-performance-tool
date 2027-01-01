@@ -336,6 +336,9 @@ def every_load_measures_the_same_buckets(run, work):
         assert r.code == 0 and r.measured(numbered(2))[0][0]["ps-1"]["CountSucc"] == "10", (path, r.output)
         r = run(engine("create", 20, count(2), path=path), mode=Has())
         assert r.code == 2 and "in item-output-path" in r.output and not r.asked(), (path, r.output)
+    spaces = " " * 9000
+    r = run(engine("create", 20, count(2), path="/%{" + spaces + "string:format('ps')}/%{" + spaces + "1+1}"), mode=Has())
+    assert r.code == 2 and "expression too large in item-output-path" in r.output and not r.asked(), r.output
     # Loads that have the path of the step themselves do not share what it gives.
     each = {"output": {"path": "/b%{rnd.nextInt(1000000000)}/c"}}
     loads = [stages.weighted("create", 50, 20, **item) for item in (each, each, {}, {})]
@@ -347,6 +350,18 @@ def every_load_measures_the_same_buckets(run, work):
     assert r.code == 0 and r.spread() == {"real": 20}, (r.output, r.spread())
     paths = re.findall(r"^ +path: (/\S+)$", (r.steps[0] / "config.yaml").read_text(), re.M)
     assert paths == ["/real/c", "/unused/c", "/real/c"], paths
+    # A load that never runs does not need the path.
+    loads = [stages.weighted("create", 0, 20), stages.weighted("read", 50, 20, input=stages.file(items))]
+    r = run(stages.script(work, "Weighted", loads, item={"output": {"path": "/%{nothing}/c"}}), objects=objects, mode=Has(numbered(2)))
+    assert r.code == 0 and r.count["GET"] == 20, r.output
+    # Nobody has looked at the name that a list replaces.
+    own = {"storage": {"targetBucket": {"count": 1, "names": ["a", "b"]}}}
+    r = run(stages.script(work, "Pipeline", [stages.load("create", 6) | own, stages.load("read")], serial,
+                          item={"output": {"path": "/%{string:format('Upper')}/c"}}, storage={"targetBucket": {"count": 2}}), mode=Has())
+    assert r.code == 0 and r.spread() == {"a": 3, "b": 3}, (r.output, r.spread())
+    rows = csv.DictReader((r.steps[0] / TOTAL).read_text().splitlines())
+    counts = {(row["OpType"], row["Bucket"]): row["CountSucc"] for row in rows}
+    assert counts == {("CREATE", "a"): "3", ("CREATE", "b"): "3", ("CREATE", ""): "0", ("READ", ""): "6"}, counts
 
 
 @case

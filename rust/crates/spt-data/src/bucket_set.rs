@@ -144,7 +144,11 @@ impl BucketSet {
         if !self.is_listed() && (base.is_empty() || buckets::is_dynamic(path)) {
             return Ok(Some(Vec::new()));
         }
-        self.names(base).map(Some)
+        match self.names(base) {
+            // The path is for new objects only, so others may have no use for it.
+            Err(_) if buckets::has_marker(path) => Ok(Some(Vec::new())),
+            names => names.map(Some),
+        }
     }
 }
 
@@ -239,8 +243,10 @@ mod tests {
         assert_eq!(members(raw.clone(), two.clone()).unwrap(), "");
         assert_eq!(members(raw, json!({"names":["a","b"]})).unwrap(), "a b");
         // It does not matter below the bucket.
-        let below = json!({"output":{"path":"/b/%{x/y}"}});
-        assert_eq!(members(below, two.clone()).unwrap(), "b-0 b-1");
+        for (path, names) in [("/b/%{x/y}", "b-0 b-1"), ("/B/%{x/y}", "")] {
+            let below = json!({"output":{"path":path}});
+            assert_eq!(members(below, two.clone()).unwrap(), names);
+        }
         let input = json!({"input":{"path":"/c"}});
         assert_eq!(members(input.clone(), two.clone()).unwrap(), "c-0 c-1");
         assert_eq!(members(input, json!({"count":1})), None);

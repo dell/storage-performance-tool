@@ -429,9 +429,13 @@ impl Scenario {
             loads.clear();
         }
         let mut known = HashMap::new();
-        // The others do not need it.
-        let creates =
-            |config: &Config| settings::operation(config.values(), kind) == Ok(OpType::Create);
+        // The others do not need it, and neither does a load that never runs.
+        let creates = |config: &Config| {
+            let v = config.values();
+            let weighted = kind != StepKind::Weighted
+                || stages::Settings::parse(v).is_ok_and(|stage| stage.has_weight());
+            settings::operation(v, kind) == Ok(OpType::Create) && weighted
+        };
         let mut others = Vec::new();
         if !loads.is_empty() {
             others.push(&mut config);
@@ -448,11 +452,8 @@ impl Scenario {
                 (false, false) => others.push(load),
             }
         }
-        if !known.is_empty() {
-            for config in others {
-                // It can lack a name that the load has from a list of buckets.
-                let _ = config.settle_output(&mut known);
-            }
+        for config in others {
+            config.share_output(&known);
         }
         let step = Resolved {
             config,

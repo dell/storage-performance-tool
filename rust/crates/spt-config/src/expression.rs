@@ -4,7 +4,7 @@ use serde_json::Value;
 use std::{collections::BTreeMap, sync::OnceLock, time::Instant};
 use time::OffsetDateTime;
 
-const LIMIT: usize = 16 * 1024;
+pub(super) const LIMIT: usize = 16 * 1024;
 const INVALID: &str = "invalid configuration expression";
 const UNSUPPORTED: &str = "unsupported configuration expression";
 const TOO_LARGE: &str = "configuration expression exceeds limit";

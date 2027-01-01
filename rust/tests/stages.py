@@ -308,17 +308,15 @@ def an_operation_that_never_ends_takes_its_object_along(run, work):
     objects, out = stored(1), work.with_name(work.name + "-out.csv")
     ((_, body, _),), = objects.values()
     pool = listing(work, objects, objects, "one")
-    limits = {"load": {"op": {"wait": {"limit": 1}}, "step": {"limit": {"size": len(body)}}}}
     read = repeated("read", input=file(pool))
-    read["load"]["op"] |= limits["load"]["op"]
-    read["load"]["step"] = limits["load"]["step"]
+    read["load"]["op"]["wait"] = {"limit": 1}
     alone = ["--load-op-type=read", "--load-op-recycle-mode=true", f"--item-input-file={pool}", f"--item-output-file={out}",
-             "--load-op-wait-limit=1", f"--load-step-limit-size={len(body)}"]
+             "--load-op-wait-limit=1", "--load-step-limit-time=1s"]
     for route in ([], ["--storage-net-interfaces=lo"]):
         for kind, loads, more in (("Pipeline", [read, load("delete")], []), ("", [], alone)):
             out.unlink(missing_ok=True)
-            r = run(script(work, kind, loads, *more, *route, "--storage-driver-limit-concurrency=1"), objects=objects,
-                    damage=lambda number, *_: time.sleep(2.5) if number == 2 else None)
+            r = run(script(work, kind, loads, *more, *route, "--storage-driver-limit-concurrency=1", limits={"time": "1s"}),
+                    objects=objects, damage=lambda number, *_: time.sleep(3) if number == 2 else None)
             custody = json.loads((r.steps[-1] / "custody.json").read_text())
             assert r.code == 1 and custody["unresolved"] == 1 and r.count["GET"] == 2, (r.output, custody)
             assert not r.count["DELETE"] and (loads or (custody["listed"], listed(out)) == (0, [])), custody
