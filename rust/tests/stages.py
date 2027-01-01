@@ -219,6 +219,13 @@ def a_repeated_object_waits_for_its_time(run, work):
 
 
 @case
+def new_objects_go_on_at_once_in_a_step_that_repeats(run, work):
+    r = run(script(work, "Pipeline", [repeated("create"), repeated("read")], limits={"time": "2s"}))
+    (_, created), (_, read) = r.succeeded()
+    assert r.code == 0 and created > 0 and read > 0, r.output
+
+
+@case
 def an_object_that_fails_is_not_repeated(run, work):
     """A load without any other object ends."""
     gone = stored(3)

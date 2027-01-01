@@ -57,6 +57,11 @@ impl Settings {
         })
     }
 
+    /// New objects never repeat, whatever the settings of the step say.
+    pub fn repeating(self, recycle: bool) -> Self {
+        Self { recycle, ..self }
+    }
+
     /// Whether the load can get operations beside others.
     pub fn has_weight(&self) -> bool {
         self.weight > 0
