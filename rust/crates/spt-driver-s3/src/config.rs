@@ -289,14 +289,12 @@ impl<'a> Storage<'a> {
         let (mode, name, notes) = if mode == ROUND_ROBIN {
             let mut all = Vec::with_capacity(nodes.len());
             for (host, port) in &nodes {
-                let address = host.parse::<Ipv4Addr>().map_err(|_| {
-                    "round-robin endpoints in storage.net.node.addrs must be IPv4 addresses"
-                })?;
+                let address = host.parse::<Ipv4Addr>().map_err(
+                    |_| "round-robin endpoints in storage.net.node.addrs must be IPv4 addresses",
+                )?;
                 let destination = SocketAddrV4::new(address, *port);
                 if all.contains(&destination) {
-                    return Err(
-                        "duplicate round-robin endpoint in storage.net.node.addrs".into()
-                    );
+                    return Err("duplicate round-robin endpoint in storage.net.node.addrs".into());
                 }
                 all.push(destination);
             }
@@ -304,7 +302,8 @@ impl<'a> Storage<'a> {
             let about = format!(
                 "endpoint selection round-robin over {} destination(s), logical hostname: {}",
                 all.len(),
-                name.as_deref().unwrap_or("none (Host is the selected address)")
+                name.as_deref()
+                    .unwrap_or("none (Host is the selected address)")
             );
             let idle = Arc::new(Idle::new(all.len()));
             (Mode::RoundRobin(all, idle), name, vec![("INFO", about)])
@@ -371,9 +370,9 @@ fn host_servers() -> Result<Vec<SocketAddrV4>, String> {
 
 fn dns_server(text: &str) -> Result<SocketAddrV4, String> {
     let (host, port) = text.split_once(':').unwrap_or((text, "53"));
-    let address = host.parse().map_err(|_| {
-        format!("{DNS_SERVER} must be an IPv4 address with an optional port")
-    })?;
+    let address = host
+        .parse()
+        .map_err(|_| format!("{DNS_SERVER} must be an IPv4 address with an optional port"))?;
     let port = port.parse().ok().filter(|port| *port > 0);
     let port = port.ok_or_else(|| format!("{DNS_SERVER} has an invalid port"))?;
     Ok(SocketAddrV4::new(address, port))

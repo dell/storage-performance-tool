@@ -114,7 +114,10 @@ impl ClientConfig {
         self.targets[0].endpoint.port()
     }
 
-    fn change(&mut self, change: impl Fn(spt_http::Endpoint) -> Result<spt_http::Endpoint, String>) -> Result<(), String> {
+    fn change(
+        &mut self,
+        change: impl Fn(spt_http::Endpoint) -> Result<spt_http::Endpoint, String>,
+    ) -> Result<(), String> {
         for target in Arc::make_mut(&mut self.targets) {
             target.endpoint = change(target.endpoint.clone())?;
         }

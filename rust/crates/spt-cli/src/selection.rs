@@ -40,11 +40,7 @@ impl SelectionFlags {
         let given = [
             ("--endpoint-hostname", "hostname", &self.endpoint_hostname),
             ("--dns-server", "dns-server", &self.dns_server),
-            (
-                "--dns-timeout",
-                "dns-timeoutMilliSec",
-                &self.dns_timeout,
-            ),
+            ("--dns-timeout", "dns-timeoutMilliSec", &self.dns_timeout),
             (
                 "--endpoint-connect-timeout",
                 "connect-timeoutMilliSec",

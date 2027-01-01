@@ -59,13 +59,18 @@ impl Flags {
             || run.host_interfaces.values().any(|list| !list.is_empty());
         let selection = self.selection.settings()?;
         if !selection.is_empty() && (bound || self.slice_endpoints) {
-            return Err("--endpoint-selection cannot be combined with --slice-endpoints, a NIC Set or RDMA".into());
+            return Err(
+                "--endpoint-selection cannot be combined with --slice-endpoints, a NIC Set or RDMA"
+                    .into(),
+            );
         }
         let (tls, nodes) = parse_nodes(&endpoints)?;
         let given = endpoints.iter().filter(|e| !e.trim().is_empty());
         // Otherwise a repeated endpoint is the same one.
         if !selection.is_empty() && nodes.len() < given.count() {
-            return Err("--endpoint-selection requires that no entry of --endpoints is there twice".into());
+            return Err(
+                "--endpoint-selection requires that no entry of --endpoints is there twice".into(),
+            );
         }
         run.engine_args.extend(selection);
         let port = nodes[0].1;

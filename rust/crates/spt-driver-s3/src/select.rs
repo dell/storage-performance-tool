@@ -250,9 +250,11 @@ mod tests {
 
     #[test]
     fn a_lookup_is_counted_however_it_ends() {
+        // A server that never answers.
+        let socket = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let server = SocketAddrV4::new(Ipv4Addr::LOCALHOST, socket.local_addr().unwrap().port());
         let name = |name| {
-            let none = vec!["192.0.2.1:53".parse().unwrap()];
-            let resolver = Resolver::new(name, none, Duration::from_millis(20));
+            let resolver = Resolver::new(name, vec![server], Duration::from_millis(50));
             Selection::new(Mode::Dns(resolver, 9000), Vec::new())
         };
         let local = name("a.localhost");
@@ -271,7 +273,13 @@ mod tests {
             assert!(silent.next().await.is_err());
         });
         let text = silent.summary();
-        assert!(text.contains("DNS lookups=2 failures={CANCELLED=1, "), "{text}");
-        assert!(text.contains("new=0 reused=0 failed=0 cancelled=0"), "{text}");
+        assert!(
+            text.contains("DNS lookups=2 failures={CANCELLED=1, TIMEOUT=1}"),
+            "{text}"
+        );
+        assert!(
+            text.contains("new=0 reused=0 failed=0 cancelled=0"),
+            "{text}"
+        );
     }
 }

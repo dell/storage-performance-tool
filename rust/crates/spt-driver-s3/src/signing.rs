@@ -216,7 +216,11 @@ impl Signer {
             payload.extra(out, "\r\n");
             payload.unsigned(out);
         } else {
-            write!(out, "{method} {path} HTTP/1.1\r\nHost: {host}\r\nContent-Length: {length}\r\n{fixed}").unwrap();
+            write!(
+                out,
+                "{method} {path} HTTP/1.1\r\nHost: {host}\r\nContent-Length: {length}\r\n{fixed}"
+            )
+            .unwrap();
         }
         let buf = &mut self.scratch;
         buf.clear();
