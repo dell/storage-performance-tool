@@ -25,6 +25,8 @@ use std::time::SystemTime;
 
 /// The longest object key that S3 allows, in bytes.
 pub const MAX_KEY: usize = 1024;
+/// More than any storage system allows for the name of a bucket.
+pub const MAX_BUCKET: usize = 255;
 
 #[derive(Clone)]
 struct Target {
@@ -368,11 +370,12 @@ impl Client {
 
     /// Return false only for an explicit 404. Never turn access denial,
     /// redirects or an unavailable target into a provisioning attempt.
-    pub async fn bucket_exists(&mut self, path: &str) -> Result<bool, String> {
-        match self.send::<false>("HEAD", path, &[]).await?.status {
-            200 => Ok(true),
+    pub async fn bucket_exists(&mut self, path: &str) -> Result<bool, RequestError> {
+        let response = self.send::<false>("HEAD", path, &[]).await;
+        match response.map_err(|_| RequestError::Transport)?.status {
+            200..300 => Ok(true),
             404 => Ok(false),
-            status => Err(format!("S3 HEAD returned HTTP {status}")),
+            status => Err(RequestError::Http(status)),
         }
     }
 
@@ -580,12 +583,8 @@ fn split(path: &str) -> Result<(&str, Option<&str>), &'static str> {
     let (bucket, key) = target
         .split_once('/')
         .map_or((target, None), |(b, k)| (b, Some(k)));
-    if bucket.is_empty()
-        || bucket.len() > 255
-        || !bucket
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b".-_".contains(&b))
-    {
+    // The storage decides about the characters. They are all encoded.
+    if !(1..=MAX_BUCKET).contains(&bucket.len()) {
         return Err("invalid S3 bucket name");
     }
     Ok((bucket, key))

@@ -33,7 +33,10 @@ async fn expired_bucket_setup_closes_the_session_and_marks_missing_paths() {
                 socket
             }
         );
-        assert_eq!(result.err(), Some("worker preparation timed out"));
+        assert_eq!(
+            result.err().as_deref(),
+            Some("worker preparation timed out")
+        );
         fleet.close().await.unwrap();
         let dir = home.path().join("log/create");
         let csv = fs::read_to_string(dir.join("nic.paths.node-000.csv")).unwrap();
@@ -85,7 +88,10 @@ async fn idle_cleanup_still_checks_each_selected_interface() {
                 .await;
             fleet.close().await.unwrap();
             if bad {
-                assert_eq!(result.err(), Some("worker rejected step preparation"));
+                assert_eq!(
+                    result.err().as_deref(),
+                    Some("worker rejected step preparation")
+                );
             } else {
                 let result = result.unwrap();
                 collection

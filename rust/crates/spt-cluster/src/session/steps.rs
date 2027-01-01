@@ -10,7 +10,7 @@ use spt_core::StepKind;
 use std::time::Duration;
 use std::{
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
     thread::{Builder, JoinHandle},
@@ -127,8 +127,9 @@ pub trait Prepared: Send + 'static {
     }
 
     /// Optional setup after the fleet validates all inputs. Only the
-    /// first participant may provision a missing target.
-    fn setup(self, _provision: bool, _stop: &AtomicBool) -> Option<Self>
+    /// first participant may provision a missing target. Its controller gets
+    /// the `report` in any case, unless that is too long.
+    fn setup(self, _provision: bool, _stop: &AtomicBool, _report: &mut Vec<u8>) -> Option<Self>
     where
         Self: Sized,
     {
@@ -260,6 +261,7 @@ impl Steps {
         let mut ordinal = 1u64;
         let mut state: State<T> = State::Empty;
         let mut progress = None;
+        let report = Arc::new(Mutex::new(Vec::new()));
         while let Some((request, reply)) = self.requests.blocking_recv() {
             if self.stop.load(Ordering::Acquire) || reply.is_closed() {
                 break;
@@ -291,7 +293,7 @@ impl Steps {
                     state.is_started().then(|| (state.phase(), None))
                 }
                 Some(action) if !inspected && step == ordinal => {
-                    state.apply(action, budget, &self.stop, &prepare)
+                    state.apply(action, budget, &self.stop, &prepare, &report)
                 }
                 _ => None,
             };
@@ -319,6 +321,12 @@ impl Steps {
                 };
                 ordinal = next;
             }
+            let setup = match &state {
+                State::Prepared(..) | State::Rejected if poll => {
+                    std::mem::take(&mut *report.lock().unwrap())
+                }
+                _ => Vec::new(),
+            };
             let polled = progress.as_ref().filter(|_| poll);
             let missing = match &state {
                 State::Prepared(step, Ready::Validated) => step.missing(),
@@ -335,6 +343,7 @@ impl Steps {
                 progress: polled.map(Progress::take).unwrap_or_default(),
                 missing,
                 details: polled.map(Progress::details).unwrap_or_default(),
+                setup,
             }));
         }
         // Wake the supervisor before joining a possibly blocked step.
@@ -368,6 +377,7 @@ impl<T: Prepared> State<T> {
         budget: u64,
         stop: &Arc<AtomicBool>,
         prepare: &Arc<impl Fn(StepInput, &AtomicBool) -> Option<T> + Send + Sync + 'static>,
+        report: &Arc<Mutex<Vec<u8>>>,
     ) -> Option<(Phase, Option<super::wire::Part>)> {
         let mut part = None;
         match action {
@@ -400,8 +410,14 @@ impl<T: Prepared> State<T> {
                 );
             }
             Action::Setup(setup) => {
+                let report = report.clone();
                 self.advance(stop, Ready::SetUp, move |step, stop| {
-                    step.setup(setup.provision, stop)
+                    let mut found = Vec::new();
+                    let step = step.setup(setup.provision, stop, &mut found);
+                    if found.len() <= super::SETUP_LIMIT {
+                        *report.lock().unwrap() = found;
+                    }
+                    step
                 })?;
             }
             Action::Validate(_) => self.advance(stop, Ready::Validated, T::validate)?,

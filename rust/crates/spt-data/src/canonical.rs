@@ -2,6 +2,7 @@
 //! was checked is private, since a later step may delete what it names.
 use crate::manifest::{MAX_ROW, Starts, Storage, resident};
 use crate::{MANIFEST_HEADER, SizeBounds, UNLISTED};
+use spt_core::buckets::Buckets;
 use spt_integrity::{
     Completion, Error, Evidence, Producer, Proven, Record,
     publish::{Staged, open as open_inventory, read_at, unnamed},
@@ -27,6 +28,7 @@ pub(crate) struct Canonical {
     sizes: SizeBounds,
     /// An item file cannot have the name of each object.
     unlisted: bool,
+    buckets: Buckets,
     /// Who has committed it, if that was asked for.
     claim: Option<Completion>,
 }
@@ -159,6 +161,7 @@ impl Canonical {
         let mut starts = Starts::new();
         let mut sizes = SizeBounds::default();
         let mut unlisted = false;
+        let mut buckets = Buckets::default();
         let changed = "the integrity manifest changed while it was read";
         // Offsets are relative to the file, so keep the header as well.
         let evidence = check(&file, |record, offset, line| {
@@ -168,6 +171,7 @@ impl Canonical {
             starts.add(sizes.items, offset);
             sizes.record(record.size);
             unlisted |= record.key.contains(UNLISTED) || record.bucket.contains(UNLISTED);
+            buckets.add(&record.bucket);
             if let Some(bytes) = &mut cached {
                 if bytes.is_empty() {
                     bytes.resize(offset as usize, 0);
@@ -188,6 +192,7 @@ impl Canonical {
             starts,
             sizes,
             unlisted,
+            buckets,
             claim: None,
         };
         Ok((manifest, evidence))
@@ -195,6 +200,10 @@ impl Canonical {
 
     pub(crate) fn sizes(&self) -> &SizeBounds {
         &self.sizes
+    }
+
+    pub(crate) fn buckets(&self) -> &Buckets {
+        &self.buckets
     }
 
     pub(crate) fn has_unlisted(&self) -> bool {

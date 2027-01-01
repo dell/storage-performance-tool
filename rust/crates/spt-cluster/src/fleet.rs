@@ -1,6 +1,6 @@
 //! One ordered controller per admitted worker. No workload commands are
 //! retried. Losing a session poisons the fleet, including between steps.
-use crate::session::{Artifact, Controller, LoadInput, Phase, StepInput};
+use crate::session::{Artifact, Controller, LoadInput, Phase, StepInput, StepReply};
 use spt_core::StepKind;
 use std::{
     collections::{BTreeMap, HashSet},
@@ -24,11 +24,14 @@ type Result<T> = std::result::Result<T, &'static str>;
 const TRANSFER: Duration = Duration::from_secs(1800);
 const POLL: Duration = Duration::from_millis(50);
 const LOST: &str = "worker session lost";
+/// An [Observer] can know more about it.
+pub const BUCKETS: &str = "worker target bucket check failed";
 
 /// Follows a step while the fleet runs it, and can end it early.
 pub struct Observer {
     started: OnceLock<std::time::SystemTime>,
     details: Vec<std::sync::Mutex<Sample>>,
+    setups: Vec<OnceLock<Vec<u8>>>,
     enough: AtomicBool,
     withheld: AtomicBool,
 }
@@ -38,6 +41,7 @@ impl Observer {
         Arc::new(Self {
             started: OnceLock::new(),
             details: (0..participants).map(|_| Default::default()).collect(),
+            setups: (0..participants).map(|_| OnceLock::new()).collect(),
             enough: AtomicBool::new(false),
             withheld: AtomicBool::new(false),
         })
@@ -52,6 +56,11 @@ impl Observer {
     pub fn details(&self) -> Vec<Sample> {
         let details = self.details.iter();
         details.map(|last| last.lock().unwrap().clone()).collect()
+    }
+
+    /// What the setup of each participant has found, if it got that far.
+    pub fn setups(&self) -> impl Iterator<Item = Option<&[u8]>> {
+        self.setups.iter().map(|found| Some(&**found.get()?))
     }
 
     /// End the step on all participants as its own limit would.
@@ -325,7 +334,7 @@ impl<S: Session> Fleet<S> {
             .map(Instant::from_std)
             .unwrap_or_else(|| Instant::now() + TRANSFER);
         let admission = Admission::new(Some(until), &cancel);
-        let mut ready = prepare(&members, inputs, &admission)
+        let mut ready = prepare(&members, inputs, &admission, &observer)
             .await
             .and_then(|()| admission.check());
         if ready.is_ok() && validates {
@@ -504,13 +513,25 @@ async fn wait_prepared(
     admission: &Admission,
     failed: &'static str,
 ) -> Result<()> {
+    match prepared(control, ordinal, admission).await?.phase() {
+        Phase::Prepared => Ok(()),
+        _ => Err(failed),
+    }
+}
+
+/// Wait until a participant has done what it was asked to, or has failed.
+async fn prepared(
+    control: &mut Controller,
+    ordinal: u64,
+    admission: &Admission,
+) -> Result<StepReply> {
     loop {
         admission.check()?;
-        match control.poll(ordinal).await? {
-            Phase::Prepared => return Ok(()),
-            Phase::Preparing => sleep(POLL.min(control.lease() / 3)).await,
-            _ => return Err(failed),
+        let reply = control.ask(ordinal).await?;
+        if reply.phase() != Phase::Preparing {
+            return Ok(reply);
         }
+        sleep(POLL.min(control.lease() / 3)).await;
     }
 }
 
@@ -518,6 +539,7 @@ async fn prepare<S: Session>(
     members: &[Member<S>],
     inputs: Vec<StepInput>,
     admission: &Arc<Admission>,
+    observer: &Arc<Observer>,
 ) -> Result<()> {
     admission.check()?;
     let participants = inputs.len();
@@ -551,9 +573,11 @@ async fn prepare<S: Session>(
     if setup {
         // Only the Entry Node may create the bucket. Other workers
         // perform check-only setup after that decision has completed.
-        for (provision, group) in [(true, &members[..1]), (false, &members[1..participants])] {
-            for member in group {
+        for (first, group) in [(0, &members[..1]), (1, &members[1..participants])] {
+            let provision = first == 0;
+            for (index, member) in (first..).zip(group) {
                 let ordinal = member.ordinal;
+                let observer = observer.clone();
                 let session = member.session.clone();
                 let admission = admission.clone();
                 tasks.spawn(async move {
@@ -561,13 +585,10 @@ async fn prepare<S: Session>(
                     let control = guard.as_mut().ok_or(LOST)?.control();
                     admission.check()?;
                     control.setup(ordinal, provision).await?;
-                    wait_prepared(
-                        control,
-                        ordinal,
-                        &admission,
-                        "worker target bucket check failed",
-                    )
-                    .await
+                    let reply = prepared(control, ordinal, &admission).await?;
+                    let ready = reply.phase() == Phase::Prepared;
+                    let _ = observer.setups[index].set(reply.setup);
+                    ready.then_some(()).ok_or(BUCKETS)
                 });
             }
             votes(&mut tasks, admission).await?;

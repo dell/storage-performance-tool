@@ -321,11 +321,11 @@ def every_bucket_is_checked_before_the_first_operation(run, work):
     gone.write_text("/gone/a,0,1,0/0\n")
     r = run(script(work, {"get": 50, "delete": 50}, {}, "--load-op-limit-count=10",
                    pool=listing(work, objects, objects, "pool"), deletes=gone), objects=objects)
-    assert r.code == 1 and "target bucket does not exist" in r.output and not r.log, (r.output, r.log)
+    assert r.code == 1 and 'target bucket "gone" does not exist; ' in r.output and not r.log, (r.output, r.log)
     # Nor does the step create a bucket for its own objects before that.
     r = run(script(work, {"get": 50, "put": 50}, {}, "--load-op-limit-count=10", pool=gone, output="/new",
                    more={"storage": {"targetBucket": {"provision": True}}}), objects=objects)
-    assert r.code == 1 and "target bucket does not exist" in r.output and not r.log, (r.output, r.log)
+    assert r.code == 1 and 'target bucket "gone" does not exist; ' in r.output and not r.log, (r.output, r.log)
 
 
 @case

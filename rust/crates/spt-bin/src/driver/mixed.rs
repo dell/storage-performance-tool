@@ -411,7 +411,7 @@ impl Mix {
             .collect()
     }
 
-    /// The first object of every list, for a check of its bucket.
+    /// The existing objects, in addition to the items of the step.
     pub fn lists(&self) -> impl Iterator<Item = &Items> {
         [&self.pool, &self.deletes]
             .into_iter()

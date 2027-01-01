@@ -2,9 +2,10 @@
 use super::{
     PreparedStep, Received, Resolved, Share, ValidatedStep, driver, integrity, listing, settings,
 };
+use crate::driver::buckets;
 use spt_cluster::{
     inventory::Inventory,
-    session::{Artifact, Finished, Prepared, Progress, StepInput},
+    session::{Artifact, Finished, Prepared, Progress, SETUP_LIMIT, StepInput},
 };
 use spt_core::{OpType, StepKind};
 use spt_integrity::tables::{FAILURES, PERFORMANCE};
@@ -110,15 +111,26 @@ pub fn prepare(input: StepInput, stop: &AtomicBool, workspace: &Path) -> Option<
 }
 
 impl Prepared for Participant {
-    fn setup(mut self, provision: bool, stop: &AtomicBool) -> Option<Self> {
+    fn setup(mut self, provision: bool, stop: &AtomicBool, report: &mut Vec<u8>) -> Option<Self> {
         // First those that can create a bucket. The others may need it.
         let targets = self.step.iter_mut().flat_map(PreparedStep::targets);
         let mut targets: Vec<_> = targets.filter(|target| !target.trusted()).collect();
         targets.sort_by_key(|target| !target.creates());
+        let mut found = buckets::Report::default();
+        let mut ready = true;
         for target in targets {
-            target.check(provision, stop).ok()?;
+            let Ok(one) = target.check(provision, stop) else {
+                ready = false;
+                break;
+            };
+            found.add(one);
+            if found.refusal.is_some() {
+                ready = false;
+                break;
+            }
         }
-        Some(self)
+        *report = found.encode(SETUP_LIMIT);
+        ready.then_some(self)
     }
 
     fn validate(mut self, stop: &AtomicBool) -> Option<Self> {
@@ -210,8 +222,6 @@ impl Participant {
         // may contain private data and must never be copied verbatim.
         let failure = outcome.as_ref().err().map(String::as_str);
         let reason = match failure {
-            Some("target bucket does not exist") => Some("Target bucket does not exist."),
-            Some("target bucket check timed out") => Some("Target bucket check timed out."),
             Some("cannot write integrity evidence") => Some("Cannot write integrity evidence."),
             Some(known @ (driver::paths::CLEANUP | listing::UNREAD | listing::LEFT_OUT)) => {
                 Some(known)

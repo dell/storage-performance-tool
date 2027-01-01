@@ -340,7 +340,7 @@ struct Searcher {
 }
 
 impl Prepared for Searcher {
-    fn setup(self, _: bool, _: &AtomicBool) -> Option<Self> {
+    fn setup(self, _: bool, _: &AtomicBool, _: &mut Vec<u8>) -> Option<Self> {
         (!self.searched).then_some(self)
     }
 

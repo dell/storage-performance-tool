@@ -77,20 +77,13 @@ impl Objects {
             return Ok([None, None]);
         };
         let mut path = String::new();
-        let mut bucket = None;
-        let mut one_bucket = |path: &str| {
-            let name = driver::bucket_name(path)?;
-            if bucket.get_or_insert_with(|| name.to_owned()) != name {
-                return Err("native S3 requires one target bucket".to_owned());
-            }
-            Ok(())
-        };
         let shares = if let Some(integrity) = integrity {
             let origin = integrity.origin.take();
             let (shares, selected) = plan.scatter_manifest(source, origin.as_ref(), |record| {
                 check()?;
                 record.path(&mut path);
-                one_bucket(&path)
+                driver::bucket_name(&path)?;
+                Ok(())
             })?;
             integrity.selected = Some(selected);
             shares
@@ -99,7 +92,7 @@ impl Objects {
             plan.scatter_checked(source, items, cancel, |path| {
                 check()?;
                 if self.buckets {
-                    one_bucket(path)?;
+                    driver::bucket_name(path)?;
                 }
                 if self.listed {
                     let name = driver::listed_name(path, self.mock_root.as_deref());

@@ -8,7 +8,7 @@ mod ranges;
 mod receipt;
 
 use super::*;
-use crate::driver::ranges::evidence::HEADER as RANGES;
+use crate::driver::{buckets, ranges::evidence::HEADER as RANGES};
 use custody::Sum;
 use deletes::Deletion;
 use objects::Objects;
@@ -16,7 +16,7 @@ use receipt::{Expected, Receipt};
 use spt_build_info::EngineBuildInfo;
 use spt_cluster::{
     LinearPlan,
-    fleet::{Evidence, Observer},
+    fleet::{BUCKETS, Evidence, Observer},
     session::{Artifact, LoadInput, StepInput},
 };
 use spt_core::WorkerFile;
@@ -549,7 +549,7 @@ impl Collection {
         inputs: Vec<StepInput>,
         cancel: Arc<AtomicBool>,
         publish: &Publisher,
-    ) -> Result<spt_cluster::fleet::Execution, &'static str> {
+    ) -> Result<spt_cluster::fleet::Execution, String> {
         let nodes: Vec<_> = self.slots.iter().map(|(name, _)| name.clone()).collect();
         let mut metrics = self.metrics.start().with_node_id(&nodes[0]);
         const SHOWN: Duration = Duration::from_millis(500);
@@ -559,6 +559,7 @@ impl Collection {
             None => SHOWN,
         };
         let mut shown = Instant::now();
+        let mut told = None;
         let observer = Observer::new(inputs.len());
         let watch = Some(observer.clone());
         let (run, updates) = fleet.observed_at(inputs, cancel, self.deadline, watch);
@@ -575,10 +576,16 @@ impl Collection {
                         self.failed_admission(reason).map_err(|_| "cannot publish NIC admission failure")?;
                     }
                     self.withheld = observer.is_withheld();
-                    return result;
+                    let told = told.unwrap_or_else(|| self.tell(&observer));
+                    return match result {
+                        Ok(done) => told.map(|()| done),
+                        Err(BUCKETS) => Err(self.refused(&nodes, &observer)?),
+                        Err(reason) => Err(reason.into()),
+                    };
                 },
                 _ = tokio::time::sleep(period) => {
                     let Some(started) = observer.started() else { continue };
+                    told.get_or_insert_with(|| self.tell(&observer));
                     let details = observer.details();
                     if let Some(deletes) = &self.deletes
                         && (deletes.is_over(&details) || deletes.is_dry(&details))
@@ -606,6 +613,33 @@ impl Collection {
                 }
             }
         }
+    }
+
+    /// Say which buckets the entry has found or created.
+    fn tell(&self, observer: &Observer) -> Result<(), String> {
+        let found = observer
+            .setups()
+            .next()
+            .flatten()
+            .and_then(buckets::Report::decode);
+        found.map_or(Ok(()), |found| {
+            found.note(&self.dir, &self.id, &self.run.into())
+        })
+    }
+
+    /// Why the workers could not use a bucket, which the log gets too.
+    fn refused(&self, nodes: &[String], observer: &Observer) -> Result<String, String> {
+        let reports = observer.setups().zip(nodes).enumerate();
+        let mut refusals = reports.filter_map(|(i, (report, node))| {
+            let refusal = buckets::Report::decode(report?)?.refusal?;
+            Some(match i {
+                0 => refusal.to_string(),
+                _ => format!("{refusal} (worker {node})"),
+            })
+        });
+        let reason = refusals.next().unwrap_or_else(|| BUCKETS.into());
+        artifacts::complain(&self.dir, &reason).map_err(|_| "cannot write the log of the step")?;
+        Ok(reason)
     }
 
     // Keep the series private until receipt validation. An I/O failure must

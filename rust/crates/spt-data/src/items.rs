@@ -1,11 +1,13 @@
+use crate::bucket_set::BucketSet;
 use crate::canonical::{Canonical, Origin, is_manifest};
-use crate::manifest::{Manifest, has_path, open_existing};
-use crate::naming::{Naming, destinations};
+use crate::manifest::{Manifest, first_segment, has_path, open_existing};
+use crate::naming::Naming;
 use crate::{
     CHUNK_SIZE, DEFAULT_LAYER_SIZE, DEFAULT_SEED, SeedRingBuffer, SizeBounds, fnv1a_64,
     generate_data, xor_shift,
 };
 use serde_json::Value;
+use spt_core::buckets::Buckets;
 use spt_integrity::{Completion, Record, publish::open};
 use std::io::{self, Write};
 use std::sync::Arc;
@@ -309,7 +311,7 @@ impl ItemPlan {
         // The output destination only applies to CREATE. On later steps the
         // source path is already in the item, even if sharedConfig sets output.
         let paths = if create {
-            destinations(config)?
+            BucketSet::parse(config)?.paths(setting(&item["output"]["path"], "")?)?
         } else {
             vec![path.to_owned()]
         };
@@ -381,6 +383,15 @@ impl ItemPlan {
 
     pub fn has_inventory(&self) -> bool {
         !matches!(self.source, Input::Generated(_))
+    }
+
+    /// Every bucket that a generated name can lead to. None for a list, which
+    /// has to be read first.
+    pub fn buckets(&self) -> Buckets {
+        match &self.source {
+            Input::Generated(names) => places(&self.paths, names),
+            _ => Buckets::default(),
+        }
     }
 
     pub fn size(&self) -> usize {
@@ -474,6 +485,28 @@ impl Items {
 
     pub fn is_empty(&self) -> bool {
         self.len() == Some(0)
+    }
+
+    /// The buckets of all objects, in the order of the first one in each. New
+    /// objects can be in every bucket of the set. A name is empty if an object
+    /// has none.
+    pub fn buckets(&self) -> Buckets {
+        let base = || first_segment(&self.paths[0]);
+        let mut buckets = Buckets::default();
+        match &self.source {
+            Source::Generated(names) => return places(&self.paths, names),
+            Source::Shared(items) => return items.buckets(),
+            Source::Listing(_) => buckets.add(base()),
+            _ if self.ring.is_some() => buckets.add(base()),
+            Source::Canonical(manifest) => return manifest.buckets().clone(),
+            Source::File(file) => {
+                buckets = file.buckets().clone();
+                if file.has_bare() {
+                    buckets.add(base());
+                }
+            }
+        }
+        buckets
     }
 
     /// What comes before the names of existing objects, if any of them needs
@@ -793,6 +826,18 @@ impl Items {
             }
         }
     }
+}
+
+/// The buckets of generated names. The prefix can have them, if no path does.
+fn places(paths: &[String], names: &Naming) -> Buckets {
+    let mut buckets = Buckets::default();
+    let mut path = String::new();
+    for base in paths {
+        path.clear();
+        join(&mut path, base, names.prefix());
+        buckets.add(first_segment(&path));
+    }
+    buckets
 }
 
 /// Replace the buffer with the request path of an object.

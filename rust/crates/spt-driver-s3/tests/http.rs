@@ -327,20 +327,10 @@ async fn bucket_head_uses_status_and_ignores_representation_length() {
         }
     });
     assert!(!client.bucket_exists("/bucket").await.unwrap());
-    assert!(
-        client
-            .bucket_exists("/bucket")
-            .await
-            .unwrap_err()
-            .contains("403")
-    );
-    assert!(
-        client
-            .bucket_exists("/bucket")
-            .await
-            .unwrap_err()
-            .contains("500")
-    );
+    for status in [403, 500] {
+        let answer = client.bucket_exists("/bucket").await;
+        assert_eq!(answer, Err(RequestError::Http(status)));
+    }
     assert!(client.bucket_exists("/bucket").await.unwrap());
     assert_eq!(client.request("HEAD", "/bucket", &[]).await.unwrap(), 0);
     peer.await.unwrap();

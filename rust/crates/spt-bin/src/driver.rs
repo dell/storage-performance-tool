@@ -1,4 +1,5 @@
 //! One immutable plan per step, one mutable client per lane.
+pub(crate) mod buckets;
 pub(crate) mod deletes;
 pub(crate) mod integrity;
 pub(crate) mod listing;
@@ -25,7 +26,7 @@ use std::{
     collections::BTreeMap,
     fs::File,
     io::{self, BufWriter, Write},
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{
         Arc, Mutex, OnceLock,
         atomic::{AtomicBool, Ordering::Relaxed},
@@ -414,8 +415,7 @@ pub struct Target {
     pub deadline: Option<Instant>,
     pub paths: Option<Arc<paths::Paths>>,
     config: ClientConfig,
-    /// The one that the step writes to comes first.
-    buckets: Vec<String>,
+    buckets: buckets::Targets,
     checked: bool,
     create: bool,
 }
@@ -451,13 +451,6 @@ pub(crate) fn check_key(path: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// The bucket of the first item, as a request path.
-pub(crate) fn first_bucket(items: &Items) -> Result<String, String> {
-    let mut path = String::new();
-    items.path(0, &mut path)?;
-    Ok(format!("/{}", bucket_name(&path)?))
-}
-
 impl TargetSettings {
     pub(crate) fn planned(&self) -> Option<paths::Planned> {
         match &self.route {
@@ -476,13 +469,6 @@ impl TargetSettings {
             _ if s3 && op == OpType::Noop => return Ok(None),
             _ if s3 => {}
             _ => return Err("driver unavailable in the native single-node build".into()),
-        }
-        if v["storage"]["targetBucket"]["count"] != 1
-            || v["storage"]["targetBucket"]["names"]
-                .as_array()
-                .is_some_and(|a| a.len() > 1)
-        {
-            return Err("native S3 requires one target bucket".into());
         }
         if spt_core::selects_endpoint(v)
             && (paths::requested(v) || v["storage"]["driver"]["type"] != "s3")
@@ -527,7 +513,7 @@ impl TargetSettings {
     /// `group` is that of all loads, if the step has several.
     pub fn resolve(
         self,
-        buckets: Vec<String>,
+        buckets: buckets::Targets,
         payloads: &[(OpType, SizeBounds)],
         group: Option<&spt_nic::pool::Group>,
         limits: &mut spt_engine::Limits,
@@ -576,51 +562,51 @@ impl Target {
         self.config.apart()
     }
 
-    pub fn connect(mut self, cancel: &AtomicBool) -> Result<ClientConfig, String> {
+    /// Check the buckets, unless that is done, and say in the log of the step
+    /// which ones it has.
+    pub fn connect(
+        mut self,
+        dir: &Path,
+        settings: &Value,
+        cancel: &AtomicBool,
+    ) -> Result<ClientConfig, String> {
         if !self.checked {
-            self.check(true, cancel)?;
+            let report = self.check(true, cancel)?;
+            let id = settings["load"]["step"]["id"].as_str().unwrap_or_default();
+            report.note(dir, id, &settings["run"]["id"])?;
+            if let Some(refusal) = report.refusal {
+                let refusal = refusal.to_string();
+                crate::artifacts::complain(dir, &refusal)
+                    .map_err(|_| "cannot write the log of the step")?;
+                return Err(refusal);
+            }
         }
         Ok(self.config)
     }
 
-    pub fn check(&mut self, provision: bool, cancel: &AtomicBool) -> Result<(), String> {
+    /// `first` says whether this engine may create a bucket. With workers, only
+    /// the first one does.
+    pub fn check(&mut self, first: bool, cancel: &AtomicBool) -> Result<buckets::Report, String> {
+        let late = "NIC preparation timed out";
         let budget = match self.deadline {
             Some(deadline) => deadline
                 .checked_duration_since(Instant::now())
-                .ok_or("NIC preparation timed out")?,
-            None => Duration::from_secs(30),
-        }
-        .min(Duration::from_secs(30));
-        control(budget, "target bucket check timed out", cancel, async {
+                .ok_or(late)?,
+            // Each request has its own.
+            None => Duration::MAX,
+        };
+        let report = control(budget, late, cancel, async {
             let mut client = self.config.apart().client();
-            // The first one last, so nothing is created if another is missing.
-            for (i, bucket) in self.buckets.iter().enumerate().rev() {
-                if client.bucket_exists(bucket).await? {
-                    continue;
-                }
-                if !(provision && self.create && i == 0) {
-                    return Err("target bucket does not exist".into());
-                }
-                if cancel.load(Relaxed) {
-                    return Err("cancelled".into());
-                }
-                if self.deadline.is_some_and(|end| Instant::now() >= end) {
-                    return Err("NIC preparation timed out".into());
-                }
-                // Another client may have created the same
-                // bucket after our HEAD. Never replay the PUT.
-                if let Err(error) = client.request_typed("PUT", bucket, &[]).await
-                    && (error != RequestError::Http(409) || !client.bucket_exists(bucket).await?)
-                {
-                    return Err(format!("S3 PUT returned {error}"));
-                }
-            }
-            Ok(())
+            let rights = [self.create, first];
+            let buckets = &self.buckets;
+            buckets
+                .check(&mut client, rights, self.deadline, cancel)
+                .await
         })?;
         if self.deadline.is_some_and(|end| Instant::now() >= end) {
-            return Err("NIC preparation timed out".into());
+            return Err(late.into());
         }
-        self.checked = true;
-        Ok(())
+        self.checked = report.refusal.is_none();
+        Ok(report)
     }
 }

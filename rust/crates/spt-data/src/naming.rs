@@ -269,58 +269,6 @@ impl Checkpoints {
     }
 }
 
-/// TargetBucketSet chooses a member by ID after dividing out naming shards.
-pub(crate) fn destinations(config: &Value) -> Result<Vec<String>, String> {
-    let base = setting(&config["item"]["output"]["path"], "")?;
-    let target = &config["storage"]["targetBucket"];
-    let count = integer(&target["count"], 1)?;
-    let names = match &target["names"] {
-        Value::Null => &[][..],
-        Value::Array(names) if names.len() == 1 && names[0] == "" => &[],
-        Value::Array(names) => names.as_slice(),
-        _ => return Err("invalid storage.targetBucket.names".into()),
-    };
-    if !(1..=1000).contains(&count) || names.len() > 1000 || (!names.is_empty() && count > 1) {
-        return Err("invalid storage.targetBucket count or names".into());
-    }
-    if count == 1 && names.is_empty() {
-        return Ok(vec![base.to_owned()]);
-    }
-    let normalized = if names.len() == 1 {
-        base.trim_start_matches('/')
-    } else {
-        base.trim_matches('/')
-    };
-    let (bucket, rest) = normalized.split_at(normalized.find('/').unwrap_or(normalized.len()));
-    if names.is_empty() {
-        if bucket.is_empty() {
-            return Err("target bucket set requires item.output.path".into());
-        }
-        return Ok((0..count).map(|i| format!("/{bucket}-{i}{rest}")).collect());
-    }
-    let mut result = Vec::with_capacity(names.len());
-    for name in names {
-        let name = name.as_str().ok_or("invalid target bucket name")?;
-        if name.is_empty()
-            || name.contains(['/', ',', '%', '\\', '?', '#', '{', '}'])
-            || name.chars().any(|c| c.is_whitespace() || c.is_control())
-        {
-            return Err("invalid target bucket name".into());
-        }
-        let root = if names.len() == 1 && !base.is_empty() && !base.starts_with('/') {
-            ""
-        } else {
-            "/"
-        };
-        let path = format!("{root}{name}{rest}");
-        if result.contains(&path) {
-            return Err("duplicate target bucket name".into());
-        }
-        result.push(path);
-    }
-    Ok(result)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

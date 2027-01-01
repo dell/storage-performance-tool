@@ -258,7 +258,7 @@ impl PreparedStep {
         let paths = target.as_ref().and_then(|target| target.paths.clone());
         let client = target
             .ok_or("a delete step without a target")?
-            .connect(cancel)?;
+            .connect(&directory, &redacted, cancel)?;
         let note = |notes: &[artifacts::Note]| {
             artifacts::note(&directory, &id, notes)
                 .map_err(|_| "cannot write the notes of the step".to_owned())

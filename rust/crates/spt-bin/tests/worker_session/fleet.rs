@@ -231,7 +231,7 @@ async fn missing_bucket_keeps_safe_setup_evidence() {
         wait(control, 1, Phase::Running, Phase::Failed).await;
         let mut errors = String::new();
         control.fetch(1, Artifact::Errors, 4096).await.unwrap().unwrap().read_to_string(&mut errors).unwrap();
-        assert!(errors.contains("Target bucket does not exist"));
+        assert!(errors.contains("target bucket \"bucket\" does not exist"));
         assert!(!errors.contains("private"));
         assert!(control.fetch(1, Artifact::Custody, 4096).await.unwrap().is_none());
         control.release(1).await.unwrap();

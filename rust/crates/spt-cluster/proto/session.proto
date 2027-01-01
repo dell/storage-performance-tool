@@ -109,6 +109,8 @@ message StepReply {
   uint64 missing = 8;
   // Poll only. What a step that deletes has done so far.
   bytes details = 9;
+  // Poll only. What Setup has found, once.
+  bytes setup = 10;
 }
 enum Phase {
   UNSPECIFIED = 0;

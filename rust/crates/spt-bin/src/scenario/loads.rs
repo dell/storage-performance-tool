@@ -322,7 +322,8 @@ impl PreparedStep {
         let mut clients: Vec<_> = loads.iter().map(|_| None).collect();
         for i in order {
             let target = loads[i].target.take();
-            clients[i] = target.map(|target| target.connect(cancel)).transpose()?;
+            let client = target.map(|t| t.connect(dir, &loads[i].redacted, cancel));
+            clients[i] = client.transpose()?;
         }
         for (load, client) in loads.iter().zip(&clients) {
             if let Some(client) = client {

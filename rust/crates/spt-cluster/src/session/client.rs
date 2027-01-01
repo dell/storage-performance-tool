@@ -264,6 +264,12 @@ impl Controller {
         if reply.details.len() > super::DETAILS_LIMIT || !reply.details.is_empty() && !poll {
             return Err("unexpected worker details");
         }
+        if reply.setup.len() > super::SETUP_LIMIT
+            || !reply.setup.is_empty()
+                && !(poll && matches!(phase, super::Phase::Prepared | super::Phase::Failed))
+        {
+            return Err("unexpected worker setup report");
+        }
         if reply.missing > 0 && phase != super::Phase::Prepared {
             return Err("unexpected worker validation");
         }

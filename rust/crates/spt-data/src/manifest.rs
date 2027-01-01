@@ -1,6 +1,7 @@
 //! Legacy CsvItemInput and DataItemImpl records, not integrity manifests.
 //! No header, quoting or skipped lines. Never include input text in errors.
 use crate::SizeBounds;
+use spt_core::buckets::Buckets;
 use spt_integrity::publish::{open, read_at};
 use std::fs::File;
 use std::io::{self, BufRead, BufReader, Read, Seek, Write};
@@ -10,17 +11,17 @@ const CACHE_BYTES: u64 = 4 * 1024 * 1024;
 const MAX_OFFSETS: usize = 1 << 18;
 
 /// What a whole list has to know about one of its rows.
-struct Listed {
+struct Listed<'a> {
     size: u64,
-    bare: bool,
+    name: &'a str,
 }
 
 /// Returns the row's length and what it lists, or nothing at the end.
-fn read_row(
+fn read_row<'a>(
     reader: &mut impl BufRead,
-    line: &mut Vec<u8>,
+    line: &'a mut Vec<u8>,
     count: u64,
-) -> Result<(usize, Option<Listed>), String> {
+) -> Result<(usize, Option<Listed<'a>>), String> {
     line.clear();
     let n = reader
         .by_ref()
@@ -39,7 +40,7 @@ fn read_row(
     let row = Row::parse(line, count)?;
     let listed = Listed {
         size: row.size as u64,
-        bare: !has_path(row.name),
+        name: row.name,
     };
     Ok((n, Some(listed)))
 }
@@ -140,6 +141,8 @@ pub(crate) struct Manifest {
     sizes: SizeBounds,
     /// Whether any row names an object without a path of its own.
     bare: bool,
+    /// Those that the paths of the others start with.
+    buckets: Buckets,
 }
 
 impl Manifest {
@@ -156,6 +159,7 @@ impl Manifest {
         let mut starts = Starts::new();
         let mut sizes = SizeBounds::default();
         let mut bare = false;
+        let mut buckets = Buckets::default();
         let mut pos = 0u64;
         let mut line = Vec::new();
         loop {
@@ -167,6 +171,12 @@ impl Manifest {
             let Some(listed) = listed else {
                 break;
             };
+            sizes.record(listed.size);
+            if has_path(listed.name) {
+                buckets.add(first_segment(listed.name));
+            } else {
+                bare = true;
+            }
             starts.add(count, pos);
             pos += n as u64;
             if pos > meta.len() {
@@ -175,8 +185,6 @@ impl Manifest {
             if let Some(bytes) = &mut cached {
                 bytes.extend_from_slice(&line);
             }
-            sizes.record(listed.size);
-            bare |= listed.bare;
         }
         if pos != meta.len() {
             return Err("items file changed during preparation".into());
@@ -190,7 +198,12 @@ impl Manifest {
             starts,
             sizes,
             bare,
+            buckets,
         })
+    }
+
+    pub(crate) fn buckets(&self) -> &Buckets {
+        &self.buckets
     }
 
     pub(crate) fn has_bare(&self) -> bool {
@@ -260,6 +273,12 @@ impl Manifest {
 #[inline]
 pub(crate) fn has_path(name: &str) -> bool {
     name.rfind('/').is_some_and(|i| i > 0)
+}
+
+/// The bucket of a request path, which can lack its first slash.
+pub(crate) fn first_segment(path: &str) -> &str {
+    let path = path.strip_prefix('/').unwrap_or(path);
+    path.split_once('/').map_or(path, |(bucket, _)| bucket)
 }
 
 pub(crate) struct Row<'a> {

@@ -1,7 +1,7 @@
 use crate::{
     artifacts,
     driver::{
-        self, Plan, Step, deletes as removal, integrity, listing, mixed, ranges,
+        self, Plan, Step, buckets::Targets, deletes as removal, integrity, listing, mixed, ranges,
         selecting::Selecting, stages,
     },
     settings,
@@ -512,6 +512,7 @@ impl ValidatedLoad {
             let op = op.as_str();
             return Err(format!("only the first load of a pipeline can be a {op}").into());
         }
+        driver::buckets::validate(v, op, kind)?;
         let ranges = ranges::Settings::parse(v, op, kind)?;
         let deletes = removal::Settings::parse(v, op, kind)?;
         let mut integrity = integrity::Settings::parse(v, op, kind)?;
@@ -884,20 +885,13 @@ impl ValidatedLoad {
         };
         let target = target
             .map(|t| {
-                let bucket = driver::first_bucket(&items).map_err(|e| {
-                    if inventory {
+                let buckets = Targets::of(&items, op, mix.as_ref()).map_err(|e| {
+                    if inventory || mix.is_some() {
                         StepError::Execution(e)
                     } else {
                         StepError::Configuration(e)
                     }
                 })?;
-                let mut buckets = vec![bucket];
-                for list in mix.iter().flat_map(mixed::Mix::lists) {
-                    let other = driver::first_bucket(list).map_err(StepError::Execution)?;
-                    if !buckets.contains(&other) {
-                        buckets.push(other);
-                    }
-                }
                 let payloads = match &mix {
                     Some(mix) => mix.payloads(&items),
                     None => vec![(op, items.sizes())],
@@ -1063,7 +1057,8 @@ impl PreparedStep {
             plan.list(file, repeats);
         }
         let paths = target.as_ref().and_then(|target| target.paths.clone());
-        let client = target.map(|t| t.connect(cancel)).transpose()?;
+        let client = target.map(|t| t.connect(&directory, &redacted, cancel));
+        let client = client.transpose()?;
         if let Some(client) = &client {
             artifacts::note(&directory, &id, &client.introduction())
                 .map_err(|_| "cannot write the notes of the step")?;

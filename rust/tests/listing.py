@@ -370,7 +370,7 @@ def an_incomplete_listing_selects_nothing(run, work):
     assert r.code == 1 and not r.count["GET"] and len(r.steps) == 1, r.output
     assert not r.index()["complete"] and "did not commit verify-input.csv" in r.output, r.output
     r = run(read_verify(), objects=objects, mode="no bucket")
-    assert r.code == 1 and "target bucket does not exist" in r.output and not r.count, r.output
+    assert r.code == 1 and re.search(r'target bucket "\w+" does not exist; ', r.output) and not r.count, r.output
 
 
 @case

@@ -100,6 +100,44 @@ fn serial_wrap_shards_and_target_buckets() {
 }
 
 #[test]
+fn items_know_their_buckets() {
+    let mut config = json!({"item":{"output":{"path":"/b/p"},"naming":{"shards":2}},
+        "storage":{"targetBucket":{"count":3}}});
+    let items = Items::from_config(&config, "CREATE").unwrap();
+    assert_eq!(items.buckets().names(), ["b-0", "b-1", "b-2"]);
+    config = json!({"item":{"naming":{"prefix":"/own/prefix-"}}});
+    let items = Items::from_config(&config, "CREATE").unwrap();
+    assert_eq!(items.buckets().names(), ["own"]);
+
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("items.csv");
+    let list = |names: &[&str]| {
+        let rows = names.iter().map(|name| format!("{name},0,1,0/0\n"));
+        std::fs::write(&file, rows.collect::<String>()).unwrap();
+        json!({"item":{"input":{"file":file,"path":"/given/x"}}})
+    };
+    let config = list(&["/c/1", "a/2/3", "4", "/c/5", "/6"]);
+    let items = Items::from_config(&config, "READ").unwrap();
+    assert_eq!(items.buckets().names(), ["c", "a", "given"]);
+    let copies = items.share(1);
+    assert_eq!(copies[1].buckets().names(), ["c", "a", "given"]);
+    // The names of an item list go into the output path, whatever they are.
+    let mut config = list(&["/c/1", "a/2"]);
+    config["item"]["input"]["path"] = json!(null);
+    config["item"]["output"] = json!({"path":"/new"});
+    let items = Items::from_config(&config, "CREATE").unwrap();
+    assert_eq!(items.buckets().names(), ["new"]);
+    std::fs::write(
+        &file,
+        "bucket,key,size,version_id\ny,k,1,\ny,l,1,\nz,k,1,\n",
+    )
+    .unwrap();
+    let config = json!({"item":{"input":{"file":file}}});
+    let items = Items::from_config(&config, "READ").unwrap();
+    assert_eq!(items.buckets().names(), ["y", "z"]);
+}
+
+#[test]
 fn default_ring_borrow_wrap_and_stamp_boundaries() {
     let mut config =
         json!({"item":{"output":{"path":"/bucket/"},"naming":{"type":"serial","seed":-1}}});
