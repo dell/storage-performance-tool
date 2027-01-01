@@ -263,3 +263,15 @@ python3 -B rust/tests/differential/files.py rust/target/debug/spt
 [files.py](files.py) has both engines create, read and delete files with the same script, and
 compares the names and contents of what is left, the lists and the counts. The
 [guide](../../README.md#create-read-and-delete-files) lists the differences.
+
+## The AWS SDK
+
+```sh
+python3 -B rust/tests/differential/aws.py rust/target/debug/spt
+```
+
+[aws.py](aws.py) runs steps with `storage.driver.type=s3-aws` in both engines. Two SDKs never
+send the same headers, so it compares the objects, versions and tags that are asked for, the
+kinds of checksums, the parts of uploads, and the results. The
+[guide](../../README.md#send-requests-with-the-aws-sdk) lists the differences. v5 reads the
+size of an object with HEAD and then asks for ranges, which count as one read here.

@@ -63,6 +63,7 @@ class Server(integrity.Server):
 
 class Storage(ranges.Storage):
     upload = "{}/+ &=~"  # What the service calls the upload with this number.
+    exact = True  # The client keeps the quotes of tags, and its parts have a checksum only if it has said so before.
 
     def arguments(self):
         return parse_qs(urlsplit(self.path).query, keep_blank_values=True)
@@ -151,6 +152,8 @@ class Storage(ranges.Storage):
                 assert tag(document) == "CompleteMultipartUpload", body
                 named = [{tag(child): child.text for child in part} for part in document]
                 expected = [{"PartNumber": str(number), **names} for number, (_, names) in sorted(upload["parts"].items())]
+                for names in [] if self.exact else expected + named:
+                    names["ETag"] = names["ETag"].strip('"')
                 assert named == expected, (named, expected)
                 data = b"".join(data for _, (data, _) in sorted(upload["parts"].items()))
                 with server.lock:
@@ -187,7 +190,8 @@ class Storage(ranges.Storage):
             # MD5 protects only the request, and the upload does not know of it.
             element = {name: f"Checksum{key.upper().replace('-', '')}" for key, (name, _) in CHECKSUMS.items() if key != "md5"}
             named = {element[name]: value for name, value in sums if name in element}
-            assert upload["path"] == path and bool(upload["algorithm"]) == bool(named), upload
+            assert upload["path"] == path and (bool(upload["algorithm"]) == bool(named) or not self.exact), upload
+            named = named if upload["algorithm"] else {}
             if wrong in (None, "no-tag"):
                 names = {"ETag": tag} | named
                 with server.lock:

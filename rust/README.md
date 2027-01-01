@@ -865,8 +865,10 @@ These points differ from v5, which uses the AWS SDK for Java with its native cli
 - A READ is one request. v5 asks for the size of each object first, and reads large ones in
   parts.
 - Lanes use all endpoints in turn. v5 only uses the first one.
-- Uploads have the tags too, and so has an upload of `--part-size`.
-- Without `storage.auth.uid` or `storage.auth.secret`, the step is refused.
+- Uploads have the tags too, and so has an upload of `--part-size`. v5 writes no
+  `parts.upload.csv` with this driver.
+- Without `storage.auth.uid` or `storage.auth.secret`, the step is refused. So is an unknown
+  checksum, which v5 ignores with a warning.
 - The end of a step aborts the uploads that the stop has cut off.
 
 ## Run a distributed step
@@ -1386,6 +1388,7 @@ python3 rust/tests/differential/cancel.py rust/target/debug/spt
 python3 rust/tests/differential/stages.py rust/target/debug/spt
 python3 rust/tests/differential/ranges.py rust/target/debug/spt
 python3 rust/tests/differential/multipart.py rust/target/debug/spt
+python3 rust/tests/differential/aws.py rust/target/debug/spt
 python3 rust/tests/node.py rust/target/debug/spt --seconds 300
 ```
 

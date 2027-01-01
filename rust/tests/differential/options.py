@@ -138,7 +138,7 @@ def compare(given, name, top):
     pair = Pair(given, name, top / name)
     java, java_output = pair.engine(False), pair.output + pair.log
     native, native_output = pair.engine(True), pair.output + pair.log
-    for name, step in java["steps"].items():
+    for name, step in java.get("steps", {}).items():
         # v5 writes this only for some operations, so there is nothing to compare for others.
         if "operation.lifecycle.csv" not in step["files"] and name in native["steps"]:
             other = native["steps"][name]

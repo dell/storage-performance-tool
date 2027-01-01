@@ -54,7 +54,8 @@ impl RangeFlags {
         }
         if target.is_none_or(|target| target.driver != "s3") {
             return Err(
-                "--range-size needs the default S3 driver, without --s3-driver rdma or aws".into(),
+                "--range-size needs the default S3 driver, without --use-rdma or --s3-driver aws"
+                    .into(),
             );
         }
         if parts.conflicts {

@@ -328,14 +328,16 @@ def what_the_driver_does_not_have_is_said(run, work):
 
 
 # What needs NICs, RDMA, UPDATE, ranged or metadata-only reads, or the headers and arguments of the native client.
+# Some others count on how soon the native client has its answers.
 OTHERS = {
-    buckets: ["every-way-to-work-measures-the-buckets"],
+    buckets: ["every-way-to-work-measures-the-buckets", "the-last-cuts-change-nothing"],
+    deletes: ["a-nic-set-does-the-same", "workers-with-a-nic-set-do-the-same", "rdma-settings-do-not-change-a-delete"],
     integrity: ["a-nic-set-proves-the-same"],
     lists: ["other-routes-list-the-same", "a-dead-path-gets-few-pages", "a-page-without-a-connection-was-not-asked-for",
             "a-lane-that-waits-takes-all-paths"],
     mixed: ["bound-paths-do-the-same", "a-refused-payload-never-reaches-an-object-to-read"],
     multipart: ["parts-go-over-rdma", "the-command-stores-and-reads-parts", "settings-are-checked-before-any-request",
-                "every-part-has-its-checksum",
+                "every-part-has-its-checksum", "the-limits-bound-what-is-under-way",
                 # The SDK shows an answer only when it is complete.
                 "an-id-that-has-arrived-is-known"],
     options: ["headers-go-with-every-request", "arguments-go-with-objects-and-buckets", "expressions-give-each-request-its-own",

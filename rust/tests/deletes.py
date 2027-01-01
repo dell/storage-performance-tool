@@ -191,6 +191,7 @@ class Run(stages.Run):
         """The objects by outcome, once all files agree with each other and with the server."""
         step = self.steps[self.at]
         assert not list(step.glob("integrity.*")), list(step.iterdir())
+        assert (step / "delete.complete.json").exists(), (self.output, (step / "errors.log").read_text())
         complete = json.loads((step / "delete.complete.json").read_text())
         digests = complete["sha256"]
         assert list(digests) == [*(f"{name}.csv" for name in list(FILES)[:4]), "verify-input.csv",

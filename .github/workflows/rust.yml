@@ -215,6 +215,9 @@ jobs:
           - name: Same listings as v5
             java: true
             script: python3 rust/tests/differential/lists.py "$binary" --jobs 4
+          - name: Same AWS SDK workloads as v5
+            java: true
+            script: python3 rust/tests/differential/aws.py "$binary" --jobs 4
           - name: Same files as v5
             java: true
             script: python3 rust/tests/differential/files.py "$binary" --jobs 4

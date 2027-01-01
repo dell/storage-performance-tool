@@ -4,17 +4,19 @@
 
 use aws_smithy_http_client::tls::{Provider, rustls_provider::CryptoMode};
 use aws_smithy_runtime_api::{
+    box_error::BoxError,
     client::{
         http::{
-            HttpConnector, HttpConnectorFuture, SharedHttpClient, SharedHttpConnector,
-            http_client_fn,
+            HttpClient, HttpConnector, HttpConnectorFuture, HttpConnectorSettings,
+            SharedHttpClient, SharedHttpConnector,
         },
         orchestrator::HttpRequest,
         result::ConnectorError,
+        runtime_components::{RuntimeComponents, RuntimeComponentsBuilder},
     },
     http::Headers,
 };
-use aws_smithy_types::body::SdkBody;
+use aws_smithy_types::{body::SdkBody, config_bag::ConfigBag};
 use bytes::Bytes;
 use http_body::{Body, Frame, SizeHint};
 use hyper_util::client::legacy;
@@ -138,14 +140,41 @@ pub fn client(secure: bool, limits: Limits, counts: Arc<Counts>) -> SharedHttpCl
         // The first request of each thread need not wait for certificates.
         inner.build_http()
     };
-    http_client_fn(move |settings, components| {
-        use aws_smithy_runtime_api::client::http::HttpClient;
-        SharedHttpConnector::new(Watched {
-            inner: inner.http_connector(settings, components),
-            limits: limits.clone(),
-            counts: counts.clone(),
-        })
+    SharedHttpClient::new(Watching {
+        inner,
+        limits,
+        counts,
     })
+}
+
+#[derive(Debug)]
+struct Watching {
+    inner: SharedHttpClient,
+    limits: Limits,
+    counts: Arc<Counts>,
+}
+
+impl HttpClient for Watching {
+    fn http_connector(
+        &self,
+        settings: &HttpConnectorSettings,
+        components: &RuntimeComponents,
+    ) -> SharedHttpConnector {
+        SharedHttpConnector::new(Watched {
+            inner: self.inner.http_connector(settings, components),
+            limits: self.limits.clone(),
+            counts: self.counts.clone(),
+        })
+    }
+
+    /// Read the certificates of the system now, and not for the first request.
+    fn validate_base_client_config(
+        &self,
+        components: &RuntimeComponentsBuilder,
+        config: &ConfigBag,
+    ) -> Result<(), BoxError> {
+        self.inner.validate_base_client_config(components, config)
+    }
 }
 
 #[derive(Debug)]
