@@ -4,6 +4,7 @@
 use super::{
     Client, RequestError,
     list::{Body, next, reader},
+    sdk::What,
     signing,
 };
 use base64::{Engine, engine::general_purpose::STANDARD};
@@ -65,7 +66,8 @@ impl Batch {
         self.ends.is_empty()
     }
 
-    fn object(&self, index: usize) -> (&str, &str) {
+    /// The key and the version of one of them.
+    pub fn object(&self, index: usize) -> (&str, &str) {
         let start = index.checked_sub(1).map_or(0, |i| self.ends[i].1);
         let (key, version) = self.ends[index];
         (&self.names[start..key], &self.names[key..version])
@@ -297,6 +299,14 @@ impl Client {
                 .map_err(|_| RequestError::Transport)?
         {
             return Err(RequestError::Transport);
+        }
+        if self.sender.is_some() {
+            let what = Some(What::DeleteBatch(batch));
+            let response = self.delegate(bucket, what, &mut answer.body).await?;
+            return match response.status {
+                200..300 => Ok(()),
+                status => Err(RequestError::Http(status)),
+            };
         }
         if !batch.body.ends_with(TAIL) {
             batch.body.push_str(TAIL);

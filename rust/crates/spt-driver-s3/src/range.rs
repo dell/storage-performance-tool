@@ -1,8 +1,8 @@
 //! Read a part of an object. Only an answer with exactly this part counts, as
 //! `RangeResponseValidator` of v5 has it. It is stricter than HTTP needs.
-use super::{Client, Named, RequestError, named, signing};
+use super::{Client, Named, RequestError, named, sdk::What, signing};
 use spt_core::range::Span;
-use spt_http::{Cause, Visitor};
+use spt_http::{Cause, Fault, Visitor};
 use std::time::SystemTime;
 
 /// What one request for a range gets. It keeps none of the payload.
@@ -195,24 +195,39 @@ impl Client {
         {
             return Err(RequestError::Transport);
         }
-        let part = signing::Part {
-            first: span.first(),
-            last: span.last(),
-            query: named(version, &mut self.query),
+        let result = if self.sender.is_some() {
+            reply.sent = true;
+            let what = What::Get {
+                version,
+                span: Some(span),
+            };
+            let sent = self.delegate(path, Some(what), reply).await;
+            sent.map_err(|_| Fault {
+                cause: match reply.status != 0 && reply.refuses() {
+                    true => Cause::Refused,
+                    false => Cause::Io,
+                },
+                text: "the SDK has no whole answer",
+            })
+        } else {
+            let part = signing::Part {
+                first: span.first(),
+                last: span.last(),
+                query: named(version, &mut self.query),
+            };
+            self.signer.headers(
+                &self.credentials,
+                "GET",
+                &self.path,
+                part,
+                SystemTime::now(),
+                &mut self.head,
+            )?;
+            reply.sent = true;
+            self.connection
+                .request_connected_visited(self.head.as_bytes(), &[], reply)
+                .await
         };
-        self.signer.headers(
-            &self.credentials,
-            "GET",
-            &self.path,
-            part,
-            SystemTime::now(),
-            &mut self.head,
-        )?;
-        reply.sent = true;
-        let result = self
-            .connection
-            .request_connected_visited(self.head.as_bytes(), &[], reply)
-            .await;
         if let Ok(response) = &result {
             self.latency_us = response.latency_us;
             self.ttfb_us = response.ttfb_us;

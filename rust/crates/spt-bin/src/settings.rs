@@ -98,6 +98,12 @@ pub fn limits(v: &Value) -> Result<Limits, String> {
         fail_limit: (fails != 0).then_some(fails),
         drain: Duration::from_secs(drain),
     };
+    #[cfg(feature = "s3-aws")]
+    if spt_core::uses_sdk(v)
+        && let Some(most) = spt_driver_s3_aws::stop_timeout(v)?
+    {
+        limits.drain = limits.drain.min(most);
+    }
     limits.validate()?;
     Ok(limits)
 }
@@ -105,10 +111,10 @@ pub fn limits(v: &Value) -> Result<Limits, String> {
 pub fn verify(v: &Value, trusted: bool, kind: StepKind) -> Result<(), String> {
     // Cargo unifies the configuration crate's optional schema profiles when
     // testing the whole workspace. Only dispatch drivers linked in this binary.
-    if !matches!(
-        v["storage"]["driver"]["type"].as_str(),
-        Some("dummy-mock" | "fs" | "s3" | "s3-rdma")
-    ) {
+    let driver = v["storage"]["driver"]["type"].as_str();
+    if !matches!(driver, Some("dummy-mock" | "fs" | "s3" | "s3-rdma"))
+        && !(cfg!(feature = "s3-aws") && spt_core::uses_sdk(v))
+    {
         return Err("storage driver unavailable in the native single-node build".into());
     }
     if v.pointer("/load/step/node/addrs")

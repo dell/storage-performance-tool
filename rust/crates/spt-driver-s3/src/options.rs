@@ -383,7 +383,7 @@ fn encoded(bytes: &[u8]) -> String {
 
 /// What tells the service whether it got the object as it was sent.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Checksum {
+pub enum Checksum {
     Md5,
     Crc32,
     Crc32c,
@@ -402,6 +402,18 @@ impl Checksum {
         ("sha256", Self::Sha256),
         ("crc64-nvme", Self::Crc64Nvme),
     ];
+
+    /// The one with this name in the settings.
+    pub fn named(name: &str) -> Result<Self, String> {
+        let mut all = Self::ALL.iter();
+        let found = all.find(|(known, _)| *known == name);
+        found.map(|(_, kind)| *kind).ok_or_else(|| {
+            let all = Self::ALL.map(|(known, _)| known).join(", ");
+            format!(
+                "Invalid checksum algorithm at storage.checksum.algorithm, expected one of {all}"
+            )
+        })
+    }
 
     /// In lower case, as it is signed.
     pub fn header(self) -> &'static str {

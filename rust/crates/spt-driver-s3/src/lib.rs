@@ -10,10 +10,13 @@ mod options;
 pub mod range;
 #[cfg(feature = "rdma")]
 pub mod rdma;
+pub mod sdk;
 mod select;
 mod signing;
 mod special;
 
+pub use options::Checksum;
+use sdk::{Sdk, Sender, What};
 pub use select::Note;
 use select::Selection;
 use serde_json::Value;
@@ -56,6 +59,8 @@ pub struct ClientConfig {
     notes: Arc<[Note]>,
     /// Only for the steps about tags or versions of objects.
     special: Option<Arc<Special>>,
+    /// What sends the requests about objects instead of the client itself.
+    sdk: Option<Arc<dyn Sdk>>,
 }
 
 impl ClientConfig {
@@ -69,6 +74,7 @@ impl ClientConfig {
             lacking: None,
             notes: Arc::default(),
             special: None,
+            sdk: None,
         };
         config.connecting()
     }
@@ -84,10 +90,32 @@ impl ClientConfig {
         self
     }
 
+    /// Have an SDK send the requests about objects.
+    pub fn with_sdk(mut self, sdk: Arc<dyn Sdk>) -> Self {
+        self.sdk = Some(sdk);
+        self
+    }
+
+    /// The URL of each endpoint, and its region.
+    pub fn sites(&self) -> Vec<(String, String)> {
+        let sites = self.targets.iter().map(|target| {
+            let scheme = if target.endpoint.is_secure() {
+                "https"
+            } else {
+                "http"
+            };
+            let Credentials { host, region, .. } = &*target.credentials;
+            (format!("{scheme}://{host}"), region.clone())
+        });
+        sites.collect()
+    }
+
     /// For the few requests beside the operations of a step. Neither their
-    /// turns nor what they could not reach has anything to do with those.
+    /// turns nor what they could not reach has anything to do with those, nor
+    /// has an SDK.
     pub fn apart(&self) -> Self {
         let mut config = self.clone();
+        config.sdk = None;
         config.selection = (config.selection).map(|selection| Arc::new(selection.aside()));
         config.next = Arc::default();
         config.missed = Arc::new(Mutex::new(vec![0; config.targets.len()]));
@@ -112,13 +140,17 @@ impl ClientConfig {
     pub fn introduction(&self) -> Vec<Note> {
         let selection = self.selection.iter();
         let notes = selection.flat_map(|selection| selection.about.iter());
-        notes.chain(&*self.notes).cloned().collect()
+        let sdk = self.sdk.iter().flat_map(|sdk| sdk.introduction());
+        notes.chain(&*self.notes).cloned().chain(sdk).collect()
     }
 
     /// Likewise after its last request.
     pub fn summary(&self) -> Vec<Note> {
         if let Some(selection) = &self.selection {
             return vec![("INFO", selection.summary())];
+        }
+        if let Some(sdk) = &self.sdk {
+            return sdk.summary();
         }
         let missed = self.missed.lock().unwrap();
         let missed = missed.iter().zip(&*self.targets);
@@ -200,6 +232,7 @@ impl ClientConfig {
         };
         let target = &self.targets[place];
         Client {
+            sender: self.sdk.as_ref().map(|sdk| sdk.sender()),
             config: self.clone(),
             place,
             refused: false,
@@ -232,6 +265,9 @@ pub struct Client {
     head: String,
     /// Why [Self::send] did not send the last request.
     unmade: Option<Unmade>,
+    /// What sends the requests about objects instead. It has connections of
+    /// its own.
+    sender: Option<Box<dyn Sender>>,
 }
 
 /// The query for a version of an object, which the latest one does not need.
@@ -408,6 +444,9 @@ impl Client {
     #[cold]
     async fn reconnect(&mut self) -> Result<(), String> {
         const REFUSED: &str = "no connection to the selected endpoint";
+        if self.sender.is_some() {
+            return Ok(());
+        }
         if std::mem::take(&mut self.refused) {
             return Err(REFUSED.into());
         }
@@ -512,6 +551,11 @@ impl Client {
         {
             return Err(RequestError::Transport);
         }
+        if self.sender.is_some() {
+            let what = What::of(method, object, body);
+            let response = self.delegate(object.path, what, visit).await?;
+            return Self::transferred(method, body, response);
+        }
         self.acquire::<ACQUIRED>().await?;
         self.signer.headers(
             &self.credentials,
@@ -538,23 +582,29 @@ impl Client {
         {
             return Err(RequestError::Transport);
         }
-        self.acquire::<ACQUIRED>().await?;
-        let payload = Extended {
-            body: &[],
-            sha256: None,
-            query: Some(request.query(&mut self.query)),
-            headers: &[],
-        };
-        self.signer.headers(
-            &self.credentials,
-            "GET",
-            &self.path,
-            payload,
-            SystemTime::now(),
-            &mut self.head,
-        )?;
         let mut body = list::Body::default();
-        match self.exchange(&[], &mut body).await?.status {
+        let response = if self.sender.is_some() {
+            let what = Some(What::List(request));
+            self.delegate(bucket, what, &mut body).await?
+        } else {
+            self.acquire::<ACQUIRED>().await?;
+            let payload = Extended {
+                body: &[],
+                sha256: None,
+                query: Some(request.query(&mut self.query)),
+                headers: &[],
+            };
+            self.signer.headers(
+                &self.credentials,
+                "GET",
+                &self.path,
+                payload,
+                SystemTime::now(),
+                &mut self.head,
+            )?;
+            self.exchange(&[], &mut body).await?
+        };
+        match response.status {
             200 => body.page(&request).map_err(RequestError::Listing),
             status => Err(RequestError::Http(status)),
         }
@@ -623,6 +673,7 @@ impl Client {
         path: &str,
         body: &[u8],
     ) -> Result<spt_http::Response, String> {
+        debug_assert!(self.sender.is_none(), "the SDK sends these");
         let bucket = self.prepare_path(method, path, body)?;
         if !ACQUIRED {
             self.connect().await?;

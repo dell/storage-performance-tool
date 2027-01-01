@@ -240,7 +240,7 @@ impl Client {
     /// Whether the requests about objects need [Self::request_special].
     #[inline]
     pub fn is_special(&self) -> bool {
-        self.config.special.is_some()
+        self.config.special.is_some() || self.sender.is_some()
     }
 
     /// Like [Self::request_typed], for the tags of the object if the step is

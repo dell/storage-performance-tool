@@ -985,11 +985,12 @@ impl<C: Carrier + by_bucket::Located> Lane<C> {
                 self.keep(&object).map(|()| sample).map_err(Some)
             }
             (How::Whole(sent), Some(upload)) => {
-                let receipts = sent.parts.iter().map(|(receipt, _)| receipt);
-                let document = multipart::document((1..).zip(receipts));
+                let receipts: Vec<_> = sent.parts.iter().map(|(receipt, _)| receipt).collect();
+                let document = multipart::document((1..).zip(receipts.iter().copied()));
                 let action = Action::Complete {
                     upload,
                     document: &document,
+                    parts: &receipts,
                 };
                 let mut reply = Reply::default();
                 let answer = self.manage_late(desk, &object, action, &mut reply).await;

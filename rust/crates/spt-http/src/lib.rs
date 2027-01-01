@@ -76,6 +76,11 @@ impl Endpoint {
         self.port
     }
 
+    /// Whether its connections use TLS.
+    pub fn is_secure(&self) -> bool {
+        self.options.tls.is_some()
+    }
+
     pub fn new(host: &str, port: u16, options: Options) -> Result<Self, String> {
         let name = ServerName::try_from(host.to_owned()).map_err(|_| "invalid endpoint host")?;
         if port == 0 || options.idle.is_zero() || options.connect.is_zero() {
@@ -269,6 +274,19 @@ pub enum Cause {
 pub struct Fault {
     pub cause: Cause,
     pub text: &'static str,
+}
+
+impl Response {
+    /// What somebody else has received, apart from the payload.
+    pub fn of(status: u16, bytes: u64, latency_us: u64, ttfb_us: u64) -> Self {
+        Self {
+            status,
+            bytes,
+            latency_us,
+            ttfb_us,
+            close: true,
+        }
+    }
 }
 
 impl Fault {

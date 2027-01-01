@@ -1,7 +1,7 @@
 use crate::{
     Environment, Flags, Run, Workload,
     buckets::{Chosen, INVALID, Several},
-    rdma,
+    rdma::Driver,
 };
 use http::Uri;
 
@@ -20,7 +20,8 @@ impl Flags {
         run: &mut Run,
         workload: Workload,
     ) -> Result<Target, String> {
-        let rdma = rdma::selected(self.s3_driver.as_deref(), &self.rdma, env)?;
+        let driver = Driver::selected(self.s3_driver.as_deref(), &self.rdma, env)?;
+        let rdma = driver == Driver::Rdma;
         let Chosen { bucket, several } = self.choose_buckets(env, workload, &mut run.warnings)?;
         let named = workload == Workload::Delete && self.items_file.is_some();
         if bucket.is_none() && !named {
@@ -58,7 +59,15 @@ impl Flags {
             run.engine_args
                 .push("--storage-net-node-slice=true".to_owned());
         }
-        if interfaces.is_some() || run.host_interfaces.values().any(|list| !list.is_empty()) {
+        let several_paths =
+            interfaces.is_some() || run.host_interfaces.values().any(|list| !list.is_empty());
+        if several_paths && driver == Driver::Aws {
+            return Err(
+                "--interfaces needs the default S3 driver or --s3-driver rdma, not --s3-driver aws"
+                    .into(),
+            );
+        }
+        if several_paths {
             self.rdma.reject_single_nic(env)?;
         }
         run.rdma = rdma;
@@ -66,10 +75,13 @@ impl Flags {
             run.engine_args
                 .extend(self.rdma.settings(env, &mut run.warnings)?);
         }
-        let bound = rdma
-            || interfaces.is_some()
-            || run.host_interfaces.values().any(|list| !list.is_empty());
+        let bound = rdma || several_paths;
         let selection = self.selection.settings()?;
+        if !selection.is_empty() && driver == Driver::Aws {
+            return Err(
+                "--endpoint-selection needs the default S3 driver, not --s3-driver aws".into(),
+            );
+        }
         if !selection.is_empty() && (bound || self.slice_endpoints) {
             return Err(
                 "--endpoint-selection cannot be combined with --slice-endpoints, a NIC Set or RDMA"
@@ -137,7 +149,7 @@ impl Flags {
         Ok(Target {
             bucket,
             several,
-            driver: if rdma { "s3-rdma" } else { "s3" },
+            driver: driver.name(),
         })
     }
 }

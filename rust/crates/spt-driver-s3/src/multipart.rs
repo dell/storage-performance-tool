@@ -4,6 +4,7 @@
 use crate::{
     Client, Named, Object, RequestError, encode,
     list::{next, reader},
+    sdk::What,
     signing::{Names, Payload, Query},
 };
 use quick_xml::{escape::resolve_predefined_entity, events::Event};
@@ -66,8 +67,13 @@ pub enum Action<'a> {
     /// Start one. The object gets these headers, whose lower-case names come
     /// after `x-amz-date` and are in alphabetical order.
     Start { headers: &'a [(String, String)] },
-    /// Put the parts in this [document] together.
-    Complete { upload: &'a str, document: &'a str },
+    /// Put these parts, which begin with the first one, together. Their
+    /// [document] is the request.
+    Complete {
+        upload: &'a str,
+        document: &'a str,
+        parts: &'a [&'a Receipt],
+    },
     /// Drop all of it.
     Abort { upload: &'a str },
 }
@@ -81,6 +87,14 @@ pub struct Receipt {
 }
 
 impl Receipt {
+    pub fn etag(&self) -> &str {
+        &self.etag
+    }
+
+    pub fn checksum(&self) -> Option<&str> {
+        self.checksum.as_ref().map(|(_, value)| &**value)
+    }
+
     /// What it adds to the memory that an upload needs.
     pub fn is_empty(&self) -> bool {
         self.etag.is_empty()
@@ -378,7 +392,10 @@ impl Client {
     #[cfg_attr(not(feature = "rdma"), allow(dead_code))]
     pub fn expect_part(&self, reply: &mut Reply) {
         let options = self.credentials.options.as_ref();
-        let checksum = options.and_then(|options| options.checksum);
+        let checksum = match &self.config.sdk {
+            Some(sdk) => Some(sdk.checksum()),
+            None => options.and_then(|options| options.checksum),
+        };
         reply.wanted = checksum.and_then(|kind| Some((kind.header(), kind.element()?)));
     }
 
@@ -412,6 +429,15 @@ impl Client {
         {
             return Err(RequestError::Transport);
         }
+        if self.sender.is_some() {
+            let what = match action {
+                Action::Start { headers } => What::Start { headers },
+                Action::Complete { upload, parts, .. } => What::Complete { upload, parts },
+                Action::Abort { upload } => What::Abort { upload },
+            };
+            let response = self.delegate(path, Some(what), reply).await?;
+            return judge(response.status, action, reply);
+        }
         self.acquire::<ACQUIRED>().await?;
         let (method, query, body, headers) = match action {
             Action::Start { headers } => {
@@ -421,7 +447,9 @@ impl Client {
                 };
                 ("POST", all, "", headers)
             }
-            Action::Complete { upload, document } => {
+            Action::Complete {
+                upload, document, ..
+            } => {
                 let query = query(&mut self.query, None, upload);
                 ("POST", query, document, &[] as &[_])
             }
@@ -443,22 +471,27 @@ impl Client {
             SystemTime::now(),
             &mut self.head,
         )?;
-        match self.exchange(body.as_bytes(), reply).await?.status {
-            200..300 => {}
-            status => return Err(RequestError::Http(status)),
-        }
-        match action {
-            Action::Start { .. } => reply.upload().map(drop),
-            Action::Complete { .. } => match refusal(&reply.body) {
-                Some(refusal) => {
-                    let passes = refusal.passes;
-                    reply.refusal = Some(refusal);
-                    Err(RequestError::Refused { passes })
-                }
-                None => Ok(()),
-            },
-            Action::Abort { .. } => Ok(()),
-        }
+        let status = self.exchange(body.as_bytes(), reply).await?.status;
+        judge(status, action, reply)
+    }
+}
+
+/// Whether the target has done it.
+fn judge(status: u16, action: Action<'_>, reply: &mut Reply) -> Result<(), RequestError> {
+    if !(200..300).contains(&status) {
+        return Err(RequestError::Http(status));
+    }
+    match action {
+        Action::Start { .. } => reply.upload().map(drop),
+        Action::Complete { .. } => match refusal(&reply.body) {
+            Some(refusal) => {
+                let passes = refusal.passes;
+                reply.refusal = Some(refusal);
+                Err(RequestError::Refused { passes })
+            }
+            None => Ok(()),
+        },
+        Action::Abort { .. } => Ok(()),
     }
 }
 

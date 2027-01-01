@@ -53,7 +53,9 @@ impl RangeFlags {
             return Err("--range-size supports only the read workload".into());
         }
         if target.is_none_or(|target| target.driver != "s3") {
-            return Err("--range-size needs the default S3 driver, without --use-rdma".into());
+            return Err(
+                "--range-size needs the default S3 driver, without --s3-driver rdma or aws".into(),
+            );
         }
         if parts.conflicts {
             return Err("--range-size conflicts with --part-size (SPT_PART_SIZE)".into());

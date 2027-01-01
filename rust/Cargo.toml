@@ -4,6 +4,7 @@ members = [
     "crates/spt-api",
     "crates/spt-driver-fs",
     "crates/spt-driver-s3",
+    "crates/spt-driver-s3-aws",
     "crates/spt-driver-rdma",
     "crates/spt-http",
     "crates/spt-bin",

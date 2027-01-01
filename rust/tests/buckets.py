@@ -716,7 +716,7 @@ def settings_are_checked_before_any_request(run, work):
             ('the generated bucket name "Ps-0" is not a valid bucket name: it may contain only lowercase letters',
              engine("create", 5, count(2), path="/Ps")),
             ("requires item.output.path to name a base bucket", engine("create", 5, count(2), path="")),
-            ('requires the s3 or s3-rdma storage driver, not "dummy-mock"',
+            ('requires the s3, s3-rdma or s3-aws storage driver, not "dummy-mock"',
              engine("create", 5, count(2), "--storage-driver-type=dummy-mock")),
             ("the bucket count applies only to newly generated objects", engine("create", 3, count(2), items)),
             ("storage.targetBucket.names (2 names) cannot be combined with item.input.path in a CREATE step",

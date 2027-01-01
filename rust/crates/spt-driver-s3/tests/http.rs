@@ -462,7 +462,11 @@ async fn an_object_can_go_up_in_parts() {
         "<CompleteMultipartUpload>\n\t<Part>\n\t\t<PartNumber>2</PartNumber>\n\t\t<ETag>\"e\"</ETag>\n\t\t<ChecksumCRC32>i9aeUg==</ChecksumCRC32>\n\t</Part>\n</CompleteMultipartUpload>"
     );
     let document = "<Parts/>";
-    let complete = Action::Complete { upload, document };
+    let complete = Action::Complete {
+        upload,
+        document,
+        parts: &[],
+    };
     let mut reply = multipart::Reply::default();
     let completed = client.manage_upload::<false>(path, complete, &mut reply);
     assert_eq!(completed.await, Ok(()));

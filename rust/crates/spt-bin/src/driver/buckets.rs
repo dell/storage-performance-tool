@@ -47,7 +47,7 @@ pub(crate) fn validate(v: &Value, op: OpType, kind: StepKind) -> Result<(), Stri
     let driver = text("/storage/driver/type");
     if !spt_core::uses_s3(v) {
         return Err(format!(
-            "{setting} requires the s3 or s3-rdma storage driver, not \"{driver}\""
+            "{setting} requires the s3, s3-rdma or s3-aws storage driver, not \"{driver}\""
         ));
     }
     if spt_core::has_users(v) {

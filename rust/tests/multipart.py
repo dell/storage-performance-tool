@@ -99,7 +99,8 @@ class Storage(ranges.Storage):
 
     def do_POST(self):
         path, query, server = self.target()[0], self.arguments(), self.server
-        body = self.rfile.read(int(self.headers["Content-Length"]))
+        # The AWS SDK does not say that it sends nothing.
+        body = self.rfile.read(int(self.headers["Content-Length"] or 0))
         if "uploads" in query:
             assert set(query) == {"uploads"} and not body, self.path
             meta = {k.lower(): v for k, v in self.headers.items() if k.lower().startswith("x-amz-meta-")}
@@ -143,9 +144,10 @@ class Storage(ranges.Storage):
             assert upload["path"] == path, upload
             version = []
             if wrong in (None, "noted"):
-                document = xml.fromstring(body)
-                assert document.tag == "CompleteMultipartUpload", body
-                named = [{child.tag: child.text for child in part} for part in document]
+                # That of the AWS SDK has a namespace.
+                document, tag = xml.fromstring(body), lambda element: element.tag.rpartition("}")[2]
+                assert tag(document) == "CompleteMultipartUpload", body
+                named = [{tag(child): child.text for child in part} for part in document]
                 expected = [{"PartNumber": str(number), **names} for number, (_, names) in sorted(upload["parts"].items())]
                 assert named == expected, (named, expected)
                 data = b"".join(data for _, (data, _) in sorted(upload["parts"].items()))
@@ -328,7 +330,7 @@ def an_object_is_stored_in_parts(run, work):
         assert ("effective MPU scheduling: mpu_enabled=true, service_threads=4, parts_per_object=4, active_mpu_objects=1, "
                 "part_window_per_object=4, explicit_object_limit=false, explicit_part_limit=false") in notes, notes
         assert not (r.steps[0] / FATES).exists() and not (r.steps[0] / "errors.log").read_text()
-        if more == LO:
+        if more == LO and r.driver == "s3":
             assert r.paths() == {"succeeded": 180, "failed": 0, "unresolved": 0, "bytes": 30 * 102400}
 
 
@@ -529,7 +531,7 @@ def a_stop_leaves_no_upload_open(run, work):
         assert all(len(v[0][1]) == 300 * 1024 for v in r.objects.values())
         assert "storage operations failed" not in (r.steps[0] / "errors.log").read_text()
         assert "0,0,0\n" not in (r.steps[0] / "operation.lifecycle.csv").read_text().splitlines()[1]
-        if more == LO:
+        if more == LO and r.driver == "s3":
             assert r.paths()["unresolved"] == 0
         # All parts are on their way when the time is over.
         r = run(endless("--load-step-limit-time=1s", *more), damage=lambda kind, *_: time.sleep(1.5) if kind == "PART" else None)
@@ -716,7 +718,7 @@ def integrity_metadata_covers_all_parts(run, work):
             fates = r.fates()
             assert {(row["state"], row["abort_attempted"], row["error"]) for row in fates} == {("completed", "false", "")}, fates
             assert {("/" + row["bucket"] + "/" + row["key"]) for row in fates} == set(r.objects)
-            assert {(row["node"], row["step"], row["driver"]) for row in fates} == {("fixture-node", "create", "s3")}
+            assert {(row["node"], row["step"], row["driver"]) for row in fates} == {("fixture-node", "create", r.driver)}
             # Only the whole object can prove itself.
             objects = r.objects
             r = run(integrity.read(path, *parted, *more, "--item-data-size=100KB"), objects=objects)

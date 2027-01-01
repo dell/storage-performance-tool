@@ -99,7 +99,7 @@ pub(super) struct Flags {
     pub region: Option<String>,
     #[arg(long)]
     pub auth_version: Option<u8>,
-    /// S3 driver, default (or netty) or rdma (SPT_S3_DRIVER).
+    /// S3 driver, default (or netty), aws (the AWS SDK) or rdma (SPT_S3_DRIVER).
     #[arg(long)]
     pub s3_driver: Option<String>,
     #[command(flatten)]

@@ -62,6 +62,16 @@ class Storage(BaseHTTPRequestHandler):
         except (ConnectionResetError, BrokenPipeError):
             pass
 
+    def parse_request(self):
+        if not super().parse_request():
+            return False
+        # What was signed. The AWS SDK also names its operation, which changes nothing.
+        self.sent = self.path
+        path, _, query = self.path.partition("?")
+        query = "&".join(part for part in query.split("&") if not part.startswith("x-id="))
+        self.path = path + f"?{query}" * bool(query)
+        return True
+
     def log_message(self, *args):
         pass
 
@@ -199,7 +209,7 @@ class Server(ThreadingHTTPServer):
 class Run:
     """One spt process, the objects it left and its files. Its arguments have PORT for that of the server."""
 
-    service = Server
+    service, driver = Server, "s3"
 
     def __init__(self, options, work, args, objects=None, mode="", versioned=False, damage=None, stop=None,
                  act=None, env=None, handler=Storage):
@@ -210,7 +220,7 @@ class Run:
             port = server.server_port
             args = [arg.replace("PORT", str(port)) for arg in args]
             if args[0] == "engine":
-                command = ["engine", f"--log-dir={work}", "--storage-driver-type=s3",
+                command = ["engine", f"--log-dir={work}", f"--storage-driver-type={self.driver}",
                            "--storage-net-node-addrs=127.0.0.1", f"--storage-net-node-port={port}",
                            "--storage-auth-uid=fixture", f"--storage-auth-secret={SECRET}",
                            "--storage-auth-version=4", *args[1:]]
@@ -225,7 +235,8 @@ class Run:
                 # Python ignores SIGXFSZ. A process that inherits this gets an error like that of a full disk.
                 restore_signals=act is None,
                 env={"HOME": str(work), "PATH": os.defpath, "S3_ACCESS_KEY": "fixture",
-                     "S3_SECRET_KEY": SECRET, "HOSTNAME": "fixture-node", **(env or {})})
+                     "S3_SECRET_KEY": SECRET, "HOSTNAME": "fixture-node",
+                     **({"SPT_S3_DRIVER": "aws"} if self.driver == "s3-aws" else {}), **(env or {})})
             try:
                 if stop:
                     while not stop(server):
@@ -273,10 +284,10 @@ class Run:
         assert all(len(row) == len(header) for row in rows)
         return [dict(zip(header, row)) for row in rows[1:]]
 
-    def performance(self, phase, step=-1, driver="s3"):
+    def performance(self, phase, step=-1, driver=None):
         (row,) = self.table("integrity.performance.csv", PERFORMANCE, step)
         assert (row["phase"], row["algorithm"], row["additional_payload_passes"]) == (phase, "sha256", "0")
-        assert (row["node"], row["driver"]) == ("fixture-node", driver)
+        assert (row["node"], row["driver"]) == ("fixture-node", driver or self.driver)
         seconds, rate = float(row["hash_worker_seconds"]), float(row["mean_worker_hash_mib_per_second"])
         assert abs(rate * seconds * (1 << 20) / int(row["bytes"]) - 1) < 1e-3, row
         assert (row["time_to_first_request_seconds"] == "") == (phase == "read_verify")
@@ -468,7 +479,7 @@ def every_kind_of_corruption_has_its_reason(run, work):
         row, (_, data, meta) = rows[f"o{index:03}"], objects[f"/fixture/o{index:03}"][0]
         sent = change(data, meta)[0]
         assert row["reason"] == reason, row
-        assert (row["node"], row["step"], row["driver"], row["attempt"]) == ("fixture-node", "read", "s3", "1")
+        assert (row["node"], row["step"], row["driver"], row["attempt"]) == ("fixture-node", "read", r.driver, "1")
         assert (row["actual_digest"], row["actual_size"]) == (sha(sent), str(len(sent)))
         known = reason in ("digest_mismatch", "size_mismatch")
         assert (row["expected_digest"], row["expected_size"]) == ((sha(data), str(len(data))) if known else ("", ""))
@@ -1197,7 +1208,7 @@ def workers_name_every_damaged_object(run, work):
         assert {f"/fixture/{row['key']}" for row in rows} == set(r.objects) and len(rows) == bad
         assert {row["node"] for row in rows} == set(workers.nodes)
         assert {(row["step"], row["driver"], row["reason"]) for row in rows} == {
-            (r.steps[1].name, "s3", "digest_mismatch")}
+            (r.steps[1].name, r.driver, "digest_mismatch")}
         assert sum(workers.hashed(r, "read_verify", 1).values()) == 90
         assert f"{bad} of 90 objects failed verification" in (r.steps[1] / "errors.log").read_text()
         assert r.total("CountCorrupt", 1) == bad

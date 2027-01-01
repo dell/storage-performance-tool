@@ -568,6 +568,15 @@ pub(crate) fn check_key(path: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// What sends the requests of a step without NIC paths.
+fn client(v: &Value) -> Result<ClientConfig, String> {
+    #[cfg(feature = "s3-aws")]
+    if spt_core::uses_sdk(v) {
+        return spt_driver_s3_aws::client(v);
+    }
+    ClientConfig::from_config(v)
+}
+
 impl TargetSettings {
     pub(crate) fn planned(&self) -> Option<paths::Planned> {
         match &self.route {
@@ -595,7 +604,13 @@ impl TargetSettings {
             _ if s3 => {}
             _ => return Err("driver unavailable in the native single-node build".into()),
         }
-        if spt_core::reads_metadata_only(v) && v["storage"]["driver"]["type"] == "s3-rdma" {
+        if spt_core::uses_sdk(v) && paths::requested(v) {
+            return Err(
+                "the s3-aws storage driver cannot choose NICs, which needs storage.driver.type s3 or s3-rdma"
+                    .into(),
+            );
+        }
+        if spt_core::reads_metadata_only(v) && v["storage"]["driver"]["type"] != "s3" {
             return Err(
                 "storage.net.http.read.metadata.only=true needs storage.driver.type=s3".into(),
             );
@@ -603,7 +618,7 @@ impl TargetSettings {
         let route = if paths::requested(v) {
             Route::Planned(paths::Selection::parse(v)?)
         } else {
-            Route::Default(ClientConfig::from_config(v)?)
+            Route::Default(client(v)?)
         };
         let create = op == OpType::Create && v["storage"]["targetBucket"]["provision"] == true;
         Ok(Some(Self { route, create }))

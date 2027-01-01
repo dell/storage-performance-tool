@@ -118,7 +118,8 @@ impl Settings {
         let named = |value: &Value| value.as_str().is_some_and(|s| !s.trim().is_empty());
         if !spt_core::uses_s3(v) {
             return Err(
-                "storage.integrity.mode=metadata needs storage.driver.type s3 or s3-rdma".into(),
+                "storage.integrity.mode=metadata needs storage.driver.type s3, s3-rdma or s3-aws"
+                    .into(),
             );
         }
         if kind.several() {

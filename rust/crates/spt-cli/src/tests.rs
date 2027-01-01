@@ -294,7 +294,7 @@ fn invalid_arguments_never_echo_values() {
         "run mock -o 9EiB",
         "run read --prefix private",
         "run read --shuffle-batch-size 3",
-        "run write --s3-driver aws",
+        "run write --s3-driver aws --interfaces lo",
         "run write --auth-version 3",
         "run write -e http://a,https://b",
         "run write -e http://private@host",
@@ -819,6 +819,14 @@ fn rdma_flags_outrank_the_environment() {
             run.steps[0].overlay["storage"]["driver"]["type"], driver,
             "{line}"
         );
+    }
+    for (line, pairs) in [
+        ("run write --s3-driver AWS", vec![]),
+        ("run write", vec![("SPT_S3_DRIVER", "aws")]),
+    ] {
+        let run = resolve(line, &pairs).unwrap_or_else(|e| panic!("{line} {pairs:?}: {e}"));
+        let driver = &run.steps[0].overlay["storage"]["driver"]["type"];
+        assert!(!run.rdma && driver == "s3-aws", "{line}");
     }
     let conflict = [("SPT_S3_DRIVER", "default"), ("SPT_RDMA", "true")];
     assert!(resolve("run write", &conflict).is_err());
@@ -1518,6 +1526,10 @@ fn a_selection_has_its_own_settings() {
         (
             "--endpoint-selection round-robin --s3-driver rdma",
             "cannot be combined",
+        ),
+        (
+            "--endpoint-selection round-robin --s3-driver aws",
+            "needs the default S3 driver",
         ),
         (
             "--endpoint-selection round-robin -e http://192.0.2.1,http://192.0.2.1:80",

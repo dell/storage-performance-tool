@@ -131,7 +131,7 @@ pub(crate) fn validate(v: &Value, kind: StepKind) -> Result<(), String> {
         );
     }
     if !spt_core::uses_s3(v) {
-        return Err("a LIST step requires the s3 or s3-rdma storage driver".into());
+        return Err("a LIST step requires the s3, s3-rdma or s3-aws storage driver".into());
     }
     if v["item"]["output"]["file"]
         .as_str()

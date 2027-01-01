@@ -355,7 +355,7 @@ def settings_are_checked_before_any_request(run, work):
         (["--load-op-list-sharding-mode=some"], "must be auto, static or none"),
         (["--load-op-list-sharding-radix=63"], "radix is 63, and the charset has only 62 characters"),
         (["--load-op-list-sharding-radix=3", "--load-op-list-sharding-charset=aab"], "has only 2 characters"),
-        (["--storage-driver-type=dummy-mock"], "requires the s3 or s3-rdma storage driver"),
+        (["--storage-driver-type=dummy-mock"], "requires the s3, s3-rdma or s3-aws storage driver"),
     ]:
         r = run(lists(*args), objects=TREE)
         assert r.code == 2 and text in r.output and not r.count, (args, r.code, r.output)

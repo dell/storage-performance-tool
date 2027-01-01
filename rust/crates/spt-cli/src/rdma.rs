@@ -52,21 +52,16 @@ pub(super) enum Driver {
     Aws,
 }
 
-/// Whether an S3 workload uses RDMA.
-pub(super) fn selected(
-    driver: Option<&str>,
-    flags: &RdmaFlags,
-    env: &Environment,
-) -> Result<bool, String> {
-    match Driver::selected(driver, flags, env)? {
-        Driver::Aws => Err(
-            "the AWS SDK driver is not part of this build, use --s3-driver default or rdma".into(),
-        ),
-        driver => Ok(driver == Driver::Rdma),
-    }
-}
-
 impl Driver {
+    /// Its name in the settings.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Http => "s3",
+            Self::Rdma => "s3-rdma",
+            Self::Aws => "s3-aws",
+        }
+    }
+
     /// Which S3 driver the flags and the environment name.
     pub fn selected(
         driver: Option<&str>,

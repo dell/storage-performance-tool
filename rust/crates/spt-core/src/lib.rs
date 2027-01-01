@@ -65,8 +65,14 @@ pub fn empty_interface_list(entries: &[serde_json::Value]) -> bool {
 pub fn uses_s3(values: &serde_json::Value) -> bool {
     matches!(
         values["storage"]["driver"]["type"].as_str(),
-        Some("s3" | "s3-rdma")
+        Some("s3" | "s3-aws" | "s3-rdma")
     )
+}
+
+/// Whether the AWS SDK sends the requests about objects. It knows neither NIC
+/// paths nor how to select an endpoint.
+pub fn uses_sdk(values: &serde_json::Value) -> bool {
+    values["storage"]["driver"]["type"] == "s3-aws"
 }
 
 /// Whether payloads may use RDMA. Such a step always runs on bound NIC

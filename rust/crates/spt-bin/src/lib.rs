@@ -23,6 +23,8 @@ pub fn build() -> EngineBuildInfo {
         "fs",
         "js",
         "s3",
+        #[cfg(feature = "s3-aws")]
+        "s3-aws",
         #[cfg(all(
             feature = "rdma",
             target_os = "linux",

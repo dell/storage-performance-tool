@@ -12,6 +12,7 @@ import itertools
 import json
 import re
 import time
+import zlib
 from collections import Counter
 from types import SimpleNamespace
 from urllib.parse import parse_qsl, quote, unquote
@@ -45,7 +46,7 @@ def hashed(name):
 
 
 CHECKSUMS = {"md5": ("Content-MD5", hashed("md5")),
-             "crc32": ("x-amz-checksum-crc32", lambda data: crc(0xEDB88320, 32, data)),
+             "crc32": ("x-amz-checksum-crc32", lambda data: base64.b64encode(zlib.crc32(data).to_bytes(4, "big")).decode()),
              "crc32c": ("x-amz-checksum-crc32c", lambda data: crc(0x82F63B78, 32, data)),
              "sha1": ("x-amz-checksum-sha1", hashed("sha1")),
              "sha256": ("x-amz-checksum-sha256", hashed("sha256")),
@@ -55,7 +56,7 @@ CHECKSUMS = {"md5": ("Content-MD5", hashed("md5")),
 def signature(request, secret, user):
     """The Authorization of a request from `user`, which has signed what it says."""
     headers, secret = request.headers, secret.encode()
-    path, _, query = request.path.partition("?")
+    path, _, query = request.sent.partition("?")
     amazon = {name.lower(): value.strip() for name, value in headers.items() if name.lower().startswith("x-amz-")}
     if headers["Authorization"].startswith("AWS "):
         pairs = [(name, value) for name, value in parse_qsl(query, keep_blank_values=True) if name in RESOURCES]

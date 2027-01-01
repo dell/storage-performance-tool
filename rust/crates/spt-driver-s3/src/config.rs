@@ -229,15 +229,7 @@ impl<'a> Storage<'a> {
         }
         if self.flag("checksum.enabled", false)? {
             let name = self.string("checksum.algorithm", "")?;
-            let all = Checksum::ALL.iter();
-            let Some((_, kind)) = all.clone().find(|(known, _)| *known == name) else {
-                let all: Vec<_> = all.map(|(known, _)| *known).collect();
-                return Err(format!(
-                    "Invalid checksum algorithm at storage.checksum.algorithm, expected one of {}",
-                    all.join(", ")
-                ));
-            };
-            extras.checksum = Some(*kind);
+            extras.checksum = Some(Checksum::named(name)?);
             notes.push(("INFO", format!("Checksum algorithm: {name}")));
         }
         if let Some(file) = self.text("auth.file")? {
