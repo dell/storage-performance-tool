@@ -35,7 +35,7 @@ pub struct DistributedStep<'a> {
     id: String,
     run: i64,
     documents: Vec<Value>,
-    metrics: FleetRows,
+    metrics: Vec<MetricsConfig>,
 }
 
 /// What the controller expects of a load. A step has one, unless its kind
@@ -53,41 +53,51 @@ struct Load {
     /// It repeats them as often as its count or size says, however long that
     /// takes.
     endless: bool,
+    /// Beside the others it gets no operation.
+    disabled: bool,
     /// For each participant, if it chooses the NICs of the load.
     paths: Vec<Option<driver::paths::Planned>>,
 }
 
-/// The rows that the loads of a step have together, with the settings of one
-/// node or of all.
-fn rows<'a>(
+/// What one node measures, or all of them together.
+fn metrics<'a>(configs: impl Iterator<Item = &'a Config>) -> Result<Vec<MetricsConfig>, String> {
+    configs
+        .map(|config| MetricsConfig::parse(config.values()).map_err(|e| e.to_string()))
+        .collect()
+}
+
+/// The rows that the loads of a step have together, on the nodes with these
+/// `inputs`.
+fn rows(
     kind: StepKind,
     loads: &[Load],
-    configs: impl Iterator<Item = &'a Config>,
-) -> Result<FleetRows, String> {
-    let configs = configs.map(|config| MetricsConfig::parse(config.values()));
-    let configs = configs.collect::<Result<Vec<_>, _>>();
-    let mut configs = configs.map_err(|e| e.to_string())?;
+    mut configs: Vec<MetricsConfig>,
+    inputs: &[StepInput],
+) -> FleetRows {
     if let ([config], [load]) = (&*configs, loads)
         && !kind.several()
     {
-        let rows = FleetRows::of_step(config, &load.id, &load.ops, load.concurrency);
-        return Ok(rows);
+        return FleetRows::of_step(config, &load.id, &load.ops, load.concurrency);
     }
-    if kind == StepKind::Pipeline {
-        for i in 1..configs.len() {
-            let (before, load) = configs.split_at_mut(i);
-            if !loads[i].repeats {
-                load[0].follow(&before[i - 1]);
+    let configs_of = configs.iter_mut().zip(loads).enumerate();
+    loads::bound(
+        kind,
+        configs_of.map(|(n, (config, load))| {
+            if load.disabled {
+                config.leave_out();
             }
-        }
-    }
+            let lists = inputs.iter().filter_map(|i| i.loads[n].inventory.as_ref());
+            let objects = lists.map(|list| list.description().rows);
+            (config, objects.reduce(|sum, rows| sum + rows), load.repeats)
+        }),
+    );
     let rows = loads.iter().zip(configs).map(|(load, config)| FleetRow {
         config,
         step: load.id.clone(),
         op: load.op,
         concurrency: load.concurrency,
     });
-    Ok(FleetRows::of_loads(rows.collect()))
+    FleetRows::of_loads(rows.collect())
 }
 
 /// How the loads of a step are split over its participants.
@@ -220,6 +230,8 @@ impl<'a> DistributedStep<'a> {
                         output: load.output.clone(),
                         repeats: load.recycle && load.items.has_inventory(),
                         endless: load.recycle && load.limits.duration.is_none(),
+                        disabled: kind == StepKind::Weighted
+                            && load.stage.is_some_and(|stage| !stage.has_weight()),
                         paths: Vec::new(),
                     });
                     objects.push(Objects::of(load, v));
@@ -251,7 +263,7 @@ impl<'a> DistributedStep<'a> {
         };
         Ok(Self {
             timeout,
-            metrics: rows(kind, &loads, configs.iter())?,
+            metrics: metrics(configs.iter())?,
             slices,
             inputs,
             loads,
@@ -351,10 +363,9 @@ impl<'a> DistributedStep<'a> {
         let slots = names.map(|(name, input)| (name.clone(), input.idle()));
         let slots = slots.collect();
         let dir = artifacts::open_for_engine(&home, &id, &documents, build)?;
-        let listed = loads.iter();
-        let listed = listed.map(|load| (&*load.id, load.output.as_deref()));
-        artifacts::check_outputs(&dir, listed)?;
-        let beside = loads::open_beside(&dir, &id, loads.iter().map(|load| &load.id), &documents)?;
+        let ids = loads.iter().map(|load| &load.id);
+        let lists = loads.iter().filter_map(|load| load.output.as_deref());
+        let beside = loads::open_beside(&dir, &id, ids, lists, &documents)?;
         if let Some(warning) = &warning {
             mixed::warn(&dir, &id, warning)?;
         }
@@ -374,6 +385,7 @@ impl<'a> DistributedStep<'a> {
             file.map(|file| file.ok_or("cannot create fresh item output"))
                 .transpose()
         });
+        let metrics = rows(kind, &loads, metrics, &inputs);
         let collection = Collection {
             deadline,
             build: build.clone(),
@@ -483,7 +495,8 @@ impl Collection {
     /// The REST listener publishes the entry's own share separately.
     pub fn include_entry(&mut self, input: &StepInput) -> Result<(), String> {
         let configs = input.loads.iter().map(|load| &load.config);
-        self.entry = Some(rows(self.kind, &self.loads, configs)?.start());
+        let input = std::slice::from_ref(input);
+        self.entry = Some(rows(self.kind, &self.loads, metrics(configs)?, input).start());
         Ok(())
     }
 

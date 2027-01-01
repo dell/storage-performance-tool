@@ -5,6 +5,7 @@ use super::*;
 use std::{
     collections::{BTreeMap, VecDeque},
     pin::pin,
+    sync::atomic::Ordering::{Acquire, Release},
 };
 use tokio::{sync::Notify, time::sleep_until};
 
@@ -69,6 +70,8 @@ pub(crate) struct Handoff {
     news: Notify,
     /// There is room again.
     room: Notify,
+    /// Nothing will ever come again.
+    dry: Notify,
     delay: Duration,
     limit: usize,
     /// As in v5, the load takes an object again once it has had all of them
@@ -123,6 +126,7 @@ impl Handoff {
             queue: Mutex::default(),
             news: Notify::new(),
             room: Notify::new(),
+            dry: Notify::new(),
             delay: from.delay,
             limit: from.waiting,
             again: to.recycle,
@@ -140,6 +144,7 @@ impl Handoff {
             }),
             news: Notify::new(),
             room: Notify::new(),
+            dry: Notify::new(),
             delay: Duration::ZERO,
             limit: 0,
             again: true,
@@ -253,6 +258,20 @@ impl Handoff {
     fn tell_if_dry(&self, queue: &Queue) {
         if queue.is_dry() {
             self.news.notify_waiters();
+            self.dry.notify_waiters();
+        }
+    }
+
+    /// Wait until nothing will ever be there to take. Only for a load's own
+    /// objects.
+    async fn dry(&self) {
+        loop {
+            let mut dry = pin!(self.dry.notified());
+            dry.as_mut().enable();
+            if self.queue.lock().unwrap().is_dry() {
+                return;
+            }
+            dry.await;
         }
     }
 
@@ -410,17 +429,32 @@ impl Weights {
     }
 }
 
+/// How the loads stop each other, so that none goes on with nothing to do.
+struct Signals {
+    /// In the order of the loads.
+    loads: Box<[Signal]>,
+    /// The step itself stops, and no load starts anything new.
+    over: AtomicBool,
+}
+
+#[derive(Default)]
+struct Signal {
+    /// Why, unless the whole step stops.
+    told: OnceLock<Stop>,
+    stop: AtomicBool,
+}
+
 /// The place of a load among the others.
 pub(crate) struct Stage {
+    signals: Arc<Signals>,
+    place: usize,
     from: Option<Arc<Handoff>>,
     to: Option<Arc<Handoff>>,
     /// As in v5, a load that repeats its objects hands each of them over
     /// once, at its end, if the last operation on it succeeded. This has the
     /// time at which that one ended.
     latest: Option<Mutex<BTreeMap<u64, Instant>>>,
-    weight: Option<(Arc<Weights>, usize)>,
-    /// Why another load has stopped this one.
-    told: OnceLock<Stop>,
+    weight: Option<Arc<Weights>>,
 }
 
 /// What a lane works on next.
@@ -443,7 +477,15 @@ impl Turn {
 }
 
 impl Stage {
+    fn signals(loads: usize) -> Arc<Signals> {
+        Arc::new(Signals {
+            loads: (0..loads).map(|_| Signal::default()).collect(),
+            over: AtomicBool::new(false),
+        })
+    }
+
     pub fn pipeline(loads: &[Settings]) -> Vec<Self> {
+        let signals = Self::signals(loads.len());
         let mut from = None;
         (0..loads.len())
             .map(|i| {
@@ -452,24 +494,27 @@ impl Stage {
                     .map(|next| Arc::new(Handoff::new(&loads[i], next)));
                 let latest = loads[i].recycle && to.is_some();
                 Self {
+                    signals: signals.clone(),
+                    place: i,
                     from: std::mem::replace(&mut from, to.clone()),
                     to,
                     latest: latest.then(Mutex::default),
                     weight: None,
-                    told: OnceLock::new(),
                 }
             })
             .collect()
     }
 
     pub fn weighted(weights: &Arc<Weights>, loads: usize) -> Vec<Self> {
+        let signals = Self::signals(loads);
         (0..loads)
-            .map(|i| Self {
+            .map(|place| Self {
+                signals: signals.clone(),
+                place,
                 from: None,
                 to: None,
                 latest: None,
-                weight: Some((weights.clone(), i)),
-                told: OnceLock::new(),
+                weight: Some(weights.clone()),
             })
             .collect()
     }
@@ -483,10 +528,20 @@ impl Stage {
     /// Wait for the next operation. None ends the lane. An object that this
     /// gives out is waiting until [Self::start] or [Self::give_up].
     pub async fn admit(&self) -> Option<Turn> {
-        if let Some((weights, load)) = &self.weight
-            && !weights.turn(*load).await
-        {
-            return None;
+        if let Some(weights) = &self.weight {
+            let turn = weights.turn(self.place);
+            let goes_on = match &self.from {
+                // Without an object it has no use for a turn.
+                Some(from) => tokio::select! {
+                    biased;
+                    goes_on = turn => goes_on,
+                    () = from.dry() => false,
+                },
+                None => turn.await,
+            };
+            if !goes_on {
+                return None;
+            }
         }
         if let Some(to) = &self.to {
             to.has_room().await;
@@ -512,14 +567,8 @@ impl Stage {
     }
 
     /// The operation with this `index` has ended, which was on the object at
-    /// `row`.
+    /// `row`, or never will.
     pub fn settle(&self, index: u64, row: u64, succeeded: bool) {
-        if let Some(from) = &self.from {
-            from.finish(index, succeeded);
-        }
-        let Some(to) = &self.to else {
-            return;
-        };
         if let Some(latest) = &self.latest {
             let mut latest = latest.lock().unwrap();
             if succeeded {
@@ -527,20 +576,68 @@ impl Stage {
             } else {
                 latest.remove(&row);
             }
-        } else if succeeded {
+        } else if let Some(to) = self.to.as_ref().filter(|_| succeeded) {
             to.give([(row, Instant::now())]);
+        }
+        // Another lane can take it again from here on.
+        if let Some(from) = &self.from {
+            from.finish(index, succeeded);
         }
     }
 
-    /// Another load has ended, so that this one has nothing more to do. Call
-    /// this before its engine is told to stop.
-    pub fn tell(&self, reason: Stop) {
-        let _ = self.told.set(reason);
+    /// The load starts no further operation because of `stop`, and may still
+    /// wait for some. Stop those that have nothing more to do without it.
+    pub fn stopped(&self, stop: Stop) {
+        let tell = |place: usize, reason| {
+            let signal = &self.signals.loads[place];
+            let _ = signal.told.set(reason);
+            signal.stop.store(true, Release);
+        };
+        let tell_others = || {
+            let places = 0..self.signals.loads.len();
+            let others = places.filter(|place| *place != self.place);
+            others.for_each(|place| tell(place, stop));
+        };
+        match stop {
+            // Another load has told this one.
+            Stop::Cancelled if self.own().told.get().is_some() => {}
+            // Without it, the step cannot succeed any more.
+            Stop::Cancelled | Stop::Error => self.stop_all(),
+            // All loads have the same time, and a step without progress fails.
+            Stop::Deadline | Stop::NoByteProgress => {
+                self.signals.over.store(true, Release);
+                tell_others();
+            }
+            // Nobody takes what these still finish.
+            _ if self.weight.is_none() => {
+                let before = (0..self.place).rev();
+                before.for_each(|place| tell(place, Stop::Exhausted));
+            }
+            // As in a step with one load.
+            Stop::FailureLimit => tell_others(),
+            Stop::ByteLimit | Stop::Exhausted => {}
+        }
+    }
+
+    pub fn stop_all(&self) {
+        self.signals.over.store(true, Release);
+        for signal in &self.signals.loads {
+            signal.stop.store(true, Release);
+        }
+    }
+
+    fn own(&self) -> &Signal {
+        &self.signals.loads[self.place]
+    }
+
+    /// Ends the load once it is set.
+    pub fn stop(&self) -> &AtomicBool {
+        &self.own().stop
     }
 
     /// Why the load has stopped, if its engine says `stop`.
     pub fn reason(&self, stop: Stop) -> Stop {
-        match self.told.get() {
+        match self.own().told.get() {
             Some(reason) if stop == Stop::Cancelled => *reason,
             _ => stop,
         }
@@ -549,7 +646,10 @@ impl Stage {
     /// The load has ended, with all its operations.
     pub fn end(&self) {
         if let Some(to) = &self.to {
-            if let Some(latest) = &self.latest {
+            // The next load may not know yet that the step stops.
+            if let Some(latest) = &self.latest
+                && !self.signals.over.load(Acquire)
+            {
                 let latest = std::mem::take(&mut *latest.lock().unwrap());
                 let mut rows: Vec<_> = latest.into_iter().collect();
                 rows.sort_by_key(|(_, finished)| *finished);
@@ -560,8 +660,8 @@ impl Stage {
         if let Some(from) = &self.from {
             from.leave();
         }
-        if let Some((weights, load)) = &self.weight {
-            weights.retire(*load);
+        if let Some(weights) = &self.weight {
+            weights.retire(self.place);
         }
     }
 
@@ -588,8 +688,15 @@ pub(crate) struct StagedLane<C> {
     /// Of the operation, and of the object that it works on.
     index: u64,
     row: u64,
-    /// The operation has not started yet.
-    waits: bool,
+    state: Operation,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Operation {
+    None,
+    /// It has an object, and has not started yet.
+    Waits,
+    Runs,
 }
 
 impl<C> StagedLane<C> {
@@ -598,19 +705,23 @@ impl<C> StagedLane<C> {
     }
 
     fn start(&mut self) {
-        self.waits = false;
+        self.state = Operation::Runs;
         self.stage().start();
     }
 
-    fn settle(&self, succeeded: bool) {
+    fn settle(&mut self, succeeded: bool) {
+        self.state = Operation::None;
         self.stage().settle(self.index, self.row, succeeded);
     }
 }
 
 impl<C> Drop for StagedLane<C> {
     fn drop(&mut self) {
-        if self.waits {
-            self.stage().give_up();
+        match self.state {
+            Operation::None => {}
+            Operation::Waits => self.stage().give_up(),
+            // Nobody knows what became of it.
+            Operation::Runs => self.settle(false),
         }
     }
 }
@@ -621,7 +732,7 @@ impl<C: Connection> Connection for StagedLane<C> {
 
     async fn admit(&mut self, index: u64) -> Option<u64> {
         let turn = self.stage().admit().await?;
-        self.waits = true;
+        self.state = Operation::Waits;
         // A load with handed objects neither repeats nor shuffles by index.
         self.index = turn.index(index);
         if C::WAITS {
@@ -674,7 +785,7 @@ impl<W: Workload> Workload for Staged<W> {
             plan: self.1.clone(),
             index: 0,
             row: 0,
-            waits: false,
+            state: Operation::None,
         })
     }
     fn record(&self, shard: usize, duration: u64, result: Option<&Sample>) {
@@ -688,6 +799,7 @@ impl<W: Workload> Workload for Staged<W> {
     }
     fn close_window(&self, stop: Stop, in_flight: u64) {
         let stage = self.1.stage.as_ref().expect("one of several loads");
+        stage.stopped(stop);
         self.0.close_window(stage.reason(stop), in_flight)
     }
 }

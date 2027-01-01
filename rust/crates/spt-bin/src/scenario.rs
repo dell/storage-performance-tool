@@ -461,11 +461,8 @@ impl ValidatedStep {
                 ended: limited[index + 1..].contains(&true),
             };
             let received = received.next().unwrap_or_default();
-            let mut load = ValidatedLoad::resolved(config, &home, trusted, place, received)
+            let load = ValidatedLoad::resolved(config, &home, trusted, place, received)
                 .map_err(|error| place.explain(error))?;
-            if let Some(before) = loads.last().filter(|_| place.handed() && !load.recycle) {
-                load.metrics.follow(&before.metrics);
-            }
             if driver::paths::requested(config.values()) {
                 let timeout = spt_cluster::fleet::preparation_timeout(config.values())?;
                 preparation_timeout = preparation_timeout.max(Some(timeout));
@@ -496,7 +493,7 @@ impl ValidatedLoad {
         let kind = place.kind;
         settings::verify(v, trusted, kind)?;
         let id = step_id(config)?;
-        let metrics = MetricsConfig::parse(v).map_err(|e| e.to_string())?;
+        let mut metrics = MetricsConfig::parse(v).map_err(|e| e.to_string())?;
         let op = settings::operation(v, kind)?;
         if place.handed() && !matches!(op, OpType::Read | OpType::Delete | OpType::Noop) {
             let op = op.as_str();
@@ -618,22 +615,28 @@ impl ValidatedLoad {
                     format!("/{base}/")
                 }
             });
-        if let Some(longest) = items.longest_path(limits.count) {
-            if target.is_some() {
-                driver::check_key(&longest)?;
-            }
-            let listed = output.is_some() && integrity.is_none();
-            let name = driver::listed_name(&longest, mock_root.as_deref());
-            if listed {
-                check_listed(name)?;
-            }
+        let longest = items.longest_path(limits.count);
+        if target.is_some()
+            && let Some(longest) = &longest
+        {
+            driver::check_key(longest)?;
         }
-        let several = kind.several();
+        if output.is_some()
+            && integrity.is_none()
+            && let Some(name) = longest.or_else(|| items.destination())
+        {
+            check_listed(driver::listed_name(&name, mock_root.as_deref()))?;
+        }
+        let stage = kind.several().then(|| stages::Settings::parse(v));
+        let stage = stage.transpose()?;
+        if kind == StepKind::Weighted && stage.is_some_and(|stage| !stage.has_weight()) {
+            metrics.leave_out();
+        }
         Ok(Self {
             id,
             redacted: config.redacted(),
             place,
-            stage: several.then(|| stages::Settings::parse(v)).transpose()?,
+            stage,
             items,
             listing,
             integrity,
@@ -737,6 +740,12 @@ impl ValidatedStep {
         if participant && loads.iter().all(|load| load.plan.items.is_empty()) {
             return Ok(None);
         }
+        loads::bound(
+            self.kind,
+            loads
+                .iter_mut()
+                .map(|load| (&mut load.metrics, load.plan.items.len(), load.repeats)),
+        );
         Ok(Some(PreparedStep {
             id: self.id,
             home: self.home,
@@ -903,18 +912,21 @@ impl PreparedStep {
             return Err("run cancelled".into());
         }
         let dir = artifacts::open(&self.home, &self.id, &self.documents)?;
-        if share.is_none() {
-            let loads = self.loads.iter();
-            let loads = loads.map(|load| (&*load.id, load.output.as_deref()));
-            artifacts::check_outputs(&dir, loads)?;
-        }
+        // A worker leaves the files of the loads to its controller.
+        let beside = if share.is_none() {
+            let ids = self.loads.iter().map(|load| &load.id);
+            let lists = self.loads.iter().filter_map(|load| load.output.as_deref());
+            loads::open_beside(&dir, &self.id, ids, lists, &self.documents)?
+        } else {
+            Vec::new()
+        };
         let bound: Vec<_> = (self.loads.iter().enumerate())
             .filter_map(|(i, load)| Some((i, load.target.as_ref()?.paths.clone()?)))
             .collect();
         let run = self.documents[0]["run"]["id"].as_i64();
         let id = self.id.clone();
         let result = if self.kind.several() {
-            self.run_several(&dir, cancel, publish, share)
+            self.run_several(&dir, &beside, cancel, publish, share)
         } else {
             self.run(dir.clone(), cancel, publish, share)
         };

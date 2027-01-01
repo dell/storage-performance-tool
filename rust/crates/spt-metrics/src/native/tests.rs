@@ -383,18 +383,27 @@ fn loads_of_a_step_show_their_own_limits_and_one_progress() {
             assert_eq!(row["step_id"], ["one", "two"][i]);
         }
     }
-    // What one load hands to the next is all that this one can do.
-    let config = |n| MetricsConfig::parse(&count(n)).unwrap();
-    for (before, own, most) in [
-        (50, 0, 50),
-        (50, 80, 50),
-        (50, 20, 20),
-        (0, 20, 20),
-        (0, 0, 0),
+    // Without repeating them, a load can do no more than it has objects for.
+    for (objects, own, once, next) in [
+        (Some(50), 0, 50, Some(50)),
+        (Some(50), 80, 50, Some(50)),
+        (Some(50), 20, 20, Some(20)),
+        (None, 20, 20, Some(20)),
+        (None, 0, 0, None),
     ] {
-        let mut load = config(own);
-        load.follow(&config(before));
-        assert_eq!(load.0.count_limit, most);
+        for (repeats, limit) in [(false, once), (true, own)] {
+            let mut load = MetricsConfig::parse(&count(own)).unwrap();
+            assert_eq!(load.bound(objects, repeats), next);
+            assert_eq!(load.0.count_limit, limit);
+        }
+    }
+    // One that never does anything does not hold up the others.
+    for (idle, other, step) in [(count(40), count(40), 100), (none(), count(40), 100)] {
+        let mut metrics = loads(&[(idle, 0), (other, 40)]);
+        metrics[0].settings.left_out = true;
+        let rows = Rows::of(&metrics).json();
+        assert_eq!(rows[0]["completion_percent"], 0);
+        assert_eq!(rows[1]["overall_completion_percent"], step);
     }
     // A single load of such a step is still one of several.
     assert!(Rows::of(&loads(&[(none(), 1)])).json().is_array());

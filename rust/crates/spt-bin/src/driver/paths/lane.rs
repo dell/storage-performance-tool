@@ -23,6 +23,8 @@ pub(crate) struct Lane {
     pending: Option<Attempt>,
     /// Of the step, or in a mixed one that of the current item.
     op: OpType,
+    /// Of the operation, and of its item.
+    number: u64,
     index: u64,
     size: usize,
     path: String,
@@ -140,6 +142,7 @@ impl Lane {
             epoch: None,
             pending: None,
             op: work.step.plan.op,
+            number: 0,
             index: 0,
             size: 0,
             path: String::with_capacity(128),
@@ -245,7 +248,7 @@ impl Connection for Lane {
                 .locate(&plan.items, choice, &mut self.path, &mut turn.version)
                 .map_err(Failure::Fatal)?;
         } else {
-            self.index = plan.row(index);
+            (self.number, self.index) = (index, plan.row(index));
         }
         if self.op == OpType::List {
             self.size = 0;
@@ -407,7 +410,7 @@ impl Connection for Lane {
         };
         // Of a mixed step, only what it created.
         if let Some(output) = plan.output.as_ref().filter(|_| self.op == plan.op) {
-            plan.keep(output, self.index, &self.path, self.size)?;
+            plan.keep(output, self.number, self.index, &self.path, self.size)?;
         }
         if self.op == OpType::Create
             && let Some((mix, _, choice)) = self.mixed.as_ref().and_then(|t| t.gauge(plan))
@@ -440,7 +443,7 @@ impl Connection for Lane {
             }
         } else {
             counts.failed += 1;
-            self.plan.lose(self.index);
+            self.plan.lose(self.number, self.index);
             // The request may not even have started.
             if let Some((checker, _)) = self.checked.as_deref() {
                 checker.gave_up();
@@ -463,7 +466,10 @@ impl Drop for Lane {
             let counts = &mut self.slots[self.active].counts;
             match attempt {
                 Attempt::Queued => counts.interrupted += 1,
-                Attempt::Claimed => counts.unresolved += 1,
+                Attempt::Claimed => {
+                    counts.unresolved += 1;
+                    self.plan.lose(self.number, self.index);
+                }
             }
         }
         // A reserved route that the lane did not use any more.

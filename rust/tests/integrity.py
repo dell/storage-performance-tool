@@ -209,8 +209,9 @@ class Run:
                            "--storage-auth-uid=fixture", f"--storage-auth-secret={SECRET}",
                            "--storage-auth-version=4", *args[1:]]
             else:
-                command = ["run", *args, "--headless", "-b", "fixture", "-e", f"http://127.0.0.1:{port}",
-                           "--log-dir", str(work)]
+                # A script says itself where its objects are.
+                target = [] if "--scenario" in args else ["-b", "fixture", "-e", f"http://127.0.0.1:{port}"]
+                command = ["run", *args, "--headless", *target, "--log-dir", str(work)]
             started = time.monotonic()
             process = subprocess.Popen(
                 [options.binary, *command], cwd=work, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,

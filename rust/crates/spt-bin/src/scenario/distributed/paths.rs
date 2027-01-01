@@ -370,6 +370,7 @@ mod tests {
             output: None,
             repeats: false,
             endless: false,
+            disabled: false,
             paths,
         }
     }

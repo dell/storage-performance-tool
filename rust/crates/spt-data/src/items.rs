@@ -364,6 +364,16 @@ impl ItemPlan {
         Some(path)
     }
 
+    /// For new objects with the names of a list: what comes before each.
+    pub fn destination(&self) -> Option<String> {
+        if self.ring.is_none() || !self.has_inventory() {
+            return None;
+        }
+        let mut path = String::new();
+        join(&mut path, &self.paths[0], "");
+        Some(path)
+    }
+
     pub fn has_inventory(&self) -> bool {
         !matches!(self.source, Input::Generated(_))
     }

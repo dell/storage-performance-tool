@@ -5,7 +5,7 @@ use spt_engine::Report;
 use std::{
     fs::{self, File},
     io::{self, Write},
-    path::{Component, Path, PathBuf},
+    path::{Path, PathBuf},
     time::SystemTime,
 };
 
@@ -66,47 +66,28 @@ pub fn open_beside(step: &Path, id: &str, settings: &[Value]) -> Result<PathBuf,
     Ok(dir)
 }
 
-/// The place of a directory that may not be there yet.
-fn resolve(dir: &Path) -> io::Result<PathBuf> {
-    if let Ok(real) = dir.canonicalize() {
-        return Ok(real);
-    }
-    let mut path = PathBuf::new();
-    for part in std::path::absolute(dir)?.components() {
-        if part == Component::ParentDir {
-            path.pop();
-        } else {
-            path.push(part);
-        }
-    }
-    let real = path.parent().map(Path::canonicalize).transpose()?;
-    Ok(real
-        .into_iter()
-        .chain(path.file_name().map(Into::into))
-        .collect())
-}
-
-/// Refuse an item list that is a result file of the step in `dir`, or of one of
-/// its `loads`, which have an ID and perhaps such a list. Writing the result
-/// would replace the list.
+/// Refuse an item list that is a result file in one of the directories of a
+/// step, which are all there by now. Writing the result would replace the list.
 pub(crate) fn check_outputs<'a>(
-    dir: &Path,
-    loads: impl Iterator<Item = (&'a str, Option<&'a Path>)> + Clone,
+    dirs: &[&Path],
+    lists: impl IntoIterator<Item = &'a Path>,
 ) -> Result<(), String> {
-    let is_result = |list: &Path| {
-        let name = list.file_name()?.to_str()?.to_ascii_lowercase();
+    for list in lists {
+        let name = list.file_name().unwrap_or_default().to_string_lossy();
+        let name = name.to_ascii_lowercase();
         if !RESULTS.contains(&&*name) && WorkerFile::registered(&name).is_none() {
-            return Some(false);
+            continue;
         }
         // An empty one is the working directory.
-        let parent = resolve(&Path::new(".").join(list.parent()?)).ok()?;
-        let beside = loads.clone().map(|(id, _)| dir.with_file_name(id));
-        let mut places = beside.chain([dir.to_owned()]);
-        Some(places.any(|place| resolve(&place).is_ok_and(|place| place == parent)))
-    };
-    let mut lists = loads.clone().filter_map(|(_, list)| list);
-    if lists.any(|list| is_result(list) == Some(true)) {
-        return Err("item.output.file cannot be a result file of the step".into());
+        let parent = Path::new(".").join(list.parent().unwrap_or(Path::new("")));
+        let parent = parent.canonicalize();
+        let parent = parent.map_err(|_| "cannot create fresh item output")?;
+        for dir in dirs {
+            let dir = dir.canonicalize();
+            if dir.map_err(|_| "cannot find the step directory")? == parent {
+                return Err("item.output.file cannot be a result file of the step".into());
+            }
+        }
     }
     Ok(())
 }

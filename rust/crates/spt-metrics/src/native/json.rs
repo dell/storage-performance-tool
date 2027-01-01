@@ -112,7 +112,6 @@ impl Rows<'_> {
             })
             .filter_map(Value::as_u64)
             .sum::<u64>();
-        let limits = self.all.iter().map(|metrics| metrics.settings.count_limit);
         if !self.apart {
             // The operations of a mixed step share one limit.
             let limit = self.first().settings.count_limit;
@@ -126,19 +125,17 @@ impl Rows<'_> {
         }
         // As in v5: the counts are only the progress of the step if every
         // load has one. Otherwise its time is.
-        let overall = if limits.clone().all(|limit| limit > 0) {
-            done as f64 / limits.map(|limit| limit as f64).sum::<f64>()
+        let settings = self.all.iter().map(|metrics| &metrics.settings);
+        let taking_part = settings.zip(&rows).filter(|(load, _)| !load.left_out);
+        let overall = if taking_part.clone().all(|(load, _)| load.count_limit > 0) {
+            let limits = taking_part.map(|(load, _)| load.count_limit as f64);
+            done as f64 / limits.sum::<f64>().max(1.)
         } else {
-            let passed = |(row, metrics): (&Value, &&StepMetrics)| {
-                let limit = metrics.settings.time_limit;
-                (limit > 0).then(|| {
-                    row["elapsed_time_seconds"].as_f64().unwrap_or_default() / limit as f64
-                })
-            };
-            rows.iter()
-                .zip(&self.all)
-                .filter_map(passed)
-                .fold(0., f64::max)
+            let limited = taking_part.filter(|(load, _)| load.time_limit > 0);
+            let passed = limited.map(|(load, row)| {
+                row["elapsed_time_seconds"].as_f64().unwrap_or_default() / load.time_limit as f64
+            });
+            passed.fold(0., f64::max)
         };
         let unbounded = rows.iter().all(|row| row["unbounded"] == true);
         for row in &mut rows {

@@ -249,6 +249,15 @@ def a_repeated_object_is_listed_once(run, work):
                 assert r.code == 0 and ("READ", 24) in r.succeeded(), r.output
                 assert sorted(listed(out)) == sorted(objects) and r.custody()["listed"] == len(objects), listed(out)
                 assert kind != "Weighted" or sorted(listed(other)) == sorted(requests(r, "PUT")), listed(other)
+    # An earlier operation on the first object ends after its last one has failed.
+    out.unlink()
+    seen = Counter()
+    def slow_then_broken(_, path, *rest):
+        seen[path] += 1
+        if path == min(objects):
+            return time.sleep(0.5) if seen[path] == 1 else "broken"
+    r = run(script(work, "", [], *alone[:2], "--load-op-limit-count=8", *alone[3:]), objects=objects, damage=slow_then_broken)
+    assert r.code == 0 and sorted(listed(out)) == sorted(objects)[1:], r.output
     # Its last operation has failed. Only one lane asks for the objects in order.
     out.unlink()
     r = run(script(work, "", [], *alone, "--storage-driver-limit-concurrency=1"), objects=objects,
@@ -269,6 +278,67 @@ def a_failure_limit_ends_the_step(run, work):
     r = run(script(work, "Pipeline", loads, "--storage-driver-limit-concurrency=1"), damage=lambda *_: "broken")
     assert r.code == 0 and r.count["GET"] == 2 and r.count["DELETE"] == 0 and 2 <= r.count["PUT"] < 100, (r.output, r.count)
     assert r.loads() == ["Exhausted", "FailureLimit", "Exhausted"], r.custody()
+
+
+@case
+def a_failure_limit_does_not_wait_for_a_slow_operation(run, work):
+    """The others start nothing while it ends."""
+    objects = stored(3)
+    here = min(objects)
+    read = limited(weighted("read", 50, input=file(listing(work, objects, objects, "some"))), fail={"count": 1})
+    create = limited(weighted("create", 50, 25), rate=15)
+    r = run(script(work, "Weighted", [read, create]), objects={here: objects[here]}, damage=lambda *_: time.sleep(2))
+    assert r.code == 0 and r.count["GET"] == 3 and r.count["PUT"] < 10, (r.output, r.count)
+    assert r.loads() == ["FailureLimit"] * 2, r.custody()
+
+
+@case
+def an_operation_that_never_ends_takes_its_object_along(run, work):
+    """Its first one has succeeded, and nobody knows how the second one ends."""
+    objects, out = stored(1), work.with_name(work.name + "-out.csv")
+    ((_, body, _),), = objects.values()
+    pool = listing(work, objects, objects, "one")
+    limits = {"load": {"op": {"wait": {"limit": 1}}, "step": {"limit": {"size": len(body)}}}}
+    read = repeated("read", input=file(pool))
+    read["load"]["op"] |= limits["load"]["op"]
+    read["load"]["step"] = limits["load"]["step"]
+    alone = ["--load-op-type=read", "--load-op-recycle-mode=true", f"--item-input-file={pool}", f"--item-output-file={out}",
+             "--load-op-wait-limit=1", f"--load-step-limit-size={len(body)}"]
+    for route in ([], ["--storage-net-interfaces=lo"]):
+        for kind, loads, more in (("Pipeline", [read, load("delete")], []), ("", [], alone)):
+            out.unlink(missing_ok=True)
+            r = run(script(work, kind, loads, *more, *route, "--storage-driver-limit-concurrency=1"), objects=objects,
+                    damage=lambda number, *_: time.sleep(2.5) if number == 2 else None)
+            custody = json.loads((r.steps[-1] / "custody.json").read_text())
+            assert r.code == 1 and custody["unresolved"] == 1 and r.count["GET"] == 2, (r.output, custody)
+            assert not r.count["DELETE"] and (loads or (custody["listed"], listed(out)) == (0, [])), custody
+
+
+@case
+def a_stopped_step_deletes_nothing_that_was_still_read(run, work):
+    """The first load would hand over all objects at its own end."""
+    objects = stored(50)
+    read = repeated("read", input=file(listing(work, objects, objects, "pool")))
+    loads = [drive | {"storage": {"driver": {"limit": {"concurrency": n}, "threads": n}}} for drive, n in ((read, 1), (load("delete"), 16))]
+    for stop, code, reason in ((None, 0, "Deadline"), (lambda server: server.count["GET"] > 200, 1, "Cancelled")):
+        r = run(script(work, "Pipeline", loads, limits={"time": "1s" if code == 0 else "60s"}), objects=objects, stop=stop)
+        assert r.code == code and r.loads() == [reason] * 2 and r.count["GET"] > 200, (r.output, r.custody())
+        assert not r.count["DELETE"] and len(r.objects) == 50, r.count
+
+
+@case
+def a_load_without_any_object_left_ends_at_once(run, work):
+    """It does not wait until a slower one takes its share."""
+    gone = stored(50)
+    read = weighted("read", 50, 200, input=file(listing(work, gone, gone, "missing")))
+    read["load"]["op"]["recycle"] = {"mode": True}
+    steady = {"output": {"metrics": {"steady": {"min": {"duration": 0, "turnovers": 1}}}}}
+    r = run(script(work, "Weighted", [read, limited(weighted("create", 50, 55), rate=25)], "--storage-driver-limit-concurrency=1",
+                   "--storage-driver-limit-queue-input=1", **steady))
+    with (r.steps[0] / "metrics.steady.total.csv").open(newline="") as f:
+        reads, creates = csv.DictReader(f)
+    assert r.code == 0 and r.count["GET"] == 50 and r.succeeded() == [("READ", 0), ("CREATE", 55)], r.output
+    assert float(reads["StepDuration[s]"]) < 1 < float(creates["StepDuration[s]"]), (reads, creates)
 
 
 @case
@@ -404,6 +474,15 @@ def a_list_is_never_one_of_the_results(run, work):
             assert r.code == 0 and len(listed(out)) == 5, r.output
         else:
             assert r.code == 1 and "cannot be a result file of the step" in r.output and not requests(r, "PUT"), (name, r.output)
+    # Links lead there as well, even if nothing is there before the step.
+    for i, name in enumerate(["link/../first/metrics.total.csv", "link/result.xml", "none/result.xml"]):
+        home = work / f"linked-{i}"
+        home.mkdir()
+        (home / "link").symlink_to("log/last")
+        last["item"]["output"] = file(home / name)
+        r = run(script(work, "Weighted", [first, last]), directory=home)
+        reason = "cannot create fresh item output" if name.startswith("none") else "cannot be a result file of the step"
+        assert r.code == 1 and reason in r.output and not requests(r, "PUT"), (name, r.output)
 
 
 @case
@@ -412,6 +491,7 @@ def steps_that_cannot_work_are_refused(run, work):
     some = listing(work, objects, objects, "some")
     same = {"output": file(work / "same.csv")}
     endless = repeated("read", input=file(some))
+    again = {"input": file(some), "output": {"path": "/fixture/a,b"}}
     for kind, loads, more, reason in [
             ("Pipeline", [], {}, "needs 1 to 64 loads, add each with append()"),
             ("Weighted", [], {}, "needs 1 to 64 loads, add each with append()"),
@@ -424,6 +504,10 @@ def steps_that_cannot_work_are_refused(run, work):
             ("Pipeline", [load("create", 5), load("blow")], {}, "load 2: "),
             # Nobody could list what the last load has deleted.
             ("Pipeline", [load("create", 3, naming={"prefix": "a,b"}), load("delete", output=file(work / "gone.csv"))], {},
+             "load 1: item.naming.prefix and item.output.path cannot have a comma"),
+            ("Pipeline", [load("create", **again), load("read", output=file(work / "gone.csv"))], {},
+             "load 1: item.naming.prefix and item.output.path cannot have a comma"),
+            ("Weighted", [weighted("create", 50, **again | {"output": again["output"] | file(work / "gone.csv")})], {},
              "load 1: item.naming.prefix and item.output.path cannot have a comma"),
             ("Weighted", [weighted("create", 0, 5), weighted("create", -3, 5)], {}, "load.op.weight above 0"),
             ("Weighted", [weighted("create", 50, 5, **same), weighted("create", 50, 5, **same)], {}, "an item.output.file of its own"),
@@ -516,6 +600,18 @@ def a_lost_worker_fails_the_step(run, work):
                 stop=lambda server: server.count["GET"] > 100, act=workers.kill_one)
         assert r.code == 1 and "incomplete worker evidence" in r.output, r.output
         assert not (r.steps[0] / "custody.json").exists(), list(r.steps[0].iterdir())
+
+
+@case
+def the_display_shows_when_everything_is_done(run, work):
+    objects = stored(3)
+    for kind, loads in (("Pipeline", [load("create", 1), repeated("read", 10), load("delete")]),
+                        ("Pipeline", [load("read", input=file(listing(work, objects, objects, "pool"))), load("delete")]),
+                        ("Weighted", [weighted("create", 0, 40), weighted("create", 5, 40)])):
+        command = script(work, kind, loads, storage={"driver": {"type": "dummy-mock"}})
+        r = run(["--scenario", command[1].partition("=")[2]])
+        shown = [line for line in r.output.splitlines() if "success=" in line]
+        assert r.code == 0 and "100%" in shown[-1], r.output
 
 
 @case
