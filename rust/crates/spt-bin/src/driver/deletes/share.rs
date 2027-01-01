@@ -67,6 +67,10 @@ pub(crate) struct Moment {
     pub refused: u64,
 }
 
+fn moment_at(number: u64) -> Option<Duration> {
+    PACE.checked_mul(u32::try_from(number).ok()?)
+}
+
 /// What an engine has done so far.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Done {
@@ -91,9 +95,10 @@ impl Done {
                 ..Tally::default()
             });
         }
-        // Nothing has changed after the last request.
-        let last = self.moments.iter().map(|moment| moment.number).max();
-        (self.times.drain.is_some() && Some(number) > last).then_some(self.tally)
+        // Nothing has changed after the last request. An earlier moment can be
+        // missing because this engine was late.
+        let end = self.times.scheduled? + self.times.drain?;
+        (moment_at(number)? >= end).then_some(self.tally)
     }
 
     /// The moments that all engines still know, with the sum of them.
@@ -102,7 +107,7 @@ impl Done {
         let numbers: std::collections::BTreeSet<_> = numbers.filter(|n| *n > 0).collect();
         numbers.into_iter().filter_map(|number| {
             let tallies: Option<Vec<_>> = all.iter().map(|done| done.at(number)).collect();
-            Some((PACE * u32::try_from(number).ok()?, Tally::sum(tallies?)?))
+            Some((moment_at(number)?, Tally::sum(tallies?)?))
         })
     }
 
@@ -335,6 +340,7 @@ mod tests {
             }
             let now = last + 1;
             (done.tally.accepted, done.tally.refused) = (now * accepted, now * refused);
+            done.times.scheduled = over.then(|| moment_at(now).unwrap());
             done.times.drain = over.then_some(Duration::ZERO);
             done
         };
@@ -357,6 +363,11 @@ mod tests {
             found[29..],
             [(3400, 34, 34), (3500, 35, 35), (3600, 35, 36)]
         );
+        // What it did before its end is not known for each moment.
+        let [one, mut late] = all;
+        late.times.drain = Some(PACE);
+        let found = together(&[one, late]);
+        assert_eq!(found[29..], [(3400, 34, 34), (3600, 35, 36)]);
         // Nobody can say how they compare.
         assert!(together(&[engine(36, 0, 1, false), engine(2, 1, 0, false)]).is_empty());
         assert!(together(&[engine(36, 0, 1, false), Done::default()]).is_empty());
