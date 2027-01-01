@@ -102,6 +102,11 @@ impl Objects {
                     }
                     if self.listed {
                         let name = driver::listed_name(&path, self.mock_root.as_deref());
+                        if name.is_empty() {
+                            return Err(
+                                "an item.output.file cannot list an object without a name".into()
+                            );
+                        }
                         check_listed(name, self.op)?;
                     }
                 }
