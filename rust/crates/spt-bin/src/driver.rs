@@ -6,6 +6,7 @@ pub(crate) mod deletes;
 pub(crate) mod integrity;
 pub(crate) mod listing;
 pub(crate) mod mixed;
+pub(crate) mod pace;
 #[cfg_attr(
     not(all(
         target_os = "linux",
@@ -13,7 +14,6 @@ pub(crate) mod mixed;
     )),
     allow(dead_code)
 )]
-pub(crate) mod pace;
 pub(crate) mod paths;
 pub(crate) mod ranges;
 pub(crate) mod selecting;
