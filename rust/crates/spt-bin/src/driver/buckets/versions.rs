@@ -14,8 +14,8 @@ pub(super) const UNSAID: &str = "a worker did not say which buckets it has chang
 /// What the step has found or done. As in v5, it goes on in any case.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(super) enum State {
-    /// There was no answer to the request to keep the versions, or without a
-    /// cause nobody waited for it. It can have had its effect.
+    /// Nobody knows what became of the request to keep the versions. Without a
+    /// cause nobody waited for the answer.
     Asked(Option<Cause>),
     Enabled,
     /// By this step.
@@ -49,7 +49,8 @@ impl State {
     pub async fn change(errand: &mut Errand<'_>, path: &str) -> Self {
         match within(errand.client.enable_versioning(path)).await {
             Ok(()) => Self::Started,
-            Err(Cause::Http(status)) => Self::Unchanged(status),
+            // A server that fails can still have done it.
+            Err(Cause::Http(status)) if status < 500 || status == 501 => Self::Unchanged(status),
             Err(cause) => Self::Asked(Some(cause)),
         }
     }

@@ -279,6 +279,13 @@ impl Connection for Lane {
                 first_byte_us: Some(client.ttfb_us()),
             }
         } else {
+            if plan.versions {
+                // Nothing asks for it, but a list still has it.
+                let (path, version) = (&mut self.path, &mut self.version);
+                let found = plan.items.versioned_path(row, path, version);
+                found.map_err(Failure::Fatal)?;
+                versions::add(path, version);
+            }
             Sample {
                 bytes: if matches!(plan.op, OpType::Create | OpType::Read) {
                     size as u64

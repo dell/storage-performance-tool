@@ -19,11 +19,7 @@ pub(super) fn check(loads: &[ValidatedLoad]) -> Result<(), StepError> {
         }
     }
     // They share the objects, whose list names the versions or does not.
-    let on_target = || loads.iter().filter(|load| load.target.is_some());
-    if loads[0].place.hands_over()
-        && on_target().any(|load| load.versions)
-        && !on_target().all(|load| load.versions)
-    {
+    if loads[0].place.hands_over() && loads.iter().any(|load| load.versions != loads[0].versions) {
         return Err("every load of a pipeline needs the same storage.object.versioning".into());
     }
     let mut files = HashSet::new();

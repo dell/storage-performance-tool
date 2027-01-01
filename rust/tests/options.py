@@ -177,6 +177,13 @@ class Wrong(Storage):
         super().deliver(data, [("x-amz-version-id", "new")])
 
 
+class WrongRange(Ranged):
+    """Likewise, for ranged reads."""
+
+    def target(self):
+        return super().target()[0], "new"
+
+
 class Late(Storage):
     """The answer about the first object that it gets comes long after the others."""
 
@@ -555,7 +562,18 @@ def no_operation_goes_to_another_version(run, work):
         r = run([*pipeline(create, read, file=str(left)), VERSIONS, *route], objects=old, mode=has())
         assert r.code == 0 and r.named("GET") == ["/fixture/k~v1.+="], (r.output, r.named())
         assert left.read_text().startswith("/fixture/k~v1.+=,"), left.read_text()
-    for loads in (create, delete | versions), (create | versions, delete):
+    # Without any request, the version stays.
+    noop = stages.load("noop")
+    left.unlink(missing_ok=True)
+    r = run([*pipeline(create, noop, file=str(left)), VERSIONS], objects=old, mode=has())
+    assert r.code == 0 and left.read_text().startswith("/fixture/k~v1.+=,"), (r.output, left.read_text())
+    left.write_text("/fixture/k~old,0,16,0/0\n")
+    named = {"/fixture/k": [("old", b"x" * 16, {})], "/fixture/k~old": [("null", b"y" * 16, {})]}
+    listed = stages.load("noop", input=stages.file(left))
+    for args, target in ([], "k~old"), ([VERSIONS], "k?versionId=old"):
+        r = run([*pipeline(listed, delete), *args], objects=named, mode=has())
+        assert r.code == 0 and [seen.target for seen in r.about()] == [f"/fixture/{target}"], (r.output, r.named())
+    for loads in (create, delete | versions), (create | versions, delete), (create | versions, noop), (listed, delete | versions):
         r = run(pipeline(*loads), objects=old, mode=has())
         assert r.code == 1 and "every load of a pipeline needs the same storage.object.versioning" in r.output and not r.seen, r.output
     # A service that sends another one has failed.
@@ -573,6 +591,11 @@ def no_operation_goes_to_another_version(run, work):
         r = run(engine("read", 1, VERSIONS, *size, *route, f"--item-input-file={manifest}", f"--item-output-file={left}"),
                 objects=two, mode=has(), storage=Ranged)
         assert r.code == 0 and left.read_text().startswith("/fixture/k~1~new,"), (r.output, left.read_text())
+    manifest.write_text(header + "fixture,k~1,16,null\n")
+    r = run(engine("read", 1, VERSIONS, *size, f"--item-input-file={manifest}"), objects=two, mode=has(), storage=WrongRange)
+    (row,) = ranges.Run.evidence(r)
+    assert r.code == 1 and (row["response_validation_failures"], row["transport_failures"]) == (1, 0), (r.output, row)
+    manifest.write_text(header + "fixture,k~1,16,\n")
     ranged = first | {"load": first["load"] | {"op": first["load"]["op"] | {"read": {"range": {"size": 4, "offset": 0}}}}}
     r = run([*pipeline(ranged, delete), VERSIONS], objects=two, mode=has(), storage=Ranged)
     assert r.code == 0 and r.named("DELETE") == ["/fixture/k~1~new"], (r.output, r.named())
@@ -597,6 +620,7 @@ def steps_with_tags_take_versions_from_a_manifest(run, work):
     manifest.write_text("bucket,key,size,version_id\nfixture,k,16,old\n")
     items.write_text("/fixture/k~old,0,16,0/0\n")
     objects = {"/fixture/k": [("old", b"x" * 16, {})], "/fixture/k~old": [("new", b"y" * 16, {})]}
+    tagged = {"storage": {"object": {"tagging": {"enabled": True}}}}
     tags = lambda given, *args: engine("update", 1, *tagging(a=1), f"--item-input-file={given}", *args)
     target = lambda r: [seen.target for seen in r.about()]
     # As in v5, a list has versions only for steps with versioning.
@@ -610,6 +634,11 @@ def steps_with_tags_take_versions_from_a_manifest(run, work):
             work, "Pipeline", [stages.load("read", input=stages.file(manifest)), stages.load("update")], *tagging(a=1), listed)
         r = run(given, objects=objects, mode=Has(versioning="Enabled"))
         assert r.code and "only with storage.object.versioning=true" in r.output and not r.about() and not left.exists(), (kind, r.output)
+    # Of weighted loads, the setting of one says nothing about another.
+    r = run(stages.script(work, "Weighted", [
+        stages.weighted("read", 50, 1, input=stages.file(items)) | {"storage": {"object": {"versioning": True}}},
+        stages.weighted("read", 50, 1, input=stages.file(manifest), output=stages.file(left)) | tagged]), objects=objects, mode=Has(versioning="Enabled"))
+    assert r.code and "only with storage.object.versioning=true" in r.output and not r.about() and not left.exists(), r.output
     r = run(tags(manifest, listed, VERSIONS), objects=objects, mode=Has(versioning="Enabled"))
     assert r.code == 0 and left.read_text() == "/fixture/k~old,0,16,0/0\n", (r.output, left.read_text())
 
@@ -674,7 +703,9 @@ def a_bucket_can_get_versions(run, work):
             (document("x" * 70), (), "GET", "WARN", other.format("x" * 64 + "...")),
             (b"<Error/>", (), "GET", "WARN", unread.format("GET ?versioning returned a body that is not a VersioningConfiguration SPT can read")),
             (None, {get: 403}, "GET", "WARN", unread.format("GET ?versioning returned 403")),
-            (None, {put: 503}, "GET PUT", "WARN", "could not enable versioning (PUT ?versioning returned 503); the run goes on un-versioned"),
+            (None, {put: 403}, "GET PUT", "WARN", "could not enable versioning (PUT ?versioning returned 403); the run goes on un-versioned"),
+            (None, {put: 504}, "GET PUT", "WARN",
+             "this run may have enabled versioning (PUT ?versioning returned 504; the bucket had never been versioned)"),
             (None, {put: "lost"}, "GET PUT", "WARN",
              "this run may have enabled versioning (the connection failed; the bucket had never been versioned)")):
         for name in VERSIONS, "--storage-net-http-versioning=true":
