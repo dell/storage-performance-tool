@@ -263,12 +263,15 @@ impl Together {
             return Vec::new();
         };
         let all: Vec<_> = self.all.values().map(|e| (e, e.late(first))).collect();
+        let ends = |over| {
+            let some = all
+                .iter()
+                .filter(move |(engine, _)| engine.is_over() == over);
+            some.map(|(engine, late)| late.saturating_add(engine.last()))
+        };
         // By the next moment, an engine that is over has done everything.
-        let last = all.iter().map(|(engine, late)| {
-            let next = u64::from(engine.is_over());
-            late.saturating_add(engine.last()).saturating_add(next)
-        });
-        let last = last.max().unwrap_or_default();
+        let end = || ends(true).max().unwrap_or_default().saturating_add(1);
+        let last = ends(false).min().unwrap_or_else(end);
         let sum = |number: u64| {
             let tallies = all.iter().map(|(engine, late)| {
                 if number <= *late {
@@ -283,10 +286,8 @@ impl Together {
         };
         let numbers = self.seen.saturating_sub(AGAIN)..last;
         let found = numbers.filter_map(|number| sum(number + 1)).collect();
-        let open = all.iter().filter(|(engine, _)| !engine.is_over());
-        let known = open.map(|(engine, late)| late.saturating_add(engine.last()));
-        self.seen = known.min().unwrap_or(last);
-        let old = self.seen.saturating_sub(AGAIN);
+        self.seen = last;
+        let old = last.saturating_sub(AGAIN);
         let late: Vec<_> = all.iter().map(|(_, late)| *late).collect();
         for (engine, late) in self.all.values_mut().zip(late) {
             // The last one tells what comes next.

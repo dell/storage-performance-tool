@@ -258,12 +258,11 @@ impl Deletes {
     }
 
     fn times(&self, now: Instant) -> Times {
-        let between = |from: &OnceLock<Instant>, to: &OnceLock<Instant>| {
-            Some(to.get()?.saturating_duration_since(*from.get()?))
-        };
+        // What happens after `now` is not known yet.
+        let at = |time: &OnceLock<Instant>| time.get().copied().filter(|time| *time <= now);
+        let between = |from, to| Some(at(to)?.saturating_duration_since(at(from)?));
         Times {
-            // A start after `now` is not known yet.
-            elapsed: (self.started.get()).and_then(|start| now.checked_duration_since(*start)),
+            elapsed: at(&self.started).map(|start| now.saturating_duration_since(start)),
             scheduled: between(&self.started, &self.closed),
             drain: between(&self.closed, &self.ended),
             looked: self.looked.each_ref().map(|looked| looked.get().copied()),
