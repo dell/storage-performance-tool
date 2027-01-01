@@ -67,6 +67,8 @@ enum StepKind {
   ORDINARY = 0;
   PRECONDITION = 1;
   MIXED = 2;
+  PIPELINE = 3;
+  WEIGHTED = 4;
 }
 message Inventory {
   uint64 rows = 1;
