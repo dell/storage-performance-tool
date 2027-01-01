@@ -1,6 +1,6 @@
 use serde_json::{Value, json};
 use spt_core::OpType;
-use spt_data::{DEFAULT_SEED, ItemPlan, Items, fnv1a_64, xor_shift};
+use spt_data::{DEFAULT_SEED, ItemPlan, Items, Told, fnv1a_64, xor_shift};
 use std::fs::{self, File};
 use std::io::{BufWriter, Write};
 use std::path::PathBuf;
@@ -120,7 +120,7 @@ fn items_know_their_buckets() {
     let config = list(&["/c/1", "a/2/3", "4", "/c/5", "/6"]);
     let items = Items::from_config(&config, "READ").unwrap();
     assert_eq!(items.buckets().names(), ["c", "a", "given"]);
-    let copies = items.share(1, false);
+    let copies = items.share(1, None);
     assert_eq!(copies[1].buckets().names(), ["c", "a", "given"]);
     // The names of an item list go into the output path, whatever they are.
     let mut config = list(&["/c/1", "a/2"]);
@@ -155,7 +155,7 @@ fn pair(path: &str, version: &str) -> (String, String) {
 fn loads_share_the_versions_that_objects_get() {
     let config = json!({"item":{"output":{"path":"/b"},"naming":{"type":"serial"}}});
     let items = Items::from_config(&config, "CREATE").unwrap();
-    let mut views = items.share(2, true);
+    let mut views = items.share(2, Some(Told::Versions));
     views[2].end();
     let [creator, reader, last] = views.as_slice() else {
         unreachable!()
@@ -189,14 +189,47 @@ fn loads_share_the_versions_that_objects_get() {
     reader.set_version(3, 3, "second");
     creator.set_version(9, 3, "first");
     assert_eq!(version(reader, 3), pair("/b/4", "second"));
-    reader.forget_version(3);
+    reader.forget(3);
     assert_eq!(version(last, 3), pair("/b/4", ""));
 
     // Without versions nobody keeps any.
     let items = Items::from_config(&config, "CREATE").unwrap();
-    let views = items.share(1, false);
+    let views = items.share(1, None);
     views[0].set_version(0, 1, "one");
     assert_eq!(version(&views[1], 1), pair("/b/2", ""));
+}
+
+#[test]
+fn loads_share_the_sizes_that_files_have() {
+    let config = json!({"item":{"output":{"path":"/b"},"naming":{"type":"serial"}}});
+    let items = || Items::from_config(&config, "CREATE").unwrap();
+    let mut views = items().share(3, Some(Told::Sizes));
+    views[3].end();
+    let [creator, reader, again, last] = views.as_slice() else {
+        unreachable!()
+    };
+    assert_eq!(reader.found_size(1, 10), 10);
+    reader.set_size(4, 1, 7);
+    reader.set_size(3, 1, 8);
+    assert_eq!(again.found_size(1, 10), 7);
+    // The list can be right again.
+    again.set_size(1, 1, 10);
+    reader.set_size(9, 1, 7);
+    assert_eq!(creator.found_size(1, 10), 10);
+    again.set_size(2, 1, 6);
+    assert_eq!(last.found_size(1, 10), 6);
+    // Nobody needs it any more.
+    assert_eq!(reader.found_size(1, 10), 10);
+    last.set_size(5, 1, 5);
+    again.set_size(3, 2, 4);
+    again.forget(2);
+    assert_eq!((reader.found_size(1, 10), last.found_size(2, 10)), (10, 10));
+
+    // Nobody asks for them here.
+    for items in [items(), items().share(0, None).remove(0)] {
+        items.set_size(0, 1, 7);
+        assert_eq!(items.found_size(1, 10), 10);
+    }
 }
 
 #[test]
@@ -237,7 +270,7 @@ fn listed_objects_have_their_versions() {
     let mut out = vec![];
     items.write_row(&mut out, 1, "/b/c~w", 1).unwrap();
     assert_eq!(out, b"b/c~w,0,1,0/0\n");
-    let mut view = items.share(0, true).remove(0);
+    let mut view = items.share(0, Some(Told::Versions)).remove(0);
     view.set_version(0, 1, "w");
     assert_eq!(version(&view, 1), pair("/b/c", "w"));
     view.end();
@@ -248,14 +281,14 @@ fn listed_objects_have_their_versions() {
     config["item"]["output"] = json!({"path":"/new"});
     let items = Items::from_config(&config, "CREATE").unwrap();
     assert_eq!(item(&items, 0).0, "/new/b/a");
-    let views = items.share(1, true);
+    let views = items.share(1, Some(Told::Versions));
     assert_eq!(version(&views[1], 0), pair("/new/b/a", ""));
     views[0].set_version(0, 0, "new");
     assert_eq!(version(&views[1], 0), pair("/new/b/a", "new"));
 
     let file = Input::new(b"bucket,key,size,version_id\nb,a,1,\nb,c~1,1,own\n");
     let items = Items::from_config(&file.config(), "DELETE").unwrap();
-    let view = items.share(0, true).remove(0);
+    let view = items.share(0, Some(Told::Versions)).remove(0);
     assert_eq!(version(&view, 0), pair("/b/a", ""));
     assert_eq!(version(&view, 1), pair("/b/c~1", "own"));
     view.set_version(0, 0, "v");
@@ -271,7 +304,7 @@ fn listed_objects_have_their_versions() {
     assert!(existing.has_versions() && existing.has_unlisted(true));
     config["item"]["output"] = json!({"path":"/new"});
     let items = Items::from_config(&config, "CREATE").unwrap();
-    let views = items.share(1, false);
+    let views = items.share(1, None);
     assert_eq!(version(&views[1], 0), pair("/new/a", ""));
     assert!(!views[1].has_versions() && !views[1].has_unlisted(true));
 }
@@ -379,7 +412,7 @@ fn files_have_the_paths_of_v5() {
             json!({"item":{"output":{"path":base},"naming":{"type":"serial","prefix":prefix}}});
         let items = Items::from_config(&config, "CREATE").unwrap();
         assert_eq!(path(&items, 0), expected, "{base} {prefix}");
-        let views = items.share(1, false);
+        let views = items.share(1, None);
         assert_eq!(path(&views[1], 0), expected);
     }
     let file = Input::new(b"/data/a,0,1,0/0\nsub/b,0,2,0/0\nc,0,3,0/0\n/d,0,4,0/0\n");

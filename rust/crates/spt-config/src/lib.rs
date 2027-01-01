@@ -504,7 +504,11 @@ fn map_entry(
     let text = now_due(path, key, &text);
     let value = resolve(path, text, env)?;
     // Nobody evaluates what an expression gives.
-    if !expression::dynamic(text) && value.as_str().is_some_and(expression::dynamic) {
+    let gives = match path {
+        HEADERS | QUERY => buckets::has_marker,
+        _ => expression::dynamic,
+    };
+    if !expression::dynamic(text) && value.as_str().is_some_and(gives) {
         return Err(format!("an expression in {path} gives another one"));
     }
     if !value

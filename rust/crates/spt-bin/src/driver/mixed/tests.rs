@@ -1,6 +1,7 @@
 use super::*;
 use serde_json::json;
 use spt_config::Config;
+use spt_data::Told;
 use std::{collections::HashSet, io::Write};
 
 const ALL: [(OpType, u32); 4] = [
@@ -34,7 +35,7 @@ fn mix(weights: &[(OpType, u32)], pool: Option<&str>, deletes: Option<&str>) -> 
     let items = ItemPlan::generated(&settings(json!({})), false)
         .unwrap()
         .open();
-    let items = items.unwrap().share(0, true).remove(0);
+    let items = items.unwrap().share(0, Some(Told::Versions)).remove(0);
     (items, mix.with_shards(2))
 }
 

@@ -34,8 +34,8 @@ the allowed variables free of credentials. Expressions cannot mutate the
 environment or evaluate the returned text as code.
 
 Headers and URI arguments with `${...}` or `#{...}` are evaluated where the
-requests are made. Their expressions, and those in names of headers, read the
-same variables of that process, also on a worker.
+requests are made. Their expressions, and those in names of headers and arguments,
+read the same variables of that process, also on a worker.
 
 ## Private worker settings
 

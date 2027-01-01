@@ -739,7 +739,7 @@ impl<C> StagedLane<C> {
 pub(crate) fn settle(plan: &Plan, index: u64, row: u64, succeeded: bool) {
     let Some(stage) = &plan.stage else { return };
     if !succeeded && stage.is_last() {
-        plan.items.forget_version(row);
+        plan.items.forget(row);
     }
     stage.settle(index, row, succeeded);
 }

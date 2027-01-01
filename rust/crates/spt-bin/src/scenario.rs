@@ -15,7 +15,7 @@ use serde_json::{Value, json};
 use spt_api::Publisher;
 use spt_config::Config;
 use spt_core::{MOST_LOADS, OpType, StepKind};
-use spt_data::{ItemError, ItemPlan, Items};
+use spt_data::{ItemError, ItemPlan, Items, Told};
 use spt_engine::{Stop, Workload};
 use spt_metrics::native::MetricsConfig;
 use spt_nic::pool::Group;
@@ -864,7 +864,11 @@ impl ValidatedStep {
             }
             if place.hands_over() && place.index == 0 {
                 // They are taken from the end.
-                views = load.plan.items.share(n - 1, versions);
+                let told = match load.plan.files {
+                    Some(_) => Some(Told::Sizes),
+                    None => versions.then_some(Told::Versions),
+                };
+                views = load.plan.items.share(n - 1, told);
                 views.reverse();
                 load.plan.items = views.pop().expect("the view of the first load");
             }
@@ -1033,11 +1037,17 @@ impl ValidatedLoad {
         });
         // A later operation on an object needs to know its version.
         let passes_on = mix.as_ref().is_some_and(mixed::Mix::passes_on);
-        let alone = !place.handed() && !place.hands_over();
-        let items = if versions && alone && (repeats || passes_on) {
-            items.share(0, true).remove(0)
+        let told = if versions && (repeats || passes_on) {
+            Some(Told::Versions)
         } else {
-            items
+            // So does the list of files that repeat.
+            let lists = files && repeats && output.is_some();
+            lists.then_some(Told::Sizes)
+        };
+        let alone = !place.handed() && !place.hands_over();
+        let items = match told {
+            Some(_) if alone => items.share(0, told).remove(0),
+            _ => items,
         };
         let mut listing = listing;
         let place = items.listed().filter(|_| integrity.is_none());
