@@ -790,10 +790,9 @@ impl<C: Carrier + by_bucket::Located> Lane<C> {
         desk.leave();
         shared.split().count(result.is_ok(), false);
         let [latency, ttfb] = opened.map_or([0; 2], |()| self.carrier.times());
-        // One with a header that cannot be sent has failed without any answer.
-        let refused = matches!(result, Err(RequestError::Expression(_)));
+        let unsent = result.as_ref().is_err_and(RequestError::is_unsent);
         Managed {
-            sent: opened.is_ok() && !refused,
+            sent: opened.is_ok() && !unsent,
             result,
             timing: clock.stop(latency),
             ttfb,
@@ -1086,7 +1085,7 @@ impl<C: Carrier + by_bucket::Located> Lane<C> {
         // The target has no such upload if it says 404.
         let dropped = matches!(answer.result, Ok(()) | Err(RequestError::Http(404)));
         let fate = match answer.result {
-            Err(RequestError::Expression(_)) => Fate::Left { failed: !stops },
+            Err(reason) if reason.is_unsent() => Fate::Left { failed: !stops },
             _ => Fate::aborted(stops, dropped),
         };
         let text = match answer.result {

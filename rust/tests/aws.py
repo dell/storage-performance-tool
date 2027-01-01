@@ -4,6 +4,7 @@ The server derives the signature of each request by its own code. Many cases are
 changes neither what a step does nor its files.
 """
 
+import csv
 import functools
 import json
 import re
@@ -240,6 +241,11 @@ def the_end_of_an_upload_is_watched_like_any_request(run, work):
     assert r.code == 0 and r.done() == [(2, 1, 2 * 102400)] and r.count["ABORT"] == 1, (r.output, r.count)
     assert "1 attempt(s) ended as their connection moved no data" in said(r) and "sent 1 request(s) again" in said(r), said(r)
     assert "may still be open" not in said(r), said(r)
+    # Neither the lane nor the end of the step gets an answer.
+    r = run(multipart.engine("create", 1, small, part=0), kind=by_sdk(multipart, lambda method, *_: "cut" if method == "DELETE" else None),
+            damage=lambda what, n, *_: 403 if (what, n) == ("PART", 1) else None, left=1)
+    assert r.code == 1 and "2 request(s) had no complete answer" in said(r) and "sent 4 request(s) again" in said(r), (r.output, said(r))
+    assert "1 multipart upload(s) may still be open at the target" in said(r), said(r)
     # This is not the name of an upload.
     r = run(multipart.engine("create", 4, small, part=0), kind=by_sdk(multipart), left=1,
             damage=lambda what, n, *_: "blank-id" if (what, n) == ("INIT", 2) else None)
@@ -324,6 +330,27 @@ def a_start_without_a_connection_leaves_nothing(run, work):
         errors = (r.steps[0] / "errors.log").read_text()
         assert r.code == 1 and not r.count["INIT"] and "First error: no connection to the service" in errors, (r.output, errors)
         assert "may still be open" not in said(r) + errors, (said(r), errors)
+        # The time limit ends the attempts to connect.
+        r = run([*multipart.engine("create", 1, part=0), *args, "--storage-crt-requestTimeoutMs=30"], kind=by_sdk(multipart), storage=Leaves)
+        assert r.code == 1 and not r.count["INIT"] and "1 request(s) ended after" in said(r), (r.output, said(r))
+        assert "may still be open" not in said(r) + (r.steps[0] / "errors.log").read_text(), said(r)
+
+
+@case
+def an_abort_without_a_connection_is_not_in_the_log_of_uploads(run, work):
+    class Leaves(multipart.Storage):
+        def reply(self, *args, **settings):
+            super().reply(*args, **settings)
+            if self.server.count["PART"] == 4:
+                self.leave()
+
+    verified = "write-verify", "--object-count=1", "--object-size=100KB", "--part-size=30KB", "--threads=1"
+    r = run([*verified], kind=by_sdk(multipart), storage=Leaves, left=1)
+    assert r.code == 1 and r.count["PART"] == 4 and not r.count["COMPLETE"] + r.count["ABORT"], (r.output, r.count)
+    log = (r.steps[0] / "parts.upload.csv").read_text()
+    (end,) = csv.DictReader((r.steps[0] / "multipart.lifecycle.csv").open(newline=""))
+    # The completion can have gone into the connection that was closing.
+    assert "ABORT" not in log and end["state"] == "failed_orphaned" and end["abort_attempted"] == "false", (log, end)
 
 
 @case
@@ -392,6 +419,21 @@ def the_metadata_of_an_object_has_the_last_word(run, work):
         bad = code == 20
         assert integrity.counts(r.index()) == [20, 20, 19, bad, 1], r.index()
         assert "1 answer(s) had content with another checksum" in (r.steps[1] / "messages.log").read_text()
+
+
+@case
+def a_part_of_an_object_does_not_damage_it(run, work):
+    """Nobody has asked for a part, which has the checksum of all of the object or its own."""
+    for whole in True, False:
+        class Short(integrity.Storage):
+            def deliver(self, data, headers):
+                part = data[:512]
+                known = CHECKSUMS["crc32"][1](data if whole else part)
+                self.reply(206, part, [*headers, ("Content-Range", f"bytes 0-511/{len(data)}"), ("x-amz-checksum-crc32", known)])
+
+        r = run(integrity.write_verify(3, "--threads=1"), kind=by_sdk(integrity), handler=Short)
+        assert r.code == 1 and not r.table("integrity.failures.csv", integrity.FAILURES, 1), (whole, r.code, r.output)
+        assert integrity.counts(r.index())[3] == 0 and "HTTP 206" in (r.steps[1] / "errors.log").read_text(), (whole, r.index())
 
 
 @case

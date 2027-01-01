@@ -21,6 +21,7 @@ use aws_smithy_types::{body::SdkBody, config_bag::ConfigBag};
 use bytes::Bytes;
 use http_body::{Body, Frame, SizeHint};
 use hyper_util::client::legacy;
+use spt_driver_s3::RequestError;
 use spt_http::Response;
 use std::{
     error, fmt,
@@ -89,6 +90,15 @@ pub struct State {
 }
 
 impl State {
+    /// What a request without an answer has come to.
+    pub fn silence(&self) -> RequestError {
+        if self.doubt || self.doubts > 0 || self.status != 0 {
+            RequestError::Transport
+        } else {
+            RequestError::Unsent
+        }
+    }
+
     /// All of the answer is there.
     fn end(&mut self) {
         (self.whole, self.doubt) = (true, false);

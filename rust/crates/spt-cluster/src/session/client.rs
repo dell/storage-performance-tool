@@ -44,16 +44,19 @@ fn endpoint(contact: &Contact) -> Result<Endpoint, &'static str> {
 async fn answer<T>(limit: Duration, call: impl Future<Output = T>) -> Option<T> {
     /// A timer is never that late otherwise.
     const STILL: Duration = Duration::from_millis(500);
+    /// How often that can happen to one call.
+    const TIMES: usize = 4;
     let mut call = pin!(call);
-    loop {
+    for _ in 0..TIMES {
         let end = tokio::time::Instant::now() + limit;
         if let Ok(answer) = timeout_at(end, &mut call).await {
             return Some(answer);
         }
         if end.elapsed() < STILL {
-            return None;
+            break;
         }
     }
+    None
 }
 
 pub(super) async fn connect(contact: &Contact) -> Result<WorkerClient<Channel>, &'static str> {

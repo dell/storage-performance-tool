@@ -375,6 +375,13 @@ pub enum RequestError {
     Expression(&'static str),
 }
 
+impl RequestError {
+    /// The target has never seen the request.
+    pub fn is_unsent(&self) -> bool {
+        matches!(self, Self::Unsent | Self::Expression(_))
+    }
+}
+
 impl From<Unmade> for RequestError {
     fn from(Unmade(what): Unmade) -> Self {
         Self::Expression(what)

@@ -70,13 +70,15 @@ impl Lane {
 impl Sender for Lane {
     fn send<'a>(&'a mut self, call: Call<'a>, visit: &'a mut dyn Visitor) -> Answer<'a> {
         Box::pin(async move {
+            let exchange = Exchange::new(!matches!(call.what, What::Get { .. }));
+            let work = self.request(call, &exchange, visit);
             let Some(most) = self.shared.settings.request else {
-                return self.request(call, visit).await;
+                return work.await;
             };
-            let answer = tokio::time::timeout(most, self.request(call, visit)).await;
+            let answer = tokio::time::timeout(most, work).await;
             answer.unwrap_or_else(|_| {
                 self.shared.late.fetch_add(1, Relaxed);
-                Err(RequestError::Transport)
+                Err(exchange.state().silence())
             })
         })
     }
@@ -131,13 +133,15 @@ impl Lane {
     async fn request(
         &self,
         Call { bucket, key, what }: Call<'_>,
+        exchange: &Arc<Exchange>,
         visit: &mut dyn Visitor,
     ) -> Result<Response, RequestError> {
         let client = &self.client;
-        let exchange = Exchange::new(true);
         let result = match what {
             What::Get { version, span } => {
-                return self.get((bucket, key, version), span, visit).await;
+                return self
+                    .get((bucket, key, version), span, exchange, visit)
+                    .await;
             }
             What::Put {
                 body,
@@ -145,7 +149,8 @@ impl Lane {
                 sha256,
             } => {
                 if body.len() as u64 > self.shared.settings.part_size {
-                    return self.put_parts(bucket, key, body, headers, visit).await;
+                    let object = (bucket, key);
+                    return self.put_parts(object, body, headers, exchange, visit).await;
                 }
                 let kind = self.shared.settings.checksum;
                 let whole = sha256.filter(|_| kind == Some(Checksum::Sha256));
@@ -162,7 +167,7 @@ impl Lane {
                 ask!(request, exchange, headers).map(drop)
             }
             What::PutPart { part, body } => {
-                let sent = self.put_part(bucket, key, part, body, &exchange).await;
+                let sent = self.put_part(bucket, key, part, body, exchange).await;
                 sent.map(drop)
             }
             What::Head { version } => {
@@ -180,14 +185,14 @@ impl Lane {
                 let request = client.delete_objects().bucket(bucket).delete(delete);
                 ask!(request, exchange, NO_HEADERS).map(drop)
             }
-            What::List(request) => self.list(bucket, request, &exchange).await,
+            What::List(request) => self.list(bucket, request, exchange).await,
             What::Start { headers } => {
                 let _start = Start {
                     lane: self,
-                    exchange: &exchange,
+                    exchange,
                     known: true,
                 };
-                (self.start(bucket, key, headers, &exchange).await).map(drop)
+                (self.start(bucket, key, headers, exchange).await).map(drop)
             }
             What::Complete { upload, parts } => {
                 let kind = self.kind();
@@ -195,7 +200,7 @@ impl Lane {
                     let receipt: &Receipt = receipt;
                     completed(number, receipt.etag(), kind, receipt.checksum())
                 });
-                self.complete(bucket, key, upload, parts.collect(), &exchange)
+                self.complete(bucket, key, upload, parts.collect(), exchange)
                     .await
             }
             What::Abort { upload } => {
@@ -203,7 +208,7 @@ impl Lane {
                 ask!(request.upload_id(upload), exchange, NO_HEADERS).map(drop)
             }
         };
-        self.answer(&exchange, result, visit)
+        self.answer(exchange, result, visit)
     }
 
     /// What the parts of an upload have.
@@ -221,12 +226,8 @@ impl Lane {
     ) -> Result<Response, RequestError> {
         let state = exchange.state();
         if state.status == 0 {
-            self.lost(&result.err());
-            return Err(if state.doubt || state.doubts > 0 {
-                RequestError::Transport
-            } else {
-                RequestError::Unsent
-            });
+            self.shared.lose(&result.err());
+            return Err(state.silence());
         }
         show(state.status, &state.headers, visit)?;
         if !state.body.is_empty() {
@@ -237,49 +238,45 @@ impl Lane {
         }
         // What has arrived counts, and a refusal does not need its end.
         if !state.whole && (200..300).contains(&state.status) {
-            self.lost(&result.err());
+            self.shared.lose(&result.err());
             return Err(RequestError::Transport);
         }
         Ok(state.response(state.body.len() as u64))
-    }
-
-    /// A request has no answer, or not all of it.
-    fn lost(&self, error: &Option<Failed>) {
-        self.shared.lost.fetch_add(1, Relaxed);
-        self.shared.reason.get_or_init(|| match error {
-            Some(Failed(reason)) => reason.clone(),
-            None => "the answer has no end".into(),
-        });
     }
 
     async fn get(
         &self,
         (bucket, key, version): (&str, &str, &str),
         span: Option<Span>,
+        exchange: &Arc<Exchange>,
         visit: &mut dyn Visitor,
     ) -> Result<Response, RequestError> {
-        let exchange = Exchange::new(false);
         let range = span.map(|span| format!("bytes={}-{}", span.first(), span.last()));
         let request = self.client.get_object().bucket(bucket).key(key);
         let request = request.set_version_id(some(version)).set_range(range);
         let mut body = match ask!(request, exchange, NO_HEADERS) {
             Ok(answer) => answer.body,
-            Err(error) => return self.answer(&exchange, Err(error), visit),
+            Err(error) => return self.answer(exchange, Err(error), visit),
         };
-        {
+        let status = {
             let state = exchange.state();
             show(state.status, &state.headers, visit)?;
-        }
+            state.status
+        };
         let mut bytes = 0;
         while let Some(part) = body.next().await {
             let part = part.map_err(|error| {
                 let error = Failed(reasons(&error));
                 // That comes after all of the content.
                 if error.0.contains("checksum mismatch") {
+                    // Which is not the object if nobody asked for a part of it.
+                    if span.is_none() && status != 200 {
+                        return RequestError::Http(status);
+                    }
                     self.shared.corrupt.fetch_add(1, Relaxed);
                     return RequestError::Checksum;
                 }
-                self.lost(&Some(error));
+                self.shared.lose(&Some(error));
                 RequestError::Transport
             })?;
             bytes += part.len() as u64;
@@ -382,23 +379,22 @@ impl Lane {
     /// Write an object in parts, as the client of v5 does with long ones.
     async fn put_parts(
         &self,
-        bucket: &str,
-        key: &str,
+        (bucket, key): (&str, &str),
         body: &[u8],
         headers: &[(String, String)],
+        exchange: &Arc<Exchange>,
         visit: &mut dyn Visitor,
     ) -> Result<Response, RequestError> {
         let begun = Instant::now();
-        let exchange = Exchange::new(true);
         let mut start = Start {
             lane: self,
-            exchange: &exchange,
+            exchange,
             known: false,
         };
-        let id = match self.start(bucket, key, headers, &exchange).await {
+        let id = match self.start(bucket, key, headers, exchange).await {
             Ok(Some(id)) if !id.trim().is_empty() => id,
             Ok(_) => return Err(RequestError::NoUpload),
-            Err(error) => return self.failed(&exchange, error, visit),
+            Err(error) => return self.failed(exchange, error, visit),
         };
         start.known = true;
         let mut upload = Upload {
@@ -486,7 +482,18 @@ impl Lane {
 }
 
 /// Why the SDK has no answer, without the type of the request.
-struct Failed(String);
+pub struct Failed(String);
+
+impl Shared {
+    /// A request has no answer, or not all of it.
+    fn lose(&self, error: &Option<Failed>) {
+        self.lost.fetch_add(1, Relaxed);
+        self.reason.get_or_init(|| match error {
+            Some(Failed(reason)) => reason.clone(),
+            None => "the answer has no end".into(),
+        });
+    }
+}
 
 fn erase<E: Error + Send + Sync + 'static, R: std::fmt::Debug + Send + Sync + 'static>(
     error: SdkError<E, R>,
@@ -562,7 +569,7 @@ struct Upload {
 impl Upload {
     async fn abort(mut self) {
         if let Some(names) = &self.names
-            && abort(&self.client, names).await
+            && abort(&self.shared, &self.client, names).await
         {
             self.names = None;
         }
@@ -578,12 +585,21 @@ impl Drop for Upload {
 }
 
 /// Whether the upload is gone.
-async fn abort(client: &Client, [bucket, key, id]: &[String; 3]) -> bool {
+async fn abort(shared: &Shared, client: &Client, [bucket, key, id]: &[String; 3]) -> bool {
     let exchange = Exchange::new(true);
     let request = client.abort_multipart_upload();
     let request = request.bucket(bucket).key(key).upload_id(id);
     let result: Result<_, Failed> = async { ask!(request, exchange, NO_HEADERS) }.await;
-    result.is_ok() || exchange.state().status == 404
+    let status = exchange.state().status;
+    if status == 0 {
+        shared.lose(
+            &result
+                .as_ref()
+                .err()
+                .map(|Failed(reason)| Failed(reason.clone())),
+        );
+    }
+    result.is_ok() || status == 404
 }
 
 /// Abort what the lanes have left, and say how many of them may still be open.
@@ -604,7 +620,7 @@ pub fn clean_up(shared: &Arc<Shared>) -> usize {
             // Another endpoint need not know the upload.
             let ends = open
                 .iter()
-                .map(|(site, names)| abort(&clients[*site], names));
+                .map(|(site, names)| abort(&shared, &clients[*site], names));
             let ends = stream::iter(ends);
             let mut ends = ends.buffer_unordered(ENDS_AT_ONCE);
             let _ = tokio::time::timeout(CLEANUP, async {
