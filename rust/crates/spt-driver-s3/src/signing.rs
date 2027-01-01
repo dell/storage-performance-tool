@@ -644,7 +644,7 @@ pub(crate) mod tests {
     fn version_2_signs_the_arguments_that_name_a_resource() {
         // Derived independently with Python hashlib and hmac.
         let arguments = [
-            ("versionId", "x%2By"),
+            ("website", "x%2By"),
             ("own", "1"),
             ("response-content-type", "a/b"),
             ("acl", ""),
@@ -664,10 +664,10 @@ pub(crate) mod tests {
         let (path, mut out) = ("/bucket/k", String::new());
         Signer::default().headers(&credentials, "GET", path, &[][..], time, &mut out);
         assert!(out.starts_with(
-            "GET /bucket/k?versionId=x%2By&own=1&response-content-type=a/b&acl= HTTP/1.1\r\n"
+            "GET /bucket/k?website=x%2By&own=1&response-content-type=a/b&acl= HTTP/1.1\r\n"
         ));
         assert!(
-            out.ends_with("\r\nAuthorization: AWS example:SPQlNcoyU9ujThcVTqtoSH+Zc4o=\r\n\r\n"),
+            out.ends_with("\r\nAuthorization: AWS example:Edjaz0m+lXYQbgklKDOR33gP1Zw=\r\n\r\n"),
             "{out}"
         );
     }

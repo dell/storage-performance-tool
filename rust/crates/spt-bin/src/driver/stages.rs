@@ -571,10 +571,10 @@ impl Stage {
         }
     }
 
-    /// Whether a later load only gets an object right after an operation of
-    /// this one on it.
+    /// Whether later loads look at an object only after this one, which has no
+    /// further operation on it after one that failed.
     fn passes_on(&self) -> bool {
-        self.to.is_some() && self.latest.is_none()
+        self.to.is_some() && (self.latest.is_none() || self.from.is_some())
     }
 
     /// The operation with this `index` has ended, which was on the object at

@@ -527,7 +527,7 @@ engine do the rest. Put them into a script, or behind `--engine-override`:
 | Setting | Effect |
 |---|---|
 | `storage.net.http.headers.NAME` | Send this header with every request. |
-| `storage.net.http.uri.args.NAME` | Add `NAME=VALUE` to the requests for whole objects, and to those that look at or create a bucket. Both need percent-encoding where a URL does. As in v5, requests with a query of their own do not have it: for versions, tags, lists and the deletion of many objects. |
+| `storage.net.http.uri.args.NAME` | Add `NAME=VALUE` to the requests for whole objects, and to those that look at or create a bucket. Both need percent-encoding where a URL does. As in v5, requests with a query of their own do not have it: for versions, tags, lists and the deletion of many objects. Arguments that only SPT itself sends are refused, as a request with one is about something else than the object: `versionId`, `tagging`, `partNumber`, `uploadId`, `uploads`, `delete`, `versioning` and `versions`. |
 | `storage.net.http.read.metadata.only=true` | READ sends HEAD requests, and moves no data. |
 | `storage.auth.file` | Lines with a path, a user and a secret, separated by commas. The user of the longest path that has the object signs its requests. Nobody signs those of other objects. |
 | `storage.object.versioning=true` | Turn on the versioning of each bucket that the step uses. Operations name the versions that their lists have. Every load of a pipeline needs the same value. |

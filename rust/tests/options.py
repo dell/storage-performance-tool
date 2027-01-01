@@ -199,6 +199,13 @@ class NamesTwo(Names):
     named = ("new", "old")
 
 
+class Astray(Storage):
+    """Its refusals are about the version `new`."""
+
+    def reply(self, status, data=b"", headers=(), length=None):
+        super().reply(status, data, [*headers, *[("x-amz-version-id", "new")] * (status >= 400)], length)
+
+
 class Late(Storage):
     """The answer about the first object that it gets comes long after the others."""
 
@@ -681,7 +688,7 @@ def an_answer_about_another_version_is_a_failure(run, work):
     both = objects | {"/fixture/p": [("new", b"x" * 16, {})]}
     pool = mixed.listing(work, both, ["/fixture/p"], "pool")
     for route in [], [lo]:
-        r = run(mixed.script(work, {"delete": 50, "stat": 50}, {}, "--load-op-limit-count=40", *route, pool=pool, deletes=manifest),
+        r = run(mixed.script(work, {"delete": 99, "stat": 1}, {}, "--load-op-limit-count=40", *route, pool=pool, deletes=manifest),
                 objects=both, mode=Has(versioning="Enabled"), storage=Names)
         said = (r.steps[-1] / "errors.log").read_text()
         assert r.named("DELETE") == ["/fixture/k~old"] and "1 storage operations failed" in said and "another version" in said, (r.output, said)
@@ -696,7 +703,16 @@ def an_answer_about_another_version_is_a_failure(run, work):
         (wrong,), (request,) = [row for row in rows(r, "delete.objects.csv") if row["request_id"]], rows(r, "delete.requests.csv")
         assert wrong["key"] == "k" and wrong["error_classification"] == "protocol" and "another version" in wrong["error"], (wrong, r.output)
         assert len(r.named("DELETE")) == 1 and int(request["duration_us"]) > 0, (r.named(), request)
-    r = run(batch(), objects=objects, mode=Has(versioning="Enabled"))
+        # Whatever the status is.
+        r = run(batch("-t", "1", "--items-file", str(several), *route), objects=more, mode=Has(versioning="Enabled"), storage=Astray,
+                damage=lambda method, number, path, version: 403 if method == "DELETE" and version == "old" else None)
+        assert r.code == 1 and "another version of the object" in (r.steps[-1] / "errors.log").read_text(), r.output
+        assert len(r.named("DELETE")) == 1, r.named()
+    # That another version is not there does not prove that the selected one is gone.
+    r = run(batch("--validate-inventory"), objects=objects, mode=Has(versioning="Enabled"), storage=Astray)
+    (left,) = rows(r, "delete.verification.csv")
+    assert r.code == 1 and (left["pre_presence"], left["post_presence"]) == ("present", "unresolved"), (r.output, left)
+    r = run(batch("--validate-inventory"), objects=objects, mode=Has(versioning="Enabled"))
     assert r.code == 0, r.output
     # It does not prove that the selected one is there either.
     r = run(batch("--validate-inventory"), objects=objects, mode=Has(versioning="Enabled"), storage=Names)
@@ -922,6 +938,9 @@ def settings_are_checked_before_any_request(run, work):
             ("storage.net.http.headers.X-Own has characters that a header cannot have", [f"{header}-X-Own=\u00fc"]),
             ("unsupported dynamic configuration expression in storage-net-http-headers", [f"{header}-X-Own=#{{date:formatNowRfc1123()}}"]),
             ("storage.net.http.uri.args needs percent-encoded names and values", ["--storage-net-http-uri-args-a=b c"]),
+            # The evidence would be about another object, or about more than what the request did.
+            *(("storage.net.http.uri.args has an argument that only SPT itself sends", [f"--storage-net-http-uri-args-{given}"])
+              for given in ("versionId=old", "tagging=", "a=1&uploadId=1")),
             ("expected one of md5, crc32, crc32c, sha1, sha256, crc64-nvme", checksum("crc64nvme")),
             ("cannot read storage.auth.file", ["--storage-auth-file=/nowhere/users"]),
             ("storage.auth.file line 1 needs a path, a user and a secret", [auth]),

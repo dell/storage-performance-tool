@@ -216,6 +216,17 @@ fn repeated_objects_are_handed_over_once_and_can_be_repeated_again() {
 }
 
 #[test]
+fn a_load_knows_whether_it_needs_an_object_again() {
+    let of = |loads: &[Settings]| {
+        let loads = Stage::pipeline(loads);
+        loads.iter().map(Stage::passes_on).collect::<Vec<_>>()
+    };
+    assert_eq!(of(&[LOAD, LOAD, LOAD]), [true, true, false]);
+    // The first one can take it again even if the operation on it failed.
+    assert_eq!(of(&[AGAIN, AGAIN, AGAIN]), [false, true, false]);
+}
+
+#[test]
 fn a_delayed_object_is_not_repeated_before_its_time() {
     let slow = Settings {
         delay: Duration::from_secs(3600),
