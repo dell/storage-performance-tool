@@ -23,6 +23,10 @@ pub(super) fn check(loads: &[ValidatedLoad]) -> Result<(), StepError> {
     if loads[0].place.hands_over() && loads.iter().any(|load| load.versions != loads[0].versions) {
         return Err("every load of a pipeline needs the same storage.object.versioning".into());
     }
+    // Only the first one has been checked for names that are no files.
+    if loads[0].place.hands_over() && !loads[0].files && loads.iter().any(|load| load.files) {
+        return Err("a pipeline with files needs storage.driver.type=fs in its first load, which names them".into());
+    }
     let mut files = HashSet::new();
     for file in loads.iter().filter_map(|load| load.output.as_ref()) {
         if !files.insert(file) {

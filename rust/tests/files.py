@@ -266,6 +266,12 @@ def several_loads_share_their_files(run, work):
     with (r.steps[0] / "metrics.total.csv").open(newline="") as f:
         found = {row["OpType"]: (row["CountSucc"], row["CountFail"], row["Size"]) for row in csv.DictReader(f)}
     assert found == {"CREATE": ("40", "0", str(400 * KB)), "READ": ("40", "0", str(400 * KB))}, found
+    # The first load names the files, and no other driver looks at their names.
+    items = listed(work.with_suffix(".items"), [(top / "a", 1)])
+    loads = [{"storage": {"driver": {"type": "dummy-mock"}}, "item": {"input": {"file": items.partition("=")[2]}},
+              "load": {"op": {"type": "read"}}}, {"load": {"op": {"type": "delete"}}}]
+    r = run(stages.script(work, "Pipeline", loads, "--storage-driver-type=fs"))
+    assert r.code == 1 and "needs storage.driver.type=fs in its first load" in r.output and not r.steps, r.output
 
 
 @case
@@ -327,7 +333,9 @@ def settings_are_checked_before_the_first_file(run, work):
         (files("delete", "--load-op-limit-count=1"), "item"),
         ([*new, "--item-data-ranges-threshold=1KB"], "needs item.data.ranges.threshold=0"),
         ([*new, "--storage-object-versioning=true"], "has no versions or tags of objects"),
+        ([*new, "--storage-net-http-versioning=true"], "has no versions or tags of objects"),
         ([*new, "--storage-object-tagging-enabled=true"], "has no versions or tags of objects"),
+        (files("read", items, "--storage-net-http-read-metadata-only=true"), "has no metadata to read"),
         ([*new, "--storage-integrity-mode=metadata"], "needs storage.driver.type s3, s3-rdma or s3-aws"),
         ([*new, "--storage-net-interfaces=lo"], "NIC Sets require an S3 object workload"),
         ([*new, "--storage-net-endpoint-selection=round-robin"], "needs storage.driver.type=s3"),
