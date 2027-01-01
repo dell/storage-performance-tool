@@ -383,6 +383,19 @@ fn loads_of_a_step_show_their_own_limits_and_one_progress() {
             assert_eq!(row["step_id"], ["one", "two"][i]);
         }
     }
+    // What one load hands to the next is all that this one can do.
+    let config = |n| MetricsConfig::parse(&count(n)).unwrap();
+    for (before, own, most) in [
+        (50, 0, 50),
+        (50, 80, 50),
+        (50, 20, 20),
+        (0, 20, 20),
+        (0, 0, 0),
+    ] {
+        let mut load = config(own);
+        load.follow(&config(before));
+        assert_eq!(load.0.count_limit, most);
+    }
     // A single load of such a step is still one of several.
     assert!(Rows::of(&loads(&[(none(), 1)])).json().is_array());
 }

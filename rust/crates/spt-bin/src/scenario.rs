@@ -447,7 +447,7 @@ impl ValidatedStep {
     ) -> Result<Self, StepError> {
         let configs = step.each();
         let mut received = received.into_iter();
-        let mut loads = Vec::with_capacity(configs.len());
+        let mut loads: Vec<ValidatedLoad> = Vec::with_capacity(configs.len());
         let limited: Vec<_> = configs
             .iter()
             .map(|config| step.kind == StepKind::Pipeline && settings::is_limited(config.values()))
@@ -461,8 +461,11 @@ impl ValidatedStep {
                 ended: limited[index + 1..].contains(&true),
             };
             let received = received.next().unwrap_or_default();
-            let load = ValidatedLoad::resolved(config, &home, trusted, place, received)
+            let mut load = ValidatedLoad::resolved(config, &home, trusted, place, received)
                 .map_err(|error| place.explain(error))?;
+            if let Some(before) = loads.last().filter(|_| place.handed() && !load.recycle) {
+                load.metrics.follow(&before.metrics);
+            }
             if driver::paths::requested(config.values()) {
                 let timeout = spt_cluster::fleet::preparation_timeout(config.values())?;
                 preparation_timeout = preparation_timeout.max(Some(timeout));

@@ -50,6 +50,9 @@ struct Load {
     output: Option<PathBuf>,
     /// It can work on an object more than once, and lists it only once.
     repeats: bool,
+    /// It repeats them as often as its count or size says, however long that
+    /// takes.
+    endless: bool,
     /// For each participant, if it chooses the NICs of the load.
     paths: Vec<Option<driver::paths::Planned>>,
 }
@@ -63,12 +66,20 @@ fn rows<'a>(
 ) -> Result<FleetRows, String> {
     let configs = configs.map(|config| MetricsConfig::parse(config.values()));
     let configs = configs.collect::<Result<Vec<_>, _>>();
-    let configs = configs.map_err(|e| e.to_string())?;
+    let mut configs = configs.map_err(|e| e.to_string())?;
     if let ([config], [load]) = (&*configs, loads)
         && !kind.several()
     {
         let rows = FleetRows::of_step(config, &load.id, &load.ops, load.concurrency);
         return Ok(rows);
+    }
+    if kind == StepKind::Pipeline {
+        for i in 1..configs.len() {
+            let (before, load) = configs.split_at_mut(i);
+            if !loads[i].repeats {
+                load[0].follow(&before[i - 1]);
+            }
+        }
     }
     let rows = loads.iter().zip(configs).map(|(load, config)| FleetRow {
         config,
@@ -149,7 +160,7 @@ impl<'a> Slices<'a> {
 impl<'a> DistributedStep<'a> {
     pub fn validate(step: &'a Resolved, home: &Path) -> Result<Self, StepError> {
         let step = Self::plan(step, home)?;
-        step.check_seeds()?;
+        step.check_seeds(|_| true)?;
         Ok(step)
     }
 
@@ -157,15 +168,17 @@ impl<'a> DistributedStep<'a> {
     /// admitted fleet draws new ones.
     pub fn possible(step: &'a Resolved, home: &Path) -> bool {
         Self::plan(step, home).is_ok_and(|step| {
-            step.slices.loads.iter().any(LinearPlan::draws_seeds) || step.check_seeds().is_ok()
+            step.check_seeds(|load| !step.slices.loads[load].draws_seeds())
+                .is_ok()
         })
     }
 
-    fn check_seeds(&self) -> Result<(), &'static str> {
+    /// Judge the seeds of each load that `counts`.
+    fn check_seeds(&self, counts: impl Fn(usize) -> bool) -> Result<(), &'static str> {
         let mixed = self.slices.kind == StepKind::Mixed;
         for (n, objects) in self.objects.iter().enumerate() {
             // Only a mixed step creates objects beside its input.
-            if mixed || !objects.has_input() {
+            if counts(n) && (mixed || !objects.has_input()) {
                 spt_cluster::fleet::validate_seeds(&self.inputs, n)?;
             }
         }
@@ -206,6 +219,7 @@ impl<'a> DistributedStep<'a> {
                         concurrency: load.limits.concurrency,
                         output: load.output.clone(),
                         repeats: load.recycle && load.items.has_inventory(),
+                        endless: load.recycle && load.limits.duration.is_none(),
                         paths: Vec::new(),
                     });
                     objects.push(Objects::of(load, v));
@@ -316,6 +330,13 @@ impl<'a> DistributedStep<'a> {
             }
         }
         check()?;
+        if kind == StepKind::Pipeline
+            && loads[1..].iter().any(|load| load.endless)
+            && inputs.iter().any(StepInput::idle)
+        {
+            // Its share would be lost.
+            return Err("recycling without a time limit requires an item per participant".into());
+        }
         if kind == StepKind::Weighted {
             // A worker that has work runs only the loads that got a share.
             for (i, input) in inputs.iter().enumerate().filter(|(_, input)| !input.idle()) {

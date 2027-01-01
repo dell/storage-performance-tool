@@ -258,6 +258,8 @@ and so has the REST output. `operation.lifecycle.csv` has the sums and
 `custody.json` also the numbers of each load. With
 [workers](#run-a-distributed-step), each one runs all loads with its share of
 the objects, and hands them on by itself. So all loads need the same workers.
+If a later load repeats its objects without a time limit, the list of the first
+one needs an object for each worker.
 `--interfaces` and [`--use-rdma`](#run-s3-over-rdma) settings apply to each
 load. The loads that move payloads over RDMA get equal parts of the memory for
 buffers. `storage.integrity.mode=metadata` is unavailable in these steps.

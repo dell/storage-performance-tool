@@ -261,7 +261,11 @@ impl State {
             Constraint::Length(1),
         ])
         .areas(frame.area());
-        let operation = if mixed { "MIXED" } else { &s.operation };
+        let names: Vec<_> = self.last.iter().map(|s| &*s.operation).collect();
+        let operation = match names.len() {
+            0..=4 => names.join(" + "),
+            n => format!("{n} loads"),
+        };
         let mut header = format!(" SPT   {operation}   {}   {:.1}s ", s.id, s.elapsed);
         if let Some((present, all)) = s.coverage {
             header.push_str(&format!("  {present} of {all} workers "));
@@ -490,7 +494,7 @@ mod tests {
             assert!(
                 size.0 == 8
                     || [
-                        "MIXED",
+                        "READ + STAT",
                         "READ",
                         "30",
                         "STAT",

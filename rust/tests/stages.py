@@ -503,6 +503,10 @@ def a_worker_without_objects_stays_idle(run, work):
             assert r.code == 0 and r.succeeded() == [("READ", 2), ("DELETE", 2)] and not r.objects, r.output
             stops = [json.loads((r.steps[0] / f"custody.node-{i:03}.json").read_text())["stop"] for i in range(3)]
             assert stops == ["Exhausted", "Exhausted", "Idle"], stops
+            # Nobody else would do its share of a count.
+            loads = [load("read", input=file(listing(work, objects, objects, "two"))), repeated("read", 20)]
+            r = run(script(work, "Pipeline", loads, *more, *workers.args), objects=objects)
+            assert r.code == 1 and "requires an item per participant" in r.output and not requests(r, "GET"), r.output
 
 
 @case
@@ -518,6 +522,9 @@ def a_lost_worker_fails_the_step(run, work):
 def a_mock_run_deletes_what_it_created(run, work):
     r = run(["mock", "-n", "500", "-t", "4", "--cleanup"])
     assert r.code == 0 and r.succeeded() == [("CREATE", 500), ("DELETE", 500)] and not r.log, r.output
+    # The display counts both towards the end of the step.
+    shown = [line for line in r.output.splitlines() if "success=" in line][-2:]
+    assert all("success=500" in line and "100%" in line for line in shown), r.output
     with fleet(work) as workers:
         r = run(["mock", "-n", "500", "-t", "4", "--cleanup", *workers.args])
         assert r.code == 0 and r.succeeded() == [("CREATE", 500), ("DELETE", 500)], r.output

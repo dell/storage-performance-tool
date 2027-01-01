@@ -369,6 +369,7 @@ mod tests {
             concurrency: 1,
             output: None,
             repeats: false,
+            endless: false,
             paths,
         }
     }

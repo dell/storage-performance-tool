@@ -140,9 +140,9 @@ impl Loads<'_> {
                     before.for_each(|load| load.tell(Stop::Exhausted));
                 }
                 // As in a step with one load.
-                _ if report.stop == Stop::FailureLimit => {
+                _ if matches!(report.stop, Stop::FailureLimit | Stop::NoByteProgress) => {
                     let others = self.all.iter().enumerate().filter(|(n, _)| *n != i);
-                    others.for_each(|(_, load)| load.tell(Stop::FailureLimit));
+                    others.for_each(|(_, load)| load.tell(report.stop));
                 }
                 _ => {}
             },

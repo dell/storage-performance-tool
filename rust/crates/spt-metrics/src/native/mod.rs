@@ -154,6 +154,15 @@ impl MetricsConfig {
         Settings::read(config).map(Self)
     }
 
+    /// A load can have no more operations than the one that hands it its
+    /// objects, unless it repeats them.
+    pub fn follow(&mut self, before: &Self) {
+        let (own, most) = (&mut self.0.count_limit, before.0.count_limit);
+        if most > 0 && (*own == 0 || *own > most) {
+            *own = most;
+        }
+    }
+
     pub fn start(
         self,
         step_id: &str,
