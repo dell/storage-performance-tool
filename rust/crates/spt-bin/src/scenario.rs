@@ -424,13 +424,21 @@ impl Scenario {
             loads.clear();
         }
         let mut known = HashMap::new();
-        let creates = |config: &Config| {
-            kind == StepKind::Mixed || config.values()["load"]["op"]["type"] == "create"
-        };
-        // Loads have paths of their own.
-        config.settle_output(!kind.several() && creates(&config), &mut known)?;
-        for load in &mut loads {
-            load.settle_output(creates(load), &mut known)?;
+        // The others do not need it.
+        let creates =
+            |config: &Config| settings::operation(config.values(), kind) == Ok(OpType::Create);
+        let given = config.values()["item"]["output"]["path"].clone();
+        if loads.is_empty() && creates(&config) {
+            config.settle_output(&mut known)?;
+        }
+        // As in v5, loads share only the path that the step gives them.
+        for load in loads.iter_mut().rev().filter(|load| creates(load)) {
+            if load.values()["item"]["output"]["path"] == given {
+                load.settle_output(&mut known)?;
+                config.share_output(load);
+            } else {
+                load.settle_output(&mut HashMap::new())?;
+            }
         }
         let step = Resolved {
             config,

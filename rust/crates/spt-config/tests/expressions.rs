@@ -176,7 +176,7 @@ fn local_environment_is_explicit_and_isolated() {
     let mut step = local.clone();
     let overlay = json!({"item":{"output":{"path":"/%{env:get('S3_BUCKET')}"},"naming":{"seed":"%{int64:xor(env:get('COUNT_LIMIT'),1)}"}}});
     step.merge(&overlay).unwrap();
-    step.settle_output(true, &mut HashMap::new()).unwrap();
+    step.settle_output(&mut HashMap::new()).unwrap();
     assert_eq!(step.values()["item"]["output"]["path"], "/fixture");
     assert_eq!(step.values()["item"]["naming"]["seed"], 43);
     assert_eq!(step.evaluate_explicit_seed().unwrap(), Some(43));

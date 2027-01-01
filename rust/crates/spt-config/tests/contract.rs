@@ -179,10 +179,10 @@ fn failures_and_reporting_do_not_expose_credentials_or_mutate_credentials() {
     assert!(!c.check().unwrap_err().contains("canary"));
 }
 
-/// The path of a step with these settings.
-fn settled(config: &Config, creates: bool) -> Result<String, String> {
+/// The path of a step with these settings that creates objects.
+fn settled(config: &Config) -> Result<String, String> {
     let mut step = config.clone();
-    step.settle_output(creates, &mut HashMap::new())?;
+    step.settle_output(&mut HashMap::new())?;
     Ok(step.values()["item"]["output"]["path"]
         .as_str()
         .unwrap()
@@ -192,14 +192,14 @@ fn settled(config: &Config, creates: bool) -> Result<String, String> {
 #[test]
 fn the_path_of_a_step_names_a_bucket() {
     let mut c = Config::load().unwrap();
-    let mut check = |storage: &str, names: Value, creates, paths: [(&str, Option<&str>); 6]| {
+    let mut check = |storage: &str, names: Value, paths: [(&str, Option<&str>); 6]| {
         let storage = json!({"driver":{"type":storage},"targetBucket":{"names":names}});
         c.merge(&json!({"storage":storage})).unwrap();
         for (path, expected) in paths {
             c.merge(&json!({"item-output-path":path})).unwrap();
             // Until then, it is what somebody gave.
             assert_eq!(c.values()["item"]["output"]["path"], path);
-            let found = settled(&c, creates);
+            let found = settled(&c);
             assert_eq!(found.as_deref().ok(), expected, "{path}: {found:?}");
             if let Err(error) = found {
                 assert!(error.contains("must yield one bucket name"), "{error}");
@@ -225,12 +225,11 @@ fn the_path_of_a_step_names_a_bucket() {
         Some("/x/y/a/2"),
         Some(plain),
     ];
-    check("dummy-mock", json!([]), true, all(literal));
-    check("s3", json!([]), false, all(literal));
+    check("dummy-mock", json!([]), all(literal));
     let [_, second, .., last] = literal;
     // Only then does it have to start with a slash, as in v5.
     let strict = [Some("/b/2"), second, None, None, None, last];
-    check("s3", json!([]), true, all(strict));
+    check("s3", json!([]), all(strict));
     let listed = [
         Some("l/2"),
         Some("//l/a"),
@@ -239,7 +238,11 @@ fn the_path_of_a_step_names_a_bucket() {
         Some("/l/a/2"),
         Some(plain),
     ];
-    check("s3", json!(["l", "m"]), true, all(listed));
+    check("s3", json!(["l", "m"]), all(listed));
+    // The only name of a list will take the place of the empty one.
+    let mut one = listed;
+    (one[1], one[3]) = (literal[1], literal[3]);
+    check("s3", json!(["l"]), all(one));
 }
 
 #[test]
@@ -250,7 +253,7 @@ fn loads_share_what_an_expression_gave() {
     let mut known = HashMap::new();
     let path = |known: &mut _| {
         let mut load = c.clone();
-        load.settle_output(true, known).unwrap();
+        load.settle_output(known).unwrap();
         load.values()["item"]["output"]["path"].clone()
     };
     let first = path(&mut known);
@@ -262,7 +265,7 @@ fn loads_share_what_an_expression_gave() {
 fn expressions_match_java_and_resolve_shipped_initializers() {
     let mut c = Config::load().unwrap();
     assert!(c.values()["item"]["naming"]["seed"].is_i64());
-    let path = settled(&c, false).unwrap();
+    let path = settled(&c).unwrap();
     assert_eq!(path.len(), 19);
     assert_eq!(&path[8..9], ".");
     assert_eq!(&path[15..16], ".");
@@ -278,7 +281,7 @@ fn expressions_match_java_and_resolve_shipped_initializers() {
         "storage-net-http-headers-X-Trace":"%{string:join('-', 'one', 'two')}"})).unwrap();
     assert_eq!(c.values()["item"]["naming"]["seed"], 5);
     assert_eq!(c.values()["item"]["naming"]["prefix"], "part-0012-");
-    assert_eq!(settled(&c, true).unwrap(), "/bucket-2/2a");
+    assert_eq!(settled(&c).unwrap(), "/bucket-2/2a");
     assert_eq!(
         c.values()["storage"]["net"]["http"]["headers"]["X-Trace"],
         "one-two"

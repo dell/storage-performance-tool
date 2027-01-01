@@ -235,7 +235,7 @@ impl Counts {
 /// The buckets of a meter that have something in them, which are few. A cut of
 /// very many meters needs no more, as their difference defines a window.
 #[derive(Default)]
-pub(super) struct Bins(Vec<(usize, u64)>);
+pub(super) struct Bins(pub(super) Vec<(usize, u64)>);
 
 impl Bins {
     fn of(shards: &[Shard], meter: fn(&Shard) -> &Meter) -> Self {

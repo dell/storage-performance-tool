@@ -94,8 +94,12 @@ pub fn divide(path: &str) -> (&str, &str) {
 
 /// Why a path cannot say which bucket it has, as in v5.
 pub fn is_dynamic(path: &str) -> bool {
-    let bucket = divide(path.trim_start_matches('/')).0;
-    MARKERS.iter().any(|marker| bucket.contains(marker))
+    has_marker(divide(path.trim_start_matches('/')).0)
+}
+
+/// Whether there is an expression in a text.
+pub fn has_marker(text: &str) -> bool {
+    MARKERS.iter().any(|marker| text.contains(marker))
 }
 
 /// The buckets of a set in order, for a message.
