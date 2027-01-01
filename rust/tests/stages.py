@@ -249,9 +249,9 @@ def a_repeated_object_is_listed_once(run, work):
                 assert r.code == 0 and ("READ", 24) in r.succeeded(), r.output
                 assert sorted(listed(out)) == sorted(objects) and r.custody()["listed"] == len(objects), listed(out)
                 assert kind != "Weighted" or sorted(listed(other)) == sorted(requests(r, "PUT")), listed(other)
-    # Its last operation has failed.
+    # Its last operation has failed. Only one lane asks for the objects in order.
     out.unlink()
-    r = run(script(work, "", [], *alone[:-1], f"--item-output-file={out}"), objects=objects,
+    r = run(script(work, "", [], *alone, "--storage-driver-limit-concurrency=1"), objects=objects,
             damage=lambda number, path, *_: "broken" if number > 18 and path == min(objects) else None)
     assert r.code == 0 and sorted(listed(out)) == sorted(objects)[1:], r.output
 
