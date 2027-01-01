@@ -90,11 +90,17 @@ impl Flags {
             return Err("--cleanup cannot be used with --read-items-file or --delete-items-file: spt did not create those objects".into());
         }
         let [pool, deletes] = files;
+        // An earlier run may have created the objects of the DELETE list with
+        // the same naming settings. New ones must not take their place.
+        let apart = deletes.as_ref().map(|_| plan.own_prefix("seed"));
         let pool = match pool {
             Some(file) => file.clone(),
             None => {
                 let step = plan.push("seed", "PreconditionLoad", "create");
                 step["load"]["op"]["limit"]["count"] = json!(self.seed_objects.unwrap_or(2500));
+                if let Some(prefix) = apart {
+                    step["item"]["naming"]["prefix"] = json!(prefix);
+                }
                 plan.save("items.csv")
             }
         };

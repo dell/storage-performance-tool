@@ -36,7 +36,7 @@ class Storage(rdma_integrity.Storage):
 
     def do_HEAD(self):
         if "/" not in self.target()[0][1:]:
-            return self.reply(404 if self.target()[0] == "/gone" else 200)
+            return self.reply(404 if self.target()[0] in ("/gone", "/new") else 200)
         path = self.note()
         self.reply(200 if path in self.server.objects else 404)
 
@@ -107,12 +107,12 @@ def case(function):
     return function
 
 
-def script(work, weights, limits, *args, pool=None, path=None, deletes=None, more=None):
+def script(work, weights, limits, *args, pool=None, path=None, deletes=None, more=None, output="/fixture"):
     """A mixed step of an own script, on the engine command."""
     op = {"weights": {"get": 0, "put": 0, "delete": 0, "stat": 0} | weights}
     if deletes:
         op["delete"] = {"input": {"file": str(deletes)}}
-    item = {"data": {"size": "10KB"}, "output": {"path": "/fixture"}}
+    item = {"data": {"size": "10KB"}, "output": {"path": output}}
     if pool:
         item["input"] = {"file": str(pool), **({"path": path} if path else {})}
     config = {"load": {"op": op, "step": {"id": "mix", "limit": limits}}, "item": item, **(more or {})}
@@ -259,6 +259,37 @@ def a_fixed_naming_seed_leaves_the_seeded_objects(run, work):
 
 
 @case
+def seeds_leave_the_objects_to_delete(run, work):
+    """An earlier run with the same naming settings has created them."""
+    objects = {f"/fixture/a/{n}": body for n, body in zip(range(6, 16), stored(10).values())}
+    naming = {"type": "serial", "seed": 5, "prefix": "a/"}
+    r = run(["mixed", "-d", "1s", "-t", "2", "-o", "1KiB", "--seed-objects", "10", "--prefix-shards", "0",
+             f"--delete-items-file={listing(work, objects, objects, 'old')}", "--engine-override=load.op.limit.count=200",
+             *(f"--engine-override=item.naming.{key}={value}" for key, value in naming.items())], objects=objects)
+    puts, rows = requests(r, "PUT"), r.rows()
+    assert r.code == 0 and all(int(row["CountFail"]) == 0 for row in rows.values()), (r.output, rows)
+    assert set(requests(r, "GET", "HEAD")) <= set(puts[:10]) and all(path.startswith("/fixture/a/") for path in puts), puts
+
+
+@case
+def the_last_config_names_the_list_to_delete(run, work):
+    """Whether it names the setting with a path or with objects."""
+    objects = stored(30)
+    parts = [sorted(objects)[i:i + 10] for i in (0, 10, 20)]
+    pool, old, new = (listing(work, objects, part, name) for part, name in zip(parts, ("pool", "old", "new")))
+    args = script(work, {"get": 50, "delete": 50}, {}, pool=pool)
+    source = work.with_name(work.name + ".js")
+    step = source.read_text().removesuffix(".run();\n")
+    flat = {"load-op-delete-input-file": str(old), "load-op-limit-count": 50}
+    nested = {"load": {"op": {"delete": {"input": {"file": str(new)}}, "limit": {"count": 40}}}}
+    for first, last, count, listed in ((flat, nested, 40, parts[2]), (nested, flat, 50, parts[1])):
+        source.write_text(f"{step}.config({json.dumps(first)}).config({json.dumps(last)}).run();\n")
+        r = run(args, objects=objects)
+        assert r.code == 0 and r.count["GET"] + r.count["DELETE"] == count, (r.output, r.count)
+        assert set() < set(requests(r, "REMOVED")) <= set(listed), r.log
+
+
+@case
 def equal_settings_never_give_equal_names(run, work):
     """Each of three steps with the same naming seed leaves alone what the one before has created."""
     # Serial numbers below zero give the same names as those above.
@@ -287,6 +318,10 @@ def every_bucket_is_checked_before_the_first_operation(run, work):
     gone.write_text("/gone/a,0,1,0/0\n")
     r = run(script(work, {"get": 50, "delete": 50}, {}, "--load-op-limit-count=10",
                    pool=listing(work, objects, objects, "pool"), deletes=gone), objects=objects)
+    assert r.code == 1 and "target bucket does not exist" in r.output and not r.log, (r.output, r.log)
+    # Nor does the step create a bucket for its own objects before that.
+    r = run(script(work, {"get": 50, "put": 50}, {}, "--load-op-limit-count=10", pool=gone, output="/new",
+                   more={"storage": {"targetBucket": {"provision": True}}}), objects=objects)
     assert r.code == 1 and "target bucket does not exist" in r.output and not r.log, (r.output, r.log)
 
 
@@ -355,8 +390,9 @@ def workers_share_both_lists(run, work):
         bare.write_text(bare.read_text().replace("/fixture/", ""))
         r = run(script(work, {"get": 60, "delete": 40}, {}, "--load-op-limit-count=60", *workers.args, pool=bare, path="/fixture",
                        deletes=inventory(work, {path: objects[path] for path in deletes}, "manifest")), objects=objects)
-        assert r.code == 0 and set(requests(r, "GET")) <= set(pool) and r.count["GET"] == 36, r.output
-        assert set(requests(r, "REMOVED")) <= set(deletes) and r.count["DELETE"] == 24, r.log
+        # Each worker has its own order, so 20 operations can have any shares.
+        assert r.code == 0 and r.count["GET"] + r.count["DELETE"] == 60 and not requests(r, "ABSENT"), r.output
+        assert set() < set(requests(r, "GET")) <= set(pool) and set() < set(requests(r, "REMOVED")) <= set(deletes), r.log
         # Every worker needs an object to read.
         r = run(["mixed", "-d", "1s", f"--read-items-file={listing(work, objects, pool[:2], 'two')}", *workers.args],
                 objects=stored(40))

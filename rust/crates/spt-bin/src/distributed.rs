@@ -14,10 +14,10 @@ fn resolve(
     run: Option<&Run>,
     hosts: &[&str],
     class: &str,
-    overlay: &serde_json::Value,
+    overlays: &[serde_json::Value],
     appended: &[serde_json::Value],
 ) -> Result<(Config, StepKind), StepError> {
-    let (mut config, kind) = scenario.resolve(class, overlay, appended)?;
+    let (mut config, kind) = scenario.resolve(class, overlays, appended)?;
     scenario.check_submission(&config)?;
     let node = &config.values()["load"]["step"]["node"];
     let workers = &node["addrs"];
@@ -127,12 +127,15 @@ pub fn resolve_steps(
     }
     let Some(run) = run else {
         return Ok(vec![
-            resolve(scenario, None, &hosts, "Load", &json!({}), &[]).map_err(step_error)?,
+            resolve(scenario, None, &hosts, "Load", &[], &[]).map_err(step_error)?,
         ]);
     };
     run.steps
         .iter()
-        .map(|step| resolve(scenario, Some(run), &hosts, &step.class, &step.overlay, &[]))
+        .map(|step| {
+            let overlay = std::slice::from_ref(&step.overlay);
+            resolve(scenario, Some(run), &hosts, &step.class, overlay, &[])
+        })
         .collect::<Result<_, _>>()
         .map_err(step_error)
 }

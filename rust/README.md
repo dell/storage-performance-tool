@@ -180,7 +180,9 @@ spt run mixed -b bench -e https://store.example -t 16 -d 2m --read-items-file it
   than PUT only with such a file.
 - PUT and DELETE never touch what GET and STAT read, as long as no object is in
   both files. With such a file, the names of new objects have a random part
-  after `item.naming.prefix`, so they never replace those of an earlier step.
+  after `item.naming.prefix`, and with `--delete-items-file` the names of seeded
+  objects have the time of the run, so they never replace those of an earlier
+  step.
 - `put-remaining.csv` in the step directory lists every object that the step
   created, as in v5. This includes those that it deleted again.
 - `--cleanup` deletes the seeded and the created objects. It cannot be

@@ -892,6 +892,20 @@ fn mixed_takes_existing_objects_from_files() {
 }
 
 #[test]
+fn mixed_seeds_do_not_replace_the_objects_to_delete() {
+    let prefix = |more: &str| {
+        let plan = run(&format!("run mixed -d 1m --seed-objects 3 {more}"));
+        let seed = &plan.steps[0].overlay["item"]["naming"]["prefix"];
+        seed.as_str().map(str::to_owned)
+    };
+    assert_eq!(prefix(""), None);
+    let own = prefix("--delete-items-file old.csv").unwrap();
+    assert!(own.starts_with("seed-2") && own.ends_with('-'), "{own}");
+    let given = prefix("--delete-items-file old.csv --engine-override item.naming.prefix=a/");
+    assert!(given.unwrap().starts_with("a/seed-2"));
+}
+
+#[test]
 fn mixed_refuses_what_v5_refuses() {
     let some = "--read-items-file pool.csv";
     for (flags, reason) in [

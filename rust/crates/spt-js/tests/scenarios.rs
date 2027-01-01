@@ -53,6 +53,24 @@ fn compile_shipped_scenarios_without_running_them() {
     assert!(validate(&" ".repeat(1024 * 1024 + 1)).is_err());
 }
 
+/// The settings of a step, as far as they have the same form.
+fn one(configs: Vec<Value>) -> Value {
+    fn add(to: &mut Value, patch: Value) {
+        match (to, patch) {
+            (Value::Object(to), Value::Object(patch)) => {
+                for (key, value) in patch {
+                    add(to.entry(key).or_insert(Value::Null), value);
+                }
+            }
+            (to, patch) => *to = patch,
+        }
+    }
+    configs.into_iter().fold(json!({}), |mut all, patch| {
+        add(&mut all, patch);
+        all
+    })
+}
+
 fn collect(script: &str, trusted: bool) -> Result<Vec<(String, Value)>, String> {
     let mut steps = vec![];
     let defaults =
@@ -65,7 +83,7 @@ fn collect(script: &str, trusted: bool) -> Result<Vec<(String, Value)>, String> 
         Arc::default(),
         |load| {
             assert!(load.appended.is_empty());
-            steps.push((load.class, load.config));
+            steps.push((load.class, one(load.config)));
             Ok(())
         },
     )?;
@@ -227,7 +245,7 @@ fn appended_settings_stay_apart() {
     run(script, &mut steps).unwrap();
     let load = |appended: &[Value]| Load {
         class: "MixedLoad".into(),
-        config: json!({"a":1,"b":{"c":2}}),
+        config: vec![json!({"a":1}), json!({"b":{"c":2}})],
         appended: appended.to_vec(),
     };
     let first = json!({"b":{"d":3}});
@@ -241,10 +259,7 @@ fn appended_settings_stay_apart() {
         ("ReadLoad.append({}).run()", "ReadLoad"),
         ("MixedLoad.append({}).config({}).run()", "config() has to"),
         ("MixedLoad.append(7).run()", "configuration object"),
-        (
-            "MixedLoad.append({load:{op:{type:'update'}}}).run()",
-            "unsupported load operation",
-        ),
+        ("MixedLoad.config(7).run()", "configuration object"),
     ] {
         let error = run(script, &mut steps).unwrap_err();
         assert!(error.contains(expected), "{script}: {error}");
@@ -263,10 +278,6 @@ fn diagnostics_and_resource_bounds() {
         ("throw {}", "uncaught JavaScript value"),
         ("PipelineLoad.append({}).run()", "PipelineLoad"),
         ("ReadVerifyLoad.run()", "ReadVerifyLoad"),
-        (
-            "Load.config({load:{op:{type:'update'}}}).run()",
-            "unsupported load operation",
-        ),
         (
             "Promise.resolve().then(() => Load.run()); 1",
             "asynchronous",

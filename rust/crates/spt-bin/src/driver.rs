@@ -289,6 +289,19 @@ pub(crate) fn bucket_name(path: &str) -> Result<&str, &'static str> {
         .ok_or("missing target bucket")
 }
 
+/// Whether S3 can have an object with the longest path that a step creates.
+pub(crate) fn check_key(path: &str) -> Result<(), String> {
+    let bucket = bucket_name(path)?;
+    let length = path.len() - bucket.len() - 2;
+    if length > spt_driver_s3::MAX_KEY {
+        return Err(format!(
+            "item.naming and item.output.path give object keys of up to {length} bytes, and S3 allows {}",
+            spt_driver_s3::MAX_KEY
+        ));
+    }
+    Ok(())
+}
+
 /// The bucket of the first item, as a request path.
 pub(crate) fn first_bucket(items: &Items) -> Result<String, String> {
     let mut path = String::new();

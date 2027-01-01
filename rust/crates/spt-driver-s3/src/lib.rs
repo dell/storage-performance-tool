@@ -15,6 +15,9 @@ use std::fmt;
 use std::sync::Arc;
 use std::time::SystemTime;
 
+/// The longest object key that S3 allows, in bytes.
+pub const MAX_KEY: usize = 1024;
+
 #[derive(Clone)]
 pub struct ClientConfig {
     endpoint: spt_http::Endpoint,
@@ -393,7 +396,7 @@ impl Client {
         let valid = match key {
             None => matches!(method, "PUT" | "HEAD") && body.is_empty(),
             Some(key) => {
-                (1..=1024).contains(&key.len())
+                (1..=MAX_KEY).contains(&key.len())
                     && (method == "PUT"
                         || (matches!(method, "GET" | "HEAD" | "DELETE") && body.is_empty()))
             }
