@@ -530,6 +530,24 @@ def steps_that_cannot_work_are_refused(run, work):
 
 
 @case
+def only_a_name_without_a_path_needs_the_input_path(run, work):
+    objects = stored(4)
+    items, out = (work.with_name(f"{work.name}-{name}.csv") for name in ("items", "out"))
+    rows = [f"{path},0,{len(v[-1][1])},0/0\n" for path, v in objects.items()]
+    with fleet(work) as workers:
+        for more in ([], workers.args):
+            for bare in (False, True):
+                out.unlink(missing_ok=True)
+                items.write_text("".join(rows) + "k,0,5,0/0\n" * bare)
+                step = ["--load-op-type=read", f"--item-input-file={items}", "--item-input-path=/fixture/a,b", f"--item-output-file={out}"]
+                r = run(script(work, "", [], *step, *more), objects=objects)
+                if bare:
+                    assert r.code == 1 and "item.input.path cannot have a comma" in r.output and not r.log, r.output
+                else:
+                    assert r.code == 0 and sorted(listed(out)) == sorted(objects), r.output
+
+
+@case
 def bound_paths_do_the_same(run, work):
     device = fake(Run.options)
     objects = stored(20, 20000)

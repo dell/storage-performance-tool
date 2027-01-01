@@ -9,12 +9,18 @@ pub const MAX_ROW: usize = 8192;
 const CACHE_BYTES: u64 = 4 * 1024 * 1024;
 const MAX_OFFSETS: usize = 1 << 18;
 
-/// Returns the row's length and item size, or no length at the end.
+/// What a whole list has to know about one of its rows.
+struct Listed {
+    size: u64,
+    bare: bool,
+}
+
+/// Returns the row's length and what it lists, or nothing at the end.
 fn read_row(
     reader: &mut impl BufRead,
     line: &mut Vec<u8>,
     count: u64,
-) -> Result<(usize, u64), String> {
+) -> Result<(usize, Option<Listed>), String> {
     line.clear();
     let n = reader
         .by_ref()
@@ -22,7 +28,7 @@ fn read_row(
         .read_until(b'\n', line)
         .map_err(|_| format!("cannot read items file line {}", count + 1))?;
     if n == 0 {
-        return Ok((0, 0));
+        return Ok((0, None));
     }
     if n > MAX_ROW {
         return Err(format!(
@@ -30,8 +36,12 @@ fn read_row(
             count + 1
         ));
     }
-    let size = Row::parse(line, count)?.size;
-    Ok((n, size as u64))
+    let row = Row::parse(line, count)?;
+    let listed = Listed {
+        size: row.size as u64,
+        bare: !has_path(row.name),
+    };
+    Ok((n, Some(listed)))
 }
 
 /// Read the listed size under the same validation as workload preparation.
@@ -128,6 +138,8 @@ pub(crate) struct Manifest {
     storage: Storage,
     starts: Starts,
     sizes: SizeBounds,
+    /// Whether any row names an object without a path of its own.
+    bare: bool,
 }
 
 impl Manifest {
@@ -149,6 +161,7 @@ impl Manifest {
         let mut cached = resident(meta.len());
         let mut starts = Starts::new();
         let mut sizes = SizeBounds::default();
+        let mut bare = false;
         let mut pos = 0u64;
         let mut line = Vec::new();
         loop {
@@ -156,10 +169,10 @@ impl Manifest {
                 return Err("inventory preparation cancelled".into());
             }
             let count = sizes.items;
-            let (n, size) = read_row(&mut reader, &mut line, count)?;
-            if n == 0 {
+            let (n, listed) = read_row(&mut reader, &mut line, count)?;
+            let Some(listed) = listed else {
                 break;
-            }
+            };
             starts.add(count, pos);
             pos += n as u64;
             if pos > meta.len() {
@@ -168,7 +181,8 @@ impl Manifest {
             if let Some(bytes) = &mut cached {
                 bytes.extend_from_slice(&line);
             }
-            sizes.record(size);
+            sizes.record(listed.size);
+            bare |= listed.bare;
         }
         if pos != meta.len() {
             return Err("items file changed during preparation".into());
@@ -181,7 +195,12 @@ impl Manifest {
             storage,
             starts,
             sizes,
+            bare,
         })
+    }
+
+    pub(crate) fn has_bare(&self) -> bool {
+        self.bare
     }
 
     pub(crate) fn len(&self) -> u64 {
@@ -240,6 +259,13 @@ impl Manifest {
             }
         }
     }
+}
+
+/// Whether the name of an existing object is a whole path. As in
+/// OperationImpl, no configured one comes before it then.
+#[inline]
+pub(crate) fn has_path(name: &str) -> bool {
+    name.rfind('/').is_some_and(|i| i > 0)
 }
 
 pub(crate) struct Row<'a> {
