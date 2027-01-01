@@ -4,7 +4,7 @@ mod rpc;
 mod server;
 mod steps;
 pub(crate) use steps::engine_drain;
-pub use steps::{Finished, Prepared, Progress, StepInput, Steps};
+pub use steps::{Finished, LoadInput, Prepared, Progress, StepInput, Steps};
 pub use wire::{Artifact, InspectNics, Phase};
 #[cfg(test)]
 mod tests;
@@ -26,7 +26,7 @@ pub use server::{Stop, Worker};
 pub const BASE_DRAIN: Duration = Duration::from_secs(30);
 pub const IDLE_EXIT_TIMEOUT: Duration = Duration::from_secs(BASE_DRAIN.as_secs() + 5);
 
-const PROTOCOL: u32 = 12;
+const PROTOCOL: u32 = 13;
 /// An explicit negative reply from a worker with an inspector. It is
 /// informational only for a listing, never sufficient for plan admission.
 pub const NIC_REPORT_UNAVAILABLE: &[u8] = b"null";

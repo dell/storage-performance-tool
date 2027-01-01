@@ -17,6 +17,9 @@ use serde::{Deserialize, Serialize};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use time::OffsetDateTime;
 
+/// The most loads that a step can have.
+pub const MOST_LOADS: usize = 64;
+
 /// What a step does apart from running the operation type that its settings
 /// name.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -38,6 +41,15 @@ impl StepKind {
     /// Whether the step has loads with settings of their own.
     pub fn several(self) -> bool {
         matches!(self, Self::Pipeline | Self::Weighted)
+    }
+
+    /// Whether such a step can have so many loads.
+    pub fn allows(self, loads: usize) -> bool {
+        if self.several() {
+            (1..=MOST_LOADS).contains(&loads)
+        } else {
+            loads == 1
+        }
     }
 }
 

@@ -29,11 +29,11 @@ fn input(with_inventory: bool) -> StepInput {
             .remove(0)
     });
     StepInput {
-        config: base.for_participant(&[]),
-        inventory,
-        deletes: None,
-        output: false,
         kind: StepKind::Ordinary,
+        loads: vec![LoadInput {
+            inventory,
+            ..LoadInput::new(base.for_participant(&[]))
+        }],
     }
 }
 
@@ -70,9 +70,10 @@ async fn session(lease: Duration, state: Arc<Counters>) -> (DuplexStream, Contro
     let exit = tokio::spawn(worker.serve_with_steps(LONG, move |_, steps| {
         steps.run(100_000, move |input, _| {
             state.preparing.fetch_add(1, Ordering::SeqCst);
-            if let Some(inventory) = input.inventory {
+            let [load] = <[_; 1]>::try_from(input.loads).ok()?;
+            if let Some(inventory) = load.inventory {
                 let plan = inventory
-                    .prepare(&input.config, spt_core::OpType::Read)
+                    .prepare(&load.config, spt_core::OpType::Read)
                     .ok()?;
                 assert_eq!(plan.open().ok()?.len(), Some(2000));
             }
@@ -313,7 +314,10 @@ async fn step_authentication_and_sequence_cover_other_connections() {
         sequence,
         step: 1,
         action: Some(Action::Begin(Begin {
-            settings_bytes: 10,
+            loads: vec![wire::Load {
+                settings_bytes: 10,
+                ..Default::default()
+            }],
             ..Default::default()
         })),
     };
@@ -365,7 +369,9 @@ fn list(rows: usize) -> crate::inventory::Inventory {
     for i in 0..rows {
         writeln!(file, "/bucket/item{i},a,1,0/0").unwrap();
     }
-    let base = Config::load().unwrap();
+    let mut base = Config::load().unwrap();
+    // Only these may be empty.
+    base.merge(&json!({"load-op-type":"delete"})).unwrap();
     crate::LinearPlan::new(&base)
         .unwrap()
         .scatter_checked(file, &AtomicBool::new(false), |_, _| Ok(()))
@@ -381,10 +387,11 @@ async fn a_mixed_step_gets_both_of_its_lists() {
         let exit = tokio::spawn(worker.serve_with_steps(LONG, move |_, steps| {
             steps.run(1 << 21, move |input, stop| {
                 assert_eq!(input.kind, StepKind::Mixed);
-                for (inventory, rows) in [(input.inventory, pool), (input.deletes, deletes)] {
+                let [load] = <[_; 1]>::try_from(input.loads).ok()?;
+                for (inventory, rows) in [(load.inventory, pool), (load.deletes, deletes)] {
                     assert_eq!(inventory.is_some(), rows > 0);
                     if let Some(inventory) = inventory {
-                        let plan = inventory.prepare_existing(&input.config, stop).ok()?;
+                        let plan = inventory.prepare_existing(&load.config, stop).ok()?;
                         assert_eq!(plan.open().ok()?.len(), Some(rows as u64));
                     }
                 }
@@ -392,12 +399,10 @@ async fn a_mixed_step_gets_both_of_its_lists() {
             })
         }));
         let mut client = Controller::open(&contact, key, &build()).await.unwrap();
-        let mixed = StepInput {
-            inventory: (pool > 0).then(|| list(pool)),
-            deletes: (deletes > 0).then(|| list(deletes)),
-            kind: StepKind::Mixed,
-            ..input(false)
-        };
+        let mut mixed = input(false);
+        mixed.kind = StepKind::Mixed;
+        mixed.loads[0].inventory = (pool > 0).then(|| list(pool));
+        mixed.loads[0].deletes = (deletes > 0).then(|| list(deletes));
         client.prepare(1, mixed).await.unwrap();
         until(&mut client, 1, Phase::Prepared).await;
         client.cancel().await.unwrap();
@@ -408,13 +413,71 @@ async fn a_mixed_step_gets_both_of_its_lists() {
 #[tokio::test]
 async fn only_a_mixed_step_may_name_objects_to_delete() {
     let (pipe, mut client, exit) = session(LONG, Arc::default()).await;
-    let other = StepInput {
-        deletes: Some(list(1)),
-        ..input(true)
-    };
+    let mut other = input(true);
+    other.loads[0].deletes = Some(list(1));
     assert!(client.prepare(1, other).await.is_err());
     drop(pipe);
     assert!(timeout(LONG, exit).await.unwrap().unwrap().is_err());
+}
+
+#[tokio::test]
+async fn several_loads_arrive_with_their_own_settings_and_lists() {
+    // Rows of each list. Zero is an empty list, unlike none at all.
+    let lists = [Some(3), None, Some(20_000), Some(0), Some(1)];
+    for (kind, lists) in [
+        (StepKind::Weighted, &lists[..]),
+        (StepKind::Pipeline, &[Some(30_000), None, None]),
+    ] {
+        let expected = lists.to_vec();
+        let (_pipe, key, worker, contact) = bind(LONG).await;
+        let exit = tokio::spawn(worker.serve_with_steps(LONG, move |_, steps| {
+            steps.run(1 << 21, move |step, _| {
+                assert_eq!((step.kind, step.loads.len()), (kind, expected.len()));
+                assert!(!step.idle());
+                for (i, (load, rows)) in step.loads.iter().zip(&expected).enumerate() {
+                    let id = &load.config.values()["load"]["step"]["id"];
+                    assert_eq!(id, &format!("load{i}"));
+                    let list = load.inventory.as_ref().map(|list| list.description().rows);
+                    assert_eq!((list, load.output), (*rows, i % 2 == 1));
+                }
+                Some(Work(Arc::default()))
+            })
+        }));
+        let mut client = Controller::open(&contact, key, &build()).await.unwrap();
+        let loads = lists.iter().enumerate().map(|(i, rows)| {
+            let mut load = input(false).loads.remove(0);
+            let id = json!({"load-step-id":format!("load{i}")});
+            load.config.merge(&id).unwrap();
+            load.inventory = rows.map(|rows| list(rows as usize));
+            load.output = i % 2 == 1;
+            load
+        });
+        let loads = loads.collect();
+        client.prepare(1, StepInput { kind, loads }).await.unwrap();
+        until(&mut client, 1, Phase::Prepared).await;
+        client.cancel().await.unwrap();
+        assert_eq!(exit.await.unwrap().unwrap(), Stop::Cancelled);
+    }
+}
+
+#[tokio::test]
+async fn a_kind_of_step_limits_its_loads_and_their_lists() {
+    let none = || input(false).loads.remove(0);
+    let listed = || input(true).loads.remove(0);
+    let many = || (0..=spt_core::MOST_LOADS).map(|_| none()).collect();
+    for (kind, loads) in [
+        (StepKind::Ordinary, vec![none(), none()]),
+        (StepKind::Mixed, vec![none(), none()]),
+        (StepKind::Weighted, vec![]),
+        (StepKind::Weighted, many()),
+        // The second load gets its objects from the first.
+        (StepKind::Pipeline, vec![listed(), listed()]),
+    ] {
+        let (pipe, mut client, exit) = session(LONG, Arc::default()).await;
+        assert!(client.prepare(1, StepInput { kind, loads }).await.is_err());
+        drop(pipe);
+        assert!(timeout(LONG, exit).await.unwrap().unwrap().is_err());
+    }
 }
 
 #[tokio::test]
@@ -440,7 +503,10 @@ async fn invalid_transfers_never_reach_preparation() {
             .step(
                 1,
                 Action::Begin(Begin {
-                    settings_bytes: 20_000,
+                    loads: vec![wire::Load {
+                        settings_bytes: 20_000,
+                        ..Default::default()
+                    }],
                     ..Default::default()
                 }),
             )

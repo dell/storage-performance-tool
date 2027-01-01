@@ -9,7 +9,7 @@ mod json;
 pub use json::idle_json;
 mod merge;
 mod meter;
-pub use merge::{Contribution, FleetMetrics, Measurement};
+pub use merge::{Contribution, FleetMetrics, FleetRow, FleetRows, Measurement};
 mod steady;
 #[cfg(test)]
 mod tests;

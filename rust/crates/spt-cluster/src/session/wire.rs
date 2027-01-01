@@ -30,10 +30,11 @@ pub struct Ack {
     #[prost(uint64, tag = "1")]
     pub sequence: u64,
 }
-/// Step ordinals start at one within a launch. Transfer settings first,
-/// then inventory and deletes, using a contiguous offset over all of them.
+/// Step ordinals start at one within a launch. Transfer one load after the
+/// other, its settings first, then inventory and deletes, using a contiguous
+/// offset over all of them.
 #[allow(clippy::all)]
-#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+#[derive(Clone, PartialEq, ::prost::Message)]
 pub struct StepRequest {
     #[prost(uint64, tag = "1")]
     pub sequence: u64,
@@ -48,7 +49,7 @@ pub struct StepRequest {
 /// Nested message and enum types in `StepRequest`.
 pub mod step_request {
     #[allow(clippy::all)]
-    #[derive(Clone, PartialEq, Eq, Hash, ::prost::Oneof)]
+    #[derive(Clone, PartialEq, ::prost::Oneof)]
     pub enum Action {
         #[prost(message, tag = "3")]
         Begin(super::Begin),
@@ -97,19 +98,27 @@ pub struct Setup {
     pub provision: bool,
 }
 #[allow(clippy::all)]
-#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+#[derive(Clone, PartialEq, ::prost::Message)]
 pub struct Begin {
+    #[prost(enumeration = "StepKind", tag = "1")]
+    pub kind: i32,
+    /// One, unless the step is a pipeline or weighted.
+    #[prost(message, repeated, tag = "2")]
+    pub loads: ::prost::alloc::vec::Vec<Load>,
+}
+#[allow(clippy::all)]
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct Load {
     #[prost(uint32, tag = "1")]
     pub settings_bytes: u32,
     #[prost(message, optional, tag = "2")]
     pub inventory: ::core::option::Option<Inventory>,
-    #[prost(bool, tag = "3")]
-    pub output: bool,
-    #[prost(enumeration = "StepKind", tag = "4")]
-    pub kind: i32,
     /// Only for a mixed step: existing objects that it deletes first.
-    #[prost(message, optional, tag = "5")]
+    #[prost(message, optional, tag = "3")]
     pub deletes: ::core::option::Option<Inventory>,
+    /// Whether to return a list of the objects that it finished.
+    #[prost(bool, tag = "4")]
+    pub output: bool,
 }
 #[allow(clippy::all)]
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]

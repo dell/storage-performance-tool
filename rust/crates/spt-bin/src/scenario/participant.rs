@@ -10,7 +10,7 @@ use spt_core::StepKind;
 use spt_integrity::tables::{FAILURES, PERFORMANCE};
 use std::{
     fs::File,
-    io::Write,
+    io::{self, Seek, SeekFrom, Write},
     os::unix::fs::PermissionsExt,
     path::Path,
     sync::{
@@ -24,7 +24,8 @@ pub struct Participant {
     step: Option<PreparedStep>,
     idle_paths: Option<File>,
     root: TempDir,
-    output: bool,
+    /// Whether the controller wants the finished objects of each load.
+    outputs: Vec<bool>,
     progress: Progress,
 }
 
@@ -35,47 +36,61 @@ pub fn prepare(input: StepInput, stop: &AtomicBool, workspace: &Path) -> Option<
         return None;
     }
     let (kind, idle) = (input.kind, input.idle());
-    let config = input.config;
-    config.check_participant().ok()?;
-    settings::verify(config.values(), true, kind).ok()?;
-    let op = settings::operation(config.values(), kind).ok()?;
-    let canonical = integrity::Settings::parse(config.values(), op, kind)
-        .ok()?
-        .is_some();
-    let prepare = |data: Option<Inventory>| {
-        data.map(|data| match kind {
-            StepKind::Mixed => data.prepare_existing(&config, stop),
-            _ if canonical => data.prepare_manifest(&config, op, stop),
-            _ => data.prepare_until(&config, op, stop),
-        })
-        .transpose()
-        .ok()
-    };
-    let received = Received {
-        items: prepare(input.inventory)?,
-        deletes: prepare(input.deletes)?,
-    };
+    if !kind.allows(input.loads.len()) {
+        return None;
+    }
+    let mut configs = Vec::with_capacity(input.loads.len());
+    let mut received = Vec::with_capacity(input.loads.len());
+    let mut outputs = Vec::with_capacity(input.loads.len());
+    for load in input.loads {
+        let config = load.config;
+        config.check_participant().ok()?;
+        settings::verify(config.values(), true, kind).ok()?;
+        let op = settings::operation(config.values(), kind).ok()?;
+        let canonical = integrity::Settings::parse(config.values(), op, kind)
+            .ok()?
+            .is_some();
+        let prepare = |data: Option<Inventory>| {
+            data.map(|data| match kind {
+                StepKind::Mixed => data.prepare_existing(&config, stop),
+                _ if canonical => data.prepare_manifest(&config, op, stop),
+                _ => data.prepare_until(&config, op, stop),
+            })
+            .transpose()
+            .ok()
+        };
+        received.push(Received {
+            items: prepare(load.inventory)?,
+            deletes: prepare(load.deletes)?,
+        });
+        outputs.push(load.output);
+        configs.push(config);
+    }
     let root = tempfile::Builder::new()
         .prefix("spt-step-")
         .permissions(std::fs::Permissions::from_mode(0o700))
         .tempdir_in(workspace)
         .ok()?;
-    let run = config.values()["run"]["id"].as_i64()?;
-    let resolved = Resolved::received(kind, vec![config])?;
+    let resolved = Resolved::received(kind, configs)?;
+    let run = resolved.config.values()["run"]["id"].as_i64()?;
     let home = root.path().to_owned();
-    let mut validated = ValidatedStep::resolved(&resolved, home, true, vec![received]).ok()?;
+    let mut validated = ValidatedStep::resolved(&resolved, home, true, received).ok()?;
     // An empty shard has no object from which to infer a bucket. It
     // still has to resolve and bind every path before voting Prepared.
-    let mut idle_paths = None;
-    if idle
-        && let Some(load) = validated.loads.first_mut()
-        && let Some(target) = load.target.take()
-        && let Some(paths) = target
-            .idle_paths(&mut load.limits, &|| stop.load(Ordering::Acquire))
-            .ok()?
-    {
-        idle_paths = Some(paths.idle_csv(run, &validated.id).ok()?);
+    let mut bound = Vec::new();
+    for (i, load) in validated.loads.iter_mut().enumerate().filter(|_| idle) {
+        if let Some(target) = load.target.take()
+            && let Some(paths) = target
+                .idle_paths(&mut load.limits, &|| stop.load(Ordering::Acquire))
+                .ok()?
+        {
+            bound.push((i, paths));
+        }
     }
+    let idle_paths = (!bound.is_empty())
+        .then(|| driver::paths::evidence::idle(run, &validated.id, &bound))
+        .transpose()
+        .ok()?;
     let step = validated
         .open(true, &|| stop.load(Ordering::Acquire))
         .ok()?;
@@ -89,14 +104,18 @@ pub fn prepare(input: StepInput, stop: &AtomicBool, workspace: &Path) -> Option<
         step,
         idle_paths,
         root,
-        output: input.output,
+        outputs,
         progress: Progress::default(),
     })
 }
 
 impl Prepared for Participant {
     fn setup(mut self, provision: bool, stop: &AtomicBool) -> Option<Self> {
-        for target in self.step.iter_mut().flat_map(PreparedStep::targets) {
+        // First those that can create a bucket. The others may need it.
+        let targets = self.step.iter_mut().flat_map(PreparedStep::targets);
+        let mut targets: Vec<_> = targets.filter(|target| !target.trusted()).collect();
+        targets.sort_by_key(|target| !target.creates());
+        for target in targets {
             target.check(provision, stop).ok()?;
         }
         Some(self)
@@ -122,7 +141,7 @@ impl Participant {
             step,
             idle_paths,
             root,
-            output,
+            outputs,
             progress,
         } = self;
         let Some(step) = step else {
@@ -130,7 +149,7 @@ impl Participant {
             if let Some(file) = idle_paths {
                 finished.attach(Artifact::NicPaths, file).ok()?;
             }
-            if output {
+            if outputs.contains(&true) {
                 finished
                     .attach(Artifact::Items, tempfile::tempfile().ok()?)
                     .ok()?;
@@ -152,13 +171,18 @@ impl Participant {
         let row = last.clone();
         let publish: spt_api::Publisher = Arc::new(move |value| *row.lock().unwrap() = Some(value));
         let mut statistics = tempfile::tempfile().ok()?;
-        let items = output
-            .then(|| tempfile::tempfile_in(root.path()))
-            .transpose()
-            .ok()?;
+        let files = outputs.iter().map(|wanted| {
+            let file = wanted.then(|| tempfile::tempfile_in(root.path()));
+            file.transpose()
+        });
+        let items: Vec<Option<File>> = files.collect::<Result<_, _>>().ok()?;
+        let copies = items.iter().map(|file| {
+            let copy = file.as_ref().map(File::try_clone);
+            copy.transpose()
+        });
         let share = Share {
             statistics: &mut statistics,
-            items: vec![items.as_ref().map(File::try_clone).transpose().ok()?],
+            items: copies.collect::<Result<_, _>>().ok()?,
             progress,
         };
         let outcome = step.execute_share(stop, &publish, Some(share));
@@ -236,7 +260,14 @@ impl Participant {
                 Err(_) => return None,
             }
         }
-        if let Some(items) = items {
+        // One list after the other. The controller knows how long each is.
+        let mut lists = items.into_iter().flatten();
+        if let Some(mut items) = lists.next() {
+            for mut list in lists {
+                items.seek(SeekFrom::End(0)).ok()?;
+                list.rewind().ok()?;
+                io::copy(&mut list, &mut items).ok()?;
+            }
             result.attach(Artifact::Items, items).ok()?;
         }
         // Unlink names before returning. Only the registered descriptors survive.

@@ -6,7 +6,7 @@ use crate::{
 use serde_json::{Value, json};
 use spt_api::Publisher;
 use spt_config::Config;
-use spt_core::{OpType, StepKind};
+use spt_core::{MOST_LOADS, OpType, StepKind};
 use spt_data::{ItemError, ItemPlan, Items};
 use spt_engine::Stop;
 use spt_metrics::native::MetricsConfig;
@@ -89,6 +89,14 @@ impl Resolved {
             &mut self.loads
         } else {
             std::slice::from_mut(&mut self.config)
+        }
+    }
+
+    fn into_each(self) -> Vec<Config> {
+        if self.kind.several() {
+            self.loads
+        } else {
+            vec![self.config]
         }
     }
 
@@ -351,9 +359,10 @@ impl Scenario {
                 .as_nanos();
             config.merge(&json!({"load":{"step":{"id":format!("step-{ns}")}}}))?;
         }
-        if kind.several() && !(1..=stages::MOST).contains(&appended.len()) {
-            let most = stages::MOST;
-            return Err(format!("{class} needs 1 to {most} loads, add each with append()").into());
+        if kind.several() && !kind.allows(appended.len()) {
+            return Err(
+                format!("{class} needs 1 to {MOST_LOADS} loads, add each with append()").into(),
+            );
         }
         // Each load lies over the settings of the step alone. As in v5, the
         // time limit is that of the step, and only weighted loads can have

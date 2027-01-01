@@ -1,6 +1,7 @@
-//! Validate the worker-local context before assigning a controller ordinal.
-use super::{Counts, Expected};
-use crate::driver::paths::{LARGEST, PORT, PlannedRdma, evidence::HEADER};
+//! Validate the worker-local contexts before assigning a controller ordinal.
+use super::{Expected, custody::Counts};
+use crate::driver::paths::{LARGEST, PORT, Planned, PlannedRdma, evidence::HEADER};
+use csv::StringRecord;
 use spt_core::OpType;
 use std::{
     collections::{HashMap, HashSet},
@@ -10,9 +11,17 @@ use std::{
     path::Path,
 };
 
+type Result<T> = std::result::Result<T, &'static str>;
 const INVALID: &str = "inconsistent worker NIC paths";
 
-pub(super) fn missing(path: &Path, run: i64, id: &str, index: usize) -> io::Result<()> {
+/// Say that the evidence of the loads in `contexts` is missing.
+pub(super) fn missing(
+    path: &Path,
+    run: i64,
+    id: &str,
+    index: usize,
+    contexts: &str,
+) -> io::Result<()> {
     let mut file = File::create_new(path)?;
     writeln!(file, "{HEADER}")?;
     let mut row = [""; 32];
@@ -21,23 +30,169 @@ pub(super) fn missing(path: &Path, run: i64, id: &str, index: usize) -> io::Resu
     row[..6].copy_from_slice(&["2", &run, id, &index, "", "end"]);
     row[17..23].fill("0");
     row[23] = "false";
-    row[24] = "0";
+    row[24] = contexts;
     writeln!(file, "{}", row.join(","))
 }
 
+/// What a load did by the other evidence of its worker.
+#[derive(Clone, Default)]
+pub(super) struct Moved {
+    pub counts: Counts,
+    pub bytes: u64,
+    /// The successful operations that had a payload.
+    pub payloads: u64,
+}
+
+/// The rows of a load, and then their sums.
+struct Context<'a> {
+    index: String,
+    planned: &'a Planned,
+    ops: &'a [OpType],
+    moved: &'a Moved,
+    totals: [u64; 6],
+    routes: [u64; 2],
+    sources: HashMap<String, Vec<String>>,
+    destinations: HashMap<String, Ipv4Addr>,
+    paths: HashSet<(String, String)>,
+    nics: HashSet<String>,
+    /// What each NIC attempted and moved over RDMA.
+    used_by: HashMap<String, [u64; 2]>,
+    /// Whether the NICs have a device.
+    devices: HashSet<bool>,
+}
+
+fn add(sum: &mut u64, n: u64) -> Result<()> {
+    *sum = sum.checked_add(n).ok_or(INVALID)?;
+    Ok(())
+}
+
+impl<'a> Context<'a> {
+    fn new(index: usize, planned: &'a Planned, ops: &'a [OpType], moved: &'a Moved) -> Self {
+        Self {
+            index: index.to_string(),
+            planned,
+            ops,
+            moved,
+            totals: [0; 6],
+            routes: [0; 2],
+            sources: HashMap::new(),
+            destinations: HashMap::new(),
+            paths: HashSet::new(),
+            nics: HashSet::new(),
+            used_by: HashMap::new(),
+            devices: HashSet::new(),
+        }
+    }
+
+    /// Check the next row. The result is whether it was the last one.
+    fn row(&mut self, row: &StringRecord, values: [u64; 6]) -> Result<bool> {
+        let rdma = self.planned.rdma.as_ref();
+        let moved = transports(row, rdma, self.ops)?;
+        let sum = values[1..5].iter().try_fold(0u64, |a, b| a.checked_add(*b));
+        if row[4] != self.index
+            || !row[23].is_empty()
+            || sum != Some(values[0])
+            || (&row[5] != "path" && values != [0; 6])
+        {
+            return Err(INVALID);
+        }
+        let nic = &row[6];
+        let empty = |start| row.iter().take(17).skip(start).all(str::is_empty);
+        let identity = row.iter().skip(7).take(7).map(str::to_owned);
+        let identity = identity.collect::<Vec<_>>();
+        let used = self.used_by.entry(nic.to_owned()).or_default();
+        match &row[5] {
+            "path" if self.nics.is_empty() => {
+                let endpoint = &row[14];
+                let ip = row[15].parse::<Ipv4Addr>().map_err(|_| INVALID)?;
+                let port = row[16].parse::<u16>().map_err(|_| INVALID)?;
+                add(&mut used[0], values[0])?;
+                add(&mut used[1], moved[0])?;
+                if nic.is_empty()
+                    || row[7].parse::<Ipv4Addr>().is_err()
+                    || self.planned.endpoints.get(endpoint) != Some(&port)
+                    || !self.paths.insert((nic.to_owned(), endpoint.to_owned()))
+                    || self
+                        .sources
+                        .entry(nic.to_owned())
+                        .or_insert_with(|| identity.clone())
+                        != &identity
+                    || self
+                        .destinations
+                        .insert(endpoint.to_owned(), ip)
+                        .is_some_and(|prev| prev != ip)
+                {
+                    return Err(INVALID);
+                }
+            }
+            "nic"
+                if empty(14)
+                    && self.sources.get(nic) == Some(&identity)
+                    && self.nics.insert(nic.to_owned()) =>
+            {
+                if let Some(rdma) = rdma {
+                    // Admission opens every device or none.
+                    self.devices.insert(!row[8].is_empty());
+                    if self.devices.len() > 1 || !buffers(row, rdma, *used)? {
+                        return Err(INVALID);
+                    }
+                }
+            }
+            "none"
+                if empty(6)
+                    && self.nics.len() == self.sources.len()
+                    && self.destinations.len() == self.planned.endpoints.len() =>
+            {
+                self.finish()?;
+                return Ok(true);
+            }
+            _ => return Err(INVALID),
+        }
+        for (sum, n) in self.totals.iter_mut().zip(values) {
+            add(sum, n)?;
+        }
+        for (sum, n) in self.routes.iter_mut().zip(moved) {
+            add(sum, n)?;
+        }
+        Ok(false)
+    }
+
+    /// Compare the sums with the other evidence.
+    fn finish(&self) -> Result<()> {
+        let [_, succeeded, failed, interrupted, unresolved, bytes] = self.totals;
+        let counts = &self.moved.counts;
+        let [rdma, http] = self.routes;
+        if succeeded != counts.accepted
+            || failed != counts.failed
+            || interrupted > counts.unattempted
+            || unresolved != counts.unresolved
+            || bytes != self.moved.bytes
+            || (self.planned.rdma.is_some() && rdma.checked_add(http) != Some(self.moved.payloads))
+        {
+            return Err(INVALID);
+        }
+        Ok(())
+    }
+}
+
+/// Check what the NICs of a worker did, where `moved` is of each load.
 pub(super) fn check(
     expected: &Expected<'_>,
     file: Option<File>,
-    counts: &Counts,
-    [bytes, payloads]: [u64; 2],
-) -> Result<Option<Vec<u8>>, &'static str> {
-    let Some(planned) = expected.paths else {
+    moved: &[Moved],
+) -> Result<Option<Vec<u8>>> {
+    let contexts = expected.loads.iter().zip(moved).enumerate();
+    let mut contexts = contexts.filter_map(|(i, (load, moved))| {
+        Some(Context::new(i, expected.paths(i)?, &load.ops, moved))
+    });
+    let mut context = contexts.next();
+    if context.is_none() {
         return if file.is_none() {
             Ok(None)
         } else {
             Err(INVALID)
         };
-    };
+    }
     let mut reader = csv::Reader::from_reader(file.ok_or("missing worker NIC paths")?);
     if reader
         .headers()
@@ -53,17 +208,8 @@ pub(super) fn check(
         .map_err(|_| INVALID)?;
     let run = expected.run.to_string();
     let worker = expected.index.to_string();
-    let endpoints = &planned.endpoints;
     let mut totals = [0u64; 6];
-    let mut routes = [0u64; 2];
-    let mut sources = HashMap::new();
-    let mut destinations = HashMap::new();
-    let mut paths = HashSet::new();
-    let mut nics = HashSet::new();
-    // What each NIC attempted and moved over RDMA, and whether it has a device.
-    let mut used_by = HashMap::<String, [u64; 2]>::new();
-    let mut devices = HashSet::new();
-    let mut none = false;
+    let mut routes = None;
     let mut end = false;
     for row in reader.records() {
         let row = row.map_err(|_| INVALID)?;
@@ -82,96 +228,36 @@ pub(super) fn check(
         for (n, cell) in values.iter_mut().zip(row.iter().skip(17)) {
             *n = cell.parse().map_err(|_| INVALID)?;
         }
-        let moved = transports(&row, planned.rdma.as_ref(), expected.ops)?;
-        let used = used_by.entry(row[6].to_owned()).or_default();
-        match (&row[5], &planned.rdma) {
-            ("path", Some(_)) => {
-                for (sum, n) in used.iter_mut().zip([values[0], moved[0]]) {
-                    *sum = sum.checked_add(n).ok_or(INVALID)?;
+        if let Some(load) = &mut context {
+            if load.row(&row, values)? {
+                for (sum, n) in totals.iter_mut().zip(load.totals) {
+                    add(sum, n)?;
                 }
-            }
-            ("nic", Some(rdma)) => {
-                // Admission opens every device or none.
-                devices.insert(!row[8].is_empty());
-                if devices.len() > 1 || !buffers(&row, rdma, *used)? {
-                    return Err(INVALID);
+                if load.planned.rdma.is_some() {
+                    let sums = routes.get_or_insert([0u64; 2]);
+                    for (sum, n) in sums.iter_mut().zip(load.routes) {
+                        add(sum, n)?;
+                    }
                 }
+                context = contexts.next();
             }
-            _ => {}
-        }
-        if &row[5] == "end" {
-            if !none
+        } else {
+            // The last row has the sums of all loads.
+            let routes = routes.map_or([const { String::new() }; 2], |sums| {
+                sums.map(|n| n.to_string())
+            });
+            if &row[5] != "end"
                 || !row[4].is_empty()
                 || row.iter().take(17).skip(6).any(|s| !s.is_empty())
                 || values != totals
-                || moved != routes
-                || (planned.rdma.is_some() && moved[0] + moved[1] != payloads)
                 || &row[23] != "true"
-                || totals[1] != counts.accepted
-                || totals[2] != counts.failed
-                || totals[3] > counts.unattempted
-                || totals[4] != counts.unresolved
-                || totals[5] != bytes
+                || row[25] != routes[0]
+                || row[26] != routes[1]
+                || row.iter().skip(27).any(|s| !s.is_empty())
             {
                 return Err(INVALID);
             }
             end = true;
-        } else {
-            if none
-                || &row[4] != "0"
-                || !row[23].is_empty()
-                || values[1..5].iter().try_fold(0u64, |a, b| a.checked_add(*b)) != Some(values[0])
-            {
-                return Err(INVALID);
-            }
-            let empty = |start| row.iter().take(17).skip(start).all(str::is_empty);
-            if &row[5] != "path" && values != [0; 6] {
-                return Err(INVALID);
-            }
-            let nic = &row[6];
-            let identity = row
-                .iter()
-                .skip(7)
-                .take(7)
-                .map(str::to_owned)
-                .collect::<Vec<_>>();
-            match &row[5] {
-                "path" if nics.is_empty() => {
-                    let endpoint = &row[14];
-                    let ip = row[15].parse::<Ipv4Addr>().map_err(|_| INVALID)?;
-                    let port = row[16].parse::<u16>().map_err(|_| INVALID)?;
-                    if nic.is_empty()
-                        || row[7].parse::<Ipv4Addr>().is_err()
-                        || endpoints.get(endpoint) != Some(&port)
-                        || !paths.insert((nic.to_owned(), endpoint.to_owned()))
-                        || sources
-                            .entry(nic.to_owned())
-                            .or_insert_with(|| identity.clone())
-                            != &identity
-                        || destinations
-                            .insert(endpoint.to_owned(), ip)
-                            .is_some_and(|prev| prev != ip)
-                    {
-                        return Err(INVALID);
-                    }
-                }
-                "nic"
-                    if empty(14)
-                        && sources.get(nic) == Some(&identity)
-                        && nics.insert(nic.to_owned()) => {}
-                "none"
-                    if empty(6)
-                        && nics.len() == sources.len()
-                        && destinations.len() == endpoints.len() =>
-                {
-                    none = true
-                }
-                _ => return Err(INVALID),
-            }
-            let sums = totals.iter_mut().chain(&mut routes);
-            for (sum, value) in sums.zip(values.into_iter().chain(moved)) {
-                *sum = sum.checked_add(value).ok_or(INVALID)?;
-            }
         }
         writer
             .write_record(
@@ -188,11 +274,7 @@ pub(super) fn check(
 }
 
 /// Payloads by transport. Plain S3 leaves every RDMA column empty.
-fn transports(
-    row: &csv::StringRecord,
-    rdma: Option<&PlannedRdma>,
-    ops: &[OpType],
-) -> Result<[u64; 2], &'static str> {
+fn transports(row: &StringRecord, rdma: Option<&PlannedRdma>, ops: &[OpType]) -> Result<[u64; 2]> {
     let empty = |cells: std::ops::Range<usize>| cells.into_iter().all(|i| row[i].is_empty());
     let number = |i: usize| row[i].parse::<u64>().map_err(|_| INVALID);
     let nic = matches!(&row[5], "path" | "nic");
@@ -251,11 +333,7 @@ fn transports(
 }
 
 /// Whether one NIC's pool counts can belong to its operations.
-fn buffers(
-    row: &csv::StringRecord,
-    rdma: &PlannedRdma,
-    [attempts, moved]: [u64; 2],
-) -> Result<bool, &'static str> {
+fn buffers(row: &StringRecord, rdma: &PlannedRdma, [attempts, moved]: [u64; 2]) -> Result<bool> {
     let mut counts = [0u64; 5];
     for (count, cell) in counts.iter_mut().zip(row.iter().skip(27)) {
         *count = cell.parse().map_err(|_| INVALID)?;
@@ -277,9 +355,30 @@ fn buffers(
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-    use crate::driver::paths::Planned;
+    use super::{super::Load, *};
     use std::io::Seek;
+
+    /// A load of which only the worker at `index` chooses its NICs.
+    fn load(op: OpType, index: usize, planned: Planned) -> Load {
+        let mut paths: Vec<_> = (0..index).map(|_| None).collect();
+        paths.push(Some(planned));
+        Load {
+            id: "read".into(),
+            op,
+            ops: vec![op],
+            concurrency: 1,
+            output: None,
+            paths,
+        }
+    }
+
+    fn file(data: &str) -> Option<File> {
+        let mut file = tempfile::tempfile().unwrap();
+        file.write_all(data.as_bytes()).unwrap();
+        file.rewind().unwrap();
+        Some(file)
+    }
+
     #[test]
     fn reject_wrong_worker_incomplete_duplicate_or_unbalanced_paths() {
         let build = crate::build();
@@ -287,17 +386,15 @@ mod tests {
             endpoints: HashMap::from([("host".to_owned(), 9000)]),
             rdma: None,
         };
+        let loads = [load(OpType::Read, 3, planned)];
         let expected = Expected {
             integrity: None,
             index: 3,
-            paths: Some(&planned),
             run: 9,
             id: "read",
-            op: OpType::Read,
-            ops: &[OpType::Read],
+            loads: &loads,
             build: &build,
             idle: false,
-            output: false,
         };
         let counts = Counts {
             selected: 4,
@@ -307,18 +404,18 @@ mod tests {
             unresolved: 1,
             found: None,
         };
+        let moved = Moved {
+            counts,
+            bytes: 16,
+            payloads: 1,
+        };
         let path =
             "2,9,read,0,0,path,lo,127.0.0.1,,,,,,1,host,127.0.0.1,9000,4,1,1,1,1,16,,,,,,,,,";
         let nic = "2,9,read,0,0,nic,lo,127.0.0.1,,,,,,1,,,,0,0,0,0,0,0,,,,,,,,,";
         let none = "2,9,read,0,0,none,,,,,,,,,,,,0,0,0,0,0,0,,,,,,,,,";
         let end = "2,9,read,0,,end,,,,,,,,,,,,4,1,1,1,1,16,true,,,,,,,,";
         let data = format!("{HEADER}\n{path}\n{nic}\n{none}\n{end}\n");
-        let verify = |data: &str| {
-            let mut file = tempfile::tempfile().unwrap();
-            file.write_all(data.as_bytes()).unwrap();
-            file.rewind().unwrap();
-            check(&expected, Some(file), &counts, [16, 1])
-        };
+        let verify = |data: &str| check(&expected, file(data), std::slice::from_ref(&moved));
         let out = verify(&data).unwrap().unwrap();
         assert_eq!(
             String::from_utf8(out).unwrap(),
@@ -338,34 +435,23 @@ mod tests {
         ] {
             assert!(verify(&bad).is_err(), "{bad}");
         }
-        assert!(check(&expected, None, &counts, [16, 1]).is_err());
+        assert!(check(&expected, None, std::slice::from_ref(&moved)).is_err());
         assert!(verify(&data.replace("16,,,,,,,,,", "16,,,1,0,,,,,")).is_err());
     }
 
     #[test]
     fn rdma_columns_must_agree_with_the_payloads() {
         let build = crate::build();
-        let planned = Planned {
+        let planned = |fallback, device| Planned {
             endpoints: HashMap::from([("host".to_owned(), 9000)]),
             rdma: Some(PlannedRdma {
                 threshold: 16,
-                fallback: false,
-                device: true,
+                fallback,
+                device,
                 reuse: true,
             }),
         };
-        let mut expected = Expected {
-            integrity: None,
-            index: 0,
-            paths: Some(&planned),
-            run: 9,
-            id: "read",
-            op: OpType::Read,
-            ops: &[OpType::Read],
-            build: &build,
-            idle: false,
-            output: false,
-        };
+        let mut loads = [load(OpType::Read, 0, planned(false, true))];
         let counts = Counts {
             selected: 3,
             accepted: 3,
@@ -378,19 +464,30 @@ mod tests {
             2,9,read,0,0,none,,,,,,,,,,,,0,0,0,0,0,0,,,0,0,,,,,\n\
             2,9,read,0,,end,,,,,,,,,,,,3,3,0,0,0,48,true,,2,1,,,,,\n"
         );
-        let verify = |data: &str, expected: &Expected<'_>| {
-            let mut file = tempfile::tempfile().unwrap();
-            file.write_all(data.as_bytes()).unwrap();
-            file.rewind().unwrap();
-            let moved = match expected.ops {
-                [OpType::Delete | OpType::List] => [0, 0],
-                [_] => [48, 3],
-                _ => [48, 2],
+        let with = |data: &str, loads: &[Load], bytes, payloads| {
+            let expected = Expected {
+                integrity: None,
+                index: 0,
+                run: 9,
+                id: "read",
+                loads,
+                build: &build,
+                idle: false,
             };
-            check(expected, Some(file), &counts, moved)
+            let moved = Moved {
+                counts: counts.clone(),
+                bytes,
+                payloads,
+            };
+            check(&expected, file(data), &[moved])
+        };
+        let verify = |data: &str, loads: &[Load]| match &*loads[0].ops {
+            [OpType::Delete | OpType::List] => with(data, loads, 0, 0),
+            [_] => with(data, loads, 48, 3),
+            _ => with(data, loads, 48, 2),
         };
         assert_eq!(
-            verify(&data, &expected).unwrap().unwrap(),
+            verify(&data, &loads).unwrap().unwrap(),
             data.as_bytes(),
             "worker 0 keeps its ordinal"
         );
@@ -423,7 +520,7 @@ mod tests {
             // Two payloads of at least 16 bytes need more than 31.
             data.replace(",48,", ",31,"),
         ] {
-            assert!(verify(&bad, &expected).is_err(), "{bad}");
+            assert!(verify(&bad, &loads).is_err(), "{bad}");
         }
         // Three registered payloads hold at most 3 GiB.
         let full = |bytes: u64| {
@@ -431,52 +528,105 @@ mod tests {
                 .replace(",48,", &format!(",{bytes},"))
                 .replace(",,2,1,", ",,3,0,")
                 .replace("0,0,1,2,0,0,1", "0,0,1,3,0,0,1");
-            let mut file = tempfile::tempfile().unwrap();
-            file.write_all(data.as_bytes()).unwrap();
-            file.rewind().unwrap();
-            check(&expected, Some(file), &counts, [bytes, 3])
+            with(&data, &loads, bytes, 3)
         };
         assert!(full(3 << 30).is_ok());
         assert!(full((3 << 30) + 1).is_err());
         // One interface may continue without its device, and then has no pool.
-        let single = Planned {
-            endpoints: planned.endpoints.clone(),
-            rdma: Some(PlannedRdma {
-                threshold: 16,
-                fallback: true,
-                device: false,
-                reuse: true,
-            }),
-        };
-        expected.paths = Some(&single);
-        assert!(verify(&over_http, &expected).is_ok());
+        loads[0].paths = vec![Some(planned(true, false))];
+        assert!(verify(&over_http, &loads).is_ok());
         let pooled = over_http.replace("0,0,0,0,0,0,0\n", "0,0,1,0,0,0,1\n");
         assert_ne!(pooled, over_http);
-        assert!(verify(&pooled, &expected).is_err());
-        expected.paths = Some(&planned);
+        assert!(verify(&pooled, &loads).is_err());
+        loads[0].paths = vec![Some(planned(false, true))];
         // A listing moves no object, whatever its replies hold.
-        for ops in [&[OpType::Delete], &[OpType::List]] {
-            expected.ops = ops;
-            assert!(verify(&data, &expected).is_err());
+        for op in [OpType::Delete, OpType::List] {
+            loads[0].ops = vec![op];
+            assert!(verify(&data, &loads).is_err());
             let bodyless = data
                 .replace("48,,,2,1", "0,,,0,0")
                 .replace("48,true,,2,1", "0,true,,0,0")
                 // It takes no buffer after the one registered in advance.
                 .replace("0,0,1,2,0,0,1", "0,0,1,0,0,0,1");
-            assert!(verify(&bodyless, &expected).is_ok());
+            assert!(verify(&bodyless, &loads).is_ok());
         }
         // One of three mixed operations had no payload. Only the end knows
         // that, a path moves at most as many as it accepted.
-        expected.ops = &[OpType::Read, OpType::Stat];
-        assert!(verify(&data, &expected).is_err());
+        loads[0].ops = vec![OpType::Read, OpType::Stat];
+        assert!(verify(&data, &loads).is_err());
         let mixed = |rdma: u64, http: u64| {
             data.replace("48,,,2,1", &format!("48,,,{rdma},{http}"))
                 .replace("true,,2,1", &format!("true,,{rdma},{http}"))
         };
-        assert!(verify(&mixed(1, 1), &expected).is_ok());
-        assert!(verify(&mixed(2, 0), &expected).is_ok());
+        assert!(verify(&mixed(1, 1), &loads).is_ok());
+        assert!(verify(&mixed(2, 0), &loads).is_ok());
         for bad in [mixed(1, 0), mixed(2, 2), mixed(1, 3)] {
-            assert!(verify(&bad, &expected).is_err(), "{bad}");
+            assert!(verify(&bad, &loads).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn each_load_has_rows_of_its_own() {
+        let build = crate::build();
+        let planned = || Planned {
+            endpoints: HashMap::from([("host".to_owned(), 9000)]),
+            rdma: None,
+        };
+        // The second load has nothing to do here, or chooses no NICs.
+        let mut loads = [0; 3].map(|_| load(OpType::Read, 0, planned()));
+        loads[1].paths = vec![None];
+        let did = |accepted, bytes| Moved {
+            counts: Counts {
+                selected: accepted,
+                accepted,
+                ..Counts::default()
+            },
+            bytes,
+            payloads: accepted,
+        };
+        let moved = [did(2, 32), did(5, 80), did(1, 8)];
+        let rows = |context: usize, n: u64, bytes: u64| {
+            let nic = "lo,127.0.0.1,,,,,,1";
+            let blank = ",".repeat(11);
+            format!(
+                "2,9,read,0,{context},path,{nic},host,127.0.0.1,9000,{n},{n},0,0,0,{bytes},,,,,,,,,\n\
+                 2,9,read,0,{context},nic,{nic},,,,0,0,0,0,0,0,,,,,,,,,\n\
+                 2,9,read,0,{context},none{blank},0,0,0,0,0,0,,,,,,,,,\n"
+            )
+        };
+        let end = |n: u64, bytes: u64| {
+            let blank = ",".repeat(11);
+            format!("2,9,read,0,,end{blank},{n},{n},0,0,0,{bytes},true,,,,,,,,\n")
+        };
+        let verify = |parts: &[String]| {
+            let expected = Expected {
+                integrity: None,
+                index: 0,
+                run: 9,
+                id: "read",
+                loads: &loads,
+                build: &build,
+                idle: false,
+            };
+            let data = format!("{HEADER}\n{}", parts.concat());
+            check(&expected, file(&data), &moved).map(|out| out == Some(data.into_bytes()))
+        };
+        let (first, third) = (rows(0, 2, 32), rows(2, 1, 8));
+        assert_eq!(
+            verify(&[first.clone(), third.clone(), end(3, 40)]),
+            Ok(true)
+        );
+        for bad in [
+            vec![third.clone(), first.clone(), end(3, 40)],
+            vec![first.clone(), end(2, 32)],
+            vec![first.clone(), rows(1, 1, 8), end(3, 40)],
+            vec![first.clone(), rows(1, 5, 80), third.clone(), end(8, 120)],
+            // The sums are right, but not those of each load.
+            vec![rows(0, 1, 8), rows(2, 2, 32), end(3, 40)],
+            vec![first.clone(), third.clone(), end(4, 40)],
+            vec![first, third, rows(3, 0, 0), end(3, 40)],
+        ] {
+            assert_eq!(verify(&bad), Err(INVALID), "{bad:?}");
         }
     }
 }

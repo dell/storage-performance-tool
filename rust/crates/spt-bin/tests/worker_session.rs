@@ -205,7 +205,7 @@ async fn exercise(end: End, slice: Option<&str>) {
             }
             End::Terminate => {
                 let mut input = sample("create", 10000);
-                input
+                input.loads[0]
                     .config
                     .merge(&serde_json::json!({"load-op-limit-rate":10}))
                     .unwrap();
@@ -275,8 +275,22 @@ async fn placed_worker_preserves_session_and_pipes() {
     assert_eq!(fs::read_to_string("/proc/self/cgroup").unwrap(), caller);
 }
 
-use spt_cluster::session::{Artifact, Phase, StepInput};
+use spt_cluster::session::{Artifact, LoadInput, Phase, StepInput};
 use std::sync::atomic::AtomicBool;
+
+/// A step with one load.
+fn only(load: LoadInput) -> StepInput {
+    StepInput {
+        kind: spt_core::StepKind::Ordinary,
+        loads: vec![load],
+    }
+}
+
+/// The settings of its load.
+fn settings(mut step: StepInput) -> spt_config::Config {
+    step.loads.remove(0).config
+}
+
 fn sample(operation: &str, count: u64) -> StepInput {
     let mut config = spt_config::Config::load().unwrap();
     config
@@ -288,13 +302,10 @@ fn sample(operation: &str, count: u64) -> StepInput {
             "storage-auth-secret":"private-marker",
         }))
         .unwrap();
-    StepInput {
-        config: config.for_participant(&[]),
-        inventory: None,
-        deletes: None,
+    only(LoadInput {
         output: operation == "create",
-        kind: spt_core::StepKind::Ordinary,
-    }
+        ..LoadInput::new(config.for_participant(&[]))
+    })
 }
 
 async fn wait(client: &mut Controller, step: u64, pending: Phase, expected: Phase) {
@@ -323,9 +334,10 @@ async fn transfer(client: &mut Controller) {
     let mut items = None;
     for (step, op) in [(1, "create"), (2, "read"), (3, "delete")] {
         let mut input = sample(op, 1200);
+        let load = &mut input.loads[0];
         if let Some(file) = &items {
-            let plan = spt_cluster::LinearPlan::new(&input.config).unwrap();
-            input.inventory = plan
+            let plan = spt_cluster::LinearPlan::new(&load.config).unwrap();
+            load.inventory = plan
                 .scatter(
                     std::fs::File::try_clone(file).unwrap(),
                     &AtomicBool::new(false),
@@ -363,8 +375,9 @@ async fn transfer(client: &mut Controller) {
         client.release(step).await.unwrap();
     }
     let mut idle = sample("delete", 0);
-    let plan = spt_cluster::LinearPlan::new(&idle.config).unwrap();
-    idle.inventory = plan
+    let load = &mut idle.loads[0];
+    let plan = spt_cluster::LinearPlan::new(&load.config).unwrap();
+    load.inventory = plan
         .scatter(tempfile::tempfile().unwrap(), &AtomicBool::new(false))
         .unwrap()
         .pop();
@@ -382,7 +395,8 @@ async fn transfer(client: &mut Controller) {
     assert_eq!(counts["selected"], 0);
     client.release(4).await.unwrap();
     let mut bad = sample("read", 1);
-    bad.config
+    bad.loads[0]
+        .config
         .merge(&serde_json::json!({"storage-driver-threads":257}))
         .unwrap();
     client.prepare(5, bad).await.unwrap();
@@ -409,7 +423,7 @@ async fn storage(client: &mut Controller) {
     use tokio::io::AsyncReadExt;
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let mut input = sample("create", 2);
-    input
+    input.loads[0]
         .config
         .merge(&serde_json::json!({
             "storage-driver-type":"s3","storage-auth-uid":"fixture",

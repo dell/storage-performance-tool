@@ -415,6 +415,10 @@ impl Target {
         self.checked = true;
     }
 
+    pub fn trusted(&self) -> bool {
+        self.checked
+    }
+
     /// Whether this can create its bucket, so that others have to wait for it.
     pub fn creates(&self) -> bool {
         self.create && !self.checked

@@ -3,7 +3,6 @@ use spt_cluster::{
     LinearPlan,
     fleet::{Fleet, Member, Session},
 };
-use spt_core::StepKind;
 use std::{
     collections::HashSet,
     io::{Read, Seek, Write},
@@ -102,7 +101,7 @@ async fn three_workers_exchange_real_item_lists_and_reconcile_uneven_counts() {
         let mut paths = HashSet::new();
         for operation in ["create", "read", "delete"] {
             let create = operation == "create";
-            let mut base = sample(operation, if create { 3001 } else { 0 }).config;
+            let mut base = settings(sample(operation, if create { 3001 } else { 0 }));
             base.merge(&serde_json::json!({"load-step-node-addrs":["second","third"]}))
                 .unwrap();
             let plan = LinearPlan::new(&base).unwrap();
@@ -114,12 +113,12 @@ async fn three_workers_exchange_real_item_lists_and_reconcile_uneven_counts() {
             }
             .into_iter();
             let inputs = (0..3)
-                .map(|i| StepInput {
-                    config: plan.slice(i).unwrap(),
-                    inventory: shards.next(),
-                    deletes: None,
-                    output: create,
-                    kind: StepKind::Ordinary,
+                .map(|i| {
+                    only(LoadInput {
+                        inventory: shards.next(),
+                        output: create,
+                        ..LoadInput::new(plan.slice(i).unwrap())
+                    })
                 })
                 .collect();
             let started = std::time::SystemTime::now();
@@ -172,9 +171,9 @@ async fn three_workers_exchange_real_item_lists_and_reconcile_uneven_counts() {
                 "read" => spt_core::OpType::Read,
                 _ => spt_core::OpType::Delete,
             };
-            let metrics = spt_metrics::native::MetricsConfig::parse(base.values())
-                .unwrap()
-                .aggregate(operation, &[op], 1, started, contributions)
+            let config = spt_metrics::native::MetricsConfig::parse(base.values()).unwrap();
+            let metrics = spt_metrics::native::FleetRows::of_step(&config, operation, &[op], 1)
+                .aggregate(started, contributions)
                 .unwrap();
             let row = metrics.json();
             assert_eq!(
@@ -195,7 +194,7 @@ async fn three_workers_exchange_real_item_lists_and_reconcile_uneven_counts() {
 
 fn s3_input(listener: &tokio::net::TcpListener) -> StepInput {
     let mut input = sample("create", 1);
-    input
+    input.loads[0]
         .config
         .merge(&serde_json::json!({
             "storage-driver-type":"s3", "storage-auth-uid":"fixture",
@@ -217,7 +216,7 @@ async fn missing_bucket_keeps_safe_setup_evidence() {
         let mut worker = launch(home.path()).await;
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let mut input = s3_input(&listener);
-        input.config.merge(&serde_json::json!({"storage-targetBucket-provision":false})).unwrap();
+        input.loads[0].config.merge(&serde_json::json!({"storage-targetBucket-provision":false})).unwrap();
         start(&mut worker.control, 1, input).await;
         let (stream, _) = listener.accept().await.unwrap();
         let mut request = BufReader::new(stream);
@@ -244,7 +243,7 @@ async fn stalled_put(worker: &mut Worker, wait: Option<u64>) -> tokio::net::TcpS
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let mut input = s3_input(&listener);
     if let Some(seconds) = wait {
-        input
+        input.loads[0]
             .config
             .merge(&serde_json::json!({"load-op-wait-limit":seconds}))
             .unwrap();
@@ -350,7 +349,7 @@ async fn halt_keeps_evidence_past_the_default_exit_timeout() {
         let mut fleet = Fleet::new(vec![Member::new(launch(home.path()).await)]);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let mut input = s3_input(&listener);
-        input
+        input.loads[0]
             .config
             .merge(&serde_json::json!({"load-op-wait-limit":40}))
             .unwrap();
@@ -410,7 +409,7 @@ async fn verified_receipts_create_complete_or_partial_results_in_plan_order() {
                 "cleanup" => ("delete", 0),
                 _ => ("create", 31),
             };
-            let mut config = sample(op, n).config;
+            let mut config = settings(sample(op, n));
             config
                 .merge(
                     &serde_json::json!({"load-step-node-addrs":["second","third"],
@@ -437,7 +436,8 @@ async fn verified_receipts_create_complete_or_partial_results_in_plan_order() {
             let plan = DistributedStep::validate(&step, home.path()).unwrap();
             let (inputs, collection) = plan.prepare(&spt_bin::build(), &cancel).unwrap();
             for input in &inputs {
-                let wire = String::from_utf8(input.config.encode_participant().unwrap()).unwrap();
+                let wire =
+                    String::from_utf8(input.loads[0].config.encode_participant().unwrap()).unwrap();
                 assert!(!wire.contains(home.path().to_str().unwrap()));
                 assert!(!wire.contains("private.js"));
             }
@@ -544,7 +544,7 @@ async fn verified_receipts_preserve_unresolved_custody_on_halt() {
         let home = tempfile::tempdir().unwrap();
         let mut fleet = Fleet::new(vec![Member::new(launch(home.path()).await)]);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let mut base = s3_input(&listener).config;
+        let mut base = settings(s3_input(&listener));
         let dest = home.path().join("handoff.csv");
         base.merge(&serde_json::json!({"load-op-wait-limit":1,"item-output-file":dest}))
             .unwrap();
@@ -598,7 +598,7 @@ async fn progress_precedes_verified_receipts_on_real_workers() {
         let rows = Arc::new(Mutex::new(Vec::new()));
         let sink = rows.clone();
         let publish: spt_api::Publisher = Arc::new(move |row| sink.lock().unwrap().push(row));
-        let mut config = sample("create", 24).config;
+        let mut config = settings(sample("create", 24));
         config
             .merge(&serde_json::json!({
                 "load-step-node-addrs":["second"], "load-op-limit-rate":8,
@@ -734,7 +734,7 @@ async fn losing_a_running_worker_is_a_failure_even_when_the_survivor_halts() {
             }
             *sink.lock().unwrap() = Some(row);
         });
-        let mut config = sample("create", 1000).config;
+        let mut config = settings(sample("create", 1000));
         config
             .merge(&serde_json::json!({
                 "load-step-node-addrs":["second"], "load-op-limit-rate":10,
@@ -788,11 +788,11 @@ async fn bad_fleet_inputs_fail_before_artifacts_or_transfer() {
     use std::fs;
     let home = tempfile::tempdir().unwrap();
     let file = home.path().join("out.csv");
-    let mut base = sample("create", 6).config;
+    let mut base = settings(sample("create", 6));
     base.merge(&json!({"load-step-node-addrs":["other"],"item-output-file":file,"item-naming-type":"random","item-naming-seed":42})).unwrap();
     assert!(DistributedStep::validate(&Resolved::ordinary(base.clone()), home.path()).is_err());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let mut s3 = s3_input(&listener).config;
+    let mut s3 = settings(s3_input(&listener));
     s3.merge(&json!({"item-output-path":"","item-output-file":file}))
         .unwrap();
     assert!(DistributedStep::validate(&Resolved::ordinary(s3.clone()), home.path()).is_err());

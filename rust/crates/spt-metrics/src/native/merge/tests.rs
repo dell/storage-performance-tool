@@ -23,10 +23,8 @@ fn participant(samples: usize, value: u64) -> Contribution {
 }
 
 fn aggregate(inputs: Vec<(&str, Contribution)>) -> Result<FleetMetrics> {
-    MetricsConfig::parse(&json!({})).unwrap().aggregate(
-        "read",
-        &[OpType::Read],
-        2,
+    let config = MetricsConfig::parse(&json!({})).unwrap();
+    FleetRows::of_step(&config, "read", &[OpType::Read], 2).aggregate(
         SystemTime::now(),
         inputs
             .into_iter()
@@ -354,10 +352,8 @@ fn each_operation_of_a_mixed_step_is_combined_on_its_own() {
     };
     let combine = |inputs: Vec<(&str, Contribution)>| {
         let config = json!({"load":{"op":{"limit":{"count":40}}}});
-        MetricsConfig::parse(&config).unwrap().aggregate(
-            "mix",
-            &MIX,
-            2,
+        let config = MetricsConfig::parse(&config).unwrap();
+        FleetRows::of_step(&config, "mix", &MIX, 2).aggregate(
             SystemTime::now(),
             inputs.into_iter().map(|(n, m)| (n.into(), m)).collect(),
         )
@@ -439,6 +435,85 @@ fn each_operation_of_a_mixed_step_is_combined_on_its_own() {
     // A node on its own is a fleet of one.
     assert_eq!(numbers(&first.fleet_json()), numbers(&first.json()));
     assert_eq!(first.fleet_json()[1]["nodes_count"], 1);
+}
+
+#[test]
+fn loads_keep_their_own_ids_limits_and_progress() {
+    let config = |count: u64| {
+        let config = json!({"load":{"op":{"limit":{"count":count}}}});
+        MetricsConfig::parse(&config).unwrap()
+    };
+    let row = |step: &str, op, count, concurrency| FleetRow {
+        config: config(count),
+        step: step.into(),
+        op,
+        concurrency,
+    };
+    // Two loads may do the same.
+    let plan = FleetRows::of_loads(vec![
+        row("a", OpType::Read, 30, 3),
+        row("b", OpType::Read, 10, 5),
+    ]);
+    let worker = |done: [u64; 2]| {
+        let loads = [("a", 15, 3), ("b", 5, 5)];
+        let loads = loads.map(|(id, count, n)| (config(count), id, OpType::Read, n, 1));
+        let all = MetricsConfig::start_loads(loads);
+        for (metrics, done) in all.iter().zip(done) {
+            (0..done).for_each(|_| metrics.record(0, true, 1, 1, 1));
+        }
+        let live = Rows::of(&all).progress().unwrap();
+        for metrics in &all {
+            metrics.close_window("exhausted", 0);
+        }
+        Rows::of(&all).finish();
+        let mut bytes = Vec::new();
+        Rows::of(&all).export(&mut bytes).unwrap();
+        (
+            live,
+            Measurement::read(&bytes[..], done[0] + done[1], 0).unwrap(),
+        )
+    };
+    let ((live_a, a), (live_b, b)) = (worker([12, 2]), worker([9, 5]));
+    let check = |rows: &Value| {
+        let of = |key: &str| [0, 1].map(|i| rows[i].pointer(key).unwrap().clone());
+        assert_eq!(of("/step_id"), ["a", "b"]);
+        assert_eq!(of("/operations/success_count"), [21, 7]);
+        // 28 of 40 operations, of which the first load has 30.
+        assert_eq!(of("/overall_completion_percent"), [70., 70.]);
+        assert_eq!(of("/completion_percent"), [70., 70.]);
+    };
+    let nodes = ["x".to_owned(), "y".to_owned()];
+    let cuts = [live_a, live_b].map(|cut| Some(Arc::from(cut)));
+    let mut entry = plan.start();
+    let (rows, _) = entry
+        .observe_fleet(&nodes, &cuts, SystemTime::now())
+        .unwrap();
+    check(&rows);
+    let inputs = nodes
+        .iter()
+        .cloned()
+        .zip([a, b].map(Contribution::Measured));
+    let fleet = plan.aggregate(SystemTime::now(), inputs.collect()).unwrap();
+    check(&fleet.json());
+    let dir = std::env::temp_dir().join(format!("spt-fleet-loads-{}", std::process::id()));
+    let total = |id: &str| {
+        fleet.write_rows(&dir, id).unwrap();
+        let text = std::fs::read_to_string(dir.join("metrics.total.csv")).unwrap();
+        let cells: Vec<_> = text.lines().nth(1).unwrap().split(',').collect();
+        assert_eq!(text.lines().count(), 2, "{text}");
+        // The time itself has a comma.
+        cells[2..8].join(" ")
+    };
+    let rows = ["a", "b"].map(total);
+    std::fs::remove_dir_all(&dir).unwrap();
+    assert!(
+        rows[0].starts_with("READ 3 2 ") && rows[0].ends_with(" 21"),
+        "{rows:?}"
+    );
+    assert!(
+        rows[1].starts_with("READ 5 2 ") && rows[1].ends_with(" 7"),
+        "{rows:?}"
+    );
 }
 
 #[test]

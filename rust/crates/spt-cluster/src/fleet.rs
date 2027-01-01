@@ -1,6 +1,6 @@
 //! One ordered controller per admitted worker. No workload commands are
 //! retried. Losing a session poisons the fleet, including between steps.
-use crate::session::{Artifact, Controller, Phase, StepInput};
+use crate::session::{Artifact, Controller, LoadInput, Phase, StepInput};
 use spt_core::StepKind;
 use std::{
     collections::{BTreeMap, HashSet},
@@ -38,11 +38,12 @@ pub fn preparation_timeout(v: &serde_json::Value) -> Result<Duration> {
 
 // Leave time for the stop acknowledgement and the final status poll.
 pub(crate) fn stop_budget(input: &StepInput) -> Duration {
-    let value = &input.config.values()["load"]["op"]["wait"]["limit"];
-    let wait = value
-        .as_u64()
-        .or_else(|| value.as_str()?.parse().ok())
-        .unwrap_or_default();
+    let wait = |load: &LoadInput| {
+        let value = &load.config.values()["load"]["op"]["wait"]["limit"];
+        value.as_u64().or_else(|| value.as_str()?.parse().ok())
+    };
+    let waits = input.loads.iter().filter_map(wait);
+    let wait = waits.max().unwrap_or_default();
     crate::session::engine_drain(wait).max(crate::session::BASE_DRAIN) + Duration::from_secs(5)
 }
 
@@ -115,15 +116,30 @@ pub struct Evidence {
 /// Check participant settings and generated naming sequences before
 /// creating controller output, and again at the transfer boundary.
 pub fn validate(inputs: &[StepInput]) -> Result<()> {
-    let mut seeds = HashSet::new();
     for input in inputs {
-        input
-            .config
-            .check_participant()
-            .map_err(|_| "invalid step input")?;
+        if !input.kind.allows(input.loads.len()) {
+            return Err("invalid step input");
+        }
+        for load in &input.loads {
+            let check = load.config.check_participant();
+            check.map_err(|_| "invalid step input")?;
+        }
+    }
+    let loads = inputs.iter().map(|input| input.loads.len()).max();
+    (0..loads.unwrap_or_default()).try_for_each(|load| validate_seeds(inputs, load))
+}
+
+/// The objects that the participants create in one load of a step need
+/// different names.
+pub fn validate_seeds(inputs: &[StepInput], load: usize) -> Result<()> {
+    let mut seeds = HashSet::new();
+    for (kind, input) in inputs
+        .iter()
+        .filter_map(|input| Some((input.kind, input.loads.get(load)?)))
+    {
         let v = input.config.values();
         let naming = &v["item"]["naming"];
-        let creates = match input.kind {
+        let creates = match kind {
             StepKind::Mixed => v["load"]["op"]["weights"]["put"].as_i64() > Some(0),
             _ => {
                 input.inventory.is_none()
@@ -232,8 +248,8 @@ impl<S: Session> Fleet<S> {
         // apply the same limit starting here, never extending a supplied cutoff.
         let mut deadline = deadline;
         let preparation_start = std::time::Instant::now();
-        for input in &inputs {
-            let values = input.config.values();
+        for load in inputs.iter().flat_map(|input| &input.loads) {
+            let values = load.config.values();
             if spt_core::uses_rdma(values) || !crate::step_interfaces(values)?.is_empty() {
                 let end = preparation_start
                     .checked_add(preparation_timeout(values)?)
@@ -419,7 +435,8 @@ async fn prepare<S: Session>(
     let participants = inputs.len();
     let setup = inputs
         .iter()
-        .any(|input| spt_core::uses_s3(input.config.values()));
+        .flat_map(|input| &input.loads)
+        .any(|load| spt_core::uses_s3(load.config.values()));
     let mut tasks = JoinSet::new();
     for (member, input) in members.iter().zip(inputs) {
         let ordinal = member.ordinal;
@@ -550,7 +567,7 @@ async fn collect(control: &mut Controller, step: u64) -> Result<BTreeMap<Artifac
         Items,
     ] {
         let limit = match kind {
-            Statistics => spt_core::WORKER_STATISTICS_LIMIT,
+            Statistics => spt_core::WORKER_STATISTICS_LIMIT * spt_core::MOST_LOADS as u64,
             Items | Periodic | IntegrityFailures => 64u64 << 30,
             _ => 16u64 << 20,
         };

@@ -220,20 +220,19 @@ impl Paths {
     pub(crate) fn clients(&self) -> impl Iterator<Item = &ClientConfig> {
         self.routes.iter().map(|r| &r.client)
     }
+}
 
-    #[cfg(all(
-        target_os = "linux",
-        any(target_arch = "x86_64", target_arch = "aarch64")
-    ))]
-    pub(crate) fn idle_csv(&self, run: i64, id: &str) -> io::Result<File> {
-        let file = tempfile::tempfile()?;
-        write_csv(
-            file.try_clone()?,
-            run,
-            id,
-            &[(0, self, None)],
-            |total, _| total.attempts() == 0,
-        )?;
-        Ok(file)
-    }
+/// The same for the loads of a worker that had nothing to do.
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+pub(crate) fn idle(run: i64, id: &str, loads: &[(usize, Arc<Paths>)]) -> io::Result<File> {
+    let file = tempfile::tempfile()?;
+    let loads = loads.iter().map(|(i, paths)| (*i, &**paths, None));
+    let loads: Vec<Load<'_>> = loads.collect();
+    write_csv(file.try_clone()?, run, id, &loads, |total, _| {
+        total.attempts() == 0
+    })?;
+    Ok(file)
 }

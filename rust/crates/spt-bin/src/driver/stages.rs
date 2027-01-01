@@ -8,9 +8,6 @@ use std::{
 };
 use tokio::{sync::Notify, time::sleep_until};
 
-/// The most loads that a step can have.
-pub(crate) const MOST: usize = 64;
-
 /// The part of v5 that writes the line about the weights.
 pub(crate) const WEIGHTED: &str = "WeightedLoadStepClient";
 pub(crate) const PIPELINE: &str = "PipelineLoadStepClient";

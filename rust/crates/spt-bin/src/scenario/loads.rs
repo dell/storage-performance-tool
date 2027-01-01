@@ -158,23 +158,66 @@ impl Loads<'_> {
     }
 }
 
+/// Why a step has stopped whose loads stopped for these reasons.
+pub(super) fn worst(stops: impl Iterator<Item = Stop>) -> Stop {
+    stops
+        .max_by_key(|stop| match stop {
+            Stop::Error => 6,
+            Stop::Cancelled => 5,
+            Stop::Deadline => 4,
+            Stop::FailureLimit => 3,
+            Stop::NoByteProgress => 2,
+            Stop::ByteLimit => 1,
+            Stop::Exhausted => 0,
+        })
+        .unwrap_or(Stop::Exhausted)
+}
+
+/// Create a directory for each of `ids` that is not the one of the step, which
+/// a weighted load can have.
+pub(super) fn open_beside<'a>(
+    dir: &Path,
+    step: &str,
+    ids: impl Iterator<Item = &'a String>,
+    documents: &[Value],
+) -> Result<Vec<(String, PathBuf)>, String> {
+    let mut beside: Vec<(String, PathBuf)> = Vec::new();
+    for id in ids.filter(|id| *id != step) {
+        if beside.iter().all(|(other, _)| other != id) {
+            beside.push((id.clone(), artifacts::open_beside(dir, id, documents)?));
+        }
+    }
+    Ok(beside)
+}
+
+/// Say how the loads of a step share its operations if their settings do not.
+pub(super) fn note_weights(dir: &Path, note: Option<String>) -> Result<(), &'static str> {
+    artifacts::log(
+        dir,
+        "messages.log",
+        stages::WEIGHTED,
+        note.map(|note| ("INFO", note)),
+    )
+    .map_err(|_| "cannot write the notes of the step")
+}
+
+/// The same before the workers share the objects of the loads.
+pub(super) fn explain_weights(kind: StepKind, loads: &[ValidatedLoad]) -> Option<String> {
+    if kind != StepKind::Weighted {
+        return None;
+    }
+    let shares = loads.iter().map(|load| {
+        let settings = load.stage.expect("one of several loads");
+        (settings, None, None, load.limits.concurrency)
+    });
+    Weights::new(&shares.collect::<Vec<_>>()).note()
+}
+
 /// How a step has ended whose loads ended like this. What went wrong in one
 /// of them went wrong in the step.
 fn together(reports: &[Report]) -> Report {
-    let severity = |stop: Stop| match stop {
-        Stop::Error => 6,
-        Stop::Cancelled => 5,
-        Stop::Deadline => 4,
-        Stop::FailureLimit => 3,
-        Stop::NoByteProgress => 2,
-        Stop::ByteLimit => 1,
-        Stop::Exhausted => 0,
-    };
-    let stops = reports.iter().map(|report| report.stop);
     let mut all = Report {
-        stop: stops
-            .max_by_key(|stop| severity(*stop))
-            .unwrap_or(Stop::Exhausted),
+        stop: worst(reports.iter().map(|report| report.stop)),
         totals: Default::default(),
         error: reports.iter().find_map(|report| report.error.clone()),
     };
@@ -202,13 +245,8 @@ impl PreparedStep {
         } = self;
         // A weighted load can have an ID of its own, and so a directory. A
         // worker leaves that to its controller.
-        let mut beside: Vec<(String, PathBuf)> = Vec::new();
-        for load in loads.iter().filter(|load| share.is_none() && load.id != id) {
-            if beside.iter().all(|(other, _)| *other != load.id) {
-                let path = artifacts::open_beside(dir, &load.id, &documents)?;
-                beside.push((load.id.clone(), path));
-            }
-        }
+        let ids = loads.iter().map(|load| &load.id);
+        let beside = open_beside(dir, &id, ids.filter(|_| share.is_none()), &documents)?;
         let mut received = share.as_mut().map(|share| std::mem::take(&mut share.items));
         for (i, load) in loads.iter_mut().enumerate() {
             let file = match &mut received {
@@ -241,10 +279,7 @@ impl PreparedStep {
             Stage::pipeline(&settings)
         } else {
             let weights = Arc::new(weights(&loads));
-            if let Some(note) = weights.note().filter(|_| share.is_none()) {
-                artifacts::log(dir, "messages.log", stages::WEIGHTED, [("INFO", note)])
-                    .map_err(|_| "cannot write the notes of the step")?;
-            }
+            note_weights(dir, weights.note().filter(|_| share.is_none()))?;
             Stage::weighted(&weights, loads.len())
         };
         let metrics = MetricsConfig::start_loads(loads.iter().map(|load| {

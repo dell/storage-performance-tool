@@ -144,7 +144,8 @@ async fn overlapping_random_create_is_refused_before_transfer() {
     let (mut fleet, _pipes, counts) = pair().await;
     let mut inputs = vec![input(false), input(false)];
     for step in &mut inputs {
-        step.config
+        step.loads[0]
+            .config
             .merge(&json!({"load-op-type":"create", "item-naming-type":"random"}))
             .unwrap();
     }
@@ -243,7 +244,8 @@ async fn a_lost_idle_member_prevents_a_prefix_step() {
 fn operation_wait_extends_controller_drain_with_room_for_cleanup() {
     for (seconds, expected) in [(0, 35), (30, 40), (60, 70), (86400, 86410)] {
         let mut step = input(false);
-        step.config
+        step.loads[0]
+            .config
             .merge(&json!({"load-op-wait-limit":seconds}))
             .unwrap();
         assert_eq!(

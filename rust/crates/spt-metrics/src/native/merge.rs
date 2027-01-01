@@ -6,7 +6,7 @@ use crate::{HIST_MAX_US, HIST_MIN_US, HIST_SIGFIG};
 use hdrhistogram::Histogram;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
-use spt_core::{OpType, SteadyWindowStatus as Status, WORKER_STATISTICS_LIMIT};
+use spt_core::{MOST_LOADS, OpType, SteadyWindowStatus as Status, WORKER_STATISTICS_LIMIT};
 use std::{
     collections::HashSet,
     io::{Read, Write},
@@ -66,20 +66,16 @@ struct Record<S, T> {
     steady: T,
 }
 
-/// One document, or an array with one for each operation of a mixed step.
+/// One document, or an array with one for each row of a step.
 fn encode<T: Serialize>(documents: &[T]) -> Option<Vec<u8>> {
     match documents {
         [one] => serde_json::to_vec(one),
         all => serde_json::to_vec(all),
     }
     .ok()
-    .filter(|bytes| bytes.len() as u64 <= WORKER_STATISTICS_LIMIT)
 }
 
 fn decode<T: DeserializeOwned>(bytes: &[u8]) -> Option<Vec<T>> {
-    if bytes.len() as u64 > WORKER_STATISTICS_LIMIT {
-        return None;
-    }
     if bytes.first() == Some(&b'[') {
         serde_json::from_slice(bytes).ok()
     } else {
@@ -113,11 +109,18 @@ impl Rows<'_> {
                 })
             })
             .collect::<Result<Vec<_>>>()?;
-        let bytes = encode(&records).ok_or("cannot export worker measurement")?;
+        let bytes = encode(&records)
+            .filter(|bytes| bytes.len() as u64 <= limit(records.len()))
+            .ok_or("cannot export worker measurement")?;
         writer
             .write_all(&bytes)
             .map_err(|_| "cannot write worker measurement")
     }
+}
+
+/// The size of the final measurement of a step with so many rows.
+fn limit(rows: usize) -> u64 {
+    WORKER_STATISTICS_LIMIT * rows.clamp(1, MOST_LOADS) as u64
 }
 
 fn add(a: &mut u64, b: u64) -> Result<()> {
@@ -358,7 +361,7 @@ impl Measurement {
     }
 
     /// Cross-check the frozen records before accepting any other files from
-    /// this slot. A mixed step has a row for each of its operations.
+    /// this slot. A step can have several, each with its own operation.
     pub fn check_terminal(&self, rows: &[Value], ops: &[OpType]) -> Result<()> {
         if rows.len() != ops.len() || self.0.len() != ops.len() {
             return Err(INVALID);
@@ -383,13 +386,13 @@ impl Measurement {
     pub fn read(source: impl Read, accepted: u64, failed: u64) -> Result<Self> {
         let mut bytes = Vec::new();
         source
-            .take(WORKER_STATISTICS_LIMIT + 1)
+            .take(limit(MOST_LOADS) + 1)
             .read_to_end(&mut bytes)
             .map_err(|_| INVALID)?;
-        if bytes.len() as u64 > WORKER_STATISTICS_LIMIT {
+        let mut records: Vec<Record<Snapshot, Steady>> = decode(&bytes).ok_or(INVALID)?;
+        if bytes.len() as u64 > limit(records.len()) {
             return Err(INVALID);
         }
-        let mut records: Vec<Record<Snapshot, Steady>> = decode(&bytes).ok_or(INVALID)?;
         let (mut success, mut failures) = (0, 0);
         for record in &mut records {
             record.check()?;
@@ -460,22 +463,88 @@ impl Record<Snapshot, Steady> {
     }
 }
 
-impl MetricsConfig {
+/// What a row of a step shows that several nodes run.
+#[derive(Clone)]
+pub struct FleetRow {
+    pub config: MetricsConfig,
+    /// Of the step, unless the load has its own.
+    pub step: String,
+    pub op: OpType,
+    /// On each node.
+    pub concurrency: usize,
+}
+
+impl FleetRow {
+    fn start(&self) -> StepMetrics {
+        self.config
+            .clone()
+            .start(&self.step, self.op, self.concurrency, 1)
+    }
+}
+
+/// The rows of such a step.
+#[derive(Clone)]
+pub struct FleetRows {
+    rows: Vec<FleetRow>,
+    /// They are loads with limits of their own.
+    apart: bool,
+}
+
+impl FleetRows {
+    /// Those of a step that does not have several loads.
+    pub fn of_step(config: &MetricsConfig, step: &str, ops: &[OpType], concurrency: usize) -> Self {
+        let rows = ops.iter().map(|&op| FleetRow {
+            config: config.clone(),
+            step: step.to_owned(),
+            op,
+            concurrency,
+        });
+        Self {
+            rows: rows.collect(),
+            apart: false,
+        }
+    }
+
+    /// One for each load of a step. Their files have the quantiles of the
+    /// first one.
+    pub fn of_loads(mut rows: Vec<FleetRow>) -> Self {
+        if let Some((first, others)) = rows.split_first_mut() {
+            for row in others {
+                row.config.0.quantiles = first.config.0.quantiles.clone();
+            }
+        }
+        Self { rows, apart: true }
+    }
+
+    fn nest(&self, all: impl IntoIterator<Item = StepMetrics>) -> StepMetrics {
+        let mut all = all.into_iter();
+        let mut metrics = all.next().expect("a step has a row");
+        metrics.rest = all.collect();
+        for other in &mut metrics.rest {
+            other.started = metrics.started;
+            other.start_wall = metrics.start_wall;
+        }
+        metrics.apart = self.apart;
+        metrics
+    }
+
+    /// To show what the nodes observe.
+    pub fn start(&self) -> StepMetrics {
+        self.nest(self.rows.iter().map(FleetRow::start))
+    }
+
     /// Combine contributors in plan order, using controller labels and time.
-    /// Every contributor measured each of `ops`.
+    /// Every contributor measured each row.
     pub fn aggregate(
-        self,
-        step: &str,
-        ops: &[OpType],
-        concurrency: usize,
+        &self,
         started: SystemTime,
         inputs: Vec<(String, Contribution)>,
     ) -> Result<FleetMetrics> {
         let mut names = HashSet::new();
         let mut nodes = Vec::new();
         let mut present = Vec::new();
-        // For each operation, the records of the contributors.
-        let mut records: Vec<_> = ops.iter().map(|_| Vec::new()).collect();
+        // For each row, the records of the contributors.
+        let mut records: Vec<_> = self.rows.iter().map(|_| Vec::new()).collect();
         for (name, input) in inputs {
             if name.trim().is_empty()
                 || name.chars().any(char::is_control)
@@ -495,7 +564,7 @@ impl MetricsConfig {
                     }
                 }
                 Contribution::Measured(Measurement(measured)) => {
-                    if measured.len() != ops.len() {
+                    if measured.len() != self.rows.len() {
                         return Err("wrong worker measurement identity");
                     }
                     for (list, record) in records.iter_mut().zip(measured) {
@@ -508,27 +577,25 @@ impl MetricsConfig {
             return Err("no worker measurements");
         }
         let complete = present.len() == nodes.len();
-        let mut all = ops.iter().zip(records).map(|(&op, records)| {
-            self.clone()
-                .combine(step, op, concurrency, started, records, complete)
-                .map(|metrics| metrics.with_node_id(&nodes[0]))
+        let all = self.rows.iter().zip(records);
+        let all = all.map(|(row, records)| {
+            let metrics = row.combine(started, records, complete)?;
+            Ok(metrics.with_node_id(&nodes[0]))
         });
-        let mut metrics = all.next().expect("a step has an operation")?;
-        metrics.rest = all.collect::<Result<_>>()?;
+        let all = all.collect::<Result<Vec<_>>>()?;
         Ok(FleetMetrics {
-            metrics,
+            metrics: self.nest(all),
             nodes,
             present,
         })
     }
+}
 
-    /// Combine the records of one operation. `None` is a verified idle
+impl FleetRow {
+    /// Combine the records of this row. `None` is a verified idle
     /// contributor.
     fn combine(
-        self,
-        step: &str,
-        op: OpType,
-        concurrency: usize,
+        &self,
         started: SystemTime,
         records: Vec<Option<Record<Snapshot, Steady>>>,
         complete: bool,
@@ -544,10 +611,11 @@ impl MetricsConfig {
                 idle = true;
                 continue;
             };
-            if record.run != self.0.run_id || record.step != step || record.op != op {
+            let settings = &self.config.0;
+            if record.run != settings.run_id || record.step != self.step || record.op != self.op {
                 return Err("wrong worker measurement identity");
             }
-            record.grade(&self.0);
+            record.grade(settings);
             if !causes.contains(&record.steady.cause) {
                 causes.push(record.steady.cause.clone());
             }
@@ -558,7 +626,7 @@ impl MetricsConfig {
                 combined = Some(record);
             }
         }
-        let mut metrics = self.start(step, op, concurrency, 1);
+        let mut metrics = self.start();
         metrics.start_wall = started;
         let (total, mut steady) = if let Some(record) = combined {
             (record.total, record.steady)
@@ -601,14 +669,16 @@ impl FleetMetrics {
     /// One verified sample of each operation, for a short step with no
     /// complete live cut.
     pub fn periodic_fallback(&self) -> Option<String> {
-        if self.present.len() != self.nodes.len() || self.metrics.settings.period.is_none() {
+        if self.present.len() != self.nodes.len() {
             return None;
         }
         let all = self.metrics.together();
-        let rows = all.snapshots().map(|(metrics, (stats, _, _))| {
+        let rows = all.snapshots().filter(|(m, _)| m.settings.period.is_some());
+        let rows = rows.map(|(metrics, (stats, _, _))| {
             metrics.csv_row(Some(&stats), None, true, self.nodes.len())
         });
-        Some(rows.collect::<Vec<_>>().join("\n"))
+        let rows: Vec<_> = rows.collect();
+        (!rows.is_empty()).then(|| rows.join("\n"))
     }
 
     /// The legacy summary files cannot express incomplete coverage.
@@ -617,6 +687,15 @@ impl FleetMetrics {
             return Err(std::io::Error::other("incomplete fleet measurements"));
         }
         self.metrics.together().write_summary(dir, self.nodes.len())
+    }
+
+    /// Like [Self::write_artifacts], but only the rows with this step ID.
+    pub fn write_rows(&self, dir: &std::path::Path, step: &str) -> std::io::Result<()> {
+        if self.present.len() != self.nodes.len() {
+            return Err(std::io::Error::other("incomplete fleet measurements"));
+        }
+        let rows = self.metrics.operations().filter(|m| m.step_id == step);
+        Rows::of(rows).write_summary(dir, self.nodes.len())
     }
 }
 

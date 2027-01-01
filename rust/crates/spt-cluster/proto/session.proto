@@ -25,8 +25,9 @@ message Welcome {
 message Command { uint64 sequence = 1; }
 message Ack { uint64 sequence = 1; }
 
-// Step ordinals start at one within a launch. Transfer settings first,
-// then inventory and deletes, using a contiguous offset over all of them.
+// Step ordinals start at one within a launch. Transfer one load after the
+// other, its settings first, then inventory and deletes, using a contiguous
+// offset over all of them.
 message StepRequest {
   uint64 sequence = 1;
   uint64 step = 2;
@@ -56,12 +57,17 @@ message InspectNics {
 message Empty {}
 message Setup { bool provision = 1; }
 message Begin {
+  StepKind kind = 1;
+  // One, unless the step is a pipeline or weighted.
+  repeated Load loads = 2;
+}
+message Load {
   uint32 settings_bytes = 1;
   Inventory inventory = 2;
-  bool output = 3;
-  StepKind kind = 4;
   // Only for a mixed step: existing objects that it deletes first.
-  Inventory deletes = 5;
+  Inventory deletes = 3;
+  // Whether to return a list of the objects that it finished.
+  bool output = 4;
 }
 enum StepKind {
   ORDINARY = 0;

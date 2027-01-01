@@ -26,7 +26,7 @@ impl Rows<'_> {
                 finished: *finished,
             })
             .collect();
-        encode(&progress)
+        encode(&progress).filter(|bytes| bytes.len() as u64 <= WORKER_STATISTICS_LIMIT)
     }
 }
 
@@ -38,6 +38,9 @@ impl StepMetrics {
 
     /// One cut of each operation, or nothing at all.
     fn decode_progress(&self, bytes: &[u8]) -> Option<Vec<Snapshot>> {
+        if bytes.len() as u64 > WORKER_STATISTICS_LIMIT {
+            return None;
+        }
         let records: Vec<Progress<Snapshot>> = decode(bytes)?;
         if records.len() != self.operations().count() {
             return None;
@@ -130,7 +133,8 @@ impl StepMetrics {
     }
 
     fn fleet_periodic(&mut self, stats: &[Snapshot], nodes: usize) -> Option<String> {
-        let period = self.settings.period?;
+        // The first load with such a file sets its pace for all of them.
+        let period = self.operations().find_map(|m| m.settings.period)?;
         let now = stats[0].sample.time;
         let last = self.last_output.get_mut().unwrap();
         *last = Some(match *last {
@@ -144,6 +148,7 @@ impl StepMetrics {
             None => now,
         });
         let rows = self.operations().zip(stats);
+        let rows = rows.filter(|(metrics, _)| metrics.settings.period.is_some());
         let rows = rows.map(|(metrics, stats)| metrics.csv_row(Some(stats), None, true, nodes));
         Some(rows.collect::<Vec<_>>().join("\n"))
     }

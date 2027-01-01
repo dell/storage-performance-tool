@@ -22,21 +22,49 @@ use transfer::Transfer;
 pub(super) type Call = (StepRequest, oneshot::Sender<Result<StepReply, Status>>);
 
 /// Private, resolved settings and held data. No path or script is accepted.
-pub struct StepInput {
+pub struct LoadInput {
     pub config: spt_config::Config,
     pub inventory: Option<Inventory>,
     /// The objects that a mixed step deletes before those it creates.
     pub deletes: Option<Inventory>,
+    /// Whether the controller wants a list of the finished objects.
     pub output: bool,
+}
+
+impl LoadInput {
+    pub fn new(config: spt_config::Config) -> Self {
+        Self {
+            config,
+            inventory: None,
+            deletes: None,
+            output: false,
+        }
+    }
+
+    /// Whether no object was left for this load.
+    pub fn is_empty(&self) -> bool {
+        let empty = |list: &Inventory| list.description().rows == 0;
+        self.inventory.as_ref().is_some_and(empty)
+    }
+}
+
+/// What a participant gets of a step.
+pub struct StepInput {
     pub kind: StepKind,
+    /// One, unless the step has several.
+    pub loads: Vec<LoadInput>,
 }
 
 impl StepInput {
     /// Whether the participant has nothing to do, since no object was left
-    /// for it. A mixed step has its operations in any case.
+    /// for it. A mixed step has its operations in any case, and the later
+    /// loads of a pipeline live on the first.
     pub fn idle(&self) -> bool {
-        let empty = |list: &Inventory| list.description().rows == 0;
-        self.kind != StepKind::Mixed && self.inventory.as_ref().is_some_and(empty)
+        match self.kind {
+            StepKind::Mixed => false,
+            StepKind::Pipeline => self.loads.first().is_some_and(LoadInput::is_empty),
+            _ => self.loads.iter().all(LoadInput::is_empty),
+        }
     }
 }
 

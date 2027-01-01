@@ -1,4 +1,4 @@
-use super::StepInput;
+use super::{LoadInput, StepInput};
 use crate::inventory::{CHUNK_BYTES, Description, Inventory, Receiver};
 use crate::session::{
     Controller, Phase,
@@ -9,11 +9,18 @@ use spt_core::StepKind;
 use std::io::Read;
 
 pub(super) struct Transfer {
-    begin: Begin,
     kind: StepKind,
+    loads: Vec<Incoming>,
+}
+
+/// A load on its way. The parts come in the order of the fields.
+struct Incoming {
     settings: Vec<u8>,
     inventory: Option<Receiver>,
     deletes: Option<Receiver>,
+    /// The length that the settings will have.
+    size: usize,
+    output: bool,
 }
 
 fn receiver(expected: wire::Inventory, budget: u64) -> Option<Receiver> {
@@ -34,12 +41,50 @@ fn describe(inventory: &Inventory) -> wire::Inventory {
     }
 }
 
-impl Transfer {
-    pub(super) fn new(mut begin: Begin, budget: u64) -> Option<Self> {
-        let size = begin.settings_bytes as usize;
-        if !(1..=PARTICIPANT_BYTES).contains(&size) {
+impl Incoming {
+    /// Takes what it needs from the budget for lists.
+    fn new(load: wire::Load, kind: StepKind, first: bool, budget: &mut u64) -> Option<Self> {
+        let size = load.settings_bytes as usize;
+        // The later loads of a pipeline get their objects from the first.
+        let listed = first || kind != StepKind::Pipeline;
+        if !(1..=PARTICIPANT_BYTES).contains(&size)
+            || (load.inventory.is_some() && !listed)
+            || (load.deletes.is_some() && kind != StepKind::Mixed)
+        {
             return None;
         }
+        let mut list = |expected: Option<wire::Inventory>| {
+            let Some(expected) = expected else {
+                return Some(None);
+            };
+            let list = receiver(expected, *budget)?;
+            *budget -= list.bytes();
+            Some(Some(list))
+        };
+        Some(Self {
+            inventory: list(load.inventory)?,
+            deletes: list(load.deletes)?,
+            settings: Vec::with_capacity(size),
+            size,
+            output: load.output,
+        })
+    }
+
+    fn finish(self) -> Option<LoadInput> {
+        if self.settings.len() != self.size {
+            return None;
+        }
+        Some(LoadInput {
+            config: Config::decode_participant(&self.settings).ok()?,
+            inventory: self.inventory.map(Receiver::finish).transpose().ok()?,
+            deletes: self.deletes.map(Receiver::finish).transpose().ok()?,
+            output: self.output,
+        })
+    }
+}
+
+impl Transfer {
+    pub(super) fn new(begin: Begin, mut budget: u64) -> Option<Self> {
         let kind = match wire::StepKind::try_from(begin.kind).ok()? {
             wire::StepKind::Ordinary => StepKind::Ordinary,
             wire::StepKind::Precondition => StepKind::Precondition,
@@ -47,60 +92,51 @@ impl Transfer {
             wire::StepKind::Pipeline => StepKind::Pipeline,
             wire::StepKind::Weighted => StepKind::Weighted,
         };
-        let inventory = match begin.inventory.take() {
-            Some(expected) => Some(receiver(expected, budget)?),
-            None => None,
-        };
-        let budget = budget - inventory.as_ref().map_or(0, Receiver::bytes);
-        let deletes = match begin.deletes.take() {
-            Some(expected) if kind == StepKind::Mixed => Some(receiver(expected, budget)?),
-            Some(_) => return None,
-            None => None,
-        };
+        if !kind.allows(begin.loads.len()) {
+            return None;
+        }
+        let loads = begin.loads.into_iter().enumerate();
+        let loads = loads.map(|(i, load)| Incoming::new(load, kind, i == 0, &mut budget));
         Some(Self {
-            begin,
             kind,
-            settings: Vec::with_capacity(size),
-            inventory,
-            deletes,
+            loads: loads.collect::<Option<_>>()?,
         })
     }
 
     pub(super) fn append(&mut self, chunk: Chunk) -> Option<()> {
-        let size = self.begin.settings_bytes as usize;
         if chunk.data.is_empty() || chunk.data.len() > CHUNK_BYTES {
             return None;
         }
-        if self.settings.len() < size {
-            if chunk.offset != self.settings.len() as u64
-                || chunk.data.len() > size - self.settings.len()
+        // The chunk belongs to the first part that is not complete.
+        let mut offset = chunk.offset;
+        for load in &mut self.loads {
+            let received = load.settings.len();
+            if received < load.size {
+                if offset != received as u64 || chunk.data.len() > load.size - received {
+                    return None;
+                }
+                load.settings.extend_from_slice(&chunk.data);
+                return Some(());
+            }
+            offset = offset.checked_sub(load.size as u64)?;
+            for list in [&mut load.inventory, &mut load.deletes]
+                .into_iter()
+                .flatten()
             {
-                return None;
+                if !list.is_complete() {
+                    return list.append(offset, &chunk.data).ok();
+                }
+                offset = offset.checked_sub(list.bytes())?;
             }
-            self.settings.extend_from_slice(&chunk.data);
-        } else {
-            let mut offset = chunk.offset.checked_sub(size as u64)?;
-            let mut open = self.inventory.as_mut();
-            if let Some(file) = open.take_if(|file| file.is_complete()) {
-                offset = offset.checked_sub(file.bytes())?;
-            }
-            open.or(self.deletes.as_mut())?
-                .append(offset, &chunk.data)
-                .ok()?;
         }
-        Some(())
+        None
     }
 
     pub(super) fn finish(self) -> Option<StepInput> {
-        if self.settings.len() != self.begin.settings_bytes as usize {
-            return None;
-        }
+        let loads = self.loads.into_iter().map(Incoming::finish);
         Some(StepInput {
-            config: Config::decode_participant(&self.settings).ok()?,
-            inventory: self.inventory.map(Receiver::finish).transpose().ok()?,
-            deletes: self.deletes.map(Receiver::finish).transpose().ok()?,
-            output: self.begin.output,
             kind: self.kind,
+            loads: loads.collect::<Option<_>>()?,
         })
     }
 }
@@ -133,10 +169,19 @@ impl Controller {
     ) -> Result<(), &'static str> {
         let check = || active().then_some(()).ok_or("worker preparation cancelled");
         check()?;
-        let settings = input
-            .config
-            .encode_participant()
-            .map_err(|_| "invalid worker settings")?;
+        let settings = input.loads.iter().map(|load| {
+            let settings = load.config.encode_participant();
+            settings.map_err(|_| "invalid worker settings")
+        });
+        let settings = settings.collect::<Result<Vec<_>, _>>()?;
+        let loads = input.loads.iter().zip(&settings);
+        let loads = loads.map(|(load, settings)| wire::Load {
+            settings_bytes: settings.len() as u32,
+            inventory: load.inventory.as_ref().map(describe),
+            deletes: load.deletes.as_ref().map(describe),
+            output: load.output,
+        });
+        let loads = loads.collect();
         let kind = match input.kind {
             StepKind::Ordinary => wire::StepKind::Ordinary,
             StepKind::Precondition => wire::StepKind::Precondition,
@@ -147,64 +192,73 @@ impl Controller {
         self.expect_phase(
             step,
             Action::Begin(Begin {
-                settings_bytes: settings.len() as u32,
-                inventory: input.inventory.as_ref().map(describe),
-                deletes: input.deletes.as_ref().map(describe),
-                output: input.output,
                 kind: kind.into(),
+                loads,
             }),
             Phase::Receiving,
         )
         .await?;
         let mut offset = 0;
-        for data in settings.chunks(CHUNK_BYTES) {
-            check()?;
-            self.expect_phase(
-                step,
-                Action::Chunk(Chunk {
-                    offset,
-                    data: data.to_vec(),
-                }),
-                Phase::Receiving,
-            )
-            .await?;
-            offset += data.len() as u64;
-        }
-        for mut inventory in [input.inventory, input.deletes].into_iter().flatten() {
-            check()?;
-            // At most one chunk queued while waiting for a reply. The reader
-            // exits on cancellation when the channel closes.
-            let (tx, mut rx) = tokio::sync::mpsc::channel(1);
-            let read = tokio::task::spawn_blocking(move || {
-                let mut source = inventory.reader().map_err(|_| "cannot open worker input")?;
-                let mut buf = [0; CHUNK_BYTES];
-                loop {
-                    let len = match source.read(&mut buf) {
-                        Ok(0) => return Ok::<_, &'static str>(()),
-                        Ok(n) => n,
-                        Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-                        Err(_) => return Err("cannot read worker input"),
-                    };
-                    tx.blocking_send(buf[..len].to_vec())
-                        .map_err(|_| "worker input cancelled")?;
-                }
-            });
-            while let Some(data) = rx.recv().await {
+        for (load, settings) in input.loads.into_iter().zip(settings) {
+            for data in settings.chunks(CHUNK_BYTES) {
                 check()?;
-                let len = data.len();
-                self.expect_phase(
-                    step,
-                    Action::Chunk(Chunk { offset, data }),
-                    Phase::Receiving,
-                )
-                .await?;
-                offset += len as u64;
+                self.append(step, &mut offset, data.to_vec()).await?;
             }
-            read.await.map_err(|_| "worker input reader stopped")??;
+            for list in [load.inventory, load.deletes].into_iter().flatten() {
+                self.send_list(step, &mut offset, list, &check).await?;
+            }
         }
         check()?;
         self.expect_phase(step, Action::Seal(Empty {}), Phase::Preparing)
             .await
+    }
+
+    async fn append(
+        &mut self,
+        step: u64,
+        offset: &mut u64,
+        data: Vec<u8>,
+    ) -> Result<(), &'static str> {
+        let len = data.len() as u64;
+        let chunk = Action::Chunk(Chunk {
+            offset: *offset,
+            data,
+        });
+        self.expect_phase(step, chunk, Phase::Receiving).await?;
+        *offset += len;
+        Ok(())
+    }
+
+    async fn send_list(
+        &mut self,
+        step: u64,
+        offset: &mut u64,
+        mut list: Inventory,
+        check: &impl Fn() -> Result<(), &'static str>,
+    ) -> Result<(), &'static str> {
+        check()?;
+        // At most one chunk queued while waiting for a reply. The reader
+        // exits on cancellation when the channel closes.
+        let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+        let read = tokio::task::spawn_blocking(move || {
+            let mut source = list.reader().map_err(|_| "cannot open worker input")?;
+            let mut buf = [0; CHUNK_BYTES];
+            loop {
+                let len = match source.read(&mut buf) {
+                    Ok(0) => return Ok::<_, &'static str>(()),
+                    Ok(n) => n,
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(_) => return Err("cannot read worker input"),
+                };
+                tx.blocking_send(buf[..len].to_vec())
+                    .map_err(|_| "worker input cancelled")?;
+            }
+        });
+        while let Some(data) = rx.recv().await {
+            check()?;
+            self.append(step, offset, data).await?;
+        }
+        read.await.map_err(|_| "worker input reader stopped")?
     }
 
     pub async fn poll(&mut self, step: u64) -> Result<Phase, &'static str> {

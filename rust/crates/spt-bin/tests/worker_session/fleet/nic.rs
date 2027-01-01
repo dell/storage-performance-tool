@@ -11,7 +11,7 @@ async fn expired_bucket_setup_closes_the_session_and_marks_missing_paths() {
     timeout(WAIT, async {
         let home = tempfile::tempdir().unwrap();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let mut config = s3_input(&listener).config;
+        let mut config = settings(s3_input(&listener));
         config
             .merge(&json!({"storage-net-interfaces":["lo"], "load-step-preparation-timeout":"1s"}))
             .unwrap();
@@ -62,7 +62,7 @@ async fn idle_cleanup_still_checks_each_selected_interface() {
                 Member::new(launch(home.path()).await),
             ]);
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let mut config = s3_input(&listener).config;
+            let mut config = settings(s3_input(&listener));
             let path = home.path().join("empty.csv");
             fs::write(&path, "").unwrap();
             config

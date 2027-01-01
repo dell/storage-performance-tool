@@ -1,50 +1,80 @@
 //! Prepare once per step. Keep paths, scenario evaluation and output on
 //! the controller. Scatter and collection use blocking files off-runtime.
 mod custody;
+mod objects;
 mod paths;
 mod receipt;
 
 use super::*;
-use custody::Counts;
+use custody::Sum;
+use objects::Objects;
 use receipt::{Expected, Receipt};
 use spt_build_info::EngineBuildInfo;
 use spt_cluster::{
     LinearPlan,
     fleet::Evidence,
-    session::{Artifact, StepInput},
+    session::{Artifact, LoadInput, StepInput},
 };
 use spt_core::WorkerFile;
 use spt_integrity::{Completion, publish};
-use spt_metrics::native::Contribution;
+use spt_metrics::native::{Contribution, FleetRow, FleetRows, StepMetrics};
 use std::{fs, io, path::Path};
 
 pub struct DistributedStep<'a> {
-    paths: Vec<Option<driver::paths::Planned>>,
     timeout: Option<std::time::Duration>,
     slices: Slices<'a>,
     inputs: Vec<StepInput>,
-    /// The lists of existing objects: the input of the step, and what a
-    /// mixed step deletes.
-    sources: [Option<PathBuf>; 2],
-    /// The same lists, to find out where their objects are.
-    lists: [Option<ItemPlan>; 2],
-    /// The storage has buckets.
-    buckets: bool,
-    /// Every engine of the step needs an object of the first list.
-    each_reads: bool,
+    loads: Vec<Load>,
+    /// What each load works on.
+    objects: Vec<Objects>,
     warning: Option<String>,
+    /// What to say about the weights of the loads.
+    weights: Option<String>,
     integrity: Option<integrity::Settings>,
     home: PathBuf,
     id: String,
     run: i64,
+    documents: Vec<Value>,
+    metrics: FleetRows,
+}
+
+/// What the controller expects of a load. A step has one, unless its kind
+/// says otherwise.
+struct Load {
+    /// Of the step, unless a weighted load has its own.
+    id: String,
     op: OpType,
-    /// What the step measures. A mixed step has several.
+    /// What it measures. A mixed step has several.
     ops: Vec<OpType>,
-    redacted: Value,
-    metrics: MetricsConfig,
     concurrency: usize,
     output: Option<PathBuf>,
+    /// For each participant, if it chooses the NICs of the load.
+    paths: Vec<Option<driver::paths::Planned>>,
+}
+
+/// The rows that the loads of a step have together, with the settings of one
+/// node or of all.
+fn rows<'a>(
     kind: StepKind,
+    loads: &[Load],
+    configs: impl Iterator<Item = &'a Config>,
+) -> Result<FleetRows, String> {
+    let configs = configs.map(|config| MetricsConfig::parse(config.values()));
+    let configs = configs.collect::<Result<Vec<_>, _>>();
+    let configs = configs.map_err(|e| e.to_string())?;
+    if let ([config], [load]) = (&*configs, loads)
+        && !kind.several()
+    {
+        let rows = FleetRows::of_step(config, &load.id, &load.ops, load.concurrency);
+        return Ok(rows);
+    }
+    let rows = loads.iter().zip(configs).map(|(load, config)| FleetRow {
+        config,
+        step: load.id.clone(),
+        op: load.op,
+        concurrency: load.concurrency,
+    });
+    Ok(FleetRows::of_loads(rows.collect()))
 }
 
 /// How the loads of a step are split over its participants.
@@ -130,122 +160,128 @@ impl<'a> DistributedStep<'a> {
     }
 
     fn check_seeds(&self) -> Result<(), &'static str> {
-        // Only a mixed step creates objects beside its input.
-        if self.sources[0].is_some() && self.kind != StepKind::Mixed {
-            return Ok(());
+        let mixed = self.slices.kind == StepKind::Mixed;
+        for (n, objects) in self.objects.iter().enumerate() {
+            // Only a mixed step creates objects beside its input.
+            if mixed || !objects.has_input() {
+                spt_cluster::fleet::validate_seeds(&self.inputs, n)?;
+            }
         }
-        spt_cluster::fleet::validate(&self.inputs)
+        Ok(())
     }
 
     fn plan(step: &'a Resolved, home: &Path) -> Result<Self, StepError> {
-        if step.kind.several() {
-            return Err("a step of several loads cannot use workers in this build".into());
-        }
         let slices = Slices::new(step)?;
-        let (config, kind) = (&step.config, step.kind);
-        let v = config.values();
-        let run = v["run"]["id"].as_i64().ok_or("invalid run id")?;
-        let id = v["load"]["step"]["id"]
-            .as_str()
-            .ok_or("missing step id")?
-            .to_string();
-        spt_config::validate_step_id(&id)?;
-        let op = settings::operation(v, kind)?;
-        let integrity = integrity::Settings::parse(v, op, kind)?;
-        let mut sources = [None, None];
-        let mut lists = [None, None];
-        let mut buckets = false;
-        let mut each_reads = false;
-        let mut warning = None;
-        let mut ops = vec![op];
-        let mut output = None;
+        let (configs, kind) = (step.each(), step.kind);
+        let run = &step.config.values()["run"]["id"];
+        let run = run.as_i64().ok_or("invalid run id")?;
+        let id = step_id(&step.config)?;
+        let mut loads: Vec<Load> = Vec::with_capacity(configs.len());
+        let mut objects = Vec::with_capacity(configs.len());
         let mut inputs = Vec::new();
-        let mut concurrency = 0;
-        let mut paths = Vec::new();
+        let mut warning = None;
+        let mut weights = None;
         for i in 0..slices.participants().len() {
             let parts = slices.loads.iter().map(|load| load.slice(i));
-            let (slice, mut checked) =
-                slices.participant(parts.collect::<Result<_, _>>()?, home)?;
-            let checked = checked.loads.pop().expect("a step has a load");
-            paths.push(
-                checked
-                    .target
-                    .as_ref()
-                    .and_then(driver::TargetSettings::planned),
-            );
-            concurrency = checked.limits.concurrency;
+            let (slice, checked) = slices.participant(parts.collect::<Result<_, _>>()?, home)?;
             if i == 0 {
-                // Every slice has the same files.
-                lists = match checked.mixed {
-                    Some(mixed) => {
-                        ops = mixed.operations();
-                        each_reads = mixed.reads();
-                        warning = mixed::ignored_rate(v);
-                        sources = mixed.files();
-                        mixed.lists(checked.items)
-                    }
-                    None => {
-                        let source = v["item"]["input"]["file"].as_str();
-                        sources[0] = source.filter(|p| !p.is_empty()).map(PathBuf::from);
-                        [Some(checked.items), None]
-                    }
-                };
-                buckets = checked.target.is_some();
-                output = checked.output;
+                weights = loads::explain_weights(kind, &checked.loads);
             }
+            for (n, load) in checked.loads.into_iter().enumerate() {
+                let paths = load.target.as_ref();
+                let paths = paths.and_then(driver::TargetSettings::planned);
+                if i == 0 {
+                    let v = configs[n].values();
+                    let mut ops = vec![load.op];
+                    if let Some(mixed) = &load.mixed {
+                        ops = mixed.operations();
+                        warning = mixed::ignored_rate(v);
+                    }
+                    loads.push(Load {
+                        id: load.id.clone(),
+                        op: load.op,
+                        ops,
+                        concurrency: load.limits.concurrency,
+                        output: load.output.clone(),
+                        paths: Vec::new(),
+                    });
+                    objects.push(Objects::of(load, v));
+                }
+                loads[n].paths.push(paths);
+            }
+            let given = slice.into_each().into_iter().zip(&loads);
+            let given = given.map(|(config, load)| LoadInput {
+                output: load.output.is_some(),
+                ..LoadInput::new(config)
+            });
             inputs.push(StepInput {
-                config: slice.config,
-                inventory: None,
-                deletes: None,
-                output: output.is_some(),
                 kind,
+                loads: given.collect(),
             });
         }
-        let timeout = paths
-            .iter()
-            .any(Option::is_some)
-            .then(|| spt_cluster::fleet::preparation_timeout(v))
-            .transpose()?;
+        let mut timeout = None;
+        for (load, config) in loads.iter().zip(configs) {
+            if load.paths.iter().any(Option::is_some) {
+                let wanted = spt_cluster::fleet::preparation_timeout(config.values())?;
+                timeout = timeout.max(Some(wanted));
+            }
+        }
+        let integrity = match configs {
+            [config] if !kind.several() => {
+                integrity::Settings::parse(config.values(), loads[0].op, kind)?
+            }
+            _ => None,
+        };
         Ok(Self {
             timeout,
-            paths,
-            sources,
-            lists,
-            buckets,
-            each_reads,
-            warning,
-            ops,
+            metrics: rows(kind, &loads, configs.iter())?,
             slices,
             inputs,
+            loads,
+            objects,
+            warning,
+            weights,
+            integrity,
             home: home.to_owned(),
             id,
             run,
-            op,
-            redacted: config.redacted(),
-            metrics: MetricsConfig::parse(v).map_err(|e| e.to_string())?,
-            concurrency,
-            output,
-            integrity,
-            kind,
+            documents: step.documents(),
         })
     }
 
     pub fn prepare(
-        mut self,
+        self,
         build: &EngineBuildInfo,
         cancel: &AtomicBool,
     ) -> Result<(Vec<StepInput>, Collection), String> {
         if build.schema_version != 2 || build.status() != spt_build_info::RecordStatus::Complete {
             return Err("incomplete worker build identity".into());
         }
+        let Self {
+            timeout,
+            slices,
+            mut inputs,
+            mut loads,
+            objects,
+            warning,
+            weights,
+            mut integrity,
+            home,
+            id,
+            run,
+            documents,
+            metrics,
+        } = self;
+        let kind = slices.kind;
         let exists = |path: &Path| path.symlink_metadata().is_ok();
-        if self.output.as_ref().is_some_and(|path| {
-            exists(path) || (self.integrity.is_some() && exists(&Completion::path(path)))
-        }) {
+        if loads
+            .iter()
+            .filter_map(|load| load.output.as_ref())
+            .any(|path| exists(path) || (integrity.is_some() && exists(&Completion::path(path))))
+        {
             return Err("cannot create fresh item output".into());
         }
-        let deadline = self
-            .timeout
+        let deadline = timeout
             .map(|d| {
                 Instant::now()
                     .checked_add(d)
@@ -262,125 +298,73 @@ impl<'a> DistributedStep<'a> {
             }
         };
         check()?;
-        let sources = self.sources.iter().zip(&self.lists).zip([false, true]);
-        let mixed = self.kind == StepKind::Mixed;
-        for ((source, items), deletes) in sources.filter(|_| mixed) {
-            let Some((source, items)) = source.as_ref().zip(items.as_ref()) else {
-                continue;
-            };
-            let shares = self.slices.loads[0].scatter_existing(source, items, cancel, |path| {
-                check()?;
-                if self.buckets {
-                    driver::bucket_name(path)?;
-                }
-                Ok(())
-            });
-            let shares = shares.map_err(|reason| match check() {
-                Err(stopped) => stopped,
-                Ok(()) => mixed::unusable(deletes, reason),
-            })?;
-            let mut empty = shares.iter().map(|share| share.description().rows == 0);
-            if !deletes && self.each_reads && empty.any(|share| share) {
-                return Err(mixed::NO_POOL.into());
-            }
-            if deletes && empty.all(|share| share) {
-                return Err(mixed::NO_DELETES.into());
-            }
-            for (input, share) in self.inputs.iter_mut().zip(shares) {
-                let list = if deletes {
-                    &mut input.deletes
-                } else {
-                    &mut input.inventory
-                };
-                *list = Some(share);
-            }
-        }
-        if let [Some(source), _] = self.sources
-            && !mixed
-        {
-            let mut path = String::new();
-            let mut bucket = None;
-            let mut one_bucket = |path: &str| {
-                let name = driver::bucket_name(path)?;
-                if bucket.get_or_insert_with(|| name.to_owned()) != name {
-                    return Err("native S3 requires one target bucket".to_owned());
-                }
-                Ok(())
-            };
-            let shards = if let Some(integrity) = &mut self.integrity {
-                let origin = integrity.origin.take();
-                let scattered =
-                    self.slices.loads[0].scatter_manifest(&source, origin.as_ref(), |record| {
-                        check()?;
-                        record.path(&mut path);
-                        one_bucket(&path)
-                    })?;
-                integrity.selected = Some(scattered.1);
-                scattered.0
+        let mixed = kind == StepKind::Mixed;
+        for (n, (objects, plan)) in objects.iter().zip(&slices.loads).enumerate() {
+            let [items, deletes] = if mixed {
+                objects.scatter_mixed(plan, cancel, &check)?
             } else {
-                let file = spt_data::open_inventory(&source)
-                    .map_err(|_| "cannot open controller inventory")?;
-                self.slices.loads[0].scatter_checked(file, cancel, |index, row| {
-                    check()?;
-                    if self.buckets
-                        && let Some(items) = &self.lists[0]
-                    {
-                        items.preview_path(Some((index, row)), &mut path)?;
-                        one_bucket(&path)?;
-                    }
-                    Ok(())
-                })?
+                objects.scatter(plan, integrity.as_mut(), cancel, &check)?
             };
-            for (input, shard) in self.inputs.iter_mut().zip(shards) {
-                input.inventory = Some(shard);
+            for (input, share) in inputs.iter_mut().zip(items.into_iter().flatten()) {
+                input.loads[n].inventory = Some(share);
+            }
+            for (input, share) in inputs.iter_mut().zip(deletes.into_iter().flatten()) {
+                input.loads[n].deletes = Some(share);
             }
         }
         check()?;
-        let slots = self
-            .slices
-            .participants()
-            .iter()
-            .zip(&self.inputs)
-            .map(|(name, input)| (name.clone(), input.idle()))
-            .collect();
-        let dir = artifacts::open_for_engine(&self.home, &self.id, &[self.redacted], build)?;
-        if let Some(warning) = &self.warning {
-            mixed::warn(&dir, &self.id, warning)?;
+        if kind == StepKind::Weighted {
+            // A worker that has work runs only the loads that got a share.
+            for (i, input) in inputs.iter().enumerate().filter(|(_, input)| !input.idle()) {
+                for (load, input) in loads.iter_mut().zip(&input.loads) {
+                    if input.is_empty() {
+                        load.paths[i] = None;
+                    }
+                }
+            }
         }
-        let created = self.output.clone().filter(|_| mixed);
-        let fresh = |path: PathBuf| match &self.integrity {
+        let names = slices.participants().iter().zip(&inputs);
+        let slots = names.map(|(name, input)| (name.clone(), input.idle()));
+        let slots = slots.collect();
+        let dir = artifacts::open_for_engine(&home, &id, &documents, build)?;
+        let beside = loads::open_beside(&dir, &id, loads.iter().map(|load| &load.id), &documents)?;
+        if let Some(warning) = &warning {
+            mixed::warn(&dir, &id, warning)?;
+        }
+        loads::note_weights(&dir, weights)?;
+        let created = loads[0].output.clone().filter(|_| mixed);
+        let fresh = |path: &PathBuf| match &integrity {
             // The manifest appears only when it is complete.
-            Some(_) => publish::unnamed(integrity::directory(&path))
+            Some(_) => publish::unnamed(integrity::directory(path))
                 .ok()
-                .map(|_| Output::Manifest(path)),
+                .map(|_| Output::Manifest(path.clone())),
             None => File::create_new(path)
                 .ok()
                 .map(|file| Output::Items(BufWriter::new(file))),
         };
-        let output = self
-            .output
-            .map(|path| fresh(path).ok_or("cannot create fresh item output"))
-            .transpose()?;
+        let outputs = loads.iter().map(|load| {
+            let file = load.output.as_ref().map(fresh);
+            file.map(|file| file.ok_or("cannot create fresh item output"))
+                .transpose()
+        });
         let collection = Collection {
             deadline,
-            paths: self.paths,
             build: build.clone(),
             slots,
             entry: None,
             series: None,
+            outputs: outputs.collect::<Result<_, _>>()?,
             dir,
-            run: self.run,
-            id: self.id,
-            op: self.op,
-            ops: self.ops,
-            metrics: self.metrics,
-            concurrency: self.concurrency,
-            output,
+            beside,
+            run,
+            id,
+            loads,
+            metrics,
             created,
-            integrity: self.integrity,
-            kind: self.kind,
+            integrity,
+            kind,
         };
-        Ok((self.inputs, collection))
+        Ok((inputs, collection))
     }
 }
 
@@ -390,30 +374,58 @@ enum Output {
     Manifest(PathBuf),
 }
 
-impl Output {
-    fn manifest(&self) -> Option<&Path> {
-        match self {
-            Self::Items(_) => None,
-            Self::Manifest(path) => Some(path),
-        }
+/// Only a step with one load writes a manifest.
+fn manifest(outputs: &[Option<Output>]) -> Option<&Path> {
+    match outputs {
+        [Some(Output::Manifest(path))] => Some(path),
+        _ => None,
     }
+}
+
+/// Add what a worker lists to the files of the loads, of which `kept` has the
+/// number of rows.
+fn keep(mut file: File, kept: &[u64], outputs: &mut [Option<Output>]) -> io::Result<()> {
+    let lists = kept.iter().zip(outputs);
+    let mut lists: Vec<_> = lists
+        .filter_map(|(rows, output)| match output {
+            Some(Output::Items(out)) => Some((*rows, out)),
+            _ => None,
+        })
+        .collect();
+    if let [(_, out)] = &mut *lists {
+        io::copy(&mut file, out)?;
+        return Ok(());
+    }
+    let mut lists = lists.into_iter().filter(|(rows, _)| *rows > 0);
+    let mut list = lists.next();
+    spt_data::visit_inventory(file, |_, line| {
+        let (rows, out) = list.as_mut().ok_or("a worker lists too much")?;
+        out.write_all(line).map_err(|e| e.to_string())?;
+        *rows -= 1;
+        if *rows == 0 {
+            list = lists.next();
+        }
+        Ok(())
+    })
+    .map_err(io::Error::other)?;
+    Ok(())
 }
 
 pub struct Collection {
     deadline: Option<Instant>,
-    paths: Vec<Option<driver::paths::Planned>>,
     build: EngineBuildInfo,
     slots: Vec<(String, bool)>,
-    entry: Option<spt_metrics::native::StepMetrics>,
+    entry: Option<StepMetrics>,
     series: Option<io::Result<File>>,
     dir: PathBuf,
+    /// The directories of the loads with IDs of their own.
+    beside: Vec<(String, PathBuf)>,
     run: i64,
     id: String,
-    op: OpType,
-    ops: Vec<OpType>,
-    metrics: MetricsConfig,
-    concurrency: usize,
-    output: Option<Output>,
+    loads: Vec<Load>,
+    metrics: FleetRows,
+    /// Of each load.
+    outputs: Vec<Option<Output>>,
     /// Where a mixed step lists the objects that it created.
     created: Option<PathBuf>,
     integrity: Option<integrity::Settings>,
@@ -426,26 +438,25 @@ impl Collection {
             .append(true)
             .open(self.dir.join("errors.log"))?;
         writeln!(errors, "NIC admission failed: {reason}. No worker started.")?;
-        for (i, plan) in self.paths.iter().enumerate() {
-            if plan.is_some() {
-                paths::missing(
-                    &self.dir.join(WorkerFile::NicPaths.name(i)),
-                    self.run,
-                    &self.id,
-                    i,
-                )?;
-            }
+        (0..self.slots.len()).try_for_each(|i| self.missing_paths(i))
+    }
+
+    /// Say that worker `i` did not tell what its NICs did.
+    fn missing_paths(&self, i: usize) -> io::Result<()> {
+        let loads = self.loads.iter().enumerate();
+        let bound = loads.filter(|(_, load)| load.paths[i].is_some());
+        let bound: Vec<_> = bound.map(|(n, _)| n.to_string()).collect();
+        if bound.is_empty() {
+            return Ok(());
         }
-        Ok(())
+        let path = self.dir.join(WorkerFile::NicPaths.name(i));
+        paths::missing(&path, self.run, &self.id, i, &bound.join(";"))
     }
 
     /// The REST listener publishes the entry's own share separately.
     pub fn include_entry(&mut self, input: &StepInput) -> Result<(), String> {
-        self.entry = Some(
-            MetricsConfig::parse(input.config.values())
-                .map_err(|e| e.to_string())?
-                .start_mixed(&self.id, &self.ops, self.concurrency, 1),
-        );
+        let configs = input.loads.iter().map(|load| &load.config);
+        self.entry = Some(rows(self.kind, &self.loads, configs)?.start());
         Ok(())
     }
 
@@ -459,11 +470,7 @@ impl Collection {
         publish: &Publisher,
     ) -> Result<spt_cluster::fleet::Execution, &'static str> {
         let nodes: Vec<_> = self.slots.iter().map(|(name, _)| name.clone()).collect();
-        let mut metrics = self
-            .metrics
-            .clone()
-            .start_mixed(&self.id, &self.ops, self.concurrency, 1)
-            .with_node_id(&nodes[0]);
+        let mut metrics = self.metrics.start().with_node_id(&nodes[0]);
         let start = OnceLock::new();
         let (run, updates) = fleet.observed_at(inputs, cancel, self.deadline, Some(&start));
         tokio::pin!(run);
@@ -516,7 +523,7 @@ impl Collection {
 
 fn pair(entry: Option<Value>, fleet: Value) -> Value {
     match entry {
-        Some(node) => Value::Array([rows(&node), rows(&fleet)].concat()),
+        Some(node) => Value::Array([super::rows(&node), super::rows(&fleet)].concat()),
         None => fleet,
     }
 }
@@ -560,32 +567,17 @@ impl Collection {
     }
 
     fn collect(
-        self,
+        mut self,
         slots: Vec<Result<Evidence, &'static str>>,
         started: SystemTime,
         publish: &Publisher,
         cancel: &AtomicBool,
     ) -> io::Result<Result<(), String>> {
         let cancelled = cancel.load(Relaxed);
-        let Self {
-            build,
-            slots: planned,
-            deadline: _,
-            paths,
-            mut entry,
-            series,
-            dir,
-            run,
-            id,
-            op,
-            ops,
-            metrics,
-            concurrency,
-            mut output,
-            created,
-            integrity,
-            kind,
-        } = self;
+        let planned = std::mem::take(&mut self.slots);
+        let (mut entry, series) = (self.entry.take(), self.series.take());
+        let mut outputs = std::mem::take(&mut self.outputs);
+        let (dir, id, run) = (&self.dir, &self.id, self.run);
         let mut proofs = Vec::new();
         let mut corrupt = 0;
         let mut errors = File::options().append(true).open(dir.join("errors.log"))?;
@@ -594,27 +586,23 @@ impl Collection {
             return Ok(Err("incomplete worker evidence".into()));
         }
         let mut inputs = Vec::with_capacity(slots.len());
-        let mut totals = Counts::default();
+        let mut all = Sum::default();
+        let mut each: Vec<_> = self.loads.iter().map(|_| Sum::default()).collect();
         let mut complete = true;
-        let mut terminal = true;
         let mut stopped = cancelled;
         let mut stalled = false;
         let mut gap = false;
-        let mut cause: Option<String> = None;
         let mut entry_row = None;
         let mut lifecycle = format!("{}\n", artifacts::HEADER);
         for (i, ((name, idle), slot)) in planned.into_iter().zip(slots).enumerate() {
             let expected = Expected {
                 index: i,
-                paths: paths[i].as_ref(),
                 run,
-                id: &id,
-                op,
-                ops: &ops,
-                build: &build,
+                id,
+                loads: &self.loads,
+                build: &self.build,
                 idle,
-                output: output.is_some(),
-                integrity: integrity.as_ref(),
+                integrity: self.integrity.as_ref(),
             };
             let failure = match &slot {
                 Err(
@@ -627,7 +615,7 @@ impl Collection {
             let mut worker = slot.ok();
             let result = if let Some(e) = &mut worker {
                 let receipt = Receipt::read(&expected, e);
-                copy_files(&dir, i, e, receipt.is_ok())?;
+                copy_files(dir, i, e, receipt.is_ok())?;
                 receipt
             } else {
                 Err(failure)
@@ -636,9 +624,7 @@ impl Collection {
                 Ok(receipt) => receipt,
                 Err(reason) => {
                     writeln!(errors, "Worker {i}: {reason}.")?;
-                    if expected.paths.is_some() {
-                        paths::missing(&dir.join(WorkerFile::NicPaths.name(i)), run, &id, i)?;
-                    }
+                    self.missing_paths(i)?;
                     complete = false;
                     inputs.push((name, Contribution::Missing));
                     continue;
@@ -647,7 +633,7 @@ impl Collection {
             if let Some(csv) = &receipt.paths {
                 File::create_new(dir.join(WorkerFile::NicPaths.name(i)))?.write_all(csv)?;
             }
-            let row = receipt.lifecycle(run, &id, i);
+            let row = receipt.lifecycle(&expected, i);
             lifecycle.push_str(&row);
             fs::write(
                 dir.join(WorkerFile::Lifecycle.name(i)),
@@ -658,35 +644,32 @@ impl Collection {
                 persist(&dir.join(WorkerFile::EventLoops.name(i)), &events)?;
             }
             persist(&dir.join(WorkerFile::Custody.name(i)), &receipt.custody)?;
-            let reason = receipt.custody["stop"].as_str().unwrap();
-            if !idle {
-                if cause.as_ref().is_some_and(|prior| prior != reason) {
-                    cause = Some("Mixed".into());
-                } else {
-                    cause = Some(reason.into());
-                }
-            }
             stopped |= receipt.state == "STOPPED";
             // The other workers cannot make up a share that never moved.
-            stalled |= receipt.custody["stop"] == Stop::NoByteProgress.name();
+            stalled |= receipt.stalled;
             gap |= receipt.gap;
-            terminal &= receipt.custody["terminally_reconciled"] == true;
-            if let Err(reason) = totals.include(&receipt.counts) {
+            let loads = receipt.custody["loads"].as_array().into_iter().flatten();
+            let loads = each.iter_mut().zip(receipt.loads.iter().zip(loads));
+            let sums = loads.map(|(sum, (counts, custody))| sum.include(counts, custody));
+            let whole = all.include(&receipt.counts, &receipt.custody);
+            if let Err(reason) = sums.chain([whole]).collect::<Result<(), _>>() {
                 return Ok(Err(reason.into()));
             }
-            receipt
-                .proof
-                .keep(&dir, i, output.as_ref().and_then(Output::manifest))?;
+            receipt.proof.keep(dir, i, manifest(&outputs))?;
             proofs.push((name.clone(), receipt.proof));
             corrupt += receipt.corrupt;
-            if let Some(Output::Items(out)) = &mut output {
-                let Some(mut file) = worker
+            if outputs
+                .iter()
+                .flatten()
+                .any(|o| matches!(o, Output::Items(_)))
+            {
+                let Some(file) = worker
                     .as_mut()
                     .and_then(|e| e.files.remove(&Artifact::Items))
                 else {
                     return Ok(Err("missing worker inventory".into()));
                 };
-                io::copy(&mut file, out)?;
+                keep(file, &receipt.kept, &mut outputs)?;
             }
             if i == 0
                 && let Some(engine) = &mut entry
@@ -698,25 +681,38 @@ impl Collection {
             }
             inputs.push((name, receipt.measurement));
         }
-        if let Some(Output::Items(out)) = &mut output {
-            out.flush()?;
+        for output in outputs.iter_mut().flatten() {
+            if let Output::Items(out) = output {
+                out.flush()?;
+            }
         }
-        let metrics = match metrics.aggregate(&id, &ops, concurrency, started, inputs) {
+        let metrics = match self.metrics.aggregate(started, inputs) {
             Ok(value) => value,
             Err(reason) => {
                 writeln!(errors, "{reason}")?;
                 return Ok(Err(reason.into()));
             }
         };
-        let whole = complete && terminal && !stopped && !stalled && !gap;
-        let mut ok = whole && (totals.accepted > 0 || cause.is_none());
+        let totals = &all.counts;
+        let whole = complete && all.terminal && !stopped && !stalled && !gap;
+        let mut ok = whole && (totals.accepted > 0 || all.cause.is_none());
         let mut row = metrics.json();
         if complete {
-            let stop = cause.as_deref().unwrap_or("Idle");
-            persist(&dir.join("custody.json"), &totals.json(terminal, stop))?;
+            let mut custody = all.json();
+            if let [_, _, ..] = &*each {
+                custody["loads"] = each.iter().map(Sum::json).collect();
+            }
+            persist(&dir.join("custody.json"), &custody)?;
             fs::write(dir.join("operation.lifecycle.csv"), lifecycle)?;
-            if kind != StepKind::Precondition {
-                metrics.write_artifacts(&dir)?;
+            if self.kind != StepKind::Precondition {
+                if self.beside.is_empty() {
+                    metrics.write_artifacts(dir)?;
+                } else {
+                    metrics.write_rows(dir, id)?;
+                }
+                for (id, dir) in &self.beside {
+                    metrics.write_rows(dir, id)?;
+                }
                 let open = || -> io::Result<File> {
                     let mut file = File::create_new(dir.join("metrics.csv"))?;
                     writeln!(file, "{}", spt_metrics::METRICS_CSV_HEADER)?;
@@ -734,16 +730,15 @@ impl Collection {
         }
         // The other results are on disk, so that a failure here hides none.
         let mut unproven = None;
-        if let Some(settings) = &integrity {
+        if let Some(settings) = &self.integrity {
             let end = integrity::Outcome {
                 succeeded: totals.rows(),
                 delete_markers: totals.found.unwrap_or_default().delete_markers,
                 failed: totals.failed,
                 complete: whole,
             };
-            let manifest = output.as_ref().and_then(Output::manifest);
-            if let Err(reason) =
-                integrity::merge(settings, op, &dir, manifest, proofs, &end, cancel)
+            let (op, manifest) = (self.loads[0].op, manifest(&outputs));
+            if let Err(reason) = integrity::merge(settings, op, dir, manifest, proofs, &end, cancel)
             {
                 writeln!(errors, "{reason}")?;
                 unproven = ok.then_some(reason);
@@ -754,8 +749,8 @@ impl Collection {
             let read = totals.accepted + totals.failed;
             writeln!(errors, "{}", integrity::damage(corrupt, read))?;
         }
-        if let Some(path) = created.filter(|_| whole) {
-            mixed::conclude(&dir, &id, &path, &row).map_err(io::Error::other)?;
+        if let Some(path) = self.created.as_ref().filter(|_| whole) {
+            mixed::conclude(dir, id, path, &row).map_err(io::Error::other)?;
         }
         // A protective Halt on surviving workers is not an operator stop.
         let state = if cancelled || (complete && stopped) {
@@ -777,7 +772,7 @@ impl Collection {
                 "incomplete worker evidence"
             } else if stopped {
                 "run cancelled"
-            } else if !terminal {
+            } else if !all.terminal {
                 "step ended with unreconciled operations"
             } else if stalled {
                 NO_PROGRESS
@@ -823,7 +818,7 @@ mod tests {
         assert!(!collection.slots[0].1);
         assert!(collection.slots[1].1);
         for input in inputs {
-            let bytes = input.config.encode_participant().unwrap();
+            let bytes = input.loads[0].config.encode_participant().unwrap();
             assert!(!bytes.windows(10).any(|s| s == b"source.csv"));
             assert!(!bytes.windows(7).any(|s| s == b"plan.js"));
         }
