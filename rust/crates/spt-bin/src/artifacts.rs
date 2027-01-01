@@ -30,7 +30,7 @@ pub fn open_for_engine(
     let dir = root.join(id);
     fs::create_dir(&dir).map_err(|_| "cannot create step directory, use a fresh step id")?;
     let create = || -> io::Result<()> {
-        describe(&dir, settings)?;
+        describe(&dir, id, settings)?;
         serde_json::to_writer_pretty(File::create_new(dir.join("engine.build.json"))?, build)?;
         Ok(())
     };
@@ -42,15 +42,21 @@ pub fn open_for_engine(
 pub fn open_beside(step: &Path, id: &str, settings: &[Value]) -> Result<PathBuf, String> {
     let dir = step.with_file_name(id);
     fs::create_dir(&dir).map_err(|_| "cannot create load directory, use a fresh step id")?;
-    describe(&dir, settings).map_err(|_| "cannot save load configuration")?;
+    describe(&dir, id, settings).map_err(|_| "cannot save load configuration")?;
     Ok(dir)
 }
 
-fn describe(dir: &Path, settings: &[Value]) -> io::Result<()> {
+/// `settings` has those of the step and then of its loads. As in v5, loads with
+/// IDs of their own are only in the directory with their ID.
+fn describe(dir: &Path, id: &str, settings: &[Value]) -> io::Result<()> {
+    let of = |v: &&Value| v["load"]["step"]["id"] == id;
+    let together = settings.iter().all(|v| of(&v));
+    let settings = settings.iter().skip(usize::from(!together));
+    let settings: Vec<_> = settings.filter(|v| together || of(v)).collect();
     File::create_new(dir.join("errors.log"))?;
     let mut messages = File::create_new(dir.join("messages.log"))?;
     let disabled =
-        |v: &Value| v["storage"]["driver"]["type"] == "s3-rdma" && !spt_core::uses_rdma(v);
+        |v: &&Value| v["storage"]["driver"]["type"] == "s3-rdma" && !spt_core::uses_rdma(v);
     if settings.iter().any(disabled) {
         writeln!(messages, "RDMA disabled by configuration, using HTTP")?;
     }

@@ -5,7 +5,7 @@ use crate::METRICS_CSV_HEADER;
 use spt_core::format_spt_iso8601_utc;
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const MIB: f64 = 1_048_576.;
@@ -152,7 +152,7 @@ impl StepMetrics {
         if self.settings.period.is_none() {
             return Ok(());
         }
-        self.together().write_periodic(step_dir)
+        self.together().write_periodic(step_dir, &[])
     }
 
     /// Like [Rows::write_artifacts] for a step on its own.
@@ -164,7 +164,8 @@ impl StepMetrics {
 impl Rows<'_> {
     /// Call after each manager tick. Writes the first sample immediately, then
     /// only when the configured period has elapsed. No history is buffered.
-    pub fn write_periodic(&self, step_dir: &Path) -> io::Result<()> {
+    /// Rows with a step ID in `beside` go to that directory.
+    pub fn write_periodic(&self, step_dir: &Path, beside: &[(String, PathBuf)]) -> io::Result<()> {
         // The first load with such a file sets its pace for all of them.
         let Some((first, period)) = self.all.iter().find_map(|m| Some((m, m.settings.period?)))
         else {
@@ -182,18 +183,29 @@ impl Rows<'_> {
         if cuts[0].1.2 && last.is_some() {
             return Ok(());
         }
-        fs::create_dir_all(step_dir)?;
-        let mut file = OpenOptions::new()
-            .create(true)
-            .write(true)
-            .truncate(last.is_none())
-            .append(last.is_some())
-            .open(step_dir.join("metrics.csv"))?;
-        if last.is_none() {
-            writeln!(file, "{METRICS_CSV_HEADER}")?;
-        }
-        for (metrics, (stats, _, _)) in &cuts {
-            writeln!(file, "{}", metrics.csv_row(Some(stats), None, true, 1))?;
+        let place = |id: &str| {
+            let own = beside.iter().find(|(other, _)| other == id);
+            own.map_or(step_dir, |(_, dir)| dir)
+        };
+        for dir in std::iter::once(step_dir).chain(beside.iter().map(|(_, dir)| &**dir)) {
+            let rows = cuts.iter().filter(|(m, _)| place(&m.step_id) == dir);
+            let mut rows = rows.peekable();
+            if rows.peek().is_none() {
+                continue;
+            }
+            fs::create_dir_all(dir)?;
+            let mut file = OpenOptions::new()
+                .create(true)
+                .write(true)
+                .truncate(last.is_none())
+                .append(last.is_some())
+                .open(dir.join("metrics.csv"))?;
+            if last.is_none() {
+                writeln!(file, "{METRICS_CSV_HEADER}")?;
+            }
+            for (metrics, (stats, _, _)) in rows {
+                writeln!(file, "{}", metrics.csv_row(Some(stats), None, true, 1))?;
+            }
         }
         // Keep the original cadence instead of adding tick latency on every row.
         *last = Some(last.map_or(now, |previous| {
@@ -207,7 +219,7 @@ impl Rows<'_> {
     /// A very short step may finish before its first periodic observation.
     pub fn write_artifacts(&self, step_dir: &Path) -> io::Result<()> {
         self.finish();
-        self.write_periodic(step_dir)?;
+        self.write_periodic(step_dir, &[])?;
         self.write_summary(step_dir, 1)
     }
 

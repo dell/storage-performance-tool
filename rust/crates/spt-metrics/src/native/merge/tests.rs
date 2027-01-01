@@ -57,7 +57,7 @@ fn merge_unequal_populations_and_exclude_drain_from_the_window() {
     assert_eq!(window["cause"], "deadline");
     let dir = std::env::temp_dir().join(format!("spt-fleet-summary-{}", std::process::id()));
     std::fs::create_dir(&dir).unwrap();
-    result.write_artifacts(&dir).unwrap();
+    result.write_rows(&dir, "read").unwrap();
     for name in ["metrics.total.csv", "metrics.steady.total.csv"] {
         let text = std::fs::read_to_string(dir.join(name)).unwrap();
         assert!(text.lines().nth(1).unwrap().contains(",READ,2,2,"));
@@ -405,7 +405,7 @@ fn each_operation_of_a_mixed_step_is_combined_on_its_own() {
     for row in partial.json().as_array().unwrap() {
         assert_eq!((&row["partial"], row.get("terminal")), (&json!(true), None));
     }
-    assert!(partial.write_artifacts("none".as_ref()).is_err());
+    assert!(partial.write_rows("none".as_ref(), "mix").is_err());
     let idle = combine(vec![("a", Contribution::Idle), ("b", second())]).unwrap();
     assert_eq!(numbers(&idle.json())[0].1, 5);
     assert_eq!(idle.json()[1]["partial"], false);
@@ -416,7 +416,7 @@ fn each_operation_of_a_mixed_step_is_combined_on_its_own() {
     }
     let dir = std::env::temp_dir().join(format!("spt-mixed-summary-{}", std::process::id()));
     std::fs::create_dir(&dir).unwrap();
-    fleet.write_artifacts(&dir).unwrap();
+    fleet.write_rows(&dir, "mix").unwrap();
     let read = |name: &str| std::fs::read_to_string(dir.join(name)).unwrap();
     for name in ["metrics.total.csv", "metrics.steady.total.csv"] {
         let text = read(name);
@@ -485,7 +485,7 @@ fn loads_keep_their_own_ids_limits_and_progress() {
     let nodes = ["x".to_owned(), "y".to_owned()];
     let cuts = [live_a, live_b].map(|cut| Some(Arc::from(cut)));
     let mut entry = plan.start();
-    let (rows, _) = entry
+    let (rows, series) = entry
         .observe_fleet(&nodes, &cuts, SystemTime::now())
         .unwrap();
     check(&rows);
@@ -496,8 +496,15 @@ fn loads_keep_their_own_ids_limits_and_progress() {
     let fleet = plan.aggregate(SystemTime::now(), inputs.collect()).unwrap();
     check(&fleet.json());
     let dir = std::env::temp_dir().join(format!("spt-fleet-loads-{}", std::process::id()));
+    let series = format!("{0}\n{0}\n", series.unwrap());
     let total = |id: &str| {
+        let dir = dir.join(id);
         fleet.write_rows(&dir, id).unwrap();
+        fleet.write_series(&dir, id, series.as_bytes()).unwrap();
+        let over_time = std::fs::read_to_string(dir.join("metrics.csv")).unwrap();
+        let (own, other) = if id == "a" { (3, 5) } else { (5, 3) };
+        let count = |n| over_time.matches(&format!(",READ,{n},2,")).count();
+        assert_eq!((count(own), count(other)), (2, 0), "{over_time}");
         let text = std::fs::read_to_string(dir.join("metrics.total.csv")).unwrap();
         let cells: Vec<_> = text.lines().nth(1).unwrap().split(',').collect();
         assert_eq!(text.lines().count(), 2, "{text}");

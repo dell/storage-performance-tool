@@ -76,7 +76,8 @@ participant configuration. A received inventory cannot name a host file.
 The [native controller](../../README.md#run-a-distributed-step) validates each
 slice's driver settings, distributes inventories and applies worker access
 controls. The planner grants no file, endpoint or
-device access. Standalone DELETE and composite steps need separate plans.
+device access. A step of up to 64 loads has a plan for each of them, all with
+the same participants.
 
 Run `cargo test --locked -p spt-cluster` from the Rust workspace. The
 [shared Java checks](../../../test-fixtures/native-config/README.md)
@@ -101,7 +102,7 @@ shards. Only an explicit step handler can accept work.
 3. Start `Worker::serve` and call `Controller::open`. The worker enforces
    TLS 1.3 with HTTP/2 and a per-launch bearer credential on every RPC.
    The client uses rustls defaults with the pinned launch certificate.
-   Both ends check protocol version 12 and complete, consistent native
+   Both ends check protocol version 13 and complete, consistent native
    schema 2 build records. The launcher must check binary SHA-256
    separately. A matching build record alone cannot establish file identity.
 4. Send heartbeats well within the lease returned by `Controller::lease`.
@@ -130,7 +131,7 @@ Key exchange and session opening each have a five-second timeout. The
 worker accepts whole-millisecond leases from 100 ms to five minutes and
 a drain limit of up to one day. It admits at most 16 connections including
 TLS handshakes, eight concurrent HTTP/2 streams per connection, 16 queued
-commands and 16 KiB per request. Replies allow another 1 MiB for a
+commands and 16 KiB per request. Replies allow another 2 MiB for a
 provisional measurement on a step poll. A new connection has one second or half
 the lease, whichever is shorter, to finish TLS and present an authenticated
 RPC. An idle connection closes after one lease. A successful open, fresh heartbeat or
@@ -156,7 +157,8 @@ and runs separately from the watchdogs. Step numbers start at one.
 
 1. `Controller::prepare` sends bounded resolved settings, optionally
    followed by inventory bytes, in chunks of at most 12 KiB. The
-   receiver requires contiguous offsets. Sealing starts validation.
+   receiver requires contiguous offsets. The settings of all loads come
+   first, then the inventories of each load in turn. Sealing starts validation.
    It never starts the engine.
 2. Poll each participant until it reports `Prepared`. During slow
    validation, polls and heartbeats continue to renew the lease. A
@@ -234,7 +236,7 @@ choose the layout or the size of a decompression buffer.
 
 Use [Measurement::read](../spt-metrics/src/native/merge.rs) with the
 participant's accepted and failed operation counts. Pass the results
-to `MetricsConfig::aggregate` in plan order, with the Entry Node first.
+to `FleetRows::aggregate` in plan order, with the Entry Node first.
 It checks the run, step and operation. The controller derives each
 worker's mean rates from its counts and elapsed time and applies the
 configured steady thresholds to each worker before combining windows. Supply `Idle` only for a verified
@@ -279,11 +281,11 @@ so inventory distribution consumes the same preparation budget. Check
 the deadline before each transfer command, throughout setup and at the
 final vote. An expired step cannot release a late vote. An idle selected
 worker resolves and probes all its paths, and returns a zero-attempt CSV.
-The session protocol has a typed `NicPaths` artifact for worker-local context zero.
+The session protocol has a typed `NicPaths` artifact with a context for each load of the worker.
 The controller checks identities, endpoints, counts, bytes and completeness,
 then writes each admitted worker's ordinal into its own path file. Per worker,
 the item list, periodic samples and corrupt objects each allow 64 GiB. Statistics use
-at most 1 MiB. Other files each
+at most 2 MiB per load. Other files each
 allow 16 MiB. Provide temporary storage on both ends for the active step.
 Call `Fleet::close` even after errors to confirm shutdown of surviving
 workers. Set the cancellation flag and await the run to preserve evidence.

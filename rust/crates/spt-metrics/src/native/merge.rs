@@ -681,15 +681,34 @@ impl FleetMetrics {
         (!rows.is_empty()).then(|| rows.join("\n"))
     }
 
-    /// The legacy summary files cannot express incomplete coverage.
-    pub fn write_artifacts(&self, dir: &std::path::Path) -> std::io::Result<()> {
-        if self.present.len() != self.nodes.len() {
-            return Err(std::io::Error::other("incomplete fleet measurements"));
+    /// Write the rows with this step ID of the observations over time. Each of
+    /// them, like [Self::periodic_fallback], has a line for every row.
+    pub fn write_series(
+        &self,
+        dir: &std::path::Path,
+        step: &str,
+        series: impl std::io::BufRead,
+    ) -> std::io::Result<()> {
+        let rows = self.metrics.operations();
+        let rows = rows.filter(|m| m.settings.period.is_some());
+        let wanted: Vec<_> = rows.map(|m| m.step_id == step).collect();
+        if !wanted.contains(&true) {
+            return Ok(());
         }
-        self.metrics.together().write_summary(dir, self.nodes.len())
+        let file = std::fs::File::create_new(dir.join("metrics.csv"))?;
+        let mut file = std::io::BufWriter::new(file);
+        writeln!(file, "{}", crate::METRICS_CSV_HEADER)?;
+        for (line, wanted) in series.lines().zip(wanted.iter().cycle()) {
+            let line = line?;
+            if *wanted {
+                writeln!(file, "{line}")?;
+            }
+        }
+        file.flush()
     }
 
-    /// Like [Self::write_artifacts], but only the rows with this step ID.
+    /// Write the summary files of the rows with this step ID. They cannot
+    /// express incomplete coverage.
     pub fn write_rows(&self, dir: &std::path::Path, step: &str) -> std::io::Result<()> {
         if self.present.len() != self.nodes.len() {
             return Err(std::io::Error::other("incomplete fleet measurements"));

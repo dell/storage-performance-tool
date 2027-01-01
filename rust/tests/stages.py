@@ -249,7 +249,7 @@ def a_weight_of_zero_never_runs(run, work):
 def weighted_loads_can_have_ids_and_files_of_their_own(run, work):
     outputs = [work.with_name(f"{work.name}-{i}.csv") for i in range(2)]
     loads = [weighted("create", 50, n, id=id, output=file(out)) for n, id, out in zip((30, 40), ("first", "last"), outputs)]
-    r = run(script(work, "Weighted", loads))
+    r = run(script(work, "Weighted", loads, "--output-metrics-average-period=1"))
     # The last load names the step.
     assert r.code == 0 and [step.name for step in r.steps] == ["first", "last"], r.output
     totals = {}
@@ -259,6 +259,11 @@ def weighted_loads_can_have_ids_and_files_of_their_own(run, work):
         (result,) = xml.fromstring((step / "result.xml").read_text()).findall("result")
         assert result.attrib["id"] == step.name, result.attrib
         totals[step.name] = int(row["CountSucc"])
+        with (step / "metrics.csv").open(newline="") as f:
+            times = [row["DateTimeISO8601"] for row in csv.DictReader(f)]
+        assert times and len(times) == len(set(times)), times
+        config = (step / "config.yaml").read_text()
+        assert [other for other in totals if f"id: {other}\n" in config] == [step.name], config
     assert totals == {"first": 30, "last": 40}, totals
     assert not (r.steps[0] / "custody.json").exists() and r.custody()["accepted"] == 70
     created = [listed(path) for path in outputs]

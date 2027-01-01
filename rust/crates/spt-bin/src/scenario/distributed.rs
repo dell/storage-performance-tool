@@ -705,26 +705,18 @@ impl Collection {
             persist(&dir.join("custody.json"), &custody)?;
             fs::write(dir.join("operation.lifecycle.csv"), lifecycle)?;
             if self.kind != StepKind::Precondition {
-                if self.beside.is_empty() {
-                    metrics.write_artifacts(dir)?;
-                } else {
+                use io::Seek;
+                let mut series = series.transpose()?;
+                let last = metrics.periodic_fallback();
+                let beside = self.beside.iter().map(|(id, dir)| (id, dir));
+                for (id, dir) in std::iter::once((id, dir)).chain(beside) {
                     metrics.write_rows(dir, id)?;
-                }
-                for (id, dir) in &self.beside {
-                    metrics.write_rows(dir, id)?;
-                }
-                let open = || -> io::Result<File> {
-                    let mut file = File::create_new(dir.join("metrics.csv"))?;
-                    writeln!(file, "{}", spt_metrics::METRICS_CSV_HEADER)?;
-                    Ok(file)
-                };
-                if let Some(recorded) = series {
-                    use io::Seek;
-                    let mut file = recorded?;
-                    file.rewind()?;
-                    io::copy(&mut file, &mut open()?)?;
-                } else if let Some(row) = metrics.periodic_fallback() {
-                    writeln!(open()?, "{row}")?;
+                    if let Some(file) = &mut series {
+                        file.rewind()?;
+                        metrics.write_series(dir, id, io::BufReader::new(file))?;
+                    } else if let Some(last) = &last {
+                        metrics.write_series(dir, id, last.as_bytes())?;
+                    }
                 }
             }
         }

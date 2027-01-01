@@ -156,7 +156,7 @@ class Pair(verification.Pair):
         log = directory / "out/log"
         steps = sorted(path for path in log.iterdir() if path.name.startswith("pair-")) if log.exists() else []
         places = {str(home): "HOME", "/tmp/staged": "STAGED", str(directory / "staged"): "STAGED"}
-        self.log = "".join((step / "errors.log").read_text() for step in steps)
+        self.log = "".join(log.read_text() for step in steps if (log := step / "errors.log").exists())
         found = {"failed": code != 0, **self.asked(server)}
         if not case["fails"]:
             found["steps"] = {step.name: self.step(step, places) for step in steps}

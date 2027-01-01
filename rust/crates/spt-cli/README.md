@@ -63,8 +63,8 @@ A malformed or unreadable file stops the run. An unset file is optional.
 
 `--bucket` or `--bucket-count 1` suppresses `S3_BUCKETS`. A single
 `--buckets` entry overrides both bucket variables. This profile rejects
-multiple target buckets, Docker options, unsupported drivers,
-multipart uploads and mock pipeline cleanup. `--test-hosts localhost` explicitly
+multiple target buckets, Docker options, unsupported drivers and
+multipart uploads. `--test-hosts localhost` explicitly
 selects local execution even with remote host defaults. Use `--test-hosts` to override a
 legacy remote `WORKER_HOSTS` setting. Select only trusted workers. See
 [distributed runs](../../README.md#run-a-distributed-step) for how the
@@ -136,7 +136,9 @@ Concurrent requests may complete in a different order.
 ## Phases
 
 Generated objects default to `1MB` (binary). Without a limit, write creates
-1,000 objects and mock creates 100. A seeded read creates 2,500 objects by
+1,000 objects and mock creates 100. With `--cleanup`, a mock also deletes
+them, in a [pipeline](../../README.md#run-several-loads-in-one-step), and with
+`--duration` it warns and ignores the flag. A seeded read creates 2,500 objects by
 default. With neither limit a seeded read runs for 60 seconds and cleans up
 unless explicitly disabled. An external inventory skips the seed and defaults
 to retaining the objects. **Passing `--cleanup` with `--items-file` requests

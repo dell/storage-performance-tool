@@ -64,8 +64,8 @@ support.
 Local JavaScript is **trusted code**. Use a dedicated home and only run scripts
 you trust with the selected credentials and storage. QuickJS runs linear Load,
 CreateLoad, PreconditionLoad, ReadLoad, DeleteLoad, ListLoad, MixedLoad and
-NoopLoad steps.
-`.start()` blocks until the step finishes. Async, composite loads and general
+NoopLoad steps, and [PipelineLoad and WeightedLoad](#run-several-loads-in-one-step).
+`.start()` blocks until the step finishes. Async and general
 Java class loading are unavailable. Helpers support sleep, echo and limited
 CSV cleanup without a shell. File helpers require Unix. The 51 shipped source
 files are checked for syntax. Only the supported steps execute.
@@ -202,6 +202,71 @@ In a script, `MixedLoad` takes the weights as `load.op.weights.get`, `put`,
 named keeps its default, so set the ones that you do not want to zero. The step
 is one load. As in v5, only the last `append()` counts, and the ID and the time
 limit come from `config()`.
+
+## Run several loads in one step
+
+In a script, `PipelineLoad` and `WeightedLoad` run up to 64 loads at the same
+time. Each `append()` adds a load. Its settings lie over those of `config()`,
+and it has an operation, limits and a concurrency of its own. The time limit
+is that of `config()` and ends all of them.
+
+```js
+PipelineLoad.config({item: {output: {path: "/bench"}}})
+    .append({load: {op: {type: "create", limit: {count: 10000}}}})
+    .append({load: {op: {type: "read"}}})
+    .append({load: {op: {type: "delete"}}})
+    .run();
+
+WeightedLoad.config({item: {output: {path: "/bench"}}, load: {step: {limit: {time: "5m"}}}})
+    .append({load: {op: {type: "create", weight: 20}}})
+    .append({load: {op: {type: "read", weight: 80, recycle: {mode: true}}}, item: {input: {file: "items.csv"}}})
+    .run();
+```
+
+In a **pipeline**, each load works on the objects that the one before it has
+finished successfully.
+
+- Only the first load can create objects or read an item list. Only the last
+  one writes `item.output.file`.
+- `item.output.delay` of a load holds back each of its objects for that time.
+  At most `item.output.queue.limit` objects wait for the next load. Then the
+  load waits too.
+- A load with `load.op.recycle.mode` starts again with its first object when it
+  has done all. It hands its objects on only at the end.
+- The loads have the ID of the step, whatever their own settings say.
+
+In a **weighted** step, `load.op.weight` is the share of the operations that a
+load can start.
+
+- If the weights add up to less than 100, they are scaled, and `messages.log`
+  says to what. A load with a weight of zero or less never runs.
+- A load that has done its work leaves, and the others share the operations.
+- `storage.driver.limit.queue.input` is how far a load can be behind its share
+  before the others wait for it.
+- A load with an ID of its own in `load.step.id` has its metrics and settings
+  in the directory with that ID. The ID of the last load names the step.
+- New objects have a random part in their names, so no load replaces those of
+  another one.
+
+The metrics files and `result.xml` have a row for each load, in their order,
+and so has the REST output. `operation.lifecycle.csv` has the sums and
+`custody.json` also the numbers of each load. With
+[workers](#run-a-distributed-step), each one runs all loads with its share of
+the objects, and hands them on by itself. So all loads need the same workers.
+`--interfaces` and [`--use-rdma`](#run-s3-over-rdma) settings apply to each
+load. The loads that move payloads over RDMA get equal parts of the memory for
+buffers. `storage.integrity.mode=metadata` is unavailable in these steps.
+
+`spt run mock -n 1000 --cleanup` is a pipeline that creates and deletes objects.
+
+These points differ from v5:
+
+- When a step stops, no load starts another operation while the others finish
+  theirs.
+- A weighted load that can repeat its objects but has none left ends.
+- Each row shows the concurrency of its own load.
+- `messages.log` says how many objects each load of a pipeline got.
+- A step with a load ID whose directory already exists is refused.
 
 ## Run a distributed step
 
@@ -716,6 +781,7 @@ python3 rust/tests/faults.py rust/target/debug/spt --bound
 cargo test --locked --manifest-path rust/Cargo.toml -p spt-bin --test byte_limits -- --include-ignored
 python3 rust/tests/differential/s3.py rust/target/debug/spt
 python3 rust/tests/differential/cancel.py rust/target/debug/spt
+python3 rust/tests/differential/stages.py rust/target/debug/spt
 python3 rust/tests/node.py rust/target/debug/spt --seconds 300
 ```
 

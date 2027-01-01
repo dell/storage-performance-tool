@@ -96,6 +96,8 @@ struct Loads<'a> {
     all: Vec<Load>,
     /// Of the step.
     dir: &'a Path,
+    /// The directories of the loads with IDs of their own.
+    beside: &'a [(String, PathBuf)],
 }
 
 impl Loads<'_> {
@@ -135,7 +137,7 @@ impl Loads<'_> {
                         load.step.metrics.tick(0, 0);
                     }
                 }
-                if failure.is_none() && self.rows().write_periodic(self.dir).is_err() {
+                if failure.is_none() && self.rows().write_periodic(self.dir, self.beside).is_err() {
                     failure = Some("cannot write periodic metrics");
                     stop.store(true, Relaxed);
                 }
@@ -321,6 +323,7 @@ impl PreparedStep {
         let loads = Loads {
             all: all.collect(),
             dir,
+            beside: &beside,
         };
         let observe = |rows: Rows<'_>| match &share {
             Some(share) => {
@@ -371,7 +374,7 @@ impl PreparedStep {
             .explain(&id, &reports)
             .map_err(|_| "cannot write the notes of the step")?;
         loads
-            .write_rows(&id, &beside)
+            .write_rows(&id)
             .map_err(|_| "cannot write step results")?;
         if let Some(share) = share {
             loads.rows().export(share.statistics)?;
@@ -440,19 +443,18 @@ impl Loads<'_> {
         Ok(())
     }
 
-    /// Each row goes to the directory with its ID. The observations over time
-    /// are in that of the step.
-    fn write_rows(&self, id: &str, beside: &[(String, PathBuf)]) -> std::io::Result<()> {
-        self.rows().write_periodic(self.dir)?;
+    /// Each row goes to the directory with its ID.
+    fn write_rows(&self, id: &str) -> std::io::Result<()> {
+        self.rows().write_periodic(self.dir, self.beside)?;
         let of = |wanted: &str| {
             let loads = self.all.iter().filter(move |load| load.id == wanted);
             Rows::of(loads.map(|load| &load.step.metrics))
         };
-        if beside.is_empty() {
+        if self.beside.is_empty() {
             return self.rows().write_summary(self.dir, 1);
         }
         of(id).write_summary(self.dir, 1)?;
-        beside
+        self.beside
             .iter()
             .try_for_each(|(id, dir)| of(id).write_summary(dir, 1))
     }
