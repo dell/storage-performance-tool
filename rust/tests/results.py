@@ -13,6 +13,7 @@ import subprocess
 
 import deletes
 import integrity
+import listing
 import mixed
 import rdma_integrity
 import stages
@@ -69,9 +70,9 @@ def write(n, *args, size="10KB"):
     return ["write", "--label=pair", "-n", str(n), "-o", size, "--threads=2", *args]
 
 
-def spt(r, *args, code=0, cwd=None, env=()):
-    done = subprocess.run([r.binary, *map(str, args)], cwd=cwd or r.work.parent, stdout=subprocess.PIPE,
-                          stderr=subprocess.STDOUT, timeout=60, check=False,
+def spt(r, *args, code=0, cwd=None, env=(), before=()):
+    done = subprocess.run([*before, r.binary, *map(str, args)], cwd=cwd or r.work.parent, stdout=subprocess.PIPE,
+                          stderr=subprocess.STDOUT, timeout=60, check=False, restore_signals=False,
                           env={"HOME": str(r.work), "PATH": os.defpath, **dict(env)})
     output = done.stdout.decode()
     assert done.returncode == code, (args, done.returncode, output)
@@ -309,14 +310,45 @@ def evidence_of_a_verification_is_never_replaced(run, work):
         r = run(write(3), directory=first.work)
         assert r.code == 1 and not r.count and reason in r.output and "Use a fresh one" in r.output, r.output
         assert before == {p: p.read_bytes() for p in first.work.iterdir() if p.is_file()}
+    # A full disk can have prevented the index.
+    (first.work / "index.json").unlink()
+    r = run(write(3), directory=first.work)
+    assert r.code == 1 and not r.count and "has the written.csv of a verification" in r.output, r.output
+    assert re.search(rf"│ {first.work.name} .*│ write-verify +│ FAILED ", spt(first, "results", first.work.parent))
+    first.report().unlink()
+    assert "The verification failed: it has left no index.json" in spt(first, "results", first.work)
+
+
+@case
+def a_phase_that_only_fails_fails_the_run(run, work):
+    items = work.with_name("gone.csv")
+    items.write_text("".join(f"{work}-gone-{i},{i},1024,0/0\n" for i in range(5)))
+    script = work.with_name("loads.js")
+    for ids, reason in (((None, None), "every READ request of phase Several failed (5 failed, 0 succeeded)"),
+                        (("one-put", "two-read"), "every request of phase Read failed (5 failed, 0 succeeded)")):
+        loads = [stages.weighted("create", 50, 5, id=ids[0]), stages.weighted("read", 50, 5, id=ids[1], input=stages.file(items))]
+        config = {"load": {"step": {"id": "several"}}, "storage": {"driver": {"type": "fs"}},
+                  "item": {"data": {"size": "1KB"}, "output": {"path": f"{work}-made"}}}
+        script.write_text(f"WeightedLoad.config({json.dumps(config)})" + "".join(f".append({json.dumps(load)})" for load in loads) + ".run();")
+        r = run(["--scenario", str(script)])
+        assert r.code == 1 and f"spt: {reason}" in r.output, r.output
+        assert r.params()["lifecycle"]["workload"] == {"state": "FAILED", "error": reason}, r.params()
+
+    # An empty page does not tell that there are no objects if the next one is missing.
+    def pages(number, query, text):
+        more = "<IsTruncated>true</IsTruncated><NextContinuationToken>after+/= a</NextContinuationToken>"
+        return text.replace("<IsTruncated>false</IsTruncated>", more) if number == 1 else 403
+
+    r = run(["list", "--label=pair", "--threads=1"], storage=listing.Storage, mode=pages)
+    assert r.code == 1 and "phase List found no objects and 1 request failed" in r.output, r.output
 
 
 @case
 def a_run_without_a_summary_fails(run, work):
     first = run(write(5))
-    for name, text in (("spt_run_params.json", "the options of the run were not saved"),
-                       ("engine.info.json", "the options of the run were not saved"),
-                       (first.report().name, "it was not saved")):
+    for name, text in ((first.report().name, "it was not saved"),
+                       ("spt_run_params.json", "the options of the run were not saved"),
+                       ("engine.info.json", "the options of the run were not saved")):
         # Nobody takes the numbers of the run before for those of this one.
         old = first.work / name
         old.rename(first.work / "moved")
@@ -326,6 +358,23 @@ def a_run_without_a_summary_fails(run, work):
         assert "SPT Run Summary" not in r.output and len(r.objects) == 3, r.output
         old.rmdir()
         (first.work / "moved").rename(old)
+    # The index of many steps is too large, but the results are not those of the run before.
+    step = {"load": {"op": {"limit": {"count": 1}}}, "item": {"data": {"size": "1KB"}}, "storage": {"driver": {"type": "dummy-mock"}}}
+    script = work.with_name("steps.js")
+    script.write_text(f"for (let i = 0; i < 9; i++) Load.config({json.dumps(step)}).run();")
+    first = run(write(5))
+    few = ["prlimit", "--fsize=14000"]
+    output = spt(first, "run", "--scenario", script, "--headless", "--log-dir", first.work, code=1, before=few)
+    assert "the results summary could not be produced: index.json was not saved" in output, output
+    text = spt(first, "results", first.work)
+    assert "  • Data moved         9.00 KiB\n" in text and "  • Workload           Write" not in text, text
+    # Nobody can look for the files of a run.
+    log = work.with_name("closed") / "log"
+    log.mkdir(parents=True)
+    log.chmod(0o300)
+    output = spt(first, "run", "mock", "-n3", "-o1KB", "--headless", "--log-dir", log.parent, code=1)
+    log.chmod(0o700)
+    assert "the results summary could not be produced: " in output, output
 
 
 @case

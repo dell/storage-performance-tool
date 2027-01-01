@@ -1,12 +1,13 @@
 //! A run in numbers: what each step came to, and what its reader has to know.
 use crate::{
-    Identity, Index, Integrity, PARAMS, Params,
+    INDEX, Identity, Index, Integrity, PARAMS, Params,
     evidence::{self, document},
     index::StepFiles,
     params::DataPath,
     rows::{Counts, MIXED, Ranges, Steady, Totals, Window, operation},
     run_name,
     settings::{Limits, Settings},
+    sum,
     text::{bytes, plural, seconds},
 };
 use serde_json::Value;
@@ -146,7 +147,12 @@ fn kind(id: &str, totals: &[Totals]) -> String {
         return "MIXED".into();
     }
     match totals {
-        [one] if !one.operation.is_empty() => one.operation.clone(),
+        [one, more @ ..]
+            if !one.operation.is_empty()
+                && more.iter().all(|other| other.operation == one.operation) =>
+        {
+            one.operation.clone()
+        }
         _ => operation(id.rsplit('-').next().unwrap_or(id)),
     }
 }
@@ -172,12 +178,17 @@ fn size(text: &str) -> Option<u64> {
 }
 
 impl Metrics {
+    /// How many operations have ended.
+    pub(crate) fn done(&self) -> u64 {
+        self.succeeded.saturating_add(self.failed)
+    }
+
     /// The rows of one operation type, which several loads can have.
     fn sum(rows: &[&Totals], size: Option<u64>) -> Self {
-        let sum = |get: fn(&Totals) -> u64| rows.iter().map(|row| get(row)).sum::<u64>();
+        let sum = |get: fn(&Totals) -> u64| sum(rows.iter().map(|row| get(row)));
         let add = |get: fn(&Totals) -> f64| rows.iter().map(|row| get(row)).sum::<f64>();
         // Quantiles of several rows have no sum, so the busiest one has to do.
-        let done = |row: &Totals| row.succeeded + row.failed;
+        let done = |row: &Totals| row.succeeded.saturating_add(row.failed);
         let busy = rows
             .iter()
             .copied()
@@ -261,6 +272,11 @@ impl Params {
             Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
             Err(e) => Err(format!("cannot read {PARAMS} ({e})")),
         }
+    }
+
+    /// Whether its index has to say what it has proved.
+    pub(crate) fn verifies(&self) -> bool {
+        self.workload_type.trim().ends_with("-verify")
     }
 
     pub(crate) fn is(&self, workload: &str) -> bool {
@@ -603,7 +619,7 @@ impl Limits {
 
     /// How far a step got.
     fn progress(&self, metrics: &Metrics) -> String {
-        let done = metrics.succeeded + metrics.failed;
+        let done = metrics.done();
         if self.seconds > 0.0 {
             format!(
                 ", {} into its {} time limit",
@@ -674,19 +690,21 @@ impl Summary {
             ));
         }
         let missing = params.driver_stats_error.trim();
-        if !missing.is_empty()
-            && params
-                .scenario_params
-                .s3_driver
-                .eq_ignore_ascii_case("rdma")
-        {
+        // v5 has a reason for other drivers too. Here, only a driver of a script
+        // can be unknown.
+        let driver = &params.scenario_params.s3_driver;
+        let rdma = driver.eq_ignore_ascii_case("rdma") || index.run_id != 0 && driver.is_empty();
+        if !missing.is_empty() && rdma {
             warnings.push(format!(
                 "S3-RDMA driver statistics are not available: {missing}"
             ));
         }
         warnings.sort();
         warnings.dedup();
-        let proof = index.integrity.as_ref().and_then(Integrity::trouble);
+        let proof = match &index.integrity {
+            Some(integrity) => integrity.trouble(),
+            None => (params.verifies()).then(|| format!("it has left no {INDEX} with its result")),
+        };
         let proof = proof.map(|text| format!("The verification failed: {text}"));
         let trouble = params.lifecycle.workload.trouble();
         warnings.splice(..0, trouble.into_iter().chain(proof));
@@ -727,8 +745,8 @@ impl Summary {
                 Some(one) => {
                     sums.counted += 1;
                     sums.seconds += one.seconds;
-                    sums.bytes += one.bytes;
-                    sums.failed += one.failed;
+                    sums.bytes = sum([sums.bytes, one.bytes]);
+                    sums.failed = sum([sums.failed, one.failed]);
                 }
                 None if step.quiet => sums.quiet.push(step.label.clone()),
                 None => sums.missing.push(step.label.clone()),
@@ -738,20 +756,30 @@ impl Summary {
     }
 }
 
-/// The operations of a phase that have only failed while others of it have
-/// not: READ, STAT, … with their successes and failures. A phase with one
-/// operation judges itself.
+/// What of a phase has only failed, although its step may have ended well: the
+/// phase, or some of its operations READ, STAT, … with their successes and
+/// failures. Each load with an ID of its own is a phase, as in v5.
 pub fn failures(step: &str, counts: &BTreeMap<String, (u64, u64)>) -> Vec<String> {
     let several = counts.len() > 1;
-    let nothing = counts
-        .iter()
-        .filter(|(_, (succeeded, failed))| several && *succeeded == 0 && *failed > 0);
     let phase = label(step);
-    nothing
-        .map(|(operation, (_, failed))| {
-            format!(
-                "every {operation} request of phase {phase} failed ({failed} failed, 0 succeeded)"
-            )
-        })
-        .collect()
+    let counts = counts.iter();
+    let nothing = counts.filter(|(_, (succeeded, failed))| *succeeded == 0 && *failed > 0);
+    let texts = nothing.filter_map(|(operation, (_, failed))| {
+        let what = match &**operation {
+            operation if several => format!("every {operation} request"),
+            // The clean-up of a run may fail, and a delete workload judges itself.
+            "DELETE" => return None,
+            "LIST" => {
+                let requests = plural(*failed, "request", "requests");
+                return Some(format!(
+                    "phase {phase} found no objects and {failed} {requests} failed"
+                ));
+            }
+            _ => "every request".into(),
+        };
+        Some(format!(
+            "{what} of phase {phase} failed ({failed} failed, 0 succeeded)"
+        ))
+    });
+    texts.collect()
 }

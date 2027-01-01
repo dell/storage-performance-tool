@@ -21,11 +21,21 @@ impl Flags {
     ) -> Result<Given, String> {
         let text = |text: &Option<String>| text.as_deref().unwrap_or_default().trim().to_owned();
         let tables = workload == Workload::Tables;
-        let listed = self.items_file.is_some() && !matches!(workload, Workload::Write);
-        // The objects have a size of their own.
-        let listed =
-            listed || workload == Workload::ReadVerify || self.delete.delete_existing == Some(true);
-        let found = workload == Workload::List || (listed && self.object_size.is_none());
+        // Objects that are there before the run have a size of their own. The
+        // user can know that of those to read.
+        let listed = self.items_file.is_some();
+        let unknown = self.object_size.is_none();
+        let found = match workload {
+            Workload::List => true,
+            Workload::Delete => listed || self.delete.delete_existing == Some(true),
+            Workload::Read => listed && unknown,
+            Workload::ReadVerify => unknown,
+            Workload::Mixed => {
+                let only_used = self.mixed.shares().contains(&("put", 0));
+                self.mixed.read_items_file.is_some() && only_used && unknown
+            }
+            _ => false,
+        };
         let mut given = Given {
             run_id: run.id,
             prefix: text(&self.prefix),

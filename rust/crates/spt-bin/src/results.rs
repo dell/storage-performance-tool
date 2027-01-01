@@ -41,6 +41,8 @@ struct Detail {
     counts: BTreeMap<String, (u64, u64)>,
     delete: Option<Value>,
     driver: Option<DriverStats>,
+    /// A worker was lost, so others can have done more.
+    partial: bool,
 }
 
 impl Ledger {
@@ -68,6 +70,7 @@ impl Ledger {
                 continue;
             };
             let detail = steps.entry(id).or_default();
+            detail.partial |= partial(row);
             let count = |name| row["operations"][name].as_u64().unwrap_or(0);
             let operation = row["op_type"].as_str().unwrap_or_default();
             let counts = detail.counts.entry(operation.to_owned()).or_default();
@@ -130,8 +133,12 @@ pub fn conclude(
         true => result,
         false => result.and(Err(failure(failures.join("; ")))),
     };
-    let began = Index::look(&run.output, Some(run.id), &known, []);
-    if !began.is_ok_and(|index| !index.steps.is_empty()) {
+    // A step that has told its end did begin, whatever is left of its files.
+    let found_any = || {
+        let index = Index::look(&run.output, Some(run.id), &known, []);
+        index.is_ok_and(|index| !index.steps.is_empty())
+    };
+    if known.is_empty() && !found_any() {
         let (result, proof) = verification::conclude(rt, run, result);
         return (result, proof.unwrap_or_default());
     }
@@ -143,7 +150,10 @@ pub fn conclude(
     };
     run.params.lifecycle.workload = Phase::new(state, error);
     let described = replaceable(run)
-        .and_then(|()| describe(run, found, known, source))
+        .and_then(|()| {
+            clear(run);
+            describe(run, found, known, source)
+        })
         .map_err(|e| format!("the options of the run were not saved ({e})"));
     let (mut result, proof) = verification::conclude(rt, run, result);
     let mut text = proof.unwrap_or_default();
@@ -179,6 +189,17 @@ fn summarize(run: &Run) -> Result<String, String> {
     Ok(format!("{shown}Auto-results: summary saved to {path}\n"))
 }
 
+/// Remove what the run before has said about this directory. Nobody shall find
+/// it there if this run cannot save its own.
+fn clear(run: &Run) {
+    if run.verification.is_none() {
+        for path in [run.output.join(INDEX), stored(&run.output)] {
+            // What cannot be removed cannot be replaced either.
+            let _ = fs::remove_file(path);
+        }
+    }
+}
+
 /// Refuse a results directory with the evidence of a verification, which no
 /// other run may replace. Nobody knows what an unreadable index was.
 pub fn replaceable(run: &Run) -> Result<(), Error> {
@@ -188,7 +209,11 @@ pub fn replaceable(run: &Run) -> Result<(), Error> {
     let reason = match Index::read(&run.output) {
         Ok(index) => match index.and_then(|index| index.integrity) {
             Some(_) => "the results directory has the index.json of a verification".into(),
-            None => return Ok(()),
+            // It can have failed before it had an index.
+            None => match verification::evidence(&run.output) {
+                Some(name) => format!("the results directory has the {name} of a verification"),
+                None => return Ok(()),
+            },
         },
         Err(e) => format!("the results directory has an index that nobody can read: {e}"),
     };
@@ -264,7 +289,9 @@ fn describe(
             }
             Some(stats) => drop(params.driver_stats.insert(id, stats)),
             // A step without work has none.
-            None if run.rdma && detail.counts.values().any(|counts| *counts != (0, 0)) => {
+            None if run.rdma
+                && (detail.partial || detail.counts.values().any(|counts| *counts != (0, 0))) =>
+            {
                 missing.push(format!("step {id} has none"));
             }
             None => {}

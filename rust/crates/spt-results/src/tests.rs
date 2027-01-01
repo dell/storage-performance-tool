@@ -395,12 +395,100 @@ fn an_operation_that_only_fails_is_a_failure_of_its_phase() {
             .map(|(name, good, bad)| ((*name).to_owned(), (*good, *bad)));
         failures("mt-2-mixed", &counts.collect())
     };
-    let text = "every STAT request of phase Mixed failed (7 failed, 0 succeeded)";
-    assert_eq!(
-        judge(&[("READ", 1, 2), ("STAT", 0, 7), ("DELETE", 0, 0)]),
-        [text]
-    );
-    assert!(judge(&[("STAT", 0, 7)]).is_empty());
+    let end = "of phase Mixed failed (7 failed, 0 succeeded)";
+    for (counts, text) in [
+        (
+            &[("READ", 1, 2), ("STAT", 0, 7), ("DELETE", 0, 0)][..],
+            format!("every STAT request {end}"),
+        ),
+        (
+            &[("READ", 1, 2), ("DELETE", 0, 7)],
+            format!("every DELETE request {end}"),
+        ),
+        (&[("STAT", 0, 7)], format!("every request {end}")),
+        (
+            &[("LIST", 0, 1)],
+            "phase Mixed found no objects and 1 request failed".into(),
+        ),
+    ] {
+        assert_eq!(judge(counts), [text]);
+    }
+    for counts in [("STAT", 1, 7), ("STAT", 0, 0), ("DELETE", 0, 7)] {
+        assert!(judge(&[counts]).is_empty());
+    }
+}
+
+#[test]
+fn numbers_without_a_sum_break_nothing() {
+    let most = (1_u64 << 56) - 1;
+    let rows = |operation: &str| {
+        let row = format!("{operation},1,{most},{most},{most},1,1,1,1,1,0");
+        vec![row; 300].join("\n")
+    };
+    let mut run = Run::new("script", &[]);
+    run.totals("one", &rows("READ"));
+    run.totals("two", &format!("{}\n{}", rows("READ"), rows("CREATE")));
+    let counters = ["rdma_transferred", "rdma_timed_out", "http_fallback"];
+    let stats = DriverStats {
+        driver: "s3-rdma".into(),
+        counters: counters.map(|name| (name.to_owned(), u64::MAX)).into(),
+        ..DriverStats::default()
+    };
+    run.1.driver_stats.insert("one".into(), stats);
+    let text = run.load().full();
+    assert!(text.contains(&u64::MAX.to_string()), "{text}");
+}
+
+#[test]
+fn a_verification_without_an_index_has_failed() {
+    let mut run = Run::new("write-verify", &["mt-1-create"]);
+    run.1.lifecycle.workload.state = "COMPLETED".into();
+    run.totals("mt-1-create", "CREATE,1,5,0,5120,2,2.5,0.5,1500,1000,0");
+    let text = run.load().full();
+    let why = "The verification failed: it has left no index.json with its result";
+    assert!(text.contains(why), "{text}");
+    fs::write(run.0.path().join(PARAMS), json!(run.1).to_string()).unwrap();
+    let text = runs(run.0.path().parent().unwrap()).unwrap().unwrap();
+    let name = run.0.path().file_name().unwrap().to_string_lossy();
+    let line = text.lines().find(|line| line.contains(&*name)).unwrap();
+    assert!(line.contains("│ write-verify │ FAILED "), "{text}");
+}
+
+#[test]
+fn only_one_known_program_is_consistent() {
+    let known = Build {
+        version: "6.0.0".into(),
+        build_id: "id".into(),
+        ..Build::default()
+    };
+    let unnamed = Build {
+        build_id: String::new(),
+        ..known.clone()
+    };
+    let unknown = Build {
+        version: String::new(),
+        ..known.clone()
+    };
+    for (builds, good) in [
+        (vec![known.clone()], true),
+        (vec![known.clone(), known], false),
+        (vec![unnamed], false),
+        (vec![unknown], false),
+        (vec![], false),
+    ] {
+        let first = builds.first().cloned().unwrap_or_default();
+        let mut identity = json!(Identity::same(7, String::new(), 1, first, &[]));
+        identity["builds"] = json!(builds);
+        let mut run = Run::new("read", &["mt-1-read"]);
+        run.1.engine_info_file = ENGINES.into();
+        run.totals("mt-1-read", "READ,1,5,0,5120,2,2.5,0.5,1500,1000,0");
+        let root = run.0.path();
+        fs::write(root.join(ENGINES), identity.to_string()).unwrap();
+        run.load();
+        fs::remove_file(root.join(INDEX)).unwrap();
+        let text = Summary::load(root).unwrap().full();
+        assert_eq!(text.contains("consistency verified"), good, "{text}");
+    }
 }
 
 #[test]
@@ -408,6 +496,13 @@ fn loads_that_do_the_same_add_up() {
     let run = Run::new("script", &[]);
     let rows = "CREATE,1,5,1,5120,2,2.5,0.5,1500,1000,0\nCREATE,1,9,0,9216,4,4.5,1.5,1500,2000,0";
     run.totals("one-create", rows).totals("two-create", rows);
+    // What they do counts, and not their name.
+    let listed = Run::new("script", &[]);
+    let text = listed.totals("file-list", rows).load().full();
+    assert!(
+        text.contains("  • Data moved         14.00 KiB\n"),
+        "{text}"
+    );
     let text = run.load().full();
     for part in [
         "│ Create (one-create) │ 7.00 ops/s │ n/a (missing) │    2.00 MiB/s │",

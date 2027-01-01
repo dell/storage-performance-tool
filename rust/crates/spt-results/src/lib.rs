@@ -29,6 +29,11 @@ pub const INDEX: &str = "index.json";
 pub const PARAMS: &str = "spt_run_params.json";
 pub const ENGINES: &str = "engine.info.json";
 
+/// Numbers of damaged files can be too large for a sum.
+fn sum(numbers: impl IntoIterator<Item = u64>) -> u64 {
+    numbers.into_iter().fold(0, u64::saturating_add)
+}
+
 /// Where a run keeps its summary.
 pub fn stored(root: &Path) -> PathBuf {
     root.join(format!("spt_{}_results_summary.txt", run_name(root)))

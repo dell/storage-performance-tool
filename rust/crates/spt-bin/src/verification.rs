@@ -67,10 +67,25 @@ pub fn stage(run: &Run, cancel: &AtomicBool) -> Outcome {
         .map_err(|e| failure(format!("cannot use the manifest of --items-file: {e}")))
 }
 
+fn first_of(files: &[PathBuf]) -> Option<&PathBuf> {
+    files.iter().find(|path| path.symlink_metadata().is_ok())
+}
+
+/// The name of a file that only a verification can have left in `root`.
+pub fn evidence(root: &Path) -> Option<String> {
+    // A delete run has the same name for its list.
+    let input = Path::new(INPUT);
+    let input = [input.to_owned(), Completion::path(input)];
+    let files = files().map(PathBuf::from);
+    let files = files.filter(|name| !input.contains(name));
+    let files: Vec<_> = files.map(|name| root.join(name)).collect();
+    let name = first_of(&files)?.file_name()?;
+    Some(name.to_string_lossy().into_owned())
+}
+
 /// Refuse to replace a file of another run.
 pub fn fresh(files: &[PathBuf]) -> Outcome {
-    let found = files.iter().find(|path| path.symlink_metadata().is_ok());
-    found.map_or(Ok(()), |path| {
+    first_of(files).map_or(Ok(()), |path| {
         let name = path.file_name().unwrap_or_default().to_string_lossy();
         Err(failure(format!(
             "the results directory already has the {name} of another run, use a fresh one"

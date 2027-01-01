@@ -4,6 +4,7 @@ use crate::{
     Summary,
     identity::launcher,
     rows::MIXED,
+    sum,
     summary::{Metrics, Step, capital, label},
     text::{NONE, bytes, number, percent, seconds, table, width, wrap},
 };
@@ -484,16 +485,15 @@ impl Report {
             if !self.narrow && !shares.is_empty() {
                 self.line(&format!("Configured distribution: {}", shares.join(", ")));
             }
-            let done = |one: &Metrics| one.succeeded + one.failed;
-            let all: u64 = step.parts.iter().map(|(_, one)| done(one)).sum();
+            let all = sum(step.parts.iter().map(|(_, one)| one.done()));
             let rows = step.parts.iter().map(|(operation, one)| {
                 let share = summary.params.share(operation);
                 let actual = match all {
                     0 => "0".into(),
                     all => format!(
                         "{} ({})",
-                        percent(done(one) as f64 * 100.0 / all as f64),
-                        done(one)
+                        percent(one.done() as f64 * 100.0 / all as f64),
+                        one.done()
                     ),
                 };
                 let mut row = vec![

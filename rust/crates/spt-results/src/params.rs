@@ -1,6 +1,6 @@
 //! `spt_run_params.json`: what a run was asked to do, and what only its own
 //! process knew. The names are those of v5.
-use crate::index::lenient;
+use crate::{index::lenient, sum};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -125,14 +125,18 @@ impl Phase {
     pub(crate) fn trouble(&self) -> Option<String> {
         match &*self.state {
             "STOPPED" => Some("The run was stopped before its end".into()),
-            "FAILED" => Some(match [&self.error, &self.message] {
-                [error, _] if !error.is_empty() => format!("The run failed: {error}"),
-                [_, error] if !error.is_empty() => format!("The run failed: {error}"),
-                _ => "The run failed".into(),
-            }),
+            "FAILED" => Some(self.because("The run failed")),
             // v5 has refused it before its first step.
-            "rejected" => Some(format!("The run was rejected: {}", self.error)),
+            "rejected" => Some(self.because("The run was rejected")),
             _ => None,
+        }
+    }
+
+    fn because(&self, what: &str) -> String {
+        let mut reasons = [&self.error, &self.message].into_iter();
+        match reasons.find(|reason| !reason.is_empty()) {
+            Some(reason) => format!("{what}: {reason}"),
+            None => what.into(),
         }
     }
 }
@@ -244,7 +248,7 @@ impl DriverStats {
     /// None for another driver, and for a step without payloads and problems.
     pub(crate) fn data_path(&self) -> Option<DataPath> {
         let count = |name: &str| self.counters.get(name).copied().unwrap_or(0);
-        let sum = |names: &[&str]| names.iter().map(|name| count(name)).sum::<u64>();
+        let sum = |names: &[&str]| sum(names.iter().map(|name| count(name)));
         let problems = PROBLEMS.iter().map(|(name, text)| (count(name), *text));
         // An answer can be counted before its request.
         let open = count("rdma_requests_sent").saturating_sub(sum(&OUTCOMES));
@@ -257,7 +261,7 @@ impl DriverStats {
                 .map(|(count, text)| format!("{count} {text}"))
                 .collect(),
         };
-        let busy = path.over_rdma + path.over_http > 0 || !path.problems.is_empty();
+        let busy = path.over_rdma > 0 || path.over_http > 0 || !path.problems.is_empty();
         (self.driver == RDMA && busy).then_some(path)
     }
 }

@@ -144,6 +144,19 @@ fn results_repeat_the_options_without_secrets() {
             "run read --items-file a.csv -n 3 -o 4KB",
             json!({"ObjectCount": 3, "ObjectSize": "4KB"}),
         ),
+        ("run delete --items-file a.csv -o 4KB", json!({})),
+        (
+            "run delete --delete-existing --prefix a/ -o 4KB",
+            json!({"Prefix": "a/"}),
+        ),
+        (
+            "run write --items-file a.csv -n 3",
+            json!({"ObjectCount": 3, "ObjectSize": "1MB"}),
+        ),
+        (
+            "run mixed -d 5s --read-items-file a.csv --get-distrib 50 --stat-distrib 50 --put-distrib 0 --delete-distrib 0",
+            json!({"Duration": "5s", "GetDistrib": 50, "StatDistrib": 50}),
+        ),
         (
             "run delete -n 300 --prefix a/ --cleanup",
             json!({"ObjectSize": "1KB", "ObjectCount": 300, "Prefix": "a/", "Cleanup": true}),

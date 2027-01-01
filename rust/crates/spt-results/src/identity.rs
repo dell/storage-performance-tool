@@ -26,7 +26,7 @@ pub struct Consistency {
     pub reason: String,
 }
 
-#[derive(Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Build {
     pub build_id: String,
@@ -113,9 +113,12 @@ impl Identity {
 
     /// Whether all participants have said that they are the same program.
     fn proves_it(&self) -> bool {
-        let Some(build) = self.builds.first() else {
+        let [build] = &self.builds[..] else {
             return false;
         };
+        if build.build_id.is_empty() || build.version.is_empty() && build.revision.is_empty() {
+            return false;
+        }
         let same =
             |node: &Node| node.collection_status == COLLECTED && node.build_id == build.build_id;
         !self.participants.is_empty() && self.participants.iter().all(same)

@@ -280,8 +280,10 @@ class Late(table_service.Service):
         if "warehouseLocation" in body and "metadataLocation" not in body:
             with server.lock:
                 server.mode["new"] = new = server.mode.get("new", 0) + 1
+            # The look of the step, then those of its writers. The first of them waits for the other, which would else find metadata.
+            ready = {2: lambda: server.mode["new"] > 2, 3: lambda: server.count["UpdateTableMetadataLocation"] > 1}.get(new, lambda: True)
             end = time.monotonic() + 10
-            while new == 3 and server.count["UpdateTableMetadataLocation"] < 2 and time.monotonic() < end:
+            while not ready() and time.monotonic() < end:
                 time.sleep(0.01)
         super().answer(status, **body)
 

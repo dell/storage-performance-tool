@@ -108,8 +108,9 @@ exactly the directory of the run. It has these files:
 - Another run with the same `--log-dir` replaces these files. If they are those
   of a verification, or if nobody can read their `index.json`, SPT refuses the
   run before it starts.
-- A run exits 1 if one operation of a mixed workload has failures and no
-  success, as in v5.
+- A run exits 1 if a phase, or one operation of a mixed phase, has failures and
+  no success, as in v5. A clean-up may fail. Each load of a script with an ID of
+  its own is a phase.
 - A run also exits 1 if its summary cannot be produced, for example because one
   of these files cannot be written. The files of its steps stay. The exit code
   of a run that was stopped does not depend on its summary.

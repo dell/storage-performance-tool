@@ -24,14 +24,15 @@ impl Run {
         let changed = changed.unwrap_or(SystemTime::UNIX_EPOCH);
         let at = OffsetDateTime::parse(&params.generated_at, &Rfc3339);
         let or_none = |text: String| if text.is_empty() { "-".into() } else { text };
+        let verifies = params.verifies();
         let mut state = params.lifecycle.workload.state;
         // The steps of a verification can end well and prove nothing.
-        if state == "COMPLETED"
-            && params.workload_type.ends_with("-verify")
-            && let Ok(Some(index)) = Index::read(root)
-            && index.integrity.is_some_and(|one| one.trouble().is_some())
-        {
-            state = "FAILED".into();
+        if state == "COMPLETED" && verifies {
+            let index = Index::read(root).ok().flatten();
+            let proof = index.and_then(|index| index.integrity);
+            if proof.is_none_or(|proof| proof.trouble().is_some()) {
+                state = "FAILED".into();
+            }
         }
         Some(Self {
             changed,
