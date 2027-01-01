@@ -571,10 +571,11 @@ impl Stage {
         }
     }
 
-    /// Whether later loads look at an object only after this one, which has no
-    /// further operation on it after one that failed.
-    fn passes_on(&self) -> bool {
-        self.to.is_some() && (self.latest.is_none() || self.from.is_some())
+    /// Whether no load of the step needs an object any more after an operation
+    /// of this one on it has failed. Later ones never get it, and only a load
+    /// that counts through its own objects can come back to it.
+    fn is_last(&self) -> bool {
+        self.from.is_some() || (self.to.is_some() && self.latest.is_none())
     }
 
     /// The operation with this `index` has ended, which was on the object at
@@ -730,7 +731,7 @@ impl<C> StagedLane<C> {
 /// or never will. Nothing happens if the step has only one load.
 pub(crate) fn settle(plan: &Plan, index: u64, row: u64, succeeded: bool) {
     let Some(stage) = &plan.stage else { return };
-    if !succeeded && stage.passes_on() {
+    if !succeeded && stage.is_last() {
         plan.items.forget_version(row);
     }
     stage.settle(index, row, succeeded);

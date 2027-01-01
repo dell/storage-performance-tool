@@ -856,7 +856,8 @@ struct Seen {
     version: String,
     request: String,
     named: bool,
-    /// Two headers name different versions, or one of them names none.
+    /// Two headers name different versions, or one of them names none or is not
+    /// a text.
     ambiguous: bool,
 }
 
@@ -872,7 +873,9 @@ impl Seen {
 impl Visitor for Seen {
     fn header(&mut self, name: &str, value: &[u8]) {
         let field = if name.eq_ignore_ascii_case("x-amz-version-id") {
-            self.ambiguous |= self.named && self.version.as_bytes() != value.trim_ascii();
+            let value = value.trim_ascii();
+            let other = self.named && self.version.as_bytes() != value;
+            self.ambiguous |= other || std::str::from_utf8(value).is_err();
             self.named = true;
             &mut self.version
         } else if name.eq_ignore_ascii_case("x-amz-request-id") {
