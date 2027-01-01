@@ -77,6 +77,8 @@ for name, more in {
 
 
 class Pair(verification.Pair):
+    handler = mixed.Storage
+
     def __init__(self, options, name, work):
         self.options, self.name, self.work, self.case = options, name, work, CASES[name]
         work.mkdir()
@@ -137,8 +139,8 @@ class Pair(verification.Pair):
         home = directory / "out" if native else Path("/tmp/out")
         self.script(directory, directory / "staged" if native else Path("/tmp/staged"))
         case = self.case
-        handler = type("Handler", (mixed.Storage,), {"directory": directory})
-        server = integrity.Server(copy.deepcopy(case["objects"]), case["mode"], False, None, handler,
+        handler = type("Handler", (self.handler,), {"directory": directory})
+        server = integrity.Server(copy.deepcopy(case["objects"]), case["mode"], False, case.get("damage"), handler,
                                   self.options.gateway)
         with server:
             thread = threading.Thread(target=server.serve_forever, args=(0.05,))

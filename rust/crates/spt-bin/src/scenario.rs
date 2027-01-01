@@ -1,6 +1,6 @@
 use crate::{
     artifacts,
-    driver::{self, Plan, Step, integrity, listing, mixed, stages},
+    driver::{self, Plan, Step, integrity, listing, mixed, ranges, stages},
     settings,
 };
 use serde_json::{Value, json};
@@ -182,6 +182,7 @@ struct ValidatedLoad {
     listing: Option<listing::Settings>,
     integrity: Option<integrity::Settings>,
     mixed: Option<mixed::Settings>,
+    ranges: Option<ranges::Settings>,
     op: OpType,
     recycle: bool,
     batch: Option<u64>,
@@ -502,6 +503,7 @@ impl ValidatedLoad {
             let op = op.as_str();
             return Err(format!("only the first load of a pipeline can be a {op}").into());
         }
+        let ranges = ranges::Settings::parse(v, op, kind)?;
         let mut integrity = integrity::Settings::parse(v, op, kind)?;
         if op == OpType::List && integrity.is_none() {
             return Err(
@@ -638,6 +640,7 @@ impl ValidatedLoad {
             listing,
             integrity,
             mixed,
+            ranges,
             op,
             recycle,
             batch,
@@ -773,6 +776,7 @@ impl ValidatedLoad {
             listing,
             integrity,
             mixed,
+            ranges,
             op,
             recycle,
             batch,
@@ -855,7 +859,13 @@ impl ValidatedLoad {
                 Ok::<_, StepError>(target)
             })
             .transpose()?;
+        let ranges = ranges.map(|settings| {
+            // Beside other loads, the step knows what to read again.
+            let rows = items.len().filter(|_| repeats && stage.is_none());
+            ranges::Ranges::new(settings, &mut limits, rows)
+        });
         let plan = Plan {
+            ranges,
             items,
             shuffle,
             op,
@@ -1026,6 +1036,7 @@ impl PreparedStep {
             last_publish: Mutex::new(Instant::now()),
             kind,
         });
+        let ranged = step.plan.ranges.is_some();
         let mut report = if let Some(paths) = paths.clone() {
             let work = driver::paths::Bound {
                 step: step.clone(),
@@ -1033,7 +1044,13 @@ impl PreparedStep {
                 shards: limits.shards,
                 evidence: evidence.clone(),
             };
-            spt_engine::run(Arc::new(work), limits, cancel)?
+            let work = Arc::new(work);
+            if ranged {
+                let work = ranges::Ranged(work, step.plan.clone());
+                spt_engine::run(Arc::new(work), limits, cancel)?
+            } else {
+                spt_engine::run(work, limits, cancel)?
+            }
         } else if let Some(evidence) = &evidence {
             let work = integrity::Checked {
                 step: step.clone(),
@@ -1050,6 +1067,9 @@ impl PreparedStep {
             }
         } else if step.plan.mix.is_some() {
             spt_engine::run(Arc::new(mixed::Mixed(step.clone())), limits, cancel)?
+        } else if ranged {
+            let work = ranges::Ranged(step.clone(), step.plan.clone());
+            spt_engine::run(Arc::new(work), limits, cancel)?
         } else {
             spt_engine::run(step.clone(), limits, cancel)?
         };

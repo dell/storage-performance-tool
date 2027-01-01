@@ -30,8 +30,21 @@ impl Counts {
         self.succeeded + self.failed + self.interrupted + self.unresolved
     }
 
-    fn matches(&self, report: &spt_engine::Report, bytes: u64) -> bool {
+    fn matches(&self, end: &End<'_>) -> bool {
+        let &End {
+            report,
+            bytes,
+            attempts,
+        } = end;
         let c = report.totals;
+        if let Some(failed) = attempts {
+            // A read that waits for its next request has none.
+            return self.succeeded == c.accepted
+                && self.failed == failed
+                && self.bytes == bytes
+                && self.unresolved <= c.unresolved
+                && self.unresolved + self.interrupted <= c.unresolved + c.unattempted;
+        }
         // A queued generation can be stopped before the prepare future's
         // first poll. It has no NIC permit and therefore no Request Attempt.
         self.succeeded == c.accepted
@@ -137,15 +150,24 @@ impl Csv<'_> {
     }
 }
 
-/// The place of a load in its step, its paths, and how it ended with the bytes
-/// that it moved.
-pub(crate) type Load<'a> = (usize, &'a Paths, Option<(&'a spt_engine::Report, u64)>);
+/// How a load has ended.
+#[derive(Clone, Copy)]
+pub(crate) struct End<'a> {
+    pub report: &'a spt_engine::Report,
+    /// What it moved.
+    pub bytes: u64,
+    /// How many requests failed, if an operation can have several.
+    pub attempts: Option<u64>,
+}
+
+/// The place of a load in its step, its paths, and how it ended.
+pub(crate) type Load<'a> = (usize, &'a Paths, Option<End<'a>>);
 
 /// Write what the paths of every load of a step did.
 pub(crate) fn write(dir: &Path, run: i64, id: &str, loads: &[Load<'_>]) -> io::Result<()> {
     let file = File::create_new(dir.join("nic.paths.csv"))?;
-    let complete = write_csv(file, run, id, loads, |total, terminal| {
-        terminal.is_some_and(|(report, bytes)| total.matches(report, bytes))
+    let complete = write_csv(file, run, id, loads, |total, end| {
+        end.is_some_and(|end| total.matches(&end))
     })?;
     let mut messages = File::options()
         .append(true)
@@ -166,7 +188,7 @@ pub(crate) fn write(dir: &Path, run: i64, id: &str, loads: &[Load<'_>]) -> io::R
             }
         }
     }
-    if !complete && loads.iter().all(|(.., terminal)| terminal.is_some()) {
+    if !complete && loads.iter().all(|(.., end)| end.is_some()) {
         return Err(io::Error::other(
             "NIC paths disagree with operation custody",
         ));
@@ -179,7 +201,7 @@ fn write_csv(
     run: i64,
     id: &str,
     loads: &[Load<'_>],
-    check: impl Fn(&Counts, Option<(&spt_engine::Report, u64)>) -> bool,
+    check: impl Fn(&Counts, Option<End<'_>>) -> bool,
 ) -> io::Result<bool> {
     let mut csv = Csv {
         out: BufWriter::new(file),
@@ -191,7 +213,7 @@ fn write_csv(
     writeln!(csv.out, "{HEADER}")?;
     let mut total = Counts::default();
     let mut complete = true;
-    for (context, paths, terminal) in loads {
+    for (context, paths, end) in loads {
         csv.context = *context;
         csv.rdma = paths.rdma.as_ref();
         let mut sum = Counts::default();
@@ -206,7 +228,7 @@ fn write_csv(
             csv.row(Some(nic), None, &Counts::default(), None)?;
         }
         csv.row(None, None, &Counts::default(), None)?;
-        complete &= check(&sum, *terminal);
+        complete &= check(&sum, *end);
         total.add(&sum);
     }
     // One load over RDMA is enough for its columns.

@@ -55,6 +55,7 @@ pub(super) struct Flags {
         "rdma_copy_threads", "rdma_log_level",
         "read_phase_pause_seconds", "shuffle", "shuffle_batch_size", "part_size",
         "get_distrib", "stat_distrib", "put_distrib", "delete_distrib", "read_items_file", "delete_items_file",
+        "range_size", "range_offset", "range_align",
         "versions", "defer_verification", "allow_empty_selection", "integrity_max_console_failures",
         "integrity_runtime_identity_tier"
     ])]
@@ -137,6 +138,8 @@ pub(super) struct Flags {
     pub cleanup: Option<bool>,
     #[command(flatten)]
     pub mixed: super::mixed::MixedFlags,
+    #[command(flatten)]
+    pub range: super::range::RangeFlags,
     #[command(flatten)]
     pub integrity: super::verification::IntegrityFlags,
     #[arg(long)]

@@ -241,6 +241,7 @@ impl Participant {
             (Artifact::Result, "result.xml"),
             (Artifact::IntegrityFailures, FAILURES),
             (Artifact::IntegrityPerformance, PERFORMANCE),
+            (Artifact::RangeRead, "range.read.csv"),
         ] {
             // The controller knows which integrity evidence it needs.
             let optional = matches!(
@@ -251,6 +252,7 @@ impl Participant {
                     | Artifact::Result
                     | Artifact::IntegrityFailures
                     | Artifact::IntegrityPerformance
+                    | Artifact::RangeRead
             );
             match File::open(directory.join(name)) {
                 Ok(file) => result.attach(kind, file).ok()?,

@@ -1,4 +1,9 @@
-use crate::driver::{Step, listing::Found, paths::evidence};
+use crate::driver::{
+    Step,
+    listing::Found,
+    paths::evidence::{self, End},
+    ranges::evidence as ranges,
+};
 use serde_json::{Value, json};
 use spt_core::WorkerFile;
 use spt_engine::Report;
@@ -229,6 +234,31 @@ pub(crate) fn finish(
     ] {
         fs::write(dir.join(name), &row)?;
     }
+    let run_id = run.as_i64();
+    let run_id = || run_id.ok_or_else(|| io::Error::other("invalid run id"));
+    let mut rows = String::new();
+    for (context, load) in loads.iter().enumerate() {
+        let Some(ranges) = &load.step.plan.ranges else {
+            continue;
+        };
+        let place = ranges::Place {
+            run: run_id()?,
+            step: id,
+            worker: 0,
+            context,
+        };
+        let (policy, totals) = (ranges.policy(), &load.report.totals);
+        let counts = ranges.counts();
+        let terminal = totals.is_terminally_reconciled()
+            && load.report.error.is_none()
+            && counts.match_reads(totals, policy.length());
+        rows += &counts.row(&place, &policy, totals, terminal);
+    }
+    if !rows.is_empty() {
+        for name in ["range.read.csv", "range.read.node-000.csv"] {
+            fs::write(dir.join(name), format!("{}\n{rows}", ranges::HEADER))?;
+        }
+    }
     let mut contexts = Vec::new();
     let mut total = 0;
     for (i, load) in loads.iter().enumerate() {
@@ -254,15 +284,17 @@ pub(crate) fn finish(
     serde_json::to_writer(File::create_new(dir.join("event.loops.json"))?, &events)?;
     let bound: Vec<_> = (loads.iter().enumerate())
         .filter_map(|(i, load)| {
-            let terminal = (load.report, load.step.metrics.totals().2);
-            Some((i, &**load.step.paths.as_ref()?, Some(terminal)))
+            let ranges = load.step.plan.ranges.as_ref();
+            let end = End {
+                report: load.report,
+                bytes: load.step.metrics.totals().2,
+                attempts: ranges.and_then(|ranges| ranges.counts().attempts.sum()),
+            };
+            Some((i, &**load.step.paths.as_ref()?, Some(end)))
         })
         .collect();
     if !bound.is_empty() {
-        let run = run
-            .as_i64()
-            .ok_or_else(|| io::Error::other("invalid run id"))?;
-        evidence::write(dir, run, id, &bound)?;
+        evidence::write(dir, run_id()?, id, &bound)?;
     }
     let mut negotiations = std::collections::BTreeSet::new();
     for Finished { step, redacted, .. } in loads {

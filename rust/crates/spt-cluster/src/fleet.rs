@@ -568,6 +568,7 @@ async fn collect(control: &mut Controller, step: u64) -> Result<BTreeMap<Artifac
         NicPaths,
         IntegrityFailures,
         IntegrityPerformance,
+        RangeRead,
         Items,
     ] {
         let limit = match kind {

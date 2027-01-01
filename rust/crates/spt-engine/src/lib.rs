@@ -3,7 +3,7 @@
 mod affinity;
 
 use spt_core::AccountedState;
-use spt_lifecycle::{CustodyTotals, ShardCustodySlab};
+use spt_lifecycle::ShardCustodySlab;
 use std::{
     cell::RefCell,
     future::Future,
@@ -57,6 +57,7 @@ impl Limits {
 }
 
 pub use spt_core::Stop;
+pub use spt_lifecycle::CustodyTotals;
 
 #[derive(Debug)]
 pub struct Report {

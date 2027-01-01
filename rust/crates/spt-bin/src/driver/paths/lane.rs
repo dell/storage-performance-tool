@@ -2,9 +2,11 @@ use super::*;
 use crate::driver::{
     integrity::{Checker, Judge, Subject, Transport},
     mixed::{Choice, Mix},
+    ranges::Carrier,
 };
+use spt_core::range::Span;
 use spt_data::PreparedPayload;
-use spt_driver_s3::list;
+use spt_driver_s3::{list, range::Reply};
 
 struct Slot {
     route: usize,
@@ -457,6 +459,60 @@ impl Connection for Lane {
     }
 }
 
+/// Each request of a ranged read is an attempt on its path, and may be on
+/// another one than the request before it.
+impl Carrier for Lane {
+    async fn open(&mut self) -> Result<(), RequestError> {
+        self.pending = Some(Attempt::Queued);
+        let mut epoch = self.epoch.take();
+        let slot = &mut self.slots[self.active];
+        let gate = &self.paths.routes[slot.route].gate;
+        // It was reserved before the wait for the rate limit.
+        if epoch.is_none() && !slot.client.try_reuse() {
+            epoch = Some(gate.lock().unwrap().epoch());
+        }
+        if let Some(epoch) = epoch
+            && !backoff::connect(&mut slot.client, gate, &self.paths.failing, epoch).await
+        {
+            self.pending = None;
+            slot.counts.failed += 1;
+            return Err(RequestError::Transport);
+        }
+        Ok(())
+    }
+
+    fn leave(&mut self) {
+        if let Some(epoch) = self.epoch.take() {
+            let route = self.slots[self.active].route;
+            self.paths.routes[route].gate.lock().unwrap().abandon(epoch);
+        }
+    }
+
+    async fn read(
+        &mut self,
+        path: &str,
+        span: Span,
+        reply: &mut Reply,
+    ) -> Result<(), RequestError> {
+        self.pending = Some(Attempt::Claimed);
+        let slot = &mut self.slots[self.active];
+        let result = slot.client.read_range(path, span, reply).await;
+        self.pending = None;
+        if result.is_ok() {
+            slot.counts.succeeded += 1;
+            slot.counts.bytes += span.length();
+        } else {
+            slot.counts.failed += 1;
+        }
+        result
+    }
+
+    fn times(&self) -> [u64; 2] {
+        let client = &self.slots[self.active].client;
+        [client.latency_us(), client.ttfb_us()]
+    }
+}
+
 impl Drop for Lane {
     fn drop(&mut self) {
         if let Some(attempt) = self.pending {
@@ -467,10 +523,7 @@ impl Drop for Lane {
             }
         }
         // A reserved route that the lane did not use any more.
-        if let Some(epoch) = self.epoch {
-            let route = self.slots[self.active].route;
-            self.paths.routes[route].gate.lock().unwrap().abandon(epoch);
-        }
+        self.leave();
         for slot in &self.slots {
             self.paths.flush(slot);
         }

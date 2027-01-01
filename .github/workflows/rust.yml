@@ -146,6 +146,10 @@ jobs:
             script: |
               sudo prlimit --pid $$ --memlock=unlimited:unlimited
               python3 rust/tests/stages.py "$binary"
+          - name: Ranges
+            script: |
+              sudo prlimit --pid $$ --memlock=unlimited:unlimited
+              python3 rust/tests/ranges.py "$binary"
           - name: Same results as v5
             java: true
             script: |
@@ -162,6 +166,9 @@ jobs:
           - name: Same pipelines and weighted steps as v5
             java: true
             script: python3 rust/tests/differential/stages.py "$binary" --jobs 4
+          - name: Same ranges as v5
+            java: true
+            script: python3 rust/tests/differential/ranges.py "$binary" --jobs 4
     defaults:
       run:
         working-directory: .

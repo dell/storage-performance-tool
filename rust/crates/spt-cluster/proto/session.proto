@@ -129,6 +129,7 @@ enum Artifact {
   NIC_PATHS = 14;
   INTEGRITY_FAILURES = 15;
   INTEGRITY_PERFORMANCE = 16;
+  RANGE_READ = 17;
 }
 message Fetch {
   Artifact artifact = 1;

@@ -4,6 +4,7 @@ mod hosts;
 mod mixed;
 pub mod nic_plan;
 mod plan;
+mod range;
 mod rdma;
 pub mod status;
 mod storage;

@@ -1,5 +1,5 @@
 //! Bind evidence to the authenticated session and the original step plan.
-use super::{Load, custody::Counts, paths::Moved};
+use super::{Load, custody::Counts, paths::Moved, ranges};
 use crate::{
     artifacts::{HEADER, event_route, event_source},
     driver::{
@@ -61,6 +61,8 @@ pub(super) struct Receipt {
     pub gap: bool,
     pub proof: Proof,
     pub corrupt: u64,
+    /// The rows of the loads that read ranges, with the number of the worker.
+    pub ranges: String,
 }
 
 fn file(evidence: &mut Evidence, kind: Artifact) -> Result<File> {
@@ -156,6 +158,7 @@ impl Receipt {
                 return Err(INVALID);
             }
             return Ok(Self {
+                ranges: ranges::idle(expected),
                 paths: super::paths::check(expected, paths, &vec![Moved::default(); n])?,
                 counts,
                 loads,
@@ -259,6 +262,7 @@ impl Receipt {
                 bytes: sum(rows, "/bandwidth/bytes_total")?,
                 // Nothing else has a payload.
                 payloads: of(&[OpType::Create, OpType::Read])?,
+                attempts: None,
             });
             kept.push(match &load.output {
                 None => 0,
@@ -268,6 +272,8 @@ impl Receipt {
             });
         }
         check_items(expected, e, sum_up(&kept)?)?;
+        let ranges = e.files.remove(&Artifact::RangeRead);
+        let ranges = ranges::check(expected, ranges, &custody, &mut moved)?;
         let mut proof = Proof {
             rows: None,
             failures: e.files.remove(&Artifact::IntegrityFailures),
@@ -290,6 +296,7 @@ impl Receipt {
             return Err(INVALID);
         }
         let receipt = Self {
+            ranges,
             proof,
             corrupt,
             paths: super::paths::check(expected, paths, &moved)?,

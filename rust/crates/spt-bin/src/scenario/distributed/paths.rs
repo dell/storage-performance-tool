@@ -41,6 +41,8 @@ pub(super) struct Moved {
     pub bytes: u64,
     /// The successful operations that had a payload.
     pub payloads: u64,
+    /// How many requests failed, if an operation can have several.
+    pub attempts: Option<u64>,
 }
 
 /// The rows of a load, and then their sums.
@@ -162,10 +164,22 @@ impl<'a> Context<'a> {
         let [_, succeeded, failed, interrupted, unresolved, bytes] = self.totals;
         let counts = &self.moved.counts;
         let [rdma, http] = self.routes;
+        // See [crate::driver::paths::evidence].
+        let (wanted, rest) = match self.moved.attempts {
+            Some(attempts) => (
+                attempts,
+                unresolved > counts.unresolved
+                    || unresolved.saturating_add(interrupted)
+                        > counts.unresolved.saturating_add(counts.unattempted),
+            ),
+            None => (
+                counts.failed,
+                interrupted > counts.unattempted || unresolved != counts.unresolved,
+            ),
+        };
         if succeeded != counts.accepted
-            || failed != counts.failed
-            || interrupted > counts.unattempted
-            || unresolved != counts.unresolved
+            || failed != wanted
+            || rest
             || bytes != self.moved.bytes
             || (self.planned.rdma.is_some() && rdma.checked_add(http) != Some(self.moved.payloads))
         {
@@ -370,6 +384,7 @@ mod tests {
             output: None,
             repeats: false,
             endless: false,
+            range: None,
             paths,
         }
     }
@@ -410,6 +425,7 @@ mod tests {
             counts,
             bytes: 16,
             payloads: 1,
+            attempts: None,
         };
         let path =
             "2,9,read,0,0,path,lo,127.0.0.1,,,,,,1,host,127.0.0.1,9000,4,1,1,1,1,16,,,,,,,,,";
@@ -439,6 +455,24 @@ mod tests {
         }
         assert!(check(&expected, None, std::slice::from_ref(&moved)).is_err());
         assert!(verify(&data.replace("16,,,,,,,,,", "16,,,1,0,,,,,")).is_err());
+        // An operation with several requests can have failed ones before its
+        // success, and none at the end.
+        for (attempts, values, fits) in [
+            (3, "6,1,3,1,1,16", true),
+            (3, "4,1,3,0,0,16", true),
+            (3, "6,1,3,2,0,16", true),
+            (3, "7,1,3,2,1,16", false),
+            (3, "6,1,3,0,2,16", false),
+            (2, "6,1,3,1,1,16", false),
+        ] {
+            let moved = Moved {
+                attempts: Some(attempts),
+                ..moved.clone()
+            };
+            let data = data.replace("4,1,1,1,1,16", values);
+            let result = check(&expected, file(&data), std::slice::from_ref(&moved));
+            assert_eq!(result.is_ok(), fits, "{values}");
+        }
     }
 
     #[test]
@@ -480,6 +514,7 @@ mod tests {
                 counts: counts.clone(),
                 bytes,
                 payloads,
+                attempts: None,
             };
             check(&expected, file(data), &[moved])
         };
@@ -585,6 +620,7 @@ mod tests {
             },
             bytes,
             payloads: accepted,
+            attempts: None,
         };
         let moved = [did(2, 32), did(5, 80), did(1, 8)];
         let rows = |context: usize, n: u64, bytes: u64| {

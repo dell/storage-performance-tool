@@ -3,6 +3,7 @@ use crate::driver::listing::Found;
 use crate::scenario::loads::worst;
 use serde_json::{Value, json};
 use spt_core::Stop;
+use spt_engine::CustodyTotals;
 
 type Result<T> = std::result::Result<T, &'static str>;
 const INVALID: &str = "invalid worker custody";
@@ -24,6 +25,17 @@ impl Counts {
     /// The successes that the metrics of the step count.
     pub fn succeeded(&self) -> Option<u64> {
         self.found.map_or(Some(self.accepted), Found::entries)
+    }
+
+    pub fn totals(&self) -> CustodyTotals {
+        CustodyTotals {
+            selected: self.selected,
+            accepted: self.accepted,
+            failed: self.failed,
+            unattempted: self.unattempted,
+            unresolved: self.unresolved,
+            in_custody: 0,
+        }
     }
 
     /// The rows that the successful operations left.

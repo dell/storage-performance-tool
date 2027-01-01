@@ -85,6 +85,12 @@ impl Flags {
                 .push("ignoring --cleanup, a mock run with --duration leaves nothing".into());
         }
         let cleanup = cleanup && !mock;
+        let range = self.range.settings(
+            workload,
+            target.as_ref(),
+            self.part_size.as_deref(),
+            &run.engine_args,
+        )?;
         let mut shared = json!({
             "storage":{"driver":{"type":target.as_ref().map_or("dummy-mock", |t| t.driver), "limit":{"concurrency":threads}}},
             "item":{"data":{"size":object_size}}
@@ -168,6 +174,9 @@ impl Flags {
             let step = plan.existing("read", "ReadLoad", &items);
             // v5.17.4 cycles through the inventory even when a count exceeds its length.
             step["load"]["op"]["recycle"]["mode"] = json!(true);
+            if let Some(range) = range {
+                step["load"]["op"]["read"]["range"] = range;
+            }
             if self.shuffle {
                 step["load"]["op"]["shuffle"] = json!(true);
                 step["load"]["batch"]["size"] = json!(self.shuffle_batch_size.unwrap_or(512000));

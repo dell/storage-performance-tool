@@ -211,10 +211,61 @@ pub struct Response {
 /// Sees the final response while it arrives. An I/O or framing error can
 /// still follow, so use the results only after the request has succeeded.
 pub trait Visitor {
+    /// Comes before the headers.
+    #[inline(always)]
+    fn status(&mut self, _status: u16) {}
     fn header(&mut self, name: &str, value: &[u8]);
     /// Part of the payload, without transfer framing.
     #[inline(always)]
     fn body(&mut self, _part: &[u8]) {}
+    /// Whether the rest of the response is of no use. Asked after the headers
+    /// and after each part of the payload. It ends the connection.
+    #[inline(always)]
+    fn refuses(&self) -> bool {
+        false
+    }
+}
+
+/// Why a request has no complete response.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Cause {
+    /// The network, the peer or the time limit.
+    Io,
+    /// What came is not valid HTTP.
+    Framing,
+    /// The visitor did not want the rest.
+    Refused,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Fault {
+    pub cause: Cause,
+    pub text: &'static str,
+}
+
+impl Fault {
+    const fn io(text: &'static str) -> Self {
+        Self {
+            cause: Cause::Io,
+            text,
+        }
+    }
+}
+
+/// What the parser says.
+impl From<&'static str> for Fault {
+    fn from(text: &'static str) -> Self {
+        Self {
+            cause: Cause::Framing,
+            text,
+        }
+    }
+}
+
+impl From<Fault> for String {
+    fn from(fault: Fault) -> Self {
+        fault.text.into()
+    }
 }
 
 impl Visitor for () {
@@ -276,7 +327,7 @@ impl Connection {
         head: &[u8],
         body: &[u8],
     ) -> Result<Response, String> {
-        self.request_connected_visited(head, body, &mut ()).await
+        Ok(self.request_connected_visited(head, body, &mut ()).await?)
     }
 
     /// Like [`Self::request_connected`], and show the response to a visitor
@@ -286,8 +337,8 @@ impl Connection {
         head: &[u8],
         body: &[u8],
         visit: &mut impl Visitor,
-    ) -> Result<Response, String> {
-        let mut stream = self.stream.take().ok_or("no acquired HTTP connection")?;
+    ) -> Result<Response, Fault> {
+        let mut stream = (self.stream.take()).ok_or(Fault::io("no acquired HTTP connection"))?;
         let idle = self.endpoint.options.idle;
         let result = match &mut stream {
             Stream::Plain(s) => exchange(s, idle, head, body, &mut self.buffer, visit).await,
@@ -308,9 +359,9 @@ async fn exchange<S: AsyncRead + AsyncWrite + Unpin>(
     body: &[u8],
     buffer: &mut [u8],
     visit: &mut impl Visitor,
-) -> Result<Response, &'static str> {
+) -> Result<Response, Fault> {
     if head.is_empty() || head.len() > 64 * 1024 {
-        return Err("invalid HTTP request header size");
+        return Err(Fault::io("invalid HTTP request header size"));
     }
     let is_head = head.starts_with(b"HEAD ");
     let start = Instant::now();
@@ -325,18 +376,18 @@ async fn exchange<S: AsyncRead + AsyncWrite + Unpin>(
             stream.write_vectored(&slices[usize::from(head.is_empty())..]),
         )
         .await
-        .map_err(|_| "HTTP write timed out")?
-        .map_err(|_| "HTTP write failed")?;
+        .map_err(|_| Fault::io("HTTP write timed out"))?
+        .map_err(|_| Fault::io("HTTP write failed"))?;
         if written == 0 {
-            return Err("HTTP write made no progress");
+            return Err(Fault::io("HTTP write made no progress"));
         }
         body = &body[written.saturating_sub(head.len())..];
         head = &head[written.min(head.len())..];
     }
     timeout(idle, stream.flush())
         .await
-        .map_err(|_| "HTTP flush timed out")?
-        .map_err(|_| "HTTP flush failed")?;
+        .map_err(|_| Fault::io("HTTP flush timed out"))?
+        .map_err(|_| Fault::io("HTTP flush failed"))?;
     response::read(stream, buffer, idle, start, is_head, visit).await
 }
 
@@ -433,14 +484,14 @@ mod tests {
             )
             .await
             .unwrap_err(),
-            "HTTP write timed out"
+            Fault::io("HTTP write timed out")
         );
         drop(server);
         assert_eq!(
             exchange(&mut client, IDLE, b"head", b"body", &mut [0; 64], &mut ())
                 .await
                 .unwrap_err(),
-            "HTTP write failed"
+            Fault::io("HTTP write failed")
         );
     }
 

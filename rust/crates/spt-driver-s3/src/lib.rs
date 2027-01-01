@@ -4,6 +4,7 @@
 
 mod config;
 pub mod list;
+pub mod range;
 #[cfg(feature = "rdma")]
 pub mod rdma;
 mod signing;
@@ -140,6 +141,10 @@ pub enum RequestError {
     WrongSize,
     /// A page of a listing that cannot be trusted, and why.
     Listing(&'static str),
+    /// An answer to a ranged read that does not have exactly that range.
+    Range(&'static str),
+    /// The object has no such range, so nothing was requested.
+    NoRange(&'static str),
     /// The server ignored or refused the RDMA offer.
     RdmaDeclined,
     /// The server accepted the offer, but its reply breaks the contract.
@@ -157,6 +162,8 @@ impl fmt::Display for RequestError {
             Self::WrongVersion => f.write_str("the server returned another object version"),
             Self::WrongSize => f.write_str("the object has another size than in its manifest"),
             Self::Listing(reason) => write!(f, "invalid object listing, {reason}"),
+            Self::Range(reason) => write!(f, "invalid answer to a ranged read, {reason}"),
+            Self::NoRange(reason) => write!(f, "no range to read, {reason}"),
             Self::RdmaDeclined => f.write_str("RDMA declined by the server"),
             Self::RdmaProtocol => f.write_str("invalid RDMA reply"),
             Self::RdmaTimeout => f.write_str("RDMA request timed out"),

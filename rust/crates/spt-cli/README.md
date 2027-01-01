@@ -107,6 +107,9 @@ to change the batch size. The native engine reuses a permutation across full
 batches and recycled passes. It shuffles the last short batch separately.
 Concurrent requests may complete in a different order.
 
+With `--range-size`, the read phase requests only a part of each object. See
+[ranges](../../README.md#read-a-part-of-each-object).
+
 ## Integration contract
 
 - Handle `-h` and `--help` with `spt_cli::help() -> String` and exit 0.

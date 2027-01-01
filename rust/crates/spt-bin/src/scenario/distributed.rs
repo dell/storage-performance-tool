@@ -3,9 +3,11 @@
 mod custody;
 mod objects;
 mod paths;
+mod ranges;
 mod receipt;
 
 use super::*;
+use crate::driver::ranges::evidence::HEADER as RANGES;
 use custody::Sum;
 use objects::Objects;
 use receipt::{Expected, Receipt};
@@ -15,7 +17,7 @@ use spt_cluster::{
     fleet::Evidence,
     session::{Artifact, LoadInput, StepInput},
 };
-use spt_core::WorkerFile;
+use spt_core::{WorkerFile, range::Policy};
 use spt_integrity::{Completion, publish};
 use spt_metrics::native::{Contribution, FleetRow, FleetRows, StepMetrics};
 use std::{fs, io, path::Path};
@@ -53,6 +55,8 @@ struct Load {
     /// It repeats them as often as its count or size says, however long that
     /// takes.
     endless: bool,
+    /// Which part of each object it reads, if not all of it.
+    range: Option<Policy>,
     /// For each participant, if it chooses the NICs of the load.
     paths: Vec<Option<driver::paths::Planned>>,
 }
@@ -220,6 +224,7 @@ impl<'a> DistributedStep<'a> {
                         output: load.output.clone(),
                         repeats: load.recycle && load.items.has_inventory(),
                         endless: load.recycle && load.limits.duration.is_none(),
+                        range: load.ranges.map(|ranges| ranges.policy),
                         paths: Vec::new(),
                     });
                     objects.push(Objects::of(load, v));
@@ -621,6 +626,7 @@ impl Collection {
         let mut gap = false;
         let mut entry_row = None;
         let mut lifecycle = format!("{}\n", artifacts::HEADER);
+        let mut range_rows = String::new();
         for (i, ((name, idle), slot)) in planned.into_iter().zip(slots).enumerate() {
             let expected = Expected {
                 index: i,
@@ -666,6 +672,11 @@ impl Collection {
                 dir.join(WorkerFile::Lifecycle.name(i)),
                 format!("{}\n{row}", artifacts::HEADER),
             )?;
+            if !receipt.ranges.is_empty() {
+                let path = dir.join(WorkerFile::RangeRead.name(i));
+                fs::write(path, format!("{RANGES}\n{}", receipt.ranges))?;
+                range_rows += &receipt.ranges;
+            }
             if let Some(mut events) = receipt.events {
                 events["worker_id"] = json!(i.to_string());
                 persist(&dir.join(WorkerFile::EventLoops.name(i)), &events)?;
@@ -731,6 +742,10 @@ impl Collection {
             }
             persist(&dir.join("custody.json"), &custody)?;
             fs::write(dir.join("operation.lifecycle.csv"), lifecycle)?;
+            if !range_rows.is_empty() {
+                let text = format!("{RANGES}\n{range_rows}");
+                fs::write(dir.join("range.read.csv"), text)?;
+            }
             if self.kind != StepKind::Precondition {
                 use io::Seek;
                 let mut series = series.transpose()?;

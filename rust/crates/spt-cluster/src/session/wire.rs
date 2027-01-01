@@ -290,6 +290,7 @@ pub enum Artifact {
     NicPaths = 14,
     IntegrityFailures = 15,
     IntegrityPerformance = 16,
+    RangeRead = 17,
 }
 impl Artifact {
     /// String value of the enum field names used in the ProtoBuf definition.
@@ -315,6 +316,7 @@ impl Artifact {
             Self::NicPaths => "NIC_PATHS",
             Self::IntegrityFailures => "INTEGRITY_FAILURES",
             Self::IntegrityPerformance => "INTEGRITY_PERFORMANCE",
+            Self::RangeRead => "RANGE_READ",
         }
     }
     /// Creates an enum from field names used in the ProtoBuf definition.
@@ -337,6 +339,7 @@ impl Artifact {
             "NIC_PATHS" => Some(Self::NicPaths),
             "INTEGRITY_FAILURES" => Some(Self::IntegrityFailures),
             "INTEGRITY_PERFORMANCE" => Some(Self::IntegrityPerformance),
+            "RANGE_READ" => Some(Self::RangeRead),
             _ => None,
         }
     }

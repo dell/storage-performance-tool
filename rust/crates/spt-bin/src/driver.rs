@@ -10,6 +10,7 @@ pub(crate) mod mixed;
     allow(dead_code)
 )]
 pub(crate) mod paths;
+pub(crate) mod ranges;
 pub(crate) mod stages;
 use serde_json::Value;
 use spt_api::Publisher;
@@ -44,6 +45,8 @@ pub struct Plan {
     pub mix: Option<mixed::Mix>,
     /// Only if the step has several loads.
     pub stage: Option<stages::Stage>,
+    /// Only for reads of a part of each object.
+    pub ranges: Option<ranges::Ranges>,
 }
 
 impl Plan {

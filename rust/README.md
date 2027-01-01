@@ -56,7 +56,7 @@ object sizes, signature versions 2 and 4 and verified TLS with the system roots
 or `SSL_CERT_FILE`. PQC modes are `off`, `prefer` and `require`. Choose an
 explicit inventory for reads or let the CLI seed one. Keep input files immutable
 during the run. The engine caches small lists and uses a bounded index for large
-ones. A CSV row may contain at most 8192 bytes. Multipart, ranges,
+ones. A CSV row may contain at most 8192 bytes. Multipart,
 LIST workloads and optional drivers are outside this preview. [Configuration](crates/spt-config/README.md) documents the full
 schema and expression subset. Schema visibility alone does not imply execution
 support.
@@ -157,6 +157,54 @@ directory.
 | 1 | The run failed, or some objects could not be read |
 | 2 | An argument is wrong |
 | 20 | At least one object is corrupt, whatever else happened |
+
+## Read a part of each object
+
+With `--range-size`, each read requests that many bytes of an object, and not
+all of it. The options and rules are those of the
+[v5 guide](../cli/docs/PARTIAL_READS.md).
+
+```sh
+spt run read -b bench -e https://store.example --items-file items.csv -d 1m -t 16 --range-size 64KiB --range-align 4KiB
+spt run read -b bench -e https://store.example --items-file items.csv -n 1000 --range-size 1MiB --range-offset 0
+```
+
+- Without `--range-offset`, each read draws its own offset. All multiples of
+  `--range-align` that leave room for the range are equally likely. An object
+  that is smaller than the range fails without a request. Such failures are at
+  least a millisecond apart, so a list of them does not end at once.
+- With `--range-offset`, all reads request the same range, whatever size the
+  item list states. The offset has to be a multiple of `--range-align`.
+- Only a 206 reply with one `Content-Range`, which names the requested bytes,
+  and with exactly these bytes counts as a success. A reply with the whole
+  object is a failure. SPT closes the connection after a wrong reply.
+- A time limit or a count larger than the list reads the objects again, each
+  time with a new offset. An object whose read failed is not read again. The
+  load ends when none is left.
+- Only the read phase uses ranges, not the seeds or the cleanup. Ranges need
+  the default S3 driver without `--use-rdma`. `--interfaces` and
+  [workers](#run-a-distributed-step) apply as in other reads.
+
+In a script or on the engine command, the settings are `load.op.read.range.size`,
+`offset` and `align`, also for loads of a pipeline or a weighted step. Only
+these reads support `load.op.retry`. A read then sends up to
+`load.op.retryLimit` further requests for the same range after a lost
+connection or a reply with a status such as 500 or 503. The
+rate limit counts requests, and a retry waits for its turn too.
+
+`range.read.csv` in the step directory has the columns of v5 and a row for each
+such load of each worker. It has the settings, the outcome of the reads, the
+number of requests and the reasons for failures. The path evidence of
+`--interfaces` counts requests, so its failures can be more than those of the
+step.
+
+These points differ from v5:
+
+- `worker_id` is the number of the worker, as in `operation.lifecycle.csv`.
+- `selected` counts only reads that a lane has taken. v5 also counts objects
+  that it has queued to read them again, and reports them as unattempted.
+- A read that waits for its next request keeps its lane, for up to a second.
+- Headers after the body of a chunked reply are ignored.
 
 ## Run a mixed workload
 
@@ -793,6 +841,7 @@ cargo test --locked --manifest-path rust/Cargo.toml -p spt-bin --test byte_limit
 python3 rust/tests/differential/s3.py rust/target/debug/spt
 python3 rust/tests/differential/cancel.py rust/target/debug/spt
 python3 rust/tests/differential/stages.py rust/target/debug/spt
+python3 rust/tests/differential/ranges.py rust/target/debug/spt
 python3 rust/tests/node.py rust/target/debug/spt --seconds 300
 ```
 
@@ -867,7 +916,7 @@ such as `4 KiB` are invalid. Units are powers of 1024. Native parsing
 truncates fractional bytes and preserves exact integers up to the signed
 64-bit limit. Unlike Java, it rejects overflow instead of saturating, and
 rejects positive values below one byte to avoid disabling a limit. A
-literal zero remains valid. Size ranges are outside the preview.
+literal zero remains valid. Ranges of object sizes are outside the preview.
 
 ### Size limits
 

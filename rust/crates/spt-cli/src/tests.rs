@@ -1004,3 +1004,68 @@ fn mixed_refuses_what_v5_refuses() {
         assert!(resolve(&format!("run --scenario a.js {flags}"), s3_env()).is_err());
     }
 }
+
+#[test]
+fn only_the_read_phase_has_a_range() {
+    let plan = resolve(
+        "run read --seed-objects 9 -n 5 --cleanup --range-size 64KiB --range-align 4KiB --range-offset 8k",
+        s3_env(),
+    )
+    .unwrap();
+    let ranges: Vec<_> = plan
+        .steps
+        .iter()
+        .map(|step| &step.overlay["load"]["op"]["read"])
+        .collect();
+    let range = json!({"range":{"size":"65536","align":"4096","offset":"8192"}});
+    assert_eq!(ranges, [&Value::Null, &range, &Value::Null]);
+    let plan = resolve("run read --items-file a.csv -n 5 --range-size 7", s3_env()).unwrap();
+    let range = &plan.steps[0].overlay["load"]["op"]["read"]["range"];
+    assert_eq!(*range, json!({"size":"7","align":"1"}));
+    for (line, reason) in [
+        ("read --range-offset 0", "require --range-size"),
+        ("read --range-align 1", "require --range-size"),
+        ("read --range-size=", "--range-size must not be empty"),
+        ("read --range-size 1.5KiB", "invalid --range-size"),
+        ("read --range-size=-1", "invalid --range-size"),
+        (
+            "read --range-size 1 --range-offset 8EiB",
+            "invalid --range-offset",
+        ),
+        ("read --range-size 0", "the size has to be positive"),
+        (
+            "read --range-size 1 --range-offset 3 --range-align 2",
+            "a multiple of the alignment",
+        ),
+        (
+            "read --range-size 2 --range-offset 9223372036854775807",
+            "exceeds 2^63-1",
+        ),
+        ("write --range-size 1", "only the read workload"),
+        ("mock --range-size 1", "only the read workload"),
+        ("mixed -d 1s --range-size 1", "only the read workload"),
+        (
+            "read --range-size 1 --use-rdma --interfaces eth0",
+            "without --use-rdma",
+        ),
+        (
+            "read --items-file a.csv --range-size 1 --part-size 8MiB",
+            "conflicts with a positive --part-size",
+        ),
+        (
+            "read --range-size 1 --engine-override load.op.read.range.offset=1",
+            "instead of load.op.read.range overrides",
+        ),
+    ] {
+        let error = resolve(&format!("run {line}"), s3_env()).err();
+        let error = error.unwrap_or_else(|| panic!("{line} is accepted"));
+        assert!(error.contains(reason), "{line}: {error}");
+    }
+    for line in [
+        "run read --items-file a.csv --range-size 1 --part-size 0",
+        "run read --range-size 1 --range-align 0",
+    ] {
+        resolve(line, s3_env()).unwrap();
+    }
+    assert!(resolve("run --scenario a.js --range-size 1", s3_env()).is_err());
+}

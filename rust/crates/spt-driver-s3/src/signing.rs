@@ -65,6 +65,8 @@ pub(super) trait Payload {
         V4_HEADERS
     }
     fn extra(&self, _out: &mut String, _end: &str) {}
+    /// Headers that are not signed.
+    fn unsigned(&self, _out: &mut String) {}
     /// What follows the path in the request line.
     fn query(&self) -> Option<Query<'_>> {
         None
@@ -82,6 +84,25 @@ pub(super) struct Query<'a> {
 impl Payload for usize {
     fn length(&self) -> usize {
         *self
+    }
+}
+
+/// A request without a payload, for the bytes `first` to `last` of an object.
+pub(super) struct Part {
+    pub first: u64,
+    pub last: u64,
+}
+
+impl Payload for Part {
+    const EXTRA: bool = true;
+
+    fn length(&self) -> usize {
+        0
+    }
+
+    // As in v5 and the AWS SDKs.
+    fn unsigned(&self, out: &mut String) {
+        write!(out, "Range: bytes={}-{}\r\n", self.first, self.last).unwrap();
     }
 }
 
@@ -155,6 +176,7 @@ impl Signer {
             )
             .unwrap();
             payload.extra(out, "\r\n");
+            payload.unsigned(out);
         } else {
             write!(out, "{method} {path} HTTP/1.1\r\nHost: {host}\r\nContent-Length: {length}\r\nUser-Agent: {agent}\r\n").unwrap();
         }
@@ -229,6 +251,27 @@ impl Signer {
 mod tests {
     use super::*;
     use std::time::{Duration, UNIX_EPOCH};
+
+    #[test]
+    fn a_range_is_sent_without_a_signature() {
+        let credentials = |version| Credentials {
+            uid: "user".into(),
+            region: "us-east-1".into(),
+            host: "localhost".into(),
+            agent: "spt".into(),
+            key: Secret::new(version, "secret").unwrap(),
+        };
+        for version in [2, 4] {
+            let (mut ranged, mut whole) = (String::new(), String::new());
+            let credentials = credentials(version);
+            let part = Part { first: 3, last: 9 };
+            let mut signer = Signer::default();
+            signer.headers(&credentials, "GET", "/b/k", part, UNIX_EPOCH, &mut ranged);
+            signer.headers(&credentials, "GET", "/b/k", 0, UNIX_EPOCH, &mut whole);
+            assert!(ranged.contains("\r\nRange: bytes=3-9\r\n"));
+            assert_eq!(ranged.replace("Range: bytes=3-9\r\n", ""), whole);
+        }
+    }
 
     #[test]
     fn versions_and_metadata_are_signed() {

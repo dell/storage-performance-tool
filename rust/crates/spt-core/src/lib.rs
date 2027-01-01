@@ -1,5 +1,6 @@
 //! Canonical SPT domain vocabulary (`CONTEXT.md`) and UTC timestamp formatters.
 
+pub mod range;
 pub mod redaction;
 mod stop;
 mod worker_file;

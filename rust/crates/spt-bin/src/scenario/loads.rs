@@ -2,6 +2,7 @@
 use super::*;
 use crate::driver::{
     paths::Bound,
+    ranges::{Carrier, Ranged},
     stages::{Stage, Staged, Weights},
 };
 use spt_engine::{Limits, Report, Workload};
@@ -64,20 +65,16 @@ impl Load {
                 totals: Default::default(),
                 error: None,
             }),
-            Some(paths) => self.engage(
-                Bound {
+            Some(paths) => {
+                let work = Bound {
                     step,
                     paths,
                     shards: self.limits.shards,
                     evidence: None,
-                },
-                taken,
-            ),
-            None => {
-                let plan = step.plan.clone();
-                let work = Arc::new(Staged(step, plan));
-                spt_engine::run_beside(work, self.limits, &self.stop, taken)
+                };
+                self.engage(Arc::new(work), taken)
             }
+            None => self.engage(step, taken),
         };
         result.map(|mut report| {
             report.stop = self.stage().reason(report.stop);
@@ -85,9 +82,17 @@ impl Load {
         })
     }
 
-    fn engage<W: Workload>(&self, work: W, taken: usize) -> Result<Report, String> {
-        let work = Arc::new(Staged(Arc::new(work), self.step.plan.clone()));
-        spt_engine::run_beside(work, self.limits, &self.stop, taken)
+    fn engage<W>(&self, work: Arc<W>, taken: usize) -> Result<Report, String>
+    where
+        W: Workload<Client: Carrier>,
+    {
+        let (limits, stop) = (self.limits, &self.stop);
+        let plan = self.step.plan.clone();
+        if plan.ranges.is_some() {
+            let work = Arc::new(Ranged(work, plan.clone()));
+            return spt_engine::run_beside(Arc::new(Staged(work, plan)), limits, stop, taken);
+        }
+        spt_engine::run_beside(Arc::new(Staged(work, plan)), limits, stop, taken)
     }
 }
 

@@ -153,3 +153,20 @@ fit together. Differences on purpose:
   that of one operation, which ends far below 100 with a count limit.
 - For an items file without objects v5 has a general message, the native one
   names the operations that need them.
+
+## Ranges of objects
+
+```sh
+python3 -B rust/tests/differential/ranges.py rust/target/debug/spt
+```
+
+Each case of [ranges.py](ranges.py) runs one script with both engines against
+the storage server of [ranges.py](../ranges.py), which gives both the same
+wrong answers. The test compares the requested ranges, the files and rows as in
+the tests above, and all columns of `range.read.csv`. The cases cover random and
+fixed ranges, objects that are too small, every kind of wrong reply, retries,
+repeated lists, a pipeline, two workers and refused settings.
+
+These differences are intended: `worker_id` is a number, a step without any
+success fails, and `selected` does not count objects that v5 has queued to read
+them again.

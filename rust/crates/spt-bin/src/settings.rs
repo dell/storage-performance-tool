@@ -117,8 +117,6 @@ pub fn verify(v: &Value, trusted: bool, kind: StepKind) -> Result<(), String> {
         "/item/data/input/file",
         "/item/data/ranges/fixed",
         "/item/data/ranges/concat",
-        "/load/op/read/range/size",
-        "/load/op/read/range/offset",
     ] {
         if let Some(value) = v.pointer(key)
             && !value.is_null()
@@ -127,9 +125,12 @@ pub fn verify(v: &Value, trusted: bool, kind: StepKind) -> Result<(), String> {
             return Err(format!("unsupported native setting {key}"));
         }
     }
+    // Only reads of ranges can be repeated.
+    if v["load"]["op"]["retry"] == true && spt_core::range::Policy::from_config(v)?.is_none() {
+        return Err("unsupported native setting /load/op/retry".into());
+    }
     for key in [
         "/item/data/verify",
-        "/load/op/retry",
         "/load/op/limit/fail/rate",
         "/load/op/output/duplicates",
         "/load/op/recycle/content/update",
