@@ -60,12 +60,7 @@ pub(super) fn dynamic(text: &str) -> bool {
 }
 
 pub(super) fn resolve(input: &str, seed: bool, env: &Environment) -> Result<Value> {
-    // The shipped HTTP Date has an asynchronous refresh and a constant
-    // initializer. At configuration time only its initializer is due.
-    let mut rest = match input {
-        "#{date:formatNowRfc1123()}%{date:formatNowRfc1123()}" => "%{date:formatNowRfc1123()}",
-        _ => input,
-    };
+    let mut rest = input;
     if dynamic(rest) {
         // A later setting may still replace it. `Config::check` refuses it.
         return Ok(Value::from(rest));
@@ -186,7 +181,8 @@ impl Template {
         })
     }
 
-    pub fn now(&self) -> String {
+    /// Fails if the text is too long.
+    pub fn now(&self) -> Result<String> {
         let mut out = String::new();
         for piece in &self.pieces {
             match piece {
@@ -207,7 +203,10 @@ impl Template {
                 }
             }
         }
-        out
+        if out.len() > LIMIT {
+            return Err(TOO_LARGE);
+        }
+        Ok(out)
     }
 }
 

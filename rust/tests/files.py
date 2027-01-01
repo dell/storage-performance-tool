@@ -14,6 +14,7 @@ from contextlib import contextmanager
 from pathlib import Path
 
 import integrity
+import stages
 from integrity import fleet
 
 KB = 1024
@@ -139,7 +140,16 @@ def a_file_can_have_another_size_than_its_list_says(run, work):
     r = run(files("read", items, f"--item-output-file={out}"))
     total = size + 100 + sum(size for _, size in made[2:])
     assert r.code == 0 and r.done() == (4, 0, total), r.output
-    assert sorted(rows(out)) == sorted([(str(short), size), (str(long), 100), *((str(p), n) for p, n in made[2:])]), rows(out)
+    found = sorted([(str(short), size), (str(long), 100), *((str(p), n) for p, n in made[2:])])
+    assert sorted(rows(out)) == found, rows(out)
+    # So do a step that repeats them, and a later load that gets them from the one that has read them.
+    again = f"{out}.again"
+    r = run(files("read", items, "--load-op-recycle-mode=true", "--load-op-limit-count=8", f"--item-output-file={again}"))
+    assert r.code == 0 and r.done() == (8, 0, 2 * total) and sorted(rows(Path(again))) == found, (r.output, rows(Path(again)))
+    last = f"{out}.last"
+    loads = [stages.load("read", input={"file": items.partition("=")[2]}), stages.load("delete", output={"file": last})]
+    r = run(stages.script(work, "Pipeline", loads, "--storage-driver-type=fs"))
+    assert r.code == 0 and sorted(rows(Path(last))) == found and not short.exists(), (r.output, rows(Path(last)))
 
 
 @case
@@ -323,6 +333,9 @@ def settings_are_checked_before_the_first_file(run, work):
         ([*new, "--storage-net-endpoint-selection=round-robin"], "needs storage.driver.type=s3"),
         ([*new, "--storage-targetBucket-count=2"], "requires the s3 or s3-rdma storage driver"),
         (files("read", items, "--load-op-read-range-size=1"), "needs storage.driver.type=s3"),
+        ([*new, "--storage-targetBucket-names=other"], "has no buckets and needs an empty storage.targetBucket.names"),
+        ([*new, "--storage-checksum-enabled=true"], "has no checksums"),
+        (files("delete", items, "--item-input-path=data"), "needs a whole path in item.input.path"),
         ([*new, "--storage-driver-type=http"], "unknown storage-driver-type"),
     ]:
         r = run(args)

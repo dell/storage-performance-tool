@@ -206,7 +206,7 @@ pub(super) const ARGUMENTS: &str = "storage.net.http.uri.args";
 /// Headers and arguments with expressions. They are evaluated for each request.
 pub(super) struct Live {
     headers: Vec<(Template, Arc<Template>)>,
-    arguments: Option<Template>,
+    arguments: Vec<(Template, Template)>,
     /// With the names of the other headers.
     rules: Rules,
 }
@@ -220,10 +220,14 @@ pub(super) struct Made {
     pub content_type: Option<String>,
 }
 
+fn now(text: &Template) -> Result<String, &'static str> {
+    text.now().map_err(|_| "is too long")
+}
+
 impl Live {
     pub fn parse(
         headers: &[(&str, &str)],
-        arguments: Option<&str>,
+        arguments: &[(&str, &str)],
         rules: &Rules,
     ) -> Result<Self, String> {
         // As in v5, headers with the same value take turns in its sequence.
@@ -236,10 +240,15 @@ impl Live {
             }
             Ok((name, known[value].clone()))
         });
-        let wrong = |what| format!("{what} in {ARGUMENTS}");
+        let headers = headers.collect::<Result<_, String>>()?;
+        let arguments = arguments.iter().map(|&(name, value)| {
+            let parse =
+                |text| Template::parse(text).map_err(|what| format!("{what} in {ARGUMENTS}"));
+            Ok((parse(name)?, parse(value)?))
+        });
         Ok(Self {
-            headers: headers.collect::<Result<_, String>>()?,
-            arguments: arguments.map(Template::parse).transpose().map_err(wrong)?,
+            headers,
+            arguments: arguments.collect::<Result<_, String>>()?,
             rules: rules.clone(),
         })
     }
@@ -256,7 +265,7 @@ impl Live {
         let mut rules = self.rules.clone();
         let mut made = Made::default();
         for (name, value) in &self.headers {
-            let (name, value) = (name.now(), value.now());
+            let (name, value) = (now(name)?, now(value)?);
             let value = match rules.check(&name, &value)? {
                 Header::Known => continue,
                 Header::Type(value) => {
@@ -276,8 +285,22 @@ impl Live {
 
     /// Only requests for objects and buckets themselves have them.
     pub fn arguments(&self) -> Result<Option<Arguments>, &'static str> {
-        let arguments = self.arguments.as_ref().map(|all| Arguments::new(all.now()));
-        arguments.transpose()
+        if self.arguments.is_empty() {
+            return Ok(None);
+        }
+        let (mut names, mut all) = (Vec::new(), String::new());
+        for (name, value) in &self.arguments {
+            let (name, value) = (now(name)?, now(value)?);
+            // A value can still have further arguments, also such with its name.
+            let plain = decoded(&name);
+            if names.contains(&plain) {
+                return Err("is there twice");
+            }
+            names.push(plain);
+            let more = if all.is_empty() { "" } else { "&" };
+            all.extend([more, &name, "=", &value]);
+        }
+        Arguments::new(all).map(Some)
     }
 }
 
@@ -610,10 +633,7 @@ mod tests {
     fn expressions_follow_the_rules_of_the_other_headers() {
         let mut rules = Rules::new(4, false);
         rules.check("X-Fixed", "1").unwrap();
-        fn live(headers: &[(&str, &str)], arguments: &str, rules: &Rules) -> Result<Live, String> {
-            let arguments = Some(arguments).filter(|all| !all.is_empty());
-            Live::parse(headers, arguments, rules)
-        }
+        let live = Live::parse;
         let count = "${this.last() + 1}%{0}";
         let (own, signed) = (format!("a  {count}"), format!("b   {count} "));
         let headers = [
@@ -621,7 +641,7 @@ mod tests {
             ("x-amz-meta-n", signed.as_str()),
             ("content-type", "text/${string:format('%s', 'plain')}"),
         ];
-        let all = live(&headers, &format!("n={count}&a=b"), &rules).unwrap();
+        let all = live(&headers, &[("n", count), ("a", "b")], &rules).unwrap();
         for n in 1..=2 {
             let made = all.headers().unwrap();
             assert_eq!(
@@ -643,14 +663,25 @@ mod tests {
             ("X-A", "a${lineSep}X-B: b"),
             ("X-A", "${'\u{e9}'}"),
         ] {
-            let all = live(&[(name, value)], "", &rules).unwrap();
+            let all = live(&[(name, value)], &[], &rules).unwrap();
             assert!(all.headers().is_err(), "{name}: {value}");
             assert!(all.check().is_err());
         }
-        for bad in ["a=${' '}", "${'upload'}s=1", "a=${'1&tagging'}"] {
-            assert!(live(&[], bad, &rules).unwrap().check().is_err(), "{bad}");
+        let long = (
+            "a",
+            "${string:format('%09000d', 1)}${string:format('%09000d', 2)}",
+        );
+        for bad in [
+            &[("a", "${' '}")][..],
+            &[("${'upload'}s", "1")],
+            &[("a", "${'1&tagging'}")],
+            &[("x-${3}", "1"), ("x%2D3", "2")],
+            &[long],
+        ] {
+            assert!(live(&[], bad, &rules).unwrap().check().is_err(), "{bad:?}");
         }
-        let wrong = live(&[("X-A", "${b}")], "", &rules).err().unwrap();
+        assert!(live(&[], &[long][..1], &rules).is_ok());
+        let wrong = live(&[("X-A", "${b}")], &[], &rules).err().unwrap();
         assert!(wrong.contains("storage.net.http.headers.X-A"), "{wrong}");
     }
 }

@@ -632,9 +632,10 @@ pub(crate) mod tests {
                     ("X-Amz-Storage-Class", "A #{'B'}"),
                     ("content-type", "text/${'plain'}"),
                 ];
-                let arguments = Some("b=${'x/y'}&a=${this.last()}%{1}");
+                let arguments = [("b", "${'x/y'}"), ("a", "${this.last()}%{1}")];
                 let rules = Rules::new(version, true);
-                options.live = Some(Arc::new(Live::parse(&headers, arguments, &rules).unwrap()));
+                let live = Live::parse(&headers, &arguments, &rules).unwrap();
+                options.live = Some(Arc::new(live));
                 (options.signed, options.content_type, options.arguments) = Default::default();
                 fixed
             };

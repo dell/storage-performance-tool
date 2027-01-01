@@ -619,7 +619,7 @@ so that each request gets its own:
 
 | Expression | Evaluated |
 |---|---|
-| `%{...}` | Once, when the step starts |
+| `%{...}` | Once, when SPT reads the setting |
 | `${...}` | For each request |
 | `#{...}` | When a request needs it, but at most once per millisecond |
 
@@ -637,9 +637,11 @@ Load.config({
 }).run();
 ```
 
-All requests of a step on one host share the values, also those that look at the bucket.
+All requests of a load on one host share the values, also those that look at the bucket.
 Two headers with the same text share them as well. Each worker evaluates texts with
-`${...}` or `#{...}` for itself. Differences from v5:
+`${...}` or `#{...}` for itself, and so does each load of a pipeline or a weighted step, as
+in v5. The steps of a scenario share a `%{...}` in an option of the command line. Those
+in the script have their own. Differences from v5:
 
 - Each `${...}` value goes to exactly one request. In v5, two requests at the same time can
   get the same one.
@@ -792,7 +794,10 @@ spt engine --storage-driver-type=fs --load-op-type=read --item-input-file=/tmp/f
 - READ and DELETE need `item.input.file`. A file that is shorter than its list says is read
   to its end without an error, and `item.output.file` gets its real size.
 - A relative path is below the working directory of the process. Use absolute paths with
-  [workers](#run-a-distributed-step). Each works on the file system that it sees.
+  [workers](#run-a-distributed-step). Each works on the file system that it sees. A directory
+  in `item.input.path`, for a list with plain names, has to be absolute.
+- A step without a time limit waits for a call that does not return, as on a network mount
+  whose server is away. Ctrl-C ends it, and so does `load.step.limit.time`.
 - Pipelines, weighted and mixed steps work, without STAT. There are no lists, tags, versions,
   ranges, parts, checksums or `storage.integrity.mode=metadata`, nor any network setting.
 - The duration of a CREATE ends when the file is closed. Nothing is synced, so the system can
@@ -803,11 +808,14 @@ These points differ from v5:
 
 - Each operation in flight has a thread of its own, so `storage.driver.limit.concurrency` is
   what the file system sees. v5 has at most one thread per processor.
-- A file that cannot be closed, as on a network file system without room, is a failure and
-  counts in the duration. v5 only warns.
+- A new file that cannot be closed, as on a network file system without room, is a failure
+  and counts in the duration. v5 only warns.
 - `errors.log` names the first file with a problem and the reason.
 - A step without a list for READ or DELETE, or without a directory for CREATE, is refused. v5
-  never ends a READ of a name without a directory.
+  never ends a READ of a name without a directory, and looks for a relative `item.input.path`
+  below the root of the file system.
+- A name in `storage.targetBucket.names` is refused. In v5, it replaces the first part of the
+  directory of new files. So is `storage.checksum.enabled=true`, which v5 ignores.
 - A call that does not return keeps the step for 10 seconds after its end. `messages.log` has
   a warning then.
 

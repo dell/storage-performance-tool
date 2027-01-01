@@ -246,7 +246,7 @@ fn malformed_or_oversized_values_leave_the_snapshot_unchanged() {
 fn a_template_is_evaluated_for_each_use() {
     let uses = |text: &str| {
         let template = Template::parse(text).unwrap();
-        [(); 3].map(|()| template.now())
+        [(); 3].map(|()| template.now().unwrap())
     };
     for (text, values) in [
         ("plain", ["plain"; 3]),
@@ -284,7 +284,7 @@ fn a_template_is_evaluated_for_each_use() {
     let now = std::time::Instant::now();
     let mut last = String::new();
     while now.elapsed().as_millis() < 20 {
-        last = often.now();
+        last = often.now().unwrap();
     }
     assert!((2..=21).contains(&last.parse().unwrap()), "{last}");
     for bad in [

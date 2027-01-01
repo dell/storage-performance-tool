@@ -320,10 +320,13 @@ async fn within<T>(request: impl Future<Output = Result<T, RequestError>>) -> Re
     match tokio::time::timeout(REQUEST, request).await {
         Ok(Ok(value)) => Ok(value),
         Ok(Err(RequestError::Http(status))) => Err(Cause::Http(status)),
+        Ok(Err(RequestError::Expression(_))) => Err(Cause::Unsent),
         Ok(Err(_)) => Err(Cause::Unreachable),
         Err(_) => Err(Cause::Late),
     }
 }
+
+const UNSENT: &str = "a header or argument with an expression cannot be sent";
 
 /// Why a request about a bucket failed. It says nothing about the endpoint or
 /// its answer, as v5 does not either.
@@ -332,6 +335,8 @@ enum Cause {
     Http(u16),
     Late,
     Unreachable,
+    /// A header or argument of the request could not be sent, so nothing was.
+    Unsent,
 }
 
 impl fmt::Display for Cause {
@@ -341,6 +346,7 @@ impl fmt::Display for Cause {
             Self::Http(status) => write!(f, "HTTP {status}"),
             Self::Late => write!(f, "timed out after {} s", REQUEST.as_secs()),
             Self::Unreachable => f.write_str("connection failed"),
+            Self::Unsent => f.write_str(UNSENT),
         }
     }
 }

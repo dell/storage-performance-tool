@@ -9,7 +9,7 @@ use super::{
 use crate::artifacts::Note;
 use serde_json::Value;
 use spt_core::OpType;
-use spt_data::{ItemPlan, Items};
+use spt_data::{BucketSet, ItemPlan, Items};
 use spt_driver_fs as fs;
 use spt_engine::{Failure, Sample};
 use std::{
@@ -63,8 +63,10 @@ pub(crate) fn validate(v: &Value, op: OpType) -> Result<(), String> {
     if !are_used(v) {
         return Ok(());
     }
-    let object = &v["storage"]["object"];
-    let directory = v["item"]["output"]["path"].as_str();
+    let (item, storage) = (&v["item"], &v["storage"]);
+    let object = &storage["object"];
+    let directory = item["output"]["path"].as_str();
+    let source = item["input"]["path"].as_str().unwrap_or_default();
     let refusal = if matches!(op, OpType::Stat | OpType::Update | OpType::List) {
         format!("has no {} operation", op.as_str())
     } else if op == OpType::Create && directory.is_none_or(str::is_empty) {
@@ -73,6 +75,13 @@ pub(crate) fn validate(v: &Value, op: OpType) -> Result<(), String> {
         "stores and reads whole files and needs item.data.ranges.threshold=0".into()
     } else if object["versioning"] == true || object["tagging"]["enabled"] == true {
         "has no versions or tags of objects".into()
+    } else if storage["checksum"]["enabled"] == true {
+        "has no checksums".into()
+    } else if BucketSet::parse(v)?.is_listed() {
+        "has no buckets and needs an empty storage.targetBucket.names".into()
+    } else if !source.is_empty() && !source.starts_with('/') {
+        // v5 takes it for one below the root, unlike any other path of a file.
+        "needs a whole path in item.input.path, one that starts with /".into()
     } else {
         return Ok(());
     };

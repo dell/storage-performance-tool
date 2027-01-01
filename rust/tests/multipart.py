@@ -473,6 +473,15 @@ def an_upload_that_is_not_completed_is_aborted(run, work):
         assert r.code == 0 and r.done()[0][:2] == (2, 1) and not r.open(), r.output
         (row,) = [row for row in r.fates() if row["state"] != "completed"]
         assert row["state"] == "failed_aborted" and row["error"] == "completion failed: HTTP 500; abort failed: HTTP 404", row
+        # Nobody sends a request with a header that cannot be sent. Here that are the last two, after one for the bucket and five others.
+        header = "--storage-net-http-headers-X"
+        r = run(engine("create", 1, f"{header}-${{this.last() + 1}}%{{0}}=any", f"{header}-7=own", f"{header}-8=own",
+                       "--storage-driver-limit-concurrency=1", "--storage-integrity-mode=metadata", *more), left=1)
+        assert r.code == 1 and (r.count["INIT"], r.count["PART"], r.count["COMPLETE"], r.count["ABORT"]) == (1, 4, 0, 0), (r.output, r.count)
+        assert Counter(row["Phase"] for row in r.parts()) == {"INIT": 1, "PART": 4}, r.parts()
+        assert r.custody()["requests"]["failed"] == 2, r.custody()
+        ((_, why),), (row,) = r.open(), r.fates()
+        assert why.count("is there twice") == 2 and (row["state"], row["abort_attempted"]) == ("failed_orphaned", "false"), (why, row)
 
 
 @case

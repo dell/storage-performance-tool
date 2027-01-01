@@ -453,12 +453,9 @@ fn defaults(
             defaults(schema.get(key).ok_or("unknown default")?, child, &next, env)?;
         }
     } else if schema == "map" {
-        for child in value
-            .as_object_mut()
-            .ok_or("expected defaults map")?
-            .values_mut()
-        {
-            *child = resolve(path, child.as_str().ok_or("expected default text")?, env)?;
+        for (key, child) in value.as_object_mut().ok_or("expected defaults map")? {
+            let text = child.as_str().ok_or("expected default text")?;
+            *child = resolve(path, now_due(path, key, text), env)?;
         }
     } else if !value.is_null() && schema != "list" && !(schema == "any" && value.is_number()) {
         *value = convert(schema, path, value, env)?;
@@ -480,6 +477,18 @@ fn valid_map_value(path: &str, value: &str) -> bool {
     path != HEADERS || !value.contains(['\r', '\n', '\0'])
 }
 
+/// What to evaluate of an entry as soon as it is known. The shipped HTTP Date
+/// changes all the time and has a constant first value, which is enough, as the
+/// signer has the time of each request.
+fn now_due<'a>(path: &str, key: &str, text: &'a str) -> &'a str {
+    const FIRST: &str = "%{date:formatNowRfc1123()}";
+    let is_date = path == HEADERS && key.eq_ignore_ascii_case("date");
+    match text.strip_prefix("#{date:formatNowRfc1123()}") {
+        Some(FIRST) if is_date => FIRST,
+        _ => text,
+    }
+}
+
 fn map_entry(
     dst: &mut Value,
     path: &str,
@@ -491,7 +500,13 @@ fn map_entry(
     if !valid_map_key(path, key) {
         return Err(invalid());
     }
-    let value = resolve(path, &text(input).ok_or_else(invalid)?, env)?;
+    let text = text(input).ok_or_else(invalid)?;
+    let text = now_due(path, key, &text);
+    let value = resolve(path, text, env)?;
+    // Nobody evaluates what an expression gives.
+    if !expression::dynamic(text) && value.as_str().is_some_and(expression::dynamic) {
+        return Err(format!("an expression in {path} gives another one"));
+    }
     if !value
         .as_str()
         .is_some_and(|text| valid_map_value(path, text))

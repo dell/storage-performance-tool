@@ -169,22 +169,23 @@ impl<'a> Storage<'a> {
                 }
             }
         }
-        let arguments = self.entries("net.http.uri.args")?;
-        let arguments: Vec<_> = (arguments.iter())
-            .map(|(name, value)| format!("{name}={value}"))
-            .collect();
-        let arguments = Some(arguments.join("&")).filter(|all| !all.is_empty());
-        let (own, arguments) = arguments.map_or((None, None), |all| match has_marker(&all) {
-            true => (Some(all), None),
-            false => (None, Some(all)),
-        });
-        let wrong = |what| format!("{ARGUMENTS} {what}");
-        extras.arguments = (arguments.map(Arguments::new).transpose()).map_err(wrong)?;
+        let mut arguments = self.entries("net.http.uri.args")?;
+        let changes = |(name, value): &(&str, &str)| has_marker(name) || has_marker(value);
+        if !arguments.iter().any(changes) {
+            let all = std::mem::take(&mut arguments);
+            let all: Vec<_> = (all.iter())
+                .map(|(name, value)| format!("{name}={value}"))
+                .collect();
+            if !all.is_empty() {
+                let known = Arguments::new(all.join("&"));
+                extras.arguments = Some(known.map_err(|what| format!("{ARGUMENTS} {what}"))?);
+            }
+        }
         if agent.is_some() {
             all.reserve("user-agent");
         }
-        if !changing.is_empty() || own.is_some() {
-            let parse = || Live::parse(&changing, own.as_deref(), &all);
+        if !changing.is_empty() || !arguments.is_empty() {
+            let parse = || Live::parse(&changing, &arguments, &all);
             extras.live = match live {
                 None => {
                     // What they are now must not change what they will be.

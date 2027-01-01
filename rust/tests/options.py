@@ -319,7 +319,7 @@ def expressions_give_each_request_its_own(run, work):
     count = "${this.last() + 1}%{0}"
     args = [f"--storage-net-http-headers-{name}={value}" for name, value in {
         "x-amz-meta-n": f"no  {count}", "X-%{'own'}": "a${'b'}#{'c'}%{'d'}", "Content-Type": "text/${'plain'}",
-        "User-Agent": "mine/${1}", "X-Day": "#{date:formatNowRfc1123()}"}.items()]
+        "User-Agent": "mine/${1}", "X-Day": "#{date:formatNowRfc1123()}%{date:formatNowRfc1123()}"}.items()]
     args += [f"--storage-net-http-uri-args-{given}" for given in (f"n={count}", "fixed=1")]
     objects = stored(20)
     items = f"--item-input-file={mixed.listing(work, objects, objects, 'items')}"
@@ -335,17 +335,26 @@ def expressions_give_each_request_its_own(run, work):
                 assert (seen.headers["X-own"], seen.headers["Content-Type"], seen.headers["User-Agent"]) == ("abc", "text/plain", "mine/1")
                 assert len(seen.headers.get_all("User-Agent")) == 1 and seen.headers["X-Day"].endswith(" GMT"), seen.headers.items()
                 assert seen.target.partition("?")[2].startswith("fixed=1&n="), seen.target
-            assert count in (r.steps[0] / "config.yaml").read_text()
+            kept = (r.steps[0] / "config.yaml").read_text()
+            assert count in kept and "#{date:formatNowRfc1123()}" in kept, kept
 
 
 @case
 def a_request_that_cannot_be_made_has_failed(run, work):
-    header = "--storage-net-http-headers"
-    for more in [], ["--storage-net-interfaces=lo"]:
-        r = run(engine("create", 10, f"{header}-X-${{this.last() + 1}}%{{0}}=any", f"{header}-x-5=own", *more))
-        assert r.code == 0 and (len(r.about("PUT")), r.total("CountSucc"), r.total("CountFail")) == (9, 9, 1), (r.output, r.seen)
-        text = (r.steps[0] / "errors.log").read_text()
-        assert "a header or argument with an expression is there twice" in text, text
+    each = "${this.last() + 1}%{0}"
+    for given in "headers-X-{}=any headers-x-5=own", "uri-args-x-{}=any uri-args-x%2D5=own":
+        given = [f"--storage-net-http-{text.format(each)}" for text in given.split()]
+        for more in [], ["--storage-net-interfaces=lo"]:
+            r = run(engine("create", 10, *given, *more))
+            assert r.code == 0 and (len(r.about("PUT")), r.total("CountSucc"), r.total("CountFail")) == (9, 9, 1), (r.output, r.seen)
+            text = (r.steps[0] / "errors.log").read_text()
+            assert "a header or argument with an expression is there twice" in text, text
+    # The third request would turn on versioning, after those that look at the bucket.
+    given = [f"--storage-net-http-headers-X-{each}=any", "--storage-net-http-headers-X-3=own"]
+    r = run(engine("create", 5, *given, VERSIONS), mode=Has())
+    text = (r.steps[0] / "errors.log").read_text()
+    assert r.code == 0 and [method for method, _ in r.versioning()] == ["GET"] and len(r.about("PUT")) == 5, (r.output, r.seen)
+    assert "could not enable versioning (a header or argument with an expression cannot be sent)" in text, text
 
 
 @case
@@ -972,6 +981,7 @@ def settings_are_checked_before_any_request(run, work):
             ("storage.net.http.headers.x-amz-checksum-crc32 cannot be combined", [f"{header}-x-amz-checksum-crc32=1", *checksum("sha1")]),
             ("storage.net.http.headers.X-Own has characters that a header cannot have", [f"{header}-X-Own=\u00fc"]),
             ("unsupported configuration expression in storage.net.http.headers.X-Own", [f"{header}-X-Own=#{{date:now()}}"]),
+            ("an expression in storage-net-http-headers gives another one", [f"{header}-X-Own=%{{'$'}}{{1}}"]),
             ("a header in storage.net.http.headers is set by SPT itself", [f"{header}-X-Amz-Date=${{1}}"]),
             ("unsupported configuration expression in storage.net.http.uri.args", ["--storage-net-http-uri-args-a=${b}"]),
             ("storage.net.http.uri.args has an argument that only SPT itself sends", ["--storage-net-http-uri-args-a=${'1&tagging'}"]),

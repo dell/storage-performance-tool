@@ -147,7 +147,8 @@ impl Plan {
         let written = succeeded(&latest)
             .try_for_each(|row| {
                 let size = match &self.files {
-                    Some(_) => self.items.local_path(row, &mut path),
+                    Some(_) => (self.items.local_path(row, &mut path))
+                        .map(|listed| self.items.found_size(row, listed)),
                     None => self.items.last_path(row, &mut path, &mut version),
                 };
                 let size = size.map_err(io::Error::other)?;
@@ -315,7 +316,10 @@ impl Connection for Lane {
             let sample = files::perform(plan, files, work, path, scratch).await?;
             if plan.op == OpType::Read {
                 // It may have been cut since somebody listed it.
-                size = sample.bytes as usize;
+                plan.items.set_size(row, size, sample.bytes as usize);
+            }
+            if plan.op != OpType::Create {
+                size = plan.items.found_size(row, size);
             }
             sample
         } else {

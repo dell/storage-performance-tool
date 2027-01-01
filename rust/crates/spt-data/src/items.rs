@@ -8,8 +8,11 @@ use crate::{CHUNK_SIZE, DEFAULT_LAYER_SIZE, DEFAULT_SEED, SeedRingBuffer, SizeBo
 use serde_json::Value;
 use spt_core::{OpType, buckets::Buckets, versions};
 use spt_integrity::{Completion, Record, publish::open};
-use std::io::{self, Write};
-use std::sync::Arc;
+use std::{
+    collections::HashMap,
+    io::{self, Write},
+    sync::{Arc, Mutex},
+};
 
 /// An items file has no way to write a name with one of these.
 pub const UNLISTED: [char; 3] = [',', '\r', '\n'];
@@ -21,6 +24,9 @@ pub struct Items {
     size: usize,
     paths: Vec<String>,
     ring: Option<SeedRingBuffer>,
+    /// The sizes of those that turned out not to have that of the list, which
+    /// only files can.
+    found: Mutex<HashMap<u64, usize>>,
 }
 
 enum Source {
@@ -450,6 +456,7 @@ impl ItemPlan {
             size: self.size,
             paths: self.paths,
             ring,
+            found: Mutex::default(),
         })
     }
 }
@@ -484,6 +491,7 @@ impl Items {
             size: items.size,
             paths: Vec::new(),
             ring: None,
+            found: Mutex::default(),
             source: Source::Shared(
                 items.clone(),
                 versions.as_ref().map(|versions| versions.at(place)),
@@ -505,6 +513,31 @@ impl Items {
         if let Source::Shared(_, Some(versions)) = &self.source {
             versions.set(index, row, version);
         }
+    }
+
+    /// Those with the list, of which the others have a share.
+    fn origin(&self) -> &Self {
+        match &self.source {
+            Source::Shared(items, _) => items.origin(),
+            _ => self,
+        }
+    }
+
+    /// The file at `row` has the size `found`, whatever its list says.
+    pub fn set_size(&self, row: u64, listed: usize, found: usize) {
+        let mut all = self.origin().found.lock().unwrap();
+        if listed == found {
+            all.remove(&row);
+        } else {
+            all.insert(row, found);
+        }
+    }
+
+    /// The size of the file at `row`, which is the one of its list unless
+    /// somebody knows better.
+    pub fn found_size(&self, row: u64, listed: usize) -> usize {
+        let all = self.origin().found.lock().unwrap();
+        all.get(&row).copied().unwrap_or(listed)
     }
 
     /// No later load gets the object at `row`.

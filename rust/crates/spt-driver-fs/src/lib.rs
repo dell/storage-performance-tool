@@ -139,6 +139,10 @@ pub fn read(
         buffer.resize(room, 0);
     }
     let mut contents = Contents::default();
+    if size == 0 {
+        // This moves nothing, but it fails for what is no file.
+        let _ = file.read(&mut []).map_err(to("read", path))?;
+    }
     while contents.bytes < size {
         go_on(stop).map_err(to("read", path))?;
         let left = (size - contents.bytes).min(buffer.len() as u64) as usize;
@@ -199,6 +203,10 @@ mod tests {
         assert_eq!([2, 3, 9].map(|n| size(n).bytes), [2, 3, 3]);
         assert!(size(1).first.is_some());
         assert_eq!(size(0), Contents::default());
+        #[cfg(unix)]
+        for size in [0, 1] {
+            assert!(read("/", size, &mut buffer, began, &go).is_err(), "{size}");
+        }
         delete(path).unwrap();
         let text = delete(path).unwrap_err().to_string();
         assert!(

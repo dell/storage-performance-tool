@@ -1,6 +1,6 @@
 //! Whether a bucket keeps the versions of its objects. A step that works with
 //! versions asks for it, and has a bucket do so that never did.
-use super::{Cause, Errand, REQUEST, within};
+use super::{Cause, Errand, REQUEST, UNSENT, within};
 use crate::artifacts::Note;
 use serde::{Deserialize, Serialize};
 use spt_core::redaction::is_disruptive;
@@ -25,7 +25,7 @@ pub(super) enum State {
     /// Without a cause, nobody can read the answer.
     Unread(Option<Cause>),
     /// With this status.
-    Unchanged(u16),
+    Unchanged(Cause),
 }
 
 impl State {
@@ -50,8 +50,12 @@ impl State {
         match within(errand.client.enable_versioning(path)).await {
             Ok(()) => Self::Started,
             // A server that fails can still have done it.
-            Err(Cause::Http(status)) if status < 500 || status == 501 => Self::Unchanged(status),
-            Err(cause) => Self::Asked(Some(cause)),
+            Err(cause) => match cause {
+                Cause::Http(500 | 502..) | Cause::Late | Cause::Unreachable => {
+                    Self::Asked(Some(cause))
+                }
+                Cause::Http(_) | Cause::Unsent => Self::Unchanged(cause),
+            },
         }
     }
 
@@ -91,6 +95,7 @@ impl State {
                 REQUEST.as_millis()
             ),
             Cause::Unreachable => "the connection failed".into(),
+            Cause::Unsent => UNSENT.into(),
         };
         match self {
             Self::Enabled => (
@@ -122,9 +127,9 @@ impl State {
                     "could not read the versioning state ({cause}); SPT sent no request to enable it, and the run goes on un-versioned"
                 ))
             }
-            Self::Unchanged(status) => warn(format!(
+            Self::Unchanged(cause) => warn(format!(
                 "could not enable versioning ({}); the run goes on un-versioned",
-                failed("PUT", &Cause::Http(*status))
+                failed("PUT", cause)
             )),
         }
     }
@@ -154,15 +159,15 @@ mod tests {
             (Unread(Some(refused())), Started, Started),
             (Unread(None), Suspended, Suspended),
             (Unread(None), Unread(Some(refused())), Unread(None)),
-            (Unchanged(403), Started, Started),
+            (Unchanged(refused()), Started, Started),
             // Somebody else has done it.
-            (Unchanged(403), Enabled, Enabled),
-            (Unchanged(403), Unread(None), Unchanged(403)),
+            (Unchanged(refused()), Enabled, Enabled),
+            (Unchanged(refused()), Unread(None), Unchanged(refused())),
             (Enabled, Started, Started),
             (Enabled, Enabled, Enabled),
             (Asked(None), Started, Started),
             (Asked(lost()), Enabled, Asked(lost())),
-            (Asked(lost()), Unchanged(403), Asked(lost())),
+            (Asked(lost()), Unchanged(refused()), Asked(lost())),
         ] {
             let mut state = one.clone();
             state.join(other.clone());
