@@ -535,7 +535,8 @@ def the_command_mixes_old_objects_with_new_ones(run, work):
     items = mixed.listing(work, objects, objects, "items")
     r = run(["mixed", "-d", "1s", "-t", "2", "-o", "1KB", "--read-items-file", str(items), "-b", "new", "--bucket-count", "2"],
             objects=objects, mode=Has(["fixture"]))
-    assert r.code == 0 and set(r.spread()) == {"fixture", "new-0", "new-1"}, (r.output, r.spread())
+    written = {path.split("/")[1] for kind, path, _ in r.log if kind == "PUT AT"}
+    assert r.code == 0 and written == {"new-0", "new-1"} and r.spread()["fixture"] == 20, (r.output, written, r.spread())
     assert r.asked() == [("HEAD", "fixture"), *((kind, name) for name in numbered(2, "new") for kind in ("HEAD", "PUT"))]
 
 

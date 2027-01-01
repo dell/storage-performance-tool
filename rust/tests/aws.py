@@ -389,8 +389,8 @@ def what_the_service_has_refused_is_in_the_log_of_uploads(run, work):
             if status != 503:
                 return super().reply(status, body, headers)
             # The client gets no other connection to try it again.
-            super().reply(status, body, [*headers, ("Connection", "close")])
-            return self.leave()
+            self.leave()
+            return super().reply(status, body, [*headers, ("Connection", "close")])
 
     verified = "write-verify", "--object-count=1", "--object-size=100KB", "--part-size=30KB", "--threads=1"
     for wrong in {"COMPLETE": 403, "ABORT": 503}, {"COMPLETE": 503}, {"INIT": 503}:
