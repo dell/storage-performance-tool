@@ -28,6 +28,8 @@ import com.github.akurilov.commons.system.SizeInBytes;
 import com.github.akurilov.confuse.Config;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Set;
+import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -89,7 +91,9 @@ class PartialBatchAdmissionTest {
 	 */
 	private static final class HookedPrepareDriver extends CoopStorageDriverMock<DataItem, Operation<DataItem>> {
 		private IntConsumer beforePrepare = n -> {};
+		private IntConsumer beforeOffer = n -> {};
 		private int prepared;
+		private int offered;
 
 		HookedPrepareDriver(final Config config) throws Exception {
 			super("hooked-prepare", dataInput(), config, false, 4);
@@ -104,6 +108,13 @@ class PartialBatchAdmissionTest {
 			return super.prepare(op);
 		}
 
+		@Override
+		protected boolean offerIncomingOperationLocked(
+						final Operation<DataItem> op, final BlockingQueue<Operation<DataItem>> queue) {
+			beforeOffer.accept(offered++);
+			return super.offerIncomingOperationLocked(op, queue);
+		}
+
 		long queued() {
 			return operationLifecycle().snapshot().driverQueued();
 		}
@@ -112,6 +123,7 @@ class PartialBatchAdmissionTest {
 	/** Counts how often the lock is taken, without the nested holds of a thread that has it. */
 	private static final class CountingLock extends ReentrantLock {
 		private int holds;
+		private Runnable beforeRelease = () -> {};
 
 		@Override
 		public void lock() {
@@ -119,6 +131,14 @@ class PartialBatchAdmissionTest {
 			if (getHoldCount() == 1) {
 				holds++;
 			}
+		}
+
+		@Override
+		public void unlock() {
+			if (getHoldCount() == 1) {
+				beforeRelease.run();
+			}
+			super.unlock();
 		}
 	}
 
@@ -263,17 +283,56 @@ class PartialBatchAdmissionTest {
 		final int runs = 2;
 		final int count = runs * CoopStorageDriverBase.OPS_QUEUED_PER_LOCK;
 		try (var driver = new HookedPrepareDriver(config(count, "none"))) {
-			final var lock = new CountingLock();
-			for (final var name : List.of("dispatchLock", "admissionLock")) {
-				final var field = CoopStorageDriverBase.class.getDeclaredField(name);
-				field.setAccessible(true);
-				field.set(driver, lock);
-			}
+			final var lock = countingLock(driver);
 			driver.start();
 			final int before = lock.holds;
 			assertEquals(count, driver.put(ops(count), 0, count));
 			assertEquals(runs, lock.holds - before);
 			assertEquals(count, driver.queued());
+		}
+	}
+
+	/**
+	 * An event loop or the dispatcher can send an operation as soon as the lock is free, and the end
+	 * of a steady window is judged from the operations counted.
+	 */
+	@Test
+	void everyQueuedOperationIsCountedBeforeTheAdmissionLockIsReleased() throws Exception {
+		for (final var mode : List.of("none", "metadata")) {
+			try (var driver = new HookedPrepareDriver(config(QUEUE_CAPACITY, mode))) {
+				final var lock = countingLock(driver);
+				driver.start();
+				final var uncounted = new ArrayList<Long>();
+				lock.beforeRelease = () -> uncounted.add(driver.queued() - driver.scheduledOpCount());
+				assertEquals(4, driver.put(ops(4), 0, 4));
+				assertEquals(4, driver.put(ops(4)));
+				assertTrue(driver.put(ops(1).get(0)));
+				lock.beforeRelease = () -> {};
+				assertEquals(Set.of(0L), Set.copyOf(uncounted), mode);
+			}
+		}
+	}
+
+	/** An extension's admission hook throws; the caller offers the rest again, so the prefix must stay counted. */
+	@Test
+	void theOperationsQueuedBeforeAnAdmissionExceptionAreCounted() throws Exception {
+		for (final var mode : List.of("none", "metadata")) {
+			for (final var ranged : List.of(true, false)) {
+				try (var driver = new HookedPrepareDriver(config(QUEUE_CAPACITY, mode))) {
+					driver.start();
+					driver.beforeOffer = n -> {
+						if (n == 2) {
+							throw new IllegalStateException("refused once");
+						}
+					};
+					final var ops = ops(4);
+					assertEquals(2, ranged ? driver.put(ops, 0, 4) : driver.put(ops));
+					assertEquals(2, driver.scheduledOpCount(), mode + ", ranged " + ranged);
+					assertEquals(2, ranged ? driver.put(ops, 2, 4) : driver.put(ops.subList(2, 4)));
+					assertEquals(4, driver.scheduledOpCount(), mode + ", ranged " + ranged);
+					assertEquals(4, driver.queued());
+				}
+			}
 		}
 	}
 
@@ -358,6 +417,16 @@ class PartialBatchAdmissionTest {
 				assertNotNull(op.integrityMetadata());
 			}
 		}
+	}
+
+	private static CountingLock countingLock(final HookedPrepareDriver driver) throws Exception {
+		final var lock = new CountingLock();
+		for (final var name : List.of("dispatchLock", "admissionLock")) {
+			final var field = CoopStorageDriverBase.class.getDeclaredField(name);
+			field.setAccessible(true);
+			field.set(driver, lock);
+		}
+		return lock;
 	}
 
 	private static void assertEachOnce(final List<Operation<DataItem>> ops, final List<Operation<DataItem>> results)

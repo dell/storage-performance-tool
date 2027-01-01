@@ -55,7 +55,7 @@ public abstract class CoopStorageDriverBase<I extends Item, O extends Operation<
 	static final long DEFAULT_CHILD_OP_ENQUEUE_TIMEOUT_MILLIS = 30_000L;
 	/**
 	 * The most operations {@link #put(List, int, int)} queues under one hold of the admission lock.
-	 * With integrity metadata it queues them one at a time.
+	 * Objects it has to hash first, for integrity metadata, it queues one at a time.
 	 */
 	static final int OPS_QUEUED_PER_LOCK = 64;
 	/**
@@ -194,8 +194,7 @@ public abstract class CoopStorageDriverBase<I extends Item, O extends Operation<
 			throwUnchecked(new EOFException());
 		}
 		final var lifecycle = operationLifecycle();
-		// Integrity preparation hashes the whole object: queue each one as soon as it is hashed.
-		final int opsPerHold = integrityMetadataEnabled() ? 1 : OPS_QUEUED_PER_LOCK;
+		final boolean integrity = integrityMetadataEnabled();
 		var i = from;
 		try {
 			while (i < to && isStarted()) {
@@ -203,7 +202,9 @@ public abstract class CoopStorageDriverBase<I extends Item, O extends Operation<
 				// the lock is shared with every event loop's direct dispatch, and one hold per
 				// operation left the generator parked behind them for much of the run. Preparing may
 				// hash an object or request a bucket, so a stop or the dispatch deadline ends the run
-				// before its next operation.
+				// before its next operation. A created object that is hashed whole is queued as soon as
+				// it is hashed; a generator's batch is all of one type, so its first operation decides.
+				final int opsPerHold = integrity && ops.get(i).type() == OpType.CREATE ? 1 : OPS_QUEUED_PER_LOCK;
 				final int end = Math.min(to, i + Math.min(inOpQueue.remainingCapacity(), opsPerHold));
 				if (end <= i) {
 					break;
@@ -219,13 +220,22 @@ public abstract class CoopStorageDriverBase<I extends Item, O extends Operation<
 					prepareFailure = t;
 				}
 				if (prepared > i) {
+					final int queuedBefore = i;
 					admissionLock.lock();
 					try {
-						while (i < prepared && admissionOpen && offerIncomingOperation(ops.get(i))) {
-							i++;
+						try {
+							while (i < prepared && admissionOpen && offerIncomingOperation(ops.get(i))) {
+								i++;
+							}
+						} finally {
+							// Also after a failure, and before the lock frees the operations to be sent.
+							scheduledOpCount.add(i - queuedBefore);
 						}
 					} finally {
 						admissionLock.unlock();
+					}
+					if (integrity && i > queuedBefore) {
+						signalHashedOperation(ops.get(i - 1));
 					}
 				}
 				if (prepareFailure != null) {
@@ -243,7 +253,6 @@ public abstract class CoopStorageDriverBase<I extends Item, O extends Operation<
 			return keepAcceptedPrefix(i - from, t);
 		}
 		final var n = i - from;
-		scheduledOpCount.add(n);
 		if (n > 0) {
 			signalDispatch();
 		}
@@ -251,14 +260,25 @@ public abstract class CoopStorageDriverBase<I extends Item, O extends Operation<
 	}
 
 	/**
+	 * Wakes the dispatcher during a batch for an operation just queued, if queueing it took a hash:
+	 * hashing the rest of the batch may take minutes, and with nothing in flight no completion would
+	 * wake it. While every permit is in use it does nothing: the next completion sends the operation
+	 * itself, or releases its permit and wakes the dispatcher, and the end of the batch wakes it too.
+	 */
+	private void signalHashedOperation(final O op) {
+		if (op.type() == OpType.CREATE && concurrencyThrottle.availablePermits() > 0) {
+			signalDispatch();
+		}
+	}
+
+	/**
 	 * A failure preparing a later operation of a batch must not hide the operations this call has
-	 * already queued: the caller would offer them again. The call reports the accepted prefix; the
-	 * failing operation is first in the caller's next call, which then reports the failure itself.
-	 * An {@link Error} or a terminal failure is thrown once the prefix is counted and dispatched: it
-	 * ends the step.
+	 * already queued: the caller would offer them again. The call reports the accepted prefix, and the
+	 * caller offers the rest again: the call that has the failing operation first reports the failure.
+	 * An {@link Error} or a terminal failure is thrown instead, because it ends the step. In every case
+	 * the dispatcher is woken for the prefix first.
 	 */
 	private int keepAcceptedPrefix(final int accepted, final Throwable t) {
-		scheduledOpCount.add(accepted);
 		signalDispatch();
 		if (t instanceof Error error) {
 			throw error;
@@ -282,6 +302,7 @@ public abstract class CoopStorageDriverBase<I extends Item, O extends Operation<
 		if (!isStarted() || !admissionOpen) {
 			throwUnchecked(new EOFException());
 		}
+		final boolean integrity = integrityMetadataEnabled();
 		var n = 0;
 		try {
 			for (final var nextOp : ops) {
@@ -292,11 +313,15 @@ public abstract class CoopStorageDriverBase<I extends Item, O extends Operation<
 				try {
 					if (admissionOpen && offerIncomingOperation(nextOp)) {
 						n++;
+						scheduledOpCount.increment();
 					} else {
 						break;
 					}
 				} finally {
 					admissionLock.unlock();
+				}
+				if (integrity) {
+					signalHashedOperation(nextOp);
 				}
 			}
 		} catch (final Throwable t) {
@@ -305,7 +330,6 @@ public abstract class CoopStorageDriverBase<I extends Item, O extends Operation<
 			}
 			return keepAcceptedPrefix(n, t);
 		}
-		scheduledOpCount.add(n);
 		if (n > 0) {
 			signalDispatch();
 		}
@@ -1533,9 +1557,10 @@ public abstract class CoopStorageDriverBase<I extends Item, O extends Operation<
 	}
 
 	/**
-	 * Completes {@code op}; {@code wakeDispatcher} is {@code false} only when the caller still owns
-	 * the completed operation's permit and will either hand it to the next operation directly or
-	 * release it and wake the dispatcher itself, so the per-completion unpark is not paid twice.
+	 * Completes {@code op}; {@code wakeDispatcher} is {@code false} only when the caller either hands
+	 * the completed operation's permit to the next operation directly, or releases it and wakes the
+	 * dispatcher itself, so the per-completion unpark is not paid twice. For a result that is not
+	 * accepted this never wakes the dispatcher for the permit, so a caller that released it must.
 	 */
 	@SuppressWarnings("unchecked")
 	protected final boolean handleCompleted(final O op, final boolean wakeDispatcher) {
