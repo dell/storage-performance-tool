@@ -27,7 +27,16 @@ const SCRIPT_TIME: Duration = Duration::from_secs(5);
 const MAX_STEPS: usize = 10_000;
 const MAX_DIAGNOSTIC: usize = 2048;
 
-type Step<'a> = dyn FnMut(String, Value) -> Result<(), String> + 'a;
+type Step<'a> = dyn FnMut(Load) -> Result<(), String> + 'a;
+
+/// A step as a script has put it together.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Load {
+    pub class: String,
+    pub config: Value,
+    /// What it appended, in order. Each stands on its own over `config`.
+    pub appended: Vec<Value>,
+}
 
 pub trait ScenarioRuntime {
     fn validate(&self, source: &str) -> Result<(), String>;
@@ -62,9 +71,9 @@ pub fn validate(source: &str) -> Result<(), String> {
     QuickJs.validate(source)
 }
 
-/// Calls `on_step` on the caller's thread with the load class and its explicit
-/// overlay. The engine applies class defaults before the overlay. A callback
-/// failure terminates the scenario even if JavaScript catches the exception.
+/// Calls `on_step` on the caller's thread with each load. The engine applies
+/// class defaults before its configuration. A callback failure terminates the
+/// scenario even if JavaScript catches the exception.
 ///
 /// Set `trusted` only for explicitly trusted local scripts with a dedicated
 /// scenario home. It enables the environment allowlist and local command helpers.
@@ -75,7 +84,7 @@ pub fn execute(
     home: &Path,
     trusted: bool,
     cancel: Arc<AtomicBool>,
-    mut on_step: impl FnMut(String, Value) -> Result<(), String>,
+    mut on_step: impl FnMut(Load) -> Result<(), String>,
 ) -> Result<(), String> {
     QuickJs.execute(source, config, home, trusted, cancel, &mut on_step)
 }
@@ -209,7 +218,7 @@ impl ScenarioRuntime for QuickJs {
             let mut result = Ok(());
             for request in requests {
                 if result.is_ok() {
-                    result = on_step(request.class, request.overlay);
+                    result = on_step(request.load);
                 }
                 let _ = request.reply.send(result.is_ok());
             }
@@ -224,8 +233,7 @@ impl ScenarioRuntime for QuickJs {
 }
 
 struct Request {
-    class: String,
-    overlay: Value,
+    load: Load,
     reply: mpsc::SyncSender<bool>,
 }
 
@@ -252,18 +260,20 @@ fn dispatch(
     if json.len() > MAX_SOURCE {
         return Err("scenario configuration exceeds 1 MiB");
     }
-    let overlay: Value =
+    let (config, appended): (Value, Vec<Value>) =
         serde_json::from_str(&json).map_err(|_| "invalid scenario configuration")?;
-    if !overlay.is_object() {
-        return Err("expected a configuration object");
-    }
-    if let Some(op) = overlay.pointer("/load/op/type").and_then(Value::as_str)
-        && !matches!(
-            op.to_ascii_lowercase().as_str(),
-            "create" | "read" | "delete" | "list" | "noop"
-        )
-    {
-        return Err("unsupported load operation in the linear runtime");
+    for overlay in std::iter::once(&config).chain(&appended) {
+        if !overlay.is_object() {
+            return Err("expected a configuration object");
+        }
+        if let Some(op) = overlay.pointer("/load/op/type").and_then(Value::as_str)
+            && !matches!(
+                op.to_ascii_lowercase().as_str(),
+                "create" | "read" | "delete" | "list" | "noop"
+            )
+        {
+            return Err("unsupported load operation in the linear runtime");
+        }
     }
     if budget.steps.get() >= MAX_STEPS {
         budget.stopped.set(true);
@@ -275,8 +285,11 @@ fn dispatch(
     let start = Instant::now();
     if steps
         .send(Request {
-            class,
-            overlay,
+            load: Load {
+                class,
+                config,
+                appended,
+            },
             reply,
         })
         .is_err()

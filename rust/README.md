@@ -179,8 +179,8 @@ spt run mixed -b bench -e https://store.example -t 16 -d 2m --read-items-file it
   operation takes its turn. That is why DELETE may have a higher percentage
   than PUT only with such a file.
 - PUT and DELETE never touch what GET and STAT read, as long as no object is in
-  both files. New objects get other names than those of an earlier step, even
-  with a fixed `item.naming.seed`.
+  both files. With such a file, the names of new objects have a random part
+  after `item.naming.prefix`, so they never replace those of an earlier step.
 - `put-remaining.csv` in the step directory lists every object that the step
   created, as in v5. This includes those that it deleted again.
 - `--cleanup` deletes the seeded and the created objects. It cannot be
@@ -197,7 +197,9 @@ spt run mixed -b bench -e https://store.example -t 16 -d 2m --read-items-file it
 
 In a script, `MixedLoad` takes the weights as `load.op.weights.get`, `put`,
 `delete` and `stat`. They are relative and need no sum. A weight that is not
-named keeps its default, so set the ones that you do not want to zero.
+named keeps its default, so set the ones that you do not want to zero. The step
+is one load. As in v5, only the last `append()` counts, and the ID and the time
+limit come from `config()`.
 
 ## Run a distributed step
 

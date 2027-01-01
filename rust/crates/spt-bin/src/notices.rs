@@ -9,7 +9,7 @@ use std::path::Path;
 pub fn before(scenario: &Scenario, run: &Run) {
     let plain = |step: &spt_cli::Step| {
         scenario
-            .resolve(&step.class, &step.overlay)
+            .resolve(&step.class, &step.overlay, &[])
             .is_ok_and(|(config, _)| !spt_core::uses_rdma(config.values()))
     };
     if run.rdma && run.steps.iter().any(plain) {

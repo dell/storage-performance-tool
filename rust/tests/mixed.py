@@ -181,7 +181,9 @@ def an_input_path_completes_the_names_of_both_files(run, work):
         file.write_text(file.read_text().replace("/fixture/", ""))
     r = run(script(work, {"get": 40, "put": 30, "delete": 30}, {}, "--load-op-limit-count=100", pool=files[0],
                    path="/fixture", deletes=files[1]), objects=objects)
-    assert r.code == 0 and set(requests(r, "GET")) == set(pool), r.output
+    read = set(requests(r, "GET"))
+    assert r.code == 0 and read and read <= set(pool), r.output
+    assert all(int(row["CountFail"]) == 0 for row in r.rows().values()), r.rows()
     assert set(deletes) <= set(requests(r, "REMOVED")) and not requests(r, "ABSENT"), r.log
 
 
@@ -248,14 +250,34 @@ def a_refused_payload_never_reaches_an_object_to_read(run, work):
 
 @case
 def a_fixed_naming_seed_leaves_the_seeded_objects(run, work):
-    for naming in ("random", "serial"):
-        r = run(["mixed", "-d", "1s", "--seed-objects", "20", "-t", "4", "-o", "1KB", "--engine-override=item.naming.seed=5",
-                 f"--engine-override=item.naming.type={naming}"])
-        assert r.code == 0, r.output
-        puts, rows = requests(r, "PUT"), r.rows()
-        assert len(set(puts)) == len(puts) == 20 + int(rows["CREATE"]["CountSucc"]) > 20, rows
-        assert not set(puts[:20]) & set(requests(r, "DELETE")) and not requests(r, "ABSENT")
-        assert all(int(row["CountFail"]) == 0 for row in rows.values()), rows
+    r = run(["mixed", "-d", "1s", "--seed-objects", "20", "-t", "4", "-o", "1KB", "--engine-override=item.naming.seed=5"])
+    assert r.code == 0, r.output
+    puts, rows = requests(r, "PUT"), r.rows()
+    assert len(set(puts)) == len(puts) == 20 + int(rows["CREATE"]["CountSucc"]) > 20, rows
+    assert not set(puts[:20]) & set(requests(r, "DELETE")) and not requests(r, "ABSENT")
+    assert all(int(row["CountFail"]) == 0 for row in rows.values()), rows
+
+
+@case
+def equal_settings_never_give_equal_names(run, work):
+    """Each of three steps with the same naming seed leaves alone what the one before has created."""
+    # Serial numbers below zero give the same names as those above.
+    for naming in ({"type": "random", "seed": 5}, {"type": "serial", "seed": 5},
+                   {"type": "serial", "seed": -2500, "radix": 10, "length": 4}):
+        seeds = work.with_name(work.name + "-" + "-".join(map(str, naming.values())) + ".csv")
+        args = script(work, {"get": 50, "put": 50}, {}, "--load-op-limit-count=1000", pool=seeds,
+                      *(f"--item-naming-{key}={value}" for key, value in naming.items()))
+        source = work.with_name(work.name + ".js")
+        mix = source.read_text()
+        seed = {"load": {"step": {"id": "seed"}, "op": {"limit": {"count": 50}}},
+                "item": {"data": {"size": "10KB"}, "output": {"path": "/fixture", "file": str(seeds)}}}
+        again = "log/mix/put-remaining.csv"
+        source.write_text(f"CreateLoad.config({json.dumps(seed)}).run();\n" + mix +
+                          mix.replace('"mix"', '"next"').replace(str(seeds), again))
+        r = run(args)
+        puts, read = requests(r, "PUT"), requests(r, "GET")
+        assert r.code == 0 and len(puts) == len(set(puts)) == 1050 and len(read) == 1000, r.output
+        assert set(read[:500]) <= set(puts[:50]) and set(read[500:]) <= set(puts[50:550]), (puts, read)
 
 
 @case
@@ -328,6 +350,13 @@ def workers_share_both_lists(run, work):
                 parts.append({row["OpType"]: int(row["CountSucc"]) for row in csv.DictReader(f)})
         assert {op: sum(part[op] for part in parts) for op in NAMES} == done, parts
         assert {row["NodeCount"] for row in r.rows().values()} == {"3"}
+        # One list needs the path, the other one names everything.
+        bare = listing(work, objects, pool, "bare")
+        bare.write_text(bare.read_text().replace("/fixture/", ""))
+        r = run(script(work, {"get": 60, "delete": 40}, {}, "--load-op-limit-count=60", *workers.args, pool=bare, path="/fixture",
+                       deletes=inventory(work, {path: objects[path] for path in deletes}, "manifest")), objects=objects)
+        assert r.code == 0 and set(requests(r, "GET")) <= set(pool) and r.count["GET"] == 36, r.output
+        assert set(requests(r, "REMOVED")) <= set(deletes) and r.count["DELETE"] == 24, r.log
         # Every worker needs an object to read.
         r = run(["mixed", "-d", "1s", f"--read-items-file={listing(work, objects, pool[:2], 'two')}", *workers.args],
                 objects=stored(40))

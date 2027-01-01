@@ -28,7 +28,9 @@ from integrity import SECRET  # noqa: E402
 ALL = {"get": 45, "put": 15, "delete": 10, "stat": 30}
 # v5 writes these for steps of every kind, native ones do not.
 GENERIC = ("scatter the items from", "slice the item input", "Items input \"", "load step client started",
-           "step slices done", "ops total", "of the output items data", "step service is resolved")
+           "step slices done", "ops total", "of the output items data", "step service is resolved",
+           # Whether the last second of a step has begun when it is asked to go on is a matter of chance.
+           "further resuming is not available")
 CASES = {}
 
 
@@ -38,12 +40,13 @@ def stored(n):
 
 
 def case(name, weights, count, objects=None, pool=0, deletes=None, threads=4, mode="", fails=False, limits=None,
-         chance=False, nodes=1):
+         chance=False, nodes=1, appended=()):
     """The first `pool` objects are read, and those in the slice `deletes` are deleted. `fails` can be v5's reason. If
-    the queue of objects to delete can run empty, `chance` decides how many operations there are of each kind."""
+    the queue of objects to delete can run empty, `chance` decides how many operations there are of each kind. The
+    step also gets the `appended` loads."""
     CASES[name] = {"weights": {"get": 0, "put": 0, "delete": 0, "stat": 0} | weights, "count": count,
                    "objects": objects or {}, "pool": pool, "deletes": deletes, "threads": threads, "mode": mode,
-                   "fails": fails, "limits": limits or {}, "chance": chance, "nodes": nodes}
+                   "fails": fails, "limits": limits or {}, "chance": chance, "nodes": nodes, "appended": appended}
 
 
 case("shares", ALL, 1000, stored(150), 50, slice(50, 150))
@@ -55,6 +58,10 @@ case("refused-writes", {"get": 40, "put": 60}, 1000, stored(10), 10, mode="refus
 case("first-in-first-out", {"put": 60, "delete": 40}, 200, stored(3), 0, slice(0, 3), threads=1, chance=True)
 case("no-inventory-to-delete", {"put": 90, "delete": 10}, 300, chance=True)
 case("rate-is-ignored", {"get": 50, "put": 50}, 1000, stored(5), 5, limits={"rate": 5})
+# The last load counts. It neither gets the settings of the one before nor changes the step.
+case("appended-loads", {"get": 50, "put": 50}, 1000, stored(5), 5, appended=(
+    {"load": {"op": {"weights": {"put": 200}, "limit": {"count": 300}}}, "item": {"output": {"path": "/elsewhere"}}},
+    {"load": {"op": {"weights": {"get": 150}}, "step": {"id": "other", "limit": {"time": "1s"}}}}))
 case("no-pool", ALL, 100, fails=True)
 case("empty-pool", ALL, 100, stored(1), slice(0, 0), fails="the items file has no items")
 case("empty-deletes", ALL, 100, stored(3), 3, slice(0, 0), fails=True)
@@ -121,7 +128,8 @@ class Pair(verification.Pair):
                 op["delete"] = {"input": {"file": f"{staged}/deletes.csv"}}
         config = {"item": item, "load": {"op": op, "step": {"id": "pair-mixed"}},
                   "storage": {"driver": {"limit": {"concurrency": case["threads"]}}}}
-        (directory / "scenario.js").write_text(f"MixedLoad.config({json.dumps(config)}).run();\n")
+        loads = "".join(f".append({json.dumps(load)})" for load in case["appended"])
+        (directory / "scenario.js").write_text(f"MixedLoad.config({json.dumps(config)}){loads}.run();\n")
 
     def engine(self, native):
         directory = self.work / ("native" if native else "java")

@@ -121,16 +121,10 @@ impl ItemPlan {
     }
 
     /// The new objects of a mixed step, which has an input file for its other
-    /// operations. With `apart` they have other names than the objects that an
-    /// ordinary step creates, whose naming seed can be the same.
+    /// operations. With `apart` they have names that no other step gives, even
+    /// if its naming seed is the same.
     pub fn generated(config: &Value, apart: bool) -> Result<Self, ItemError> {
-        let mut config = config.clone();
-        for existing in ["/item/input/file", "/item/input/path"] {
-            if let Some(setting) = config.pointer_mut(existing) {
-                setting.take();
-            }
-        }
-        let mut plan = Self::parse(&config, "CREATE")?;
+        let mut plan = Self::parse(&without_input(config), "CREATE")?;
         plan.source = match plan.source {
             Input::Generated(names) if apart => Input::Generated(names.apart()),
             source => source,
@@ -211,6 +205,7 @@ impl ItemPlan {
 
     /// Like `from_inventory` for a private copy of a canonical manifest, or
     /// of every n-th record of one. Whoever made the copy checked its origin.
+    /// As in `canonical`, no configured path applies.
     pub fn from_manifest(
         config: &Value,
         op: &str,
@@ -232,7 +227,7 @@ impl ItemPlan {
         if !setting(&config["item"]["input"]["file"], "")?.is_empty() {
             return Err("received inventory cannot specify an input file".into());
         }
-        let mut plan = Self::parse_source(config, op, None)?;
+        let mut plan = Self::parse_source(&without_input(config), op, None)?;
         if plan.ring.is_some() {
             return Err("an integrity manifest cannot supply a CREATE".into());
         }
@@ -380,6 +375,16 @@ impl ItemPlan {
             ring,
         })
     }
+}
+
+fn without_input(config: &Value) -> Value {
+    let mut config = config.clone();
+    for existing in ["/item/input/file", "/item/input/path"] {
+        if let Some(setting) = config.pointer_mut(existing) {
+            setting.take();
+        }
+    }
+    config
 }
 
 impl Items {
