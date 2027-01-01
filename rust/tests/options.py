@@ -439,7 +439,7 @@ def names_follow_the_versions_of_objects(run, work):
         assert r.named("HEAD") == r.named("DELETE") == names and not r.objects, (r.named("HEAD"), r.named("DELETE"))
         assert r.named("PUT") == sorted(name.partition("~")[0] for name in names), r.named("PUT")
     # A list has them too, for a later run.
-    left = work.with_name("left.csv")
+    left = work.with_name(f"{work.name}-left.csv")
     for op, route in itertools.product(("create", "read"), ([], ["--storage-net-interfaces=lo"])):
         left.unlink(missing_ok=True)
         if op == "create":
@@ -483,7 +483,8 @@ def each_operation_is_on_the_listed_version(run, work):
             storage=Ranged)
     assert r.code == 0 and r.named("GET") == expected and r.total("Size") == 1000, (r.output, r.named("GET"))
     r = run(mixed.script(work, {"get": 50, "stat": 50}, {}, "--load-op-limit-count=100", VERSIONS, pool=manifest), objects=objects, mode=has())
-    assert r.code == 0 and set(r.named()) <= {*expected} and len(r.named("GET")) == 50, (r.output, r.named())
+    assert r.code == 0 and {*r.named("GET")} | {*r.named("HEAD")} <= {*expected} and len(r.named()) == 100, (r.output, r.named())
+    assert r.named("GET") and r.named("HEAD"), r.named()
     # An item list could not have these.
     r = run(engine("read", 10, VERSIONS, f"--item-input-file={manifest}", f"--item-output-file={work}.csv"), objects=objects, mode=has())
     assert r.code == 2 and "an item.output.file cannot list such objects" in r.output and not r.about(), r.output
@@ -510,7 +511,7 @@ def new_objects_do_not_get_the_versions_of_a_list(run, work):
 
 @case
 def a_name_can_look_like_one_with_a_version(run, work):
-    left = work.with_name("left.csv")
+    left = work.with_name(f"{work.name}-left.csv")
     for state in "Suspended", "Enabled":
         left.unlink(missing_ok=True)
         r = run(engine("create", 10, VERSIONS, "--item-naming-prefix=a~b", f"--item-output-file={left}"), mode=Has(versioning=state))
