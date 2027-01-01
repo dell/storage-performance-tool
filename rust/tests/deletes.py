@@ -470,11 +470,16 @@ def a_percentage_just_above_the_limit_ends_the_step(run, work):
 
 @case
 def a_percentage_at_the_very_end_counts(run, work):
-    """Nothing has succeeded for the first 150 ms. Then it is half of the objects, and the step is over."""
+    """Nothing has succeeded for the first 300 ms. Then it is half of the objects, and the step is over."""
+    together = threading.Barrier(2)
     def damage(op, n, path, version):
+        # The first 20 objects are in the first request of each worker.
         if op == "ANSWER":
-            time.sleep(0 if n <= 2 else 0.15)
-        elif op == "POST" and n <= 2:
+            if path[0][1] < "a b/o0020":
+                together.wait(20)
+            else:
+                time.sleep(0.3)
+        elif op == "POST" and path < "/fixture/a b/o0020":
             return "AccessDenied", "no"
         return None
     objects = held(40)
@@ -483,6 +488,27 @@ def a_percentage_at_the_very_end_counts(run, work):
     total, ends = r.evidence(2)
     assert r.code == 1 and len(ends["failed"]) == len(r.objects) == 20, (r.output, total)
     assert "observed failure percent=50.0%, outcome=FAILED" in r.log_line("Standalone DELETE")
+
+
+@case
+def a_late_report_hides_no_failures(run, work):
+    """Everything fails for the first 500 ms. The controller hears of it from one worker only after 4 s."""
+    begun, together = [], threading.Barrier(2)
+    with fleet(work, 2) as workers:
+        def damage(op, n, path, version):
+            if op == "ANSWER":
+                if n <= 2 and together.wait(20) == 0:
+                    workers.silence_one(4.2)
+                    begun.append(time.monotonic())
+                time.sleep(0.03)
+            elif op == "POST" and (not begun or time.monotonic() < begun[0] + 0.5):
+                return "AccessDenied", "no"
+            return None
+        objects = held(5000)
+        r = run(delete(work, objects, 10, *workers.args, threads=1, budget=budget(percent=60)), objects=objects, damage=damage)
+    total, ends = r.evidence(2)
+    assert r.code == 1 and len(ends["unattempted"]) > 500 and len(ends["accepted"]) > 2000, (r.output, total)
+    assert "failed-object budget exceeded" in r.log_line("Standalone DELETE")
 
 
 @case

@@ -23,12 +23,26 @@ pub type Sample = Option<Arc<[u8]>>;
 type Result<T> = std::result::Result<T, &'static str>;
 const TRANSFER: Duration = Duration::from_secs(1800);
 const POLL: Duration = Duration::from_millis(50);
+/// How far apart two reports of a participant can be that is not lost. Each
+/// may be as late as its answer.
+pub const SILENCE: Duration = crate::session::RPC_TIMEOUT
+    .saturating_mul(2)
+    .saturating_add(POLL);
 const LOST: &str = "worker session lost";
+
+/// What a participant said about its step at some time after its controller
+/// had `asked`, and before it was `heard`.
+#[derive(Clone, Debug)]
+pub struct Report {
+    pub details: Arc<[u8]>,
+    pub asked: std::time::Instant,
+    pub heard: std::time::Instant,
+}
 
 /// Follows a step while the fleet runs it, and can end it early.
 pub struct Observer {
     started: OnceLock<std::time::SystemTime>,
-    details: Vec<std::sync::Mutex<Sample>>,
+    details: Vec<std::sync::Mutex<Option<Report>>>,
     enough: AtomicBool,
     withheld: AtomicBool,
 }
@@ -49,7 +63,7 @@ impl Observer {
     }
 
     /// What each participant said last about a step that deletes.
-    pub fn details(&self) -> Vec<Sample> {
+    pub fn details(&self) -> Vec<Option<Report>> {
         let details = self.details.iter();
         details.map(|last| last.lock().unwrap().clone()).collect()
     }
@@ -665,14 +679,19 @@ impl Run<'_> {
             if deadline.is_some_and(|end| Instant::now() >= end) {
                 return Err("worker step drain timed out");
             }
+            let asked = std::time::Instant::now();
             let reply = control.ask(step).await?;
             let phase = reply.phase();
             if !reply.progress.is_empty() && !self.tx.is_closed() {
                 self.tx.send_replace(Some(reply.progress.into()));
             }
             if !reply.details.is_empty() {
-                let details = Some(reply.details.into());
-                *self.observer.details[self.index].lock().unwrap() = details;
+                let report = Report {
+                    details: reply.details.into(),
+                    asked,
+                    heard: std::time::Instant::now(),
+                };
+                *self.observer.details[self.index].lock().unwrap() = Some(report);
             }
             match phase {
                 Phase::Running => sleep(POLL.min(control.lease() / 3)).await,

@@ -6,6 +6,7 @@ use spt_driver_s3::{
     delete::{Answer, Batch},
 };
 use std::{
+    collections::VecDeque,
     ops::Range,
     time::{SystemTime, UNIX_EPOCH},
 };
@@ -114,7 +115,8 @@ pub(crate) struct Deletes {
     /// The step has other engines too, and their controller can end it.
     pub controller: Option<spt_cluster::session::Progress>,
     /// What it needs for a percentage.
-    moments: Mutex<[Moment; KEPT]>,
+    /// The last [KEPT] ones.
+    moments: Mutex<VecDeque<Moment>>,
     started: OnceLock<Instant>,
     closed: OnceLock<Instant>,
     /// The last request was over.
@@ -239,7 +241,7 @@ impl Deletes {
         let mut done = Done {
             buckets: vec![Bucket::default(); self.selection.places()],
             times: self.times(),
-            moments: *self.moments.lock().unwrap(),
+            moments: self.moments.lock().unwrap().iter().copied().collect(),
             ..Done::default()
         };
         for live in self.live() {
@@ -309,11 +311,15 @@ impl Deletes {
                 let tally = self.tally();
                 // Later than that, the numbers are those of another moment.
                 if at.elapsed() < PACE / 4 {
-                    self.moments.lock().unwrap()[number as usize % KEPT] = Moment {
+                    let mut moments = self.moments.lock().unwrap();
+                    if moments.len() == KEPT {
+                        moments.pop_front();
+                    }
+                    moments.push_back(Moment {
                         number: number.into(),
                         accepted: tally.accepted,
                         refused: tally.refused,
-                    };
+                    });
                 }
             }
         }

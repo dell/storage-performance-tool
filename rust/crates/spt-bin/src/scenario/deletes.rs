@@ -425,7 +425,7 @@ impl PreparedStep {
             error = error.or(reason);
         } else if let Some(share) = share {
             step.metrics.export(share.statistics)?;
-            let looks = export(&deletes.done(), &deletes.marks);
+            let looks = export(deletes.done(), &deletes.marks);
             let journal = journal.map_or_else(tempfile::tempfile, Ok);
             let files = looks.and_then(|looks| Ok([journal?, looks]));
             *share.deletes = Some(files.map_err(|_| "cannot write the delete evidence")?);
