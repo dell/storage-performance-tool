@@ -278,7 +278,8 @@ async fn multipart_run_stop_cleanup_and_restart() {
         assert_eq!(req.scenario.as_deref(),Some("ReadLoad().run()"));
         assert_eq!(req.config,json!({}));
         assert_eq!(req.args,["--run-id=42"]);
-        publish(json!([{"step_id":"next","operations":{"success_count":11}}]));
+        publish(json!([{"step_id":"next","op_type":"CREATE","operations":{"success_count":11}},
+            {"step_id":"next","op_type":"READ","count_succ":9},{"step_id":"next","op_type":"READ","count_succ":8}]));
         saved.lock().unwrap().take().unwrap()(json!({"step_id":"stale"}));
         Ok(())
     }).await;
@@ -357,6 +358,18 @@ async fn multipart_run_stop_cleanup_and_restart() {
     let data = c.get("/metrics/json").await.json();
     assert_eq!(data[0]["operations"]["success_count"], 11);
     assert_eq!(data[0]["terminal"], true);
+    let text = c.get("/metrics").await.2;
+    let count = |op: &str, more: &str| {
+        let labels = format!("step_id=\"next\",op_type=\"{op}\",run_id=\"42\"{more}");
+        let name = format!("spt_success_op_count{{{labels}}} ");
+        let lines = text.lines().filter_map(|line| line.strip_prefix(&name));
+        lines.collect::<Vec<_>>().join(",")
+    };
+    assert_eq!(count("CREATE", ""), "11");
+    assert_eq!(
+        (count("READ", ""), count("READ", ",load=\"3\"")),
+        ("9".into(), "8".into())
+    );
     c.close(server).await;
 }
 

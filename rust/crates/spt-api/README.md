@@ -88,7 +88,7 @@ connections, each with a 60-second lifetime. For HTTP-only shutdown pass
 | `GET /version` | The supplied EngineBuildInfo JSON. |
 | `GET /health`, `GET /ready` | Node identity and probe state. Readiness returns 503 during shutdown. |
 | `GET /config`, `GET /config/schema` | Startup values or schema as YAML. Request JSON with `Accept: application/json` or `text/json`. |
-| `GET /metrics`, `GET /metrics/json?verbose=1` | Prometheus text for core counters and gauges, or a JSON array of node rows. Verbose diagnostics are optional. |
+| `GET /metrics`, `GET /metrics/json?verbose=1` | Prometheus text for core counters and gauges, or a JSON array of node rows. If a step has the same operation twice, `load` in the text has the position of the repeated load. Verbose diagnostics are optional. |
 | `GET /metrics/fleet/json`, `GET /metrics/cluster/json` | The same JSON array of aggregate rows. Both return 404 when no fleet sample is available. |
 | `GET /logs/`, `GET /logs/<step>/index.json` | Registry of logger names to filenames, or available files with href, size, modification date and content type. |
 | `GET /logs/<step>/<logger-or-filename>` | Registered regular file. HEAD returns full size. One byte range per request. Pages up to 1 MiB, 206 with Content-Range for partial reads, 416 for invalid ranges. Missing or unsafe files give 404. |

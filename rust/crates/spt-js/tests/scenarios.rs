@@ -231,10 +231,18 @@ fn failure_is_terminal_even_if_caught() {
 
 #[test]
 fn appended_settings_stay_apart() {
+    for class in ["MixedLoad", "PipelineLoad", "WeightedLoad"] {
+        appended(class);
+    }
+}
+
+fn appended(class: &str) {
     let mut steps = vec![];
-    let script = "const base = MixedLoad.config({a:1}).config({b:{c:2}});
-        const one = base.append({b:{d:3}});
-        one.append({e:4}).run(); one.run(); base.run()";
+    let script = format!(
+        "const base = {class}.config({{a:1}}).config({{b:{{c:2}}}});
+        const one = base.append({{b:{{d:3}}}});
+        one.append({{e:4}}).run(); one.run(); base.run()"
+    );
     let run = |script: &str, steps: &mut Vec<Load>| {
         let home = Path::new("/scenario");
         execute(script, &json!({}), home, false, Arc::default(), |load| {
@@ -242,9 +250,9 @@ fn appended_settings_stay_apart() {
             Ok(())
         })
     };
-    run(script, &mut steps).unwrap();
+    run(&script, &mut steps).unwrap();
     let load = |appended: &[Value]| Load {
-        class: "MixedLoad".into(),
+        class: class.into(),
         config: vec![json!({"a":1}), json!({"b":{"c":2}})],
         appended: appended.to_vec(),
     };
@@ -257,11 +265,12 @@ fn appended_settings_stay_apart() {
     assert_eq!(steps, expected);
     for (script, expected) in [
         ("ReadLoad.append({}).run()", "ReadLoad"),
-        ("MixedLoad.append({}).config({}).run()", "config() has to"),
-        ("MixedLoad.append(7).run()", "configuration object"),
-        ("MixedLoad.config(7).run()", "configuration object"),
+        ("LOAD.append({}).config({}).run()", "config() has to"),
+        ("LOAD.append(7).run()", "configuration object"),
+        ("LOAD.config(7).run()", "configuration object"),
     ] {
-        let error = run(script, &mut steps).unwrap_err();
+        let script = script.replace("LOAD", class);
+        let error = run(&script, &mut steps).unwrap_err();
         assert!(error.contains(expected), "{script}: {error}");
     }
     assert_eq!(steps.len(), 3);

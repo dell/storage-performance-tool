@@ -145,7 +145,7 @@ pub(crate) async fn fleet(
 pub(crate) async fn prometheus(State(node): State<Shared>) -> impl IntoResponse {
     let mut body = String::new();
     let current = rows(&node, &node.run.lock().unwrap());
-    for row in current {
+    for (i, row) in current.iter().enumerate() {
         let label = |key: &str| {
             row[key]
                 .as_str()
@@ -154,12 +154,24 @@ pub(crate) async fn prometheus(State(node): State<Shared>) -> impl IntoResponse 
                 .replace('"', "\\\"")
                 .replace('\n', "\\n")
         };
-        let labels = format!(
+        let mut labels = format!(
             "step_id=\"{}\",op_type=\"{}\",run_id=\"{}\"",
             label("step_id"),
             label("op_type"),
             label("run_id")
         );
+        // A pipeline can have an operation twice. Equal labels would make one
+        // series of two.
+        let step = ["step_id", "run_id"];
+        let before = current[..i]
+            .iter()
+            .filter(|other| step.iter().all(|key| other[key] == row[key]));
+        if before
+            .clone()
+            .any(|other| other["op_type"] == row["op_type"])
+        {
+            write!(labels, ",load=\"{}\"", before.count() + 1).unwrap();
+        }
         for (name, path) in [
             ("success_op_count", "/operations/success_count"),
             ("failed_op_count", "/operations/failed_count"),
