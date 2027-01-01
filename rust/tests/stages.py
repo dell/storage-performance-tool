@@ -7,6 +7,7 @@ have to keep their shares, and each row has to be what the server counted.
 
 import csv
 import json
+import threading
 import time
 import xml.etree.ElementTree as xml
 from collections import Counter
@@ -261,11 +262,17 @@ def a_repeated_object_is_listed_once(run, work):
                 assert kind != "Weighted" or sorted(listed(other)) == sorted(requests(r, "PUT")), listed(other)
     # An earlier operation on the first object ends after its last one has failed.
     out.unlink()
-    seen = Counter()
+    begun, seen = threading.Event(), Counter()
     def slow_then_broken(_, path, *rest):
         seen[path] += 1
-        if path == min(objects):
-            return time.sleep(0.5) if seen[path] == 1 else "broken"
+        if path != min(objects):
+            # Nobody asks for the first object again before its first request is here.
+            assert begun.wait(30)
+        elif seen[path] > 1:
+            return "broken"
+        else:
+            begun.set()
+            time.sleep(0.5)
     r = run(script(work, "", [], *alone[:2], "--load-op-limit-count=8", *alone[3:]), objects=objects, damage=slow_then_broken)
     assert r.code == 0 and sorted(listed(out)) == sorted(objects)[1:], r.output
     # Its last operation has failed. Only one lane asks for the objects in order.
