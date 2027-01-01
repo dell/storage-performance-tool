@@ -19,7 +19,7 @@ use std::{
     fmt,
     sync::{
         Arc, Mutex, OnceLock, PoisonError,
-        atomic::{AtomicU64, Ordering::Relaxed},
+        atomic::{AtomicBool, AtomicU64, Ordering::Relaxed},
     },
     time::Instant,
 };
@@ -75,6 +75,7 @@ pub struct Tables {
     /// The number of the first row of the next file.
     rows: AtomicU64,
     retries: AtomicU64,
+    stopped: AtomicBool,
     seen: Mutex<Evidence>,
     notes: Mutex<Vec<Note>>,
     error: OnceLock<Error>,
@@ -104,6 +105,7 @@ impl Tables {
             known: Mutex::default(),
             rows: AtomicU64::new(0),
             retries: AtomicU64::new(0),
+            stopped: AtomicBool::new(false),
             seen: Mutex::default(),
             notes: Mutex::default(),
             error: OnceLock::new(),
@@ -118,6 +120,11 @@ impl Tables {
 
     pub fn mode(&self) -> Mode {
         self.settings.mode
+    }
+
+    /// Wait for nothing any more, as the step has to end before its work does.
+    pub fn stop(&self) {
+        self.stopped.store(true, Relaxed);
     }
 
     pub fn lane(self: &Arc<Self>) -> Lane {

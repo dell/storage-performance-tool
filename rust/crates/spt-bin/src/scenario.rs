@@ -670,6 +670,7 @@ impl ValidatedLoad {
             // A real GET measures its response, independently of the nominal size.
             let generated_empty = !finite
                 && items.size() == 0
+                && !spt_core::uses_tables(v)
                 && (op == OpType::Create || v["storage"]["driver"]["type"] == "dummy-mock");
             let bodyless = match &mixed {
                 Some(mixed) => {

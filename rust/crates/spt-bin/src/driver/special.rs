@@ -48,6 +48,7 @@ pub(crate) fn has_tags(v: &Value) -> bool {
 /// ends the step.
 pub(crate) fn is_bodyless(v: &Value, op: OpType) -> bool {
     match op {
+        _ if spt_core::uses_tables(v) => v["storage"]["s3tables"]["opMode"] != "tableWrite",
         OpType::Create => false,
         OpType::Read => has_tags(v) || (spt_core::uses_s3(v) && spt_core::reads_metadata_only(v)),
         _ => true,

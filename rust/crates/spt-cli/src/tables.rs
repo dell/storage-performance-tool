@@ -160,9 +160,16 @@ impl Flags {
             ("--save-items", self.save_items == Some(true)),
             ("--cleanup", self.cleanup == Some(true)),
             ("--prefix-shards", self.prefix_shards.is_some()),
+            ("--range-size", self.range.range_size.is_some()),
+            ("--range-offset", self.range.range_offset.is_some()),
+            ("--range-align", self.range.range_align.is_some()),
+            ("--read-items-file", self.mixed.read_items_file.is_some()),
+            ("--s3-driver", self.s3_driver.is_some()),
+            ("--use-rdma", self.rdma.use_rdma == Some(true)),
         ]
         .into_iter()
         .filter_map(|(name, given)| given.then_some(name))
+        .chain(self.mixed.given())
         .collect();
         if vector == "compaction" && self.duration.is_some() {
             all.push("--duration");

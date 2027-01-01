@@ -1,9 +1,12 @@
 //! Waiting for the service to merge the files of a table.
 use crate::{Error, Evidence, Lane, write::now_ms};
 use std::{
-    sync::PoisonError,
+    sync::{PoisonError, atomic::Ordering::Relaxed},
     time::{Duration, Instant},
 };
+
+/// How soon a wait notices that the step stops.
+const LOOK: Duration = Duration::from_millis(100);
 
 impl Lane {
     /// The number of data files of the table, and how large they are, if it
@@ -47,12 +50,12 @@ impl Lane {
         if before <= goal {
             shared.note("WARN", format!("the table has {before} files, no more than the {goal} that a compaction may leave, so this measures no compaction"));
         }
-        let (mut stable, mut last) = (0, before);
+        let (mut stable, mut last, mut failed) = (0, before, 0);
         loop {
             let elapsed = began.elapsed();
             if elapsed >= settings.patience {
                 let text = format!(
-                    "compaction poll timed out after {}ms, last fileCount={last}",
+                    "compaction poll timed out after {}ms, last fileCount={last}, failed polls={failed}",
                     elapsed.as_millis()
                 );
                 shared.note("WARN", text.clone());
@@ -60,12 +63,28 @@ impl Lane {
             }
             // At least a little, as a service has to do the work.
             let wait = settings.poll.max(Duration::from_millis(1));
-            tokio::time::sleep(wait.min(settings.patience - elapsed)).await;
+            let until = Instant::now() + wait.min(settings.patience - elapsed);
+            loop {
+                if shared.stopped.load(Relaxed) {
+                    return Err(Error::new(
+                        "the step stopped before the compaction was over",
+                    ));
+                }
+                let rest = until.saturating_duration_since(Instant::now());
+                if rest.is_zero() {
+                    break;
+                }
+                tokio::time::sleep(rest.min(LOOK)).await;
+            }
             last = match self.count().await {
                 Ok((number, _)) => number,
                 Err(reason) => {
-                    let text = format!("compaction poll error fetching file count: {reason}");
-                    shared.note("WARN", text);
+                    failed += 1;
+                    // There can be very many of them.
+                    if failed == 1 {
+                        let text = format!("compaction poll error fetching file count: {reason}");
+                        shared.note("WARN", text);
+                    }
                     continue;
                 }
             };

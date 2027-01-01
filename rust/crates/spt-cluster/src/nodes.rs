@@ -1,4 +1,4 @@
-use serde_json::{Map, Value};
+use serde_json::{Map, Value, json};
 use spt_config::Config;
 use std::collections::{HashMap, HashSet};
 
@@ -126,7 +126,19 @@ pub fn admitted(step: &Config, admitted: &[usize]) -> Result<Config, &'static st
         };
         interfaces.insert(key, value.clone());
     }
-    Ok(step.for_fleet(&kept, interfaces))
+    let mut step = step.for_fleet(&kept, interfaces);
+    let v = step.values();
+    let tables = &v["storage"]["s3tables"]["opMode"];
+    // Each participant prepares or watches the same table, once.
+    let once = spt_core::uses_tables(v)
+        && (tables == "provision" || tables == "tableCompactionPoll")
+        && v["load"]["op"]["limit"]["count"] == names.len();
+    if once {
+        let count = json!({"load":{"op":{"limit":{"count":admitted.len()}}}});
+        step.merge(&count)
+            .map_err(|_| "invalid number of operations")?;
+    }
+    Ok(step)
 }
 
 // In a scenario overlay, null explicitly clears an inherited list.

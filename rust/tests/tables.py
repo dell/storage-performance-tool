@@ -233,6 +233,12 @@ def a_compaction_is_over_once_the_files_are_few(run, work):
     r = run(step("tableCompactionPoll", 1, threads=1, compactionPollTimeoutMs=500, **goal), mode=made(like=first.server))
     assert r.code == 1 and r.done() == (0, 1, 0) and "last fileCount=20" in r.said("errors.log"), (r.output, r.said("errors.log"))
     assert r.metrics()[1] > 0 and r.metrics()[2:] == [0, 0, 20, 20], r.metrics()
+    # A stop does not wait for the next look at the table.
+    began = time.monotonic()
+    late = ("--load-step-limit-time=1s",)
+    r = run(step("tableCompactionPoll", 1, *late, threads=1, compactionPollIntervalMs=20000, **goal), mode=made(like=first.server))
+    assert r.code == 1 and time.monotonic() - began < 10 and r.done() == (0, 1, 0), (r.output, time.monotonic() - began)
+    assert "the step stopped before the compaction was over" in r.said("errors.log"), r.said("errors.log")
     # Nothing is left to do for the service.
     r = run(step("tableCompactionPoll", 1, threads=1), mode=made(like=first.server))
     assert r.code == 0 and "so this measures no compaction" in r.said(), r.said()
@@ -341,6 +347,9 @@ def settings_are_checked_before_the_first_request(run, work):
         (step("tableWrite", 1, "--storage-object-versioning=true"), "has no versions or tags of objects"),
         (step("tableWrite", 1, "--storage-object-tagging-enabled=true"), "has no versions or tags of objects"),
         (step("tableWrite", 1, "--storage-checksum-enabled=true"), "has no checksums"),
+        (step("tableWrite", 1, "--storage-net-http-read-metadata-only=true"), "needs storage.net.http.read.metadata.only=false"),
+        (step("tableWrite", 1, f"--storage-auth-file={items}"), "has one user and not those of storage.auth.file"),
+        (step("tableCatalog", 0, "--load-step-limit-size=1MB"), "a bodyless step needs a count, duration"),
         (step("tableWrite", 1, "--storage-integrity-mode=metadata"), "needs storage.driver.type s3, s3-rdma or s3-aws"),
         (step("tableWrite", 1, "--storage-net-interfaces=lo"), "NIC Sets require an S3 object workload"),
         (step("tableWrite", 1, "--storage-net-endpoint-selection=round-robin"), "needs storage.driver.type=s3"),
@@ -358,8 +367,10 @@ def a_run_has_the_phases_of_each_vector(run, work):
     assert [step.name.rsplit("-", 1)[1] for step in r.steps] == ["provision", "write"], r.steps
     assert r.done(0) == (1, 0, 0) and r.done()[0] > 5 and len(r.iceberg(name="t_1").files) >= r.done()[0], r.done()
     assert all((step / "tables.metrics.log").exists() for step in r.steps)
-    args = ["--concurrent-writers=2", "--ingest-file-size=10KB", "--total-ingest=200KB", "--target-file-size=1MB"]
-    r = run(["tables", "--test-vector=compaction", *args, "--engine-override=storage.s3tables.compactionPollIntervalMs=50"],
+    r = run(["tables", "--duration=1s", "--commit-freq-ms=20", "--target-file-size=10KB", "--range-size=1KB", "--get-distrib=50"])
+    assert r.code == 0 and "--range-size, --get-distrib" in r.output, r.output
+    few = ["--concurrent-writers=2", "--ingest-file-size=10KB", "--total-ingest=200KB", "--target-file-size=1MB"]
+    r = run(["tables", "--test-vector=compaction", *few, "--engine-override=storage.s3tables.compactionPollIntervalMs=50"],
             mode={"compacts": compacts(25)})
     assert r.code == 0 and [r.done(step)[:2] for step in range(3)] == [(1, 0), (20, 0), (1, 0)], r.output
     assert r.metrics()[4:] == [20, 1] and len(r.iceberg(name="spt_bench").files) == 1, r.metrics()
@@ -370,6 +381,14 @@ def a_run_has_the_phases_of_each_vector(run, work):
         r = run(["tables", "--test-vector=catalog", *args[:-1], *workers.args])
         assert r.code == 0 and r.done(0) == (3, 0, 0) and r.done(1) == (12, 0, 0), r.output
         assert r.count["CreateTable"] == 12 + 3 and r.done()[0] > 20, r.count
+        # A table is watched once by each host that is there.
+        config = workers.stage.with_name("config")
+        config.write_text("Host away\n  ProxyCommand false\n" + config.read_text())
+        hosts, *rest = workers.args
+        r = run(["tables", "--test-vector=compaction", *few, "--engine-override=storage.s3tables.compactionPollIntervalMs=50",
+                 f"{hosts},away", *rest, "--min-hosts=3"], mode={"compacts": compacts(40)})
+        assert r.code == 0 and [r.done(step)[:2] for step in range(3)] == [(3, 0), (20, 0), (3, 0)], r.output
+        assert r.metrics()[4:] == [20, 1], r.metrics()
 
 
 if __name__ == "__main__":

@@ -99,6 +99,9 @@ impl Workload for Work {
     }
 
     fn close_window(&self, stop: Stop, in_flight: u64) {
+        if !matches!(stop, Stop::Exhausted | Stop::ByteLimit) {
+            self.tables.0.stop();
+        }
         self.step.close_window(stop, in_flight);
     }
 }

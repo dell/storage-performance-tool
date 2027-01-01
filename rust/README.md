@@ -924,7 +924,9 @@ their files. It removes nothing: tables stay, and so do the files of commits tha
 
 Scripts and `spt engine` use `storage.driver.type=s3-tables`, and `storage.s3tables.opMode` says
 what an operation does: `provision`, `tableWrite`, `tableCompactionPoll`, `catalogSeed` or
-`tableCatalog`. The last two and `tableWrite` need `load.op.type=create`, the others `noop`.
+`tableCatalog`. `load.op.type` has to be `create` or `noop` and only names the operations in the
+metrics. `spt run tables` uses `create` for the last two and for `tableWrite`, and `noop` for the
+others.
 `catalogSeed` begins with table number `item.naming.seed` if `item.naming.type` is `serial`.
 `tableWrite` makes files of `targetFileSizeBytes`. As in v5, `ingestFileSizeBytes` has no effect.
 Each step is a `Load` of its own, and workers share its work.

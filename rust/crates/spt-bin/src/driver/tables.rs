@@ -42,6 +42,10 @@ pub(crate) fn validate(v: &Value, op: OpType, kind: StepKind) -> Result<(), Stri
         "has no versions or tags of objects"
     } else if storage["checksum"]["enabled"] == true {
         "has no checksums"
+    } else if spt_core::reads_metadata_only(v) {
+        "needs storage.net.http.read.metadata.only=false"
+    } else if spt_core::has_users(v) {
+        "has one user and not those of storage.auth.file"
     } else {
         return Ok(());
     };

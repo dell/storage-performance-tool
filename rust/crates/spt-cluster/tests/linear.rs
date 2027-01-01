@@ -651,6 +651,25 @@ fn admitted_workers_keep_their_own_overrides() {
 }
 
 #[test]
+fn each_admitted_worker_watches_a_table_once() {
+    let count = |mode: &str, count: u64| {
+        let base = config(&[
+            "--load-step-id=fleet",
+            "--load-step-node-addrs=one,two",
+            "--storage-driver-type=s3-tables",
+            &format!("--storage-s3tables-opMode={mode}"),
+            &format!("--load-op-limit-count={count}"),
+        ]);
+        let step = spt_cluster::admitted(&base, &[0, 2]).unwrap();
+        step.values()["load"]["op"]["limit"]["count"].as_u64()
+    };
+    assert_eq!(count("tableCompactionPoll", 3), Some(2));
+    assert_eq!(count("provision", 3), Some(2));
+    assert_eq!(count("provision", 7), Some(7));
+    assert_eq!(count("tableWrite", 3), Some(3));
+}
+
+#[test]
 fn byte_limits_above_the_signed_range_are_refused() {
     let mut base = config(&["--load-step-id=sized", "--load-step-node-addrs=one"]);
     for (size, valid) in [(i64::MAX as u64, true), (i64::MAX as u64 + 1, false)] {

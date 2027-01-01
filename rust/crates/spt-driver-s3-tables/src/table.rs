@@ -171,7 +171,10 @@ impl Table {
 
     /// Whether the table has this snapshot.
     pub fn has(&self, snapshot: i64) -> bool {
-        with_id(array(&self.metadata, "snapshots"), "snapshot-id", snapshot).is_some()
+        let snapshots = array(&self.metadata, "snapshots");
+        // The table forgets its oldest snapshots, but not their files.
+        with_id(snapshots, "snapshot-id", snapshot).is_some()
+            || self.manifests.iter().any(|one| one.snapshot == snapshot)
     }
 
     /// Check that files of SPT can belong to the table. One without any
@@ -511,6 +514,19 @@ mod tests {
         assert_eq!((log.len(), &log[0]["snapshot-id"]), (100, &json!(151)));
         assert_eq!(array(&table.metadata, "metadata-log").len(), 100);
         assert_eq!(table.manifests.len(), 250);
+    }
+
+    #[test]
+    fn a_commit_outlives_its_snapshot() {
+        let mut table = Table::empty("s3://place");
+        table.fit().unwrap();
+        for number in 1..=150 {
+            assert!(!table.has(number));
+            table = table.append(&append(number, None)).unwrap().table;
+            assert!(table.has(1) && table.has(number));
+        }
+        table.manifests.remove(0);
+        assert!(!table.has(1) && table.has(2));
     }
 
     #[test]

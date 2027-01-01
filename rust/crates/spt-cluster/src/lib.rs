@@ -241,7 +241,8 @@ impl<'a> LinearPlan<'a> {
             return None;
         }
         let naming = &v["item"]["naming"];
-        let serial = naming["type"].as_str()?.eq_ignore_ascii_case("serial");
+        let serial = naming["type"].as_str();
+        let serial = serial.is_some_and(|kind| kind.eq_ignore_ascii_case("serial"));
         let first = naming["seed"].as_u64().filter(|_| serial).unwrap_or(0);
         let before = if self.count.total > 0 {
             (0..index).map(|index| self.count.at(index)).sum()

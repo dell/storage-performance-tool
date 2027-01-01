@@ -116,7 +116,8 @@ impl Lane {
         if place.metadata.is_empty() {
             return Ok(Table::empty(&place.warehouse));
         }
-        if place.metadata.ends_with(".gz") {
+        // Programs differ in where they put it.
+        if place.metadata.ends_with(".gz") || place.metadata.ends_with(".gz.metadata.json") {
             return Err(Error::new("the metadata of the table is compressed"));
         }
         let document = self.get(&place.metadata).await?;

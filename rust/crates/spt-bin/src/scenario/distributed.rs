@@ -899,7 +899,9 @@ impl Collection {
             inputs.push((name, receipt.measurement));
         }
         uploads.finish()?;
-        tables.leave(dir)?;
+        if complete {
+            tables.leave(dir)?;
+        }
         for output in outputs.iter_mut().flatten() {
             if let Output::Items(out) = output {
                 out.flush()?;
