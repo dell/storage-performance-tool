@@ -34,6 +34,8 @@ pub(crate) const LIFECYCLE_HEADER: &str =
 const SOURCE: &str = "S3ResponseHandler";
 /// How many codes of refused uploads a log names.
 const MOST_CODES: usize = 16;
+/// How many uploads that may still be open a log names.
+const MOST_OPEN: u64 = 100;
 /// How much of an error a row has.
 const MOST_TEXT: usize = 1024;
 
@@ -54,6 +56,15 @@ pub(super) enum Fate {
 }
 
 impl Fate {
+    /// That of an upload for which an abort was sent, because the step `stops`
+    /// or because something failed.
+    pub fn aborted(stops: bool, dropped: bool) -> Self {
+        match stops {
+            true => Self::Stopped { dropped },
+            false => Self::Failed { dropped },
+        }
+    }
+
     /// Its name, and whether an abort was sent and has succeeded.
     fn cells(self) -> [&'static str; 3] {
         let of = |aborted, orphaned, dropped| match dropped {
@@ -105,6 +116,8 @@ pub(super) struct Journal {
     /// Requests that were sent again, and the first reason.
     again: AtomicU64,
     reason: Mutex<Option<RequestError>>,
+    /// Uploads that may still be open.
+    open: AtomicU64,
 }
 
 impl Journal {
@@ -125,6 +138,7 @@ impl Journal {
             codes: Mutex::default(),
             again: AtomicU64::new(0),
             reason: Mutex::default(),
+            open: AtomicU64::new(0),
         })
     }
 
@@ -162,19 +176,20 @@ impl Journal {
         self.rows(object, "", upload, [("INIT", None, timing)].into_iter())
     }
 
-    /// Somebody has put the parts together, or at least tried to. As in v5,
-    /// the rows have the `version` of the object if the step works with them.
+    /// Somebody has put the parts together, or at least tried to. Without a
+    /// connection, that has no `timing`. As in v5, the rows have the `version`
+    /// of the object if the step works with them.
     pub fn completed(
         &self,
         object: &Object,
         version: &str,
         upload: &str,
         parts: &[(Receipt, Timing)],
-        timing: &Timing,
+        timing: Option<&Timing>,
     ) -> io::Result<()> {
         let parts = (0..).zip(parts);
         let parts = parts.map(|(part, (_, timing))| ("PART", Some(part), timing));
-        let rows = parts.chain([("COMPLETE", None, timing)]);
+        let rows = parts.chain(timing.map(|timing| ("COMPLETE", None, timing)));
         self.rows(object, version, upload, rows)
     }
 
@@ -221,11 +236,7 @@ impl Journal {
         if self.no_upload.swap(true, Relaxed) {
             return Ok(());
         }
-        let text = reply.beginning();
-        let line: String = text
-            .chars()
-            .map(|c| if is_disruptive(c) { ' ' } else { c })
-            .collect();
+        let line = readable(&reply.beginning());
         let line = match line.trim() {
             "" => "(missing)",
             line => line,
@@ -269,6 +280,20 @@ impl Journal {
         ))
     }
 
+    /// Nobody will do anything about an upload that the target may still have.
+    /// Its ID is not always known.
+    pub fn open(&self, object: &Object, upload: Option<&str>, why: &str) -> io::Result<()> {
+        if self.open.fetch_add(1, Relaxed) >= MOST_OPEN {
+            return Ok(());
+        }
+        let path = &object.path;
+        let upload = match upload {
+            Some(id) => format!("the upload {} of {path}", readable(id)),
+            None => format!("an upload of {path}, whose ID is not known,"),
+        };
+        self.warn(&format!("{upload} may still be open: {why}"))
+    }
+
     /// A request for a part has failed, and another one follows.
     pub fn repeats(&self, reason: RequestError) {
         self.again.fetch_add(1, Relaxed);
@@ -289,8 +314,20 @@ impl Journal {
                 "{again} requests for parts of objects failed and were repeated. The first one failed with: {reason}"
             ))?;
         }
+        let open = self.open.load(Relaxed);
+        if open > MOST_OPEN {
+            self.warn(&format!(
+                "{open} uploads may still be open, of which this log names {MOST_OPEN}"
+            ))?;
+        }
         Ok(())
     }
+}
+
+/// A text of the target without what could disturb a log.
+fn readable(text: &str) -> String {
+    let plain = |c| if is_disruptive(c) { ' ' } else { c };
+    text.chars().map(plain).collect()
 }
 
 #[cfg(test)]
@@ -331,7 +368,7 @@ mod tests {
             let (object, parts) = (object("/b/a,b"), [1, 2, 3].map(timing));
             let parts = parts.map(|timing| (Receipt::default(), timing));
             journal.started(&object, "id", &timing(0)).unwrap();
-            let done = journal.completed(&object, "v1", "id", &parts, &timing(4));
+            let done = journal.completed(&object, "v1", "id", &parts, Some(&timing(4)));
             done.unwrap();
             journal.aborted(&object, "id", &timing(5)).unwrap();
             // It is not in a step without integrity metadata.
@@ -408,6 +445,7 @@ mod tests {
         }
         journal.finish().unwrap();
         let text = read(dir.path(), "errors.log");
+        assert!(!text.contains("open"), "{text}");
         let lines: Vec<_> = text.lines().collect();
         assert_eq!(lines.len(), 2 + MOST_CODES + 1, "{text}");
         assert!(lines[0].contains("part number 2, ETag header: (missing)"));
@@ -417,5 +455,23 @@ mod tests {
             lines[17].contains("Code15") && lines[17].ends_with("no further codes are logged)")
         );
         assert!(lines[18].contains("40 requests") && lines[18].ends_with("HTTP 500"));
+    }
+
+    #[test]
+    fn uploads_that_may_be_open_are_named() {
+        let dir = tempfile::tempdir().unwrap();
+        File::create(dir.path().join("errors.log")).unwrap();
+        let journal = Journal::new(dir.path(), "s", None).unwrap();
+        let object = object("/b/k");
+        journal.open(&object, Some("a\nb"), "HTTP 500").unwrap();
+        (0..MOST_OPEN).for_each(|_| journal.open(&object, None, "x").unwrap());
+        journal.finish().unwrap();
+        let text = read(dir.path(), "errors.log");
+        let lines: Vec<_> = text.lines().collect();
+        assert_eq!(lines.len(), MOST_OPEN as usize + 1, "{text}");
+        assert!(lines[0].ends_with("s: the upload a b of /b/k may still be open: HTTP 500"));
+        let unknown = "an upload of /b/k, whose ID is not known, may still be open: x";
+        assert!(lines[1].ends_with(unknown), "{}", lines[1]);
+        assert!(lines[100].contains("101 uploads may still be open, of which this log names 100"));
     }
 }

@@ -9,23 +9,28 @@ use std::time::SystemTime;
 #[derive(Debug)]
 pub struct Reply {
     wanted: Span,
+    /// The object has to have this size, if the caller needs all of it.
+    size: Option<u64>,
     status: u16,
     /// How many Content-Range headers were right so far.
     ranges: u32,
     received: u64,
     failure: Option<&'static str>,
     sent: bool,
-    /// Only if the step works with the versions of objects.
+    /// Only if the step works with the versions of objects, or if the range is
+    /// not all that the caller needs.
     version: Option<Named>,
 }
 
 const RANGE: &str = "its Content-Range is not the requested one";
 const LENGTH: &str = "its Content-Length is not that of the range";
+const SIZE: &str = "the object does not have the size that its list says";
 
 impl Reply {
     pub fn new(wanted: Span) -> Self {
         Self {
             wanted,
+            size: None,
             status: 0,
             ranges: 0,
             received: 0,
@@ -33,6 +38,26 @@ impl Reply {
             sent: false,
             version: None,
         }
+    }
+
+    /// Likewise for a part of an object with this `size`, of which others get
+    /// the rest.
+    pub fn of_part(wanted: Span, size: u64) -> Self {
+        Self {
+            size: Some(size),
+            ..Self::new(wanted)
+        }
+    }
+
+    pub fn span(&self) -> Span {
+        self.wanted
+    }
+
+    /// The version that the answer to [Self::of_part] names. Empty if it names
+    /// none, or several ones.
+    pub fn version(&mut self) -> String {
+        let named = self.version.take().unwrap_or_default();
+        named.version().unwrap_or_default()
     }
 
     /// The payload so far, also of an answer that does not count.
@@ -83,7 +108,13 @@ impl Visitor for Reply {
         let value = trim(value);
         let wrong = if name.eq_ignore_ascii_case("content-range") {
             self.ranges += 1;
-            (self.ranges > 1 || !names(value, self.wanted)).then_some(RANGE)
+            match names(value, self.wanted) {
+                Some(size) if self.ranges == 1 => {
+                    let other = size.zip(self.size).is_some_and(|(a, b)| a != b);
+                    other.then_some(SIZE)
+                }
+                _ => Some(RANGE),
+            }
         } else if name.eq_ignore_ascii_case("content-length") {
             (number(value) != Some(self.wanted.length())).then_some(LENGTH)
         } else if name.eq_ignore_ascii_case("content-type") {
@@ -124,41 +155,40 @@ fn number(value: &[u8]) -> Option<u64> {
     i64::try_from(n).is_ok().then_some(n)
 }
 
-/// Whether a Content-Range is `bytes FIRST-LAST/SIZE` of `span`. The size can
-/// be unknown, or another one than that of the object in the item list.
-fn names(value: &[u8], span: Span) -> bool {
-    let of = || {
-        let (unit, rest) = value.split_at_checked(6)?;
-        let dash = rest.iter().position(|b| *b == b'-')?;
-        let slash = rest.iter().position(|b| *b == b'/').filter(|i| *i > dash)?;
-        let size = &rest[slash + 1..];
-        Some(
-            unit.eq_ignore_ascii_case(b"bytes ")
-                && number(&rest[..dash])? == span.first()
-                && number(&rest[dash + 1..slash])? == span.last()
-                && (size == b"*" || number(size)? > span.last()),
-        )
+/// The size in a Content-Range if that is `bytes FIRST-LAST/SIZE` of `span`. It
+/// can be unknown, or another one than that of the object in the item list.
+fn names(value: &[u8], span: Span) -> Option<Option<u64>> {
+    let (unit, rest) = value.split_at_checked(6)?;
+    let dash = rest.iter().position(|b| *b == b'-')?;
+    let slash = rest.iter().position(|b| *b == b'/').filter(|i| *i > dash)?;
+    let size = match &rest[slash + 1..] {
+        b"*" => None,
+        size => Some(number(size)?),
     };
-    of().unwrap_or(false)
+    let fits = unit.eq_ignore_ascii_case(b"bytes ")
+        && number(&rest[..dash])? == span.first()
+        && number(&rest[dash + 1..slash])? == span.last()
+        && size.is_none_or(|size| size > span.last());
+    fits.then_some(size)
 }
 
 impl Client {
-    /// Request `span` of this version of the object at `path`, or of the latest
-    /// one if it is empty, on the connection from before. Afterwards `version`
-    /// is that of a good answer, if the step works with versions.
+    /// Request the range of `reply` from this version of the object at `path`,
+    /// or from the latest one if it is empty, on the connection from before.
+    /// Afterwards `version` is that of a good answer, if the step works with
+    /// versions.
     /// This ends with the connection if the answer does not count, because
     /// then nobody reads the rest of it, or knows what the server meant.
     pub async fn read_range(
         &mut self,
         path: &str,
         version: &mut String,
-        span: Span,
         reply: &mut Reply,
     ) -> Result<(), RequestError> {
-        *reply = Reply::new(span);
+        let span = reply.wanted;
         let special = self.config.special.as_ref();
         let versions = special.is_some_and(|special| special.versions);
-        reply.version = versions.then(Named::default);
+        reply.version = (versions || reply.size.is_some()).then(Named::default);
         if self
             .prepare_path("GET", path, &[])
             .map_err(|_| RequestError::Transport)?
@@ -187,8 +217,10 @@ impl Client {
             self.latency_us = response.latency_us;
             self.ttfb_us = response.ttfb_us;
         }
-        let named = reply.version.take().unwrap_or_default();
-        let result = (reply.judge(result)).and_then(|()| named.replace(version));
+        let result = reply.judge(result).and_then(|()| {
+            let named = reply.version.take_if(|_| versions);
+            named.unwrap_or_default().replace(version)
+        });
         if result.is_err() {
             self.connection.close();
         }

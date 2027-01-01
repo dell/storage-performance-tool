@@ -1029,6 +1029,7 @@ impl ValidatedLoad {
         let plan = Plan {
             ranges,
             split: payloads.split.map(split::Split::new),
+            parts: split,
             items,
             shuffle,
             op,

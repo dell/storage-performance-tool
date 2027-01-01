@@ -492,6 +492,32 @@ mod tests {
             let result = check(&expected, file(&data), std::slice::from_ref(&moved));
             assert_eq!(result.is_ok(), fits, "{values}");
         }
+        // One that has no answer needs an object that is not complete. One that
+        // never went out may belong to an object that has not started.
+        for (accepted, failed, values, fits) in [
+            (2, 0, "9,5,2,2,0,16", true),
+            (2, 0, "9,5,2,0,2,16", false),
+            (1, 1, "9,5,2,0,2,16", true),
+        ] {
+            let moved = Moved {
+                counts: Counts {
+                    selected: 2,
+                    accepted,
+                    failed,
+                    ..Default::default()
+                },
+                bytes: 16,
+                payloads: 3,
+                requests: Some(Requests::Parts(split::Requests {
+                    succeeded: 5,
+                    failed: 2,
+                    payloads: 3,
+                })),
+            };
+            let data = data.replace("4,1,1,1,1,16", values);
+            let result = check(&expected, file(&data), std::slice::from_ref(&moved));
+            assert_eq!(result.is_ok(), fits, "{values}");
+        }
     }
 
     #[test]

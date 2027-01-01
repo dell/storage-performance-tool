@@ -18,6 +18,8 @@ pub(crate) struct Settings {
     pub parts: usize,
     /// The other reads are whole.
     reads: bool,
+    /// Reads have the content of their objects.
+    content: bool,
 }
 
 /// That of the settings, where 0 is none.
@@ -31,13 +33,17 @@ fn threshold(v: &Value) -> Result<u64, String> {
     bytes.ok_or_else(|| format!("{THRESHOLD} requires a size"))
 }
 
+fn has_content(v: &Value) -> bool {
+    !special::has_tags(v) && !spt_core::reads_metadata_only(v)
+}
+
 /// Why none of these operations has parts although the settings ask for them.
 fn whole(v: &Value, op: OpType) -> Option<&'static str> {
     if !spt_core::uses_s3(v) {
         Some("no data goes anywhere")
     } else if op != OpType::Read {
         None
-    } else if special::has_tags(v) || spt_core::reads_metadata_only(v) {
+    } else if !has_content(v) {
         Some("these reads do not ask for the content of objects")
     } else if spt_core::in_metadata_mode(v) {
         Some("each object is read whole to verify it")
@@ -78,6 +84,7 @@ impl Settings {
             objects: limit("objects")?,
             parts: limit("parts")?,
             reads: whole(v, OpType::Read).is_none(),
+            content: has_content(v),
         }))
     }
 
@@ -97,6 +104,11 @@ impl Settings {
     /// Whether large objects of such an operation are in parts.
     pub fn splits(&self, op: OpType) -> bool {
         op == OpType::Create || (op == OpType::Read && self.reads)
+    }
+
+    /// Whether a good answer to such a request means that data has moved.
+    pub fn moves(&self, op: OpType) -> bool {
+        op == OpType::Create || (op == OpType::Read && self.content)
     }
 
     /// None if all objects of a load are too small.
@@ -203,6 +215,10 @@ mod tests {
         let mixed = Settings::parse(&metadata, OpType::Create, StepKind::Mixed);
         let mixed = mixed.unwrap().unwrap();
         assert!(mixed.splits(OpType::Create) && !mixed.splits(OpType::Read));
+        assert!(mixed.moves(OpType::Create) && !mixed.moves(OpType::Read));
+        let mixed = Settings::parse(&verified, OpType::Create, StepKind::Mixed);
+        let mixed = mixed.unwrap().unwrap();
+        assert!(!mixed.splits(OpType::Read) && mixed.moves(OpType::Read));
         let mut tags = base.clone();
         tags["storage"]["object"] = json!({"tagging": {"enabled": true}});
         assert_eq!(whole(&tags, OpType::Read, StepKind::Ordinary), None);

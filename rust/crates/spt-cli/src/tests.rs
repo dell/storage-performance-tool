@@ -394,6 +394,8 @@ fn a_run_can_store_and_read_objects_in_parts() {
     }
     assert!(with("run write -o 4MB", "4MiB").is_err());
     assert!(with("run read-verify", "4MiB").is_err());
+    assert!(resolve("run read-verify --part-size 4MiB", s3_env()).is_err());
+    assert!(with("run read-verify --part-size=", "4MiB").is_ok());
     assert!(resolve("run --scenario a.js --mpu-concurrent-parts 1", s3_env()).is_err());
 }
 
@@ -410,6 +412,9 @@ fn only_the_written_objects_of_a_verification_are_in_parts() {
     assert_eq!(plan.notes.len(), 2);
     assert!(plan.notes[0].contains("fully pre-hashed before multipart initiation"));
     assert!(plan.notes[1].contains("additional payload digest pass"));
+    // The default objects are too small for that.
+    let plan = run("run write-verify --part-size 4MiB --checksum sha256");
+    assert!(plan.notes.is_empty(), "{:?}", plan.notes);
 }
 
 #[test]

@@ -351,7 +351,7 @@ impl<C: Carrier> Lane<C> {
         let result = match result {
             Ok(()) => {
                 let (path, version) = (&self.path, &mut self.version);
-                self.carrier.read(path, version, span, reply).await
+                self.carrier.read(path, version, reply).await
             }
             closed => closed,
         };

@@ -169,7 +169,10 @@ impl Flags {
                     ("--duration", self.duration.is_some()),
                     (
                         "--part-size",
-                        self.parts.part_size.is_some() || given("SPT_PART_SIZE"),
+                        match self.parts.part_size.as_deref() {
+                            Some(size) => !size.trim().is_empty(),
+                            None => given("SPT_PART_SIZE"),
+                        },
                     ),
                     (
                         "--mpu-concurrent-objects",

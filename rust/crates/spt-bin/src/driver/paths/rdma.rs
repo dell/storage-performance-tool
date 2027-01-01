@@ -615,6 +615,11 @@ impl LaneState {
         }
     }
 
+    /// Whether a buffer waits for its request.
+    pub(super) fn is_loaded(&self) -> bool {
+        self.offer.is_some()
+    }
+
     /// The path's connection failed before the token was sent.
     pub(super) fn withdraw(&mut self, shared: &Shared, nic: usize) -> Result<(), Failure> {
         let (Some(fabric), Some(offer)) = (&self.fabric, self.offer.take()) else {

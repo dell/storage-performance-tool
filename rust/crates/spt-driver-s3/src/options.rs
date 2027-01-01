@@ -206,19 +206,21 @@ impl Checksum {
 
     /// As the start of an upload names it, whose parts have it.
     pub fn algorithm(self) -> &'static str {
-        &self.element()["Checksum".len()..]
+        self.element()
+            .map_or("MD5", |name| &name["Checksum".len()..])
     }
 
-    /// Its element in the document that completes an upload.
-    pub fn element(self) -> &'static str {
-        match self {
-            Self::Md5 => "ChecksumMD5",
+    /// Its element in the document that completes an upload, which has none for
+    /// MD5.
+    pub fn element(self) -> Option<&'static str> {
+        Some(match self {
+            Self::Md5 => return None,
             Self::Crc32 => "ChecksumCRC32",
             Self::Crc32c => "ChecksumCRC32C",
             Self::Crc64Nvme => "ChecksumCRC64NVME",
             Self::Sha1 => "ChecksumSHA1",
             Self::Sha256 => "ChecksumSHA256",
-        }
+        })
     }
 
     /// Of `content`, whose SHA-256 can be known already.

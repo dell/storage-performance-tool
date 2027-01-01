@@ -13,6 +13,7 @@ use tokio::sync::Notify;
 
 /// As in v5, for a part that has failed.
 const RETRIES: u32 = 3;
+const DIFFER: RequestError = RequestError::Range("the parts are of different versions");
 
 /// An object that takes several requests.
 #[derive(Debug)]
@@ -59,6 +60,16 @@ pub(super) struct Sent {
     pub parts: Vec<(Receipt, Timing)>,
 }
 
+/// What somebody does to end an object.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum Ending {
+    /// Learns what has become of it. An upload gets completed first.
+    Concludes,
+    /// Has the upload dropped. The step has counted the object already, and
+    /// says why this has to be.
+    Drops { stops: bool, why: String },
+}
+
 /// How far a started object is.
 struct Progress {
     object: Arc<Object>,
@@ -76,11 +87,13 @@ struct Progress {
     sent: BTreeMap<u32, (Receipt, Timing)>,
     /// After how many microseconds the first answer began, and the first data.
     first: Option<[u64; 2]>,
-    /// That of the object, from its list or the first answer that names one.
+    /// That of the object, from its list or the first answer that names one,
+    /// if the step works with versions.
     version: String,
+    /// Otherwise, what the first answer that names one says.
+    seen: String,
     failure: Option<RequestError>,
-    /// Somebody ends it.
-    ending: bool,
+    ending: Option<Ending>,
     /// The step knows that the object has nothing more to send.
     spent: bool,
 }
@@ -97,8 +110,9 @@ impl Progress {
             sent: BTreeMap::new(),
             first: None,
             version: object.version.clone(),
+            seen: String::new(),
             failure: None,
-            ending: false,
+            ending: None,
             spent: false,
             object,
         }
@@ -108,7 +122,7 @@ impl Progress {
         // Until the first part of a read is on its way, nobody else counts the
         // object as started.
         let open = self.began.is_some() && (self.upload.is_some() || !self.object.creates);
-        let goes_on = open && !self.ending && self.failure.is_none();
+        let goes_on = open && self.ending.is_none() && self.failure.is_none();
         let unsent = !self.again.is_empty() || self.next < self.object.parts();
         goes_on && unsent && self.flying < window
     }
@@ -194,6 +208,8 @@ pub(super) struct End {
     pub first: [u64; 2],
     pub upload: Option<Arc<str>>,
     pub version: String,
+    /// Its parts could go out.
+    pub opened: bool,
     pub how: How,
     /// The step has to learn that this object sends nothing more.
     pub unspent: bool,
@@ -203,6 +219,7 @@ pub(super) struct End {
 pub(super) enum How {
     /// The target has all of it.
     Whole(Sent),
+    /// Its first request or a part has failed.
     Failed(RequestError),
     /// The step stops, and something is missing.
     Cut,
@@ -273,7 +290,7 @@ impl State {
     fn judge(&mut self, serial: u64) -> Option<End> {
         let closed = self.closed;
         let progress = self.started.get_mut(&serial)?;
-        if progress.ending || progress.flying > 0 {
+        if progress.ending.is_some() || progress.flying > 0 {
             return None;
         }
         let object = progress.object.clone();
@@ -287,7 +304,7 @@ impl State {
         } else {
             return None;
         };
-        progress.ending = true;
+        progress.ending = Some(Ending::Concludes);
         let end = End {
             serial,
             object,
@@ -295,6 +312,7 @@ impl State {
             first: progress.first.unwrap_or_default(),
             upload: progress.upload.clone(),
             version: std::mem::take(&mut progress.version),
+            opened: progress.next > 0,
             how,
             unspent: !std::mem::replace(&mut progress.spent, true),
         };
@@ -336,9 +354,9 @@ impl State {
 pub(super) struct Left {
     /// As many operations have waited.
     pub waiting: usize,
-    /// Objects that were started and that nobody has ended, and whether
-    /// somebody wanted to.
-    pub started: Vec<(End, bool)>,
+    /// Objects that were started and that nobody has ended, and how far
+    /// somebody got with that.
+    pub started: Vec<(End, Option<Ending>)>,
 }
 
 pub(super) struct Board {
@@ -353,10 +371,12 @@ pub(super) struct Board {
     lanes: usize,
     /// Somebody else finds the operations.
     fed: bool,
+    /// The requests of a read name the version that the first answer had.
+    versions: bool,
 }
 
 impl Board {
-    pub fn new(objects: usize, window: usize, lanes: usize, fed: bool) -> Self {
+    pub fn new(objects: usize, window: usize, lanes: usize, fed: bool, versions: bool) -> Self {
         Self {
             state: Mutex::new(State {
                 limits: None,
@@ -376,6 +396,7 @@ impl Board {
             window,
             lanes,
             fed,
+            versions,
         }
     }
 
@@ -522,12 +543,13 @@ impl Board {
         Ok(part)
     }
 
-    /// The object could not be started.
-    pub fn refuse(&self, serial: u64, reason: RequestError) -> Option<End> {
+    /// The object could not be started. There may be an `upload` all the same.
+    pub fn refuse(&self, serial: u64, reason: RequestError, upload: Option<String>) -> Option<End> {
         let mut state = self.state();
         let progress = state.started.get_mut(&serial)?;
         progress.flying -= 1;
         progress.failure = Some(reason);
+        progress.upload = upload.map(Into::into);
         state.judge(serial)
     }
 
@@ -554,10 +576,14 @@ impl Board {
         if part.object.creates {
             progress.sent.insert(part.number, (receipt, timing));
         }
-        if progress.version.is_empty() {
-            progress.version.push_str(version);
-        } else if !version.is_empty() && progress.version != version {
-            progress.failure.get_or_insert(RequestError::OtherVersion);
+        let known = match self.versions {
+            true => &mut progress.version,
+            false => &mut progress.seen,
+        };
+        if known.is_empty() {
+            known.push_str(version);
+        } else if !version.is_empty() && known != version {
+            progress.failure.get_or_insert(DIFFER);
         }
         state.mark(part.serial);
         state.judge(part.serial)
@@ -602,6 +628,15 @@ impl Board {
         progress.next == progress.object.parts() && !std::mem::replace(&mut progress.spent, true)
     }
 
+    /// The step has counted the object, whose upload gets dropped now. Its
+    /// place stays taken until that is over.
+    pub fn drops(&self, serial: u64, stops: bool, why: &str) {
+        if let Some(progress) = self.state().started.get_mut(&serial) {
+            let why = why.to_owned();
+            progress.ending = Some(Ending::Drops { stops, why });
+        }
+    }
+
     /// The object has ended, and its place is free.
     pub fn leave(&self, serial: u64) {
         self.state().started.remove(&serial);
@@ -636,6 +671,7 @@ impl Board {
                 first: progress.first.unwrap_or_default(),
                 upload: progress.upload,
                 version: progress.version,
+                opened: progress.next > 0,
                 how: How::Cut,
                 unspent: false,
             };

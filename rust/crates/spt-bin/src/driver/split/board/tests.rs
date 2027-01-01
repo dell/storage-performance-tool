@@ -101,7 +101,7 @@ fn an_object_has_equal_parts_and_a_rest() {
 
 #[test]
 fn started_objects_go_first_and_the_oldest_one_before_the_others() {
-    let board = Board::new(2, 2, 8, false);
+    let board = Board::new(2, 2, 8, false, true);
     let first = start(&board, object(1, 4, true));
     assert_eq!((first.number, first.upload.as_deref()), (0, Some("id1")));
     // Its window has room for one more part.
@@ -130,7 +130,7 @@ fn started_objects_go_first_and_the_oldest_one_before_the_others() {
 
 #[test]
 fn only_so_many_operations_wait() {
-    let board = Board::new(1, 1, 3, false);
+    let board = Board::new(1, 1, 3, false, true);
     start(&board, object(1, 2, true));
     for index in 2..5 {
         assert!(fetch(&board, object(index, 2, true)).is_none());
@@ -142,7 +142,7 @@ fn only_so_many_operations_wait() {
 #[test]
 fn nobody_sends_parts_before_the_object_has_started() {
     on(async {
-        let board = Board::new(0, 0, 4, false);
+        let board = Board::new(0, 0, 4, false, true);
         let (serial, _) = fetch(&board, object(1, 8, true)).unwrap();
         board.began(serial, Instant::now());
         // Nobody knows its ID yet.
@@ -153,7 +153,7 @@ fn nobody_sends_parts_before_the_object_has_started() {
         assert!(board.wait().await);
         assert_eq!(part(&board).number, 1);
         // The first request of a read is one for a part.
-        let board = Board::new(0, 0, 4, false);
+        let board = Board::new(0, 0, 4, false, true);
         let (serial, _) = fetch(&board, object(1, 8, false)).unwrap();
         board.end();
         let first = board.open(serial, None).unwrap();
@@ -165,7 +165,7 @@ fn nobody_sends_parts_before_the_object_has_started() {
 
 #[test]
 fn a_part_is_sent_again_three_times() {
-    let board = Board::new(1, 1, 1, false);
+    let board = Board::new(1, 1, 1, false, true);
     let mut next = start(&board, object(1, 2, true));
     for failures in 0..RETRIES {
         assert_eq!((next.number, next.failures), (0, failures));
@@ -182,7 +182,7 @@ fn a_part_is_sent_again_three_times() {
 
 #[test]
 fn a_failed_object_sends_nothing_more_and_ends_after_its_last_answer() {
-    let board = Board::new(1, 2, 2, false);
+    let board = Board::new(1, 2, 2, false, true);
     let mut bad = start(&board, object(1, 9, true));
     let good = part(&board);
     for _ in 0..RETRIES {
@@ -202,7 +202,7 @@ fn a_failed_object_sends_nothing_more_and_ends_after_its_last_answer() {
 
 #[test]
 fn all_parts_are_of_one_version() {
-    let board = Board::new(1, 3, 3, false);
+    let board = Board::new(1, 3, 3, false, true);
     let parts = [
         start(&board, object(1, 3, false)),
         part(&board),
@@ -216,9 +216,9 @@ fn all_parts_are_of_one_version() {
     assert!(ok(&parts[0], "v1").is_none());
     assert!(ok(&parts[1], "").is_none());
     let end = ok(&parts[2], "v2").unwrap();
-    assert!(matches!(end.how, How::Failed(RequestError::OtherVersion)));
+    assert!(matches!(end.how, How::Failed(DIFFER)));
     // A later part asks for the version of the first answer.
-    let board = Board::new(1, 1, 1, false);
+    let board = Board::new(1, 1, 1, false, true);
     let first = start(&board, object(1, 2, false));
     assert_eq!(first.version, "");
     board.succeed(&first, Receipt::default(), Timing::default(), [0; 2], "v1");
@@ -227,11 +227,22 @@ fn all_parts_are_of_one_version() {
     let end = board.succeed(&second, Receipt::default(), Timing::default(), [0; 2], "v1");
     let end = end.unwrap();
     assert!(matches!(end.how, How::Whole(_)) && end.version == "v1");
+    // Without versions, nobody asks for it or lists it.
+    for (last, same) in [("v1", true), ("v2", false), ("", true)] {
+        let board = Board::new(1, 1, 1, false, false);
+        let first = start(&board, object(1, 2, false));
+        board.succeed(&first, Receipt::default(), Timing::default(), [0; 2], "v1");
+        let second = part(&board);
+        assert_eq!(second.version, "");
+        let end = board.succeed(&second, Receipt::default(), Timing::default(), [0; 2], last);
+        let end = end.unwrap();
+        assert!(matches!(end.how, How::Whole(_)) == same && end.version.is_empty());
+    }
 }
 
 #[test]
 fn a_read_has_the_times_of_its_first_answer() {
-    let board = Board::new(1, 2, 2, false);
+    let board = Board::new(1, 2, 2, false, true);
     let parts = [start(&board, object(1, 2, false)), part(&board)];
     let end = [(900_000_000, [7, 9]), (900_000_000, [4, 12])]
         .into_iter()
@@ -249,7 +260,7 @@ fn a_read_has_the_times_of_its_first_answer() {
 
 #[test]
 fn a_stop_cuts_what_is_not_complete() {
-    let board = Board::new(3, 1, 8, false);
+    let board = Board::new(3, 1, 8, false, true);
     let sent = start(&board, object(1, 1, true));
     let half = start(&board, object(2, 2, true));
     let idle = start(&board, object(3, 2, true));
@@ -273,13 +284,13 @@ fn a_stop_cuts_what_is_not_complete() {
     let [(end, ending)] = &left.started[..] else {
         panic!("{}", left.started.len());
     };
-    assert!(*ending && end.object.index == 3);
+    assert!(*ending == Some(Ending::Concludes) && end.object.index == 3);
     on(async { assert!(!board.wait().await) });
 }
 
 #[test]
 fn a_part_that_fails_after_the_stop_is_not_sent_again() {
-    let board = Board::new(1, 1, 1, false);
+    let board = Board::new(1, 1, 1, false, true);
     let part = start(&board, object(1, 1, true));
     board.close();
     let (again, end) = board.fail(&part, RequestError::Transport);
@@ -289,20 +300,30 @@ fn a_part_that_fails_after_the_stop_is_not_sent_again() {
 
 #[test]
 fn an_object_that_does_not_start_has_no_upload() {
-    let board = Board::new(1, 1, 2, false);
+    let board = Board::new(1, 1, 2, false, true);
     let (serial, _) = fetch(&board, object(1, 1, true)).unwrap();
     board.began(serial, Instant::now());
-    let end = board.refuse(serial, RequestError::NoUpload).unwrap();
-    assert!(end.upload.is_none() && end.began.is_some());
+    let end = board.refuse(serial, RequestError::NoUpload, None).unwrap();
+    assert!(end.upload.is_none() && end.began.is_some() && !end.opened);
     assert!(matches!(end.how, How::Failed(RequestError::NoUpload)));
     board.leave(serial);
+    // The answer had the ID all the same.
+    let (serial, _) = fetch(&board, object(2, 1, true)).unwrap();
+    board.began(serial, Instant::now());
+    let end = board.refuse(serial, RequestError::Transport, Some("x".into()));
+    let end = end.unwrap();
+    assert!(end.upload.as_deref() == Some("x") && !end.opened);
+    board.drops(serial, false, "why");
+    let left = board.conclude();
+    let why = "why".into();
+    assert_eq!(left.started[0].1, Some(Ending::Drops { stops: false, why }));
     // The step stopped first.
     let (serial, _) = fetch(&board, object(2, 1, true)).unwrap();
     board.close();
     board.abandon(serial);
     assert!(board.conclude().started.is_empty());
     // Or while the target answered.
-    let board = Board::new(1, 1, 2, false);
+    let board = Board::new(1, 1, 2, false, true);
     let (serial, _) = fetch(&board, object(1, 1, true)).unwrap();
     board.began(serial, Instant::now());
     board.close();
@@ -312,7 +333,7 @@ fn an_object_that_does_not_start_has_no_upload() {
 
 #[test]
 fn the_last_part_is_announced_once() {
-    let board = Board::new(1, 2, 2, false);
+    let board = Board::new(1, 2, 2, false, true);
     let first = start(&board, object(1, 2, true));
     assert!(!board.is_spent(first.serial));
     let second = part(&board);
@@ -325,7 +346,7 @@ fn the_last_part_is_announced_once() {
 #[test]
 fn smaller_objects_pass_those_that_wait() {
     on(async {
-        let board = Board::new(1, 1, 4, false);
+        let board = Board::new(1, 1, 4, false, true);
         let large = start(&board, object(1, 1, true));
         assert!(fetch(&board, object(2, 1, true)).is_none());
         for _ in 0..10 {
@@ -350,7 +371,7 @@ fn smaller_objects_pass_those_that_wait() {
 #[test]
 fn lanes_get_operations_that_somebody_else_finds() {
     on(async {
-        let board = Board::new(0, 0, 2, true);
+        let board = Board::new(0, 0, 2, true, true);
         // Nobody is there to take one.
         assert!(timeout(SOON, board.wanted()).await.is_err());
         let lane = async {
@@ -378,7 +399,7 @@ fn lanes_get_operations_that_somebody_else_finds() {
 #[test]
 fn threads_send_every_part_once() {
     const OBJECTS: u64 = 400;
-    let board = Arc::new(Board::new(0, 0, 8, false));
+    let board = Arc::new(Board::new(0, 0, 8, false, true));
     let next = Arc::new(std::sync::atomic::AtomicU64::new(0));
     let lane = |board: Arc<Board>, next: Arc<std::sync::atomic::AtomicU64>| {
         on(async {

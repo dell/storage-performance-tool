@@ -8,6 +8,7 @@ upload may be left open.
 import csv
 import hashlib
 import json
+import socket
 import time
 import xml.etree.ElementTree as xml
 from collections import Counter
@@ -30,6 +31,7 @@ PARTS, FATES = "parts.upload.csv", "multipart.lifecycle.csv"
 PARTS_HEADER = "Phase,ItemPath,UploadId,PartNumber,StartTs,Duration[us],Latency[us],Bytes".split(",")
 FATES_HEADER = "timestamp,node,step,driver,bucket,key,upload_id,state,abort_attempted,abort_succeeded,error".split(",")
 LO = ["--storage-net-interfaces=lo"]
+SPACES = b" " * 9000
 
 
 class Server(integrity.Server):
@@ -77,7 +79,10 @@ class Storage(ranges.Storage):
 
     def refuse(self, wrong):
         """Answer with this status, or close the connection."""
-        if wrong == "cut":
+        if wrong == "gone":
+            # Nobody gets another connection.
+            self.server.socket.shutdown(socket.SHUT_RDWR)
+        if wrong in ("cut", "gone"):
             self.close_connection = True
         else:
             self.reply(wrong, b"<Error><Code>Fixture</Code></Error>")
@@ -95,7 +100,7 @@ class Storage(ranges.Storage):
             meta = {k.lower(): v for k, v in self.headers.items() if k.lower().startswith("x-amz-meta-")}
             assert set(meta) <= set(self.signed()), self.signed()
             with self.noted("INIT", path) as wrong:
-                if not isinstance(wrong, int) and wrong != "cut":
+                if not isinstance(wrong, int) and wrong not in ("cut", "gone"):
                     with server.lock:
                         server.started += 1
                         name = self.upload.format(server.started)
@@ -103,10 +108,16 @@ class Storage(ranges.Storage):
                         algorithm = self.headers.get("x-amz-checksum-algorithm")
                         server.algorithms.add(algorithm)
                         server.uploads[name] = {"path": path, "meta": meta, "parts": {}, "algorithm": algorithm}
-            if isinstance(wrong, int) or wrong == "cut":
+            if isinstance(wrong, int) or wrong in ("cut", "gone"):
                 return self.refuse(wrong)
             name = {"no-id": "", "blank-id": "<UploadId> </UploadId>"}.get(wrong, f"<UploadId>{escape(name)}</UploadId>")
             text = f"<?xml version='1.0'?><Result xmlns='http://s3.amazonaws.com/doc/2006-03-01/'><Key>k</Key>{name}</Result>"
+            if wrong in ("lost", "broken"):
+                # The upload is there, but the client does not get all of the answer.
+                self.close_connection = True
+                if wrong == "broken":
+                    self.wfile.write(f"HTTP/1.1 200 OK\r\nContent-Length: {len(text) + 1}\r\n\r\n{text}".encode())
+                return None
             return self.reply(200, text.encode())
         assert set(query) == {"uploadId"}, self.path
         (name,) = query["uploadId"]
@@ -129,9 +140,10 @@ class Storage(ranges.Storage):
                     number = server.version.format(server.completed) if server.versioned else ""
                     versions.append((number, data, upload["meta"]))
                     version = [("x-amz-version-id", number)] if number else []
-        if wrong == "refused":
+        if wrong in ("refused", "late"):
             # S3 can find out after it has begun its answer.
-            return self.reply(200, b"<?xml version='1.0'?>\n   <Error><Code>InternalError</Code></Error>")
+            spaces = SPACES if wrong == "late" else b""
+            return self.reply(200, spaces + b"<?xml version='1.0'?>\n   " + spaces + b"<Error><Code>InternalError</Code></Error>")
         if wrong:
             return self.refuse(wrong)
         self.reply(200, b"<CompleteMultipartUploadResult><ETag>x</ETag></CompleteMultipartUploadResult>", version)
@@ -152,8 +164,9 @@ class Storage(ranges.Storage):
             upload = server.uploads[name]
             assert upload["path"] == path and bool(upload["algorithm"]) == bool(sums), upload
             if wrong in (None, "no-tag"):
-                element = {name: f"Checksum{key.upper().replace('-', '')}" for key, (name, _) in CHECKSUMS.items()}
-                names = {"ETag": tag} | {element[name]: value for name, value in sums}
+                # S3 knows no MD5 there.
+                element = {name: f"Checksum{key.upper().replace('-', '')}" for key, (name, _) in CHECKSUMS.items() if key != "md5"}
+                names = {"ETag": tag} | {element[name]: value for name, value in sums if name in element}
                 with server.lock:
                     upload["parts"][number] = data, names
         if wrong not in (None, "no-tag", "blank-tag"):
@@ -233,6 +246,11 @@ class Run(stages.Run):
         uploads = Counter(row["UploadId"] for row in rows if row["Phase"] == "INIT")
         assert set(uploads.values()) <= {1} and {row["UploadId"] for row in rows} == set(uploads), rows
         return rows
+
+    def open(self, step=-1):
+        """Whose uploads the log says may still be open."""
+        log = (self.steps[step] / "errors.log").read_text()
+        return sorted(line.split(" may still be open: ") for line in log.splitlines() if " may still be open: " in line)
 
     def fates(self, step=-1, name=FATES):
         rows = self.table(name, FATES_HEADER, step)
@@ -315,8 +333,9 @@ def an_object_is_read_in_parts(run, work):
 
 @case
 def only_larger_objects_have_parts(run, work):
-    r = run(engine("create", 40, size="30KB"))
+    r = run(engine("create", 40, size="30KB"), damage=lambda *_: 503)
     assert r.code == 0 and r.count["WHOLE"] == 40 and not r.count["INIT"], (r.output, r.count)
+    assert r.custody()["requests"] == {"succeeded": 40, "failed": 0, "payloads": 40}, r.custody()
     assert "MPU" not in (r.steps[0] / "messages.log").read_text()
     # A list can have both.
     sizes = {f"/fixture/o{i:03}": [1, 30720, 30721, 0, 100000][i % 5] for i in range(40)}
@@ -382,35 +401,56 @@ def a_part_is_sent_again(run, work):
 @case
 def an_upload_that_does_not_start_has_failed(run, work):
     for more in ([], LO):
-        for wrong in (503, "cut", "no-id", "blank-id"):
-            strange = "id" in str(wrong)
-            r = run(engine("create", 9, *more), left=2 if strange else 0,
+        for wrong in (503, "cut", "no-id", "blank-id", "lost", "broken"):
+            strange, known = "id" in str(wrong), 9 if wrong == "broken" else 7
+            r = run(engine("create", 9, *more), left=2 if strange or wrong == "lost" else 0,
                     damage=lambda kind, n, *_: wrong if kind == "INIT" and n in (2, 5) else None)
             assert r.code == 0 and r.done() == [(7, 2, 7 * 102400)] and r.count["INIT"] == 9, (wrong, r.output)
-            assert r.count["PART"] == 28 and not r.count["ABORT"], r.count
+            assert r.custody()["requests"]["failed"] == 2, r.custody()
+            # One whose ID has arrived after all does not stay open.
+            assert r.count["PART"] == 28 and r.count["ABORT"] == known - 7, r.count
             errors = (r.steps[0] / "errors.log").read_text()
             assert errors.count("Upload id not found in the multipart initiation response") == strange, errors
-            assert len([row for row in r.parts() if row["Phase"] == "INIT"]) == 7
+            phases = Counter(row["Phase"] for row in r.parts())
+            assert phases["INIT"] == known and phases["ABORT"] == known - 7, phases
+            lost = {path for path, _ in r.about("INIT")} - set(r.objects) if wrong not in (503, "broken") else set()
+            assert len(r.open()) == len(lost) and all(any(path in who for who, _ in r.open()) for path in lost), (wrong, errors)
         r = run(engine("create", 5, *more), damage=lambda *_: 403)
         assert r.code == 1 and r.done() == [(0, 5, 0)] and r.count == {"INIT": 5}, (r.output, r.count)
         assert not (r.steps[0] / PARTS).exists()
+        # Many lanes look for a connection when the step stops, and each one has its place in the sums.
+        for kind in ("INIT", "PART"):
+            r = run(engine("create", 500, "--load-op-limit-fail-count=1", "--storage-driver-limit-concurrency=64",
+                           "--storage-driver-limit-multipart-objects=64", "--storage-driver-threads=4", *more),
+                    damage=lambda name, n, *_: "gone" if name == kind and n == 2 else 500 if n < 2 else None, left=None)
+            requests = r.custody()["requests"]
+            assert requests["failed"] >= 2 and r.custody()["stop"] == "FailureLimit", (r.output, r.custody())
+            if more == LO:
+                assert r.paths()["failed"] == requests["failed"], (r.paths(), requests)
 
 
 @case
 def an_upload_that_is_not_completed_is_aborted(run, work):
     for more in ([], LO):
-        for wrong in (500, "cut", "refused"):
+        for wrong in (500, "cut", "refused", "late"):
             r = run(engine("create", 9, *more), damage=lambda kind, n, *_: wrong if kind == "COMPLETE" and n in (1, 2, 7) else None)
             assert r.code == 0 and r.done() == [(6, 3, 9 * 102400)] and len(r.objects) == 6, (wrong, r.output)
             assert r.count["ABORT"] == 3 and r.count["COMPLETE"] == 9, r.count
             phases = Counter(row["Phase"] for row in r.parts())
             assert phases == {"INIT": 9, "PART": 36, "COMPLETE": 9, "ABORT": 3}, phases
             errors = (r.steps[0] / "errors.log").read_text()
-            assert errors.count("answered 2xx with S3 error code InternalError") == (wrong == "refused"), errors
+            assert errors.count("answered 2xx with S3 error code InternalError") == (wrong in ("refused", "late")), errors
         # Nobody else knows of an upload whose abort has failed too.
         r = run(engine("create", 3, *more), left=1,
                 damage=lambda kind, n, *_: 500 if n == 1 and kind in ("COMPLETE", "ABORT") else None)
         assert r.code == 0 and r.done()[0][:2] == (2, 1), r.output
+        (path, _), *_ = r.about("ABORT")
+        ((who, why),) = r.open()
+        assert who.endswith(f"the upload 1/+ &=~ of {path}") and why == "completion failed: HTTP 500; abort failed: HTTP 500", (who, why)
+        # It is gone if nobody knows it.
+        r = run(engine("create", 3, *more), left=1,
+                damage=lambda kind, n, *_: {"COMPLETE": 500, "ABORT": 404}.get(kind) if n == 1 else None)
+        assert r.code == 0 and r.done()[0][:2] == (2, 1) and not r.open(), r.output
 
 
 @case
@@ -426,10 +466,11 @@ def a_read_needs_all_its_parts(run, work):
         assert r.code == 0 and r.done()[0][:2] == (8, 1), r.output
         # The other parts of it are not worth any request.
         assert len([path for path, _ in r.about("RANGE") if path == gone]) <= 4 * 4, r.about("RANGE")
-        # The last byte is missing, so nobody can have all of them.
-        small = {path: [("", v[0][1][:-1], {})] for path, v in objects.items()}
-        r = run(read(work, objects, *more), objects=small)
-        assert r.code == 1 and r.done()[0][:2] == (0, 9), r.output
+        # The last byte is missing, or there is another one, so nobody has all of them.
+        for change in (lambda data: data[:-1], lambda data: data + b"x"):
+            others = {path: [("", change(v[0][1]), {})] for path, v in objects.items()}
+            r = run(read(work, objects, *more), objects=others)
+            assert r.code == 1 and r.done()[0][:2] == (0, 9), r.output
 
 
 def drawn_out(late=lambda number, seconds: number >= 9):
@@ -478,6 +519,14 @@ def a_read_that_is_cut_has_not_failed(run, work):
         counts = r.custody()
         assert r.code == 0 and counts["failed"] == 0 and counts["cut"] == 2 and counts["accepted"] > 2, (r.output, counts)
         assert counts["unattempted"] >= 0 and not r.count["ABORT"]
+        # That says nothing about the reads before it.
+        two, out = stored(2, 300000), work.with_name(work.name + "-out.csv")
+        out.unlink(missing_ok=True)
+        r = run(read(work, two, "--load-step-limit-time=1s", "--load-op-recycle-mode=true", f"--item-output-file={out}", *more),
+                objects=two, damage=lambda kind, n, *_: time.sleep(0.7) if n > 20 else None)
+        counts = r.custody()
+        assert r.code == 0 and counts["failed"] == 0 < counts["cut"] and counts["accepted"] >= 2, (r.output, counts)
+        assert sorted(listed(out)) == sorted(two) and counts["listed"] == 2, (listed(out), counts)
 
 
 @case
@@ -492,7 +541,22 @@ def what_has_no_answer_in_time_stays_open(run, work):
         counts = json.loads((r.steps[0] / "custody.json").read_text())
         assert r.code == 1 and counts["unresolved"] - counts.get("cut", 0) == 1 and not counts["terminally_reconciled"], (r.output, counts)
         states = Counter((row["state"], row["abort_attempted"]) for row in r.fates())
-        assert states["stop_orphaned", "false"] == 1, states
+        assert states["stop_orphaned", "false"] == 1 and len(r.open()) == 1, (states, r.open())
+        # Neither has one that is not dropped in time, whose object has failed or was cut all the same.
+        for bad, state in ((2, "failed_orphaned"), (0, "stop_orphaned")):
+            slow = drawn_out()
+            def stuck(kind, n, path, part):
+                if kind == "ABORT":
+                    time.sleep(4)
+                return 503 if kind == "COMPLETE" and n <= bad else slow(kind, n, path, part)
+            r = run(engine("create", 0, "--load-step-limit-time=1s", "--load-op-wait-limit=1", "--storage-driver-limit-multipart-objects=4",
+                           "--storage-integrity-mode=metadata", *more, size="300KB"), damage=stuck, left=None)
+            counts, fates = r.custody(), r.fates()
+            assert r.code == 0 and counts["failed"] == bad and counts["cut"] > 0, (r.output, counts)
+            left = [row for row in fates if row["state"] == state]
+            assert len(left) == (bad or counts["cut"]) and {(row["abort_attempted"], row["abort_succeeded"]) for row in left} == {("true", "false")}, fates
+            assert all(row["error"].endswith("; the step ended before the target had answered the abort") for row in left), left
+            assert len(r.open()) == bad + counts["cut"], r.open()
 
 
 @case
@@ -546,6 +610,10 @@ def a_mixed_step_has_parts_too(run, work):
         sizes = {row["OpType"]: int(row["Size"]) for row in r.rows()}
         assert sizes["CREATE"] == rows["CREATE"] * 10240 and sizes["DELETE"] == sizes["STAT"] == 0, sizes
         assert r.custody()["requests"]["payloads"] == r.count["PART"] + r.count["RANGE"], r.custody()
+        # An answer without any content is no payload.
+        r = run(mixed.script(work, weights, {}, "--load-op-limit-count=200", "--item-data-ranges-threshold=3KB",
+                             "--storage-net-http-read-metadata-only=true", *more, pool=pool), objects=objects)
+        assert r.code == 0 and not r.count["RANGE"] and r.custody()["requests"]["payloads"] == r.count["PART"] > 0, (r.output, r.custody())
 
 
 @case
@@ -572,6 +640,13 @@ def integrity_metadata_covers_all_parts(run, work):
             note = "item.data.ranges.threshold has no effect here, each object is read whole to verify it"
             assert note in (r.steps[0] / "messages.log").read_text() and r.performance("read_verify") == (20, 20 * 102400)
             integrity.discard(path), integrity.discard(path.with_name(path.name + ".out.csv"))
+        # As in v5, the digests of the parts are another pass over the objects, also with the algorithm of the metadata.
+        for name in ("sha256", "crc32c"):
+            for size, passes in (("100KB", 9), ("20KB", 9 if name == "crc32c" else 0)):
+                r = run(integrity.create(work, 9, *parted, *checksum(name), *more, size=size))
+                (row,) = r.table("integrity.performance.csv", integrity.PERFORMANCE)
+                assert r.code == 0 and int(row["additional_payload_passes"]) == passes, (name, size, r.output, row)
+                integrity.discard(work.with_name(work.name + ".csv"))
         bad = lambda kind, n, path, part: 500 if kind == "COMPLETE" and n == 2 or kind == "ABORT" and n == 1 else None
         r = run(integrity.create(work, 9, *parted, *more, size="100KB"), damage=bad, left=1)
         path = work.with_name(work.name + ".csv")
@@ -667,6 +742,13 @@ def all_parts_are_of_one_version(run, work):
         assert r.code == 0 and set(asked) == {"", "new"} and asked["new"] > 0, (r.output, asked)
         r = run([*args, *named], objects=both, versioned=True, damage=lambda kind, n, *_: "other" if n == 6 else None)
         assert r.code == 0 and r.done()[0][:2] == (12, 0) and r.count["RANGE"] == 49, (r.output, r.done())
+        # Without the setting, nobody asks for versions or lists them, but the parts still belong together.
+        for wrong, lost in ((None, 0), ("other", 1)):
+            r = run(read(work, both, f"--item-output-file={out}", *more), objects=both, versioned=True,
+                    damage=lambda kind, n, *_: wrong if n == 6 else None)
+            assert r.code == 0 and r.done()[0][:2] == (12 - lost, lost), (r.output, r.done())
+            assert {part[2] for _, part in r.about("RANGE")} == {""} and set(listed(out)) <= set(both), r.about("RANGE")
+            out.unlink()
 
 
 @case
@@ -705,6 +787,11 @@ def workers_have_logs_of_their_own(run, work):
             r = run(read(work, objects, *more, *workers.args), objects=objects)
             assert r.code == 0 and r.done() == [(59, 0, 59 * 102400)] and r.count["RANGE"] == 236, r.output
             assert not list(r.steps[0].glob("parts.upload*"))
+            # Some of them may have small objects only.
+            for large in (lambda i: i % 3 == 0, lambda i: i < 10):
+                objects = {f"/fixture/o{i:03}": [("", b"x" * (100000 if large(i) else 10), {})] for i in range(30)}
+                r = run(read(work, objects, *more, *workers.args), objects=objects)
+                assert r.code == 0 and r.custody()["requests"] == {"succeeded": 60, "failed": 0, "payloads": 60}, (r.output, r.custody())
             # Every one of them is cut short.
             slow = ["--load-step-limit-time=2s", "--storage-driver-limit-multipart-objects=2"]
             r = run(engine("create", 0, *slow, *more, *workers.args, size="300KB"), damage=drawn_out(lambda _, seconds: seconds > 1))

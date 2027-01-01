@@ -324,7 +324,7 @@ impl Flags {
         let whole = Whole::of(workload, existing, || self.mixed.whole());
         let objects = (self.object_size(workload), self.object_size.is_some());
         let parts = (self.parts).resolve(env, whole, objects, overrides, &mut run.warnings)?;
-        if workload == Workload::WriteVerify && parts.size.is_some() {
+        if workload == Workload::WriteVerify && parts.apart {
             run.notes.push("Integrity notice: each multipart object is fully pre-hashed before multipart initiation.".into());
         }
         if let Some(name) = self.checksum.as_deref().or(env.get("SPT_CHECKSUM")) {
@@ -337,7 +337,7 @@ impl Flags {
                         KNOWN.join(", ")
                     ));
                 }
-                if workload == Workload::WriteVerify && (name != "sha256" || parts.size.is_some()) {
+                if workload == Workload::WriteVerify && (name != "sha256" || parts.apart) {
                     run.notes.push("Integrity notice: the selected transport checksum requires an additional payload digest pass; see integrity.performance.csv.".into());
                 }
                 run.engine_args.extend([

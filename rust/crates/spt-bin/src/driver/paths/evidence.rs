@@ -76,9 +76,12 @@ pub(crate) fn agree(
                 && unresolved <= c.unresolved
                 && unfinished <= left
         }
-        // An object can have several of them under way.
+        // An object can have several of them under way, and one that has failed
+        // an abort. Those that never went out can be of an object that has not
+        // started.
         Some(Requests::Parts(all)) => {
-            (succeeded, failed) == (all.succeeded, all.failed) && (unfinished == 0 || left > 0)
+            let open = left.saturating_add(c.failed);
+            (succeeded, failed) == (all.succeeded, all.failed) && (unresolved == 0 || open > 0)
         }
     }
 }

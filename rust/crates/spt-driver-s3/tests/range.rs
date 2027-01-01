@@ -8,7 +8,7 @@ use tokio::net::TcpListener;
 
 /// Answer a read of the bytes 4 to 6 with `answer`. Also the payload that
 /// came, and whether the connection can have another request.
-async fn read(answer: &[u8]) -> (Result<(), RequestError>, u64, bool) {
+async fn ask(mut reply: Reply, answer: &[u8]) -> (Result<(), RequestError>, Reply, bool) {
     let server = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let config = json!({"storage":{"net":{
         "node":{"addrs":["127.0.0.1"], "port":server.local_addr().unwrap().port()},
@@ -32,15 +32,23 @@ async fn read(answer: &[u8]) -> (Result<(), RequestError>, u64, bool) {
         drop(stream);
         None
     };
-    let span = Span::new(4, 3).unwrap();
-    let (mut reply, mut version) = (Reply::new(span), String::new());
+    let mut version = String::new();
     assert!(!reply.was_sent());
     let (result, _stream) = tokio::join!(
-        client.read_range("/bucket/a b", &mut version, span, &mut reply),
+        client.read_range("/bucket/a b", &mut version, &mut reply),
         peer
     );
     assert!(reply.was_sent());
-    (result, reply.received(), client.try_reuse())
+    (result, reply, client.try_reuse())
+}
+
+fn span() -> Span {
+    Span::new(4, 3).unwrap()
+}
+
+async fn read(answer: &[u8]) -> (Result<(), RequestError>, u64, bool) {
+    let (result, reply, reuse) = ask(Reply::new(span()), answer).await;
+    (result, reply.received(), reuse)
 }
 
 async fn answer(head: &str, body: &str) -> (Result<(), RequestError>, u64, bool) {
@@ -53,6 +61,7 @@ fn refused(reason: &'static str) -> Result<(), RequestError> {
 
 const RANGE: &str = "its Content-Range is not the requested one";
 const LENGTH: &str = "its Content-Length is not that of the range";
+const SIZE: &str = "the object does not have the size that its list says";
 const FRAMING: &str = "it is not valid HTTP";
 
 #[tokio::test]
@@ -65,6 +74,27 @@ async fn the_size_of_the_object_can_be_another_one() {
     ] {
         let head = format!("206 Partial Content\r\nContent-Range: {range}\r\nContent-Length: 3");
         assert_eq!(answer(&head, "abc").await, (Ok(()), 3, true), "{range}");
+    }
+}
+
+#[tokio::test]
+async fn a_part_belongs_to_an_object_of_its_size() {
+    for (size, versions, expected, version) in [
+        ("10", "x-amz-version-id: v1\r\n", Ok(()), "v1"),
+        (
+            "*",
+            "x-amz-version-id: v1\r\nx-amz-version-id: v2\r\n",
+            Ok(()),
+            "",
+        ),
+        ("11", "", refused(SIZE), ""),
+        ("7", "", refused(SIZE), ""),
+    ] {
+        let answer = format!(
+            "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 4-6/{size}\r\n{versions}Content-Length: 3\r\n\r\nabc"
+        );
+        let (result, mut reply, _) = ask(Reply::of_part(span(), 10), answer.as_bytes()).await;
+        assert_eq!((result, &*reply.version()), (expected, version), "{size}");
     }
 }
 

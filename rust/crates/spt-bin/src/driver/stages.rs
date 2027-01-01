@@ -597,6 +597,13 @@ impl Stage {
         }
     }
 
+    /// Likewise, but the stop has cut the operation off.
+    fn cut(&self, index: u64) {
+        if let Some(from) = &self.from {
+            from.finish(index, false);
+        }
+    }
+
     /// The load starts no further operation because of `stop`, and may still
     /// wait for some. Stop those that have nothing more to do without it.
     pub fn stopped(&self, stop: Stop) {
@@ -735,6 +742,14 @@ pub(crate) fn settle(plan: &Plan, index: u64, row: u64, succeeded: bool) {
         plan.items.forget_version(row);
     }
     stage.settle(index, row, succeeded);
+}
+
+/// Likewise, but the stop has cut the operation off. What the one before it
+/// said about the object still holds.
+pub(crate) fn cut(plan: &Plan, index: u64) {
+    if let Some(stage) = &plan.stage {
+        stage.cut(index);
+    }
 }
 
 impl<C> Drop for StagedLane<C> {

@@ -61,6 +61,8 @@ pub struct Plan {
     pub deletes: Option<deletes::Deletes>,
     /// Only if the step sends large objects in parts.
     pub split: Option<split::Split>,
+    /// How it would do that, also if it has no such objects.
+    pub parts: Option<split::Settings>,
 }
 
 impl Plan {

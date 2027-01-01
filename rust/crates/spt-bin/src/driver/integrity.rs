@@ -46,8 +46,10 @@ pub(crate) struct Settings {
     exact: Option<u64>,
     selection: Option<Selection>,
     run_id: i64,
-    /// Whether the checksum of a request is not the digest of its object, so
-    /// that each object is read twice before it is sent.
+    /// Whether requests have a checksum beside the digest of their object.
+    sums: bool,
+    /// It is never that digest, so that each object is read twice before it is
+    /// sent. Otherwise, this only goes for those in parts.
     twice: bool,
     identity: Identity,
 }
@@ -195,15 +197,15 @@ impl Settings {
         }
         let text = |value: &Value| value.as_str().unwrap_or_default().to_owned();
         let checksum = &v["storage"]["checksum"];
+        let sums = op == OpType::Create && checksum["enabled"] == true;
         Ok(Some(Self {
             selected: None,
             origin,
             exact,
             selection,
             run_id,
-            twice: op == OpType::Create
-                && checksum["enabled"] == true
-                && checksum["algorithm"] != ALGORITHM,
+            sums,
+            twice: sums && checksum["algorithm"] != ALGORITHM,
             identity: Identity {
                 node: std::env::var("HOSTNAME")
                     .ok()
@@ -250,6 +252,8 @@ fn origin(input: &Value, op: OpType, run_id: i64) -> Result<Option<Origin>, Stri
 #[derive(Clone, Copy, Default)]
 struct Hashing {
     objects: u64,
+    /// Those of them that are sent in parts.
+    parted: u64,
     bytes: u64,
     time: Duration,
 }
@@ -257,6 +261,7 @@ struct Hashing {
 impl Hashing {
     fn add(&mut self, other: Self) {
         self.objects += other.objects;
+        self.parted += other.parted;
         self.bytes += other.bytes;
         self.time += other.time;
     }
@@ -486,10 +491,10 @@ impl Evidence {
                     .copied()
                     .or_else(|| self.first_hash.get().map(Instant::elapsed))
                     .map(|delay| delay.as_secs_f64()),
-                passes: if self.settings.twice {
-                    total.objects
-                } else {
-                    0
+                passes: match &self.settings {
+                    Settings { twice: true, .. } => total.objects,
+                    Settings { sums: true, .. } => total.parted,
+                    _ => 0,
                 },
             };
             let identity = &self.settings.identity;
@@ -986,6 +991,7 @@ impl Checker {
         let metadata = Metadata::of(payload);
         self.hashing.add(Hashing {
             objects: 1,
+            parted: 0,
             bytes: metadata.size,
             time: start.elapsed(),
         });
@@ -1003,6 +1009,7 @@ impl Checker {
         let (metadata, time) = pieces.metadata();
         self.hashing.add(Hashing {
             objects: 1,
+            parted: 1,
             bytes: metadata.size,
             time,
         });
@@ -1114,6 +1121,7 @@ impl Checker {
         if !cut {
             self.hashing.add(Hashing {
                 objects: 1,
+                parted: 0,
                 bytes: verdict.actual.size,
                 time: verdict.hashing,
             });
@@ -1316,6 +1324,7 @@ mod tests {
             exact: None,
             selection: None,
             run_id: 7,
+            sums: false,
             twice: false,
             identity: Identity {
                 node: "local".into(),

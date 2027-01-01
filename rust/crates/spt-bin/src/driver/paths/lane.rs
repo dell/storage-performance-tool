@@ -5,7 +5,6 @@ use crate::driver::{
     integrity::{Checker, Judge, Subject, Transport},
     mixed::{Choice, Mix},
 };
-use spt_core::range::Span;
 use spt_data::PreparedPayload;
 use spt_driver_s3::{
     Named, list,
@@ -590,7 +589,11 @@ impl Carrier for Lane {
     }
 
     fn leave(&mut self) {
-        self.pending = None;
+        // One that had its memory is an attempt.
+        let loaded = self.rdma.as_ref().is_some_and(|lane| lane.is_loaded());
+        if self.pending.take().is_some() && loaded {
+            self.slots[self.active].counts.interrupted += 1;
+        }
         let _ = self.withdraw();
         if let Some(epoch) = self.epoch.take() {
             let route = self.slots[self.active].route;
@@ -602,13 +605,12 @@ impl Carrier for Lane {
         &mut self,
         path: &str,
         version: &mut String,
-        span: Span,
         reply: &mut Reply,
     ) -> Result<(), RequestError> {
         self.pending = Some(Attempt::Carried);
         let slot = &mut self.slots[self.active];
-        let result = slot.client.read_range(path, version, span, reply).await;
-        self.carried(result.is_ok(), span.length());
+        let result = slot.client.read_range(path, version, reply).await;
+        self.carried(result.is_ok(), reply.span().length());
         if result.is_ok() && self.rdma.is_some() {
             self.slots[self.active].counts.over_http += 1;
         }
@@ -696,7 +698,7 @@ impl Carrier for Lane {
 
 impl Drop for Lane {
     fn drop(&mut self) {
-        if let Some(attempt) = self.pending {
+        if let Some(attempt) = self.pending.take() {
             let counts = &mut self.slots[self.active].counts;
             match attempt {
                 Attempt::Queued => counts.interrupted += 1,

@@ -224,8 +224,8 @@ pub(crate) struct Finished<'a> {
 }
 
 /// Where the operations of a load or a step are, the number of items that it
-/// `listed`, if that is not each success, and its requests, if it has objects
-/// in parts.
+/// `listed`, if that is not each success, and its requests, if large objects
+/// have parts.
 fn custody(report: &Report, listed: Option<u64>, parts: Option<split::Requests>) -> Value {
     let c = report.totals;
     let mut custody = json!({"selected":c.selected,"attempted":c.attempted(),"accepted":c.accepted,"failed":c.failed,
@@ -362,7 +362,10 @@ pub(crate) fn finish(
         note(dir, id, &notes)?;
     }
     let listed = loads.iter().filter_map(|load| load.step.plan.listed());
-    let parts = |load: &Finished<'_>| load.step.plan.split.as_ref().map(Split::requests);
+    let parts = |load: &Finished<'_>| {
+        let Finished { step, report, .. } = load;
+        split::requests(&step.plan, &step.metrics, &report.totals)
+    };
     let mut total = custody(
         report,
         listed.reduce(|sum, n| sum + n),

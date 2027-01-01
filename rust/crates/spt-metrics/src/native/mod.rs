@@ -391,6 +391,14 @@ impl StepMetrics {
         })
     }
 
+    /// The successful operations of some types.
+    pub fn successes(&self, of: impl Fn(OpType) -> bool) -> u64 {
+        let wanted = self.operations().filter(|m| of(m.op_type));
+        wanted
+            .map(|m| Counts::read(m.meters.shards()).success)
+            .sum()
+    }
+
     /// Arm at count limit or input exhaustion. Keep sweeping during drain.
     pub fn mark_scheduling_ended(&self) {
         for metrics in self.operations() {

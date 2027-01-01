@@ -192,7 +192,11 @@ impl Visitor for Reply {
         }
     }
 
-    fn body(&mut self, part: &[u8]) {
+    fn body(&mut self, mut part: &[u8]) {
+        if self.body.is_empty() {
+            // S3 keeps a connection open with spaces.
+            part = part.trim_ascii_start();
+        }
         let room = MAX_BYTES - self.body.len();
         self.body.extend_from_slice(&part[..part.len().min(room)]);
     }
@@ -222,7 +226,7 @@ impl Reply {
 
     /// For [RequestError::NoUpload].
     pub fn beginning(&self) -> String {
-        let text = String::from_utf8_lossy(self.body.trim_ascii_start());
+        let text = String::from_utf8_lossy(&self.body);
         text.chars().take(EXCERPT).collect()
     }
 
@@ -270,12 +274,12 @@ fn upload_id(text: &[u8]) -> Option<String> {
 /// late that it cannot complete an upload, and keeps the connection open with
 /// spaces until then.
 fn refusal(body: &[u8]) -> Option<Refusal> {
-    let body = &body[..body.len().min(ERROR_BYTES)];
     let mut rest = body.trim_ascii_start();
     if let Some(declaration) = rest.strip_prefix(b"<?xml") {
         let end = find(declaration, b"?>")?;
         rest = declaration[end + 2..].trim_ascii_start();
     }
+    let rest = &rest[..rest.len().min(ERROR_BYTES)];
     let rest = rest.strip_prefix(b"<Error")?;
     if !matches!(rest.first()?, b'>' | b'/' | b' ' | b'\t' | b'\r' | b'\n') {
         return None;
@@ -307,7 +311,7 @@ impl Client {
     pub fn expect_part(&self, reply: &mut Reply) {
         let options = self.credentials.options.as_ref();
         let checksum = options.and_then(|options| options.checksum);
-        reply.wanted = checksum.map(|kind| (kind.header(), kind.element()));
+        reply.wanted = checksum.and_then(|kind| Some((kind.header(), kind.element()?)));
     }
 
     /// Put `content` at the target as a part of the object at `path`.
@@ -375,14 +379,18 @@ impl Client {
             200..300 => {}
             status => return Err(RequestError::Http(status)),
         }
-        if let Action::Complete { .. } = action
-            && let Some(refusal) = refusal(&reply.body)
-        {
-            let passes = refusal.passes;
-            reply.refusal = Some(refusal);
-            return Err(RequestError::Refused { passes });
+        match action {
+            Action::Start { .. } => reply.upload().map(drop),
+            Action::Complete { .. } => match refusal(&reply.body) {
+                Some(refusal) => {
+                    let passes = refusal.passes;
+                    reply.refusal = Some(refusal);
+                    Err(RequestError::Refused { passes })
+                }
+                None => Ok(()),
+            },
+            Action::Abort { .. } => Ok(()),
         }
-        Ok(())
     }
 }
 
@@ -485,8 +493,19 @@ mod tests {
         }
         let long = format!("<Error><Code>{}</Code></Error>", "a".repeat(65));
         assert_eq!(of(&long), found("(unreadable)", false));
-        let late = format!("{}<Error><Code>a</Code></Error>", " ".repeat(ERROR_BYTES));
-        assert_eq!(of(&late), None);
+        let late = " ".repeat(ERROR_BYTES);
+        for start in ["", "<?xml version=\"1.0\"?>"] {
+            let late = format!("{start}{late}<Error><Code>a</Code></Error>");
+            assert_eq!(of(&late), found("a", false));
+        }
+        // However long it takes, and however the answer comes.
+        let mut reply = Reply::default();
+        for _ in 0..3 {
+            reply.body(" ".repeat(MAX_BYTES).as_bytes());
+        }
+        reply.body(b" \n<Err");
+        reply.body(b"or><Code>a</Code></Error>");
+        assert_eq!(refusal(&reply.body).unwrap().code, "a");
     }
 
     #[test]

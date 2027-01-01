@@ -1,7 +1,6 @@
 //! Lanes of a route that carry the requests of others, for a part of an object
 //! or to delete several ones.
 use super::{deletes::Request, integrity::Checker, mixed::Choice};
-use spt_core::range::Span;
 use spt_driver_s3::{
     Client, RequestError,
     multipart::{self, Action, Part},
@@ -24,12 +23,11 @@ pub(crate) trait Carrier: Connection {
     fn open(&mut self) -> impl Future<Output = Result<(), RequestError>>;
     /// There is nothing to request there any more.
     fn leave(&mut self) {}
-    /// Send one request on this connection.
+    /// Send one request for the range of `reply` on this connection.
     fn read(
         &mut self,
         path: &str,
         version: &mut String,
-        span: Span,
         reply: &mut range::Reply,
     ) -> impl Future<Output = Result<(), RequestError>>;
     /// Likewise, to delete objects.
@@ -80,11 +78,10 @@ impl<C: Direct> Carrier for C {
         &mut self,
         path: &str,
         version: &mut String,
-        span: Span,
         reply: &mut range::Reply,
     ) -> Result<(), RequestError> {
         let client = self.client_mut();
-        client.read_range(path, version, span, reply).await
+        client.read_range(path, version, reply).await
     }
 
     async fn remove(&mut self, request: &mut Request) -> Result<(), RequestError> {

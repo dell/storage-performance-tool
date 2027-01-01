@@ -9,7 +9,6 @@ use super::{
     integrity::Checker,
     mixed::Choice,
 };
-use spt_core::range::Span;
 use spt_driver_s3::{
     RequestError,
     multipart::{self, Action, Part},
@@ -84,10 +83,9 @@ impl<C: Carrier> Carrier for Lane<C> {
         &mut self,
         path: &str,
         version: &mut String,
-        span: Span,
         reply: &mut Reply,
     ) -> Result<(), RequestError> {
-        self.0.read(path, version, span, reply).await
+        self.0.read(path, version, reply).await
     }
 
     async fn remove(&mut self, request: &mut Request) -> Result<(), RequestError> {

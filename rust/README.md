@@ -604,16 +604,16 @@ have started before they start others. Two options set limits:
 | `--mpu-concurrent-objects N` | Objects that are under way at the same time. |
 | `--mpu-concurrent-parts N` | Parts of one object that are under way at the same time. |
 
-Other runs say that they ignore the part size. In a script or on the engine command, the
-settings are `item.data.ranges.threshold` and `storage.driver.limit.multipart.objects`
-and `parts`. They also apply to mixed steps, to the loads of a pipeline or a weighted
-step, and to a `read` with `--items-file`.
+`read-verify` refuses these options, and other runs say that they ignore them. In a
+script or on the engine command, the settings are `item.data.ranges.threshold` and
+`storage.driver.limit.multipart.objects` and `parts`. They also apply to mixed steps, to
+the loads of a pipeline or a weighted step, and to a `read` with `--items-file`.
 
 - As in v5, an object counts as one operation when it is complete, and the bytes of a
   part when it has arrived, even if the object fails later. The distributions of
   durations and latencies have a value for each part and one for each object. For an
   upload, this is the time of the request that completes it. For a read, it is the time
-  from the first request to the last answer, with the latency of the first answer.
+  from the first request to the last answer, with the latency of the first good answer.
 - The rate limit counts objects. A limit on the count or the bytes is checked before an
   object starts.
 - A failed request for a part is sent again, up to three times for each part. If that
@@ -622,6 +622,8 @@ step, and to a `read` with `--items-file`.
 - The answer to a completion can have the status 200 and an error. Then the object has
   failed. So has one whose completion got no answer, although the service may have put it
   together.
+- A read fails if the object does not have the size that the list says, or if two of its
+  ranges are of different versions.
 - Checksums, [integrity metadata](#verify-object-integrity), headers, tags, versions,
   bucket sets, endpoint selection, `--interfaces` and [workers](#run-a-distributed-step)
   work as with whole objects. Each part has its own checksum, and the integrity metadata
@@ -636,7 +638,7 @@ step, and to a `read` with `--items-file`.
 When a step stops, an upload whose parts have all been sent is completed and counts. SPT
 aborts the others. They count as `unresolved`, and not as failures. In the same way, a
 read whose ranges have all been requested finishes, and others are unresolved.
-`custody.json` has these fields for a load with parts:
+`custody.json` has these fields for a load with a part size:
 
 | Field | Meaning |
 |---|---|
@@ -644,14 +646,18 @@ read whose ranges have all been requested finishes, and others are unresolved.
 | `cut` | Unresolved objects that the stop has cut off. Missing if there are none. |
 | `reconciled` | Whether the outcome of all other objects is known. Only with `cut`. |
 
-`parts.upload.csv` in the step directory has a row for each answer about an upload, with
-the columns of v5: `INIT`, the `PART`s with their `COMPLETE`, and `ABORT`. A step with
+`parts.upload.csv` in the step directory has the columns of v5. It has an `INIT` row for
+each upload whose ID is known, the `PART`s with their `COMPLETE`, and `ABORT`. The last
+two are there even if they failed, unless there was no connection for them. A step with
 integrity metadata also writes `multipart.lifecycle.csv`, with the fate of each upload.
-`failed_orphaned` and `stop_orphaned` are uploads that may still take up space on the
-service, because their abort failed or was not sent. With workers, both files have the
-rows of all of them, and each worker has its own, such as
-`parts.upload.node-001.csv`. Delete uploads that were left behind with a lifecycle rule
-of the bucket.
+With workers, both files have the rows of all of them, and each worker has its own, such
+as `parts.upload.node-001.csv`.
+
+An upload can stay open on the service and take up space there, if its abort fails, if
+the drain ends first, or if the answer that started it was lost. `errors.log` has a
+warning with the object, and the ID if it is known, for each of the first 100 of them,
+and then their number. In `multipart.lifecycle.csv` they are `failed_orphaned` or
+`stop_orphaned`. A lifecycle rule of the bucket can delete such uploads.
 
 These points differ from v5:
 

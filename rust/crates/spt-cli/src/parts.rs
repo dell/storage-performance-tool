@@ -30,6 +30,8 @@ fn limit() -> clap::builder::RangedI64ValueParser<u32> {
 pub(super) struct Parts {
     /// Of the phases that store or read objects in parts.
     pub size: Option<String>,
+    /// As far as anybody knows, some objects are larger than that.
+    pub apart: bool,
     /// Ranges of objects cannot be in parts. This is also set if the run
     /// ignores the flag.
     pub conflicts: bool,
@@ -81,6 +83,7 @@ impl PartFlags {
         })?;
         let mut parts = Parts {
             size: None,
+            apart: false,
             conflicts: typed.is_some() || whole.is_none(),
             limits: limits.map(|(_, limit)| limit),
         };
@@ -99,6 +102,7 @@ impl PartFlags {
                 ));
             }
             parts.size = Some(size.to_owned());
+            parts.apart = !small;
             return Ok(parts);
         };
         let mut names = vec![format!("{source}{size}")];
