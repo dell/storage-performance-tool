@@ -318,6 +318,16 @@ def an_upload_that_nobody_knows_is_told(run, work):
             assert f"{open_ - own} multipart upload(s) may still be open at the target" in said(r), (args, said(r))
             assert errors.count("whose ID is not known, may still be open") == own, errors
 
+        class Leaves(multipart.Storage):
+            def reply(self, *args, **settings):
+                # The client gets no other connection to try it again.
+                self.leave() if "uploads" in self.path else super().reply(*args, **settings)
+
+        r = run([*multipart.engine("create", 1, part=0), *args], kind=by_sdk(multipart), storage=Leaves, left=1)
+        errors = (r.steps[0] / "errors.log").read_text()
+        assert r.code == 1 and r.count["INIT"] == 1, (r.output, r.count)
+        assert (said(r) + errors).count("may still be open") == 1, (args, said(r), errors)
+
 
 class Crowded(multipart.Storage):
     """Once the bucket is there, connections to the service neither succeed nor fail."""
