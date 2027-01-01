@@ -34,6 +34,10 @@ impl Connection for Client {
         }
     }
 
+    fn has_failed(&mut self) -> bool {
+        false
+    }
+
     async fn issue(&mut self, _: u64) -> Result<Sample, Failure> {
         self.0.issued.lock().unwrap().push(Instant::now());
         Ok(Sample {

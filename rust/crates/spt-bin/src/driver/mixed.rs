@@ -593,6 +593,10 @@ impl MixedLane {
 }
 
 impl Connection for MixedLane {
+    fn has_failed(&mut self) -> bool {
+        false
+    }
+
     async fn issue(&mut self, index: u64) -> Result<Sample, Failure> {
         let plan = self.plan.clone();
         let mix = plan.mix.as_ref().expect("a mixed step");

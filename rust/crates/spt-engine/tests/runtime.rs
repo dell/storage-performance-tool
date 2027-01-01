@@ -27,6 +27,10 @@ struct Lane {
 }
 
 impl Connection for Lane {
+    fn has_failed(&mut self) -> bool {
+        false
+    }
+
     async fn issue(&mut self, index: u64) -> Result<Sample, Failure> {
         self.seen.lock().unwrap().push(index);
         if self.slow {

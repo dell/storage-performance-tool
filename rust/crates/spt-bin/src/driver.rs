@@ -181,6 +181,10 @@ pub struct Lane {
 }
 
 impl Connection for Lane {
+    fn has_failed(&mut self) -> bool {
+        false
+    }
+
     async fn issue(&mut self, index: u64) -> Result<Sample, Failure> {
         let plan = &self.plan;
         let row = plan.row(index);

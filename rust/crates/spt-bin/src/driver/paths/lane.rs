@@ -335,6 +335,10 @@ impl Connection for Lane {
         }
     }
 
+    fn has_failed(&mut self) -> bool {
+        false
+    }
+
     async fn issue(&mut self, _: u64) -> Result<Sample, Failure> {
         let plan = &self.plan;
         let slot = &mut self.slots[self.active];

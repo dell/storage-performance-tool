@@ -1161,6 +1161,10 @@ impl Connection for Lane {
         self.checker.ready()
     }
 
+    fn has_failed(&mut self) -> bool {
+        false
+    }
+
     async fn issue(&mut self, index: u64) -> Result<Sample, Failure> {
         let items = &self.plan.items;
         let index = self.plan.row(index);

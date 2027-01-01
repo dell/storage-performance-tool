@@ -31,19 +31,21 @@ impl Counts {
         if ended.and_then(|n| n.checked_add(tries)).is_none() {
             return false;
         }
-        // Every read can have failed so often before its last request. Without
-        // a request, one on a bound path can also lose its connection.
-        let most = u64::from(settings.retries)
-            .saturating_mul(failed.saturating_add(accepted + unresolved))
-            .saturating_add(failed)
-            .saturating_add(totals.unattempted);
         // Each of these had a request. One without an answer may have had
         // none, because there was no connection.
         let answered = accepted + attempts.http + attempts.invalid;
         let Some(other) = self.requests.checked_sub(answered) else {
             return false;
         };
-        let lost = self.wasted > 0 && attempts.http + attempts.invalid == 0;
+        // On a bound path, a read can lose its connection before it starts.
+        let unsent = (attempts.transport).saturating_sub(other.saturating_sub(unresolved));
+        // Every read can have failed so often before its last request.
+        let most = u64::from(settings.retries)
+            .saturating_mul(failed.saturating_add(accepted + unresolved))
+            .saturating_add(failed)
+            .saturating_add(unsent.min(totals.unattempted));
+        // An answer with an error is not read any further.
+        let lost = self.wasted > 0 && attempts.invalid == 0;
         let open = self.unresolved > 0;
         failed.checked_add(self.refused) == Some(totals.failed)
             && accepted.checked_mul(settings.policy.length()) == Some(self.bytes)
@@ -258,6 +260,20 @@ mod tests {
             counts.match_reads(&totals, &settings)
         };
         let (good, bad, open) = (ended(1, 0, 0), ended(0, 1, 0), ended(0, 0, 1));
+        // An answer with an error has no payload of a read.
+        assert!(!fits(bad, 1, |c| {
+            (c.reads.http, c.attempts.http, c.wasted) = (1, 1, 7);
+        }));
+        // What never started explains only what was never sent.
+        let idle = CustodyTotals {
+            selected: 3,
+            unattempted: 2,
+            ..good
+        };
+        assert!(fits(idle, 2, |c| c.attempts.transport = 3));
+        assert!(!fits(idle, 2, |c| c.attempts.transport = 4));
+        assert!(!fits(idle, 3, |c| c.attempts.http = 2));
+        assert!(!fits(idle, 3, |c| c.attempts.transport = 2));
         // Another request follows only on what may pass.
         assert!(fits(good, 2, |c| c.attempts.http = 1));
         assert!(!fits(good, 2, |c| c.attempts.invalid = 1));

@@ -12,6 +12,7 @@ pub(super) struct Objects {
     /// Every engine needs an object of the first list.
     each_reads: bool,
     op: OpType,
+    mock_root: Option<String>,
     /// An item list will have the names of the objects.
     pub listed: bool,
 }
@@ -26,7 +27,7 @@ impl Objects {
     /// files.
     pub fn of(load: ValidatedLoad, v: &Value) -> Self {
         let buckets = load.target.is_some();
-        let op = load.op;
+        let (op, mock_root) = (load.op, load.mock_root);
         let listed = load.output.is_some() && load.integrity.is_none();
         match load.mixed {
             Some(mixed) => Self {
@@ -35,6 +36,7 @@ impl Objects {
                 lists: mixed.lists(load.items),
                 buckets,
                 op,
+                mock_root,
                 listed: false,
             },
             None => {
@@ -46,6 +48,7 @@ impl Objects {
                     buckets,
                     each_reads: false,
                     op,
+                    mock_root,
                     listed,
                 }
             }
@@ -98,7 +101,8 @@ impl Objects {
                         one_bucket(&path)?;
                     }
                     if self.listed {
-                        check_listed(&path, self.op)?;
+                        let name = driver::listed_name(&path, self.mock_root.as_deref());
+                        check_listed(name, self.op)?;
                     }
                 }
                 Ok(())

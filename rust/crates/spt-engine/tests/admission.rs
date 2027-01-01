@@ -61,6 +61,10 @@ impl Connection for Client {
     fn claimed(&mut self) {
         self.1.claimed.fetch_add(1, SeqCst);
     }
+    fn has_failed(&mut self) -> bool {
+        false
+    }
+
     async fn issue(&mut self, _: u64) -> Result<Sample, Failure> {
         self.1.issued.fetch_add(1, SeqCst);
         if matches!(self.0, Mode::Cut) {
