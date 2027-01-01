@@ -20,10 +20,7 @@ use spt_integrity::Completion;
 use std::{
     fs::File,
     path::Path,
-    sync::{
-        Mutex,
-        atomic::{AtomicBool, Ordering::Relaxed},
-    },
+    sync::atomic::{AtomicBool, Ordering::Relaxed},
     time::{Duration, Instant},
 };
 
@@ -50,17 +47,6 @@ pub(super) struct Deletion {
     selected: Option<Completion>,
     /// More has failed than the step may fail. Later successes do not count.
     exceeded: AtomicBool,
-    /// Or so it seems, if a percentage counts.
-    suspicion: Mutex<Option<Suspicion>>,
-}
-
-/// The last numbers of the workers are not about the same moment. Together
-/// they can show a percentage that there never was.
-struct Suspicion {
-    /// So much had failed for certain.
-    refused: u64,
-    /// How often each worker had been heard until then.
-    heard: Vec<u64>,
 }
 
 impl Deletion {
@@ -75,7 +61,6 @@ impl Deletion {
             list: None,
             selected: None,
             exceeded: AtomicBool::new(false),
-            suspicion: Mutex::new(None),
         }
     }
 
@@ -134,45 +119,29 @@ impl Deletion {
         all.collect()
     }
 
-    /// Whether more has failed than the step may fail, `elapsed` after its
-    /// start, or an answer could not be right. The workers have been `heard` so
-    /// often, last with these `details`.
-    pub fn is_over(&self, (heard, details): (&[u64], &[Sample]), elapsed: Duration) -> bool {
+    /// Whether more has failed than the step may fail, or an answer could not
+    /// be right.
+    pub fn is_over(&self, details: &[Sample]) -> bool {
         let policy = &self.settings.policy;
-        let all = self.live(details);
-        let tally = Tally::sum(all.iter().map(|done| done.tally)).unwrap_or_default();
-        let exceeded = policy.is_exceeded(&tally, Some(elapsed));
-        // What has failed stays so, but a percentage can become smaller.
-        if !policy.percentage || policy.max_percent == 0. {
-            if exceeded {
-                self.exceeded.store(true, Relaxed);
-            }
-            return tally.broken > 0 || self.exceeded.load(Relaxed);
-        }
-        let mut suspicion = self.suspicion.lock().unwrap();
-        let later = |suspicion: &Suspicion| {
-            let mut all = self.given.iter().zip(suspicion.heard.iter().zip(heard));
-            all.all(|(given, (then, now))| {
-                given.share.selection.rows == 0 || *now >= then.saturating_add(2)
-            })
+        let tally = Tally::sum(self.live(details).iter().map(|done| done.tally));
+        let tally = tally.unwrap_or_default();
+        let exceeded = if policy.percentage && policy.max_percent > 0. {
+            // The last numbers of the workers are not about the same moment.
+            // Together they can show a percentage that there never was.
+            let all = self.given.iter().zip(details);
+            let all = all.filter(|(given, _)| given.share.selection.rows > 0);
+            let all: Option<Vec<_>> = all
+                .map(|(given, details)| given.share.read(details.as_ref()?))
+                .collect();
+            Done::together(&all.unwrap_or_default())
+                .any(|(time, tally)| policy.is_exceeded(&tally, Some(time)))
+        } else {
+            policy.is_exceeded(&tally, Some(Duration::MAX))
         };
-        if let Some(Suspicion { refused, .. }) = suspicion.take_if(|s| later(s)) {
-            // No more objects had an end then than now.
-            let then = Tally {
-                refused,
-                accepted: (tally.accepted + tally.refused).saturating_sub(refused),
-                ..Tally::default()
-            };
-            if policy.is_exceeded(&then, Some(elapsed)) {
-                self.exceeded.store(true, Relaxed);
-            }
+        if exceeded {
+            self.exceeded.store(true, Relaxed);
         }
-        if exceeded && suspicion.is_none() {
-            *suspicion = Some(Suspicion {
-                refused: tally.refused,
-                heard: heard.to_vec(),
-            });
-        }
+        // What has failed stays so, whatever the last requests do.
         tally.broken > 0 || self.exceeded.load(Relaxed)
     }
 
@@ -374,7 +343,10 @@ impl Removed {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::driver::deletes::presence::{Fate, Phase, Presence};
+    use crate::driver::deletes::{
+        presence::{Fate, Phase, Presence},
+        share::{Moment, PACE},
+    };
     use serde_json::json;
 
     #[test]
@@ -413,6 +385,7 @@ mod tests {
             },
             buckets,
             attempts: 0,
+            moments: Default::default(),
         };
         let sample = |done: &Done| Some(done.encode().into());
         // The second worker has no object of the first bucket.
@@ -424,7 +397,7 @@ mod tests {
         let over = |last: &Done| {
             let details = [sample(&one), sample(last)];
             assert_eq!(step.live(&details).len(), 2);
-            step.is_over((&[1, 1], &details), Duration::from_secs(1))
+            step.is_over(&details)
         };
         assert!(!over(&two(2, 0)) && over(&two(0, 1)));
         assert!(!step.exceeded.load(Relaxed) && over(&two(3, 0)));
@@ -501,27 +474,33 @@ mod tests {
         let nonsense = Some(vec![1; 9].into());
         assert_eq!(step.live(&[None, nonsense]), []);
         step.exceeded = AtomicBool::new(false);
-        let time = Duration::from_secs(1);
-        assert!(!step.is_over((&[0, 0], &[None, None]), time));
+        assert!(!step.is_over(&[None, None]));
         // Half of what the first one requested has failed. That is too much
-        // only if the second one had not done more at that time.
+        // only if the second one had not done more at the same moment.
         step.settings.policy.percentage = true;
         step.settings.policy.max_percent = 40.;
-        step.settings.policy.grace = time;
-        let none = done(0, 0, 0, vec![[0; 3]]);
-        for (heard, last, time, over) in [
-            ([7, 0], None, time / 2, false),
-            ([8, 0], None, time, false),
-            ([9, 1], sample(&none), time, false),
-            // It said this later, but may have begun it before.
-            ([10, 2], sample(&two(0, 0)), time, false),
-            ([11, 3], sample(&none), time, false),
-            ([12, u64::MAX], sample(&none), time, false),
-            ([13, u64::MAX], sample(&none), time, true),
-            ([14, u64::MAX], sample(&two(0, 0)), time, true),
+        step.settings.policy.grace = 2 * PACE;
+        let then = |done: Done, accepted: &[u64], refused| {
+            let mut done = done;
+            for (number, accepted) in accepted.iter().enumerate() {
+                done.moments[number] = Moment {
+                    number: number as u64 + 1,
+                    accepted: *accepted,
+                    refused,
+                };
+            }
+            sample(&done)
+        };
+        let one = then(one, &[3, 3, 3], 3);
+        for (last, over) in [
+            (None, false),
+            (sample(&two(0, 0)), false),
+            (then(two(0, 0), &[0], 0), false),
+            (then(two(0, 0), &[0, 4], 0), false),
+            (then(two(0, 0), &[0, 0, 4], 0), true),
+            (then(two(0, 0), &[4, 4, 4], 0), true),
         ] {
-            let details = [sample(&one), last];
-            assert_eq!(step.is_over((&heard, &details), time), over, "{heard:?}");
+            assert_eq!(step.is_over(&[one.clone(), last]), over);
         }
         step.given[1].share = Share::new(&Selection::default(), 1, 2, 0);
         assert!(step.is_dry(&[None, None]));

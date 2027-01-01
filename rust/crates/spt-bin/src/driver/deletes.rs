@@ -27,6 +27,7 @@ use journal::{End, Entry, Journal};
 use presence::Marks;
 pub(crate) use settings::Settings;
 pub(crate) use share::{Done, Times};
+use share::{KEPT, Moment, PACE};
 
 /// As v5 explains every object of a request that failed as a whole.
 const FAILED: &str = "S3 DELETE request failed at the transport or service boundary";
@@ -112,6 +113,8 @@ pub(crate) struct Deletes {
     exceeded: AtomicBool,
     /// The step has other engines too, and their controller can end it.
     pub controller: Option<spt_cluster::session::Progress>,
+    /// What it needs for a percentage.
+    moments: Mutex<[Moment; KEPT]>,
     started: OnceLock<Instant>,
     closed: OnceLock<Instant>,
     /// The last request was over.
@@ -121,6 +124,36 @@ pub(crate) struct Deletes {
     /// What they have to warn about.
     pub warnings: Mutex<Vec<String>>,
     pub summary: OnceLock<Summary>,
+}
+
+/// A thread that looks at the percentage while the step runs, if there is one.
+pub(crate) struct Watch(Arc<Plan>, Option<std::thread::JoinHandle<()>>);
+
+impl Watch {
+    pub fn new(plan: &Arc<Plan>) -> std::io::Result<Self> {
+        let of = |plan: &Arc<Plan>| {
+            let policy = plan.deletes.as_ref().map(|deletes| deletes.settings.policy);
+            policy.is_some_and(|policy| policy.percentage && policy.max_percent > 0.)
+        };
+        let mut watch = Self(plan.clone(), None);
+        if of(plan) {
+            let plan = plan.clone();
+            let thread = std::thread::Builder::new().name("failure budget".into());
+            watch.1 = Some(thread.spawn(move || plan.deletes.iter().for_each(Deletes::watch))?);
+        }
+        Ok(watch)
+    }
+}
+
+impl Drop for Watch {
+    fn drop(&mut self) {
+        // Also after an error.
+        self.0.deletes.iter().for_each(Deletes::end);
+        if let Some(thread) = self.1.take() {
+            thread.thread().unpark();
+            let _ = thread.join();
+        }
+    }
 }
 
 /// More buckets than these share one place.
@@ -144,6 +177,7 @@ impl Deletes {
             over: AtomicBool::new(false),
             exceeded: AtomicBool::new(false),
             controller: None,
+            moments: Mutex::default(),
             started: OnceLock::new(),
             closed: OnceLock::new(),
             ended: OnceLock::new(),
@@ -205,6 +239,7 @@ impl Deletes {
         let mut done = Done {
             buckets: vec![Bucket::default(); self.selection.places()],
             times: self.times(),
+            moments: *self.moments.lock().unwrap(),
             ..Done::default()
         };
         for live in self.live() {
@@ -249,6 +284,38 @@ impl Deletes {
         }
         if tally.broken > 0 || exceeded {
             self.over.store(true, Relaxed);
+        }
+    }
+
+    /// Look at the percentage again and again until the last request is over,
+    /// as it can also change without a failure, and once the time of grace is.
+    fn watch(&self) {
+        let Some(started) = self.started.get() else {
+            return;
+        };
+        while self.ended.get().is_none() {
+            let number = started.elapsed().as_nanos() / PACE.as_nanos() + 1;
+            let number = u32::try_from(number).unwrap_or(u32::MAX);
+            let at = *started + PACE * number;
+            while let Some(left) = at.checked_duration_since(Instant::now()) {
+                if self.ended.get().is_some() {
+                    return;
+                }
+                std::thread::park_timeout(left);
+            }
+            if self.controller.is_none() {
+                self.judge();
+            } else {
+                let tally = self.tally();
+                // Later than that, the numbers are those of another moment.
+                if at.elapsed() < PACE / 4 {
+                    self.moments.lock().unwrap()[number as usize % KEPT] = Moment {
+                        number: number.into(),
+                        accepted: tally.accepted,
+                        refused: tally.refused,
+                    };
+                }
+            }
         }
     }
 
@@ -579,11 +646,6 @@ impl<W: Workload<Client: Carrier>> Workload for Deleting<W> {
         self.deletes().is_over()
     }
     fn tick(&self, in_flight: u64, exhausted: bool) -> Result<(), String> {
-        let deletes = self.deletes();
-        if deletes.settings.policy.percentage {
-            // What failed early counts once the time of grace is over.
-            deletes.judge();
-        }
         self.0.tick(in_flight, exhausted)
     }
     fn close_window(&self, stop: Stop, in_flight: u64) {

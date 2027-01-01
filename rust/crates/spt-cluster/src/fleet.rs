@@ -28,8 +28,7 @@ const LOST: &str = "worker session lost";
 /// Follows a step while the fleet runs it, and can end it early.
 pub struct Observer {
     started: OnceLock<std::time::SystemTime>,
-    /// With how many of them there were.
-    details: Vec<std::sync::Mutex<(u64, Sample)>>,
+    details: Vec<std::sync::Mutex<Sample>>,
     enough: AtomicBool,
     withheld: AtomicBool,
 }
@@ -49,13 +48,10 @@ impl Observer {
         self.started.get().copied()
     }
 
-    /// How often each participant has said something about a step that deletes,
-    /// and what it said last. It is asked again only after its answer, so the
-    /// second answer from now on is about a later moment than now. One that has
-    /// ended has said everything, which is [u64::MAX].
-    pub fn details(&self) -> (Vec<u64>, Vec<Sample>) {
+    /// What each participant said last about a step that deletes.
+    pub fn details(&self) -> Vec<Sample> {
         let details = self.details.iter();
-        details.map(|last| last.lock().unwrap().clone()).unzip()
+        details.map(|last| last.lock().unwrap().clone()).collect()
     }
 
     /// End the step on all participants as its own limit would.
@@ -675,12 +671,8 @@ impl Run<'_> {
                 self.tx.send_replace(Some(reply.progress.into()));
             }
             if !reply.details.is_empty() {
-                let mut details = self.observer.details[self.index].lock().unwrap();
-                let n = match phase {
-                    Phase::Running => details.0 + 1,
-                    _ => u64::MAX,
-                };
-                *details = (n, Some(reply.details.into()));
+                let details = Some(reply.details.into());
+                *self.observer.details[self.index].lock().unwrap() = details;
             }
             match phase {
                 Phase::Running => sleep(POLL.min(control.lease() / 3)).await,
