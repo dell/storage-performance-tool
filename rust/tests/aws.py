@@ -373,6 +373,32 @@ def an_abort_without_a_connection_is_not_in_the_log_of_uploads(run, work):
 
 
 @case
+def what_the_service_has_refused_is_in_the_log_of_uploads(run, work):
+    class Leaves(multipart.Storage):
+        def reply(self, status, body=b"", headers=()):
+            if status != 503:
+                return super().reply(status, body, headers)
+            # The client gets no other connection to try it again.
+            super().reply(status, body, [*headers, ("Connection", "close")])
+            return self.leave()
+
+    verified = "write-verify", "--object-count=1", "--object-size=100KB", "--part-size=30KB", "--threads=1"
+    for wrong in {"COMPLETE": 403, "ABORT": 503}, {"COMPLETE": 503}, {"INIT": 503}:
+        r = run([*verified], kind=by_sdk(multipart), storage=Leaves, left=int("INIT" not in wrong), damage=lambda kind, *_: wrong.get(kind))
+        errors = (r.steps[0] / "errors.log").read_text()
+        assert r.code == 1 and all(r.count[kind] == 1 for kind in wrong), (r.output, r.count)
+        assert f"First error: HTTP {[*wrong.values()][0]}" in errors, errors
+        if "INIT" in wrong:
+            assert "may still be open" not in said(r) + errors, (said(r), errors)
+            continue
+        log = list(csv.DictReader((r.steps[0] / "parts.upload.csv").open(newline="")))
+        (end,) = csv.DictReader((r.steps[0] / "multipart.lifecycle.csv").open(newline=""))
+        for kind in "COMPLETE", "ABORT":
+            assert str(log).count(f"'{kind}'") == r.count[kind], (kind, log, r.count)
+        assert end["state"] == "failed_orphaned" and end["abort_attempted"] == str("ABORT" in wrong).lower(), end
+
+
+@case
 def time_limits_are_those_of_v5(run, work):
     silent = lambda *numbers: lambda method, number, attempt: 6.0 if (number, attempt) in numbers else None
     r = run(engine("create", 8, "--storage-crt-socketTimeoutMs=2000"), kind=by_sdk(options, silent((2, 1))))
