@@ -175,6 +175,7 @@ type Inspector = fn(super::InspectNics) -> Option<Vec<u8>>;
 pub struct Steps {
     inspector: Option<Inspector>,
     corrupt: fn() -> u64,
+    report: Arc<Mutex<Vec<u8>>>,
     drain_seconds: Arc<AtomicU64>,
     requests: mpsc::Receiver<Call>,
     stop: Arc<AtomicBool>,
@@ -212,6 +213,7 @@ impl Steps {
         Self {
             inspector: None,
             corrupt: || 0,
+            report: Arc::default(),
             requests,
             stop,
             drain_seconds,
@@ -230,6 +232,12 @@ impl Steps {
     pub fn with_corrupt(mut self, count: fn() -> u64) -> Self {
         self.corrupt = count;
         self
+    }
+
+    /// What the controller gets with the next setup, or if there is no step.
+    /// Preparation can say here why it fails.
+    pub fn report(&self) -> Arc<Mutex<Vec<u8>>> {
+        self.report.clone()
     }
 
     /// Serve until the session ends, including the time between steps.
@@ -261,7 +269,7 @@ impl Steps {
         let mut ordinal = 1u64;
         let mut state: State<T> = State::Empty;
         let mut progress = None;
-        let report = Arc::new(Mutex::new(Vec::new()));
+        let report = self.report.clone();
         while let Some((request, reply)) = self.requests.blocking_recv() {
             if self.stop.load(Ordering::Acquire) || reply.is_closed() {
                 break;

@@ -88,10 +88,10 @@ async fn idle_cleanup_still_checks_each_selected_interface() {
                 .await;
             fleet.close().await.unwrap();
             if bad {
-                assert_eq!(
-                    result.err().as_deref(),
-                    Some("worker rejected step preparation")
-                );
+                // The worker says what is wrong.
+                let reason = result.err().unwrap();
+                assert!(reason.starts_with("NIC Set rejected (entry_unresolved)"));
+                assert!(reason.contains("(worker next:"), "{reason}");
             } else {
                 let result = result.unwrap();
                 collection

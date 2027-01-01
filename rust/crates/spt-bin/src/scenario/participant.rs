@@ -1,6 +1,7 @@
 //! Dedicated authenticated worker entry point. No scenario or CLI parsing.
 use super::{
-    PreparedStep, Received, Resolved, Share, ValidatedStep, driver, integrity, listing, settings,
+    PreparedStep, Received, Resolved, Share, StepError, ValidatedStep, driver, integrity, listing,
+    settings,
 };
 use crate::driver::buckets;
 use spt_cluster::{
@@ -30,27 +31,44 @@ pub struct Participant {
     progress: Progress,
 }
 
+const STOPPED: &str = "the worker was stopped";
+const INVALID: &str = "the worker got a step that it cannot run";
+
+/// Prepare the step, or say in `report` why there is none.
+pub fn prepare(
+    input: StepInput,
+    stop: &AtomicBool,
+    workspace: &Path,
+    report: &Mutex<Vec<u8>>,
+) -> Option<Participant> {
+    let prepared = resolve(input, stop, workspace);
+    prepared
+        .map_err(|reason| {
+            *report.lock().unwrap() = buckets::Report::rejection(reason).encode(SETUP_LIMIT);
+        })
+        .ok()
+}
+
 /// Validate the same settings as a local step, without consulting a profile
 /// or evaluating an expression. Only the process chooses the result paths.
-pub fn prepare(input: StepInput, stop: &AtomicBool, workspace: &Path) -> Option<Participant> {
-    if stop.load(Ordering::Acquire) {
-        return None;
+fn resolve(input: StepInput, stop: &AtomicBool, workspace: &Path) -> Result<Participant, String> {
+    let stopped = || stop.load(Ordering::Acquire);
+    if stopped() {
+        return Err(STOPPED.into());
     }
     let (kind, idle) = (input.kind, input.idle());
     if !kind.allows(input.loads.len()) {
-        return None;
+        return Err(INVALID.into());
     }
     let mut configs = Vec::with_capacity(input.loads.len());
     let mut received = Vec::with_capacity(input.loads.len());
     let mut outputs = Vec::with_capacity(input.loads.len());
     for load in input.loads {
         let config = load.config;
-        config.check_participant().ok()?;
-        settings::verify(config.values(), true, kind).ok()?;
-        let op = settings::operation(config.values(), kind).ok()?;
-        let canonical = integrity::Settings::parse(config.values(), op, kind)
-            .ok()?
-            .is_some();
+        config.check_participant()?;
+        settings::verify(config.values(), true, kind)?;
+        let op = settings::operation(config.values(), kind)?;
+        let canonical = integrity::Settings::parse(config.values(), op, kind)?.is_some();
         let prepare = |data: Option<Inventory>| {
             data.map(|data| match kind {
                 StepKind::Mixed => data.prepare_until(&config, OpType::Read, stop),
@@ -58,7 +76,7 @@ pub fn prepare(input: StepInput, stop: &AtomicBool, workspace: &Path) -> Option<
                 _ => data.prepare_until(&config, op, stop),
             })
             .transpose()
-            .ok()
+            .map_err(|e| StepError::from(e).message())
         };
         received.push(Received {
             items: prepare(load.inventory)?,
@@ -71,19 +89,22 @@ pub fn prepare(input: StepInput, stop: &AtomicBool, workspace: &Path) -> Option<
         .prefix("spt-step-")
         .permissions(std::fs::Permissions::from_mode(0o700))
         .tempdir_in(workspace)
-        .ok()?;
-    let resolved = Resolved::received(kind, configs)?;
-    let run = resolved.config.values()["run"]["id"].as_i64()?;
+        .map_err(|_| "cannot create the directory of the step")?;
+    let resolved = Resolved::received(kind, configs).ok_or(INVALID)?;
+    let run = resolved.config.values()["run"]["id"]
+        .as_i64()
+        .ok_or(INVALID)?;
     let home = root.path().to_owned();
-    let mut validated = ValidatedStep::resolved(&resolved, home, true, received).ok()?;
+    let mut validated =
+        ValidatedStep::resolved(&resolved, home, true, received).map_err(StepError::message)?;
     // An empty shard has no object from which to infer a bucket. It
     // still has to resolve and bind every path before voting Prepared.
     let mut bound = Vec::new();
     for (i, load) in validated.loads.iter_mut().enumerate().filter(|_| idle) {
         if let Some(target) = load.target.take()
             && let Some(paths) = target
-                .idle_paths(&mut load.limits, &|| stop.load(Ordering::Acquire))
-                .ok()?
+                .idle_paths(&mut load.limits, &stopped)
+                .map_err(StepError::message)?
         {
             bound.push((i, paths));
         }
@@ -91,17 +112,15 @@ pub fn prepare(input: StepInput, stop: &AtomicBool, workspace: &Path) -> Option<
     let idle_paths = (!bound.is_empty())
         .then(|| driver::paths::evidence::idle(run, &validated.id, &bound))
         .transpose()
-        .ok()?;
-    let step = validated
-        .open(true, &|| stop.load(Ordering::Acquire))
-        .ok()?;
+        .map_err(|_| "cannot write the paths of an idle worker")?;
+    let step = validated.open(true, &stopped).map_err(StepError::message)?;
     if idle != step.is_none() {
-        return None;
+        return Err(INVALID.into());
     }
-    if stop.load(Ordering::Acquire) {
-        return None;
+    if stopped() {
+        return Err(STOPPED.into());
     }
-    Some(Participant {
+    Ok(Participant {
         step,
         idle_paths,
         root,
@@ -112,23 +131,9 @@ pub fn prepare(input: StepInput, stop: &AtomicBool, workspace: &Path) -> Option<
 
 impl Prepared for Participant {
     fn setup(mut self, provision: bool, stop: &AtomicBool, report: &mut Vec<u8>) -> Option<Self> {
-        // First those that can create a bucket. The others may need it.
         let targets = self.step.iter_mut().flat_map(PreparedStep::targets);
-        let mut targets: Vec<_> = targets.filter(|target| !target.trusted()).collect();
-        targets.sort_by_key(|target| !target.creates());
-        let mut found = buckets::Report::default();
-        let mut ready = true;
-        for target in targets {
-            let Ok(one) = target.check(provision, stop) else {
-                ready = false;
-                break;
-            };
-            found.add(one);
-            if found.refusal.is_some() {
-                ready = false;
-                break;
-            }
-        }
+        let found = driver::check(targets.collect(), provision, stop).ok()?;
+        let ready = found.refusal.is_none();
         *report = found.encode(SETUP_LIMIT);
         ready.then_some(self)
     }

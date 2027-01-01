@@ -95,6 +95,9 @@ impl BucketSet {
     /// The path `base` in every bucket of the set. The ID of a new object
     /// chooses one of them.
     pub(crate) fn paths(&self, base: &str) -> Result<Vec<String>, String> {
+        if !self.is_listed() && buckets::unnamed_text(buckets::divide(base).0).is_some() {
+            return Err("the initialization expression in the bucket segment of item.output.path must yield one bucket name".into());
+        }
         if !self.has_several() && !self.is_listed() {
             return Ok(vec![base.to_owned()]);
         }
@@ -103,7 +106,7 @@ impl BucketSet {
         } else {
             base.trim_start_matches('/')
         };
-        let (bucket, rest) = normalized.split_at(normalized.find('/').unwrap_or(normalized.len()));
+        let (bucket, rest) = buckets::divide(normalized);
         let root = if self.has_several() || base.is_empty() || base.starts_with('/') {
             "/"
         } else {
@@ -135,8 +138,9 @@ impl BucketSet {
             return Ok(Vec::new());
         }
         let item = &config["item"];
-        let mut base = first_segment(setting(&item["output"]["path"], "")?);
-        if base.is_empty() {
+        let output = setting(&item["output"]["path"], "")?;
+        let mut base = buckets::divide(output.trim_start_matches('/')).0;
+        if base.is_empty() || buckets::unnamed_text(base).is_some() {
             base = first_segment(setting(&item["input"]["path"], "")?);
         }
         if base.is_empty() && !self.is_listed() {
@@ -213,6 +217,16 @@ mod tests {
         for (base, path) in [("/b/a/", "/X/a/"), ("b", "X"), ("", "/X"), ("/b", "/X")] {
             assert_eq!(one.paths(base).unwrap(), [path], "{base}");
         }
+        // Only a list does not need the bucket that an expression did not give.
+        let single = parse(json!({})).unwrap();
+        for base in ["/%{}/archive", "/%{x/y}/archive", "/%{}"] {
+            for set in [&counted, &single] {
+                assert!(set.paths(base).unwrap_err().contains("one bucket name"));
+            }
+            let rest = base.split_once('}').unwrap().1;
+            let expected = [format!("/X{rest}"), format!("/y{rest}")];
+            assert_eq!(listed.paths(base).unwrap(), expected);
+        }
     }
 
     #[test]
@@ -230,5 +244,8 @@ mod tests {
         assert!(members(json!({}), two).unwrap().is_empty());
         let listed = json!({"names":["a","b"]});
         assert_eq!(members(json!({}), listed).unwrap(), ["a", "b"]);
+        // They are those that have the new objects.
+        let output = json!({"output":{"path":"//b/x"}});
+        assert_eq!(members(output, json!({"count":2})).unwrap(), ["b-0", "b-1"]);
     }
 }

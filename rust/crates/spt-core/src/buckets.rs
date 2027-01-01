@@ -73,6 +73,32 @@ pub fn generated(base: &str, count: usize) -> Result<Vec<String>, String> {
     (0..count).map(name).collect()
 }
 
+/// The bucket at the start of a path, which can lack its first slash, and what
+/// follows it. As in v5, a slash in braces does not end it.
+pub fn divide(path: &str) -> (&str, &str) {
+    let path = path.strip_prefix('/').unwrap_or(path);
+    let mut depth = 0u32;
+    let end = path.bytes().position(|b| {
+        match b {
+            b'{' => depth += 1,
+            b'}' => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+        b == b'/' && depth == 0
+    });
+    path.split_at(end.unwrap_or(path.len()))
+}
+
+/// The place of a bucket that an expression did not name, as it gave `text`.
+pub fn unnamed(text: &str) -> String {
+    format!("%{{{text}}}")
+}
+
+/// What the expression in this place gave, if it did not name a bucket.
+pub fn unnamed_text(bucket: &str) -> Option<&str> {
+    bucket.strip_prefix("%{")?.strip_suffix('}')
+}
+
 /// The buckets of a set in order, for a message.
 pub fn summary(names: &[String]) -> String {
     match names {

@@ -22,9 +22,9 @@ use spt_core::{OpType, StepKind};
 use spt_data::{Items, SizeBounds};
 use spt_driver_s3::{Client, ClientConfig, Object, RequestError};
 use spt_engine::{Connection, Failure, Sample, Stop, Workload};
-use spt_metrics::native::{Meters, StepMetrics};
+use spt_metrics::native::{BucketMeters, Meters, StepMetrics};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashSet},
     fs::File,
     io::{self, BufWriter, Write},
     path::{Path, PathBuf},
@@ -290,6 +290,12 @@ impl Step {
     fn settled_operation(&self, shard: usize) -> &StepMetrics {
         let slot = self.plan.mix.as_ref().map_or(0, |mix| mix.settled(shard));
         self.metrics.operation(slot)
+    }
+
+    /// Whether the window of a bucket has not ended yet, after that of the step.
+    fn is_cutting(&self) -> bool {
+        let mut rows = self.metrics.operations();
+        rows.any(|metrics| metrics.buckets().is_some_and(BucketMeters::is_cutting))
     }
 
     /// Count an object that is not what it should be, before its operation is
@@ -573,19 +579,61 @@ impl TargetSettings {
     }
 }
 
+/// Check the buckets of all loads of a step that nobody has checked yet. Those
+/// that no load creates come first, so that nothing is created if one of them
+/// is missing. `first` says whether this engine may create a bucket. With
+/// workers, only the first one does.
+pub(crate) fn check(
+    mut targets: Vec<&mut Target>,
+    first: bool,
+    cancel: &AtomicBool,
+) -> Result<buckets::Report, String> {
+    targets.retain(|target| !target.checked);
+    let written = targets.iter().flat_map(|target| target.buckets.written());
+    let written: HashSet<_> = written.map(str::to_owned).collect();
+    let mut report = buckets::Report::default();
+    for target in &mut targets {
+        let others = target.buckets.apart(&written);
+        report.add(target.check(&others, first, cancel)?);
+        if report.refusal.is_some() {
+            return Ok(report);
+        }
+    }
+    // Another load may use what one creates.
+    targets.sort_by_key(|target| !target.create);
+    for target in targets {
+        report.add(target.check(&target.buckets, first, cancel)?);
+        if report.refusal.is_some() {
+            return Ok(report);
+        }
+        target.checked = true;
+    }
+    Ok(report)
+}
+
+/// The same for a step with this ID on a single host. Its log in `dir` says
+/// which buckets it has.
+pub(crate) fn settle(
+    targets: Vec<&mut Target>,
+    dir: &Path,
+    id: &str,
+    settings: &Value,
+    cancel: &AtomicBool,
+) -> Result<(), String> {
+    let report = check(targets, true, cancel)?;
+    report.note(dir, id, &settings["run"]["id"])?;
+    let Some(refusal) = report.refusal else {
+        return Ok(());
+    };
+    let refusal = refusal.to_string();
+    crate::artifacts::complain(dir, &refusal).map_err(|_| "cannot write the log of the step")?;
+    Err(refusal)
+}
+
 impl Target {
     /// Somebody else has checked the buckets.
     pub fn trust(&mut self) {
         self.checked = true;
-    }
-
-    pub fn trusted(&self) -> bool {
-        self.checked
-    }
-
-    /// Whether this can create its bucket, so that others have to wait for it.
-    pub fn creates(&self) -> bool {
-        self.create && !self.checked
     }
 
     /// To look at its objects, once its buckets are checked.
@@ -593,32 +641,18 @@ impl Target {
         self.config.apart()
     }
 
-    /// Check the buckets, unless that is done, and say in the log of the step
-    /// which ones it has.
-    pub fn connect(
-        mut self,
-        dir: &Path,
-        settings: &Value,
-        cancel: &AtomicBool,
-    ) -> Result<ClientConfig, String> {
-        if !self.checked {
-            let report = self.check(true, cancel)?;
-            let id = settings["load"]["step"]["id"].as_str().unwrap_or_default();
-            report.note(dir, id, &settings["run"]["id"])?;
-            if let Some(refusal) = report.refusal {
-                let refusal = refusal.to_string();
-                crate::artifacts::complain(dir, &refusal)
-                    .map_err(|_| "cannot write the log of the step")?;
-                return Err(refusal);
-            }
-        }
-        Ok(self.config)
+    /// For the operations of the step, once its buckets are checked.
+    pub fn connect(self) -> ClientConfig {
+        self.config
     }
 
-    /// `first` says whether this engine may create a bucket. With workers, only
-    /// the first one does.
-    pub fn check(&mut self, first: bool, cancel: &AtomicBool) -> Result<buckets::Report, String> {
-        let late = "NIC preparation timed out";
+    fn check(
+        &self,
+        buckets: &buckets::Targets,
+        first: bool,
+        cancel: &AtomicBool,
+    ) -> Result<buckets::Report, String> {
+        let late = buckets::LATE;
         let budget = match self.deadline {
             Some(deadline) => deadline
                 .checked_duration_since(Instant::now())
@@ -627,17 +661,18 @@ impl Target {
             None => Duration::MAX,
         };
         let report = control(budget, late, cancel, async {
-            let mut client = self.config.apart().client();
-            let rights = [self.create, first];
-            let buckets = &self.buckets;
-            buckets
-                .check(&mut client, rights, self.deadline, cancel)
-                .await
+            let errand = buckets::Errand {
+                client: self.config.apart().client(),
+                create: self.create,
+                first,
+                deadline: self.deadline,
+                cancel,
+            };
+            buckets.check(errand).await
         })?;
         if self.deadline.is_some_and(|end| Instant::now() >= end) {
             return Err(late.into());
         }
-        self.checked = report.refusal.is_none();
         Ok(report)
     }
 }

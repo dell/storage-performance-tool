@@ -194,7 +194,7 @@ impl Meter {
     }
 }
 
-#[derive(Clone, Copy, Default, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 pub(super) struct Counts {
     pub success: u64,
     pub failed: u64,

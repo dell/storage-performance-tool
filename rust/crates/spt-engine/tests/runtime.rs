@@ -17,6 +17,9 @@ struct Probe {
     reject: bool,
     byte_limit: Option<u64>,
     bytes: AtomicU64,
+    /// What goes on for so long after the window, and the operations by then.
+    measures: Option<Duration>,
+    closed: Mutex<Option<(Instant, u64)>>,
 }
 
 struct Lane {
@@ -86,6 +89,11 @@ impl Workload for Probe {
     }
     fn close_window(&self, s: Stop, _: u64) {
         self.stop.lock().unwrap().push(s);
+        *self.closed.lock().unwrap() = Some((Instant::now(), self.bytes.load(Relaxed)));
+    }
+    fn is_measuring(&self) -> bool {
+        let closed = self.closed.lock().unwrap().unwrap().0;
+        self.measures.is_some_and(|time| closed.elapsed() < time)
     }
 }
 
@@ -121,6 +129,35 @@ fn exact_count_and_exhaustion_on_uneven_shards() {
         ids.sort_unstable();
         assert_eq!(ids, (0..count).collect::<Vec<_>>());
         assert_eq!(*probe.stop.lock().unwrap(), [Stop::Exhausted]);
+    }
+}
+
+#[test]
+fn the_load_goes_on_while_a_part_of_it_is_measured() {
+    let unlimited = Limits {
+        count: None,
+        duration: Some(Duration::from_millis(50)),
+        ..limits()
+    };
+    for (cancelled, slow) in [(false, false), (false, true), (true, false)] {
+        let probe = Arc::new(Probe {
+            slow,
+            measures: Some(Duration::from_millis(400)),
+            ..Probe::default()
+        });
+        let report = run(probe.clone(), unlimited, &AtomicBool::new(cancelled)).unwrap();
+        let (closed, before) = probe.closed.lock().unwrap().unwrap();
+        let after = probe.bytes.load(Relaxed) - before;
+        assert!(report.totals.is_terminally_reconciled());
+        if cancelled {
+            assert_eq!(report.stop, Stop::Cancelled);
+            assert!(closed.elapsed() < Duration::from_millis(350));
+        } else {
+            assert_eq!(report.stop, Stop::Deadline);
+            assert!(closed.elapsed() >= Duration::from_millis(400));
+            // Each lane takes 100 ms for one if it is slow.
+            assert!(after >= 2 * 7 * 4096, "{after}");
+        }
     }
 }
 

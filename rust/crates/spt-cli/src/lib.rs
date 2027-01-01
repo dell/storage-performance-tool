@@ -242,6 +242,7 @@ impl Flags {
         }
         let target = if workload == Workload::Mock {
             self.rdma.check(self.s3_driver.as_deref(), &env)?;
+            self.check_mock_buckets()?;
             None
         } else {
             Some(self.s3(&env, &mut run, workload)?)

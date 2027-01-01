@@ -497,8 +497,12 @@ impl Items {
             Source::Generated(names) => return places(&self.paths, names),
             Source::Shared(items) => return items.buckets(),
             Source::Listing(_) => buckets.add(base()),
-            _ if self.ring.is_some() => buckets.add(base()),
-            Source::Canonical(manifest) => return manifest.buckets().clone(),
+            Source::Canonical(manifest) if self.ring.is_none() => {
+                return manifest.buckets().clone();
+            }
+            Source::Canonical(_) => buckets.add(base()),
+            // Without a path for new objects, their names have the bucket.
+            _ if self.ring.is_some() && !base().is_empty() => buckets.add(base()),
             Source::File(file) => {
                 buckets = file.buckets().clone();
                 if file.has_bare() {

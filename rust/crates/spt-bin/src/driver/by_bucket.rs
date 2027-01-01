@@ -119,6 +119,9 @@ impl<W: Workload<Client: Located>> Workload for Sorting<W> {
     fn close_window(&self, stop: Stop, in_flight: u64) {
         self.work.close_window(stop, in_flight);
     }
+    fn is_measuring(&self) -> bool {
+        self.step.is_cutting()
+    }
 }
 
 /// Do the `work` of `step`, beside loads that already have `taken` threads.

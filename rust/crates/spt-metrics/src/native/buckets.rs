@@ -86,8 +86,11 @@ fn cut(shards: &[Shard]) -> (Counts, [Bins; 3]) {
     (Counts::read(shards), Bins::read(shards))
 }
 
+/// How long the last cuts of all buckets can take. The load goes on meanwhile.
+const LONGEST_PASS: Duration = Duration::from_secs(5);
+
 /// Wait for the end of the window that the step opened at `start`. Without one
-/// there is no step any more.
+/// there is no step any more. Cuts that come too late are worth nothing.
 fn measure(
     meters: &Meters,
     stripes: usize,
@@ -99,10 +102,13 @@ fn measure(
     let end = end.recv().ok()?;
     let spans = all().zip(first).map(|(shards, (from, (old, before)))| {
         let to = Instant::now();
+        if to.saturating_duration_since(end) > LONGEST_PASS {
+            return None;
+        }
         let (counts, timings) = cut(shards);
         let mut before = before.iter();
         let timings = timings.map(|bins| bins.since(before.next().expect("as many timings")));
-        Span {
+        Some(Span {
             counts: counts.since(old),
             timings,
             length: to - from,
@@ -111,9 +117,9 @@ fn measure(
                 to.saturating_duration_since(end),
             ],
             pass: to.elapsed(),
-        }
+        })
     });
-    Some(spans.collect())
+    spans.collect()
 }
 
 impl BucketMeters {
@@ -170,6 +176,16 @@ impl BucketMeters {
         }
     }
 
+    /// Whether the window of the step has ended, but not yet that of every
+    /// bucket. The load has to go on until then, or the last buckets would
+    /// seem to be slow.
+    pub fn is_cutting(&self) -> bool {
+        match &*self.window.lock().unwrap() {
+            Follower::Open(None, thread) => !thread.is_finished(),
+            _ => false,
+        }
+    }
+
     /// The step is over. Wait for the last cuts.
     pub(super) fn settle(&self) {
         let mut window = self.window.lock().unwrap();
@@ -199,6 +215,7 @@ struct Head {
 /// What a worker has in one place.
 #[derive(Serialize, Deserialize)]
 struct Line {
+    place: usize,
     counts: Counts,
     timings: Timings,
     window: Option<Measured>,
@@ -237,6 +254,7 @@ impl StepMetrics {
             let shards = buckets.of(place);
             let span = spans.as_ref().and_then(|spans| spans.get(place));
             Line {
+                place,
                 counts: Counts::read(shards),
                 timings: Timings::read(shards),
                 window: span.map(|span| {
@@ -287,13 +305,16 @@ fn parse<T: for<'de> Deserialize<'de>>(source: &mut dyn BufRead) -> Result<T, &'
 }
 
 impl<I: Iterator<Item = Line>> Lines<'_, I> {
-    fn next(&mut self, measured: bool) -> Result<Line, &'static str> {
+    fn next(&mut self, place: usize, measured: bool) -> Result<Line, &'static str> {
         let mut line = match self {
             Self::Here(lines) => lines.next().ok_or(INVALID)?,
             Self::File(source) => parse(*source)?,
         };
         line.timings.validate(false).map_err(|_| INVALID)?;
-        if line.window.is_some() != measured {
+        if line.place != place
+            || line.window.is_some() != measured
+            || line.counts.corrupt > line.counts.failed
+        {
             return Err(INVALID);
         }
         if let Some(window) = &mut line.window {
@@ -441,7 +462,10 @@ impl StepMetrics {
                     continue;
                 }
             };
-            if head.step != self.step_id || head.op != self.op_type || head.members != members.names
+            if head.step != self.step_id
+                || head.op != self.op_type
+                || head.members != members.names
+                || head.elapsed > total.sample.time
             {
                 return Err(INVALID);
             }
@@ -458,6 +482,7 @@ impl StepMetrics {
             ["complete"; 2]
         };
         let measured = reached && data[1] == "complete";
+        let mut told = Counts::default();
         for place in 0..members.places() {
             if received.is_empty() {
                 break;
@@ -466,7 +491,8 @@ impl StepMetrics {
             let mut late = [Duration::ZERO; 3];
             let (mut start, mut shortest) = (0f64, Duration::MAX);
             for (head, lines) in &mut open {
-                let line = lines.next(head.measured)?;
+                let line = lines.next(place, head.measured)?;
+                told.add(line.counts).map_err(|_| INVALID)?;
                 let took = if head.elapsed.as_millis() > 0 {
                     Duration::from_millis(head.elapsed.as_millis() as u64)
                 } else {
@@ -525,6 +551,10 @@ impl StepMetrics {
             cells.push(status.as_str().to_owned());
             cells.extend(late.map(|time| show(Some(millis(time)))));
             let _ = writeln!(files.steady, "{},{}", identity(data[1]), cells.join(","));
+        }
+        // Every operation counts in one bucket.
+        if missing.is_empty() && told != total.sample.counts {
+            return Err("the buckets do not add up to the totals of the step");
         }
         let names = |names: &[&String]| {
             let names: Vec<_> = names.iter().map(|name| name.as_str()).collect();

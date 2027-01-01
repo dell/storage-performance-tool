@@ -57,6 +57,7 @@ fn serve(slice: Option<Slice>, scoped: bool) -> Outcome {
         spt_cluster::session::BASE_DRAIN,
         super::signal(),
         move |_, steps| {
+            let report = steps.report();
             steps
                 .with_inspector(super::nic_plan::worker)
                 .with_corrupt(spt_bin::damaged)
@@ -73,7 +74,7 @@ fn serve(slice: Option<Slice>, scoped: bool) -> Outcome {
                         .as_ref()?
                         .path()
                         .to_owned();
-                    spt_bin::participant::prepare(input, stop, &path)
+                    spt_bin::participant::prepare(input, stop, &path, &report)
                 })
         },
     ));

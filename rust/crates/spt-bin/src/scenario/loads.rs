@@ -316,17 +316,12 @@ impl PreparedStep {
         let paths: Vec<_> = (loads.iter())
             .map(|load| load.target.as_ref().and_then(|target| target.paths.clone()))
             .collect();
-        // First those that can create a bucket. The others may need it.
-        let creates =
-            |load: &PreparedLoad| load.target.as_ref().is_some_and(driver::Target::creates);
-        let mut order: Vec<_> = (0..loads.len()).collect();
-        order.sort_by_key(|&i| !creates(&loads[i]));
-        let mut clients: Vec<_> = loads.iter().map(|_| None).collect();
-        for i in order {
-            let target = loads[i].target.take();
-            let client = target.map(|t| t.connect(dir, &loads[i].redacted, cancel));
-            clients[i] = client.transpose()?;
-        }
+        let run = loads[0].redacted.clone();
+        let targets = loads.iter_mut().filter_map(|load| load.target.as_mut());
+        driver::settle(targets.collect(), dir, &id, &run, cancel)?;
+        let clients: Vec<_> = (loads.iter_mut())
+            .map(|load| load.target.take().map(driver::Target::connect))
+            .collect();
         for (load, client) in loads.iter().zip(&clients) {
             if let Some(client) = client {
                 artifacts::note(dir, &load.id, &client.introduction())
@@ -354,8 +349,6 @@ impl PreparedStep {
                 stage.repeat(rows);
             }
         }
-        let measured = loads.iter().map(|load| (&load.metrics, load.limits.shards));
-        driver::buckets::afford(measured)?;
         let metrics = MetricsConfig::start_loads(loads.iter().map(|load| {
             let PreparedLoad { limits, plan, .. } = load;
             (
