@@ -1,6 +1,6 @@
 //! `spt run mixed`: GET, STAT, PUT and DELETE by weight, on objects that a
 //! seed phase creates or that files name.
-use crate::{Flags, plan::Plan};
+use crate::{Flags, parts, plan::Plan};
 use serde_json::json;
 use std::path::PathBuf;
 
@@ -39,6 +39,16 @@ impl MixedFlags {
         ]
         .into_iter()
         .find_map(|(name, given)| given.then_some(name))
+    }
+
+    /// What its objects do if they have no parts.
+    pub fn whole(&self) -> String {
+        let has = |weight: Option<i32>| weight.is_none_or(|n| n > 0);
+        parts::effect_on_mixed(
+            self.read_items_file.is_none(),
+            has(self.put_distrib),
+            has(self.get_distrib),
+        )
     }
 
     fn weights(&self, listed: bool) -> Result<[(&'static str, i32); 4], String> {

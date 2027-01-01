@@ -332,7 +332,147 @@ fn data_settings_and_ignored_options() {
     );
     assert_eq!(plan.warnings.len(), 2);
     assert!(resolve("run write --object-data-compressibility NaN", s3_env()).is_err());
-    assert!(resolve("run write --part-size 8MiB", s3_env()).is_err());
+}
+
+#[test]
+fn a_run_can_store_and_read_objects_in_parts() {
+    let with = |line: &str, size: &str| {
+        let mut env = s3_env();
+        env.0.insert("SPT_PART_SIZE".into(), size.into());
+        resolve(line, env)
+    };
+    let threshold = |step: &Step| step.overlay["item"]["data"]["ranges"]["threshold"].clone();
+    let limits = |step: &Step| step.overlay["storage"]["driver"]["limit"]["multipart"].clone();
+    let plan = run(
+        "run write -o 10MB --part-size 4MiB --mpu-concurrent-objects 2 --mpu-concurrent-parts=3",
+    );
+    assert!(plan.warnings.is_empty() && plan.notes.is_empty());
+    assert_eq!(threshold(&plan.steps[0]), "4MiB");
+    assert_eq!(limits(&plan.steps[0]), json!({"objects":2, "parts":3}));
+    let plan = with("run write -o 10MB", " 4MiB ").unwrap();
+    assert_eq!(threshold(&plan.steps[0]), "4MiB");
+    assert_eq!(limits(&plan.steps[0]), Value::Null);
+    // An empty flag is one.
+    let plan = with("run write -o 10MB --part-size=", "4MiB").unwrap();
+    assert_eq!(threshold(&plan.steps[0]), Value::Null);
+    // The seed and the reads that follow.
+    let plan = with("run read -o 10MB --seed-objects 3 -n 9", "4MiB").unwrap();
+    assert!(plan.steps.iter().take(2).all(|s| threshold(s) == "4MiB"));
+    // Objects of 1MB do not need any.
+    let plan = run("run write --part-size 4MiB");
+    assert_eq!(
+        plan.warnings,
+        ["no object is in parts of 4MiB, as all of them have 1MB"]
+    );
+    for (line, reason) in [
+        ("write --part-size 0", "Use a positive size"),
+        ("write --part-size x", "Use a positive size"),
+        (
+            "write -o 4MB --part-size 4MiB",
+            "--part-size (4MiB) must be smaller than --object-size (4MB)",
+        ),
+        (
+            "write --mpu-concurrent-objects 1",
+            "--mpu-concurrent-objects can only be used when --part-size",
+        ),
+        (
+            "write --mpu-concurrent-parts 1",
+            "--mpu-concurrent-parts can only be used when --part-size",
+        ),
+        (
+            "write -o 9MB --part-size 4MiB --mpu-concurrent-parts=-1",
+            "invalid or missing value for --mpu-concurrent-parts",
+        ),
+        (
+            "read-verify --mpu-concurrent-parts 0",
+            "--mpu-concurrent-parts is not supported for read-verify",
+        ),
+    ] {
+        let error = resolve(&format!("run {line}"), s3_env()).err();
+        let error = error.unwrap_or_else(|| panic!("{line} is accepted"));
+        assert!(error.contains(reason), "{line}: {error}");
+    }
+    assert!(with("run write -o 4MB", "4MiB").is_err());
+    assert!(with("run read-verify", "4MiB").is_err());
+    assert!(resolve("run --scenario a.js --mpu-concurrent-parts 1", s3_env()).is_err());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn only_the_written_objects_of_a_verification_are_in_parts() {
+    let plan = run("run write-verify -o 10MB --part-size 4MiB --checksum sha256 --cleanup");
+    let sizes: Vec<_> = plan
+        .steps
+        .iter()
+        .map(|step| step.overlay["item"]["data"]["ranges"]["threshold"].clone())
+        .collect();
+    assert_eq!(sizes, [json!("4MiB"), Value::Null, Value::Null]);
+    assert_eq!(plan.notes.len(), 2);
+    assert!(plan.notes[0].contains("fully pre-hashed before multipart initiation"));
+    assert!(plan.notes[1].contains("additional payload digest pass"));
+}
+
+#[test]
+fn a_run_says_why_it_ignores_a_part_size() {
+    const OVERRIDE: &str = "--engine-override item.data.ranges.threshold=1MB";
+    for (line, warning) in [
+        (
+            "read --items-file a.csv --mpu-concurrent-parts 2",
+            "read --items-file ignores SPT_PART_SIZE=8MiB and --mpu-concurrent-parts: each object is read whole",
+        ),
+        (
+            "read --items-file a.csv --part-size 4MiB --mpu-concurrent-parts 2 --mpu-concurrent-objects 1",
+            "read --items-file ignores --part-size 4MiB, --mpu-concurrent-objects and --mpu-concurrent-parts: each object is read whole",
+        ),
+        // That of the environment may be for other runs.
+        (
+            "read --items-file a.csv --range-size 1 -o 1MB",
+            "read --items-file ignores SPT_PART_SIZE=8MiB: each object is read whole",
+        ),
+        (
+            "mixed -d 1s",
+            "mixed ignores SPT_PART_SIZE=8MiB: its seed and CREATE operations send single PUTs and its READs whole GETs",
+        ),
+        (
+            "mixed -d 1s --put-distrib 0 --delete-distrib 0 --get-distrib 70",
+            "mixed ignores SPT_PART_SIZE=8MiB: its seed sends single PUTs and its READs whole GETs",
+        ),
+        (
+            "mixed -d 1s --get-distrib 0 --stat-distrib 75 --read-items-file a.csv",
+            "mixed ignores SPT_PART_SIZE=8MiB: its CREATE operations send single PUTs",
+        ),
+        (
+            "delete",
+            "delete ignores SPT_PART_SIZE=8MiB: its seed sends single PUTs",
+        ),
+        (
+            "mock",
+            "mock ignores SPT_PART_SIZE=8MiB: it sends no PUT or GET that a part size applies to",
+        ),
+    ] {
+        let mut env = s3_env();
+        env.0.insert("SPT_PART_SIZE".into(), "8MiB".into());
+        let plan = resolve(&format!("run {line}"), env).unwrap();
+        assert_eq!(plan.warnings, [warning], "{line}");
+        for step in &plan.steps {
+            assert_eq!(step.overlay["item"]["data"]["ranges"], Value::Null);
+            let limits = &step.overlay["storage"]["driver"]["limit"]["multipart"];
+            assert_eq!(*limits, Value::Null);
+        }
+    }
+    let plan = run(&format!(
+        "run mixed -d 1s -o 4MB --part-size 2MiB --mpu-concurrent-parts 2 {OVERRIDE}"
+    ));
+    assert_eq!(
+        plan.warnings,
+        [
+            "mixed ignores --part-size 2MiB: the engine override of item.data.ranges.threshold applies instead"
+        ]
+    );
+    for step in &plan.steps {
+        let limits = &step.overlay["storage"]["driver"]["limit"]["multipart"];
+        assert_eq!(*limits, json!({"parts":2}));
+    }
 }
 
 #[cfg(unix)]
@@ -1217,7 +1357,7 @@ fn only_the_read_phase_has_a_range() {
         ),
         (
             "read --items-file a.csv --range-size 1 --part-size 8MiB",
-            "conflicts with a positive --part-size",
+            "conflicts with --part-size",
         ),
         (
             "read --range-size 1 --engine-override load.op.read.range.offset=1",
@@ -1229,7 +1369,7 @@ fn only_the_read_phase_has_a_range() {
         assert!(error.contains(reason), "{line}: {error}");
     }
     for line in [
-        "run read --items-file a.csv --range-size 1 --part-size 0",
+        "run read --items-file a.csv --range-size 1 --part-size=",
         "run read --range-size 1 --range-align 0",
     ] {
         resolve(line, s3_env()).unwrap();

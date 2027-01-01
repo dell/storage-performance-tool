@@ -296,8 +296,8 @@ worker resolves and probes all its paths, and returns a zero-attempt CSV.
 The session protocol has a typed `NicPaths` artifact with a context for each load of the worker.
 The controller checks identities, endpoints, counts, bytes and completeness,
 then writes each admitted worker's ordinal into its own path file. Per worker,
-the item list, periodic samples, corrupt objects and the two files about deletes
-each allow 64 GiB. Statistics use
+the item list, periodic samples, corrupt objects and the files about deletes and
+uploads each allow 64 GiB. Statistics use
 at most 2 MiB per load. Other files each
 allow 16 MiB. Provide temporary storage on both ends for the active step.
 Call `Fleet::close` even after errors to confirm shutdown of surviving
@@ -319,6 +319,12 @@ needs an explicit idle receipt with zero counts. The controller writes
 per-node evidence using the slot number and appends verified item lists
 in participant order. After an interrupted step, check the custody file
 for unresolved operations before using the list for cleanup.
+
+Operations can stay unresolved in a step that has succeeded: a stop cuts off
+[objects in parts](../../README.md#store-and-read-objects-in-parts). Each slot then
+has to say how many it has `cut` and that it knows the outcome of all others. The
+controller merges the logs of uploads, which may be missing if a slot has started
+none.
 
 If any slot is missing or invalid, the step fails. Verified peers retain
 their evidence and successful item rows. The controller withholds the

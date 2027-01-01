@@ -227,3 +227,15 @@ bucket. The server calculates each signature and checksum itself. The intended
 differences are in the [guide](../../README.md#use-checksums-tags-and-versions). Tags are
 sent in the order of their names, requests without content say so with
 `Content-Length: 0`, and the one that turns on versioning has a digest.
+
+## Objects in parts
+
+```sh
+python3 -B rust/tests/differential/multipart.py rust/target/debug/spt
+```
+
+[multipart.py](multipart.py) compares the requests for parts with their headers, the
+objects that the server puts together, and the rows about uploads, also after failures.
+Names and times are left out. The intended differences are in the
+[guide](../../README.md#store-and-read-objects-in-parts). No case stops a step early,
+because v5 then leaves uploads open.

@@ -1,6 +1,6 @@
 //! `write-verify` and `read-verify` prove that stored objects still have the
 //! bytes that SPT wrote. The caller runs the steps, then judges the evidence.
-use crate::{Environment, Flags, Workload, args, plan::Plan};
+use crate::{Environment, Flags, Workload, args, parts::Parts, plan::Plan};
 use clap::{Args, ValueEnum};
 use serde_json::{Value, json};
 use std::path::PathBuf;
@@ -169,7 +169,15 @@ impl Flags {
                     ("--duration", self.duration.is_some()),
                     (
                         "--part-size",
-                        self.part_size.is_some() || given("SPT_PART_SIZE"),
+                        self.parts.part_size.is_some() || given("SPT_PART_SIZE"),
+                    ),
+                    (
+                        "--mpu-concurrent-objects",
+                        self.parts.mpu_concurrent_objects.is_some(),
+                    ),
+                    (
+                        "--mpu-concurrent-parts",
+                        self.parts.mpu_concurrent_parts.is_some(),
                     ),
                     ("--cleanup", self.cleanup.is_some()),
                     ("--save-items", self.save_items.is_some()),
@@ -213,9 +221,10 @@ impl Flags {
         mut plan: Plan<'_>,
         workload: Workload,
         options: Options,
+        parts: &Parts,
     ) -> Result<(), String> {
         let (source, input) = if workload == Workload::WriteVerify {
-            self.written(&mut plan)?
+            self.written(&mut plan, parts)?
         } else if let Some(file) = &self.items_file {
             for (flag, given) in [
                 ("--prefix", self.prefix.is_some()),
@@ -259,8 +268,10 @@ impl Flags {
         Ok(())
     }
 
-    fn written(&self, plan: &mut Plan<'_>) -> Result<(Source, PathBuf), String> {
+    fn written(&self, plan: &mut Plan<'_>, parts: &Parts) -> Result<(Source, PathBuf), String> {
         let step = plan.push("create", "CreateLoad", "create");
+        // Only a whole object can prove itself to the next phase.
+        parts.split(step);
         describe(step, "none", "");
         if let Some(prefix) = self.prefix.as_deref().map(str::trim)
             && !prefix.is_empty()

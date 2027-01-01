@@ -56,7 +56,7 @@ pub(super) struct Flags {
         "use_rdma", "rdma_local_ip", "rdma_device", "rdma_threshold", "rdma_fallback", "rdma_timeout_ms",
         "rdma_allow_missing_bytes_header", "rdma_buffer_pool", "rdma_pool_shortfall", "rdma_pool_budget",
         "rdma_copy_threads", "rdma_log_level",
-        "read_phase_pause_seconds", "shuffle", "shuffle_batch_size", "part_size",
+        "read_phase_pause_seconds", "shuffle", "shuffle_batch_size", "part_size", "mpu_concurrent_objects", "mpu_concurrent_parts",
         "get_distrib", "stat_distrib", "put_distrib", "delete_distrib", "read_items_file", "delete_items_file",
         "range_size", "range_offset", "range_align", "checksum",
         "versions", "defer_verification", "allow_empty_selection", "integrity_max_console_failures",
@@ -117,8 +117,8 @@ pub(super) struct Flags {
     /// Set false to resist deduplication.
     #[arg(long, action=clap::ArgAction::Set, num_args=0..=1, require_equals=true, default_missing_value="true")]
     pub object_data_dedupable: Option<bool>,
-    #[arg(long, hide = true)]
-    pub part_size: Option<String>,
+    #[command(flatten)]
+    pub parts: super::parts::PartFlags,
     /// Send a checksum with each object that is written: crc32, crc32c, sha1, sha256 or crc64-nvme (SPT_CHECKSUM).
     #[arg(long, value_name = "ALGORITHM")]
     pub checksum: Option<String>,

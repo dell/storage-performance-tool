@@ -5,6 +5,7 @@ pub mod delete;
 mod hosts;
 mod mixed;
 pub mod nic_plan;
+mod parts;
 mod plan;
 mod range;
 mod rdma;
@@ -16,6 +17,7 @@ pub mod verify;
 
 use args::{Environment, Flags, Workload};
 use clap::{CommandFactory, Parser};
+use parts::{Parts, Whole};
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 
@@ -217,10 +219,8 @@ impl Flags {
         let workload = self.workload.ok_or(
             "expected write, read, mixed, write-verify, read-verify, delete, mock or --scenario FILE.js",
         )?;
-        let options = plan::Options {
-            verification: self.verification_options(workload, &env)?,
-            deletion: self.deletion_options(workload)?,
-        };
+        let verification = self.verification_options(workload, &env)?;
+        let deletion = self.deletion_options(workload)?;
         let threads = self
             .threads
             .or(env.parse("THREADS", self.threads.is_none())?)
@@ -247,7 +247,6 @@ impl Flags {
         } else {
             Some(self.s3(&env, &mut run, workload)?)
         };
-        self.data_settings(&env, workload, &mut run)?;
         if self.engine_override.is_empty()
             && let Some(raw) = env.get("SPT_ENGINE_OVERRIDES")
         {
@@ -263,6 +262,7 @@ impl Flags {
                 .push("--output-metrics-bucket-enabled=false".into());
         }
         let overrides = args::overrides(&self.engine_override)?;
+        let parts = self.data_settings(&env, workload, &overrides, &mut run)?;
         if workload.verifies() {
             verification::check_overrides(&overrides)?;
         }
@@ -294,7 +294,11 @@ impl Flags {
                 label: &label,
                 stamp: &stamp,
             },
-            options,
+            plan::Options {
+                verification,
+                deletion,
+                parts,
+            },
         )?;
         Ok(run)
     }
@@ -303,8 +307,9 @@ impl Flags {
         &self,
         env: &Environment,
         workload: Workload,
+        overrides: &[String],
         run: &mut Run,
-    ) -> Result<(), String> {
+    ) -> Result<Parts, String> {
         if workload != Workload::Mixed {
             if self.mixed.read_items_file.is_some() {
                 run.warnings.push(
@@ -315,25 +320,12 @@ impl Flags {
                 run.warnings.push(format!("ignoring {flag} outside mixed"));
             }
         }
-        if self
-            .part_size
-            .as_deref()
-            .or(env.get("SPT_PART_SIZE"))
-            .is_some_and(|s| !s.is_empty())
-        {
-            if workload == Workload::Read && self.items_file.is_some() {
-                run.warnings
-                    .push("ignoring part size for read --items-file".into());
-            } else if workload == Workload::Mixed {
-                run.warnings.push(
-                    "mixed ignores the part size: it writes and reads each object whole".into(),
-                );
-            } else if workload == Workload::Delete {
-                run.warnings
-                    .push("delete ignores the part size: it creates each object whole".into());
-            } else if workload != Workload::Mock {
-                return Err("multipart uploads are unavailable in this build. Remove --part-size or SPT_PART_SIZE".into());
-            }
+        let existing = self.items_file.is_some() || self.delete.delete_existing == Some(true);
+        let whole = Whole::of(workload, existing, || self.mixed.whole());
+        let objects = (self.object_size(workload), self.object_size.is_some());
+        let parts = (self.parts).resolve(env, whole, objects, overrides, &mut run.warnings)?;
+        if workload == Workload::WriteVerify && parts.size.is_some() {
+            run.notes.push("Integrity notice: each multipart object is fully pre-hashed before multipart initiation.".into());
         }
         if let Some(name) = self.checksum.as_deref().or(env.get("SPT_CHECKSUM")) {
             const KNOWN: [&str; 5] = ["crc32", "crc32c", "sha1", "sha256", "crc64-nvme"];
@@ -345,7 +337,7 @@ impl Flags {
                         KNOWN.join(", ")
                     ));
                 }
-                if workload == Workload::WriteVerify && name != "sha256" {
+                if workload == Workload::WriteVerify && (name != "sha256" || parts.size.is_some()) {
                     run.notes.push("Integrity notice: the selected transport checksum requires an additional payload digest pass; see integrity.performance.csv.".into());
                 }
                 run.engine_args.extend([
@@ -371,7 +363,7 @@ impl Flags {
             run.engine_args
                 .push(format!("--item-data-dedupable={dedupable}"));
         }
-        Ok(())
+        Ok(parts)
     }
 }
 

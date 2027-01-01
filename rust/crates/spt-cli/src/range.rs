@@ -1,5 +1,5 @@
 //! `spt run read --range-size`: read a part of each object instead of all.
-use crate::{Workload, storage::Target};
+use crate::{Workload, parts::Parts, storage::Target};
 use serde_json::{Value, json};
 use spt_core::{range::Policy, size::parse_whole};
 
@@ -36,7 +36,7 @@ impl RangeFlags {
         &self,
         workload: Workload,
         target: Option<&Target>,
-        part_size: Option<&str>,
+        parts: &Parts,
         overrides: &[String],
     ) -> Result<Option<Value>, String> {
         let size = bytes("range-size", self.range_size.as_deref())?;
@@ -55,8 +55,8 @@ impl RangeFlags {
         if target.is_none_or(|target| target.driver != "s3") {
             return Err("--range-size needs the default S3 driver, without --use-rdma".into());
         }
-        if bytes("part-size", part_size)?.is_some_and(|n| n > 0) {
-            return Err("--range-size conflicts with a positive --part-size".into());
+        if parts.conflicts {
+            return Err("--range-size conflicts with --part-size (SPT_PART_SIZE)".into());
         }
         if overrides
             .iter()

@@ -865,26 +865,32 @@ impl<C: Carrier + by_bucket::Located> Lane<C> {
                     document: &document,
                 };
                 let mut answer = self.manage_late(desk, &object, action).await;
-                let timing = &answer.timing;
-                logged = (shared.journal).completed(&object, upload, &sent.parts, timing);
+                let (journal, timing) = (&shared.journal, &answer.timing);
                 duration = timing.duration;
-                if let Err(reason) = answer.result {
-                    if let Some(refusal) = answer.reply.refusal() {
-                        logged = logged.and(shared.journal.refused(&object, &refusal));
+                self.version.clear();
+                match answer.result {
+                    Ok(()) => {
+                        let kept = self.stored(&object, answer.reply);
+                        let version = &self.version;
+                        logged = (journal.completed(&object, version, upload, &sent.parts, timing))
+                            .and(journal.end(&object, upload, Fate::Completed, ""));
+                        let sample = Sample {
+                            bytes: 0,
+                            latency_us: timing.latency,
+                            first_byte_us: Some(answer.ttfb),
+                        };
+                        kept.map(|()| sample).map_err(Some)
                     }
-                    let why = format!("completion failed: {reason}");
-                    let dropped = self.abort(desk, &object, upload, &why, false).await;
-                    logged = logged.and(dropped);
-                    Err(Some((Failure::Storage, reason)))
-                } else {
-                    logged = logged.and(shared.journal.end(&object, upload, Fate::Completed, ""));
-                    let sample = Sample {
-                        bytes: 0,
-                        latency_us: timing.latency,
-                        first_byte_us: Some(answer.ttfb),
-                    };
-                    let kept = self.stored(&object, answer.reply);
-                    kept.map(|()| sample).map_err(Some)
+                    Err(reason) => {
+                        logged = journal.completed(&object, "", upload, &sent.parts, timing);
+                        if let Some(refusal) = answer.reply.refusal() {
+                            logged = logged.and(journal.refused(&object, &refusal));
+                        }
+                        let why = format!("completion failed: {reason}");
+                        let dropped = self.abort(desk, &object, upload, &why, false).await;
+                        logged = logged.and(dropped);
+                        Err(Some((Failure::Storage, reason)))
+                    }
                 }
             }
             (How::Failed(reason), upload) => {
@@ -952,7 +958,8 @@ impl<C: Carrier + by_bucket::Located> Lane<C> {
         journal.end(object, upload, fate, &text)
     }
 
-    /// The target has the whole object now.
+    /// The target has the whole object now. Its version, which was empty, is
+    /// known afterwards if the step works with versions.
     fn stored(&mut self, object: &Object, reply: Reply) -> Result<(), Trouble> {
         let plan = &self.shared.step.plan;
         if let Some(checker) = self.carrier.checker() {
@@ -960,7 +967,6 @@ impl<C: Carrier + by_bucket::Located> Lane<C> {
             let created = checker.created(&object.path, object.size, version);
             return created.map_err(|failure| (failure, RequestError::Unnamed));
         }
-        self.version.clear();
         if plan.versions {
             let named = reply.named.replace(&mut self.version);
             named.map_err(|reason| (Failure::Storage, reason))?;

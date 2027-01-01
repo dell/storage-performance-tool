@@ -36,7 +36,7 @@ Use a fresh log directory when repeating a named step. Results live under
 `<log-dir>/log/<step-id>/`. The runner refuses to overwrite an existing step or
 item list. It closes the seed inventory before the next step opens it.
 `custody.json` reports selected, attempted, accepted, failed, unattempted and
-unresolved operations. A drain timeout leaves unresolved operations visible
+unresolved operations, and more for [objects in parts](#store-and-read-objects-in-parts). A drain timeout leaves unresolved operations visible
 and fails the run. Ctrl-C and SIGTERM request a stop. Argument errors exit 2
 and execution failures exit 1. As in v5, a step that succeeds on some requests
 and fails on others can exit 0. Inspect the failure counts before using results.
@@ -56,8 +56,8 @@ object sizes, signature versions 2 and 4 and verified TLS with the system roots
 or `SSL_CERT_FILE`. PQC modes are `off`, `prefer` and `require`. Choose an
 explicit inventory for reads or let the CLI seed one. Keep input files immutable
 during the run. The engine caches small lists and uses a bounded index for large
-ones. A CSV row may contain at most 8192 bytes. Multipart,
-LIST workloads and optional drivers are outside this preview. [Configuration](crates/spt-config/README.md) documents the full
+ones. A CSV row may contain at most 8192 bytes. LIST workloads and
+optional drivers are outside this preview. [Configuration](crates/spt-config/README.md) documents the full
 schema and expression subset. Schema visibility alone does not imply execution
 support.
 
@@ -586,6 +586,84 @@ Rules and differences from v5:
 - S3 does not use `storage.auth.token`, `storage.namespace` and `storage.object.fsAccess`.
   A step says so and goes on. Send a session token as the header `x-amz-security-token`.
 
+## Store and read objects in parts
+
+```sh
+spt run write -b bench -e https://store.example -n 1000 -o 1GiB -t 64 --part-size 64MiB
+spt run read -b bench -e https://store.example --seed-objects 100 -d 5m -o 1GiB -t 64 --part-size 64MiB
+```
+
+With `--part-size` or `SPT_PART_SIZE`, `write`, `write-verify` and the seeds of `read`
+store each larger object with a multipart upload, and the read phase of a `read` with
+seeds requests such an object in ranges of that size. The lanes of `--threads` send the
+parts, also several of one object at the same time. They finish the objects that they
+have started before they start others. Two options set limits:
+
+| Option | Limit |
+|---|---|
+| `--mpu-concurrent-objects N` | Objects that are under way at the same time. |
+| `--mpu-concurrent-parts N` | Parts of one object that are under way at the same time. |
+
+Other runs say that they ignore the part size. In a script or on the engine command, the
+settings are `item.data.ranges.threshold` and `storage.driver.limit.multipart.objects`
+and `parts`. They also apply to mixed steps, to the loads of a pipeline or a weighted
+step, and to a `read` with `--items-file`.
+
+- As in v5, an object counts as one operation when it is complete, and the bytes of a
+  part when it has arrived, even if the object fails later. The distributions of
+  durations and latencies have a value for each part and one for each object. For an
+  upload, this is the time of the request that completes it. For a read, it is the time
+  from the first request to the last answer, with the latency of the first answer.
+- The rate limit counts objects. A limit on the count or the bytes is checked before an
+  object starts.
+- A failed request for a part is sent again, up to three times for each part. If that
+  does not help, the object has failed, and SPT aborts its upload. `errors.log` has the
+  number of such repetitions.
+- The answer to a completion can have the status 200 and an error. Then the object has
+  failed. So has one whose completion got no answer, although the service may have put it
+  together.
+- Checksums, [integrity metadata](#verify-object-integrity), headers, tags, versions,
+  bucket sets, endpoint selection, `--interfaces` and [workers](#run-a-distributed-step)
+  work as with whole objects. Each part has its own checksum, and the integrity metadata
+  are about the whole object. [RDMA](#run-s3-over-rdma) moves the parts of uploads that
+  reach its threshold. Ranges come over HTTP.
+- Integrity verification always reads whole objects. So do steps with
+  `storage.integrity.mode=metadata`.
+- Ranged reads (`--range-size`) cannot be combined with a part size.
+- S3 itself asks for parts of at least 5 MiB, except for the last, and for 10,000 parts
+  at most. SPT does not check this, as services differ.
+
+When a step stops, an upload whose parts have all been sent is completed and counts. SPT
+aborts the others. They count as `unresolved`, and not as failures. In the same way, a
+read whose ranges have all been requested finishes, and others are unresolved.
+`custody.json` has these fields for a load with parts:
+
+| Field | Meaning |
+|---|---|
+| `requests` | Requests that `succeeded` or `failed`, and the `payloads` among the first ones. |
+| `cut` | Unresolved objects that the stop has cut off. Missing if there are none. |
+| `reconciled` | Whether the outcome of all other objects is known. Only with `cut`. |
+
+`parts.upload.csv` in the step directory has a row for each answer about an upload, with
+the columns of v5: `INIT`, the `PART`s with their `COMPLETE`, and `ABORT`. A step with
+integrity metadata also writes `multipart.lifecycle.csv`, with the fate of each upload.
+`failed_orphaned` and `stop_orphaned` are uploads that may still take up space on the
+service, because their abort failed or was not sent. With workers, both files have the
+rows of all of them, and each worker has its own, such as
+`parts.upload.node-001.csv`. Delete uploads that were left behind with a lifecycle rule
+of the bucket.
+
+These points differ from v5:
+
+- v5 leaves uploads open at a stop, and counts a read that it cuts off as it does a whole
+  one.
+- v5 cannot read versioned objects in parts. SPT requests the version in the list if
+  versioning is on, and otherwise all ranges of an object have to be of the same version.
+- The object limit also applies to reads, and a failed range stops the others of its
+  object.
+- Every abort has a row, also that after a failed completion.
+- v5 logs a warning for each part that it sends again.
+
 ## Run a distributed step
 
 Verify the same trusted Linux hosts before issuing a workload.
@@ -1102,6 +1180,7 @@ python3 rust/tests/differential/s3.py rust/target/debug/spt
 python3 rust/tests/differential/cancel.py rust/target/debug/spt
 python3 rust/tests/differential/stages.py rust/target/debug/spt
 python3 rust/tests/differential/ranges.py rust/target/debug/spt
+python3 rust/tests/differential/multipart.py rust/target/debug/spt
 python3 rust/tests/node.py rust/target/debug/spt --seconds 300
 ```
 

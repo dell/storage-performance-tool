@@ -201,6 +201,9 @@ jobs:
           - name: Same checksums, tags and versions as v5
             java: true
             script: python3 rust/tests/differential/options.py "$binary" --jobs 4
+          - name: Same objects in parts as v5
+            java: true
+            script: python3 rust/tests/differential/multipart.py "$binary" --jobs 4
     defaults:
       run:
         working-directory: .

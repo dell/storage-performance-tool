@@ -20,13 +20,13 @@ pub(crate) struct Settings {
     reads: bool,
 }
 
-/// That of the settings, where a size that is not positive is none, as in v5.
+/// That of the settings, where 0 is none.
 fn threshold(v: &Value) -> Result<u64, String> {
     let size = &v["item"]["data"]["ranges"]["threshold"];
     let bytes = match size {
         Value::Null => Some(0),
         Value::String(text) => spt_core::size::parse_engine(text.trim()),
-        size => size.as_i64().map(|bytes| bytes.max(0) as u64),
+        size => size.as_u64(),
     };
     bytes.ok_or_else(|| format!("{THRESHOLD} requires a size"))
 }
@@ -139,7 +139,6 @@ mod tests {
         for (size, expected) in [
             (json!(0), None),
             (json!("0"), None),
-            (json!(-1), None),
             (json!(7), Some(7)),
             (json!("5MB"), Some(5 << 20)),
             (json!("1.5KB"), Some(1536)),
@@ -155,7 +154,14 @@ mod tests {
             }
             assert_eq!(Settings::note(&v, OpType::Read, StepKind::Ordinary), None);
         }
-        for size in [json!("x"), json!(1.5), json!(true), json!([1])] {
+        for size in [
+            json!("x"),
+            json!(-1),
+            json!("-1"),
+            json!(1.5),
+            json!(true),
+            json!([1]),
+        ] {
             assert!(parse(&settings(size), OpType::Create).is_err());
         }
     }

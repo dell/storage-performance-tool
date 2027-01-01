@@ -1,4 +1,4 @@
-use crate::{Flags, Run, Step, Workload, delete, storage::Target, verification};
+use crate::{Flags, Run, Step, Workload, delete, parts::Parts, storage::Target, verification};
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 
@@ -15,10 +15,10 @@ impl Flags {
         let Options {
             verification,
             deletion,
+            parts,
         } = options;
         let deletes = deletion.is_some();
-        let size = self.object_size.as_deref();
-        let object_size = size.unwrap_or(if deletes { "1KB" } else { "1MB" }).trim();
+        let object_size = self.object_size(workload);
         let save_items = self.save_items == Some(true);
         let read = workload == Workload::Read;
         let mock = workload == Workload::Mock;
@@ -94,16 +94,17 @@ impl Flags {
                 .push("ignoring --cleanup, a mock run with --duration leaves nothing".into());
         }
         let cleanup = cleanup && !mock;
-        let range = self.range.settings(
-            workload,
-            target.as_ref(),
-            self.part_size.as_deref(),
-            &run.engine_args,
-        )?;
+        let range = self
+            .range
+            .settings(workload, target.as_ref(), &parts, &run.engine_args)?;
         let mut shared = json!({
             "storage":{"driver":{"type":target.as_ref().map_or("dummy-mock", |t| t.driver), "limit":{"concurrency":threads}}},
             "item":{"data":{"size":object_size}}
         });
+        parts.limit(&mut shared);
+        if !workload.verifies() {
+            parts.split(&mut shared);
+        }
         let (bucket, several) = target.map_or((None, None), |t| (t.bucket, t.several));
         if let Some(bucket) = &bucket {
             shared["item"]["output"]["path"] = json!(format!("/{bucket}"));
@@ -144,7 +145,7 @@ impl Flags {
             pause_seconds: 0,
         };
         if workload.verifies() {
-            return self.verification(plan, workload, verification);
+            return self.verification(plan, workload, verification, &parts);
         }
         if let Some(options) = deletion {
             let lanes = u64::from(threads) * hosts as u64;
@@ -218,6 +219,14 @@ impl Flags {
         Ok(())
     }
 
+    pub(super) fn object_size(&self, workload: Workload) -> &str {
+        let size = self.object_size.as_deref().map(str::trim);
+        size.unwrap_or(match workload {
+            Workload::Delete => "1KB",
+            _ => "1MB",
+        })
+    }
+
     pub(super) fn limit(&self, step: &mut Value, default: u64) {
         if let Some(duration) = &self.duration {
             step["load"]["step"]["limit"]["time"] = json!(duration);
@@ -235,6 +244,7 @@ impl Flags {
 pub(super) struct Options {
     pub verification: verification::Options,
     pub deletion: Option<delete::Options>,
+    pub parts: Parts,
 }
 
 /// What the names of all phases of a run have in common.

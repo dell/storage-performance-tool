@@ -10,6 +10,7 @@ use spt_driver_s3::{
 };
 use spt_integrity::write_record;
 use std::{
+    borrow::Cow,
     collections::BTreeSet,
     fs::File,
     io::{self, BufWriter, Write},
@@ -130,24 +131,22 @@ impl Journal {
     fn rows<'a>(
         &self,
         object: &Object,
+        version: &str,
         upload: &str,
         rows: impl Iterator<Item = (&'a str, Option<u32>, &'a Timing)>,
     ) -> io::Result<()> {
         let mut lines = Vec::new();
+        let path = match version {
+            "" => Cow::Borrowed(&*object.path),
+            version => Cow::Owned(format!("{}~{version}", object.path)),
+        };
         for (phase, part, timing) in rows {
             let number = part.map_or("-1".into(), |part| (part + 1).to_string());
             let bytes = part.map_or(0, |part| object.span(part).1);
             let [start, duration, latency, bytes] =
                 [timing.start, timing.duration, timing.latency, bytes].map(|n| n.to_string());
             let row = [
-                phase,
-                &object.path,
-                upload,
-                &number,
-                &start,
-                &duration,
-                &latency,
-                &bytes,
+                phase, &path, upload, &number, &start, &duration, &latency, &bytes,
             ];
             write_record(&mut lines, row);
         }
@@ -160,24 +159,27 @@ impl Journal {
 
     /// An upload has started.
     pub fn started(&self, object: &Object, upload: &str, timing: &Timing) -> io::Result<()> {
-        self.rows(object, upload, [("INIT", None, timing)].into_iter())
+        self.rows(object, "", upload, [("INIT", None, timing)].into_iter())
     }
 
-    /// Somebody has put the parts together, or at least tried to.
+    /// Somebody has put the parts together, or at least tried to. As in v5,
+    /// the rows have the `version` of the object if the step works with them.
     pub fn completed(
         &self,
         object: &Object,
+        version: &str,
         upload: &str,
         parts: &[(Receipt, Timing)],
         timing: &Timing,
     ) -> io::Result<()> {
         let parts = (0..).zip(parts);
         let parts = parts.map(|(part, (_, timing))| ("PART", Some(part), timing));
-        self.rows(object, upload, parts.chain([("COMPLETE", None, timing)]))
+        let rows = parts.chain([("COMPLETE", None, timing)]);
+        self.rows(object, version, upload, rows)
     }
 
     pub fn aborted(&self, object: &Object, upload: &str, timing: &Timing) -> io::Result<()> {
-        self.rows(object, upload, [("ABORT", None, timing)].into_iter())
+        self.rows(object, "", upload, [("ABORT", None, timing)].into_iter())
     }
 
     /// Nothing happens to the upload any more.
@@ -329,19 +331,18 @@ mod tests {
             let (object, parts) = (object("/b/a,b"), [1, 2, 3].map(timing));
             let parts = parts.map(|timing| (Receipt::default(), timing));
             journal.started(&object, "id", &timing(0)).unwrap();
-            journal
-                .completed(&object, "id", &parts, &timing(4))
-                .unwrap();
+            let done = journal.completed(&object, "v1", "id", &parts, &timing(4));
+            done.unwrap();
             journal.aborted(&object, "id", &timing(5)).unwrap();
             // It is not in a step without integrity metadata.
             journal.end(&object, "id", Fate::Completed, "").unwrap();
         }
         all.iter().for_each(|journal| journal.finish().unwrap());
         let one = "INIT,\"/b/a,b\",id,-1,0,20,10,0\n\
-                   PART,\"/b/a,b\",id,1,1,20,10,10\n\
-                   PART,\"/b/a,b\",id,2,2,20,10,10\n\
-                   PART,\"/b/a,b\",id,3,3,20,10,5\n\
-                   COMPLETE,\"/b/a,b\",id,-1,4,20,10,0\n\
+                   PART,\"/b/a,b~v1\",id,1,1,20,10,10\n\
+                   PART,\"/b/a,b~v1\",id,2,2,20,10,10\n\
+                   PART,\"/b/a,b~v1\",id,3,3,20,10,5\n\
+                   COMPLETE,\"/b/a,b~v1\",id,-1,4,20,10,0\n\
                    ABORT,\"/b/a,b\",id,-1,5,20,10,0\n";
         assert_eq!(read(dir.path(), PARTS), format!("{PARTS_HEADER}{one}{one}"));
         assert!(!dir.path().join(LIFECYCLE).exists());

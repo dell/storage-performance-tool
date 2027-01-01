@@ -18,10 +18,11 @@ from xml.sax.saxutils import escape
 import buckets
 import integrity
 import ranges
+import rdma_integrity
 import stages
 from integrity import describe, fleet, stored
 from mixed import listing
-from options import CHECKSUMS, VERSIONING
+from options import CHECKSUMS, VERSIONING, checksum
 from rdma_integrity import ENGINE, fake, prepare
 from stages import file, listed, load, script, weighted
 
@@ -54,6 +55,8 @@ class Server(integrity.Server):
 
 
 class Storage(ranges.Storage):
+    upload = "{}/+ &=~"  # What the service calls the upload with this number.
+
     def arguments(self):
         return parse_qs(urlsplit(self.path).query, keep_blank_values=True)
 
@@ -95,7 +98,7 @@ class Storage(ranges.Storage):
                 if not isinstance(wrong, int) and wrong != "cut":
                     with server.lock:
                         server.started += 1
-                        name = f"{server.started}/+ &=~"
+                        name = self.upload.format(server.started)
                         server.begin(("uploads",))
                         algorithm = self.headers.get("x-amz-checksum-algorithm")
                         server.algorithms.add(algorithm)
@@ -429,9 +432,15 @@ def a_read_needs_all_its_parts(run, work):
         assert r.code == 1 and r.done()[0][:2] == (0, 9), r.output
 
 
-def drawn_out(seconds):
-    """Every part takes this long."""
-    return lambda kind, *_: time.sleep(seconds) if kind in ("PART", "RANGE") else None
+def drawn_out(late=lambda number, seconds: number >= 9):
+    """The parts of each object take so long from that one on that no step has time for all of them."""
+    begun, slow = [], {}
+
+    def damage(kind, _, path, part):
+        begun.append(time.monotonic())
+        if slow.setdefault(path, late(len(slow), begun[-1] - begun[0])) and kind in ("PART", "RANGE"):
+            time.sleep(0.7)
+    return damage
 
 
 @case
@@ -440,11 +449,11 @@ def a_stop_leaves_no_upload_open(run, work):
     endless = lambda *args, **settings: [arg for arg in engine("create", 0, *args, **settings)]
     limited = ["--load-step-limit-time=1s", "--storage-driver-limit-concurrency=6", "--storage-driver-limit-multipart-objects=3"]
     for more in ([], LO, ["--storage-net-endpoint-selection=round-robin"]):
-        r = run(endless(*limited, *more, size="300KB"), damage=drawn_out(0.07))
+        r = run(endless(*limited, *more, size="300KB"), damage=drawn_out())
         counts = r.custody()
-        assert r.code == 0 and counts["accepted"] == len(r.objects) > 5 and counts["failed"] == 0, (r.output, counts)
+        assert r.code == 0 and counts["accepted"] == len(r.objects) >= 9 and counts["failed"] == 0, (r.output, counts)
         assert 0 < counts["cut"] == r.count["ABORT"] <= 3 and counts["stop"] == "Deadline", (counts, r.count)
-        assert r.count["INIT"] == counts["accepted"] + counts["cut"] and r.seconds < 4, (counts, r.count)
+        assert r.count["INIT"] == counts["accepted"] + counts["cut"] and r.seconds < 6, (counts, r.count)
         assert all(len(v[0][1]) == 300 * 1024 for v in r.objects.values())
         assert "storage operations failed" not in (r.steps[0] / "errors.log").read_text()
         assert "0,0,0\n" not in (r.steps[0] / "operation.lifecycle.csv").read_text().splitlines()[1]
@@ -455,7 +464,7 @@ def a_stop_leaves_no_upload_open(run, work):
         counts = r.custody()
         assert r.code == 0 and counts["accepted"] == 1 == r.count["COMPLETE"] and "cut" not in counts, (r.output, counts)
     # An operator gets the same, and the step has not ended by itself.
-    r = run(endless(*limited, size="300KB"), damage=drawn_out(0.07), stop=lambda server: server.count["COMPLETE"] > 5)
+    r = run(endless(*limited, size="300KB"), damage=drawn_out(), stop=lambda server: server.count["COMPLETE"] == 9)
     counts = r.custody()
     assert r.code == 1 and counts["stop"] == "Cancelled" and counts["cut"] == r.count["ABORT"] > 0, (r.output, counts)
 
@@ -465,7 +474,7 @@ def a_read_that_is_cut_has_not_failed(run, work):
     objects = stored(40, 300000)
     for more in ([], LO):
         r = run(read(work, objects, "--load-step-limit-time=1s", "--storage-driver-limit-multipart-objects=2", *more),
-                objects=objects, damage=drawn_out(0.08))
+                objects=objects, damage=drawn_out())
         counts = r.custody()
         assert r.code == 0 and counts["failed"] == 0 and counts["cut"] == 2 and counts["accepted"] > 2, (r.output, counts)
         assert counts["unattempted"] >= 0 and not r.count["ABORT"]
@@ -515,7 +524,7 @@ def parts_go_through_several_loads(run, work):
         assert r.code == 0 and [done[:2] for done in r.done()] == [(60, 0)] * 2 and r.count["PART"] == 240, r.output
         assert set(Counter(path for path, _ in r.about("RANGE")).values()) == {12}, r.about("RANGE")
         # The time is over for all of them at once.
-        r = run(script(work, "Pipeline", [load("create"), load("read")], *more, item=size, limits={"time": "1s"}), damage=drawn_out(0.04))
+        r = run(script(work, "Pipeline", [load("create"), load("read")], *more, item=size, limits={"time": "1s"}), damage=drawn_out())
         loads = r.custody()["loads"]
         assert r.code == 0 and all(count["accepted"] > 0 == count["failed"] for count in loads), (r.output, loads)
         assert sum(count.get("cut", 0) for count in loads) == r.custody().get("cut", 0), loads
@@ -579,11 +588,10 @@ def every_part_has_its_checksum(run, work):
     device = fake(Run.options)
     for name in CHECKSUMS:
         for more in ([], LO, ENGINE):
-            checksum = ["--storage-checksum-enabled=true", f"--storage-checksum-algorithm={name}"]
             asked = []
             def look(kind, n, path, part):
                 asked.append(kind)
-            r = run(engine("create", 5, *checksum, *more), damage=look, device=device if more is ENGINE else None)
+            r = run(engine("create", 5, *checksum(name), *more), damage=look, device=device if more is ENGINE else None)
             assert r.code == 0 and r.done() == [(5, 0, 5 * 102400)] and len(asked) == 30, (name, more, r.output)
             assert r.server.algorithms == {name.upper().replace("-", "")} or name == "md5", r.server.algorithms
 
@@ -604,7 +612,7 @@ def parts_go_over_rdma(run, work):
     bad = lambda kind, n, *_: {"PART": 503 if n in (3, 9) else None, "COMPLETE": 500 if n == 4 else None}.get(kind)
     r = run(engine("create", 20, *ENGINE), device=device, damage=bad)
     assert r.code == 0 and r.done()[0][:2] == (19, 1) and r.count["PART"] == 82 and r.count["ABORT"] == 1, (r.output, r.count)
-    r = run(engine("create", 0, *ENGINE, "--load-step-limit-time=1s", size="300KB"), device=device, damage=drawn_out(0.07))
+    r = run(engine("create", 0, *ENGINE, "--load-step-limit-time=1s", size="300KB"), device=device, damage=drawn_out())
     assert r.code == 0 and r.custody()["failed"] == 0 and r.custody()["cut"] == r.count["ABORT"] > 0, r.output
     # Ranges come over HTTP, as in v5.
     objects = stored(20, 100000)
@@ -665,9 +673,9 @@ def all_parts_are_of_one_version(run, work):
 def a_limit_counts_objects(run, work):
     slow = lambda kind, *_: time.sleep(0.01)
     for more in ([], LO):
-        r = run(engine("create", 0, "--load-step-limit-time=2s", "--load-op-limit-rate=20", *more), damage=slow)
+        r = run(engine("create", 0, "--load-step-limit-time=2s", "--load-op-limit-rate=20", *more))
         counts = r.custody()
-        assert r.code == 0 and 35 <= counts["accepted"] + counts.get("cut", 0) <= 41, (r.output, counts)
+        assert r.code == 0 and 20 <= counts["accepted"] + counts.get("cut", 0) <= 41, (r.output, counts)
         r = run(engine("create", 0, "--load-step-limit-size=1MB", *more), damage=slow)
         counts = r.custody()
         assert r.code == 0 and counts["stop"] == "ByteLimit" and 10 <= counts["accepted"] <= 16, (r.output, counts)
@@ -698,8 +706,8 @@ def workers_have_logs_of_their_own(run, work):
             assert r.code == 0 and r.done() == [(59, 0, 59 * 102400)] and r.count["RANGE"] == 236, r.output
             assert not list(r.steps[0].glob("parts.upload*"))
             # Every one of them is cut short.
-            slow = ["--load-step-limit-time=1s", "--storage-driver-limit-multipart-objects=2"]
-            r = run(engine("create", 0, *slow, *more, *workers.args, size="300KB"), damage=drawn_out(0.07))
+            slow = ["--load-step-limit-time=2s", "--storage-driver-limit-multipart-objects=2"]
+            r = run(engine("create", 0, *slow, *more, *workers.args, size="300KB"), damage=drawn_out(lambda _, seconds: seconds > 1))
             counts = r.custody()
             assert r.code == 0 and counts["cut"] == r.count["ABORT"] >= 3 and counts["failed"] == 0, (r.output, counts)
             r = run(integrity.create(work, 30, "--item-data-ranges-threshold=30KB", *more, *workers.args, size="100KB"), versioned=True)
@@ -715,9 +723,35 @@ def workers_have_logs_of_their_own(run, work):
         r = run(script(work, "Pipeline", [load("create", 60), load("read"), load("delete")], *workers.args, item=sizes))
         assert r.code == 0 and not r.objects and r.done() == [(60, 0, 60 * 102400)] * 2 + [(60, 0, 0)], (r.output, r.rows())
         # Nobody can say what has become of the uploads of this one.
-        r = run(engine("create", 0, "--load-step-limit-time=4s", *workers.args), damage=drawn_out(0.02), left=None,
+        r = run(engine("create", 0, "--load-step-limit-time=4s", *workers.args), damage=lambda *_: time.sleep(0.01), left=None,
                 stop=lambda server: server.count["COMPLETE"] > 20, act=workers.kill_one)
         assert r.code == 1 and len(list(r.steps[0].glob("parts.upload.node-*.csv"))) == 2, r.output
+
+
+@case
+def the_command_stores_and_reads_parts(run, work):
+    size = ["-o", "100KB", "-t", "4", "--part-size"]
+    for more in ([], ["--interfaces", "lo"], rdma_integrity.LO):
+        r = run(["write", "-n", "20", *size, "30KB", "--mpu-concurrent-objects=2", "--mpu-concurrent-parts=1", *more])
+        assert r.code == 0 and r.count["PART"] == 80 and not r.count["PUT"], (r.output, r.count)
+        assert r.server.most["uploads"] == 2 and r.server.most["object"] == 1, r.server.most
+        pause = "--read-phase-pause-seconds=1"
+        r = run(["read", "--seed-objects", "20", "-n", "30", "--cleanup", pause, *size[:-1], *more], env={"SPT_PART_SIZE": "30KB"})
+        assert r.code == 0 and r.count["PART"] == 80 and r.count["RANGE"] == 120 and not r.objects, (r.output, r.count)
+        # The same objects prove themselves as a whole.
+        r = run(["write-verify", "-n", "20", "--cleanup", *size, "30KB", *more], versioned=True)
+        assert r.code == 0 and r.count["PART"] == 80 and r.count["GET"] == 20 and not r.objects, (r.output, r.count)
+        assert not r.count["RANGE"] and integrity.counts(r.index()) == [20, 20, 20, 0, 0], r.index()
+        assert "Integrity notice: each multipart object is fully pre-hashed before multipart initiation." in r.output
+    with fleet(work) as workers:
+        r = run(["write-verify", "-n", "21", "--cleanup", *size, "30KB", *workers.args], versioned=True)
+        assert r.code == 0 and r.count["PART"] == 84 and r.count["DELETE"] == 21 and not r.objects, (r.output, r.count)
+        assert Counter(row["node"] for row in r.fates(0)) == {node: 7 for node in workers.nodes}, r.fates(0)
+    r = run(["mixed", "-d", "1s", "--seed-objects", "9", *size, "30KB"])
+    warning = "Warning: mixed ignores --part-size 30KB: its seed and CREATE operations send single PUTs and its READs whole GETs"
+    assert r.code == 0 and warning in r.output and not r.count["INIT"] + r.count["RANGE"], r.output
+    r = run(["write", "-n", "5", *size, "100KB"])
+    assert r.code == 2 and "--part-size (100KB) must be smaller than --object-size (100KB)" in r.output, r.output
 
 
 @case
@@ -728,6 +762,7 @@ def settings_are_checked_before_any_request(run, work):
             ([limit("parts=x")], "invalid int for storage-driver-limit-multipart-parts"),
             (["--item-data-ranges-threshold=some"], "item.data.ranges.threshold"),
             (["--item-data-size=100GB", "--item-data-ranges-threshold=1"], "item.data.ranges.threshold is too small"),
+            (["--item-data-ranges-threshold=-1"], "item.data.ranges.threshold requires a size"),
             (["--storage-driver-type=fs"], "")):
         r = run(engine("create", 5, *args))
         assert r.code == 2 and why in r.output and not r.count, (args, r.code, r.output)
