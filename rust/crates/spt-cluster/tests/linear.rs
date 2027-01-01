@@ -383,7 +383,7 @@ fn explicit_seeds_follow_the_last_successful_overlay() {
     base.merge(&json!({"item-naming-seed":"%{int64:xor(6,3)}"}))
         .unwrap();
     assert!(
-        base.merge(&json!({"item-naming-offset":88, "storage-driver-type":"unknown"}))
+        base.merge(&json!({"item-naming-offset":88, "storage-driver-threads":"unknown"}))
             .is_err()
     );
     assert_eq!(base.evaluate_explicit_seed().unwrap(), Some(5));

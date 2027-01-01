@@ -225,7 +225,9 @@ class Pair(verification.Pair):
             found["result.xml"] = re.findall(r"<(\w+)", text), re.findall(r'operation="(\w+)"', text)
         if (step / "put-remaining.csv").exists():
             rows = [row.split(",") for row in (step / "put-remaining.csv").read_text().splitlines()]
-            found["put-remaining.csv"] = sorted({(len(row), row[0].split("/")[1], *row[2:]) for row in rows})
+            # v5 hands the object to the DELETE queue first, and while that builds the request its name has no path.
+            named = [row for row in rows if "/" in row[0] or "native" in step.parts]
+            found["put-remaining.csv"] = sorted({(len(row), row[0].split("/")[1], *row[2:]) for row in named})
             if not timed:
                 found["put-remaining.csv rows"] = len(rows)
         for name in ("messages.log", "errors.log"):
