@@ -9,7 +9,7 @@ use super::{
     *,
 };
 use crate::artifacts;
-use board::{Board, End, Ending, How, Job, Limits, Object, Part, Timing};
+use board::{Board, End, Ending, How, Job, Limits, Object, Open, Part, Timing};
 use journal::{Fate, Journal};
 use serde_json::json;
 use spt_core::range::Span;
@@ -272,7 +272,8 @@ impl Shared {
         if let Some(stage) = self.stage() {
             (0..left.waiting).for_each(|_| stage.give_up());
         }
-        for (end, ending) in left.started {
+        for open in left.started {
+            let (end, ending) = (&open.end, &open.ending);
             let object = &end.object;
             if end.began.is_none() {
                 if let Some(stage) = self.stage() {
@@ -285,7 +286,7 @@ impl Shared {
                 stages::settle(plan, object.index, object.row, false);
             }
             if object.creates {
-                self.leave_open(&end, ending)?;
+                self.leave_open(&open)?;
             }
         }
         self.journal.finish()
@@ -293,19 +294,19 @@ impl Shared {
 
     /// The step has ended before the target has said what became of an upload,
     /// if there is one.
-    fn leave_open(&self, end: &End, ending: Option<Ending>) -> io::Result<()> {
+    fn leave_open(&self, open: &Open) -> io::Result<()> {
+        let end = &open.end;
         let (object, upload) = (&end.object, end.upload.as_deref());
         let left = Fate::Left { failed: end.told };
-        let (fate, why) = match ending {
+        let (fate, why) = match &open.ending {
             Some(Ending::Drops { stops, why }) => (
-                Fate::aborted(stops, false),
+                Fate::aborted(*stops, false),
                 format!("{why}; the step ended before the target had answered the abort"),
             ),
             Some(Ending::Concludes) => {
                 (left, "the step ended before the target had answered".into())
             }
-            // There is none.
-            None if upload.is_none() && matches!(end.how, How::Failed(_)) => return Ok(()),
+            None if open.denied => return Ok(()),
             None if upload.is_none() => (
                 left,
                 "the step ended before the target had answered the request that starts it".into(),
@@ -399,8 +400,8 @@ impl Drop for Starting<'_> {
         if self.answered {
             return;
         }
-        if let Some(reason) = self.reply.failure() {
-            self.shared.board.deny(self.serial, reason);
+        if self.reply.is_refused() {
+            self.shared.board.deny(self.serial);
         } else if let Ok(id) = self.reply.upload() {
             self.shared.board.name(self.serial, &id);
             let timing = self.clock.stop(0);
@@ -717,9 +718,7 @@ impl<C: Carrier + by_bucket::Located> Lane<C> {
             (None, Err(RequestError::NoUpload)) => journal
                 .unnamed(&object, &starting.reply)
                 .and(journal.open(&object, None, "the answer that started it has no ID")),
-            (None, Err(RequestError::Transport))
-                if answer.sent && starting.reply.failure().is_none() =>
-            {
+            (None, Err(RequestError::Transport)) if answer.sent && !starting.reply.is_refused() => {
                 let why = "the request that starts it got no complete answer";
                 journal.open(&object, None, why)
             }

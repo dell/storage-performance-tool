@@ -93,6 +93,8 @@ struct Progress {
     /// Otherwise, what the first answer that names one says.
     seen: String,
     failure: Option<RequestError>,
+    /// The target starts no upload, but its answer has no end yet.
+    denied: bool,
     /// Somebody counts the object as failed, which does not have to wait for
     /// its other requests.
     told: bool,
@@ -115,6 +117,7 @@ impl Progress {
             version: object.version.clone(),
             seen: String::new(),
             failure: None,
+            denied: false,
             told: false,
             ending: None,
             spent: false,
@@ -381,9 +384,16 @@ impl State {
 pub(super) struct Left {
     /// As many operations have waited.
     pub waiting: usize,
-    /// Objects that were started and that nobody has ended, and how far
-    /// somebody got with that.
-    pub started: Vec<(End, Option<Ending>)>,
+    pub started: Vec<Open>,
+}
+
+/// An object that was started and that nobody has ended.
+pub(super) struct Open {
+    pub end: End,
+    /// How far somebody got with that.
+    pub ending: Option<Ending>,
+    /// There is no upload for it.
+    pub denied: bool,
 }
 
 pub(super) struct Board {
@@ -578,10 +588,11 @@ impl Board {
         }
     }
 
-    /// Likewise, that it does not start one.
-    pub fn deny(&self, serial: u64, reason: RequestError) {
+    /// Likewise, that it does not start one. The request still has no end, so
+    /// the object has not failed.
+    pub fn deny(&self, serial: u64) {
         if let Some(progress) = self.state().started.get_mut(&serial) {
-            progress.failure = Some(reason);
+            progress.denied = true;
         }
     }
 
@@ -719,7 +730,11 @@ impl Board {
                 told: progress.told,
                 unspent: false,
             };
-            (end, progress.ending)
+            Open {
+                end,
+                ending: progress.ending,
+                denied: progress.denied,
+            }
         });
         Left {
             waiting,
