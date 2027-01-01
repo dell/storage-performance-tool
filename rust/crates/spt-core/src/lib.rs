@@ -27,6 +27,18 @@ pub enum StepKind {
     Precondition,
     /// Mixes operation types by weight, whatever type the settings name.
     Mixed,
+    /// Several loads at the same time. Each works on what the one before it
+    /// has finished.
+    Pipeline,
+    /// Several loads at the same time, which share the operations by weight.
+    Weighted,
+}
+
+impl StepKind {
+    /// Whether the step has loads with settings of their own.
+    pub fn several(self) -> bool {
+        matches!(self, Self::Pipeline | Self::Weighted)
+    }
 }
 
 /// Empty CLI lists and JavaScript list clears can both arrive as [""].

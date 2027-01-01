@@ -37,6 +37,14 @@ pub struct StepMetrics {
     /// The other operations of a mixed step, each with its own meters,
     /// window and rows.
     rest: Vec<StepMetrics>,
+    /// They are loads with limits of their own.
+    apart: bool,
+}
+
+/// What a step shows together, in the order of its rows.
+pub struct Rows<'a> {
+    all: Vec<&'a StepMetrics>,
+    apart: bool,
 }
 
 #[derive(Default)]
@@ -166,7 +174,34 @@ impl MetricsConfig {
             state: Mutex::default(),
             last_output: Mutex::default(),
             rest: Vec::new(),
+            apart: false,
         }
+    }
+
+    /// The metrics of several loads that run as one step, all from the same
+    /// moment. Each has a step id, an operation, a concurrency and shards.
+    /// Their files have the quantiles of the first one.
+    pub fn start_loads<'a>(
+        loads: impl IntoIterator<Item = (Self, &'a str, OpType, usize, usize)>,
+    ) -> Vec<StepMetrics> {
+        let mut all: Vec<StepMetrics> = Vec::new();
+        for (mut config, id, op, concurrency, shards) in loads {
+            if let Some(first) = all.first() {
+                config.0.quantiles = first.settings.quantiles.clone();
+            }
+            let metrics = config.start(id, op, concurrency, shards);
+            let (started, start_wall) = all
+                .first()
+                .map_or((metrics.started, metrics.start_wall), |first| {
+                    (first.started, first.start_wall)
+                });
+            all.push(StepMetrics {
+                started,
+                start_wall,
+                ..metrics
+            });
+        }
+        all
     }
 
     /// The metrics of a step that mixes `ops`, in the order of their rows.
@@ -225,6 +260,14 @@ impl StepMetrics {
         match slot {
             0 => self,
             _ => &self.rest[slot - 1],
+        }
+    }
+
+    /// The rows of this step.
+    pub fn together(&self) -> Rows<'_> {
+        Rows {
+            all: self.operations().collect(),
+            apart: self.apart,
         }
     }
 
@@ -357,10 +400,7 @@ impl StepMetrics {
 
     /// Freeze the whole step once, after all workers have settled.
     pub fn finish(&self) {
-        let now = self.started.elapsed();
-        for metrics in self.operations() {
-            metrics.freeze(now);
-        }
+        self.together().finish();
     }
 
     fn freeze(&self, now: Duration) {
@@ -381,12 +421,6 @@ impl StepMetrics {
         self.start_wall + Duration::from_millis(elapsed.as_millis() as u64)
     }
 
-    /// Every operation at the same time, which the rates of each divide by.
-    fn snapshots(&self) -> impl Iterator<Item = (&StepMetrics, View)> {
-        let now = self.started.elapsed();
-        self.operations().map(move |m| (m, m.snapshot(now)))
-    }
-
     // The manager lock never covers live histogram reads, formatting or I/O.
     fn snapshot(&self, now: Duration) -> View {
         let state = self.state.lock().unwrap();
@@ -397,5 +431,34 @@ impl StepMetrics {
         let (gauge, last) = (state.gauge, state.rates.last);
         drop(state);
         (Arc::new(self.read(now, gauge, last)), result, false)
+    }
+}
+
+impl<'a> Rows<'a> {
+    /// Those of several loads, which [MetricsConfig::start_loads] started.
+    pub fn of(loads: impl IntoIterator<Item = &'a StepMetrics>) -> Self {
+        Self {
+            all: loads.into_iter().collect(),
+            apart: true,
+        }
+    }
+
+    /// Every row started when this one did.
+    fn first(&self) -> &'a StepMetrics {
+        self.all.first().expect("a step has an operation")
+    }
+
+    /// Every row at the same time, which the rates of each divide by.
+    fn snapshots(&self) -> impl Iterator<Item = (&'a StepMetrics, View)> {
+        let now = self.first().started.elapsed();
+        self.all.iter().map(move |m| (*m, m.snapshot(now)))
+    }
+
+    /// Freeze the whole step once, after all workers have settled.
+    pub fn finish(&self) {
+        let now = self.first().started.elapsed();
+        for metrics in &self.all {
+            metrics.freeze(now);
+        }
     }
 }

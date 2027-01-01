@@ -44,6 +44,8 @@ impl Transfer {
             wire::StepKind::Ordinary => StepKind::Ordinary,
             wire::StepKind::Precondition => StepKind::Precondition,
             wire::StepKind::Mixed => StepKind::Mixed,
+            wire::StepKind::Pipeline => StepKind::Pipeline,
+            wire::StepKind::Weighted => StepKind::Weighted,
         };
         let inventory = match begin.inventory.take() {
             Some(expected) => Some(receiver(expected, budget)?),
@@ -139,6 +141,8 @@ impl Controller {
             StepKind::Ordinary => wire::StepKind::Ordinary,
             StepKind::Precondition => wire::StepKind::Precondition,
             StepKind::Mixed => wire::StepKind::Mixed,
+            StepKind::Pipeline => wire::StepKind::Pipeline,
+            StepKind::Weighted => wire::StepKind::Weighted,
         };
         self.expect_phase(
             step,

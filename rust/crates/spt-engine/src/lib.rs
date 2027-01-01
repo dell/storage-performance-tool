@@ -9,7 +9,7 @@ use std::{
     future::Future,
     rc::Rc,
     sync::{
-        Arc,
+        Arc, OnceLock,
         atomic::{AtomicBool, AtomicU64, Ordering::Relaxed},
         mpsc,
     },
@@ -79,6 +79,17 @@ pub trait Connection {
     /// Only the NIC-set route defers the claim until acquisition. These
     /// hooks are compiled out of the ordinary driver loop.
     const DEFER_CLAIM: bool = false;
+
+    /// Only the sub-loads of a step wait for each other in [Self::admit].
+    /// This too is compiled out of the other loops.
+    const WAITS: bool = false;
+
+    /// Wait until the next operation may start, for as long as the step is
+    /// not stopping. `false` ends the lane. The operation is not selected
+    /// yet, and the rate limit counts from the first one that is admitted.
+    fn admit(&mut self) -> impl Future<Output = bool> {
+        std::future::ready(true)
+    }
 
     /// Secure the work of the next operation before it is claimed. `false`
     /// ends the lane. Only for steps whose operations lead to further ones,
@@ -179,6 +190,9 @@ struct State<W> {
     work: Arc<W>,
     limits: Limits,
     next: AtomicU64,
+    /// When an operation was first admitted, and how many have been since.
+    /// Only for clients that wait.
+    paced: (OnceLock<Instant>, AtomicU64),
     failures: AtomicU64,
     stopping: AtomicBool,
     gauges: Vec<Gauge>,
@@ -213,7 +227,7 @@ async fn lane<W: Workload>(
     start: Instant,
 ) {
     let mut batch = 0u8;
-    // Register at most one waiter per lane, only if preparation blocks.
+    // Register at most one waiter per lane, only if something blocks.
     // The receiver must subscribe before the first admission check.
     let mut receiver = state.admission.as_ref().map(watch::Sender::subscribe);
     let mut closing = std::pin::pin!(async {
@@ -244,16 +258,29 @@ async fn lane<W: Workload>(
         if state.limits.count.is_some_and(|n| index >= n) {
             break;
         }
+        let (mut turn, mut since) = (index, start);
+        if W::Client::WAITS {
+            let admitted = tokio::select! {
+                biased;
+                _=&mut closing=>false,
+                admitted=client.admit()=>admitted,
+            };
+            if !admitted {
+                break;
+            }
+            since = *state.paced.0.get_or_init(Instant::now);
+            turn = state.paced.1.fetch_add(1, Relaxed);
+        }
         if state.limits.rate > 0.0 {
-            let seconds = index as f64 / state.limits.rate;
-            while seconds > start.elapsed().as_secs_f64() {
+            let seconds = turn as f64 / state.limits.rate;
+            while seconds > since.elapsed().as_secs_f64() {
                 if state.stopping.load(Relaxed)
                     || state.fatal.load(Relaxed)
                     || state.limit_reached()
                 {
                     return;
                 }
-                let wait = (seconds - start.elapsed().as_secs_f64()).clamp(0., 0.02);
+                let wait = (seconds - since.elapsed().as_secs_f64()).clamp(0., 0.02);
                 tokio::time::sleep(Duration::from_secs_f64(wait)).await;
             }
         }
@@ -384,18 +411,30 @@ async fn shard<W: Workload>(state: Arc<State<W>>, id: usize, start: Instant) -> 
 /// clears the slab. An expired drain leaves dispatched work explicitly unresolved.
 pub fn run<W: Workload>(
     work: Arc<W>,
+    limits: Limits,
+    cancel: &AtomicBool,
+) -> Result<Report, String> {
+    run_beside(work, limits, cancel, 0)
+}
+
+/// Like [run] for one of several loads at the same time. The others already
+/// have `taken` threads on the first processors.
+pub fn run_beside<W: Workload>(
+    work: Arc<W>,
     mut limits: Limits,
     cancel: &AtomicBool,
+    taken: usize,
 ) -> Result<Report, String> {
     limits.validate()?;
     let state = Arc::new(State {
         work,
         limits,
         next: AtomicU64::new(0),
+        paced: Default::default(),
         failures: AtomicU64::new(0),
         stopping: AtomicBool::new(false),
         gauges: (0..limits.shards).map(|_| Gauge::default()).collect(),
-        admission: W::Client::DEFER_CLAIM.then(|| watch::channel(false).0),
+        admission: (W::Client::DEFER_CLAIM || W::Client::WAITS).then(|| watch::channel(false).0),
         abort: watch::channel(false).0,
         error: std::sync::Mutex::new(None),
         fatal: AtomicBool::new(false),
@@ -409,7 +448,7 @@ pub fn run<W: Workload>(
             break;
         }
         let worker = state.clone();
-        let cpu = cpus.get(id % cpus.len().max(1)).copied();
+        let cpu = cpus.get((taken + id) % cpus.len().max(1)).copied();
         let tx = tx.clone();
         let result = thread::Builder::new()
             .name(format!("spt-io-{id}"))

@@ -1,7 +1,7 @@
 //! Measurements for authenticated, ordered contributors. Provisional
 //! snapshots do not participate in receipt validation or terminal output.
 mod live;
-use super::{MetricsConfig, Rates, Snapshot, Steady, StepMetrics, meter::Timing};
+use super::{MetricsConfig, Rates, Rows, Snapshot, Steady, StepMetrics, meter::Timing};
 use crate::{HIST_MAX_US, HIST_MIN_US, HIST_SIGFIG};
 use hdrhistogram::Histogram;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
@@ -88,6 +88,13 @@ fn decode<T: DeserializeOwned>(bytes: &[u8]) -> Option<Vec<T>> {
 }
 
 impl StepMetrics {
+    /// Like [Rows::export] for a step on its own.
+    pub fn export(&self, writer: impl Write) -> Result<()> {
+        self.together().export(writer)
+    }
+}
+
+impl Rows<'_> {
     /// Export the frozen histogram populations, including the cut difference.
     pub fn export(&self, mut writer: impl Write) -> Result<()> {
         let cuts: Vec<_> = self.snapshots().collect();
@@ -341,7 +348,8 @@ impl Measurement {
         metrics.begin(started);
         let mut records = self.0.iter_mut();
         metrics
-            .rows(|metrics| {
+            .together()
+            .render(|metrics| {
                 let record = records.next()?;
                 record.grade(&metrics.settings);
                 Some(metrics.render(&record.total, Some(&record.steady), true))
@@ -596,7 +604,8 @@ impl FleetMetrics {
         if self.present.len() != self.nodes.len() || self.metrics.settings.period.is_none() {
             return None;
         }
-        let rows = self.metrics.snapshots().map(|(metrics, (stats, _, _))| {
+        let all = self.metrics.together();
+        let rows = all.snapshots().map(|(metrics, (stats, _, _))| {
             metrics.csv_row(Some(&stats), None, true, self.nodes.len())
         });
         Some(rows.collect::<Vec<_>>().join("\n"))
@@ -607,7 +616,7 @@ impl FleetMetrics {
         if self.present.len() != self.nodes.len() {
             return Err(std::io::Error::other("incomplete fleet measurements"));
         }
-        self.metrics.write_summary(dir, self.nodes.len())
+        self.metrics.together().write_summary(dir, self.nodes.len())
     }
 }
 

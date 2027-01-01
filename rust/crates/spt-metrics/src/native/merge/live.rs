@@ -11,7 +11,7 @@ struct Progress<S> {
     finished: bool,
 }
 
-impl StepMetrics {
+impl Rows<'_> {
     /// The worker manager takes a provisional cut at display cadence.
     /// Concurrent bucket and counter reads can straddle an operation.
     pub fn progress(&self) -> Option<Vec<u8>> {
@@ -27,6 +27,13 @@ impl StepMetrics {
             })
             .collect();
         encode(&progress)
+    }
+}
+
+impl StepMetrics {
+    /// Like [Rows::progress] for a step on its own.
+    pub fn progress(&self) -> Option<Vec<u8>> {
+        self.together().progress()
     }
 
     /// One cut of each operation, or nothing at all.
@@ -84,7 +91,8 @@ impl StepMetrics {
 
     fn render_live(&self, stats: &[Snapshot]) -> Option<Value> {
         let mut stats = stats.iter();
-        self.rows(|metrics| Some(metrics.render(stats.next()?, None, false)))
+        self.together()
+            .render(|metrics| Some(metrics.render(stats.next()?, None, false)))
     }
 
     /// The controller's time for a step that its workers have started.

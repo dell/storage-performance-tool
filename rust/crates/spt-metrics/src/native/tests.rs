@@ -338,3 +338,96 @@ fn a_page_counts_its_entries_with_one_timing() {
     assert_eq!(m.totals(), (1001, 1, 0));
     assert_eq!(m.json()["timing"]["duration"]["count"], 2);
 }
+
+/// Loads of one step with their configurations and finished operations.
+fn loads(all: &[(Value, u64)]) -> Vec<StepMetrics> {
+    let ops = [OpType::Create, OpType::Read];
+    let configs = all.iter().zip(ops).enumerate();
+    let metrics = MetricsConfig::start_loads(configs.map(|(i, ((config, _), op))| {
+        let config = MetricsConfig::parse(config).unwrap();
+        (config, ["one", "two"][i], op, i + 1, 1)
+    }));
+    for (metrics, (_, done)) in metrics.iter().zip(all) {
+        for _ in 0..*done {
+            metrics.record(0, true, 10, 5, 5);
+        }
+    }
+    metrics
+}
+
+#[test]
+fn loads_of_a_step_show_their_own_limits_and_one_progress() {
+    let count = |n: u64| json!({"load":{"op":{"limit":{"count":n}}}});
+    let time = |n: u64| json!({"load":{"step":{"limit":{"time":n}}}});
+    let none = || json!({});
+    for (first, second, each, step) in [
+        // Only together do counts show how far the step is.
+        ((count(10), 10), (count(30), 2), [100, 7], 30),
+        ((count(10), 10), (none(), 2), [100, 0], 0),
+        ((none(), 1), (none(), 2), [0, 0], 0),
+        ((time(1000), 1), (time(1000), 2), [50, 50], 50),
+        ((time(500), 1), (time(1000), 2), [100, 50], 100),
+    ] {
+        let unbounded = [&first, &second].map(|(config, _)| *config == json!({}));
+        let mut metrics = loads(&[first, second]);
+        for metrics in &mut metrics {
+            metrics.started -= Duration::from_secs(500);
+        }
+        let rows = Rows::of(&metrics).json();
+        for i in 0..2 {
+            let row = &rows[i];
+            assert_eq!(row["completion_percent"], each[i], "{row}");
+            assert_eq!(row["overall_completion_percent"], step, "{row}");
+            assert_eq!(row["unbounded"], unbounded[i]);
+            assert_eq!(row["overall_unbounded"], unbounded == [true; 2]);
+            assert_eq!(row["step_id"], ["one", "two"][i]);
+        }
+    }
+    // A single load of such a step is still one of several.
+    assert!(Rows::of(&loads(&[(none(), 1)])).json().is_array());
+}
+
+#[test]
+fn loads_of_a_step_share_its_files() {
+    let metrics = |mut output: Value, quantile: f64| {
+        output["quantiles"] = json!([quantile]);
+        json!({"output":{"metrics":output}})
+    };
+    let write = |name: &str, first: Value, second: Value| {
+        let dir = std::env::temp_dir().join(format!("spt-native-{name}-{}", std::process::id()));
+        Rows::of(&loads(&[(first, 3), (second, 4)]))
+            .write_artifacts(&dir)
+            .unwrap();
+        let texts = [
+            "metrics.csv",
+            "metrics.total.csv",
+            "metrics.steady.total.csv",
+            "result.xml",
+        ]
+        .map(|name| fs::read_to_string(dir.join(name)).unwrap());
+        fs::remove_dir_all(dir).unwrap();
+        texts
+    };
+    let ops = |text: &str| -> Vec<String> {
+        let cells = text.lines().skip(1).map(|line| line.split("\",").nth(1));
+        cells.map(|cells| cells.unwrap()[..8].to_owned()).collect()
+    };
+    // Both have a header with the quantiles of the first one.
+    let all = write("loads", metrics(json!({}), 0.95), metrics(json!({}), 0.75));
+    for text in &all[..3] {
+        assert_eq!(ops(text), ["CREATE,1", "READ,2,1"]);
+        assert!(!text.contains("Q_0.75["));
+    }
+    // The time of a row has a comma of its own.
+    let cells = all[1].lines().map(|line| line.split(',').count());
+    let cells: Vec<_> = cells.collect();
+    assert_eq!(cells[1..], [cells[0] + 1; 2]);
+    assert!(all[3].contains("id=\"one\"") && all[3].contains("id=\"two\""));
+    // Every load decides for itself whether it has rows.
+    let off = json!({"summary":{"persist":false},"average":{"persist":false}});
+    let all = write("quiet", metrics(off, 0.95), metrics(json!({}), 0.95));
+    for text in &all[..3] {
+        assert_eq!(ops(text), ["READ,2,1"]);
+    }
+    assert!(!all[3].contains("id=\"one\""));
+}

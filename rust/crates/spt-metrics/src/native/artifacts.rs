@@ -1,6 +1,6 @@
 //! Java MetricsCsvLogMessage, MetricsTotalCsvLogMessage,
 //! MetricsSteadyTotalCsvLogMessage and ExtResultsXmlLogMessage wire formats.
-use super::{Snapshot, Steady, StepMetrics, meter::Timing};
+use super::{Rows, Snapshot, Steady, StepMetrics, meter::Timing};
 use crate::METRICS_CSV_HEADER;
 use spt_core::format_spt_iso8601_utc;
 use std::fs::{self, OpenOptions};
@@ -146,19 +146,39 @@ impl StepMetrics {
         cells.join(",")
     }
 
+    /// Like [Rows::write_periodic] for a step on its own.
+    pub fn write_periodic(&self, step_dir: &Path) -> io::Result<()> {
+        // This is called on every sweep, and hardly ever writes.
+        if self.settings.period.is_none() {
+            return Ok(());
+        }
+        self.together().write_periodic(step_dir)
+    }
+
+    /// Like [Rows::write_artifacts] for a step on its own.
+    pub fn write_artifacts(&self, step_dir: &Path) -> io::Result<()> {
+        self.together().write_artifacts(step_dir)
+    }
+}
+
+impl Rows<'_> {
     /// Call after each manager tick. Writes the first sample immediately, then
     /// only when the configured period has elapsed. No history is buffered.
-    /// The operations of a mixed step have their rows at the same time.
     pub fn write_periodic(&self, step_dir: &Path) -> io::Result<()> {
-        let Some(period) = self.settings.period else {
+        // The first load with such a file sets its pace for all of them.
+        let Some((first, period)) = self.all.iter().find_map(|m| Some((m, m.settings.period?)))
+        else {
             return Ok(());
         };
-        let mut last = self.last_output.lock().unwrap();
-        let now = self.started.elapsed();
+        let mut last = first.last_output.lock().unwrap();
+        let now = first.started.elapsed();
         if last.is_some_and(|previous| now - previous < period) {
             return Ok(());
         }
-        let cuts: Vec<_> = self.snapshots().collect();
+        let cuts: Vec<_> = self
+            .snapshots()
+            .filter(|(metrics, _)| metrics.settings.period.is_some())
+            .collect();
         if cuts[0].1.2 && last.is_some() {
             return Ok(());
         }
@@ -192,15 +212,16 @@ impl StepMetrics {
     }
 
     pub(super) fn write_summary(&self, step_dir: &Path, nodes: usize) -> io::Result<()> {
-        if !self.settings.summary {
+        if !self.all.iter().any(|metrics| metrics.settings.summary) {
             return Ok(());
         }
         fs::create_dir_all(step_dir)?;
-        let header = total_header(&self.settings.quantiles);
+        let header = total_header(&self.first().settings.quantiles);
         let mut total = format!("{header}\n");
         let mut window = format!("{header},{STEADY_COLUMNS}\n");
         let mut xml = String::from("<result>\n");
-        for (metrics, (stats, steady, _)) in self.snapshots() {
+        let rows = self.snapshots().filter(|(m, _)| m.settings.summary);
+        for (metrics, (stats, steady, _)) in rows {
             let steady = steady.expect("finish closes the steady window");
             total += &metrics.csv_row(Some(&stats), None, false, nodes);
             total.push('\n');
@@ -213,7 +234,9 @@ impl StepMetrics {
         fs::write(step_dir.join("metrics.steady.total.csv"), window)?;
         fs::write(step_dir.join("result.xml"), xml)
     }
+}
 
+impl StepMetrics {
     fn result_xml(&self, stats: &Snapshot, nodes: usize) -> String {
         let start = self
             .start_wall

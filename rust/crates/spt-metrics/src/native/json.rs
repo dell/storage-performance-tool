@@ -1,4 +1,4 @@
-use super::{Rates, Snapshot, Steady, StepMetrics, meter::Timing};
+use super::{Rates, Rows, Snapshot, Steady, StepMetrics, meter::Timing};
 use serde_json::{Value, json};
 use spt_core::format_spt_iso8601_utc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -76,46 +76,83 @@ pub fn idle_json(node_id: &str) -> Value {
     row
 }
 
-impl StepMetrics {
-    /// One node row, or for a mixed step an array with a row for each
-    /// operation. The HTTP responder wraps a single row in an array.
+impl Rows<'_> {
+    /// One node row, or an array with each row of a step that has several.
+    /// The HTTP responder wraps a single row in an array.
     pub fn json(&self) -> Value {
-        let now = self.started.elapsed();
-        self.rows(|metrics| {
+        let now = self.first().started.elapsed();
+        self.render(|metrics| {
             let (stats, steady, terminal) = metrics.snapshot(now);
             Some(metrics.render(&stats, steady.as_deref(), terminal))
         })
         .expect("every operation has a row")
     }
 
-    /// The row that `render` makes for each operation. Together they show
-    /// the progress of the step, which its operations share.
-    pub(super) fn rows(
+    /// What `render` makes of each row. Together they show the progress of
+    /// the step.
+    pub(super) fn render(
         &self,
         mut render: impl FnMut(&StepMetrics) -> Option<Value>,
     ) -> Option<Value> {
-        if self.rest.is_empty() {
-            return render(self);
+        if let [one] = self.all[..]
+            && !self.apart
+        {
+            return render(one);
         }
         let mut rows = self
-            .operations()
-            .map(&mut render)
+            .all
+            .iter()
+            .map(|metrics| render(metrics))
             .collect::<Option<Vec<_>>>()?;
-        if self.settings.count_limit > 0 {
-            let done = rows
-                .iter()
-                .flat_map(|row| {
-                    let counts = &row["operations"];
-                    [&counts["success_count"], &counts["failed_count"]]
-                })
-                .filter_map(Value::as_u64)
-                .sum::<u64>();
-            let overall = percent(done as f64 / self.settings.count_limit as f64);
-            for row in &mut rows {
-                row["overall_completion_percent"] = json!(overall);
+        let done = rows
+            .iter()
+            .flat_map(|row| {
+                let counts = &row["operations"];
+                [&counts["success_count"], &counts["failed_count"]]
+            })
+            .filter_map(Value::as_u64)
+            .sum::<u64>();
+        let limits = self.all.iter().map(|metrics| metrics.settings.count_limit);
+        if !self.apart {
+            // The operations of a mixed step share one limit.
+            let limit = self.first().settings.count_limit;
+            if limit > 0 {
+                let overall = percent(done as f64 / limit as f64);
+                for row in &mut rows {
+                    row["overall_completion_percent"] = json!(overall);
+                }
             }
+            return Some(Value::Array(rows));
+        }
+        // As in v5: the counts are only the progress of the step if every
+        // load has one. Otherwise its time is.
+        let overall = if limits.clone().all(|limit| limit > 0) {
+            done as f64 / limits.map(|limit| limit as f64).sum::<f64>()
+        } else {
+            let passed = |(row, metrics): (&Value, &&StepMetrics)| {
+                let limit = metrics.settings.time_limit;
+                (limit > 0).then(|| {
+                    row["elapsed_time_seconds"].as_f64().unwrap_or_default() / limit as f64
+                })
+            };
+            rows.iter()
+                .zip(&self.all)
+                .filter_map(passed)
+                .fold(0., f64::max)
+        };
+        let unbounded = rows.iter().all(|row| row["unbounded"] == true);
+        for row in &mut rows {
+            row["overall_completion_percent"] = json!(percent(overall));
+            row["overall_unbounded"] = json!(unbounded);
         }
         Some(Value::Array(rows))
+    }
+}
+
+impl StepMetrics {
+    /// Like [Rows::json] for a step on its own.
+    pub fn json(&self) -> Value {
+        self.together().json()
     }
 
     pub(super) fn render(

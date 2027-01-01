@@ -447,9 +447,8 @@ fn a_mixed_step_has_lasted_as_long_for_every_operation() {
     // The cut of an operation reads every shard, which takes a while.
     let metrics = metrics.start_mixed("mix", &MIX, 2, 64);
     let times = || {
-        let cuts = metrics
-            .snapshots()
-            .map(|(_, (stats, _, _))| stats.sample.time);
+        let rows = metrics.together();
+        let cuts = rows.snapshots().map(|(_, (stats, _, _))| stats.sample.time);
         cuts.collect::<HashSet<_>>().len()
     };
     assert_eq!(times(), 1);

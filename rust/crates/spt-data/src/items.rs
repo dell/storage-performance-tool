@@ -8,6 +8,7 @@ use crate::{
 use serde_json::Value;
 use spt_integrity::Record;
 use std::io::{self, Write};
+use std::sync::Arc;
 
 /// A step's indexed DATA source. Share it across shards. Indices are zero-based
 /// and refer to selection order, independent of dispatch and completion order.
@@ -28,6 +29,8 @@ enum Source {
     File(Manifest),
     Canonical(Canonical),
     Listing(String),
+    /// Those of another load of the same step.
+    Shared(Arc<Items>),
 }
 
 /// Keep bad settings distinct from a failing or malformed inventory.
@@ -72,6 +75,8 @@ enum Input {
     Either(String),
     /// The prefix to list. `paths` has the bucket.
     Listing(String),
+    /// [Items::share] has them.
+    Handed,
 }
 
 struct Payload {
@@ -124,17 +129,22 @@ impl ItemPlan {
     /// operations. With `apart` they have other names than the objects that an
     /// ordinary step creates, whose naming seed can be the same.
     pub fn generated(config: &Value, apart: bool) -> Result<Self, ItemError> {
-        let mut config = config.clone();
-        for existing in ["/item/input/file", "/item/input/path"] {
-            if let Some(setting) = config.pointer_mut(existing) {
-                setting.take();
-            }
-        }
-        let mut plan = Self::parse(&config, "CREATE")?;
+        let mut plan = Self::parse(&without_input(config), "CREATE")?;
         plan.source = match plan.source {
             Input::Generated(names) if apart => Input::Generated(names.apart()),
             source => source,
         };
+        Ok(plan)
+    }
+
+    /// The objects that the load before this one in a pipeline finishes. What
+    /// the settings say about an input is for the first load.
+    pub fn handed(config: &Value, op: &str) -> Result<Self, ItemError> {
+        let mut plan = Self::parse(&without_input(config), op)?;
+        if plan.ring.is_some() {
+            return Err("only the first load of a pipeline can create objects".into());
+        }
+        plan.source = Input::Handed;
         Ok(plan)
     }
 
@@ -363,6 +373,7 @@ impl ItemPlan {
                 list.map_err(|e| ItemError::Inventory(format!("could not be read: {e}")))?
             }
             Input::Listing(prefix) => Source::Listing(prefix),
+            Input::Handed => return Err("a load of a pipeline needs the one before it".into()),
             Input::Canonical(file, origin) => Source::Canonical(
                 Canonical::open(file.as_ref(), origin.as_ref(), stop)
                     .map_err(ItemError::Inventory)?,
@@ -382,13 +393,37 @@ impl ItemPlan {
     }
 }
 
+fn without_input(config: &Value) -> Value {
+    let mut config = config.clone();
+    for existing in ["/item/input/file", "/item/input/path"] {
+        if let Some(setting) = config.pointer_mut(existing) {
+            setting.take();
+        }
+    }
+    config
+}
+
 impl Items {
+    /// These items and another view of them, which has the same indices, for
+    /// each of `n` further loads.
+    pub fn share(self, n: usize) -> Vec<Self> {
+        let items = Arc::new(self);
+        let view = || Self {
+            size: items.size,
+            paths: Vec::new(),
+            ring: None,
+            source: Source::Shared(items.clone()),
+        };
+        (0..=n).map(|_| view()).collect()
+    }
+
     /// A finite source returns its row count, even for an empty file.
     pub fn len(&self) -> Option<u64> {
         match &self.source {
             Source::Generated(_) | Source::Listing(_) => None,
             Source::File(file) => Some(file.len()),
             Source::Canonical(manifest) => Some(manifest.sizes().items),
+            Source::Shared(items) => items.len(),
         }
     }
 
@@ -411,6 +446,7 @@ impl Items {
             Source::File(file) => file.sizes().clone(),
             Source::Canonical(manifest) => manifest.sizes().clone(),
             Source::Listing(_) => SizeBounds::default(),
+            Source::Shared(items) => items.sizes(),
         }
     }
 
@@ -426,6 +462,7 @@ impl Items {
     pub fn record(&self, index: u64) -> Result<Record, String> {
         match &self.source {
             Source::Canonical(manifest) => manifest.record(index),
+            Source::Shared(items) => items.record(index),
             _ => Err("only an integrity manifest names object versions".into()),
         }
     }
@@ -453,6 +490,7 @@ impl Items {
                 buf.push_str(prefix);
                 Ok(0)
             }
+            Source::Shared(items) => items.path(index, buf),
         }
     }
 
@@ -465,8 +503,10 @@ impl Items {
         version: &mut String,
     ) -> Result<usize, String> {
         version.clear();
-        let Source::Canonical(manifest) = &self.source else {
-            return self.path(index, path);
+        let manifest = match &self.source {
+            Source::Canonical(manifest) => manifest,
+            Source::Shared(items) => return items.versioned_path(index, path, version),
+            _ => return self.path(index, path),
         };
         let record = manifest.record(index)?;
         path.clear();
@@ -491,12 +531,19 @@ impl Items {
     #[inline]
     pub fn payload_bytes<'a>(&'a self, body: PreparedPayload, scratch: &'a [u8]) -> &'a [u8] {
         match body.0 {
-            Some((start, size)) => self
-                .ring
-                .as_ref()
-                .expect("CREATE ring")
-                .slice_at(start, size),
+            Some((start, size)) => match &self.ring {
+                Some(ring) => ring.slice_at(start, size),
+                None => self.shared().payload_bytes(body, scratch),
+            },
             None => scratch,
+        }
+    }
+
+    #[cold]
+    fn shared(&self) -> &Self {
+        match &self.source {
+            Source::Shared(items) => items,
+            _ => panic!("payload requires CREATE"),
         }
     }
 
@@ -518,7 +565,12 @@ impl Items {
         path: &str,
         scratch: &'a mut Vec<u8>,
     ) -> Result<(&'a [u8], PreparedPayload), String> {
-        let ring = self.ring.as_ref().ok_or("payload requires CREATE")?;
+        let Some(ring) = &self.ring else {
+            return match &self.source {
+                Source::Shared(items) => items.build_payload(index, path, scratch),
+                _ => Err("payload requires CREATE".into()),
+            };
+        };
         let (offset, size, layer, stamp) = match &self.source {
             Source::Generated(names) => {
                 let id = names.id(index);
@@ -533,7 +585,7 @@ impl Items {
                 let stamp = (!ring.is_dedupable()).then(|| fnv1a_64(row.name.as_bytes()));
                 (row.offset, row.size, row.layer, stamp)
             })?,
-            Source::Canonical(_) | Source::Listing(_) => {
+            Source::Canonical(_) | Source::Listing(_) | Source::Shared(_) => {
                 return Err("payload requires generated items".into());
             }
         };
@@ -596,6 +648,9 @@ impl Items {
         path: &str,
         size: usize,
     ) -> io::Result<()> {
+        if let Source::Shared(items) = &self.source {
+            return items.write_row(writer, index, path, size);
+        }
         if path.is_empty() || path.contains([',', '\r', '\n']) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -628,7 +683,7 @@ impl Items {
                     row.write(writer, path, size)
                 })
                 .map_err(io::Error::other)?,
-            Source::Canonical(_) | Source::Listing(_) => {
+            Source::Canonical(_) | Source::Listing(_) | Source::Shared(_) => {
                 Err(io::Error::other("items need the canonical format"))
             }
         }

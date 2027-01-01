@@ -509,6 +509,7 @@ impl ValidatedStep {
             mock_root,
             storage_error: OnceLock::new(),
             mix: mix.map(|mix| mix.with_shards(limits.shards)),
+            stage: None,
         };
         Ok(Some(PreparedStep {
             id,

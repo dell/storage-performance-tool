@@ -181,6 +181,8 @@ pub enum StepKind {
     Ordinary = 0,
     Precondition = 1,
     Mixed = 2,
+    Pipeline = 3,
+    Weighted = 4,
 }
 impl StepKind {
     /// String value of the enum field names used in the ProtoBuf definition.
@@ -192,6 +194,8 @@ impl StepKind {
             Self::Ordinary => "ORDINARY",
             Self::Precondition => "PRECONDITION",
             Self::Mixed => "MIXED",
+            Self::Pipeline => "PIPELINE",
+            Self::Weighted => "WEIGHTED",
         }
     }
     /// Creates an enum from field names used in the ProtoBuf definition.
@@ -200,6 +204,8 @@ impl StepKind {
             "ORDINARY" => Some(Self::Ordinary),
             "PRECONDITION" => Some(Self::Precondition),
             "MIXED" => Some(Self::Mixed),
+            "PIPELINE" => Some(Self::Pipeline),
+            "WEIGHTED" => Some(Self::Weighted),
             _ => None,
         }
     }

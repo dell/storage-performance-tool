@@ -1,0 +1,194 @@
+//! Sub-loads of a step, whose operations wait for those of another one.
+use spt_engine::{Connection, Failure, Limits, Report, Sample, Stop, Workload, run, run_beside};
+use std::{
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst},
+    },
+    time::{Duration, Instant},
+};
+use tokio::sync::{Semaphore, watch};
+
+/// Every permit admits one operation. Once it is closed, the lanes end.
+struct Work {
+    turns: Semaphore,
+    ended: watch::Sender<bool>,
+    waiting: AtomicUsize,
+    issued: Mutex<Vec<Instant>>,
+    active: AtomicUsize,
+}
+
+struct Client(Arc<Work>);
+
+impl Connection for Client {
+    const WAITS: bool = true;
+
+    async fn admit(&mut self) -> bool {
+        self.0.waiting.fetch_add(1, SeqCst);
+        match self.0.turns.acquire().await {
+            Ok(turn) => {
+                turn.forget();
+                true
+            }
+            Err(_) => false,
+        }
+    }
+
+    async fn issue(&mut self, _: u64) -> Result<Sample, Failure> {
+        self.0.issued.lock().unwrap().push(Instant::now());
+        Ok(Sample {
+            bytes: 1,
+            latency_us: 1,
+            first_byte_us: None,
+        })
+    }
+}
+
+struct Load(Arc<Work>);
+
+impl Workload for Load {
+    type Client = Client;
+    fn connect(&self, _: usize, _: usize) -> Result<Client, String> {
+        Ok(Client(self.0.clone()))
+    }
+    fn record(&self, _: usize, _: u64, _: Option<&Sample>) {}
+    fn byte_progress(&self) -> Option<spt_engine::ByteProgress> {
+        None
+    }
+    fn tick(&self, active: u64, _: bool) -> Result<(), String> {
+        self.0.active.fetch_max(active as usize, SeqCst);
+        Ok(())
+    }
+    fn close_window(&self, _: Stop, active: u64) {
+        assert_eq!(active, 0);
+        self.0.ended.send_replace(true);
+    }
+}
+
+fn work(turns: usize) -> Arc<Work> {
+    Arc::new(Work {
+        turns: Semaphore::new(turns),
+        ended: watch::channel(false).0,
+        waiting: AtomicUsize::new(0),
+        issued: Mutex::default(),
+        active: AtomicUsize::new(0),
+    })
+}
+
+fn limits() -> Limits {
+    Limits {
+        concurrency: 4,
+        shards: 2,
+        count: None,
+        duration: Some(Duration::from_secs(20)),
+        rate: 0.,
+        fail_limit: None,
+        drain: Duration::from_secs(20),
+    }
+}
+
+fn exercise(work: &Arc<Work>, limits: Limits, cancel: &AtomicBool) -> Report {
+    let report = run(Arc::new(Load(work.clone())), limits, cancel).unwrap();
+    assert!(report.error.is_none());
+    assert!(report.totals.is_terminally_reconciled());
+    // Who waits has not selected anything.
+    assert_eq!(
+        report.totals.selected as usize,
+        work.issued.lock().unwrap().len()
+    );
+    report
+}
+
+#[test]
+fn the_end_of_the_turns_ends_every_lane() {
+    let work = work(50);
+    work.turns.close();
+    let report = exercise(&work, limits(), &AtomicBool::new(false));
+    assert_eq!(
+        (report.stop, report.totals.selected),
+        (Stop::Exhausted, 0),
+        "closed before the first turn"
+    );
+}
+
+#[test]
+fn a_stop_ends_a_wait_at_once() {
+    for deadline in [true, false] {
+        let work = work(3);
+        let cancel = AtomicBool::new(false);
+        let limits = Limits {
+            duration: Some(Duration::from_millis(if deadline { 100 } else { 20_000 })),
+            ..limits()
+        };
+        let start = Instant::now();
+        let report = std::thread::scope(|scope| {
+            if !deadline {
+                scope.spawn(|| {
+                    while work.waiting.load(SeqCst) < 7 {
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                    cancel.store(true, SeqCst);
+                });
+            }
+            exercise(&work, limits, &cancel)
+        });
+        let stop = if deadline {
+            Stop::Deadline
+        } else {
+            Stop::Cancelled
+        };
+        assert_eq!((report.stop, report.totals.accepted), (stop, 3));
+        assert!(start.elapsed() < Duration::from_secs(10));
+        assert_eq!(work.active.load(SeqCst), 0, "a waiting lane is not active");
+    }
+}
+
+#[test]
+fn a_count_holds_however_many_lanes_wait() {
+    let work = work(100);
+    let limits = Limits {
+        count: Some(5),
+        ..limits()
+    };
+    let report = exercise(&work, limits, &AtomicBool::new(false));
+    assert_eq!((report.stop, report.totals.accepted), (Stop::Exhausted, 5));
+    assert_eq!(work.turns.available_permits(), 95);
+}
+
+#[test]
+fn the_rate_counts_from_the_first_turn() {
+    const LATE: Duration = Duration::from_millis(300);
+    let work = work(0);
+    let limits = Limits {
+        count: Some(11),
+        rate: 50.,
+        ..limits()
+    };
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            std::thread::sleep(LATE);
+            work.turns.add_permits(20);
+        });
+        exercise(&work, limits, &AtomicBool::new(false));
+    });
+    // Without the first turn as its origin, the rate would owe 15 operations
+    // by then and let all of them start at once.
+    let issued = work.issued.lock().unwrap();
+    let (first, last) = (issued.iter().min().unwrap(), issued.iter().max().unwrap());
+    assert!(*last - *first >= Duration::from_millis(190));
+}
+
+#[test]
+fn loads_beside_each_other_take_further_processors() {
+    // More threads are taken than any host has processors.
+    for taken in [0, 1, 1023] {
+        let work = work(9);
+        let limits = Limits {
+            count: Some(9),
+            ..limits()
+        };
+        let load = Arc::new(Load(work));
+        let report = run_beside(load, limits, &AtomicBool::new(false), taken).unwrap();
+        assert_eq!(report.totals.accepted, 9);
+    }
+}

@@ -10,6 +10,7 @@ pub(crate) mod mixed;
     allow(dead_code)
 )]
 pub(crate) mod paths;
+pub(crate) mod stages;
 use serde_json::Value;
 use spt_api::Publisher;
 use spt_core::{OpType, StepKind};
@@ -37,6 +38,8 @@ pub struct Plan {
     pub mock_root: Option<String>,
     pub storage_error: OnceLock<RequestError>,
     pub mix: Option<mixed::Mix>,
+    /// Only if the step has several loads.
+    pub stage: Option<stages::Stage>,
 }
 
 impl Plan {
