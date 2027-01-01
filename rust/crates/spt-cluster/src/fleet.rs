@@ -23,10 +23,10 @@ pub type Sample = Option<Arc<[u8]>>;
 type Result<T> = std::result::Result<T, &'static str>;
 const TRANSFER: Duration = Duration::from_secs(1800);
 const POLL: Duration = Duration::from_millis(50);
-/// How far apart two reports of a participant can be that is not lost. Each
-/// may be as late as its answer.
-pub const SILENCE: Duration = crate::session::RPC_TIMEOUT
-    .saturating_mul(2)
+/// How far apart two reports of a participant can be that is not lost. It
+/// waits that long for the command after one, and can take its time to answer.
+pub const SILENCE: Duration = crate::session::LEASE
+    .saturating_add(crate::session::RPC_TIMEOUT)
     .saturating_add(POLL);
 const LOST: &str = "worker session lost";
 

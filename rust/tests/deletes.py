@@ -518,6 +518,33 @@ def a_controller_that_stands_still_invents_no_failures(run, work):
 
 
 @case
+def a_controller_that_stands_still_hides_no_failures(run, work):
+    """The first request of both workers fails, and no other one. The controller hears nothing for almost as long as they
+    wait for it."""
+    stands, goes_on = threading.Event(), threading.Event()
+    def damage(op, n, path, version):
+        if op == "POST" and n <= 2:
+            return "AccessDenied", "no"
+        if op == "ANSWER" and n in (3, 4):
+            time.sleep(0.55)
+        elif op == "ANSWER":
+            assert (stands if n <= 2 else goes_on).wait(20)
+        return None
+    def act(process):
+        pause(process.pid, 12.5)
+        stands.set()
+        time.sleep(12)
+        goes_on.set()
+    objects = held(80)
+    with fleet(work, 2) as workers:
+        r = run(delete(work, objects, 10, *workers.args, threads=1, budget=budget(percent=60)), objects=objects,
+                damage=damage, stop=lambda server: server.count["POST"] == 2, act=act)
+    total, ends = r.evidence(2)
+    assert r.code == 1 and len(ends["failed"]) == 20 and len(ends["accepted"]) >= 20, (r.output, total)
+    assert "failed-object budget exceeded" in r.log_line("Standalone DELETE")
+
+
+@case
 def nothing_hides_failures_while_a_worker_has_not_started(run, work):
     """One worker fails at all its objects and is over, before the other one starts to delete all of its own."""
     other, looked = [], threading.Semaphore(0)

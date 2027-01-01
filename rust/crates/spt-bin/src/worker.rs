@@ -31,15 +31,13 @@ fn serve(_: Option<Slice>, _: bool) -> Outcome {
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
 fn serve(slice: Option<Slice>, scoped: bool) -> Outcome {
-    use spt_cluster::session::Stop;
+    use spt_cluster::session::{LEASE, Stop};
     use std::{
         os::unix::fs::PermissionsExt,
         sync::{Arc, OnceLock},
-        time::Duration,
     };
 
     const INVENTORY_BYTES: u64 = 64 * 1024 * 1024 * 1024;
-    const LEASE: Duration = Duration::from_secs(15);
     let build = super::build();
     if let Some(slice) = slice {
         spt_orchestrator::check_worker_session(&build).map_err(|e| failure(e.into()))?;

@@ -56,8 +56,8 @@ impl Times {
 
 /// The time between two [Moment]s. v5 looks at the numbers as often.
 pub(crate) const PACE: Duration = Duration::from_millis(100);
-/// How many of them an engine repeats, so that none is missing however late an
-/// answer is.
+/// How many of them an engine repeats, so that none is missing however late its
+/// controller asks.
 pub(super) const KEPT: usize = (SILENCE.as_millis() / PACE.as_millis()) as usize + 4;
 /// How many its controller keeps and looks at. Engines can start and answer
 /// that late.
@@ -80,7 +80,11 @@ fn moments_in(time: Duration) -> u64 {
 
 /// What one thread of an engine has done at the last moments.
 #[derive(Default)]
-pub(super) struct History(VecDeque<Moment>);
+pub(super) struct History {
+    last: VecDeque<Moment>,
+    /// Whether there were others before them.
+    forgot: bool,
+}
 
 impl History {
     /// Some time after the start, the thread has done as much as `tally` says,
@@ -91,14 +95,15 @@ impl History {
             accepted: tally.accepted,
             refused: tally.refused,
         };
-        match self.0.back_mut() {
+        match self.last.back_mut() {
             Some(last) if last.number >= moment.number => *last = moment,
             _ => {
                 // One more tells what it had done before the others.
-                if self.0.len() > KEPT {
-                    self.0.pop_front();
+                if self.last.len() > KEPT {
+                    self.last.pop_front();
+                    self.forgot = true;
                 }
-                self.0.push_back(moment);
+                self.last.push_back(moment);
             }
         }
     }
@@ -115,9 +120,13 @@ impl History {
         (first..=last).map(moment).collect()
     }
 
-    /// Add what this thread had done to `all` moments.
-    pub fn sum(&self, all: &mut [Moment]) {
-        let mut own = self.0.iter().peekable();
+    /// Add what this thread had done to `all` moments. Those that it does not
+    /// know any more are of no use. It can have gone on since somebody asked.
+    pub fn sum(&self, all: &mut Vec<Moment>) {
+        if let Some(first) = self.last.front().filter(|_| self.forgot) {
+            all.retain(|moment| moment.number >= first.number);
+        }
+        let mut own = self.last.iter().peekable();
         let mut last = Moment::default();
         for moment in all {
             while let Some(next) = own.next_if(|next| next.number <= moment.number) {
@@ -151,12 +160,17 @@ pub(crate) struct Heard {
     moments: BTreeMap<u64, Moment>,
     /// When the engine said the last, by the clock of this process.
     said: Option<Instant>,
+    /// It did not say what it had done at some moments. Too much could have
+    /// failed then.
+    pub gap: bool,
 }
 
 impl Heard {
     /// The same can come again and again. The clock of the engine was at
     /// `zero` then.
     pub fn hear(&mut self, done: Done, zero: Instant) {
+        let first = done.moments.first();
+        self.gap |= first.is_some_and(|first| first.number > self.last() + 1);
         self.moments
             .extend(done.moments.iter().map(|moment| (moment.number, *moment)));
         while self.moments.len() > HEARD {
@@ -515,9 +529,16 @@ mod tests {
         assert_eq!(all.len(), KEPT);
         assert_eq!(all[0], moment(11 + kept, 3 + kept, 5));
         assert_eq!(all[KEPT - 1], moment(10 + 2 * kept, 2 + 2 * kept, 5));
-        assert_eq!(history.0.len(), KEPT + 1);
+        assert_eq!(history.last.len(), KEPT + 1);
         let all = told(&other, PACE * 2000);
         assert_eq!((all[0].number, all[0].accepted), (2001 - kept, 10));
+        // It has gone on after the question, and nothing is zero for that.
+        let mut all = told(&other, PACE * (10 + 2 * kept) as u32);
+        history.add(PACE * (11 + 2 * kept) as u32, &tally(100, 5));
+        history.add(PACE * (12 + 2 * kept) as u32, &tally(100, 5));
+        history.sum(&mut all);
+        assert_eq!(all.len(), KEPT - 2);
+        assert_eq!(all[0], moment(13 + kept, 15 + kept, 5));
     }
 
     /// Each has so many `every` time, until the `last` one. It can be over soon
@@ -559,6 +580,16 @@ mod tests {
         heard
     }
 
+    #[test]
+    fn a_controller_notices_that_it_does_not_know_a_moment() {
+        let start = Instant::now() + Duration::from_secs(60);
+        let (kept, one) = (KEPT as u64, |last| engine(last, [1, 1], false));
+        assert!(!heard(start, &[]).gap);
+        assert!(!heard(start, &[one(0), one(kept), one(2 * kept)]).gap);
+        assert!(heard(start, &[one(kept + 1)]).gap);
+        assert!(heard(start, &[one(5), one(kept + 6), one(kept + 7)]).gap);
+    }
+
     fn sums(all: &[&Heard]) -> Vec<(u128, u64, u64)> {
         let all = Heard::together(all).into_iter();
         all.map(|(time, tally)| (time.as_millis(), tally.accepted, tally.refused))
@@ -585,7 +616,10 @@ mod tests {
         assert!(together(&ahead, &[Done::default()]).is_empty());
         assert!(together(&ahead, &[]).is_empty() && together(&[], &[]).is_empty());
         // Unless one has said before what it did then.
-        let ahead = [engine(90, [0, 1], false), engine(180, [0, 1], false)];
+        let ahead = [
+            engine(KEPT as u64, [0, 1], false),
+            engine(LAST, [0, 1], false),
+        ];
         let found = together(&ahead, &[engine(2, [1, 0], false)]);
         assert_eq!(found, [(100, 1, 1), (200, 2, 2)]);
         let long: Vec<_> = (1..40).map(|i| engine(30 * i, [0, 1], false)).collect();
