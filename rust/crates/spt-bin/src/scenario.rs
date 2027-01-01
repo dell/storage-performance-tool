@@ -1,6 +1,9 @@
 use crate::{
     artifacts,
-    driver::{self, Plan, Step, deletes as removal, integrity, listing, mixed, ranges, stages},
+    driver::{
+        self, Plan, Step, deletes as removal, integrity, listing, mixed, ranges,
+        selecting::Selecting, stages,
+    },
     settings,
 };
 use serde_json::{Value, json};
@@ -8,7 +11,7 @@ use spt_api::Publisher;
 use spt_config::Config;
 use spt_core::{MOST_LOADS, OpType, StepKind};
 use spt_data::{ItemError, ItemPlan, Items};
-use spt_engine::Stop;
+use spt_engine::{Stop, Workload};
 use spt_metrics::native::MetricsConfig;
 use spt_nic::pool::Group;
 use std::{
@@ -1061,9 +1064,13 @@ impl PreparedStep {
         }
         let paths = target.as_ref().and_then(|target| target.paths.clone());
         let client = target.map(|t| t.connect(cancel)).transpose()?;
+        if let Some(client) = &client {
+            artifacts::note(&directory, &id, &client.introduction())
+                .map_err(|_| "cannot write the notes of the step")?;
+        }
         let listing = evidence.as_ref().and_then(|e| e.listing.as_ref());
         if let Some((listing, client)) = listing.zip(client.as_ref()) {
-            let notes = listing.seed(client, limits.concurrency, cancel)?;
+            let notes = listing.seed(&client.aside(), limits.concurrency, cancel)?;
             artifacts::note(&directory, &id, &notes)
                 .map_err(|_| "cannot write listing evidence")?;
         }
@@ -1119,18 +1126,27 @@ impl PreparedStep {
                     error: None,
                 }
             } else {
-                spt_engine::run(Arc::new(work), limits, cancel)?
+                engage(Arc::new(work), step.selects(), limits, cancel)?
             }
         } else if step.plan.mix.is_some() {
-            spt_engine::run(Arc::new(mixed::Mixed(step.clone())), limits, cancel)?
+            let work = mixed::Mixed(step.clone());
+            engage(Arc::new(work), step.selects(), limits, cancel)?
+        } else if ranged && step.selects() {
+            let work = Arc::new(Selecting(step.clone()));
+            let work = ranges::Ranged(work, step.plan.clone());
+            spt_engine::run(Arc::new(work), limits, cancel)?
         } else if ranged {
             let work = ranges::Ranged(step.clone(), step.plan.clone());
             spt_engine::run(Arc::new(work), limits, cancel)?
         } else {
-            spt_engine::run(step.clone(), limits, cancel)?
+            engage(step.clone(), step.selects(), limits, cancel)?
         };
         // The measured time ends before the devices are released.
         step.metrics.finish();
+        if let Some(client) = &step.client {
+            artifacts::note(&step.directory, &id, &client.summary())
+                .map_err(|_| "cannot write the notes of the step")?;
+        }
         if let Some(paths) = &paths
             && let Err(reason) = paths.release()
         {
@@ -1230,6 +1246,21 @@ impl PreparedStep {
         set_state(&mut final_row, verdict.state());
         publish(final_row);
         verdict.result()
+    }
+}
+
+/// Run `work` on the default route, where its requests may `select` their
+/// endpoints.
+fn engage<W: Workload>(
+    work: Arc<W>,
+    select: bool,
+    limits: spt_engine::Limits,
+    cancel: &AtomicBool,
+) -> Result<spt_engine::Report, String> {
+    if select {
+        spt_engine::run(Arc::new(Selecting(work)), limits, cancel)
+    } else {
+        spt_engine::run(work, limits, cancel)
     }
 }
 

@@ -81,7 +81,7 @@ pub(super) struct Options {
 }
 
 /// Nanoseconds of a duration in the form of Go, such as 1m30s or 500ms.
-fn duration(flag: &str, text: &str) -> Result<i128, String> {
+pub(super) fn duration(flag: &str, text: &str) -> Result<i128, String> {
     let invalid = || format!("invalid {flag}. Use a duration such as 30s or 1m30s");
     let text = text.trim();
     let (negative, mut rest) = match text.strip_prefix('-') {

@@ -50,7 +50,8 @@ pub(super) struct Flags {
     #[arg(long, aliases=["run-scenario","scenario-file","test-scenario-file"], conflicts_with_all=[
         "workload", "threads", "object_count", "object_size", "object_data_compressibility",
         "object_data_dedupable", "duration", "seed_objects", "items_file", "cleanup", "save_items",
-        "prefix", "prefix_shards", "endpoints", "interfaces", "host_interfaces", "slice_endpoints", "access_key", "secret_key", "bucket", "buckets",
+        "prefix", "prefix_shards", "endpoints", "interfaces", "host_interfaces", "slice_endpoints", "endpoint_selection", "endpoint_hostname",
+        "dns_server", "dns_timeout", "endpoint_connect_timeout", "access_key", "secret_key", "bucket", "buckets",
         "bucket_count", "region", "auth_version", "s3_driver", "provision_target_bucket",
         "use_rdma", "rdma_local_ip", "rdma_device", "rdma_threshold", "rdma_fallback", "rdma_timeout_ms",
         "rdma_allow_missing_bytes_header", "rdma_buffer_pool", "rdma_pool_shortfall", "rdma_pool_budget",
@@ -76,6 +77,8 @@ pub(super) struct Flags {
     /// Partition storage endpoints in admitted worker order.
     #[arg(long)]
     pub slice_endpoints: bool,
+    #[command(flatten)]
+    pub selection: super::selection::SelectionFlags,
     /// Prefer S3_ACCESS_KEY to avoid exposing credentials in the process list.
     #[arg(short = 'a', long)]
     pub access_key: Option<String>,

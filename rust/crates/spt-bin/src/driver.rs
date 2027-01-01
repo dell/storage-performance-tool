@@ -12,6 +12,7 @@ pub(crate) mod mixed;
 )]
 pub(crate) mod paths;
 pub(crate) mod ranges;
+pub(crate) mod selecting;
 pub(crate) mod stages;
 use serde_json::Value;
 use spt_api::Publisher;
@@ -184,6 +185,11 @@ pub struct Lane {
 }
 
 impl Connection for Lane {
+    /// Only for [selecting::Lane].
+    async fn prepare(&mut self, _: u64) -> Result<(), Failure> {
+        prepare(&mut self.client).await
+    }
+
     fn has_failed(&mut self) -> bool {
         false
     }
@@ -252,7 +258,20 @@ impl Connection for Lane {
     }
 }
 
+/// Connect for the next request. If this fails, so does the request.
+async fn prepare(client: &mut Option<Client>) -> Result<(), Failure> {
+    if let Some(client) = client {
+        client.prepare().await;
+    }
+    Ok(())
+}
+
 impl Step {
+    /// Whether each request selects its endpoint.
+    pub fn selects(&self) -> bool {
+        self.client.as_ref().is_some_and(ClientConfig::selects)
+    }
+
     /// Record what a lane of a mixed step has just settled.
     fn record_settled(&self, shard: usize, duration: u64, result: Option<&Sample>) {
         let slot = self.plan.mix.as_ref().map_or(0, |mix| mix.settled(shard));
@@ -465,6 +484,14 @@ impl TargetSettings {
         {
             return Err("native S3 requires one target bucket".into());
         }
+        if spt_core::selects_endpoint(v)
+            && (paths::requested(v) || v["storage"]["driver"]["type"] != "s3")
+        {
+            return Err(
+                "storage.net.endpoint.selection needs storage.driver.type=s3 without NIC Sets"
+                    .into(),
+            );
+        }
         let route = if paths::requested(v) {
             Route::Planned(paths::Selection::parse(v)?)
         } else {
@@ -546,7 +573,7 @@ impl Target {
 
     /// To look at its objects, once its buckets are checked.
     pub fn client(&self) -> ClientConfig {
-        self.config.clone()
+        self.config.apart()
     }
 
     pub fn connect(mut self, cancel: &AtomicBool) -> Result<ClientConfig, String> {
@@ -565,7 +592,7 @@ impl Target {
         }
         .min(Duration::from_secs(30));
         control(budget, "target bucket check timed out", cancel, async {
-            let mut client = self.config.client();
+            let mut client = self.config.apart().client();
             // The first one last, so nothing is created if another is missing.
             for (i, bucket) in self.buckets.iter().enumerate().rev() {
                 if client.bucket_exists(bucket).await? {

@@ -74,6 +74,13 @@ pub fn uses_rdma(values: &serde_json::Value) -> bool {
     storage["driver"]["type"] == "s3-rdma" && storage["rdma"]["enabled"] != false
 }
 
+/// Whether the settings ask each request to select its endpoint, in a way that
+/// may not exist.
+pub fn selects_endpoint(values: &serde_json::Value) -> bool {
+    let mode = values["storage"]["net"]["endpoint"]["selection"].as_str();
+    !matches!(mode.map(str::trim), None | Some("" | "default"))
+}
+
 /// Check a Linux staging directory before host contact, on every controller OS.
 pub fn validate_stage_dir(directory: Option<&str>) -> Result<(), &'static str> {
     if directory.is_some_and(|dir| !safe_path(dir)) {

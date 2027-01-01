@@ -54,24 +54,38 @@ impl Flags {
             run.engine_args
                 .extend(self.rdma.settings(env, &mut run.warnings)?);
         }
-        if rdma
+        let bound = rdma
             || interfaces.is_some()
-            || (run.fleet.is_some()
-                && (self.slice_endpoints
-                    || run.host_interfaces.values().any(|list| !list.is_empty())))
-        {
-            let (tls, nodes) = parse_nodes(&endpoints)?;
-            let addresses = nodes
-                .into_iter()
-                .map(|(name, port)| format!("{name}:{port}"))
-                .collect::<Vec<_>>();
-            run.engine_args.extend([
-                format!("--storage-net-node-addrs={}", addresses.join(",")),
-                format!("--storage-net-ssl-enabled={tls}"),
-            ]);
-        } else {
-            append_nodes(&endpoints, &mut run.engine_args)?;
+            || run.host_interfaces.values().any(|list| !list.is_empty());
+        let selection = self.selection.settings()?;
+        if !selection.is_empty() && (bound || self.slice_endpoints) {
+            return Err("--endpoint-selection cannot be combined with --slice-endpoints, a NIC Set or RDMA".into());
         }
+        let (tls, nodes) = parse_nodes(&endpoints)?;
+        let given = endpoints.iter().filter(|e| !e.trim().is_empty());
+        // Otherwise a repeated endpoint is the same one.
+        if !selection.is_empty() && nodes.len() < given.count() {
+            return Err("--endpoint-selection requires that no entry of --endpoints is there twice".into());
+        }
+        run.engine_args.extend(selection);
+        let port = nodes[0].1;
+        let common = !bound && nodes.iter().all(|node| node.1 == port);
+        let addresses = nodes.into_iter().map(|(name, port)| {
+            if common {
+                name
+            } else {
+                format!("{name}:{port}")
+            }
+        });
+        let addresses = addresses.collect::<Vec<_>>().join(",");
+        run.engine_args
+            .push(format!("--storage-net-node-addrs={addresses}"));
+        if common {
+            run.engine_args
+                .push(format!("--storage-net-node-port={port}"));
+        }
+        run.engine_args
+            .push(format!("--storage-net-ssl-enabled={tls}"));
         let uid = self
             .access_key
             .as_deref()
@@ -152,20 +166,7 @@ impl Flags {
     }
 }
 
-// Repeated copies of the same endpoint select one client target.
-fn append_nodes(raw: &[&str], out: &mut Vec<String>) -> Result<(), String> {
-    let (tls, nodes) = parse_nodes(raw)?;
-    let [(host, port)] = nodes.as_slice() else {
-        return Err("native S3 requires one distinct endpoint".into());
-    };
-    out.extend([
-        format!("--storage-net-node-addrs={host}"),
-        format!("--storage-net-node-port={port}"),
-        format!("--storage-net-ssl-enabled={tls}"),
-    ]);
-    Ok(())
-}
-
+/// Whether they use TLS, and each distinct endpoint. There is at least one.
 pub(super) fn parse_nodes(raw: &[&str]) -> Result<(bool, Vec<(String, u16)>), String> {
     const INVALID: &str =
         "invalid --endpoints. Use HTTP(S) URLs with a host and optional port only";
@@ -174,6 +175,9 @@ pub(super) fn parse_nodes(raw: &[&str]) -> Result<(bool, Vec<(String, u16)>), St
     let mut secure = None;
     for endpoint in raw {
         let endpoint = endpoint.trim();
+        if endpoint.is_empty() {
+            continue;
+        }
         let uri = endpoint.parse::<Uri>().map_err(|_| INVALID)?;
         let tls = match uri.scheme_str() {
             Some("https") => true,

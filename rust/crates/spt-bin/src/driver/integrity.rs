@@ -1161,6 +1161,11 @@ impl Connection for Lane {
         self.checker.ready()
     }
 
+    async fn prepare(&mut self, _: u64) -> Result<(), Failure> {
+        self.client.prepare().await;
+        Ok(())
+    }
+
     fn has_failed(&mut self) -> bool {
         false
     }

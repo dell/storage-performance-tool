@@ -397,8 +397,8 @@ fn time_units_and_config_expressions_survive_planning() {
     for args in [
         "run write -o %{size}",
         "run read -d 500ms",
-        "run read --endpoints https://a.example,https://b.example",
-        "run write -e http://a.example:80,http://a.example:81",
+        "run read --endpoints https://a.example,http://b.example",
+        "run write -e ,",
     ] {
         assert!(resolve(args, s3_env()).is_err(), "{args}");
     }

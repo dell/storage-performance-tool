@@ -593,6 +593,10 @@ impl MixedLane {
 }
 
 impl Connection for MixedLane {
+    async fn prepare(&mut self, _: u64) -> Result<(), Failure> {
+        super::prepare(&mut self.client).await
+    }
+
     fn has_failed(&mut self) -> bool {
         false
     }

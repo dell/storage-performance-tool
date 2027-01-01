@@ -127,6 +127,12 @@ impl<'a> LinearPlan<'a> {
         let endpoints = &v["storage"]["net"]["node"];
         let mut slice_endpoints = false;
         if endpoints["slice"] == true {
+            // The slices do not say any more that they are some.
+            if spt_core::selects_endpoint(v) {
+                return Err(
+                    "storage.net.node.slice (--slice-endpoints) cannot be combined with a storage.net.endpoint.selection",
+                );
+            }
             let addrs = endpoints["addrs"]
                 .as_array()
                 .ok_or("invalid storage endpoints")?;

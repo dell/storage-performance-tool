@@ -379,7 +379,15 @@ struct Work {
     /// There can be no such request.
     impossible: Option<&'static str>,
     began: Instant,
+    /// The same in microseconds since 1970.
     start: u64,
+}
+
+/// For [Work::began] and [Work::start].
+fn now() -> (Instant, u64) {
+    let (now, clock) = (Instant::now(), SystemTime::now());
+    let start = clock.duration_since(UNIX_EPOCH).unwrap_or_default();
+    (now, start.as_micros() as u64)
 }
 
 pub(crate) struct Lane<C> {
@@ -396,8 +404,7 @@ pub(crate) struct Lane<C> {
 
 impl<C> Lane<C> {
     fn load(&mut self, index: u64) -> Result<&mut Work, Failure> {
-        let (began, now) = (Instant::now(), SystemTime::now());
-        let start = now.duration_since(UNIX_EPOCH).unwrap_or_default();
+        let (began, start) = now();
         let deletes = self.plan.deletes.as_ref().expect("a step that deletes");
         let (rows, run) = (deletes.batches.get(index))
             .ok_or_else(|| Failure::Fatal("a request without objects".into()))?;
@@ -409,7 +416,7 @@ impl<C> Lane<C> {
             run,
             impossible: filled.map_err(Failure::Fatal)?.err(),
             began,
-            start: start.as_micros() as u64,
+            start,
         }))
     }
 }
@@ -426,6 +433,7 @@ impl<C: Carrier> Lane<C> {
 
 impl<C: Carrier> Connection for Lane<C> {
     const DEFER_CLAIM: bool = C::DEFER_CLAIM;
+    const TIME_FROM_CLAIM: bool = C::TIME_FROM_CLAIM;
 
     fn ready(&mut self) -> bool {
         let deletes = self.plan.deletes.as_ref();
@@ -444,6 +452,12 @@ impl<C: Carrier> Connection for Lane<C> {
             self.opened = Some(self.carrier.open().await);
         }
         Ok(())
+    }
+
+    fn claimed(&mut self) {
+        if let Some(work) = self.work.as_mut().filter(|_| C::TIME_FROM_CLAIM) {
+            (work.began, work.start) = now();
+        }
     }
 
     fn has_failed(&mut self) -> bool {

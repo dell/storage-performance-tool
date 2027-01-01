@@ -80,9 +80,14 @@ pub enum Failure {
 }
 
 pub trait Connection {
-    /// Only the NIC-set route defers the claim until acquisition. These
-    /// hooks are compiled out of the ordinary driver loop.
+    /// Only the NIC-set route and the selection of an endpoint for each request
+    /// defer the claim until acquisition. These hooks are compiled out of the
+    /// ordinary driver loop.
     const DEFER_CLAIM: bool = false;
+
+    /// With a deferred claim, whether the time of an operation begins with it,
+    /// and not already with [Self::prepare].
+    const TIME_FROM_CLAIM: bool = false;
 
     /// Only the sub-loads of a step, which wait for each other, and ranged
     /// reads use [Self::admit]. This too is compiled out of the other loops.
@@ -354,7 +359,7 @@ async fn lane<W: Workload>(
                 assert!(tracker.mark_driver_queued(h));
                 h
             };
-            let before = Instant::now();
+            let mut before = Instant::now();
             let prepared = tokio::select! {
                 biased;
                 ready=client.prepare(index)=>ready,
@@ -376,6 +381,9 @@ async fn lane<W: Workload>(
                     .store(gauge.dispatched.load(Relaxed) + 1, Relaxed);
             }
             client.claimed();
+            if W::Client::TIME_FROM_CLAIM {
+                before = Instant::now();
+            }
             (handle, prepared, before)
         } else {
             let mut tracker = slab.borrow_mut();

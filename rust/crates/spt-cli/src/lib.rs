@@ -7,6 +7,7 @@ pub mod nic_plan;
 mod plan;
 mod range;
 mod rdma;
+mod selection;
 pub mod status;
 mod storage;
 pub mod verification;
@@ -234,6 +235,9 @@ impl Flags {
                 || self.slice_endpoints)
         {
             return Err("--interfaces requires an S3 workload".into());
+        }
+        if workload == Workload::Mock && !self.selection.settings()?.is_empty() {
+            return Err("--endpoint-selection requires an S3 workload".into());
         }
         let target = if workload == Workload::Mock {
             self.rdma.check(self.s3_driver.as_deref(), &env)?;

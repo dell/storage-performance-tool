@@ -132,7 +132,7 @@ mod tests {
         endpoint.binding.as_ref().unwrap().apply(&probe).unwrap();
         assert_eq!(probe.local_addr().unwrap().port(), 0);
         for _ in 0..2 {
-            let Stream::Plain(stream) = endpoint.open().await.unwrap() else {
+            let Stream::Plain(stream) = endpoint.open(None).await.unwrap() else {
                 panic!()
             };
             let (_, peer) = listener.accept().await.unwrap();
@@ -184,7 +184,7 @@ mod tests {
         .unwrap()
         .bind_ipv4("lo", local, Ipv4Addr::new(127, 0, 0, 2))
         .unwrap();
-        assert!(endpoint.open().await.is_err());
+        assert!(endpoint.open(None).await.is_err());
         assert!(
             tokio::time::timeout(Duration::from_millis(20), listener.accept())
                 .await

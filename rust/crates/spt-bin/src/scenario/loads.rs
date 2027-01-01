@@ -5,7 +5,7 @@ use crate::driver::{
     ranges::{Carrier, Ranged},
     stages::{Stage, Staged, Weights},
 };
-use spt_engine::{Limits, Report, Workload};
+use spt_engine::{Limits, Report};
 use spt_metrics::native::{Rows, StepMetrics};
 use std::{collections::HashSet, path::Path, thread, time::Duration};
 
@@ -90,6 +90,7 @@ impl Load {
                 };
                 self.engage(Arc::new(work), taken)
             }
+            None if step.selects() => self.engage(Arc::new(Selecting(step)), taken),
             None => self.engage(step, taken),
         };
         result.map(|mut report| {
@@ -323,6 +324,12 @@ impl PreparedStep {
             let target = loads[i].target.take();
             clients[i] = target.map(|target| target.connect(cancel)).transpose()?;
         }
+        for (load, client) in loads.iter().zip(&clients) {
+            if let Some(client) = client {
+                artifacts::note(dir, &load.id, &client.introduction())
+                    .map_err(|_| "cannot write the notes of the step")?;
+            }
+        }
         let settings: Vec<_> = (loads.iter())
             .map(|load| {
                 load.stage
@@ -488,6 +495,9 @@ impl Loads<'_> {
                     "{id}: load {n} got {given} objects from load {i} and attempted {tried} operations"
                 );
                 artifacts::log(self.dir, "messages.log", stages::PIPELINE, [("INFO", note)])?;
+            }
+            if let Some(client) = &load.step.client {
+                artifacts::note(self.dir, &load.id, &client.summary())?;
             }
             if let Some(reason) = load.step.plan.storage_error.get() {
                 let failed = report.totals.failed;

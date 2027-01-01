@@ -733,6 +733,7 @@ impl<C> Drop for StagedLane<C> {
 
 impl<C: Connection> Connection for StagedLane<C> {
     const DEFER_CLAIM: bool = C::DEFER_CLAIM;
+    const TIME_FROM_CLAIM: bool = C::TIME_FROM_CLAIM;
     const WAITS: bool = true;
 
     async fn admit(&mut self, index: u64) -> Option<u64> {

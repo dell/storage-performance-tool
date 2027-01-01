@@ -258,6 +258,11 @@ impl PreparedStep {
         let client = target
             .ok_or("a delete step without a target")?
             .connect(cancel)?;
+        let note = |notes: &[artifacts::Note]| {
+            artifacts::note(&directory, &id, notes)
+                .map_err(|_| "cannot write the notes of the step".to_owned())
+        };
+        note(&client.introduction())?;
         if let (Some(share), Some(deletes)) = (&share, &mut plan.deletes) {
             deletes.controller = Some(share.progress.clone());
         }
@@ -277,6 +282,7 @@ impl PreparedStep {
             say(&directory, vec![("INFO", text)])?;
         }
         if settings.before && deletes.looked[Phase::Before as usize].get().is_none() {
+            let client = client.aside();
             look(&client, &plan, Phase::Before, limits.concurrency, cancel)?;
         }
         warn()?;
@@ -308,6 +314,10 @@ impl PreparedStep {
                     evidence: None,
                 };
                 let work = Deleting(Arc::new(work), step.clone());
+                spt_engine::run(Arc::new(work), limits, cancel)?
+            } else if step.selects() {
+                let work = Arc::new(Selecting(step.clone()));
+                let work = Deleting(work, step.clone());
                 spt_engine::run(Arc::new(work), limits, cancel)?
             } else {
                 let work = Deleting(step.clone(), step.clone());
@@ -365,10 +375,12 @@ impl PreparedStep {
         // A stop can also end the looks. What the step did still counts.
         let cancelled = || report.stop == Stop::Cancelled || cancel.load(Relaxed);
         let looked = if settings.after && !idle && !cancelled() {
+            let client = client.aside();
             look(&client, &plan, Phase::After, limits.concurrency, cancel).and_then(|()| warn())
         } else {
             Ok(())
         };
+        note(&client.summary())?;
         let cancelled = cancelled();
         if let Err(reason) = looked
             && !cancelled
