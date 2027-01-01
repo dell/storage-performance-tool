@@ -28,6 +28,7 @@ coverage.*
 cmd_coverage.html
 *.js
 !internal/replay/testdata/backlog/*.js
+!internal/scenario/testdata/read_flag_off/*.js
 *.zst
 tools/work/
 _tmp/

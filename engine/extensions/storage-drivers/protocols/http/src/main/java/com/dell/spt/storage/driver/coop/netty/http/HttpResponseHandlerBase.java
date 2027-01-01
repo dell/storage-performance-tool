@@ -58,11 +58,26 @@ public abstract class HttpResponseHandlerBase<I extends Item, O extends Operatio
 		this.verifyReadSize = verifyFlag && !(driver != null && driver.readMetadataOnly);
 	}
 
+	/**
+	 * Whether the current response's failure is logged at WARN rather than DEBUG, decided once by {@link
+	 * #handleResponseStatus} for a failed response, so a subclass's log of the same failure follows it. The
+	 * handler is one per channel and runs on its event loop, so a plain field serves.
+	 */
+	protected boolean warnFailure = true;
+
 	protected boolean handleResponseStatus(
 					final O op, final HttpStatusClass statusClass, final HttpResponseStatus responseStatus) {
 		final Operation.Status operationStatus = responseOperationStatus(statusClass, responseStatus);
 		if (!SUCC.equals(operationStatus)) {
-			Loggers.ERR.warn("{}: {}", op.toString(), responseStatus.toString());
+			// Only a missing object is ever limited, and only when the driver was asked to (random-item reads).
+			warnFailure = operationStatus != RESP_FAIL_NOT_FOUND
+							|| httpDriver == null
+							|| httpDriver.claimMissingObjectWarning();
+			if (warnFailure) {
+				Loggers.ERR.warn("{}: {}", op.toString(), responseStatus.toString());
+			} else {
+				Loggers.ERR.debug("{}: {}", op.toString(), responseStatus.toString());
+			}
 		}
 		op.status(operationStatus);
 		return SUCC.equals(operationStatus);

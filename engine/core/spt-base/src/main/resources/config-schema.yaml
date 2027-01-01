@@ -76,6 +76,7 @@ load:
         update: boolean
     retry: boolean
     retryLimit: int
+    randomItems: boolean
     shuffle: boolean
     type: string
     delete:

@@ -40,6 +40,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.locks.Lock;
+import java.util.function.BooleanSupplier;
 import org.apache.logging.log4j.Level;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.core.LogEvent;
@@ -730,6 +731,118 @@ public class NioStorageDriverBaseTest {
 			}
 			drv.close();
 		}
+	}
+
+	@Test
+	void theWorkerWakesTheDispatcherForThePermitOfAResultTheOutputRejects() throws Exception {
+		theWorkerWakesTheDispatcherForThePermitOfALostResult(() -> false);
+	}
+
+	@Test
+	void theWorkerWakesTheDispatcherForThePermitOfAResultTheOutputFailsOn() throws Exception {
+		theWorkerWakesTheDispatcherForThePermitOfALostResult(() -> {
+			throw new IllegalStateException("output failed");
+		});
+	}
+
+	/** The permit is free although the result was lost, and no other completion may follow to wake the dispatcher. */
+	private void theWorkerWakesTheDispatcherForThePermitOfALostResult(final BooleanSupplier output) throws Exception {
+		final var drv = newBlockingDriver(buildStorageConfig(1, 1));
+		drv.operationResultOutput(new OpResultCollector() {
+			@Override
+			public boolean put(final Operation<DataItemImpl> val) {
+				return output.getAsBoolean();
+			}
+		});
+		final var lost = newCreateOp("lost-result", 256);
+		try {
+			drv.start();
+			assertTrue(drv.put(lost));
+			assertTrue(drv.awaitInvokeEntered(2_000), "the operation holds the only permit");
+			final var wakeUp = stopDispatcherAndClearItsWakeUp(drv);
+
+			drv.releaseInvokes();
+			awaitLifecycle(drv, wakeUp::get, "the worker wakes the dispatcher for the permit it freed");
+			assertEquals(0, drv.activeOpCount(), "the permit is free before the wake-up");
+			assertEquals(OperationLifecycleState.UNRESOLVED, lost.lifecycle().state());
+		} finally {
+			drv.releaseInvokes();
+			if (drv.isStarted()) {
+				drv.stop();
+			}
+			drv.close();
+		}
+	}
+
+	/**
+	 * While admission is open the worker refuses an operation that ended while it waited, such as a
+	 * part of an upload that has failed meanwhile. That frees its permit without a completion.
+	 */
+	@Test
+	void theWorkerWakesTheDispatcherForThePermitOfAnOperationItRefuses() throws Exception {
+		final var drv = newDriver(buildStorageConfig(1, 1));
+		final var workerHasIt = new CountDownLatch(1);
+		final var ended = new CountDownLatch(1);
+		final var refused = pausedAtItsFirstStatusRead(newCreateOp("refused", 256), workerHasIt, ended);
+		try {
+			drv.start();
+			assertTrue(drv.put(refused));
+			assertTrue(workerHasIt.await(2, TimeUnit.SECONDS), "the worker has the operation and its permit");
+			assertTrue(drv.operationLifecycle().unattempted(refused));
+			final var wakeUp = stopDispatcherAndClearItsWakeUp(drv);
+
+			ended.countDown();
+			awaitLifecycle(drv, wakeUp::get, "the worker wakes the dispatcher for the permit it freed");
+			assertEquals(0, drv.activeOpCount(), "the permit is free before the wake-up");
+			assertEquals(0, drv.operationLifecycle().snapshot().dispatched(), "the refused operation was not sent");
+		} finally {
+			ended.countDown();
+			if (drv.isStarted()) {
+				drv.stop();
+			}
+			drv.close();
+		}
+	}
+
+	/**
+	 * Stops only the dispatch task, the one reader of its wake-up flag, and returns the flag cleared:
+	 * the next wake-up sets it and it stays set, so a test sees it whatever the timing.
+	 */
+	private static AtomicBoolean stopDispatcherAndClearItsWakeUp(final CoopStorageDriverBase<?, ?> driver)
+					throws Exception {
+		final var taskField = CoopStorageDriverBase.class.getDeclaredField("opDispatchTask");
+		taskField.setAccessible(true);
+		final var task = (TaskBase) taskField.get(driver);
+		task.stop();
+		assertTrue(task.awaitStop(5, TimeUnit.SECONDS), "the dispatch task stops");
+		final var signaledField = task.getClass().getDeclaredField("signaled");
+		signaledField.setAccessible(true);
+		final var signaled = (AtomicBoolean) signaledField.get(task);
+		signaled.set(false);
+		return signaled;
+	}
+
+	/** The worker reads an operation's status before it dispatches it: that read waits for {@code proceed}. */
+	@SuppressWarnings("unchecked")
+	private static Operation<DataItemImpl> pausedAtItsFirstStatusRead(
+					final Operation<DataItemImpl> delegate, final CountDownLatch reached, final CountDownLatch proceed) {
+		final var firstRead = new AtomicBoolean(true);
+		return (Operation<DataItemImpl>) Proxy.newProxyInstance(
+						Operation.class.getClassLoader(),
+						new Class<?>[]{Operation.class
+						},
+						(proxy, method, args) -> {
+							if ("status".equals(method.getName()) && (args == null || args.length == 0)
+											&& firstRead.compareAndSet(true, false)) {
+								reached.countDown();
+								proceed.await();
+							}
+							try {
+								return method.invoke(delegate, args);
+							} catch (final InvocationTargetException e) {
+								throw e.getCause();
+							}
+						});
 	}
 
 	@Test

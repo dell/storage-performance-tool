@@ -762,9 +762,8 @@ final class S3NicSetWorkloadTest {
 	 * and permits, on different NICs and with different limits.
 	 *
 	 * <p>The reading context's operations are not asserted: its generator can take the handoff empty,
-	 * before the first write ends, and then ends with no reads on either route
-	 * ({@code .scratch/pipeline-handoff-race}). The weighted canary below has two contexts carry
-	 * traffic at once.
+	 * before the first write ends, and then ends with no reads on either route. The weighted canary
+	 * below has two contexts carry traffic at once.
 	 */
 	@Test
 	void aPipelineStepsContextsGetTheirOwnDriversPathPoolsAndPermits() throws Exception {
@@ -1523,13 +1522,13 @@ final class S3NicSetWorkloadTest {
 	private static Operation<?> awaitUploadOutcome(final Run run, final CompositeDataOperation<DataItem> upload)
 					throws InterruptedException {
 		final var deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(RESULT_TIMEOUT_SECONDS);
-		Operation<?> last = null;
+		CompositeDataOperation<?> last = null;
 		while (System.nanoTime() < deadline) {
 			final var result = run.results().poll();
-			if (result != null) {
-				last = result;
-			} else if (last instanceof CompositeDataOperation<?> composite && last.item().name().equals(upload.item().name())
-							&& (composite.allSubOperationsDone() || last.status() != SUCC) && run.driver().activeOpCount() == 0) {
+			if (result instanceof CompositeDataOperation<?> composite && composite.item().name().equals(upload.item().name())) {
+				last = composite; // a part that ended on another event loop can still be published after it
+			} else if (result == null && last != null && (last.allSubOperationsDone() || last.status() != SUCC)
+							&& run.driver().activeOpCount() == 0) {
 				return last;
 			}
 		}
@@ -1540,13 +1539,12 @@ final class S3NicSetWorkloadTest {
 	private static Operation<?> awaitUpload(final Run run, final CompositeDataOperation<DataItem> upload)
 					throws InterruptedException {
 		final var deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(RESULT_TIMEOUT_SECONDS);
-		Operation<?> last = null;
+		CompositeDataOperation<?> last = null;
 		while (System.nanoTime() < deadline) {
 			final var result = run.results().poll();
-			if (result != null) {
-				last = result;
-			} else if (last instanceof CompositeDataOperation<?> composite && composite.allSubOperationsDone()
-							&& last.item().name().equals(upload.item().name()) && run.driver().activeOpCount() == 0) {
+			if (result instanceof CompositeDataOperation<?> composite && composite.item().name().equals(upload.item().name())) {
+				last = composite; // a part that ended on another event loop can still be published after it
+			} else if (result == null && last != null && last.allSubOperationsDone() && run.driver().activeOpCount() == 0) {
 				return last;
 			}
 		}

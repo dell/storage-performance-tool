@@ -129,8 +129,8 @@ objects have been removed; those entries therefore no longer refer to readable o
 | `--threads` | `-t` | `1` | Concurrent in-flight operations (connections) per engine; does not change Netty event-loop threads (override with `--engine-override storage.driver.threads=N`; see [Event Loops](EVENT_LOOPS.md#when-to-set-it)) |
 | `--object-size` | `-o` | `""` | Size of each generated object (e.g., `1MiB`, `256KiB`, `4GiB`; legacy `MB`, `KB`, and `GB` remain accepted as 1024-based aliases). Seeded DELETE resolves an omitted value explicitly to `1KiB`; ignored for `list` and manifest DELETE. `read --items-file` takes each object's size from the file: with this flag omitted, the summary shows the measured average, such as `64.00 KiB avg`, or `—` for a partial READ (`--range-size`) or a READ with no successes, and with it, the summary shows the given value |
 | `--part-size` | | `""` | Enable multipart upload with the given part size (e.g., `5MiB`, `64MiB`, `256MiB`; legacy `MB` remains accepted as a 1024-based alias). Applies to `write`, the CREATE phase of `write-verify`, and both phases of a seeded `read`, whose read phase splits each larger object into parallel range GETs ([notes](#multipart-upload-write)) |
-| `--mpu-concurrent-objects` | | `0` | Max concurrent multipart objects in flight (`0` = unlimited). Requires `--part-size` |
-| `--mpu-concurrent-parts` | | `0` | Max concurrent parts in flight per multipart object (`0` = unlimited). Requires `--part-size` |
+| `--mpu-concurrent-objects` | | `0` | Max multipart uploads in flight, or split reads being started (`0` = derived from `--threads`). Requires `--part-size` |
+| `--mpu-concurrent-parts` | | `0` | Max concurrent parts or ranges in flight per multipart upload or split read (`0` = derived from `--threads`). Requires `--part-size` |
 | `--object-count` | `-n` | `0` | Fixed number of objects to process. Seeded DELETE creates and selects exactly this many global identities (`0` resolves to 2,500 in finite default mode). With `read-verify --versions=all`, caps canonical version identities rather than distinct keys. In manifest or existing-prefix DELETE, it caps the globally sorted, de-duplicated object selection rather than DELETE requests (`0` means all discovered identities) |
 | `--duration` | `-d` | `""` | Fixed time duration (e.g., `5m`, `1h`). Standalone DELETE requires enough finite live inventory to remain schedulable for the full interval |
 | `--prefix-shards` | | `-1` | Prefix directories for generated write, write-verify, mixed, and seeded-read object keys. `-1` derives the count from aggregate configured concurrency, `0` disables sharding, and a positive value selects an exact count |
@@ -161,6 +161,7 @@ objects have been removed; those entries therefore no longer refer to readable o
 | `--integrity-max-console-failures` | | `20` | Verification only. Maximum corruption samples printed to the console (`0` suppresses samples; env: `SPT_INTEGRITY_MAX_CONSOLE_FAILURES`) |
 | `--shuffle` | | `false` | `read` only. Shuffle items within each fetched read batch before issuing reads |
 | `--shuffle-batch-size` | | `0` | `read` only. Batch size override used with `--shuffle` (`0` = bounded default `512000`, max `1000000`) |
+| `--random-objects` | | `false` | `read` only. Pick each read's object uniformly at random, with replacement, from the engine's share of the item list instead of reading it in order. Can't be combined with `--shuffle`. See [Read Objects at Random](#read-objects-at-random) |
 
 *Typically specify either `--object-count` or `--duration`, not both.*
 
@@ -951,10 +952,11 @@ When `--part-size` is set, each object goes through a four-phase lifecycle:
 
 **Concurrency Controls:**
 
-- By default, all parts from all active multipart objects compete freely for the global `--threads` pool.
-- Use `--mpu-concurrent-objects N` to restrict how many top-level objects can be in the "in-flight" uploading state simultaneously.
-- Use `--mpu-concurrent-parts N` to restrict how many parts of a *single* object can be uploading simultaneously (creating a sliding window of parts).
+- By default, the engine derives a window from `--threads`: each object gets up to `--threads` parts in flight, and enough objects are in flight together to fill `--threads`. For example, at 64 threads, objects of 32 parts are uploaded 2 at a time, and objects of 4 parts 16 at a time. For uploads, the first object's part count sets this window for the whole step.
+- Use `--mpu-concurrent-objects N` to restrict how many uploads are in flight, or split reads are being started, at once.
+- Use `--mpu-concurrent-parts N` to restrict how many parts or ranges of a *single* object are in flight at once (creating a sliding window of parts).
 - These limits operate *within* the global `--threads` limit and are useful for preventing connection pool exhaustion or excessive memory pressure when testing with high concurrency.
+- A split read (see the notes below) gets the same kind of window, with two differences. Each read's window is sized from its own range count, so in a read of mixed object sizes a large object doesn't limit the small ones after it. And the next object starts once the previous one has queued its last range and one more of its ranges has ended, not when its last range ends, so threads are not left idle while an object's last ranges finish.
 
 **Checksums:**
 
@@ -1017,6 +1019,89 @@ Notes:
 - `--shuffle` only changes the read benchmark phase; it does not widen the seed or cleanup phases.
 - The default shuffle window is `512000` when `--shuffle` is enabled without `--shuffle-batch-size`.
 - `--shuffle-batch-size` is capped at `1000000` to keep engine buffer growth bounded.
+
+### Read Objects at Random
+
+By default a read goes through the item list in order and then replays it in the same order.
+`--random-objects` makes each read pick its object uniformly at random from the list, so storage
+caches and read-ahead don't see a repeating sequence. In a distributed run the list is dealt
+evenly across the engines, and each engine picks only from its own share:
+
+```bash
+spt run read \
+    --endpoints https://s3.example.com \
+    --access-key "$S3_ACCESS_KEY" \
+    --secret-key "$S3_SECRET_KEY" \
+    --bucket benchmark-test \
+    --threads 16 \
+    --items-file ./items.csv \
+    --duration 5m \
+    --random-objects
+```
+
+Notes:
+- Picks are with replacement: an object can be read more than once, and in a short run some may
+  not be read at all.
+- **How far the engine works ahead.** The random pool never runs out, so the read step bounds
+  how many reads each engine builds before the storage driver sends them: its driver input
+  queue, `storage.driver.limit.queue.input`, is 16 × `--threads`, at least 1,024 and at most
+  32,768. Each built read holds a copied object. With the engine default, the step would build
+  reads until a 1,000,000-operation queue was full, costing memory and client CPU and ending a
+  timed run seconds late. When the time is up, the reads built but not sent are marked
+  unattempted (`unattempted` in the step's `operation.lifecycle.csv`): about the bound plus
+  `load.batch.size` (32,768 by default), or plus twice `load.batch.size` on drivers that queue a
+  batch of their own, such as `--s3-driver aws` and `--s3-driver rdma`. The bound doesn't apply
+  in two cases:
+  - an engine override of `storage.driver.limit.queue.input` (`--engine-override` or
+    `SPT_ENGINE_OVERRIDES`): the step works ahead as far as your value allows;
+  - a read that splits objects into one range GET per part: a seeded read with `--part-size`, or
+    any read with a non-zero engine override of `item.data.ranges.threshold`. The driver queues
+    an object's parts in a queue of the same size, so a small queue would stall such reads, and
+    the step works ahead as far as the engine default allows.
+
+  Throughput can still differ from an in-order read of the same storage; the difference has not
+  been measured on qualified hardware.
+- An object whose read failed stays in the pool and can be picked again, so the failure rate is
+  the storage's own. Failures therefore keep adding up, and a read of a list with missing objects
+  can stop early at the engine's failure limit, `load.op.limit.fail.count` (100,000 by default,
+  split across the engines). In a distributed run the step stops early only once every engine has
+  reached its share; one that reaches it first reads on until then. The summary doesn't name that
+  stop. Raise the limit with `--engine-override load.op.limit.fail.count=<n>`, or take the
+  missing objects out of the list.
+- A missing object is logged at WARN only for the first 10 failed reads of each engine's step;
+  the rest go to `errors.log` at DEBUG, and one closing line gives how many were not logged at
+  WARN. The failure counts include them all. A read split into parts with `--part-size` uses one
+  of the 10 for each failed part. This applies to the HTTP-based drivers (`s3`, `s3-rdma`,
+  `s3-tables`, `swift` and `atmos`); other drivers, such as `s3-aws` and `fs`, still log each one.
+  Byte-range reads log no line for a missing object, with or without `--random-objects`; the
+  failure counts include them.
+- **Memory.** Each engine holds its share of the item list in memory: about 180 bytes per object
+  with 16-character names, 200 with 40 and 270 with 100 (measured with `items.csv`; a canonical
+  manifest's rows also hold a bucket name), plus the reads built ahead. The engine
+  image's default heap is 4 GiB (`-Xmx4g`): a 10-million-object list ran in it, and failed with
+  `OutOfMemoryError` in 2 GiB. To raise it, set `SPT_JAVA_OPTS=-Xmx8g` (or more) in the
+  environment of the SPT CLI.
+- Every engine needs at least one object: with fewer objects in the list than engines, the read
+  step fails before any engine starts reading. Add objects, or pass fewer `--test-hosts`.
+- **CPU.** Picking a new object for every read costs more client CPU per operation than reading
+  the list in order: recycle reuses each operation and its object, while a random read builds a
+  new operation and copies the object. For most runs the storage, not the client, sets the rate.
+  If you compare random and in-order runs near the client's limit, check client CPU in both.
+- Works with seeded reads and with `--items-file` (an `items.csv` or a canonical manifest), for
+  time or count limits, and with byte ranges.
+- A canonical manifest is refused, before any engine starts reading, if a row has a `version_id`
+  (a read would get the current version while `--cleanup` deletes the listed one), or a key that
+  starts or ends with `/` or contains `//` (the request would address another key). Leave
+  `version_id` empty to read current keys.
+- `--cleanup` with `--items-file` deletes every object in the file, including any the random reads
+  never picked.
+- `--engine-override load.op.randomItems` (or `SPT_ENGINE_OVERRIDES`) is refused on every workload:
+  an override reaches every step of the run. Use `--random-objects`. An override that turns on
+  `load.op.shuffle` or `load.op.recycle.mode` is refused with `--random-objects`.
+- Can't be combined with `--shuffle`, which only reorders objects within each fetched batch.
+- Not needed for `mixed`: its reads already pick objects at random.
+- Needs an engine image of the same version as the CLI or newer; an older image passed with
+  `--spt-image` doesn't know the setting.
 
 ### Write-Then-Read Workflow
 

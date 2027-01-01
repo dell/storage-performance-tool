@@ -133,6 +133,13 @@ public interface StorageDriver<I extends Item, O extends Operation<I>>
 	/** Closes admission without terminating requests which already reached dispatch. */
 	default void closeAdmission() {}
 
+	/**
+	 * Asks the driver to log only the first few missing-object (404) read failures of its step at WARN, and
+	 * the rest at DEBUG, with one closing count. Called for random-item reads, where one missing object can
+	 * fail many times. A driver that doesn't support it ignores it.
+	 */
+	default void limitMissingObjectWarnings() {}
+
 	/** Recovers operations retained before actual dispatch. */
 	default List<O> recoverQueuedOperations() {
 		return List.of();

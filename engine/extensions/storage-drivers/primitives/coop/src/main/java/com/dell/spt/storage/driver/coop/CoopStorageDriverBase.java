@@ -41,6 +41,7 @@ import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.LongAdder;
 import java.util.concurrent.locks.ReentrantLock;
 import org.apache.logging.log4j.CloseableThreadContext;
@@ -52,15 +53,31 @@ public abstract class CoopStorageDriverBase<I extends Item, O extends Operation<
 	static final int MAX_PART_RETRIES = 3;
 	static final String CHILD_OP_ENQUEUE_TIMEOUT_MILLIS_PROPERTY = "spt.mpu.child.enqueue.timeout.millis";
 	static final long DEFAULT_CHILD_OP_ENQUEUE_TIMEOUT_MILLIS = 30_000L;
+	/**
+	 * The most operations {@link #put(List, int, int)} queues under one hold of the admission lock.
+	 * Objects it has to hash first, for integrity metadata, it queues one at a time.
+	 */
+	static final int OPS_QUEUED_PER_LOCK = 64;
+	/**
+	 * How many times a completing event loop retries a busy admission lock before it leaves the
+	 * next operation to the dispatcher.
+	 */
+	static final int DIRECT_DISPATCH_LOCK_SPINS = 64;
 	/** Completion-driven direct dispatch; set to false to use dispatcher scheduling. */
 	static final String DIRECT_DISPATCH_PROPERTY = "spt.dispatch.direct";
 	private static final String KEY_FINALIZATION_ENQUEUED = "sptFinalizationEnqueued";
 	/** The upload ID a multipart driver records on the upload once its initiation is answered. */
 	private static final String KEY_UPLOAD_ID = "uploadId";
+	/** On a split read: "true" while it holds its window place, "false" once given back. */
+	private static final String KEY_READ_WINDOW_PERMIT = "sptReadWindowPermit";
+	/** On an admitted split read: its part window, the ranges it queues at once and the range slots it holds. */
+	private static final String KEY_READ_WINDOW_PARTS = "sptReadWindowParts";
 
 	protected final Semaphore concurrencyThrottle;
 	protected volatile Semaphore mpuObjectThrottle;
 	protected volatile int mpuMaxParts;
+	/** Range slots that admitted split reads hold, when no multipart object limit is configured. */
+	final AtomicInteger readRangeSlots = new AtomicInteger();
 	protected final BlockingQueue<O> childOpQueue;
 	private final BlockingQueue<O> inOpQueue;
 	private final LongAdder scheduledOpCount = new LongAdder();
@@ -176,25 +193,57 @@ public abstract class CoopStorageDriverBase<I extends Item, O extends Operation<
 		if (!isStarted() || !admissionOpen) {
 			throwUnchecked(new EOFException());
 		}
+		final var lifecycle = operationLifecycle();
+		final boolean integrity = integrityMetadataEnabled();
 		var i = from;
 		try {
 			while (i < to && isStarted()) {
-				if (inOpQueue.remainingCapacity() == 0) {
+				// Prepare a run of operations outside the lock, then queue the run under one hold:
+				// the lock is shared with every event loop's direct dispatch, and one hold per
+				// operation left the generator parked behind them for much of the run. Preparing may
+				// hash an object or request a bucket, so a stop or the dispatch deadline ends the run
+				// before its next operation. A created object that is hashed whole is queued as soon as
+				// it is hashed; a generator's batch is all of one type, so its first operation decides.
+				final int opsPerHold = integrity && ops.get(i).type() == OpType.CREATE ? 1 : OPS_QUEUED_PER_LOCK;
+				final int end = Math.min(to, i + Math.min(inOpQueue.remainingCapacity(), opsPerHold));
+				if (end <= i) {
 					break;
 				}
-				final O nextOp = ops.get(i);
-				if (!prepare(nextOp)) {
-					break;
-				}
-				admissionLock.lock();
+				var prepared = i;
+				Throwable prepareFailure = null;
 				try {
-					if (admissionOpen && offerIncomingOperation(nextOp)) {
-						i++;
-					} else {
-						break;
+					while (prepared < end && admissionOpen && isStarted() && !lifecycle.isDispatchDeadlineReached()
+									&& prepare(ops.get(prepared))) {
+						prepared++;
 					}
-				} finally {
-					admissionLock.unlock();
+				} catch (final Throwable t) {
+					prepareFailure = t;
+				}
+				if (prepared > i) {
+					final int queuedBefore = i;
+					admissionLock.lock();
+					try {
+						try {
+							while (i < prepared && admissionOpen && offerIncomingOperation(ops.get(i))) {
+								i++;
+							}
+						} finally {
+							// Also after a failure, and before the lock frees the operations to be sent.
+							scheduledOpCount.add(i - queuedBefore);
+						}
+					} finally {
+						admissionLock.unlock();
+					}
+					if (integrity && i > queuedBefore) {
+						signalHashedOperation(ops.get(i - 1));
+					}
+				}
+				if (prepareFailure != null) {
+					// Also when the queue took only part of the run: a terminal failure ends the step.
+					throwUnchecked(prepareFailure);
+				}
+				if (i < end) {
+					break;
 				}
 			}
 		} catch (final Throwable t) {
@@ -204,7 +253,6 @@ public abstract class CoopStorageDriverBase<I extends Item, O extends Operation<
 			return keepAcceptedPrefix(i - from, t);
 		}
 		final var n = i - from;
-		scheduledOpCount.add(n);
 		if (n > 0) {
 			signalDispatch();
 		}
@@ -212,14 +260,25 @@ public abstract class CoopStorageDriverBase<I extends Item, O extends Operation<
 	}
 
 	/**
+	 * Wakes the dispatcher during a batch for an operation just queued, if queueing it took a hash:
+	 * hashing the rest of the batch may take minutes, and with nothing in flight no completion would
+	 * wake it. While every permit is in use it does nothing: the next completion sends the operation
+	 * itself, or releases its permit and wakes the dispatcher, and the end of the batch wakes it too.
+	 */
+	private void signalHashedOperation(final O op) {
+		if (op.type() == OpType.CREATE && concurrencyThrottle.availablePermits() > 0) {
+			signalDispatch();
+		}
+	}
+
+	/**
 	 * A failure preparing a later operation of a batch must not hide the operations this call has
-	 * already queued: the caller would offer them again. The call reports the accepted prefix; the
-	 * failing operation is first in the caller's next call, which then reports the failure itself.
-	 * An {@link Error} or a terminal failure is thrown once the prefix is counted and dispatched: it
-	 * ends the step.
+	 * already queued: the caller would offer them again. The call reports the accepted prefix, and the
+	 * caller offers the rest again: the call that has the failing operation first reports the failure.
+	 * An {@link Error} or a terminal failure is thrown instead, because it ends the step. In every case
+	 * the dispatcher is woken for the prefix first.
 	 */
 	private int keepAcceptedPrefix(final int accepted, final Throwable t) {
-		scheduledOpCount.add(accepted);
 		signalDispatch();
 		if (t instanceof Error error) {
 			throw error;
@@ -243,6 +302,7 @@ public abstract class CoopStorageDriverBase<I extends Item, O extends Operation<
 		if (!isStarted() || !admissionOpen) {
 			throwUnchecked(new EOFException());
 		}
+		final boolean integrity = integrityMetadataEnabled();
 		var n = 0;
 		try {
 			for (final var nextOp : ops) {
@@ -253,11 +313,15 @@ public abstract class CoopStorageDriverBase<I extends Item, O extends Operation<
 				try {
 					if (admissionOpen && offerIncomingOperation(nextOp)) {
 						n++;
+						scheduledOpCount.increment();
 					} else {
 						break;
 					}
 				} finally {
 					admissionLock.unlock();
+				}
+				if (integrity) {
+					signalHashedOperation(nextOp);
 				}
 			}
 		} catch (final Throwable t) {
@@ -266,7 +330,6 @@ public abstract class CoopStorageDriverBase<I extends Item, O extends Operation<
 			}
 			return keepAcceptedPrefix(n, t);
 		}
-		scheduledOpCount.add(n);
 		if (n > 0) {
 			signalDispatch();
 		}
@@ -427,14 +490,21 @@ public abstract class CoopStorageDriverBase<I extends Item, O extends Operation<
 	 * transport channel, crossing the dispatch boundary under the admission lock. Returns
 	 * {@code null} when the caller must instead release its permit and wake the dispatcher: the
 	 * queue is empty, the head is composite, partial or NOOP work, child operations are pending,
-	 * the dispatcher retains a backlog, or admission has closed. A returned operation is already
-	 * {@code DISPATCHED}; the caller owns starting its transport or completing it as failed.
+	 * the dispatcher retains a backlog, the admission lock stays busy, or admission has closed. A
+	 * returned operation is already {@code DISPATCHED}; the caller owns starting its transport or
+	 * completing it as failed.
 	 */
 	protected final O pollForDirectDispatch() {
+		// The queues are read only under the lock below: they have a lock of their own that can park
+		// an event loop, and most of its other users hold the lock below first.
 		if (admissionLock == null || !isStarted() || dispatcherBacklog() > 0) {
 			return null;
 		}
-		admissionLock.lock();
+		// An event loop never parks on this lock: a held lock means the generator or another loop is
+		// queueing or taking work, and the dispatcher, which drains in batches, takes this one.
+		if (!tryAdmissionLockBriefly()) {
+			return null;
+		}
 		try {
 			if (!admissionOpen || !childOpQueue.isEmpty()) {
 				return null;
@@ -462,6 +532,20 @@ public abstract class CoopStorageDriverBase<I extends Item, O extends Operation<
 	@Override
 	public final CompositeResults compositeResults() {
 		return CompositeResults.IN_PARTS;
+	}
+
+	/**
+	 * Takes the admission lock if it frees within a few spins. Holders keep it for a short claim or
+	 * queue run, so a brief spin usually gets it; an event loop never parks on it.
+	 */
+	private boolean tryAdmissionLockBriefly() {
+		for (var spins = 0; spins < DIRECT_DISPATCH_LOCK_SPINS; spins++) {
+			if (admissionLock.tryLock()) {
+				return true;
+			}
+			Thread.onSpinWait();
+		}
+		return admissionLock.tryLock();
 	}
 
 	/** Plain operations only: composite and partial work keeps the dispatcher's MPU accounting. */
@@ -676,9 +760,18 @@ public abstract class CoopStorageDriverBase<I extends Item, O extends Operation<
 	protected abstract int submit(final List<O> ops)
 					throws IllegalStateException;
 
+	/**
+	 * Whether {@code op}, taken from the input queue, starts a composite that the multipart window
+	 * admits: an upload not yet initiated, or a split read, whose initial pass would queue its ranges.
+	 * A split read's finalization, when a driver queues it, comes through the child queue, which the
+	 * window does not see.
+	 */
 	boolean isMpuInit(final O op) {
-		if (op instanceof CompositeOperation compositeOp && OpType.CREATE.equals(op.type())) {
-			return !compositeOp.allSubOperationsDone() && compositeOp.get("uploadId") == null && !OpType.NOOP.equals(op.type());
+		if (op instanceof CompositeOperation compositeOp) {
+			if (OpType.CREATE.equals(op.type())) {
+				return !compositeOp.allSubOperationsDone() && compositeOp.get("uploadId") == null;
+			}
+			return OpType.READ.equals(op.type()) && !compositeOp.allSubOperationsDone();
 		}
 		return false;
 	}
@@ -687,8 +780,90 @@ public abstract class CoopStorageDriverBase<I extends Item, O extends Operation<
 		if (!isMpuInit(op)) {
 			return true;
 		}
+		if (OpType.READ.equals(op.type())) {
+			return tryAcquireReadWindow((CompositeOperation<?>) op);
+		}
 		ensureMpuScheduling(op);
 		return mpuObjectThrottle == null || mpuObjectThrottle.tryAcquire();
+	}
+
+	/**
+	 * Admits a split read. Each read gets its own part window: its range count, at most the configured
+	 * part limit, or {@code --threads} (divided by the configured object limit, if only that is set).
+	 * With a configured object limit, the read takes an object permit. Otherwise it takes as many range
+	 * slots as its window, and reads are admitted while fewer than {@code --threads} slots are held: a
+	 * large read does not size the window of the small reads after it, as the first upload sizes the
+	 * upload window.
+	 */
+	private boolean tryAcquireReadWindow(final CompositeOperation<?> read) {
+		if (configuredMpuObjectLimit <= 0 && concurrencyLimit <= 0) {
+			// Unlimited concurrency sets no window to derive one from: reads stay unbounded, as before.
+			return true;
+		}
+		final int concurrency = effectiveMpuSchedulingConcurrency();
+		final int partLimit;
+		if (configuredMpuPartLimit > 0) {
+			partLimit = configuredMpuPartLimit;
+		} else if (configuredMpuObjectLimit > 0) {
+			partLimit = ceilDiv(concurrency, configuredMpuObjectLimit);
+		} else {
+			partLimit = concurrency;
+		}
+		// The read's ranges are built only once it has a place: a read left waiting holds none of them.
+		final int window;
+		if (configuredMpuObjectLimit > 0) {
+			// Only the dispatch thread admits, so a permit found free is still free once the ranges are
+			// built, and a read whose ranges fail to build takes none.
+			if (mpuObjectThrottle.availablePermits() <= 0) {
+				return false;
+			}
+			window = readWindowParts(read, partLimit);
+			if (!mpuObjectThrottle.tryAcquire()) {
+				return false;
+			}
+		} else {
+			if (readRangeSlots.get() >= concurrency) {
+				return false;
+			}
+			window = readWindowParts(read, partLimit);
+			int held;
+			do {
+				held = readRangeSlots.get();
+				if (held >= concurrency) {
+					return false;
+				}
+			} while (!readRangeSlots.compareAndSet(held, held + window));
+		}
+		read.put(KEY_READ_WINDOW_PARTS, Integer.toString(window));
+		// Recorded so that only a read that took a window place gives one back, once.
+		read.put(KEY_READ_WINDOW_PERMIT, Boolean.TRUE.toString());
+		return true;
+	}
+
+	private static int readWindowParts(final CompositeOperation<?> read, final int partLimit) {
+		return Math.max(1, Math.min(read.subOperations().size(), partLimit));
+	}
+
+	/**
+	 * The ranges or parts a composite's initial pass queues: an admitted read's own window. A read
+	 * with no window never takes the window an upload derived.
+	 */
+	private int initialPassParts(final CompositeOperation<?> parentOp) {
+		if (OpType.READ.equals(parentOp.type())) {
+			final String window = parentOp.get(KEY_READ_WINDOW_PARTS);
+			if (window != null) {
+				return Integer.parseInt(window);
+			}
+			return configuredMpuPartLimit > 0 ? configuredMpuPartLimit : Integer.MAX_VALUE;
+		}
+		return mpuMaxParts > 0 ? mpuMaxParts : Integer.MAX_VALUE;
+	}
+
+	/** Gives back the window place of the split read {@code op} belongs to, if it holds one. */
+	private void releaseReadWindow(final O op) {
+		if (OpType.READ.equals(op.type())) {
+			safeReleaseMpuObjectPermit(op);
+		}
 	}
 
 	void releaseMpuObjectPermit() {
@@ -699,29 +874,56 @@ public abstract class CoopStorageDriverBase<I extends Item, O extends Operation<
 	}
 
 	private void safeReleaseMpuObjectPermit(final O op) {
-		if (OpType.CREATE.equals(op.type())) {
-			final CompositeOperation<?> parentOp;
-			if (op instanceof PartialOperation) {
-				parentOp = ((PartialOperation<?>) op).parent();
-			} else if (op instanceof CompositeOperation) {
-				parentOp = (CompositeOperation<?>) op;
-			} else {
+		final boolean upload = OpType.CREATE.equals(op.type());
+		if (!upload && !OpType.READ.equals(op.type())) {
+			return;
+		}
+		final CompositeOperation<?> parentOp;
+		if (op instanceof PartialOperation) {
+			parentOp = ((PartialOperation<?>) op).parent();
+		} else if (op instanceof CompositeOperation) {
+			parentOp = (CompositeOperation<?>) op;
+		} else {
+			return;
+		}
+		if (parentOp == null) {
+			return;
+		}
+		if (!upload) {
+			// Each of a read's last ranges comes here: only the first gives the place back, under the
+			// monitor, and the others return without taking it.
+			if (!Boolean.parseBoolean(parentOp.get(KEY_READ_WINDOW_PERMIT))) {
 				return;
 			}
+			final String window;
 			synchronized (parentOp) {
-				if (parentOp.get("permitReleased") == null) {
-					parentOp.put("permitReleased", "true");
-					if (mpuObjectThrottle != null) {
-						mpuObjectThrottle.release();
-						signalDispatch();
-					}
+				if (!Boolean.parseBoolean(parentOp.get(KEY_READ_WINDOW_PERMIT))) {
+					return;
+				}
+				window = parentOp.get(KEY_READ_WINDOW_PARTS);
+				parentOp.put(KEY_READ_WINDOW_PERMIT, Boolean.FALSE.toString());
+			}
+			if (configuredMpuObjectLimit > 0) {
+				mpuObjectThrottle.release();
+			} else {
+				readRangeSlots.addAndGet(-Integer.parseInt(window));
+			}
+			signalDispatch();
+			return;
+		}
+		synchronized (parentOp) {
+			if (parentOp.get("permitReleased") == null) {
+				parentOp.put("permitReleased", "true");
+				if (mpuObjectThrottle != null) {
+					mpuObjectThrottle.release();
+					signalDispatch();
 				}
 			}
 		}
 	}
 
 	private void ensureMpuScheduling(final O op) {
-		if (mpuSchedulingInitialized || !isMpuInit(op) || !(op instanceof CompositeOperation)) {
+		if (mpuSchedulingInitialized || !isMpuInit(op) || !OpType.CREATE.equals(op.type())) {
 			return;
 		}
 		synchronized (mpuSchedulingLock) {
@@ -796,8 +998,11 @@ public abstract class CoopStorageDriverBase<I extends Item, O extends Operation<
 
 	private boolean enqueueChildOp(final O childOp, final O permitOwner, final String failureContext) {
 		if (admissionLock == null) {
-			if (!claimCompositeParentOwnership(childOp, permitOwner)
-							|| !claimChildQueueOwnership(childOp, permitOwner)) {
+			if (!claimCompositeParentOwnership(childOp, permitOwner)) {
+				releaseReadWindow(permitOwner);
+				return false;
+			}
+			if (!claimChildQueueOwnership(childOp, permitOwner)) {
 				return false;
 			}
 			return tryEnqueueChildOp(childOp)
@@ -806,6 +1011,7 @@ public abstract class CoopStorageDriverBase<I extends Item, O extends Operation<
 		admissionLock.lock();
 		try {
 			if (!claimCompositeParentOwnership(childOp, permitOwner)) {
+				releaseReadWindow(permitOwner);
 				return false;
 			}
 			if (!admissionOpen) {
@@ -854,6 +1060,7 @@ public abstract class CoopStorageDriverBase<I extends Item, O extends Operation<
 			admissionLock.lock();
 			try {
 				if (!claimCompositeParentOwnership(childOps.get(0), permitOwner)) {
+					releaseReadWindow(permitOwner);
 					return false;
 				}
 				if (!admissionOpen) {
@@ -876,6 +1083,7 @@ public abstract class CoopStorageDriverBase<I extends Item, O extends Operation<
 		// The rest runs off the admission lock, because a composite that cannot go on is published and
 		// result output must not run under that lock. A stop in between recovers the claimed children.
 		if (queued == PARENT_REFUSED) {
+			releaseReadWindow(permitOwner);
 			return false;
 		}
 		if (queued == CHILDREN_UNCLAIMED) {
@@ -1075,6 +1283,7 @@ public abstract class CoopStorageDriverBase<I extends Item, O extends Operation<
 				}
 			} else {
 				lifecycle.unattempted(parentOp);
+				releaseReadWindow(parentOp);
 			}
 		} else if (state == OperationLifecycleState.DISPATCHED
 						&& (childOp == parentOp || !isPartOfFinalizedUpload(childOp, parentOp))
@@ -1123,6 +1332,10 @@ public abstract class CoopStorageDriverBase<I extends Item, O extends Operation<
 		if (state == OperationLifecycleState.DISPATCHED
 						|| (state == OperationLifecycleState.DRIVER_QUEUED && isInitiatedUpload(parentOp))) {
 			settleRefusedCompositeParent(op, parentOp);
+		} else if (state == OperationLifecycleState.DRIVER_QUEUED && op == parentOp) {
+			// A split read refused its initial pass is in no queue: the caller settles it, and its
+			// window place comes back here.
+			releaseReadWindow(parentOp);
 		}
 	}
 
@@ -1344,9 +1557,10 @@ public abstract class CoopStorageDriverBase<I extends Item, O extends Operation<
 	}
 
 	/**
-	 * Completes {@code op}; {@code wakeDispatcher} is {@code false} only when the caller still owns
-	 * the completed operation's permit and will either hand it to the next operation directly or
-	 * release it and wake the dispatcher itself, so the per-completion unpark is not paid twice.
+	 * Completes {@code op}; {@code wakeDispatcher} is {@code false} only when the caller either hands
+	 * the completed operation's permit to the next operation directly, or releases it and wakes the
+	 * dispatcher itself, so the per-completion unpark is not paid twice. For a result that is not
+	 * accepted this never wakes the dispatcher for the permit, so a caller that released it must.
 	 */
 	@SuppressWarnings("unchecked")
 	protected final boolean handleCompleted(final O op, final boolean wakeDispatcher) {
@@ -1362,7 +1576,7 @@ public abstract class CoopStorageDriverBase<I extends Item, O extends Operation<
 		if (op instanceof CompositeOperation parentOp) {
 			if (!parentOp.allSubOperationsDone()) {
 				if (op.status() == Operation.Status.SUCC) {
-					final List<O> subOps = (List<O>) parentOp.nextSubOperations(mpuMaxParts > 0 ? mpuMaxParts : Integer.MAX_VALUE);
+					final List<O> subOps = (List<O>) parentOp.nextSubOperations(initialPassParts(parentOp));
 					enqueueChildOperations(subOps, op, "part operation");
 				} else {
 					safeReleaseMpuObjectPermit(op);
@@ -1434,6 +1648,12 @@ public abstract class CoopStorageDriverBase<I extends Item, O extends Operation<
 				enqueueFinalization = shouldEnqueueFinalization(parentOp);
 			}
 			enqueueChildOperations(nextChildOps, op, childFailureContext);
+			if (nextChildOps.isEmpty() && OpType.READ.equals(op.type())) {
+				// Every range of the split read is queued and one more has ended: the read gives its
+				// window place to the next one now, not when its last range ends, so the threads its
+				// ranges free up find the next read's ranges queued.
+				safeReleaseMpuObjectPermit(op);
+			}
 			if (enqueueFinalization) {
 				// Execute once again to finalize the composite operation, for example
 				// completing the multipart upload. The finalization gate prevents
@@ -1798,6 +2018,8 @@ public abstract class CoopStorageDriverBase<I extends Item, O extends Operation<
 			settleRefusedCompositeParent(op, (O) partialOp.parent());
 		} else {
 			settleRefusedCompositeParent(op, op);
+			// A split read taken back before its initial pass, or with its finalization, cannot go on.
+			releaseReadWindow(op);
 		}
 		return settled;
 	}

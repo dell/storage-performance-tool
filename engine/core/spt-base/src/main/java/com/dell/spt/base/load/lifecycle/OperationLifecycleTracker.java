@@ -517,6 +517,11 @@ public final class OperationLifecycleTracker<O extends Operation<? extends Item>
 		}
 	}
 
+	/** Returns whether the dispatch deadline has passed, after which no operation is queued or dispatched. */
+	public boolean isDispatchDeadlineReached() {
+		return enabled && dispatchDeadlineReached();
+	}
+
 	private boolean dispatchDeadlineReached() {
 		return dispatchDeadlineSet
 						&& DurationTime.deadlineReached(dispatchDeadlineNanos, System.nanoTime());

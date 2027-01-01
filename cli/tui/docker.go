@@ -213,7 +213,7 @@ func stageItemFile(ctx context.Context, sourcePath string, stagingRoot *os.Root,
 	if err = ctx.Err(); err != nil {
 		return err
 	}
-	if err = stagingRoot.Chmod(stagedName, itemFileMountMode); err != nil {
+	if err = stagingRoot.Chmod(stagedName, itemFileMountMode); err != nil { // #nosec G302 -- container user must be able to read the mounted item file.
 		return fmt.Errorf("make staged file container-readable: %w", err)
 	}
 	return nil

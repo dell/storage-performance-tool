@@ -61,7 +61,8 @@ DeleteLoad. `--items-file` skips preparation. Only ReadLoad receives the range
 policy. Count mode recycles successful reads to reach the requested operation count,
 even when the inventory is smaller. Duration mode reuses the inventory until the
 deadline. Each recycled logical read selects a fresh range; retries retain their
-original selection. Failed reads retire under the ordinary READ failure policy.
+original selection. Failed reads retire under the ordinary READ failure policy; with
+`--random-objects`, an object whose read failed stays in the pool and can be picked again.
 The count limit is not a promise of that many successful reads: failures count toward completed
 operations, and a run can exhaust its inventory if no reads remain to recycle.
 Cleanup of an existing-items READ operates on the supplied inventory, so use

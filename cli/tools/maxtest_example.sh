@@ -11,9 +11,7 @@ set -euo pipefail
 # --items-file, skipping the seed phase entirely.  Cooldown pauses between
 # steps let the storage system stabilize (cache flush, GC, compaction).
 #
-# Results land in ./results/<label>-<ts>/ and can be post-processed into
-# obsperfdb CSV format with cli/mike/planning/SPT_OBSPERFDB_INVESTIGATION.md
-# (see the spt_to_obsperfdb.py script in that document).
+# Results land in ./results/<label>-<ts>/.
 #
 # Usage:
 #   ./tools/maxtest_example.sh                                  # defaults from .env

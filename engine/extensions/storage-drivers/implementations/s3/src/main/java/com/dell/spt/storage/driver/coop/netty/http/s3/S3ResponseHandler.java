@@ -296,6 +296,7 @@ public final class S3ResponseHandler<I extends Item, O extends Operation<I>>
 		final boolean succeeded = Operation.Status.SUCC.equals(status);
 		responseFailed = !succeeded;
 		copyResponse = false;
+		warnFailure = true;
 		return succeeded;
 	}
 
@@ -645,7 +646,8 @@ public final class S3ResponseHandler<I extends Item, O extends Operation<I>>
 				logUploadIdNotFound(op, null);
 			}
 		} else if (responseFailed) {
-			finishFailedResponse(channel, op);
+			// The error body follows the status line's decision: both at WARN, or both at DEBUG.
+			finishFailedResponse(channel, op, warnFailure);
 		} else if (copyResponse) {
 			finishCopyResponse(channel, op);
 		}
@@ -735,14 +737,14 @@ public final class S3ResponseHandler<I extends Item, O extends Operation<I>>
 		}
 	}
 
-	private static void finishFailedResponse(final Channel channel, final Operation<?> op) {
+	private static void finishFailedResponse(final Channel channel, final Operation<?> op, final boolean warn) {
 		if (!channel.hasAttr(FAILED_RESPONSE_ATTR_KEY)) {
 			return; // no body was kept on this channel
 		}
 		final ByteBuf body = channel.attr(FAILED_RESPONSE_ATTR_KEY).getAndSet(null);
 		if (body != null) {
 			try {
-				logFailedResponse(op, body);
+				logFailedResponse(op, body, warn);
 			} finally {
 				body.release();
 			}
@@ -759,12 +761,21 @@ public final class S3ResponseHandler<I extends Item, O extends Operation<I>>
 	 * leaves the operation as it is.
 	 */
 	static void logFailedResponse(final Operation<?> op, final ByteBuf content) {
+		logFailedResponse(op, content, true);
+	}
+
+	/**
+	 * {@link #logFailedResponse(Operation, ByteBuf)} at WARN, or at DEBUG when {@code warn} is false: the
+	 * status line of the same response was limited as a repeated missing object.
+	 */
+	static void logFailedResponse(final Operation<?> op, final ByteBuf content, final boolean warn) {
 		final int start = content.readerIndex();
 		final int end = Math.min(content.writerIndex(), start + FAILED_RESPONSE_SCAN_BYTES);
 		if (start >= end) {
 			return;
 		}
-		Loggers.ERR.warn(
+		Loggers.ERR.log(
+						warn ? Level.WARN : Level.DEBUG,
 						"{}: S3 error code {}, message: {}",
 						op.toString(),
 						loggableErrorCode(errorCode(content, start, end)),

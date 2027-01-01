@@ -91,7 +91,7 @@ Types:
 | Task     | A task which couldn't be included into any defect/story |
 | Sub-task | A task which could be included into a defect/story |
 
-Tracker link: https://spt-issues.atlassian.net/projects/GOOSE
+Tracker link: https://github.com/dell/storage-performance-tool/issues
 
 ## 3.1. States
 

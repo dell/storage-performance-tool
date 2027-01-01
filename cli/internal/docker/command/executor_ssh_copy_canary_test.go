@@ -19,7 +19,7 @@ import (
 )
 
 // Bounds for the stalled-copy canary. scp's keepalives give up about 60 s
-// after the peer's last reply (59.3 s measured in the triage); the window
+// after the peer's last reply (59.3 s measured); the window
 // leaves room for a loaded host on both sides. A cancel returns within the
 // wait delay, with the same margin as TestSSHWaitDelayCanary.
 const (
@@ -32,7 +32,7 @@ const (
 
 // TestSSHStalledCopyCanary runs CopyFile through real scp against a throwaway
 // loopback sshd (see TestSSHWaitDelayCanary) and stops the server's session
-// processes with SIGSTOP mid-copy, as the triage's probe did: the peer stops
+// processes with SIGSTOP mid-copy: the peer stops
 // answering while TCP stays up. With no deadline, scp's keepalives end the
 // copy in about 60 s; a cancel ends a stalled or a live copy within the wait
 // delay, with an error that says the copy was stopped. The frozen sessions are

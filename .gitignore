@@ -22,7 +22,6 @@ coverage.out
 .env
 .env.*
 !cli/.env.example
-!engine/.env.example
 !engine/bundle/.env.example
 
 
