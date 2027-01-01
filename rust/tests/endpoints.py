@@ -19,6 +19,7 @@ from contextlib import contextmanager
 import deletes
 import integrity
 import listing
+import mixed
 import ranges
 import stages
 from integrity import SECRET, fleet, stored
@@ -316,7 +317,10 @@ def every_workload_takes_turns(run, work):
     assert {host for _, host in r.hosts()} == {"s3.example.com"}
     r = run(["read", "-n", "90", "--seed-objects", "30", "-o", "10KB", "--read-phase-pause-seconds=1", *args])
     assert r.code == 0 and even(r.nodes("GET")), r.output
-    r = run(["mixed", "-d", "1s", "--seed-objects", "40", "-o", "10KB", *args])
+    objects = stored(40)
+    lists = [f"--{kind}-items-file={mixed.listing(work, objects, sorted(objects)[part], kind)}"
+             for kind, part in (("read", slice(20)), ("delete", slice(20, 40)))]
+    r = run(["mixed", "-d", "1s", "-o", "10KB", *lists, *args], objects=objects)
     assert r.code == 0 and even(r.nodes("GET", "PUT", "DELETE", "HEAD"), 3), r.output
     r = run(["write-verify", "-n", "60", "-o", "10KB", *args])
     assert r.code == 0 and even(r.nodes("PUT")) and even(r.nodes("GET")), r.output
