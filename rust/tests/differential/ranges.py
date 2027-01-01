@@ -32,7 +32,8 @@ def case(name, loads, rows, objects=20, kind="", damage=None, gone=(), limits=No
     CASES[name] = {"loads": loads if isinstance(loads, list) else [loads], "rows": rows, "names": known, "kind": kind,
                    "objects": {path: held for i, (path, held) in enumerate(known.items()) if i not in gone},
                    "damage": damage and (lambda number, path: damage(path)), "limits": limits or {}, "nodes": nodes,
-                   "threads": threads, "more": more, "mode": "", "chance": False, "fails": rows is None}
+                   "threads": threads, "more": more, "mode": "", "chance": False, "manifest": False,
+                   "fails": rows is None}
 
 
 def read(size, count=0, recycle=False, **settings):

@@ -40,7 +40,7 @@ impl Workload {
 #[command(
     name = "spt run",
     bin_name = "spt run",
-    about = "Run a local or distributed benchmark. S3 runs require endpoints, credentials and a bucket.",
+    about = "Run a local or distributed benchmark. S3 runs require endpoints, credentials and a bucket, except for a delete whose --items-file names the buckets.",
     args_override_self = true
 )]
 pub(super) struct Flags {
@@ -122,7 +122,7 @@ pub(super) struct Flags {
     pub object_data_dedupable: Option<bool>,
     #[arg(long, hide = true)]
     pub part_size: Option<String>,
-    /// Operation count, mutually exclusive with duration.
+    /// Operation count, mutually exclusive with duration. For delete, the count of objects.
     #[arg(short = 'n', long, alias = "count", default_value_t = 0)]
     pub object_count: u64,
     /// Time limit, e.g. 30s or 5m.

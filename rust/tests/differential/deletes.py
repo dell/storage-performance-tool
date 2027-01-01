@@ -120,7 +120,8 @@ class Pair(staged.Pair):
     def java(self, directory, script, args):
         for _ in range(10):
             code = super().java(directory, script, args)
-            if LATE not in self.output:
+            # It can also end with 0 although it has logged that the step has failed, which is rare.
+            if LATE not in self.output and bool(code) == bool(self.case["code"] or self.case["fails"]):
                 break
             shutil.rmtree(directory / "out")
         return code

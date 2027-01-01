@@ -22,14 +22,16 @@ pub(crate) struct Times {
 }
 
 impl Times {
-    /// The engines do each thing at the same time.
+    /// The engines do each thing at the same time. A look is over once all of
+    /// them have ended theirs.
     pub fn longest(all: impl IntoIterator<Item = Self>) -> Self {
-        all.into_iter().fold(Self::default(), |a, b| Self {
+        let all = all.into_iter().reduce(|a, b| Self {
             elapsed: a.elapsed.max(b.elapsed),
             scheduled: a.scheduled.max(b.scheduled),
             drain: a.drain.max(b.drain),
-            looked: [0, 1].map(|i| a.looked[i].max(b.looked[i])),
-        })
+            looked: [0, 1].map(|i| a.looked[i].zip(b.looked[i]).map(|(a, b)| a.max(b))),
+        });
+        all.unwrap_or_default()
     }
 
     fn cells(&self) -> [u64; 5] {
@@ -118,7 +120,10 @@ impl Share {
 
     /// What the worker said last, if that can be.
     pub fn read(&self, bytes: &[u8]) -> Option<Done> {
-        Done::decode(bytes, self.places.len())
+        let done = Done::decode(bytes, self.places.len())?;
+        let tally = &done.tally;
+        (tally.attempted() <= self.selection.rows && tally.whole <= tally.requests())
+            .then_some(done)
     }
 
     /// The same, with all the buckets of the step.
@@ -219,9 +224,9 @@ mod tests {
 
     #[test]
     fn only_looks_that_the_step_asked_for_can_come_back() {
-        let all = selection(&[4]);
+        let all = selection(&[10]);
         let share = Share::new(&all, 0, 1, 0);
-        let marks = Marks::new(4);
+        let marks = Marks::new(10);
         marks.settle(1, Fate::Accepted);
         marks.see(1, Phase::After, Presence::Absent);
         let one = done(vec![[4, 4, 0]]);
@@ -244,8 +249,34 @@ mod tests {
         assert!(read(true, false, &file).is_err());
         file.set_len(file.metadata().unwrap().len() - 1).unwrap();
         assert!(read(false, true, &file).is_err());
-        let mut impossible = one;
-        impossible.tally.full = u64::MAX / 2;
-        assert!(read(true, true, &export(&impossible, &marks).unwrap()).is_err());
+        for change in [
+            |tally: &mut Tally| tally.full = u64::MAX / 2,
+            |tally: &mut Tally| tally.accepted += 1,
+            |tally: &mut Tally| tally.whole = tally.requests() + 1,
+        ] {
+            let mut impossible = one.clone();
+            change(&mut impossible.tally);
+            assert!(read(false, true, &export(&impossible, &marks).unwrap()).is_err());
+        }
+    }
+
+    #[test]
+    fn a_look_is_over_once_every_engine_is_ready() {
+        let times = |before: u64, after: Option<u64>| Times {
+            drain: Some(Duration::from_secs(before)),
+            looked: [Some(before), after].map(|time| time.map(Duration::from_secs)),
+            ..Times::default()
+        };
+        let both = Times::longest([times(2, Some(5)), times(3, Some(4))]);
+        assert_eq!(
+            both,
+            Times {
+                drain: Some(Duration::from_secs(3)),
+                ..times(3, Some(5))
+            }
+        );
+        let one = Times::longest([times(2, Some(5)), times(1, None)]);
+        assert_eq!(one.looked, times(2, None).looked);
+        assert_eq!(Times::longest([]), Times::default());
     }
 }

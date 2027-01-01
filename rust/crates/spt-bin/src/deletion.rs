@@ -16,6 +16,7 @@ use spt_integrity::{
 use std::{
     collections::HashSet,
     fs,
+    io::ErrorKind,
     path::{Path, PathBuf},
     sync::atomic::{AtomicBool, Ordering::Relaxed},
     time::Instant,
@@ -183,11 +184,22 @@ fn two_sizes<R: std::io::Read>(mut items: Items<R>, object: &Record) -> Option<(
     None
 }
 
+/// Whether there is no list for the cleanup yet, when the step begins that
+/// has to leave it.
+pub fn is_clear(run: &Run) -> bool {
+    let steps = run.steps.iter().filter(|step| step.best_effort);
+    steps
+        .filter_map(|step| step.optional.as_ref())
+        .all(|list| matches!(list.symlink_metadata(), Err(e) if e.kind() == ErrorKind::NotFound))
+}
+
 /// Delete what the measured step has left of the seeded objects. Only a
-/// signal during that changes the result of the run.
+/// signal during that changes the result of the run. A list that is not the
+/// run's `own` could name any object.
 pub fn clean_up(
     run: &Run,
     phase: &spt_cli::Step,
+    own: bool,
     cancel: &AtomicBool,
     execute: impl FnOnce() -> Outcome,
 ) -> Outcome {
@@ -196,7 +208,7 @@ pub fn clean_up(
     }
     let id = phase.id().unwrap_or_default();
     let list = phase.optional.as_deref().unwrap_or(Path::new(""));
-    if !list.is_file() {
+    if !own || !list.is_file() {
         let text = "seeded DELETE cleanup skipped, as the delete did not leave its items.csv. The seeded objects can still be there";
         spt_tui::diagnostic(format!("Warning: {id}: {text}"));
         return Ok(());

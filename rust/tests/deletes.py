@@ -59,6 +59,13 @@ class Storage(stages.Storage):
         found = status == "there" or (status != "gone" and self.versions(path, version))
         self.reply(200 if found else 404)
 
+    def do_PUT(self):
+        status = self.server.damage and self.server.damage("PUT", 0, self.target()[0], "")
+        if not isinstance(status, int):
+            return super().do_PUT()
+        self.receive()
+        return self.reply(status)
+
     def do_DELETE(self):
         path, version = self.target()
         number = self.note("DELETE", [(path, version)])
@@ -422,12 +429,33 @@ def a_budget_ends_a_step_that_goes_on(run, work):
 
 
 @case
+def a_late_success_does_not_mend_the_budget(run, work):
+    def damage(op, n, path, version):
+        if op == "ANSWER":
+            time.sleep(0.2 if path[0][1] < "a b/o0030" else 1)
+        elif op == "POST" and path < "/fixture/a b/o0030":
+            return "AccessDenied", "no"
+        return None
+    objects = held(3000)
+    r = run(delete(work, objects, 30, budget=budget(percent=60)), objects=objects, damage=damage)
+    with fleet(work) as workers:
+        several = run(delete(work, objects, 10, *workers.args, budget=budget(percent=60)), objects=objects, damage=damage)
+    for r, nodes in (r, 1), (several, 3):
+        total, ends = r.evidence(nodes)
+        # A lane can send one more request before the controller notices.
+        assert r.code == 1 and len(ends["failed"]) == 30 <= len(ends["accepted"]) <= 60, (r.output, total)
+        line = r.log_line("Standalone DELETE")
+        assert "outcome=FAILED, reason=failed-object budget exceeded" in line, line
+
+
+@case
 def an_answer_that_cannot_be_right_ends_the_step(run, work):
     objects = held(7)
     for reply, reason in (
             (lambda entries: entries[1:], "DELETE response is missing requested identities"),
             (lambda entries: [*entries, entries[0]], "DELETE response contains a duplicate identity"),
             (lambda entries: [("Deleted", "other", ""), *entries[1:]], "DELETE response contains an unexpected identity"),
+            (lambda entries: answer(entries).replace(b"<Deleted>", b"<Deleted invalid>", 1), ""),
             (lambda entries: b"<Error/>", ""), (lambda entries: b"", ""), (lambda entries: b"<DeleteResult", "")):
         damage = lambda op, n, entries, version: reply(entries) if op == "ANSWER" and n == 1 else None
         r = run(delete(work, objects, 3, budget=budget(100), threads=1), objects=objects, damage=damage)
@@ -577,6 +605,29 @@ def a_cancelled_step_says_what_it_did(run, work):
     total, ends = r.evidence()
     assert r.code != 0 and ends["accepted"] and ends["unattempted"] and "cancelled" in r.output, (r.output, total)
     assert len(r.objects) == 3000 - len(ends["accepted"]), total
+
+
+@case
+def a_cancelled_look_still_counts(run, work):
+    objects = held(3)
+    def damage(op, n, path, version):
+        if op == "HEAD" and n == 2:
+            time.sleep(1)
+        return "kept" if op == "POST" else None
+    r = run(delete(work, objects, 3, threads=1, **AFTER), objects=objects, damage=damage, stop=lambda server: server.count["HEAD"] > 1)
+    total, ends = r.evidence()
+    assert r.code != 0 and len(ends["accepted"]) == 3 and r.count["HEAD"] == 2, (r.output, total)
+    assert [row["key"] for row in r.file("items", MANIFEST)] == ["a b/o0000"], r.file("items", MANIFEST)
+    # One of several workers is stopped while it looks, and the others are ready.
+    objects = held(6)
+    with fleet(work) as workers:
+        r = run(delete(work, objects, 1, *workers.args, threads=1, **AFTER | {"verificationTimeoutMillis": 9000}), objects=objects,
+                damage=lambda op, n, path, version: time.sleep(3) if op == "HEAD" and path[-1] == "2" else None,
+                stop=lambda server: server.count["HEAD"] > 4 and time.sleep(0.5) is None)
+        total, ends = r.evidence(3)
+    found = Counter(row["post_presence"] for row in r.file("delete.verification", VERIFICATION))
+    assert r.code != 0 and len(ends["accepted"]) == 6 and found == {"absent": 4, "unattempted": 2}, (r.output, found)
+    assert not r.file("items", MANIFEST), r.file("items", MANIFEST)
 
 
 @case
@@ -847,6 +898,52 @@ def a_failed_seed_deletes_nothing(run, work):
 
 
 @case
+def a_cleanup_takes_no_list_of_others(run, work):
+    others = held(2, "/fixture/a/")
+    text = "bucket,key,size,version_id\nfixture,a/0000,10,\n"
+    steps = lambda name: [path for path in work.with_name(work.name.removesuffix("-files")).glob(f"*/log/*-{name}")]
+
+    def before(op, *_):
+        if op == "PUT":
+            (seed,) = steps("seed")
+            step = seed.with_name(seed.name.replace("mt-001-", "mt-002-").removesuffix("seed") + "delete")
+            step.mkdir()
+            (step / "items.csv").write_text(text)
+            return 403
+
+    r = run(spt("-n", "1", "--cleanup"), objects=others, damage=before)
+    assert r.code == 1 and r.objects == others and not r.count["DELETE"] + r.count["POST"], (r.output, r.log)
+    assert "cleanup skipped, as the delete did not leave its items.csv" in r.output, r.output
+
+    def during(op, n, *_):
+        if op == "POST" and n == 1:
+            path = steps("delete")[-1] / "verify-input.csv"
+            if "a/0000" not in (rows := path.read_text()):
+                other = path.with_name("other.csv")
+                other.write_text(text + "".join(row + "\n" for row in rows.splitlines()[2:]))
+                other.replace(path)
+        return 503 if op == "ANSWER" and n == 1 else None
+
+    r = run(spt("-n", "14", "--cleanup"), objects=others, damage=during)
+    assert r.code == 1 and others.items() <= r.objects.items() and not r.count["DELETE"], (r.output, r.log)
+    assert "verify-input.csv is not the list of this step any more" in r.output and "cleanup skipped" in r.output, r.output
+    left = {path.name for path in r.steps[1].iterdir()}
+    assert not left & {"items.csv", "delete.complete.json"} and "items.node-000.csv" in left, left
+
+
+@case
+def a_worker_lost_in_a_cleanup_does_not_change_the_verdict(run, work):
+    def damage(op, n, path, version):
+        time.sleep(0.1 if op == "DELETE" else 0)
+        return ("AccessDenied", "no") if op == "POST" and n < 50 else None
+    with fleet(work) as workers:
+        r = run(spt("-n", "700", "--cleanup", *workers.args), damage=damage, act=workers.kill_one,
+                stop=lambda server: server.count["DELETE"] > 5)
+    assert r.code == 0 and "cleanup completed with errors after" in r.output, r.output
+    assert "Worker shutdown could not be confirmed" in r.output and r.objects, r.output
+
+
+@case
 def existing_objects_need_their_exact_prefix(run, work):
     others = held(5, "/fixture/other/") | held(5, "/fixture/exac/") | held(3, "/fixture/exact")
     objects = others | held(1200, "/fixture/exact/")
@@ -960,7 +1057,8 @@ def workers_run_every_phase(run, work):
     others = held(9, "/fixture/other/")
     saved = "".join(f"{path},0,5,0/0\n" for path in reversed(held(40, "/fixture/x/")))
     with fleet(work) as workers:
-        bad = refuse("5", "9")
+        # Four of 40 objects, so that some of the six requests succeed.
+        bad = refuse("5")
         r = run(spt("-n", "40", "--cleanup", "--verify", "--verification-timeout=1s", "--engine-override=item.naming.type=serial",
                     "--engine-override=item.naming.radix=10", *workers.args), objects=others, damage=bad)
         assert r.code == 0 and r.objects == others, r.output
@@ -1002,6 +1100,8 @@ def the_command_line_refuses_what_could_delete_too_much(run, work):
             ("does not support --auto-terminate-seconds", ["--auto-terminate-seconds=5"]),
             ("native shuffle requires a read with an item list", ["--engine-override=load.op.shuffle=true"]),
             ("unsupported native setting /output/metrics/trace/persist", ["--engine-override=output.metrics.trace.persist=true"]),
+            ("invalid --bucket", ["-b", "/", items]),
+            ("invalid --bucket", ["-b", " //", items]),
             ("invalid run arguments", ["--delete-everything"])):
         r = run(["delete", *args], objects=objects)
         text = text.replace("cleanup removes", "--cleanup removes")

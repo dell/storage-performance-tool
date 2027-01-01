@@ -4,7 +4,7 @@
 use super::{Expected, custody::Counts, objects::Objects};
 use crate::{
     driver::deletes::{
-        Batches, Done, Outcome, Selection, Settings, Summary, Tally, Times, describe,
+        Batches, Done, Findings, Outcome, Selection, Settings, Summary, Tally, Times, describe,
         evidence::{self, Part},
         presence::Marks,
         share::Share,
@@ -45,6 +45,8 @@ pub(super) struct Deletion {
     /// Keeps the whole list for the evidence.
     list: Option<Items>,
     selected: Option<Completion>,
+    /// More has failed than the step may fail. Later successes do not count.
+    exceeded: AtomicBool,
 }
 
 impl Deletion {
@@ -58,6 +60,7 @@ impl Deletion {
             given: Vec::new(),
             list: None,
             selected: None,
+            exceeded: AtomicBool::new(false),
         }
     }
 
@@ -118,9 +121,22 @@ impl Deletion {
 
     /// Whether more has failed than the step may fail, `elapsed` after its
     /// start, or an answer could not be right.
-    pub fn is_over(&self, all: &[Done], elapsed: Duration) -> bool {
+    pub fn is_over(&self, details: &[Sample], elapsed: Duration) -> bool {
+        let policy = &self.settings.policy;
+        let all = self.live(details);
         let tally = Tally::sum(all.iter().map(|done| done.tally)).unwrap_or_default();
-        tally.broken > 0 || self.settings.policy.is_exceeded(&tally, Some(elapsed))
+        // A percentage needs the numbers of every worker that has objects.
+        let whole = || {
+            let silent = |(given, details): (&Given, &Sample)| {
+                let done = || given.share.read(details.as_ref()?);
+                given.share.selection.rows > 0 && done().is_none()
+            };
+            !self.given.iter().zip(details).any(silent)
+        };
+        if policy.is_exceeded(&tally, Some(elapsed)) && (!policy.percentage || whole()) {
+            self.exceeded.store(true, Relaxed);
+        }
+        tally.broken > 0 || self.exceeded.load(Relaxed)
     }
 
     /// Whether a worker has no object left. A timed step has failed then, and
@@ -140,9 +156,20 @@ impl Deletion {
     }
 
     /// And to that of the worker on this node alone.
-    pub fn describe_entry(&self, row: &mut Value, done: Done, end: Option<&Summary>) {
+    pub fn describe_entry(&self, row: &mut Value, done: Done) {
         let selection = &self.given[0].share.selection;
-        describe(row, &self.settings, selection, &[done], end);
+        describe(row, &self.settings, selection, &[done], None);
+    }
+
+    /// The same once the step has come to its `end`.
+    pub fn conclude_entry(&self, row: &mut Value, removed: &Removed, end: &Summary) {
+        let selection = &self.given[0].share.selection;
+        let own = Summary {
+            findings: Findings::of(&removed.marks, self.settings.before),
+            ..*end
+        };
+        let done = removed.done.clone();
+        describe(row, &self.settings, selection, &[done], Some(&own));
     }
 
     pub fn entry(&self, details: &[Sample]) -> Option<Done> {
@@ -187,9 +214,11 @@ impl Deletion {
             })
         });
         let parts: Vec<_> = parts.collect();
+        // Nothing is known of a lost worker, and so nothing is over for all.
         let done: Vec<_> = (self.given.iter().zip(removed))
-            .filter_map(|(given, removed)| {
-                Some(given.share.place(&removed.as_ref()?.done, &self.selection))
+            .map(|(given, removed)| match removed {
+                Some(removed) => given.share.place(&removed.done, &self.selection),
+                None => Done::default(),
             })
             .collect();
         let here = || removed.iter().flatten();
@@ -205,6 +234,7 @@ impl Deletion {
             times: Times::longest(done.iter().map(|done| done.times)),
             known: here().count() == removed.len() && here().all(|removed| removed.known),
             cancelled,
+            exceeded: self.exceeded.load(Relaxed),
             exhausted: here().any(|removed| removed.exhausted),
             drain: self.drain,
             began: self.began,
@@ -249,9 +279,17 @@ impl Removed {
     /// Of a worker for which no object was left.
     pub fn idle(expected: &Expected<'_>) -> Option<Self> {
         let deletion = expected.deletes?;
+        let Settings { before, after, .. } = deletion.settings;
         let batches = Selection::default().batches(deletion.settings.batch);
         Some(Self {
-            done: Done::default(),
+            done: Done {
+                times: Times {
+                    // It is ready with looks at nothing.
+                    looked: [before, after].map(|look| look.then_some(Duration::ZERO)),
+                    ..Times::default()
+                },
+                ..Done::default()
+            },
             tally: Tally::default(),
             batches,
             marks: Marks::new(0),
@@ -298,6 +336,7 @@ impl Removed {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::driver::deletes::presence::{Fate, Phase, Presence};
     use serde_json::json;
 
     #[test]
@@ -345,11 +384,14 @@ mod tests {
             done(4, refused, broken, vec![[4 + lost, 4, lost]])
         };
         let over = |last: &Done| {
-            let all = step.live(&[sample(&one), sample(last)]);
-            assert_eq!(all.len(), 2);
-            step.is_over(&all, Duration::from_secs(1))
+            let details = [sample(&one), sample(last)];
+            assert_eq!(step.live(&details).len(), 2);
+            step.is_over(&details, Duration::from_secs(1))
         };
-        assert!(!over(&two(2, 0)) && over(&two(3, 0)) && over(&two(0, 1)));
+        assert!(!over(&two(2, 0)) && over(&two(0, 1)));
+        assert!(!step.exceeded.load(Relaxed) && over(&two(3, 0)));
+        // It stays so, whatever the last requests do.
+        assert!(step.exceeded.load(Relaxed) && over(&two(2, 0)));
 
         let mut row = json!({"timing": {"latency": {}, "duration": {}}});
         let all = step.live(&[sample(&one), sample(&two(2, 0))]);
@@ -367,8 +409,42 @@ mod tests {
         let attempted: Vec<_> = buckets.iter().map(|b| &b["attempted"]).collect();
         assert_eq!(attempted, [1, 11]);
         let entry = step.entry(&[sample(&one), None]).unwrap();
-        step.describe_entry(&mut row, entry, None);
+        step.describe_entry(&mut row, entry);
         assert_eq!(row["delete"]["objects"]["selected"], 11);
+
+        // At the end it also has what was found of its objects, and no others.
+        let removed = Removed {
+            done: one.clone(),
+            tally: one.tally,
+            batches: step.given[0].share.selection.batches(1),
+            marks: Marks::new(11),
+            journal: None,
+            known: true,
+            exhausted: false,
+        };
+        let all = Marks::new(21);
+        for (marks, row) in [(&removed.marks, 0), (&all, 0), (&all, 1)] {
+            marks.settle(row, Fate::Accepted);
+            marks.see(row, Phase::After, Presence::Absent);
+        }
+        let mut end = Summary {
+            findings: Findings::of(&all, false),
+            outcome: Outcome::WithinBudget,
+            began: true,
+            reconciled: true,
+            wall: Duration::from_secs(3),
+        };
+        step.conclude_entry(&mut row, &removed, &end);
+        let verification = &row["delete"]["verification"];
+        assert_eq!(verification["verified_absent"], 1);
+        assert_eq!(verification["post_verification_skipped"], false);
+        // It has to say that it did nothing if only others miss an object.
+        end.began = false;
+        step.settings.after = true;
+        step.conclude_entry(&mut row, &removed, &end);
+        let verification = &row["delete"]["verification"];
+        assert_eq!(verification["pre_validation_failures"], 0);
+        assert_eq!(verification["post_verification_skipped"], true);
 
         // The second worker has 10 objects.
         let (some, all) = (sample(&two(2, 0)), sample(&two(6, 0)));
@@ -379,7 +455,18 @@ mod tests {
         // Nothing is known of a worker that has not begun, or talks nonsense.
         let nonsense = Some(vec![1; 9].into());
         assert_eq!(step.live(&[None, nonsense]), []);
-        assert!(!step.is_over(&[], Duration::from_secs(1)));
+        step.exceeded = AtomicBool::new(false);
+        assert!(!step.is_over(&[None, None], Duration::from_secs(1)));
+        // Half of what the first one requested has failed.
+        step.settings.policy.percentage = true;
+        step.settings.policy.max_percent = 40.;
+        step.settings.policy.grace = Duration::ZERO;
+        assert!(!step.is_over(&[sample(&one), None], Duration::from_secs(1)));
+        assert!(!step.is_over(&[sample(&one), sample(&two(0, 0))], Duration::from_secs(1)));
+        assert!(step.is_over(
+            &[sample(&one), sample(&done(0, 0, 0, vec![[0; 3]]))],
+            Duration::ZERO
+        ));
         step.given[1].share = Share::new(&Selection::default(), 1, 2, 0);
         assert!(step.is_dry(&[None, None]));
     }

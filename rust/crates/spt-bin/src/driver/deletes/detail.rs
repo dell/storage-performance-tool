@@ -79,6 +79,8 @@ impl Findings {
 pub(crate) struct Summary {
     pub findings: Findings,
     pub outcome: Outcome,
+    /// No object of the step was missing, so that it could begin.
+    pub began: bool,
     pub reconciled: bool,
     /// Since everything began that belongs to this delete.
     pub wall: Duration,
@@ -115,7 +117,7 @@ pub(crate) fn describe(
     let (selected, attempted) = (selection.rows, tally.attempted());
     let (requests, reconciled) = (tally.requests(), end.is_some_and(|end| end.reconciled));
     let findings = end.map_or_else(Findings::default, |end| end.findings);
-    let skipped = s.after && findings.missing > 0;
+    let skipped = s.after && end.is_some_and(|end| !end.began);
     let outcome = end.map(|end| end.outcome);
     let removed = outcome == Some(Outcome::Clean)
         && before.and(after).is_some()

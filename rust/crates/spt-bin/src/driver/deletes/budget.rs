@@ -196,8 +196,15 @@ impl Policy {
 
     /// Judge a step that is over, by the first rule of v5 that applies.
     /// `known` says whether all objects are accounted for, and `verified` whether
-    /// no check found an object wrong, or nothing.
-    pub fn judge(&self, tally: &Tally, known: bool, verified: bool) -> (Outcome, &'static str) {
+    /// no check found an object wrong, or nothing. The budget has `stopped` the
+    /// step even if the percentage is good again after its last requests.
+    pub fn judge(
+        &self,
+        tally: &Tally,
+        known: bool,
+        verified: bool,
+        stopped: bool,
+    ) -> (Outcome, &'static str) {
         let failure = if !verified {
             "inventory validation, verification correctness, or inconclusive failures are outside operational budget room"
         } else if tally.broken > 0 {
@@ -206,7 +213,7 @@ impl Policy {
             "terminal object counters are incomplete or do not reconcile"
         } else if tally.unresolved > 0 {
             "unresolved object identities make the result inconclusive"
-        } else if self.is_exceeded(tally, None) {
+        } else if stopped || self.is_exceeded(tally, None) {
             EXCEEDED
         } else if tally.full == 0 || tally.accepted == 0 {
             "zero fully successful requests or zero accepted object deletes makes the run invalid"
@@ -339,7 +346,7 @@ mod tests {
     #[test]
     fn only_refused_objects_have_a_budget() {
         let policy = policy(json!({"maxFailedObjects":5})).unwrap();
-        let judge = |tally: &Tally| policy.judge(tally, true, true).0;
+        let judge = |tally: &Tally| policy.judge(tally, true, true, false).0;
         assert_eq!(judge(&tally(7, 0)), Outcome::Clean);
         assert_eq!(judge(&tally(7, 5)), Outcome::WithinBudget);
         assert_eq!(judge(&tally(7, 6)), Outcome::Failed);
@@ -361,10 +368,16 @@ mod tests {
         ] {
             assert_eq!(judge(&wrong), Outcome::Failed);
         }
-        assert_eq!(policy.judge(&tally(7, 0), true, false).0, Outcome::Failed);
-        assert_eq!(policy.judge(&tally(7, 0), false, true).0, Outcome::Failed);
+        for [known, verified, stopped] in [
+            [true, false, false],
+            [false, true, false],
+            [true, true, true],
+        ] {
+            let (outcome, _) = policy.judge(&tally(7, 1), known, verified, stopped);
+            assert_eq!(outcome, Outcome::Failed);
+        }
         assert_eq!(
-            policy.explain(&tally(6, 1), policy.judge(&tally(6, 1), true, true)),
+            policy.explain(&tally(6, 1), policy.judge(&tally(6, 1), true, true, false)),
             "fixed failed-object limit 5, operational failed objects=1, accepted objects=6, observed failure percent=14.285714285714286%, outcome=COMPLETED_WITHIN_BUDGET, reason=completed within failure budget; the threshold is a stop trigger, not a hard cap"
         );
     }

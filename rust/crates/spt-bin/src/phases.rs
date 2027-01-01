@@ -12,9 +12,12 @@ pub fn run(
 ) -> Outcome {
     let (began, started) = (Instant::now(), SystemTime::now());
     let mut result = Ok(());
+    // Whether a list for the cleanup can only be what this run has left.
+    let mut own = false;
     for (i, phase) in run.steps.iter().enumerate() {
         if phase.best_effort {
-            result = result.and(deletion::clean_up(run, phase, cancel, || execute(i, None)));
+            let clean_up = deletion::clean_up(run, phase, own, cancel, || execute(i, None));
+            result = result.and(clean_up);
         } else if result.is_ok() {
             result = due(cancel, phase).and_then(|due| match &run.deletion {
                 _ if !due => Ok(()),
@@ -26,6 +29,7 @@ pub fn run(
                     }
                     let started = started.duration_since(UNIX_EPOCH).unwrap_or_default();
                     delete["workflowStartedEpochNanos"] = json!(started.as_nanos() as u64);
+                    own = deletion::is_clear(run);
                     execute(i, Some(settings))
                 }
                 _ => execute(i, None),

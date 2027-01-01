@@ -109,13 +109,14 @@ impl Part<'_> {
         items.map_or(Ok(()), |items| items.visit(rows, visit))
     }
 
-    /// Whether a later step still has to delete the object. After a look at
-    /// all objects, only the presence counts.
-    fn keeps(&self, row: u64, after: bool) -> bool {
-        if after {
-            self.marks.presence(row, Phase::After) != Presence::Absent
-        } else {
-            self.marks.fate(row) != Fate::Accepted
+    /// Whether a later step still has to delete the object. What a look at it
+    /// found counts more than what the service said, also if a stop has kept
+    /// the step from looking for all of them.
+    fn keeps(&self, row: u64) -> bool {
+        match self.marks.presence(row, Phase::After) {
+            Presence::Absent => false,
+            Presence::Present | Presence::Unresolved => true,
+            Presence::Unseen => self.marks.fate(row) != Fate::Accepted,
         }
     }
 }
@@ -193,8 +194,6 @@ fn unwritten(error: std::io::Error) -> String {
 pub(crate) struct Evidence<'a> {
     pub dir: &'a Path,
     pub settings: &'a Settings,
-    /// The step looked for all objects after its last request.
-    pub after: bool,
     /// The list of them, which is in the directory already.
     pub selected: &'a Completion,
     pub rows: u64,
@@ -210,7 +209,6 @@ impl Evidence<'_> {
         let Self {
             dir,
             settings,
-            after,
             selected,
             rows,
             parts,
@@ -319,9 +317,7 @@ impl Evidence<'_> {
                 };
                 let found =
                     [Phase::Before, Phase::After].map(|phase| part.marks.presence(index, phase));
-                let gone = found[1] == Presence::Absent;
-                let accepted = fate == Fate::Accepted;
-                let keep = part.keeps(index, after);
+                let keep = part.keeps(index);
                 let unclear = fate != Fate::Unattempted && found[1] == Presence::Unresolved;
                 line.clear();
                 if keep {
@@ -346,7 +342,7 @@ impl Evidence<'_> {
                         presence(settings.before, found[0]),
                         flag(settings.after),
                         presence(settings.after, found[1]),
-                        flag(after && accepted && !gone),
+                        flag(keep && fate == Fate::Accepted),
                         flag(unclear),
                         flag(keep),
                     ],
@@ -389,22 +385,25 @@ impl Evidence<'_> {
         // In the order of the list, and not of the engines.
         let mut residual = create(RESIDUAL.into(), &manifest)?;
         let (mut row, n) = (0, parts.len() as u64);
-        spt_data::visit_manifest(&dir.join(SELECTION), None, |_, line| {
-            let part = parts[(row % n) as usize];
-            if part.keeps(row / n, after) {
+        let list = spt_data::visit_manifest(&dir.join(SELECTION), None, |_, line| {
+            // Another list can have more rows.
+            if row < rows && parts[(row % n) as usize].keeps(row / n) {
                 residual.write_all(line).map_err(unwritten)?;
             }
             row += 1;
             Ok(())
         })?;
+        // A cleanup deletes what the residual has. So it may only name objects
+        // of this step.
+        (selected.matches(list.evidence()))
+            .map_err(|_| format!("{SELECTION} is not the list of this step any more"))?;
         digests.push((RESIDUAL, publish(residual)?));
         let mut digests: Vec<_> = (digests.into_iter())
             .map(|(name, digest)| (format!("{name}.csv"), digest))
             .collect();
         digests.push((SELECTION.into(), selected.sha256().into()));
         let record = Completion::path(&dir.join(SELECTION));
-        let committed = std::fs::read(&record).map_err(unwritten)?;
-        let committed = hex::encode(aws_lc_rs::digest::digest(&SHA256, &committed));
+        let committed = hex::encode(aws_lc_rs::digest::digest(&SHA256, &selected.text()));
         let name = record.file_name().unwrap_or_default();
         digests.push((name.to_string_lossy().into(), committed));
         digests.extend(checks.map(|(name, digest)| (format!("{name}.csv"), digest)));

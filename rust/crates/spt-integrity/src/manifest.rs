@@ -14,6 +14,13 @@ use std::{
     sync::atomic::{AtomicBool, Ordering::Relaxed},
 };
 
+pub(crate) const DOTS: &str = "has only dots for its bucket";
+
+/// In a request path, this is not a bucket but leads to another one.
+pub(crate) fn is_dots(bucket: &str) -> bool {
+    matches!(bucket, "." | "..")
+}
+
 pub const HEADER: [&str; 4] = ["bucket", "key", "size", "version_id"];
 /// Records sorted in memory at a time.
 const CHUNK: usize = 64 << 10;
@@ -54,6 +61,9 @@ impl Record {
         // It would name an object under another bucket and key.
         if bucket.contains('/') {
             return Err(fail("has a slash in its bucket"));
+        }
+        if is_dots(bucket) {
+            return Err(fail(DOTS));
         }
         let size = size
             .parse::<i64>()
@@ -230,6 +240,10 @@ pub struct Proven {
 impl Proven {
     pub fn new(file: File, evidence: Evidence) -> Self {
         Self { file, evidence }
+    }
+
+    pub fn evidence(&self) -> &Evidence {
+        &self.evidence
     }
 }
 

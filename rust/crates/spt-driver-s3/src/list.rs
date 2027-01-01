@@ -2,7 +2,11 @@
 //! reply. A caller may delete what a listing names or trust that it names
 //! everything, so a page is either complete and unambiguous or an error.
 use super::{encode, signing::Query};
-use quick_xml::{Reader, escape::resolve_predefined_entity, events::Event};
+use quick_xml::{
+    Reader, XmlVersion,
+    escape::resolve_predefined_entity,
+    events::{BytesStart, Event},
+};
 use spt_http::Visitor;
 use std::fmt::Write;
 
@@ -211,6 +215,17 @@ impl Node {
     }
 }
 
+/// Whether the attributes of an element are well-formed. The reader does not
+/// look at them.
+pub(super) fn is_sound(tag: &BytesStart<'_>) -> bool {
+    tag.attributes().all(|attribute| {
+        attribute.is_ok_and(|attribute| {
+            let value = attribute.normalized_value(XmlVersion::Implicit1_0);
+            !attribute.value.contains('<') && value.is_ok()
+        })
+    })
+}
+
 impl Page {
     /// Every key has to start with `prefix`.
     fn parse(text: &[u8], versions: bool, prefix: &str) -> Result<Self, &'static str> {
@@ -227,7 +242,7 @@ impl Page {
             let event = reader.read_event().map_err(|_| FORM)?;
             let part = match event {
                 Event::Start(tag) => {
-                    if ended {
+                    if ended || !is_sound(&tag) {
                         return Err(FORM);
                     }
                     let name = tag.local_name().into_inner();
@@ -537,6 +552,23 @@ mod tests {
                 Page::parse(&good.as_bytes()[..end], false, "").is_err(),
                 "{end}"
             );
+        }
+        for attributes in ["a='1' b=\"&lt;&#50;\"", "xmlns='x' xmlns:y='z'"] {
+            let text = good.replace("<IsTruncated>", &format!("<IsTruncated {attributes}>"));
+            assert!(Page::parse(text.as_bytes(), false, "").is_ok(), "{text}");
+        }
+        for attributes in [
+            "a",
+            "a=",
+            "a=1",
+            "a='1",
+            "a='<'",
+            "a='&b;'",
+            "a='&'",
+            "a='1' a='2'",
+        ] {
+            let text = good.replace("<IsTruncated>", &format!("<IsTruncated {attributes}>"));
+            assert!(Page::parse(text.as_bytes(), false, "").is_err(), "{text}");
         }
         for text in [
             "<Error><Code>AccessDenied</Code></Error>",

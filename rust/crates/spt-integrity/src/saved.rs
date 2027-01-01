@@ -1,7 +1,11 @@
 //! Lists of objects to delete: a manifest, or the `items.csv` that a write
 //! has saved. That has no header, and the row `/bucket/key,offset,size,0/0`
 //! for each object.
-use crate::{Context, Error, Fields, HEADER, Manifest, Record, csv::MAX_RECORD};
+use crate::{
+    Context, Error, Fields, HEADER, Manifest, Record,
+    csv::MAX_RECORD,
+    manifest::{DOTS, is_dots},
+};
 use std::io::{BufRead, BufReader, Chain, Cursor, Read};
 
 const TILDE: &str = "has a \"~\" in its key, as a versioned write names a version (key~versionId, and the version ID can hold \"/\"); a saved items file deletes current keys only, so convert such a file by hand to a canonical bucket,key,size,version_id manifest of the stored keys and versions";
@@ -149,6 +153,9 @@ fn parse(line: &[u8]) -> Result<Record, String> {
     if bucket.is_empty() {
         return refuse("has an empty bucket");
     }
+    if is_dots(bucket) {
+        return refuse(DOTS);
+    }
     if key.is_empty() {
         return refuse("has no object key after the bucket");
     }
@@ -231,6 +238,7 @@ mod tests {
             ("/b/\"k,0,1,0/0", "has a quote in the object name"),
             ("b/k,0,1,0/0", "does not start with \"/\""),
             ("//k,0,1,0/0", "has an empty bucket"),
+            ("/../b/k,0,1,0/0", "has only dots for its bucket"),
             ("/b,0,1,0/0", "has no object key"),
             ("/b/,0,1,0/0", "has no object key"),
             ("/b//k,0,1,0/0", "starts with \"/\""),

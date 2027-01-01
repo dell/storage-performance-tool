@@ -1,7 +1,11 @@
 //! Delete several objects of one bucket with one request. The reply names
 //! every object again. Only a reply with exactly the requested ones counts,
 //! as `DeleteObjectsXmlHandler` and `DeleteRequestReconciler` of v5 have it.
-use super::{Client, RequestError, list::Body, signing};
+use super::{
+    Client, RequestError,
+    list::{Body, is_sound},
+    signing,
+};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use md5::{Digest, Md5};
 use quick_xml::{Reader, escape::resolve_predefined_entity, events::Event};
@@ -220,6 +224,9 @@ fn entries(
     loop {
         let part = match reader.read_event().ok()? {
             Event::Start(tag) => {
+                if !is_sound(&tag) {
+                    return None;
+                }
                 let name = tag.local_name().into_inner();
                 node = match node {
                     Node::Document if !ended && name == "DeleteResult" => Node::Root,
@@ -420,6 +427,7 @@ mod tests {
             result(&format!("{a}{b}")) + "more",
             result(&format!("{a}{b}")).replace("</DeleteResult>", ""),
             result(&format!("{a}{b}<Other/>")),
+            result(&format!("{a}{b}")).replacen("<Deleted>", "<Deleted invalid>", 1),
             result(&format!("{a}{b}<Deleted/>")),
             result(&format!("{a}{b}<Deleted><Key/></Deleted>")),
             result(&format!("{a}{c}<Deleted><Size>1</Size></Deleted>")),

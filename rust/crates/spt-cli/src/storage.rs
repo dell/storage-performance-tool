@@ -128,18 +128,20 @@ impl Flags {
         if buckets.len() > 1 || self.bucket_count.is_some_and(|n| n != 1) {
             return Err("this build supports one target bucket. Set --bucket explicitly to override S3_BUCKETS".into());
         }
-        let bucket = buckets
+        let given = buckets
             .first()
             .copied()
             .or(self.bucket.as_deref())
             .or(env.get("S3_BUCKET"))
             .unwrap_or_default()
-            .trim()
-            .trim_start_matches('/');
-        if bucket.is_empty() {
+            .trim();
+        if given.is_empty() {
             return Ok(None);
         }
-        if matches!(bucket, "." | "..")
+        // A delete may take the lack of a bucket as leave to use all of them,
+        // so a slash alone is an error.
+        let bucket = given.trim_start_matches('/');
+        if matches!(bucket, "" | "." | "..")
             || !bucket
                 .bytes()
                 .all(|b| b.is_ascii_alphanumeric() || b".-_".contains(&b))
