@@ -243,6 +243,7 @@ impl Deletion {
             })
             .collect();
         let here = || removed.iter().flatten();
+        let gap = self.heard.lock().unwrap().iter().any(|heard| heard.gap);
         let ending = Ending {
             directory,
             id,
@@ -253,7 +254,7 @@ impl Deletion {
                 .ok_or("a delete step without a list")?,
             rows: self.selection.rows,
             times: Times::longest(done.iter().map(|done| done.times)),
-            known: here().count() == removed.len() && here().all(|removed| removed.known),
+            known: here().count() == removed.len() && here().all(|removed| removed.known) && !gap,
             cancelled,
             exceeded: self.exceeded.load(Relaxed),
             exhausted: here().any(|removed| removed.exhausted),
