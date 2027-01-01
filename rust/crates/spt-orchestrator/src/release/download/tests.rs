@@ -47,8 +47,8 @@ async fn fixture(responses: Vec<Vec<u8>>) -> (Client, JoinHandle<Vec<String>>) {
             .unwrap();
     let tls = TlsAcceptor::from(Arc::new(config));
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let mut client = Client::new(roots).unwrap();
-    client.loopback = Some(listener.local_addr().unwrap());
+    let address = listener.local_addr().unwrap();
+    let client = Client(spt_web::Client::local("spt-native-worker", roots, address));
     let server = tokio::spawn(async move {
         let mut paths = Vec::new();
         for response in responses {
@@ -184,60 +184,33 @@ async fn only_verified_linux_executables_enter_the_cache() {
 async fn transport_enforces_trust_boundaries_and_bounded_bodies() {
     let (client, server) = fixture(vec![
         ok(b"1234"),
-        b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\n".to_vec(),
-        b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\r\n123\r\n2\r\n45\r\n0\r\n\r\n"
-            .to_vec(),
+        ok(b"12345"),
         b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\n12".to_vec(),
         redirect("http://github.com/unsafe"),
         redirect("https://github.com.example.invalid/secret"),
         redirect("https://attacker@github.com/path"),
         redirect("https://github.com:8443/path"),
-        redirect("https://github.com/path\r\nLocation: https://github.com/other"),
         redirect("https://objects.githubusercontent.com/object"),
         ok(b"wrong hostname"),
         b"HTTP/1.1 403 Forbidden\r\nContent-Length: 7\r\n\r\nprivate".to_vec(),
+        b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n".to_vec(),
     ])
     .await;
     assert_eq!(client.get(URL, 4).await.unwrap(), b"1234");
-    for _ in 0..2 {
-        assert_eq!(
-            client.get(URL, 4).await.err(),
-            Some("worker release asset too large")
-        );
+    for error in [
+        "worker release asset too large",
+        "incomplete worker release response",
+        "invalid worker release redirect",
+        "invalid worker release redirect",
+        "invalid worker release redirect",
+        "invalid worker release redirect",
+        "worker release TLS verification failed",
+        "unexpected worker release response",
+        "worker release asset not found",
+    ] {
+        assert_eq!(client.get(URL, 4).await.err(), Some(error));
     }
-    assert_eq!(
-        client.get(URL, 4).await.err(),
-        Some("incomplete worker release response")
-    );
-    for _ in 0..5 {
-        assert_eq!(
-            client.get(URL, 4).await.err(),
-            Some("invalid worker release redirect")
-        );
-    }
-    assert_eq!(
-        client.get(URL, 4).await.err(),
-        Some("worker release TLS verification failed")
-    );
-    assert_eq!(
-        client.get(URL, 4).await.err(),
-        Some("unexpected worker release response")
-    );
-    assert_eq!(server.await.unwrap().len(), 11);
-}
-
-#[tokio::test]
-async fn matching_host_requires_a_trusted_certificate_before_http() {
-    assert!(Client::new(RootCertStore::empty()).is_err());
-    let (mut client, unused) = fixture(vec![]).await;
-    unused.await.unwrap();
-    let (other, server) = fixture(vec![ok(b"untrusted")]).await;
-    client.loopback = other.loopback;
-    assert_eq!(
-        client.get(URL, 10).await.err(),
-        Some("worker release TLS verification failed")
-    );
-    assert!(server.await.unwrap().is_empty());
+    assert_eq!(server.await.unwrap().len(), 10);
 }
 
 #[cfg(unix)]
@@ -255,17 +228,11 @@ fn cache_ignores_symlinks_and_leaves_their_targets_alone() {
 }
 
 #[tokio::test]
-async fn redirect_loops_stop_and_a_dropped_request_closes_the_socket() {
-    let mut replies = vec![redirect(URL); 5];
-    replies.push(Vec::new());
-    let (client, server) = fixture(replies).await;
-    assert!(client.get(URL, 10).await.is_err());
-    assert!(
-        timeout(Duration::from_secs(1), client.get(URL, 10))
-            .await
-            .is_err()
-    );
-    assert_eq!(server.await.unwrap().len(), 6);
+async fn whoever_gives_up_on_a_download_closes_its_connection() {
+    let (client, server) = fixture(vec![Vec::new()]).await;
+    let wait = Duration::from_secs(1);
+    assert!(timeout(wait, client.get(URL, 10)).await.is_err());
+    assert_eq!(server.await.unwrap().len(), 1);
 }
 
 #[tokio::test]

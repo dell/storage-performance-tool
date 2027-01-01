@@ -3838,17 +3838,14 @@ dependencies = [
  "aws-lc-rs",
  "flate2",
  "hex",
- "http-body-util",
- "hyper",
- "hyper-util",
  "rcgen",
  "rustix",
  "rustls",
- "rustls-native-certs",
  "serde_json",
  "spt-build-info",
  "spt-cluster",
  "spt-core",
+ "spt-web",
  "tempfile",
  "tokio",
  "tokio-rustls",
@@ -3890,6 +3887,21 @@ dependencies = [
  "serde_json",
  "spt-core",
  "spt-metrics",
+]
+
+[[package]]
+name = "spt-web"
+version = "6.0.0-alpha.0"
+dependencies = [
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "rcgen",
+ "rustls",
+ "rustls-native-certs",
+ "tokio",
+ "tokio-rustls",
+ "url",
 ]
 
 [[package]]

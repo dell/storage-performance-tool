@@ -31,9 +31,7 @@ impl Payload {
         }
         let asset = platform.release_name(&controller.version)?;
         timeout(DOWNLOAD_TIMEOUT, async {
-            let client = spawn_blocking(Client::native)
-                .await
-                .map_err(|_| "cannot load TLS roots")??;
+            let client = Client::new();
             acquire(&client, platform, &controller.version, &asset, cache).await
         })
         .await

@@ -25,6 +25,7 @@ members = [
     "crates/spt-nic",
     "crates/spt-replay",
     "crates/spt-results",
+    "crates/spt-web",
     "crates/spt-bakeoff",
     "crates/spt-bakeoff-stub",
 ]

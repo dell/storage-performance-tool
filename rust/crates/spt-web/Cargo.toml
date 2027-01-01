@@ -1,0 +1,22 @@
+[package]
+name = "spt-web"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+http-body-util.workspace = true
+hyper.workspace = true
+hyper-util = { workspace = true, features = ["client-proxy"] }
+rustls.workspace = true
+rustls-native-certs = "0.8"
+tokio.workspace = true
+tokio-rustls.workspace = true
+url = "2"
+
+[dev-dependencies]
+rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs"] }
+
+[lints]
+workspace = true
