@@ -58,17 +58,20 @@ impl Plan {
         path: &str,
         size: usize,
     ) -> Result<(), Failure> {
-        // Java dummy-mock returns the generated item name without the
-        // destination. S3 returns the complete object path for handoff.
-        let name = self
-            .mock_root
-            .as_deref()
-            .and_then(|root| path.strip_prefix(root))
-            .unwrap_or(path);
+        let name = listed_name(path, self.mock_root.as_deref());
         self.items
             .write_row(&mut *output.lock().unwrap(), row, name, size)
             .map_err(|_| Failure::Fatal("cannot persist item handoff".into()))
     }
+}
+
+/// The name of an item in an item list. Java dummy-mock returns the generated
+/// name without the destination. S3 returns the complete object path for handoff.
+#[inline(always)]
+pub(crate) fn listed_name<'a>(path: &'a str, mock_root: Option<&str>) -> &'a str {
+    mock_root
+        .and_then(|root| path.strip_prefix(root))
+        .unwrap_or(path)
 }
 
 pub struct Step {

@@ -41,7 +41,7 @@ impl MixedFlags {
         .find_map(|(name, given)| given.then_some(name))
     }
 
-    fn weights(&self) -> Result<[(&'static str, i32); 4], String> {
+    fn weights(&self, listed: bool) -> Result<[(&'static str, i32); 4], String> {
         let weights = [
             ("get", self.get_distrib.unwrap_or(45)),
             ("put", self.put_distrib.unwrap_or(15)),
@@ -63,7 +63,7 @@ impl MixedFlags {
         if weights.iter().filter(|(_, n)| *n > 0).count() < 2 {
             return Err("at least two operation types must have a non-zero distribution".into());
         }
-        if delete > put && self.delete_items_file.is_none() {
+        if delete > put && !listed {
             return Err(format!(
                 "delete-distrib ({delete}) exceeds put-distrib ({put}): PUT must sustain the DELETE queue (use --delete-items-file to relax this constraint)"
             ));
@@ -74,11 +74,16 @@ impl MixedFlags {
 
 impl Flags {
     pub(super) fn mix(&self, mut plan: Plan<'_>) -> Result<(), String> {
-        let weights = self.mixed.weights()?;
+        // The flag, or the engine override that has the same effect.
+        let listed = self.mixed.delete_items_file.clone().or_else(|| {
+            let file = plan.given("load-op-delete-input-file")?;
+            (!file.is_empty()).then(|| file.into())
+        });
+        let weights = self.mixed.weights(listed.is_some())?;
         let Some(duration) = self.duration.as_deref() else {
             return Err("--duration is required for mixed workload (e.g. --duration 2m)".into());
         };
-        let files = [&self.mixed.read_items_file, &self.mixed.delete_items_file];
+        let files = [&self.mixed.read_items_file, &listed];
         if files
             .iter()
             .any(|file| file.as_ref().is_some_and(|f| f.as_os_str().is_empty()))

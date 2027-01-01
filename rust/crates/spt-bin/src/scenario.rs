@@ -244,6 +244,7 @@ impl Scenario {
                 &json!({"load":{"step":{"id":step["id"],"limit":{"time":step["limit"]["time"]}}}}),
             )?;
         }
+        config.check_driver()?;
         Ok((config, kind))
     }
 }
@@ -360,15 +361,6 @@ impl ValidatedStep {
             items.preview_path(None, &mut prefix)?;
             driver::bucket_name(&prefix)?;
         }
-        if let Some(longest) = items.longest_path() {
-            if target.is_some() {
-                driver::check_key(&longest)?;
-            }
-            let listed = output.is_some() && integrity.is_none();
-            if listed && longest.contains(spt_data::UNLISTED) {
-                return Err("item.naming.prefix and item.output.path cannot have a comma or a line break, because an item.output.file cannot list such objects".into());
-            }
-        }
         let mock_root = (op == OpType::Create && v["storage"]["driver"]["type"] == "dummy-mock")
             .then(|| {
                 let base = v["item"]["output"]["path"]
@@ -381,6 +373,16 @@ impl ValidatedStep {
                     format!("/{base}/")
                 }
             });
+        if let Some(longest) = items.longest_path(limits.count) {
+            if target.is_some() {
+                driver::check_key(&longest)?;
+            }
+            let listed = output.is_some() && integrity.is_none();
+            let name = driver::listed_name(&longest, mock_root.as_deref());
+            if listed && name.contains(spt_data::UNLISTED) {
+                return Err("item.naming.prefix and item.output.path cannot have a comma or a line break, because an item.output.file cannot list such objects".into());
+            }
+        }
         Ok(ValidatedStep {
             id: id.to_owned(),
             home,

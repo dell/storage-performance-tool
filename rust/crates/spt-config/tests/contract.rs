@@ -77,13 +77,20 @@ fn profiles_share_schema_and_accept_unselected_drivers_options() {
         ("s3-tables", "s3-tables", cfg!(feature = "s3-tables")),
     ] {
         let mut other = c.clone();
-        let result = other.merge(&json!({"storage":{"driver":{"type":driver}}}));
+        other
+            .merge(&json!({"storage":{"driver":{"type":driver}}}))
+            .unwrap();
+        let result = other.check_driver();
         if enabled {
             result.unwrap();
         } else {
             let msg = result.unwrap_err();
             assert!(msg.contains("profile") && msg.contains(&format!("--features {feature}")));
-            assert_eq!(other.values(), c.values());
+            let arg = format!("--storage-driver-type={driver}");
+            assert_eq!(flags(&mut c.clone(), &[&arg]).unwrap_err(), msg);
+            // A later config() may choose another one.
+            other.merge(&json!({"storage-driver-type":"s3"})).unwrap();
+            other.check_driver().unwrap();
         }
     }
     for driver in ["swift", "atmos"] {
@@ -162,12 +169,13 @@ fn failures_and_reporting_do_not_expose_credentials_or_mutate_credentials() {
         json!({"aliasing":[{"name":"canary"}]}),
         json!({"canary".repeat(5000):"canary"}),
         json!({"load-op-limit-rate":"NaN"}),
-        json!({"storage-driver-type":"canary"}),
     ] {
         let err = c.merge(&input).unwrap_err();
         assert!(!err.contains("canary") && err.len() < 256);
         assert!(base.values() == c.values());
     }
+    c.merge(&json!({"storage-driver-type":"canary"})).unwrap();
+    assert!(!c.check_driver().unwrap_err().contains("canary"));
 }
 
 #[test]

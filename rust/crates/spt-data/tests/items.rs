@@ -268,6 +268,28 @@ fn java_csv_create_derives_layer_and_preserves_ranges() {
 }
 
 #[test]
+fn longest_path_follows_the_number_of_names() {
+    for (naming, count) in [
+        (json!({"seed":0}), 35),
+        (json!({"seed":0}), 36),
+        (json!({"seed":30,"step":7}), 200),
+        (json!({"seed":0,"length":2}), 2000),
+        (json!({"seed":5,"step":0}), 9),
+        (json!({"seed":0,"shards":3}), 40),
+    ] {
+        let mut config = json!({"item":{"output":{"path":"/bucket"},"naming":{"type":"serial"}}});
+        let all = config["item"]["naming"].as_object_mut().unwrap();
+        all.extend(naming.as_object().unwrap().clone());
+        let items = Items::from_config(&config, "CREATE").unwrap();
+        let longest = (0..count).map(|n| item(&items, n).0.len()).max();
+        let items = ItemPlan::parse(&config, "CREATE").unwrap();
+        let path = items.longest_path(Some(count)).unwrap();
+        assert_eq!(Some(path.len()), longest, "{naming} {path}");
+        assert!(items.longest_path(None).unwrap().len() >= path.len());
+    }
+}
+
+#[test]
 fn fails_closed_on_output_and_unsupported_sources() {
     let items = Items::from_config(&json!({"item":{"naming":{"type":"serial"}}}), "NOOP").unwrap();
     assert!(items.write_row(&mut vec![], 0, "/bucket/a,b", 1).is_err());

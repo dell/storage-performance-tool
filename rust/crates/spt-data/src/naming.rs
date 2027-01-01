@@ -21,6 +21,16 @@ impl Sequence {
         };
         (next % self.modulus).abs()
     }
+
+    /// The first ID and the step of a sequence that only adds to it. After the
+    /// first signed step, a nonnegative, non-overflowing increment reduces to
+    /// modular addition and is directly indexable.
+    #[inline(always)]
+    fn ascending(self) -> Option<(u64, u64)> {
+        let step = self.step?;
+        (step >= 0 && self.modulus - 1 <= i64::MAX - i64::from(step))
+            .then(|| (self.advance(self.seed) as u64, step as u64))
+    }
 }
 
 // One immutable sequence block per worker. A step only shares the recurrence
@@ -110,18 +120,9 @@ impl Naming {
 
     pub(crate) fn id(&self, index: u64) -> u64 {
         let seq = self.sequence;
-        // After the first signed step, a nonnegative, non-overflowing
-        // increment reduces to modular addition and is directly indexable.
-        if let Some(step) = seq.step
-            && step >= 0
-            && seq.modulus - 1 <= i64::MAX - i64::from(step)
-        {
-            let first = seq.advance(seq.seed) as u64;
+        if let Some((first, step)) = seq.ascending() {
             let modulus = seq.modulus as u64;
-            return match index
-                .checked_mul(step as u64)
-                .and_then(|n| n.checked_add(first))
-            {
+            return match index.checked_mul(step).and_then(|n| n.checked_add(first)) {
                 Some(id) => id % modulus,
                 None => ((first as u128 + index as u128 * step as u128) % modulus as u128) as u64,
             };
@@ -161,11 +162,21 @@ impl Naming {
         buf.push_str(self.suffix(id, &mut [0; SUFFIX_BYTES]));
     }
 
-    /// A path that is as long as any other.
-    pub(crate) fn longest(&self, paths: &[String], buf: &mut String) {
+    /// A path that is as long as any other, or any of the first `count`.
+    pub(crate) fn longest(&self, paths: &[String], count: Option<u64>, buf: &mut String) {
         let base = paths.iter().max_by_key(|path| path.len());
         join(buf, base.map_or("", String::as_str), &self.prefix);
-        let id = (self.sequence.modulus - 1) as u64;
+        let seq = self.sequence;
+        let highest = seq.modulus as u64 - 1;
+        // Serial IDs grow until the sequence starts again.
+        let id = match (seq.ascending(), count) {
+            (Some((first, step)), Some(count)) => count
+                .saturating_sub(1)
+                .checked_mul(step)
+                .and_then(|n| n.checked_add(first))
+                .map_or(highest, |last| last.min(highest)),
+            _ => highest,
+        };
         buf.push_str(self.suffix(id, &mut [0; SUFFIX_BYTES]));
     }
 
