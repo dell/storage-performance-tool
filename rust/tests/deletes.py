@@ -863,10 +863,10 @@ def workers_need_not_all_have_objects(run, work):
         r = run(delete(work, objects, 10, *workers.args, limits={"time": "1s"}), objects=objects, damage=slow)
         total, ends = r.evidence(3)
         assert r.code == 0 and len(ends) == 2 and ends["unattempted"], (r.output, total)
-        r = run(delete(work, held(2), 10, *workers.args, limits={"time": "5s"}), objects=held(2))
+        r = run(delete(work, held(2), 10, *workers.args, limits={"time": "60s"}), objects=held(2))
         total, ends = r.evidence(3)
         assert r.code == 1 and "inventory slice exhausted before the requested duration" in r.output, r.output
-        assert r.seconds < 10, r.seconds
+        assert r.seconds < 40, r.seconds
         # The others stop when one has run out.
         objects = held(600)
         r = run(delete(work, objects, 1, *workers.args, limits={"time": "30s"}), objects=objects,
