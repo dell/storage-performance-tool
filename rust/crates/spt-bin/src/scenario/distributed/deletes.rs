@@ -7,7 +7,7 @@ use crate::{
         Batches, Done, Findings, Outcome, Selection, Settings, Summary, Tally, Times, describe,
         evidence::{self, Part},
         presence::Marks,
-        share::Share,
+        share::{Heard, Share},
     },
     scenario::deletes::Ending,
 };
@@ -20,7 +20,10 @@ use spt_integrity::Completion;
 use std::{
     fs::File,
     path::Path,
-    sync::atomic::{AtomicBool, Ordering::Relaxed},
+    sync::{
+        Mutex,
+        atomic::{AtomicBool, Ordering::Relaxed},
+    },
     time::{Duration, Instant},
 };
 
@@ -45,6 +48,8 @@ pub(super) struct Deletion {
     /// Keeps the whole list for the evidence.
     list: Option<Items>,
     selected: Option<Completion>,
+    /// What each worker has said of its objects.
+    heard: Mutex<Vec<Heard>>,
     /// More has failed than the step may fail. Later successes do not count.
     exceeded: AtomicBool,
 }
@@ -60,6 +65,7 @@ impl Deletion {
             given: Vec::new(),
             list: None,
             selected: None,
+            heard: Mutex::default(),
             exceeded: AtomicBool::new(false),
         }
     }
@@ -128,13 +134,19 @@ impl Deletion {
         let exceeded = if policy.percentage && policy.max_percent > 0. {
             // The last numbers of the workers are not about the same moment.
             // Together they can show a percentage that there never was.
-            let all = self.given.iter().zip(details);
-            let all = all.filter(|(given, _)| given.share.selection.rows > 0);
-            let all: Option<Vec<_>> = all
-                .map(|(given, details)| given.share.read(details.as_ref()?))
-                .collect();
-            Done::together(&all.unwrap_or_default())
-                .any(|(time, tally)| policy.is_exceeded(&tally, Some(time)))
+            let mut heard = self.heard.lock().unwrap();
+            heard.resize_with(self.given.len(), Heard::default);
+            let mut all = Vec::new();
+            for ((given, details), heard) in self.given.iter().zip(details).zip(&mut *heard) {
+                let done = details.as_ref().and_then(|d| given.share.read(d));
+                if let Some(done) = done {
+                    heard.hear(done);
+                }
+                if given.share.selection.rows > 0 {
+                    all.push(&*heard);
+                }
+            }
+            Heard::together(&all).any(|(time, tally)| policy.is_exceeded(&tally, Some(time)))
         } else {
             policy.is_exceeded(&tally, Some(Duration::MAX))
         };
@@ -500,6 +512,7 @@ mod tests {
             (then(two(0, 0), &[0, 0, 4], 0), true),
             (then(two(0, 0), &[4, 4, 4], 0), true),
         ] {
+            step.heard = Mutex::default();
             assert_eq!(step.is_over(&[one.clone(), last]), over);
         }
         step.given[1].share = Share::new(&Selection::default(), 1, 2, 0);
