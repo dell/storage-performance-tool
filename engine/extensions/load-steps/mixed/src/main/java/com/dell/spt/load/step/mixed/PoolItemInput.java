@@ -16,7 +16,8 @@ import java.util.concurrent.ThreadLocalRandom;
  *   <li><b>Read pool</b> — immutable array of seed items populated at construction.
  *       {@link #randomItem()} returns a random item (thread-safe, no mutation).
  *       Used by GET and STAT operations only, so a mix without them can have an empty one.
- *   <li><b>Delete queue</b> — lock-free {@link ConcurrentLinkedQueue} fed by PUT completions.
+ *   <li><b>Delete queue</b> — lock-free {@link ConcurrentLinkedQueue} fed by PUT completions when
+ *       the mix has DELETE. It has no bound, so nothing may feed it in a mix without DELETE.
  *       {@link #pollDelete()} returns null immediately when empty (non-blocking).
  *       Used by DELETE operations.
  * </ol>
