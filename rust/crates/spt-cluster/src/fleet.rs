@@ -405,6 +405,11 @@ impl<S: Session> Fleet<S> {
         Ok(Execution { started, receipts })
     }
 
+    /// Whether a worker did not come to the end of a step.
+    pub fn has_lost(&self) -> bool {
+        self.closed
+    }
+
     /// Attempt shutdown on every survivor, even after a broken session.
     pub async fn close(self) -> Result<()> {
         shutdown(self.members).await?;

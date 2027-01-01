@@ -445,7 +445,7 @@ def a_late_success_does_not_mend_the_budget(run, work):
         # A lane can send one more request before the controller notices.
         assert r.code == 1 and len(ends["failed"]) == 30 <= len(ends["accepted"]) <= 60, (r.output, total)
         line = r.log_line("Standalone DELETE")
-        assert "outcome=FAILED, reason=failed-object budget exceeded" in line, line
+        assert "outcome=FAILED, reason=failed-object budget exceeded" in line and "remains sticky" in line, line
 
 
 @case
