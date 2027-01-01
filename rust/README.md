@@ -12,10 +12,11 @@ cargo build --locked -p spt-bin
 The text commands print the same three lines as the Go CLI. Both build profiles
 include `dummy-mock`, `fs`, `js` and `s3`. On Linux x86-64 and arm64 they also report
 `worker-session`. The default build also includes
-[`s3-aws`](#send-requests-with-the-aws-sdk) and, on Linux glibc,
+[`s3-aws`](#send-requests-with-the-aws-sdk),
+[`s3-tables`](#measure-tables-in-s3-tables) and, on Linux glibc,
 [`s3-rdma`](crates/spt-driver-rdma/README.md). Build `spt-bin`
-with `--no-default-features` to omit both, or add `--features s3-aws` to
-keep the first one. The shipped Go CLI and Java engine remain available.
+with `--no-default-features` to omit them, or add `--features s3-aws` or
+`--features s3-tables` to keep that one. The shipped Go CLI and Java engine remain available.
 
 The [worker launcher](crates/spt-orchestrator/README.md#launch-a-worker-session)
 reserves `spt node --worker-session` for private control over one-way pipes
@@ -879,6 +880,79 @@ These points differ from v5, which uses the AWS SDK for Java with its native cli
   checksum, which v5 ignores with a warning.
 - The end of a step aborts the uploads that the stop has cut off.
 
+## Measure tables in S3 Tables
+
+`spt run tables` measures a service that keeps Apache Iceberg tables, such as Amazon S3
+Tables. It needs no bucket for objects. `--test-vector` says what it measures:
+
+| Vector | Steps | Result |
+|---|---|---|
+| `tps` (default) | `provision`, `write` | How many files a second the writers can append to one table |
+| `compaction` | `provision`, `write`, `compaction` | How long the service takes to merge many small files |
+| `catalog` | `provision`, `seed`, `catalog` | How fast it answers questions about many tables |
+
+```sh
+export S3_ENDPOINTS=https://s3tables.us-east-1.amazonaws.com
+spt run tables --table-bucket bench --table-name events --concurrent-writers 10 -d 5m
+spt run tables --table-bucket bench --table-name small --test-vector compaction --total-ingest 1GB
+spt run tables --table-bucket bench --test-vector catalog --namespace-count 100 --tables-per-ns 100
+```
+
+- The `provision` step creates the table bucket, the namespace and the table if they do not
+  exist. `--no-provision` leaves it out.
+- Each writer stores a Parquet file of `--target-file-size` (64MB), and then commits it to the
+  table. That is one operation. If another writer was faster, only the commit is done again,
+  with a new manifest list and new metadata. `tables.metrics.log` counts that as
+  `snapshot_commit_retries`. A commit without an answer is looked up in the table and not
+  repeated.
+- `--commit-freq-ms` (500) is the time from one start of a writer to its next one. Use 0 to
+  measure how many commits the table can take. The time that SPT needs for the data of a
+  file and the pause are not part of the operation.
+- A `compaction` run appends files of `--ingest-file-size` (100KB) until the table got
+  `--total-ingest` (1GB). Then it asks the service to merge them into files of
+  `--target-file-size`, and reads the number of files until it is as low as that size allows
+  in several readings in a row. Only the service decides when it starts. Without success
+  within `--compaction-timeout` (4h) the step fails.
+- A `catalog` run asks with `--read-concurrency` (10) requests at a time for one of the
+  tables, or for the list of a namespace, both equally often.
+
+Runs with the same `--table-name` append to the same table. SPT only writes to tables with its
+own four columns and without partitions, also if another program has made them or has changed
+their files. It removes nothing: tables stay, and so do the files of commits that failed.
+
+Scripts and `spt engine` use `storage.driver.type=s3-tables`, and `storage.s3tables.opMode` says
+what an operation does: `provision`, `tableWrite`, `tableCompactionPoll`, `catalogSeed` or
+`tableCatalog`. The last two and `tableWrite` need `load.op.type=create`, the others `noop`.
+`catalogSeed` begins with table number `item.naming.seed` if `item.naming.type` is `serial`.
+Each step is a `Load` of its own, and workers share its work.
+
+**With Amazon S3 Tables**
+
+- Requests about tables go to `s3tables.REGION.amazonaws.com`, and those for files to S3. You
+  can use either address as the endpoint, and SPT finds the other one. For another service
+  with two addresses, `--engine-override storage.s3tables.controlPlaneEndpoint=URL` is that
+  for the tables.
+- Names of namespaces and tables can only have lowercase letters, digits and underscores.
+- A compaction can only make files of 64MB to 512MB there.
+- SPT has not been tested with Amazon S3 Tables yet. Its tests use a small service of their
+  own, and PyIceberg reads the tables.
+
+These points differ from v5:
+
+- Files are appended. In v5 each commit puts a table with only its own file in the place of
+  the one before, and its metadata is not valid for other programs. SPT does not write to
+  tables of v5.
+- As many operations as configured are under way at the same time, `--commit-freq-ms` and
+  `controlPlaneEndpoint` have an effect, and the results have the size of the files.
+- A compaction that does not end in time is a failure.
+- Amazon S3 Tables accepts the names of generated tables, `ns_0.tbl_0` instead of `ns-0.tbl-0`,
+  and the default `--table-name`, `spt_bench` instead of `spt-bench`. The setting
+  `storage.s3tables.tableName` still has the default of v5.
+- Several workers make each table of a catalog once.
+- `tables.metrics.log` has one line for each step. With workers it has their sum, and the lines
+  of each are in `tables.metrics.node-NNN.log`.
+- A table bucket that does not exist is an error, and `--total-ingest` can be 2GB or more.
+
 ## Run a distributed step
 
 Verify the same trusted Linux hosts before issuing a workload.
@@ -888,8 +962,8 @@ Verify the same trusted Linux hosts before issuing a workload.
 ./target/debug/spt run mock --test-hosts entry.example,worker.example -n 101 --headless
 ```
 
-For `write`, `read`, `mixed`, `write-verify`, `read-verify`, `delete`, `list`, `mock` and
-trusted linear JavaScript scenarios, `--test-hosts` and `HOSTS` follow the
+For `write`, `read`, `mixed`, `write-verify`, `read-verify`, `delete`, `list`, `tables`,
+`mock` and trusted linear JavaScript scenarios, `--test-hosts` and `HOSTS` follow the
 [verification rules](#verify-native-worker-sessions).
 **Check your working directory and profiles before a run. Each admitted
 worker receives the resolved step settings, including S3 credentials.**

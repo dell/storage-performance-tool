@@ -178,6 +178,12 @@ jobs:
             script: |
               sudo prlimit --pid $$ --memlock=unlimited:unlimited
               python3 rust/tests/aws.py "$binary"
+          - name: Iceberg tables
+            script: |
+              python3 rust/tests/tables.py "$binary"
+              python3 -m venv iceberg
+              iceberg/bin/pip install --quiet "pyiceberg[pyarrow,sql-sqlite]==0.12.0"
+              iceberg/bin/python rust/tests/iceberg.py "$binary"
           - name: Same results as v5
             java: true
             script: |
@@ -218,6 +224,9 @@ jobs:
           - name: Same AWS SDK workloads as v5
             java: true
             script: python3 rust/tests/differential/aws.py "$binary" --jobs 4
+          - name: Same tables as v5
+            java: true
+            script: python3 rust/tests/differential/tables.py "$binary" --jobs 4
           - name: Same files as v5
             java: true
             script: python3 rust/tests/differential/files.py "$binary" --jobs 4

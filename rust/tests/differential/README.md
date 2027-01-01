@@ -275,3 +275,15 @@ send the same headers, so it compares the objects, versions and tags that are as
 kinds of checksums, the parts of uploads, and the results. The
 [guide](../../README.md#send-requests-with-the-aws-sdk) lists the differences. v5 reads the
 size of an object with HEAD and then asks for ranges, which count as one read here.
+
+## Tables
+
+```sh
+python3 -B rust/tests/differential/tables.py rust/target/debug/spt
+```
+
+[tables.py](tables.py) has both engines create and fill tables with the same script in a small
+service of this host, and compares what they ask of it, the columns of the tables and the
+counts. The [guide](../../README.md#measure-tables-in-s3-tables) lists the differences. The
+table of v5 has one file whatever was written, which the comparison expects.
+[iceberg.py](../iceberg.py) has PyIceberg read the tables of the native binary.
