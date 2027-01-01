@@ -334,8 +334,13 @@ pub enum RequestError {
     Http(u16),
     /// No complete response, including local request validation failures.
     Transport,
+    /// The request of an SDK, which never had a connection.
+    Unsent,
     /// The server answered with another version than the requested one.
     WrongVersion,
+    /// All of an answer is there, whose content has another checksum than it
+    /// says.
+    Checksum,
     /// The server named a version that an item list cannot have.
     Unnamed,
     /// The answer is about another version than the one that was asked for.
@@ -381,7 +386,11 @@ impl fmt::Display for RequestError {
         match self {
             Self::Http(status) => write!(f, "HTTP {status}"),
             Self::Transport => f.write_str("transport failure"),
+            Self::Unsent => f.write_str("no connection to the service"),
             Self::WrongVersion => f.write_str("the server returned another object version"),
+            Self::Checksum => {
+                f.write_str("the content of the object has another checksum than its answer says")
+            }
             Self::Unnamed => f.write_str("the version of the object has an unusable name"),
             Self::OtherVersion => {
                 f.write_str("the answer is about another version of the object than the request")

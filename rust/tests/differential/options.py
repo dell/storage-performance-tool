@@ -77,6 +77,13 @@ for name in options.CHECKSUMS:
 case("read-tags", [load("read", input=OLD)], [40], *TAGS, objects=40)
 case("delete-tags", [load("delete", input=OLD)], [40], *TAGS, objects=40)
 case("stat", [load("stat", input=OLD)], [40], objects=40)
+# The list names a version that is not the latest one.
+TWICE = {f"/fixture/o{n}": [("old", b"old", {}), ("new", b"a new one", {})] for n in range(40)}
+LISTED = {"listed": "bucket,key,size,version_id\n" + "".join(f"{path[1:].replace('/', ',')},3,old\n" for path in sorted(TWICE))}
+for name, more in ("", []), ("-exactly", [VERSIONS]):
+    for op in "read", "stat":
+        case(f"{op}-manifest{name}", [load(op, input={"file": "STAGED/listed.csv"})], [40], *more, objects=TWICE, files=LISTED,
+             versioning="Enabled")
 case("metadata-only", [load("read", input=OLD)], [40], options.HEAD, objects=40)
 
 
@@ -89,6 +96,11 @@ class Pair(steps.Pair):
 
     def target(self, server):
         return [*super().target(server), *self.case["args"]]
+
+    def script(self, directory, staged):
+        super().script(directory, staged)
+        for name, text in self.case["staged"].items():
+            (directory / f"staged/{name}.csv").write_text(text)
 
     def engine(self, native):
         versioning, replies = self.case["has"]

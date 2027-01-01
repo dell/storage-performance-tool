@@ -45,6 +45,9 @@ case("delete", [load("delete", input=OLD, output=LEFT)], [40], objects=40)
 case("tags", [load("create", 40)], [40], *SERIAL, *requests.TAGS)
 for name in options.CHECKSUMS:
     case(f"checksum-{name}", [load("create", 20)], [20], *SERIAL, *options.checksum(name))
+for op in "read", "stat":
+    case(f"{op}-manifest", [load(op, input={"file": "STAGED/listed.csv"})], [40], objects=requests.TWICE, files=requests.LISTED,
+         versioning="Enabled")
 case("workers", [load("create", 41)], [41], *SERIAL, nodes=2)
 for op in "stat", "read":
     case(f"{op}-of-nothing", [load(op, input=OLD)], [20], objects=20, missing=7)
@@ -93,6 +96,8 @@ class Chunked:
     def do_HEAD(self):
         held = self.server.objects.get(self.target()[0])
         if not held:
+            if hasattr(self, "seen"):
+                self.seen.missing = True
             return super().do_HEAD()
         # The client of v5 asks for ranges up to this size.
         self.reply(200, headers=[("ETag", f'"{options.hashed("md5")(held[-1][1])}"')], length=len(held[-1][1]))
@@ -135,16 +140,17 @@ class Pair(requests.Pair):
 
     def asked(self, server):
         ops = {load["load"]["op"]["type"] for load in self.case["loads"]}
-        # The client of v5 does not read an object that is not there.
-        asks = lambda path: "stat" in ops or path not in self.case["objects"]
         known = {header.lower(): expected for header, expected in options.CHECKSUMS.values()}
         found = []
         for seen in server.seen:
             path, _, query = seen.target.partition("?")
-            if path.count("/") < 2 or path.endswith("/") or (seen.method == "HEAD" and not asks(path)):
+            # The client of v5 asks for the size of an object, and then does not read one that is not there.
+            asks = seen.method == "HEAD" and "stat" not in ops and not hasattr(seen, "missing")
+            if path.count("/") < 2 or path.endswith("/") or asks:
                 continue
             sums = {name.lower(): value for name, value in seen.headers.items() if name.lower() in known}
-            assert all(known[name](seen.data) == value for name, value in sums.items()), (seen.headers.items(), sums)
+            # v5 also has one for the nothing that it sends for an exact version.
+            assert all(known[name](seen.data or b"") == value for name, value in sums.items()), (seen.headers.items(), sums)
             tags = sorted(parse_qsl(seen.headers["x-amz-tagging"] or "", keep_blank_values=True))
             named = sorted(pair for pair in parse_qsl(query) if pair[0] != "x-id")
             method = "GET" if seen.method == "HEAD" and "stat" not in ops else seen.method

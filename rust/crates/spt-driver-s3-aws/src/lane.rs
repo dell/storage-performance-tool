@@ -53,11 +53,17 @@ const NO_HEADERS: [(String, String); 0] = [];
 pub struct Lane {
     shared: Arc<Shared>,
     client: Client,
+    /// The number of its endpoint.
+    site: usize,
 }
 
 impl Lane {
-    pub fn new(shared: Arc<Shared>, client: Client) -> Self {
-        Self { shared, client }
+    pub fn new(shared: Arc<Shared>, client: Client, site: usize) -> Self {
+        Self {
+            shared,
+            client,
+            site,
+        }
     }
 }
 
@@ -108,10 +114,6 @@ fn reasons(error: &dyn Error) -> String {
         next = error.source();
     }
     text
-}
-
-fn micros(time: Duration) -> u64 {
-    time.as_micros().max(1) as u64
 }
 
 fn show(status: u16, headers: &Headers, visit: &mut dyn Visitor) -> Result<(), RequestError> {
@@ -220,7 +222,11 @@ impl Lane {
         let state = exchange.state();
         if state.status == 0 {
             self.lost(&result.err());
-            return Err(RequestError::Transport);
+            return Err(if state.doubt || state.doubts > 0 {
+                RequestError::Transport
+            } else {
+                RequestError::Unsent
+            });
         }
         show(state.status, &state.headers, visit)?;
         if !state.body.is_empty() {
@@ -268,11 +274,12 @@ impl Lane {
         while let Some(part) = body.next().await {
             let part = part.map_err(|error| {
                 let error = Failed(reasons(&error));
+                // That comes after all of the content.
                 if error.0.contains("checksum mismatch") {
                     self.shared.corrupt.fetch_add(1, Relaxed);
-                } else {
-                    self.lost(&Some(error));
+                    return RequestError::Checksum;
                 }
+                self.lost(&Some(error));
                 RequestError::Transport
             })?;
             bytes += part.len() as u64;
@@ -389,7 +396,7 @@ impl Lane {
             known: false,
         };
         let id = match self.start(bucket, key, headers, &exchange).await {
-            Ok(Some(id)) if !id.is_empty() => id,
+            Ok(Some(id)) if !id.trim().is_empty() => id,
             Ok(_) => return Err(RequestError::NoUpload),
             Err(error) => return self.failed(&exchange, error, visit),
         };
@@ -397,18 +404,16 @@ impl Lane {
         let mut upload = Upload {
             shared: self.shared.clone(),
             client: self.client.clone(),
+            site: self.site,
             names: Some([bucket.into(), key.into(), id]),
         };
-        let result = self.fill(&upload, body, visit).await;
+        let result = self.fill(&upload, body, begun, visit).await;
         if result.is_ok() {
             upload.names = None;
         } else {
             upload.abort().await;
         }
-        result.map(|last| {
-            let ttfb = micros(begun.elapsed()).max(last.latency_us);
-            Response::of(last.status, last.bytes, last.latency_us, ttfb)
-        })
+        result
     }
 
     /// What the answer of a request within an upload says about the object.
@@ -426,10 +431,12 @@ impl Lane {
         }
     }
 
+    /// The object has `begun` at this time.
     async fn fill(
         &self,
         upload: &Upload,
         body: &[u8],
+        begun: Instant,
         visit: &mut dyn Visitor,
     ) -> Result<Response, RequestError> {
         let Some([bucket, key, id]) = &upload.names else {
@@ -469,6 +476,8 @@ impl Lane {
         }
         parts.sort_by_key(|part: &CompletedPart| part.part_number);
         let exchange = Exchange::new(true);
+        // The first byte of its answer is that of the object.
+        exchange.state().begun = Some(begun);
         match self.complete(bucket, key, id, parts, &exchange).await {
             Ok(()) => self.answer(&exchange, Ok(()), visit),
             Err(error) => self.failed(&exchange, error, visit),
@@ -545,6 +554,7 @@ impl Drop for Start<'_> {
 struct Upload {
     shared: Arc<Shared>,
     client: Client,
+    site: usize,
     /// The bucket, the key and the ID, until it has an end.
     names: Option<[String; 3]>,
 }
@@ -562,21 +572,18 @@ impl Upload {
 impl Drop for Upload {
     fn drop(&mut self) {
         if let Some(names) = self.names.take() {
-            self.shared.open.lock().unwrap().push(names);
+            self.shared.open.lock().unwrap().push((self.site, names));
         }
     }
 }
 
 /// Whether the upload is gone.
 async fn abort(client: &Client, [bucket, key, id]: &[String; 3]) -> bool {
+    let exchange = Exchange::new(true);
     let request = client.abort_multipart_upload();
     let request = request.bucket(bucket).key(key).upload_id(id);
-    match request.send().await {
-        Ok(_) => true,
-        Err(error) => error
-            .raw_response()
-            .is_some_and(|answer| answer.status().as_u16() == 404),
-    }
+    let result: Result<_, Failed> = async { ask!(request, exchange, NO_HEADERS) }.await;
+    result.is_ok() || exchange.state().status == 404
 }
 
 /// Abort what the lanes have left, and say how many of them may still be open.
@@ -591,11 +598,14 @@ pub fn clean_up(shared: &Arc<Shared>) -> usize {
             .enable_all()
             .build();
         let Ok(runtime) = runtime else { return 0 };
-        runtime.block_on(async move {
+        let gone = runtime.block_on(async move {
             let clients = shared.clients();
             let mut gone = 0;
-            let ends = open.iter().zip(clients.iter().cycle());
-            let ends = stream::iter(ends.map(|(names, client)| abort(client, names)));
+            // Another endpoint need not know the upload.
+            let ends = open
+                .iter()
+                .map(|(site, names)| abort(&clients[*site], names));
+            let ends = stream::iter(ends);
             let mut ends = ends.buffer_unordered(ENDS_AT_ONCE);
             let _ = tokio::time::timeout(CLEANUP, async {
                 while let Some(ended) = ends.next().await {
@@ -604,7 +614,10 @@ pub fn clean_up(shared: &Arc<Shared>) -> usize {
             })
             .await;
             gone
-        })
+        });
+        // Nor does anybody wait for a name server.
+        runtime.shutdown_background();
+        gone
     };
     // The thread of the caller can have a runtime already.
     let gone = std::thread::spawn(work).join().unwrap_or(0);

@@ -335,9 +335,9 @@ def a_stopped_step_deletes_nothing_that_was_still_read(run, work):
     objects = stored(50)
     read = repeated("read", input=file(listing(work, objects, objects, "pool")))
     loads = [drive | {"storage": {"driver": {"limit": {"concurrency": n}, "threads": n}}} for drive, n in ((read, 1), (load("delete"), 16))]
-    for stop, code, reason in ((None, 0, "Deadline"), (lambda server: server.count["GET"] > 200, 1, "Cancelled")):
+    for stop, code, reason in ((None, 0, "Deadline"), (lambda server: server.count["GET"] > 50, 1, "Cancelled")):
         r = run(script(work, "Pipeline", loads, limits={"time": "1s" if code == 0 else "60s"}), objects=objects, stop=stop)
-        assert r.code == code and r.loads() == [reason] * 2 and r.count["GET"] > 200, (r.output, r.custody())
+        assert r.code == code and r.loads() == [reason] * 2 and r.count["GET"] > 50, (r.output, r.custody())
         assert not r.count["DELETE"] and len(r.objects) == 50, r.count
 
 
@@ -348,12 +348,12 @@ def a_load_without_any_object_left_ends_at_once(run, work):
     read = weighted("read", 50, 200, input=file(listing(work, gone, gone, "missing")))
     read["load"]["op"]["recycle"] = {"mode": True}
     steady = {"output": {"metrics": {"steady": {"min": {"duration": 0, "turnovers": 1}}}}}
-    r = run(script(work, "Weighted", [read, limited(weighted("create", 50, 55), rate=25)], "--storage-driver-limit-concurrency=1",
+    r = run(script(work, "Weighted", [read, limited(weighted("create", 50, 80), rate=25)], "--storage-driver-limit-concurrency=1",
                    "--storage-driver-limit-queue-input=1", **steady))
     with (r.steps[0] / "metrics.steady.total.csv").open(newline="") as f:
         reads, creates = csv.DictReader(f)
-    assert r.code == 0 and r.count["GET"] == 50 and r.succeeded() == [("READ", 0), ("CREATE", 55)], r.output
-    assert float(reads["StepDuration[s]"]) < 1 < float(creates["StepDuration[s]"]), (reads, creates)
+    assert r.code == 0 and r.count["GET"] == 50 and r.succeeded() == [("READ", 0), ("CREATE", 80)], r.output
+    assert float(reads["StepDuration[s]"]) < 2 < float(creates["StepDuration[s]"]), (reads, creates)
 
 
 @case

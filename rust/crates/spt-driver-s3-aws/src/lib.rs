@@ -60,9 +60,10 @@ struct Shared {
     late: AtomicU64,
     /// Answers whose content has another checksum than they say.
     corrupt: AtomicU64,
-    /// The bucket, key and ID of uploads that the driver has started for single
-    /// objects, and that it has to abort at the end of the step.
-    open: Mutex<Vec<[String; 3]>>,
+    /// The endpoint, and the bucket, key and ID, of uploads that the driver has
+    /// started for single objects, and that it has to abort at the end of the
+    /// step.
+    open: Mutex<Vec<(usize, [String; 3])>>,
     /// Uploads that requests without an answer may have started.
     unknown: AtomicU64,
     /// Requests without an answer, and why the first one has none.
@@ -105,6 +106,7 @@ thread_local! {
 
 impl Sdk for Aws {
     fn sender(&self) -> Box<dyn Sender> {
+        let site = self.0.next.fetch_add(1, Relaxed) % self.0.sites.len();
         let client = CLIENTS.with_borrow_mut(|all| {
             all.retain(|(step, _)| step.strong_count() > 0);
             let this = Arc::downgrade(&self.0);
@@ -113,10 +115,9 @@ impl Sdk for Aws {
                 all.push((this, self.0.clients()));
                 all.len() - 1
             });
-            let clients = &all[known].1;
-            clients[self.0.next.fetch_add(1, Relaxed) % clients.len()].clone()
+            all[known].1[site].clone()
         });
-        Box::new(Lane::new(self.0.clone(), client))
+        Box::new(Lane::new(self.0.clone(), client, site))
     }
 
     fn introduction(&self) -> Vec<Note> {
@@ -125,6 +126,8 @@ impl Sdk for Aws {
 
     fn summary(&self) -> Vec<Note> {
         let shared = &self.0;
+        // Its requests count, too.
+        let open = lane::clean_up(shared) as u64 + shared.unknown.load(Relaxed);
         let limits = &shared.settings.limits;
         let mut notes = Vec::new();
         let count = |count: &AtomicU64| Some(count.load(Relaxed)).filter(|n| *n > 0);
@@ -154,7 +157,6 @@ impl Sdk for Aws {
             let text = format!("{n} request(s) had no complete answer, the first one: {reason}");
             notes.push(("WARN", text));
         }
-        let open = lane::clean_up(shared) as u64 + shared.unknown.load(Relaxed);
         if open > 0 {
             let text = format!(
                 "{open} multipart upload(s) may still be open at the target, as the request that started or aborted each of them had no answer, or the abort failed"

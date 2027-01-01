@@ -6,6 +6,7 @@ use aws_smithy_http_client::tls::{Provider, rustls_provider::CryptoMode};
 use aws_smithy_runtime_api::{
     box_error::BoxError,
     client::{
+        connection::CaptureSmithyConnection,
         http::{
             HttpClient, HttpConnector, HttpConnectorFuture, HttpConnectorSettings,
             SharedHttpClient, SharedHttpConnector,
@@ -36,6 +37,9 @@ use tokio::time::{Instant, Sleep};
 /// So much of a request goes to the connection at once. It takes more as soon
 /// as it has room for that, which shows that the target still reads.
 const PIECE: usize = 64 << 10;
+/// How soon it shows that there is a connection.
+const LOOK: Duration = Duration::from_millis(100);
+const VERSION: &str = "x-amz-version-id";
 
 /// What the log of the step says at its end, as the SDK keeps it for itself.
 #[derive(Debug, Default)]
@@ -227,16 +231,24 @@ impl HttpConnector for Watched {
                 exchange: exchange.clone(),
             })
         };
+        let connection = match request.extension::<CaptureSmithyConnection>() {
+            Some(connection) => connection.clone(),
+            None => {
+                let connection = CaptureSmithyConnection::new();
+                request.add_extension(connection.clone());
+                connection
+            }
+        };
         let limits = self.limits.clone();
         let counts = self.counts.clone();
         let call = self.inner.call(request);
         HttpConnectorFuture::new(async move {
-            let response = tokio::select! {
+            let mut response = tokio::select! {
                 biased;
                 response = call => response.inspect_err(|error| {
                     exchange.state().doubt = !never_sent(error);
                 })?,
-                () = stall(&limits, &progress, begun) => {
+                () = stall(&limits, &progress, &connection, begun) => {
                     counts.stalled.fetch_add(1, Relaxed);
                     return Err(ConnectorError::timeout(Stalled.into()));
                 }
@@ -251,9 +263,19 @@ impl HttpConnector for Watched {
                 state.keeps |= refused;
                 state.doubt = !refused && !state.whole;
             }
+            // The SDK takes no answer that says the same twice.
+            let versions: Vec<_> = response.headers().get_all(VERSION).collect();
+            if let [version, others @ ..] = &*versions
+                && !others.is_empty()
+                && others.iter().all(|other| other == version)
+            {
+                let version = version.to_string();
+                response.headers_mut().insert(VERSION, version);
+            }
             let most = limits.stall;
             Ok(response.map(|body| {
                 SdkBody::from_body_1_x(Answer {
+                    ended: body.is_end_stream(),
                     body,
                     alarm: most.map(|most| (Box::pin(tokio::time::sleep(most)), most)),
                     exchange: exchange.clone(),
@@ -277,21 +299,29 @@ fn never_sent(reason: &ConnectorError) -> bool {
 }
 
 /// Ends if the attempt that has `begun` then moves nothing for too long.
-async fn stall(limits: &Limits, progress: &Progress, begun: Instant) {
+async fn stall(
+    limits: &Limits,
+    progress: &Progress,
+    connection: &CaptureSmithyConnection,
+    begun: Instant,
+) {
     let Some(most) = limits.stall else {
         return std::future::pending().await;
     };
     loop {
-        // Nobody says when there is a connection.
-        let late = match progress.last() {
-            Some(last) => last + most,
-            None => begun + most.max(limits.connect),
+        // Not every request has content that could move.
+        if progress.last().is_none() && connection.get().is_some() {
+            progress.touch();
+        }
+        let now = Instant::now();
+        let (late, look) = match progress.last() {
+            Some(last) => (last + most, most),
+            None => (begun + most.max(limits.connect), LOOK),
         };
-        if late <= Instant::now() {
+        if late <= now {
             return;
         }
-        // It can begin to move something before that.
-        tokio::time::sleep_until(late.min(Instant::now() + most)).await;
+        tokio::time::sleep_until(late.min(now + look)).await;
     }
 }
 
@@ -348,6 +378,10 @@ impl Body for Pieces {
 /// The body of an answer, which fails if nothing more of it comes.
 struct Answer {
     body: SdkBody,
+    /// Somebody knows that there is no more. Who compares the content with its
+    /// checksum keeps the last piece if they differ and it is known to be the
+    /// last one. So it does not say that.
+    ended: bool,
     alarm: Option<(Pin<Box<Sleep>>, Duration)>,
     exchange: Arc<Exchange>,
     counts: Arc<Counts>,
@@ -372,7 +406,10 @@ impl Body for Answer {
         }
         let mut state = this.exchange.state();
         match &frame {
-            None => state.end(),
+            None => {
+                this.ended = true;
+                state.end();
+            }
             Some(Ok(frame)) => {
                 if let Some(data) = frame.data_ref().filter(|_| state.keeps) {
                     state.body.extend_from_slice(data);
@@ -387,7 +424,7 @@ impl Body for Answer {
     }
 
     fn is_end_stream(&self) -> bool {
-        self.body.is_end_stream()
+        self.ended
     }
 
     fn size_hint(&self) -> SizeHint {

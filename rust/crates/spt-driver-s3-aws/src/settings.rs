@@ -5,8 +5,11 @@ use spt_core::OpType;
 use spt_driver_s3::{Checksum, Note, sdk::argument};
 use std::time::Duration;
 
-/// Headers that every configuration has. The SDK has its own.
-const SHIPPED_HEADERS: [&str; 3] = ["connection", "date", "user-agent"];
+/// What every configuration has. The SDK has its own.
+const SHIPPED_HEADERS: [(&str, &str); 2] = [
+    ("connection", "Keep-Alive"),
+    ("user-agent", "spt-storage-driver-http/4.2.6"),
+];
 /// Settings that only the client of v5 has a use for.
 const UNUSED: [(&str, Option<f64>); 5] = [
     ("maxConcurrency", None),
@@ -184,8 +187,13 @@ fn unused(storage: &Value) -> Option<Note> {
     let (net, crt) = (&storage["net"], &storage["crt"]);
     let mut names = Vec::new();
     let headers = net["http"]["headers"].as_object();
-    for (name, _) in headers.into_iter().flatten() {
-        if !SHIPPED_HEADERS.contains(&&*name.to_ascii_lowercase()) {
+    for (name, value) in headers.into_iter().flatten() {
+        let shipped = SHIPPED_HEADERS.iter().any(|(known, text)| {
+            let same = |value: &str| value.trim().eq_ignore_ascii_case(text);
+            name.eq_ignore_ascii_case(known) && value.as_str().is_some_and(same)
+        });
+        // The time is always the current one.
+        if !shipped && !name.eq_ignore_ascii_case("date") {
             names.push(format!("storage.net.http.headers.{name}"));
         }
     }

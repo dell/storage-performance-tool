@@ -17,7 +17,7 @@ httpdate = "1"
 md-5 = "0.10"
 quick-xml.workspace = true
 serde_json.workspace = true
-spt-config = { path = "../spt-config" }
+spt-config = { path = "../spt-config", default-features = false }
 spt-core = { path = "../spt-core" }
 spt-http = { path = "../spt-http" }
 

@@ -159,3 +159,16 @@ fn unsupported_workloads_fail_before_creating_steps() {
         assert!(!home.join("log").exists());
     }
 }
+
+#[cfg(not(feature = "s3-aws"))]
+#[test]
+fn a_driver_that_is_not_part_of_the_build_names_its_feature() {
+    let temp = tempfile::tempdir().unwrap();
+    let output = binary(temp.path())
+        .args(["engine", "--storage-driver-type=s3-aws"])
+        .output()
+        .unwrap();
+    let text = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(2), "{text}");
+    assert!(text.contains("rebuild with --features s3-aws"), "{text}");
+}

@@ -204,6 +204,65 @@ def a_long_object_is_an_upload_of_parts(run, work):
 
 
 @case
+def an_upload_ends_at_its_own_endpoint(run, work):
+    """Another one need not know it, and only one of them does not answer."""
+    asked = {}
+
+    class Sites(multipart.Storage):
+        def host(self):
+            return self.headers["Host"].partition(":")[0]
+
+        def noted(self, kind, path, part=None):
+            asked.setdefault(path, []).append((kind, self.host()))
+            return super().noted(kind, path, part)
+
+        def do_PUT(self):
+            if self.host() != "localhost":
+                return super().do_PUT()
+            self.receive()
+            select.select([self.connection], [], [], 9)
+            self.close_connection = True
+
+    r = run(multipart.engine("create", 0, "--storage-crt-minimumPartSizeBytes=30000", "--load-step-limit-time=1s",
+                             "--storage-crt-stopTimeoutMs=500", "--storage-net-node-addrs=127.0.0.1,localhost", part=0),
+            kind=by_sdk(multipart), storage=Sites)
+    left = [requests for requests in asked.values() if ("INIT", "localhost") in requests]
+    assert r.code == 1 and left == [[("INIT", "localhost"), ("ABORT", "localhost")]] * 2, (r.output, left)
+    assert "may still be open" not in said(r), said(r)
+
+
+@case
+def the_end_of_an_upload_is_watched_like_any_request(run, work):
+    small = "--storage-crt-minimumPartSizeBytes=30000"
+    silent = lambda method, number, attempt: 6.0 if method == "DELETE" and attempt == 1 else None
+    r = run(multipart.engine("create", 3, small, "--storage-crt-socketTimeoutMs=2000", part=0), kind=by_sdk(multipart, silent),
+            damage=lambda what, n, *_: 403 if (what, n) == ("PART", 1) else None)
+    assert r.code == 0 and r.done() == [(2, 1, 2 * 102400)] and r.count["ABORT"] == 1, (r.output, r.count)
+    assert "1 attempt(s) ended as their connection moved no data" in said(r) and "sent 1 request(s) again" in said(r), said(r)
+    assert "may still be open" not in said(r), said(r)
+    # This is not the name of an upload.
+    r = run(multipart.engine("create", 4, small, part=0), kind=by_sdk(multipart), left=1,
+            damage=lambda what, n, *_: "blank-id" if (what, n) == ("INIT", 2) else None)
+    assert r.code == 0 and r.done() == [(3, 1, 3 * 102400)] and not r.count["ABORT"] and r.count["PART"] == 12, (r.output, r.count)
+    assert "1 multipart upload(s) may still be open at the target" in said(r), said(r)
+
+
+@case
+def an_upload_has_its_first_byte_with_the_last_answer(run, work):
+    """Services begin that answer before they have the object."""
+    class Slow(multipart.Storage):
+        def end_headers(self):
+            super().end_headers()
+            if "uploadId" in self.path and self.command == "POST":
+                time.sleep(0.5)
+
+    r = run(multipart.engine("create", 1, "--storage-crt-minimumPartSizeBytes=30000", part=0), kind=by_sdk(multipart), storage=Slow)
+    (row,) = r.rows()
+    duration, ttfb, latency = (float(row[f"{name}Avg[us]"]) for name in ("Duration", "Ttfb", "Latency"))
+    assert r.code == 0 and duration > 500_000 and latency <= ttfb < duration - 450_000, row
+
+
+@case
 def the_sdk_sends_a_request_again(run, work):
     def wrong(method, number, attempt):
         return {3: {1: 503, 2: 500}, 5: dict.fromkeys((1, 2, 3), 503), 7: {1: "cut"}, 9: {1: 403}}.get(number, {}).get(attempt)
@@ -254,6 +313,20 @@ def an_upload_that_nobody_knows_is_told(run, work):
 
 
 @case
+def a_start_without_a_connection_leaves_nothing(run, work):
+    class Leaves(multipart.Storage):
+        def do_HEAD(self):
+            self.leave()
+            super().do_HEAD()
+
+    for args in ["--storage-crt-minimumPartSizeBytes=30000"], ["--item-data-ranges-threshold=30KB"]:
+        r = run([*multipart.engine("create", 1, part=0), *args], kind=by_sdk(multipart), storage=Leaves)
+        errors = (r.steps[0] / "errors.log").read_text()
+        assert r.code == 1 and not r.count["INIT"] and "First error: no connection to the service" in errors, (r.output, errors)
+        assert "may still be open" not in said(r) + errors, (said(r), errors)
+
+
+@case
 def time_limits_are_those_of_v5(run, work):
     silent = lambda *numbers: lambda method, number, attempt: 6.0 if (number, attempt) in numbers else None
     r = run(engine("create", 8, "--storage-crt-socketTimeoutMs=2000"), kind=by_sdk(options, silent((2, 1))))
@@ -263,6 +336,12 @@ def time_limits_are_those_of_v5(run, work):
     r = run(engine("create", 8, "--storage-crt-requestTimeoutMs=700"), kind=by_sdk(options, silent((2, 1))))
     assert r.code == 0 and (r.total("CountSucc"), r.total("CountFail")) == (7, 1), r.output
     assert "1 request(s) ended after storage.crt.requestTimeoutMs=700" in said(r), said(r)
+    # A request without content is not taken for one that still has no connection.
+    objects = integrity.stored(8)
+    items = f"--item-input-file={mixed.listing(work, objects, objects, 'items')}"
+    r = run(engine("read", 8, items, "--storage-crt-socketTimeoutMs=2000"), kind=by_sdk(options, silent((2, 1))), objects=objects)
+    assert r.code == 0 and r.total("CountSucc") == 8 and 2 <= float(r.rows()[0]["StepDuration[s]"]) < 4, (r.output, r.rows())
+    assert "1 attempt(s) ended as their connection moved no data" in said(r), said(r)
     for stop, least, most in ("1000", 2, 4), ("0", 5, 9):
         r = run(engine("create", 0, "--load-step-limit-time=1s", f"--storage-crt-stopTimeoutMs={stop}"),
                 kind=by_sdk(options, lambda method, number, attempt: 6.0 if number == 2 and attempt == 1 else None))
@@ -289,15 +368,64 @@ def damaged_content_is_a_failure(run, work):
     r = run(engine("read", 6, items), objects=objects, storage=Damaged)
     assert r.code == 0 and (r.total("CountSucc"), r.total("CountFail")) == (5, 1), r.output
     assert "1 answer(s) had content with another checksum than they said" in said(r), said(r)
+    assert "First error: the content of the object has another checksum than its answer says" in (r.steps[0] / "errors.log").read_text()
+
+
+@case
+def the_metadata_of_an_object_has_the_last_word(run, work):
+    """The SDK fails as soon as a checksum is wrong. What the object is like is another question."""
+    for damaged, code in (b"data", 20), (b"sum", 1):
+        class Summed(integrity.Storage):
+            def deliver(self, data, headers):
+                path, _ = self.target()
+                with self.server.lock:
+                    bad = self.server.count["GET"] == 1
+                right = self.server.objects[path][-1][1]
+                if bad and damaged == b"data":
+                    data = data[:-1] + bytes([data[-1] ^ 1])
+                known = CHECKSUMS["crc32"][1](b"other" if bad and damaged == b"sum" else right)
+                super().deliver(data, [*headers, ("x-amz-checksum-crc32", known)])
+
+        r = run(integrity.write_verify(20, "--threads=1"), kind=by_sdk(integrity), handler=Summed)
+        rows = r.table("integrity.failures.csv", integrity.FAILURES, 1)
+        assert r.code == code and len(rows) == (code == 20), (damaged, r.code, r.output, rows)
+        bad = code == 20
+        assert integrity.counts(r.index()) == [20, 20, 19, bad, 1], r.index()
+        assert "1 answer(s) had content with another checksum" in (r.steps[1] / "messages.log").read_text()
+
+
+@case
+def a_manifest_names_the_versions_to_read(run, work):
+    """As in v5, this driver always uses them, and the native client only if the step works with versions."""
+    manifest = work.with_name(work.name + "-items.csv")
+    manifest.write_text("bucket,key,size,version_id\nfixture,k,3,old\n")
+    objects = {"/fixture/k": [("old", b"old", {}), ("new", b"other", {})]}
+    exact = "--storage-object-versioning=true"
+    for op, more in ("read", []), ("read", [exact]), ("stat", []), ("stat", [exact]), ("delete", []):
+        for kind in options.Run, Run:
+            old = kind is Run or more or op == "delete"
+            named, size = "~old" if old else "", (3 if old else 5) if op == "read" else 0
+            r = run(engine(op, 1, f"--item-input-file={manifest}", *more), kind=kind, objects=objects,
+                    mode=options.Has(versioning="Enabled") if more else None)
+            method = {"read": "GET", "stat": "HEAD", "delete": "DELETE"}[op]
+            assert r.code == 0 and r.named(method) == [f"/fixture/k{named}"] and r.total("Size") == size, (op, more, kind, r.named(), r.output)
+
+    class Twice(options.Names):
+        named = "new", "new"
+
+    for kind in options.Run, Run:
+        items = f"--item-input-file={mixed.listing(work, objects, objects, 'items')}"
+        r = run(engine("read", 1, items), kind=kind, objects=objects, storage=Twice)
+        assert r.code == 0 and r.total("Size") == 5, r.output
 
 
 @case
 def what_the_driver_does_not_have_is_said(run, work):
     unused = ["--storage-net-http-headers-X-Own=1", "--storage-net-http-uri-args-a=b", "--storage-auth-token=hidden-token",
-              "--storage-crt-maxConcurrency=7"]
+              "--storage-crt-maxConcurrency=7", "--storage-net-http-headers-User-Agent=mine", "--storage-net-http-headers-Connection=close"]
     r = run(engine("create", 3, *unused))
-    text = ("the s3-aws storage driver makes no use of storage.net.http.headers.X-Own, storage.net.http.uri.args, "
-            "storage.auth.token, storage.crt.maxConcurrency")
+    text = ("the s3-aws storage driver makes no use of storage.net.http.headers.Connection, storage.net.http.headers.User-Agent, "
+            "storage.net.http.headers.X-Own, storage.net.http.uri.args, storage.auth.token, storage.crt.maxConcurrency")
     assert r.code == 0 and text in said(r) and "hidden" not in r.output, r.output
     assert all("X-Own" not in seen.headers and "?" not in seen.target for seen in r.seen), r.seen
     objects = integrity.stored(3)

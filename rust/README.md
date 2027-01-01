@@ -605,7 +605,7 @@ UpdateLoad.config({
 With versioning, the list of a CREATE step names each object as `/bucket/key~VERSION`.
 Later steps with versioning use exactly this version, or that of a manifest. Without
 versioning, `~VERSION` is a part of the key, and only DELETE, integrity verification and
-steps with tags use the versions of a manifest. If an object got no version and its name
+steps with tags use the versions of a manifest. So do others with the `s3-aws` driver. If an object got no version and its name
 has a `~`, the list calls its version `null`, as S3 does. New objects only get the names
 of a list. `errors.log` has a warning
 for each bucket whose versioning SPT has turned on, or could not turn on.
@@ -850,21 +850,29 @@ own client, like the other S3 drivers.
 - The SDK sends a request up to three times if the service is busy or has no answer. That is
   one operation with one duration. `messages.log` has the number of repeated requests.
 - Every new object has a checksum, CRC32 unless `--checksum` names another one. The SDK also
-  checks the content of a READ if the answer has a checksum.
+  checks the content of a READ if the answer has the checksum of the whole object. Objects
+  stored in parts often have only one for the checksums of their parts, which the SDK ignores.
+- The latency and the time to the first byte end when the SDK has the headers of the answer.
+  For an object that the SDK stores in parts, that is the answer to the last request.
 - `storage.object.tagging` gives its tags to new objects.
+- As in v5, READ and STAT use the versions of a manifest with this driver, also without
+  versioning. Reads in parts and mixed steps do not.
 - `--part-size` works too. Then the parts are requests of the step, as with the other
   drivers, and `parts.upload.csv` has them.
 - `messages.log` also counts stalled, late and unanswered requests, and uploads that may
   still be open at the service.
 - SPT refuses a choice of NICs or endpoints, ranged and metadata-only reads, and UPDATE. A
-  warning names settings without effect, such as other headers, query arguments,
-  `storage.auth.file` and the other `storage.crt` settings.
+  warning names settings without effect, such as headers, query arguments,
+  `storage.auth.file` and the other `storage.crt` settings. Requests always have signatures of
+  version 4, whatever `storage.auth.version` is.
 
 These points differ from v5, which uses the AWS SDK for Java with its native client:
 
 - A READ is one request. v5 asks for the size of each object first, and reads large ones in
   parts.
+- The SDK sends a request three times at most. That of v5 makes up to six attempts.
 - Lanes use all endpoints in turn. v5 only uses the first one.
+- `storage.object.versioning` works as with the other S3 drivers. v5 ignores it here.
 - Uploads have the tags too, and so has an upload of `--part-size`. v5 writes no
   `parts.upload.csv` with this driver.
 - Without `storage.auth.uid` or `storage.auth.secret`, the step is refused. So is an unknown

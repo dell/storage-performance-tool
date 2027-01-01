@@ -1101,10 +1101,12 @@ impl Checker {
             version: &record.version,
             ..Object::plain(path)
         };
-        let bytes = transport
-            .exchange("GET", object, &[], &mut received)
-            .await
-            .map_err(|reason| self.failed(reason))?;
+        let (bytes, damage) = match transport.exchange("GET", object, &[], &mut received).await {
+            Ok(bytes) => (bytes, None),
+            // All of the content is there, and its metadata says more about it.
+            Err(reason @ (_, RequestError::Checksum)) => (0, Some(reason)),
+            Err(reason) => return Err(self.failed(reason)),
+        };
         let Received {
             seen,
             claims,
@@ -1147,6 +1149,9 @@ impl Checker {
             self.step.mark_corrupt(self.shard, path);
             self.evidence.failed(record, &seen, &verdict)?;
             return Err(Failure::Storage);
+        }
+        if let Some(reason) = damage {
+            return Err(self.failed(reason));
         }
         self.evidence.succeeded(record)?;
         Ok(bytes)
