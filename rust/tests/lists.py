@@ -287,6 +287,17 @@ def a_dead_path_gets_few_pages(run, work):
 
 
 @case
+def a_page_without_a_connection_was_not_asked_for(run, work):
+    few = ["--load-op-list-sharding-mode=static", "--load-op-list-sharding-charset=ab", "--load-op-list-sharding-summary=true"]
+    # Whoever comes after the first one waits for a connection, until the step ends.
+    with socket.create_server(("127.0.0.1", 0), backlog=0) as full, socket.create_connection(full.getsockname()):
+        r = run(lists(*few, *paths(full.getsockname()[1]), "--load-step-limit-time=1s", threads=2), objects=named("ab"))
+    assert r.code == 0, r.output
+    assert (r.pages(), r.total("CountSucc")) == (1, 1), r.custody()
+    assert "(1 shards observed)" in r.messages(), r.messages()
+
+
+@case
 def a_lane_that_waits_takes_all_paths(run, work):
     objects = named([f"{i:02}" for i in range(20)])
     with Server(objects, "", False, None, Storage) as other:

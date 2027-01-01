@@ -17,20 +17,30 @@ fn generate_key(dir: &Path, name: &str) {
 
 // Real OpenSSH, no default keys, inherited agent, host profiles or external bind.
 pub async fn server(dir: &Path, forwarding: bool) -> (Child, u16) {
+    generate_key(dir, "host");
+    generate_key(dir, "client");
+    fs::create_dir(dir.join("bin")).unwrap();
+    for _ in 0..5 {
+        if let Some(found) = listen(dir, forwarding).await {
+            return found;
+        }
+    }
+    panic!("fixture sshd exited");
+}
+
+/// Nothing if somebody else took the port before the server did.
+async fn listen(dir: &Path, forwarding: bool) -> Option<(Child, u16)> {
     let policy = if forwarding {
         "AllowTcpForwarding local\nPermitOpen 127.0.0.1:*\nAllowAgentForwarding no\nAllowStreamLocalForwarding no"
     } else {
         "DisableForwarding yes"
     };
-    generate_key(dir, "host");
-    generate_key(dir, "client");
     let port = TcpListener::bind("127.0.0.1:0")
         .unwrap()
         .local_addr()
         .unwrap()
         .port();
     let root = dir.display();
-    fs::create_dir(dir.join("bin")).unwrap();
     // StrictModes would reject the world-writable /tmp ancestor of this
     // isolated 0700 fixture. Only its fresh public key can authenticate.
     fs::write(
@@ -76,14 +86,16 @@ Subsystem sftp internal-sftp
         .spawn()
         .unwrap();
     for _ in 0..100 {
-        assert!(server.try_wait().unwrap().is_none(), "fixture sshd exited");
+        if server.try_wait().unwrap().is_some() {
+            return None;
+        }
         if dir.join("pid").exists() {
             break;
         }
         sleep(Duration::from_millis(20)).await;
     }
     assert!(dir.join("pid").exists());
-    (server, port)
+    Some((server, port))
 }
 
 pub fn pin(dir: &Path, port: u16) {

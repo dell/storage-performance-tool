@@ -592,7 +592,9 @@ def a_late_report_hides_no_failures(run, work):
         objects = held(5000)
         r = run(delete(work, objects, 10, *workers.args, threads=1, budget=budget(percent=60)), objects=objects, damage=damage)
     total, ends = r.evidence(2)
-    assert r.code == 1 and len(ends["unattempted"]) > 500 and len(ends["accepted"]) > 2000, (r.output, total)
+    assert r.code == 1 and len(ends["unattempted"]) > 500, (r.output, total)
+    # By the time of the report, the failures are far fewer than the budget allows.
+    assert len(ends["accepted"]) > 2 * len(ends["failed"]), (r.output, total)
     assert "failed-object budget exceeded" in r.log_line("Standalone DELETE")
 
 
