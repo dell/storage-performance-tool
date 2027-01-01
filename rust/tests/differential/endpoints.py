@@ -160,9 +160,10 @@ class Pair(steps.Pair):
 
     def said(self, line):
         text = f"{line[1].strip()} {line[-1]}"
-        for i, port in enumerate(self.ports):
-            text = text.replace(f":{port}", f":PORT{i}")
+        # This port is not one of TCP, and can have the number of one of them.
         text = re.sub(r"(explicit DNS server\(s\) \[)/?([\d.]+):\d+", r"\1\2:PORT", text)
+        for i, port in enumerate(self.ports):
+            text = re.sub(rf":{port}\b", f":PORT{i}", text)
         text = re.sub(r"(min/mean/max=)[\d./]+", r"\1TIMES", text)
         text = re.sub(r"(?<=selections \{)[^}]*", self.selections, text)
         if not self.is_native:
