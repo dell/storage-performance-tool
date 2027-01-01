@@ -429,13 +429,17 @@ fn step_id(config: &Config) -> Result<String, StepError> {
 }
 
 /// Whether an item list can have this name.
-fn check_listed(name: &str) -> Result<(), &'static str> {
-    if name.contains(spt_data::UNLISTED) {
-        return Err(
-            "item.naming.prefix and item.output.path cannot have a comma or a line break, because an item.output.file cannot list such objects",
-        );
+fn check_listed(name: &str, op: OpType) -> Result<(), String> {
+    if !name.contains(spt_data::UNLISTED) {
+        return Ok(());
     }
-    Ok(())
+    let settings = match op {
+        OpType::Create => "item.naming.prefix and item.output.path",
+        _ => "item.input.path",
+    };
+    Err(format!(
+        "{settings} cannot have a comma or a line break, because an item.output.file cannot list such objects"
+    ))
 }
 
 impl ValidatedStep {
@@ -625,9 +629,9 @@ impl ValidatedLoad {
         }
         if output.is_some()
             && integrity.is_none()
-            && let Some(name) = longest.or_else(|| items.destination())
+            && let Some(name) = longest.or_else(|| items.base_path())
         {
-            check_listed(driver::listed_name(&name, mock_root.as_deref()))?;
+            check_listed(driver::listed_name(&name, mock_root.as_deref()), op)?;
         }
         let stage = kind.several().then(|| stages::Settings::parse(v));
         let stage = stage.transpose()?;

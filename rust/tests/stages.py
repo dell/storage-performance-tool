@@ -492,6 +492,9 @@ def steps_that_cannot_work_are_refused(run, work):
     same = {"output": file(work / "same.csv")}
     endless = repeated("read", input=file(some))
     again = {"input": file(some), "output": {"path": "/fixture/a,b"}}
+    bare = work.with_name("bare.csv")
+    bare.write_text("k,0,5,0/0\n")
+    bare = file(bare) | {"path": "/fixture/a,b"}
     for kind, loads, more, reason in [
             ("Pipeline", [], {}, "needs 1 to 64 loads, add each with append()"),
             ("Weighted", [], {}, "needs 1 to 64 loads, add each with append()"),
@@ -509,6 +512,9 @@ def steps_that_cannot_work_are_refused(run, work):
              "load 1: item.naming.prefix and item.output.path cannot have a comma"),
             ("Weighted", [weighted("create", 50, **again | {"output": again["output"] | file(work / "gone.csv")})], {},
              "load 1: item.naming.prefix and item.output.path cannot have a comma"),
+            ("Pipeline", [load("read", input=bare), load("delete", output=file(work / "gone.csv"))], {},
+             "load 1: item.input.path cannot have a comma"),
+            ("Pipeline", [load("read", input=bare, output=file(work / "gone.csv"))], {}, "load 1: item.input.path cannot have a comma"),
             ("Weighted", [weighted("create", 0, 5), weighted("create", -3, 5)], {}, "load.op.weight above 0"),
             ("Weighted", [weighted("create", 50, 5, **same), weighted("create", 50, 5, **same)], {}, "an item.output.file of its own"),
             ("Weighted", [weighted("create", 50, 5)], {"storage": {"integrity": {"mode": "metadata"}}}, "load 1: ")]:

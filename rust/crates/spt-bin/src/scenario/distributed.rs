@@ -71,37 +71,48 @@ fn metrics<'a>(configs: impl Iterator<Item = &'a Config>) -> Result<Vec<MetricsC
 }
 
 /// The rows that the loads of a step have together, on the nodes with these
-/// `inputs`.
+/// `inputs`. The operations and the objects are split on their own, so a node
+/// can have fewer of one than of the other.
 fn rows(
     kind: StepKind,
     loads: &[Load],
     mut configs: Vec<MetricsConfig>,
     inputs: &[StepInput],
-) -> FleetRows {
+) -> Result<FleetRows, String> {
     if let ([config], [load]) = (&*configs, loads)
         && !kind.several()
     {
-        return FleetRows::of_step(config, &load.id, &load.ops, load.concurrency);
+        let rows = FleetRows::of_step(config, &load.id, &load.ops, load.concurrency);
+        return Ok(rows);
     }
-    let configs_of = configs.iter_mut().zip(loads).enumerate();
-    loads::bound(
-        kind,
-        configs_of.map(|(n, (config, load))| {
-            if load.disabled {
-                config.leave_out();
-            }
-            let lists = inputs.iter().filter_map(|i| i.loads[n].inventory.as_ref());
-            let objects = lists.map(|list| list.description().rows);
-            (config, objects.reduce(|sum, rows| sum + rows), load.repeats)
-        }),
-    );
+    let nodes = inputs.iter().map(|input| {
+        let mut shares = metrics(input.loads.iter().map(|share| &share.config))?;
+        let of_loads = shares.iter_mut().zip(loads).zip(&input.loads);
+        loads::bound(
+            kind,
+            of_loads.map(|((share, load), input)| {
+                if load.disabled {
+                    share.leave_out();
+                }
+                let objects = input.inventory.as_ref();
+                let objects = objects.map(|list| list.description().rows);
+                (share, objects, load.repeats)
+            }),
+        );
+        Ok(shares)
+    });
+    let nodes = nodes.collect::<Result<Vec<_>, String>>()?;
+    for (n, config) in configs.iter_mut().enumerate() {
+        let shares: Vec<_> = nodes.iter().map(|node| &node[n]).collect();
+        config.bound_by(&shares);
+    }
     let rows = loads.iter().zip(configs).map(|(load, config)| FleetRow {
         config,
         step: load.id.clone(),
         op: load.op,
         concurrency: load.concurrency,
     });
-    FleetRows::of_loads(rows.collect())
+    Ok(FleetRows::of_loads(rows.collect()))
 }
 
 /// How the loads of a step are split over its participants.
@@ -390,7 +401,7 @@ impl<'a> DistributedStep<'a> {
             file.map(|file| file.ok_or("cannot create fresh item output"))
                 .transpose()
         });
-        let metrics = rows(kind, &loads, metrics, &inputs);
+        let metrics = rows(kind, &loads, metrics, &inputs)?;
         let collection = Collection {
             deadline,
             build: build.clone(),
@@ -501,7 +512,7 @@ impl Collection {
     pub fn include_entry(&mut self, input: &StepInput) -> Result<(), String> {
         let configs = input.loads.iter().map(|load| &load.config);
         let input = std::slice::from_ref(input);
-        self.entry = Some(rows(self.kind, &self.loads, metrics(configs)?, input).start());
+        self.entry = Some(rows(self.kind, &self.loads, metrics(configs)?, input)?.start());
         Ok(())
     }
 
