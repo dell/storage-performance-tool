@@ -26,7 +26,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use versions::State;
+use versions::{State, UNSAID};
 
 /// How long one request may take.
 const REQUEST: Duration = Duration::from_secs(30);
@@ -250,7 +250,7 @@ impl Targets {
                 let path = format!("/{name}");
                 let found = State::find(&mut errand, &path).await?;
                 let never = found.is_none();
-                let state = found.unwrap_or(State::Asked);
+                let state = found.unwrap_or(State::Asked(None));
                 report.versions.push((name.clone(), state));
                 if never {
                     let state = State::change(&mut errand, &path).await;
@@ -406,6 +406,9 @@ pub(crate) struct Report {
     /// What each of them says of versions, if the step works with these.
     #[serde(default)]
     versions: Vec<(String, State)>,
+    /// A worker may have changed others, and could not say so.
+    #[serde(default)]
+    unsaid: bool,
     /// What ended the check.
     pub refusal: Option<Refusal>,
     /// Why a worker could not even prepare the step.
@@ -445,6 +448,7 @@ impl Report {
             return encoded;
         }
         self.found.clear();
+        self.unsaid |= !self.versions.is_empty();
         self.versions.clear();
         serde_json::to_vec(&self).unwrap_or_default()
     }
@@ -501,6 +505,8 @@ impl Report {
     /// As in v5, each step says this, and its warnings are beside its errors.
     fn note_versions(&self, dir: &Path, id: &str) -> io::Result<()> {
         let notes = self.versions.iter().map(|(name, state)| state.note(name));
+        let unsaid = self.unsaid.then_some(("WARN", UNSAID.into()));
+        let notes = notes.chain(unsaid);
         let notes = notes.map(|(level, text)| (level, format!("{id}: {text}")));
         let (good, bad): (Vec<_>, Vec<_>) = notes.partition(|(level, _)| *level == "INFO");
         for (name, lines) in [("messages.log", good), ("errors.log", bad)] {
@@ -511,8 +517,14 @@ impl Report {
         Ok(())
     }
 
-    /// What another worker of the same step says of the versions in buckets.
-    pub fn add_versions(&mut self, other: Self) {
+    /// What another worker of the same step says of the versions in buckets,
+    /// if anybody knows that.
+    pub fn add_versions(&mut self, other: Option<Self>) {
+        let Some(other) = other else {
+            self.unsaid = true;
+            return;
+        };
+        self.unsaid |= other.unsaid;
         for (name, state) in other.versions {
             match self.versions.iter_mut().find(|(known, _)| *known == name) {
                 Some((_, known)) => known.join(state),
@@ -525,6 +537,7 @@ impl Report {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs::File;
 
     #[test]
     fn bucket_metrics_get_a_part_of_the_memory() {
@@ -542,6 +555,34 @@ mod tests {
         }
         // No sum is too large for it.
         assert!(fits(u64::MAX, 1, u64::MAX / 2).is_err());
+    }
+
+    #[test]
+    fn nobody_forgets_that_a_bucket_may_have_changed() {
+        let said = |name: &str, state| Report {
+            versions: vec![(name.into(), state)],
+            ..Report::default()
+        };
+        let log = |report: &Report| {
+            let dir = tempfile::tempdir().unwrap();
+            for name in ["messages.log", "errors.log"] {
+                File::create(dir.path().join(name)).unwrap();
+            }
+            report.note_versions(dir.path(), "step").unwrap();
+            std::fs::read_to_string(dir.path().join("errors.log")).unwrap()
+        };
+        let mut all = said("a", State::Enabled);
+        all.add_versions(Some(said("b", State::Enabled)));
+        assert_eq!((all.versions.len(), log(&all)), (2, String::new()));
+        // A lost worker said nothing.
+        let mut one = all.clone();
+        one.add_versions(None);
+        assert!(log(&one).contains(UNSAID));
+        // This one has too many names.
+        let decoded = Report::decode(&said("c", State::Started).encode(60)).unwrap();
+        assert!(decoded.versions.is_empty());
+        all.add_versions(Some(decoded));
+        assert!(log(&all).contains(UNSAID));
     }
 
     #[test]

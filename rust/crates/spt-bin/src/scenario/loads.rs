@@ -18,6 +18,14 @@ pub(super) fn check(loads: &[ValidatedLoad]) -> Result<(), StepError> {
             return Err("no load of the step has a load.op.weight above 0".into());
         }
     }
+    // They share the objects, whose list names the versions or does not.
+    let on_target = || loads.iter().filter(|load| load.target.is_some());
+    if loads[0].place.hands_over()
+        && on_target().any(|load| load.versions)
+        && !on_target().all(|load| load.versions)
+    {
+        return Err("every load of a pipeline needs the same storage.object.versioning".into());
+    }
     let mut files = HashSet::new();
     for file in loads.iter().filter_map(|load| load.output.as_ref()) {
         if !files.insert(file) {

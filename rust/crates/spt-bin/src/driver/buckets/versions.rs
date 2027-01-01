@@ -8,12 +8,15 @@ use spt_driver_s3::Versioning;
 
 /// How much of an unknown status a notice has.
 const QUOTED: usize = 64;
+/// For a worker that is lost, or has changed too much.
+pub(super) const UNSAID: &str = "a worker did not say which buckets it has changed; SPT may have enabled versioning on some that this log does not name";
 
 /// What the step has found or done. As in v5, it goes on in any case.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(super) enum State {
-    /// Nobody waited for the answer to the request to keep the versions.
-    Asked,
+    /// There was no answer to the request to keep the versions, or without a
+    /// cause nobody waited for it. It can have had its effect.
+    Asked(Option<Cause>),
     Enabled,
     /// By this step.
     Started,
@@ -21,7 +24,8 @@ pub(super) enum State {
     Other(String),
     /// Without a cause, nobody can read the answer.
     Unread(Option<Cause>),
-    Unchanged(Cause),
+    /// With this status.
+    Unchanged(u16),
 }
 
 impl State {
@@ -45,28 +49,23 @@ impl State {
     pub async fn change(errand: &mut Errand<'_>, path: &str) -> Self {
         match within(errand.client.enable_versioning(path)).await {
             Ok(()) => Self::Started,
-            Err(cause) => Self::Unchanged(cause),
+            Err(Cause::Http(status)) => Self::Unchanged(status),
+            Err(cause) => Self::Asked(Some(cause)),
         }
     }
 
-    /// Take what another worker says of the same bucket if it knows more, or
-    /// has done more. They ask at the same time.
+    /// Take what another worker says of the same bucket if it may have changed
+    /// it, or knows more. They ask at the same time.
     pub fn join(&mut self, other: Self) {
         let weight = |state: &Self| match state {
             Self::Unread(_) => 0,
-            Self::Enabled | Self::Suspended | Self::Other(_) => 1,
-            Self::Unchanged(_) => 2,
-            Self::Asked => 3,
+            Self::Unchanged(_) => 1,
+            Self::Enabled | Self::Suspended | Self::Other(_) => 2,
+            Self::Asked(_) => 3,
             Self::Started => 4,
         };
-        match (&*self, &other) {
-            // The request had its effect without the right answer.
-            (Self::Enabled, Self::Unchanged(_) | Self::Asked)
-            | (Self::Unchanged(_) | Self::Asked, Self::Enabled) => {
-                *self = Self::Started;
-            }
-            _ if weight(&other) > weight(self) => *self = other,
-            _ => {}
+        if weight(&other) > weight(self) {
+            *self = other;
         }
     }
 
@@ -100,9 +99,15 @@ impl State {
             Self::Started => {
                 warn("versioning enabled by this run (the bucket had never been versioned)".into())
             }
-            Self::Asked => warn(
-                "the step ended before the answer to PUT ?versioning, which enables versioning (the bucket had never been versioned)".into(),
-            ),
+            Self::Asked(cause) => {
+                let cause = match cause {
+                    Some(cause) => failed("PUT", cause),
+                    None => "the step ended before the answer to PUT ?versioning".into(),
+                };
+                warn(format!(
+                    "this run may have enabled versioning ({cause}; the bucket had never been versioned)"
+                ))
+            }
             Self::Suspended => warn(format!("versioning is suspended; {LEFT}")),
             Self::Other(status) => warn(format!(
                 "the versioning status \"{status}\" is neither Enabled nor Suspended; {LEFT}"
@@ -116,9 +121,9 @@ impl State {
                     "could not read the versioning state ({cause}); SPT sent no request to enable it, and the run goes on un-versioned"
                 ))
             }
-            Self::Unchanged(cause) => warn(format!(
+            Self::Unchanged(status) => warn(format!(
                 "could not enable versioning ({}); the run goes on un-versioned",
-                failed("PUT", cause)
+                failed("PUT", &Cause::Http(*status))
             )),
         }
     }
@@ -143,18 +148,20 @@ mod tests {
     fn a_change_by_any_worker_counts() {
         use State::{Asked, Enabled, Started, Suspended, Unchanged, Unread};
         let refused = || Cause::Http(403);
+        let lost = || Some(Cause::Unreachable);
         for (one, other, both) in [
             (Unread(Some(refused())), Started, Started),
             (Unread(None), Suspended, Suspended),
             (Unread(None), Unread(Some(refused())), Unread(None)),
-            (Unchanged(refused()), Started, Started),
-            (Unchanged(refused()), Enabled, Started),
-            (Unchanged(refused()), Unread(None), Unchanged(refused())),
+            (Unchanged(403), Started, Started),
+            // Somebody else has done it.
+            (Unchanged(403), Enabled, Enabled),
+            (Unchanged(403), Unread(None), Unchanged(403)),
             (Enabled, Started, Started),
             (Enabled, Enabled, Enabled),
-            (Asked, Started, Started),
-            (Asked, Enabled, Started),
-            (Asked, Unchanged(refused()), Asked),
+            (Asked(None), Started, Started),
+            (Asked(lost()), Enabled, Asked(lost())),
+            (Asked(lost()), Unchanged(403), Asked(lost())),
         ] {
             let mut state = one.clone();
             state.join(other.clone());

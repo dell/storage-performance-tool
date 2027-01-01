@@ -95,7 +95,7 @@ fn deletes_take_the_list_first_and_then_the_oldest_created_objects() {
     for (i, version) in [(2, "v7"), (0, "")] {
         // The answer can name the version of the new object.
         let name = path(&items, &mix, &made[i]).0;
-        items.set_version(made[i].row, version);
+        items.set_version(made[i].row, made[i].row, version);
         mix.created(&made[i]);
         assert_eq!(delete(), pair(&name, version));
     }

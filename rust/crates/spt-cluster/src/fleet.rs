@@ -51,7 +51,8 @@ pub struct Observer {
     started: OnceLock<std::time::SystemTime>,
     details: Vec<std::sync::Mutex<Option<Report>>>,
     setups: Vec<OnceLock<Vec<u8>>>,
-    adjusted: Vec<OnceLock<Vec<u8>>>,
+    /// Whether a participant was asked to change anything, and what it said.
+    adjusted: Vec<(AtomicBool, OnceLock<Vec<u8>>)>,
     enough: AtomicBool,
     withheld: AtomicBool,
 }
@@ -76,7 +77,7 @@ impl Observer {
             started: OnceLock::new(),
             details: (0..participants).map(|_| Default::default()).collect(),
             setups: (0..participants).map(|_| OnceLock::new()).collect(),
-            adjusted: (0..participants).map(|_| OnceLock::new()).collect(),
+            adjusted: (0..participants).map(|_| Default::default()).collect(),
             enough: AtomicBool::new(false),
             withheld: AtomicBool::new(false),
         })
@@ -99,9 +100,11 @@ impl Observer {
     }
 
     /// What participants have changed on the targets of the step afterwards,
-    /// if it works with the versions of objects.
-    pub fn adjusted(&self) -> impl Iterator<Item = &[u8]> {
-        self.adjusted.iter().filter_map(|done| Some(&**done.get()?))
+    /// if it works with the versions of objects. None for one that was asked
+    /// to do so, and never said what it did.
+    pub fn adjusted(&self) -> impl Iterator<Item = Option<&[u8]>> {
+        let asked = (self.adjusted.iter()).filter(|(asked, _)| asked.load(Ordering::Acquire));
+        asked.map(|(_, said)| Some(&**said.get()?))
     }
 
     fn report(&self, index: usize, report: Report) {
@@ -662,9 +665,11 @@ async fn prepare<S: Session>(
                     let control = guard.as_mut().ok_or(LOST)?.control();
                     admission.check()?;
                     let Some(provision) = provision else {
+                        let (asked, said) = &observer.adjusted[index];
+                        asked.store(true, Ordering::Release);
                         let reply = adjust(control, ordinal, &admission).await?;
                         let ready = reply.phase() == Phase::Prepared;
-                        let _ = observer.adjusted[index].set(reply.setup);
+                        let _ = said.set(reply.setup);
                         admission.check()?;
                         return ready.then_some(()).ok_or(BUCKETS);
                     };

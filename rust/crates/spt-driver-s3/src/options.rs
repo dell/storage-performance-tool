@@ -67,7 +67,7 @@ impl Arguments {
         parts.sort_unstable();
         for (name, value) in &parts {
             let name = String::from_utf8_lossy(name);
-            if SUBRESOURCES.contains(&&*name) || name.starts_with("response-") {
+            if SUBRESOURCES.contains(&&*name) {
                 resource.push(if resource.is_empty() { '?' } else { '&' });
                 resource.push_str(&name);
                 if !value.is_empty() {
@@ -90,19 +90,36 @@ impl Arguments {
     }
 }
 
-/// The arguments that name a part of a bucket or an object, or another answer.
-const SUBRESOURCES: [&str; 20] = [
+/// The arguments that name a part of a bucket or an object, or another answer,
+/// as v5 and botocore have them.
+const SUBRESOURCES: [&str; 35] = [
+    "accelerate",
     "acl",
+    "analytics",
     "cors",
+    "defaultObjectAcl",
     "delete",
+    "inventory",
     "lifecycle",
     "location",
     "logging",
+    "metrics",
     "notification",
+    "object-lock",
     "partNumber",
     "policy",
+    "replication",
     "requestPayment",
+    "response-cache-control",
+    "response-content-disposition",
+    "response-content-encoding",
+    "response-content-language",
+    "response-content-type",
+    "response-expires",
     "restore",
+    "select",
+    "select-type",
+    "storageClass",
     "tagging",
     "torrent",
     "uploadId",
@@ -111,7 +128,6 @@ const SUBRESOURCES: [&str; 20] = [
     "versioning",
     "versions",
     "website",
-    "object-lock",
 ];
 
 /// Decoded as far as that is possible.
@@ -325,10 +341,19 @@ mod tests {
         assert_eq!(all.sent, "b=x/y+z&a=%7e%2f%zz&c=1&a=0");
         assert_eq!(all.signed, "a=0&a=~%2F%25zz&b=x%2Fy%2Bz&c=1");
         assert_eq!(all.resource, "");
-        let all = of(&[("versionId", "x%2By"), ("aclx", "1"), ("acl", "")]);
+        let all = of(&[
+            ("versionId", "x%2By"),
+            ("aclx", "1"),
+            ("acl", ""),
+            ("response-trace", "1"),
+            ("response-expires", "1"),
+        ]);
         let all = all.unwrap().unwrap();
-        assert_eq!(all.signed, "acl=&aclx=1&versionId=x%2By");
-        assert_eq!(all.resource, "?acl&versionId=x+y");
+        assert_eq!(
+            all.signed,
+            "acl=&aclx=1&response-expires=1&response-trace=1&versionId=x%2By"
+        );
+        assert_eq!(all.resource, "?acl&response-expires=1&versionId=x+y");
         for bad in ["a b", "a#b", "ü", "a\r\nb"] {
             assert!(of(&[("a", bad)]).is_err());
             assert!(of(&[(bad, "a")]).is_err());

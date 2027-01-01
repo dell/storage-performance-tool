@@ -81,6 +81,7 @@ fn resolve(input: StepInput, stop: &AtomicBool, workspace: &Path) -> Result<Part
         received.push(Received {
             items: prepare(load.inventory)?,
             deletes: prepare(load.deletes)?,
+            listed: load.output,
         });
         outputs.push(load.output);
         configs.push(config);

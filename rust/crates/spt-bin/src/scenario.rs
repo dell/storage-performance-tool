@@ -198,8 +198,13 @@ struct ValidatedLoad {
     mock_root: Option<String>,
     /// The name of an object can have its version.
     versions: bool,
+    /// The requests are for the tags of objects.
+    tags: bool,
     target: Option<driver::TargetSettings>,
     output: Option<PathBuf>,
+    /// Somebody wants a list of the finished objects, in `output` or in a file
+    /// that the controller of a worker writes.
+    listed: bool,
     limits: spt_engine::Limits,
     byte_limit: Option<u64>,
     metrics: MetricsConfig,
@@ -235,6 +240,8 @@ struct Received {
     items: Option<ItemPlan>,
     /// Those that a mixed step deletes before the ones that it creates.
     deletes: Option<ItemPlan>,
+    /// The controller wants a list of the finished ones.
+    listed: bool,
 }
 
 /// A mixed step has a row for each of its operations.
@@ -475,6 +482,17 @@ fn step_id(config: &Config) -> Result<String, StepError> {
     Ok(id.to_owned())
 }
 
+/// Nobody has evaluated the path of new objects for a load that never runs, and
+/// the text of an expression can be anything.
+fn elsewhere(v: &Value) -> Option<Value> {
+    let path = v["item"]["output"]["path"].as_str()?;
+    spt_core::buckets::has_marker(path).then(|| {
+        let mut v = v.clone();
+        v["item"]["output"]["path"] = "/unused".into();
+        v
+    })
+}
+
 /// Whether an item list can have this name.
 fn check_listed(name: &str, op: OpType) -> Result<(), String> {
     if !name.contains(spt_data::UNLISTED) {
@@ -566,6 +584,10 @@ impl ValidatedLoad {
         let listing = (op == OpType::List)
             .then(|| listing::Settings::parse(v))
             .transpose()?;
+        let stage = kind.several().then(|| stages::Settings::parse(v));
+        let stage = stage.transpose()?;
+        let never = kind == StepKind::Weighted && stage.is_some_and(|stage| !stage.has_weight());
+        let elsewhere = never.then(|| elsewhere(v)).flatten();
         let mut mixed = None;
         let items = match (received.items, &mut integrity) {
             (pool, _) if kind == StepKind::Mixed => {
@@ -579,7 +601,7 @@ impl ValidatedLoad {
             (None, Some(integrity)) if op != OpType::Create => {
                 ItemPlan::canonical(v, op.as_str(), integrity.origin.take())?
             }
-            _ => ItemPlan::parse(v, op.as_str())?,
+            _ => ItemPlan::parse(elsewhere.as_ref().unwrap_or(v), op.as_str())?,
         };
         if deletes.is_some() {
             // It has evidence of its own.
@@ -692,9 +714,7 @@ impl ValidatedLoad {
         {
             check_listed(driver::listed_name(&name, mock_root.as_deref()), op)?;
         }
-        let stage = kind.several().then(|| stages::Settings::parse(v));
-        let stage = stage.transpose()?;
-        if kind == StepKind::Weighted && stage.is_some_and(|stage| !stage.has_weight()) {
+        if never {
             metrics.leave_out();
         }
         Ok(Self {
@@ -713,7 +733,9 @@ impl ValidatedLoad {
             batch,
             mock_root,
             versions: target.is_some() && spt_core::versions::are_used(v),
+            tags: target.is_some() && driver::special::has_tags(v),
             target,
+            listed: output.is_some() || received.listed,
             output,
             limits,
             byte_limit,
@@ -791,11 +813,13 @@ impl ValidatedStep {
         let versions = self.loads.iter().any(|load| load.versions);
         // The later loads of a pipeline look at the objects of the first.
         let mut views = Vec::new();
-        let passed_on = self.loads.last().is_some_and(|load| load.output.is_some());
+        let passed_on = self.loads.last().is_some_and(|load| load.listed);
+        let tags = self.loads.iter().any(|load| load.tags);
         for load in self.loads {
             let place = load.place;
+            let tags = load.tags || (place.hands_over() && tags);
             // The last load of a pipeline lists the names of the first one.
-            let listed = (load.output.is_some() && load.integrity.is_none())
+            let listed = (load.listed && load.integrity.is_none())
                 || (place.hands_over() && place.index == 0 && passed_on);
             let op = load.op;
             let opened = load
@@ -805,15 +829,18 @@ impl ValidatedStep {
                 return Ok(None);
             };
             if listed {
-                let base = load.plan.items.base_path().unwrap_or_default();
-                // New objects get versions of their own.
-                let versions = load.plan.versions && op != OpType::Create;
-                let worst = if load.plan.items.has_unlisted(versions) {
+                let items = &load.plan.items;
+                let base = items.base_path().unwrap_or_default();
+                let worst = if items.has_unlisted(versions) {
                     ","
                 } else {
                     &base
                 };
                 check_listed(worst, op).map_err(|reason| place.explain(reason.into()))?;
+                if tags && !versions && items.has_versions() {
+                    let reason = "an item.output.file has the versions of a manifest only with storage.object.versioning=true";
+                    return Err(place.explain(reason.into()));
+                }
             }
             if place.hands_over() && place.index == 0 {
                 // They are taken from the end.
@@ -822,6 +849,12 @@ impl ValidatedStep {
                 load.plan.items = views.pop().expect("the view of the first load");
             }
             loads.push(load);
+        }
+        if self.kind == StepKind::Pipeline
+            && !loads.iter().any(|load| load.repeats)
+            && let Some(last) = loads.last_mut()
+        {
+            last.plan.items.end();
         }
         // A worker may have nothing for any of the weighted loads.
         if participant && loads.iter().all(|load| load.plan.items.is_empty()) {
@@ -884,6 +917,8 @@ impl ValidatedLoad {
             versions,
             target,
             output,
+            tags: _,
+            listed: _,
             mut limits,
             byte_limit,
             metrics,
@@ -969,14 +1004,11 @@ impl ValidatedLoad {
         // A later operation on an object needs to know its version.
         let passes_on = mix.as_ref().is_some_and(mixed::Mix::passes_on);
         let alone = !place.handed() && !place.hands_over();
-        let mut items = if versions && alone && (repeats || passes_on) {
+        let items = if versions && alone && (repeats || passes_on) {
             items.share(0, true).remove(0)
         } else {
             items
         };
-        if !place.hands_over() && !repeats {
-            items.end();
-        }
         let plan = Plan {
             ranges,
             items,

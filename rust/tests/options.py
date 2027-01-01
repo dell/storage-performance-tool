@@ -127,12 +127,15 @@ class Storage(buckets.Storage):
             assert body == VERSIONING.format("<Status>Enabled</Status>").encode(), body
             # v5 has none.
             assert self.headers["Content-MD5"] in (None, hashed("md5")(body)), self.headers.items()
+            if status == "lost":
+                self.close_connection = True
+                return None
             if not status:
                 with server.lock:
                     server.mode.versioning, server.versioned = "Enabled", True
         elif isinstance(state, bytes):
             return self.reply(200, state)
-        self.reply(status or 200, VERSIONING.format(f"<Status>{state}</Status>" if state else "").encode())
+        return self.reply(status or 200, VERSIONING.format(f"<Status>{state}</Status>" if state else "").encode())
 
     def tagging(self):
         path, server = self.target()[0], self.server
@@ -160,7 +163,27 @@ class Storage(buckets.Storage):
 
 
 class Ranged(Storage, ranges.Storage):
-    pass
+    def reply(self, status, data=b"", headers=(), length=None):
+        if status == 206:
+            path, version = self.target()
+            headers = [*headers, ("x-amz-version-id", version or self.server.objects[path][-1][0])]
+        super().reply(status, data, headers, length)
+
+
+class Wrong(Storage):
+    """It says that it has sent the version `new` whatever was asked for."""
+
+    def deliver(self, data, headers):
+        super().deliver(data, [("x-amz-version-id", "new")])
+
+
+class Late(Storage):
+    """The answer about the first object that it gets comes long after the others."""
+
+    def reply(self, status, data=b"", headers=(), length=None):
+        if ("x-amz-version-id", "v1.+=") in headers:
+            time.sleep(0.3)
+        super().reply(status, data, headers, length)
 
 
 class Server(integrity.Server):
@@ -439,7 +462,7 @@ def names_follow_the_versions_of_objects(run, work):
         assert r.named("HEAD") == r.named("DELETE") == names and not r.objects, (r.named("HEAD"), r.named("DELETE"))
         assert r.named("PUT") == sorted(name.partition("~")[0] for name in names), r.named("PUT")
     # A list has them too, for a later run.
-    left = work.with_name("left.csv")
+    left = work.with_name(f"{work.name}-left.csv")
     for op, route in itertools.product(("create", "read"), ([], ["--storage-net-interfaces=lo"])):
         left.unlink(missing_ok=True)
         if op == "create":
@@ -483,10 +506,15 @@ def each_operation_is_on_the_listed_version(run, work):
             storage=Ranged)
     assert r.code == 0 and r.named("GET") == expected and r.total("Size") == 1000, (r.output, r.named("GET"))
     r = run(mixed.script(work, {"get": 50, "stat": 50}, {}, "--load-op-limit-count=100", VERSIONS, pool=manifest), objects=objects, mode=has())
-    assert r.code == 0 and set(r.named()) <= {*expected} and len(r.named("GET")) == 50, (r.output, r.named())
+    assert r.code == 0 and {*r.named("GET")} | {*r.named("HEAD")} <= {*expected} and len(r.named()) == 100, (r.output, r.named())
+    assert r.named("GET") and r.named("HEAD"), r.named()
     # An item list could not have these.
     r = run(engine("read", 10, VERSIONS, f"--item-input-file={manifest}", f"--item-output-file={work}.csv"), objects=objects, mode=has())
     assert r.code == 2 and "an item.output.file cannot list such objects" in r.output and not r.about(), r.output
+    with fleet(work) as workers:
+        r = run(engine("read", 10, VERSIONS, f"--item-input-file={manifest}", f"--item-output-file={work}.csv", *workers.args),
+                objects=objects, mode=has())
+        assert r.code and "an item.output.file cannot list such objects" in r.output and not r.seen, r.output
     # Other steps use the last one, and only a DELETE has the one of its manifest.
     for op, names in ("read", [*objects]), ("delete", expected):
         r = run(engine(op, 10, f"--item-input-file={manifest}"), objects=objects, mode=has())
@@ -509,8 +537,86 @@ def new_objects_do_not_get_the_versions_of_a_list(run, work):
 
 
 @case
+def no_operation_goes_to_another_version(run, work):
+    work.mkdir(exist_ok=True)
+    manifest, left = work / "manifest.csv", work / "left.csv"
+    header, versions = "bucket,key,size,version_id\n", {"storage": {"object": {"versioning": True}}}
+    old = {"/fixture/k": [("old~1", b"x" * 16, {})]}
+    manifest.write_text(header + "fixture,k,16,old~1\n")
+    create, read, delete = stages.load("create", 1, input=stages.file(manifest)), stages.load("read"), stages.load("delete")
+    pipeline = lambda *loads, **item: stages.script(work, "Pipeline", loads, item={"output": {"path": "/fixture"} | item})
+    has = lambda: Has(versioning="Enabled")
+    routes = [], ["--storage-net-interfaces=lo"]
+    # The object has got another version, which only the step with the setting knows.
+    for route in routes:
+        r = run([*pipeline(create, read, delete), *route], objects=old, mode=has())
+        assert r.code == 0 and r.named() == ["/fixture/k"] * 3, (r.output, r.named())
+        left.unlink(missing_ok=True)
+        r = run([*pipeline(create, read, file=str(left)), VERSIONS, *route], objects=old, mode=has())
+        assert r.code == 0 and r.named("GET") == ["/fixture/k~v1.+="], (r.output, r.named())
+        assert left.read_text().startswith("/fixture/k~v1.+=,"), left.read_text()
+    for loads in (create, delete | versions), (create | versions, delete):
+        r = run(pipeline(*loads), objects=old, mode=has())
+        assert r.code == 1 and "every load of a pipeline needs the same storage.object.versioning" in r.output and not r.seen, r.output
+    # A service that sends another one has failed.
+    first = stages.load("read", input=stages.file(manifest))
+    for route in routes:
+        r = run([*pipeline(first, delete), VERSIONS, *route], objects=old, mode=has(), storage=Wrong)
+        said = (r.steps[-1] / "errors.log").read_text()
+        assert r.code == 1 and r.named() == ["/fixture/k~old~1"] and "another version of the object" in said, (r.output, said, r.named())
+    # The answer to a ranged read names the version too.
+    two = {"/fixture/k~1": [("null", b"x" * 16, {}), ("new", b"y" * 16, {})]}
+    manifest.write_text(header + "fixture,k~1,16,\n")
+    size = ["--load-op-read-range-size=4", "--load-op-read-range-offset=0"]
+    for route in routes:
+        left.unlink(missing_ok=True)
+        r = run(engine("read", 1, VERSIONS, *size, *route, f"--item-input-file={manifest}", f"--item-output-file={left}"),
+                objects=two, mode=has(), storage=Ranged)
+        assert r.code == 0 and left.read_text().startswith("/fixture/k~1~new,"), (r.output, left.read_text())
+    ranged = first | {"load": first["load"] | {"op": first["load"]["op"] | {"read": {"range": {"size": 4, "offset": 0}}}}}
+    r = run([*pipeline(ranged, delete), VERSIONS], objects=two, mode=has(), storage=Ranged)
+    assert r.code == 0 and r.named("DELETE") == ["/fixture/k~1~new"], (r.output, r.named())
+
+
+@case
+def a_list_has_the_version_of_the_last_operation(run, work):
+    work.mkdir(exist_ok=True)
+    items, left = work / "items.csv", work / "left.csv"
+    items.write_text("k,0,16,0/0\n")
+    for route in [], ["--storage-net-interfaces=lo"]:
+        left.unlink(missing_ok=True)
+        r = run(engine("create", 2, VERSIONS, "--load-op-recycle-mode=true", *route, f"--item-input-file={items}", f"--item-output-file={left}"),
+                mode=Has(versioning="Enabled"), storage=Late)
+        assert r.code == 0 and left.read_text() == "/fixture/k~v2.+=,0,16,0/0\n", (r.output, left.read_text())
+
+
+@case
+def steps_with_tags_take_versions_from_a_manifest(run, work):
+    work.mkdir(exist_ok=True)
+    manifest, items, left = work / "manifest.csv", work / "items.csv", work / "left.csv"
+    manifest.write_text("bucket,key,size,version_id\nfixture,k,16,old\n")
+    items.write_text("/fixture/k~old,0,16,0/0\n")
+    objects = {"/fixture/k": [("old", b"x" * 16, {})], "/fixture/k~old": [("new", b"y" * 16, {})]}
+    tags = lambda given, *args: engine("update", 1, *tagging(a=1), f"--item-input-file={given}", *args)
+    target = lambda r: [seen.target for seen in r.about()]
+    # As in v5, a list has versions only for steps with versioning.
+    for given, args, expected in ((manifest, [], "k?tagging=&versionId=old"), (items, [], "k~old?tagging="),
+                                  (items, [VERSIONS], "k?tagging=&versionId=old")):
+        r = run(tags(given, *args), objects=objects, mode=Has(versioning="Enabled"))
+        assert r.code == 0 and target(r) == [f"/fixture/{expected}"], (r.output, target(r))
+    listed = f"--item-output-file={left}"
+    for kind in "single", "pipeline":
+        given = tags(manifest, listed) if kind == "single" else stages.script(
+            work, "Pipeline", [stages.load("read", input=stages.file(manifest)), stages.load("update")], *tagging(a=1), listed)
+        r = run(given, objects=objects, mode=Has(versioning="Enabled"))
+        assert r.code and "only with storage.object.versioning=true" in r.output and not r.about() and not left.exists(), (kind, r.output)
+    r = run(tags(manifest, listed, VERSIONS), objects=objects, mode=Has(versioning="Enabled"))
+    assert r.code == 0 and left.read_text() == "/fixture/k~old,0,16,0/0\n", (r.output, left.read_text())
+
+
+@case
 def a_name_can_look_like_one_with_a_version(run, work):
-    left = work.with_name("left.csv")
+    left = work.with_name(f"{work.name}-left.csv")
     for state in "Suspended", "Enabled":
         left.unlink(missing_ok=True)
         r = run(engine("create", 10, VERSIONS, "--item-naming-prefix=a~b", f"--item-output-file={left}"), mode=Has(versioning=state))
@@ -520,6 +626,18 @@ def a_name_can_look_like_one_with_a_version(run, work):
         objects = {path: [(version or "null", data, meta) for version, data, meta in held] for path, held in r.objects.items()}
         r = run(engine("read", 10, VERSIONS, f"--item-input-file={left}"), objects=objects, mode=Has(versioning=state))
         assert r.code == 0 and r.named("GET") == sorted(names) and r.total("CountSucc") == 10, (r.output, r.named("GET"))
+    # What a key starts with is no version, whatever path comes before it.
+    for state in "Suspended", "Enabled":
+        left.unlink(missing_ok=True)
+        r = run(engine("create", 10, VERSIONS, "--item-naming-prefix=~k", f"--item-output-file={left}"), mode=Has(versioning=state))
+        names = sorted(r.objects)
+        assert r.code == 0 and len(names) == 10 and all(name.startswith("/fixture/~k") for name in names), (r.output, names)
+        r = run(engine("create", 10, VERSIONS, f"--item-input-file={left}", path="/copy"), mode=Has(versioning=state))
+        assert r.code == 0 and sorted(r.objects) == ["/copy" + name for name in names], (r.output, sorted(r.objects))
+    bare = work.with_name(f"{work.name}-bare.csv")
+    bare.write_text("~k0,0,1024,0/0\nk~v1,0,1024,0/0\n")
+    r = run(engine("read", 2, VERSIONS, f"--item-input-file={bare}", "--item-input-path=/fixture/sub", path=""))
+    assert sorted(r.named("GET")) == ["/fixture/sub/k~v1", "/fixture/sub/~k0"], (r.output, r.named("GET"))
     # Nobody could find this one in a list.
     for names in "v~{}", "v/{}", "v,{}":
         work.with_name(f"{work.name}.csv").unlink(missing_ok=True)
@@ -556,7 +674,9 @@ def a_bucket_can_get_versions(run, work):
             (document("x" * 70), (), "GET", "WARN", other.format("x" * 64 + "...")),
             (b"<Error/>", (), "GET", "WARN", unread.format("GET ?versioning returned a body that is not a VersioningConfiguration SPT can read")),
             (None, {get: 403}, "GET", "WARN", unread.format("GET ?versioning returned 403")),
-            (None, {put: 503}, "GET PUT", "WARN", "could not enable versioning (PUT ?versioning returned 503); the run goes on un-versioned")):
+            (None, {put: 503}, "GET PUT", "WARN", "could not enable versioning (PUT ?versioning returned 503); the run goes on un-versioned"),
+            (None, {put: "lost"}, "GET PUT", "WARN",
+             "this run may have enabled versioning (the connection failed; the bucket had never been versioned)")):
         for name in VERSIONS, "--storage-net-http-versioning=true":
             r = run(engine("create", 5, name), mode=Has(["fixture"], replies, state))
             about = [method for method, _ in r.versioning()]
@@ -569,7 +689,7 @@ def a_bucket_can_get_versions(run, work):
     assert r.code == 0 and not r.versioning(), r.seen
     # Any load can need them, if it has operations.
     versions = {"storage": {"object": {"versioning": True}}}
-    for kind, loads, asked in (("Pipeline", [stages.load("create", 10), stages.load("read") | versions], True),
+    for kind, loads, asked in (("Pipeline", [stages.load("create", 10) | versions, stages.load("read") | versions], True),
                                ("Weighted", [stages.weighted("create", 50, 10), stages.weighted("create", 50, 10) | versions], True),
                                ("Weighted", [stages.weighted("create", 50, 10), stages.weighted("create", 0, 10) | versions], False)):
         r = run(stages.script(work, kind, loads), mode=Has())
@@ -580,13 +700,20 @@ def a_bucket_can_get_versions(run, work):
 def a_change_of_a_bucket_is_in_the_log_if_the_step_ends(run, work):
     def slow(_):
         time.sleep(1.5)
-    unknown = "bucket fixture: the step ended before the answer to PUT ?versioning, which enables versioning (the bucket had never been versioned)"
+    unknown = ("bucket fixture: this run may have enabled versioning (the step ended before the answer to PUT ?versioning; "
+               "the bucket had never been versioned)")
     has = lambda: Has(replies={("PUT", "fixture?versioning"): slow})
     with fleet(work, 2) as workers:
         for args in [], workers.args:
             r = run(engine("create", 50, VERSIONS, *args), mode=has(), stop=lambda server: server.count["PUT VERSIONING"])
             assert r.code == 1 and r.lines("bucket fixture:", name="errors.log") == [unknown] and not r.objects, (
                 r.code, r.output, r.lines("", name="errors.log"))
+        # Nobody asks again while the step runs.
+        refused = Has(replies={("PUT", "fixture?versioning"): lambda n: n <= 2 and 403})
+        r = run(engine("create", 50, VERSIONS, *workers.args), mode=refused)
+        said, = r.lines("bucket fixture:", name="errors.log")
+        assert r.code == 0 and "could not enable versioning" in said and r.count["GET VERSIONING"] == r.count["PUT VERSIONING"] == 2, (
+            r.output, said, r.versioning())
         # A worker cannot change it, and the others can.
         for refused in 1, 2:
             mode = Has(replies={("PUT", "fixture?versioning"): lambda n: n == refused and 403})

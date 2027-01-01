@@ -299,6 +299,8 @@ pub enum RequestError {
     WrongVersion,
     /// The server named a version that an item list cannot have.
     Unnamed,
+    /// The answer is about another version than the one that was asked for.
+    OtherVersion,
     /// The object is intact, but it is not the one that was selected.
     WrongSize,
     /// A page of a listing that cannot be trusted, and why.
@@ -333,6 +335,9 @@ impl fmt::Display for RequestError {
             Self::Transport => f.write_str("transport failure"),
             Self::WrongVersion => f.write_str("the server returned another object version"),
             Self::Unnamed => f.write_str("the version of the object has an unusable name"),
+            Self::OtherVersion => {
+                f.write_str("the answer is about another version of the object than the request")
+            }
             Self::WrongSize => f.write_str("the object has another size than in its manifest"),
             Self::Listing(reason) => write!(f, "invalid object listing, {reason}"),
             Self::Range(reason) => write!(f, "invalid answer to a ranged read, {reason}"),

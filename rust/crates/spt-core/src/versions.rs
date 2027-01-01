@@ -20,12 +20,17 @@ pub fn can_be_listed(version: &str) -> bool {
     !version.contains(|c: char| c.is_control() || matches!(c, '~' | '/' | ','))
 }
 
-/// The path of an object in an item list, and its version, which is empty if
-/// it has none there.
+/// The name of an object as an item list has it, with its bucket or only the
+/// end of its key, and its version, which is empty if it has none there. Do
+/// this before the name gets a path of the step: what is a key of its own in
+/// the list must not become a version.
 pub fn split(name: &str) -> (&str, &str) {
     let has_key = |path: &str| {
         let parts = path.trim_start_matches('/').split_once('/');
-        parts.is_some_and(|(_, key)| !key.is_empty())
+        match parts {
+            Some((_, key)) => !key.is_empty(),
+            None => !path.is_empty() && !path.starts_with('/'),
+        }
     };
     match name.rsplit_once('~') {
         Some((path, version)) if !version.is_empty() && !version.contains('/') && has_key(path) => {
@@ -63,6 +68,8 @@ mod tests {
             ("/b/k~/x", ("/b/k~/x", "")),
             ("/b/~v", ("/b/~v", "")),
             ("/b~v", ("/b~v", "")),
+            ("b/~v", ("b/~v", "")),
+            ("k~v", ("k", "v")),
             ("~v", ("~v", "")),
             ("", ("", "")),
         ] {

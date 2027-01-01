@@ -463,7 +463,7 @@ impl Connection for Lane {
         };
         // Of a mixed step, only what it created.
         if special && self.op == plan.op {
-            plan.keep_version(self.index, &mut self.path, &self.version);
+            plan.keep_version(self.number, self.index, &mut self.path, &self.version);
         }
         if let Some(output) = plan.output.as_ref().filter(|_| self.op == plan.op) {
             plan.keep(output, self.number, self.index, &self.path, self.size)?;
@@ -549,7 +549,7 @@ impl Carrier for Lane {
     async fn read(
         &mut self,
         path: &str,
-        version: &str,
+        version: &mut String,
         span: Span,
         reply: &mut Reply,
     ) -> Result<(), RequestError> {

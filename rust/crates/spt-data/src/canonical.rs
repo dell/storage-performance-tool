@@ -30,6 +30,8 @@ pub(crate) struct Canonical {
     unlisted: bool,
     /// It cannot have each version.
     unversioned: bool,
+    /// There are any.
+    versioned: bool,
     buckets: Buckets,
     /// Who has committed it, if that was asked for.
     claim: Option<Completion>,
@@ -162,7 +164,7 @@ impl Canonical {
         let mut cached = resident(length);
         let mut starts = Starts::new();
         let mut sizes = SizeBounds::default();
-        let (mut unlisted, mut unversioned) = (false, false);
+        let (mut unlisted, mut unversioned, mut versioned) = (false, false, false);
         let mut buckets = Buckets::default();
         let changed = "the integrity manifest changed while it was read";
         // Offsets are relative to the file, so keep the header as well.
@@ -174,6 +176,7 @@ impl Canonical {
             sizes.record(record.size);
             unlisted |= record.key.contains(UNLISTED) || record.bucket.contains(UNLISTED);
             unversioned |= !versions::can_be_listed(&record.version);
+            versioned |= !record.version.is_empty();
             buckets.add(&record.bucket);
             if let Some(bytes) = &mut cached {
                 if bytes.is_empty() {
@@ -196,6 +199,7 @@ impl Canonical {
             sizes,
             unlisted,
             unversioned,
+            versioned,
             buckets,
             claim: None,
         };
@@ -212,6 +216,10 @@ impl Canonical {
 
     pub(crate) fn has_unlisted(&self, versions: bool) -> bool {
         self.unlisted || (versions && self.unversioned)
+    }
+
+    pub(crate) fn has_versions(&self) -> bool {
+        self.versioned
     }
 
     pub(crate) fn record(&self, index: u64) -> Result<Record, String> {
