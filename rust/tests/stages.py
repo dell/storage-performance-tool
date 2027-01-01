@@ -562,6 +562,10 @@ def the_path_of_a_mock_is_not_in_its_item_list(run, work):
                 r = run(script(work, "", [], names, *more, item=item, storage={"driver": {"type": "dummy-mock"}}))
                 assert r.code == 0 and len(listed(out)) == 6, (names, r.output)
                 assert not any("/" in name for name in listed(out)), listed(out)
+        items.write_text("k0,0,10,0/0\n/,0,10,0/0\n"), out.unlink()
+        r = run(script(work, "", [], f"--item-input-file={items}", *workers.args, item=item,
+                       storage={"driver": {"type": "dummy-mock"}}))
+        assert r.code == 1 and "an object without a name" in r.output and not out.exists(), r.output
 
 
 @case
