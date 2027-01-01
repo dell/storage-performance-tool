@@ -236,20 +236,44 @@ impl Config {
     /// bucket. Otherwise a directory of the objects would take its place.
     /// Nobody needs it if a list names the buckets.
     pub fn settle_output(&mut self, known: &mut HashMap<String, String>) -> Result<(), String> {
-        let path = self.values["item"]["output"]["path"].as_str();
-        let Some(path) = path.filter(|path| path.contains("%{") && !expression::dynamic(path))
-        else {
-            return Ok(());
-        };
-        let mut give = |text: &str| {
+        let path = self.settled_output(|text, environment| {
             if let Some(known) = known.get(text) {
-                return Ok::<_, String>(known.clone());
+                return Ok(known.clone());
             }
-            let value = evaluate(OUTPUT, text, &self.environment)?;
+            let value = evaluate(OUTPUT, text, environment)?;
             let value = value.as_str().unwrap_or_default().to_owned();
             known.insert(text.to_owned(), value.clone());
             Ok(value)
+        })?;
+        if let Some(path) = path {
+            *self.output_path() = path.into();
+        }
+        Ok(())
+    }
+
+    /// The same for a step or load that creates nothing itself. It only has
+    /// what the texts gave others.
+    pub fn share_output(&mut self, known: &HashMap<String, String>) {
+        let path = self.settled_output(|text, _| known.get(text).cloned().ok_or_else(String::new));
+        if let Ok(Some(path)) = path {
+            *self.output_path() = path.into();
+        }
+    }
+
+    /// The path with what `give` has for each of its texts, if it needs that.
+    fn settled_output(
+        &self,
+        mut give: impl FnMut(&str, &Environment) -> Result<String, String>,
+    ) -> Result<Option<String>, String> {
+        let path = self.values["item"]["output"]["path"].as_str();
+        let Some(path) = path.filter(|path| path.contains("%{") && !expression::dynamic(path))
+        else {
+            return Ok(None);
         };
+        if path.len() > expression::LIMIT {
+            return Err(format!("expression too large in {OUTPUT}"));
+        }
+        let mut give = |text: &str| give(text, &self.environment);
         let s3 = spt_core::uses_s3(&self.values);
         let names = self.values["storage"]["targetBucket"]["names"].as_array();
         let listed = names.and_then(|names| names.first()).and_then(text);
@@ -280,9 +304,7 @@ impl Config {
                 name
             }
         };
-        let path = format!("{slashes}{name}{}", give(rest)?);
-        *self.output_path() = path.into();
-        Ok(())
+        Ok(Some(format!("{slashes}{name}{}", give(rest)?)))
     }
 
     fn commit(&mut self, next: Value, seed: NamingSeed) -> Result<(), String> {
