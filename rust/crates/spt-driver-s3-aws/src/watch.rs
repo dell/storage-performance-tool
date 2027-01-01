@@ -88,6 +88,8 @@ pub struct State {
     connection: Option<CaptureSmithyConnection>,
     /// How many attempts before the last one ended like that.
     pub doubts: u64,
+    /// What the target last said when it refused an attempt.
+    refusal: Option<u16>,
 }
 
 impl State {
@@ -98,12 +100,16 @@ impl State {
         self.open && connection.is_none_or(|connection| connection.get().is_some())
     }
 
-    /// What a request without an answer has come to.
+    /// What a request has come to whose last attempt has no answer. If the
+    /// target has refused all those that reached it, this is what it said.
     pub fn silence(&self) -> RequestError {
-        if self.doubt() || self.doubts > 0 || self.status != 0 {
-            RequestError::Transport
-        } else {
-            RequestError::Unsent
+        if self.doubt() || self.doubts > 0 {
+            return RequestError::Transport;
+        }
+        match self.refusal {
+            Some(status) => RequestError::Http(status),
+            None if self.status != 0 => RequestError::Transport,
+            None => RequestError::Unsent,
         }
     }
 
@@ -279,6 +285,9 @@ impl HttpConnector for Watched {
                 state.headers = response.headers().clone();
                 state.whole = response.body().is_end_stream();
                 let refused = !(200..300).contains(&state.status);
+                if refused {
+                    state.refusal = Some(state.status);
+                }
                 state.keeps |= refused;
                 state.open = !refused && !state.whole;
             }

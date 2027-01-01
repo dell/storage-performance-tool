@@ -543,7 +543,8 @@ fn completed(number: u32, etag: &str, kind: Checksum, sum: Option<&str>) -> Comp
 struct Start<'a> {
     lane: &'a Lane,
     exchange: &'a Exchange,
-    /// Somebody knows what the last attempt has done.
+    /// Somebody knows what the last attempt has done, or says for the request
+    /// that it got no answer.
     known: bool,
 }
 
@@ -551,7 +552,8 @@ impl Drop for Start<'_> {
     fn drop(&mut self) {
         let state = self.exchange.state();
         let last = state.doubt() || (200..300).contains(&state.status);
-        let unknown = state.doubts + u64::from(last && !self.known);
+        let told = self.known && (last || state.status == 0);
+        let unknown = (state.doubts + u64::from(last)).saturating_sub(u64::from(told));
         self.lane.shared.unknown.fetch_add(unknown, Relaxed);
     }
 }

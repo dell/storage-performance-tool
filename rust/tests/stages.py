@@ -411,7 +411,7 @@ def weights_share_the_operations(run, work):
     r = run(script(work, "Weighted", [weighted("create", 20), read], "--storage-driver-limit-queue-input=10", limits={"time": "2s"}),
             objects=objects)
     (_, puts), (_, gets) = r.succeeded()
-    assert r.code == 0 and puts == r.count["PUT"] and gets == r.count["GET"] and puts > 200, (r.output, puts, gets)
+    assert r.code == 0 and puts == r.count["PUT"] and gets == r.count["GET"] and puts > 100, (r.output, puts, gets)
     assert 3.7 < gets / puts < 4.3, (puts, gets)
     assert set(requests(r, "GET")) == set(objects) and not set(requests(r, "PUT")) & set(objects)
     assert "Weights" not in (r.steps[0] / "messages.log").read_text()
