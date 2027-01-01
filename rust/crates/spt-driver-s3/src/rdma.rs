@@ -301,6 +301,7 @@ mod tests {
                 version: id,
                 headers: &meta[..headers],
                 sha256: None,
+                part: None,
             };
             let mut encoded = String::new();
             let proposal = Proposal {

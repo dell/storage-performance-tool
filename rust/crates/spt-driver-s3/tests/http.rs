@@ -1,5 +1,8 @@
 use serde_json::json;
-use spt_driver_s3::{Client, ClientConfig, Object, RequestError, Visitor};
+use spt_driver_s3::{
+    Client, ClientConfig, Object, RequestError, Visitor,
+    multipart::{self, Action, Part},
+};
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
@@ -166,10 +169,8 @@ async fn object_requests_carry_metadata_and_versions() {
     let headers =
         [("x-amz-meta-a", "1"), ("x-amz-meta-b", "2")].map(|(k, v)| (k.to_owned(), v.to_owned()));
     let mut object = Object {
-        path: "/bucket/a",
-        version: "",
         headers: &headers,
-        sha256: None,
+        ..Object::plain("/bucket/a")
     };
     let mut put = Reply::default();
     let sent = client
@@ -386,3 +387,96 @@ async fn replace_idle_socket_but_never_replay_an_in_flight_write() {
 #[cfg(feature = "rdma")]
 #[path = "http/rdma.rs"]
 mod rdma;
+
+#[tokio::test]
+async fn an_object_can_go_up_in_parts() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut client = ClientConfig::from_config(&json!({"storage":{
+        "net":{"node":{"addrs":["127.0.0.1"], "port":listener.local_addr().unwrap().port()}},
+        "driver":{"type":"s3"}, "checksum":{"algorithm":"crc32", "enabled":true},
+        "auth":{"version":4, "uid":"example", "secret":"sample"}
+    }}))
+    .unwrap()
+    .client();
+    let peer = tokio::spawn(async move {
+        let mut stream = BufReader::new(listener.accept().await.unwrap().0);
+        for (line, body, holds, answer) in [
+            (
+                "POST /bucket/a%20b?uploads= HTTP/1.1",
+                "",
+                "\r\nx-amz-checksum-algorithm:CRC32\r\nx-amz-date:",
+                "200 OK\r\n\r\n<Started><UploadId>a+b</UploadId></Started>",
+            ),
+            (
+                "PUT /bucket/a%20b?partNumber=2&uploadId=a%2Bb HTTP/1.1",
+                "Hello world",
+                "\r\nx-amz-checksum-crc32:i9aeUg==\r\nx-amz-date:",
+                "200 OK\r\nETag: \"e\"\r\nx-amz-checksum-crc32: i9aeUg==\r\n\r\n",
+            ),
+            (
+                "POST /bucket/a%20b?uploadId=a%2Bb HTTP/1.1",
+                "<Parts/>",
+                "\r\nContent-Length: 8\r\n",
+                "200 OK\r\nx-amz-version-id: v1\r\n\r\n",
+            ),
+            (
+                "POST /bucket/a%20b?uploadId=a%2Bb HTTP/1.1",
+                "<Parts/>",
+                "\r\nContent-Length: 8\r\n",
+                "200 OK\r\n\r\n\n <Error><Code>InvalidPart</Code></Error>  \n",
+            ),
+            (
+                "DELETE /bucket/a%20b?uploadId=a%2Bb HTTP/1.1",
+                "",
+                "\r\nContent-Length: 0\r\n",
+                "204 No Content\r\n\r\n",
+            ),
+        ] {
+            let head = request(&mut stream).await;
+            assert!(head.starts_with(&format!("{line}\r\n")), "{head}");
+            assert!(head.contains(holds), "{head}");
+            assert!(!head.contains("Content-Type") && !head.contains("Content-MD5"));
+            let mut sent = vec![0; body.len()];
+            stream.read_exact(&mut sent).await.unwrap();
+            assert_eq!(sent, body.as_bytes());
+            let (head, body) = answer.split_once("\r\n\r\n").unwrap();
+            let length = body.len();
+            let answer = format!("HTTP/1.1 {head}\r\nContent-Length: {length}\r\n\r\n{body}");
+            stream.write_all(answer.as_bytes()).await.unwrap();
+        }
+    });
+    let path = "/bucket/a b";
+    let mut reply = multipart::Reply::default();
+    let start = Action::Start { headers: &[] };
+    let started = client.manage_upload::<false>(path, start, &mut reply);
+    assert_eq!(started.await, Ok(()));
+    let upload = &*reply.upload().unwrap();
+    assert_eq!(upload, "a+b");
+    let (part, mut reply) = (Part { number: 2, upload }, multipart::Reply::default());
+    let sent = client.put_part::<false>(path, part, b"Hello world", &mut reply);
+    assert_eq!(sent.await, Ok(11));
+    let receipt = reply.receipt().unwrap();
+    assert_eq!(
+        multipart::document([(2, &receipt)].into_iter()),
+        "<CompleteMultipartUpload>\n\t<Part>\n\t\t<PartNumber>2</PartNumber>\n\t\t<ETag>\"e\"</ETag>\n\t\t<ChecksumCRC32>i9aeUg==</ChecksumCRC32>\n\t</Part>\n</CompleteMultipartUpload>"
+    );
+    let document = "<Parts/>";
+    let complete = Action::Complete { upload, document };
+    let mut reply = multipart::Reply::default();
+    let completed = client.manage_upload::<false>(path, complete, &mut reply);
+    assert_eq!(completed.await, Ok(()));
+    let mut version = String::new();
+    reply.named.replace(&mut version).unwrap();
+    assert_eq!(version, "v1");
+    let mut reply = multipart::Reply::default();
+    let completed = client.manage_upload::<false>(path, complete, &mut reply);
+    let refused = RequestError::Refused { passes: false };
+    assert_eq!(completed.await, Err(refused));
+    assert_eq!(reply.refusal().unwrap().code, "InvalidPart");
+    let abort = Action::Abort { upload };
+    let aborted = client.manage_upload::<false>(path, abort, &mut reply);
+    assert_eq!(aborted.await, Ok(()));
+    let bucket = client.manage_upload::<false>("/bucket", abort, &mut reply);
+    assert_eq!(bucket.await, Err(RequestError::Transport));
+    peer.await.unwrap();
+}

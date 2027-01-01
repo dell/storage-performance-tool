@@ -1,0 +1,489 @@
+//! The requests of an upload in several parts, and what their answers say, as
+//! the S3 driver of v5 has it.
+
+use crate::{
+    Client, Named, Object, RequestError, encode,
+    list::{next, reader},
+    signing::{Names, Payload, Query},
+};
+use quick_xml::{escape::resolve_predefined_entity, events::Event};
+use spt_http::Visitor;
+use std::{fmt::Display, fmt::Write, time::SystemTime};
+
+/// What an answer says is at its start. The rest does not matter.
+const MAX_BYTES: usize = 64 << 10;
+/// So much of it can say that an upload was not completed after all.
+const ERROR_BYTES: usize = 4 << 10;
+/// The longest code that a log shows.
+const MAX_CODE: usize = 64;
+/// Errors that can go away by themselves.
+const PASSING: [&str; 4] = [
+    "InternalError",
+    "ServiceUnavailable",
+    "SlowDown",
+    "RequestTimeout",
+];
+
+/// A part of an object, which an upload puts together.
+#[derive(Clone, Copy)]
+pub struct Part<'a> {
+    /// The first one has 1.
+    pub number: u32,
+    /// The raw ID of the upload.
+    pub upload: &'a str,
+}
+
+impl Part<'_> {
+    pub(super) fn query<'b>(&self, text: &'b mut String) -> Query<'b> {
+        query(text, Some(self.number), self.upload)
+    }
+}
+
+/// `text` gets the encoded arguments, and after those what version 2 signs.
+fn query<'a>(text: &'a mut String, number: Option<u32>, upload: &str) -> Query<'a> {
+    text.clear();
+    let mut of = |start: &str, add: fn(&str, &mut String)| {
+        text.push_str(start);
+        if let Some(number) = number {
+            write!(text, "partNumber={number}&").unwrap();
+        }
+        text.push_str("uploadId=");
+        add(upload, text);
+        text.len()
+    };
+    let end = of("", encode::<false>);
+    of("?", |upload, text| text.push_str(upload));
+    let (encoded, resource) = text.split_at(end);
+    Query {
+        encoded,
+        resource: ("", resource),
+    }
+}
+
+/// A request about an upload, which has none of the object's data.
+#[derive(Clone, Copy)]
+pub enum Action<'a> {
+    /// Start one. The object gets these headers, whose lower-case names come
+    /// after `x-amz-date` and are in alphabetical order.
+    Start { headers: &'a [(String, String)] },
+    /// Put the parts in this [document] together.
+    Complete { upload: &'a str, document: &'a str },
+    /// Drop all of it.
+    Abort { upload: &'a str },
+}
+
+/// What the target said about a part that it has.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Receipt {
+    etag: String,
+    /// With the name of its element in the document.
+    checksum: Option<(&'static str, String)>,
+}
+
+impl Receipt {
+    /// What it adds to the memory that an upload needs.
+    pub fn is_empty(&self) -> bool {
+        self.etag.is_empty()
+    }
+}
+
+/// What completes an upload of these parts, as v5 writes it.
+pub fn document<'a>(parts: impl Iterator<Item = (u32, &'a Receipt)>) -> String {
+    let mut text = String::from("<CompleteMultipartUpload>\n");
+    for (number, receipt) in parts {
+        write!(
+            text,
+            "\t<Part>\n\t\t<PartNumber>{number}</PartNumber>\n\t\t<ETag>"
+        )
+        .unwrap();
+        escape(&receipt.etag, &mut text);
+        text.push_str("</ETag>");
+        if let Some((name, value)) = &receipt.checksum {
+            write!(text, "\n\t\t<{name}>").unwrap();
+            escape(value, &mut text);
+            write!(text, "</{name}>").unwrap();
+        }
+        text.push_str("\n\t</Part>\n");
+    }
+    text.push_str("</CompleteMultipartUpload>");
+    text
+}
+
+/// An ETag has quotes, which are plain text there.
+fn escape(text: &str, out: &mut String) {
+    for c in text.chars() {
+        match c {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            c => out.push(c),
+        }
+    }
+}
+
+struct Errand<'a> {
+    length: usize,
+    headers: &'a [(String, String)],
+    query: Query<'a>,
+    starts: bool,
+}
+
+impl Payload for Errand<'_> {
+    const EXTRA: bool = true;
+    const WHOLE: bool = false;
+
+    fn length(&self) -> usize {
+        self.length
+    }
+
+    fn signed(&self) -> impl Display {
+        Names(self.headers)
+    }
+
+    fn each<'a>(&'a self, visit: &mut impl FnMut(&'a str, &'a str)) {
+        self.headers.iter().for_each(|(k, v)| visit(k, v));
+    }
+
+    fn query(&self) -> Option<Query<'_>> {
+        Some(self.query)
+    }
+
+    fn starts_upload(&self) -> bool {
+        self.starts
+    }
+}
+
+/// Why the target did not complete an upload, although its status said so.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Refusal {
+    /// For a log.
+    pub code: String,
+    /// Whether another upload may do better.
+    pub passes: bool,
+}
+
+/// The answer to one of these requests.
+#[derive(Default)]
+pub struct Reply {
+    pub named: Named,
+    etag: Option<String>,
+    checksum: Option<String>,
+    /// The header and the element of the checksum that a part has.
+    wanted: Option<(&'static str, &'static str)>,
+    body: Vec<u8>,
+    refusal: Option<Refusal>,
+}
+
+impl Visitor for Reply {
+    fn header(&mut self, name: &str, raw: &[u8]) {
+        let text = || String::from_utf8_lossy(raw.trim_ascii()).into_owned();
+        if name.eq_ignore_ascii_case("etag") {
+            self.etag = Some(text());
+        } else if self
+            .wanted
+            .is_some_and(|(header, _)| name.eq_ignore_ascii_case(header))
+        {
+            self.checksum = Some(text());
+        } else {
+            self.named.header(name, raw);
+        }
+    }
+
+    fn body(&mut self, part: &[u8]) {
+        let room = MAX_BYTES - self.body.len();
+        self.body.extend_from_slice(&part[..part.len().min(room)]);
+    }
+}
+
+impl Reply {
+    /// What completing the upload needs to know about the part.
+    pub fn receipt(&mut self) -> Result<Receipt, RequestError> {
+        let etag = self.etag.take().filter(|etag| !etag.is_empty());
+        let checksum = self.checksum.take();
+        Ok(Receipt {
+            etag: etag.ok_or(RequestError::NoETag)?,
+            checksum: self.wanted.map(|(_, element)| element).zip(checksum),
+        })
+    }
+
+    /// The ID of the upload that was started.
+    pub fn upload(&self) -> Result<String, RequestError> {
+        let id = upload_id(&self.body).filter(|id| !id.trim().is_empty());
+        id.ok_or(RequestError::NoUpload)
+    }
+
+    /// Only after [RequestError::Refused].
+    pub fn refusal(&mut self) -> Option<Refusal> {
+        self.refusal.take()
+    }
+}
+
+/// The text of the first element with this name.
+fn upload_id(text: &[u8]) -> Option<String> {
+    let mut reader = reader(std::str::from_utf8(text).ok()?);
+    let mut id: Option<String> = None;
+    loop {
+        let part = match next(&mut reader)? {
+            Event::Start(tag) if id.is_none() => {
+                if tag.local_name().into_inner() == "UploadId" {
+                    id = Some(String::new());
+                }
+                continue;
+            }
+            Event::End(_) if id.is_some() => return id,
+            Event::Start(_) | Event::Eof => return None,
+            Event::Text(text) => text.xml10_content(),
+            Event::CData(text) => text.xml10_content(),
+            Event::GeneralRef(name) => match name.resolve_char_ref().ok()? {
+                Some(c) => c.to_string().into(),
+                None => resolve_predefined_entity(&name)?.into(),
+            },
+            _ => continue,
+        };
+        if let Some(id) = &mut id {
+            id.push_str(&part);
+        }
+    }
+}
+
+/// Whether an answer with a good status is an error document. S3 can find out
+/// late that it cannot complete an upload, and keeps the connection open with
+/// spaces until then.
+fn refusal(body: &[u8]) -> Option<Refusal> {
+    let body = &body[..body.len().min(ERROR_BYTES)];
+    let mut rest = body.trim_ascii_start();
+    if let Some(declaration) = rest.strip_prefix(b"<?xml") {
+        let end = find(declaration, b"?>")?;
+        rest = declaration[end + 2..].trim_ascii_start();
+    }
+    let rest = rest.strip_prefix(b"<Error")?;
+    if !matches!(rest.first()?, b'>' | b'/' | b' ' | b'\t' | b'\r' | b'\n') {
+        return None;
+    }
+    let code = find(rest, b"<Code>").and_then(|at| {
+        let value = &rest[at + b"<Code>".len()..];
+        let value = value[..find(value, b"<")?].trim_ascii();
+        (!value.is_empty()).then(|| String::from_utf8_lossy(value))
+    });
+    let passes = code
+        .as_ref()
+        .is_none_or(|code| PASSING.contains(&code.as_ref()));
+    let plain = |c: char| c.is_ascii_alphanumeric() || "._-".contains(c);
+    let code = match code {
+        None => "(missing)".into(),
+        Some(code) if code.len() <= MAX_CODE && code.chars().all(plain) => code.into_owned(),
+        Some(_) => "(unreadable)".into(),
+    };
+    Some(Refusal { code, passes })
+}
+
+fn find(text: &[u8], what: &[u8]) -> Option<usize> {
+    text.windows(what.len()).position(|part| part == what)
+}
+
+impl Client {
+    /// For the answer to an offer of a part, which another request makes.
+    #[cfg_attr(not(feature = "rdma"), allow(dead_code))]
+    pub fn expect_part(&self, reply: &mut Reply) {
+        let options = self.credentials.options.as_ref();
+        let checksum = options.and_then(|options| options.checksum);
+        reply.wanted = checksum.map(|kind| (kind.header(), kind.element()));
+    }
+
+    /// Put `content` at the target as a part of the object at `path`.
+    pub async fn put_part<const ACQUIRED: bool>(
+        &mut self,
+        path: &str,
+        part: Part<'_>,
+        content: &[u8],
+        reply: &mut Reply,
+    ) -> Result<u64, RequestError> {
+        self.expect_part(reply);
+        let object = Object {
+            part: Some(part),
+            ..Object::plain(path)
+        };
+        self.request_object::<ACQUIRED>("PUT", object, content, reply)
+            .await
+    }
+
+    /// Start, complete or abort an upload of the object at `path`.
+    pub async fn manage_upload<const ACQUIRED: bool>(
+        &mut self,
+        path: &str,
+        action: Action<'_>,
+        reply: &mut Reply,
+    ) -> Result<(), RequestError> {
+        if self
+            .prepare_path("PUT", path, &[])
+            .map_err(|_| RequestError::Transport)?
+        {
+            return Err(RequestError::Transport);
+        }
+        self.acquire::<ACQUIRED>().await?;
+        let (method, query, body, headers) = match action {
+            Action::Start { headers } => {
+                let all = Query {
+                    encoded: "uploads=",
+                    resource: ("?uploads", ""),
+                };
+                ("POST", all, "", headers)
+            }
+            Action::Complete { upload, document } => {
+                let query = query(&mut self.query, None, upload);
+                ("POST", query, document, &[] as &[_])
+            }
+            Action::Abort { upload } => {
+                ("DELETE", query(&mut self.query, None, upload), "", &[] as _)
+            }
+        };
+        let errand = Errand {
+            length: body.len(),
+            headers,
+            query,
+            starts: matches!(action, Action::Start { .. }),
+        };
+        self.signer.headers(
+            &self.credentials,
+            method,
+            &self.path,
+            errand,
+            SystemTime::now(),
+            &mut self.head,
+        );
+        match self.exchange(body.as_bytes(), reply).await?.status {
+            200..300 => {}
+            status => return Err(RequestError::Http(status)),
+        }
+        if let Action::Complete { .. } = action
+            && let Some(refusal) = refusal(&reply.body)
+        {
+            let passes = refusal.passes;
+            reply.refusal = Some(refusal);
+            return Err(RequestError::Refused { passes });
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_arguments_of_a_part_are_signed_as_they_are() {
+        let mut text = String::from("old");
+        let part = Part {
+            number: 10,
+            upload: "a/b+c~d",
+        };
+        let Query { encoded, resource } = part.query(&mut text);
+        assert_eq!(encoded, "partNumber=10&uploadId=a%2Fb%2Bc~d");
+        assert_eq!(resource, ("", "?partNumber=10&uploadId=a/b+c~d"));
+        let Query { encoded, resource } = query(&mut text, None, "x=");
+        assert_eq!((encoded, resource.1), ("uploadId=x%3D", "?uploadId=x="));
+    }
+
+    #[test]
+    fn a_document_has_each_part_as_the_target_named_it() {
+        let receipt = |etag: &str, checksum: Option<&str>| Receipt {
+            etag: etag.into(),
+            checksum: checksum.map(|text| ("ChecksumCRC32", text.into())),
+        };
+        let parts = [receipt("\"ab-1\"", None), receipt("<&>", Some("i9aeUg=="))];
+        assert_eq!(
+            document((1..).zip(&parts)),
+            "<CompleteMultipartUpload>\n\
+             \t<Part>\n\t\t<PartNumber>1</PartNumber>\n\t\t<ETag>\"ab-1\"</ETag>\n\t</Part>\n\
+             \t<Part>\n\t\t<PartNumber>2</PartNumber>\n\t\t<ETag>&lt;&amp;&gt;</ETag>\n\
+             \t\t<ChecksumCRC32>i9aeUg==</ChecksumCRC32>\n\t</Part>\n</CompleteMultipartUpload>"
+        );
+    }
+
+    #[test]
+    fn an_upload_has_the_id_of_the_answer() {
+        let id = |text: &str| {
+            let mut reply = Reply::default();
+            reply.body(text.as_bytes());
+            reply.upload().ok()
+        };
+        let root = |inside: &str| {
+            format!(
+                "<?xml version=\"1.0\"?>\n<InitiateMultipartUploadResult xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"><Bucket>b</Bucket><Key>UploadId</Key>{inside}</InitiateMultipartUploadResult>"
+            )
+        };
+        for (text, expected) in [
+            (root("<UploadId>a+b/c=</UploadId>"), Some("a+b/c=")),
+            (root("<UploadId>a&amp;&#98;</UploadId>"), Some("a&b")),
+            (root("<a:UploadId>1</a:UploadId>"), Some("1")),
+            (root("<UploadId/>"), None),
+            (root("<UploadId> </UploadId>"), None),
+            (root("<UploadId>1<a/></UploadId>"), None),
+            (root(""), None),
+            ("<UploadId>cut".into(), None),
+            ("".into(), None),
+        ] {
+            assert_eq!(id(&text).as_deref(), expected, "{text}");
+        }
+    }
+
+    #[test]
+    fn a_completed_upload_can_be_refused_late() {
+        let of = |text: &str| refusal(text.as_bytes()).map(|r| (r.code, r.passes));
+        let found = |code: &str, passes| Some((code.to_owned(), passes));
+        for (text, expected) in [
+            ("", None),
+            (" \n ", None),
+            (
+                "<CompleteMultipartUploadResult><Code>a</Code></CompleteMultipartUploadResult>",
+                None,
+            ),
+            ("<Errors><Code>InternalError</Code></Errors>", None),
+            ("<Error", None),
+            ("<?xml version=\"1.0\"", None),
+            (
+                "  \r\n<?xml version=\"1.0\"?>\n<Error><Code> InternalError </Code></Error>",
+                found("InternalError", true),
+            ),
+            (
+                "<Error><Code>SlowDown</Code></Error>",
+                found("SlowDown", true),
+            ),
+            (
+                "<Error a='b'><Code>InvalidPart</Code></Error>",
+                found("InvalidPart", false),
+            ),
+            ("<Error><Code></Code></Error>", found("(missing)", true)),
+            ("<Error/>", found("(missing)", true)),
+            ("<Error><Code>Cut", found("(missing)", true)),
+            (
+                "<Error><Code>a b</Code></Error>",
+                found("(unreadable)", false),
+            ),
+        ] {
+            assert_eq!(of(text), expected, "{text}");
+        }
+        let long = format!("<Error><Code>{}</Code></Error>", "a".repeat(65));
+        assert_eq!(of(&long), found("(unreadable)", false));
+        let late = format!("{}<Error><Code>a</Code></Error>", " ".repeat(ERROR_BYTES));
+        assert_eq!(of(&late), None);
+    }
+
+    #[test]
+    fn a_part_needs_its_etag() {
+        let mut reply = Reply {
+            wanted: Some(("x-amz-checksum-sha1", "ChecksumSHA1")),
+            ..Reply::default()
+        };
+        reply.header("x-amz-checksum-sha1", b" s ");
+        assert_eq!(reply.receipt(), Err(RequestError::NoETag));
+        reply.header("ETAG", b"  ");
+        assert_eq!(reply.receipt(), Err(RequestError::NoETag));
+        reply.header("ETag", b" \"a\" ");
+        reply.header("X-Amz-Checksum-SHA1", b" s ");
+        reply.header("x-amz-checksum-crc32", b"c");
+        let receipt = reply.receipt().unwrap();
+        assert_eq!(receipt.etag, "\"a\"");
+        assert_eq!(receipt.checksum, Some(("ChecksumSHA1", "s".into())));
+    }
+}

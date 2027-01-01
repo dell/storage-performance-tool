@@ -5,6 +5,7 @@
 mod config;
 pub mod delete;
 pub mod list;
+pub mod multipart;
 mod options;
 pub mod range;
 #[cfg(feature = "rdma")]
@@ -255,6 +256,8 @@ pub struct Object<'a> {
     pub headers: &'a [(String, String)],
     /// The digest of its content if that is known.
     pub sha256: Option<&'a [u8; 32]>,
+    /// Only a part of it, for a PUT. That names no version.
+    pub part: Option<multipart::Part<'a>>,
 }
 
 impl<'a> Object<'a> {
@@ -265,6 +268,7 @@ impl<'a> Object<'a> {
             version: "",
             headers: &[],
             sha256: None,
+            part: None,
         }
     }
 
@@ -275,7 +279,10 @@ impl<'a> Object<'a> {
         Extended {
             body,
             sha256: self.sha256,
-            query: named(self.version, encoded),
+            query: match &self.part {
+                Some(part) => Some(part.query(encoded)),
+                None => named(self.version, encoded),
+            },
             headers: self.headers,
         }
     }
@@ -302,6 +309,14 @@ pub enum RequestError {
     NoRange(&'static str),
     /// Objects that a request for several was not able to delete, and why.
     Delete(&'static str),
+    /// An upload was started without an ID.
+    NoUpload,
+    /// A part was stored without the ETag that completing the upload needs.
+    NoETag,
+    /// The upload was not completed, although the status said so.
+    Refused {
+        passes: bool,
+    },
     /// The server ignored or refused the RDMA offer.
     RdmaDeclined,
     /// The server accepted the offer, but its reply breaks the contract.
@@ -323,6 +338,11 @@ impl fmt::Display for RequestError {
             Self::Range(reason) => write!(f, "invalid answer to a ranged read, {reason}"),
             Self::NoRange(reason) => write!(f, "no range to read, {reason}"),
             Self::Delete(reason) => f.write_str(reason),
+            Self::NoUpload => f.write_str("the answer does not name the upload that it started"),
+            Self::NoETag => f.write_str("the answer has no ETag for the part"),
+            Self::Refused { .. } => {
+                f.write_str("the target did not complete the upload, although its status said so")
+            }
             Self::RdmaDeclined => f.write_str("RDMA declined by the server"),
             Self::RdmaProtocol => f.write_str("invalid RDMA reply"),
             Self::RdmaTimeout => f.write_str("RDMA request timed out"),

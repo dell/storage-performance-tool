@@ -109,6 +109,10 @@ pub(super) trait Payload {
     fn query(&self) -> Option<Query<'_>> {
         None
     }
+    /// Whether parts with checksums will follow.
+    fn starts_upload(&self) -> bool {
+        false
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -409,10 +413,15 @@ impl Signer {
         // Of the data of an object, and not of what a request says about it.
         let data = object && method == "PUT" && payload.document().is_none();
         let checksum = options.checksum.filter(|_| data);
-        let checksum = checksum.map(|kind| {
-            let text = kind.of(payload.content(), payload.sha256());
-            (kind.header(), text)
-        });
+        let checksum = if payload.starts_upload() {
+            let kind = options.checksum;
+            kind.map(|kind| ("x-amz-checksum-algorithm", kind.algorithm().to_owned()))
+        } else {
+            checksum.map(|kind| {
+                let text = kind.of(payload.content(), payload.sha256());
+                (kind.header(), text)
+            })
+        };
         let (md5, checksum) = match &checksum {
             Some((name, text)) if *name == Checksum::Md5.header() => (Some(text.as_str()), None),
             other => (payload.document(), other.as_ref()),

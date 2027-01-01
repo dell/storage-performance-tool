@@ -172,6 +172,23 @@ impl Checksum {
         }
     }
 
+    /// As the start of an upload names it, whose parts have it.
+    pub fn algorithm(self) -> &'static str {
+        &self.element()["Checksum".len()..]
+    }
+
+    /// Its element in the document that completes an upload.
+    pub fn element(self) -> &'static str {
+        match self {
+            Self::Md5 => "ChecksumMD5",
+            Self::Crc32 => "ChecksumCRC32",
+            Self::Crc32c => "ChecksumCRC32C",
+            Self::Crc64Nvme => "ChecksumCRC64NVME",
+            Self::Sha1 => "ChecksumSHA1",
+            Self::Sha256 => "ChecksumSHA256",
+        }
+    }
+
     /// Of `content`, whose SHA-256 can be known already.
     pub fn of(self, content: &[u8], sha256: Option<&[u8; 32]>) -> String {
         let crc32 = |kind| STANDARD.encode((checksum(kind, content) as u32).to_be_bytes());
