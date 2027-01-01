@@ -18,17 +18,22 @@ mod files;
 mod journal;
 pub(crate) mod presence;
 mod settings;
-use batches::{Batches, Run};
+pub(crate) mod share;
+use batches::Run;
+pub(crate) use batches::{Batches, MAX_TURNS};
 pub(crate) use budget::{Outcome, Tally};
-pub(crate) use detail::{Findings, Summary};
+pub(crate) use detail::{Findings, Summary, describe};
 use journal::{End, Entry, Journal};
+use presence::Marks;
 pub(crate) use settings::Settings;
+pub(crate) use share::{Done, Times};
 
 /// As v5 explains every object of a request that failed as a whole.
 const FAILED: &str = "S3 DELETE request failed at the transport or service boundary";
 const REFUSED: &str = "the service did not delete all objects of a request";
 
 /// The objects that the step has to delete.
+#[derive(Default)]
 pub(crate) struct Selection {
     runs: Vec<Run>,
     pub rows: u64,
@@ -37,10 +42,39 @@ pub(crate) struct Selection {
 }
 
 impl Selection {
+    /// Add the next object of the list.
+    pub fn add(&mut self, record: &spt_integrity::Record) {
+        Run::add(&mut self.runs, &record.bucket);
+        self.rows += 1;
+        self.exact += u64::from(!record.version.is_empty());
+    }
+
     fn of(items: &Items, stop: &dyn Fn() -> bool) -> Result<Self, String> {
-        let (runs, exact) = Run::all(items, stop)?;
-        let rows = items.len().unwrap_or_default();
-        Ok(Self { runs, rows, exact })
+        let mut all = Self::default();
+        items.visit(0..items.len().unwrap_or_default(), |record| {
+            if all.rows.is_multiple_of(4096) && stop() {
+                return Err("cancelled".into());
+            }
+            all.add(&record);
+            Ok(())
+        })?;
+        Ok(all)
+    }
+
+    /// What each request deletes of them, if it has up to `size`.
+    pub fn batches(&self, size: u64) -> Batches {
+        Batches::new(size, &self.runs)
+    }
+
+    /// Whether there are so many changes of the bucket that single objects
+    /// keep the order of the list.
+    pub fn keeps_order(&self) -> bool {
+        self.runs.len() > MAX_TURNS
+    }
+
+    /// How many places the metrics have for its buckets.
+    fn places(&self) -> usize {
+        self.runs.len().min(MAX_BUCKETS + 1)
     }
 }
 
@@ -67,17 +101,23 @@ struct Shard(Mutex<Live>);
 pub(crate) struct Deletes {
     pub settings: Settings,
     pub selection: Selection,
+    /// What is known about each object, apart from the journal.
+    pub marks: Marks,
     batches: Batches,
     shards: Box<[Shard]>,
     journal: OnceLock<Journal>,
     /// Too much has failed to go on.
     over: AtomicBool,
+    /// The step has other engines too, and their controller can end it.
+    pub controller: Option<spt_cluster::session::Progress>,
     started: OnceLock<Instant>,
     closed: OnceLock<Instant>,
     /// The last request was over.
     ended: OnceLock<Instant>,
     /// How long the looks took at all objects before and after that.
     pub looked: [OnceLock<Duration>; 2],
+    /// What they have to warn about.
+    pub warnings: Mutex<Vec<String>>,
     pub summary: OnceLock<Summary>,
 }
 
@@ -91,25 +131,28 @@ fn slot(run: usize) -> usize {
 impl Deletes {
     pub fn new(settings: Settings, items: &Items, stop: &dyn Fn() -> bool) -> Result<Self, String> {
         let selection = Selection::of(items, stop)?;
-        let batches = Batches::new(settings.batch, &selection.runs);
+        let batches = selection.batches(settings.batch);
         Ok(Self {
             settings,
+            marks: Marks::new(selection.rows),
             selection,
             batches,
             shards: [].into(),
             journal: OnceLock::new(),
             over: AtomicBool::new(false),
+            controller: None,
             started: OnceLock::new(),
             closed: OnceLock::new(),
             ended: OnceLock::new(),
             looked: Default::default(),
+            warnings: Mutex::default(),
             summary: OnceLock::new(),
         })
     }
 
     /// The number of shards is only known once the NICs are.
     pub fn with_shards(mut self, shards: usize) -> Self {
-        let buckets = self.selection.runs.len().min(MAX_BUCKETS + 1);
+        let buckets = self.selection.places();
         let shard = || {
             Shard(Mutex::new(Live {
                 buckets: vec![Bucket::default(); buckets],
@@ -154,37 +197,58 @@ impl Deletes {
         self.live().map(|live| live.attempts).sum()
     }
 
-    fn buckets(&self) -> Vec<Bucket> {
-        let mut sum = vec![Bucket::default(); self.selection.runs.len().min(MAX_BUCKETS + 1)];
+    /// What has become of the requests and their objects until now.
+    pub fn done(&self) -> Done {
+        let mut done = Done {
+            buckets: vec![Bucket::default(); self.selection.places()],
+            times: self.times(),
+            ..Done::default()
+        };
         for live in self.live() {
-            for (sum, bucket) in sum.iter_mut().zip(&live.buckets) {
+            done.tally = Tally::sum([done.tally, live.tally]).unwrap_or_default();
+            done.attempts += live.attempts;
+            for (sum, bucket) in done.buckets.iter_mut().zip(&live.buckets) {
                 (0..3).for_each(|i| sum[i] += bucket[i]);
             }
         }
-        sum
+        done
     }
 
-    /// How long requests could start, if that is over, and how long the rest
-    /// took.
-    pub fn times(&self) -> [Option<Duration>; 2] {
+    fn times(&self) -> Times {
         let between = |from: &OnceLock<Instant>, to: &OnceLock<Instant>| {
             Some(to.get()?.saturating_duration_since(*from.get()?))
         };
-        [
-            between(&self.started, &self.closed),
-            between(&self.closed, &self.ended),
-        ]
+        Times {
+            elapsed: self.started.get().map(Instant::elapsed),
+            scheduled: between(&self.started, &self.closed),
+            drain: between(&self.closed, &self.ended),
+            looked: self.looked.each_ref().map(|looked| looked.get().copied()),
+        }
+    }
+
+    /// Add the block `delete` to a row with the other metrics.
+    pub fn describe(&self, row: &mut Value) {
+        let (done, end) = (self.done(), self.summary.get());
+        describe(row, &self.settings, &self.selection, &[done], end);
     }
 
     /// Stop if more has failed than the step may fail. An answer that cannot
-    /// be right ends it in any case.
+    /// be right ends it in any case. One of several engines cannot judge a
+    /// percentage.
     fn judge(&self) {
         let tally = self.tally();
         let elapsed = self.started.get().map(Instant::elapsed);
         let policy = &self.settings.policy;
-        if tally.broken > 0 || policy.is_exceeded(&tally, Some(elapsed.unwrap_or_default())) {
+        let alone = self.controller.is_none() || !policy.percentage;
+        let exceeded = alone && policy.is_exceeded(&tally, Some(elapsed.unwrap_or_default()));
+        if tally.broken > 0 || exceeded {
             self.over.store(true, Relaxed);
         }
+    }
+
+    fn is_over(&self) -> bool {
+        let ended = self.controller.as_ref();
+        self.over.load(Relaxed) || ended.is_some_and(spt_cluster::session::Progress::is_enough)
     }
 
     /// Account for a request of `objects` from `run`.
@@ -354,7 +418,7 @@ impl<C: Carrier> Connection for Lane<C> {
 
     fn ready(&mut self) -> bool {
         let deletes = self.plan.deletes.as_ref();
-        deletes.is_some_and(|deletes| !deletes.over.load(Relaxed)) && self.carrier.ready()
+        deletes.is_some_and(|deletes| !deletes.is_over()) && self.carrier.ready()
     }
 
     fn try_acquire(&mut self) -> bool {
@@ -487,7 +551,7 @@ impl<W: Workload<Client: Carrier>> Workload for Deleting<W> {
         None
     }
     fn gives_up(&self) -> bool {
-        self.deletes().over.load(Relaxed)
+        self.deletes().is_over()
     }
     fn tick(&self, in_flight: u64, exhausted: bool) -> Result<(), String> {
         let deletes = self.deletes();

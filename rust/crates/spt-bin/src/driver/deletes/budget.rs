@@ -82,16 +82,7 @@ impl Tally {
         ]
     }
 
-    /// `None` if the sum is not a number that the evidence can have.
-    pub fn sum(all: impl IntoIterator<Item = Self>) -> Option<Self> {
-        let mut sum = [0u64; 9];
-        for tally in all {
-            for (sum, n) in sum.iter_mut().zip(tally.cells()) {
-                *sum = sum
-                    .checked_add(n)
-                    .filter(|sum| *sum <= i64::MAX as u64 / 16)?;
-            }
-        }
+    pub fn of(cells: [u64; 9]) -> Self {
         let [
             full,
             partial,
@@ -102,8 +93,8 @@ impl Tally {
             refused,
             broken,
             unresolved,
-        ] = sum;
-        Some(Self {
+        ] = cells;
+        Self {
             full,
             partial,
             failed,
@@ -113,7 +104,20 @@ impl Tally {
             refused,
             broken,
             unresolved,
-        })
+        }
+    }
+
+    /// `None` if the sum is not a number that the evidence can have.
+    pub fn sum(all: impl IntoIterator<Item = Self>) -> Option<Self> {
+        let mut sum = [0u64; 9];
+        for tally in all {
+            for (sum, n) in sum.iter_mut().zip(tally.cells()) {
+                *sum = sum
+                    .checked_add(n)
+                    .filter(|sum| *sum <= i64::MAX as u64 / 16)?;
+            }
+        }
+        Some(Self::of(sum))
     }
 
     /// Refused objects among those whose end is known.

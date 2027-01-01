@@ -1,0 +1,251 @@
+//! What each engine does of a delete step. The controller adds it up, and
+//! makes one evidence of it.
+use super::{
+    Bucket, MAX_BUCKETS, Selection, Tally, batches::Run, presence::Marks, settings::Settings, slot,
+};
+use std::{
+    fs::File,
+    io::{self, Read, Write},
+    time::Duration,
+};
+
+/// How long everything took until now.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Times {
+    /// Since requests could start.
+    pub elapsed: Option<Duration>,
+    /// How long they could start, if that is over, and how long the rest took.
+    pub scheduled: Option<Duration>,
+    pub drain: Option<Duration>,
+    /// The looks at all objects before and after that.
+    pub looked: [Option<Duration>; 2],
+}
+
+impl Times {
+    /// The engines do each thing at the same time.
+    pub fn longest(all: impl IntoIterator<Item = Self>) -> Self {
+        all.into_iter().fold(Self::default(), |a, b| Self {
+            elapsed: a.elapsed.max(b.elapsed),
+            scheduled: a.scheduled.max(b.scheduled),
+            drain: a.drain.max(b.drain),
+            looked: [0, 1].map(|i| a.looked[i].max(b.looked[i])),
+        })
+    }
+
+    fn cells(&self) -> [u64; 5] {
+        let [before, after] = self.looked;
+        [self.elapsed, self.scheduled, self.drain, before, after]
+            .map(|time| time.map_or(u64::MAX, |time| time.as_micros() as u64))
+    }
+
+    fn of(cells: [u64; 5]) -> Self {
+        let time = |n| (n != u64::MAX).then(|| Duration::from_micros(n));
+        let [elapsed, scheduled, drain, before, after] = cells.map(time);
+        Self {
+            elapsed,
+            scheduled,
+            drain,
+            looked: [before, after],
+        }
+    }
+}
+
+/// What an engine has done so far.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Done {
+    pub tally: Tally,
+    /// Requests that failed on their route.
+    pub attempts: u64,
+    pub times: Times,
+    /// In the order of the list of the objects.
+    pub buckets: Vec<Bucket>,
+}
+
+impl Done {
+    /// Without the buckets.
+    const CELLS: usize = 15;
+
+    fn size(buckets: usize) -> usize {
+        8 * (Self::CELLS + 3 * buckets)
+    }
+
+    pub fn encode(&self) -> Vec<u8> {
+        let numbers = (self.tally.cells().into_iter())
+            .chain([self.attempts])
+            .chain(self.times.cells())
+            .chain(self.buckets.iter().flatten().copied());
+        numbers.flat_map(u64::to_le_bytes).collect()
+    }
+
+    fn decode(bytes: &[u8], buckets: usize) -> Option<Self> {
+        if bytes.len() != Self::size(buckets) {
+            return None;
+        }
+        let mut numbers = bytes.as_chunks().0.iter().copied().map(u64::from_le_bytes);
+        let mut next = || numbers.next().unwrap_or_default();
+        // The sum of one refuses numbers that are impossible.
+        let tally = Tally::sum([Tally::of(std::array::from_fn(|_| next()))])?;
+        Some(Self {
+            tally,
+            attempts: next(),
+            times: Times::of(std::array::from_fn(|_| next())),
+            buckets: (0..buckets)
+                .map(|_| std::array::from_fn(|_| next()))
+                .collect(),
+        })
+    }
+}
+
+/// The objects of one of several workers, who take those of a list in turn.
+pub(crate) struct Share {
+    pub selection: Selection,
+    /// Where the metrics of all workers have each of its buckets.
+    places: Vec<usize>,
+}
+
+impl Share {
+    /// Of worker `index` of `n`. `exact` of its objects are versions.
+    pub fn new(all: &Selection, index: u64, n: u64, exact: u64) -> Self {
+        let (at, runs): (Vec<_>, Vec<_>) = Run::share(&all.runs, index, n).into_iter().unzip();
+        let places = at.into_iter().take(MAX_BUCKETS + 1).map(slot).collect();
+        let selection = Selection {
+            rows: runs.iter().map(|run| run.rows).sum(),
+            runs,
+            exact,
+        };
+        Self { selection, places }
+    }
+
+    /// What the worker said last, if that can be.
+    pub fn read(&self, bytes: &[u8]) -> Option<Done> {
+        Done::decode(bytes, self.places.len())
+    }
+
+    /// The same, with all the buckets of the step.
+    pub fn place(&self, done: &Done, all: &Selection) -> Done {
+        let mut buckets = vec![Bucket::default(); all.places()];
+        for (bucket, &place) in done.buckets.iter().zip(&self.places) {
+            (0..3).for_each(|i| buckets[place][i] += bucket[i]);
+        }
+        Done {
+            buckets,
+            ..done.clone()
+        }
+    }
+
+    /// Read what [export] has written.
+    pub fn import(&self, settings: &Settings, mut file: File) -> io::Result<(Done, Marks)> {
+        let invalid = || io::Error::from(io::ErrorKind::InvalidData);
+        let (head, rows) = (Done::size(self.places.len()), self.selection.rows);
+        if file.metadata()?.len() != head as u64 + rows {
+            return Err(invalid());
+        }
+        let mut bytes = vec![0; head];
+        file.read_exact(&mut bytes)?;
+        let done = self.read(&bytes).ok_or_else(invalid)?;
+        bytes.clear();
+        file.read_to_end(&mut bytes)?;
+        let looked = [settings.before, settings.after];
+        let marks = Marks::seen(bytes, looked).ok_or_else(invalid)?;
+        Ok((done, marks))
+    }
+}
+
+/// Write down what the controller cannot know from a journal.
+pub(crate) fn export(done: &Done, marks: &Marks) -> io::Result<File> {
+    let mut file = tempfile::tempfile()?;
+    file.write_all(&done.encode())?;
+    file.write_all(&marks.looks())?;
+    Ok(file)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::presence::{Fate, Phase, Presence};
+    use super::*;
+    use std::io::Seek;
+
+    fn selection(rows: &[u64]) -> Selection {
+        let runs = rows.iter().enumerate().map(|(i, &rows)| Run {
+            bucket: format!("b{i:04}"),
+            rows,
+        });
+        Selection {
+            runs: runs.collect(),
+            rows: rows.iter().sum(),
+            exact: 0,
+        }
+    }
+
+    fn done(buckets: Vec<Bucket>) -> Done {
+        Done {
+            tally: Tally::of([9, 8, 7, 6, 5, 4, 3, 2, 1]),
+            attempts: 11,
+            times: Times {
+                elapsed: Some(Duration::from_millis(1500)),
+                drain: Some(Duration::ZERO),
+                looked: [None, Some(Duration::from_secs(3))],
+                ..Times::default()
+            },
+            buckets,
+        }
+    }
+
+    #[test]
+    fn a_worker_counts_in_the_places_of_its_buckets() {
+        // Every bucket but the first has one object, so nobody has them all.
+        let all = selection(&[vec![3], vec![1; 150]].concat());
+        let shares: Vec<_> = (0..2).map(|i| Share::new(&all, i, 2, i)).collect();
+        assert_eq!(shares[0].selection.rows + shares[1].selection.rows, 153);
+        assert_eq!(shares[1].selection.exact, 1);
+        let mut sum = vec![0; MAX_BUCKETS + 1];
+        for share in &shares {
+            let buckets = share.selection.places();
+            assert_eq!(buckets, 76);
+            let one = done(vec![[1, 0, 0]; buckets]);
+            assert_eq!(share.read(&one.encode()), Some(one.clone()));
+            assert_eq!(share.read(&one.encode()[8..]), None);
+            let placed = share.place(&one, &all);
+            assert_eq!(placed.tally, one.tally);
+            for (sum, bucket) in sum.iter_mut().zip(&placed.buckets) {
+                *sum += bucket[0];
+            }
+        }
+        // Both have objects of the first one, and the rest shares a place.
+        let mut expected = vec![1; MAX_BUCKETS + 1];
+        (expected[0], expected[MAX_BUCKETS]) = (2, 51);
+        assert_eq!(sum, expected);
+    }
+
+    #[test]
+    fn only_looks_that_the_step_asked_for_can_come_back() {
+        let all = selection(&[4]);
+        let share = Share::new(&all, 0, 1, 0);
+        let marks = Marks::new(4);
+        marks.settle(1, Fate::Accepted);
+        marks.see(1, Phase::After, Presence::Absent);
+        let one = done(vec![[4, 4, 0]]);
+        let read = |before, after, file: &File| {
+            let mut file = file.try_clone().unwrap();
+            file.rewind().unwrap();
+            let settings = Settings {
+                before,
+                after,
+                ..Settings::simple()
+            };
+            share.import(&settings, file)
+        };
+        let file = export(&one, &marks).unwrap();
+        let (again, looks) = read(false, true, &file).unwrap();
+        assert_eq!(again, one);
+        // The journal has the rest.
+        assert_eq!(looks.fate(1), Fate::Unattempted);
+        assert_eq!(looks.presence(1, Phase::After), Presence::Absent);
+        assert!(read(true, false, &file).is_err());
+        file.set_len(file.metadata().unwrap().len() - 1).unwrap();
+        assert!(read(false, true, &file).is_err());
+        let mut impossible = one;
+        impossible.tally.full = u64::MAX / 2;
+        assert!(read(true, true, &export(&impossible, &marks).unwrap()).is_err());
+    }
+}

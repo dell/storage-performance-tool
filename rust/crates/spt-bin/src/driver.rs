@@ -531,6 +531,11 @@ impl Target {
         self.create && !self.checked
     }
 
+    /// To look at its objects, once its buckets are checked.
+    pub fn client(&self) -> ClientConfig {
+        self.config.clone()
+    }
+
     pub fn connect(mut self, cancel: &AtomicBool) -> Result<ClientConfig, String> {
         if !self.checked {
             self.check(true, cancel)?;

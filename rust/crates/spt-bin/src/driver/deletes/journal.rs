@@ -113,10 +113,9 @@ pub(crate) fn read(
         let (rows, run) = batches.get(entry.request).ok_or(INVALID)?;
         if let End::Answered(refused) = &entry.end {
             let places = refused.iter().map(|(place, _)| *place as u64);
-            if !places.clone().is_sorted_by(|a, b| a < b)
-                || places
-                    .last()
-                    .is_some_and(|last| last >= rows.end - rows.start)
+            let last = refused.last().map(|(place, _)| *place as u64);
+            if !places.is_sorted_by(|a, b| a < b)
+                || last.is_some_and(|last| last >= rows.end - rows.start)
             {
                 return Err(INVALID.into());
             }

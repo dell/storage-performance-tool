@@ -266,12 +266,18 @@ impl Controller {
     }
 
     pub async fn poll_progress(&mut self, step: u64) -> Result<(Phase, Vec<u8>), &'static str> {
+        let reply = self.ask(step).await?;
+        Ok((reply.phase(), reply.progress))
+    }
+
+    /// Poll for everything that a reply can have.
+    pub(crate) async fn ask(&mut self, step: u64) -> Result<wire::StepReply, &'static str> {
         let reply = self.exchange(step, Action::Poll(Empty {})).await?;
         if reply.part.is_some() {
             return Err("unexpected worker artifact");
         }
         self.accept_part(reply.sequence);
-        Ok((reply.phase(), reply.progress))
+        Ok(reply)
     }
 
     pub(crate) async fn setup(&mut self, step: u64, provision: bool) -> Result<(), &'static str> {
@@ -283,14 +289,34 @@ impl Controller {
         .await
     }
 
+    pub(crate) async fn validate(&mut self, step: u64) -> Result<(), &'static str> {
+        self.expect_phase(step, Action::Validate(Empty {}), Phase::Preparing)
+            .await
+    }
+
     pub async fn start(&mut self, step: u64) -> Result<(), &'static str> {
         self.expect_phase(step, Action::Start(Empty {}), Phase::Running)
             .await
     }
 
+    /// Instead of `start`, if a participant misses something.
+    pub(crate) async fn withhold(&mut self, step: u64) -> Result<(), &'static str> {
+        self.expect_phase(step, Action::Withhold(Empty {}), Phase::Running)
+            .await
+    }
+
+    /// End the step as its own limit would.
+    pub(crate) async fn enough(&mut self, step: u64) -> Result<(), &'static str> {
+        self.expect_started(step, Action::Enough(Empty {})).await
+    }
+
     /// Request step drain while retaining the session for evidence collection.
     pub async fn halt(&mut self, step: u64) -> Result<(), &'static str> {
-        match self.step(step, Action::Halt(Empty {})).await? {
+        self.expect_started(step, Action::Halt(Empty {})).await
+    }
+
+    async fn expect_started(&mut self, step: u64, action: Action) -> Result<(), &'static str> {
+        match self.step(step, action).await? {
             Phase::Running | Phase::Succeeded | Phase::Failed => Ok(()),
             _ => Err("unexpected worker stop phase"),
         }

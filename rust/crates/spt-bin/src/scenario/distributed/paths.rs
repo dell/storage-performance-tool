@@ -407,6 +407,8 @@ mod tests {
         let loads = [load(OpType::Read, 3, planned)];
         let expected = Expected {
             integrity: None,
+            deletes: None,
+            withheld: false,
             index: 3,
             run: 9,
             id: "read",
@@ -504,6 +506,8 @@ mod tests {
         let with = |data: &str, loads: &[Load], bytes, payloads| {
             let expected = Expected {
                 integrity: None,
+                deletes: None,
+                withheld: false,
                 index: 0,
                 run: 9,
                 id: "read",
@@ -640,6 +644,8 @@ mod tests {
         let verify = |parts: &[String]| {
             let expected = Expected {
                 integrity: None,
+                deletes: None,
+                withheld: false,
                 index: 0,
                 run: 9,
                 id: "read",

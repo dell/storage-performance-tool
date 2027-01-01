@@ -43,8 +43,26 @@ pub(crate) enum Phase {
 pub(crate) struct Marks(Box<[AtomicU8]>);
 
 impl Marks {
+    /// The bits of a fate. Those of each phase follow.
+    const FATE: u8 = 3;
+
     pub fn new(rows: u64) -> Self {
         Self((0..rows).map(|_| AtomicU8::new(0)).collect())
+    }
+
+    /// What was found of each object, but not its fate.
+    pub fn looks(&self) -> Vec<u8> {
+        let marks = self.0.iter();
+        marks.map(|mark| mark.load(Relaxed) & !Self::FATE).collect()
+    }
+
+    /// The same of an engine that only looked in these phases.
+    pub fn seen(looks: Vec<u8>, phases: [bool; 2]) -> Option<Self> {
+        let [before, after] = phases.map(|looked| if looked { 3 } else { 0 });
+        let known = before << 2 | after << 4;
+        (looks.iter())
+            .all(|look| look & !known == 0)
+            .then(|| Self(looks.into_iter().map(AtomicU8::new).collect()))
     }
 
     pub fn len(&self) -> u64 {
@@ -86,7 +104,7 @@ impl Marks {
         }
     }
 
-    fn see(&self, row: u64, phase: Phase, presence: Presence) {
+    pub(super) fn see(&self, row: u64, phase: Phase, presence: Presence) {
         self.set(row, 2 + 2 * phase as u32, presence as u8);
     }
 
@@ -117,12 +135,6 @@ impl Marks {
     }
 }
 
-/// How a phase went.
-pub(crate) struct Looked {
-    pub took: Duration,
-    pub warning: Option<String>,
-}
-
 /// The most requests at once.
 const LANES: usize = 64;
 /// The pause after the first look that repeats another one, which doubles.
@@ -131,7 +143,6 @@ const MAX_PAUSE: Duration = Duration::from_secs(1);
 
 struct Shared {
     plan: Arc<Plan>,
-    marks: Arc<Marks>,
     phase: Phase,
     rows: u64,
     timeout: Duration,
@@ -141,6 +152,15 @@ struct Shared {
 }
 
 impl Shared {
+    fn marks(&self) -> &Marks {
+        &self
+            .plan
+            .deletes
+            .as_ref()
+            .expect("a step that deletes")
+            .marks
+    }
+
     async fn look(&self, client: &mut Client, row: u64) -> Result<(), String> {
         let record = self.plan.items.record(row)?;
         let mut path = String::with_capacity(128);
@@ -160,7 +180,7 @@ impl Shared {
             Ok(Err(reason)) => (Presence::Unresolved, Some(reason.to_string())),
             Err(_) => (Presence::Unresolved, Some("no answer in time".into())),
         };
-        self.marks.see(row, self.phase, presence);
+        self.marks().see(row, self.phase, presence);
         if let Some(cause) = cause {
             self.cause.replace(Some((row, cause)));
         }
@@ -184,11 +204,11 @@ impl Shared {
                     if row >= shared.rows {
                         break;
                     }
-                    if until.is_some() && !shared.marks.is_open(row, shared.phase) {
+                    if until.is_some() && !shared.marks().is_open(row, shared.phase) {
                         continue;
                     }
                     shared.look(&mut client, row).await?;
-                    if shared.marks.presence(row, shared.phase) == Presence::Unresolved {
+                    if shared.marks().presence(row, shared.phase) == Presence::Unresolved {
                         // Its connection can still be busy.
                         client = config.client();
                     }
@@ -203,7 +223,7 @@ impl Shared {
     }
 
     fn is_open(&self) -> bool {
-        (0..self.rows).any(|row| self.marks.is_open(row, self.phase))
+        (0..self.rows).any(|row| self.marks().is_open(row, self.phase))
     }
 }
 
@@ -215,21 +235,20 @@ fn pause(n: u32, pass: Duration, left: Duration) -> Duration {
     left.min(usual.min(PAUSE.max(left.saturating_sub(reserve))))
 }
 
-/// Look at all objects once, and then until `timeout` at those that had no
-/// final answer yet.
+/// Look at all objects once, and then until the configured time at those that
+/// had no final answer yet. Returns what to warn about.
 pub(crate) fn look(
     config: &ClientConfig,
     plan: &Arc<Plan>,
-    marks: &Arc<Marks>,
     phase: Phase,
     lanes: usize,
-    timeout: Duration,
     cancel: &AtomicBool,
-) -> Result<Looked, String> {
+) -> Result<Option<String>, String> {
     let started = Instant::now();
+    let deletes = plan.deletes.as_ref().expect("a step that deletes");
+    let (marks, timeout) = (&deletes.marks, deletes.settings.timeout);
     let shared = Rc::new(Shared {
         plan: plan.clone(),
-        marks: marks.clone(),
         phase,
         rows: marks.len(),
         timeout,
@@ -260,6 +279,7 @@ pub(crate) fn look(
     let work = async { LocalSet::new().run_until(work).await };
     let repeated = control(NEVER, "looking for the objects timed out", cancel, work)?;
     let took = started.elapsed();
+    let _ = deletes.looked[phase as usize].set(took);
     let unresolved = marks.found(phase, Presence::Unresolved);
     let warning = (unresolved > 0).then(|| {
         let name = match phase {
@@ -276,7 +296,7 @@ pub(crate) fn look(
             cause.map_or("not reported by the storage driver".into(), |(_, cause)| cause)
         )
     });
-    Ok(Looked { took, warning })
+    Ok(warning)
 }
 
 #[cfg(test)]

@@ -115,6 +115,8 @@ mod tests {
             build: &build,
             idle: false,
             integrity: None,
+            deletes: None,
+            withheld: false,
         };
         let moved = |accepted, failed, bytes| Moved {
             counts: custody::Counts {

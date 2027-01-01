@@ -16,6 +16,8 @@ pub(crate) struct Settings {
     /// How long each of these may repeat what had no clear answer.
     pub timeout: Duration,
     pub policy: Policy,
+    /// The name of the list of the objects, if this engine has read it there.
+    pub list: Option<String>,
     /// What happened before the step, if the command line says so.
     pub seed: Option<Duration>,
     pub discovery: Option<Duration>,
@@ -97,10 +99,28 @@ impl Settings {
             after,
             timeout: Duration::from_millis(timeout.as_u64().unwrap_or_default()),
             policy: Policy::parse(v)?,
+            list: v["item"]["input"]["file"].as_str().map(String::from),
             seed: time("seedMillis"),
             discovery: time("discoveryMillis"),
             started: delete["workflowStartedEpochNanos"].as_u64(),
         }))
+    }
+
+    #[cfg(test)]
+    pub fn simple() -> Self {
+        let config = spt_config::Config::load().unwrap();
+        Self {
+            batch: 1,
+            timed: false,
+            before: false,
+            after: false,
+            timeout: Duration::from_secs(1),
+            policy: Policy::parse(config.values()).unwrap(),
+            list: None,
+            seed: None,
+            discovery: None,
+            started: None,
+        }
     }
 
     /// Whether each request has one object.

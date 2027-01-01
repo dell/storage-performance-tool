@@ -71,17 +71,49 @@ impl StepInput {
 /// One replaceable, provisional cut for a single step. Polling never
 /// blocks the engine on a slow controller and consumes each cut once.
 #[derive(Clone, Default)]
-pub struct Progress(Arc<std::sync::Mutex<Vec<u8>>>);
+pub struct Progress(Arc<Report>);
+
+type Details = dyn Fn() -> Vec<u8> + Send + Sync;
+
+#[derive(Default)]
+struct Report {
+    cut: std::sync::Mutex<Vec<u8>>,
+    details: std::sync::Mutex<Option<Box<Details>>>,
+    enough: AtomicBool,
+}
 
 impl Progress {
     pub fn publish(&self, bytes: Vec<u8>) {
         if bytes.len() as u64 <= spt_core::WORKER_STATISTICS_LIMIT {
-            *self.0.lock().unwrap() = bytes;
+            *self.0.cut.lock().unwrap() = bytes;
         }
     }
 
+    /// Have every poll from now on ask for these `details`, which must not
+    /// block. The one after the end of the step does too.
+    pub fn explain(&self, details: impl Fn() -> Vec<u8> + Send + Sync + 'static) {
+        *self.0.details.lock().unwrap() = Some(Box::new(details));
+    }
+
+    /// Whether the controller wants the step to end like at its own limit.
+    pub fn is_enough(&self) -> bool {
+        self.0.enough.load(Ordering::Relaxed)
+    }
+
     fn take(&self) -> Vec<u8> {
-        std::mem::take(&mut *self.0.lock().unwrap())
+        std::mem::take(&mut *self.0.cut.lock().unwrap())
+    }
+
+    fn details(&self) -> Vec<u8> {
+        let details = self.0.details.lock().unwrap();
+        let mut details = details
+            .as_ref()
+            .map(|details| details())
+            .unwrap_or_default();
+        if details.len() > super::DETAILS_LIMIT {
+            details.clear();
+        }
+        details
     }
 }
 
@@ -103,11 +135,33 @@ pub trait Prepared: Send + 'static {
         Some(self)
     }
 
+    /// Look for what the step needs. All participants do this at once, after
+    /// the setup of each.
+    fn validate(self, _stop: &AtomicBool) -> Option<Self>
+    where
+        Self: Sized,
+    {
+        Some(self)
+    }
+
+    /// How much of that is missing. Then no participant does its work.
+    fn missing(&self) -> u64 {
+        0
+    }
+
     fn progress(&self) -> Option<Progress> {
         None
     }
 
     fn execute(self, stop: &AtomicBool) -> Finished;
+
+    /// Do no work, since a participant misses something, and only report.
+    fn withhold(self, _stop: &AtomicBool) -> Finished
+    where
+        Self: Sized,
+    {
+        Finished::new(false)
+    }
 }
 
 // Allow time to observe the stop, join shards and close terminal files.
@@ -128,11 +182,19 @@ pub struct Steps {
 enum State<T> {
     Empty,
     Receiving(Box<Transfer>),
-    Preparing(JoinHandle<Option<T>>, bool),
-    Prepared(T, bool),
+    Preparing(JoinHandle<Option<T>>, Ready),
+    Prepared(T, Ready),
     Running(JoinHandle<Option<Finished>>, Arc<AtomicBool>),
     Finished(Box<Finished>),
     Rejected,
+}
+
+/// What a prepared step has behind it, in this order.
+#[derive(Clone, Copy, PartialEq, PartialOrd)]
+enum Ready {
+    Admitted,
+    SetUp,
+    Validated,
 }
 
 impl Steps {
@@ -204,7 +266,7 @@ impl Steps {
             }
             let step = request.step;
             let poll = matches!(request.action, Some(Action::Poll(_)));
-            if matches!(request.action, Some(Action::Start(_)))
+            if matches!(request.action, Some(Action::Start(_) | Action::Withhold(_)))
                 && let State::Prepared(step, _) = &state
             {
                 progress = step.progress();
@@ -221,6 +283,12 @@ impl Steps {
                             .unwrap_or_else(|| super::NIC_REPORT_UNAVAILABLE.to_vec());
                         (Phase::Inspected, None)
                     })
+                }
+                Some(Action::Enough(_)) if step == ordinal => {
+                    if let Some(progress) = &progress {
+                        progress.0.enough.store(true, Ordering::Relaxed);
+                    }
+                    state.is_started().then(|| (state.phase(), None))
                 }
                 Some(action) if !inspected && step == ordinal => {
                     state.apply(action, budget, &self.stop, &prepare)
@@ -251,6 +319,11 @@ impl Steps {
                 };
                 ordinal = next;
             }
+            let polled = progress.as_ref().filter(|_| poll);
+            let missing = match &state {
+                State::Prepared(step, Ready::Validated) => step.missing(),
+                _ => 0,
+            };
             let _ = reply.send(Ok(StepReply {
                 sequence: request.sequence,
                 step,
@@ -259,11 +332,9 @@ impl Steps {
                 part,
                 // After the phase, so a finished step has counted them all.
                 corrupt: (self.corrupt)(),
-                progress: if poll {
-                    progress.as_ref().map(Progress::take).unwrap_or_default()
-                } else {
-                    Vec::new()
-                },
+                progress: polled.map(Progress::take).unwrap_or_default(),
+                missing,
+                details: polled.map(Progress::details).unwrap_or_default(),
             }));
         }
         // Wake the supervisor before joining a possibly blocked step.
@@ -325,26 +396,15 @@ impl<T: Prepared> State<T> {
                             prepare(input, &stop)
                         })
                         .ok()?,
-                    false,
+                    Ready::Admitted,
                 );
             }
-            Action::Setup(setup) if matches!(self, Self::Prepared(_, false)) => {
-                let Self::Prepared(step, false) = std::mem::replace(self, Self::Rejected) else {
-                    return None;
-                };
-                let stop = stop.clone();
-                *self = Self::Preparing(
-                    Builder::new()
-                        .spawn(move || {
-                            if stop.load(Ordering::Acquire) {
-                                return None;
-                            }
-                            step.setup(setup.provision, &stop)
-                        })
-                        .ok()?,
-                    true,
-                );
+            Action::Setup(setup) => {
+                self.advance(stop, Ready::SetUp, move |step, stop| {
+                    step.setup(setup.provision, stop)
+                })?;
             }
+            Action::Validate(_) => self.advance(stop, Ready::Validated, T::validate)?,
             Action::Poll(_) => match self {
                 Self::Preparing(task, _) if task.is_finished() => {
                     let Self::Preparing(task, checked) = std::mem::replace(self, Self::Rejected)
@@ -366,16 +426,20 @@ impl<T: Prepared> State<T> {
                 Self::Empty | Self::Receiving(_) => return None,
                 _ => (),
             },
-            Action::Start(_) if matches!(self, Self::Prepared(..)) => {
+            Action::Start(_) | Action::Withhold(_) if matches!(self, Self::Prepared(..)) => {
                 let Self::Prepared(step, _) = std::mem::replace(self, Self::Rejected) else {
                     unreachable!()
+                };
+                let run = match action {
+                    Action::Withhold(_) => T::withhold,
+                    _ => T::execute,
                 };
                 let stop = stop.clone();
                 let halt = Arc::new(AtomicBool::new(false));
                 let flag = halt.clone();
                 *self = Self::Running(
                     Builder::new()
-                        .spawn(move || (!stop.load(Ordering::Acquire)).then(|| step.execute(&flag)))
+                        .spawn(move || (!stop.load(Ordering::Acquire)).then(|| run(step, &flag)))
                         .ok()?,
                     halt,
                 );
@@ -396,7 +460,15 @@ impl<T: Prepared> State<T> {
             }
             _ => return None,
         }
-        let phase = match self {
+        Some((self.phase(), part))
+    }
+
+    fn is_started(&self) -> bool {
+        matches!(self, Self::Running(..) | Self::Finished(_))
+    }
+
+    fn phase(&self) -> Phase {
+        match self {
             Self::Empty => Phase::Released,
             Self::Receiving(_) => Phase::Receiving,
             Self::Preparing(..) => Phase::Preparing,
@@ -404,7 +476,26 @@ impl<T: Prepared> State<T> {
             Self::Running(..) => Phase::Running,
             Self::Finished(files) if files.success => Phase::Succeeded,
             Self::Finished(_) | Self::Rejected => Phase::Failed,
+        }
+    }
+
+    /// Do what a prepared step needs to be `ready`, on a thread of its own.
+    fn advance(
+        &mut self,
+        stop: &Arc<AtomicBool>,
+        ready: Ready,
+        work: impl FnOnce(T, &AtomicBool) -> Option<T> + Send + 'static,
+    ) -> Option<()> {
+        let step = match std::mem::replace(self, Self::Rejected) {
+            Self::Prepared(step, before) if before < ready => step,
+            other => {
+                *self = other;
+                return None;
+            }
         };
-        Some((phase, part))
+        let stop = stop.clone();
+        let work = move || (!stop.load(Ordering::Acquire)).then(|| work(step, &stop))?;
+        *self = Self::Preparing(Builder::new().spawn(work).ok()?, ready);
+        Some(())
     }
 }

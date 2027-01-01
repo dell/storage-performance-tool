@@ -86,6 +86,18 @@ case("versions-one-by-one", VERSIONS, 1, **BOTH)
 case("odd-keys", ODD, 5, **BOTH)
 case("odd-keys-one-by-one", ODD, 1, **BOTH)
 case("not-for-xml", held(5, "/fixture/o") | {"/fixture/o0001\x01": [("", b"x", {})]}, 2, threads=1, **AFTER)
+case("workers", SEVEN, 3, nodes=2, **BOTH)
+case("workers-one-by-one", SEVEN, 1, nodes=2, **BOTH)
+case("workers-partial", SEVEN, 2, refuse("4"), nodes=2, **BOTH)
+case("workers-over-budget", SIX, 3, refuse("5"), code=1, budget=budget(), nodes=2, **AFTER)
+case("workers-all-refused", SEVEN, 3, no, code=1, nodes=2, **AFTER)
+case("workers-absent-before", SEVEN, 3, gone=("/fixture/a b/o0002",), code=1, nodes=2, **BOTH)
+case("workers-kept", SEVEN, 3, lambda op, n, path, version: "kept" if op == "POST" and path[-1] == "1" else None, code=1, nodes=2, **AFTER)
+case("workers-without-objects", held(1), 3, nodes=2, **BOTH)
+case("workers-in-many-buckets", BUCKETS, 1, threads=1, nodes=2)
+case("workers-with-versions", VERSIONS, 5, nodes=2, **BOTH)
+case("workers-timed", MANY, 10, lambda op, *_: "slow" if op == "ANSWER" else None, limits={"time": "2s"}, chance=True, nodes=2)
+case("workers-exhausted", SEVEN, 1, limits={"time": "5s"}, code=1, chance=True, nodes=2)
 case("empty-batch", SEVEN, 0, refused=True)
 case("too-many-in-a-batch", SEVEN, 1001, refused=True)
 case("other-order", SEVEN, 3, refused=True, selectionOrder="random")
@@ -132,7 +144,8 @@ class Pair(staged.Pair):
         if self.case["chance"]:
             return {}
         requests = [(kind, sorted(targets)) for kind, targets, _ in server.log if kind in ("DELETE", "POST")]
-        return {"requests": requests if self.case["threads"] == 1 else sorted(requests), "left": sorted(server.objects),
+        lanes = self.case["threads"] * self.case["nodes"]
+        return {"requests": requests if lanes == 1 else sorted(requests), "left": sorted(server.objects),
                 "looks": server.count["HEAD"] > 0}
 
     def step(self, step, places):
@@ -140,8 +153,10 @@ class Pair(staged.Pair):
         files = [path.name for path in step.iterdir()]
         # v5 creates errors.log with its first line.
         own = {"custody.json", "errors.log"}
-        found = {"files": sorted(name for name in files if name not in own and "lifecycle" not in name)}
+        found = {"files": sorted(name for name in files if name not in own and "lifecycle" not in name
+                                 and (".node-" not in name or name.startswith(("delete.", "items."))))}
         table = lambda name: list(csv.DictReader((step / name).read_text().splitlines()))
+        names = json.loads((step / "delete.complete.json").read_text())["contributors"] if "delete.complete.json" in files else []
         for name in files:
             if not name.startswith(("delete.", "items")) or not name.endswith(".csv"):
                 continue
@@ -155,6 +170,9 @@ class Pair(staged.Pair):
                 for key in ("start_us", "duration_us", "latency_us"):
                     if key in row:
                         row[key] = int(row[key]) > 0
+                if "node" in row and self.case["nodes"] > 1:
+                    # v5 has its own name for itself in the file of each worker.
+                    row["node"] = name if ".node-" in name else names.index(row["node"])
                 for key in row if chance else ():
                     if key.startswith(("requests_", "objects_", "batch_")):
                         row[key] = "N"
@@ -169,6 +187,8 @@ class Pair(staged.Pair):
                     complete["sha256"][name] = ""
             if chance:
                 complete = {key: value for key, value in complete.items() if not key.endswith("_rows")}
+            if self.case["nodes"] > 1:
+                complete["contributors"] = len(names)
             found["delete.complete.json"] = list(complete), list(complete["sha256"]), complete
         found["verify-input.csv"] = (step / "verify-input.csv").read_text()
         found["verify-input.complete.json"] = json.loads((step / "verify-input.complete.json").read_text())

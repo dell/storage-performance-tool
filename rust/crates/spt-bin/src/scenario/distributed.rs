@@ -1,6 +1,7 @@
 //! Prepare once per step. Keep paths, scenario evaluation and output on
 //! the controller. Scatter and collection use blocking files off-runtime.
 mod custody;
+mod deletes;
 mod objects;
 mod paths;
 mod ranges;
@@ -9,21 +10,22 @@ mod receipt;
 use super::*;
 use crate::driver::ranges::evidence::HEADER as RANGES;
 use custody::Sum;
+use deletes::Deletion;
 use objects::Objects;
 use receipt::{Expected, Receipt};
 use spt_build_info::EngineBuildInfo;
 use spt_cluster::{
     LinearPlan,
-    fleet::Evidence,
+    fleet::{Evidence, Observer},
     session::{Artifact, LoadInput, StepInput},
 };
 use spt_core::WorkerFile;
 use spt_integrity::{Completion, publish};
 use spt_metrics::native::{Contribution, FleetRow, FleetRows, StepMetrics};
-use std::{fs, io, path::Path};
+use std::{fs, io, path::Path, time::Duration};
 
 pub struct DistributedStep<'a> {
-    timeout: Option<std::time::Duration>,
+    timeout: Option<Duration>,
     slices: Slices<'a>,
     inputs: Vec<StepInput>,
     loads: Vec<Load>,
@@ -33,6 +35,8 @@ pub struct DistributedStep<'a> {
     /// What to say about the weights of the loads.
     weights: Option<String>,
     integrity: Option<integrity::Settings>,
+    /// Only for a step that deletes what a manifest lists.
+    deletes: Option<Deletion>,
     home: PathBuf,
     id: String,
     run: i64,
@@ -221,13 +225,14 @@ impl<'a> DistributedStep<'a> {
         let mut inputs = Vec::new();
         let mut warning = None;
         let mut weights = None;
+        let mut deletes = None;
         for i in 0..slices.participants().len() {
             let parts = slices.loads.iter().map(|load| load.slice(i));
             let (slice, checked) = slices.participant(parts.collect::<Result<_, _>>()?, home)?;
             if i == 0 {
                 weights = loads::explain_weights(kind, &checked.loads);
             }
-            for (n, load) in checked.loads.into_iter().enumerate() {
+            for (n, mut load) in checked.loads.into_iter().enumerate() {
                 let paths = load.target.as_ref();
                 let paths = paths.and_then(driver::TargetSettings::planned);
                 if i == 0 {
@@ -250,6 +255,10 @@ impl<'a> DistributedStep<'a> {
                             && load.stage.is_some_and(|stage| !stage.has_weight()),
                         paths: Vec::new(),
                     });
+                    if let Some(settings) = load.deletes.take() {
+                        let config = slice.each()[n].clone();
+                        deletes = Some(Deletion::new(settings, config, load.limits.drain));
+                    }
                     objects.push(Objects::of(load, v));
                 }
                 loads[n].paths.push(paths);
@@ -276,7 +285,7 @@ impl<'a> DistributedStep<'a> {
             }
         }
         let integrity = match configs {
-            [config] if !kind.several() => {
+            [config] if !kind.several() && deletes.is_none() => {
                 integrity::Settings::parse(config.values(), loads[0].op, kind)?
             }
             _ => None,
@@ -291,6 +300,7 @@ impl<'a> DistributedStep<'a> {
             warning,
             weights,
             integrity,
+            deletes,
             home: home.to_owned(),
             id,
             run,
@@ -311,10 +321,11 @@ impl<'a> DistributedStep<'a> {
             slices,
             mut inputs,
             mut loads,
-            objects,
+            mut objects,
             warning,
             weights,
             mut integrity,
+            mut deletes,
             home,
             id,
             run,
@@ -348,8 +359,10 @@ impl<'a> DistributedStep<'a> {
         };
         check()?;
         let mixed = kind == StepKind::Mixed;
-        for (n, (objects, plan)) in objects.iter().zip(&slices.loads).enumerate() {
-            let [items, deletes] = if mixed {
+        for (n, (objects, plan)) in objects.iter_mut().zip(&slices.loads).enumerate() {
+            let [items, deletes] = if let Some(deletes) = &mut deletes {
+                [Some(deletes.scatter(objects, plan, cancel, &check)?), None]
+            } else if mixed {
                 objects.scatter_mixed(plan, cancel, &check)?
             } else {
                 objects.scatter(plan, integrity.as_mut(), cancel, &check)?
@@ -389,6 +402,9 @@ impl<'a> DistributedStep<'a> {
         if let Some(warning) = &warning {
             mixed::warn(&dir, &id, warning)?;
         }
+        if let Some(deletes) = &mut deletes {
+            deletes.retain(&dir)?;
+        }
         loads::note_weights(&dir, weights)?;
         let created = loads[0].output.clone().filter(|_| mixed);
         let fresh = |path: &PathBuf| match &integrity {
@@ -421,6 +437,8 @@ impl<'a> DistributedStep<'a> {
             metrics,
             created,
             integrity,
+            deletes,
+            withheld: false,
             kind,
         };
         Ok((inputs, collection))
@@ -488,6 +506,9 @@ pub struct Collection {
     /// Where a mixed step lists the objects that it created.
     created: Option<PathBuf>,
     integrity: Option<integrity::Settings>,
+    deletes: Option<Deletion>,
+    /// No worker did its work, since one of them misses an object.
+    withheld: bool,
     kind: StepKind,
 }
 
@@ -531,8 +552,16 @@ impl Collection {
     ) -> Result<spt_cluster::fleet::Execution, &'static str> {
         let nodes: Vec<_> = self.slots.iter().map(|(name, _)| name.clone()).collect();
         let mut metrics = self.metrics.start().with_node_id(&nodes[0]);
-        let start = OnceLock::new();
-        let (run, updates) = fleet.observed_at(inputs, cancel, self.deadline, Some(&start));
+        const SHOWN: Duration = Duration::from_millis(500);
+        // It has to notice sooner that a delete step cannot succeed.
+        let period = match &self.deletes {
+            Some(_) => Duration::from_millis(100),
+            None => SHOWN,
+        };
+        let mut shown = Instant::now();
+        let observer = Observer::new(inputs.len());
+        let watch = Some(observer.clone());
+        let (run, updates) = fleet.observed_at(inputs, cancel, self.deadline, watch);
         tokio::pin!(run);
         loop {
             tokio::select! {
@@ -541,13 +570,32 @@ impl Collection {
                     if let Err(reason) = &result && self.deadline.is_some() {
                         self.failed_admission(reason).map_err(|_| "cannot publish NIC admission failure")?;
                     }
+                    self.withheld = observer.is_withheld();
                     return result;
                 },
-                _ = tokio::time::sleep(std::time::Duration::from_millis(500)) => {
-                    let Some(&started) = start.get() else { continue };
+                _ = tokio::time::sleep(period) => {
+                    let Some(started) = observer.started() else { continue };
+                    let details = observer.details();
+                    let done = self.deletes.as_ref().map(|deletes| deletes.live(&details));
+                    if let Some((deletes, done)) = self.deletes.as_ref().zip(done.as_ref())
+                        && (deletes.is_over(done, started.elapsed().unwrap_or_default())
+                            || deletes.is_dry(&details))
+                    {
+                        observer.end();
+                    }
+                    if shown.elapsed() < SHOWN {
+                        continue;
+                    }
+                    shown = Instant::now();
                     let cuts: Vec<_> = updates.iter().map(|rx| rx.borrow().clone()).collect();
-                    if let Some((row, periodic)) = metrics.observe_fleet(&nodes, &cuts, started) {
-                        let entry = self.entry.as_ref().and_then(|m| m.live_node(cuts[0].as_deref()?));
+                    if let Some((mut row, periodic)) = metrics.observe_fleet(&nodes, &cuts, started) {
+                        let mut entry = self.entry.as_ref().and_then(|m| m.live_node(cuts[0].as_deref()?));
+                        if let Some((deletes, done)) = self.deletes.as_ref().zip(done) {
+                            deletes.describe(&mut row, &done, None);
+                            if let Some((entry, done)) = entry.as_mut().zip(deletes.entry(&details)) {
+                                deletes.describe_entry(entry, done, None);
+                            }
+                        }
                         publish(pair(entry, row));
                         if self.kind != StepKind::Precondition && let Some(line) = periodic {
                             self.record(line).await;
@@ -645,6 +693,9 @@ impl Collection {
             writeln!(errors, "Unexpected number of worker receipts.")?;
             return Ok(Err("incomplete worker evidence".into()));
         }
+        let names: Vec<_> = planned.iter().map(|(name, _)| name.clone()).collect();
+        let mut removed = Vec::with_capacity(slots.len());
+        let mut failed = false;
         let mut inputs = Vec::with_capacity(slots.len());
         let mut all = Sum::default();
         let mut each: Vec<_> = self.loads.iter().map(|_| Sum::default()).collect();
@@ -664,6 +715,8 @@ impl Collection {
                 build: &self.build,
                 idle,
                 integrity: self.integrity.as_ref(),
+                deletes: self.deletes.as_ref(),
+                withheld: self.withheld,
             };
             let failure = match &slot {
                 Err(
@@ -687,6 +740,7 @@ impl Collection {
                     writeln!(errors, "Worker {i}: {reason}.")?;
                     self.missing_paths(i)?;
                     complete = false;
+                    removed.push(None);
                     inputs.push((name, Contribution::Missing));
                     continue;
                 }
@@ -711,6 +765,8 @@ impl Collection {
             }
             persist(&dir.join(WorkerFile::Custody.name(i)), &receipt.custody)?;
             stopped |= receipt.state == "STOPPED";
+            failed |= receipt.state == "FAILED" && !self.withheld;
+            removed.push(receipt.removed.take());
             // The other workers cannot make up a share that never moved.
             stalled |= receipt.stalled;
             gap |= receipt.gap;
@@ -774,7 +830,7 @@ impl Collection {
                 let text = format!("{RANGES}\n{range_rows}");
                 fs::write(dir.join("range.read.csv"), text)?;
             }
-            if self.kind != StepKind::Precondition {
+            if self.kind != StepKind::Precondition && !self.withheld {
                 use io::Seek;
                 let mut series = series.transpose()?;
                 let last = metrics.periodic_fallback();
@@ -792,6 +848,24 @@ impl Collection {
         }
         // The other results are on disk, so that a failure here hides none.
         let mut unproven = None;
+        if let Some(deletes) = &self.deletes {
+            let stopped = cancelled || (complete && stopped);
+            let place = (&**dir, &**id);
+            let end = deletes.conclude(place, &names, &removed, stopped);
+            let mut end = end.map_err(io::Error::other)?;
+            deletes.describe(&mut row, &end.done, Some(&end.summary));
+            if let Some((entry, removed)) = entry_row.as_mut().zip(removed[0].as_ref()) {
+                deletes.describe_entry(entry, removed.done.clone(), Some(&end.summary));
+            }
+            ok = complete && !stopped && !failed && end.is_good();
+            if complete
+                && !stopped
+                && let Some(reason) = end.error.take()
+            {
+                writeln!(errors, "{reason}")?;
+                unproven = Some(reason);
+            }
+        }
         if let Some(settings) = &self.integrity {
             let end = integrity::Outcome {
                 succeeded: totals.rows(),
@@ -834,6 +908,8 @@ impl Collection {
                 "incomplete worker evidence"
             } else if stopped {
                 "run cancelled"
+            } else if self.deletes.is_some() && failed {
+                "a worker could not finish its deletes, and its log says why"
             } else if !all.terminal {
                 "step ended with unreconciled operations"
             } else if stalled {

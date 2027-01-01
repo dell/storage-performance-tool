@@ -44,9 +44,6 @@ impl<'a> LinearPlan<'a> {
         let v = base.values();
         let mut nodes = Nodes::parse(v)?;
         let op = &v["load"]["op"];
-        if op["delete"]["standalone"] == true {
-            return Err("standalone DELETE needs its own distribution plan");
-        }
         let limit = &op["limit"];
         let total = limit["count"].as_u64().ok_or("invalid operation count")?;
         let exact = v["storage"]["integrity"]["output"]["requireExactCount"] == true;

@@ -1,5 +1,11 @@
 //! Bind evidence to the authenticated session and the original step plan.
-use super::{Load, custody::Counts, paths::Moved, ranges};
+use super::{
+    Load,
+    custody::Counts,
+    deletes::{Deletion, Removed},
+    paths::Moved,
+    ranges,
+};
 use crate::{
     artifacts::{HEADER, event_route, event_source},
     driver::{
@@ -30,6 +36,10 @@ pub(super) struct Expected<'a> {
     pub idle: bool,
     /// Only for a step in metadata mode.
     pub integrity: Option<&'a Settings>,
+    /// Only for a step that deletes what a manifest lists.
+    pub deletes: Option<&'a Deletion>,
+    /// No worker did its work, since one of them misses an object.
+    pub withheld: bool,
 }
 
 impl Expected<'_> {
@@ -63,6 +73,7 @@ pub(super) struct Receipt {
     pub corrupt: u64,
     /// The rows of the loads that read ranges, with the number of the worker.
     pub ranges: String,
+    pub removed: Option<Removed>,
 }
 
 fn file(evidence: &mut Evidence, kind: Artifact) -> Result<File> {
@@ -171,6 +182,7 @@ impl Receipt {
                 gap: false,
                 proof: Proof::default(),
                 corrupt: 0,
+                removed: Removed::idle(expected),
             });
         }
         let build: EngineBuildInfo =
@@ -194,11 +206,15 @@ impl Receipt {
             && custody["stop"] == Stop::Exhausted.name()
             && counts.accepted > 0
             && custody["terminally_reconciled"] == true;
+        // Only the controller judges what became of the objects.
+        let removes = expected.deletes.is_some();
+        let withheld = expected.withheld && counts.selected == 0;
         let state = match state.as_str() {
             Some("COMPLETED")
                 if e.success
                     && !stalled
-                    && counts.accepted > 0
+                    && !expected.withheld
+                    && (counts.accepted > 0 || removes)
                     && custody["terminally_reconciled"] == true =>
             {
                 "COMPLETED"
@@ -208,6 +224,7 @@ impl Receipt {
                 if !e.success
                     && (stalled
                         || gap
+                        || removes
                         || counts.accepted == 0
                         || custody["terminally_reconciled"] == false) =>
             {
@@ -232,7 +249,9 @@ impl Receipt {
             || events.as_object().is_none_or(|o| o.len() != 7)
             || !valid_contexts(&events, expected)
             || (custody["stop"] == Stop::Cancelled.name() && state != "STOPPED")
-            || (custody["stop"] == Stop::Error.name() && custody["terminally_reconciled"] == true)
+            || (custody["stop"] == Stop::Error.name()
+                && custody["terminally_reconciled"] == true
+                && !withheld)
         {
             return Err(INVALID);
         }
@@ -274,6 +293,12 @@ impl Receipt {
         check_items(expected, e, sum_up(&kept)?)?;
         let ranges = e.files.remove(&Artifact::RangeRead);
         let ranges = ranges::check(expected, ranges, &custody, &mut moved)?;
+        let kinds = [Artifact::DeleteJournal, Artifact::DeleteMarks];
+        let files = kinds.map(|kind| e.files.remove(&kind));
+        let removed = Removed::check(expected, files, &counts, &custody["stop"])?;
+        if let Some(removed) = &removed {
+            moved[0].attempts = Some(removed.done.attempts);
+        }
         let mut proof = Proof {
             rows: None,
             failures: e.files.remove(&Artifact::IntegrityFailures),
@@ -309,6 +334,7 @@ impl Receipt {
             state,
             stalled,
             gap,
+            removed,
         };
         let mut lifecycle = String::new();
         file(e, Artifact::Lifecycle)?

@@ -42,7 +42,7 @@ pub struct StepRequest {
     pub step: u64,
     #[prost(
         oneof = "step_request::Action",
-        tags = "3, 4, 5, 6, 7, 8, 9, 10, 11, 12"
+        tags = "3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15"
     )]
     pub action: ::core::option::Option<step_request::Action>,
 }
@@ -74,6 +74,18 @@ pub mod step_request {
         /// Exclusive alternative to a workload on a fresh session.
         #[prost(message, tag = "12")]
         InspectNics(super::InspectNics),
+        /// After Setup and before Start: look for what the step needs, on all
+        /// participants at once. Replies say how much is missing.
+        #[prost(message, tag = "13")]
+        Validate(super::Empty),
+        /// Instead of Start, if something is missing on any participant. This one
+        /// does no work and only reports.
+        #[prost(message, tag = "14")]
+        Withhold(super::Empty),
+        /// End the step as a limit of its own would. Unlike Halt, this is no
+        /// failure, and what follows the last operation still happens.
+        #[prost(message, tag = "15")]
+        Enough(super::Empty),
     }
 }
 #[allow(clippy::all)]
@@ -158,6 +170,12 @@ pub struct StepReply {
     /// Corrupt objects that this worker has found since the session opened.
     #[prost(uint64, tag = "7")]
     pub corrupt: u64,
+    /// Before Start only. What Validate did not find.
+    #[prost(uint64, tag = "8")]
+    pub missing: u64,
+    /// Poll only. What a step that deletes has done so far.
+    #[prost(bytes = "vec", tag = "9")]
+    pub details: ::prost::alloc::vec::Vec<u8>,
 }
 #[allow(clippy::all)]
 #[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
@@ -291,6 +309,8 @@ pub enum Artifact {
     IntegrityFailures = 15,
     IntegrityPerformance = 16,
     RangeRead = 17,
+    DeleteJournal = 18,
+    DeleteMarks = 19,
 }
 impl Artifact {
     /// String value of the enum field names used in the ProtoBuf definition.
@@ -317,6 +337,8 @@ impl Artifact {
             Self::IntegrityFailures => "INTEGRITY_FAILURES",
             Self::IntegrityPerformance => "INTEGRITY_PERFORMANCE",
             Self::RangeRead => "RANGE_READ",
+            Self::DeleteJournal => "DELETE_JOURNAL",
+            Self::DeleteMarks => "DELETE_MARKS",
         }
     }
     /// Creates an enum from field names used in the ProtoBuf definition.
@@ -340,6 +362,8 @@ impl Artifact {
             "INTEGRITY_FAILURES" => Some(Self::IntegrityFailures),
             "INTEGRITY_PERFORMANCE" => Some(Self::IntegrityPerformance),
             "RANGE_READ" => Some(Self::RangeRead),
+            "DELETE_JOURNAL" => Some(Self::DeleteJournal),
+            "DELETE_MARKS" => Some(Self::DeleteMarks),
             _ => None,
         }
     }

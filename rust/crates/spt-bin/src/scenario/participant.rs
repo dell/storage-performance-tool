@@ -121,6 +121,17 @@ impl Prepared for Participant {
         Some(self)
     }
 
+    fn validate(mut self, stop: &AtomicBool) -> Option<Self> {
+        if let Some(step) = &mut self.step {
+            step.validate(stop).ok()?;
+        }
+        Some(self)
+    }
+
+    fn missing(&self) -> u64 {
+        self.step.as_ref().map_or(0, PreparedStep::missing)
+    }
+
     fn progress(&self) -> Option<Progress> {
         Some(self.progress.clone())
     }
@@ -131,12 +142,17 @@ impl Prepared for Participant {
     }
 
     fn execute(self, stop: &AtomicBool) -> Finished {
-        self.run(stop).unwrap_or_else(|| Finished::new(false))
+        self.run(stop, false)
+            .unwrap_or_else(|| Finished::new(false))
+    }
+
+    fn withhold(self, stop: &AtomicBool) -> Finished {
+        self.run(stop, true).unwrap_or_else(|| Finished::new(false))
     }
 }
 
 impl Participant {
-    fn run(self, stop: &AtomicBool) -> Option<Finished> {
+    fn run(self, stop: &AtomicBool, withheld: bool) -> Option<Finished> {
         let Self {
             step,
             idle_paths,
@@ -180,10 +196,13 @@ impl Participant {
             let copy = file.as_ref().map(File::try_clone);
             copy.transpose()
         });
+        let mut deletes = None;
         let share = Share {
             statistics: &mut statistics,
             items: copies.collect::<Result<_, _>>().ok()?,
             progress,
+            deletes: &mut deletes,
+            withheld,
         };
         let outcome = step.execute_share(stop, &publish, Some(share));
         let success = outcome.is_ok();
@@ -217,6 +236,10 @@ impl Participant {
         }
         if statistics.metadata().ok()?.len() > 0 {
             result.attach(Artifact::Statistics, statistics).ok()?;
+        }
+        if let Some([journal, marks]) = deletes {
+            result.attach(Artifact::DeleteJournal, journal).ok()?;
+            result.attach(Artifact::DeleteMarks, marks).ok()?;
         }
         if let Some(row) = last.lock().unwrap().take()
             && matches!(

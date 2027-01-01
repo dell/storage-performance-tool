@@ -6,7 +6,7 @@ use std::{
     collections::{BTreeMap, HashSet},
     fs::File,
     sync::{
-        Arc,
+        Arc, OnceLock,
         atomic::{AtomicBool, Ordering},
     },
     time::Duration,
@@ -24,6 +24,54 @@ type Result<T> = std::result::Result<T, &'static str>;
 const TRANSFER: Duration = Duration::from_secs(1800);
 const POLL: Duration = Duration::from_millis(50);
 const LOST: &str = "worker session lost";
+
+/// Follows a step while the fleet runs it, and can end it early.
+pub struct Observer {
+    started: OnceLock<std::time::SystemTime>,
+    details: Vec<std::sync::Mutex<Sample>>,
+    enough: AtomicBool,
+    withheld: AtomicBool,
+}
+
+impl Observer {
+    pub fn new(participants: usize) -> Arc<Self> {
+        Arc::new(Self {
+            started: OnceLock::new(),
+            details: (0..participants).map(|_| Default::default()).collect(),
+            enough: AtomicBool::new(false),
+            withheld: AtomicBool::new(false),
+        })
+    }
+
+    /// The same clock as in [Execution], once every participant is prepared.
+    pub fn started(&self) -> Option<std::time::SystemTime> {
+        self.started.get().copied()
+    }
+
+    /// What each participant has said last about a step that deletes.
+    pub fn details(&self) -> Vec<Sample> {
+        let details = self.details.iter();
+        details.map(|last| last.lock().unwrap().clone()).collect()
+    }
+
+    /// End the step on all participants as its own limit would.
+    pub fn end(&self) {
+        self.enough.store(true, Ordering::Release);
+    }
+
+    /// Whether no participant worked, since one of them missed something.
+    pub fn is_withheld(&self) -> bool {
+        self.withheld.load(Ordering::Acquire)
+    }
+}
+
+/// Whether the participants have to look for what the step deletes first.
+fn validates(input: &StepInput) -> bool {
+    input.loads.iter().any(|load| {
+        let delete = &load.config.values()["load"]["op"]["delete"];
+        delete["standalone"] == true && delete["preValidation"] == true
+    })
+}
 
 /// Validate the shared NIC preparation budget before staging any inputs.
 pub fn preparation_timeout(v: &serde_json::Value) -> Result<Duration> {
@@ -214,20 +262,21 @@ impl<S: Session> Fleet<S> {
         self.observed_at(inputs, cancel, deadline, None)
     }
 
-    /// Expose the same post-preparation clock as Execution to a live observer.
-    pub fn observed_at<'a>(
-        &'a mut self,
+    /// Like the others, with an observer for as many participants.
+    pub fn observed_at(
+        &mut self,
         inputs: Vec<StepInput>,
         cancel: Arc<AtomicBool>,
         deadline: Option<std::time::Instant>,
-        start: Option<&'a std::sync::OnceLock<std::time::SystemTime>>,
+        observer: Option<Arc<Observer>>,
     ) -> (
-        impl Future<Output = Result<Execution>> + 'a,
+        impl Future<Output = Result<Execution>> + '_,
         Vec<watch::Receiver<Sample>>,
     ) {
         let (senders, receivers) = (0..inputs.len()).map(|_| watch::channel(None)).unzip();
+        let observer = observer.unwrap_or_else(|| Observer::new(inputs.len()));
         (
-            self.dispatch(inputs, cancel, senders, deadline, start),
+            self.dispatch(inputs, cancel, senders, deadline, observer),
             receivers,
         )
     }
@@ -238,9 +287,13 @@ impl<S: Session> Fleet<S> {
         cancel: Arc<AtomicBool>,
         progress: Vec<watch::Sender<Sample>>,
         deadline: Option<std::time::Instant>,
-        start: Option<&std::sync::OnceLock<std::time::SystemTime>>,
+        observer: Arc<Observer>,
     ) -> Result<Execution> {
-        if self.closed || inputs.is_empty() || inputs.len() > self.members.len() {
+        if self.closed
+            || inputs.is_empty()
+            || inputs.len() > self.members.len()
+            || inputs.len() != observer.details.len()
+        {
             return Err("invalid or closed worker fleet");
         }
         validate(&inputs)?;
@@ -263,20 +316,24 @@ impl<S: Session> Fleet<S> {
         }
         let n = inputs.len();
         let budgets = inputs.iter().map(stop_budget).collect::<Vec<_>>();
+        let validates = inputs.iter().any(validates);
         // If the caller abandons this future, dropping the task set closes
         // every active session. A subsequent call cannot reuse its ordinals.
         self.closed = true;
         let mut members = std::mem::take(&mut self.members);
-        let admission = Arc::new(Admission {
-            deadline: deadline
-                .map(Instant::from_std)
-                .unwrap_or_else(|| Instant::now() + TRANSFER),
-            cancel: cancel.clone(),
-            stop: AtomicBool::new(false),
-        });
-        let ready = prepare(&members, inputs, &admission)
+        let until = deadline
+            .map(Instant::from_std)
+            .unwrap_or_else(|| Instant::now() + TRANSFER);
+        let admission = Admission::new(Some(until), &cancel);
+        let mut ready = prepare(&members, inputs, &admission)
             .await
             .and_then(|()| admission.check());
+        if ready.is_ok() && validates {
+            // Nobody knows how long it takes to look for all objects.
+            let admission = Admission::new(None, &cancel);
+            let missing = search(&members[..n], &admission).await;
+            ready = missing.map(|missing| observer.withheld.store(missing, Ordering::Release));
+        }
         if ready.is_err() || cancel.load(Ordering::Acquire) {
             // Close prepared sessions explicitly. Dropping a local worker
             // would kill it before it could remove its private directory.
@@ -286,22 +343,29 @@ impl<S: Session> Fleet<S> {
         }
 
         let started = std::time::SystemTime::now();
-        if let Some(clock) = start {
-            let _ = clock.set(started);
-        }
+        let _ = observer.started.set(started);
         let lost = Arc::new(AtomicBool::new(false));
         let mut tasks = JoinSet::new();
         for (index, (member, tx)) in members[..n].iter().zip(progress).enumerate() {
             let budget = budgets[index];
             let cancel = cancel.clone();
             let lost = lost.clone();
+            let observer = observer.clone();
             let ordinal = member.ordinal;
             let session = member.session.clone();
             tasks.spawn(async move {
                 let mut guard = session.lock().await;
                 let result = match guard.as_mut() {
                     Some(worker) => {
-                        execute(worker.control(), ordinal, &cancel, &lost, budget, &tx).await
+                        let run = Run {
+                            cancel: &cancel,
+                            lost: &lost,
+                            budget,
+                            tx: &tx,
+                            observer: &observer,
+                            index,
+                        };
+                        run.execute(worker.control(), ordinal).await
                     }
                     None => Err(LOST),
                 };
@@ -369,14 +433,29 @@ async fn cancelled(flag: &AtomicBool) {
 }
 
 struct Admission {
-    deadline: Instant,
+    deadline: Option<Instant>,
     cancel: Arc<AtomicBool>,
     stop: AtomicBool,
 }
 
 impl Admission {
+    fn new(deadline: Option<Instant>, cancel: &Arc<AtomicBool>) -> Arc<Self> {
+        Arc::new(Self {
+            deadline,
+            cancel: cancel.clone(),
+            stop: AtomicBool::new(false),
+        })
+    }
+
+    async fn expired(&self) {
+        match self.deadline {
+            Some(deadline) => tokio::time::sleep_until(deadline).await,
+            None => std::future::pending().await,
+        }
+    }
+
     fn check(&self) -> Result<()> {
-        if Instant::now() >= self.deadline {
+        if self.deadline.is_some_and(|end| Instant::now() >= end) {
             Err("worker preparation timed out")
         } else if self.stop.load(Ordering::Acquire) || self.cancel.load(Ordering::Acquire) {
             Err("worker preparation cancelled")
@@ -390,7 +469,7 @@ async fn votes(tasks: &mut JoinSet<Result<()>>, admission: &Admission) -> Result
     let result = tokio::select! {
         biased;
         _ = cancelled(&admission.cancel) => Err("worker preparation cancelled"),
-        _ = tokio::time::sleep_until(admission.deadline) => Err("worker preparation timed out"),
+        _ = admission.expired() => Err("worker preparation timed out"),
         result = async {
             while let Some(outcome) = tasks.join_next().await {
                 outcome.map_err(|_| LOST)??;
@@ -510,43 +589,99 @@ async fn prepare<S: Session>(
     votes(&mut tasks, admission).await
 }
 
-async fn execute(
-    control: &mut Controller,
-    step: u64,
-    cancel: &AtomicBool,
-    lost: &AtomicBool,
-    budget: Duration,
-    tx: &watch::Sender<Sample>,
-) -> Result<Evidence> {
-    if cancel.load(Ordering::Acquire) || lost.load(Ordering::Acquire) {
-        return Err("worker start cancelled");
+/// Have all `members` look for what they need. Returns whether any of them
+/// misses something.
+async fn search<S: Session>(members: &[Member<S>], admission: &Arc<Admission>) -> Result<bool> {
+    let mut tasks = JoinSet::new();
+    let missing = Arc::new(AtomicBool::new(false));
+    for member in members {
+        let ordinal = member.ordinal;
+        let session = member.session.clone();
+        let admission = admission.clone();
+        let missing = missing.clone();
+        tasks.spawn(async move {
+            let mut guard = session.lock().await;
+            let control = guard.as_mut().ok_or(LOST)?.control();
+            admission.check()?;
+            control.validate(ordinal).await?;
+            wait_prepared(
+                control,
+                ordinal,
+                &admission,
+                "a worker could not look for its objects",
+            )
+            .await?;
+            if control.ask(ordinal).await?.missing > 0 {
+                missing.store(true, Ordering::Release);
+            }
+            Ok(())
+        });
     }
-    control.start(step).await?;
-    let mut deadline = None;
-    let success = loop {
-        if deadline.is_none() && (cancel.load(Ordering::Acquire) || lost.load(Ordering::Acquire)) {
-            control.halt(step).await?;
-            deadline = Some(Instant::now() + budget);
+    votes(&mut tasks, admission).await?;
+    admission.check()?;
+    Ok(missing.load(Ordering::Acquire))
+}
+
+/// How one participant works on a step.
+struct Run<'a> {
+    cancel: &'a AtomicBool,
+    lost: &'a AtomicBool,
+    /// How long it may take to stop.
+    budget: Duration,
+    tx: &'a watch::Sender<Sample>,
+    observer: &'a Observer,
+    index: usize,
+}
+
+impl Run<'_> {
+    fn is_over(&self) -> bool {
+        self.cancel.load(Ordering::Acquire) || self.lost.load(Ordering::Acquire)
+    }
+
+    async fn execute(self, control: &mut Controller, step: u64) -> Result<Evidence> {
+        if self.is_over() {
+            return Err("worker start cancelled");
         }
-        if deadline.is_some_and(|end| Instant::now() >= end) {
-            return Err("worker step drain timed out");
+        if self.observer.is_withheld() {
+            control.withhold(step).await?;
+        } else {
+            control.start(step).await?;
         }
-        let (phase, sample) = control.poll_progress(step).await?;
-        if !sample.is_empty() && !tx.is_closed() {
-            tx.send_replace(Some(sample.into()));
-        }
-        match phase {
-            Phase::Running => sleep(POLL.min(control.lease() / 3)).await,
-            Phase::Succeeded => break true,
-            Phase::Failed => break false,
-            _ => return Err("unexpected worker execution phase"),
-        }
-    };
-    let files = timeout(TRANSFER, collect(control, step))
-        .await
-        .map_err(|_| "worker evidence transfer timed out")??;
-    control.release(step).await?;
-    Ok(Evidence { success, files })
+        let mut deadline = None;
+        let mut enough = false;
+        let success = loop {
+            if deadline.is_none() && self.is_over() {
+                control.halt(step).await?;
+                deadline = Some(Instant::now() + self.budget);
+            } else if !enough && self.observer.enough.load(Ordering::Acquire) {
+                control.enough(step).await?;
+                enough = true;
+            }
+            if deadline.is_some_and(|end| Instant::now() >= end) {
+                return Err("worker step drain timed out");
+            }
+            let reply = control.ask(step).await?;
+            let phase = reply.phase();
+            if !reply.progress.is_empty() && !self.tx.is_closed() {
+                self.tx.send_replace(Some(reply.progress.into()));
+            }
+            if !reply.details.is_empty() {
+                let details = &self.observer.details[self.index];
+                *details.lock().unwrap() = Some(reply.details.into());
+            }
+            match phase {
+                Phase::Running => sleep(POLL.min(control.lease() / 3)).await,
+                Phase::Succeeded => break true,
+                Phase::Failed => break false,
+                _ => return Err("unexpected worker execution phase"),
+            }
+        };
+        let files = timeout(TRANSFER, collect(control, step))
+            .await
+            .map_err(|_| "worker evidence transfer timed out")??;
+        control.release(step).await?;
+        Ok(Evidence { success, files })
+    }
 }
 
 async fn collect(control: &mut Controller, step: u64) -> Result<BTreeMap<Artifact, File>> {
@@ -569,11 +704,13 @@ async fn collect(control: &mut Controller, step: u64) -> Result<BTreeMap<Artifac
         IntegrityFailures,
         IntegrityPerformance,
         RangeRead,
+        DeleteJournal,
+        DeleteMarks,
         Items,
     ] {
         let limit = match kind {
             Statistics => spt_core::WORKER_STATISTICS_LIMIT * spt_core::MOST_LOADS as u64,
-            Items | Periodic | IntegrityFailures => 64u64 << 30,
+            Items | Periodic | IntegrityFailures | DeleteJournal | DeleteMarks => 64u64 << 30,
             _ => 16u64 << 20,
         };
         if let Some(file) = control.fetch(step, kind, limit).await? {

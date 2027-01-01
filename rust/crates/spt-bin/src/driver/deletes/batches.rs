@@ -1,7 +1,6 @@
 //! Which objects each request of a delete step has. This follows from the
 //! number of the request alone, so that no lane waits for another one, and the
 //! evidence can say later what every request was about.
-use spt_data::Items;
 use std::ops::Range;
 
 /// With one object per request, up to so many buckets take turns. As in v5,
@@ -16,40 +15,29 @@ pub(crate) struct Run {
 }
 
 impl Run {
-    /// All runs of an integrity manifest, and how many of its objects are
-    /// versions.
-    pub fn all(items: &Items, stop: &dyn Fn() -> bool) -> Result<(Vec<Self>, u64), String> {
-        let mut runs: Vec<Self> = Vec::new();
-        let (mut row, mut exact) = (0u64, 0);
-        items.visit(0..items.len().unwrap_or_default(), |record| {
-            if row.is_multiple_of(4096) && stop() {
-                return Err("cancelled".into());
-            }
-            row += 1;
-            exact += u64::from(!record.version.is_empty());
-            match runs.last_mut() {
-                Some(run) if run.bucket == record.bucket => run.rows += 1,
-                _ => runs.push(Self {
-                    bucket: record.bucket,
-                    rows: 1,
-                }),
-            }
-            Ok(())
-        })?;
-        Ok((runs, exact))
+    /// Count the next object, which is in `bucket`.
+    pub fn add(runs: &mut Vec<Self>, bucket: &str) {
+        match runs.last_mut() {
+            Some(run) if run.bucket == bucket => run.rows += 1,
+            _ => runs.push(Self {
+                bucket: bucket.into(),
+                rows: 1,
+            }),
+        }
     }
 
-    /// Those of worker `index`, if `n` workers take the rows in turn.
-    pub fn share(runs: &[Self], index: u64, n: u64) -> Vec<Self> {
+    /// Those of worker `index`, if `n` workers take the rows in turn, each with
+    /// its place among `runs`.
+    pub fn share(runs: &[Self], index: u64, n: u64) -> Vec<(usize, Self)> {
         let below = |row: u64| (row + n - 1 - index) / n;
         let mut end = 0;
-        let shares = runs.iter().filter_map(|run| {
+        let shares = runs.iter().enumerate().filter_map(|(place, run)| {
             let start = end;
             end += run.rows;
             let rows = below(end) - below(start);
-            (rows > 0).then(|| Self {
-                bucket: run.bucket.clone(),
-                rows,
+            (rows > 0).then(|| {
+                let bucket = run.bucket.clone();
+                (place, Self { bucket, rows })
             })
         });
         shares.collect()
@@ -236,17 +224,14 @@ mod tests {
             .collect();
         for n in 1..=16 {
             for index in 0..n {
-                let mut expected: Vec<Run> = Vec::new();
+                let mut expected = Vec::new();
                 for bucket in buckets.iter().skip(index).step_by(n) {
-                    match expected.last_mut() {
-                        Some(run) if run.bucket == **bucket => run.rows += 1,
-                        _ => expected.push(Run {
-                            bucket: (*bucket).clone(),
-                            rows: 1,
-                        }),
-                    }
+                    Run::add(&mut expected, bucket);
                 }
-                assert_eq!(Run::share(&runs, index as u64, n as u64), expected);
+                let share = Run::share(&runs, index as u64, n as u64);
+                assert!(share.iter().all(|(i, run)| runs[*i].bucket == run.bucket));
+                let share: Vec<_> = share.into_iter().map(|(_, run)| run).collect();
+                assert_eq!(share, expected);
             }
         }
     }

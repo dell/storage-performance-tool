@@ -45,6 +45,15 @@ message StepRequest {
     Setup setup = 11;
     // Exclusive alternative to a workload on a fresh session.
     InspectNics inspect_nics = 12;
+    // After Setup and before Start: look for what the step needs, on all
+    // participants at once. Replies say how much is missing.
+    Empty validate = 13;
+    // Instead of Start, if something is missing on any participant. This one
+    // does no work and only reports.
+    Empty withhold = 14;
+    // End the step as a limit of its own would. Unlike Halt, this is no
+    // failure, and what follows the last operation still happens.
+    Empty enough = 15;
   }
 }
 
@@ -96,6 +105,10 @@ message StepReply {
   bytes nic_report = 6;
   // Corrupt objects that this worker has found since the session opened.
   uint64 corrupt = 7;
+  // Before Start only. What Validate did not find.
+  uint64 missing = 8;
+  // Poll only. What a step that deletes has done so far.
+  bytes details = 9;
 }
 enum Phase {
   UNSPECIFIED = 0;
@@ -130,6 +143,8 @@ enum Artifact {
   INTEGRITY_FAILURES = 15;
   INTEGRITY_PERFORMANCE = 16;
   RANGE_READ = 17;
+  DELETE_JOURNAL = 18;
+  DELETE_MARKS = 19;
 }
 message Fetch {
   Artifact artifact = 1;

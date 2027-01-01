@@ -178,6 +178,8 @@ class Storage(BaseHTTPRequestHandler):
 
 class Server(ThreadingHTTPServer):
     daemon_threads = False
+    # Every lane of every worker can connect at the same moment.
+    request_queue_size = 256
     failure = None
     # Clients other than the native one may sort the query only for its signature.
     sorts = True

@@ -102,7 +102,7 @@ shards. Only an explicit step handler can accept work.
 3. Start `Worker::serve` and call `Controller::open`. The worker enforces
    TLS 1.3 with HTTP/2 and a per-launch bearer credential on every RPC.
    The client uses rustls defaults with the pinned launch certificate.
-   Both ends check protocol version 14 and complete, consistent native
+   Both ends check protocol version 15 and complete, consistent native
    schema 2 build records. The launcher must check binary SHA-256
    separately. A matching build record alone cannot establish file identity.
 4. Send heartbeats well within the lease returned by `Controller::lease`.
@@ -170,6 +170,11 @@ and runs separately from the watchdogs. Step numbers start at one.
    sends `start` to each. Each worker consumes its prepared step once. A
    coordinator that loses a reply must stop the fleet. It cannot assume
    a worker is idle or claim terminal counts for it.
+   A delete step with pre-validation has one more phase before that.
+   `validate` starts the looks of all participants at once. They have no
+   common deadline, as each look has its own limit. If one participant misses
+   an object, all get `withhold` instead of `start`, and report without doing
+   any work.
 4. Poll for completion. To stop a running step while retaining its
    evidence, call `Controller::halt` and keep polling until it finishes.
    Fetch the files and release the step before preparing the next one.
@@ -213,6 +218,13 @@ evidence files. Neither side queues a history. Losing a session
 clears its sample. The controller combines histogram buckets under
 the planner's node labels. Missing or invalid samples leave the row
 partial. An idle slice has no live sample.
+
+A delete step also answers each poll with up to 8 KiB about its requests and
+objects, and with its final numbers after its end. `Observer::details` has the
+last ones of each participant. The controller adds them up every 100 ms. Once
+the failure budget is used up, an answer cannot be right or a worker of a timed
+step has no object left, `Observer::end` sends `enough` to all workers. They end
+as at a limit of their own.
 
 Counters and timings can cross a cut at different instants. These
 observations never establish terminal custody or produce summary files.

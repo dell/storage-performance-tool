@@ -252,6 +252,10 @@ struct Share<'a> {
     /// For each load, if it lists its objects.
     items: Vec<Option<File>>,
     progress: spt_cluster::session::Progress,
+    /// Only for a step that deletes: its journal, and what it found.
+    deletes: &'a mut Option<[File; 2]>,
+    /// Another worker misses an object, so none does its work.
+    withheld: bool,
 }
 
 pub struct Scenario {
@@ -970,7 +974,7 @@ impl PreparedStep {
         let result = if self.kind.several() {
             self.run_several(&dir, &beside, cancel, publish, share)
         } else if self.loads[0].plan.deletes.is_some() {
-            self.run_deletes(dir.clone(), cancel, publish)
+            self.run_deletes(dir.clone(), cancel, publish, share)
         } else {
             self.run(dir.clone(), cancel, publish, share)
         };

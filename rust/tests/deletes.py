@@ -16,7 +16,7 @@ from xml.sax.saxutils import escape
 
 import integrity
 import stages
-from integrity import MANIFEST, manifest, sha
+from integrity import MANIFEST, fleet, manifest, sha
 from rdma_integrity import prepare
 
 NAMESPACE = "{http://s3.amazonaws.com/doc/2006-03-01/}"
@@ -169,7 +169,8 @@ class Run(stages.Run):
         for name, digest in digests.items():
             assert sha((step / name).read_bytes()) == digest, name
         names = [f"{name}.node-{n:03}" for name in FILES for n in range(nodes)]
-        assert sorted(path.stem for path in step.glob("*.node-*.csv") if "lifecycle" not in path.name) == sorted(names)
+        found = [path.stem for path in step.glob("*.node-*.csv") if path.name.split(".node")[0] in FILES]
+        assert sorted(found) == sorted(names)
         together = {}
         for name, header in FILES.items():
             rows = together[name] = self.file(name, header)
@@ -188,6 +189,14 @@ class Run(stages.Run):
             assert as_text(rows) == as_text([row for part in own for row in part]), name
         total, requests, objects, residual, checks = together.values()
         listed = manifest(step / "verify-input.csv")
+        # Every engine has each n-th object, and knows its place among its own.
+        for n in range(nodes):
+            own = [dict(zip(HEADED, map(str, row))) for row in listed[n::nodes]]
+            for name in "delete.objects", "delete.verification":
+                for row in self.file(f"{name}.node-{n:03}", FILES[name]):
+                    assert own[int(row["target_index"])].items() <= row.items(), (name, n, row)
+            assert {row["node"] for row in self.file(f"delete.requests.node-{n:03}", REQUESTS)} <= {
+                complete["contributors"][n]}, complete
         assert manifest(step / "items.csv") == [tuple(row[key] for key in HEADED) for row in residual]
         assert [total[key] for key in TOTALS[:4]] == ["1", "logical_api_requests", "object_identities",
                                                       "logical_api_requests"], total
@@ -563,6 +572,141 @@ def a_nic_set_does_the_same(run, work):
         total, ends = r.evidence()
         assert r.code == 0 and len(ends["failed"]) == 4 and len(r.objects) == 4, (r.output, total)
         assert (r.steps[-1] / "nic.paths.csv").exists()
+
+
+@case
+def workers_delete_as_one_host_does(run, work):
+    objects = held(41)
+    damage = refuse("07", "20", "33")
+    with fleet(work) as workers:
+        r = run(delete(work, objects, 4, *workers.args, budget=budget(3), **BOTH), objects=objects, damage=damage)
+    total, ends = r.evidence(3)
+    assert r.code == 0 and len(r.objects) == 3, r.output
+    assert {name: len(keys) for name, keys in ends.items()} == {"accepted": 38, "failed": 3}, ends
+    assert r.measured() == (total["requests_full_success"], total["requests_partial"]) and total["requests_attempted"] == 12
+    assert r.count["HEAD"] >= 82
+    assert "completed within failure budget" in r.log_line("Standalone DELETE")
+
+
+@case
+def workers_share_one_budget(run, work):
+    objects = held(2400)
+    # Each worker may fail as many objects as it does, but all of them together may not.
+    def damage(op, n, path, version):
+        return "slow" if op == "ANSWER" else ("AccessDenied", "no") if op == "POST" and int(path[-4:]) < 30 else None
+    with fleet(work) as workers:
+        for limit, code in ((budget(29), 1), (budget(30), 0), (budget(percent=3), 1), (budget(percent=3, grace=30), 0)):
+            r = run(delete(work, objects, 10, *workers.args, budget=limit), objects=objects, damage=damage)
+            total, ends = r.evidence(3)
+            assert r.code == code and len(ends["failed"]) == 30, (limit, r.output, total)
+            assert len(ends.get("unattempted", [])) > 1000 if code else "unattempted" not in ends, (limit, total)
+            assert ("failed-object budget exceeded" in r.output) == bool(code), r.output
+        # An answer that cannot be right ends the work of all.
+        r = run(delete(work, objects, 10, *workers.args), objects=objects,
+                damage=lambda op, n, entries, version: b"" if op == "ANSWER" and n == 20 else damage(op, n, entries, version))
+        total, ends = r.evidence(3)
+        assert r.code == 1 and len(ends["unattempted"]) > 1000 and "outside operational budget room" in r.output, r.output
+
+
+@case
+def no_worker_starts_if_another_misses_an_object(run, work):
+    objects = held(40)
+    there = {path: versions for path, versions in objects.items() if path[-2:] not in ("07", "10", "12")}
+    with fleet(work) as workers:
+        r = run(delete(work, objects, 3, *workers.args, **BOTH), objects=there)
+        total, ends = r.evidence(3)
+        assert r.code == 1 and list(ends) == ["unattempted"] and len(r.objects) == 37, (r.output, total)
+        assert "strict pre-validation failed for 3 selected identity/identities before timing" in r.output, r.output
+        found = Counter((row["pre_presence"], row["post_presence"]) for row in r.file("delete.verification", VERIFICATION))
+        assert found == {("present", "unattempted"): 37, ("absent", "unattempted"): 3}, found
+        assert not list(r.steps[-1].glob("metrics*")) and len(r.file("items", MANIFEST)) == 40
+        # The looks have as much time as they need, each in its own limit.
+        r = run(delete(work, objects, 3, *workers.args, limits={"time": "1s"}, **BEFORE), objects=objects,
+                damage=lambda op, *_: time.sleep(0.5) if op == "HEAD" else None)
+        assert r.code == 1 and "inventory slice exhausted" in r.output and not r.objects, r.output
+
+
+@case
+def workers_need_not_all_have_objects(run, work):
+    with fleet(work) as workers:
+        for n, batch in ((1, 1), (2, 1), (2, 100), (4, 3)):
+            objects = held(n)
+            r = run(delete(work, objects, batch, *workers.args, **BOTH), objects=objects)
+            total, ends = r.evidence(3)
+            assert r.code == 0 and not r.objects and total["requests_attempted"] == min(n, 4 if batch == 1 else 3), r.output
+            assert r.measured() == (total["requests_attempted"], 0), total
+        # No worker may run out of objects before the time is over.
+        objects, slow = held(2400), lambda op, *_: "slow" if op == "ANSWER" else None
+        r = run(delete(work, objects, 10, *workers.args, limits={"time": "1s"}), objects=objects, damage=slow)
+        total, ends = r.evidence(3)
+        assert r.code == 0 and len(ends) == 2 and ends["unattempted"], (r.output, total)
+        r = run(delete(work, held(2), 10, *workers.args, limits={"time": "5s"}), objects=held(2))
+        total, ends = r.evidence(3)
+        assert r.code == 1 and "inventory slice exhausted before the requested duration" in r.output, r.output
+        assert r.seconds < 10, r.seconds
+        # The others stop when one has run out.
+        objects = held(600)
+        r = run(delete(work, objects, 1, *workers.args, limits={"time": "30s"}), objects=objects,
+                damage=lambda op, n, path, version: "slow" if int(path[-4:]) % 3 == 1 else None)
+        total, ends = r.evidence(3)
+        assert r.code == 1 and "inventory slice exhausted before the requested duration" in r.output, r.output
+        assert len(ends["unattempted"]) > 100 and len(ends["accepted"]) > 200, total
+
+
+@case
+def workers_take_turns_in_each_bucket(run, work):
+    objects = held(7, "/fixture/o") | {path: versions for i in range(120) for path, versions in held(2, f"/b{i:03}/o").items()}
+    with fleet(work) as workers:
+        for batch in (1, 4):
+            r = run(delete(work, objects, batch, *workers.args, **BOTH), objects=objects, damage=lambda op, n, path, version:
+                    403 if op == "DELETE" and path == "/b007/o0001" else ("no", "no") if path == "/b007/o0001" else None)
+            total, ends = r.evidence(3)
+            assert r.code == 0 and list(r.objects) == ["/b007/o0001"] and ends["failed"] == ["o0001"], (r.output, total)
+
+
+@case
+def workers_stop_together(run, work):
+    objects = held(3000)
+    slow = lambda op, *_: "slow" if op == "ANSWER" else None
+    with fleet(work) as workers:
+        r = run(delete(work, objects, 10, *workers.args, **AFTER), objects=objects, damage=slow,
+                stop=lambda server: server.count["POST"] > 20)
+        total, ends = r.evidence(3)
+        assert r.code != 0 and ends["accepted"] and ends["unattempted"] and "cancelled" in r.output, (r.output, total)
+        assert len(r.objects) == 3000 - len(ends["accepted"]), total
+        # Each waits only so long for the last answers.
+        r = run(delete(work, held(60), 3, "--load-op-wait-limit=1", *workers.args, limits={"time": "1s"}),
+                objects=held(60), damage=lambda op, *_: "late" if op == "ANSWER" else None)
+        total, ends = r.evidence(3)
+        assert r.code == 1 and len(ends["unresolved"]) == 18 and total["requests_unresolved"] == 6, (r.output, total)
+        assert "has 18 unresolved object identity/identities after the configured 1-second drain bound" in r.output, r.output
+
+
+@case
+def a_lost_worker_leaves_the_files_of_the_others(run, work):
+    objects = held(3000)
+    with fleet(work) as workers:
+        r = run(delete(work, objects, 10, *workers.args, **AFTER), objects=objects, act=workers.kill_one,
+                damage=lambda op, *_: "slow" if op == "ANSWER" else None, stop=lambda server: server.count["POST"] > 20)
+    step = r.steps[-1]
+    found = {path.name for name in FILES for path in step.glob(f"{name}*")}
+    lost = {name.split(".node-")[1] for name in found}
+    assert r.code == 1 and len(lost) == 2 and len(found) == 2 * len(FILES), (r.output, found)
+    assert "incomplete worker evidence" in r.output and not (step / "delete.complete.json").exists(), r.output
+    # What was to be deleted is still known.
+    assert len(manifest(step / "verify-input.csv")) == 3000
+
+
+@case
+def workers_with_a_nic_set_do_the_same(run, work):
+    objects = held(40)
+    with fleet(work) as workers:
+        r = run(delete(work, objects, 3, "--storage-net-interfaces=lo", *workers.args, threads=4, **BOTH), objects=objects,
+                damage=lambda op, n, path, version: refuse("7")(op, n, path, version)
+                or (403 if op == "DELETE" and path.endswith("7") else None))
+        total, ends = r.evidence(3)
+    assert r.code == 0 and len(ends["failed"]) == 4 and len(r.objects) == 4, (r.output, total)
+    assert len(list(r.steps[-1].glob("nic.paths.node-00?.csv"))) == 3
 
 
 @case

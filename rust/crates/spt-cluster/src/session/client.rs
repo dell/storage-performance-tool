@@ -261,6 +261,12 @@ impl Controller {
         {
             return Err("unexpected worker progress");
         }
+        if reply.details.len() > super::DETAILS_LIMIT || !reply.details.is_empty() && !poll {
+            return Err("unexpected worker details");
+        }
+        if reply.missing > 0 && phase != super::Phase::Prepared {
+            return Err("unexpected worker validation");
+        }
         if reply.sequence != sequence || reply.step != step || phase == super::Phase::Unspecified {
             return Err("wrong worker step acknowledgement");
         }

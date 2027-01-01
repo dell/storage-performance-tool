@@ -2,15 +2,18 @@
 //! its verdict is about objects and not about requests.
 use super::*;
 use crate::driver::{
+    Plan,
     deletes::{
-        Deletes, Deleting, Findings, Outcome, Summary, Tally,
-        evidence::{self, Part},
-        presence::{self, Marks, Phase},
+        Deleting, Findings, MAX_TURNS, Outcome, Summary, Tally, Times,
+        evidence::{self, Evidence, Part},
+        presence::{self, Phase},
+        share::export,
     },
     paths::Bound,
 };
-use spt_integrity::publish::unnamed;
-use std::time::Duration;
+use spt_cluster::session::Progress;
+use spt_integrity::{Completion, publish::unnamed};
+use std::{path::Path, time::Duration};
 
 /// The part of the engine that v5 names in the messages about such a step.
 const SOURCE: &str = "LinearLoadStepClient";
@@ -18,76 +21,264 @@ const SOURCE: &str = "LinearLoadStepClient";
 const EXHAUSTED: &str = "Standalone DELETE inventory slice exhausted before the requested duration; increase --seed-objects for a seeded run or provide/select a larger frozen inventory";
 
 /// What the engine reports if no request can start.
-fn nothing(reason: String) -> spt_engine::Report {
+fn nothing() -> spt_engine::Report {
     spt_engine::Report {
         stop: Stop::Error,
         totals: Default::default(),
-        error: Some(reason),
+        error: None,
     }
 }
 
 /// Since the command line began to work on this delete, if it says when.
-fn wall(deletes: &Deletes, began: Instant) -> Duration {
-    let since = deletes.settings.started.and_then(|started| {
+pub(super) fn wall(settings: &removal::Settings, began: Instant) -> Duration {
+    let since = settings.started.and_then(|started| {
         let now = SystemTime::now().duration_since(UNIX_EPOCH).ok()?;
         now.checked_sub(Duration::from_nanos(started))
     });
     since.unwrap_or_default().max(began.elapsed())
 }
 
+fn say(directory: &Path, lines: Vec<(&'static str, String)>) -> Result<(), String> {
+    artifacts::log(directory, "messages.log", SOURCE, lines)
+        .map_err(|_| "cannot write the notes of the step".into())
+}
+
+/// Tells the controller what a worker has done, and at the end for the last
+/// time. It has to know of every failure, also if the step is over by then.
+struct Told(Progress, Arc<Plan>);
+
+impl Told {
+    fn new(progress: &Progress, plan: &Arc<Plan>) -> Self {
+        // The plan has the progress too, so that may not own the plan.
+        let current = Arc::downgrade(plan);
+        progress.explain(move || {
+            current
+                .upgrade()
+                .map(|plan| done(&plan))
+                .unwrap_or_default()
+        });
+        Self(progress.clone(), plan.clone())
+    }
+}
+
+impl Drop for Told {
+    fn drop(&mut self) {
+        let last = done(&self.1);
+        self.0.explain(move || last.clone());
+    }
+}
+
+fn done(plan: &Plan) -> Vec<u8> {
+    let deletes = plan.deletes.as_ref();
+    deletes
+        .map(|deletes| deletes.done().encode())
+        .unwrap_or_default()
+}
+
+/// A step whose last request is over, and what its engines did.
+pub(super) struct Ending<'a> {
+    pub directory: &'a Path,
+    pub id: &'a str,
+    pub settings: &'a removal::Settings,
+    pub selected: &'a Completion,
+    pub rows: u64,
+    pub parts: &'a [Option<Part<'a>>],
+    pub times: Times,
+    /// Every object is accounted for.
+    pub known: bool,
+    pub cancelled: bool,
+    /// An engine had requested all its objects.
+    pub exhausted: bool,
+    /// How long requests could take after a stop.
+    pub drain: Duration,
+    /// When the step began.
+    pub began: Instant,
+}
+
+impl Ending<'_> {
+    /// Judge the step and write its evidence. Also returns why it has failed.
+    pub fn conclude(&self) -> Result<(Summary, Option<String>), String> {
+        let (settings, id) = (self.settings, self.id);
+        let parts = || self.parts.iter().flatten();
+        let findings = parts().map(|part| Findings::of(part.marks, settings.before));
+        let findings = Findings::sum(findings);
+        let tally = Tally::sum(parts().map(|part| part.tally)).ok_or("impossible delete counts")?;
+        let judged = (settings.policy).judge(&tally, self.known, findings.is_good());
+        Evidence {
+            dir: self.directory,
+            settings,
+            after: self.times.looked[Phase::After as usize].is_some(),
+            selected: self.selected,
+            rows: self.rows,
+            parts: self.parts,
+            reconciled: self.known,
+        }
+        .write()?;
+
+        let explained = settings.policy.explain(&tally, judged);
+        let early = settings.timed && self.exhausted && findings.missing == 0;
+        let mut lines = Vec::new();
+        if settings.timed
+            && let Some((scheduled, drain)) = self.times.scheduled.zip(self.times.drain)
+        {
+            let (scheduled, drain) = (scheduled.as_millis(), drain.as_millis());
+            lines.push(("INFO", format!("{id}: standalone DELETE phase timing: scheduled={scheduled} ms, drain={drain} ms")));
+        }
+        let (level, how) = match judged.0 {
+            _ if early => (
+                "ERROR",
+                "overall run already failed duration validity; failure-budget status only",
+            ),
+            _ if self.cancelled => ("WARN", "was cancelled; failure-budget status only"),
+            Outcome::Clean => ("INFO", "completed cleanly"),
+            Outcome::WithinBudget => ("WARN", "completed within failure budget"),
+            Outcome::Failed => ("ERROR", "failed"),
+        };
+        if findings.missing == 0 {
+            lines.push((level, format!("{id}: Standalone DELETE {how}: {explained}")));
+        }
+        say(self.directory, lines)?;
+
+        let error = if findings.missing > 0 {
+            Some(format!(
+                "Standalone DELETE strict pre-validation failed for {} selected identity/identities before timing",
+                findings.missing
+            ))
+        } else if self.cancelled {
+            None
+        } else if early {
+            Some(EXHAUSTED.into())
+        } else if judged.0 != Outcome::Failed {
+            None
+        } else if !findings.is_good() {
+            Some(
+                "Standalone DELETE post-verification reported correctness or inconclusive failures"
+                    .into(),
+            )
+        } else if tally.unresolved > 0 {
+            Some(format!(
+                "Standalone DELETE has {} unresolved object identity/identities after the configured {}-second drain bound",
+                tally.unresolved,
+                self.drain.as_secs()
+            ))
+        } else if !self.known {
+            Some("Standalone DELETE terminal object lifecycle does not reconcile".into())
+        } else {
+            Some(format!(
+                "Standalone DELETE failed-object budget: {explained}"
+            ))
+        };
+        let summary = Summary {
+            findings,
+            outcome: judged.0,
+            reconciled: self.known,
+            wall: wall(settings, self.began),
+        };
+        Ok((summary, error))
+    }
+}
+
+/// Look for all objects of a step, and keep what there is to say about that.
+fn look(
+    client: &spt_driver_s3::ClientConfig,
+    plan: &Arc<Plan>,
+    phase: Phase,
+    lanes: usize,
+    cancel: &AtomicBool,
+) -> Result<(), String> {
+    let deletes = plan.deletes.as_ref().expect("a step that deletes");
+    if let Some(warning) = presence::look(client, plan, phase, lanes, cancel)? {
+        deletes.warnings.lock().unwrap().push(warning);
+    }
+    Ok(())
+}
+
 impl PreparedStep {
+    /// Look for the objects that the step deletes, if it has to do that before
+    /// its first request.
+    pub(super) fn validate(&mut self, cancel: &AtomicBool) -> Result<(), String> {
+        let deletes = |load: &PreparedLoad| load.plan.deletes.as_ref().map(|d| d.settings.before);
+        let Some(mut load) = self.loads.pop_if(|load| deletes(load) == Some(true)) else {
+            return Ok(());
+        };
+        let target = load.target.as_ref();
+        let client = target.ok_or("a delete step without a target")?.client();
+        let plan = Arc::new(load.plan);
+        look(
+            &client,
+            &plan,
+            Phase::Before,
+            load.limits.concurrency,
+            cancel,
+        )?;
+        load.plan = Arc::into_inner(plan).ok_or("the objects of the step are still in use")?;
+        self.loads.push(load);
+        Ok(())
+    }
+
+    /// How many objects were not there.
+    pub(super) fn missing(&self) -> u64 {
+        let deletes = self
+            .loads
+            .iter()
+            .filter_map(|load| load.plan.deletes.as_ref());
+        deletes
+            .filter(|deletes| deletes.looked[Phase::Before as usize].get().is_some())
+            .map(|deletes| Findings::of(&deletes.marks, true).missing)
+            .sum()
+    }
+
+    /// With a `share` this is one of several engines. It leaves the judgement
+    /// and the evidence to the controller.
     pub(super) fn run_deletes(
         mut self,
         directory: PathBuf,
         cancel: &AtomicBool,
         publish: &Publisher,
+        share: Option<Share<'_>>,
     ) -> Result<(), String> {
         let began = Instant::now();
         let PreparedLoad {
             id,
             redacted,
-            plan,
+            mut plan,
             target,
             limits,
             metrics,
             ..
         } = self.loads.pop().expect("a step has a load");
-        let selected = plan.items.retain(&directory.join(evidence::SELECTION))?;
+        let selected = match share {
+            None => Some(plan.items.retain(&directory.join(evidence::SELECTION))?),
+            Some(_) => None,
+        };
         let paths = target.as_ref().and_then(|target| target.paths.clone());
         let client = target
             .ok_or("a delete step without a target")?
             .connect(cancel)?;
+        if let (Some(share), Some(deletes)) = (&share, &mut plan.deletes) {
+            deletes.controller = Some(share.progress.clone());
+        }
         let plan = Arc::new(plan);
         let deletes = plan.deletes.as_ref().expect("a step that deletes");
         let settings = &deletes.settings;
-        let rows = deletes.selection.rows;
-        let marks = Arc::new(Marks::new(rows));
-        let say = |lines: Vec<(&'static str, String)>| {
-            artifacts::log(&directory, "messages.log", SOURCE, lines)
-                .map_err(|_| "cannot write the notes of the step")
+        let warn = || {
+            let warnings = std::mem::take(&mut *deletes.warnings.lock().unwrap());
+            let warnings = warnings.into_iter().map(|text| ("WARN", text));
+            say(&directory, warnings.collect())
         };
-        let look = |phase: Phase| {
-            let looked = presence::look(
-                &client,
-                &plan,
-                &marks,
-                phase,
-                limits.concurrency,
-                settings.timeout,
-                cancel,
-            )?;
-            say(looked
-                .warning
-                .map(|text| ("WARN", text))
-                .into_iter()
-                .collect())?;
-            let _ = deletes.looked[phase as usize].set(looked.took);
-            Ok::<_, String>(())
-        };
-        if settings.before {
-            look(Phase::Before)?;
+        if settings.batch == 1 && deletes.selection.keeps_order() {
+            let list = settings.list.as_deref().unwrap_or("its list");
+            let text = format!(
+                "DELETE keeps the order of {list}: its rows change bucket more than {MAX_TURNS} times"
+            );
+            say(&directory, vec![("INFO", text)])?;
         }
-        let missing = Findings::of(&marks, settings.before).missing;
+        if settings.before && deletes.looked[Phase::Before as usize].get().is_none() {
+            look(&client, &plan, Phase::Before, limits.concurrency, cancel)?;
+        }
+        warn()?;
+        let missing = Findings::of(&deletes.marks, settings.before).missing;
+        let idle = missing > 0 || share.as_ref().is_some_and(|share| share.withheld);
         let step = Arc::new(Step {
             client: Some(client.clone()),
             byte_limit: None,
@@ -95,15 +286,14 @@ impl PreparedStep {
             metrics: metrics.start(&id, plan.op, limits.concurrency, limits.shards),
             directory: directory.clone(),
             publish: publish.clone(),
-            progress: None,
+            progress: share.as_ref().map(|share| share.progress.clone()),
             last_publish: Mutex::new(Instant::now()),
             kind: self.kind,
             plan: plan.clone(),
         });
-        let mut report = if missing > 0 {
-            nothing(format!(
-                "Standalone DELETE strict pre-validation failed for {missing} selected identity/identities before timing"
-            ))
+        let _told = (share.as_ref()).map(|share| Told::new(&share.progress, &plan));
+        let mut report = if idle {
+            nothing()
         } else {
             let journal = unnamed(&directory);
             deletes.start(journal.map_err(|e| format!("cannot keep a delete journal: {e}"))?);
@@ -129,6 +319,11 @@ impl PreparedStep {
         {
             report.error.get_or_insert(reason);
         }
+        if let Some(share) = &share
+            && let Some(cut) = step.metrics.progress()
+        {
+            share.progress.publish(cut);
+        }
         let load = artifacts::Finished {
             step: &step,
             redacted: &redacted,
@@ -137,35 +332,37 @@ impl PreparedStep {
         };
         artifacts::finish(&directory, &id, &[load], &report, None)
             .map_err(|_| "cannot write terminal evidence")?;
-        if missing == 0 {
+        if !idle {
             step.metrics
                 .write_artifacts(&directory)
                 .map_err(|_| "cannot write step results")?;
         }
 
-        // What the lanes counted has to be what they wrote down.
-        let tally = deletes.tally();
-        let journal = (missing == 0).then(|| {
+        let journal = (!idle).then(|| {
             let file = deletes.journal().map_err(|e| e.kind().to_string());
             file.map_err(|reason| format!("cannot complete the delete journal ({reason})"))
         });
         let journal = journal.transpose()?;
+        // What the lanes counted has to be what they wrote down.
+        let tally = deletes.tally();
         let settled = match &journal {
-            Some(file) => evidence::settle(file, deletes.batches(), settings.batch, &marks)?,
+            Some(file) => {
+                evidence::settle(file, deletes.batches(), settings.batch, &deletes.marks)?
+            }
             None => Tally::default(),
         };
         let totals = report.totals;
         let (ok, failed, _) = step.metrics.totals();
         let known = settled == tally
-            && tally.attempted() <= rows
-            && (missing > 0 || totals.is_losslessly_accounted())
+            && tally.attempted() <= deletes.selection.rows
+            && (idle || totals.is_losslessly_accounted())
             && (totals.accepted, totals.failed) == (ok, failed)
             && (tally.full, tally.partial + tally.failed, tally.cut)
                 == (ok, failed, totals.unresolved);
         // A stop can also end the looks. What the step did still counts.
         let cancelled = || report.stop == Stop::Cancelled || cancel.load(Relaxed);
-        let looked = if settings.after && missing == 0 && !cancelled() {
-            look(Phase::After)
+        let looked = if settings.after && !idle && !cancelled() {
+            look(&client, &plan, Phase::After, limits.concurrency, cancel).and_then(|()| warn())
         } else {
             Ok(())
         };
@@ -175,82 +372,54 @@ impl PreparedStep {
         {
             report.error.get_or_insert(reason);
         }
-        let findings = Findings::of(&marks, settings.before);
-        let judged = settings.policy.judge(&tally, known, findings.is_good());
-        let part = Part {
-            node: "local",
-            items: &plan.items,
-            batches: deletes.batches(),
-            marks: &marks,
-            journal: journal.as_ref(),
-            tally,
-        };
-        evidence::write(&directory, deletes, &selected, &[part], known)?;
-
-        let explained = settings.policy.explain(&tally, judged);
-        let early = settings.timed && missing == 0 && report.stop == Stop::Exhausted;
-        let mut lines = Vec::new();
-        if settings.timed
-            && let [Some(scheduled), Some(drain)] = deletes.times()
-        {
-            let (scheduled, drain) = (scheduled.as_millis(), drain.as_millis());
-            lines.push(("INFO", format!("{id}: standalone DELETE phase timing: scheduled={scheduled} ms, drain={drain} ms")));
-        }
-        let (level, how) = match judged.0 {
-            _ if early => (
-                "ERROR",
-                "overall run already failed duration validity; failure-budget status only",
-            ),
-            _ if cancelled => ("WARN", "was cancelled; failure-budget status only"),
-            Outcome::Clean => ("INFO", "completed cleanly"),
-            Outcome::WithinBudget => ("WARN", "completed within failure budget"),
-            Outcome::Failed => ("ERROR", "failed"),
-        };
-        if missing == 0 {
-            lines.push((level, format!("{id}: Standalone DELETE {how}: {explained}")));
-        }
-        say(lines)?;
         if let Some(reason) = plan.storage_error.get() {
             let lost = tally.partial + tally.failed;
             let text = format!("{lost} storage operations failed. First error: {reason}");
             artifacts::complain(&directory, &text)
                 .map_err(|_| "cannot write storage failure evidence")?;
         }
-        let error = report.error.take().or_else(|| {
-            if cancelled {
-                None
-            } else if early {
-                Some(EXHAUSTED.into())
-            } else if judged.0 != Outcome::Failed {
-                None
-            } else if !findings.is_good() {
-                Some("Standalone DELETE post-verification reported correctness or inconclusive failures".into())
-            } else if tally.unresolved > 0 {
-                Some(format!(
-                    "Standalone DELETE has {} unresolved object identity/identities after the configured {}-second drain bound",
-                    tally.unresolved,
-                    limits.drain.as_secs()
-                ))
-            } else if !known {
-                Some("Standalone DELETE terminal object lifecycle does not reconcile".into())
-            } else {
-                Some(format!("Standalone DELETE failed-object budget: {explained}"))
-            }
-        });
-        let _ = deletes.summary.set(Summary {
-            findings,
-            outcome: judged.0,
-            reconciled: known,
-            wall: wall(deletes, began),
-        });
+        let mut error = report.error.take();
+        if let Some(selected) = selected {
+            let part = Part {
+                node: "local",
+                items: Some(&plan.items),
+                batches: deletes.batches(),
+                marks: &deletes.marks,
+                journal: journal.as_ref(),
+                tally,
+            };
+            let ending = Ending {
+                directory: &directory,
+                id: &id,
+                settings,
+                selected: &selected,
+                rows: deletes.selection.rows,
+                parts: &[Some(part)],
+                times: deletes.done().times,
+                known,
+                cancelled,
+                exhausted: report.stop == Stop::Exhausted,
+                drain: limits.drain,
+                began,
+            };
+            let (summary, reason) = ending.conclude()?;
+            let _ = deletes.summary.set(summary);
+            error = error.or(reason);
+        } else if let Some(share) = share {
+            step.metrics.export(share.statistics)?;
+            let looks = export(&deletes.done(), &deletes.marks);
+            let journal = journal.map_or_else(tempfile::tempfile, Ok);
+            let files = looks.and_then(|looks| Ok([journal?, looks]));
+            *share.deletes = Some(files.map_err(|_| "cannot write the delete evidence")?);
+        }
         let mut final_row = step.row();
         let verdict = Verdict {
             cancelled,
             stalled: false,
-            reconciled: known,
+            reconciled: known && tally.unresolved == 0,
             succeeded: ok,
             failed,
-            nothing: false,
+            nothing: !idle && deletes.controller.is_some(),
             error,
         };
         set_state(&mut final_row, verdict.state());

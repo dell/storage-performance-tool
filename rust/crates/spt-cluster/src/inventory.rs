@@ -31,6 +31,12 @@ impl Inventory {
         self.description
     }
 
+    /// The same file for the controller, to read after the transfer.
+    pub fn copy(&self) -> Result<File, String> {
+        let copy = self.file.try_clone();
+        copy.map_err(|_| "cannot keep private inventory".into())
+    }
+
     /// Rewind for transfer. Expose read access only and cap reads at the declared length.
     pub fn reader(&mut self) -> Result<impl Read + '_, String> {
         self.file.rewind().map_err(|_| "cannot rewind inventory")?;
@@ -138,6 +144,41 @@ impl Writer {
     }
 }
 
+/// Manifests that get the records of another one in turn.
+struct Shares {
+    header: Vec<u8>,
+    files: Vec<Writer>,
+    next: usize,
+}
+
+impl Shares {
+    fn new(n: usize) -> Result<Self, String> {
+        let mut header = Vec::new();
+        spt_integrity::write_record(&mut header, spt_integrity::HEADER);
+        Ok(Self {
+            header,
+            files: (0..n).map(|_| Writer::new()).collect::<Result<_, _>>()?,
+            next: 0,
+        })
+    }
+
+    fn add(&mut self, line: &[u8]) -> Result<(), String> {
+        let n = self.files.len();
+        let share = &mut self.files[self.next];
+        self.next = (self.next + 1) % n;
+        if share.rows == 0 {
+            share.write(&self.header)?;
+        }
+        share.write(line)?;
+        share.rows += 1;
+        Ok(())
+    }
+
+    fn finish(self) -> Result<Vec<Inventory>, String> {
+        self.files.into_iter().map(Writer::finish).collect()
+    }
+}
+
 impl LinearPlan<'_> {
     /// Give every participant each n-th record of the canonical integrity
     /// manifest at `path`. A share keeps the order, so with its own header it
@@ -150,26 +191,29 @@ impl LinearPlan<'_> {
         origin: Option<&spt_data::Origin>,
         mut validate: impl FnMut(&spt_integrity::Record) -> Result<(), String>,
     ) -> Result<(Vec<Inventory>, spt_integrity::Proven), String> {
-        let n = self.participants().len();
-        let mut files = (0..n)
-            .map(|_| Writer::new())
-            .collect::<Result<Vec<_>, _>>()?;
-        let mut header = Vec::new();
-        spt_integrity::write_record(&mut header, spt_integrity::HEADER);
-        let mut next = 0;
+        let mut shares = Shares::new(self.participants().len())?;
         let whole = spt_data::visit_manifest(path, origin, |record, line| {
             validate(record)?;
-            let shard = &mut files[next];
-            next = (next + 1) % n;
-            if shard.rows == 0 {
-                shard.write(&header)?;
-            }
-            shard.write(line)?;
-            shard.rows += 1;
-            Ok(())
+            shares.add(line)
         })?;
-        let files = files.into_iter().map(Writer::finish);
-        Ok((files.collect::<Result<_, _>>()?, whole))
+        Ok((shares.finish()?, whole))
+    }
+
+    /// The same for a manifest that is open and checked already.
+    pub fn scatter_records(
+        &self,
+        list: &spt_data::Items,
+        mut visit: impl FnMut(&spt_integrity::Record) -> Result<(), String>,
+    ) -> Result<Vec<Inventory>, String> {
+        let mut shares = Shares::new(self.participants().len())?;
+        let mut line = Vec::new();
+        list.visit(0..list.len().unwrap_or_default(), |record| {
+            visit(&record)?;
+            line.clear();
+            record.write(&mut line);
+            shares.add(&line)
+        })?;
+        shares.finish()
     }
 
     /// Scatter once, independent of reader batch size. No participant receives

@@ -59,6 +59,12 @@ impl Objects {
         self.files[0].is_some()
     }
 
+    /// Open the input of the load, which is the only one that uses it.
+    pub fn open(&mut self, stop: &dyn Fn() -> bool) -> Result<Items, String> {
+        let list = self.lists[0].take().ok_or("a load without a list")?;
+        list.open_until(stop).map_err(|e| e.to_string())
+    }
+
     /// Split the input of a load that is not mixed.
     pub fn scatter(
         &self,

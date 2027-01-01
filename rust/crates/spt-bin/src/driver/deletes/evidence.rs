@@ -1,6 +1,6 @@
 //! The result files that say what became of each request and each object.
 use super::{
-    Deletes,
+    Settings,
     batches::Batches,
     budget::Tally,
     files::{Digest, Output, Sorted},
@@ -14,6 +14,7 @@ use spt_integrity::{Completion, HEADER, Record, write_record};
 use std::{
     fs::File,
     io::{Seek, Write},
+    ops::Range,
     path::Path,
 };
 
@@ -76,7 +77,7 @@ fn fates<'a>(end: &'a End<'_>) -> impl Iterator<Item = (Fate, &'static str, &'a 
 fn each(
     mut journal: &File,
     batches: &Batches,
-    visit: impl FnMut(Entry<'static>, std::ops::Range<u64>, usize) -> Result<(), String>,
+    visit: impl FnMut(Entry<'static>, Range<u64>, usize) -> Result<(), String>,
 ) -> Result<(), String> {
     journal
         .rewind()
@@ -88,13 +89,35 @@ fn each(
 pub(crate) struct Part<'a> {
     /// The name of the engine in the files.
     pub node: &'a str,
-    pub items: &'a Items,
+    /// None if there was no object for it.
+    pub items: Option<&'a Items>,
     /// What each of its requests had.
     pub batches: &'a Batches,
     pub marks: &'a Marks,
     /// None if it never began.
     pub journal: Option<&'a File>,
     pub tally: Tally,
+}
+
+impl Part<'_> {
+    fn visit(
+        &self,
+        rows: Range<u64>,
+        visit: impl FnMut(Record) -> Result<(), String>,
+    ) -> Result<(), String> {
+        let items = self.items.filter(|_| !rows.is_empty());
+        items.map_or(Ok(()), |items| items.visit(rows, visit))
+    }
+
+    /// Whether a later step still has to delete the object. After a look at
+    /// all objects, only the presence counts.
+    fn keeps(&self, row: u64, after: bool) -> bool {
+        if after {
+            self.marks.presence(row, Phase::After) != Presence::Absent
+        } else {
+            self.marks.fate(row) != Fate::Accepted
+        }
+    }
 }
 
 /// The name of an object or a request by what it is about, as
@@ -166,213 +189,245 @@ fn unwritten(error: std::io::Error) -> String {
     format!("cannot write the delete evidence ({})", error.kind())
 }
 
-/// What a step that deletes leaves behind. The last file says that all of them
-/// are complete.
-pub(crate) fn write(
-    dir: &Path,
-    deletes: &Deletes,
-    selected: &Completion,
-    parts: &[Part<'_>],
-    reconciled: bool,
-) -> Result<(), String> {
-    let settings = &deletes.settings;
-    let after = deletes.looked[1].get().is_some();
-    let create = |name: String, header: &str| {
-        let mut out = Output::new(dir.join(name + ".csv")).map_err(|e| e.to_string())?;
-        out.write_all(header.as_bytes()).map_err(unwritten)?;
-        Ok::<_, String>(out)
-    };
-    let publish = |out: Output| out.finish().map_err(|e| e.to_string());
-    let mut sorted = [(); 3].map(|()| Sorted::new(dir));
-    let [requests, objects, checks] = &mut sorted;
-    let sort = |all: &mut Sorted, digest: &Digest, line: &[u8]| {
-        all.add(digest, line).map_err(|e| e.to_string())
-    };
-    let manifest = HEADER.join(",") + "\n";
-    let mut residual = create(RESIDUAL.into(), &manifest)?;
-    let mut counts = [0u64; 4];
-    let mut line = Vec::new();
-    for (i, part) in parts.iter().enumerate() {
-        let start = |name: &str, header: &str| {
-            let own = create(format!("{name}.node-{i:03}"), header)?;
-            Ok::<_, String>(Rows { own, count: 0 })
+/// What a step that deletes leaves behind.
+pub(crate) struct Evidence<'a> {
+    pub dir: &'a Path,
+    pub settings: &'a Settings,
+    /// The step looked for all objects after its last request.
+    pub after: bool,
+    /// The list of them, which is in the directory already.
+    pub selected: &'a Completion,
+    pub rows: u64,
+    /// What each engine did, unless it is lost. They took the objects in turn.
+    pub parts: &'a [Option<Part<'a>>],
+    pub reconciled: bool,
+}
+
+impl Evidence<'_> {
+    /// Write the files of each engine, and those of the step if all engines are
+    /// known. The last file says that all of them are complete.
+    pub fn write(&self) -> Result<(), String> {
+        let Self {
+            dir,
+            settings,
+            after,
+            selected,
+            rows,
+            parts,
+            reconciled,
+        } = *self;
+        let create = |name: String, header: &str| {
+            let mut out = Output::new(dir.join(name + ".csv")).map_err(|e| e.to_string())?;
+            out.write_all(header.as_bytes()).map_err(unwritten)?;
+            Ok::<_, String>(out)
         };
-        let mut own = [
-            start(REQUESTS, REQUESTS_HEADER)?,
-            start(OBJECTS, OBJECTS_HEADER)?,
-            start(RESIDUAL, &manifest)?,
-            start(VERIFICATION, VERIFICATION_HEADER)?,
-        ];
-        let [own_requests, own_objects, own_residual, own_checks] = &mut own;
-        let mut object = |id: &str, index: u64, record: &Record, fate, kind: &str, error: &str| {
-            let digest = digest([record].into_iter());
-            line.clear();
-            let (target, index) = (identity("target", &digest), index.to_string());
-            let size = record.size.to_string();
-            let Record {
-                bucket,
-                key,
-                version,
-                ..
-            } = record;
-            write_record(
-                &mut line,
-                [
-                    "1",
-                    id,
-                    &target,
-                    &index,
-                    bucket,
-                    key,
-                    &size,
-                    version,
-                    outcome(fate),
-                    kind,
-                    error,
-                ],
-            );
-            own_objects.add(&line)?;
-            sort(objects, &digest, &line)?;
-            Ok::<_, String>((digest, target))
+        let publish = |out: Output| out.finish().map_err(|e| e.to_string());
+        let mut sorted = [(); 3].map(|()| Sorted::new(dir));
+        let [requests, objects, checks] = &mut sorted;
+        let sort = |all: &mut Sorted, digest: &Digest, line: &[u8]| {
+            all.add(digest, line).map_err(|e| e.to_string())
         };
-        if let Some(journal) = part.journal {
-            let (mut records, mut line) = (Vec::new(), Vec::new());
-            each(journal, part.batches, |entry, rows, _| {
-                records.clear();
-                part.items.visit(rows.clone(), |record| {
-                    records.push(record);
+        let manifest = HEADER.join(",") + "\n";
+        let mut counts = [0u64; 4];
+        let mut line = Vec::new();
+        for (i, part) in parts.iter().enumerate() {
+            let Some(part) = part else { continue };
+            let start = |name: &str, header: &str| {
+                let own = create(format!("{name}.node-{i:03}"), header)?;
+                Ok::<_, String>(Rows { own, count: 0 })
+            };
+            let mut own = [
+                start(REQUESTS, REQUESTS_HEADER)?,
+                start(OBJECTS, OBJECTS_HEADER)?,
+                start(RESIDUAL, &manifest)?,
+                start(VERIFICATION, VERIFICATION_HEADER)?,
+            ];
+            let [own_requests, own_objects, own_residual, own_checks] = &mut own;
+            let mut object =
+                |id: &str, index: u64, record: &Record, fate, kind: &str, error: &str| {
+                    let digest = digest([record].into_iter());
+                    line.clear();
+                    let (target, index) = (identity("target", &digest), index.to_string());
+                    let size = record.size.to_string();
+                    let Record {
+                        bucket,
+                        key,
+                        version,
+                        ..
+                    } = record;
+                    write_record(
+                        &mut line,
+                        [
+                            "1",
+                            id,
+                            &target,
+                            &index,
+                            bucket,
+                            key,
+                            &size,
+                            version,
+                            outcome(fate),
+                            kind,
+                            error,
+                        ],
+                    );
+                    own_objects.add(&line)?;
+                    sort(objects, &digest, &line)?;
+                    Ok::<_, String>((digest, target))
+                };
+            if let Some(journal) = part.journal {
+                let (mut records, mut line) = (Vec::new(), Vec::new());
+                each(journal, part.batches, |entry, rows, _| {
+                    records.clear();
+                    part.visit(rows.clone(), |record| {
+                        records.push(record);
+                        Ok(())
+                    })?;
+                    let digest = digest(records.iter());
+                    let id = identity("request", &digest);
+                    line.clear();
+                    writeln!(
+                        line,
+                        "1,{id},{id},{},{},{},{},{},{}",
+                        records.len(),
+                        answer(&entry.end, records.len()),
+                        part.node,
+                        entry.start,
+                        entry.duration,
+                        entry.latency
+                    )
+                    .map_err(unwritten)?;
+                    own_requests.add(&line)?;
+                    sort(requests, &digest, &line)?;
+                    let fates = fates(&entry.end);
+                    for ((index, record), (fate, kind, error)) in rows.zip(&records).zip(fates) {
+                        object(&id, index, record, fate, kind, error)?;
+                    }
                     Ok(())
                 })?;
-                let digest = digest(records.iter());
-                let id = identity("request", &digest);
+            }
+            let mut line = Vec::new();
+            let mut index = 0;
+            part.visit(0..part.marks.len(), |record| {
+                let fate = part.marks.fate(index);
+                let (digest, target) = if fate == Fate::Unattempted {
+                    object("", index, &record, fate, "none", "")?
+                } else {
+                    let digest = digest([&record].into_iter());
+                    let target = identity("target", &digest);
+                    (digest, target)
+                };
+                let found =
+                    [Phase::Before, Phase::After].map(|phase| part.marks.presence(index, phase));
+                let gone = found[1] == Presence::Absent;
+                let accepted = fate == Fate::Accepted;
+                let keep = part.keeps(index, after);
+                let unclear = fate != Fate::Unattempted && found[1] == Presence::Unresolved;
                 line.clear();
-                writeln!(
-                    line,
-                    "1,{id},{id},{},{},{},{},{},{}",
-                    records.len(),
-                    answer(&entry.end, records.len()),
-                    part.node,
-                    entry.start,
-                    entry.duration,
-                    entry.latency
-                )
-                .map_err(unwritten)?;
-                own_requests.add(&line)?;
-                sort(requests, &digest, &line)?;
-                let fates = fates(&entry.end);
-                for ((index, record), (fate, kind, error)) in rows.zip(&records).zip(fates) {
-                    object(&id, index, record, fate, kind, error)?;
+                if keep {
+                    record.write(&mut line);
+                    own_residual.add(&line)?;
+                    line.clear();
                 }
+                let (size, place) = (record.size.to_string(), index.to_string());
+                let flag = |flag: bool| if flag { "true" } else { "false" };
+                write_record(
+                    &mut line,
+                    [
+                        "1",
+                        &target,
+                        &place,
+                        &record.bucket,
+                        &record.key,
+                        &size,
+                        &record.version,
+                        outcome(fate),
+                        flag(settings.before),
+                        presence(settings.before, found[0]),
+                        flag(settings.after),
+                        presence(settings.after, found[1]),
+                        flag(after && accepted && !gone),
+                        flag(unclear),
+                        flag(keep),
+                    ],
+                );
+                own_checks.add(&line)?;
+                sort(checks, &digest, &line)?;
+                index += 1;
                 Ok(())
             })?;
-        }
-        let mut line = Vec::new();
-        let mut index = 0;
-        part.items.visit(0..part.marks.len(), |record| {
-            let fate = part.marks.fate(index);
-            let (digest, target) = if fate == Fate::Unattempted {
-                object("", index, &record, fate, "none", "")?
-            } else {
-                let digest = digest([&record].into_iter());
-                let target = identity("target", &digest);
-                (digest, target)
-            };
-            let found =
-                [Phase::Before, Phase::After].map(|phase| part.marks.presence(index, phase));
-            let gone = found[1] == Presence::Absent;
-            let accepted = fate == Fate::Accepted;
-            let keep = if after { !gone } else { !accepted };
-            let unclear = fate != Fate::Unattempted && found[1] == Presence::Unresolved;
-            line.clear();
-            if keep {
-                record.write(&mut line);
-                own_residual.add(&line)?;
-                residual.write_all(&line).map_err(unwritten)?;
-                line.clear();
+            for (sum, rows) in counts.iter_mut().zip(own) {
+                *sum += rows.count;
+                publish(rows.own)?;
             }
-            let (size, place) = (record.size.to_string(), index.to_string());
-            let flag = |flag: bool| if flag { "true" } else { "false" };
-            write_record(
-                &mut line,
-                [
-                    "1",
-                    &target,
-                    &place,
-                    &record.bucket,
-                    &record.key,
-                    &size,
-                    &record.version,
-                    outcome(fate),
-                    flag(settings.before),
-                    presence(settings.before, found[0]),
-                    flag(settings.after),
-                    presence(settings.after, found[1]),
-                    flag(after && accepted && !gone),
-                    flag(unclear),
-                    flag(keep),
-                ],
-            );
-            own_checks.add(&line)?;
-            sort(checks, &digest, &line)?;
-            index += 1;
+            let mut totals = create(format!("{TOTALS}.node-{i:03}"), TOTALS_HEADER)?;
+            let row = settings.totals_row(&part.tally, part.marks.len(), reconciled);
+            totals.write_all(row.as_bytes()).map_err(unwritten)?;
+            publish(totals)?;
+        }
+        let Some(parts) = parts.iter().map(Option::as_ref).collect::<Option<Vec<_>>>() else {
+            return Ok(());
+        };
+        let mut digests = Vec::new();
+        let mut totals = create(TOTALS.into(), TOTALS_HEADER)?;
+        let all =
+            Tally::sum(parts.iter().map(|part| part.tally)).ok_or("impossible delete counts")?;
+        let row = settings.totals_row(&all, rows, reconciled);
+        totals.write_all(row.as_bytes()).map_err(unwritten)?;
+        digests.push((TOTALS, publish(totals)?));
+        let [requests, objects, checks] = sorted;
+        for (name, header, rows) in [
+            (REQUESTS, REQUESTS_HEADER, requests),
+            (OBJECTS, OBJECTS_HEADER, objects),
+            (VERIFICATION, VERIFICATION_HEADER, checks),
+        ] {
+            let mut out = create(name.into(), header)?;
+            rows.write(&mut out).map_err(|e| e.to_string())?;
+            digests.push((name, publish(out)?));
+        }
+        let checks = digests.pop();
+        // In the order of the list, and not of the engines.
+        let mut residual = create(RESIDUAL.into(), &manifest)?;
+        let (mut row, n) = (0, parts.len() as u64);
+        spt_data::visit_manifest(&dir.join(SELECTION), None, |_, line| {
+            let part = parts[(row % n) as usize];
+            if part.keeps(row / n, after) {
+                residual.write_all(line).map_err(unwritten)?;
+            }
+            row += 1;
             Ok(())
         })?;
-        for (sum, rows) in counts.iter_mut().zip(own) {
-            *sum += rows.count;
-            publish(rows.own)?;
-        }
-        let mut totals = create(format!("{TOTALS}.node-{i:03}"), TOTALS_HEADER)?;
-        let row = deletes.totals_row(&part.tally, part.marks.len(), reconciled);
-        totals.write_all(row.as_bytes()).map_err(unwritten)?;
-        publish(totals)?;
+        digests.push((RESIDUAL, publish(residual)?));
+        let mut digests: Vec<_> = (digests.into_iter())
+            .map(|(name, digest)| (format!("{name}.csv"), digest))
+            .collect();
+        digests.push((SELECTION.into(), selected.sha256().into()));
+        let record = Completion::path(&dir.join(SELECTION));
+        let committed = std::fs::read(&record).map_err(unwritten)?;
+        let committed = hex::encode(aws_lc_rs::digest::digest(&SHA256, &committed));
+        let name = record.file_name().unwrap_or_default();
+        digests.push((name.to_string_lossy().into(), committed));
+        digests.extend(checks.map(|(name, digest)| (format!("{name}.csv"), digest)));
+        let [request_rows, target_rows, residual_rows, verification_rows] = counts;
+        let complete = Complete {
+            version: 2,
+            status: "complete",
+            schema_version: "1",
+            mode: settings.mode(),
+            configured_batch_size: settings.batch,
+            selection_order: "canonical",
+            contributors: parts.iter().map(|part| part.node).collect(),
+            request_rows,
+            target_rows,
+            residual_rows,
+            verification_rows,
+            sha256: Digests(digests),
+        };
+        let mut out = Output::new(dir.join(COMPLETE)).map_err(|e| e.to_string())?;
+        serde_json::to_writer_pretty(&mut out, &complete).map_err(|e| unwritten(e.into()))?;
+        out.write_all(b"\n").map_err(unwritten)?;
+        publish(out).map(drop)
     }
-    let mut digests = Vec::new();
-    let mut totals = create(TOTALS.into(), TOTALS_HEADER)?;
-    let all = Tally::sum(parts.iter().map(|part| part.tally)).ok_or("impossible delete counts")?;
-    let row = deletes.totals_row(&all, deletes.selection.rows, reconciled);
-    totals.write_all(row.as_bytes()).map_err(unwritten)?;
-    digests.push((TOTALS, publish(totals)?));
-    let [requests, objects, checks] = sorted;
-    for (name, header, rows) in [
-        (REQUESTS, REQUESTS_HEADER, requests),
-        (OBJECTS, OBJECTS_HEADER, objects),
-        (VERIFICATION, VERIFICATION_HEADER, checks),
-    ] {
-        let mut out = create(name.into(), header)?;
-        rows.write(&mut out).map_err(|e| e.to_string())?;
-        digests.push((name, publish(out)?));
-    }
-    let checks = digests.pop();
-    digests.push((RESIDUAL, publish(residual)?));
-    let mut digests: Vec<_> = (digests.into_iter())
-        .map(|(name, digest)| (format!("{name}.csv"), digest))
-        .collect();
-    digests.push((SELECTION.into(), selected.sha256().into()));
-    let record = Completion::path(&dir.join(SELECTION));
-    let committed = std::fs::read(&record).map_err(unwritten)?;
-    let committed = hex::encode(aws_lc_rs::digest::digest(&SHA256, &committed));
-    let name = record.file_name().unwrap_or_default();
-    digests.push((name.to_string_lossy().into(), committed));
-    digests.extend(checks.map(|(name, digest)| (format!("{name}.csv"), digest)));
-    let [request_rows, target_rows, residual_rows, verification_rows] = counts;
-    let complete = Complete {
-        version: 2,
-        status: "complete",
-        schema_version: "1",
-        mode: settings.mode(),
-        configured_batch_size: settings.batch,
-        selection_order: "canonical",
-        contributors: parts.iter().map(|part| part.node).collect(),
-        request_rows,
-        target_rows,
-        residual_rows,
-        verification_rows,
-        sha256: Digests(digests),
-    };
-    let mut out = Output::new(dir.join(COMPLETE)).map_err(|e| e.to_string())?;
-    serde_json::to_writer_pretty(&mut out, &complete).map_err(|e| unwritten(e.into()))?;
-    out.write_all(b"\n").map_err(unwritten)?;
-    publish(out).map(drop)
 }
 
 /// The fields in the order of v5.

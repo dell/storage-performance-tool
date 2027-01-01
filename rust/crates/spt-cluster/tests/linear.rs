@@ -199,7 +199,6 @@ fn rejects_ambiguous_or_unsafe_inputs_without_echoing_values() {
             &["--item-naming-type=serial", "--item-naming-step=0"],
             "serial stride",
         ),
-        (&["--load-op-delete-standalone=true"], "standalone DELETE"),
     ];
     for &(flags, expected) in cases {
         let mut base = config(&["--load-step-id=work", "--load-step-node-addrs=one,two"]);

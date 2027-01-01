@@ -330,3 +330,160 @@ async fn late_preparation_cannot_open_the_barrier() {
         assert_eq!(state.started.load(Ordering::Acquire), 0);
     }
 }
+
+/// Looks for its objects, and then works until somebody ends the step.
+struct Searcher {
+    missing: u64,
+    searched: bool,
+    counts: Arc<Counters>,
+    progress: Progress,
+}
+
+impl Prepared for Searcher {
+    fn setup(self, _: bool, _: &AtomicBool) -> Option<Self> {
+        (!self.searched).then_some(self)
+    }
+
+    fn validate(mut self, _: &AtomicBool) -> Option<Self> {
+        self.counts.preparing.fetch_add(1, Ordering::SeqCst);
+        self.searched = true;
+        Some(self)
+    }
+
+    fn missing(&self) -> u64 {
+        assert!(self.searched);
+        self.missing
+    }
+
+    fn progress(&self) -> Option<Progress> {
+        Some(self.progress.clone())
+    }
+
+    fn execute(self, stop: &AtomicBool) -> Finished {
+        self.counts.started.fetch_add(1, Ordering::SeqCst);
+        let progress = self.progress.clone();
+        self.progress
+            .explain(move || vec![u8::from(progress.is_enough()); 3]);
+        while !stop.load(Ordering::Acquire) && !self.progress.is_enough() {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        Finished::new(!stop.load(Ordering::Acquire))
+    }
+
+    fn withhold(self, _: &AtomicBool) -> Finished {
+        self.counts.drained.fetch_add(1, Ordering::SeqCst);
+        let mut result = Finished::new(false);
+        let file = tempfile::tempfile().unwrap();
+        result.attach(Artifact::DeleteMarks, file).unwrap();
+        result
+    }
+}
+
+async fn searchers(missing: [u64; 2]) -> (Fleet<Live>, Vec<DuplexStream>, Arc<Counters>) {
+    let counts = Arc::new(Counters::default());
+    let (mut members, mut pipes) = (Vec::new(), Vec::new());
+    for missing in missing {
+        let (pipe, key, worker, contact) = bind(LONG).await;
+        let counts = counts.clone();
+        let exit = tokio::spawn(worker.serve_with_steps(LONG, move |_, steps| {
+            steps.run(0, move |_, _| {
+                Some(Searcher {
+                    missing,
+                    searched: false,
+                    counts: counts.clone(),
+                    progress: Progress::default(),
+                })
+            })
+        }));
+        let client = Controller::open(&contact, key, &build()).await.unwrap();
+        pipes.push(pipe);
+        members.push(Member::new(Live(client, exit)));
+    }
+    (Fleet::new(members), pipes, counts)
+}
+
+fn deletes(look: bool) -> StepInput {
+    let mut step = input(false);
+    let settings = json!({"load-op-delete-standalone":true, "load-op-delete-preValidation":look});
+    step.loads[0].config.merge(&settings).unwrap();
+    step
+}
+
+#[tokio::test]
+async fn nobody_works_if_one_participant_misses_something() {
+    let of = |counter: &AtomicUsize| counter.load(Ordering::Acquire);
+    for (missing, look) in [
+        ([0, 2], true),
+        ([1, 0], true),
+        ([0, 0], true),
+        ([0, 2], false),
+    ] {
+        let (mut fleet, _pipes, counts) = searchers(missing).await;
+        let observer = crate::fleet::Observer::new(2);
+        let inputs = vec![deletes(look), deletes(look)];
+        let (run, _) = fleet.observed_at(inputs, flag(), None, Some(observer.clone()));
+        let withheld = look && missing != [0, 0];
+        let (result, ()) = tokio::join!(timeout(LONG, run), async {
+            if !withheld {
+                timeout(LONG, async {
+                    while of(&counts.started) < 2 || observer.details().iter().any(Option::is_none)
+                    {
+                        sleep(Duration::from_millis(2)).await;
+                    }
+                })
+                .await
+                .unwrap();
+                observer.end();
+            }
+        });
+        let receipts = result.unwrap().unwrap().receipts;
+        assert_eq!(observer.is_withheld(), withheld);
+        assert!(observer.started().is_some());
+        for receipt in receipts {
+            let receipt = receipt.unwrap();
+            assert_eq!(receipt.success, !withheld);
+            assert_eq!(receipt.files.len(), usize::from(withheld));
+        }
+        let (idle, busy) = if withheld { (2, 0) } else { (0, 2) };
+        assert_eq!((of(&counts.drained), of(&counts.started)), (idle, busy));
+        assert_eq!(of(&counts.preparing), if look { 2 } else { 0 });
+        if !withheld {
+            // The last poll tells how it ended.
+            let last = observer.details();
+            assert!(last.iter().all(|last| last.as_deref() == Some(&[1; 3][..])));
+        }
+        fleet.close().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn a_step_looks_for_its_objects_only_once_and_before_it_starts() {
+    for early in [false, true] {
+        let (_, _pipes, counts) = searchers([0, 0]).await;
+        let (_pipe, key, worker, contact) = bind(LONG).await;
+        let seen = counts.clone();
+        let exit = tokio::spawn(worker.serve_with_steps(LONG, move |_, steps| {
+            steps.run(0, move |_, _| {
+                Some(Searcher {
+                    missing: 1,
+                    searched: false,
+                    counts: seen.clone(),
+                    progress: Progress::default(),
+                })
+            })
+        }));
+        let mut client = Controller::open(&contact, key, &build()).await.unwrap();
+        client.prepare(1, input(false)).await.unwrap();
+        until(&mut client, 1, Phase::Prepared).await;
+        if early {
+            assert!(client.enough(1).await.is_err());
+        } else {
+            client.validate(1).await.unwrap();
+            until(&mut client, 1, Phase::Prepared).await;
+            assert_eq!(client.ask(1).await.unwrap().missing, 1);
+            assert!(client.setup(1, false).await.is_err());
+        }
+        assert!(timeout(LONG, exit).await.unwrap().unwrap().is_err());
+        assert_eq!(counts.started.load(Ordering::Acquire), 0);
+    }
+}
