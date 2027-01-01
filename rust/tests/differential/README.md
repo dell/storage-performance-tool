@@ -198,3 +198,15 @@ endpoint without a server, and checks the reasons for refused settings.
 
 - The bucket check of v5 takes the first turn of each load and is in its summary.
 - v5 closes every connection on which an operation failed.
+
+## Several buckets
+
+```sh
+python3 -B rust/tests/differential/buckets.py rust/target/debug/spt
+```
+
+Both engines of [buckets.py](buckets.py) name new objects with the same seed. The test
+compares the bucket of every object, which buckets each engine looks at and creates,
+what it says about them, the counts of each bucket, and the reasons for refused
+settings. The order and the number of the looks differ on purpose: v5 follows the order
+of first use, and the native engine looks first at the buckets that it does not create.

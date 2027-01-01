@@ -63,8 +63,9 @@ A malformed or unreadable file stops the run. An unset file is optional.
 | Native home | `SPT_LOG_DIR` | `./results/<label>-<UTC timestamp>` |
 
 `--bucket` or `--bucket-count 1` suppresses `S3_BUCKETS`. A single
-`--buckets` entry overrides both bucket variables. This profile rejects
-multiple target buckets, Docker options, unsupported drivers and
+`--buckets` entry overrides both bucket variables. `mock` ignores `S3_BUCKETS`.
+For more than one bucket see [several buckets](../../README.md#use-several-buckets).
+This profile rejects Docker options, unsupported drivers and
 multipart uploads. `--test-hosts localhost` explicitly
 selects local execution even with remote host defaults. Use `--test-hosts` to override a
 legacy remote `WORKER_HOSTS` setting. Select only trusted workers. See

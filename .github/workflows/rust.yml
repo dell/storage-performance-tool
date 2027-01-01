@@ -158,6 +158,10 @@ jobs:
             script: |
               sudo prlimit --pid $$ --memlock=unlimited:unlimited
               python3 rust/tests/endpoints.py "$binary"
+          - name: Several buckets
+            script: |
+              sudo prlimit --pid $$ --memlock=unlimited:unlimited
+              python3 rust/tests/buckets.py "$binary"
           - name: Same results as v5
             java: true
             script: |
@@ -183,6 +187,9 @@ jobs:
           - name: Same endpoint selection as v5
             java: true
             script: python3 rust/tests/differential/endpoints.py "$binary" --jobs 4
+          - name: Same bucket sets as v5
+            java: true
+            script: python3 rust/tests/differential/buckets.py "$binary" --jobs 4
     defaults:
       run:
         working-directory: .

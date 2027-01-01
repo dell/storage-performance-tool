@@ -466,6 +466,41 @@ the default mode. The rules are those of the
 - TLS certificates are verified.
 - `mock` refuses these options.
 
+## Use several buckets
+
+A run can spread the objects that it creates over up to 1000 buckets:
+
+```sh
+spt run write -b bench --bucket-count 12 -t 64 -d 5m -e http://192.0.2.1:9020
+spt run mixed --buckets bench-eu,bench-us -t 64 -d 5m -e http://192.0.2.1:9020
+```
+
+- `--bucket-count` names the buckets after `--bucket`, here `bench-0` to `bench-11`.
+  `--buckets`, `--buckets-file` and `S3_BUCKETS` name each of them.
+- This works for `write`, `write-verify`, `mixed` and for a `read` or `delete` that
+  creates its own objects. Such a `delete` needs `--delete-batch-size 1`. Scripts use
+  `storage.targetBucket.count` or `storage.targetBucket.names`.
+- The name of a new object decides which bucket it goes to. Later phases find each
+  object in the bucket that its list names.
+- Before a step sends its first object request, it looks at every bucket that it
+  needs. The phase that creates the objects also creates missing buckets, unless you
+  set `--provision-target-bucket=false`.
+- A step with several buckets writes `metrics.bucket.total.csv` and
+  `metrics.bucket.steady.total.csv` with the numbers of each bucket for each operation.
+  The row `catch-all` has the objects in all other buckets. `--bucket-metrics=false`
+  turns this off.
+
+The rules and files are those of the [v5 guide](../cli/docs/TARGET_BUCKETS.md), except
+for these points:
+
+- A step looks at the buckets of existing objects first, so it creates none if one of
+  those is missing. Each load of a weighted step, and each worker, looks only at the
+  buckets that it uses.
+- An engine override cannot replace the whole map `storage.targetBucket`.
+- The bucket metrics of a step can take up to 40% of the memory of the host or of the
+  container. There is no Java heap.
+- If a worker is lost, the run has no bucket files, as it has no totals.
+
 ## Run a distributed step
 
 Verify the same trusted Linux hosts before issuing a workload.
@@ -499,9 +534,9 @@ for independent random names. Explicit RANDOM expressions are evaluated
 once per participant for each distributed step. Duplicate RANDOM seeds
 for generated creates fail before workload admission.
 
-For S3, use one bucket per step. The Entry Node checks the bucket and
-can create it when provisioning is enabled. Other active workers then
-check access. All checks must pass before the first object request.
+For S3, the Entry Node checks the buckets and can create them when
+provisioning is enabled. Other active workers then check access to those
+that they use. All checks must pass before the first object request.
 Inventory transfer and bucket checks precede the aggregate start time.
 Install any private CA in each worker's trust store. The controller
 does not forward `SSL_CERT_FILE` or `SSL_CERT_DIR` to worker processes.
