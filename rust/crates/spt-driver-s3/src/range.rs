@@ -158,7 +158,7 @@ impl Client {
             last: span.last(),
         };
         self.signer.headers(
-            &self.config.credentials,
+            &self.credentials,
             "GET",
             &self.path,
             part,

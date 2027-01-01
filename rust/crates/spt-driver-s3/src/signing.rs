@@ -15,10 +15,12 @@ pub(super) struct Credentials {
     pub uid: String,
     pub region: String,
     pub host: String,
-    pub agent: String,
+    /// Header lines that every request has and that nobody signs.
+    pub fixed: String,
     pub key: Secret,
 }
 
+#[derive(Clone)]
 pub(super) enum Secret {
     V2(hmac::Key),
     V4(hmac::Key),
@@ -191,7 +193,7 @@ impl Signer {
             uid,
             region,
             host,
-            agent,
+            fixed,
             key,
         } = credentials;
         let length = payload.length();
@@ -205,7 +207,7 @@ impl Signer {
             }
             write!(
                 out,
-                " HTTP/1.1\r\nHost: {host}\r\nContent-Length: {length}\r\nUser-Agent: {agent}\r\n"
+                " HTTP/1.1\r\nHost: {host}\r\nContent-Length: {length}\r\n{fixed}"
             )
             .unwrap();
             if let Some(md5) = payload.document() {
@@ -214,7 +216,7 @@ impl Signer {
             payload.extra(out, "\r\n");
             payload.unsigned(out);
         } else {
-            write!(out, "{method} {path} HTTP/1.1\r\nHost: {host}\r\nContent-Length: {length}\r\nUser-Agent: {agent}\r\n").unwrap();
+            write!(out, "{method} {path} HTTP/1.1\r\nHost: {host}\r\nContent-Length: {length}\r\n{fixed}").unwrap();
         }
         let buf = &mut self.scratch;
         buf.clear();
@@ -303,7 +305,7 @@ mod tests {
             uid: "user".into(),
             region: "us-east-1".into(),
             host: "localhost".into(),
-            agent: "spt".into(),
+            fixed: "User-Agent: spt\r\n".into(),
             key: Secret::new(version, "secret").unwrap(),
         };
         for version in [2, 4] {
@@ -334,7 +336,7 @@ mod tests {
                 uid: "user".into(),
                 region: "us-east-1".into(),
                 host: "localhost:9000".into(),
-                agent: "spt".into(),
+                fixed: "User-Agent: spt\r\n".into(),
                 key: Secret::new(version, "secret").unwrap(),
             };
             let query = Query {
@@ -394,7 +396,7 @@ mod tests {
                 uid: "example".into(),
                 region: "eu-west-2".into(),
                 host: "example.org:9000".into(),
-                agent: "spt".into(),
+                fixed: "User-Agent: spt\r\n".into(),
                 key: Secret::new(version, "sample").unwrap(),
             };
             let request = Extended {
@@ -442,7 +444,7 @@ mod tests {
                 uid: "example".into(),
                 region: "eu-west-2".into(),
                 host: "example.org:9000".into(),
-                agent: "spt".into(),
+                fixed: "User-Agent: spt\r\n".into(),
                 key: Secret::new(version, "sample").unwrap(),
             };
             let request = crate::list::Request {
@@ -475,7 +477,7 @@ mod tests {
             uid: "example".into(),
             region: "eu-west-2".into(),
             host: "example.org:9000".into(),
-            agent: "spt".into(),
+            fixed: "User-Agent: spt\r\n".into(),
             key: Secret::new(2, "sample").unwrap(),
         };
         let time = UNIX_EPOCH + Duration::from_secs(1_700_000_000);

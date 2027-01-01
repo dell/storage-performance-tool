@@ -1,6 +1,6 @@
-//! Single-endpoint path-style S3 requests for a Tokio current-thread shard.
-//! Build a configuration once before starting workers to share TLS trust and
-//! session state. Each client owns a single sequential HTTP connection.
+//! Path-style S3 requests for a Tokio current-thread shard. Build a
+//! configuration once before starting workers to share TLS trust and session
+//! state. Each client owns a single sequential HTTP connection.
 
 mod config;
 pub mod delete;
@@ -8,28 +8,117 @@ pub mod list;
 pub mod range;
 #[cfg(feature = "rdma")]
 pub mod rdma;
+mod select;
 mod signing;
 
+pub use select::Note;
+use select::Selection;
 use serde_json::Value;
 use signing::{Credentials, Extended, Query, Signer};
 pub use spt_http::{SharedTrust, Visitor};
 use std::fmt;
-use std::sync::Arc;
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicUsize, Ordering::Relaxed},
+};
 use std::time::SystemTime;
 
 /// The longest object key that S3 allows, in bytes.
 pub const MAX_KEY: usize = 1024;
 
 #[derive(Clone)]
-pub struct ClientConfig {
+struct Target {
     endpoint: spt_http::Endpoint,
     credentials: Arc<Credentials>,
+}
+
+/// Clones belong to the same step, whose clients share the endpoints.
+#[derive(Clone)]
+pub struct ClientConfig {
+    targets: Arc<Vec<Target>>,
     location: Arc<[u8]>,
+    /// The target of the next client, which stays there while it can connect.
+    next: Arc<AtomicUsize>,
+    /// How often that was not possible, for each target.
+    missed: Arc<Mutex<Vec<u64>>>,
+    /// Only if each request selects its target.
+    selection: Option<Arc<Selection>>,
 }
 
 impl ClientConfig {
+    fn new(targets: Vec<Target>, location: Arc<[u8]>, selection: Option<Selection>) -> Self {
+        let config = Self {
+            missed: Arc::new(Mutex::new(vec![0; targets.len()])),
+            targets: Arc::new(targets),
+            location,
+            next: Arc::default(),
+            selection: selection.map(Arc::new),
+        };
+        config.connecting(false)
+    }
+
+    /// With what the selection does with each connection.
+    fn connecting(mut self, aside: bool) -> Self {
+        if let Some(selection) = &self.selection {
+            for (place, target) in Arc::make_mut(&mut self.targets).iter_mut().enumerate() {
+                let after = selection.after(place, aside);
+                target.endpoint = target.endpoint.clone().after(after);
+            }
+        }
+        self
+    }
+
+    /// For the few requests of a step beside its operations.
+    pub fn aside(&self) -> Self {
+        self.clone().connecting(true)
+    }
+
+    /// For requests that are not part of a step. It selects on its own.
+    pub fn apart(&self) -> Self {
+        let mut config = self.aside();
+        config.selection = (config.selection).map(|selection| Arc::new(selection.again()));
+        config
+    }
+
+    /// Whether each request selects its endpoint, and so can need a lookup or
+    /// another connection that does not belong to its time.
+    pub fn selects(&self) -> bool {
+        self.selection.is_some()
+    }
+
+    /// What the log of a step says about its endpoints before its operations.
+    pub fn introduction(&self) -> Vec<Note> {
+        let selection = self.selection.as_ref();
+        selection.map_or_else(Vec::new, |selection| selection.about.to_vec())
+    }
+
+    /// Likewise after its last request.
+    pub fn summary(&self) -> Vec<Note> {
+        if let Some(selection) = &self.selection {
+            return vec![("INFO", selection.summary())];
+        }
+        let missed = self.missed.lock().unwrap();
+        let missed = missed.iter().zip(&*self.targets);
+        let missed = missed.filter(|(n, _)| **n > 0);
+        missed
+            .map(|(n, target)| {
+                let host = &target.credentials.host;
+                let text = format!("{n} attempt(s) to connect to {host} failed, and its clients went on to the next endpoint");
+                ("WARN", text)
+            })
+            .collect()
+    }
+
+    /// Of the first endpoint.
     pub fn port(&self) -> u16 {
-        self.endpoint.port()
+        self.targets[0].endpoint.port()
+    }
+
+    fn change(&mut self, change: impl Fn(spt_http::Endpoint) -> Result<spt_http::Endpoint, String>) -> Result<(), String> {
+        for target in Arc::make_mut(&mut self.targets) {
+            target.endpoint = change(target.endpoint.clone())?;
+        }
+        Ok(())
     }
 
     /// Use the resolved endpoint for administrative requests without selecting a NIC.
@@ -38,7 +127,7 @@ impl ClientConfig {
         any(target_arch = "x86_64", target_arch = "aarch64")
     ))]
     pub fn control_ipv4(mut self, remote: std::net::Ipv4Addr) -> Self {
-        self.endpoint = self.endpoint.control_ipv4(remote);
+        let _ = self.change(|endpoint| Ok(endpoint.control_ipv4(remote)));
         self
     }
 
@@ -53,20 +142,33 @@ impl ClientConfig {
         source: std::net::Ipv4Addr,
         remote: std::net::Ipv4Addr,
     ) -> Result<Self, String> {
-        self.endpoint = self.endpoint.bind_ipv4(device, source, remote)?;
+        self.change(|endpoint| endpoint.bind_ipv4(device, source, remote))?;
         Ok(self)
     }
 
     /// One line for each distinct TLS negotiation across all clients and
     /// reconnects using this configuration. Inspect after the step has ended.
     pub fn tls_evidence(&self) -> Vec<String> {
-        self.endpoint.tls_evidence()
+        let all = self.targets.iter().flat_map(|t| t.endpoint.tls_evidence());
+        let distinct: std::collections::BTreeSet<_> = all.collect();
+        distinct.into_iter().collect()
     }
 
     pub fn client(&self) -> Client {
+        let place = match &self.selection {
+            None => self.next.fetch_add(1, Relaxed) % self.targets.len(),
+            Some(selection) => {
+                selection.join();
+                0
+            }
+        };
+        let target = &self.targets[place];
         Client {
             config: self.clone(),
-            connection: self.endpoint.connection(),
+            place,
+            refused: false,
+            credentials: target.credentials.clone(),
+            connection: target.endpoint.connection(),
             signer: Signer::default(),
             latency_us: 0,
             ttfb_us: 0,
@@ -79,6 +181,11 @@ impl ClientConfig {
 
 pub struct Client {
     config: ClientConfig,
+    place: usize,
+    /// [Self::prepare] was not able to connect.
+    refused: bool,
+    /// Of the target at that place, like the connection.
+    credentials: Arc<Credentials>,
     connection: spt_http::Connection,
     signer: Signer,
     latency_us: u64,
@@ -187,8 +294,56 @@ impl Client {
         self.connection.try_reuse()
     }
 
+    /// Before the request is signed, as its signature depends on the target.
+    #[inline]
     pub async fn connect(&mut self) -> Result<(), String> {
-        self.connection.connect().await
+        if !self.try_reuse() {
+            Box::pin(self.reconnect()).await?;
+        }
+        Ok(())
+    }
+
+    /// Connect for the next request, which fails if this is not possible.
+    pub async fn prepare(&mut self) {
+        self.refused = self.connect().await.is_err();
+    }
+
+    #[cold]
+    async fn reconnect(&mut self) -> Result<(), String> {
+        const REFUSED: &str = "no connection to the selected endpoint";
+        if std::mem::take(&mut self.refused) {
+            return Err(REFUSED.into());
+        }
+        if let Some(selection) = self.config.selection.clone() {
+            let next = selection.next().await;
+            let (place, address, attempt) = next.map_err(|_| "endpoint resolution failed")?;
+            self.turn(place);
+            let opened = self.connection.open(address).await;
+            attempt.end(opened.as_ref().ok().copied());
+            return opened.map(drop);
+        }
+        let all = self.config.targets.len();
+        let mut result = self.connection.open(None).await;
+        // Nothing was sent, so any other endpoint can have the request.
+        for _ in 1..all {
+            if result.is_ok() {
+                break;
+            }
+            self.config.missed.lock().unwrap()[self.place] += 1;
+            self.turn((self.place + 1) % all);
+            result = self.connection.open(None).await;
+        }
+        result.map(drop)
+    }
+
+    /// Go to another target.
+    fn turn(&mut self, place: usize) {
+        if place != self.place {
+            let target = &self.config.targets[place];
+            self.place = place;
+            self.credentials = target.credentials.clone();
+            self.connection.redirect(&target.endpoint);
+        }
     }
 
     pub fn tls_evidence(&self) -> Option<&str> {
@@ -259,15 +414,16 @@ impl Client {
         {
             return Err(RequestError::Transport);
         }
+        self.acquire::<ACQUIRED>().await?;
         self.signer.headers(
-            &self.config.credentials,
+            &self.credentials,
             method,
             &self.path,
             object.extend(body.len(), &mut self.query),
             SystemTime::now(),
             &mut self.head,
         );
-        let response = self.exchange::<ACQUIRED>(body, visit).await?;
+        let response = self.exchange(body, visit).await?;
         Self::transferred(method, body, response)
     }
 
@@ -284,13 +440,14 @@ impl Client {
         {
             return Err(RequestError::Transport);
         }
+        self.acquire::<ACQUIRED>().await?;
         let payload = Extended {
             length: 0,
             query: Some(request.query(&mut self.query)),
             headers: &[],
         };
         self.signer.headers(
-            &self.config.credentials,
+            &self.credentials,
             "GET",
             &self.path,
             payload,
@@ -298,24 +455,26 @@ impl Client {
             &mut self.head,
         );
         let mut body = list::Body::default();
-        match self.exchange::<ACQUIRED>(&[], &mut body).await?.status {
+        match self.exchange(&[], &mut body).await?.status {
             200 => body.page(&request).map_err(RequestError::Listing),
             status => Err(RequestError::Http(status)),
         }
     }
 
+    /// Have a connection, which is there already if it was `ACQUIRED`.
+    async fn acquire<const ACQUIRED: bool>(&mut self) -> Result<(), RequestError> {
+        if !ACQUIRED {
+            self.connect().await.map_err(|_| RequestError::Transport)?;
+        }
+        Ok(())
+    }
+
     /// Send the finished head.
-    async fn exchange<const ACQUIRED: bool>(
+    async fn exchange(
         &mut self,
         body: &[u8],
         visit: &mut impl Visitor,
     ) -> Result<spt_http::Response, RequestError> {
-        if !ACQUIRED {
-            self.connection
-                .connect()
-                .await
-                .map_err(|_| RequestError::Transport)?;
-        }
         let response = self
             .connection
             .request_connected_visited(self.head.as_bytes(), body, visit)
@@ -360,28 +519,26 @@ impl Client {
         body: &[u8],
     ) -> Result<spt_http::Response, String> {
         let bucket = self.prepare_path(method, path, body)?;
+        if !ACQUIRED {
+            self.connect().await?;
+        }
         let payload = if bucket && method == "PUT" {
             &self.config.location
         } else {
             body
         };
         self.signer.headers(
-            &self.config.credentials,
+            &self.credentials,
             method,
             &self.path,
             payload.len(),
             SystemTime::now(),
             &mut self.head,
         );
-        let response = if ACQUIRED {
-            self.connection
-                .request_connected(self.head.as_bytes(), payload)
-                .await?
-        } else {
-            self.connection
-                .request(self.head.as_bytes(), payload)
-                .await?
-        };
+        let response = self
+            .connection
+            .request_connected(self.head.as_bytes(), payload)
+            .await?;
         self.latency_us = response.latency_us;
         self.ttfb_us = response.ttfb_us;
         Ok(response)

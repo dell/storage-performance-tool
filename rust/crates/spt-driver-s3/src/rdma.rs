@@ -195,7 +195,7 @@ impl Client {
             return Err(Error::InvalidPath);
         }
         self.signer.headers(
-            &self.config.credentials,
+            &self.credentials,
             method,
             &self.path,
             Proposal {
@@ -282,7 +282,7 @@ mod tests {
                 uid: "example".into(),
                 region: "eu-west-2".into(),
                 host: "example.org:9000".into(),
-                agent: "spt".into(),
+                fixed: "User-Agent: spt\r\n".into(),
                 key: Secret::new(version, "sample").unwrap(),
             };
             let object = Object {

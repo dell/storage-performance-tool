@@ -308,19 +308,16 @@ impl Client {
             },
             md5: &digest,
         };
+        self.acquire::<ACQUIRED>().await?;
         self.signer.headers(
-            &self.config.credentials,
+            &self.credentials,
             "POST",
             &self.path,
             payload,
             SystemTime::now(),
             &mut self.head,
         );
-        match self
-            .exchange::<ACQUIRED>(body, &mut answer.body)
-            .await?
-            .status
-        {
+        match self.exchange(body, &mut answer.body).await?.status {
             200..300 => Ok(()),
             status => Err(RequestError::Http(status)),
         }

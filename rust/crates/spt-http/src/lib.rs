@@ -1,18 +1,22 @@
-//! One sequential HTTP/1.1 connection per shard task. No executor, pool or retries.
-//! A failed or cancelled exchange always drops its socket before another request.
+//! One sequential HTTP/1.1 connection per shard task, without retries. A
+//! failed or cancelled exchange always drops its socket before another
+//! request. Only an endpoint with [After] gives its connections away.
 
 #[cfg(all(
     target_os = "linux",
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
 mod binding;
+pub mod dns;
+mod lend;
 mod response;
 mod tls;
 
+pub use lend::{After, Idle};
 use rustls::pki_types::ServerName;
 use std::collections::BTreeSet;
 use std::io::{self, IoSlice};
-use std::net::SocketAddr;
+use std::net::{Ipv4Addr, SocketAddr};
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Waker};
@@ -58,6 +62,7 @@ pub struct Endpoint {
     port: u16,
     name: ServerName<'static>,
     options: Options,
+    after: After,
     negotiations: Arc<Mutex<BTreeSet<String>>>,
     #[cfg(all(
         target_os = "linux",
@@ -81,6 +86,7 @@ impl Endpoint {
             port,
             name,
             options,
+            after: After::Keep,
             negotiations: Arc::default(),
             #[cfg(all(
                 target_os = "linux",
@@ -88,6 +94,20 @@ impl Endpoint {
             ))]
             binding: None,
         })
+    }
+
+    /// Identify the server by `name` in TLS, whatever its address is.
+    pub fn named(mut self, name: &str) -> Result<Self, String> {
+        self.name = ServerName::try_from(name.to_owned()).map_err(|_| "invalid endpoint name")?;
+        Ok(self)
+    }
+
+    /// Do something else with connections than to keep them.
+    pub fn after(mut self, after: After) -> Self {
+        // Only a connection without a reset has an orderly end.
+        self.options.zero_linger &= !matches!(after, After::Leave);
+        self.after = after;
+        self
     }
 
     /// Distinct negotiated parameters across all clones and reconnects.
@@ -125,7 +145,7 @@ impl Endpoint {
         socket.connect(addr).await
     }
 
-    async fn open(&self) -> Result<Stream, &'static str> {
+    async fn open(&self, remote: Option<Ipv4Addr>) -> Result<Stream, &'static str> {
         let tcp = timeout(self.options.connect, async {
             #[cfg(all(
                 target_os = "linux",
@@ -136,6 +156,10 @@ impl Endpoint {
                     .tcp((binding.remote, self.port).into())
                     .await
                     .map_err(|_| "bound TCP connection failed");
+            }
+            if let Some(remote) = remote {
+                let opened = self.tcp((remote, self.port).into()).await;
+                return opened.map_err(|_| "TCP connection failed");
             }
             let addresses = lookup_host((self.host.as_str(), self.port))
                 .await
@@ -174,6 +198,8 @@ impl Endpoint {
 enum Stream {
     Plain(TcpStream),
     Tls(Box<tokio_rustls::client::TlsStream<TcpStream>>),
+    /// For one request. This is one of the others.
+    Lent(Box<Stream>),
 }
 
 impl Stream {
@@ -187,6 +213,7 @@ impl Stream {
         match self {
             Self::Plain(s) => Pin::new(s).poll_read(&mut cx, &mut buf).is_ready(),
             Self::Tls(s) => Pin::new(s.as_mut()).poll_read(&mut cx, &mut buf).is_ready(),
+            Self::Lent(s) => s.retired(),
         }
     }
 }
@@ -291,21 +318,44 @@ impl Connection {
     /// Optional pre-connect outside the measurement window.
     pub async fn connect(&mut self) -> Result<(), String> {
         if !self.try_reuse() {
-            self.evidence = None;
-            let stream = self.endpoint.open().await?;
-            if let Stream::Tls(s) = &stream {
-                let line = tls::evidence(s.get_ref().1);
-                self.endpoint
-                    .negotiations
-                    .lock()
-                    .unwrap()
-                    .insert(line.clone());
-                self.evidence = Some(line);
-            }
-            self.idle_since = Instant::now();
-            self.stream = Some(stream);
+            self.open(None).await?;
         }
         Ok(())
+    }
+
+    /// Get another stream, to `remote` if the host is not to be looked up.
+    /// Returns whether it is a new one, and not one that was shared.
+    pub async fn open(&mut self, remote: Option<Ipv4Addr>) -> Result<bool, String> {
+        (self.stream, self.evidence) = (None, None);
+        if let After::Share(idle, place) = &self.endpoint.after
+            && let Some(parked) = idle.take(*place)
+        {
+            self.stream = Some(Stream::Lent(parked.stream));
+            (self.idle_since, self.evidence) = (parked.since, parked.evidence);
+            return Ok(false);
+        }
+        let stream = self.endpoint.open(remote).await?;
+        if let Stream::Tls(s) = &stream {
+            let line = tls::evidence(s.get_ref().1);
+            self.endpoint
+                .negotiations
+                .lock()
+                .unwrap()
+                .insert(line.clone());
+            self.evidence = Some(line);
+        }
+        self.idle_since = Instant::now();
+        self.stream = Some(match &self.endpoint.after {
+            After::Keep => stream,
+            _ => Stream::Lent(Box::new(stream)),
+        });
+        Ok(true)
+    }
+
+    /// Send the next requests to `endpoint`.
+    pub fn redirect(&mut self, endpoint: &Endpoint) {
+        (self.stream, self.evidence) = (None, None);
+        self.endpoint = endpoint.clone();
     }
 
     /// The next request needs another stream.
@@ -348,6 +398,12 @@ impl Connection {
         let result = match &mut stream {
             Stream::Plain(s) => exchange(s, idle, head, body, &mut self.buffer, visit).await,
             Stream::Tls(s) => exchange(s.as_mut(), idle, head, body, &mut self.buffer, visit).await,
+            Stream::Lent(_) => {
+                let Stream::Lent(lent) = stream else {
+                    return Err(Fault::io("no acquired HTTP connection"));
+                };
+                return Box::pin(self.request_lent(lent, head, body, visit)).await;
+            }
         }?;
         if !result.close {
             self.idle_since = Instant::now();

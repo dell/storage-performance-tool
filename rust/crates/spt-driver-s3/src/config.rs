@@ -1,12 +1,22 @@
 //! Read the nested, schema-merged storage tree. Errors identify settings,
 //! never their values. The runtime owns driver routing and workload limits.
 
-use super::{ClientConfig, Credentials};
+use super::{ClientConfig, Credentials, Target};
+use crate::select::{Mode, Note, PER_REQUEST_DNS, ROUND_ROBIN, Selection};
 use crate::signing::Secret;
 use serde_json::Value;
-use spt_http::{Endpoint, Options, Tls};
-use std::net::IpAddr;
+use spt_http::{
+    Endpoint, Idle, Options, Tls,
+    dns::{self, Resolver},
+};
+use std::net::{IpAddr, Ipv4Addr, SocketAddrV4};
+use std::sync::Arc;
 use std::time::Duration;
+
+const SELECTION: &str = "storage.net.endpoint.selection (--endpoint-selection)";
+const HOSTNAME: &str = "storage.net.endpoint.hostname (--endpoint-hostname)";
+const DNS_SERVER: &str = "storage.net.endpoint.dns.server (--dns-server)";
+const RESOLV_CONF: &str = "/etc/resolv.conf";
 
 struct Storage<'a>(&'a Value);
 
@@ -69,15 +79,10 @@ impl<'a> Storage<'a> {
     }
 
     fn validate(&self) -> Result<(), String> {
-        if self.string("net.endpoint.selection", "default")? != "default" {
-            return Err("only default S3 endpoint selection is supported".into());
-        }
         for path in [
             "auth.file",
             "auth.token",
             "namespace",
-            "net.endpoint.hostname",
-            "net.endpoint.dns.server",
             "net.interfaces",
             "net.nodeInterfaces",
             "net.http.uri.args",
@@ -106,7 +111,6 @@ impl<'a> Storage<'a> {
             "net.http.read.metadata.only",
             "net.http.versioning",
             "net.http.fsAccess",
-            "net.node.slice",
             "net.interestOpQueued",
         ] {
             if self.flag(path, false)? {
@@ -120,7 +124,6 @@ impl<'a> Storage<'a> {
             ("net.http.max.chunk.size", 65536),
             ("net.writeSpinCount", 1),
             ("net.bindBacklogSize", 0),
-            ("net.endpoint.dns.timeoutMilliSec", 5000),
         ] {
             if self.int(path, default)? != default {
                 return Err(format!("unsupported storage.{path} override"));
@@ -214,13 +217,195 @@ impl<'a> Storage<'a> {
     }
 }
 
+/// The endpoints, and how a request selects its own.
+struct Places {
+    nodes: Vec<(String, u16)>,
+    /// What the nodes are called, if that is not how they are reached.
+    hostname: Option<String>,
+    mode: Option<(Mode, Vec<Note>)>,
+}
+
+impl<'a> Storage<'a> {
+    fn text(&self, path: &str) -> Result<Option<&'a str>, String> {
+        if self.get(path)?.is_some_and(Value::is_null) {
+            return Ok(None);
+        }
+        Ok(Some(self.string(path, "")?.trim()).filter(|text| !text.is_empty()))
+    }
+
+    fn nodes(&self) -> Result<Vec<(String, u16)>, String> {
+        let node = |addr: &str| {
+            let (host, port) = if addr.parse::<IpAddr>().is_err()
+                && !addr.ends_with(']')
+                && let Some((h, p)) = addr.rsplit_once(':')
+            {
+                (h, p.parse::<u16>().map_err(|_| "invalid S3 endpoint port")?)
+            } else {
+                let port = self.int("net.node.port", 7)?;
+                let port = u16::try_from(port).map_err(|_| "invalid storage.net.node.port")?;
+                (addr, port)
+            };
+            let host = host
+                .strip_prefix('[')
+                .and_then(|h| h.strip_suffix(']'))
+                .unwrap_or(host);
+            Ok((host.to_owned(), port))
+        };
+        let addrs = self.names("net.node.addrs", &["127.0.0.1"])?;
+        if addrs.is_empty() {
+            return Err("expected a storage.net.node.addrs entry".into());
+        }
+        addrs.into_iter().map(|addr| node(addr.trim())).collect()
+    }
+
+    fn places(&self) -> Result<Places, String> {
+        let mode = self.text("net.endpoint.selection")?.unwrap_or("default");
+        let hostname = self.text("net.endpoint.hostname")?;
+        let server = self.text("net.endpoint.dns.server")?;
+        let nodes = self.nodes()?;
+        if !["default", ROUND_ROBIN, PER_REQUEST_DNS].contains(&mode) {
+            return Err(format!(
+                "{SELECTION} must be default, round-robin or per-request-dns"
+            ));
+        }
+        if mode != PER_REQUEST_DNS && server.is_some() {
+            return Err(format!("{DNS_SERVER} requires per-request-dns selection"));
+        }
+        if mode == "default" {
+            if hostname.is_some() {
+                return Err(format!("{HOSTNAME} requires round-robin selection"));
+            }
+            return Ok(Places {
+                nodes,
+                hostname: None,
+                mode: None,
+            });
+        }
+        if self.flag("net.node.slice", false)? {
+            return Err(format!(
+                "storage.net.node.slice (--slice-endpoints) cannot be combined with {mode} selection"
+            ));
+        }
+        let (mode, name, notes) = if mode == ROUND_ROBIN {
+            let mut all = Vec::with_capacity(nodes.len());
+            for (host, port) in &nodes {
+                let address = host.parse::<Ipv4Addr>().map_err(|_| {
+                    "round-robin endpoints in storage.net.node.addrs must be IPv4 addresses"
+                })?;
+                let destination = SocketAddrV4::new(address, *port);
+                if all.contains(&destination) {
+                    return Err(
+                        "duplicate round-robin endpoint in storage.net.node.addrs".into()
+                    );
+                }
+                all.push(destination);
+            }
+            let name = hostname.map(|name| dns_name(name, HOSTNAME)).transpose()?;
+            let about = format!(
+                "endpoint selection round-robin over {} destination(s), logical hostname: {}",
+                all.len(),
+                name.as_deref().unwrap_or("none (Host is the selected address)")
+            );
+            let idle = Arc::new(Idle::new(all.len()));
+            (Mode::RoundRobin(all, idle), name, vec![("INFO", about)])
+        } else {
+            if hostname.is_some() {
+                return Err(format!(
+                    "{HOSTNAME} applies only to round-robin selection, and per-request DNS uses the endpoint hostname"
+                ));
+            }
+            let [(host, port)] = nodes.as_slice() else {
+                return Err(format!(
+                    "per-request DNS selection requires exactly one endpoint hostname, found {}",
+                    nodes.len()
+                ));
+            };
+            let name = dns_name(host, "the per-request DNS endpoint")?;
+            let wait = self.int("net.endpoint.dns.timeoutMilliSec", 5000)?;
+            let wait = u64::try_from(wait).ok().filter(|ms| *ms > 0).ok_or(
+                "storage.net.endpoint.dns.timeoutMilliSec (--dns-timeout) must be positive",
+            )?;
+            let servers = match server {
+                Some(server) => vec![dns_server(server)?],
+                None => host_servers()?,
+            };
+            let source = ["explicit", "host-configured"][usize::from(server.is_none())];
+            let list = servers.iter().map(ToString::to_string).collect::<Vec<_>>();
+            let list = list.join(", ");
+            let mut notes = vec![(
+                "INFO",
+                format!(
+                    "endpoint selection per-request-dns for {name}:{port} using {source} DNS server(s) [{list}]"
+                ),
+            )];
+            if server.is_none() {
+                notes.push(("WARN", format!("Per-request DNS is using this worker's host DNS configuration [{list}]. Resolver caching may prevent each lookup from reaching the DNS load-balancing service; configure a DNS server for direct queries.")));
+            }
+            let resolver = Resolver::new(&name, servers, Duration::from_millis(wait));
+            (Mode::Dns(resolver, *port), Some(name), notes)
+        };
+        Ok(Places {
+            nodes,
+            hostname: name,
+            mode: Some((mode, notes)),
+        })
+    }
+}
+
+fn host_servers() -> Result<Vec<SocketAddrV4>, String> {
+    let servers = match std::fs::read_to_string(RESOLV_CONF) {
+        Ok(text) => dns::host_servers(&text),
+        Err(_) => {
+            return Err(format!(
+                "per-request DNS cannot read {RESOLV_CONF}, configure an explicit DNS server"
+            ));
+        }
+    };
+    if servers.is_empty() {
+        return Err(format!(
+            "no usable IPv4 nameserver in {RESOLV_CONF}, configure an explicit DNS server"
+        ));
+    }
+    Ok(servers)
+}
+
+fn dns_server(text: &str) -> Result<SocketAddrV4, String> {
+    let (host, port) = text.split_once(':').unwrap_or((text, "53"));
+    let address = host.parse().map_err(|_| {
+        format!("{DNS_SERVER} must be an IPv4 address with an optional port")
+    })?;
+    let port = port.parse().ok().filter(|port| *port > 0);
+    let port = port.ok_or_else(|| format!("{DNS_SERVER} has an invalid port"))?;
+    Ok(SocketAddrV4::new(address, port))
+}
+
+/// `text` in lower case and without a dot at the end, if a DNS name can be so.
+fn dns_name(text: &str, what: &str) -> Result<String, String> {
+    let name = text.strip_suffix('.').unwrap_or(text).to_ascii_lowercase();
+    if name.parse::<Ipv4Addr>().is_ok() {
+        return Err(format!("{what} must be a hostname, not an IP address"));
+    }
+    let label = |label: &str| {
+        (1..=63).contains(&label.len())
+            && !label.starts_with('-')
+            && !label.ends_with('-')
+            && label
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    };
+    if name.len() > 253 || !name.split('.').all(label) {
+        return Err(format!("{what} is not a valid hostname"));
+    }
+    Ok(name)
+}
+
 impl ClientConfig {
-    /// Prepare a single path-style S3 endpoint from the merged engine root.
+    /// Prepare the path-style S3 endpoints from the merged engine root.
     ///
-    /// Supply `storage.auth.uid`, `secret` and `version` (2 or 4), and a single
-    /// host in `storage.net.node.addrs` with `storage.net.node.port`. An inline
-    /// host port takes precedence. SigV4 uses `storage.region`, then the AWS
-    /// endpoint region, then us-east-1.
+    /// Supply `storage.auth.uid`, `secret` and `version` (2 or 4), and hosts
+    /// in `storage.net.node.addrs` with `storage.net.node.port`. An inline
+    /// host port takes precedence. SigV4 uses `storage.region`, then the region
+    /// of the first endpoint if that is one of AWS, then us-east-1.
     ///
     /// Enabling `storage.net.ssl.enabled` synchronously loads trusted roots
     /// from the platform or SSL_CERT_FILE/SSL_CERT_DIR. Use `ssl.pqcMode` to
@@ -247,30 +432,11 @@ impl ClientConfig {
         }
         let version = s.int("auth.version", 2)?;
         let key = Secret::new(version, secret)?;
-        let addrs = s.names("net.node.addrs", &["127.0.0.1"])?;
-        let [addr] = addrs.as_slice() else {
-            return Err("expected one storage.net.node.addrs entry".into());
-        };
-        let (host, port) = if addr.parse::<IpAddr>().is_err()
-            && !addr.ends_with(']')
-            && let Some((h, p)) = addr.rsplit_once(':')
-        {
-            (h, p.parse::<u16>().map_err(|_| "invalid S3 endpoint port")?)
-        } else {
-            (
-                *addr,
-                u16::try_from(s.int("net.node.port", 7)?)
-                    .map_err(|_| "invalid storage.net.node.port")?,
-            )
-        };
-        let host = host
-            .strip_prefix('[')
-            .and_then(|h| h.strip_suffix(']'))
-            .unwrap_or(host);
+        let places = s.places()?;
         let options = s.options()?;
-        let authority = host_header(host, port, options.tls.is_some(), version);
-        let endpoint = Endpoint::new(host, port, options)?;
-        let normalized = host.trim_end_matches('.').to_ascii_lowercase();
+        let name = places.hostname.as_deref();
+        let first = name.unwrap_or(&places.nodes[0].0);
+        let normalized = first.trim_end_matches('.').to_ascii_lowercase();
         let inferred = if normalized == "s3.amazonaws.com" {
             Some("us-east-1")
         } else {
@@ -300,18 +466,29 @@ impl ClientConfig {
         } else {
             String::new()
         };
-        Ok(Self {
-            endpoint,
-            credentials: Credentials {
+        let mut fixed = format!("User-Agent: {}\r\n", s.user_agent()?);
+        if matches!(places.mode, Some((Mode::Dns(..), _))) {
+            fixed.push_str("Connection: close\r\n");
+        }
+        let targets = places.nodes.iter().map(|(host, port)| {
+            let called = name.unwrap_or(host);
+            let credentials = Credentials {
                 uid: uid.into(),
                 region: region.into(),
-                host: authority,
-                agent: s.user_agent()?,
-                key,
-            }
-            .into(),
-            location: location.into_bytes().into(),
-        })
+                host: host_header(called, *port, options.tls.is_some(), version),
+                fixed: fixed.clone(),
+                key: key.clone(),
+            };
+            let endpoint = Endpoint::new(host, *port, options.clone())?.named(called)?;
+            Ok::<_, String>(Target {
+                endpoint,
+                credentials: credentials.into(),
+            })
+        });
+        let targets = targets.collect::<Result<_, _>>()?;
+        let selection = (places.mode).map(|(mode, notes)| Selection::new(mode, notes));
+        let location = location.into_bytes().into();
+        Ok(Self::new(targets, location, selection))
     }
 }
 
@@ -343,6 +520,10 @@ mod tests {
                 "Connection":"Keep-Alive", "User-Agent":"spt-storage-driver-http/4.2.6"}}}}})
     }
 
+    fn host(config: &ClientConfig) -> &str {
+        &config.targets[0].credentials.host
+    }
+
     #[test]
     fn sigv4_omits_only_the_scheme_default_port() {
         assert_eq!(host_header("localhost", 80, true, 4), "localhost:80");
@@ -356,11 +537,11 @@ mod tests {
     fn defaults_and_region_rules() {
         let mut v = config();
         let c = ClientConfig::from_config(&v).unwrap();
-        assert_eq!(c.credentials.region, "eu-west-2");
-        assert_eq!(c.credentials.host, "s3.eu-west-2.amazonaws.com:443");
+        assert_eq!(c.targets[0].credentials.region, "eu-west-2");
+        assert_eq!(host(&c), "s3.eu-west-2.amazonaws.com:443");
         v["storage"]["net"]["node"]["port"] = json!(80);
         let plain = ClientConfig::from_config(&v).unwrap();
-        assert_eq!(plain.credentials.host, "s3.eu-west-2.amazonaws.com");
+        assert_eq!(host(&plain), "s3.eu-west-2.amazonaws.com");
         assert!(plain.tls_evidence().is_empty());
         assert!(
             std::str::from_utf8(&c.location)
@@ -369,8 +550,8 @@ mod tests {
         );
         v["storage"]["net"]["node"]["addrs"] = json!(["localhost:9001"]);
         let c = ClientConfig::from_config(&v).unwrap();
-        assert_eq!(c.credentials.host, "localhost:9001");
-        assert_eq!(c.credentials.region, "us-east-1");
+        assert_eq!(host(&c), "localhost:9001");
+        assert_eq!(c.targets[0].credentials.region, "us-east-1");
         assert!(c.location.is_empty());
         let s = Storage(&v["storage"]);
         let options = s.options().unwrap();
@@ -406,12 +587,15 @@ mod tests {
             ("/auth/uid", json!("private\r\nInjected:")),
             ("/auth/secret", Value::Null),
             ("/auth/token", json!("private")),
-            ("/net/node/addrs", json!(["private", "other"])),
+            ("/net/node/addrs", json!([])),
+            ("/net/node/addrs", json!(["localhost", "private:0"])),
             ("/net/node/port", json!(0)),
             ("/net/node/addrs", json!(["http://private"])),
             ("/net/interfaces", json!(["private"])),
+            ("/net/endpoint/selection", json!("private")),
             ("/net/endpoint/selection", json!("round-robin")),
-            ("/net/endpoint/selection", json!("per-request-dns")),
+            ("/net/endpoint/hostname", json!("private")),
+            ("/net/endpoint/dns/server", json!("192.0.2.1")),
             ("/net/ssl", json!("private")),
             ("/net/ssl/enabled", json!("true")),
             ("/net/ssl/pqcMode", json!("require")),
