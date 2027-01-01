@@ -11,6 +11,9 @@ pub(super) struct Objects {
     buckets: bool,
     /// Every engine needs an object of the first list.
     each_reads: bool,
+    op: OpType,
+    /// An item list will have the names of the objects.
+    pub listed: bool,
 }
 
 /// What each participant gets of the two lists.
@@ -23,12 +26,16 @@ impl Objects {
     /// files.
     pub fn of(load: ValidatedLoad, v: &Value) -> Self {
         let buckets = load.target.is_some();
+        let op = load.op;
+        let listed = load.output.is_some() && load.integrity.is_none();
         match load.mixed {
             Some(mixed) => Self {
                 each_reads: mixed.reads(),
                 files: mixed.files(),
                 lists: mixed.lists(load.items),
                 buckets,
+                op,
+                listed: false,
             },
             None => {
                 let file = v["item"]["input"]["file"].as_str();
@@ -38,6 +45,8 @@ impl Objects {
                     lists: [Some(load.items), None],
                     buckets,
                     each_reads: false,
+                    op,
+                    listed,
                 }
             }
         }
@@ -81,11 +90,16 @@ impl Objects {
                 spt_data::open_inventory(source).map_err(|_| "cannot open controller inventory")?;
             plan.scatter_checked(file, cancel, |index, row| {
                 check()?;
-                if self.buckets
+                if (self.buckets || self.listed)
                     && let Some(items) = &self.lists[0]
                 {
                     items.preview_path(Some((index, row)), &mut path)?;
-                    one_bucket(&path)?;
+                    if self.buckets {
+                        one_bucket(&path)?;
+                    }
+                    if self.listed {
+                        check_listed(&path, self.op)?;
+                    }
                 }
                 Ok(())
             })?

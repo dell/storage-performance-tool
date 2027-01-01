@@ -729,14 +729,22 @@ impl ValidatedStep {
         let group = self.kind.several().then(|| Group::new(moves));
         // The later loads of a pipeline look at the objects of the first.
         let mut views = Vec::new();
+        let passed_on = self.loads.last().is_some_and(|load| load.output.is_some());
         for load in self.loads {
             let place = load.place;
+            // The last load of a pipeline lists the names of the first one.
+            let listed = (load.output.is_some() && load.integrity.is_none())
+                || (place.hands_over() && place.index == 0 && passed_on);
+            let op = load.op;
             let opened = load
                 .open(participant, views.pop(), group.as_ref(), stop)
                 .map_err(|error| place.explain(error))?;
             let Some(mut load) = opened else {
                 return Ok(None);
             };
+            if listed && let Some(base) = load.plan.items.base_path() {
+                check_listed(&base, op).map_err(|reason| place.explain(reason.into()))?;
+            }
             if place.hands_over() && place.index == 0 {
                 views = load.plan.items.share(n - 1);
                 load.plan.items = views.pop().expect("the view of the first load");

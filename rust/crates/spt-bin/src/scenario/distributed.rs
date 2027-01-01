@@ -254,6 +254,10 @@ impl<'a> DistributedStep<'a> {
                 }
                 loads[n].paths.push(paths);
             }
+            if kind == StepKind::Pipeline && loads.last().is_some_and(|load| load.output.is_some())
+            {
+                objects[0].listed = true;
+            }
             let given = slice.into_each().into_iter().zip(&loads);
             let given = given.map(|(config, load)| LoadInput {
                 output: load.output.is_some(),
