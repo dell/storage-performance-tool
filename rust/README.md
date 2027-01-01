@@ -11,10 +11,11 @@ cargo build --locked -p spt-bin
 
 The text commands print the same three lines as the Go CLI. Both build profiles
 include `dummy-mock`, `fs`, `js` and `s3`. On Linux x86-64 and arm64 they also report
-`worker-session`. On Linux glibc, the default build also includes
+`worker-session`. The default build also includes
+[`s3-aws`](#send-requests-with-the-aws-sdk) and, on Linux glibc,
 [`s3-rdma`](crates/spt-driver-rdma/README.md). Build `spt-bin`
-with `--no-default-features` to omit the RDMA runtime. The shipped Go
-CLI and Java engine remain available.
+with `--no-default-features` to omit both, or add `--features s3-aws` to
+keep the first one. The shipped Go CLI and Java engine remain available.
 
 The [worker launcher](crates/spt-orchestrator/README.md#launch-a-worker-session)
 reserves `spt node --worker-session` for private control over one-way pipes
@@ -824,6 +825,49 @@ These points differ from v5:
   directory of new files. So is `storage.checksum.enabled=true`, which v5 ignores.
 - A call that does not return keeps the step for 10 seconds after its end. `messages.log` has
   a warning then.
+
+## Send requests with the AWS SDK
+
+The `s3-aws` driver has the official AWS SDK for Rust send the requests about objects, to
+show what an application with that SDK gets. `--s3-driver aws` or `SPT_S3_DRIVER=aws`
+selects it for `spt run`, and `storage.driver.type=s3-aws` in scripts and for the engine:
+
+```sh
+spt run write -e http://192.0.2.10:9000 -b bench -t 32 -o 64MB -d 60s --s3-driver aws
+```
+
+All workloads work with it, with the same files and with workers. Checks of buckets use SPT's
+own client, like the other S3 drivers.
+
+| Setting | Meaning | Default |
+|---|---|---|
+| `storage.crt.minimumPartSizeBytes` | A larger new object is a multipart upload with parts of this size, eight at once | 16 MiB |
+| `storage.crt.connectionTimeoutMs` | Limit for a connection | 5000 |
+| `storage.crt.socketTimeoutMs` | How long an attempt may move no data, 0 for any time | 30000 |
+| `storage.crt.requestTimeoutMs` | Limit for a request with all its attempts and its data, 0 for none | 300000 |
+| `storage.crt.stopTimeoutMs` | Time for requests in flight after the step stops, 0 for that of the step | 5000 |
+
+- The SDK sends a request up to three times if the service is busy or has no answer. That is
+  one operation with one duration. `messages.log` has the number of repeated requests.
+- Every new object has a checksum, CRC32 unless `--checksum` names another one. The SDK also
+  checks the content of a READ if the answer has a checksum.
+- `storage.object.tagging` gives its tags to new objects.
+- `--part-size` works too. Then the parts are requests of the step, as with the other
+  drivers, and `parts.upload.csv` has them.
+- `messages.log` also counts stalled, late and unanswered requests, and uploads that may
+  still be open at the service.
+- SPT refuses a choice of NICs or endpoints, ranged and metadata-only reads, and UPDATE. A
+  warning names settings without effect, such as other headers, query arguments,
+  `storage.auth.file` and the other `storage.crt` settings.
+
+These points differ from v5, which uses the AWS SDK for Java with its native client:
+
+- A READ is one request. v5 asks for the size of each object first, and reads large ones in
+  parts.
+- Lanes use all endpoints in turn. v5 only uses the first one.
+- Uploads have the tags too, and so has an upload of `--part-size`.
+- Without `storage.auth.uid` or `storage.auth.secret`, the step is refused.
+- The end of a step aborts the uploads that the stop has cut off.
 
 ## Run a distributed step
 

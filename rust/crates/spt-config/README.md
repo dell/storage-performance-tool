@@ -54,8 +54,8 @@ belong to admission.
 ## Resolution rules
 
 * The snapshot contains 221 leaves from 12 schema/default pairs and the 47
-  shipped alias entries. All profiles expose the same tree. The default
-  features are `s3-aws` and `s3-tables`, with `rdma` opt-in. Feature checks
+  shipped alias entries. All profiles expose the same tree. The feature
+  `s3-aws` stands for a linked driver, which `spt-bin` enables. Feature checks
   apply to selection of a driver. A setting for an unselected driver can
   still be parsed. Selecting Atmos or Swift fails as retired. Accepting a
   driver name here does not establish that the runtime implements it.
