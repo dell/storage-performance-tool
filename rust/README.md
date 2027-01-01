@@ -63,8 +63,9 @@ support.
 
 Local JavaScript is **trusted code**. Use a dedicated home and only run scripts
 you trust with the selected credentials and storage. QuickJS runs linear Load,
-CreateLoad, PreconditionLoad, ReadLoad, DeleteLoad, ListLoad, MixedLoad and
-NoopLoad steps, and [PipelineLoad and WeightedLoad](#run-several-loads-in-one-step).
+CreateLoad, PreconditionLoad, ReadLoad, UpdateLoad, StatLoad, DeleteLoad, ListLoad,
+MixedLoad and NoopLoad steps, and
+[PipelineLoad and WeightedLoad](#run-several-loads-in-one-step).
 `.start()` blocks until the step finishes. Async and general
 Java class loading are unavailable. Helpers support sleep, echo and limited
 CSV cleanup without a shell. File helpers require Unix. The 51 shipped source
@@ -509,6 +510,60 @@ for these points:
 - The bucket metrics of a step can take up to 40% of the memory of the host or of the
   container. There is no Java heap.
 - If a worker is lost, the run has no bucket files, as it has no totals.
+
+## Use checksums, tags and versions
+
+```sh
+spt run write -b bench --checksum crc32c -n 100000 -o 1MiB -e http://192.0.2.1:9020
+```
+
+`--checksum` or `SPT_CHECKSUM` sends a checksum with every object, of the kind `crc32`,
+`crc32c`, `sha1`, `sha256` or `crc64-nvme`, so that the service can check what it got.
+Computing it takes CPU time on the client. The engine also knows `md5`. Settings of the
+engine do the rest. Put them into a script, or behind `--engine-override`:
+
+| Setting | Effect |
+|---|---|
+| `storage.net.http.headers.NAME` | Send this header with every request. |
+| `storage.net.http.uri.args.NAME` | Add `NAME=VALUE` to the requests for objects, and to those that look at or create a bucket. Both need percent-encoding where a URL does. |
+| `storage.net.http.read.metadata.only=true` | READ sends HEAD requests, and moves no data. |
+| `storage.auth.file` | Lines with a path, a user and a secret, separated by commas. The user of the longest path that has the object signs its requests. Nobody signs those of other objects. |
+| `storage.object.versioning=true` | Turn on the versioning of each bucket that the step uses. Operations name the versions that their lists have. |
+| `storage.object.tagging.enabled=true` | UPDATE replaces the tags of objects with `storage.object.tagging.tags`, READ requests their tags, and DELETE removes them. The objects stay as they are. |
+
+Scripts replace tags with `UpdateLoad`, and `StatLoad` sends HEAD requests as
+`spt run stat` does:
+
+```javascript
+UpdateLoad.config({
+    "item": {"input": {"file": "objects.csv"}},
+    "storage": {"object": {"tagging": {"enabled": true, "tags": {"team": "storage"}}}}
+}).run();
+```
+
+With versioning, the list of a CREATE step names each object as `/bucket/key~VERSION`, and
+later READ and DELETE steps use exactly this version. `messages.log` says for each bucket
+whether its versioning was on already, whether SPT has turned it on, or why it did not.
+SPT never turns on what somebody has suspended, and never turns it off again.
+
+Rules and differences from v5:
+
+- Values of headers, arguments and tags are fixed. Expressions that give a new one for
+  each request are not supported yet. SPT refuses headers that it sets itself.
+- Only requests that write an object have its checksum.
+- Tagging needs steps of their own with `storage.driver.type=s3`. It does not go with
+  CREATE, mixed steps, ranged reads or integrity verification. UPDATE has no other use:
+  overwriting a part of an object is not supported.
+- With a list that names versions, UPDATE, READ and DELETE are about the tags of those
+  versions. v5 takes the version for a part of the key, and with a manifest its DELETE
+  removes the version itself.
+- SPT turns on versioning only after it has found all buckets of the step.
+- Creating an object again adds a version to it. v5 takes its first version for a part
+  of the key and creates another object.
+- `storage.auth.file` signs reads too. It cannot be combined with workers or with several
+  buckets.
+- S3 does not use `storage.auth.token`, `storage.namespace` and `storage.object.fsAccess`.
+  A step says so and goes on. Send a session token as the header `x-amz-security-token`.
 
 ## Run a distributed step
 

@@ -162,6 +162,10 @@ jobs:
             script: |
               sudo prlimit --pid $$ --memlock=unlimited:unlimited
               python3 rust/tests/buckets.py "$binary"
+          - name: Checksums, tags and versions
+            script: |
+              sudo prlimit --pid $$ --memlock=unlimited:unlimited
+              python3 rust/tests/options.py "$binary"
           - name: Same results as v5
             java: true
             script: |
@@ -190,6 +194,9 @@ jobs:
           - name: Same bucket sets as v5
             java: true
             script: python3 rust/tests/differential/buckets.py "$binary" --jobs 4
+          - name: Same checksums, tags and versions as v5
+            java: true
+            script: python3 rust/tests/differential/options.py "$binary" --jobs 4
     defaults:
       run:
         working-directory: .

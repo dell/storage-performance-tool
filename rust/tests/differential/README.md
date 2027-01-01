@@ -210,3 +210,16 @@ compares the bucket of every object, which buckets each engine looks at and crea
 what it says about them, the counts of each bucket, and the reasons for refused
 settings. The order and the number of the looks differ on purpose: v5 follows the order
 of first use, and the native engine looks first at the buckets that it does not create.
+
+## Checksums, tags and versions
+
+```sh
+python3 -B rust/tests/differential/options.py rust/target/debug/spt
+```
+
+[options.py](options.py) compares the headers, queries and bodies of all requests, the
+names in the lists of objects, and what each engine says about the versioning of a
+bucket. The server calculates each signature and checksum itself. The intended
+differences are in the [guide](../../README.md#use-checksums-tags-and-versions). Tags are
+sent in the order of their names, and requests without content say so with
+`Content-Length: 0`.
