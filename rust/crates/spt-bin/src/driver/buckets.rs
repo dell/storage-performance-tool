@@ -7,6 +7,7 @@ use serde_json::Value;
 use spt_core::{OpType, StepKind, buckets::Buckets};
 use spt_data::{BucketSet, Items};
 use spt_driver_s3::{Client, MAX_BUCKET, RequestError};
+use spt_metrics::native::MetricsConfig;
 use std::{
     collections::HashSet,
     fmt,
@@ -72,6 +73,58 @@ pub(crate) fn validate(v: &Value, op: OpType, kind: StepKind) -> Result<(), Stri
         ));
     }
     Ok(())
+}
+
+/// Of several buckets, measure each one too, unless the settings say no.
+pub(crate) fn measure(metrics: MetricsConfig, v: &Value) -> Result<MetricsConfig, String> {
+    let wanted = match v.pointer("/output/metrics/bucket/enabled") {
+        None | Some(Value::Null) => true,
+        Some(value) => value
+            .as_bool()
+            .ok_or("output.metrics.bucket.enabled must be true or false")?,
+    };
+    if !wanted {
+        return Ok(metrics);
+    }
+    Ok(metrics.with_buckets(BucketSet::parse(v)?.members(v)?))
+}
+
+/// Whether there is room for that, in `loads` with so many shards.
+pub(crate) fn afford<'a>(
+    loads: impl Iterator<Item = (&'a MetricsConfig, usize)>,
+) -> Result<(), String> {
+    let needs = loads.map(|(metrics, shards)| metrics.bucket_memory(shards));
+    let (bytes, meters) = needs.fold((0, 0), |(a, b), (bytes, meters)| (a + bytes, b + meters));
+    if bytes == 0 {
+        return Ok(());
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let host = spt_nic::linux::capacity()?;
+        let limit = host.cgroup_limit_bytes.unwrap_or(u64::MAX);
+        fits(bytes as u64, meters, host.mem_total_bytes.min(limit))
+    }
+    // The memory of another system is not known here.
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = meters;
+        Ok(())
+    }
+}
+
+#[cfg(any(test, target_os = "linux"))]
+fn fits(bytes: u64, meters: usize, memory: u64) -> Result<(), String> {
+    /// In percent.
+    const MOST: u64 = 40;
+    if bytes / MOST <= memory / 100 {
+        return Ok(());
+    }
+    let mib = |bytes| bytes >> 20;
+    Err(format!(
+        "Bucket metrics for this step need about {} MiB of memory for {meters} meter sets, above {MOST}% of the {} MiB that the engine can use. Rerun with --bucket-metrics=false, or give the engine more memory.",
+        mib(bytes),
+        mib(memory)
+    ))
 }
 
 /// A bucket that a step uses.
@@ -303,5 +356,28 @@ impl Report {
         });
         artifacts::log(dir, "messages.log", "TargetBucketProvisioning", lines)
             .map_err(|_| "cannot write the notes of the step".into())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bucket_metrics_get_a_part_of_the_memory() {
+        let gib = 1 << 30;
+        assert_eq!(fits(0, 0, gib), Ok(()));
+        assert_eq!(fits(4 * gib, 9, 10 * gib), Ok(()));
+        let refused = fits(4 * gib + (1 << 20), 1001, 10 * gib).unwrap_err();
+        for part in [
+            "4097 MiB",
+            "1001 meter sets",
+            "40% of the 10240 MiB",
+            "--bucket-metrics=false",
+        ] {
+            assert!(refused.contains(part), "{refused}");
+        }
+        // No sum is too large for it.
+        assert!(fits(u64::MAX, 1, u64::MAX / 2).is_err());
     }
 }

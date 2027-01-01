@@ -199,6 +199,7 @@ impl Participant {
         let row = last.clone();
         let publish: spt_api::Publisher = Arc::new(move |value| *row.lock().unwrap() = Some(value));
         let mut statistics = tempfile::tempfile().ok()?;
+        let mut buckets = tempfile::tempfile().ok()?;
         let files = outputs.iter().map(|wanted| {
             let file = wanted.then(|| tempfile::tempfile_in(root.path()));
             file.transpose()
@@ -211,6 +212,7 @@ impl Participant {
         let mut deletes = None;
         let share = Share {
             statistics: &mut statistics,
+            buckets: &mut buckets,
             items: copies.collect::<Result<_, _>>().ok()?,
             progress,
             deletes: &mut deletes,
@@ -246,6 +248,9 @@ impl Participant {
         }
         if statistics.metadata().ok()?.len() > 0 {
             result.attach(Artifact::Statistics, statistics).ok()?;
+        }
+        if buckets.metadata().ok()?.len() > 0 {
+            result.attach(Artifact::Buckets, buckets).ok()?;
         }
         if let Some([journal, marks]) = deletes {
             result.attach(Artifact::DeleteJournal, journal).ok()?;

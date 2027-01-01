@@ -21,7 +21,7 @@ use spt_cluster::{
 };
 use spt_core::WorkerFile;
 use spt_integrity::{Completion, publish};
-use spt_metrics::native::{Contribution, FleetRow, FleetRows, StepMetrics};
+use spt_metrics::native::{BucketSource, Contribution, FleetRow, FleetRows, StepMetrics};
 use std::{fs, io, path::Path, time::Duration};
 
 pub struct DistributedStep<'a> {
@@ -70,7 +70,11 @@ struct Load {
 /// What one node measures, or all of them together.
 fn metrics<'a>(configs: impl Iterator<Item = &'a Config>) -> Result<Vec<MetricsConfig>, String> {
     configs
-        .map(|config| MetricsConfig::parse(config.values()).map_err(|e| e.to_string()))
+        .map(|config| {
+            let v = config.values();
+            let metrics = MetricsConfig::parse(v).map_err(|e| e.to_string())?;
+            driver::buckets::measure(metrics, v)
+        })
         .collect()
 }
 
@@ -742,6 +746,7 @@ impl Collection {
         let mut entry_row = None;
         let mut lifecycle = format!("{}\n", artifacts::HEADER);
         let mut range_rows = String::new();
+        let mut in_buckets = Vec::with_capacity(slots.len());
         for (i, ((name, idle), slot)) in planned.into_iter().zip(slots).enumerate() {
             let expected = Expected {
                 index: i,
@@ -816,6 +821,14 @@ impl Collection {
             receipt.proof.keep(dir, i, manifest(&outputs))?;
             proofs.push((name.clone(), receipt.proof));
             corrupt += receipt.corrupt;
+            let file = worker
+                .as_mut()
+                .and_then(|e| e.files.remove(&Artifact::Buckets));
+            in_buckets.push(match file {
+                _ if idle => BucketSource::Idle,
+                Some(file) => BucketSource::File(Box::new(io::BufReader::new(file))),
+                None => BucketSource::Missing("no bucket metrics"),
+            });
             if outputs
                 .iter()
                 .flatten()
@@ -879,6 +892,10 @@ impl Collection {
                     } else if let Some(last) = &last {
                         metrics.write_series(dir, id, last.as_bytes())?;
                     }
+                }
+                if metrics.have_buckets() {
+                    let written = metrics.write_buckets(dir, &self.beside, in_buckets);
+                    artifacts::note_buckets(dir, id, written)?;
                 }
             }
         }

@@ -149,6 +149,7 @@ enum Artifact {
   RANGE_READ = 17;
   DELETE_JOURNAL = 18;
   DELETE_MARKS = 19;
+  BUCKETS = 20;
 }
 message Fetch {
   Artifact artifact = 1;

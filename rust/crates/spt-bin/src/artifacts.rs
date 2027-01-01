@@ -7,6 +7,7 @@ use crate::driver::{
 use serde_json::{Value, json};
 use spt_core::WorkerFile;
 use spt_engine::Report;
+use spt_metrics::native::{BUCKETS_STEADY, BUCKETS_TOTAL, BucketNotes, BucketSource, Rows};
 use std::{
     fs::{self, File},
     io::{self, Write},
@@ -17,7 +18,7 @@ use std::{
 pub(crate) const HEADER: &str = "schema_version,engine_run_id,step_id,worker_id,contexts,terminal,selected,accepted,failed,unattempted,unresolved,terminal_results,generator_buffered,driver_queued,in_flight";
 
 /// What a step writes into its directory, beside the files of its workers.
-const RESULTS: [&str; 15] = [
+const RESULTS: [&str; 17] = [
     "config.yaml",
     "custody.json",
     "engine.build.json",
@@ -26,6 +27,8 @@ const RESULTS: [&str; 15] = [
     "integrity.failures.csv",
     "integrity.performance.csv",
     "messages.log",
+    BUCKETS_STEADY,
+    BUCKETS_TOTAL,
     "metrics.csv",
     "metrics.steady.total.csv",
     "metrics.total.csv",
@@ -163,6 +166,50 @@ pub(crate) fn log(
         writeln!(log, "{ts} | {level} | {source} | main | {text}")?;
     }
     Ok(())
+}
+
+/// Write what the engine did in each of several buckets, beside the totals of
+/// the step. As in v5, a failure costs only these files.
+pub(crate) fn write_buckets(
+    dir: &Path,
+    beside: &[(String, PathBuf)],
+    id: &str,
+    rows: &Rows<'_>,
+) -> io::Result<()> {
+    if !rows.have_buckets() {
+        return Ok(());
+    }
+    let nodes = ["local".to_owned()];
+    let written = rows.write_buckets(dir, beside, &nodes, vec![BucketSource::Here]);
+    note_buckets(dir, id, written)
+}
+
+/// Say what the files have, or why there are none.
+pub(crate) fn note_buckets(
+    dir: &Path,
+    id: &str,
+    written: Result<Vec<BucketNotes>, &'static str>,
+) -> io::Result<()> {
+    const SOURCE: &str = "MetricsManagerImpl";
+    let all = written.unwrap_or_else(|reason| {
+        let text = format!("{id}: failed to write the bucket metrics files ({reason})");
+        vec![BucketNotes {
+            dir: dir.to_owned(),
+            lines: vec![(false, text)],
+        }]
+    });
+    all.into_iter().try_for_each(|notes| {
+        let lines = notes.lines.into_iter();
+        let lines = lines.map(|(good, text)| (if good { "INFO" } else { "WARN" }, text));
+        log(&notes.dir, "messages.log", SOURCE, lines)
+    })
+}
+
+/// Of a worker, the same for its controller, who says so if it has nothing.
+pub(crate) fn share_buckets(rows: &Rows<'_>, file: &mut File) {
+    if rows.have_buckets() && rows.export_buckets(&mut *file).is_err() {
+        let _ = file.set_len(0);
+    }
 }
 
 /// A load that has ended.

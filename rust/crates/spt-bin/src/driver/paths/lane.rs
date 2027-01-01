@@ -210,6 +210,12 @@ impl Lane {
     }
 }
 
+impl by_bucket::Located for Lane {
+    fn path(&self) -> &str {
+        &self.path
+    }
+}
+
 impl Connection for Lane {
     const DEFER_CLAIM: bool = true;
 

@@ -2,7 +2,7 @@
 //! there, such as a lookup or a new connection, is no part of the operation's
 //! time, as in v5. An operation that has not got there when the step stops was
 //! never attempted.
-use super::ranges::Carrier;
+use super::{by_bucket::Located, ranges::Carrier};
 use spt_core::range::Span;
 use spt_driver_s3::{RequestError, range::Reply};
 use spt_engine::{ByteProgress, Connection, Failure, Sample, Stop, Workload};
@@ -12,6 +12,12 @@ use std::sync::Arc;
 pub(crate) struct Selecting<W>(pub Arc<W>);
 
 pub(crate) struct Lane<C>(C);
+
+impl<C: Located> Located for Lane<C> {
+    fn path(&self) -> &str {
+        self.0.path()
+    }
+}
 
 impl<C: Connection> Connection for Lane<C> {
     const DEFER_CLAIM: bool = true;

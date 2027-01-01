@@ -1,5 +1,6 @@
+use super::buckets::Members;
 use serde_json::Value;
-use std::{io, time::Duration};
+use std::{io, sync::Arc, time::Duration};
 
 #[derive(Clone)]
 pub(super) struct Settings {
@@ -15,6 +16,8 @@ pub(super) struct Settings {
     pub time_limit: u64,
     pub run_id: String,
     pub cluster_id: String,
+    /// The buckets that have metrics of their own.
+    pub buckets: Option<Arc<Members>>,
 }
 
 fn invalid(path: &str) -> io::Error {
@@ -101,6 +104,7 @@ impl Settings {
             time_limit: seconds("/load/step/limit/time", 0)?.as_secs(),
             run_id: scalar("/run/id", "0"),
             cluster_id: scalar("/run/cluster/id", ""),
+            buckets: None,
         })
     }
 }

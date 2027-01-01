@@ -749,11 +749,13 @@ async fn collect(control: &mut Controller, step: u64) -> Result<BTreeMap<Artifac
         RangeRead,
         DeleteJournal,
         DeleteMarks,
+        Buckets,
         Items,
     ] {
         let limit = match kind {
             Statistics => spt_core::WORKER_STATISTICS_LIMIT * spt_core::MOST_LOADS as u64,
             Items | Periodic | IntegrityFailures | DeleteJournal | DeleteMarks => 64u64 << 30,
+            Buckets => 1u64 << 30,
             _ => 16u64 << 20,
         };
         if let Some(file) = control.fetch(step, kind, limit).await? {

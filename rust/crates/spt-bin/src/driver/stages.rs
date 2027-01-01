@@ -1,7 +1,7 @@
 //! Several loads that run as one step. In a pipeline each one works on the
 //! objects that the load before it has finished. Weighted loads share the
 //! operations of the step instead.
-use super::*;
+use super::{by_bucket::Located, *};
 use std::{
     collections::{BTreeMap, VecDeque},
     pin::pin,
@@ -728,6 +728,12 @@ impl<C> Drop for StagedLane<C> {
             // Nobody knows what became of it.
             Operation::Runs => self.settle(false),
         }
+    }
+}
+
+impl<C: Located> Located for StagedLane<C> {
+    fn path(&self) -> &str {
+        self.lane.path()
     }
 }
 

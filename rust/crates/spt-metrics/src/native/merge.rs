@@ -1,7 +1,10 @@
 //! Measurements for authenticated, ordered contributors. Provisional
 //! snapshots do not participate in receipt validation or terminal output.
 mod live;
-use super::{MetricsConfig, Rates, Rows, Snapshot, Steady, StepMetrics, meter::Timing};
+use super::{
+    BucketNotes, BucketSource, Counts, MetricsConfig, Rates, Rows, Snapshot, Steady, StepMetrics,
+    Timings, meter::Timing,
+};
 use crate::{HIST_MAX_US, HIST_MIN_US, HIST_SIGFIG};
 use hdrhistogram::Histogram;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
@@ -10,6 +13,7 @@ use spt_core::{MOST_LOADS, OpType, SteadyWindowStatus as Status, WORKER_STATISTI
 use std::{
     collections::HashSet,
     io::{Read, Write},
+    path::{Path, PathBuf},
     sync::Arc,
     time::{Duration, SystemTime},
 };
@@ -136,6 +140,30 @@ fn sum(a: &mut f64, b: f64) -> Result<()> {
     Ok(())
 }
 
+impl Counts {
+    pub(super) fn add(&mut self, other: Self) -> Result<()> {
+        add(&mut self.success, other.success)?;
+        add(&mut self.failed, other.failed)?;
+        self.success.checked_add(self.failed).ok_or(OVERFLOW)?;
+        add(&mut self.corrupt, other.corrupt)?;
+        add(&mut self.bytes, other.bytes)
+    }
+}
+
+impl Timings {
+    pub(super) fn validate(&mut self, window: bool) -> Result<()> {
+        self.duration.validate(window)?;
+        self.latency.validate(window)?;
+        self.ttfb.validate(window)
+    }
+
+    pub(super) fn add(&mut self, other: &Self, window: bool) -> Result<()> {
+        self.duration.combine(&other.duration, window)?;
+        self.latency.combine(&other.latency, window)?;
+        self.ttfb.combine(&other.ttfb, window)
+    }
+}
+
 impl Timing {
     fn validate(&mut self, window: bool) -> Result<()> {
         let n = self.hist.len();
@@ -175,7 +203,7 @@ impl Timing {
             .all(|bin| bin.count_at_value() <= total.hist.count_at(bin.value_iterated_to()))
     }
 
-    fn combine(&mut self, other: &Self) -> Result<()> {
+    fn combine(&mut self, other: &Self, window: bool) -> Result<()> {
         if !other.hist.is_empty() {
             self.min = if self.hist.is_empty() {
                 other.min
@@ -192,6 +220,9 @@ impl Timing {
             .ok_or(OVERFLOW)?;
         self.hist.add(&other.hist).map_err(|_| INVALID)?;
         self.mean = self.sum as f64 / self.hist.len().max(1) as f64;
+        if window {
+            self.refresh_from_population();
+        }
         Ok(())
     }
 }
@@ -228,24 +259,11 @@ impl Snapshot {
                 self.sample.time.as_millis() as f64 / 1000.
             },
         );
-        for t in [
-            &mut self.timings.duration,
-            &mut self.timings.latency,
-            &mut self.timings.ttfb,
-        ] {
-            t.validate(window)?;
-        }
-        Ok(())
+        self.timings.validate(window)
     }
 
     fn combine(&mut self, other: &Self, window: bool) -> Result<()> {
-        let c = &mut self.sample.counts;
-        let b = other.sample.counts;
-        add(&mut c.success, b.success)?;
-        add(&mut c.failed, b.failed)?;
-        c.success.checked_add(c.failed).ok_or(OVERFLOW)?;
-        add(&mut c.corrupt, b.corrupt)?;
-        add(&mut c.bytes, b.bytes)?;
+        self.sample.counts.add(other.sample.counts)?;
         let elapsed = &mut self.sample.time;
         *elapsed = if window {
             (*elapsed).min(other.sample.time)
@@ -256,15 +274,7 @@ impl Snapshot {
         sum(&mut self.mean_flight, other.mean_flight)?;
         self.mean.combine(other.mean)?;
         self.last.combine(other.last)?;
-        self.timings.duration.combine(&other.timings.duration)?;
-        self.timings.latency.combine(&other.timings.latency)?;
-        self.timings.ttfb.combine(&other.timings.ttfb)?;
-        if window {
-            self.timings.duration.refresh_from_population();
-            self.timings.latency.refresh_from_population();
-            self.timings.ttfb.refresh_from_population();
-        }
-        Ok(())
+        self.timings.add(&other.timings, window)
     }
 }
 
@@ -481,9 +491,10 @@ pub struct FleetRow {
 
 impl FleetRow {
     fn start(&self) -> StepMetrics {
+        // The nodes measure its buckets.
         self.config
             .clone()
-            .start(&self.step, self.op, self.concurrency, 1)
+            .create(&self.step, self.op, self.concurrency, 1)
     }
 }
 
@@ -690,7 +701,7 @@ impl FleetMetrics {
     /// them, like [Self::periodic_fallback], has a line for every row.
     pub fn write_series(
         &self,
-        dir: &std::path::Path,
+        dir: &Path,
         step: &str,
         series: impl std::io::BufRead,
     ) -> std::io::Result<()> {
@@ -712,9 +723,26 @@ impl FleetMetrics {
         file.flush()
     }
 
+    /// Like [Rows::have_buckets].
+    pub fn have_buckets(&self) -> bool {
+        self.metrics.together().have_buckets()
+    }
+
+    /// Write what the nodes did in each bucket, like [Rows::write_buckets].
+    /// Every node has a source.
+    pub fn write_buckets(
+        &self,
+        step_dir: &Path,
+        beside: &[(String, PathBuf)],
+        sources: Vec<BucketSource<'_>>,
+    ) -> Result<Vec<BucketNotes>> {
+        let rows = self.metrics.together();
+        rows.write_buckets(step_dir, beside, &self.nodes, sources)
+    }
+
     /// Write the summary files of the rows with this step ID. They cannot
     /// express incomplete coverage.
-    pub fn write_rows(&self, dir: &std::path::Path, step: &str) -> std::io::Result<()> {
+    pub fn write_rows(&self, dir: &Path, step: &str) -> std::io::Result<()> {
         if self.present.len() != self.nodes.len() {
             return Err(std::io::Error::other("incomplete fleet measurements"));
         }

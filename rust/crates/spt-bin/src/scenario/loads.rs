@@ -101,15 +101,17 @@ impl Load {
 
     fn engage<W>(&self, work: Arc<W>, taken: usize) -> Result<Report, String>
     where
-        W: Workload<Client: Carrier>,
+        W: Workload<Client: Carrier + Located>,
     {
         let (limits, stop) = (self.limits, self.stage().stop());
         let plan = self.step.plan.clone();
         if plan.ranges.is_some() {
             let work = Arc::new(Ranged(work, plan.clone()));
-            return spt_engine::run_beside(Arc::new(Staged(work, plan)), limits, stop, taken);
+            let work = Arc::new(Staged(work, plan));
+            return by_bucket::run(&self.step, work, limits, stop, taken);
         }
-        spt_engine::run_beside(Arc::new(Staged(work, plan)), limits, stop, taken)
+        let work = Arc::new(Staged(work, plan));
+        by_bucket::run(&self.step, work, limits, stop, taken)
     }
 }
 
@@ -352,6 +354,8 @@ impl PreparedStep {
                 stage.repeat(rows);
             }
         }
+        let measured = loads.iter().map(|load| (&load.metrics, load.limits.shards));
+        driver::buckets::afford(measured)?;
         let metrics = MetricsConfig::start_loads(loads.iter().map(|load| {
             let PreparedLoad { limits, plan, .. } = load;
             (
@@ -442,6 +446,10 @@ impl PreparedStep {
             .map_err(|_| "cannot write step results")?;
         if let Some(share) = share {
             loads.rows().export(share.statistics)?;
+            artifacts::share_buckets(&loads.rows(), share.buckets);
+        } else {
+            artifacts::write_buckets(dir, beside, &id, &loads.rows())
+                .map_err(|_| "cannot write the notes of the step")?;
         }
         let counted = loads.metrics().map(StepMetrics::totals);
         let reconciled = counted.zip(&reports).all(|((ok, failed, _), report)| {

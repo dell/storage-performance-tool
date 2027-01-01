@@ -51,6 +51,14 @@ impl Snapshot {
 }
 
 impl Window {
+    /// When it opened, and how long it was if it is over.
+    pub fn span(&self) -> (Option<Duration>, Option<Duration>) {
+        let stats = self.result.as_ref().and_then(|over| over.stats.as_ref());
+        let start = self.start.as_ref().map(|cut| cut.snapshot.sample.time);
+        let over = self.result.as_ref().and_then(|over| over.start);
+        (start.or(over), stats.map(|stats| stats.sample.time))
+    }
+
     pub fn arm(&mut self) {
         self.armed = true;
     }

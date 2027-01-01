@@ -592,6 +592,12 @@ impl MixedLane {
     }
 }
 
+impl by_bucket::Located for MixedLane {
+    fn path(&self) -> &str {
+        &self.path
+    }
+}
+
 impl Connection for MixedLane {
     async fn prepare(&mut self, _: u64) -> Result<(), Failure> {
         super::prepare(&mut self.client).await

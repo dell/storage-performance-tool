@@ -4,18 +4,23 @@
 //! workers join. Only accepted and failed logical operations enter these meters.
 //! Compare [StepMetrics::totals] with terminal custody totals at that point.
 mod artifacts;
+mod buckets;
+pub use buckets::{
+    BucketMeters, BucketNotes, BucketSource, STEADY as BUCKETS_STEADY, TOTAL as BUCKETS_TOTAL,
+};
 mod config;
 mod json;
 pub use json::idle_json;
 mod merge;
 mod meter;
 pub use merge::{Contribution, FleetMetrics, FleetRow, FleetRows, Measurement};
+pub use meter::Meters;
 mod steady;
 #[cfg(test)]
 mod tests;
 
 use config::Settings;
-use meter::{Counts, Shard, Timings};
+use meter::{Counts, Timings};
 use serde_json::Value;
 use spt_core::OpType;
 use std::io;
@@ -31,7 +36,9 @@ pub struct StepMetrics {
     node_id: String,
     started: Instant,
     start_wall: SystemTime,
-    shards: Vec<Shard>,
+    meters: Meters,
+    /// The same by bucket, if the step spreads its objects over several.
+    buckets: Option<BucketMeters>,
     state: Mutex<State>,
     last_output: Mutex<Option<Duration>>,
     /// The other operations of a mixed step, each with its own meters,
@@ -186,6 +193,22 @@ impl MetricsConfig {
         self.0.left_out = true;
     }
 
+    /// Measure each of the buckets with these names too, and the operations in
+    /// all others together.
+    pub fn with_buckets(mut self, names: Vec<String>) -> Self {
+        let wanted = !names.is_empty() && self.0.summary;
+        self.0.buckets = wanted.then(|| Arc::new(buckets::Members::new(names)));
+        self
+    }
+
+    /// The memory that the metrics of the buckets need for a load on so many
+    /// shards, and how many sets of meters that is.
+    pub fn bucket_memory(&self, shard_count: usize) -> (usize, usize) {
+        let places = self.0.buckets.as_ref().map(|members| members.places());
+        let meters = places.map_or(0, |n| n * buckets::stripes(n, shard_count));
+        (meters * meter::Shard::SIZE, meters)
+    }
+
     pub fn start(
         self,
         step_id: &str,
@@ -193,7 +216,19 @@ impl MetricsConfig {
         concurrency: usize,
         shard_count: usize,
     ) -> StepMetrics {
-        let shards = (0..shard_count.max(1)).map(|_| Shard::default()).collect();
+        let mut metrics = self.create(step_id, op_type, concurrency, shard_count);
+        metrics.measure_buckets();
+        metrics.restart([]);
+        metrics
+    }
+
+    fn create(
+        self,
+        step_id: &str,
+        op_type: OpType,
+        concurrency: usize,
+        shard_count: usize,
+    ) -> StepMetrics {
         StepMetrics {
             settings: self.0,
             step_id: step_id.to_owned(),
@@ -202,7 +237,8 @@ impl MetricsConfig {
             node_id: "localhost".into(),
             started: Instant::now(),
             start_wall: SystemTime::now(),
-            shards,
+            meters: Meters::new(shard_count.max(1)),
+            buckets: None,
             state: Mutex::default(),
             last_output: Mutex::default(),
             rest: Vec::new(),
@@ -221,17 +257,10 @@ impl MetricsConfig {
             if let Some(first) = all.first() {
                 config.0.quantiles = first.settings.quantiles.clone();
             }
-            let metrics = config.start(id, op, concurrency, shards);
-            let (started, start_wall) = all
-                .first()
-                .map_or((metrics.started, metrics.start_wall), |first| {
-                    (first.started, first.start_wall)
-                });
-            all.push(StepMetrics {
-                started,
-                start_wall,
-                ..metrics
-            });
+            all.push(config.start(id, op, concurrency, shards));
+        }
+        if let Some((first, others)) = all.split_first_mut() {
+            first.restart(others);
         }
         all
     }
@@ -248,13 +277,9 @@ impl MetricsConfig {
             .iter()
             .map(|&op| self.clone().start(step_id, op, concurrency, shard_count));
         let mut metrics = all.next().expect("a step has an operation");
-        metrics.rest = all
-            .map(|other| StepMetrics {
-                started: metrics.started,
-                start_wall: metrics.start_wall,
-                ..other
-            })
-            .collect();
+        let mut rest: Vec<_> = all.collect();
+        metrics.restart(&mut rest);
+        metrics.rest = rest;
         metrics
     }
 }
@@ -270,6 +295,33 @@ impl StepMetrics {
         shard_count: usize,
     ) -> io::Result<Self> {
         Ok(MetricsConfig::parse(config)?.start(step_id, op_type, concurrency, shard_count))
+    }
+
+    fn measure_buckets(&mut self) {
+        let members = self.settings.buckets.clone();
+        let shards = self.meters.shards().len();
+        self.buckets = members.map(|members| BucketMeters::new(members, shards));
+    }
+
+    /// The measured time begins, and that of the `others` at the same moment.
+    /// Their memory is there by now.
+    fn restart<'a>(&mut self, others: impl IntoIterator<Item = &'a mut Self>) {
+        (self.started, self.start_wall) = (Instant::now(), SystemTime::now());
+        for other in others {
+            (other.started, other.start_wall) = (self.started, self.start_wall);
+        }
+    }
+
+    /// Where the threads of the step record what they do.
+    #[inline]
+    pub fn meters(&self) -> &Meters {
+        &self.meters
+    }
+
+    /// And where they record it again, by the bucket of each object.
+    #[inline]
+    pub fn buckets(&self) -> Option<&BucketMeters> {
+        self.buckets.as_ref()
     }
 
     pub fn with_node_id(mut self, node_id: &str) -> Self {
@@ -327,40 +379,14 @@ impl StepMetrics {
         latency_us: u64,
         ttfb_us: u64,
     ) {
-        self.shards[shard].record(success, bytes, duration_us, latency_us, ttfb_us);
-    }
-
-    /// Record a request that deletes several objects. As in v5, one that failed
-    /// still has its times if there was an answer.
-    pub fn record_request(&self, shard: usize, success: bool, duration_us: u64, latency_us: u64) {
-        if success {
-            self.record(shard, true, 0, duration_us, latency_us);
-        } else {
-            self.shards[shard].record_refused(duration_us, latency_us);
-        }
-    }
-
-    /// Count an operation in CountCorrupt before recording it as failed.
-    pub fn mark_corrupt(&self, shard: usize) {
-        self.shards[shard].mark_corrupt();
-    }
-
-    /// State how many entries a page of a listing had, just before
-    /// [Self::record_page] on the same shard.
-    pub fn mark_listed(&self, shard: usize, entries: u64) {
-        self.shards[shard].mark_listed(entries);
-    }
-
-    /// Record a successful page as the number of its entries, like v5.
-    pub fn record_page(&self, shard: usize, duration_us: u64, latency_us: u64, ttfb_us: u64) {
-        self.shards[shard].record_page(duration_us, latency_us, ttfb_us);
+        (self.meters).record_with_ttfb(shard, success, bytes, duration_us, latency_us, ttfb_us);
     }
 
     /// Successful operations, failed operations, and successful bytes of the
     /// whole step.
     pub fn totals(&self) -> (u64, u64, u64) {
         self.operations().fold((0, 0, 0), |(ok, failed, bytes), m| {
-            let c = Counts::read(&m.shards);
+            let c = Counts::read(m.meters.shards());
             (ok + c.success, failed + c.failed, bytes + c.bytes)
         })
     }
@@ -386,7 +412,7 @@ impl StepMetrics {
         }
         let sample = Sample {
             time: now,
-            counts: Counts::read(&self.shards),
+            counts: Counts::read(self.meters.shards()),
         };
         state.gauge.update(now, flight, false);
         state.rates.update(sample);
@@ -395,6 +421,9 @@ impl StepMetrics {
             .observe(&self.settings, sample, state.gauge, queued, || {
                 self.cut(now, state.gauge, state.rates.last)
             });
+        if let Some(buckets) = &self.buckets {
+            buckets.follow(&state.window, self.started);
+        }
     }
 
     /// First closer wins, even if warm-up was never reached. This does not
@@ -411,11 +440,14 @@ impl StepMetrics {
         state.gauge.current = flight;
         state.rates.update(Sample {
             time: now,
-            counts: Counts::read(&self.shards),
+            counts: Counts::read(self.meters.shards()),
         });
         state.window.close(&self.settings, cause, || {
             self.cut(now, state.gauge, state.rates.last)
         });
+        if let Some(buckets) = &self.buckets {
+            buckets.follow(&state.window, self.started);
+        }
     }
 
     fn cut(&self, time: Duration, gauge: Gauge, last: Rates) -> Cut {
@@ -429,14 +461,14 @@ impl StepMetrics {
     }
 
     fn read(&self, time: Duration, gauge: Gauge, last: Rates) -> Snapshot {
-        let counts = Counts::read(&self.shards);
+        let counts = Counts::read(self.meters.shards());
         Snapshot {
             sample: Sample { time, counts },
             flight: gauge.current,
             mean_flight: gauge.mean(),
             last,
             mean: Rates::over(counts, time.as_millis() as f64 / 1000.),
-            timings: Timings::read(&self.shards),
+            timings: Timings::read(self.meters.shards()),
         }
     }
 
@@ -454,9 +486,13 @@ impl StepMetrics {
         state.gauge.update(now, 0, true);
         state.rates.update(Sample {
             time: now,
-            counts: Counts::read(&self.shards),
+            counts: Counts::read(self.meters.shards()),
         });
         state.terminal = Some(Arc::new(self.read(now, state.gauge, state.rates.last)));
+        drop(state);
+        if let Some(buckets) = &self.buckets {
+            buckets.settle();
+        }
     }
 
     fn wall_time(&self, elapsed: Duration) -> SystemTime {

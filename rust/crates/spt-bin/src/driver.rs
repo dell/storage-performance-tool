@@ -1,5 +1,6 @@
 //! One immutable plan per step, one mutable client per lane.
 pub(crate) mod buckets;
+pub(crate) mod by_bucket;
 pub(crate) mod deletes;
 pub(crate) mod integrity;
 pub(crate) mod listing;
@@ -21,7 +22,7 @@ use spt_core::{OpType, StepKind};
 use spt_data::{Items, SizeBounds};
 use spt_driver_s3::{Client, ClientConfig, Object, RequestError};
 use spt_engine::{Connection, Failure, Sample, Stop, Workload};
-use spt_metrics::native::StepMetrics;
+use spt_metrics::native::{Meters, StepMetrics};
 use std::{
     collections::BTreeMap,
     fs::File,
@@ -185,6 +186,12 @@ pub struct Lane {
     scratch: Vec<u8>,
 }
 
+impl by_bucket::Located for Lane {
+    fn path(&self) -> &str {
+        &self.path
+    }
+}
+
 impl Connection for Lane {
     /// Only for [selecting::Lane].
     async fn prepare(&mut self, _: u64) -> Result<(), Failure> {
@@ -275,8 +282,24 @@ impl Step {
 
     /// Record what a lane of a mixed step has just settled.
     fn record_settled(&self, shard: usize, duration: u64, result: Option<&Sample>) {
+        let metrics = self.settled_operation(shard);
+        record(metrics.meters(), shard, duration, result);
+    }
+
+    /// The metrics of the type of operation that settled last on a shard.
+    fn settled_operation(&self, shard: usize) -> &StepMetrics {
         let slot = self.plan.mix.as_ref().map_or(0, |mix| mix.settled(shard));
-        record(self.metrics.operation(slot), shard, duration, result);
+        self.metrics.operation(slot)
+    }
+
+    /// Count an object that is not what it should be, before its operation is
+    /// recorded as failed.
+    fn mark_corrupt(&self, shard: usize, path: &str) {
+        self.metrics.meters().mark_corrupt(shard);
+        if let Some(buckets) = self.metrics.buckets() {
+            let (meters, shard) = buckets.at(buckets.place(path), shard);
+            meters.mark_corrupt(shard);
+        }
     }
 
     /// With the number in flight, of which every operation of a mixed step
@@ -305,21 +328,21 @@ impl Step {
             return self.record(shard, duration, None);
         };
         let ttfb = sample.first_byte_us.unwrap_or_default();
-        self.metrics
-            .record_page(shard, duration, sample.latency_us, ttfb);
+        let meters = self.metrics.meters();
+        meters.record_page(shard, duration, sample.latency_us, ttfb);
     }
 }
 
 #[inline]
-fn record(metrics: &StepMetrics, shard: usize, duration: u64, result: Option<&Sample>) {
+fn record(meters: &Meters, shard: usize, duration: u64, result: Option<&Sample>) {
     if let Some(sample) = result {
         if let Some(ttfb) = sample.first_byte_us {
-            metrics.record_with_ttfb(shard, true, sample.bytes, duration, sample.latency_us, ttfb);
+            meters.record_with_ttfb(shard, true, sample.bytes, duration, sample.latency_us, ttfb);
         } else {
-            metrics.record(shard, true, sample.bytes, duration, duration);
+            meters.record(shard, true, sample.bytes, duration, duration);
         }
     } else {
-        metrics.record(shard, false, 0, duration, 0);
+        meters.record(shard, false, 0, duration, 0);
     }
 }
 
@@ -334,7 +357,7 @@ impl Workload for Step {
         })
     }
     fn record(&self, shard: usize, duration: u64, result: Option<&Sample>) {
-        record(&self.metrics, shard, duration, result);
+        record(self.metrics.meters(), shard, duration, result);
     }
     fn gives_up(&self) -> bool {
         false

@@ -8,7 +8,7 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-const MIB: f64 = 1_048_576.;
+pub(super) const MIB: f64 = 1_048_576.;
 const STEADY_COLUMNS: &str = "SteadyStart[s],SteadyTurnovers,SteadyTrend[%],SteadyCV,SteadyStatus";
 
 fn total_header(quantiles: &[f64]) -> String {
@@ -17,6 +17,12 @@ fn total_header(quantiles: &[f64]) -> String {
         .unwrap()
         .0
         .replace("CountFail,Size", "CountFail,CountCorrupt,Size");
+    timing_header(&mut header, quantiles);
+    header
+}
+
+/// The columns that [timing_cells] fills for each timing.
+pub(super) fn timing_header(header: &mut String, quantiles: &[f64]) {
     for name in ["Duration", "Latency", "Ttfb"] {
         header.push_str(&format!(",{name}Avg[us],{name}Min[us]"));
         for q in quantiles {
@@ -33,10 +39,9 @@ fn total_header(quantiles: &[f64]) -> String {
         }
         header.push_str(&format!(",{name}Max[us]"));
     }
-    header
 }
 
-fn timing_cells(
+pub(super) fn timing_cells(
     cells: &mut Vec<String>,
     t: &Timing,
     quantiles: &[f64],

@@ -1,8 +1,12 @@
 use crate::{
     artifacts,
     driver::{
-        self, Plan, Step, buckets::Targets, deletes as removal, integrity, listing, mixed, ranges,
-        selecting::Selecting, stages,
+        self, Plan, Step,
+        buckets::Targets,
+        by_bucket::{self, Located},
+        deletes as removal, integrity, listing, mixed, ranges,
+        selecting::Selecting,
+        stages,
     },
     settings,
 };
@@ -252,6 +256,8 @@ fn set_state(rows: &mut Value, state: &str) {
 /// nothing else can change them.
 struct Share<'a> {
     statistics: &'a mut File,
+    /// What it did in each of several buckets.
+    buckets: &'a mut File,
     /// For each load, if it lists its objects.
     items: Vec<Option<File>>,
     progress: spt_cluster::session::Progress,
@@ -513,6 +519,7 @@ impl ValidatedLoad {
             return Err(format!("only the first load of a pipeline can be a {op}").into());
         }
         driver::buckets::validate(v, op, kind)?;
+        metrics = driver::buckets::measure(metrics, v)?;
         let ranges = ranges::Settings::parse(v, op, kind)?;
         let deletes = removal::Settings::parse(v, op, kind)?;
         let mut integrity = integrity::Settings::parse(v, op, kind)?;
@@ -1069,6 +1076,8 @@ impl PreparedStep {
             artifacts::note(&directory, &id, &notes)
                 .map_err(|_| "cannot write listing evidence")?;
         }
+        let rows = plan.mix.as_ref().map_or(1, |mix| mix.operations().len());
+        driver::buckets::afford((0..rows).map(|_| (&metrics, limits.shards)))?;
         let metrics = match &plan.mix {
             Some(mix) => {
                 let notes = mix.notes.iter().map(|note| ("INFO", note.clone()));
@@ -1105,9 +1114,9 @@ impl PreparedStep {
             let work = Arc::new(work);
             if ranged {
                 let work = ranges::Ranged(work, step.plan.clone());
-                spt_engine::run(Arc::new(work), limits, cancel)?
+                by_bucket::run(&step, Arc::new(work), limits, cancel, 0)?
             } else {
-                spt_engine::run(work, limits, cancel)?
+                by_bucket::run(&step, work, limits, cancel, 0)?
             }
         } else if let Some(evidence) = &evidence {
             let work = integrity::Checked {
@@ -1121,20 +1130,20 @@ impl PreparedStep {
                     error: None,
                 }
             } else {
-                engage(Arc::new(work), step.selects(), limits, cancel)?
+                engage(&step, Arc::new(work), limits, cancel)?
             }
         } else if step.plan.mix.is_some() {
             let work = mixed::Mixed(step.clone());
-            engage(Arc::new(work), step.selects(), limits, cancel)?
+            engage(&step, Arc::new(work), limits, cancel)?
         } else if ranged && step.selects() {
             let work = Arc::new(Selecting(step.clone()));
             let work = ranges::Ranged(work, step.plan.clone());
-            spt_engine::run(Arc::new(work), limits, cancel)?
+            by_bucket::run(&step, Arc::new(work), limits, cancel, 0)?
         } else if ranged {
             let work = ranges::Ranged(step.clone(), step.plan.clone());
-            spt_engine::run(Arc::new(work), limits, cancel)?
+            by_bucket::run(&step, Arc::new(work), limits, cancel, 0)?
         } else {
-            engage(step.clone(), step.selects(), limits, cancel)?
+            engage(&step, step.clone(), limits, cancel)?
         };
         // The measured time ends before the devices are released.
         step.metrics.finish();
@@ -1189,6 +1198,10 @@ impl PreparedStep {
         let shared = share.is_some();
         if let Some(share) = share {
             step.metrics.export(share.statistics)?;
+            artifacts::share_buckets(&step.metrics.together(), share.buckets);
+        } else if kind != StepKind::Precondition {
+            artifacts::write_buckets(&step.directory, &[], &id, &step.metrics.together())
+                .map_err(|_| "cannot write the notes of the step")?;
         }
         // The other results are on disk, so that a failure here hides none.
         let corrupt = evidence.as_ref().map_or(0, |evidence| evidence.corrupt());
@@ -1246,16 +1259,16 @@ impl PreparedStep {
 
 /// Run `work` on the default route, where its requests may `select` their
 /// endpoints.
-fn engage<W: Workload>(
+fn engage<W: Workload<Client: Located>>(
+    step: &Arc<Step>,
     work: Arc<W>,
-    select: bool,
     limits: spt_engine::Limits,
     cancel: &AtomicBool,
 ) -> Result<spt_engine::Report, String> {
-    if select {
-        spt_engine::run(Arc::new(Selecting(work)), limits, cancel)
+    if step.selects() {
+        by_bucket::run(step, Arc::new(Selecting(work)), limits, cancel, 0)
     } else {
-        spt_engine::run(work, limits, cancel)
+        by_bucket::run(step, work, limits, cancel, 0)
     }
 }
 

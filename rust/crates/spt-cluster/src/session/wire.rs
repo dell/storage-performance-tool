@@ -317,6 +317,7 @@ pub enum Artifact {
     RangeRead = 17,
     DeleteJournal = 18,
     DeleteMarks = 19,
+    Buckets = 20,
 }
 impl Artifact {
     /// String value of the enum field names used in the ProtoBuf definition.
@@ -345,6 +346,7 @@ impl Artifact {
             Self::RangeRead => "RANGE_READ",
             Self::DeleteJournal => "DELETE_JOURNAL",
             Self::DeleteMarks => "DELETE_MARKS",
+            Self::Buckets => "BUCKETS",
         }
     }
     /// Creates an enum from field names used in the ProtoBuf definition.
@@ -370,6 +372,7 @@ impl Artifact {
             "RANGE_READ" => Some(Self::RangeRead),
             "DELETE_JOURNAL" => Some(Self::DeleteJournal),
             "DELETE_MARKS" => Some(Self::DeleteMarks),
+            "BUCKETS" => Some(Self::Buckets),
             _ => None,
         }
     }

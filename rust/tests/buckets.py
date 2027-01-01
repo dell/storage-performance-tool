@@ -4,7 +4,9 @@ The server has only the buckets that a case gives it and those that a step
 creates. An object can only be in a bucket that is there.
 """
 
+import csv
 import json
+import math
 import re
 import time
 from collections import Counter
@@ -12,6 +14,7 @@ from collections import Counter
 import deletes
 import integrity
 import mixed
+import ranges
 import stages
 from integrity import fleet, stored
 from rdma_integrity import prepare
@@ -74,6 +77,10 @@ class Storage(deletes.Storage):
         super().do_DELETE()
 
 
+class Ranged(Storage, ranges.Storage):
+    pass
+
+
 class Run(deletes.Run):
     storage = Storage
 
@@ -89,6 +96,55 @@ class Run(deletes.Run):
         """What the log of a step says about its buckets."""
         lines = (self.steps[step] / name).read_text().splitlines()
         return [line.split(" | ")[-1] for line in lines if "TargetBucketProvisioning" in line]
+
+    def measured(self, members, step=-1, nodes=1):
+        """What the step has for each operation and bucket. Everything that is in none of these `members` is at ""."""
+        assert self.steps, self.output
+        step, found = self.steps[step], {TOTAL: [], STEADY: []}
+        with (step / "metrics.total.csv").open(newline="") as f:
+            totals = list(csv.DictReader(f))
+        places = [*(("member", str(n), name) for n, name in enumerate(members)), ("catch-all", "", "")]
+        for name in found:
+            with (step / name).open(newline="") as f:
+                rows = list(csv.DictReader(f))
+            assert len(rows) == len(totals) * len(places), (rows, totals)
+            for i, total in enumerate(totals):
+                own = rows[i * len(places):][:len(places)]
+                assert [(row["BucketKind"], row["MemberIndex"], row["Bucket"]) for row in own] == places, own
+                assert {tuple(row[key] for key in ("OpType", "NodesExpected", "NodesReceived", "BucketData")) for row in own} == {
+                    (total["OpType"], str(nodes), str(nodes), "complete")}, own
+                assert all(None not in row and None not in row.values() for row in own), own
+                if name == TOTAL:
+                    add_up(own, total)
+                found[name].append({row["Bucket"]: row for row in own})
+        notes = [line for line in (step / "messages.log").read_text().splitlines() if "bucket-metrics" in line]
+        assert len(notes) == 2 * len(totals), notes
+        for note, (total, name) in zip(notes, ((total, name) for total in totals for name in found)):
+            text = f" | INFO | MetricsManagerImpl | main | bucket-metrics file={name} step={step.name} opType={total['OpType']} "
+            assert text in note and note.endswith(" missing=[] data=complete"), (note, text)
+        return found[TOTAL], found[STEADY]
+
+
+TOTAL, STEADY = "metrics.bucket.total.csv", "metrics.bucket.steady.total.csv"
+
+
+def add_up(rows, total):
+    """Every operation is in one bucket, with the same numbers."""
+    sums = lambda name: math.fsum(float(row[name]) for row in rows if row[name])
+    for name in "CountSucc", "CountFail", "CountCorrupt", "Size":
+        assert sums(name) == float(total[name]), (name, rows, total)
+    for name in "DurationSum[s]", "TPAvg[op/s]", "BWAvg[MiB/s]":
+        assert math.isclose(sums(name), float(total[name]), rel_tol=1e-9, abs_tol=1e-9), (name, rows, total)
+    assert {row["StepDuration[s]"] for row in rows} == {total["StepDuration[s]"]}, (rows, total)
+    for name in "Duration", "Latency", "Ttfb":
+        for which, text in (min, "Min"), (max, "Max"):
+            values = [int(row[f"{name}{text}[us]"]) for row in rows if row[f"{name}{text}[us]"]]
+            expected = total[f"{name}{text}[us]"]
+            assert which(values, default=0) == int(expected or 0), (name, text, rows, total)
+
+
+def counted(rows, name="CountSucc"):
+    return {bucket: int(row[name]) for bucket, row in rows.items() if int(row[name])}
 
 
 CASES = {}
@@ -270,6 +326,135 @@ def workers_of_the_command_share_the_buckets(run, work):
         r = run(["write-verify", "-n", "60", "-o", "1KB", "-t", "2", "--cleanup", "--bucket-count", "4", *workers.args], mode=Has())
     assert r.code == 0 and not r.objects and r.count["PUT"] == r.count["GET"] == r.count["DELETE"] == 60, (r.output, r.count)
     assert sum(kind == "PUT" for kind, _ in r.asked()) == 4, r.asked()
+
+
+@case
+def every_bucket_has_rows_of_its_own(run, work):
+    names = numbered(3)
+    args = [count(3), "--item-naming-type=serial"]
+    r = run(engine("create", 90, *args), mode=Has())
+    (total,), (steady,) = r.measured(names)
+    assert r.code == 0 and counted(total) == {name: 30 for name in names}, (r.output, total)
+    assert counted(total, "Size") == {name: 30 * 1024 for name in names}, total
+    assert {row["SteadyStatus"] for row in steady.values()} == {"short"}, steady
+    # An items file can also name others.
+    objects = {f"/{name}/o{i:03}": held for i, held in enumerate(stored(40).values()) for name in [[*names, "ps"][i % 4]]}
+    items = mixed.listing(work, objects, objects, "items")
+    there = {path: held for path, held in objects.items() if not path.endswith("9")}
+    for op in "read", "delete":
+        refuse = op == "delete" and (lambda op, n, path, version: 403 if path.endswith("9") else None)
+        r = run(engine(op, 40, f"--item-input-file={items}", count(3), path="/ps"), objects=there, damage=refuse, mode=Has([*names, "ps"]))
+        (total,), _ = r.measured(names)
+        lost = {name: sum(path.endswith("9") for path in objects if path.startswith(f"/{name}/")) for name in [*names, "ps"]}
+        lost[""] = lost.pop("ps")
+        assert counted(total, "CountFail") == {name: n for name, n in lost.items() if n}, (op, total, lost)
+        assert counted(total) == {name: 10 - n for name, n in lost.items()}, (op, total, lost)
+
+
+@case
+def every_way_to_work_measures_the_buckets(run, work):
+    names = ["bb", "a", "c"]
+    objects = {f"/{names[i % 3]}/o{i:03}": held for i, held in enumerate(stored(60, 2000).values())}
+    items = mixed.listing(work, objects, objects, "items")
+    some = {"storage": {"targetBucket": {"names": names}}}
+    refusals = {"DELETE": 403, "POST": ("AccessDenied", "no")}
+    for route in ([], ["--storage-net-interfaces=lo"], ["--storage-net-endpoint-selection=round-robin"]):
+        # Ranges of objects.
+        load = ranges.ranged("1000", input={"file": str(items)})
+        r = run(ranges.alone(work, load, *route, **some), objects=objects, mode=Has(names), storage=Ranged)
+        (total,), _ = r.measured(names)
+        assert r.code == 0 and counted(total, "Size") == {name: 20_000 for name in names}, (route, r.output, total)
+        # Several loads at once, and one after the other.
+        several = [stages.weighted("read", 50, 30, input={"file": str(items)}), stages.weighted("create", 50, 30)]
+        r = run(stages.script(work, "Weighted", several, *route, **some), objects=objects, mode=Has(names))
+        (reads, creates), _ = r.measured(names)
+        assert r.code == 0 and sum(counted(reads).values()) == sum(counted(creates).values()) == 30, (route, r.output)
+        several = [stages.load("create", 30), stages.load("read"), stages.load("delete")]
+        r = run(stages.script(work, "Pipeline", several, *route, **some), mode=Has(names))
+        rows, _ = r.measured(names)
+        assert r.code == 0 and len(rows) == 3 and counted(rows[0]) == counted(rows[1]) == counted(rows[2]), (route, r.output, rows)
+        # All operations in one load.
+        script = mixed.script(work, {"get": 50, "put": 50}, {}, "--load-op-limit-count=90", *route, pool=items, more=some)
+        r = run(script, objects=objects, mode=Has(names))
+        rows, _ = r.measured(names)
+        at = lambda method: Counter(path.split("/")[1] for kind, path, _ in r.log if kind == method)
+        assert r.code == 0 and [counted(row) for row in rows] == [at("GET"), at("PUT")], (route, r.output, rows, at("GET"), at("PUT"))
+        # A request for several objects is one operation in their bucket.
+        for batch, each in (1, 20), (10, 2):
+            r = run(deletes.delete(work, objects, batch, *route, threads=3, storage=some["storage"]), objects=objects, mode=Has(names),
+                    damage=lambda op, n, path, version: refusals.get(op) if path == "/a/o001" else None)
+            (total,), _ = r.measured(names)
+            assert counted(total) == {"bb": each, "a": each - 1, "c": each}, (route, batch, r.output, total)
+            assert counted(total, "CountFail") == {"a": 1}, (route, batch, total)
+
+
+@case
+def workers_measure_the_buckets_together(run, work):
+    names, each = numbered(4), ["--item-naming-type=serial", "--output-metrics-steady-min-duration=0"]
+    with fleet(work) as workers:
+        r = run(engine("create", 1200, count(4), *each, "--output-metrics-steady-min-turnovers=1", *workers.args), mode=Has())
+        (total,), (steady,) = r.measured(names, nodes=3)
+        assert r.code == 0 and counted(total) == {name: 300 for name in names}, (r.output, total)
+        with (r.steps[0] / "metrics.steady.total.csv").open(newline="") as f:
+            (window,) = csv.DictReader(f)
+        assert window["SteadyStatus"] == "valid", window
+        for name in names:
+            row = steady[name]
+            number = lambda key: float(row[key])
+            assert row["SteadyStatus"] == "valid" and 0 < number("CountSucc") < 300, row
+            # Its own window begins and ends soon after that of the step.
+            assert [row[key] for key in ("SteadyTurnovers", "SteadyTrend[%]", "SteadyCV")] == [
+                window[key] for key in ("SteadyTurnovers", "SteadyTrend[%]", "SteadyCV")], (row, window)
+            assert 0 <= number("SteadyStart[s]") - float(window["SteadyStart[s]"]) < 2, (row, window)
+            assert abs(number("StepDuration[s]") - float(window["StepDuration[s]"])) < 2, (row, window)
+            assert all(0 <= number(key) < 2000 for key in ("StartDelay[ms]", "EndDelay[ms]", "PassDuration[ms]")), row
+        assert steady[""]["SteadyStatus"] == "short" and steady[""]["CountSucc"] == "0", steady[""]
+        # One worker has nothing to do, and the others have no window together with it.
+        objects = {f"/{names[i]}/o": held for i, held in enumerate(stored(2).values())}
+        items = mixed.listing(work, objects, objects, "items")
+        # A count limit would have to give every worker an operation.
+        args = [arg for arg in engine("read", 2, count(4), f"--item-input-file={items}", *each, *workers.args) if "limit-count" not in arg]
+        r = run(args, objects=objects, mode=Has(names))
+        (total,), (steady,) = r.measured(names, nodes=3)
+        assert r.code == 0 and counted(total) == {name: 1 for name in names[:2]}, (r.output, total)
+        assert {(row["SteadyStatus"], row["CountSucc"], row["StartDelay[ms]"]) for row in steady.values()} == {
+            ("not-reached", "", "")}, steady
+        # Every load has its rows, in the directory with its ID.
+        several = [stages.weighted("create", 50, 30, id="one"), stages.weighted("create", 50, 30, id="two", output={"path": "/other"})]
+        r = run(stages.script(work, "Weighted", several, *workers.args, storage={"targetBucket": {"count": 2}}), mode=Has())
+        by_id = {step.name: n for n, step in enumerate(r.steps)}
+        for id, base in ("one", "fixture"), ("two", "other"):
+            (total,), _ = r.measured(numbered(2, base), step=by_id[id], nodes=3)
+            assert sum(counted(total).values()) == 30 and "" not in counted(total), (r.output, total)
+
+
+@case
+def a_damaged_object_counts_in_its_bucket(run, work):
+    names = numbered(3, "fixture")
+    args = ["write-verify", "-n", "30", "-o", "1KB", "-t", "4", "--bucket-count", "3"]
+    wrong = lambda kind, path, data, meta: (data[:-1] + b"?", meta) if kind != "PUT" and path.startswith("/fixture-1/") else None
+    for route in [], ["--interfaces", "lo"]:
+        r = run([*args, *route], mode=Has(), damage=wrong)
+        (total,), _ = r.measured(names)
+        spread = Counter(path.split("/")[1] for path in r.objects)
+        assert r.code == 20 and counted(total, "CountCorrupt") == {"fixture-1": spread["fixture-1"]}, (route, r.output, total)
+        del spread["fixture-1"]
+        assert counted(total) == spread, (route, total, spread)
+
+
+@case
+def only_several_buckets_have_files(run, work):
+    for args, options in (
+            (["--output-metrics-bucket-enabled=false"], [count(2)]), (["--output-metrics-summary-persist=false"], [count(2)]),
+            ([], [count(1)]), ([], [listed("fixture")])):
+        r = run(engine("create", 10, *args, *options, path="/fixture"), mode=Has())
+        found = [path.name for path in r.steps[0].iterdir() if "bucket" in path.name]
+        assert r.code == 0 and not found and "bucket-metrics" not in (r.steps[0] / "messages.log").read_text(), (args, options, found)
+    r = run(["write", "-n", "10", "-o", "1KB", "--bucket-count", "2", "--bucket-metrics=false"], mode=Has())
+    assert r.code == 0 and not (r.steps[0] / TOTAL).exists() and len(r.spread()) == 2, r.output
+    r = run(["write", "-n", "10", "-o", "1KB", "--bucket-count", "2"], mode=Has())
+    (total,), _ = r.measured(numbered(2, "fixture"))
+    assert r.code == 0 and counted(total) == r.spread(), (r.output, total)
 
 
 @case

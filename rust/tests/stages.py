@@ -471,7 +471,7 @@ def a_list_is_never_one_of_the_results(run, work):
     """These are written last, and would replace it."""
     first, last = weighted("create", 50, 5, id="first"), weighted("create", 50, 5, id="last")
     for i, name in enumerate(["first/metrics.total.csv", "last/result.xml", "first/../last/metrics.csv", "several/Custody.json",
-                              "last/operation.lifecycle.node-000.csv", "first/objects.csv"]):
+                              "last/operation.lifecycle.node-000.csv", "first/metrics.bucket.total.csv", "first/objects.csv"]):
         home = work / str(i)
         out = home / "log" / name
         if name.startswith("several"):

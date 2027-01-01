@@ -351,6 +351,10 @@ impl PreparedStep {
             step.metrics
                 .write_artifacts(&directory)
                 .map_err(|_| "cannot write step results")?;
+            if share.is_none() {
+                artifacts::write_buckets(&directory, &[], &id, &step.metrics.together())
+                    .map_err(|_| "cannot write the notes of the step")?;
+            }
         }
 
         let journal = (!idle).then(|| {
@@ -425,6 +429,7 @@ impl PreparedStep {
             error = error.or(reason);
         } else if let Some(share) = share {
             step.metrics.export(share.statistics)?;
+            artifacts::share_buckets(&step.metrics.together(), share.buckets);
             let looks = export(deletes.done(), &deletes.marks);
             let journal = journal.map_or_else(tempfile::tempfile, Ok);
             let files = looks.and_then(|looks| Ok([journal?, looks]));

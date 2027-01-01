@@ -83,7 +83,7 @@ fn exhaustion_requires_two_confirmed_observations_and_excludes_drain() {
     tick(&m, 30, 1, 0);
     assert!(m.json().get("steady").is_none());
     m.record_with_ttfb(1, true, 17, 1025, 100, 120);
-    m.mark_corrupt(0);
+    m.meters().mark_corrupt(0);
     // A cut between the two calls shows neither.
     assert_eq!(m.json()["operations"]["corrupt_count"], 0);
     m.record(0, false, 0, 1, 0);
@@ -328,11 +328,11 @@ fn reaching_a_count_is_not_a_terminal_publication() {
 fn a_page_counts_its_entries_with_one_timing() {
     let m = step(json!({}));
     for (shard, entries) in [(0, 1000), (1, 1), (0, 0)] {
-        m.mark_listed(shard, entries);
-        m.record_page(shard, 300, 200, 200);
+        m.meters().mark_listed(shard, entries);
+        m.meters().record_page(shard, 300, 200, 200);
     }
     // Nothing carries over to a page that states no entries.
-    m.record_page(0, 300, 200, 200);
+    m.meters().record_page(0, 300, 200, 200);
     m.record(1, false, 0, 9, 0);
     m.finish();
     assert_eq!(m.totals(), (1001, 1, 0));

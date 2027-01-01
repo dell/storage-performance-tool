@@ -3,7 +3,7 @@
 //! LIST selects the objects for later steps. A step without integrity runs
 //! none of this code.
 use super::{
-    Plan, Step,
+    Plan, Step, by_bucket,
     listing::{Found, Listing, Part},
 };
 use serde_json::Value;
@@ -1085,7 +1085,7 @@ impl Checker {
         if verdict.failure.is_some() {
             // The engine records the failed operation right after this, even
             // if its row cannot be written.
-            self.step.metrics.mark_corrupt(self.shard);
+            self.step.mark_corrupt(self.shard, path);
             self.evidence.failed(record, &seen, &verdict)?;
             return Err(Failure::Storage);
         }
@@ -1135,9 +1135,8 @@ impl Checker {
         ) = listing.advance(part, page);
         self.part = rest;
         // The engine records the page right after this.
-        self.step
-            .metrics
-            .mark_listed(self.shard, objects + delete_markers);
+        let meters = self.step.metrics.meters();
+        meters.mark_listed(self.shard, objects + delete_markers);
         Ok(0)
     }
 }
@@ -1154,6 +1153,12 @@ pub(crate) struct Lane {
     client: Client,
     path: String,
     scratch: Vec<u8>,
+}
+
+impl by_bucket::Located for Lane {
+    fn path(&self) -> &str {
+        &self.path
+    }
 }
 
 impl Connection for Lane {

@@ -89,8 +89,10 @@ struct Live {
     buckets: Vec<Bucket>,
     /// Requests that failed on their route, also without an operation.
     attempts: u64,
-    /// The duration and the latency of the operation that is recorded next.
+    /// The duration and the latency of the operation that is recorded next,
+    /// and where its objects are.
     timed: Option<[u64; 2]>,
+    run: usize,
     /// Entries that are not in the journal yet.
     entries: Vec<u8>,
     /// What the controller needs for a percentage.
@@ -355,6 +357,7 @@ impl Deletes {
         bucket[2] += lost;
         live.attempts += u64::from(failed);
         live.timed = (entry.duration > 0).then_some([entry.duration, entry.latency]);
+        live.run = run;
         entry.encode(&mut live.entries);
         if live.entries.len() >= ENTRIES {
             journal.append(&mut live.entries)?;
@@ -639,10 +642,21 @@ impl<W: Workload<Client: Carrier>> Workload for Deleting<W> {
     }
     fn record(&self, shard: usize, _: u64, result: Option<&Sample>) {
         // The lane is on this thread and has just left them here.
-        let timed = self.deletes().shards[shard].0.lock().unwrap().timed.take();
+        let deletes = self.deletes();
+        let mut live = deletes.shards[shard].0.lock().unwrap();
+        let (timed, run) = (live.timed.take(), live.run);
+        drop(live);
         let [duration, latency] = timed.unwrap_or_default();
         let metrics = &self.1.metrics;
-        metrics.record_request(shard, result.is_some(), duration, latency);
+        let record = |meters: &Meters, shard| {
+            meters.record_request(shard, result.is_some(), duration, latency);
+        };
+        record(metrics.meters(), shard);
+        if let Some(buckets) = metrics.buckets() {
+            let place = buckets.place(&deletes.selection.runs[run].bucket);
+            let (meters, shard) = buckets.at(place, shard);
+            record(meters, shard);
+        }
     }
     fn byte_progress(&self) -> Option<spt_engine::ByteProgress> {
         None

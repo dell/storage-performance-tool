@@ -10,8 +10,10 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 // and materialize ordinary Histograms only on the observation side.
 const HALF: usize = 128;
 const _: () = assert!(HIST_SIGFIG == 2 && HIST_MIN_US == 1);
+/// How many buckets a meter has.
+const BUCKETS: usize = index(HIST_MAX_US) + 1;
 
-fn index(value: u64) -> usize {
+const fn index(value: u64) -> usize {
     let shift = value.bit_width().saturating_sub(8);
     shift as usize * HALF + (value >> shift) as usize
 }
@@ -35,6 +37,9 @@ pub(super) struct Shard {
 }
 
 impl Shard {
+    /// The memory for one.
+    pub const SIZE: usize = size_of::<Self>() + 3 * BUCKETS * size_of::<AtomicU64>();
+
     pub fn mark_corrupt(&self) {
         self.corrupt.fetch_add(1, Relaxed);
     }
@@ -84,6 +89,73 @@ impl Shard {
     }
 }
 
+/// What the threads of a step have done. Each has a shard of its own, or shares
+/// it with few others.
+pub struct Meters(Box<[Shard]>);
+
+impl Meters {
+    pub(super) fn new(shards: usize) -> Self {
+        Self((0..shards).map(|_| Shard::default()).collect())
+    }
+
+    pub(super) fn shards(&self) -> &[Shard] {
+        &self.0
+    }
+
+    /// Record exactly one logical result. Do not record retries, unattempted
+    /// or unresolved operations here. Zero means a timing was not observed.
+    #[inline]
+    pub fn record(
+        &self,
+        shard: usize,
+        success: bool,
+        bytes: u64,
+        duration_us: u64,
+        latency_us: u64,
+    ) {
+        self.record_with_ttfb(shard, success, bytes, duration_us, latency_us, 0);
+    }
+
+    #[inline]
+    pub fn record_with_ttfb(
+        &self,
+        shard: usize,
+        success: bool,
+        bytes: u64,
+        duration_us: u64,
+        latency_us: u64,
+        ttfb_us: u64,
+    ) {
+        self.0[shard].record(success, bytes, duration_us, latency_us, ttfb_us);
+    }
+
+    /// Record a request that deletes several objects. As in v5, one that failed
+    /// still has its times if there was an answer.
+    pub fn record_request(&self, shard: usize, success: bool, duration_us: u64, latency_us: u64) {
+        if success {
+            self.record(shard, true, 0, duration_us, latency_us);
+        } else {
+            self.0[shard].record_refused(duration_us, latency_us);
+        }
+    }
+
+    /// Count an operation in CountCorrupt before recording it as failed.
+    pub fn mark_corrupt(&self, shard: usize) {
+        self.0[shard].mark_corrupt();
+    }
+
+    /// State how many entries a page of a listing had, just before
+    /// [Self::record_page] on the same shard.
+    pub fn mark_listed(&self, shard: usize, entries: u64) {
+        self.0[shard].mark_listed(entries);
+    }
+
+    /// Record a successful page as the number of its entries, like v5.
+    pub fn record_page(&self, shard: usize, duration_us: u64, latency_us: u64, ttfb_us: u64) {
+        self.0[shard].record_page(duration_us, latency_us, ttfb_us);
+    }
+}
+
 struct Meter {
     buckets: Box<[AtomicU64]>,
     sum: AtomicU64,
@@ -95,9 +167,7 @@ struct Meter {
 impl Default for Meter {
     fn default() -> Self {
         Self {
-            buckets: (0..=index(HIST_MAX_US))
-                .map(|_| AtomicU64::new(0))
-                .collect(),
+            buckets: (0..BUCKETS).map(|_| AtomicU64::new(0)).collect(),
             sum: AtomicU64::new(0),
             min: AtomicU64::new(u64::MAX),
             max: AtomicU64::new(0),
@@ -157,6 +227,52 @@ impl Counts {
             corrupt: self.corrupt - start.corrupt,
             bytes: self.bytes - start.bytes,
         }
+    }
+}
+
+/// The buckets of a meter that have something in them, which are few. A cut of
+/// very many meters needs no more, as their difference defines a window.
+#[derive(Default)]
+pub(super) struct Bins(Vec<(usize, u64)>);
+
+impl Bins {
+    fn of(shards: &[Shard], meter: fn(&Shard) -> &Meter) -> Self {
+        let sum = |i: usize| {
+            let count = |shard| meter(shard).buckets[i].load(Relaxed);
+            (i, shards.iter().map(count).sum::<u64>())
+        };
+        Self((0..BUCKETS).map(sum).filter(|(_, n)| *n > 0).collect())
+    }
+
+    /// The durations, latencies, and times to the first byte.
+    pub fn read(shards: &[Shard]) -> [Self; 3] {
+        [
+            Self::of(shards, |s| &s.duration),
+            Self::of(shards, |s| &s.latency),
+            Self::of(shards, |s| &s.ttfb),
+        ]
+    }
+
+    /// Without those before. Buckets only grow.
+    pub fn since(mut self, start: &Self) -> Self {
+        let mut before = start.0.iter().peekable();
+        for (i, count) in &mut self.0 {
+            if let Some((_, old)) = before.next_if(|(other, _)| other == i) {
+                *count -= old;
+            }
+        }
+        self.0.retain(|(_, count)| *count > 0);
+        self
+    }
+
+    pub fn timing(&self) -> Timing {
+        let mut timing = Timing::read(&[], |s| &s.duration);
+        for &(i, count) in &self.0 {
+            let added = timing.hist.record_n(lower_bound(i), count);
+            added.expect("bounded timing");
+        }
+        timing.refresh_from_population();
+        timing
     }
 }
 

@@ -437,6 +437,12 @@ impl<C: Carrier> Lane<C> {
     }
 }
 
+impl<C: Carrier> by_bucket::Located for Lane<C> {
+    fn path(&self) -> &str {
+        &self.path
+    }
+}
+
 impl<C: Carrier> Connection for Lane<C> {
     const DEFER_CLAIM: bool = C::DEFER_CLAIM;
     const TIME_FROM_CLAIM: bool = C::TIME_FROM_CLAIM;
