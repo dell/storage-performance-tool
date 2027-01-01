@@ -308,6 +308,11 @@ impl Connection {
         Ok(())
     }
 
+    /// The next request needs another stream.
+    pub fn close(&mut self) {
+        self.stream = None;
+    }
+
     /// Negotiated parameters remain available after Connection: close.
     pub fn tls_evidence(&self) -> Option<&str> {
         self.evidence.as_deref()

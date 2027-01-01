@@ -27,9 +27,10 @@ impl Counts {
         // the last request or of one before it.
         let answered = attempts.http.checked_add(attempts.invalid);
         let answered = answered.and_then(|n| n.checked_add(totals.accepted));
-        let most = attempts
-            .sum()
-            .and_then(|n| n.checked_add(totals.attempted()));
+        let tried = attempts.sum();
+        let most = tried
+            .and_then(|n| n.checked_add(totals.accepted))
+            .and_then(|n| n.checked_add(totals.unresolved));
         failed == Some(totals.failed)
             && totals.accepted.checked_mul(length) == Some(self.bytes)
             && reads.http <= attempts.http
@@ -37,6 +38,7 @@ impl Counts {
             && reads.transport <= attempts.transport
             && answered.is_some_and(|least| least <= self.requests)
             && most.is_some_and(|most| self.requests <= most)
+            && (tried != Some(0) || self.wasted == 0)
             && (totals.unresolved > 0 || self.unresolved == 0)
     }
 
@@ -194,13 +196,33 @@ mod tests {
             |c| c.attempts.invalid = 0,
             |c| c.attempts.transport = u64::MAX,
             |c| c.requests = 8,
-            |c| c.requests = 19,
+            |c| c.requests = 15,
         ];
         for (i, change) in changes.into_iter().enumerate() {
             let mut wrong = counts;
             change(&mut wrong);
             assert!(!wrong.match_reads(&totals, 100), "{i}");
         }
+        // A read that fails without a request has neither.
+        let refused = Counts {
+            refused: 1,
+            ..Default::default()
+        };
+        let totals = CustodyTotals {
+            selected: 1,
+            failed: 1,
+            ..Default::default()
+        };
+        assert!(refused.match_reads(&totals, 100));
+        for (requests, wasted) in [(1, 0), (0, 1)] {
+            let wrong = Counts {
+                requests,
+                wasted,
+                ..refused
+            };
+            assert!(!wrong.match_reads(&totals, 100));
+        }
+        let (counts, totals) = sample();
         let settled = CustodyTotals {
             unattempted: 3,
             unresolved: 0,

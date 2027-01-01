@@ -388,18 +388,7 @@ impl Client {
     fn prepare_path(&mut self, method: &str, path: &str, body: &[u8]) -> Result<bool, String> {
         self.latency_us = 0;
         self.ttfb_us = 0;
-        let target = path.strip_prefix('/').ok_or("expected /bucket/key")?;
-        let (bucket, key) = target
-            .split_once('/')
-            .map_or((target, None), |(b, k)| (b, Some(k)));
-        if bucket.is_empty()
-            || bucket.len() > 255
-            || !bucket
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b".-_".contains(&b))
-        {
-            return Err("invalid S3 bucket name".into());
-        }
+        let (_, key) = split(path)?;
         let valid = match key {
             None => matches!(method, "PUT" | "HEAD") && body.is_empty(),
             Some(key) => {
@@ -415,6 +404,29 @@ impl Client {
         encode::<true>(path, &mut self.path);
         Ok(key.is_none())
     }
+}
+
+/// The bucket of a request path, and the key if it has one.
+#[inline]
+fn split(path: &str) -> Result<(&str, Option<&str>), &'static str> {
+    let target = path.strip_prefix('/').ok_or("expected /bucket/key")?;
+    let (bucket, key) = target
+        .split_once('/')
+        .map_or((target, None), |(b, k)| (b, Some(k)));
+    if bucket.is_empty()
+        || bucket.len() > 255
+        || !bucket
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b".-_".contains(&b))
+    {
+        return Err("invalid S3 bucket name");
+    }
+    Ok((bucket, key))
+}
+
+/// Whether S3 can have an object at this request path.
+pub fn is_object(path: &str) -> bool {
+    matches!(split(path), Ok((_, Some(key))) if (1..=MAX_KEY).contains(&key.len()))
 }
 
 /// Append `text`, with everything percent-encoded except unreserved

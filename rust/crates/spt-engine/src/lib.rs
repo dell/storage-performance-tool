@@ -405,7 +405,15 @@ async fn shard<W: Workload>(state: Arc<State<W>>, id: usize, start: Instant) -> 
     while !jobs.is_empty() {
         tokio::select! {
             biased;
-            _=abort.wait_for(|flag| *flag)=>{jobs.shutdown().await;break;}
+            _=abort.wait_for(|flag| *flag)=>{
+                // A lane that only has to say how its operation ended does so
+                // without a drain. Each turn here runs more than 32 of them.
+                for _ in 0..=count / 32 {
+                    tokio::task::yield_now().await;
+                }
+                jobs.shutdown().await;
+                break;
+            }
             Some(result)=jobs.join_next()=>if result.is_err() { state.fail("I/O task failed".into()); }
         }
     }

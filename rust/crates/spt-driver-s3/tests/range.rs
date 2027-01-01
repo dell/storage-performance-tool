@@ -100,6 +100,9 @@ async fn an_error_differs_from_an_ignored_range() {
         let expected = (Err(RequestError::Http(status)), 0, false);
         assert_eq!(answer(&head, "").await, expected);
     }
+    // Here it is not even clear what the server says.
+    let head = "503 Status\r\nContent-Length: bad";
+    assert_eq!(answer(head, "").await, (refused(FRAMING), 0, false));
     for status in [200, 201, 204] {
         let head = format!("{status} Status\r\nContent-Range: bytes 4-6/10\r\nContent-Length: 0");
         let expected = (refused("its status is not 206"), 0, false);
@@ -132,7 +135,7 @@ async fn the_framing_has_to_fit() {
         (
             "Transfer-Encoding: chunked",
             "2\r\nab\r\n0\r\n\r\n",
-            (refused("it ended too early"), 2, true),
+            (refused("it ended too early"), 2, false),
         ),
         (
             "Transfer-Encoding: chunked",

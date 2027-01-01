@@ -47,6 +47,12 @@ impl Reply {
         result: Result<spt_http::Response, spt_http::Fault>,
     ) -> Result<(), RequestError> {
         let invalid = |reason| Err(RequestError::Range(reason));
+        // As in v5, this comes before what the answer says.
+        if let Err(fault) = &result
+            && fault.cause == Cause::Framing
+        {
+            return invalid("it is not valid HTTP");
+        }
         match self.status {
             // Without one, the answer did not get that far.
             0 | 206 => {}
@@ -56,11 +62,8 @@ impl Reply {
         match result {
             Ok(_) if self.received < self.wanted.length() => invalid("it ended too early"),
             Ok(_) => Ok(()),
-            Err(fault) => match fault.cause {
-                Cause::Io => Err(RequestError::Transport),
-                Cause::Framing => invalid("it is not valid HTTP"),
-                Cause::Refused => invalid(self.failure.unwrap_or(RANGE)),
-            },
+            Err(fault) if fault.cause == Cause::Io => Err(RequestError::Transport),
+            Err(_) => invalid(self.failure.unwrap_or(RANGE)),
         }
     }
 }
@@ -136,7 +139,7 @@ fn names(value: &[u8], span: Span) -> bool {
 impl Client {
     /// Request `span` of the object at `path` on the connection from before.
     /// This ends with the connection if the answer does not count, because
-    /// then nobody reads the rest of it.
+    /// then nobody reads the rest of it, or knows what the server meant.
     pub async fn read_range(
         &mut self,
         path: &str,
@@ -171,6 +174,10 @@ impl Client {
             self.latency_us = response.latency_us;
             self.ttfb_us = response.ttfb_us;
         }
-        reply.judge(result)
+        let result = reply.judge(result);
+        if result.is_err() {
+            self.connection.close();
+        }
+        result
     }
 }

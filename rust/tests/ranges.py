@@ -262,6 +262,42 @@ def an_object_that_cannot_be_read_is_not_repeated(run, work):
 
 
 @case
+def nothing_waits_when_no_object_is_left(run, work):
+    # Every lane has a turn for its next request, the last after an hour.
+    r = run(read(work, stored(1), "1000", "--load-op-limit-rate=0.001", repeat=True, count=100), objects={})
+    (row,) = r.evidence()
+    assert r.code == 1 and row["failed"] == len(r.ranges()) == 1, (r.output, row)
+
+
+@case
+def a_read_that_waits_for_its_next_request_has_failed(run, work):
+    objects = stored(2, 5000)
+    for more in ([], ["--storage-net-interfaces=lo"]):
+        r = run(read(work, objects, "1000", "--storage-driver-limit-concurrency=1", "--load-op-wait-limit=0",
+                     "--load-op-limit-rate=1.5", *more, retry=2, limits={"time": "1s"}),
+                objects=objects, damage=lambda n, path: 503 if n == 2 else "")
+        (row,) = r.evidence()
+        assert r.code == 0 and len(r.ranges()) == 2, r.output
+        assert (row["accepted"], row["failed"], row["unresolved"], row["http_failures"]) == (1, 1, 0, 1), row
+
+
+@case
+def an_object_that_cannot_exist_is_not_requested(run, work):
+    objects = stored(1, 5000)
+    names = [*objects, "/fixture/" + "k" * 1025, "/fixture/"]
+    items = work.with_name(work.name + "-items.csv")
+    items.write_text("".join(f"{name},0,5000,0/0\n" for name in names))
+    for more in ([], ["--storage-net-interfaces=lo"]):
+        r = run(alone(work, ranged("1000", input=file(items), retry=2), *more), objects=objects)
+        (row,) = r.evidence()
+        assert r.code == 0 and row["requests_sent"] == r.count["GET"] + r.count["RANGE"] == 1, (r.output, row, r.count)
+        assert (row["local_selection_errors"], row["transport_attempt_failures"]) == (2, 0), row
+        if more:
+            (end,) = [row for row in csv.DictReader((r.steps[-1] / "nic.paths.csv").open(newline="")) if row["row"] == "end"]
+            assert (end["succeeded"], end["failed"]) == ("1", "0"), end
+
+
+@case
 def only_the_object_of_an_endless_read_is_not_listed(run, work):
     objects, out = stored(2), work.with_name(work.name + "-out.csv")
     for more in ([], ["--storage-net-interfaces=lo"]):

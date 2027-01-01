@@ -144,6 +144,8 @@ struct Gone {
     rows: Box<[AtomicU64]>,
     left: AtomicU64,
     turn: AtomicU64,
+    /// None is left.
+    all: watch::Sender<bool>,
 }
 
 impl Gone {
@@ -152,6 +154,7 @@ impl Gone {
             rows: (0..rows.div_ceil(64)).map(|_| AtomicU64::new(0)).collect(),
             left: AtomicU64::new(rows),
             turn: AtomicU64::new(0),
+            all: watch::Sender::new(false),
         }
     }
 
@@ -166,8 +169,21 @@ impl Gone {
 
     fn add(&self, row: u64) {
         let (word, bit) = self.place(row);
-        if word.fetch_or(bit, Relaxed) & bit == 0 {
-            self.left.fetch_sub(1, Relaxed);
+        if word.fetch_or(bit, Relaxed) & bit == 0 && self.left.fetch_sub(1, Relaxed) == 1 {
+            self.all.send_replace(true);
+        }
+    }
+
+    /// Wait for a turn. `false` if there is nothing to take it for.
+    async fn turn(&self, pace: &Pace) -> bool {
+        if pace.rate <= 0. {
+            return true;
+        }
+        let mut all = self.all.subscribe();
+        tokio::select! {
+            biased;
+            _ = all.wait_for(|all| *all) => false,
+            () = pace.turn() => true,
         }
     }
 
@@ -234,21 +250,24 @@ impl Ranges {
         sleep_until(at.into()).await;
     }
 
-    /// Wait before another request for the same range. `false` if the step
-    /// stops, and the read has failed.
-    async fn again(&self, tries: u32, wait: f64) -> bool {
-        if tries >= self.settings.retries {
-            return false;
-        }
+    /// `false` if the step stops before the end of `wait`.
+    async fn unless_closed(&self, wait: impl Future<Output = ()>) -> bool {
         let mut closed = self.closed.subscribe();
         tokio::select! {
             biased;
             _ = closed.wait_for(|closed| *closed) => false,
-            () = async {
-                sleep(backoff(tries, wait)).await;
-                self.pace.turn().await;
-            } => true,
+            () = wait => true,
         }
+    }
+
+    /// Wait before another request for the same range. `false` if the read has
+    /// failed, also because the step stops.
+    async fn again(&self, tries: u32, wait: f64) -> bool {
+        let wait = async {
+            sleep(backoff(tries, wait)).await;
+            self.pace.turn().await;
+        };
+        tries < self.settings.retries && self.unless_closed(wait).await
     }
 }
 
@@ -372,8 +391,8 @@ impl<C: Carrier> Lane<C> {
             }
             tries += 1;
             while !self.carrier.try_acquire() {
-                sleep(Duration::from_millis(10)).await;
-                if *self.ranges().closed.borrow() {
+                let wait = sleep(Duration::from_millis(10));
+                if !self.ranges().unless_closed(wait).await {
                     return Err(reason);
                 }
             }
@@ -392,12 +411,19 @@ impl<C: Carrier> Connection for Lane<C> {
     async fn admit(&mut self, index: u64) -> Option<u64> {
         let plan = self.plan.clone();
         let ranges = plan.ranges.as_ref()?;
-        ranges.pace.turn().await;
         let index = match &ranges.gone {
+            Some(gone) if !gone.turn(&ranges.pace).await => return None,
             Some(gone) => gone.next(|index| plan.row(index))?,
-            None => index,
+            None => {
+                ranges.pace.turn().await;
+                index
+            }
         };
         self.choice = match plan.items.path(plan.row(index), &mut self.path) {
+            Ok(_) if !spt_driver_s3::is_object(&self.path) => {
+                ranges.refuse().await;
+                Choice::Nothing("S3 cannot have an object with its name")
+            }
             Ok(size) => {
                 self.size = size;
                 let draw = |bound| self.rng.u64(..bound);
