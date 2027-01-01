@@ -90,11 +90,11 @@ impl Plan {
             .map_err(|_| Failure::Fatal("cannot persist item handoff".into()))
     }
 
-    /// Tell the next operations on an object about its version, and have `path`
-    /// name that for the list.
-    fn keep_version(&self, row: u64, path: &mut String, version: &str) {
+    /// Tell the next operations on an object about the version that the one
+    /// with this `index` has given it, and have `path` name that for the list.
+    fn keep_version(&self, index: u64, row: u64, path: &mut String, version: &str) {
         if self.versions {
-            self.items.set_version(row, version);
+            self.items.set_version(index, row, version);
             versions::add(path, version);
         }
     }
@@ -263,7 +263,7 @@ impl Connection for Lane {
                     let sent = client.request_special::<false>(method, &self.path, version, data);
                     let sent = Box::pin(sent).await;
                     if sent.is_ok() {
-                        plan.keep_version(row, &mut self.path, version);
+                        plan.keep_version(index, row, &mut self.path, version);
                     }
                     break 'sent sent;
                 }
@@ -476,6 +476,8 @@ pub struct Target {
     /// Those that no load of the step creates.
     others: Option<buckets::Targets>,
     checked: bool,
+    /// Nobody has to ask the buckets for versions any more.
+    adjusted: bool,
     /// The load has no operations.
     idle: bool,
     create: bool,
@@ -608,6 +610,7 @@ impl TargetSettings {
             buckets,
             others: None,
             checked: false,
+            adjusted: false,
             idle: false,
             create: self.create,
         })
@@ -652,14 +655,14 @@ pub(crate) fn check(
 }
 
 /// Have the buckets of all loads keep the versions of their objects, if these
-/// work with them. This can change a bucket, so the step should be able to
-/// start, on every worker.
+/// work with them and nobody has done it yet. This can change a bucket, so the
+/// step should be able to start, on every worker.
 pub(crate) fn adjust(
     targets: Vec<&mut Target>,
     cancel: &AtomicBool,
     report: &mut buckets::Report,
 ) -> Result<(), String> {
-    let used = |target: &&mut Target| target.config.versions() && !target.idle;
+    let used = |target: &&mut Target| target.config.versions() && !target.idle && !target.adjusted;
     for target in targets.into_iter().filter(used) {
         if let Some(others) = target.others.take() {
             target.buckets.join(others);
@@ -669,6 +672,7 @@ pub(crate) fn adjust(
             Ok(buckets::Report::default())
         };
         target.ask(&target.buckets, false, cancel, ask)?;
+        target.adjusted = true;
     }
     Ok(())
 }

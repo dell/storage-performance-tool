@@ -69,7 +69,7 @@ impl<C: Carrier> Carrier for Lane<C> {
     async fn read(
         &mut self,
         path: &str,
-        version: &str,
+        version: &mut String,
         span: Span,
         reply: &mut Reply,
     ) -> Result<(), RequestError> {

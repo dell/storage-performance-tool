@@ -601,7 +601,7 @@ impl MixedLane {
             }
         };
         if choice.op == OpType::Create {
-            plan.keep_version(choice.row, &mut self.path, &self.version);
+            plan.keep_version(choice.row, choice.row, &mut self.path, &self.version);
             if let Some(output) = &plan.output {
                 plan.keep(output, choice.row, choice.row, &self.path, size)?;
             }

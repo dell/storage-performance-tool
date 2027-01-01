@@ -530,7 +530,7 @@ engine do the rest. Put them into a script, or behind `--engine-override`:
 | `storage.net.http.uri.args.NAME` | Add `NAME=VALUE` to the requests for whole objects, and to those that look at or create a bucket. Both need percent-encoding where a URL does. As in v5, requests with a query of their own do not have it: for versions, tags, lists and the deletion of many objects. |
 | `storage.net.http.read.metadata.only=true` | READ sends HEAD requests, and moves no data. |
 | `storage.auth.file` | Lines with a path, a user and a secret, separated by commas. The user of the longest path that has the object signs its requests. Nobody signs those of other objects. |
-| `storage.object.versioning=true` | Turn on the versioning of each bucket that the step uses. Operations name the versions that their lists have. |
+| `storage.object.versioning=true` | Turn on the versioning of each bucket that the step uses. Operations name the versions that their lists have. Every load of a pipeline needs the same value. |
 | `storage.object.tagging.enabled=true` | UPDATE replaces the tags of objects with `storage.object.tagging.tags`, READ requests their tags, and DELETE removes them. The objects stay as they are. |
 
 Scripts replace tags with `UpdateLoad`, and send HEAD requests with `StatLoad`:
@@ -543,9 +543,11 @@ UpdateLoad.config({
 ```
 
 With versioning, the list of a CREATE step names each object as `/bucket/key~VERSION`.
-Later steps with versioning, or with tags, use exactly this version, or that of a
-manifest. If an object got no version and its name has a `~`, the list calls its version
-`null`, as S3 does. New objects only get the names of a list. `errors.log` has a warning
+Later steps with versioning use exactly this version, or that of a manifest. Without
+versioning, `~VERSION` is a part of the key, and only DELETE, integrity verification and
+steps with tags use the versions of a manifest. If an object got no version and its name
+has a `~`, the list calls its version `null`, as S3 does. New objects only get the names
+of a list. `errors.log` has a warning
 for each bucket whose versioning SPT has turned on, or could not turn on.
 If it was on already, `messages.log` says so. SPT never turns on what somebody has
 suspended, and never turns it off again.
@@ -558,16 +560,22 @@ Rules and differences from v5:
 - Tagging needs steps of their own with `storage.driver.type=s3`. It does not go with
   CREATE, mixed steps, ranged reads or integrity verification. UPDATE has no other use:
   overwriting a part of an object is not supported.
-- With a list that names versions, UPDATE, READ and DELETE are about the tags of those
-  versions. v5 takes the version for a part of the key, and with a manifest its DELETE
-  removes the version itself.
+- With versions in a manifest, or in a list of a step with versioning, UPDATE, READ and
+  DELETE are about the tags of those versions. v5 takes the version in a list for a part
+  of the key, and with a manifest its DELETE removes the version itself.
+- A step with tags can write a list of such objects only with versioning, because the
+  list would leave their versions out.
 - SPT turns on versioning only after it has found all buckets of the step, with workers
   too. If the step then ends early, `errors.log` still says what was changed.
 - Ranged reads use the version of a list too. In v5 it is a part of the key there.
 - `spt run delete --items-file` needs a manifest to delete certain versions. As in v5, it
   takes `~VERSION` in any other list for a part of the key.
 - A version cannot have `~`, `/` or `,`, because lists could not name it. An operation
-  fails if the service answers with such a version.
+  fails if the service answers with such a version, or with another one than that in the
+  request.
+- Objects that the first load of a pipeline creates never have the versions of the list
+  that gave them their names. If it creates an object again, later loads use the last
+  version.
 - Version 2 signs the query arguments that name a part of an object or a bucket, as S3
   asks for. v5 signs only the path.
 - SPT refuses own headers named `x-amz-meta-spt-integrity-*`.

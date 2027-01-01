@@ -96,7 +96,7 @@ impl Payload for About<'_> {
 }
 
 /// The version that an answer names.
-#[derive(Default)]
+#[derive(Debug, Default)]
 pub struct Named(Option<String>);
 
 impl Visitor for Named {
@@ -110,13 +110,16 @@ impl Visitor for Named {
 
 impl Named {
     /// Replace `version` by this one, if there is one. An item list has to be
-    /// able to have it, unless the request named the same one.
+    /// able to have it. If the request named a version, it has to be that one.
     pub fn replace(self, version: &mut String) -> Result<(), RequestError> {
         let Some(named) = self.0.filter(|named| !named.is_empty()) else {
             return Ok(());
         };
         if named == *version {
             return Ok(());
+        }
+        if !version.is_empty() {
+            return Err(RequestError::OtherVersion);
         }
         if !versions::can_be_listed(&named) || named.contains('\u{fffd}') {
             return Err(RequestError::Unnamed);
@@ -415,15 +418,18 @@ mod tests {
             named.header("X-Amz-Version-Id", version.as_bytes());
             named
         };
-        let mut version = String::from("old");
+        let mut version = String::new();
+        for bad in ["a/b", "a,b", "a\tb", "a~b"] {
+            assert_eq!(named(bad).replace(&mut version), Err(RequestError::Unnamed));
+        }
         named(" v.1 ").replace(&mut version).unwrap();
         assert_eq!(version, "v.1");
         Named::default().replace(&mut version).unwrap();
         named("").replace(&mut version).unwrap();
-        assert_eq!(version, "v.1");
-        for bad in ["a/b", "a,b", "a\tb", "a~b"] {
-            assert_eq!(named(bad).replace(&mut version), Err(RequestError::Unnamed));
-        }
+        named("v.1").replace(&mut version).unwrap();
+        // The request named one already.
+        let other = named("v.2").replace(&mut version);
+        assert_eq!(other, Err(RequestError::OtherVersion));
         assert_eq!(version, "v.1");
         let mut version = String::from("a~b");
         named("a~b").replace(&mut version).unwrap();

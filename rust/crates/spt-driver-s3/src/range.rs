@@ -1,6 +1,6 @@
 //! Read a part of an object. Only an answer with exactly this part counts, as
 //! `RangeResponseValidator` of v5 has it. It is stricter than HTTP needs.
-use super::{Client, RequestError, named, signing};
+use super::{Client, Named, RequestError, named, signing};
 use spt_core::range::Span;
 use spt_http::{Cause, Visitor};
 use std::time::SystemTime;
@@ -15,6 +15,8 @@ pub struct Reply {
     received: u64,
     failure: Option<&'static str>,
     sent: bool,
+    /// Only if the step works with the versions of objects.
+    version: Option<Named>,
 }
 
 const RANGE: &str = "its Content-Range is not the requested one";
@@ -29,6 +31,7 @@ impl Reply {
             received: 0,
             failure: None,
             sent: false,
+            version: None,
         }
     }
 
@@ -74,6 +77,9 @@ impl Visitor for Reply {
     }
 
     fn header(&mut self, name: &str, value: &[u8]) {
+        if let Some(version) = &mut self.version {
+            version.header(name, value);
+        }
         let value = trim(value);
         let wrong = if name.eq_ignore_ascii_case("content-range") {
             self.ranges += 1;
@@ -138,17 +144,21 @@ fn names(value: &[u8], span: Span) -> bool {
 
 impl Client {
     /// Request `span` of this version of the object at `path`, or of the latest
-    /// one if it is empty, on the connection from before.
+    /// one if it is empty, on the connection from before. Afterwards `version`
+    /// is that of a good answer, if the step works with versions.
     /// This ends with the connection if the answer does not count, because
     /// then nobody reads the rest of it, or knows what the server meant.
     pub async fn read_range(
         &mut self,
         path: &str,
-        version: &str,
+        version: &mut String,
         span: Span,
         reply: &mut Reply,
     ) -> Result<(), RequestError> {
         *reply = Reply::new(span);
+        let special = self.config.special.as_ref();
+        let versions = special.is_some_and(|special| special.versions);
+        reply.version = versions.then(Named::default);
         if self
             .prepare_path("GET", path, &[])
             .map_err(|_| RequestError::Transport)?
@@ -177,7 +187,8 @@ impl Client {
             self.latency_us = response.latency_us;
             self.ttfb_us = response.ttfb_us;
         }
-        let result = reply.judge(result);
+        let named = reply.version.take().unwrap_or_default();
+        let result = (reply.judge(result)).and_then(|()| named.replace(version));
         if result.is_err() {
             self.connection.close();
         }

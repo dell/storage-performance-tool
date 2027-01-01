@@ -320,7 +320,7 @@ pub(crate) trait Carrier: Connection {
     fn read(
         &mut self,
         path: &str,
-        version: &str,
+        version: &mut String,
         span: Span,
         reply: &mut Reply,
     ) -> impl Future<Output = Result<(), RequestError>>;
@@ -339,7 +339,7 @@ impl Carrier for super::Lane {
     async fn read(
         &mut self,
         path: &str,
-        version: &str,
+        version: &mut String,
         span: Span,
         reply: &mut Reply,
     ) -> Result<(), RequestError> {
@@ -399,7 +399,7 @@ impl<C: Carrier> Lane<C> {
         let reply = self.reply.insert(Reply::new(span));
         let result = match result {
             Ok(()) => {
-                let (path, version) = (&self.path, &self.version);
+                let (path, version) = (&self.path, &mut self.version);
                 self.carrier.read(path, version, span, reply).await
             }
             closed => closed,
@@ -535,7 +535,7 @@ impl<C: Carrier> Connection for Lane<C> {
             }
             Failure::Storage
         })?;
-        plan.keep_version(row, &mut self.path, &self.version);
+        plan.keep_version(index, row, &mut self.path, &self.version);
         if let Some(output) = &plan.output {
             plan.keep(output, index, row, &self.path, self.size)?;
         }

@@ -352,8 +352,10 @@ def every_load_measures_the_same_buckets(run, work):
     assert paths == ["/real/c", "/unused/c", "/real/c"], paths
     # A load that never runs does not need the path.
     loads = [stages.weighted("create", 0, 20), stages.weighted("read", 50, 20, input=stages.file(items))]
-    r = run(stages.script(work, "Weighted", loads, item={"output": {"path": "/%{nothing}/c"}}), objects=objects, mode=Has(numbered(2)))
-    assert r.code == 0 and r.count["GET"] == 20, r.output
+    for storage in {}, {"targetBucket": {"count": 2}}:
+        r = run(stages.script(work, "Weighted", loads, item={"output": {"path": "/%{nothing}/c"}}, storage=storage), objects=objects,
+                mode=Has(numbered(2)))
+        assert r.code == 0 and r.count["GET"] == 20, r.output
     # Nobody has looked at the name that a list replaces.
     own = {"storage": {"targetBucket": {"count": 1, "names": ["a", "b"]}}}
     r = run(stages.script(work, "Pipeline", [stages.load("create", 6) | own, stages.load("read")], serial,

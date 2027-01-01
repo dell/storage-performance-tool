@@ -488,20 +488,18 @@ impl Items {
         (0..=n).map(view).collect()
     }
 
-    /// Nobody needs an existing object again after an operation on it.
+    /// This load gets each object only once, and nobody needs it after that.
     pub fn end(&mut self) {
-        if let Source::Shared(items, Some(versions)) = &mut self.source
-            && items.ring.is_none()
-        {
+        if let Source::Shared(_, Some(versions)) = &mut self.source {
             versions.end();
         }
     }
 
-    /// The object has this version from now on. It is empty for a new object
-    /// that did not get any.
-    pub fn set_version(&self, index: u64, version: &str) {
+    /// The operation with this `index` has given this version to the object at
+    /// `row`. It is empty for a new object that did not get any.
+    pub fn set_version(&self, index: u64, row: u64, version: &str) {
         if let Source::Shared(_, Some(versions)) = &self.source {
-            versions.set(index, version);
+            versions.set(index, row, version);
         }
     }
 
@@ -603,8 +601,18 @@ impl Items {
     /// have, or a version if the list needs those. An item file has none.
     pub fn has_unlisted(&self, versions: bool) -> bool {
         match &self.source {
-            Source::Canonical(manifest) => manifest.has_unlisted(versions),
+            // New objects get versions of their own.
+            Source::Canonical(manifest) => manifest.has_unlisted(versions && self.ring.is_none()),
             Source::Shared(items, _) => items.has_unlisted(versions),
+            _ => false,
+        }
+    }
+
+    /// Whether a manifest names a version of any existing object.
+    pub fn has_versions(&self) -> bool {
+        match &self.source {
+            Source::Canonical(manifest) => self.ring.is_none() && manifest.has_versions(),
+            Source::Shared(items, _) => items.has_versions(),
             _ => false,
         }
     }
@@ -696,7 +704,8 @@ impl Items {
     }
 
     /// Like [Self::path], and replace `version` with that of the object. It is
-    /// empty for the latest one.
+    /// empty for the latest one. A list only has the versions of existing
+    /// objects, and never that of a new one with the same name.
     pub fn versioned_path(
         &self,
         index: u64,
@@ -705,9 +714,10 @@ impl Items {
     ) -> Result<usize, String> {
         version.clear();
         match &self.source {
+            _ if self.ring.is_some() => self.path(index, path),
             Source::Versioned(file) => file.with_row(index, |row| {
                 path.clear();
-                file_path(path, &self.paths, self.ring.is_some(), row.name);
+                file_path(path, &self.paths, false, row.name);
                 let (object, listed) = versions::split(path);
                 version.push_str(listed);
                 path.truncate(object.len());
@@ -716,7 +726,7 @@ impl Items {
             Source::Canonical(manifest) => {
                 let record = manifest.record(index)?;
                 path.clear();
-                record_path(path, &self.paths, self.ring.is_some(), &record);
+                record_path(path, &self.paths, false, &record);
                 *version = record.version;
                 usize::try_from(record.size).map_err(|_| "unsupported object size".into())
             }

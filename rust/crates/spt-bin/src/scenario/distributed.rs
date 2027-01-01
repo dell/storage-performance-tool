@@ -634,8 +634,9 @@ impl Collection {
         let Some(mut found) = entry.and_then(buckets::Report::decode) else {
             return Ok(());
         };
-        let changed = observer.adjusted().filter_map(buckets::Report::decode);
-        changed.for_each(|other| found.add_versions(other));
+        for changed in observer.adjusted() {
+            found.add_versions(changed.and_then(buckets::Report::decode));
+        }
         found.note(&self.dir, &self.id, &self.run.into())
     }
 

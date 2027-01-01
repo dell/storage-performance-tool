@@ -160,7 +160,7 @@ fn loads_share_the_versions_that_objects_get() {
     let [creator, reader, last] = views.as_slice() else {
         unreachable!()
     };
-    creator.set_version(1, "one");
+    creator.set_version(0, 1, "one");
     // An object is created at its path, also for the second time.
     let (mut path, mut found) = (String::new(), String::from("replaced"));
     creator
@@ -170,19 +170,25 @@ fn loads_share_the_versions_that_objects_get() {
     assert_eq!(item(reader, 1).0, "/b/2");
     assert_eq!(version(reader, 1), pair("/b/2", "one"));
     assert_eq!(version(reader, 2), pair("/b/3", ""));
-    reader.set_version(1, "two");
+    reader.set_version(1, 1, "two");
     assert_eq!(version(last, 1), pair("/b/2", "two"));
-    // The generated names have to stay for a load that repeats them.
-    last.set_version(1, "three");
-    let (mut path, mut found) = (String::new(), String::new());
-    creator.last_path(1, &mut path, &mut found).unwrap();
-    assert_eq!((path, found), pair("/b/2", "three"));
+    // Nobody needs it any more.
+    last.set_version(2, 1, "three");
     assert_eq!(version(reader, 1), pair("/b/2", ""));
+    // The order of the operations counts, and not that of their ends.
+    creator.set_version(7, 2, "late");
+    creator.set_version(5, 2, "early");
+    assert_eq!(version(reader, 2), pair("/b/3", "late"));
+    creator.set_version(7, 2, "same");
+    let (mut path, mut found) = (String::new(), String::new());
+    creator.last_path(2, &mut path, &mut found).unwrap();
+    assert_eq!((path, found), pair("/b/3", "same"));
+    assert_eq!(version(reader, 2), pair("/b/3", ""));
 
     // Without versions nobody keeps any.
     let items = Items::from_config(&config, "CREATE").unwrap();
     let views = items.share(1, false);
-    views[0].set_version(1, "one");
+    views[0].set_version(0, 1, "one");
     assert_eq!(version(&views[1], 1), pair("/b/2", ""));
 }
 
@@ -204,7 +210,7 @@ fn listed_objects_have_their_versions() {
     items.write_row(&mut out, 1, "/b/c~w", 1).unwrap();
     assert_eq!(out, b"b/c~w,0,1,0/0\n");
     let mut view = items.share(0, true).remove(0);
-    view.set_version(1, "w");
+    view.set_version(0, 1, "w");
     assert_eq!(version(&view, 1), pair("/b/c", "w"));
     view.end();
     assert_eq!(version(&view, 1), pair("/b/c", "w"));
@@ -214,16 +220,32 @@ fn listed_objects_have_their_versions() {
     config["item"]["output"] = json!({"path":"/new"});
     let items = Items::from_config(&config, "CREATE").unwrap();
     assert_eq!(item(&items, 0).0, "/new/b/a");
+    let views = items.share(1, true);
+    assert_eq!(version(&views[1], 0), pair("/new/b/a", ""));
+    views[0].set_version(0, 0, "new");
+    assert_eq!(version(&views[1], 0), pair("/new/b/a", "new"));
 
     let file = Input::new(b"bucket,key,size,version_id\nb,a,1,\nb,c~1,1,own\n");
     let items = Items::from_config(&file.config(), "DELETE").unwrap();
     let view = items.share(0, true).remove(0);
     assert_eq!(version(&view, 0), pair("/b/a", ""));
     assert_eq!(version(&view, 1), pair("/b/c~1", "own"));
-    view.set_version(0, "v");
-    view.set_version(1, "");
+    view.set_version(0, 0, "v");
+    view.set_version(0, 1, "");
     assert_eq!(version(&view, 0), pair("/b/a", "v"));
     assert_eq!(version(&view, 1), pair("/b/c~1", ""));
+    assert!(view.has_versions() && !view.has_unlisted(true));
+
+    // New objects with the names of a manifest have none of its versions.
+    let file = Input::new(b"bucket,key,size,version_id\nb,a,1,own~1\n");
+    let mut config = file.config();
+    let existing = Items::from_config(&config, "READ").unwrap();
+    assert!(existing.has_versions() && existing.has_unlisted(true));
+    config["item"]["output"] = json!({"path":"/new"});
+    let items = Items::from_config(&config, "CREATE").unwrap();
+    let views = items.share(1, false);
+    assert_eq!(version(&views[1], 0), pair("/new/a", ""));
+    assert!(!views[1].has_versions() && !views[1].has_unlisted(true));
 }
 
 #[test]

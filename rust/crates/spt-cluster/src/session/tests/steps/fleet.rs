@@ -461,7 +461,7 @@ async fn every_change_on_a_target_is_known_even_if_the_step_ends() {
             })
         );
         let reports: Vec<_> = observer.adjusted().collect();
-        assert_eq!(reports, [[2, 9]; 2], "{fails} {cancels}");
+        assert_eq!(reports, [Some(&[2, 9][..]); 2], "{fails} {cancels}");
         fleet.close().await.unwrap();
     }
 }

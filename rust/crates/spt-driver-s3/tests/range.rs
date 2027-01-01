@@ -33,10 +33,12 @@ async fn read(answer: &[u8]) -> (Result<(), RequestError>, u64, bool) {
         None
     };
     let span = Span::new(4, 3).unwrap();
-    let mut reply = Reply::new(span);
+    let (mut reply, mut version) = (Reply::new(span), String::new());
     assert!(!reply.was_sent());
-    let (result, _stream) =
-        tokio::join!(client.read_range("/bucket/a b", "", span, &mut reply), peer);
+    let (result, _stream) = tokio::join!(
+        client.read_range("/bucket/a b", &mut version, span, &mut reply),
+        peer
+    );
     assert!(reply.was_sent());
     (result, reply.received(), client.try_reuse())
 }

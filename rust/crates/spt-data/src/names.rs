@@ -6,9 +6,12 @@ use std::sync::{Arc, Mutex};
 
 const PARTS: usize = 64;
 
-/// The last version of every object that has got one, by their rows. It is
-/// empty for a new object whose answer did not name any.
-struct Known([Mutex<HashMap<u64, Box<str>>>; PARTS]);
+/// The version of every object that has got one, by their rows, and the index
+/// of the operation that gave it. It is empty for a new object whose answer did
+/// not name any.
+struct Known([Part; PARTS]);
+
+type Part = Mutex<HashMap<u64, (u64, Box<str>)>>;
 
 /// What one load of a step knows of them.
 #[derive(Clone)]
@@ -31,19 +34,22 @@ impl Versions {
         self.last = true;
     }
 
-    fn part(&self, row: u64) -> &Mutex<HashMap<u64, Box<str>>> {
+    fn part(&self, row: u64) -> &Part {
         &self.known.0[row as usize % PARTS]
     }
 
-    pub fn set(&self, row: u64, version: &str) {
+    /// Operations on the same object can end in another order than that of
+    /// their indices. The last one counts.
+    pub fn set(&self, index: u64, row: u64, version: &str) {
         if self.last {
             return;
         }
         let mut part = self.part(row).lock().unwrap();
         match part.get_mut(&row) {
-            Some(known) if **known == *version => {}
-            Some(known) => *known = version.into(),
-            None => drop(part.insert(row, version.into())),
+            Some((last, _)) if *last > index => {}
+            Some((last, known)) if **known == *version => *last = index,
+            Some(known) => *known = (index, version.into()),
+            None => drop(part.insert(row, (index, version.into()))),
         }
     }
 
@@ -56,9 +62,11 @@ impl Versions {
             version.push_str(known);
         };
         if last || self.last {
-            part.remove(&row).iter().for_each(|known| replace(known));
-        } else {
-            part.get(&row).into_iter().for_each(|known| replace(known));
+            part.remove(&row)
+                .iter()
+                .for_each(|(_, known)| replace(known));
+        } else if let Some((_, known)) = part.get(&row) {
+            replace(known);
         }
     }
 }
