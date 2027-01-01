@@ -907,7 +907,9 @@ spt run tables --table-bucket bench --test-vector catalog --namespace-count 100 
   repeated.
 - `--commit-freq-ms` (500) is the time from one start of a writer to its next one. Use 0 to
   measure how many commits the table can take. The time that SPT needs for the data of a
-  file and the pause are not part of the operation.
+  file and the pause are not part of the operation. Each writer has its next file in memory.
+- An operation fails after 64 conflicts in a row, as in v5. Many writers without a pause can
+  get there.
 - A `compaction` run appends files of `--ingest-file-size` (100KB) until the table got
   `--total-ingest` (1GB). Then it asks the service to merge them into files of
   `--target-file-size`, and reads the number of files until it is as low as that size allows
@@ -924,6 +926,7 @@ Scripts and `spt engine` use `storage.driver.type=s3-tables`, and `storage.s3tab
 what an operation does: `provision`, `tableWrite`, `tableCompactionPoll`, `catalogSeed` or
 `tableCatalog`. The last two and `tableWrite` need `load.op.type=create`, the others `noop`.
 `catalogSeed` begins with table number `item.naming.seed` if `item.naming.type` is `serial`.
+`tableWrite` makes files of `targetFileSizeBytes`. As in v5, `ingestFileSizeBytes` has no effect.
 Each step is a `Load` of its own, and workers share its work.
 
 **With Amazon S3 Tables**
@@ -935,7 +938,8 @@ Each step is a `Load` of its own, and workers share its work.
 - Names of namespaces and tables can only have lowercase letters, digits and underscores.
 - A compaction can only make files of 64MB to 512MB there.
 - SPT has not been tested with Amazon S3 Tables yet. Its tests use a small service of their
-  own, and PyIceberg reads the tables.
+  own, and PyIceberg reads the tables. Requests for files have the bucket in their path
+  (`/BUCKET/KEY`), and AWS does not say whether table buckets accept that.
 
 These points differ from v5:
 

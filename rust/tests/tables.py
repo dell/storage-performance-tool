@@ -270,6 +270,18 @@ def tables_and_files_can_have_different_endpoints(run, work):
 
 
 @case
+def a_service_closes_idle_connections(run, work):
+    class Hasty(table_service.Service):
+        timeout = 0.3
+
+    first = run(step("tableWrite", 6, threads=2, commitFreqMs=700), mode=made(), handler=Hasty)
+    assert first.code == 0 and first.done()[:2] == (6, 0) and checked(first, 6), (first.output, first.said("errors.log"))
+    goal = {"targetFileSizeBytes": 2 << 20, "totalIngestBytes": first.done()[2], "compactionPollIntervalMs": 700}
+    r = run(step("tableCompactionPoll", 1, threads=1, **goal), mode=made(like=first.server, compacts=compacts(3)), handler=Hasty)
+    assert r.code == 0 and r.metrics()[4:] == [6, 1] and "WARN" not in r.said(), (r.output, r.said())
+
+
+@case
 def workers_share_the_work(run, work):
     names = {"namespaceCount": 3, "tablesPerNamespace": 4}
     with fleet(work) as workers:
