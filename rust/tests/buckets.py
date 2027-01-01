@@ -230,6 +230,49 @@ def workers_share_the_buckets(run, work):
 
 
 @case
+def the_command_spreads_what_it_creates(run, work):
+    """Later phases find the buckets, and create none of them."""
+    for given, names in (["--bucket-count", "3"], numbered(3, "fixture")), (["--buckets", "c,a,b"], ["c", "a", "b"]):
+        note = f"Buckets: 3 ({names[0]} ... {names[2]})"
+        for args, kinds in (
+                (["write", "-n", "30", "-o", "1KB"], {"PUT": 30}),
+                (["write", "-n", "30", "-o", "1KB", "--cleanup"], {"PUT": 30, "DELETE": 30}),
+                (["read", "--seed-objects", "30", "-n", "60", "-o", "1KB", "--cleanup", "--read-phase-pause-seconds", "1"],
+                 {"PUT": 30, "GET": 60, "DELETE": 30}),
+                (["write-verify", "-n", "30", "-o", "1KB", "--cleanup"], {"PUT": 30, "GET": 30, "DELETE": 30}),
+                (["delete", "-n", "30", "--delete-batch-size", "1", "--verify", "--cleanup"], {"PUT": 30, "DELETE": 30})):
+            r = run([*args, "-t", "4", *given], mode=Has())
+            assert r.code == 0 and note in r.output, (args, r.output)
+            assert kinds.items() <= r.count.items(), (args, r.count)
+            assert r.spread().keys() == (set(names) if len(kinds) == 1 else set()), (args, r.spread())
+            # Each step looks at all of them, and only the first one misses any.
+            assert sorted(name for kind, name in r.asked() if kind == "PUT") == sorted(names), r.asked()
+            assert {name for kind, name in r.asked()[6:]} <= set(names) and len(r.asked()) == 3 + 3 * len(r.steps), r.asked()
+    r = run(["mixed", "-d", "1s", "--seed-objects", "30", "-t", "2", "-o", "1KB", "--cleanup", *given], mode=Has())
+    written = Counter(path.split("/")[1] for kind, path, _ in r.log if kind == "PUT AT")
+    assert r.code == 0 and not r.objects and set(written) == set(names) and r.count["PUT"] > 30, (r.output, written)
+    assert sum(kind == "PUT" for kind, _ in r.asked()) == 3, r.asked()
+
+
+@case
+def the_command_mixes_old_objects_with_new_ones(run, work):
+    objects = stored(20)
+    items = mixed.listing(work, objects, objects, "items")
+    r = run(["mixed", "-d", "1s", "-t", "2", "-o", "1KB", "--read-items-file", str(items), "-b", "new", "--bucket-count", "2"],
+            objects=objects, mode=Has(["fixture"]))
+    assert r.code == 0 and set(r.spread()) == {"fixture", "new-0", "new-1"}, (r.output, r.spread())
+    assert r.asked() == [("HEAD", "fixture"), *((kind, name) for name in numbered(2, "new") for kind in ("HEAD", "PUT"))]
+
+
+@case
+def workers_of_the_command_share_the_buckets(run, work):
+    with fleet(work) as workers:
+        r = run(["write-verify", "-n", "60", "-o", "1KB", "-t", "2", "--cleanup", "--bucket-count", "4", *workers.args], mode=Has())
+    assert r.code == 0 and not r.objects and r.count["PUT"] == r.count["GET"] == r.count["DELETE"] == 60, (r.output, r.count)
+    assert sum(kind == "PUT" for kind, _ in r.asked()) == 4, r.asked()
+
+
+@case
 def settings_are_checked_before_any_request(run, work):
     objects = stored(3)
     items = f"--item-input-file={mixed.listing(work, objects, objects, 'items')}"
