@@ -7,6 +7,7 @@ verification, such a step has only counts and times as its result.
 import csv
 import json
 import socket
+import threading
 import time
 import urllib.request
 
@@ -68,6 +69,11 @@ def lists(*args, prefix="", threads=4):
     return ["engine", "--load-op-type=list", "--load-step-id=list", "--run-id=77", "--item-type=path",
             "--item-input-path=/fixture", f"--item-naming-prefix={prefix}", "--output-metrics-average-period=0",
             f"--storage-driver-limit-concurrency={threads}", *args]
+
+
+def paths(port):
+    """Two of them, of which one has another port."""
+    return ["--storage-net-interfaces=lo", f"--storage-net-node-addrs=127.0.0.1:PORT,127.0.0.1:{port}"]
 
 
 def shards(run, work, *args, **settings):
@@ -262,15 +268,33 @@ def a_dead_path_gets_few_pages(run, work):
     # One of them gets a page once the others have paused, which takes some hundred of them.
     objects = named([f"{c}{i:03}" for c in "abc" for i in range(400)])
     few = ["--load-op-list-sharding-mode=static", "--load-op-list-sharding-charset=abc", "--load-op-list-max_keys=1"]
-    with socket.socket() as dead:
-        dead.bind(("127.0.0.1", 0))
-        paths = ["--storage-net-interfaces=lo", f"--storage-net-node-addrs=127.0.0.1:PORT,127.0.0.1:{dead.getsockname()[1]}"]
-        r = run(lists(*few, *paths, "--storage-driver-threads=1", threads=6), objects=objects)
-    with (r.steps[0] / "metrics.total.csv").open(newline="") as f:
-        (row,) = csv.DictReader(f)
-    failed, seconds = int(row["CountFail"]), float(row["StepDuration[s]"])
-    # The pauses are 0.1 s, 0.2 s and so on, and each attempt costs a shard.
-    assert r.code == 0 and 1 <= failed and seconds >= 0.1 * (2 ** (failed - 1) - 1), (row, r.output)
+    def attempts(*more):
+        with socket.socket() as dead:
+            dead.bind(("127.0.0.1", 0))
+            r = run(lists(*few, *paths(dead.getsockname()[1]), "--storage-driver-threads=1", *more, threads=6), objects=objects)
+        with (r.steps[0] / "metrics.total.csv").open(newline="") as f:
+            (row,) = csv.DictReader(f)
+        failed, seconds = int(row["CountFail"]), float(row["StepDuration[s]"])
+        assert r.code == 0 and 1 <= failed, (row, r.output)
+        # The pauses are 0.1 s, 0.2 s and so on, and each attempt costs a shard.
+        return seconds >= 0.1 * (2 ** (failed - 1) - 1)
+    assert attempts()
+    # Likewise if they wait for their turn. If the host is busy, two of them can have it at the same time.
+    assert any(attempts("--load-op-limit-rate=70", "--load-op-limit-count=6") for _ in range(4))
+
+
+@case
+def a_lane_that_waits_takes_all_paths(run, work):
+    objects = named([f"{i:02}" for i in range(20)])
+    with Server(objects, "", False, None, Storage) as other:
+        threading.Thread(target=other.serve_forever, args=(0.05,)).start()
+        try:
+            r = run(lists(*paths(other.server_port), "--load-op-list-sharding-mode=none", "--load-op-list-max_keys=1",
+                          "--load-op-limit-rate=200", threads=1), objects=objects)
+        finally:
+            other.shutdown()
+    assert r.code == 0 and r.total("CountSucc") == 20, r.output
+    assert len(r.server.asked) == len(other.asked) == 10, (r.server.asked, other.asked)
 
 
 @case

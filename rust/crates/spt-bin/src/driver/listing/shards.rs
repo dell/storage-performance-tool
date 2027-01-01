@@ -264,12 +264,13 @@ impl Shards {
         }
     }
 
+    pub fn has_rate(&self) -> bool {
+        self.pace.is_limited()
+    }
+
     /// Wait until a page may be sent at the rate of the step. `false` if the
     /// others reach the limit before that.
     pub async fn pace(&self) -> bool {
-        if !self.pace.is_limited() {
-            return true;
-        }
         let mut full = std::pin::pin!(self.full.notified());
         full.as_mut().enable();
         if self.is_over() {

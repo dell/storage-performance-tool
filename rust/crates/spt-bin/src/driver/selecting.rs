@@ -79,6 +79,10 @@ impl<C: Carrier> Carrier for Lane<C> {
         self.0.leave();
     }
 
+    fn regain(&mut self) -> bool {
+        self.0.regain()
+    }
+
     async fn read(
         &mut self,
         path: &str,

@@ -49,6 +49,15 @@ pub(crate) struct Settings {
     pub sized: bool,
 }
 
+/// As in Java, where a space that forbids a line break is none.
+fn is_space(c: char) -> bool {
+    match c {
+        '\u{1c}'..='\u{1f}' => true,
+        '\u{85}' | '\u{a0}' | '\u{2007}' | '\u{202f}' => false,
+        _ => c.is_whitespace(),
+    }
+}
+
 /// The characters that v5 expects names to start with.
 const STARTS: &str = "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ";
 
@@ -77,7 +86,7 @@ impl Settings {
             _ => return Err("load.op.list.sharding.mode must be auto, static or none".into()),
         };
         let mut separators = text(&sharding["delimiters"], "sharding.delimiters")?;
-        if separators.trim().is_empty() {
+        if separators.chars().all(is_space) {
             separators = "/-_.".into();
         }
         let mut starts = Vec::new();
@@ -490,6 +499,10 @@ pub(crate) mod tests {
             of(json!({"max_keys":-1, "sharding":{"delimiters":" "}})),
             default
         );
+        // No blank in Java.
+        let separators = |s: &str| of(json!({"sharding":{"delimiters":s}})).unwrap().2;
+        assert_eq!(separators("\u{a0}"), "\u{a0}");
+        assert_eq!(separators("\u{1c}\u{2003}"), "/-_.");
         assert_eq!(
             of(json!({"max_keys":"7","sharding":{"mode":"STATIC","delimiters":"+"}})),
             Some((7, false, "+".into()))
