@@ -355,13 +355,13 @@ impl Flags {
                 (plan.run.output.join(INPUT), None, None)
             }
         };
-        let step = plan.consume("delete", "DeleteLoad", "delete", &input);
+        plan.consume("delete", "DeleteLoad", "delete", &input);
+        // The list has the buckets.
+        let step = plan.only(&input);
         match &producer {
             Some(id) => describe(step, "engine_step", id),
             None => describe(step, "cli_stager", STAGER),
         }
-        // The list has the buckets.
-        step["item"] = json!({"type":"data", "input":{"file":input}});
         step["load"]["batch"]["size"] = json!(options.batch);
         let op = &mut step["load"]["op"];
         op["delete"] = json!({
@@ -388,8 +388,8 @@ impl Flags {
         });
         if self.cleanup == Some(true) {
             let left = plan.beside("items.csv");
-            let step = plan.consume("cleanup", "DeleteLoad", "delete", &left);
-            step["item"] = json!({"type":"data", "input":{"file":left}});
+            plan.consume("cleanup", "DeleteLoad", "delete", &left);
+            let step = plan.only(&left);
             step["load"]["op"]["limit"]["fail"] = json!({"count":0, "rate":false});
             step["load"]["op"]["retry"] = json!(false);
             step["load"]["op"]["wait"]["finish"] = json!(true);

@@ -104,9 +104,16 @@ impl Flags {
             "storage":{"driver":{"type":target.as_ref().map_or("dummy-mock", |t| t.driver), "limit":{"concurrency":threads}}},
             "item":{"data":{"size":object_size}}
         });
-        let bucket = target.and_then(|target| target.bucket);
+        let (bucket, several) = target.map_or((None, None), |t| (t.bucket, t.several));
         if let Some(bucket) = &bucket {
             shared["item"]["output"]["path"] = json!(format!("/{bucket}"));
+        }
+        let mut base = Value::Null;
+        if let Some(several) = several {
+            shared["storage"]["targetBucket"] = several.setting;
+            if several.counted {
+                base = shared["item"]["output"].clone();
+            }
         }
         let hosts = run.fleet.as_ref().map_or(1, |fleet| fleet.hosts.len());
         let shards = match self.prefix_shards.unwrap_or(-1) {
@@ -132,6 +139,7 @@ impl Flags {
         let mut plan = Plan {
             run,
             shared,
+            base,
             names,
             pause_seconds: 0,
         };
@@ -238,6 +246,8 @@ pub(super) struct Names<'a> {
 pub(super) struct Plan<'a> {
     pub run: &'a mut Run,
     shared: Value,
+    /// The `item.output` that the names of several buckets follow from.
+    base: Value,
     names: Names<'a>,
     /// Between the phases that are added from now on.
     pub pause_seconds: u64,
@@ -284,6 +294,27 @@ impl Plan<'_> {
         let step = self.push(name, class, op);
         step["storage"]["targetBucket"]["provision"] = json!(false);
         step["item"]["input"]["file"] = json!(path);
+        step
+    }
+
+    /// The last phase creates objects, and no earlier one has done so in all of
+    /// several buckets.
+    pub fn first_to_create(&mut self) {
+        if self.shared["storage"]["targetBucket"].is_object() {
+            let step = self.last();
+            let target = step["storage"]["targetBucket"].as_object_mut();
+            target.expect("a set").remove("provision");
+        }
+    }
+
+    /// Let the last phase delete what is listed at `path`, and nothing else.
+    pub fn only(&mut self, path: &Path) -> &mut Value {
+        let mut item = json!({"type":"data", "input":{"file":path}});
+        if !self.base.is_null() {
+            item["output"] = self.base.clone();
+        }
+        let step = self.last();
+        step["item"] = item;
         step
     }
 

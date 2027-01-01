@@ -52,7 +52,7 @@ pub(super) struct Flags {
         "object_data_dedupable", "duration", "seed_objects", "items_file", "cleanup", "save_items",
         "prefix", "prefix_shards", "endpoints", "interfaces", "host_interfaces", "slice_endpoints", "endpoint_selection", "endpoint_hostname",
         "dns_server", "dns_timeout", "endpoint_connect_timeout", "access_key", "secret_key", "bucket", "buckets",
-        "bucket_count", "region", "auth_version", "s3_driver", "provision_target_bucket",
+        "bucket_count", "buckets_file", "bucket_metrics", "region", "auth_version", "s3_driver", "provision_target_bucket",
         "use_rdma", "rdma_local_ip", "rdma_device", "rdma_threshold", "rdma_fallback", "rdma_timeout_ms",
         "rdma_allow_missing_bytes_header", "rdma_buffer_pool", "rdma_pool_shortfall", "rdma_pool_budget",
         "rdma_copy_threads", "rdma_log_level",
@@ -85,14 +85,8 @@ pub(super) struct Flags {
     /// Prefer S3_SECRET_KEY to avoid exposing credentials in the process list.
     #[arg(short = 's', long)]
     pub secret_key: Option<String>,
-    /// Target bucket (S3_BUCKET).
-    #[arg(short = 'b', long)]
-    pub bucket: Option<String>,
-    /// Single entry only in this profile (S3_BUCKETS).
-    #[arg(long, conflicts_with_all=["bucket","bucket_count"], value_delimiter=',')]
-    pub buckets: Vec<String>,
-    #[arg(long)]
-    pub bucket_count: Option<u32>,
+    #[command(flatten)]
+    pub bucket_set: super::buckets::BucketFlags,
     /// Key prefix, including any trailing slash. For read-verify and --delete-existing, the objects to list.
     #[arg(long)]
     pub prefix: Option<String>,

@@ -296,7 +296,6 @@ fn invalid_arguments_never_echo_values() {
         "run read --shuffle-batch-size 3",
         "run write --s3-driver aws",
         "run write --auth-version 3",
-        "run write --buckets a,b",
         "run write -e http://a,https://b",
         "run write -e http://private@host",
         "run write -e http://host:65536",
@@ -1274,4 +1273,182 @@ fn a_selection_has_its_own_settings() {
         assert!(error.contains(reason), "{line}: {error}");
     }
     assert!(resolve("run mock --endpoint-selection round-robin", s3_env()).is_err());
+}
+
+#[test]
+fn new_objects_can_go_to_several_buckets() {
+    let target = |run: &Run, step: usize| {
+        let overlay = &run.steps[step].overlay;
+        let path = &overlay["item"]["output"]["path"];
+        (overlay["storage"]["targetBucket"].clone(), path.clone())
+    };
+    let counted = json!("/sample-bucket");
+    let read = run("run read --bucket-count 3 --cleanup");
+    assert_eq!(
+        read.notes,
+        ["Buckets: 3 (sample-bucket-0 ... sample-bucket-2)"]
+    );
+    let set = json!({"count":3});
+    let existing = json!({"count":3,"provision":false});
+    assert_eq!(target(&read, 0), (set.clone(), counted.clone()));
+    for step in [1, 2] {
+        assert_eq!(target(&read, step), (existing.clone(), counted.clone()));
+    }
+    // The steps that delete name no path for new objects, but the names of
+    // the buckets follow from it.
+    let delete = run("run delete --bucket-count 3 --delete-batch-size 1 --cleanup");
+    assert_eq!(delete.steps.len(), 3);
+    for step in [1, 2] {
+        assert_eq!(target(&delete, step), (existing.clone(), counted.clone()));
+    }
+    assert!(target(&run("run delete --cleanup"), 1).1.is_null());
+
+    let listed = run("run write-verify --buckets c,a --buckets b --bucket-metrics=false -n 9");
+    assert_eq!(listed.notes, ["Buckets: 3 (c ... b)"]);
+    let (set, path) = target(&listed, 0);
+    assert_eq!((set, path), (json!({"names":["c","a","b"]}), json!("/c")));
+    let off = "--output-metrics-bucket-enabled=false";
+    assert!(listed.engine_args.contains(&off.into()) && !read.engine_args.contains(&off.into()));
+    let one = run("run write --buckets one");
+    assert!(one.notes.is_empty());
+    assert_eq!(target(&one, 0), (Value::Null, json!("/one")));
+    // Nobody has created the buckets of new objects before.
+    let mixed = run("run mixed -d 1s --bucket-count 2 --read-items-file pool.csv");
+    assert_eq!(target(&mixed, 0).0, json!({"count":2}));
+    let mixed = run("run mixed -d 1s --bucket-count 2");
+    assert_eq!(target(&mixed, 1).0, json!({"count":2,"provision":false}));
+}
+
+#[test]
+fn a_file_or_the_environment_can_list_the_buckets() {
+    use std::fs;
+    let dir = std::env::temp_dir().join(format!("spt-cli-buckets-{}", std::process::id()));
+    fs::create_dir(&dir).unwrap();
+    let file = dir.join("buckets");
+    let line = format!("run write --buckets-file {}", file.display());
+    let names = |run: &Run| run.steps[0].overlay["storage"]["targetBucket"]["names"].clone();
+    fs::write(
+        &file,
+        "\u{feff}# ours\r\n\n  one \r\ntwo\n# three\nfour.x_y-Z",
+    )
+    .unwrap();
+    assert_eq!(names(&run(&line)), json!(["one", "two", "four.x_y-Z"]));
+    for (content, problem) in [
+        ("#one\n\n", "lists no bucket names"),
+        ("one\none\n", "bucket name 2 \"one\" repeats bucket name 1"),
+        (&"x\n".repeat(1001), "lists more than 1000 bucket names"),
+    ] {
+        fs::write(&file, content).unwrap();
+        let error = resolve(&line, s3_env()).err().unwrap();
+        assert!(error.contains(problem), "{error}");
+    }
+    let error = resolve(
+        &format!("run write --buckets-file {}", dir.display()),
+        s3_env(),
+    );
+    fs::remove_dir_all(&dir).unwrap();
+    assert!(error.err().unwrap().contains("is not a regular file"));
+
+    let env = || {
+        let mut env = s3_env();
+        env.0.insert("S3_BUCKETS".into(), "one, two".into());
+        env
+    };
+    let listed = resolve("run write", env()).unwrap();
+    assert_eq!(names(&listed), json!(["one", "two"]));
+    assert_eq!(
+        listed.warnings,
+        ["using S3_BUCKETS for the target buckets, S3_BUCKET is ignored"]
+    );
+    // A bucket or a number on the command line means that one.
+    let counted = resolve("run write --bucket-count 2", env()).unwrap();
+    assert_eq!(
+        counted.steps[0].overlay["storage"]["targetBucket"],
+        json!({"count":2})
+    );
+    assert!(names(&resolve("run write -b one", env()).unwrap()).is_null());
+    for (line, problem) in [
+        (
+            "run read-verify",
+            "is not supported for read-verify, which lists a single bucket; choose one bucket with --bucket",
+        ),
+        (
+            "run delete --items-file some.csv",
+            "the manifest names its own buckets, so clear both variables for this run (S3_BUCKET= S3_BUCKETS= spt run ...)",
+        ),
+    ] {
+        let error = resolve(line, env()).err().unwrap();
+        assert!(
+            error.starts_with("S3_BUCKETS with 2 buckets ") && error.ends_with(problem),
+            "{error}"
+        );
+    }
+}
+
+#[test]
+fn several_buckets_need_a_workload_that_creates_objects() {
+    for (line, problem) in [
+        (
+            "write --bucket-count 0",
+            "--bucket-count must be between 1 and 1000, got 0",
+        ),
+        (
+            "write --bucket-count=-1",
+            "--bucket-count must be between 1 and 1000, got -1",
+        ),
+        (
+            "write --bucket-count 1001",
+            "--bucket-count must be between 1 and 1000, got 1001",
+        ),
+        (
+            "write --buckets a --buckets-file b",
+            "--buckets and --buckets-file cannot be used together",
+        ),
+        (
+            "write --buckets a,b --bucket c",
+            "--buckets and --bucket cannot be used together",
+        ),
+        (
+            "write --buckets a,b --bucket-count 1",
+            "--buckets and --bucket-count cannot be used together",
+        ),
+        ("write --buckets a,b/c", "--buckets: bucket name 2 \"b/c\" "),
+        ("write --buckets a,,b", "--buckets: bucket name 2 \"\" "),
+        ("write --buckets-file /", "--buckets-file / is not a "),
+        ("write --buckets-file=", "--buckets-file needs a file path"),
+        (
+            "read --items-file x --bucket-count 2",
+            "--bucket-count 2 is not supported for read --items-file: the items file records each object's bucket",
+        ),
+        (
+            "delete --items-file x --buckets a,b",
+            "--buckets with 2 buckets is not supported for delete --items-file: the items file",
+        ),
+        (
+            "delete --delete-existing --prefix x --bucket-count 2",
+            "--bucket-count 2 is not supported for delete --delete-existing, which discovers objects in a single bucket",
+        ),
+        (
+            "read-verify --bucket-count 2",
+            "--bucket-count 2 is not supported for read-verify, which lists a single bucket",
+        ),
+        (
+            "delete --bucket-count 2",
+            "--bucket-count 2 with seeded delete requires --delete-batch-size=1",
+        ),
+        (
+            "delete --buckets a,b",
+            "--buckets with 2 buckets and seeded delete requires --delete-batch-size=1",
+        ),
+    ] {
+        let error = resolve(&format!("run {line}"), s3_env()).err().expect(line);
+        assert!(error.starts_with(problem), "{line}: {error}");
+    }
+    let long = format!("run write --bucket-count 11 -b {}", "x".repeat(61));
+    let error = resolve(&long, s3_env()).err().unwrap();
+    assert!(error.starts_with("--bucket-count: "), "{error}");
+    let mut env = s3_env();
+    env.0.remove("S3_BUCKET");
+    let error = resolve("run write --bucket-count 2", env).err().unwrap();
+    assert_eq!(error, "missing or invalid --bucket or S3_BUCKET");
 }

@@ -1,21 +1,33 @@
-use crate::{Environment, Flags, Run, rdma};
+use crate::{
+    Environment, Flags, Run, Workload,
+    buckets::{Chosen, INVALID, Several},
+    rdma,
+};
 use http::Uri;
-
-const BUCKET: &str = "missing or invalid --bucket or S3_BUCKET";
 
 /// What the generated steps have to know about the storage.
 pub struct Target {
     /// Absent if the user's list names the buckets.
     pub bucket: Option<String>,
+    pub several: Option<Several>,
     pub driver: &'static str,
 }
 
 impl Flags {
-    pub fn s3(&self, env: &Environment, run: &mut Run, named: bool) -> Result<Target, String> {
+    pub fn s3(
+        &self,
+        env: &Environment,
+        run: &mut Run,
+        workload: Workload,
+    ) -> Result<Target, String> {
         let rdma = rdma::selected(self.s3_driver.as_deref(), &self.rdma, env)?;
-        let bucket = self.bucket_name(env, &mut run.warnings)?;
+        let Chosen { bucket, several } = self.choose_buckets(env, workload, &mut run.warnings)?;
+        let named = workload == Workload::Delete && self.items_file.is_some();
         if bucket.is_none() && !named {
-            return Err(BUCKET.into());
+            return Err(INVALID.into());
+        }
+        if let Some(several) = &several {
+            run.notes.push(several.note());
         }
         let endpoints: Vec<_> = if self.endpoints.is_empty() {
             env.get("S3_ENDPOINTS")
@@ -124,50 +136,9 @@ impl Flags {
         }
         Ok(Target {
             bucket,
+            several,
             driver: if rdma { "s3-rdma" } else { "s3" },
         })
-    }
-
-    fn bucket_name(
-        &self,
-        env: &Environment,
-        warnings: &mut Vec<String>,
-    ) -> Result<Option<String>, String> {
-        let mut buckets = self.buckets.iter().map(String::as_str).collect::<Vec<_>>();
-        if buckets.is_empty()
-            && self.bucket.is_none()
-            && self.bucket_count.is_none()
-            && let Some(csv) = env.get("S3_BUCKETS")
-        {
-            if env.get("S3_BUCKET").is_some() {
-                warnings.push("using S3_BUCKETS, ignoring S3_BUCKET".into());
-            }
-            buckets.extend(csv.split(','));
-        }
-        if buckets.len() > 1 || self.bucket_count.is_some_and(|n| n != 1) {
-            return Err("this build supports one target bucket. Set --bucket explicitly to override S3_BUCKETS".into());
-        }
-        let given = buckets
-            .first()
-            .copied()
-            .or(self.bucket.as_deref())
-            .or(env.get("S3_BUCKET"))
-            .unwrap_or_default()
-            .trim();
-        if given.is_empty() {
-            return Ok(None);
-        }
-        // A delete may take the lack of a bucket as leave to use all of them,
-        // so a slash alone is an error.
-        let bucket = given.trim_start_matches('/');
-        if matches!(bucket, "" | "." | "..")
-            || !bucket
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b".-_".contains(&b))
-        {
-            return Err(BUCKET.into());
-        }
-        Ok(Some(bucket.into()))
     }
 }
 

@@ -1,5 +1,6 @@
 //! Parse runs, status queries and verification requests without starting an engine or mutating the process environment.
 mod args;
+mod buckets;
 pub mod delete;
 mod hosts;
 mod mixed;
@@ -243,8 +244,7 @@ impl Flags {
             self.rdma.check(self.s3_driver.as_deref(), &env)?;
             None
         } else {
-            let named = workload == Workload::Delete && self.items_file.is_some();
-            Some(self.s3(&env, &mut run, named)?)
+            Some(self.s3(&env, &mut run, workload)?)
         };
         self.data_settings(&env, workload, &mut run)?;
         if self.engine_override.is_empty()
@@ -256,6 +256,10 @@ impl Flags {
                 .filter(|s| !s.is_empty())
                 .map(str::to_owned)
                 .collect();
+        }
+        if !self.bucket_set.bucket_metrics {
+            run.engine_args
+                .push("--output-metrics-bucket-enabled=false".into());
         }
         let overrides = args::overrides(&self.engine_override)?;
         if workload.verifies() {

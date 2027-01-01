@@ -109,7 +109,11 @@ impl Flags {
                 plan.save("items.csv")
             }
         };
-        let step = plan.consume("mixed", "MixedLoad", "create", &pool);
+        plan.consume("mixed", "MixedLoad", "create", &pool);
+        if self.mixed.read_items_file.is_some() {
+            plan.first_to_create();
+        }
+        let step = plan.last();
         step["load"]["step"]["limit"]["time"] = json!(duration);
         for (name, weight) in weights {
             step["load"]["op"]["weights"][name] = json!(weight);
