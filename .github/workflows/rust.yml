@@ -137,9 +137,7 @@ jobs:
           - name: Listings
             script: python3 rust/tests/listing.py "$binary"
           - name: Integrity
-            script: |
-              test -x /usr/sbin/sshd || sudo apt-get install -y openssh-server
-              python3 rust/tests/integrity.py "$binary"
+            script: python3 rust/tests/integrity.py "$binary"
           - name: Same results as v5
             java: true
             script: |
@@ -169,6 +167,8 @@ jobs:
         run: rustup toolchain install stable --profile minimal --no-self-update
       - name: Build
         run: cargo build --locked --manifest-path rust/Cargo.toml -p spt-bin
+      - name: Provide an SSH server for loopback workers
+        run: test -x /usr/sbin/sshd || sudo apt-get install -y openssh-server
       - name: Fetch the published Java engine
         if: matrix.java
         run: |
