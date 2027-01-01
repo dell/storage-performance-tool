@@ -213,9 +213,17 @@ impl Reply {
     /// Forget what is before the first element, which can be long. `false` if
     /// there is nothing.
     fn make_room(&mut self) -> bool {
-        let left = root(&self.body).map_or(MAX_BYTES, <[u8]>::len);
-        self.body.drain(..MAX_BYTES - left);
-        left < MAX_BYTES
+        let done = self.body.len() - skip(&self.body).len();
+        if done > 0 {
+            self.body.drain(..done);
+            return true;
+        }
+        let Some(start) = OPEN.iter().find(|start| self.body.starts_with(start)) else {
+            return false;
+        };
+        // All that matters of it is its end, which may have begun.
+        self.body.drain(start.len()..self.body.len() - 2);
+        true
     }
 
     /// Whether the target has said what its name for a part is. Without one,
@@ -257,9 +265,10 @@ impl Reply {
     }
 }
 
-/// The text of the first element with this name.
+/// The text of the first element with this name. What follows it may be
+/// missing or cut in the middle of a character.
 fn upload_id(text: &[u8]) -> Option<String> {
-    let mut reader = reader(std::str::from_utf8(text).ok()?);
+    let mut reader = reader(text.utf8_chunks().next()?.valid());
     let mut id: Option<String> = None;
     loop {
         let part = match next(&mut reader)? {
@@ -285,22 +294,35 @@ fn upload_id(text: &[u8]) -> Option<String> {
     }
 }
 
-/// A document from its first element on. None if it ends before that, or has
-/// something there that S3 never sends.
-fn root(text: &[u8]) -> Option<&[u8]> {
+/// How a declaration and a comment start.
+const OPEN: [&[u8]; 2] = [b"<?", b"<!--"];
+
+/// What follows all the spaces, declarations and comments at the beginning
+/// that have an end.
+fn skip(text: &[u8]) -> &[u8] {
     let mut rest = text;
     loop {
         rest = rest.trim_ascii_start();
-        rest = if let Some(rest) = rest.strip_prefix(b"\xEF\xBB\xBF") {
-            rest
-        } else if let Some(rest) = rest.strip_prefix(b"<?") {
-            &rest[find(rest, b"?>")? + 2..]
-        } else if let Some(rest) = rest.strip_prefix(b"<!--") {
-            &rest[find(rest, b"-->")? + 3..]
-        } else {
-            return (!rest.starts_with(b"<!")).then_some(rest);
+        let after = |start: &[u8], end: &[u8]| {
+            let inside = rest.strip_prefix(start)?;
+            Some(&inside[find(inside, end)? + end.len()..])
         };
+        let next = rest
+            .strip_prefix(b"\xEF\xBB\xBF")
+            .or_else(|| after(OPEN[0], b"?>"))
+            .or_else(|| after(OPEN[1], b"-->"));
+        match next {
+            Some(next) => rest = next,
+            None => return rest,
+        }
     }
+}
+
+/// A document from its first element on. None if it ends before that, or has
+/// something there that S3 never sends.
+fn root(text: &[u8]) -> Option<&[u8]> {
+    let rest = skip(text);
+    (!rest.starts_with(b"<!") && !rest.starts_with(OPEN[0])).then_some(rest)
 }
 
 /// Whether an answer with a good status is an error document. S3 can find out
@@ -318,15 +340,18 @@ fn refusal(body: &[u8]) -> Option<Refusal> {
     let Some(end) = rest.iter().position(|b| b" \t\r\n/>".contains(b)) else {
         return Some(unreadable());
     };
-    // It can have a prefix.
-    if rest[..end].rsplit(|b| *b == b':').next() != Some(b"Error") {
+    let (name, rest) = rest.split_at(end);
+    if local(name) != b"Error" {
         return None;
     }
-    let rest = &rest[end..][..ERROR_BYTES.min(rest.len() - end)];
-    let code = find(rest, b"<Code>").and_then(|at| {
-        let value = &rest[at + b"<Code>".len()..];
-        let value = value[..find(value, b"<")?].trim_ascii();
-        (!value.is_empty()).then(|| String::from_utf8_lossy(value))
+    let rest = &rest[..ERROR_BYTES.min(rest.len())];
+    // Without an element that may be cut.
+    let rest = &rest[..rest.iter().rposition(|b| *b == b'<').unwrap_or_default()];
+    let code = rest.split(|b| *b == b'<').find_map(|element| {
+        let end = element.iter().position(|b| *b == b'>')?;
+        let value = element[end + 1..].trim_ascii();
+        let found = local(&element[..end]) == b"Code" && !value.is_empty();
+        found.then(|| String::from_utf8_lossy(value))
     });
     let passes = code
         .as_ref()
@@ -338,6 +363,15 @@ fn refusal(body: &[u8]) -> Option<Refusal> {
         Some(_) => "(unreadable)".into(),
     };
     Some(Refusal { code, passes })
+}
+
+/// The name of an element without its prefix, or nothing for its end.
+fn local(name: &[u8]) -> &[u8] {
+    match name.iter().rposition(|b| *b == b':') {
+        _ if name.starts_with(b"/") => &[],
+        Some(at) => &name[at + 1..],
+        None => name,
+    }
 }
 
 fn find(text: &[u8], what: &[u8]) -> Option<usize> {
@@ -469,9 +503,9 @@ mod tests {
 
     #[test]
     fn an_upload_has_the_id_of_the_answer() {
-        let id = |text: &str| {
+        let id = |text: &[u8]| {
             let mut reply = Reply::default();
-            reply.body(text.as_bytes());
+            reply.body(text);
             reply.upload().ok()
         };
         let root = |inside: &str| {
@@ -483,6 +517,7 @@ mod tests {
             (root("<UploadId>a+b/c=</UploadId>"), Some("a+b/c=")),
             (root("<UploadId>a&amp;&#98;</UploadId>"), Some("a&b")),
             (root("<a:UploadId>1</a:UploadId>"), Some("1")),
+            ("<a><UploadId>1</UploadId><b>".into(), Some("1")),
             (root("<UploadId/>"), None),
             (root("<UploadId> </UploadId>"), None),
             (root("<UploadId>1<a/></UploadId>"), None),
@@ -490,8 +525,14 @@ mod tests {
             ("<UploadId>cut".into(), None),
             ("".into(), None),
         ] {
-            assert_eq!(id(&text).as_deref(), expected, "{text}");
+            assert_eq!(id(text.as_bytes()).as_deref(), expected, "{text}");
         }
+        // The answer may have been cut anywhere.
+        assert_eq!(
+            id(b"<a><UploadId>1</UploadId><b>\xC3").as_deref(),
+            Some("1")
+        );
+        assert_eq!(id(b"<a><UploadId>\xC3"), None);
     }
 
     #[test]
@@ -533,6 +574,14 @@ mod tests {
             ),
             ("<Error><Code></Code></Error>", found("(missing)", true)),
             ("<Error/>", found("(missing)", true)),
+            (
+                "<e:Error><e:Key>k</e:Key><e:Code>InvalidPart</e:Code></e:Error>",
+                found("InvalidPart", false),
+            ),
+            (
+                "<e:Error><e:Code></e:Code>a<b/></e:Error>",
+                found("(missing)", true),
+            ),
             ("<Error><Code>Cut", found("(missing)", true)),
             (
                 "<Error><Code>a b</Code></Error>",
@@ -560,11 +609,30 @@ mod tests {
             reply.body("b".repeat(MAX_BYTES).as_bytes());
             assert_eq!(refusal(&reply.body).unwrap().code, "a", "{start}");
         }
-        let mut reply = Reply::default();
-        reply.body(b"<!--");
-        reply.body(" ".repeat(MAX_BYTES).as_bytes());
-        reply.body(b"--><CompleteMultipartUploadResult/>");
-        assert_eq!(refusal(&reply.body).unwrap().code, "(unreadable)");
+        // Wherever the buffer is full, and however long a comment is.
+        let good = "<CompleteMultipartUploadResult/>";
+        let bad = "<Error><Code>a</Code></Error>";
+        let notes = ["<!-- > -- -> -->", "<?a ? > ?>", "<!---->"].map(str::to_owned);
+        let long = [1, 2, 3].map(|n| format!("<!--{}-->", "-a".repeat(MAX_BYTES / 2 * n)));
+        for note in notes.iter().chain(&long) {
+            for before in MAX_BYTES - note.len().min(20) - 1..MAX_BYTES + 2 {
+                let start = format!("<?xml?>{}{note}", " ".repeat(before - 7));
+                for (end, expected) in [(good, None), (bad, found("a", false))] {
+                    let mut reply = Reply::default();
+                    reply.body(start.as_bytes());
+                    reply.body(end.as_bytes());
+                    let refusal = refusal(&reply.body).map(|r| (r.code, r.passes));
+                    assert_eq!(refusal, expected, "{before} {end}");
+                }
+            }
+        }
+        for open in ["<!--", "<?a", "<!DOCTYPE"] {
+            let mut reply = Reply::default();
+            reply.body(open.as_bytes());
+            reply.body(" ".repeat(3 * MAX_BYTES).as_bytes());
+            reply.body(good.as_bytes());
+            assert_eq!(refusal(&reply.body).unwrap().code, "(unreadable)");
+        }
     }
 
     #[test]
