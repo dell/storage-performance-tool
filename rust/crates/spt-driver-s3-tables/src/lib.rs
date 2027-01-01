@@ -82,8 +82,6 @@ pub struct Tables {
     warehouse: OnceLock<String>,
     /// Whether no lane has found a table to write to when one last looked.
     unfit: AtomicBool,
-    /// The number of times that a lane has looked.
-    turns: AtomicU64,
     /// For the one that looks before it makes a file.
     looks: tokio::sync::Mutex<()>,
     known: Mutex<write::Known>,
@@ -121,7 +119,6 @@ impl Tables {
             arn: OnceCell::new(),
             warehouse: OnceLock::new(),
             unfit: AtomicBool::new(true),
-            turns: AtomicU64::new(0),
             looks: tokio::sync::Mutex::default(),
             known: Mutex::default(),
             rows: AtomicU64::new(0),

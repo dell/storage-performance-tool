@@ -210,6 +210,12 @@ impl Table {
             || self.manifests.iter().any(|one| one.snapshot == snapshot)
     }
 
+    /// Whether both are states of the same table.
+    pub fn is_same(&self, other: &Self) -> bool {
+        let ids = self.uuid().ok().zip(other.uuid().ok());
+        ids.is_some_and(|(one, other)| one.eq_ignore_ascii_case(other))
+    }
+
     /// Whether this table was the other one before, or still is, so far as it
     /// says so itself.
     pub fn follows(&self, other: &Self) -> bool {

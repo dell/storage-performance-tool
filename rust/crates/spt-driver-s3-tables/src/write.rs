@@ -50,8 +50,10 @@ pub struct Known {
     own: Vec<(Manifest, Vec<Entry>)>,
     /// One lane merges them.
     merges: bool,
-    /// Of the latest look for the table that is over.
-    turn: u64,
+    /// How often lanes have looked for the table.
+    looks: u64,
+    /// The last of these looks when one of them failed.
+    failed: u64,
 }
 
 /// A commit to a table without metadata, which makes its UUID.
@@ -182,14 +184,19 @@ impl Lane {
     /// The table as it is now, and the token for the next commit.
     async fn latest(&mut self) -> Result<(Arc<Table>, String), Error> {
         let shared = self.shared.clone();
-        let turn = shared.turns.fetch_add(1, Relaxed);
+        let look = shared.known(|known| {
+            known.looks += 1;
+            known.looks
+        });
         let found = self.seek().await;
-        shared.known(|known| {
-            // The answer to an earlier question can come after that to this.
-            if turn >= known.turn {
-                known.turn = turn;
-                shared.unfit.store(found.is_err(), Release);
+        shared.known(|known| match found {
+            Err(_) => {
+                known.failed = known.looks;
+                shared.unfit.store(true, Release);
             }
+            // The service can have answered an earlier one before that.
+            Ok(_) if look > known.failed => shared.unfit.store(false, Release),
+            Ok(_) => {}
         });
         found
     }
@@ -292,8 +299,8 @@ impl Lane {
             trouble = match self.latest().await {
                 Ok((now, _)) if now.has(snapshot) || now.follows(next) => return Ok(true),
                 Ok((_, now)) if now == token => None,
-                // All commits since then are known.
-                Ok((now, _)) if now.follows(table) => return Err(reason),
+                // All commits since then are known, or the first one was not this one.
+                Ok((now, _)) if now.follows(table) || !now.is_same(next) => return Err(reason),
                 Ok(_) => {
                     self.shared.doubts.fetch_add(1, Relaxed);
                     return Err(reason.with(

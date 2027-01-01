@@ -146,6 +146,15 @@ def a_conflict_repeats_only_the_commit(run, work):
     assert r.code == 1 and r.done()[0] == 0 and "repetitions after conflicts" in r.said("errors.log"), (r.output, r.said("errors.log"))
 
 
+class Both(table_service.Service):
+    """Two writers find the new table without metadata."""
+    def answer(self, status, **body):
+        end = time.monotonic() + 10
+        while "warehouseLocation" in body and self.server.count["GetTableMetadataLocation"] == 2 and time.monotonic() < end:
+            time.sleep(0.01)
+        super().answer(status, **body)
+
+
 @case
 def a_lost_answer_is_no_second_commit(run, work):
     for reply, there in ((None,), True), ((503,), True), (503, False), (400, False):
@@ -156,6 +165,10 @@ def a_lost_answer_is_no_second_commit(run, work):
         if not there:
             assert f"First error: UpdateTableMetadataLocation: HTTP {reply}" in r.said("errors.log"), r.said("errors.log")
             assert ("but can still get it" in r.said("errors.log")) == ("nobody knows whether" in r.said()) == (reply == 503), (reply, r.said())
+    # The ID of a table says whose first commit it has.
+    r = run(step("tableWrite", 2, threads=2), mode=made(replies={("UpdateTableMetadataLocation", 1): 503}), handler=Both)
+    assert r.code == 0 and r.done()[:2] == (1, 1) and len(r.iceberg().files) == 1, (r.output, r.calls)
+    assert "HTTP 503\n" in r.said("errors.log") and "nobody knows" not in r.said(), (r.said("errors.log"), r.said())
     # Nor does it get lost if the table cannot be looked up at once.
     for looks, there in (1, True), (4, False):
         late = {("GetTableMetadataLocation", 3 + n): 503 for n in range(looks)}
@@ -298,6 +311,45 @@ class Old(table_service.Service):
         super().answer(status, **body)
 
 
+class Gone(table_service.Service):
+    """The table goes while two writers look for it. Only the one that asked first hears so, either after the other one has found it,
+    or before that (`late`)."""
+    def wait(self, until):
+        end = time.monotonic() + 10
+        while not until(self.server.mode) and time.monotonic() < end:
+            time.sleep(0.01)
+
+    def serve(self):
+        mode, self.look = self.server.mode, 0
+        if self.command == "GET" and "/metadata-location" in self.path:
+            with self.server.lock:
+                mode["looks"] = self.look = mode.get("looks", 0) + 1
+        if self.look == 2:
+            self.wait(lambda mode: mode.get("gone"))
+        elif self.command == "PUT" and "/metadata-location" in self.path:
+            # A writer that hears of its failure at once begins with its next file.
+            self.wait(lambda mode: mode.get("told"))
+        super().serve()
+        if self.look in (2, 3):
+            time.sleep(0.05)
+            mode["told" if self.look == 2 else "gone"] = True
+
+    def answer(self, status, **body):
+        server, late = self.server, self.server.mode["late"]
+        if self.look == 3:
+            with server.lock:
+                del server.buckets["spt-tables"]["default"]["spt-bench"]
+                server.mode["files"] = sum(path.endswith(".parquet") for method, path, _ in server.files if method == "PUT")
+                server.mode["gone"] = late
+            if late:
+                self.wait(lambda mode: mode["looks"] > 3)
+        elif self.look == 4 and late:
+            time.sleep(0.6)
+        super().answer(status, **body)
+
+    do_GET = do_PUT = do_HEAD = do_DELETE = serve
+
+
 @case
 def no_more_files_are_made_without_a_table(run, work):
     for looks, there in (4, 1), (1, 4):
@@ -307,6 +359,9 @@ def no_more_files_are_made_without_a_table(run, work):
     # An old answer does not change that.
     r = run(step("tableWrite", 8, threads=2, commitFreqMs=200), mode=made(), handler=Old)
     assert r.code == 1 and r.done()[:2] == (0, 8) and r.server.mode["files"] == made_files(r), (r.output, r.server.mode, r.files)
+    for late in False, True:
+        r = run(step("tableWrite", 8, threads=2, commitFreqMs=200), mode=made(first=True, late=late), handler=Gone)
+        assert r.code == 1 and r.done()[:2] == (0, 8) and r.server.mode["files"] == made_files(r) == 2, (late, r.output, r.server.mode, r.files)
 
 
 @case
