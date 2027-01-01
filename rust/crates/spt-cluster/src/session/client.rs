@@ -1,5 +1,6 @@
 use std::{
     io,
+    pin::pin,
     sync::atomic::{AtomicU64, Ordering},
     time::{Duration, Instant},
 };
@@ -9,7 +10,7 @@ use rustls::{RootCertStore, pki_types::CertificateDer};
 use spt_build_info::EngineBuildInfo;
 use tokio::{
     io::{AsyncRead, AsyncWrite},
-    time::timeout,
+    time::{timeout, timeout_at},
 };
 use tonic::{
     Request,
@@ -34,9 +35,25 @@ fn endpoint(contact: &Contact) -> Result<Endpoint, &'static str> {
         .map_err(|_| "invalid worker address")?
         .tls_config(tls)
         .map_err(|_| "worker TLS configuration failed")?
-        .connect_timeout(RPC_TIMEOUT)
-        .timeout(RPC_TIMEOUT);
+        .connect_timeout(RPC_TIMEOUT);
     Ok(endpoint)
+}
+
+/// Wait for an answer as long as this `limit`. If this process has stood still
+/// in the meantime, the answer can be there without anybody having seen it.
+async fn answer<T>(limit: Duration, call: impl Future<Output = T>) -> Option<T> {
+    /// A timer is never that late otherwise.
+    const STILL: Duration = Duration::from_millis(500);
+    let mut call = pin!(call);
+    loop {
+        let end = tokio::time::Instant::now() + limit;
+        if let Ok(answer) = timeout_at(end, &mut call).await {
+            return Some(answer);
+        }
+        if end.elapsed() < STILL {
+            return None;
+        }
+    }
 }
 
 pub(super) async fn connect(contact: &Contact) -> Result<WorkerClient<Channel>, &'static str> {
@@ -122,9 +139,9 @@ impl Controller {
             protocol: PROTOCOL,
             entry_build_json,
         });
-        let reply = timeout(RPC_TIMEOUT, client.open(request))
+        let reply = answer(RPC_TIMEOUT, client.open(request))
             .await
-            .map_err(|_| "worker handshake timed out")?
+            .ok_or("worker handshake timed out")?
             .map_err(|_| "worker handshake failed")?
             .into_inner();
         let worker = check_peer(entry, reply.protocol, &reply.worker_build_json)?;
@@ -179,7 +196,7 @@ impl Controller {
     async fn command(&mut self, cancel: bool) -> Result<(), &'static str> {
         let sequence = self.reserve()?;
         let request = self.key.authorize(Command { sequence });
-        let response = timeout(self.lease.min(RPC_TIMEOUT), async {
+        let response = answer(self.lease.min(RPC_TIMEOUT), async {
             if cancel {
                 self.client.cancel(request).await
             } else {
@@ -187,7 +204,7 @@ impl Controller {
             }
         })
         .await
-        .map_err(|_| "worker command timed out")?
+        .ok_or("worker command timed out")?
         .map_err(|_| "worker command failed")?;
         if response.into_inner().sequence != sequence {
             return Err("wrong worker acknowledgement");
@@ -248,9 +265,9 @@ impl Controller {
             action: Some(action),
         });
         let asked = Instant::now();
-        let reply = timeout(self.lease.min(RPC_TIMEOUT), self.client.step(request))
+        let reply = answer(self.lease.min(RPC_TIMEOUT), self.client.step(request))
             .await
-            .map_err(|_| "worker step timed out")?
+            .ok_or("worker step timed out")?
             .map_err(|_| "worker step command failed")?
             .into_inner();
         let zero = Zero::of(reply.clock, asked, Instant::now());
@@ -302,5 +319,32 @@ impl Controller {
 
     pub(super) fn accept_part(&mut self, sequence: u64) {
         self.sequence = sequence;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::thread;
+    use tokio::{sync::oneshot, task};
+
+    #[tokio::test]
+    async fn an_answer_is_seen_after_a_standstill() {
+        let limit = Duration::from_millis(50);
+        for (still, expected) in [(900, Some(Ok(1))), (0, None)] {
+            let (tell, told) = oneshot::channel();
+            let worker = task::spawn(async move {
+                // Nothing of this process goes on.
+                thread::sleep(Duration::from_millis(still));
+                task::yield_now().await;
+                if still == 0 {
+                    tokio::time::sleep(3 * limit).await;
+                }
+                let _ = tell.send(1);
+            });
+            let found = answer(limit, told).await;
+            assert_eq!(found, expected, "{still}");
+            worker.await.unwrap();
+        }
     }
 }
