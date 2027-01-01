@@ -127,6 +127,7 @@ impl Rows<'_> {
         // load has one. Otherwise its time is.
         let settings = self.all.iter().map(|metrics| &metrics.settings);
         let taking_part = settings.zip(&rows).filter(|(load, _)| !load.left_out);
+        let unbounded = taking_part.clone().all(|(_, row)| row["unbounded"] == true);
         let overall = if taking_part.clone().all(|(load, _)| load.count_limit > 0) {
             let limits = taking_part.map(|(load, _)| load.count_limit as f64);
             done as f64 / limits.sum::<f64>().max(1.)
@@ -137,7 +138,6 @@ impl Rows<'_> {
             });
             passed.fold(0., f64::max)
         };
-        let unbounded = rows.iter().all(|row| row["unbounded"] == true);
         for row in &mut rows {
             row["overall_completion_percent"] = json!(percent(overall));
             row["overall_unbounded"] = json!(unbounded);

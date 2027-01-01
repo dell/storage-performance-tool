@@ -167,6 +167,19 @@ impl MetricsConfig {
         most
     }
 
+    /// Together the participants finish at most what each of them does.
+    pub fn bound_by(&mut self, participants: &[&Self]) {
+        let mut active = participants.iter().filter(|node| !node.0.left_out);
+        if active.clone().next().is_none() {
+            return self.leave_out();
+        }
+        let sum = active.try_fold(0u64, |sum, node| {
+            let limit = (node.0.count_limit > 0).then_some(node.0.count_limit)?;
+            sum.checked_add(limit)
+        });
+        self.0.count_limit = sum.unwrap_or(0);
+    }
+
     /// The load never does anything, so the progress of the step is that of the
     /// others.
     pub fn leave_out(&mut self) {

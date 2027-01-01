@@ -23,14 +23,14 @@ pub(super) fn check(loads: &[ValidatedLoad]) -> Result<(), StepError> {
             return Err("every load of a step needs an item.output.file of its own".into());
         }
     }
-    // The last load of a pipeline lists the objects that the first one names.
+    // The last load of a pipeline lists the names that the first one uses.
     if let [first, .., last] = loads
         && last.place.handed()
         && last.output.is_some()
         && let longest = first.items.longest_path(first.limits.count)
-        && let Some(name) = longest.or_else(|| first.items.destination())
+        && let Some(name) = longest.or_else(|| first.items.base_path())
     {
-        check_listed(&name).map_err(|reason| first.place.explain(reason.into()))?;
+        check_listed(&name, first.op).map_err(|reason| first.place.explain(reason.into()))?;
     }
     Ok(())
 }

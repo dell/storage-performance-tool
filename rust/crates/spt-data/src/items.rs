@@ -364,9 +364,11 @@ impl ItemPlan {
         Some(path)
     }
 
-    /// For new objects with the names of a list: what comes before each.
-    pub fn destination(&self) -> Option<String> {
-        if self.ring.is_none() || !self.has_inventory() {
+    /// For the names of an item list: what comes before each, or for existing
+    /// objects before each that has no path of its own.
+    pub fn base_path(&self) -> Option<String> {
+        let listed = matches!(self.source, Input::File(_) | Input::Received(_));
+        if !listed && (self.ring.is_none() || !self.has_inventory()) {
             return None;
         }
         let mut path = String::new();

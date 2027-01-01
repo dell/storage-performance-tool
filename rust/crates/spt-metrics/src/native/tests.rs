@@ -397,6 +397,21 @@ fn loads_of_a_step_show_their_own_limits_and_one_progress() {
             assert_eq!(load.0.count_limit, limit);
         }
     }
+    // Each participant has its own share of the operations and the objects.
+    for (shares, limit) in [
+        ([(4, 4), (4, 3), (2, 3)], 9),
+        ([(0, 4), (0, 3), (0, 3)], 10),
+        ([(4, 4), (4, 0), (2, 9)], 6),
+    ] {
+        let nodes = shares.map(|(own, objects)| {
+            let mut node = MetricsConfig::parse(&count(own)).unwrap();
+            node.bound(Some(objects), false);
+            node
+        });
+        let mut fleet = MetricsConfig::parse(&count(10)).unwrap();
+        fleet.bound_by(&nodes.each_ref());
+        assert_eq!(fleet.0.count_limit, limit);
+    }
     // One that never does anything does not hold up the others.
     for (idle, other, step) in [(count(40), count(40), 100), (none(), count(40), 100)] {
         let mut metrics = loads(&[(idle, 0), (other, 40)]);
@@ -404,6 +419,7 @@ fn loads_of_a_step_show_their_own_limits_and_one_progress() {
         let rows = Rows::of(&metrics).json();
         assert_eq!(rows[0]["completion_percent"], 0);
         assert_eq!(rows[1]["overall_completion_percent"], step);
+        assert_eq!(rows[1]["overall_unbounded"], false);
     }
     // A single load of such a step is still one of several.
     assert!(Rows::of(&loads(&[(none(), 1)])).json().is_array());
