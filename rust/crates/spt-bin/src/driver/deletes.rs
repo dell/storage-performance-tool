@@ -262,7 +262,8 @@ impl Deletes {
             Some(to.get()?.saturating_duration_since(*from.get()?))
         };
         Times {
-            elapsed: (self.started.get()).map(|start| now.saturating_duration_since(*start)),
+            // A start after `now` is not known yet.
+            elapsed: (self.started.get()).and_then(|start| now.checked_duration_since(*start)),
             scheduled: between(&self.started, &self.closed),
             drain: between(&self.closed, &self.ended),
             looked: self.looked.each_ref().map(|looked| looked.get().copied()),
