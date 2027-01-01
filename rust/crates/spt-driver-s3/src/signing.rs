@@ -304,6 +304,13 @@ mod tests {
     use std::time::{Duration, UNIX_EPOCH};
 
     #[test]
+    fn a_path_stays_in_its_line() {
+        let mut out = String::new();
+        crate::encode::<true>("/b\r\n ?/ü", &mut out);
+        assert_eq!(out, "/b%0D%0A%20%3F/%C3%BC");
+    }
+
+    #[test]
     fn a_range_is_sent_without_a_signature() {
         let credentials = |version| Credentials {
             uid: "user".into(),

@@ -290,17 +290,16 @@ async fn reject_invalid_operations_before_network_access() {
         ("GET", "/bucket/key", "body"),
         ("PUT", "//key", ""),
         ("HEAD", "/bucket/key", "body"),
-        ("GET", "/bucket\r\n/obj", ""),
         ("GET", "/bucket/", ""),
     ] {
         assert!(client.request(method, path, body.as_bytes()).await.is_err());
     }
-    assert!(
-        client
-            .request("PUT", &format!("/bucket/{}", "a".repeat(1025)), b"")
-            .await
-            .is_err()
-    );
+    for path in [
+        format!("/bucket/{}", "a".repeat(1025)),
+        format!("/{}/obj", "a".repeat(256)),
+    ] {
+        assert!(client.request("PUT", &path, b"").await.is_err());
+    }
     assert!(
         timeout(Duration::from_millis(20), listener.accept())
             .await
