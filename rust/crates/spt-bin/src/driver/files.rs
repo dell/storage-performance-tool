@@ -118,7 +118,8 @@ impl Plan {
     pub(crate) fn first_error(&self) -> Option<String> {
         let file = self.files.as_ref().and_then(|files| files.error.get());
         let storage = || Some(self.storage_error.get()?.to_string());
-        file.cloned().or_else(storage)
+        let tables = || self.tables.as_ref()?.first_error();
+        file.cloned().or_else(storage).or_else(tables)
     }
 }
 

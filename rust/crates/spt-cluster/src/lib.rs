@@ -212,6 +212,11 @@ impl<'a> LinearPlan<'a> {
             } else if let Some(seed) = self.random_seeds.get(index) {
                 changes["item-naming-seed"] = json!(seed);
             }
+            if let Some(first) = self.first_table(index) {
+                changes["item-naming-type"] = json!("serial");
+                changes["item-naming-step"] = json!(1);
+                changes["item-naming-seed"] = json!(first);
+            }
             if self.slice_endpoints {
                 let endpoints = self.base.values()["storage"]["net"]["node"]["addrs"]
                     .as_array()
@@ -224,6 +229,28 @@ impl<'a> LinearPlan<'a> {
         }
         slice.merge(&changes)?;
         Ok(slice)
+    }
+
+    /// The first table that a participant creates for a measurement of the
+    /// catalog. The step numbers them, and its table bucket has to have each
+    /// of them, so the participants follow each other.
+    fn first_table(&self, index: usize) -> Option<u64> {
+        let v = self.base.values();
+        let tables = &v["storage"]["s3tables"];
+        if !spt_core::uses_tables(v) || tables["opMode"] != "catalogSeed" {
+            return None;
+        }
+        let naming = &v["item"]["naming"];
+        let serial = naming["type"].as_str()?.eq_ignore_ascii_case("serial");
+        let first = naming["seed"].as_u64().filter(|_| serial).unwrap_or(0);
+        let before = if self.count.total > 0 {
+            (0..index).map(|index| self.count.at(index)).sum()
+        } else {
+            // Nobody knows how far each of them gets.
+            let all = tables["namespaceCount"].as_u64()? * tables["tablesPerNamespace"].as_u64()?;
+            all / self.participants().len() as u64 * index as u64
+        };
+        Some(first + before)
     }
 }
 

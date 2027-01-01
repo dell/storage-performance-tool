@@ -25,6 +25,8 @@ pub(super) enum Workload {
     Delete,
     /// List the objects of a bucket, or those below a prefix.
     List,
+    /// Append to an Iceberg table in S3 Tables, or measure its compaction or the catalog.
+    Tables,
 }
 
 impl Workload {
@@ -42,7 +44,7 @@ impl Workload {
 #[command(
     name = "spt run",
     bin_name = "spt run",
-    about = "Run a local or distributed benchmark. S3 runs require endpoints, credentials and a bucket, except for a delete whose --items-file names the buckets.",
+    about = "Run a local or distributed benchmark. S3 runs require endpoints, credentials and a bucket, except for tables and for a delete whose --items-file names the buckets.",
     args_override_self = true
 )]
 pub(super) struct Flags {
@@ -64,7 +66,10 @@ pub(super) struct Flags {
         "versions", "defer_verification", "allow_empty_selection", "integrity_max_console_failures",
         "integrity_runtime_identity_tier",
         "delete_batch_size", "delete_existing", "allow_empty_prefix", "max_failed_objects", "max_failure_percent",
-        "failure_budget_grace", "validate_inventory", "verify", "verification_timeout"
+        "failure_budget_grace", "validate_inventory", "verify", "verification_timeout",
+        "test_vector", "table_bucket", "namespace", "table_name", "concurrent_writers", "commit_freq_ms",
+        "target_file_size", "ingest_file_size", "total_ingest", "namespace_count", "tables_per_ns",
+        "read_concurrency", "compaction_timeout", "no_provision"
     ])]
     pub scenario: Option<PathBuf>,
     /// S3 HTTP(S) URLs, comma-separated or repeated (S3_ENDPOINTS or S3_ENDPOINT).
@@ -150,6 +155,8 @@ pub(super) struct Flags {
     pub integrity: super::verification::IntegrityFlags,
     #[command(flatten)]
     pub delete: super::delete::DeleteFlags,
+    #[command(flatten)]
+    pub tables: super::tables::TableFlags,
     #[arg(long)]
     pub read_phase_pause_seconds: Option<u64>,
     #[arg(long)]

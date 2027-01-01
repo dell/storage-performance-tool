@@ -1,0 +1,20 @@
+[package]
+name = "spt-driver-s3-tables"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+apache-avro = { version = "0.23", default-features = false }
+bytes = "1"
+fastrand = "2"
+# Files are written without compression, and never read.
+parquet = { version = "60.2", default-features = false }
+serde_json.workspace = true
+spt-driver-s3 = { path = "../spt-driver-s3" }
+tokio.workspace = true
+uuid = { version = "1", features = ["v4"] }
+
+[lints]
+workspace = true

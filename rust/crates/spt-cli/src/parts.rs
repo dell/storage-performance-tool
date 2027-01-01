@@ -46,6 +46,12 @@ pub(super) struct Whole {
 }
 
 impl PartFlags {
+    pub fn is_given(&self) -> bool {
+        self.part_size.is_some()
+            || self.mpu_concurrent_objects.is_some()
+            || self.mpu_concurrent_parts.is_some()
+    }
+
     /// `whole` is set for a run that does not use a part size. `objects` is
     /// the size of its objects, and whether the user has given it.
     pub fn resolve(
@@ -174,6 +180,7 @@ impl Whole {
             Workload::Delete => ("delete", "its seed sends single PUTs"),
             Workload::Mock => ("mock", NOTHING),
             Workload::List => ("list", NOTHING),
+            // Tables does not get here.
             _ => return None,
         };
         Some(Self {

@@ -4,6 +4,7 @@ use crate::driver::{
     paths::evidence::{self, End, Requests},
     ranges::evidence as ranges,
     split::{self, Split},
+    tables,
 };
 use serde_json::{Value, json};
 use spt_core::WorkerFile;
@@ -19,7 +20,7 @@ use std::{
 pub(crate) const HEADER: &str = "schema_version,engine_run_id,step_id,worker_id,contexts,terminal,selected,accepted,failed,unattempted,unresolved,terminal_results,generator_buffered,driver_queued,in_flight";
 
 /// What a step writes into its directory, beside the files of its workers.
-const RESULTS: [&str; 19] = [
+const RESULTS: [&str; 20] = [
     "config.yaml",
     "custody.json",
     "engine.build.json",
@@ -39,6 +40,7 @@ const RESULTS: [&str; 19] = [
     split::PARTS,
     "range.read.csv",
     "result.xml",
+    tables::METRICS,
 ];
 
 /// Create the directory of a step with its settings, of which a step with
@@ -350,11 +352,9 @@ pub(crate) fn finish(
             .unwrap_or("prefer");
         let paths = step.paths.iter().flat_map(|p| p.clients());
         let evidence = step.client.iter().chain(paths);
-        negotiations.extend(
-            evidence
-                .flat_map(|cfg| cfg.tls_evidence())
-                .map(|e| (mode, e)),
-        );
+        let tables = step.plan.tables.iter().flat_map(|t| t.tls_evidence());
+        let evidence = evidence.flat_map(|cfg| cfg.tls_evidence()).chain(tables);
+        negotiations.extend(evidence.map(|e| (mode, e)));
     }
     for (mode, evidence) in negotiations {
         let notes = [

@@ -75,6 +75,11 @@ pub fn uses_sdk(values: &serde_json::Value) -> bool {
     values["storage"]["driver"]["type"] == "s3-aws"
 }
 
+/// Whether a step works on Iceberg tables in S3 Tables, and not on objects.
+pub fn uses_tables(values: &serde_json::Value) -> bool {
+    values["storage"]["driver"]["type"] == "s3-tables"
+}
+
 /// Whether payloads may use RDMA. Such a step always runs on bound NIC
 /// paths, even without a NIC Set. Disabling RDMA leaves the plain S3 driver.
 pub fn uses_rdma(values: &serde_json::Value) -> bool {

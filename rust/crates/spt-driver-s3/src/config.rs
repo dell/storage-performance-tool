@@ -577,6 +577,7 @@ impl ClientConfig {
         } else {
             normalized
                 .strip_prefix("s3.")
+                .or_else(|| normalized.strip_prefix("s3tables."))
                 .and_then(|h| h.strip_suffix(".amazonaws.com"))
                 .filter(|r| !r.contains('.'))
         };

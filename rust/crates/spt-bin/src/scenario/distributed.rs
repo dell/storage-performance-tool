@@ -9,7 +9,7 @@ mod receipt;
 mod uploads;
 
 use super::*;
-use crate::driver::{buckets, ranges::evidence::HEADER as RANGES};
+use crate::driver::{buckets, ranges::evidence::HEADER as RANGES, tables::Merged};
 use custody::Sum;
 use deletes::Deletion;
 use objects::Objects;
@@ -785,6 +785,7 @@ impl Collection {
         let mut lifecycle = format!("{}\n", artifacts::HEADER);
         let mut range_rows = String::new();
         let mut uploads = Uploads::new(dir);
+        let mut tables = Merged::default();
         let mut in_buckets = Vec::with_capacity(slots.len());
         for (i, ((name, idle), slot)) in planned.into_iter().zip(slots).enumerate() {
             let expected = Expected {
@@ -841,6 +842,9 @@ impl Collection {
             }
             if let Some(evidence) = &mut worker {
                 uploads.add(i, &name, evidence)?;
+                if let Some(file) = evidence.files.remove(&Artifact::Tables) {
+                    tables.add(dir, i, file)?;
+                }
             }
             if let Some(mut events) = receipt.events {
                 events["worker_id"] = json!(i.to_string());
@@ -895,6 +899,7 @@ impl Collection {
             inputs.push((name, receipt.measurement));
         }
         uploads.finish()?;
+        tables.leave(dir)?;
         for output in outputs.iter_mut().flatten() {
             if let Output::Items(out) = output {
                 out.flush()?;

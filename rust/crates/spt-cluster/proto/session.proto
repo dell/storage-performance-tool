@@ -155,6 +155,7 @@ enum Artifact {
   BUCKETS = 20;
   MULTIPART = 21;
   MULTIPART_LIFECYCLE = 22;
+  TABLES = 23;
 }
 message Fetch {
   Artifact artifact = 1;

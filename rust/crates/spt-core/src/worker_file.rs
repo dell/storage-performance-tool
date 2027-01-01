@@ -17,6 +17,7 @@ pub enum WorkerFile {
     RangeRead,
     Multipart,
     MultipartLifecycle,
+    Tables,
 }
 
 impl WorkerFile {
@@ -37,6 +38,7 @@ impl WorkerFile {
             Self::RangeRead => ("range.read", "csv"),
             Self::Multipart => ("parts.upload", "csv"),
             Self::MultipartLifecycle => ("multipart.lifecycle", "csv"),
+            Self::Tables => ("tables.metrics", "log"),
         }
     }
 
@@ -66,6 +68,7 @@ impl WorkerFile {
             Self::RangeRead,
             Self::Multipart,
             Self::MultipartLifecycle,
+            Self::Tables,
         ]
         .into_iter()
         .find(|kind| kind.parts() == (stem, ext))?;

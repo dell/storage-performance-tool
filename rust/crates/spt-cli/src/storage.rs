@@ -30,15 +30,6 @@ impl Flags {
         if let Some(several) = &several {
             run.notes.push(several.note());
         }
-        let endpoints: Vec<_> = if self.endpoints.is_empty() {
-            env.get("S3_ENDPOINTS")
-                .or(env.get("S3_ENDPOINT"))
-                .ok_or("missing --endpoints or S3_ENDPOINTS")?
-                .split(',')
-                .collect()
-        } else {
-            self.endpoints.iter().map(String::as_str).collect()
-        };
         let mut interfaces = self
             .interfaces
             .as_deref()
@@ -88,15 +79,39 @@ impl Flags {
                     .into(),
             );
         }
+        self.reach(env, run, bound)?;
+        run.engine_args.extend(selection);
+        run.engine_args.push(format!(
+            "--storage-targetBucket-provision={}",
+            self.provision_target_bucket
+        ));
+        Ok(Target {
+            bucket,
+            several,
+            driver: driver.name(),
+        })
+    }
+
+    /// Say where the storage is, and who asks. Requests over `bound` routes
+    /// need the port of each endpoint.
+    pub fn reach(&self, env: &Environment, run: &mut Run, bound: bool) -> Result<(), String> {
+        let endpoints: Vec<_> = if self.endpoints.is_empty() {
+            env.get("S3_ENDPOINTS")
+                .or(env.get("S3_ENDPOINT"))
+                .ok_or("missing --endpoints or S3_ENDPOINTS")?
+                .split(',')
+                .collect()
+        } else {
+            self.endpoints.iter().map(String::as_str).collect()
+        };
         let (tls, nodes) = parse_nodes(&endpoints)?;
         let given = endpoints.iter().filter(|e| !e.trim().is_empty());
         // Otherwise a repeated endpoint is the same one.
-        if !selection.is_empty() && nodes.len() < given.count() {
+        if nodes.len() < given.count() && !self.selection.settings()?.is_empty() {
             return Err(
                 "--endpoint-selection requires that no entry of --endpoints is there twice".into(),
             );
         }
-        run.engine_args.extend(selection);
         let port = nodes[0].1;
         let common = !bound && nodes.iter().all(|node| node.1 == port);
         let addresses = nodes.into_iter().map(|(name, port)| {
@@ -138,19 +153,11 @@ impl Flags {
             format!("--storage-auth-uid={uid}"),
             format!("--storage-auth-secret={secret}"),
             format!("--storage-auth-version={version}"),
-            format!(
-                "--storage-targetBucket-provision={}",
-                self.provision_target_bucket
-            ),
         ]);
         if let Some(region) = self.region.as_deref().or(env.get("S3_REGION")) {
             run.engine_args.push(format!("--storage-region={region}"));
         }
-        Ok(Target {
-            bucket,
-            several,
-            driver: driver.name(),
-        })
+        Ok(())
     }
 }
 

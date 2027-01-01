@@ -12,6 +12,7 @@ pub mod range;
 pub mod rdma;
 pub mod sdk;
 mod select;
+pub mod service;
 mod signing;
 mod special;
 

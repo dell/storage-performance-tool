@@ -11,7 +11,8 @@ use std::fmt::{self, Display, Write};
 use std::sync::Arc;
 use std::time::SystemTime;
 
-const EMPTY_HASH: &str = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+pub(super) const EMPTY_HASH: &str =
+    "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
 const V4_HEADERS: &str = "host;x-amz-content-sha256;x-amz-date";
 
 pub(super) struct Credentials {
@@ -62,7 +63,7 @@ fn derive(key: &hmac::Key, value: &[u8]) -> hmac::Key {
     hmac::Key::new(hmac::HMAC_SHA256, hmac::sign(key, value).as_ref())
 }
 
-fn hex256(value: &[u8]) -> [u8; 64] {
+pub(super) fn hex256(value: &[u8]) -> [u8; 64] {
     let mut out = [0; 64];
     hex::encode_to_slice(value, &mut out).expect("SHA-256 is 32 bytes");
     out

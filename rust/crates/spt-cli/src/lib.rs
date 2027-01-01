@@ -12,6 +12,7 @@ mod rdma;
 mod selection;
 pub mod status;
 mod storage;
+mod tables;
 pub mod verification;
 pub mod verify;
 
@@ -89,7 +90,7 @@ pub fn parse(args: &[String]) -> Result<Run, String> {
 fn flags(args: &[String]) -> Result<Flags, String> {
     if args.first().map(String::as_str) != Some("run") {
         return Err(
-            "expected spt run write, read, mixed, write-verify, read-verify, delete, list, mock or --scenario FILE.js"
+            "expected spt run write, read, mixed, write-verify, read-verify, delete, list, tables, mock or --scenario FILE.js"
                 .into(),
         );
     }
@@ -217,7 +218,7 @@ impl Flags {
             return Ok(run);
         }
         let workload = self.workload.ok_or(
-            "expected write, read, mixed, write-verify, read-verify, delete, list, mock or --scenario FILE.js",
+            "expected write, read, mixed, write-verify, read-verify, delete, list, tables, mock or --scenario FILE.js",
         )?;
         let verification = self.verification_options(workload, &env)?;
         let deletion = self.deletion_options(workload)?;
@@ -242,8 +243,10 @@ impl Flags {
         }
         let target = if workload == Workload::Mock {
             self.rdma.check(self.s3_driver.as_deref(), &env)?;
-            self.check_mock_buckets()?;
+            self.check_no_bucket_set(workload)?;
             None
+        } else if workload == Workload::Tables {
+            Some(self.table_service(&env, &mut run)?)
         } else {
             Some(self.s3(&env, &mut run, workload)?)
         };
@@ -310,6 +313,12 @@ impl Flags {
         overrides: &[String],
         run: &mut Run,
     ) -> Result<Parts, String> {
+        if workload == Workload::Tables {
+            return Ok(Parts::default());
+        }
+        if let Some(flag) = self.tables.given() {
+            run.warnings.push(format!("ignoring {flag} outside tables"));
+        }
         if workload != Workload::Mixed {
             if self.mixed.read_items_file.is_some() {
                 run.warnings.push(

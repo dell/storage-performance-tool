@@ -32,6 +32,8 @@ pub fn build() -> EngineBuildInfo {
             any(target_arch = "x86_64", target_arch = "aarch64")
         ))]
         "s3-rdma",
+        #[cfg(feature = "s3-tables")]
+        "s3-tables",
         #[cfg(all(
             target_os = "linux",
             any(target_arch = "x86_64", target_arch = "aarch64")

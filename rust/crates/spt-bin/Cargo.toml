@@ -10,9 +10,10 @@ name = "spt"
 path = "src/main.rs"
 
 [features]
-default = ["rdma", "s3-aws"]
+default = ["rdma", "s3-aws", "s3-tables"]
 rdma = ["dep:spt-driver-rdma", "spt-config/rdma"]
 s3-aws = ["dep:spt-driver-s3-aws", "spt-config/s3-aws"]
+s3-tables = ["dep:spt-driver-s3-tables", "spt-config/s3-tables"]
 
 [target.'cfg(all(target_os = "linux", target_env = "gnu", any(target_arch = "x86_64", target_arch = "aarch64")))'.dependencies]
 spt-driver-rdma = { path = "../spt-driver-rdma", optional = true }
@@ -38,6 +39,7 @@ spt-data = { path = "../spt-data" }
 spt-driver-fs = { path = "../spt-driver-fs" }
 spt-driver-s3 = { path = "../spt-driver-s3" }
 spt-driver-s3-aws = { path = "../spt-driver-s3-aws", optional = true }
+spt-driver-s3-tables = { path = "../spt-driver-s3-tables", optional = true }
 spt-engine = { path = "../spt-engine" }
 spt-integrity = { path = "../spt-integrity" }
 spt-js = { path = "../spt-js" }

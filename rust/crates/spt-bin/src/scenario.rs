@@ -8,6 +8,7 @@ use crate::{
         deletes as removal, integrity, listing, mixed, pace, ranges,
         selecting::Selecting,
         split, stages,
+        tables::Tables,
     },
     settings,
 };
@@ -202,6 +203,8 @@ struct ValidatedLoad {
     versions: bool,
     /// The objects are files.
     files: bool,
+    /// What the step works on, if not on objects.
+    tables: Option<Arc<Tables>>,
     /// The requests are for the tags of objects.
     tags: bool,
     target: Option<driver::TargetSettings>,
@@ -576,6 +579,7 @@ impl ValidatedLoad {
         driver::buckets::validate(v, op, kind)?;
         driver::special::validate(v, op, kind)?;
         driver::files::validate(v, op)?;
+        driver::tables::validate(v, op, kind)?;
         metrics = driver::buckets::measure(metrics, v)?;
         let ranges = ranges::Settings::parse(v, op, kind)?;
         let split = split::Settings::parse(v, op, kind)?;
@@ -701,6 +705,7 @@ impl ValidatedLoad {
             _ => output.filter(|_| !place.hands_over()),
         };
         let target = driver::TargetSettings::from_config(v, op)?;
+        let tables = Tables::open(v)?;
         if target.is_some() && !items.has_inventory() {
             let mut prefix = String::new();
             items.preview_path(None, &mut prefix)?;
@@ -750,6 +755,7 @@ impl ValidatedLoad {
             versions: spt_core::versions::are_used(v),
             tags: target.is_some() && driver::special::has_tags(v),
             files: driver::files::are_used(v),
+            tables,
             target,
             listed: output.is_some() || received.listed,
             output,
@@ -942,6 +948,7 @@ impl ValidatedLoad {
             mock_root,
             versions,
             files,
+            tables,
             target,
             output,
             tags: _,
@@ -950,6 +957,9 @@ impl ValidatedLoad {
             byte_limit,
             metrics,
         } = self;
+        if let Some(tables) = &tables {
+            tables.ready().map_err(StepError::Configuration)?;
+        }
         let inventory = items.has_inventory();
         // New items never repeat.
         let repeats = recycle && inventory;
@@ -1076,6 +1086,7 @@ impl ValidatedLoad {
             versions,
             storage_error: OnceLock::new(),
             files: files.then(Default::default),
+            tables,
             mix: mix.map(|mix| mix.with_shards(limits.shards)),
             stage: None,
             deletes: deletes.map(|deletes| deletes.with_shards(limits.shards)),
@@ -1225,6 +1236,10 @@ impl PreparedStep {
             artifacts::note(&directory, &id, &client.introduction())
                 .map_err(|_| "cannot write the notes of the step")?;
         }
+        if let Some(tables) = &plan.tables {
+            artifacts::note(&directory, &id, &tables.introduction())
+                .map_err(|_| "cannot write the notes of the step")?;
+        }
         split::note(&directory, &id, &redacted, plan.op, kind)?;
         let listing = evidence.as_ref().and_then(|e| e.listing.as_ref());
         if let Some((listing, client)) = listing.zip(client.as_ref()) {
@@ -1288,6 +1303,8 @@ impl PreparedStep {
             }
         } else if step.plan.mix.is_some() {
             load.engage(Arc::new(mixed::Mixed(step.clone())))?
+        } else if let Some(tables) = &step.plan.tables {
+            driver::tables::run(&step, tables, limits, cancel)?
         } else {
             load.engage(step.clone())?
         };
@@ -1297,6 +1314,8 @@ impl PreparedStep {
         let notes = step.client.iter().flat_map(|client| client.summary());
         let shards = step.plan.shards.as_ref();
         let notes = notes.chain(shards.and_then(|s| s.summary()));
+        let tables = step.plan.tables.iter();
+        let notes = notes.chain(tables.flat_map(|tables| tables.summary()));
         let notes: Vec<_> = notes.chain(late).collect();
         artifacts::note(&step.directory, &id, &notes)
             .map_err(|_| "cannot write the notes of the step")?;
@@ -1322,6 +1341,11 @@ impl PreparedStep {
         };
         artifacts::finish(&step.directory, &id, &[load], &report, found)
             .map_err(|_| "cannot write terminal evidence")?;
+        if let Some(tables) = &step.plan.tables {
+            tables
+                .leave(&step.directory)
+                .map_err(|_| "cannot write the metrics of the tables")?;
+        }
         flushed.map_err(|_| "cannot flush item handoff")?;
         let (ok, failed, _) = step.metrics.totals();
         let totals = report.totals;

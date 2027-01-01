@@ -257,6 +257,7 @@ pub fn validate_seeds(inputs: &[StepInput], load: usize) -> Result<()> {
             }
         };
         if creates
+            && !spt_core::uses_tables(v)
             && naming["type"]
                 .as_str()
                 .unwrap_or("random")
@@ -823,6 +824,7 @@ async fn collect(control: &mut Controller, step: u64) -> Result<BTreeMap<Artifac
         RangeRead,
         Multipart,
         MultipartLifecycle,
+        Tables,
         DeleteJournal,
         DeleteMarks,
         Buckets,

@@ -121,6 +121,49 @@ fn normalizes_ports_and_groups_endpoints_in_order() {
 }
 
 #[test]
+fn participants_number_the_tables_of_a_catalog_one_after_the_other() {
+    let first = |flags: &[&str]| {
+        let mut all = vec![
+            "--load-step-id=seed",
+            "--storage-driver-type=s3-tables",
+            "--storage-s3tables-opMode=catalogSeed",
+            "--storage-s3tables-namespaceCount=3",
+            "--storage-s3tables-tablesPerNamespace=10",
+            "--load-step-node-addrs=one,two",
+        ];
+        all.extend(flags);
+        let base = config(&all);
+        let plan = LinearPlan::new(&base).unwrap();
+        let naming = |index| plan.slice(index).unwrap().values()["item"]["naming"].clone();
+        (0..3).map(naming).collect::<Vec<_>>()
+    };
+    let seeds = |flags: &[&str]| {
+        let naming = first(flags);
+        let serial = |naming: &Value| naming["type"] == "serial" && naming["step"] == 1;
+        assert!(naming.iter().all(serial), "{naming:?}");
+        let seeds = naming.iter().map(|naming| naming["seed"].as_u64().unwrap());
+        seeds.collect::<Vec<_>>()
+    };
+    assert_eq!(seeds(&["--load-op-limit-count=30"]), [0, 10, 20]);
+    assert_eq!(seeds(&["--load-op-limit-count=8"]), [0, 3, 6]);
+    // Without a count, each of them has an even part of all tables.
+    assert_eq!(seeds(&["--load-op-limit-count=0"]), [0, 10, 20]);
+    let after = ["--item-naming-type=serial", "--item-naming-seed=100"];
+    assert_eq!(seeds(&after), [100, 110, 120]);
+    // Only this kind of step has such numbers.
+    for other in [
+        "--storage-s3tables-opMode=tableCatalog",
+        "--storage-driver-type=s3",
+    ] {
+        assert!(
+            first(&[other])
+                .iter()
+                .all(|naming| naming["type"] == "random")
+        );
+    }
+}
+
+#[test]
 fn rejects_ambiguous_or_unsafe_inputs_without_echoing_values() {
     let cases: &[(&[&str], &str)] = &[
         (

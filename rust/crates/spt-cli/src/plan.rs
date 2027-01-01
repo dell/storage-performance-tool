@@ -19,6 +19,7 @@ impl Flags {
         } = options;
         let deletes = deletion.is_some();
         let object_size = self.object_size(workload);
+        let hosts = run.fleet.as_ref().map_or(1, |fleet| fleet.hosts.len());
         let save_items = self.save_items == Some(true);
         let read = workload == Workload::Read;
         let mock = workload == Workload::Mock;
@@ -69,6 +70,16 @@ impl Flags {
         }
         if self.object_count != 0 && self.duration.is_some() {
             return Err("cannot specify both --object-count and --duration".into());
+        }
+        if workload == Workload::Tables {
+            let plan = Plan {
+                run,
+                shared: json!({}),
+                base: Value::Null,
+                names,
+                pause_seconds: 0,
+            };
+            return self.benchmark_tables(plan, hosts as u64);
         }
         if let Some(limit) = &self.duration {
             check_duration(limit)?;
@@ -121,7 +132,6 @@ impl Flags {
                 base = shared["item"]["output"].clone();
             }
         }
-        let hosts = run.fleet.as_ref().map_or(1, |fleet| fleet.hosts.len());
         let shards = match self.prefix_shards.unwrap_or(-1) {
             -1 if mock
                 || (from_file && !mixed)
@@ -393,7 +403,7 @@ impl Plan<'_> {
     }
 }
 
-fn check_duration(duration: &str) -> Result<(), String> {
+pub(super) fn check_duration(duration: &str) -> Result<(), String> {
     match spt_core::parse_duration(duration) {
         Some(value) if !value.is_zero() => Ok(()),
         _ => Err("invalid --duration. Use a positive duration such as 30s or 5m".into()),

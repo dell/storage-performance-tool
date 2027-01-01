@@ -21,6 +21,7 @@ pub(crate) mod selecting;
 pub(crate) mod special;
 pub(crate) mod split;
 pub(crate) mod stages;
+pub(crate) mod tables;
 use serde_json::Value;
 use spt_api::Publisher;
 use spt_core::{OpType, StepKind, versions};
@@ -56,6 +57,8 @@ pub struct Plan {
     pub storage_error: OnceLock<RequestError>,
     /// Only if the objects are files.
     pub files: Option<files::Files>,
+    /// Only if the step works on tables.
+    pub tables: Option<Arc<tables::Tables>>,
     pub mix: Option<mixed::Mix>,
     /// Only if the step has several loads.
     pub stage: Option<stages::Stage>,
@@ -601,6 +604,7 @@ impl TargetSettings {
         }
         match v["storage"]["driver"]["type"].as_str() {
             Some("dummy-mock" | "fs") => return Ok(None),
+            _ if spt_core::uses_tables(v) => return Ok(None),
             _ if s3 && op == OpType::Noop => return Ok(None),
             _ if s3 => {}
             _ => return Err("driver unavailable in the native single-node build".into()),

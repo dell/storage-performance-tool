@@ -114,6 +114,7 @@ pub fn verify(v: &Value, trusted: bool, kind: StepKind) -> Result<(), String> {
     let driver = v["storage"]["driver"]["type"].as_str();
     if !matches!(driver, Some("dummy-mock" | "fs" | "s3" | "s3-rdma"))
         && !(cfg!(feature = "s3-aws") && spt_core::uses_sdk(v))
+        && !(cfg!(feature = "s3-tables") && spt_core::uses_tables(v))
     {
         return Err("storage driver unavailable in the native single-node build".into());
     }

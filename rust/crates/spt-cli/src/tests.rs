@@ -1720,3 +1720,158 @@ fn several_buckets_need_a_workload_that_creates_objects() {
     let error = resolve("run write --bucket-count 2", env).err().unwrap();
     assert_eq!(error, "missing or invalid --bucket or S3_BUCKET");
 }
+
+#[test]
+fn tables_runs_have_the_phases_of_v5() {
+    let steps = |line: &str| {
+        let run = resolve(line, s3_env()).unwrap();
+        let steps = run.steps.iter().map(|step| {
+            assert_eq!((step.class.as_str(), step.pause_seconds), ("Load", 0));
+            let v = &step.overlay;
+            let storage = &v["storage"];
+            assert_eq!(storage["driver"]["type"], "s3-tables");
+            let id = step.id().unwrap().rsplit('-').next().unwrap().to_owned();
+            let own = storage["s3tables"].clone();
+            let limit = [&v["load"]["op"]["limit"], &v["load"]["step"]["limit"]];
+            let limit = limit.into_iter().find(|limit| !limit.is_null()).unwrap();
+            let op = v["load"]["op"]["type"].as_str().unwrap().to_owned();
+            let lanes = storage["driver"]["limit"]["concurrency"].as_u64().unwrap();
+            (id, op, lanes, limit.clone(), own)
+        });
+        (steps.collect::<Vec<_>>(), run)
+    };
+    let table = |mode: &str, more: Value| {
+        let mut all = json!({"bucket":"spt-tables","namespace":"default","tableName":"spt_bench","opMode":mode});
+        let more = more.as_object().into_iter().flatten();
+        more.for_each(|(key, value)| all[key] = value.clone());
+        all
+    };
+    let phase = |name: &str, op: &str, lanes: u64, limit: Value, own: Value| {
+        (name.to_owned(), op.to_owned(), lanes, limit, own)
+    };
+    let provision = |own: Value| phase("provision", "noop", 1, json!({"count":1}), own);
+    let (found, run) = steps("run tables");
+    assert!(run.warnings.is_empty() && !run.rdma, "{:?}", run.warnings);
+    let args = run.engine_args.join(" ");
+    assert!(
+        args.contains("--storage-net-node-addrs=store.example")
+            && args.contains("--storage-auth-version=4")
+            && !args.contains("bucket"),
+        "{args}"
+    );
+    let commits = json!({"commitFreqMs":500,"targetFileSizeBytes":67_108_864});
+    let write = table("tableWrite", commits);
+    let expected = [
+        provision(table("provision", json!({}))),
+        phase("write", "create", 10, json!({"time":"5m"}), write),
+    ];
+    assert_eq!(found, expected);
+
+    let (found, run) = steps(
+        "run tables --test-vector compaction --no-provision --table-name a_b --concurrent-writers 3 --total-ingest 3GB --ingest-file-size 1MB --compaction-timeout 1h30m -d x",
+    );
+    assert_eq!(run.warnings, ["tables ignores --duration"]);
+    let files = json!({"commitFreqMs":0,"targetFileSizeBytes":1 << 20,"tableName":"a_b"});
+    let merge = json!({"targetFileSizeBytes":67_108_864,"totalIngestBytes":i32::MAX,
+        "compactionPollTimeoutMs":5_400_000,"tableName":"a_b"});
+    let expected = [
+        phase(
+            "write",
+            "create",
+            3,
+            json!({"count":3072}),
+            table("tableWrite", files),
+        ),
+        phase(
+            "compaction",
+            "noop",
+            1,
+            json!({"count":1}),
+            table("tableCompactionPoll", merge),
+        ),
+    ];
+    assert_eq!(found, expected);
+
+    let (found, run) = steps(
+        "run tables --test-vector=catalog --namespace-count 3 --tables-per-ns 4 --read-concurrency 7 -d 30s -t 9 -o x --test-hosts 192.0.2.1,192.0.2.2",
+    );
+    assert_eq!(run.warnings, ["tables ignores --threads, --object-size"]);
+    let all = json!({"namespaceCount":3,"tablesPerNamespace":4});
+    let expected = [
+        phase(
+            "provision",
+            "noop",
+            1,
+            json!({"count":2}),
+            table("provision", all.clone()),
+        ),
+        phase(
+            "seed",
+            "create",
+            10,
+            json!({"count":12}),
+            table("catalogSeed", all.clone()),
+        ),
+        phase(
+            "catalog",
+            "create",
+            7,
+            json!({"time":"30s"}),
+            table("tableCatalog", all),
+        ),
+    ];
+    assert_eq!(found, expected);
+}
+
+#[test]
+fn tables_options_are_checked() {
+    for (more, text) in [
+        (
+            "--test-vector other",
+            "unknown --test-vector: must be tps, compaction, or catalog",
+        ),
+        (
+            "--concurrent-writers 0",
+            "--concurrent-writers must be between 1",
+        ),
+        (
+            "--target-file-size 2GB",
+            "--target-file-size must be smaller than 2GB",
+        ),
+        ("--ingest-file-size 0", "invalid --ingest-file-size"),
+        ("--total-ingest x", "invalid --total-ingest"),
+        (
+            "--compaction-timeout 0s",
+            "--compaction-timeout must be between 1ms and 24 days",
+        ),
+        ("--compaction-timeout 5", "invalid --compaction-timeout"),
+        ("--duration x", "invalid --duration"),
+        (
+            "--duration 5s --object-count 3",
+            "cannot specify both --object-count and --duration",
+        ),
+        (
+            "--interfaces auto",
+            "--interfaces does not support the tables workload",
+        ),
+        (
+            "--endpoint-selection round-robin",
+            "--endpoint-selection does not support the tables workload",
+        ),
+        ("--buckets a,b", "is not supported for tables workload"),
+        (
+            "--bucket-count 2 --bucket a",
+            "is not supported for tables workload",
+        ),
+        ("--prefix a", "--prefix is only supported on"),
+        ("--verify", "--verify is not supported for tables"),
+    ] {
+        let error = resolve(&format!("run tables {more}"), s3_env()).err();
+        let error = error.unwrap_or_default();
+        assert!(error.contains(text), "{more}: {error}");
+    }
+    let run = run("run write --table-bucket a");
+    assert_eq!(run.warnings, ["ignoring --table-bucket outside tables"]);
+    let both = resolve("run --scenario a.js --test-vector tps", s3_env());
+    assert!(both.is_err());
+}

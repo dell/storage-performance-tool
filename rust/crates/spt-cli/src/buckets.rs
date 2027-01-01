@@ -140,15 +140,15 @@ impl Flags {
         self.allow(workload, several, bucket)
     }
 
-    /// A mock run has no buckets, so it cannot have several. It does not care
+    /// A run without buckets for objects cannot have several. It does not care
     /// about one, or about those of the environment.
-    pub(super) fn check_mock_buckets(&self) -> Result<(), String> {
+    pub(super) fn check_no_bucket_set(&self, workload: Workload) -> Result<(), String> {
         let flags = &self.bucket_set;
         let several = flags.bucket_count.is_some()
             || !flags.buckets.is_empty()
             || flags.buckets_file.is_some();
         if several {
-            self.choose_buckets(&Environment::default(), Workload::Mock, &mut Vec::new())?;
+            self.choose_buckets(&Environment::default(), workload, &mut Vec::new())?;
         }
         Ok(())
     }
@@ -214,6 +214,7 @@ impl Flags {
             Workload::ReadVerify => Some("read-verify, which lists a single bucket"),
             Workload::List => Some("list, which lists a single bucket"),
             Workload::Mock => Some("mock workload"),
+            Workload::Tables => Some("tables workload"),
             _ => None,
         };
         if let Some(reason) = reason {

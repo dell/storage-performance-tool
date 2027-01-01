@@ -324,6 +324,7 @@ pub enum Artifact {
     Buckets = 20,
     Multipart = 21,
     MultipartLifecycle = 22,
+    Tables = 23,
 }
 impl Artifact {
     /// String value of the enum field names used in the ProtoBuf definition.
@@ -355,6 +356,7 @@ impl Artifact {
             Self::Buckets => "BUCKETS",
             Self::Multipart => "MULTIPART",
             Self::MultipartLifecycle => "MULTIPART_LIFECYCLE",
+            Self::Tables => "TABLES",
         }
     }
     /// Creates an enum from field names used in the ProtoBuf definition.
@@ -383,6 +385,7 @@ impl Artifact {
             "BUCKETS" => Some(Self::Buckets),
             "MULTIPART" => Some(Self::Multipart),
             "MULTIPART_LIFECYCLE" => Some(Self::MultipartLifecycle),
+            "TABLES" => Some(Self::Tables),
             _ => None,
         }
     }
