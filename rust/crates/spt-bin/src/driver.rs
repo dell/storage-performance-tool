@@ -403,7 +403,8 @@ impl Target {
         .min(Duration::from_secs(30));
         control(budget, "target bucket check timed out", cancel, async {
             let mut client = self.config.client();
-            for (i, bucket) in self.buckets.iter().enumerate() {
+            // The first one last, so nothing is created if another is missing.
+            for (i, bucket) in self.buckets.iter().enumerate().rev() {
                 if client.bucket_exists(bucket).await? {
                     continue;
                 }

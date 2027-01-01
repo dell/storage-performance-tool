@@ -160,6 +160,9 @@ fn a_private_copy_needs_the_announced_rows() {
     assert!(open(json!({}), "READ", 2).is_err());
     assert!(open(json!({}), "CREATE", 3).is_err());
     assert!(open(json!({"item":{"input":{"file":"/x"}}}), "READ", 3).is_err());
+    // The records are complete, so a path for other lists changes nothing.
+    let items = open(json!({"item":{"input":{"path":"/x"}}}), "READ", 3).unwrap();
+    assert_eq!(items.record(2).unwrap(), records[4]);
 }
 
 #[test]

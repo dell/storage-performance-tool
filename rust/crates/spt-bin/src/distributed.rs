@@ -15,8 +15,9 @@ fn resolve(
     hosts: &[&str],
     class: &str,
     overlay: &serde_json::Value,
+    appended: &[serde_json::Value],
 ) -> Result<(Config, StepKind), StepError> {
-    let (mut config, kind) = scenario.resolve(class, overlay)?;
+    let (mut config, kind) = scenario.resolve(class, overlay, appended)?;
     scenario.check_submission(&config)?;
     let node = &config.values()["load"]["step"]["node"];
     let workers = &node["addrs"];
@@ -126,12 +127,12 @@ pub fn resolve_steps(
     }
     let Some(run) = run else {
         return Ok(vec![
-            resolve(scenario, None, &hosts, "Load", &json!({})).map_err(step_error)?,
+            resolve(scenario, None, &hosts, "Load", &json!({}), &[]).map_err(step_error)?,
         ]);
     };
     run.steps
         .iter()
-        .map(|step| resolve(scenario, Some(run), &hosts, &step.class, &step.overlay))
+        .map(|step| resolve(scenario, Some(run), &hosts, &step.class, &step.overlay, &[]))
         .collect::<Result<_, _>>()
         .map_err(step_error)
 }
@@ -355,9 +356,16 @@ impl Execution<'_> {
                 &scenario.home,
                 scenario.trusted,
                 scenario.cancel.clone(),
-                |class, overlay| {
-                    let (config, kind) = resolve(scenario, run, self.hosts, &class, &overlay)
-                        .map_err(StepError::message)?;
+                |load| {
+                    let (config, kind) = resolve(
+                        scenario,
+                        run,
+                        self.hosts,
+                        &load.class,
+                        &load.config,
+                        &load.appended,
+                    )
+                    .map_err(StepError::message)?;
                     let config = spt_cluster::admitted(&config, self.admitted)?;
                     let plan = DistributedStep::validate(&config, &scenario.home, kind)
                         .map_err(StepError::message)?;

@@ -210,6 +210,24 @@ fn runner_checks_final_overlay_and_publishes_after_closing_files() {
         let error = runner.prepare("MixedLoad", &overlay).err().unwrap();
         assert!(error.message().contains("without host files"), "{file}");
     }
+    // As in v5, the last of its loads counts, and only the step has an ID and a time limit.
+    let step = json!({"load-step-id":"mix","load-step-limit-time":"1m","load-op-weights-put":5});
+    let last = json!({"load-step-id":"other","load-step-limit-time":"2m","load-op-limit-count":7});
+    let loads = [
+        json!({"load-op-weights-put":9,"load-op-weights-get":1}),
+        last,
+    ];
+    let (config, _) = runner.resolve("MixedLoad", &step, &loads).unwrap();
+    let load = &config.values()["load"];
+    assert_eq!(load["step"]["id"], "mix");
+    assert_eq!(load["step"]["limit"]["time"], "1m");
+    assert_eq!(load["op"]["limit"]["count"], 7);
+    assert_eq!(
+        (&load["op"]["weights"]["put"], &load["op"]["weights"]["get"]),
+        (&json!(5), &json!(45))
+    );
+    let wrong = [json!({"load-op-weights-post":1}), json!({})];
+    assert!(runner.resolve("MixedLoad", &step, &wrong).is_err());
     assert!(runner.script(r#"Load.config({"load-op-limit-count":3,"load-step-id":"denied","item-output-file":"escape"}).run()"#).is_err());
     assert!(!root.path().join("log").exists());
     assert!(snapshots.lock().unwrap().is_empty());

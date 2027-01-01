@@ -26,19 +26,21 @@
         return result;
     }
 
-    function load(name, supported, overlay = {}) {
+    function load(name, supported, overlay = {}, appended = []) {
         function unsupported() {
             throw new Error(name + " is unsupported by the linear scenario runtime");
         }
         function run() {
             if (!supported) unsupported();
-            step(name, encode(overlay));
+            step(name, encode([overlay, appended]));
         }
-        const config = patch => load(name, supported, merge(overlay, JSON.parse(encode(patch))));
         return Object.freeze({
-            config,
-            // As in v5, a mixed step is one load, whatever it is made of.
-            append: name === "MixedLoad" ? config : unsupported,
+            config(patch) {
+                if (appended.length) throw new Error(name + ": config() has to come before append()");
+                return load(name, supported, merge(overlay, JSON.parse(encode(patch))));
+            },
+            append: name !== "MixedLoad" ? unsupported :
+                patch => load(name, supported, overlay, [...appended, merge({}, JSON.parse(encode(patch)))]),
             run,
             start() {
                 // Linear steps block until the engine has actually finished.

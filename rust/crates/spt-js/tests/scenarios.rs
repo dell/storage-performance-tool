@@ -1,5 +1,5 @@
 use serde_json::{Value, json};
-use spt_js::{execute, validate, validate_path};
+use spt_js::{Load, execute, validate, validate_path};
 use std::{
     fs,
     path::{Path, PathBuf},
@@ -63,8 +63,9 @@ fn collect(script: &str, trusted: bool) -> Result<Vec<(String, Value)>, String> 
         Path::new("/scenario"),
         trusted,
         Arc::default(),
-        |class, value| {
-            steps.push((class, value));
+        |load| {
+            assert!(load.appended.is_empty());
+            steps.push((load.class, load.config));
             Ok(())
         },
     )?;
@@ -200,7 +201,7 @@ fn failure_is_terminal_even_if_caught() {
         Path::new("."),
         false,
         Arc::default(),
-        |_, _| {
+        |_| {
             calls += 1;
             Err("step rejected".into())
         },
@@ -211,14 +212,44 @@ fn failure_is_terminal_even_if_caught() {
 }
 
 #[test]
-fn a_mixed_step_merges_what_is_appended() {
-    let script = "MixedLoad.config({load:{op:{limit:{count:16},weights:{put:60}}}})
-        .append({load:{op:{limit:{count:10}}}}).append({load:{op:{weights:{delete:40}}}}).run()";
-    let steps = collect(script, false).unwrap();
-    let load = json!({"load":{"op":{"limit":{"count":10},"weights":{"put":60,"delete":40}}}});
-    assert_eq!(steps, [("MixedLoad".to_owned(), load)]);
-    let error = collect("ReadLoad.append({}).run()", false).unwrap_err();
-    assert!(error.contains("ReadLoad"), "{error}");
+fn appended_settings_stay_apart() {
+    let mut steps = vec![];
+    let script = "const base = MixedLoad.config({a:1}).config({b:{c:2}});
+        const one = base.append({b:{d:3}});
+        one.append({e:4}).run(); one.run(); base.run()";
+    let run = |script: &str, steps: &mut Vec<Load>| {
+        let home = Path::new("/scenario");
+        execute(script, &json!({}), home, false, Arc::default(), |load| {
+            steps.push(load);
+            Ok(())
+        })
+    };
+    run(script, &mut steps).unwrap();
+    let load = |appended: &[Value]| Load {
+        class: "MixedLoad".into(),
+        config: json!({"a":1,"b":{"c":2}}),
+        appended: appended.to_vec(),
+    };
+    let first = json!({"b":{"d":3}});
+    let expected = [
+        load(&[first.clone(), json!({"e":4})]),
+        load(&[first]),
+        load(&[]),
+    ];
+    assert_eq!(steps, expected);
+    for (script, expected) in [
+        ("ReadLoad.append({}).run()", "ReadLoad"),
+        ("MixedLoad.append({}).config({}).run()", "config() has to"),
+        ("MixedLoad.append(7).run()", "configuration object"),
+        (
+            "MixedLoad.append({load:{op:{type:'update'}}}).run()",
+            "unsupported load operation",
+        ),
+    ] {
+        let error = run(script, &mut steps).unwrap_err();
+        assert!(error.contains(expected), "{script}: {error}");
+    }
+    assert_eq!(steps.len(), 3);
 }
 
 #[test]
@@ -271,7 +302,7 @@ fn cancellation_during_javascript_and_host_sleep() {
                 Path::new("."),
                 false,
                 cancel.clone(),
-                |_, _| {
+                |_| {
                     scope.spawn(|| {
                         thread::sleep(Duration::from_millis(30));
                         cancel.store(true, Ordering::Release);
@@ -357,7 +388,7 @@ fn local_commands_stream_redirect_and_stay_inside_home() {
     let home = root.join("home");
     fs::create_dir(&home).unwrap();
     let run = |source| {
-        execute(source, &json!({}), &home, true, Arc::default(), |_, _| {
+        execute(source, &json!({}), &home, true, Arc::default(), |_| {
             panic!("unexpected load")
         })
     };

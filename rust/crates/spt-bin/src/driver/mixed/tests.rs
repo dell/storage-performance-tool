@@ -149,8 +149,9 @@ fn a_step_without_new_objects_reads_its_own_items() {
 fn new_objects_do_not_replace_those_of_an_earlier_step() {
     for (naming, seed) in [
         ("random", 5i64),
-        ("random", 0x6d69_7865_6473),
         ("serial", 5),
+        // Names of positive and negative numbers can be the same.
+        ("serial", -2500),
     ] {
         let v = settings(json!({"item-naming-seed":seed,"item-naming-type":naming,
             "load-op-weights-get":0,"load-op-weights-stat":0}));
@@ -171,6 +172,10 @@ fn new_objects_do_not_replace_those_of_an_earlier_step() {
             let after = names(items);
             assert_eq!((after.len(), before.len()), (5000, 5000));
             assert!(after.is_disjoint(&before), "{naming} {seed}");
+            // Two mixed steps can have the same settings too.
+            let (_, items) = Settings::parse(&v, pool(), None).unwrap();
+            assert!(after.is_disjoint(&names(items)), "{naming} {seed}");
+            assert!(after.iter().all(|name| name.starts_with("/bucket/new-")));
         }
     }
 }

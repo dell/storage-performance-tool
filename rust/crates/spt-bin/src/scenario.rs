@@ -159,9 +159,18 @@ impl Scenario {
             &self.home,
             self.trusted,
             self.cancel.clone(),
-            |class, overlay| self.step(&class, &overlay),
+            |load| {
+                let (config, kind) = self
+                    .resolve(&load.class, &load.config, &load.appended)
+                    .map_err(StepError::message)?;
+                self.validated(&config, kind)
+                    .and_then(|step| step.prepare_until(&self.cancel))
+                    .map_err(StepError::message)?
+                    .execute(&self.cancel, &self.publish)
+            },
         )
     }
+
     pub fn step(&self, class: &str, overlay: &Value) -> Result<(), String> {
         self.prepare(class, overlay)
             .map_err(StepError::message)?
@@ -173,12 +182,23 @@ impl Scenario {
     }
 
     pub fn validate(&self, class: &str, overlay: &Value) -> Result<ValidatedStep, StepError> {
-        let (config, kind) = self.resolve(class, overlay)?;
-        let received = Received::default();
-        ValidatedStep::resolved(&config, self.home.clone(), self.trusted, kind, received)
+        let (config, kind) = self.resolve(class, overlay, &[])?;
+        self.validated(&config, kind)
     }
 
-    pub fn resolve(&self, class: &str, overlay: &Value) -> Result<(Config, StepKind), StepError> {
+    fn validated(&self, config: &Config, kind: StepKind) -> Result<ValidatedStep, StepError> {
+        let received = Received::default();
+        ValidatedStep::resolved(config, self.home.clone(), self.trusted, kind, received)
+    }
+
+    /// The settings of a step of `class`, which a script has given `overlay`
+    /// and then `appended`.
+    pub fn resolve(
+        &self,
+        class: &str,
+        overlay: &Value,
+        appended: &[Value],
+    ) -> Result<(Config, StepKind), StepError> {
         if self.cancel.load(Relaxed) {
             return Err(StepError::Execution("run cancelled".into()));
         }
@@ -210,6 +230,17 @@ impl Scenario {
                 .unwrap_or_default()
                 .as_nanos();
             config.merge(&json!({"load":{"step":{"id":format!("step-{ns}")}}}))?;
+        }
+        // As in v5, a mixed step runs the last load that it is given. That one
+        // takes nothing from those before it, and the step stays as it is.
+        let base = config.clone();
+        let step = &base.values()["load"]["step"];
+        for settings in appended {
+            config = base.clone();
+            config.merge(settings)?;
+            config.merge(
+                &json!({"load":{"step":{"id":step["id"],"limit":{"time":step["limit"]["time"]}}}}),
+            )?;
         }
         Ok((config, kind))
     }

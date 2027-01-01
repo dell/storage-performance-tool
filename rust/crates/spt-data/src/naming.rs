@@ -88,19 +88,17 @@ impl Naming {
         })
     }
 
-    /// Names that a step with the same settings does not give. It may have
-    /// created the objects that this one must not touch.
+    /// Names that nothing else gives. Another step can have the same settings,
+    /// and may have created the objects that this one must not touch.
     pub(crate) fn apart(mut self) -> Self {
-        const OTHER: i64 = 0x6d69_7865_6473;
-        let seq = &mut self.sequence;
-        seq.seed = match seq.step {
-            Some(_) => seq.seed.wrapping_add(seq.modulus / 2),
-            None => match seq.seed ^ OTHER {
-                0 => -1, // Zero would repeat itself.
-                seed => seed,
-            },
-        };
-        self.checkpoints = Mutex::new(Checkpoints::new(seq.seed));
+        use std::hash::{BuildHasher, RandomState};
+        let token = RandomState::new().hash_one(0u64);
+        let mut bytes = [0; u64::BITS as usize];
+        // All have the same length, so none of them is the start of another.
+        let start = digits(&mut bytes, token, 36, 13);
+        self.prefix
+            .push_str(std::str::from_utf8(&bytes[start..]).unwrap());
+        self.prefix.push('-');
         self
     }
 
