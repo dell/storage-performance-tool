@@ -216,14 +216,14 @@ fn repeated_objects_are_handed_over_once_and_can_be_repeated_again() {
 }
 
 #[test]
-fn a_load_knows_whether_it_needs_an_object_again() {
+fn a_load_knows_whether_anybody_needs_a_failed_object() {
     let of = |loads: &[Settings]| {
         let loads = Stage::pipeline(loads);
-        loads.iter().map(Stage::passes_on).collect::<Vec<_>>()
+        loads.iter().map(Stage::is_last).collect::<Vec<_>>()
     };
-    assert_eq!(of(&[LOAD, LOAD, LOAD]), [true, true, false]);
+    assert_eq!(of(&[LOAD, LOAD, LOAD]), [true; 3]);
     // The first one can take it again even if the operation on it failed.
-    assert_eq!(of(&[AGAIN, AGAIN, AGAIN]), [false, true, false]);
+    assert_eq!(of(&[AGAIN, AGAIN, AGAIN]), [false, true, true]);
 }
 
 #[test]

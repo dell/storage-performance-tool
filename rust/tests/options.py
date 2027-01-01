@@ -211,7 +211,7 @@ class Late(Storage):
 
     def reply(self, status, data=b"", headers=(), length=None):
         if ("x-amz-version-id", "v1.+=") in headers:
-            time.sleep(0.3)
+            time.sleep(1)
         super().reply(status, data, headers, length)
 
 
@@ -739,7 +739,8 @@ def a_list_has_the_version_of_the_last_operation(run, work):
     items.write_text("k,0,16,0/0\n")
     for route in [], ["--storage-net-interfaces=lo"]:
         left.unlink(missing_ok=True)
-        r = run(engine("create", 2, VERSIONS, "--load-op-recycle-mode=true", *route, f"--item-input-file={items}", f"--item-output-file={left}"),
+        # The second operation begins later, but before the first one has an answer.
+        r = run(engine("create", 2, VERSIONS, "--load-op-recycle-mode=true", "--load-op-limit-rate=4", *route, f"--item-input-file={items}", f"--item-output-file={left}"),
                 mode=Has(versioning="Enabled"), storage=Late)
         assert r.code == 0 and left.read_text() == "/fixture/k~v2.+=,0,16,0/0\n", (r.output, left.read_text())
 
