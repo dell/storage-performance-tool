@@ -5,7 +5,7 @@ use crate::{
         buckets::Targets,
         by_bucket::{self, Located},
         carrier::Carrier,
-        deletes as removal, integrity, listing, mixed, ranges,
+        deletes as removal, integrity, listing, mixed, pace, ranges,
         selecting::Selecting,
         split, stages,
     },
@@ -1035,7 +1035,14 @@ impl ValidatedLoad {
         let place = items.listed().filter(|_| integrity.is_none());
         let shards = place.and_then(|place| {
             let settings = listing.take()?;
-            Some(listing::shards::Shards::new(settings, place, limits.count))
+            // A page that waits for its turn must not go out after the limit.
+            let pace = pace::Pace::take(&mut limits);
+            Some(listing::shards::Shards::new(
+                settings,
+                place,
+                limits.count,
+                pace,
+            ))
         });
         let plan = Plan {
             ranges,

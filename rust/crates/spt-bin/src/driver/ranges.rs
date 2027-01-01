@@ -1,6 +1,6 @@
 //! Reads of a part of each object. Every read draws its own range, or all use
 //! the same one. Only an answer with exactly that range counts.
-use super::{carrier::Carrier, *};
+use super::{carrier::Carrier, pace::Pace, *};
 use spt_core::range::{Policy, Span};
 use spt_driver_s3::range::Reply;
 use spt_engine::Limits;
@@ -125,25 +125,6 @@ impl Counts {
     }
 }
 
-/// Spaces the requests of a load, also those after the first of a read.
-struct Pace {
-    rate: f64,
-    since: OnceLock<Instant>,
-    turns: AtomicU64,
-}
-
-impl Pace {
-    async fn turn(&self) {
-        if self.rate > 0. {
-            let since = *self.since.get_or_init(Instant::now);
-            let turn = self.turns.fetch_add(1, Relaxed) as f64;
-            // A wait that is longer than any step does not have to be exact.
-            let wait = Duration::from_secs_f64((turn / self.rate).min(1e9));
-            sleep_until((since + wait).into()).await;
-        }
-    }
-}
-
 /// As documented for v5, a load that repeats its objects does not repeat those
 /// that it could not read.
 struct Gone {
@@ -182,7 +163,7 @@ impl Gone {
 
     /// Wait for a turn. `false` if there is nothing to take it for.
     async fn turn(&self, pace: &Pace) -> bool {
-        if pace.rate <= 0. {
+        if !pace.is_limited() {
             return true;
         }
         let mut all = self.all.subscribe();
@@ -214,6 +195,7 @@ impl Gone {
 /// What the lanes of a load that reads ranges share.
 pub(crate) struct Ranges {
     settings: Settings,
+    /// Also of the requests after the first one of a read.
     pace: Pace,
     gone: Option<Gone>,
     /// When the next read can fail without a request.
@@ -228,11 +210,7 @@ impl Ranges {
     pub fn new(settings: Settings, limits: &mut Limits, repeats: Option<u64>) -> Self {
         Self {
             settings,
-            pace: Pace {
-                rate: std::mem::take(&mut limits.rate),
-                since: OnceLock::new(),
-                turns: AtomicU64::new(0),
-            },
+            pace: Pace::take(limits),
             gone: repeats.map(Gone::new),
             refusal: Mutex::default(),
             closed: watch::Sender::new(false),

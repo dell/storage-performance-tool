@@ -197,9 +197,17 @@ impl ItemPlan {
         if bucket.is_empty() || bucket.contains('/') {
             return Err("a LIST step requires a bucket in item.input.path".into());
         }
-        // As in v5, a single slash is the root of the bucket.
+        // As in v5, a prefix with a leading slash can name the bucket, too. A
+        // single slash is its root.
         let prefix = setting(&item["naming"]["prefix"], "")?;
-        let prefix = prefix.strip_prefix('/').unwrap_or(prefix);
+        let prefix = match prefix.strip_prefix('/') {
+            Some(path) if path == bucket => "",
+            Some(path) => match path.strip_prefix(bucket) {
+                Some(rest) => rest.strip_prefix('/').unwrap_or(path),
+                None => path,
+            },
+            None => prefix,
+        };
         Ok(Self {
             source: Input::Listing(prefix.to_owned()),
             size: 0,

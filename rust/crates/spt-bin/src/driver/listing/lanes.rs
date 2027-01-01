@@ -13,6 +13,8 @@ pub(crate) struct Lane<C> {
     shard: usize,
     /// Until the page is there.
     turn: Option<Turn>,
+    /// When the engine began to time the page.
+    began: Option<Instant>,
 }
 
 fn shards(plan: &Plan) -> &Shards {
@@ -57,15 +59,19 @@ impl<C: Carrier> Connection for Lane<C> {
             self.carrier.leave();
             self.turn = Some(shards.next().await?);
         }
-        Some(index)
+        shards.pace().await.then_some(index)
     }
 
     async fn prepare(&mut self, index: u64) -> Result<(), Failure> {
+        self.began = Some(Instant::now());
         self.carrier.prepare(index).await
     }
 
     fn claimed(&mut self) {
         self.carrier.claimed();
+        if C::TIME_FROM_CLAIM {
+            self.began = Some(Instant::now());
+        }
     }
 
     fn settled(&mut self, result: Option<&Sample>) {
@@ -82,7 +88,7 @@ impl<C: Carrier> Connection for Lane<C> {
         let step = self.step.clone();
         let shards = shards(&step.plan);
         let part = &self.turn.as_ref().expect("an admitted page").part;
-        let began = Instant::now();
+        let began = self.began.take().unwrap_or_else(Instant::now);
         let sent = self
             .carrier
             .list(&shards.bucket, shards.request(part))
@@ -124,6 +130,7 @@ impl<W: Workload<Client: Carrier>> Workload for Listed<W> {
             step: self.step.clone(),
             shard,
             turn: None,
+            began: None,
         })
     }
     fn record(&self, shard: usize, duration: u64, result: Option<&Sample>) {

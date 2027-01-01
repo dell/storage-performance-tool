@@ -13,6 +13,7 @@ pub(crate) mod mixed;
     )),
     allow(dead_code)
 )]
+pub(crate) mod pace;
 pub(crate) mod paths;
 pub(crate) mod ranges;
 pub(crate) mod selecting;

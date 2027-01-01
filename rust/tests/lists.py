@@ -114,7 +114,7 @@ def every_object_counts_once(run, work):
     r = run(lists(SMALL, threads=1), objects=TREE)
     assert r.code == 0 and r.count["LIST"] == r.pages() == 19 and r.total("CountSucc") == 75, r.count
     assert "LIST" not in r.messages()
-    for prefix in ("d5/", "/d5/"):
+    for prefix in ("d5/", "/d5/", "/fixture/d5/"):
         r = run(lists(SMALL, prefix=prefix, threads=1), objects=TREE)
         assert r.code == 0 and r.count["LIST"] == 4 and r.total("CountSucc") == 15, r.output
     # So it does if it must not divide the names.
@@ -144,6 +144,9 @@ def names_can_be_divided_by_their_first_character(run, work):
     for more, n in [(["--load-op-list-sharding-charset=Z+a"], 15), (["--load-op-list-sharding-radix=11"], 10)]:
         r = run(lists(*more, prefix="p"), objects=names)
         assert r.code == 0 and r.total("CountSucc") == n, r.output
+    # Blanks are no delimiters.
+    r = run(lists("--load-op-list-sharding-delimiters= "), objects=TREE)
+    assert r.code == 0 and "delimiter '/' produced 6 prefixes" in r.messages(), r.output
     # The delimiter with the most groups wins, also over names beside them.
     both = named([f"{i}-{j}/x" for i in range(5) for j in range(3)] + ["beside"])
     r = run(lists(), objects=both)
@@ -186,6 +189,10 @@ def a_count_limits_pages_and_objects(run, work):
         r = run(lists(SMALL, f"--load-op-limit-count={n}", threads=1), objects=TREE)
         assert r.code == 0 and r.count["LIST"] == pages == r.pages(), (n, r.count)
         assert r.total("CountSucc") == min(4 * pages, 75) and r.custody()["stop"] == "Exhausted"
+    # Pages that wait for their turn don't go out after that.
+    for more in ([], ["--storage-net-interfaces=lo"]):
+        r = run(lists(SMALL, *more, "--load-op-limit-count=4", "--load-op-limit-rate=2"), objects=TREE)
+        assert r.code == 0 and r.pages() == 1 and r.total("CountSucc") == 4, (r.pages(), r.output)
     # Nothing to list ends the step, which has found what there is.
     r = run(lists("--load-op-limit-count=5", prefix="none/"), objects=TREE)
     assert r.code == 0 and r.total("CountSucc") == 0 and r.pages() == 5, r.output
@@ -221,6 +228,11 @@ def a_failed_page_ends_its_shard(run, work):
         assert r.count["LIST"] == 4 + PAGES - 2, r.count
         (shard,) = [s for s in shards(run, work, SMALL, objects=TREE, mode=answer(wrong))["shards"] if s["prefix"] == "d3/"]
         assert (shard["active"], shard["pages"], shard["objects"]) == (False, 1, 4), shard
+    # A way back over several pages names nothing twice.
+    def circle(number, query, text):
+        return text.replace("d</NextC", "a</NextC")
+    r = run(lists("--load-op-list-max_keys=1", "--load-op-limit-count=5", threads=1), objects=named("abcdef"), mode=circle)
+    assert (r.code, r.total("CountSucc"), r.total("CountFail")) == (0, 3, 1) and "was there before" in r.errors(), r.output
     # No page at all is no result.
     r = run(lists(threads=1), objects=TREE, mode=lambda *_: 403)
     assert r.code == 1 and "HTTP 403" in r.errors() and "step failed (0 succeeded, 1 failed)" in r.output, r.output

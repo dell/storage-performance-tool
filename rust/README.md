@@ -359,7 +359,8 @@ These points differ from v5:
 `list` measures how fast a service lists objects, and changes nothing. It asks for
 pages of 1000 names until it has all of them below `--prefix` or in the bucket.
 `--object-count` or `--duration` can end it earlier. In a script, `ListLoad` needs
-`item.type=path`, the bucket in `item.input.path` and the prefix in `item.naming.prefix`.
+`item.type=path`, the bucket in `item.input.path` and the prefix in `item.naming.prefix`,
+which can name the bucket, too, if it starts with a slash, as in `/bucket/logs/`.
 
 - As in v5, each name is a successful operation, so the rates are names per second.
   The latencies are those of the pages. `custody.json` counts the requests, and
@@ -385,7 +386,7 @@ These settings are for scripts and `--engine-override`:
 
 | Setting below `load.op.list` | Effect |
 | --- | --- |
-| `max_keys` | Names per page, up to 1000. |
+| `max_keys` | Names per page, up to 1000. 0 or less means 1000. |
 | `include_versions=true` | List all versions and delete markers. Each is a name. |
 | `delimiter` | Ask the service to leave out the names with this text after the prefix. The groups that it returns instead do not count. |
 | `sharding.mode` | `none` uses one lane, `static` divides the names even for one lane, and `auto` only for several. |
@@ -394,7 +395,8 @@ These settings are for scripts and `--engine-override`:
 | `sharding.summary=true` | Add the number of groups to `messages.log`. |
 
 While the step runs, `list_shards` in the JSON metrics describes the pages and names of
-each group. A warning in `messages.log` names a group that had no page for 30 seconds.
+each group, but not for a step with workers, which each have groups of their own. A
+warning in `messages.log` names a group that had no page for 30 seconds.
 
 These points differ from v5:
 
@@ -960,10 +962,10 @@ Use `auto`, names or IPv4 addresses. An explicit empty list clears
 `SPT_INTERFACES`. For a standalone engine or trusted script use
 `storage.net.interfaces`. A NIC Set can serve multiple endpoints. Each
 step resolves the endpoints and probes device and source binding before
-bucket setup. Bucket administration, listings and the checks of `delete` before
-and after its measurement use the first endpoint on the kernel
-route. Object connections bind the selected interface and source, including
-on reconnect. The original endpoint name still identifies the host for TLS
+bucket setup. Bucket administration, the requests by which `list` divides the
+names, and the checks of `delete` before and after its measurement use the first
+endpoint on the kernel route. The connections for objects and for the pages of a
+listing bind the selected interface and source, including on reconnect. The original endpoint name still identifies the host for TLS
 and signing. A failed connection never falls back to an unbound socket.
 
 The concurrency limit is split in selection order. When fewer permits

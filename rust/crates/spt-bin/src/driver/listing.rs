@@ -14,6 +14,7 @@ use spt_driver_s3::{
 };
 use std::{
     collections::{BTreeSet, HashSet, VecDeque},
+    hash::BuildHasher,
     ops::Bound::{Included, Unbounded},
     sync::{
         Mutex,
@@ -60,13 +61,14 @@ impl Settings {
             Value::String(text) => Ok(text.clone()),
             _ => Err(format!("invalid load.op.list.{name}")),
         };
-        let max_keys = match &list["max_keys"] {
-            Value::Null => 0,
+        let number = |value: &Value, name: &str| match value {
+            Value::Null => Ok(0),
             value => value
-                .as_u64()
+                .as_i64()
                 .or_else(|| value.as_str()?.parse().ok())
-                .ok_or("invalid load.op.list.max_keys")?,
+                .ok_or_else(|| format!("invalid load.op.list.{name}")),
         };
+        let max_keys = number(&list["max_keys"], "max_keys")?;
         let mode = text(&sharding["mode"], "sharding.mode")?;
         let division = match mode.trim().to_ascii_lowercase().as_str() {
             "" | "auto" => Division::Auto,
@@ -75,7 +77,7 @@ impl Settings {
             _ => return Err("load.op.list.sharding.mode must be auto, static or none".into()),
         };
         let mut separators = text(&sharding["delimiters"], "sharding.delimiters")?;
-        if separators.is_empty() {
+        if separators.trim().is_empty() {
             separators = "/-_.".into();
         }
         let mut starts = Vec::new();
@@ -86,13 +88,7 @@ impl Settings {
                 starts.push(start);
             }
         }
-        let radix = match &sharding["radix"] {
-            Value::Null => 0,
-            value => value
-                .as_i64()
-                .or_else(|| value.as_str()?.parse().ok())
-                .ok_or("invalid load.op.list.sharding.radix")?,
-        };
+        let radix = number(&sharding["radix"], "sharding.radix")?;
         if radix > starts.len() as i64 {
             return Err(format!(
                 "load.op.list.sharding.radix is {radix}, and the charset has only {} characters",
@@ -106,7 +102,7 @@ impl Settings {
             delimiter: text(&list["delimiter"], "delimiter")?,
             versions: list["include_versions"] == true,
             max_keys: match max_keys {
-                0 => MAX_KEYS,
+                ..=0 => MAX_KEYS,
                 n => n.min(MAX_KEYS.into()) as u32,
             },
             division,
@@ -171,10 +167,9 @@ impl Found {
 pub(crate) struct Part {
     prefix: String,
     position: Position,
-    /// An earlier position, to notice pages that go around in a circle. It
-    /// moves up whenever the number of pages has doubled.
-    passed: Position,
-    pages: u64,
+    /// The hashes of all positions so far, as pages must not go around in a
+    /// circle and name the same objects again.
+    passed: HashSet<u64>,
 }
 
 impl Part {
@@ -182,8 +177,7 @@ impl Part {
         Self {
             prefix,
             position: Position::Start,
-            passed: Position::Start,
-            pages: 0,
+            passed: HashSet::new(),
         }
     }
 
@@ -200,19 +194,20 @@ impl Part {
     /// Whether a page leads on.
     pub fn check(&self, page: &Page) -> Result<(), RequestError> {
         if let Some(next) = &page.next
-            && (*next == self.position || *next == self.passed)
+            && self.passed.contains(&self.hash(next))
         {
             return Err(RequestError::Listing("its next page was there before"));
         }
         Ok(())
     }
 
+    fn hash(&self, position: &Position) -> u64 {
+        self.passed.hasher().hash_one(position)
+    }
+
     /// Go on from `next`, which the last page named.
     fn advance(&mut self, next: Position) {
-        self.pages += 1;
-        if self.pages.is_power_of_two() {
-            self.passed = next.clone();
-        }
+        self.passed.insert(self.hash(&next));
         self.position = next;
     }
 }
@@ -492,11 +487,15 @@ pub(crate) mod tests {
         assert_eq!(of(json!({"max_keys":0,"delimiter":null})), default);
         assert_eq!(of(json!({"max_keys":5000})), default);
         assert_eq!(
+            of(json!({"max_keys":-1, "sharding":{"delimiters":" "}})),
+            default
+        );
+        assert_eq!(
             of(json!({"max_keys":"7","sharding":{"mode":"STATIC","delimiters":"+"}})),
             Some((7, false, "+".into()))
         );
         for bad in [
-            json!({"max_keys":-1}),
+            json!({"max_keys":1.5}),
             json!({"max_keys":"many"}),
             json!({"delimiter":1}),
             json!({"sharding":{"mode":"some"}}),
@@ -600,7 +599,8 @@ pub(crate) mod tests {
             n = next(n);
             let page = page(&["a"], &[], Some(&n.to_string()));
             if part.check(&page).is_err() {
-                assert!((12..32).contains(&pages), "{pages}");
+                // No page is counted twice.
+                assert_eq!(pages, 12);
                 break;
             }
             part = listing.advance(part, page).1.unwrap();

@@ -2,7 +2,7 @@
 //! the names are listed at once, each page by page, and nobody checks that
 //! they have every name of the bucket.
 use super::{Division, Found, MAX_KEYS, PROBES, Part, Settings};
-use crate::artifacts::Note;
+use crate::{artifacts::Note, driver::pace::Pace};
 use serde_json::{Value, json};
 use spt_driver_s3::{
     ClientConfig,
@@ -66,8 +66,12 @@ pub(crate) struct Shards {
     prefix: String,
     /// As in v5, a count limit is about pages and about what they name.
     limit: Option<u64>,
+    pace: Pace,
     state: Mutex<State>,
+    /// A shard waits, or there will never be another one.
     changed: Notify,
+    /// The limit is reached.
+    full: Notify,
     looked: AtomicU64,
 }
 
@@ -81,14 +85,21 @@ fn millis(time: Duration, pages: u64) -> f64 {
 }
 
 impl Shards {
-    pub fn new(settings: Settings, (bucket, prefix): (&str, &str), limit: Option<u64>) -> Self {
+    pub fn new(
+        settings: Settings,
+        (bucket, prefix): (&str, &str),
+        limit: Option<u64>,
+        pace: Pace,
+    ) -> Self {
         let shards = Self {
             settings,
             bucket: bucket.to_owned(),
             prefix: prefix.to_owned(),
             limit,
+            pace,
             state: Mutex::default(),
             changed: Notify::new(),
+            full: Notify::new(),
             looked: AtomicU64::new(0),
         };
         shards.wait_for([prefix.to_owned()]);
@@ -241,6 +252,24 @@ impl Shards {
         }
     }
 
+    /// Wait until a page may be sent at the rate of the step. `false` if the
+    /// others reach the limit before that.
+    pub async fn pace(&self) -> bool {
+        if !self.pace.is_limited() {
+            return true;
+        }
+        let mut full = std::pin::pin!(self.full.notified());
+        full.as_mut().enable();
+        if self.is_over() {
+            return false;
+        }
+        tokio::select! {
+            biased;
+            () = full => false,
+            () = self.pace.turn() => true,
+        }
+    }
+
     /// Count a page, after which its shard waits for the next one.
     pub fn advance(&self, mut turn: Turn, page: Page, time: Duration) -> Found {
         let found = Found {
@@ -303,6 +332,7 @@ impl Shards {
         if !state.over && self.limit.is_some_and(|limit| done >= limit) {
             state.over = true;
             self.changed.notify_waiters();
+            self.full.notify_waiters();
         }
     }
 
@@ -398,7 +428,8 @@ mod tests {
     use crate::driver::listing::tests::{page, settings};
 
     fn shards(list: Value, limit: Option<u64>) -> Shards {
-        Shards::new(settings(list).unwrap(), ("/bucket", "a/"), limit)
+        let settings = settings(list).unwrap();
+        Shards::new(settings, ("/bucket", "a/"), limit, Pace::new(0.))
     }
 
     fn now_or_never(shards: &Shards) -> Option<Option<Turn>> {

@@ -571,6 +571,12 @@ fn a_listing_has_a_bucket_and_no_items_yet() {
         ("/bucket", json!("//a"), "/a"),
         ("/bucket", json!("/"), ""),
         ("/bucket", Value::Null, ""),
+        // Only after a slash does it name the bucket.
+        ("bucket", json!("/bucket/a/"), "a/"),
+        ("/bucket", json!("/bucket//a"), "/a"),
+        ("/bucket/", json!("/bucket"), ""),
+        ("/bucket", json!("bucket/a"), "bucket/a"),
+        ("/bucket", json!("/buckets/a"), "buckets/a"),
     ] {
         let item = json!({"type":"path","input":{"path":bucket},"naming":{"prefix":prefix}});
         let items = plan(item).unwrap().open().unwrap();

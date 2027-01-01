@@ -16,7 +16,7 @@ pub const MAX_KEYS: u32 = 1000;
 const MAX_BYTES: usize = 16 << 20;
 
 /// Where a listing continues.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub enum Position {
     #[default]
     Start,
