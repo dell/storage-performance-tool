@@ -652,7 +652,9 @@ in the script have their own. Differences from v5:
   SPT sets itself, that is there already, or that HTTP does not permit. `errors.log` names
   the reason.
 - Comparisons and `?:` are not supported, and `env:get` only knows the
-  [names of the settings](crates/spt-config/README.md#expression-environment).
+  [names of the settings](crates/spt-config/README.md#expression-environment). In a text
+  with `${...}` or `#{...}`, and in the name of a header, each worker gets the value from
+  its own environment, as in v5. Set the variable there as well.
 
 ### Rules and differences from v5
 
@@ -798,8 +800,9 @@ spt engine --storage-driver-type=fs --load-op-type=read --item-input-file=/tmp/f
   in `item.input.path`, for a list with plain names, has to be absolute.
 - A step without a time limit waits for a call that does not return, as on a network mount
   whose server is away. Ctrl-C ends it, and so does `load.step.limit.time`.
-- Pipelines, weighted and mixed steps work, without STAT. There are no lists, tags, versions,
-  ranges, parts, checksums or `storage.integrity.mode=metadata`, nor any network setting.
+- Pipelines, weighted and mixed steps work, without STAT. SPT refuses lists, tags, versions,
+  ranges, parts, checksums and `storage.integrity.mode=metadata`. Other settings of
+  `storage.net`, `storage.auth` and the like have no effect on files.
 - The duration of a CREATE ends when the file is closed. Nothing is synced, so the system can
   still have the data in memory. A READ can find it there, too.
 - Files have the same names and contents as in v5 with the same settings.

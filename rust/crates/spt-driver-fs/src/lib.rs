@@ -61,7 +61,8 @@ pub trait Content {
 /// is created. Without `stop`, all of the content is there at the end, as far
 /// as the file system can tell without a sync.
 pub fn create(path: &str, content: &mut impl Content, stop: &AtomicBool) -> Result<u64, Error> {
-    let mut file = open(path.as_ref()).map_err(to("open", path))?;
+    let file = go_on(stop).and_then(|()| open(path.as_ref()));
+    let mut file = file.map_err(to("open", path))?;
     let mut done = 0;
     loop {
         let next = go_on(stop).and_then(|()| content.piece(done));
@@ -133,7 +134,8 @@ pub fn read(
     began: Instant,
     stop: &AtomicBool,
 ) -> Result<Contents, Error> {
-    let mut file = File::open(path).map_err(to("open", path))?;
+    let file = go_on(stop).and_then(|()| File::open(path));
+    let mut file = file.map_err(to("open", path))?;
     let room = size.min(PIECE as u64) as usize;
     if buffer.len() < room {
         buffer.resize(room, 0);
@@ -160,8 +162,9 @@ pub fn read(
     Ok(contents)
 }
 
-pub fn delete(path: &str) -> Result<(), Error> {
-    std::fs::remove_file(path).map_err(to("delete", path))
+pub fn delete(path: &str, stop: &AtomicBool) -> Result<(), Error> {
+    let gone = go_on(stop).and_then(|()| std::fs::remove_file(path));
+    gone.map_err(to("delete", path))
 }
 
 #[cfg(test)]
@@ -207,8 +210,8 @@ mod tests {
         for size in [0, 1] {
             assert!(read("/", size, &mut buffer, began, &go).is_err(), "{size}");
         }
-        delete(path).unwrap();
-        let text = delete(path).unwrap_err().to_string();
+        delete(path, &go).unwrap();
+        let text = delete(path, &go).unwrap_err().to_string();
         assert!(
             text.starts_with(&format!("cannot delete {path}: ")),
             "{text}"
@@ -227,10 +230,12 @@ mod tests {
         let path = path.to_str().unwrap();
         let stop = AtomicBool::new(true);
         let error = create(path, &mut pieces(&[b"a"]), &stop).unwrap_err();
-        assert!(error.is_interrupted());
+        assert!(error.is_interrupted() && !dir.path().join("a").exists());
         std::fs::write(path, "a").unwrap();
         let error = read(path, 1, &mut Vec::new(), Instant::now(), &stop).unwrap_err();
         assert!(error.is_interrupted());
+        assert!(delete(path, &stop).unwrap_err().is_interrupted());
+        assert_eq!(std::fs::read(path).unwrap(), b"a");
     }
 
     #[cfg(target_os = "linux")]

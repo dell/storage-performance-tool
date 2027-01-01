@@ -65,6 +65,7 @@ pub(crate) fn validate(v: &Value, op: OpType) -> Result<(), String> {
     }
     let (item, storage) = (&v["item"], &v["storage"]);
     let object = &storage["object"];
+    let versions = [&object["versioning"], &storage["net"]["http"]["versioning"]];
     let directory = item["output"]["path"].as_str();
     let source = item["input"]["path"].as_str().unwrap_or_default();
     let refusal = if matches!(op, OpType::Stat | OpType::Update | OpType::List) {
@@ -73,10 +74,12 @@ pub(crate) fn validate(v: &Value, op: OpType) -> Result<(), String> {
         "needs item.output.path, the directory of new files".into()
     } else if split::are_asked(v, op)? {
         "stores and reads whole files and needs item.data.ranges.threshold=0".into()
-    } else if object["versioning"] == true || object["tagging"]["enabled"] == true {
+    } else if versions.iter().any(|on| **on == true) || object["tagging"]["enabled"] == true {
         "has no versions or tags of objects".into()
     } else if storage["checksum"]["enabled"] == true {
         "has no checksums".into()
+    } else if spt_core::reads_metadata_only(v) {
+        "has no metadata to read without the content of a file".into()
     } else if BucketSet::parse(v)?.is_listed() {
         "has no buckets and needs an empty storage.targetBucket.names".into()
     } else if !source.is_empty() && !source.starts_with('/') {
@@ -201,7 +204,7 @@ impl Job {
                 sample.latency_us = micros(self.began.elapsed());
                 sample.first_byte_us = contents.first.map(micros);
             }
-            _ => fs::delete(path)?,
+            _ => fs::delete(path, stop)?,
         }
         Ok(sample)
     }
