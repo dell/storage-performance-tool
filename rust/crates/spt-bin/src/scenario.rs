@@ -244,7 +244,7 @@ impl Scenario {
                 &json!({"load":{"step":{"id":step["id"],"limit":{"time":step["limit"]["time"]}}}}),
             )?;
         }
-        config.check_driver()?;
+        config.check()?;
         Ok((config, kind))
     }
 }

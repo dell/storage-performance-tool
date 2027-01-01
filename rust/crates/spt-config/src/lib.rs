@@ -26,6 +26,14 @@ pub fn validate_step_id(id: &str) -> Result<(), String> {
 const HEADERS: &str = "storage-net-http-headers";
 const QUERY: &str = "storage-net-http-uri-args";
 const SEED: &str = "item-naming-seed";
+/// The settings that can be expressions.
+const EXPRESSIONS: [&str; 5] = [
+    SEED,
+    "item-naming-prefix",
+    "item-output-path",
+    HEADERS,
+    QUERY,
+];
 
 /// Name, type and default under `storage.rdma`. See ADR 0012.
 const NATIVE_RDMA: [(&str, &str, &str); 2] = [
@@ -170,8 +178,8 @@ impl Config {
     }
 
     /// Merge a scenario .config() object. A failed merge leaves this snapshot intact.
-    /// Another one may still replace the driver, so `check_driver` has to follow
-    /// the last.
+    /// Another one may still replace what this build cannot do, so `check` has
+    /// to follow the last.
     pub fn merge(&mut self, overlay: &Value) -> Result<(), String> {
         let fields = overlay.as_object().ok_or("expected configuration object")?;
         let mut next = self.values.clone();
@@ -202,15 +210,16 @@ impl Config {
     }
 
     fn commit(&mut self, next: Value, seed: NamingSeed) -> Result<(), String> {
-        available(&next)?;
+        check(&next)?;
         self.seed = seed;
         self.values = next;
         Ok(())
     }
 
-    /// Whether this build has the driver of these settings.
-    pub fn check_driver(&self) -> Result<(), String> {
-        available(&self.values)
+    /// Whether this build has the driver of these settings, and can evaluate
+    /// all their expressions.
+    pub fn check(&self) -> Result<(), String> {
+        check(&self.values)
     }
 
     fn set(
@@ -298,7 +307,7 @@ impl Config {
     }
 }
 
-fn available(values: &Value) -> Result<(), String> {
+fn check(values: &Value) -> Result<(), String> {
     let missing = match values["storage"]["driver"]["type"].as_str() {
         Some("s3" | "dummy-mock" | "mock" | "http" | "fs") => None,
         Some("s3-rdma") => (!cfg!(feature = "rdma")).then_some("rdma"),
@@ -313,6 +322,16 @@ fn available(values: &Value) -> Result<(), String> {
         return Err(format!(
             "storage driver unavailable in this build profile, rebuild with --features {feature}"
         ));
+    }
+    for path in EXPRESSIONS {
+        let value = path.split('-').fold(values, |value, part| &value[part]);
+        let dynamic = |value: &Value| value.as_str().is_some_and(expression::dynamic);
+        let entries = value.as_object().into_iter().flat_map(|map| map.values());
+        if dynamic(value) || entries.into_iter().any(dynamic) {
+            return Err(format!(
+                "unsupported dynamic configuration expression in {path}"
+            ));
+        }
     }
     Ok(())
 }
@@ -443,10 +462,7 @@ fn convert(schema: &Value, path: &str, input: &Value, env: &Environment) -> Resu
 }
 
 fn resolve(path: &str, s: &str, env: &Environment) -> Result<Value, String> {
-    if matches!(
-        path,
-        SEED | "item-naming-prefix" | "item-output-path" | HEADERS | QUERY
-    ) {
+    if EXPRESSIONS.contains(&path) {
         return expression::resolve(s, path == SEED, env).map_err(|e| format!("{e} in {path}"));
     }
     Ok(Value::from(s))

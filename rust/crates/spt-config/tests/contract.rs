@@ -80,7 +80,7 @@ fn profiles_share_schema_and_accept_unselected_drivers_options() {
         other
             .merge(&json!({"storage":{"driver":{"type":driver}}}))
             .unwrap();
-        let result = other.check_driver();
+        let result = other.check();
         if enabled {
             result.unwrap();
         } else {
@@ -90,7 +90,7 @@ fn profiles_share_schema_and_accept_unselected_drivers_options() {
             assert_eq!(flags(&mut c.clone(), &[&arg]).unwrap_err(), msg);
             // A later config() may choose another one.
             other.merge(&json!({"storage-driver-type":"s3"})).unwrap();
-            other.check_driver().unwrap();
+            other.check().unwrap();
         }
     }
     for driver in ["swift", "atmos"] {
@@ -175,7 +175,7 @@ fn failures_and_reporting_do_not_expose_credentials_or_mutate_credentials() {
         assert!(base.values() == c.values());
     }
     c.merge(&json!({"storage-driver-type":"canary"})).unwrap();
-    assert!(!c.check_driver().unwrap_err().contains("canary"));
+    assert!(!c.check().unwrap_err().contains("canary"));
 }
 
 #[test]
@@ -227,8 +227,30 @@ fn invalid_or_unbounded_expressions_fail_closed() {
         let msg = flags(&mut c, &[&format!("--item-output-path={body}")]).unwrap_err();
         assert!(msg.contains("expression") && !msg.contains("canary") && msg.len() < 128);
     }
-    for seed in ["%{1}2", "%{1}%{2}", "%{'x'}", "no", "%{pi}"] {
+    for seed in ["%{1}2", "%{1}%{2}", "%{'x'}", "no", "%{pi}", "${1}"] {
         assert!(flags(&mut c, &[&format!("--item-naming-seed={seed}")]).is_err());
+    }
+    // A later config() may replace one that only a running step can evaluate.
+    for (given, last) in [
+        (
+            json!({"item":{"output":{"path":"/a/${path:random(16, 2)}"}}}),
+            json!({"item-output-path":"/a"}),
+        ),
+        (
+            json!({"item-naming-seed":"${1}"}),
+            json!({"item-naming-seed":1}),
+        ),
+        (
+            json!({"storage-net-http-headers":{"X-Test":"#{date:now()}"}}),
+            json!({"storage-net-http-headers-X-Test":"a"}),
+        ),
+    ] {
+        let mut step = c.clone();
+        step.merge(&given).unwrap();
+        let refused = step.check().unwrap_err();
+        assert!(refused.contains("dynamic configuration expression in "));
+        step.merge(&last).unwrap();
+        step.check().unwrap();
     }
 }
 
