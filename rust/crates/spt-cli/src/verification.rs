@@ -98,7 +98,7 @@ pub(super) fn check_overrides(overrides: &[String]) -> Result<(), String> {
     Ok(())
 }
 
-fn refuse(flags: &[(&str, bool)], workload: Workload) -> Result<(), String> {
+pub(super) fn refuse(flags: &[(&str, bool)], workload: Workload) -> Result<(), String> {
     match flags.iter().find(|(_, given)| *given) {
         Some((flag, _)) => Err(format!("{flag} is not supported for {}", workload.name())),
         None => Ok(()),
@@ -144,7 +144,8 @@ impl Flags {
                     ),
                     (
                         "--integrity-runtime-identity-tier",
-                        flags.integrity_runtime_identity_tier.is_some(),
+                        flags.integrity_runtime_identity_tier.is_some()
+                            && self.delete.delete_existing != Some(true),
                     ),
                 ],
                 workload,
@@ -228,7 +229,8 @@ impl Flags {
             let input = plan.run.output.join(INPUT);
             (Source::Supplied(file.clone()), input)
         } else {
-            self.listed(&mut plan, &options)
+            let (id, input) = self.listing(&mut plan, options.all_versions);
+            (Source::Listed(id), input)
         };
         let (provenance, producer) = match &source {
             Source::Supplied(_) => ("cli_stager", STAGER),
@@ -239,7 +241,7 @@ impl Flags {
             let read = plan.consume("verify", "ReadLoad", "read", &input);
             describe(read, provenance, producer);
             read["load"]["op"]["limit"]["fail"]["count"] = json!(0);
-            let id = id(read);
+            let id = step_id(read);
             let verified = plan.save(VERIFIED);
             if self.cleanup == Some(true) {
                 // Whatever did not verify stays for an investigation.
@@ -270,11 +272,13 @@ impl Flags {
             step["item"]["naming"]["prefix"] = json!(prefix);
         }
         self.limit(step, 1000);
-        let id = id(step);
+        let id = step_id(step);
         Ok((Source::Written(id), plan.save(WRITTEN)))
     }
 
-    fn listed(&self, plan: &mut Plan<'_>, options: &Options) -> (Source, PathBuf) {
+    /// Add a phase that lists what is under the prefix. Return its name and
+    /// the path of its manifest.
+    pub(super) fn listing(&self, plan: &mut Plan<'_>, all_versions: bool) -> (String, PathBuf) {
         let step = plan.push("list", "Load", "list");
         describe(step, "none", "");
         step["storage"]["integrity"]["selection"] = json!({"maxCount":self.object_count});
@@ -295,24 +299,23 @@ impl Flags {
         step["load"]["op"]["list"] = json!({
             "delimiter":"",
             "fetch_metadata":true,
-            "include_versions":options.all_versions,
+            "include_versions":all_versions,
             "max_keys":1000
         });
         step["load"]["op"]["limit"]["rate"] = json!(0);
-        let id = id(step);
-        (Source::Listed(id), plan.save(INPUT))
+        (step_id(step), plan.save(INPUT))
     }
 }
 
-fn id(step: &Value) -> String {
+pub(super) fn step_id(step: &Value) -> String {
     step["load"]["step"]["id"]
         .as_str()
         .unwrap_or_default()
         .into()
 }
 
-/// Settings that every phase of a verification has.
-fn describe(step: &mut Value, provenance: &str, producer: &str) {
+/// Settings that every phase with a manifest has.
+pub(super) fn describe(step: &mut Value, provenance: &str, producer: &str) {
     step["storage"]["integrity"] = json!({
         "mode":"metadata",
         "algorithm":"sha256",

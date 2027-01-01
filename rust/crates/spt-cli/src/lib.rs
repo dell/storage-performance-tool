@@ -1,5 +1,6 @@
 //! Parse runs, status queries and verification requests without starting an engine or mutating the process environment.
 mod args;
+pub mod delete;
 mod hosts;
 mod mixed;
 pub mod nic_plan;
@@ -22,6 +23,8 @@ pub const EXIT_ARGUMENT: u8 = 2;
 
 // Intentionally no Debug/Serialize. In particular, engine_args carries credentials.
 pub struct Run {
+    /// Milliseconds since 1970, which distinguish it from other runs.
+    pub id: i64,
     pub fleet: Option<verify::Verify>,
     /// Normalized host identities. Apply to the actual admitted subset.
     pub host_interfaces: std::collections::HashMap<String, Vec<String>>,
@@ -37,9 +40,13 @@ pub struct Run {
     pub temporary_items: Option<PathBuf>,
     /// What to stage before and to prove after the steps of a verification.
     pub verification: Option<verification::Verification>,
+    /// The step of a run that measures deletes, and the list it may need.
+    pub deletion: Option<delete::Deletion>,
     pub headless: bool,
     pub minimal: bool,
     pub warnings: Vec<String>,
+    /// What else to tell the user before the run.
+    pub notes: Vec<String>,
     pub auto_terminate_seconds: u64,
 }
 
@@ -53,6 +60,9 @@ pub struct Step {
     /// There is nothing to do if this list, which an earlier phase wrote, is
     /// empty.
     pub optional: Option<PathBuf>,
+    /// It follows the others even if they have failed, and its own failure
+    /// does not count.
+    pub best_effort: bool,
 }
 
 impl Step {
@@ -75,7 +85,7 @@ pub fn parse(args: &[String]) -> Result<Run, String> {
 fn flags(args: &[String]) -> Result<Flags, String> {
     if args.first().map(String::as_str) != Some("run") {
         return Err(
-            "expected spt run write, read, mixed, write-verify, read-verify, mock or --scenario FILE.js"
+            "expected spt run write, read, mixed, write-verify, read-verify, delete, mock or --scenario FILE.js"
                 .into(),
         );
     }
@@ -166,6 +176,7 @@ impl Flags {
             return Err("empty results directory".into());
         }
         let mut run = Run {
+            id: (now.unix_timestamp_nanos() / 1_000_000) as i64,
             fleet,
             host_interfaces,
             output,
@@ -175,9 +186,11 @@ impl Flags {
             script: self.scenario.take(),
             temporary_items: None,
             verification: None,
+            deletion: None,
             headless: self.headless,
             minimal: self.minimal,
             warnings: vec![],
+            notes: vec![],
             auto_terminate_seconds: self.auto_terminate_seconds,
         };
         if !self.auto_results {
@@ -200,9 +213,12 @@ impl Flags {
             return Ok(run);
         }
         let workload = self.workload.ok_or(
-            "expected write, read, mixed, write-verify, read-verify, mock or --scenario FILE.js",
+            "expected write, read, mixed, write-verify, read-verify, delete, mock or --scenario FILE.js",
         )?;
-        let verification = self.verification_options(workload, &env)?;
+        let options = plan::Options {
+            verification: self.verification_options(workload, &env)?,
+            deletion: self.deletion_options(workload)?,
+        };
         let threads = self
             .threads
             .or(env.parse("THREADS", self.threads.is_none())?)
@@ -223,7 +239,8 @@ impl Flags {
             self.rdma.check(self.s3_driver.as_deref(), &env)?;
             None
         } else {
-            Some(self.s3(&env, &mut run)?)
+            let named = workload == Workload::Delete && self.items_file.is_some();
+            Some(self.s3(&env, &mut run, named)?)
         };
         self.data_settings(&env, workload, &mut run)?;
         if self.engine_override.is_empty()
@@ -268,7 +285,7 @@ impl Flags {
                 label: &label,
                 stamp: &stamp,
             },
-            verification,
+            options,
         )?;
         Ok(run)
     }
@@ -302,6 +319,9 @@ impl Flags {
                 run.warnings.push(
                     "mixed ignores the part size: it writes and reads each object whole".into(),
                 );
+            } else if workload == Workload::Delete {
+                run.warnings
+                    .push("delete ignores the part size: it creates each object whole".into());
             } else if workload != Workload::Mock {
                 return Err("multipart uploads are unavailable in this build. Remove --part-size or SPT_PART_SIZE".into());
             }

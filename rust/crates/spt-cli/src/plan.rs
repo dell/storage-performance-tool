@@ -1,4 +1,4 @@
-use crate::{Flags, Run, Step, Workload, storage::Target, verification};
+use crate::{Flags, Run, Step, Workload, delete, storage::Target, verification};
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 
@@ -10,15 +10,24 @@ impl Flags {
         target: Option<Target>,
         threads: u32,
         names: Names<'_>,
-        verification: verification::Options,
+        options: Options,
     ) -> Result<(), String> {
-        let object_size = self.object_size.as_deref().unwrap_or("1MB").trim();
+        let Options {
+            verification,
+            deletion,
+        } = options;
+        let deletes = deletion.is_some();
+        let size = self.object_size.as_deref();
+        let object_size = size.unwrap_or(if deletes { "1KB" } else { "1MB" }).trim();
         let save_items = self.save_items == Some(true);
         let read = workload == Workload::Read;
         let mock = workload == Workload::Mock;
         let mixed = workload == Workload::Mixed;
-        if self.prefix.is_some() && workload != Workload::Write && !workload.verifies() {
-            return Err("--prefix is only supported on write, write-verify and read-verify".into());
+        if self.prefix.is_some() && workload != Workload::Write && !workload.verifies() && !deletes
+        {
+            return Err(
+                "--prefix is only supported on write, write-verify, read-verify and delete".into(),
+            );
         }
         if !read
             && (self.shuffle
@@ -41,7 +50,7 @@ impl Flags {
         let from_file = if mixed {
             self.mixed.read_items_file.is_some()
         } else {
-            (read || workload == Workload::ReadVerify) && self.items_file.is_some()
+            (read || deletes || workload == Workload::ReadVerify) && self.items_file.is_some()
         };
         if self.seed_objects == Some(0) && mixed && !from_file {
             return Err("--seed-objects must be > 0 when --read-items-file is not provided".into());
@@ -71,7 +80,7 @@ impl Flags {
             run.warnings
                 .push("ignoring --save-items outside write".into());
         }
-        if self.seed_objects.is_some() && (!(read || mixed) || from_file) {
+        if self.seed_objects.is_some() && !deletes && (!(read || mixed) || from_file) {
             run.warnings
                 .push("ignoring --seed-objects without a seed phase".into());
         }
@@ -95,15 +104,16 @@ impl Flags {
             "storage":{"driver":{"type":target.as_ref().map_or("dummy-mock", |t| t.driver), "limit":{"concurrency":threads}}},
             "item":{"data":{"size":object_size}}
         });
-        if let Some(target) = target {
-            shared["item"]["output"]["path"] = json!(format!("/{}", target.bucket));
+        let bucket = target.and_then(|target| target.bucket);
+        if let Some(bucket) = &bucket {
+            shared["item"]["output"]["path"] = json!(format!("/{bucket}"));
         }
         let hosts = run.fleet.as_ref().map_or(1, |fleet| fleet.hosts.len());
         let shards = match self.prefix_shards.unwrap_or(-1) {
-            -1 if mock || (from_file && !mixed) || workload == Workload::ReadVerify => 0,
+            -1 if mock || (from_file && !mixed) || workload == Workload::ReadVerify || deletes => 0,
             -1 => i32::try_from(u64::from(threads) * hosts as u64)
                 .map_err(|_| "--threads is too high for automatic prefix shards")?,
-            n if n < 0 || (n > 0 && (mock || (from_file && !mixed))) => {
+            n if n < 0 || (n > 0 && (mock || (from_file && !mixed) || deletes)) => {
                 return Err("invalid --prefix-shards for this workload".into());
             }
             n => n,
@@ -127,6 +137,10 @@ impl Flags {
         };
         if workload.verifies() {
             return self.verification(plan, workload, verification);
+        }
+        if let Some(options) = deletion {
+            let lanes = u64::from(threads) * hosts as u64;
+            return self.deletes(plan, options, bucket, lanes);
         }
         if read || mixed || cleanup {
             plan.pause_seconds = self.read_phase_pause_seconds.unwrap_or(10);
@@ -209,6 +223,12 @@ impl Flags {
     }
 }
 
+/// Options of single workloads, which were checked before.
+pub(super) struct Options {
+    pub verification: verification::Options,
+    pub deletion: Option<delete::Options>,
+}
+
 /// What the names of all phases of a run have in common.
 pub(super) struct Names<'a> {
     pub label: &'a str,
@@ -244,8 +264,15 @@ impl Plan<'_> {
             loads: Vec::new(),
             pause_seconds,
             optional: None,
+            best_effort: false,
         });
-        &mut self.run.steps.last_mut().unwrap().overlay
+        self.last()
+    }
+
+    /// The settings of the phase that was added last.
+    pub fn last(&mut self) -> &mut Value {
+        let step = self.run.steps.last_mut().expect("a phase was added");
+        &mut step.overlay
     }
 
     pub fn existing(&mut self, op: &str, class: &str, path: &Path) -> &mut Value {
@@ -288,8 +315,7 @@ impl Plan<'_> {
     /// Let the last phase save its objects beside its other results.
     pub fn save(&mut self, name: &str) -> PathBuf {
         let path = self.beside(name);
-        let last = self.run.steps.last_mut().expect("a phase was added");
-        last.overlay["item"]["output"]["file"] = json!(path);
+        self.last()["item"]["output"]["file"] = json!(path);
         path
     }
 }

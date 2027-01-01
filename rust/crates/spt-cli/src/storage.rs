@@ -1,16 +1,22 @@
 use crate::{Environment, Flags, Run, rdma};
 use http::Uri;
 
+const BUCKET: &str = "missing or invalid --bucket or S3_BUCKET";
+
 /// What the generated steps have to know about the storage.
 pub struct Target {
-    pub bucket: String,
+    /// Absent if the user's list names the buckets.
+    pub bucket: Option<String>,
     pub driver: &'static str,
 }
 
 impl Flags {
-    pub fn s3(&self, env: &Environment, run: &mut Run) -> Result<Target, String> {
+    pub fn s3(&self, env: &Environment, run: &mut Run, named: bool) -> Result<Target, String> {
         let rdma = rdma::selected(self.s3_driver.as_deref(), &self.rdma, env)?;
         let bucket = self.bucket_name(env, &mut run.warnings)?;
+        if bucket.is_none() && !named {
+            return Err(BUCKET.into());
+        }
         let endpoints: Vec<_> = if self.endpoints.is_empty() {
             env.get("S3_ENDPOINTS")
                 .or(env.get("S3_ENDPOINT"))
@@ -103,7 +109,11 @@ impl Flags {
         })
     }
 
-    fn bucket_name(&self, env: &Environment, warnings: &mut Vec<String>) -> Result<String, String> {
+    fn bucket_name(
+        &self,
+        env: &Environment,
+        warnings: &mut Vec<String>,
+    ) -> Result<Option<String>, String> {
         let mut buckets = self.buckets.iter().map(String::as_str).collect::<Vec<_>>();
         if buckets.is_empty()
             && self.bucket.is_none()
@@ -126,15 +136,17 @@ impl Flags {
             .unwrap_or_default()
             .trim()
             .trim_start_matches('/');
-        if bucket.is_empty()
-            || matches!(bucket, "." | "..")
+        if bucket.is_empty() {
+            return Ok(None);
+        }
+        if matches!(bucket, "." | "..")
             || !bucket
                 .bytes()
                 .all(|b| b.is_ascii_alphanumeric() || b".-_".contains(&b))
         {
-            return Err("missing or invalid --bucket or S3_BUCKET".into());
+            return Err(BUCKET.into());
         }
-        Ok(bucket.into())
+        Ok(Some(bucket.into()))
     }
 }
 

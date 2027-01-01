@@ -8,7 +8,10 @@ import base64
 import csv
 import hashlib
 import json
+import os
+import re
 import signal
+import threading
 import time
 import xml.etree.ElementTree as xml
 from collections import Counter, defaultdict
@@ -146,21 +149,35 @@ def identity(kind, targets):
 
 class Run(stages.Run):
     storage = Storage
+    at = -1  # The step to look at.
+
+    def measured_step(self, cleaned):
+        """Look at the delete in front of a cleanup, which had `cleaned` requests."""
+        names = [step.name.split("-", 3)[3] for step in self.steps]
+        assert names[-2:] == ["delete", "cleanup"] and not self.objects.keys() & self.stored(), names
+        self.at, last = len(names) - 2, self.log[len(self.log) - cleaned:]
+        assert all(kind == "DELETE" for kind, *_ in last), last
+        self.log = self.log[:len(self.log) - cleaned]
+        return sorted(path for _, ((path, _),), _ in last)
+
+    def stored(self):
+        """What the seed phase has created."""
+        return {f"/{bucket}/{key}" for bucket, key, *_ in manifest(self.steps[0] / "written.csv")}
 
     def file(self, name, header):
-        text = (self.steps[-1] / f"{name}.csv").read_text()
+        text = (self.steps[self.at] / f"{name}.csv").read_text()
         rows = list(csv.reader(text.splitlines()))
         assert rows[0] == header and all(len(row) == len(header) for row in rows), (name, rows[:3])
         return [dict(zip(header, row)) for row in rows[1:]]
 
     def log_line(self, text):
-        lines = [line for line in (self.steps[-1] / "messages.log").read_text().splitlines() if text in line]
-        assert len(lines) == 1, (self.steps[-1] / "messages.log").read_text()
+        lines = [line for line in (self.steps[self.at] / "messages.log").read_text().splitlines() if text in line]
+        assert len(lines) == 1, (self.steps[self.at] / "messages.log").read_text()
         return lines[0]
 
     def evidence(self, nodes=1):
         """The objects by outcome, once all files agree with each other and with the server."""
-        step = self.steps[-1]
+        step = self.steps[self.at]
         assert not list(step.glob("integrity.*")), list(step.iterdir())
         complete = json.loads((step / "delete.complete.json").read_text())
         digests = complete["sha256"]
@@ -727,6 +744,268 @@ def settings_are_checked_before_any_request(run, work):
         more = {"batch": 2} | more
         r = run(delete(work, objects, more.pop("batch"), **more), objects=objects)
         assert r.code == 1 and text in r.output and not r.log, (text, r.output, r.log)
+
+
+def spt(*args):
+    """The command line, with settings that other tests do not use."""
+    return ["delete", "-t", "2", "--delete-batch-size", "7", *args]
+
+
+def setup(r):
+    """How long the command line says that the phases before the delete took."""
+    text = (r.steps[r.at] / "config.yaml").read_text()
+    found = dict(re.findall(r'"?(seedMillis|discoveryMillis|workflowStartedEpochNanos)"?: (\d+)', text))
+    assert abs(time.time() - int(found.pop("workflowStartedEpochNanos")) / 1e9) < 120, text
+    return {key: int(value) for key, value in found.items()}
+
+
+@case
+def a_seeded_run_deletes_only_its_own_objects(run, work):
+    others = held(9, "/fixture/team/root/")
+    for versioned in (False, True):
+        for prefix, root in (("/team/root/", "team/root/"), ("", "")):
+            r = run(spt("-n", "30", "--prefix", prefix, "--verify"), objects=others, versioned=versioned)
+            total, ends = r.evidence()
+            assert r.code == 0 and len(ends["accepted"]) == 30 and r.objects == others, (r.output, total)
+            assert r.count["PUT"] == 30 and r.count["POST"] == 5 and r.measured() == (5, 0), r.count
+            (run_id,) = {key.removeprefix(root + "spt-delete-").split("/")[0] for key in ends["accepted"]}
+            assert run_id == str(json.loads((r.steps[0] / "written.complete.json").read_text())["run_id"])
+            rows = manifest(r.steps[1] / "verify-input.csv")
+            assert {row[2] for row in rows} == {"1024"} and all(bool(row[3]) == versioned for row in rows), rows[:3]
+            assert list(setup(r)) == ["seedMillis"] and setup(r)["seedMillis"] < r.seconds * 1000, setup(r)
+            assert "DELETE selection order: canonical" in r.output and "Verification disabled" not in r.output
+            assert [path.name for path in r.work.iterdir()] == ["log"], r.work
+
+
+@case
+def without_options_2500_objects_go_in_batches_of_100(run, work):
+    r = run(["delete"])
+    total, ends = r.evidence()
+    assert r.code == 0 and len(ends["accepted"]) == 2500 and not r.objects, (r.output, total)
+    assert r.count == {"PUT": 2500, "POST": 25, "plain": 2500} and "Verification disabled; results" in r.output, r.count
+    assert "Warning" not in r.output, r.output
+    r = run(["delete", "-t", "4", "-n", "399"])
+    assert r.code == 0 and "399 objects are too few for 4 concurrent requests of 100 objects" in r.output, r.output
+
+
+@case
+def a_timed_run_seeds_enough_and_cleans_up(run, work):
+    slow = lambda op, *_: "slow" if op == "ANSWER" else None
+    for more in ([], ["--verify", "--verification-timeout=1s"], ["--interfaces", "lo"]):
+        r = run(spt("-d", "1s", "--seed-objects", "800", "--cleanup", *more), damage=slow, versioned=True)
+        assert r.code == 0 and not r.objects and r.count["PUT"] == 800, r.output
+        # The cleanup also deletes the version that this run has created, and no other one.
+        assert all(version.startswith("v") for kind, targets, _ in r.log if kind in ("POST", "DELETE") for _, version in targets), r.log
+        left = 800 - 7 * r.count["POST"]
+        assert left > 100 and r.count["DELETE"] == left, r.count
+        text = f"-cleanup: seeded DELETE cleanup completed in "
+        assert text in r.output and f"(selected={left}, succeeded={left}, failed=0); benchmark verdict unch" in r.output, r.output
+        cleaned = r.measured_step(left)
+        total, ends = r.evidence()
+        assert sorted(f"/fixture/{key}" for key in ends["unattempted"]) == cleaned, total
+    r = run(spt("-d", "30s", "--seed-objects", "20", "--cleanup"))
+    total, ends = r.evidence()
+    assert r.code == 1 and "exhausted before the requested duration" in r.output and len(ends["accepted"]) == 20, r.output
+    assert len(r.steps) == 2 and "cleanup" not in r.output, r.output
+
+
+@case
+def a_cleanup_never_changes_the_verdict(run, work):
+    # Three of 30 objects cannot be deleted in a batch.
+    bad = lambda op, n, path, version: refuse("5")(op, n, path, version)
+    for more, code in ([], 0), (["--max-failed-objects", "2"], 1), (["--max-failure-percent=0", "--verify", "--verification-timeout=1s"], 1):
+        r = run(spt("-n", "30", "--cleanup", "--engine-override=item.naming.type=serial",
+                    "--engine-override=item.naming.radix=10", *more), damage=bad)
+        assert r.code == code and not r.objects, (more, r.output)
+        cleaned = r.measured_step(r.count["DELETE"])
+        total, ends = r.evidence()
+        left = ends["failed"] + ends.get("unattempted", [])
+        assert len(ends["failed"]) in (1, 2, 3) and sorted(f"/fixture/{key}" for key in left) == cleaned, (total, ends)
+        assert ("failed-object budget" in r.output) == (code == 1), r.output
+    for code, more in (0, []), (1, ["--max-failed-objects=0"]):
+        r = run(spt("-n", "30", "--cleanup", "--engine-override=item.naming.type=serial",
+                    "--engine-override=item.naming.radix=10", *more),
+                damage=lambda op, n, path, version: 403 if op == "DELETE" else bad(op, n, path, version))
+        assert r.code == code and len(r.objects) == r.count["DELETE"] > 0, (r.output, r.count)
+        assert "seeded DELETE cleanup completed with errors after" in r.output and "verdict unchanged: " in r.output, r.output
+
+
+@case
+def a_cancelled_run_cleans_nothing_up(run, work):
+    for kind in "PUT", "POST":
+        r = run(spt("-n", "3000", "--cleanup"), stop=lambda server, kind=kind: server.count[kind] > 20,
+                damage=lambda op, *_: "slow" if op == "ANSWER" else None)
+        assert r.code == 1 and r.objects and not r.count["DELETE"] and "cancelled" in r.output, (r.output, r.count)
+        assert "cleanup" not in r.output and len(r.steps) == (1 if kind == "PUT" else 2), r.output
+
+
+@case
+def a_failed_seed_deletes_nothing(run, work):
+    r = run(spt("-n", "40", "--cleanup"), mode="refuse-some")
+    assert r.code == 1 and not r.count["POST"] + r.count["DELETE"] and len(r.steps) == 1, (r.output, r.count)
+    assert "cleanup skipped" in r.output and r.objects, r.output
+
+
+@case
+def existing_objects_need_their_exact_prefix(run, work):
+    others = held(5, "/fixture/other/") | held(5, "/fixture/exac/") | held(3, "/fixture/exact")
+    objects = others | held(1200, "/fixture/exact/")
+    existing = lambda prefix, *args: spt("--delete-existing", f"--prefix={prefix}", *args)
+    r = run(existing("exact/", "--validate-inventory"), objects=objects)
+    total, ends = r.evidence()
+    assert r.code == 0 and len(ends["accepted"]) == 1200 and r.objects == others, (r.output, total)
+    assert r.count["LIST"] and r.count["HEAD"] >= 2400 and not r.count["PUT"], r.count
+    assert ('DANGER: --delete-existing will delete all discovered identities (unbounded) under bucket "fixture" '
+            'prefix "exact/".') in r.output and list(setup(r)) == ["discoveryMillis"], r.output
+    r = run(existing("exact/", "-n", "10", "--integrity-runtime-identity-tier=payload"), objects=objects)
+    total, ends = r.evidence()
+    assert r.code == 0 and sorted(ends["accepted"]) == [f"exact/{i:04}" for i in range(10)] and len(ends) == 1, (r.output, total)
+    assert "will delete the frozen current-key selection" in r.output and len(r.objects) == len(objects) - 10, r.output
+    # No override can take the place of the prefix.
+    r = run(existing("", "--allow-empty-prefix", "--engine-override=item.naming.prefix=exac/",
+                     "--engine-override=load.op.limit.count=3"), objects=others)
+    assert r.code == 0 and len(r.evidence()[1]["accepted"]) == 13 and not r.objects, r.output
+    assert 'prefix "(empty; entire bucket)"' in r.output, r.output
+    r = run(existing("none/"), objects=objects)
+    assert r.code == 1 and len(r.steps) == 1 and r.objects == objects and not r.count["POST"], r.output
+    # A service that lists other objects.
+    for text in "<Key>other/0000</Key>", "<Key>exact0001</Key>":
+        r = run(existing("exact/"), objects=objects, mode=lambda n, query, answer: re.sub("<Key>[^<]*</Key>", text, answer, count=1))
+        assert r.code == 1 and r.objects == objects and not r.count["POST"], r.output
+
+
+def listed(work, text, name="list.csv"):
+    path = work.with_name(f"{work.name}-{name}")
+    path.write_bytes(text.encode() if isinstance(text, str) else text)
+    return f"--items-file={path}"
+
+
+@case
+def a_manifest_is_sorted_checked_and_capped(run, work):
+    objects = held(20, "/fixture/m/") | held(4, "/third/")
+    row = lambda path, size=5: ",".join([*path[1:].split("/", 1), str(size), ""])
+    text = "\r\n".join(["bucket,key,size,version_id", *map(row, sorted(objects, reverse=True)), row("/fixture/m/0003")])
+    first = [path for path in objects if "/m/" in path][:9]
+    for more, n in (["-n", "9"], 9), ([], 24):
+        r = run(spt(listed(work, text), "-b", "", "--delete-batch-size=1", "--verify", *more), objects=objects)
+        total, ends = r.evidence()
+        assert r.code == 0 and total["objects_selected"] == n == len(objects) - len(r.objects), (r.output, total)
+        assert n == 24 or not set(first) & set(r.objects)
+        record = json.loads((r.steps[0] / "verify-input.complete.json").read_text())
+        assert [record[f"{key}_record_count"] for key in ("source", "unique", "selected")] == [25, 24, n], record
+        assert (record["producer_kind"], record["producer_id"]) == ("cli_stager", "spt-cli-items-stager-v1"), record
+        assert [path.name for path in r.work.iterdir()] == ["log"] and setup(r) == {}, list(r.work.iterdir())
+    for reason, text, more in (
+            ("it has objects of several buckets; use --delete-batch-size=1", text, ["-b", ""]),
+            ('record 2 has the bucket "third", which does not match --bucket "fixture"', text, []),
+            ("DELETE manifest must contain at least one object identity", "bucket,key,size,version_id\n", []),
+            ("conflicting sizes", "bucket,key,size,version_id\nfixture,a,1,\nfixture,a,2,\n", []),
+            ("record 2 is a row of a saved items file under the header", "bucket,key,size,version_id\n/fixture/a,0,1,0/0\n", []),
+            ("line 1 has an object name that does not start with", "fixture,a,1,\n", [])):
+        r = run(spt(listed(work, text), *more), objects=objects)
+        assert r.code == 1 and reason in r.output and not r.log and not r.steps, (reason, r.output)
+        assert not list(r.work.iterdir()), list(r.work.iterdir())
+    r = run(spt(f"--items-file={work}-none.csv"))
+    assert r.code == 1 and "cannot use --items-file: open it" in r.output and not r.log, r.output
+
+
+@case
+def versions_of_a_manifest_are_deleted_exactly(run, work):
+    first = run(["write-verify", "-n", "12", "-o", "1KB"], versioned=True)
+    newer = {path: [*held, ("newer", b"xy", {})] for path, held in first.objects.items()}
+    r = run(spt(f"--items-file={first.work / 'verified.csv'}", "--validate-inventory"), objects=newer)
+    total, ends = r.evidence()
+    assert r.code == 0 and len(ends["accepted"]) == 12, (r.output, total)
+    assert {path: held[1:] for path, held in newer.items()} == r.objects, r.objects
+    # A read takes the same list, but the latest version. Its cleanup names that of the list.
+    r = run(["read", "-d", "1s", "--read-phase-pause-seconds=1", f"--items-file={first.work / 'verified.csv'}", "--cleanup"], objects=newer)
+    assert r.code == 0 and {path: held[1:] for path, held in newer.items()} == r.objects, (r.output, r.objects)
+
+
+@case
+def the_list_of_a_write_needs_no_conversion(run, work):
+    first = run(["write", "-n", "12", "-o", "1KB", "--save-items", "--prefix=w/"])
+    (path,) = first.work.glob("log/*/items.csv")
+    others = held(5)
+    for args in ([], ["-b", "", "--delete-batch-size", "1"]):
+        r = run(spt(f"--items-file={path}", "--validate-inventory", *args), objects=first.objects | others)
+        total, ends = r.evidence()
+        assert r.code == 0 and len(ends["accepted"]) == 12 and r.objects == others, (r.output, total)
+        assert ('DELETE Source: saved S3 items file (write --save-items), 12 rows converted to current-key deletes; '
+                'buckets: "fixture"\n') in r.output, r.output
+    # The source can be a pipe, which is read once.
+    pipe = work.with_name(work.name + ".pipe")
+    os.mkfifo(pipe)
+    writer = threading.Thread(target=lambda: pipe.write_bytes(path.read_bytes()))
+    writer.start()
+    r = run(spt(f"--items-file={pipe}"), objects=first.objects)
+    writer.join()
+    assert r.code == 0 and not r.objects and r.count["POST"] == 2, r.output
+    row = "/fixture/k{},0,{},0/0\n".format
+    for reason, text in (
+            ("line 3 is blank", row(1, 1) + row(2, 1) + "\n" + row(3, 1)),
+            ("lines 2 and 4 give the same object two sizes", row(1, 1) + row(2, 1) + row(2, 1) + row(2, 3)),
+            ("line 2 has a bucket (the first segment of its object name) that does not match --bucket \"fixture\"",
+             row(1, 1) + "/other/k,0,1,0/0\n")):
+        r = run(spt(listed(work, text)), objects=held(3, "/fixture/k"))
+        assert r.code == 1 and reason in r.output and not r.log and "/k" not in r.output, (reason, r.output)
+    names = [f"b{i:02}" + "ü" * 40 for i in range(5)]
+    r = run(spt(listed(work, "".join(f"/{name}/k,0,1,0/0\n" for name in names)), "-b", "", "--delete-batch-size=1"))
+    assert r.code == 1 and f'buckets: "b00{"ü" * 30}"…, "b01' in r.output and '"…, ... (5 buckets)' in r.output, r.output
+    assert "invalid S3 bucket name" in r.output and not r.log, r.output
+
+
+@case
+def workers_run_every_phase(run, work):
+    others = held(9, "/fixture/other/")
+    saved = "".join(f"{path},0,5,0/0\n" for path in reversed(held(40, "/fixture/x/")))
+    with fleet(work) as workers:
+        bad = refuse("5", "9")
+        r = run(spt("-n", "40", "--cleanup", "--verify", "--verification-timeout=1s", "--engine-override=item.naming.type=serial",
+                    "--engine-override=item.naming.radix=10", *workers.args), objects=others, damage=bad)
+        assert r.code == 0 and r.objects == others, r.output
+        cleaned = r.measured_step(r.count["DELETE"])
+        total, ends = r.evidence(3)
+        assert sorted(f"/fixture/{key}" for key in ends["failed"]) == cleaned and len(ends["accepted"]) > 20, total
+        assert list(setup(r)) == ["seedMillis"] and f"succeeded={len(cleaned)}, failed=0)" in r.output, r.output
+        for args in ([listed(work, saved)], ["--delete-existing", "--prefix=x/"]):
+            r = run(spt("--validate-inventory", *args, *workers.args), objects=others | held(40, "/fixture/x/"))
+            total, ends = r.evidence(3)
+            assert r.code == 0 and len(ends["accepted"]) == 40 and r.objects == others, (r.output, total)
+            assert total["batch_actual_requests"] == 6 and [path.name for path in r.work.iterdir()] == ["log"], total
+        r = run(spt(listed(work, "/fixture/x\n"), *workers.args))
+        assert r.code == 1 and "line 1 has 1 fields" in r.output and not r.log, r.output
+
+
+@case
+def rdma_settings_do_not_change_a_delete(run, work):
+    r = run(spt("-n", "20", "-o", "2MB", "--use-rdma", "--rdma-local-ip=127.0.0.1"))
+    total, ends = r.evidence()
+    assert r.code == 0 and len(ends["accepted"]) == 20 and not r.objects, (r.output, total)
+    assert r.count["token"] == 20 and "no payload moved over RDMA" not in r.output, (r.count, r.output)
+
+
+@case
+def the_command_line_refuses_what_could_delete_too_much(run, work):
+    objects = held(5)
+    items = listed(work, "/fixture/a b/o0000,0,1,0/0\n")
+    for text, args in (
+            ("--delete-existing requires --prefix", ["--delete-existing"]),
+            ("use both --prefix='' and --allow-empty-prefix", ["--delete-existing", "--prefix="]),
+            ("must not start with a slash", ["--delete-existing", "--prefix=/a"]),
+            ("--allow-empty-prefix requires --delete-existing", ["--allow-empty-prefix"]),
+            ("either from --items-file or with --delete-existing", ["--delete-existing", "--prefix=a", items]),
+            ("--items-file cannot be combined with --prefix", ["--prefix=a", items]),
+            ("cleanup removes only what the run has created", ["--cleanup", items]),
+            ("cleanup removes only what the run has created", ["--cleanup", "--delete-existing", "--prefix=a"]),
+            ("cannot specify both --object-count and --duration", ["-n", "5", "-d", "1s"]),
+            ("does not support --auto-terminate-seconds", ["--auto-terminate-seconds=5"]),
+            ("native shuffle requires a read with an item list", ["--engine-override=load.op.shuffle=true"]),
+            ("unsupported native setting /output/metrics/trace/persist", ["--engine-override=output.metrics.trace.persist=true"]),
+            ("invalid run arguments", ["--delete-everything"])):
+        r = run(["delete", *args], objects=objects)
+        text = text.replace("cleanup removes", "--cleanup removes")
+        assert r.code == 2 and text in r.output and not r.log and not r.steps, (text, r.output, r.log)
 
 
 if __name__ == "__main__":

@@ -9,7 +9,7 @@ use spt_cli::{
 };
 use spt_core::OpType;
 use spt_integrity::{
-    Completion, Counts, Error, Manifest, Producer, Proven, Record, Sealed,
+    Completion, Counts, Error, Manifest, Producer, Proven, Sealed,
     publish::Staged,
     sort, subtract,
     tables::{
@@ -60,14 +60,8 @@ pub fn stage(run: &Run, id: i64, cancel: &AtomicBool) -> Outcome {
     let Some(spec) = &run.verification else {
         return Ok(());
     };
-    if let Some(name) = files()
-        .chain([INDEX.to_owned()])
-        .find(|name| run.output.join(name).symlink_metadata().is_ok())
-    {
-        return Err(failure(format!(
-            "the results directory already has the {name} of another run, use a fresh one"
-        )));
-    }
+    let names = files().chain([INDEX.to_owned()]);
+    fresh(&names.map(|name| run.output.join(name)).collect::<Vec<_>>())?;
     let Source::Supplied(path) = &spec.source else {
         return Ok(());
     };
@@ -75,10 +69,21 @@ pub fn stage(run: &Run, id: i64, cancel: &AtomicBool) -> Outcome {
         .map_err(|e| failure(format!("cannot use the manifest of --items-file: {e}")))
 }
 
+/// Refuse to replace a file of another run.
+pub fn fresh(files: &[PathBuf]) -> Outcome {
+    let found = files.iter().find(|path| path.symlink_metadata().is_ok());
+    found.map_or(Ok(()), |path| {
+        let name = path.file_name().unwrap_or_default().to_string_lossy();
+        Err(failure(format!(
+            "the results directory already has the {name} of another run, use a fresh one"
+        )))
+    })
+}
+
 fn canonical(source: &Path, root: &Path, id: i64, cancel: &AtomicBool) -> Result<(), Error> {
     // Opening or reading a pipe must not wait for its writer forever.
     let source = spt_data::open_inventory(source).map_err(|e| Error::Io("open it", e))?;
-    let source = Until(source, cancel);
+    let source = Until::new(source, cancel);
     fs::create_dir_all(root).map_err(|e| Error::Io("create the results directory", e))?;
     let mut rows = Manifest::lenient(source)?;
     let mut staged = Staged::new(root)?;
@@ -86,13 +91,14 @@ fn canonical(source: &Path, root: &Path, id: i64, cancel: &AtomicBool) -> Result
     let mut number = 1;
     let next = || {
         number += 1;
-        match rows.read()? {
-            Some(record) if saved_item(&record) => Err(Error::Invalid(format!(
+        let record = rows.read();
+        if rows.has_saved_row() {
+            return Err(Error::Invalid(format!(
                 "record {number} is a row of a saved items.csv, which has no digests to verify. \
                  Use written.csv or verified.csv of a verification"
-            ))),
-            record => Ok(record),
+            )));
         }
+        record
     };
     let (sealed, source, unique) = sort(next, root, Sealed::new(staged.file()), cancel)?;
     let evidence = sealed.evidence(unique)?;
@@ -104,15 +110,6 @@ fn canonical(source: &Path, root: &Path, id: i64, cancel: &AtomicBool) -> Result
     };
     let kind = Producer::CliStager;
     Completion::new(&input, &evidence, id, kind, STAGER, counts)?.publish(&input)
-}
-
-/// Whether a row under the manifest header is `name,offset,size,layer/mask`.
-/// It would name an object that does not exist.
-fn saved_item(record: &Record) -> bool {
-    i64::from_str_radix(&record.key, 16).is_ok()
-        && record.version.split_once('/').is_some_and(|(layer, mask)| {
-            i32::from_str_radix(layer, 16).is_ok() && mask.bytes().all(|b| b.is_ascii_hexdigit())
-        })
 }
 
 /// Reconcile a run whose steps have ended, and add what it proved to its
@@ -265,15 +262,21 @@ fn stamp(time: SystemTime) -> String {
 }
 
 #[derive(Default)]
-struct Totals {
-    succeeded: u64,
-    failed: u64,
+pub struct Totals {
+    pub succeeded: u64,
+    pub failed: u64,
     corrupt: u64,
 }
 
 /// Ends the scan of a large file, or the wait for a pipe, once the user gives
 /// up.
-struct Until<'a, R>(R, &'a AtomicBool);
+pub struct Until<'a, R>(R, &'a AtomicBool);
+
+impl<'a, R> Until<'a, R> {
+    pub fn new(source: R, cancel: &'a AtomicBool) -> Self {
+        Self(source, cancel)
+    }
+}
 
 impl<R: Read> Read for Until<'_, R> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
@@ -289,6 +292,58 @@ impl<R: Read> Read for Until<'_, R> {
             }
         }
     }
+}
+
+/// Open a file that this run has written. Anything else in its place may
+/// have no end.
+pub fn open<'a>(path: &Path, cancel: &'a AtomicBool) -> Result<Until<'a, File>, Error> {
+    spt_data::open_inventory(path)
+        .and_then(|file| match file.metadata()?.is_file() {
+            true => Ok(Until(file, cancel)),
+            false => Err(io::Error::other("it is not a regular file")),
+        })
+        .map_err(|e| Error::Io("open it", e))
+}
+
+/// The sums of all rows of `op` in the metrics of a step.
+pub fn totals(step: &Path, op: OpType, cancel: &AtomicBool) -> Result<Totals, String> {
+    const NAME: &str = "metrics.total.csv";
+    let op = op.as_str();
+    let id = step.file_name().unwrap_or_default().to_string_lossy();
+    let fail = |reason: &str| format!("{NAME} of step {id} {reason}");
+    let file = open(&step.join(NAME), cancel);
+    let mut file = csv::Reader::from_reader(file.map_err(|_| fail("cannot be read"))?);
+    let header = file.headers().map_err(|_| fail("has no header"))?.clone();
+    let column = |name: &str| {
+        header
+            .iter()
+            .position(|column| column == name)
+            .ok_or_else(|| fail(&format!("has no column {name}")))
+    };
+    let kind = column("OpType")?;
+    let columns = [
+        column("CountSucc")?,
+        column("CountFail")?,
+        column("CountCorrupt")?,
+    ];
+    let mut found = None;
+    for row in file.records() {
+        let row = row.map_err(|_| fail("has an invalid row"))?;
+        if !row[kind].eq_ignore_ascii_case(op) {
+            continue;
+        }
+        let [succeeded, failed, corrupt] = columns.map(|i| row[i].parse::<u64>().ok());
+        let (Some(succeeded), Some(failed), Some(corrupt)) = (succeeded, failed, corrupt) else {
+            return Err(fail("has an invalid count"));
+        };
+        let sum = found.get_or_insert_with(Totals::default);
+        sum.succeeded += succeeded;
+        sum.failed += failed;
+        sum.corrupt += corrupt;
+    }
+    found
+        .filter(|sum| sum.corrupt <= sum.failed)
+        .ok_or_else(|| fail(&format!("has no valid {op} row")))
 }
 
 struct Conclusion<'a> {
@@ -309,15 +364,12 @@ impl Conclusion<'_> {
         self.steps.join(id)
     }
 
-    /// Open a file that this run has written. Anything else in its place may
-    /// have no end.
     fn open(&self, path: &Path) -> Result<Until<'_, File>, Error> {
-        spt_data::open_inventory(path)
-            .and_then(|file| match file.metadata()?.is_file() {
-                true => Ok(Until(file, self.cancel)),
-                false => Err(io::Error::other("it is not a regular file")),
-            })
-            .map_err(|e| Error::Io("open it", e))
+        open(path, self.cancel)
+    }
+
+    fn totals(&self, step: &str, op: OpType) -> Result<Totals, String> {
+        totals(&self.step(step), op, self.cancel)
     }
 
     /// Fill in the summary as far as the evidence goes, and publish the
@@ -424,46 +476,6 @@ impl Conclusion<'_> {
                 Ok((written, rows))
             }
         }
-    }
-
-    fn totals(&self, step: &str, op: OpType) -> Result<Totals, String> {
-        const NAME: &str = "metrics.total.csv";
-        let op = op.as_str();
-        let fail = |reason: &str| format!("{NAME} of step {step} {reason}");
-        let file = self.open(&self.step(step).join(NAME));
-        let mut file = csv::Reader::from_reader(file.map_err(|_| fail("cannot be read"))?);
-        let header = file.headers().map_err(|_| fail("has no header"))?.clone();
-        let column = |name: &str| {
-            header
-                .iter()
-                .position(|column| column == name)
-                .ok_or_else(|| fail(&format!("has no column {name}")))
-        };
-        let kind = column("OpType")?;
-        let columns = [
-            column("CountSucc")?,
-            column("CountFail")?,
-            column("CountCorrupt")?,
-        ];
-        let mut found = None;
-        for row in file.records() {
-            let row = row.map_err(|_| fail("has an invalid row"))?;
-            if !row[kind].eq_ignore_ascii_case(op) {
-                continue;
-            }
-            let [succeeded, failed, corrupt] = columns.map(|i| row[i].parse::<u64>().ok());
-            let (Some(succeeded), Some(failed), Some(corrupt)) = (succeeded, failed, corrupt)
-            else {
-                return Err(fail("has an invalid count"));
-            };
-            let sum = found.get_or_insert_with(Totals::default);
-            sum.succeeded += succeeded;
-            sum.failed += failed;
-            sum.corrupt += corrupt;
-        }
-        found
-            .filter(|sum| sum.corrupt <= sum.failed)
-            .ok_or_else(|| fail(&format!("has no valid {op} row")))
     }
 
     /// A copy of `path` that is ready to be published in the root.

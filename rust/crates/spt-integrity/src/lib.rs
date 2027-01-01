@@ -5,6 +5,7 @@ mod csv;
 mod manifest;
 pub mod metadata;
 pub mod publish;
+mod saved;
 pub mod tables;
 
 pub use completion::{Completion, Counts, Producer};
@@ -13,6 +14,8 @@ pub use manifest::{
     Evidence, HEADER, Manifest, Proven, Record, Sealed, Writer, scan, select, sort, subtract,
     validate,
 };
+
+pub use saved::Items;
 
 /// The digest name in manifests, metadata and evidence files.
 pub const ALGORITHM: &str = "sha256";

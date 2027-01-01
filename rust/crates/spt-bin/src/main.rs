@@ -1,7 +1,9 @@
 mod controller;
+mod deletion;
 mod distributed;
 mod nic_plan;
 mod notices;
+mod phases;
 mod scope;
 mod status;
 mod verification;
@@ -28,7 +30,7 @@ use tokio::runtime::Runtime;
 const HELP: &str = "Storage Performance Tool (native preview)
 Usage: spt <command> [options]
 
-  run       Local or distributed write, read, mixed, mock or JavaScript scenario
+  run       Local or distributed write, read, mixed, delete, mock or JavaScript scenario
   engine    Run a step with --key=value engine flags and optional workers
   node      Start a REST listener with optional workers
   verify    Verify local or remote native worker sessions
@@ -163,10 +165,13 @@ fn workload(args: &[String]) -> Outcome {
     if !run.warnings.is_empty() {
         spt_tui::diagnostic(format!("Warning: {}", run.warnings.join("\nWarning: ")));
     }
+    if !run.notes.is_empty() {
+        spt_tui::diagnostic(run.notes.join("\n"));
+    }
     let mut base = Config::load_local().map_err(argument)?;
     base.apply_args(&run.engine_args).map_err(argument)?;
     validate_sizes(&base).map_err(argument)?;
-    let id = run_id();
+    let id = run.id;
     init(&mut base, id).map_err(argument)?;
     let source = run.script.as_deref().map(read_script).transpose()?;
     let rt = control()?;
@@ -186,13 +191,17 @@ fn workload(args: &[String]) -> Outcome {
     }
     // Never create seed objects for a statically invalid read or cleanup.
     // JavaScript supplies steps dynamically and is validated at each callback.
-    let steps = run
+    let mut steps = run
         .steps
         .iter()
-        .map(|step| scenario.validate(&step.class, &step.overlay, &step.loads))
+        .map(|step| {
+            let step = scenario.validate(&step.class, &step.overlay, &step.loads);
+            step.map(Some)
+        })
         .collect::<Result<Vec<_>, _>>()
         .map_err(step_error)?;
     verification::stage(&run, id, &scenario.cancel)?;
+    let _input = deletion::stage(&run, &scenario.cancel)?;
     let display = Arc::new(spt_tui::Display::new(run.headless, run.minimal));
     let ui = display.clone();
     scenario.publish = Arc::new(move |row| ui.update(&row));
@@ -200,15 +209,17 @@ fn workload(args: &[String]) -> Outcome {
         if let Some(source) = source {
             return script(&scenario, &source).map_err(failure);
         }
-        for (step, planned) in steps.into_iter().zip(&run.steps) {
-            if !due(&scenario.cancel, planned)? {
-                continue;
-            }
-            step.prepare_until(&scenario.cancel)
+        phases::run(&run, &scenario.cancel, |i, settings| {
+            let planned = &run.steps[i];
+            let step = match settings {
+                Some(settings) => scenario.validate(&planned.class, &settings, &planned.loads),
+                None => Ok(steps[i].take().expect("a phase is executed once")),
+            };
+            step.and_then(|step| step.prepare_until(&scenario.cancel))
                 .map_err(step_error)?
                 .execute(&scenario.cancel, &scenario.publish)
-                .map_err(failure)?;
-        }
+                .map_err(failure)
+        })?;
         remove_temporary_items(&run)
     })();
     let (result, report) = verification::conclude(&rt, &run, id, result);
@@ -218,20 +229,6 @@ fn workload(args: &[String]) -> Outcome {
     }
     notices::after(&run);
     result
-}
-
-/// Wait until a phase may start. False if it has nothing to do.
-fn due(cancel: &AtomicBool, phase: &spt_cli::Step) -> Result<bool, (u8, String)> {
-    let start = Instant::now();
-    while start.elapsed() < Duration::from_secs(phase.pause_seconds) {
-        if cancel.load(Relaxed) {
-            return Err(failure("run cancelled".into()));
-        }
-        std::thread::sleep(Duration::from_millis(20));
-    }
-    // A list that is gone is an error of the phase.
-    let empty = |list: &PathBuf| list.metadata().is_ok_and(|file| file.len() == 0);
-    Ok(!phase.optional.as_ref().is_some_and(empty))
 }
 
 fn remove_temporary_items(run: &spt_cli::Run) -> Outcome {

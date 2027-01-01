@@ -251,6 +251,96 @@ named keeps its default, so set the ones that you do not want to zero. The step
 is one load. As in v5, only the last `append()` counts, and the ID and the time
 limit come from `config()`.
 
+## Measure deletes
+
+`delete` measures how fast a service deletes objects. The list of them is
+complete before the first request. **Deleted objects cannot be restored, so
+check what you select.**
+
+```sh
+spt run delete -b bench -e https://store.example -n 100000 -t 32 --verify
+spt run delete -b bench -e https://store.example -d 1m --seed-objects 500000 -t 32 --cleanup
+spt run delete -e https://store.example --items-file results/RUN/written.csv --validate-inventory
+spt run delete -b bench -e https://store.example --delete-existing --prefix old/run-7/
+```
+
+The rules and files are those of the [v5 guide](../cli/docs/S3_DELETE.md).
+
+- By default, the run creates its own objects and deletes only these. Their names
+  start with `spt-delete-<run ID>/`, after `--prefix` if you give one. There are
+  `--object-count` of them (2500), or `--seed-objects` with `--duration`. Each has
+  1 KiB unless you set `--object-size`. A run with `--duration` fails if it has
+  deleted all objects before its time is over.
+- `--items-file` takes a manifest, which can name versions, or the `items.csv`
+  of `write --save-items`, of which the latest versions are deleted. SPT checks,
+  sorts and copies the list before the first request, so it can also be a pipe.
+  Repeated rows count once. All objects have to be in `--bucket` or `S3_BUCKET`.
+  Use `--bucket ''` if the list should decide. Objects in several buckets need
+  `--delete-batch-size 1`.
+- `--delete-existing` **deletes objects that SPT has not created**. It lists all
+  objects that start with `--prefix` now. To select a whole bucket, use both
+  `--prefix=''` and `--allow-empty-prefix`. If the listing is not complete,
+  nothing is deleted.
+- With `--items-file` and `--delete-existing`, `--object-count` keeps only the
+  first objects in the order of their names.
+- A request deletes up to `--delete-batch-size` objects (100) of one bucket. SPT
+  uses DeleteObject for a single object and DeleteObjects for more.
+  `metrics.total.csv` and the live view count requests, and a request in which an
+  object failed is a failed one.
+- A service accepts a delete of an object that does not exist. So an accepted
+  delete does not prove anything about the object. `--verify` looks for all objects
+  again after the measurement, and the run fails if an accepted one is still there
+  after `--verification-timeout` (30s). `--validate-inventory` does the same before
+  the first delete, and turns on `--verify` too. Objects that could not be deleted
+  are looked for until that time is over.
+- The step stops and fails when more than `--max-failed-objects` (100000) objects
+  have failed, or more than `--max-failure-percent`. A positive percentage applies
+  after `--failure-budget-grace` (30s), and at the end. Within that budget, failed
+  objects do not change the exit code. An answer that does not name exactly the
+  requested objects stops the step whatever the budget is.
+- `--cleanup` deletes what is left of the run's own objects, for example after a
+  time limit. It does not change the result of the run, and a cancelled run has
+  none.
+- With [workers](#run-a-distributed-step), each one gets its share of the list and
+  forms its own requests. The controller applies the budget to their sum.
+  `--interfaces` and [`--use-rdma`](#run-s3-over-rdma) apply to all phases, but
+  deletes always use HTTP.
+
+The directory of the delete step has these files. With workers, the files of each
+one are beside them as `*.node-NNN.csv`.
+
+| File | Content |
+| --- | --- |
+| `verify-input.csv` | The selected objects |
+| `delete.metrics.total.csv` | All counts of requests, objects and batches |
+| `delete.requests.csv` | One row per request with its outcome and times |
+| `delete.objects.csv` | One row per object with its request, outcome and error |
+| `delete.verification.csv` | What was found of each object before and after |
+| `items.csv` | The objects that may be left, for `--items-file` |
+| `delete.complete.json` | The digests of these files. Without it they are not evidence |
+
+The exit code is 0 for a complete run, or one within its failure budget, 1 for any
+other and 2 for a wrong argument.
+
+In a script, this is a `DeleteLoad` with `load.op.delete.standalone=true`, the
+settings `load.op.delete` and `load.op.failureBudget`, and a manifest as in
+[object integrity](#verify-object-integrity). Any other DELETE step deletes one
+object per request, without this evidence. Such a step and every other one that
+reads `item.input.file` also takes a manifest. Then only a DELETE names the versions.
+
+These points differ from v5:
+
+- A step that is over its budget, or got a wrong answer, sends no further request
+  and ends. v5.17.4 never ends such a step if it goes over its budget without a
+  time limit.
+- v5 waits at most 100 ms for the first counters of each worker, so a slow worker
+  ends the run before its first request.
+- An empty `--items-file` is an error. v5 then creates and deletes own objects.
+- `--items-file` works on every platform.
+- The time of the step ends with its last request, and not with the verification.
+  `operation.lifecycle.csv` exists for these steps too.
+- Workers verify their own objects as soon as their deletes are over.
+
 ## Run several loads in one step
 
 In a script, `PipelineLoad` and `WeightedLoad` run up to 64 loads at the same
@@ -338,7 +428,7 @@ Verify the same trusted Linux hosts before issuing a workload.
 ./target/debug/spt run mock --test-hosts entry.example,worker.example -n 101 --headless
 ```
 
-For `write`, `read`, `mixed`, `write-verify`, `read-verify`, `mock` and trusted
+For `write`, `read`, `mixed`, `write-verify`, `read-verify`, `delete`, `mock` and trusted
 linear JavaScript scenarios, `--test-hosts` and `HOSTS` follow the
 [verification rules](#verify-native-worker-sessions).
 **Check your working directory and profiles before a run. Each admitted

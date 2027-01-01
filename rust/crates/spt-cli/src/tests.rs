@@ -842,6 +842,126 @@ fn verification_refuses_what_would_change_its_meaning() {
 }
 
 #[test]
+fn a_delete_consumes_a_list_that_is_complete_before() {
+    let classes = |plan: &Run| -> Vec<_> { plan.steps.iter().map(|s| s.class.clone()).collect() };
+    // Its own objects, and then what is left of them.
+    let plan = run("run delete --results-dir out --prefix /a/ -n 300 -o 2KB -t 2 --cleanup");
+    assert_eq!(classes(&plan), ["CreateLoad", "DeleteLoad", "DeleteLoad"]);
+    let [seed, delete, cleanup] = &plan.steps[..] else {
+        panic!("expected three phases")
+    };
+    let names = &seed.overlay["item"]["naming"]["prefix"];
+    assert_eq!(*names, format!("a/spt-delete-{}/", plan.id));
+    assert_eq!(seed.overlay["load"]["op"]["limit"]["count"], 300);
+    assert_eq!(item_file(seed, "output"), item_file(delete, "input"));
+    let at = |step, name| format!("log/{}/{name}", step_id(step));
+    assert_eq!(item_file(cleanup, "input"), at(delete, "items.csv"));
+    assert!(cleanup.best_effort && !delete.best_effort && !seed.best_effort);
+    assert!(cleanup.optional.is_some() && cleanup.overlay["storage"]["integrity"].is_null());
+    let load = &delete.overlay["load"];
+    assert_eq!(load["batch"]["size"], 100);
+    assert_eq!(
+        load["op"]["delete"],
+        json!({"standalone":true, "batchSize":100, "duration":false, "selectionOrder":"canonical"})
+    );
+    assert_eq!(
+        load["op"]["failureBudget"],
+        json!({"mode":"fixed", "maxFailedObjects":100_000, "maxFailurePercent":0.0, "graceSeconds":30})
+    );
+    assert_eq!(
+        delete.overlay["storage"]["integrity"]["input"],
+        json!({"provenance":"engine_step", "expectedProducerId":step_id(seed)})
+    );
+    let spec = plan.deletion.unwrap();
+    assert!(spec.step == 1 && spec.setup == Some("seedMillis") && spec.supplied.is_none());
+
+    // A time limit applies to the delete and not to its seeds.
+    let plan = run(
+        "run delete --results-dir out -d 5s --seed-objects 9 --delete-batch-size 1 --validate-inventory --verification-timeout 1.5s --max-failure-percent 2.5 --failure-budget-grace 0",
+    );
+    let [seed, delete] = &plan.steps[..] else {
+        panic!("expected two phases")
+    };
+    assert_eq!(seed.overlay["load"]["op"]["limit"]["count"], 9);
+    assert!(seed.overlay["load"]["step"]["limit"]["time"].is_null());
+    let load = &delete.overlay["load"];
+    assert_eq!(load["step"]["limit"]["time"], "5s");
+    assert_eq!(
+        load["op"]["delete"],
+        json!({"standalone":true, "batchSize":1, "duration":true, "selectionOrder":"canonical",
+            "preValidation":true, "postVerification":true, "verificationTimeoutMillis":1500})
+    );
+    assert_eq!(load["op"]["failureBudget"]["mode"], "percentage");
+    assert_eq!(load["op"]["failureBudget"]["graceSeconds"], 0);
+
+    // What is there. No setting for the whole run can leave out a part.
+    let plan = run("run delete --results-dir out --delete-existing --prefix a/b --verify");
+    assert_eq!(classes(&plan), ["Load", "DeleteLoad"]);
+    let [list, delete] = &plan.steps[..] else {
+        panic!("expected two phases")
+    };
+    assert_eq!(list.overlay["item"]["naming"]["prefix"], "a/b");
+    assert_eq!(list.overlay["load"]["op"]["limit"]["count"], 0);
+    assert_eq!(
+        list.overlay["storage"]["integrity"]["selection"]["requireNonEmpty"],
+        true
+    );
+    assert_eq!(item_file(list, "output"), item_file(delete, "input"));
+    assert!(plan.notes.iter().any(|note| note.starts_with("DANGER: ")));
+    assert_eq!(plan.deletion.unwrap().setup, Some("discoveryMillis"));
+
+    // The user's list, which can name the buckets.
+    let mut env = s3_env();
+    env.0.remove("S3_BUCKET");
+    let line = "run delete --results-dir out --items-file some.csv -n 7";
+    let plan = resolve(line, env).unwrap();
+    assert_eq!(classes(&plan), ["DeleteLoad"]);
+    assert_eq!(item_file(&plan.steps[0], "input"), "verify-input.csv");
+    let supplied = plan.deletion.unwrap().supplied.unwrap();
+    assert!(supplied.file == Path::new("some.csv") && supplied.bucket.is_none());
+    assert!(supplied.max == Some(7) && supplied.batches);
+    let supplied = run(line).deletion.unwrap().supplied.unwrap();
+    assert_eq!(supplied.bucket.as_deref(), Some("sample-bucket"));
+}
+
+#[test]
+fn a_delete_refuses_what_could_mean_something_else() {
+    for (line, reason) in [
+        ("write --verify", "--verify is not supported for write"),
+        ("read --delete-existing", "not supported for read"),
+        ("mock --max-failed-objects 1", "not supported for mock"),
+        ("delete --delete-batch-size 1001", "between 1 and 1000"),
+        ("delete --delete-batch-size 0", "between 1 and 1000"),
+        ("delete --max-failed-objects -1", "greater than or equal"),
+        ("delete --max-failure-percent 100.1", "between 0 and 100"),
+        ("delete --max-failure-percent NaN", "between 0 and 100"),
+        (
+            "delete --max-failed-objects 1 --max-failure-percent 1",
+            "mutually exclusive",
+        ),
+        (
+            "delete --failure-budget-grace 1s",
+            "requires a positive --max-failure-percent",
+        ),
+        (
+            "delete --max-failure-percent 1 --failure-budget-grace 1500ms",
+            "whole number of seconds",
+        ),
+        ("delete --verification-timeout 0s", "greater than zero"),
+        ("delete --verification-timeout 1us", "whole milliseconds"),
+        ("delete --verification-timeout 5", "such as 30s"),
+        ("delete -d 5s --seed-objects 0", "greater than zero"),
+        ("delete --items-file=", "--items-file"),
+    ] {
+        let error = resolve(&format!("run {line}"), s3_env()).err();
+        assert!(
+            error.as_ref().is_some_and(|e| e.contains(reason)),
+            "{line}: {error:?}"
+        );
+    }
+}
+
+#[test]
 fn mixed_seeds_mixes_and_removes_only_its_own_objects() {
     let plan = run("run mixed -d 2m -t 4 -o 4KiB --cleanup --log-dir out");
     let classes: Vec<_> = plan.steps.iter().map(|step| step.class.as_str()).collect();
@@ -984,7 +1104,7 @@ fn mixed_refuses_what_v5_refuses() {
         ),
         (
             "-d 1s --prefix a/",
-            "--prefix is only supported on write, write-verify and read-verify",
+            "--prefix is only supported on write, write-verify, read-verify and delete",
         ),
         (
             "-d 1s --shuffle",

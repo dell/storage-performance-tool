@@ -3,7 +3,7 @@
 use crate::{
     Context, Error, Fields, Reader,
     publish::{read_at, unnamed},
-    write_record,
+    saved, write_record,
 };
 use aws_lc_rs::digest::{self, SHA256};
 use std::{
@@ -159,6 +159,16 @@ impl<R: Read> Manifest<R> {
             .read()?
             .map(|fields| Record::parse(fields, row))
             .transpose()
+    }
+
+    /// Whether the last record is `name,offset,size,layer/mask` from a saved
+    /// `items.csv`. It would name an object that does not exist.
+    pub fn has_saved_row(&self) -> bool {
+        let mut fields = self.reader.fields().iter().skip(1);
+        let (offset, _, layers) = (fields.next(), fields.next(), fields.next());
+        offset
+            .zip(layers)
+            .is_some_and(|(offset, layers)| saved::is_row(offset, layers))
     }
 }
 

@@ -21,6 +21,8 @@ pub(super) enum Workload {
     WriteVerify,
     /// Check objects that write-verify stored before.
     ReadVerify,
+    /// Delete objects of a fixed list, which a seed phase, a file or a prefix provides.
+    Delete,
 }
 
 impl Workload {
@@ -57,7 +59,9 @@ pub(super) struct Flags {
         "get_distrib", "stat_distrib", "put_distrib", "delete_distrib", "read_items_file", "delete_items_file",
         "range_size", "range_offset", "range_align",
         "versions", "defer_verification", "allow_empty_selection", "integrity_max_console_failures",
-        "integrity_runtime_identity_tier"
+        "integrity_runtime_identity_tier",
+        "delete_batch_size", "delete_existing", "allow_empty_prefix", "max_failed_objects", "max_failure_percent",
+        "failure_budget_grace", "validate_inventory", "verify", "verification_timeout"
     ])]
     pub scenario: Option<PathBuf>,
     /// S3 HTTP(S) URLs, comma-separated or repeated (S3_ENDPOINTS or S3_ENDPOINT).
@@ -86,7 +90,7 @@ pub(super) struct Flags {
     pub buckets: Vec<String>,
     #[arg(long)]
     pub bucket_count: Option<u32>,
-    /// Key prefix, including any trailing slash. For read-verify, the objects to list.
+    /// Key prefix, including any trailing slash. For read-verify and --delete-existing, the objects to list.
     #[arg(long)]
     pub prefix: Option<String>,
     /// Prefix directories (default -1 for the total concurrency, 0 disables).
@@ -107,7 +111,7 @@ pub(super) struct Flags {
     /// Parallel clients (THREADS, default 1).
     #[arg(short = 't', long, alias = "concurrency")]
     pub threads: Option<u32>,
-    /// Binary size, e.g. 4KiB or 1MB (default 1MB).
+    /// Binary size, e.g. 4KiB or 1MB (default 1MB, for delete 1KB).
     #[arg(short = 'o', long, alias = "size")]
     pub object_size: Option<String>,
     /// Percentage of compressible data (0 to 100).
@@ -124,16 +128,16 @@ pub(super) struct Flags {
     /// Time limit, e.g. 30s or 5m.
     #[arg(short = 'd', long)]
     pub duration: Option<String>,
-    /// Objects to create before a read or mixed run (default 2500).
+    /// Objects to create before a read, a mixed run or a delete with --duration (default 2500).
     #[arg(long)]
     pub seed_objects: Option<u64>,
-    /// Use this items.csv instead of seeding a read. For read-verify, a manifest such as written.csv.
+    /// Use this items.csv instead of seeding a read or a delete. For read-verify, a manifest such as written.csv.
     #[arg(long)]
     pub items_file: Option<PathBuf>,
     /// Save a write inventory under the create step.
     #[arg(long, action=clap::ArgAction::Set, num_args=0..=1, require_equals=true, default_missing_value="true")]
     pub save_items: Option<bool>,
-    /// Delete objects in the inventory after the run, including supplied items.
+    /// Delete objects in the inventory after the run, including items supplied for a read. For delete, what it has left.
     #[arg(long, action=clap::ArgAction::Set, num_args=0..=1, require_equals=true, default_missing_value="true")]
     pub cleanup: Option<bool>,
     #[command(flatten)]
@@ -142,6 +146,8 @@ pub(super) struct Flags {
     pub range: super::range::RangeFlags,
     #[command(flatten)]
     pub integrity: super::verification::IntegrityFlags,
+    #[command(flatten)]
+    pub delete: super::delete::DeleteFlags,
     #[arg(long)]
     pub read_phase_pause_seconds: Option<u64>,
     #[arg(long)]

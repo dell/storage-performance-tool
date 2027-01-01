@@ -81,6 +81,7 @@ pub fn run(
     let resolved = resolve_steps(scenario, Some(run), options, source)?;
     let ready = preflight(&resolved, scenario, options)?;
     verification::stage(run, id, &scenario.cancel)?;
+    let _input = deletion::stage(run, &scenario.cancel)?;
     let result = ready
         .dispatch(rt.handle(), scenario, Some(run), options, source)
         .and_then(|()| remove_temporary_items(run));
@@ -389,15 +390,31 @@ impl Execution<'_> {
             )
             .map_err(|e| failure(format!("scenario failed ({e})")));
         }
-        for (i, plan) in prepared.into_iter().enumerate() {
-            if let Some(planned) = run.and_then(|run| run.steps.get(i))
-                && !due(&scenario.cancel, planned)?
-            {
-                continue;
-            }
-            self.execute(plan).map_err(failure)?;
-        }
-        Ok(())
+        let Some(run) = run else {
+            let mut plans = prepared.into_iter();
+            return plans.try_for_each(|plan| self.execute(plan).map_err(failure));
+        };
+        let mut plans: Vec<_> = prepared.into_iter().map(Some).collect();
+        phases::run(run, &scenario.cancel, |i, settings| {
+            let Some(settings) = settings else {
+                let plan = plans[i].take().expect("a phase is executed once");
+                return self.execute(plan).map_err(failure);
+            };
+            let phase = &run.steps[i];
+            let overlay = std::slice::from_ref(&settings);
+            let step = resolve(
+                scenario,
+                Some(run),
+                self.hosts,
+                &phase.class,
+                overlay,
+                &phase.loads,
+            );
+            let step = step.map_err(step_error)?;
+            let step = admitted(&step, self.admitted).map_err(|e| argument(e.into()))?;
+            let plan = DistributedStep::validate(&step, &scenario.home).map_err(step_error)?;
+            self.execute(plan).map_err(failure)
+        })
     }
 }
 

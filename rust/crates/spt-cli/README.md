@@ -30,6 +30,7 @@ spt run read -b bench --endpoint https://store.example --seed-objects 50 -d 30s 
 spt run read -b bench --endpoint https://store.example --items-file saved.csv -n 20
 spt run write-verify -b bench -e https://store.example -n 50 --cleanup
 spt run mixed -b bench -e https://store.example -t 8 -d 1m --cleanup
+spt run delete -b bench -e https://store.example -n 10000 -t 8 --verify
 spt run --scenario trusted.js --engine-override load.op.limit.count=10
 ```
 
@@ -45,7 +46,7 @@ A malformed or unreadable file stops the run. An unset file is optional.
 | Setting | Environment | Default |
 | --- | --- | --- |
 | Endpoints | `S3_ENDPOINTS`, then `S3_ENDPOINT` | Required for S3 |
-| Bucket | `S3_BUCKETS`, then `S3_BUCKET` | Required for S3 |
+| Bucket | `S3_BUCKETS`, then `S3_BUCKET` | Required for S3, except with `delete --items-file` |
 | Signing | `S3_REGION`, `S3_AUTH_VERSION` | Engine region, version 4 |
 | Driver | `SPT_S3_DRIVER`, `SPT_RDMA` | Core S3, RDMA off |
 | RDMA interface | `RDMA_DEVICE`, `RDMA_LOCAL_IP` | Route to the endpoint |
@@ -79,6 +80,12 @@ before them and reconciles their files afterwards. See
 A [`mixed`](../../README.md#run-a-mixed-workload) run is a seed step, the mix and
 the optional cleanups. `Step::optional` names a list that the mix may leave
 empty, for example if no PUT succeeded. The binary skips the cleanup of such a list.
+
+A [`delete`](../../README.md#measure-deletes) run is a seed step or a listing, the delete and the
+optional cleanup. `Run::deletion` names the step that measures, so that the binary can
+tell it how long the phases before it took. It also has the user's list, which the
+binary stages before the first step. `Step::best_effort` marks the cleanup: it
+follows a failed delete, and its own failure does not count.
 
 `--use-rdma` selects [S3 over RDMA](../../README.md#run-s3-over-rdma). It
 conflicts with a different `--s3-driver`, and `--interfaces` replaces
@@ -117,7 +124,7 @@ With `--range-size`, the read phase requests only a part of each object. See
   as the first element. Print the returned diagnostic on error and exit
   `EXIT_ARGUMENT` (2). Report run or script failures with `EXIT_FAILURE` (1),
   and success with `EXIT_SUCCESS` (0).
-- Emit `Run.warnings: Vec<String>` once. Pass `engine_args: Vec<String>` to the
+- Emit `Run.warnings: Vec<String>` and `Run.notes: Vec<String>` once. Pass `engine_args: Vec<String>` to the
   in-process configuration parser as `--key=value` strings, then apply each
   step to a fresh copy of those defaults. **Never print, archive, or forward
   these arguments to a subprocess.** They can contain credentials. Redact
@@ -138,7 +145,7 @@ With `--range-size`, the read phase requests only a part of each object. See
 
 ## Phases
 
-Generated objects default to `1MB` (binary). Without a limit, write creates
+Generated objects default to `1MB` (binary), and to `1KB` for delete. Without a limit, write creates
 1,000 objects and mock creates 100. With `--cleanup`, a mock also deletes
 them, in a [pipeline](../../README.md#run-several-loads-in-one-step), and with
 `--duration` it warns and ignores the flag. A seeded read creates 2,500 objects by

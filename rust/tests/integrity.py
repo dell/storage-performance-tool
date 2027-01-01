@@ -212,7 +212,8 @@ class Run:
                            "--storage-auth-version=4", *args[1:]]
             else:
                 # A script says itself where its objects are.
-                target = [] if "--scenario" in args else ["-b", "fixture", "-e", f"http://127.0.0.1:{port}"]
+                target = [] if "--scenario" in args else ["-e", f"http://127.0.0.1:{port}"]
+                target += ["-b", "fixture"] if target and "-b" not in args else []
                 command = ["run", *args, "--headless", *target, "--log-dir", str(work)]
             started = time.monotonic()
             process = subprocess.Popen(

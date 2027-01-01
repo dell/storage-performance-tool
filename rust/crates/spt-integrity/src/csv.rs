@@ -4,7 +4,7 @@ use crate::{Context, Error};
 use std::io::{BufRead, BufReader, Read};
 
 /// Longest accepted record, including quoted line breaks.
-const MAX_RECORD: usize = 1 << 20;
+pub(crate) const MAX_RECORD: usize = 1 << 20;
 
 /// Append one canonical record, including its line end.
 pub fn write_record<'a>(out: &mut Vec<u8>, fields: impl IntoIterator<Item = &'a str>) {
@@ -149,6 +149,11 @@ impl<R: Read> Reader<R> {
     /// Number of the last record read, starting with one for the header.
     pub fn row(&self) -> u64 {
         self.rows
+    }
+
+    /// What was decoded of the last record.
+    pub(crate) fn fields(&self) -> &Fields {
+        &self.fields
     }
 
     /// The last record as it appeared in the input.
