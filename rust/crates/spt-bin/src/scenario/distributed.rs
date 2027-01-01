@@ -567,6 +567,10 @@ impl Collection {
             tokio::select! {
                 biased;
                 result = &mut run => {
+                    // The last numbers came with the end.
+                    if let Some(deletes) = &self.deletes {
+                        deletes.is_over(&observer.details());
+                    }
                     if let Err(reason) = &result && self.deadline.is_some() {
                         self.failed_admission(reason).map_err(|_| "cannot publish NIC admission failure")?;
                     }

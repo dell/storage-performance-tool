@@ -54,8 +54,8 @@ impl Times {
 
 /// The time between two [Moment]s. v5 looks at the numbers as often.
 pub(crate) const PACE: Duration = Duration::from_millis(100);
-/// How many of them an engine keeps, as its controller hears of them late.
-pub(super) const KEPT: usize = 8;
+/// How many of them an engine keeps, in case its controller hears of them late.
+pub(super) const KEPT: usize = 32;
 
 /// The objects of an engine whose end was known at one moment. All engines
 /// count at the same moments, and only such numbers make a percentage.
@@ -350,13 +350,16 @@ mod tests {
             [(100, 10, 10), (200, 20, 20), (300, 30, 30)]
         );
         // One that is over stays as it is.
-        let all = [engine(12, 0, 1, false), engine(10, 1, 0, true)];
+        let all = [engine(36, 0, 1, false), engine(34, 1, 0, true)];
         let found = together(&all);
         assert_eq!(found[0], (500, 5, 5));
-        assert_eq!(found[5..], [(1000, 10, 10), (1100, 11, 11), (1200, 11, 12)]);
+        assert_eq!(
+            found[29..],
+            [(3400, 34, 34), (3500, 35, 35), (3600, 35, 36)]
+        );
         // Nobody can say how they compare.
-        assert!(together(&[engine(12, 0, 1, false), engine(2, 1, 0, false)]).is_empty());
-        assert!(together(&[engine(12, 0, 1, false), Done::default()]).is_empty());
+        assert!(together(&[engine(36, 0, 1, false), engine(2, 1, 0, false)]).is_empty());
+        assert!(together(&[engine(36, 0, 1, false), Done::default()]).is_empty());
     }
 
     #[test]

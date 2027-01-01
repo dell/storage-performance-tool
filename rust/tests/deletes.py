@@ -469,6 +469,23 @@ def a_percentage_just_above_the_limit_ends_the_step(run, work):
 
 
 @case
+def a_percentage_at_the_very_end_counts(run, work):
+    """Nothing has succeeded for the first 150 ms. Then it is half of the objects, and the step is over."""
+    def damage(op, n, path, version):
+        if op == "ANSWER":
+            time.sleep(0 if n <= 2 else 0.15)
+        elif op == "POST" and n <= 2:
+            return "AccessDenied", "no"
+        return None
+    objects = held(40)
+    with fleet(work, 2) as workers:
+        r = run(delete(work, objects, 10, *workers.args, threads=1, budget=budget(percent=60)), objects=objects, damage=damage)
+    total, ends = r.evidence(2)
+    assert r.code == 1 and len(ends["failed"]) == len(r.objects) == 20, (r.output, total)
+    assert "observed failure percent=50.0%, outcome=FAILED" in r.log_line("Standalone DELETE")
+
+
+@case
 def an_answer_that_cannot_be_right_ends_the_step(run, work):
     objects = held(7)
     for reply, reason in (
