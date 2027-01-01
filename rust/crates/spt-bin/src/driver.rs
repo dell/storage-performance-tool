@@ -437,7 +437,8 @@ pub struct Target {
     pub deadline: Option<Instant>,
     pub paths: Option<Arc<paths::Paths>>,
     config: ClientConfig,
-    /// For the check of the buckets, whose requests can take turns.
+    /// For the check of the buckets, whose requests can take turns. Otherwise
+    /// they all go to the first endpoint.
     errands: ClientConfig,
     buckets: buckets::Targets,
     checked: bool,
@@ -592,7 +593,7 @@ pub(crate) fn check(
         }
     }
     // Another load may use what one creates.
-    targets.sort_by_key(|target| !target.create);
+    targets.sort_by_key(|target| !target.create || target.buckets.written().next().is_none());
     for target in targets {
         report.add(target.check(&target.buckets, first, cancel)?);
         if report.refusal.is_some() {
@@ -644,6 +645,10 @@ impl Target {
         first: bool,
         cancel: &AtomicBool,
     ) -> Result<buckets::Report, String> {
+        // A client without work would still take the turn of an endpoint.
+        if buckets.is_empty() {
+            return Ok(buckets::Report::default());
+        }
         let late = buckets::LATE;
         let budget = match self.deadline {
             Some(deadline) => deadline
@@ -654,7 +659,11 @@ impl Target {
         };
         let report = control(budget, late, cancel, async {
             let errand = buckets::Errand {
-                client: self.errands.client(),
+                client: if self.errands.selects() {
+                    self.errands.client()
+                } else {
+                    self.config.apart().client()
+                },
                 create: self.create,
                 first,
                 deadline: self.deadline,

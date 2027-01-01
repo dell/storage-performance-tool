@@ -81,6 +81,8 @@ belong to admission.
   environment snapshot. Participant copies retain neither that snapshot nor
   the seed expression. Naming prefixes, output paths,
   HTTP header values and URI arguments accept composite `%{...}` strings.
+  An output path stays as it was given until `Config::settle_output` evaluates
+  it for one step, whose loads share the result.
   The shipped HTTP Date resolves its initial value once. Refreshing Date
   remains the transport's responsibility.
 * The [Java registry](../../../engine/core/spt-base/src/main/java/com/dell/spt/base/config/el/Language.java)

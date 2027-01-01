@@ -5,6 +5,7 @@ creates. An object can only be in a bucket that is there.
 """
 
 import csv
+import itertools
 import json
 import math
 import re
@@ -243,7 +244,32 @@ def an_expression_has_to_name_a_bucket(run, work):
     args = ["--storage-driver-type=dummy-mock", f"--run-scenario={script}"]
     r = run(engine("create", 5, *args, path="/%{string:format('x/y')}/archive"), mode=Has(["x"]))
     assert r.code == 1 and refused in r.output and not r.asked() and not r.objects, (r.output, r.asked())
-    for path in "/%{foo}/archive", "${foo}", "/a#{foo}/b":
+    # Nobody takes what the expression gives for another one.
+    script.write_text('const path = config.stringVal("item-output-path"); print(path);'
+                      'CreateLoad.config({"storage-driver-type": "s3", "item-output-path": path}).run();')
+    given = "/%{string:format('2026/12')}/archive"
+    r = run(engine("create", 5, *args, path=given), mode=Has())
+    assert r.code == 1 and "string:format" in r.output and refused in r.output and not r.asked(), (r.output, r.asked())
+    for name, there in ("base}name/extra", False), ("base}na{me", True):
+        for more in [], [listed("one")], [listed("b", "a")]:
+            r = run(engine("create", 5, *more, path="/%{env:get('ITEM_OUTPUT_PATH')}/archive"), mode=Has(), env={"ITEM_OUTPUT_PATH": name})
+            buckets = {"one"} if "one" in str(more) else {"a", "b"} if more else {name}
+            assert r.code == (0 if more or there else 2) and set(r.spread()) <= buckets, (r.output, r.objects)
+            assert bool(r.objects) == (not r.code) and all(path.split("/")[2] == "archive" for path in r.objects), r.objects
+    # As in v5, each step has its own.
+    script.write_text('CreateLoad.run(); CreateLoad.run();')
+    r = run([arg for arg in engine("create", 5, f"--run-scenario={script}") if "path" not in arg and "step-id" not in arg], mode=Has())
+    assert r.code == 0 and sorted(r.spread().values()) == [5, 5], (r.output, r.spread())
+    # The loads of a step share it.
+    loads = [stages.load("create", 10), stages.load("read"), stages.load("delete")]
+    r = run(stages.script(work, "Pipeline", loads, "--item-naming-prefix=x", item={"output": {"path": "/%{string:format('a')}b%{rnd.nextInt(1000)}/c"}}),
+            mode=Has())
+    assert r.code == 0 and len(set(r.asked())) == 2 and not r.objects, (r.output, r.asked())
+    # The name of a list is relative if the path is.
+    for path in "source/dir", "%{string:format('source')}/dir":
+        r = run(engine("create", 5, listed("dest"), "--item-naming-prefix=dest/dir/", path=path), mode=Has())
+        assert r.code == 0 and {path.rpartition("/")[0] for path in r.objects} == {"/dest/dir"}, (path, r.output, r.objects)
+    for path in "/%{foo}/archive", "//%{foo}", "${foo}", "/a#{foo}/b":
         r = run(engine("read", 5, f"--item-input-path={path}", path=""), mode=Has())
         assert r.code == 2 and "the bucket segment of item.input.path must be static" in r.output and not r.asked(), r.output
 
@@ -279,8 +305,9 @@ def objects_of_a_list_can_be_created_where_they_were(run, work):
         assert r.code == 1 and r.asked() == [("HEAD", name) for name in names] and not r.objects, (r.output, r.asked())
         assert 'target bucket "c" does not exist; this step uses existing objects only and never creates a bucket' in r.output
     # Otherwise the path has to name one.
-    r = run(engine("create", 30, f"--item-input-file={items}", path="//dest/dir"), mode=Has())
-    assert r.code == 1 and "missing target bucket" in r.output and not r.asked() and not r.objects, (r.output, r.asked())
+    for path in "//dest/dir", "//":
+        r = run(engine("create", 30, f"--item-input-file={items}", path=path), mode=Has())
+        assert r.code == 1 and "missing target bucket" in r.output and not r.asked() and not r.objects, (r.output, r.asked())
     r = run(engine("create", 30, f"--item-input-file={items}", path="/dest/dir"), mode=Has())
     assert r.code == 0 and r.asked() == [("HEAD", "dest"), ("PUT", "dest")] and r.spread() == {"dest": 30}, (r.output, r.asked())
 
@@ -332,6 +359,11 @@ def each_load_of_a_step_has_its_buckets(run, work):
         assert r.code == 1 and r.asked() == [("HEAD", "fixture")] and r.count["GET"] == 0, (r.output, r.asked())
         r = run(script, objects=objects, mode=Has(["fixture"]))
         assert r.code == 0 and r.asked()[0] == ("HEAD", "fixture") and len(r.asked()) == 7, (r.output, r.asked())
+    # Each place in the order is as good for the load that creates a bucket.
+    copying = stages.weighted("create", 50, 20, input=stages.file(items), output={"path": ""})
+    for loads in itertools.permutations([stages.weighted("create", 50, 20), copying]):
+        r = run(stages.script(work, "Weighted", loads), mode=Has())
+        assert r.code == 0 and r.asked() == [("HEAD", "fixture"), ("PUT", "fixture"), ("HEAD", "fixture")], (r.output, r.asked())
     # A load that may not create the bucket does not help it.
     keeping = stages.weighted("create", 50, 20) | {"storage": {"targetBucket": {"provision": False}}}
     for loads in [weighted[1], reading, keeping], [keeping, weighted[1]]:
@@ -537,7 +569,8 @@ def workers_measure_the_buckets_together(run, work):
 def a_damaged_object_counts_in_its_bucket(run, work):
     names = numbered(3, "fixture")
     args = ["write-verify", "-n", "30", "-o", "1KB", "-t", "4", "--bucket-count", "3"]
-    wrong = lambda kind, path, data, meta: (data[:-1] + b"?", meta) if kind != "PUT" and path.startswith("/fixture-1/") else None
+    wrong = lambda kind, path, data, meta: ((data[:-1] + bytes([data[-1] ^ 1]), meta)
+                                            if kind != "PUT" and path.startswith("/fixture-1/") else None)
     for route in [], ["--interfaces", "lo"]:
         r = run([*args, *route], mode=Has(), damage=wrong)
         (total,), _ = r.measured(names)

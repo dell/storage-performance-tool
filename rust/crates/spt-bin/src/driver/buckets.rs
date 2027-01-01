@@ -213,6 +213,10 @@ impl Targets {
         Ok(Self(all))
     }
 
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
     /// The names of those in which the load creates objects.
     pub fn written(&self) -> impl Iterator<Item = &str> {
         let written = self.0.iter().filter(|bucket| bucket.written);
