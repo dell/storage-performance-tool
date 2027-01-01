@@ -166,6 +166,10 @@ jobs:
             script: |
               sudo prlimit --pid $$ --memlock=unlimited:unlimited
               python3 rust/tests/options.py "$binary"
+          - name: Objects in parts
+            script: |
+              sudo prlimit --pid $$ --memlock=unlimited:unlimited
+              python3 rust/tests/multipart.py "$binary"
           - name: Same results as v5
             java: true
             script: |
