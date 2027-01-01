@@ -63,7 +63,27 @@ pub use spt_lifecycle::CustodyTotals;
 pub struct Report {
     pub stop: Stop,
     pub totals: CustodyTotals,
+    /// How many of the unresolved operations the stop has ended between two
+    /// requests, so that none is without an answer.
+    pub cut: u64,
     pub error: Option<String>,
+}
+
+impl Report {
+    /// Of a load without any work.
+    pub fn idle() -> Self {
+        Self {
+            stop: Stop::Exhausted,
+            totals: CustodyTotals::default(),
+            cut: 0,
+            error: None,
+        }
+    }
+
+    /// Whether every operation has ended, as far as it could.
+    pub fn is_reconciled(&self) -> bool {
+        self.totals.is_losslessly_accounted() && self.totals.unresolved == self.cut
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -80,6 +100,18 @@ pub enum Failure {
 }
 
 pub trait Connection {
+    /// Only objects that take several requests each have their operations
+    /// shared by all lanes of a step. This and [Self::work] take the place of
+    /// the whole loop of a lane, and are compiled out of all others.
+    const SHARES: bool = false;
+
+    /// Do a lane's part of the work until the step stops or nothing is left.
+    /// Neither the time nor the result of an operation is recorded for it, and
+    /// it has to keep to the rate limit itself.
+    fn work(&mut self, _desk: Desk<'_>) -> impl Future<Output = ()> {
+        std::future::ready(())
+    }
+
     /// Only the NIC-set route and the selection of an endpoint for each request
     /// defer the claim until acquisition. These hooks are compiled out of the
     /// ordinary driver loop.
@@ -203,6 +235,140 @@ struct Gauge {
     admission: std::sync::Mutex<()>,
     active: AtomicU64,
     dispatched: AtomicU64,
+    /// Only for [Connection::SHARES], instead of a slab.
+    shared: Shared,
+}
+
+/// Operations of which no lane has the custody alone.
+#[derive(Default)]
+struct Shared {
+    selected: AtomicU64,
+    accepted: AtomicU64,
+    failed: AtomicU64,
+    cut: AtomicU64,
+}
+
+/// Longer than any step.
+const NEVER: Duration = Duration::from_secs(1 << 32);
+
+/// What the lanes of [Connection::SHARES] need from the engine. Each shard has
+/// its own counters, whichever lane started an operation.
+#[derive(Clone, Copy)]
+pub struct Desk<'a> {
+    limits: &'a Limits,
+    start: Instant,
+    paced: &'a (OnceLock<Instant>, AtomicU64),
+    next: &'a AtomicU64,
+    failures: &'a AtomicU64,
+    stopping: &'a AtomicBool,
+    fatal: &'a AtomicBool,
+    error: &'a std::sync::Mutex<Option<String>>,
+    wake: &'a watch::Sender<bool>,
+    gauge: &'a Gauge,
+}
+
+impl Desk<'_> {
+    /// The index of another operation, if the step has one.
+    pub fn next(&self) -> Option<u64> {
+        let index = self.next.fetch_add(1, Relaxed);
+        self.limits.count.is_none_or(|n| index < n).then_some(index)
+    }
+
+    /// When the operation with this index may start, if the step has a rate. It
+    /// counts from the first one that `waited` for another load, if they do.
+    pub fn due(&self, index: u64, waited: bool) -> Option<Instant> {
+        if self.limits.rate <= 0. {
+            return None;
+        }
+        let (since, turn) = match waited {
+            true => (
+                *self.paced.0.get_or_init(Instant::now),
+                self.paced.1.fetch_add(1, Relaxed),
+            ),
+            false => (self.start, index),
+        };
+        let wait = (turn as f64 / self.limits.rate).min(NEVER.as_secs_f64());
+        Some(since + Duration::from_secs_f64(wait))
+    }
+
+    /// Whether nothing new may start.
+    pub fn is_closing(&self) -> bool {
+        self.stopping.load(Relaxed)
+            || self.fatal.load(Relaxed)
+            || exceeds(self.limits, self.failures)
+    }
+
+    /// Wait until the step stops.
+    pub async fn closing(&self) {
+        let mut wake = self.wake.subscribe();
+        let _ = wake.wait_for(|stops| *stops).await;
+    }
+
+    /// Start an operation with its first request. `false` if the step stops.
+    pub fn begin(&self) -> bool {
+        let begun = self.enter();
+        if begun {
+            self.gauge.shared.selected.fetch_add(1, Relaxed);
+        }
+        begun
+    }
+
+    /// Send another request. `false` if the step stops.
+    pub fn enter(&self) -> bool {
+        // As for other deferred claims, none is missing in the last look at
+        // those in flight.
+        let _gate = self.gauge.admission.lock().unwrap();
+        let goes_on = !self.stopping.load(Relaxed);
+        if goes_on {
+            self.enter_late();
+        }
+        goes_on
+    }
+
+    /// Send one that ends an operation, also if the step stops.
+    pub fn enter_late(&self) {
+        self.gauge.active.fetch_add(1, Relaxed);
+    }
+
+    /// The request has ended.
+    pub fn leave(&self) {
+        self.gauge.active.fetch_sub(1, Relaxed);
+    }
+
+    /// The last request with data of an operation goes out. The step has
+    /// nothing more to send once all its operations got there.
+    pub fn exhaust(&self) {
+        self.gauge.dispatched.fetch_add(1, Relaxed);
+    }
+
+    /// An operation has ended.
+    pub fn end(&self, succeeded: bool) {
+        let shared = &self.gauge.shared;
+        if succeeded {
+            shared.accepted.fetch_add(1, Relaxed);
+        } else {
+            shared.failed.fetch_add(1, Relaxed);
+            self.failures.fetch_add(1, Relaxed);
+        }
+    }
+
+    /// The step stops in the middle of an operation, of which no request is
+    /// without an answer.
+    pub fn cut(&self) {
+        self.gauge.shared.cut.fetch_add(1, Relaxed);
+    }
+
+    /// Stop the step because of an error.
+    pub fn fail(&self, message: String) {
+        self.error.lock().unwrap().get_or_insert(message);
+        self.fatal.store(true, Relaxed);
+    }
+}
+
+fn exceeds(limits: &Limits, failures: &AtomicU64) -> bool {
+    limits
+        .fail_limit
+        .is_some_and(|limit| failures.load(Relaxed) > limit)
 }
 
 struct State<W> {
@@ -232,9 +398,41 @@ impl<W> State<W> {
     }
 
     fn limit_reached(&self) -> bool {
-        self.limits
-            .fail_limit
-            .is_some_and(|limit| self.failures.load(Relaxed) > limit)
+        exceeds(&self.limits, &self.failures)
+    }
+
+    fn desk(&self, shard: usize, start: Instant) -> Desk<'_> {
+        Desk {
+            limits: &self.limits,
+            start,
+            paced: &self.paced,
+            next: &self.next,
+            failures: &self.failures,
+            stopping: &self.stopping,
+            fatal: &self.fatal,
+            error: &self.error,
+            wake: self.admission.as_ref().expect("deferred admission"),
+            gauge: &self.gauges[shard],
+        }
+    }
+
+    /// What became of the operations that the lanes shared, and how many of
+    /// them the stop has cut. Only once all lanes have ended.
+    fn shared(&self) -> (CustodyTotals, u64) {
+        let sum = |count: fn(&Shared) -> &AtomicU64| {
+            let counts = self.gauges.iter().map(|g| count(&g.shared).load(Relaxed));
+            counts.sum::<u64>()
+        };
+        let (selected, accepted) = (sum(|s| &s.selected), sum(|s| &s.accepted));
+        let failed = sum(|s| &s.failed);
+        let totals = CustodyTotals {
+            selected,
+            accepted,
+            failed,
+            unresolved: selected - accepted - failed,
+            ..CustodyTotals::default()
+        };
+        (totals, sum(|s| &s.cut))
     }
 }
 
@@ -285,6 +483,10 @@ async fn lane<W: Workload>(
     let Held {
         client, current, ..
     } = &mut held;
+    if W::Client::SHARES {
+        client.work(state.desk(shard, start)).await;
+        return;
+    }
     let mut batch = 0u8;
     // Register at most one waiter per lane, only if something blocks.
     // The receiver must subscribe before the first admission check.
@@ -504,7 +706,8 @@ pub fn run_beside<W: Workload>(
         failures: AtomicU64::new(0),
         stopping: AtomicBool::new(false),
         gauges: (0..limits.shards).map(|_| Gauge::default()).collect(),
-        admission: (W::Client::DEFER_CLAIM || W::Client::WAITS).then(|| watch::channel(false).0),
+        admission: (W::Client::DEFER_CLAIM || W::Client::WAITS || W::Client::SHARES)
+            .then(|| watch::channel(false).0),
         abort: watch::channel(false).0,
         error: std::sync::Mutex::new(None),
         fatal: AtomicBool::new(false),
@@ -648,10 +851,13 @@ pub fn run_beside<W: Workload>(
     for part in rx {
         total.add_assign(part);
     }
+    let (shared, cut) = state.shared();
+    total.add_assign(shared);
     let error = state.error.lock().unwrap().take();
     Ok(Report {
         stop,
         totals: total,
+        cut,
         error,
     })
 }

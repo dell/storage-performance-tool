@@ -24,8 +24,7 @@ const EXHAUSTED: &str = "Standalone DELETE inventory slice exhausted before the 
 fn nothing() -> spt_engine::Report {
     spt_engine::Report {
         stop: Stop::Error,
-        totals: Default::default(),
-        error: None,
+        ..spt_engine::Report::idle()
     }
 }
 

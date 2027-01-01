@@ -71,6 +71,37 @@ fn merge_unequal_populations_and_exclude_drain_from_the_window() {
 }
 
 #[test]
+fn parts_of_objects_have_times_but_do_not_count_as_objects() {
+    let mut metrics = StepMetrics::new(&json!({}), "create", OpType::Create, 2, 1).unwrap();
+    metrics.started -= Duration::from_secs(2);
+    metrics.record(0, true, 0, 50, 40);
+    metrics.tick(1, 0);
+    for _ in 0..3 {
+        metrics.meters.record_part(0, 512, 20, 10, 0);
+    }
+    metrics.record(0, true, 0, 50, 40);
+    metrics.close_window("deadline", 1);
+    metrics.meters.record_part(0, 512, 20, 10, 0);
+    metrics.record(0, false, 0, 0, 0);
+    metrics.finish();
+    let row = metrics.json();
+    for (row, objects, parts) in [(&row, 2, 4), (&row["steady"], 1, 3)] {
+        assert_eq!(row["operations"]["success_count"], objects);
+        assert_eq!(row["bandwidth"]["bytes_total"], parts * 512);
+        assert_eq!(row["timing"]["duration"]["count"], parts + objects);
+    }
+    let mut bytes = Vec::new();
+    metrics.export(&mut bytes).unwrap();
+    Measurement::read(&bytes[..], 2, 1).unwrap();
+    // Without them there are too many times.
+    let mut wire: Value = serde_json::from_slice(&bytes).unwrap();
+    let counts = &mut wire["total"]["sample"]["counts"];
+    assert_eq!(counts["parts"].take(), 4);
+    counts["parts"] = json!(3);
+    assert!(Measurement::read(serde_json::to_vec(&wire).unwrap().as_slice(), 2, 1).is_err());
+}
+
+#[test]
 fn verified_idle_and_missing_have_different_coverage() {
     let result = aggregate(vec![
         ("first", participant(2, 10)),

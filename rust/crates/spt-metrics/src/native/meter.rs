@@ -30,6 +30,7 @@ pub(super) struct Shard {
     failed: AtomicU64,
     corrupt: AtomicU64,
     bytes: AtomicU64,
+    parts: AtomicU64,
     duration: Meter,
     latency: Meter,
     ttfb: Meter,
@@ -56,6 +57,13 @@ impl Shard {
             self.success.fetch_add(entries - 1, Relaxed);
             self.record(true, 0, duration, latency, ttfb);
         }
+    }
+
+    /// A part of an object, which counts only as a whole.
+    pub fn record_part(&self, bytes: u64, duration: u64, latency: u64, ttfb: u64) {
+        self.parts.fetch_add(1, Relaxed);
+        self.bytes.fetch_add(bytes, Relaxed);
+        self.time(duration, latency, ttfb);
     }
 
     /// A failed request with a complete answer, which has its times.
@@ -129,6 +137,18 @@ impl Meters {
         self.0[shard].record(success, bytes, duration_us, latency_us, ttfb_us);
     }
 
+    /// Record the bytes and the times of one part of an object.
+    pub fn record_part(
+        &self,
+        shard: usize,
+        bytes: u64,
+        duration_us: u64,
+        latency_us: u64,
+        ttfb_us: u64,
+    ) {
+        self.0[shard].record_part(bytes, duration_us, latency_us, ttfb_us);
+    }
+
     /// Record a request that deletes several objects. As in v5, one that failed
     /// still has its times if there was an answer.
     pub fn record_request(&self, shard: usize, success: bool, duration_us: u64, latency_us: u64) {
@@ -200,6 +220,8 @@ pub(super) struct Counts {
     pub failed: u64,
     pub corrupt: u64,
     pub bytes: u64,
+    /// Of objects sent or read in several requests. Each has times of its own.
+    pub parts: u64,
 }
 
 impl Counts {
@@ -212,6 +234,7 @@ impl Counts {
             // An operation is marked just before it is recorded as failed.
             counts.corrupt += shard.corrupt.load(Relaxed).min(failed);
             counts.bytes += shard.bytes.load(Relaxed);
+            counts.parts += shard.parts.load(Relaxed);
         }
         counts
     }
@@ -228,6 +251,7 @@ impl Counts {
             // A cut can separate a mark from its failure.
             corrupt: (self.corrupt - start.corrupt).min(failed),
             bytes: self.bytes - start.bytes,
+            parts: self.parts - start.parts,
         }
     }
 }

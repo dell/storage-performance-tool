@@ -146,6 +146,7 @@ impl Counts {
         add(&mut self.failed, other.failed)?;
         self.success.checked_add(self.failed).ok_or(OVERFLOW)?;
         add(&mut self.corrupt, other.corrupt)?;
+        add(&mut self.parts, other.parts)?;
         add(&mut self.bytes, other.bytes)
     }
 }
@@ -440,7 +441,7 @@ impl Record<Snapshot, Steady> {
         // A failed request for several objects can have its times too.
         let timed = match record.op {
             OpType::Delete => c.success.saturating_add(c.failed),
-            _ => c.success,
+            _ => c.success.saturating_add(c.parts),
         };
         if timing.duration.hist.len() > timed
             || timing.latency.hist.len() > timing.duration.hist.len()
@@ -457,6 +458,7 @@ impl Record<Snapshot, Steady> {
                 || subset.failed > c.failed
                 || subset.bytes > c.bytes
                 || subset.corrupt > c.corrupt
+                || subset.parts > c.parts
                 || record.steady.start.unwrap_or_default() + stats.sample.time
                     > record.total.sample.time
                 || !stats.timings.duration.subset_of(&timing.duration)

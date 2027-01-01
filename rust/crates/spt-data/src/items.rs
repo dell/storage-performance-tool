@@ -3,10 +3,8 @@ use crate::canonical::{Canonical, Origin, is_manifest};
 use crate::manifest::{Manifest, first_segment, has_path, open_existing};
 use crate::names::Versions;
 use crate::naming::Naming;
-use crate::{
-    CHUNK_SIZE, DEFAULT_LAYER_SIZE, DEFAULT_SEED, SeedRingBuffer, SizeBounds, fnv1a_64,
-    generate_data, xor_shift,
-};
+use crate::payload::{Content, PreparedPayload};
+use crate::{DEFAULT_LAYER_SIZE, DEFAULT_SEED, SeedRingBuffer, SizeBounds, fnv1a_64};
 use serde_json::Value;
 use spt_core::{OpType, buckets::Buckets, versions};
 use spt_integrity::{Completion, Record, publish::open};
@@ -24,11 +22,6 @@ pub struct Items {
     paths: Vec<String>,
     ring: Option<SeedRingBuffer>,
 }
-
-/// A prepared CREATE body. Keep the lane's scratch unchanged until the
-/// request has consumed it. Contiguous unstamped data stays in the ring.
-#[derive(Clone, Copy)]
-pub struct PreparedPayload(Option<(usize, usize)>);
 
 enum Source {
     Generated(Naming),
@@ -768,6 +761,22 @@ impl Items {
         Ok(self.build_payload(index, path, scratch)?.0)
     }
 
+    /// `size` bytes of an object from its byte `from` on. As in v5, the stamps
+    /// of each part begin at its own start.
+    pub fn part<'a>(
+        &'a self,
+        index: u64,
+        path: &str,
+        from: u64,
+        size: usize,
+        scratch: &'a mut Vec<u8>,
+    ) -> Result<&'a [u8], String> {
+        let (ring, mut content) = self.content(index, path)?;
+        content.offset = content.offset.wrapping_add(from);
+        content.size = size;
+        Ok(content.fill(ring, scratch)?.0)
+    }
+
     #[inline]
     pub fn payload_bytes<'a>(&'a self, body: PreparedPayload, scratch: &'a [u8]) -> &'a [u8] {
         match body.0 {
@@ -805,9 +814,15 @@ impl Items {
         path: &str,
         scratch: &'a mut Vec<u8>,
     ) -> Result<(&'a [u8], PreparedPayload), String> {
+        let (ring, content) = self.content(index, path)?;
+        content.fill(ring, scratch)
+    }
+
+    #[inline]
+    fn content(&self, index: u64, path: &str) -> Result<(&SeedRingBuffer, Content), String> {
         let Some(ring) = &self.ring else {
             return match &self.source {
-                Source::Shared(items, _) => items.build_payload(index, path, scratch),
+                Source::Shared(items, _) => items.content(index, path),
                 _ => Err("payload requires CREATE".into()),
             };
         };
@@ -835,54 +850,13 @@ impl Items {
                 return Err("payload requires generated items".into());
             }
         };
-        let start = (offset % ring.len() as u64) as usize;
-        let first = ring.slice_at(start, size);
-        if layer == 0 && stamp.is_none() && first.len() == size {
-            return Ok((first, PreparedPayload(Some((start, size)))));
-        }
-        scratch.clear();
-        let reserve = if layer == 0 {
-            size
-        } else {
-            size.max(ring.len())
+        let content = Content {
+            offset,
+            size,
+            layer,
+            stamp,
         };
-        scratch
-            .try_reserve_exact(reserve)
-            .map_err(|_| "cannot allocate item payload")?;
-        if layer == 0 {
-            scratch.extend_from_slice(first);
-            while scratch.len() < size {
-                scratch.extend_from_slice(ring.slice_at(0, size - scratch.len()));
-            }
-        } else {
-            // CachedDataInput derives a nonzero layer from the first eight
-            // bytes of the actual initial layer, including zero fill.
-            let initial = ring
-                .slice_at(0, 8)
-                .try_into()
-                .map_err(|_| "layer too small for derived seed")?;
-            let seed = (xor_shift(u64::from_be_bytes(initial)).wrapping_shl(layer as u32)
-                ^ layer as u64)
-                .swap_bytes();
-            scratch.resize(ring.len(), 0);
-            generate_data(scratch, seed, ring.compressibility());
-            scratch.rotate_left(start);
-            scratch.truncate(size);
-            while scratch.len() < size {
-                scratch.extend_from_within(..(size - scratch.len()).min(scratch.len()));
-            }
-        }
-        if let Some(hash) = stamp {
-            for (i, chunk) in scratch.chunks_mut(CHUNK_SIZE).enumerate() {
-                let mut bytes = [0; 16];
-                bytes[..8].copy_from_slice(&hash.to_be_bytes());
-                bytes[8..]
-                    .copy_from_slice(&offset.wrapping_add((i * CHUNK_SIZE) as u64).to_be_bytes());
-                let n = chunk.len().min(bytes.len());
-                chunk[..n].copy_from_slice(&bytes[..n]);
-            }
-        }
-        Ok((scratch, PreparedPayload(None)))
+        Ok((ring, content))
     }
 
     /// Write one successful operation in the legacy, headerless Java DATA

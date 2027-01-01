@@ -295,6 +295,64 @@ fn default_ring_borrow_wrap_and_stamp_boundaries() {
     assert_eq!(&body[8192..], &body[..8]);
 }
 
+/// The whole of an object, and what its parts of this size have together.
+fn assembled(items: &Items, index: u64, part: usize) -> (Vec<u8>, Vec<u8>) {
+    let (path, size) = item(items, index);
+    let mut scratch = vec![];
+    let whole = items.payload(index, &path, &mut scratch).unwrap().to_vec();
+    assert_eq!(whole.len(), size);
+    let mut parts = vec![];
+    for from in (0..size).step_by(part) {
+        let size = part.min(size - from);
+        let bytes = items.part(index, &path, from as u64, size, &mut scratch);
+        parts.extend_from_slice(bytes.unwrap());
+    }
+    (whole, parts)
+}
+
+#[test]
+fn parts_make_up_the_object_except_for_stamps() {
+    let mut config = json!({"item":{
+        "output":{"path":"/bucket"},
+        "naming":{"type":"serial","seed":-1},
+        "data":{"size":10_000,"input":{"layer":{"size":4099},"compressibility":40}},
+    }});
+    let items = Items::from_config(&config, "CREATE").unwrap();
+    for (index, part) in [(0, 5000), (7, 4096), (4098, 333), (5, 10_000)] {
+        let (whole, parts) = assembled(&items, index, part);
+        assert!(whole == parts, "{index} {part}");
+    }
+    // Layers other than the first one are not in the ring.
+    let file = Input::new(b"/bucket/a,fff,10000,3/0\n");
+    let mut listed = file.config();
+    listed["item"]["data"] = config["item"]["data"].clone();
+    let items = Items::from_config(&listed, "CREATE").unwrap();
+    let (whole, parts) = assembled(&items, 0, 4000);
+    assert!(whole == parts);
+
+    config["item"]["data"]["dedupable"] = json!(false);
+    let items = Items::from_config(&config, "CREATE").unwrap();
+    let (whole, parts) = assembled(&items, 3, 5000);
+    let path = item(&items, 3).0;
+    let name = fnv1a_64(path.strip_prefix("/bucket/").unwrap().as_bytes()).to_be_bytes();
+    let stamps = |body: &[u8]| -> Vec<(usize, u64)> {
+        let starts = body.windows(8).enumerate().filter(|(_, at)| *at == name);
+        starts
+            .map(|(i, _)| {
+                (
+                    i,
+                    u64::from_be_bytes(body[i + 8..i + 16].try_into().unwrap()),
+                )
+            })
+            .collect()
+    };
+    assert_eq!(stamps(&whole), [(0, 3), (4096, 4099), (8192, 8195)]);
+    assert_eq!(
+        stamps(&parts),
+        [(0, 3), (4096, 4099), (5000, 5003), (9096, 9099)]
+    );
+}
+
 #[test]
 fn create_read_delete_handoff_and_csv_normalization() {
     let seed = Items::from_config(&json!({"item":{"output":{"path":"/images"},"naming":{"prefix":"images//","type":"serial","seed":9,"radix":10},"data":{"size":"4KiB","input":{"layer":{"size":64}}}}}),"CREATE").unwrap();

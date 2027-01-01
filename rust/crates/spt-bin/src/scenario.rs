@@ -1220,11 +1220,7 @@ impl PreparedStep {
                 evidence: evidence.clone(),
             };
             if step.plan.items.is_empty() {
-                spt_engine::Report {
-                    stop: Stop::Exhausted,
-                    totals: Default::default(),
-                    error: None,
-                }
+                spt_engine::Report::idle()
             } else {
                 engage(&step, Arc::new(work), limits, cancel)?
             }
@@ -1274,8 +1270,7 @@ impl PreparedStep {
         let cancelled = report.stop == Stop::Cancelled || cancel.load(Relaxed);
         // The metrics of a listing count what its pages named.
         let expected = found.map_or(Some(totals.accepted), |found| found.entries());
-        let reconciled =
-            totals.is_terminally_reconciled() && (Some(ok), failed) == (expected, totals.failed);
+        let reconciled = report.is_reconciled() && (Some(ok), failed) == (expected, totals.failed);
         if let Some(listing) = listing
             && reconciled
             && report.stop == Stop::Exhausted

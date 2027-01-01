@@ -83,11 +83,7 @@ impl Load {
         let result = match step.paths.clone() {
             _ if step.plan.items.is_empty() => {
                 self.stage().stopped(Stop::Exhausted);
-                Ok(Report {
-                    stop: Stop::Exhausted,
-                    totals: Default::default(),
-                    error: None,
-                })
+                Ok(Report::idle())
             }
             Some(paths) => {
                 let work = Bound {
@@ -282,6 +278,7 @@ fn together(reports: &[Report]) -> Report {
     let mut all = Report {
         stop: worst(reports.iter().map(|report| report.stop)),
         totals: Default::default(),
+        cut: reports.iter().map(|report| report.cut).sum(),
         error: reports.iter().find_map(|report| report.error.clone()),
     };
     for report in reports {
@@ -455,7 +452,7 @@ impl PreparedStep {
         let counted = loads.metrics().map(StepMetrics::totals);
         let reconciled = counted.zip(&reports).all(|((ok, failed, _), report)| {
             let totals = report.totals;
-            totals.is_terminally_reconciled() && (ok, failed) == (totals.accepted, totals.failed)
+            report.is_reconciled() && (ok, failed) == (totals.accepted, totals.failed)
         });
         let verdict = Verdict {
             cancelled: total.stop == Stop::Cancelled || cancel.load(Relaxed),
