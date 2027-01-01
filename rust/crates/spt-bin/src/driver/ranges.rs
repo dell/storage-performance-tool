@@ -425,7 +425,9 @@ impl<C: Carrier> Connection for Lane<C> {
     }
 
     async fn issue(&mut self, index: u64) -> Result<Sample, Failure> {
-        let row = self.plan.row(index);
+        let plan = self.plan.clone();
+        let row = plan.row(index);
+        let unfinished = Unfinished(&plan, index, row);
         let result = match &mut self.choice {
             Choice::Span(span) => {
                 let span = *span;
@@ -442,16 +444,16 @@ impl<C: Carrier> Connection for Lane<C> {
             Choice::Broken(reason) => return Err(Failure::Fatal(std::mem::take(reason))),
         };
         let bytes = result.map_err(|reason| {
-            self.plan.storage_error.get_or_init(|| reason);
-            self.plan.lose(row);
+            plan.storage_error.get_or_init(|| reason);
             if let Some(gone) = &self.ranges().gone {
                 gone.add(row);
             }
             Failure::Storage
         })?;
-        if let Some(output) = &self.plan.output {
-            self.plan.keep(output, row, &self.path, self.size)?;
+        if let Some(output) = &plan.output {
+            plan.keep(output, index, row, &self.path, self.size)?;
         }
+        std::mem::forget(unfinished);
         self.counts.bytes += bytes;
         let [latency_us, first_byte_us] = self.carrier.times();
         Ok(Sample {

@@ -154,13 +154,23 @@ impl MetricsConfig {
         Settings::read(config).map(Self)
     }
 
-    /// A load can have no more operations than the one that hands it its
-    /// objects, unless it repeats them.
-    pub fn follow(&mut self, before: &Self) {
-        let (own, most) = (&mut self.0.count_limit, before.0.count_limit);
-        if most > 0 && (*own == 0 || *own > most) {
-            *own = most;
+    /// A load that works on these `objects` has no more operations, unless it
+    /// `repeats` them. Returns how many it finishes at most, if that is known.
+    pub fn bound(&mut self, objects: Option<u64>, repeats: bool) -> Option<u64> {
+        let own = &mut self.0.count_limit;
+        let most = objects.into_iter().chain((*own > 0).then_some(*own)).min();
+        if objects == Some(0) {
+            self.leave_out();
+        } else if !repeats {
+            *own = most.unwrap_or(0);
         }
+        most
+    }
+
+    /// The load never does anything, so the progress of the step is that of the
+    /// others.
+    pub fn leave_out(&mut self) {
+        self.0.left_out = true;
     }
 
     pub fn start(

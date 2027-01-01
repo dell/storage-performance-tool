@@ -584,7 +584,7 @@ impl MixedLane {
         };
         if choice.op == OpType::Create {
             if let Some(output) = &plan.output {
-                plan.keep(output, choice.row, &self.path, size)?;
+                plan.keep(output, choice.row, choice.row, &self.path, size)?;
             }
             mix.created(choice);
         }

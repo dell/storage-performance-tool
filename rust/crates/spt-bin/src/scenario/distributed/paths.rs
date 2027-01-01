@@ -385,6 +385,7 @@ mod tests {
             repeats: false,
             endless: false,
             range: None,
+            disabled: false,
             paths,
         }
     }

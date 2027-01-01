@@ -254,11 +254,72 @@ fn own_objects_repeat_until_they_fail() {
 
 #[test]
 fn a_load_that_another_one_stops_was_not_cancelled() {
-    let loads = Stage::pipeline(&[LOAD, LOAD]);
-    loads[0].tell(Stop::Exhausted);
-    assert_eq!(loads[0].reason(Stop::Cancelled), Stop::Exhausted);
-    assert_eq!(loads[0].reason(Stop::Error), Stop::Error);
-    assert_eq!(loads[1].reason(Stop::Cancelled), Stop::Cancelled);
+    use Stop::{ByteLimit, Cancelled, Deadline, Error, Exhausted, FailureLimit, NoByteProgress};
+    let told = |loads: Vec<Stage>, stop| {
+        loads[1].stopped(stop);
+        let told = loads.iter().map(|load| {
+            assert_eq!(load.reason(Error), Error);
+            let stops = load.stop().load(Relaxed);
+            stops.then(|| load.reason(Cancelled))
+        });
+        told.collect::<Vec<_>>()
+    };
+    let pipeline = || Stage::pipeline(&[LOAD; 3]);
+    let weighted = || Stage::weighted(&Arc::new(weights(&[(LOAD, None, None); 3])), 3);
+    for stop in [Exhausted, ByteLimit, FailureLimit] {
+        assert_eq!(told(pipeline(), stop), [Some(Exhausted), None, None]);
+    }
+    for stop in [Exhausted, ByteLimit] {
+        assert_eq!(told(weighted(), stop), [None; 3]);
+    }
+    assert_eq!(
+        told(weighted(), FailureLimit),
+        [Some(FailureLimit), None, Some(FailureLimit)]
+    );
+    for loads in [pipeline, weighted] {
+        for stop in [Deadline, NoByteProgress] {
+            assert_eq!(told(loads(), stop), [Some(stop), None, Some(stop)]);
+        }
+        for stop in [Cancelled, Error] {
+            assert_eq!(told(loads(), stop), [Some(Cancelled); 3]);
+        }
+        // Not the end of the step, if only another load says so.
+        let loads = loads();
+        loads[2].stopped(FailureLimit);
+        loads[0].stopped(Cancelled);
+        assert!(!loads[2].stop().load(Relaxed));
+    }
+}
+
+#[test]
+fn a_load_hands_nothing_on_when_the_step_stops() {
+    use Stop::{ByteLimit, Cancelled, Deadline, Error, Exhausted, FailureLimit, NoByteProgress};
+    for (stop, given) in [
+        (Exhausted, 1),
+        (ByteLimit, 1),
+        (FailureLimit, 1),
+        (Deadline, 0),
+        (NoByteProgress, 0),
+        (Cancelled, 0),
+        (Error, 0),
+    ] {
+        let loads = Stage::pipeline(&[AGAIN, LOAD]);
+        loads[0].settle(4, 4, true);
+        loads[0].stopped(stop);
+        loads[0].end();
+        assert_eq!(loads[1].given(), Some(given), "{stop:?}");
+    }
+}
+
+#[test]
+fn an_operation_without_an_end_takes_its_object_along() {
+    let loads = Stage::pipeline(&[AGAIN, LOAD]);
+    loads[0].settle(4, 4, true);
+    loads[0].settle(6, 6, true);
+    // The second operation on it is lost when its lane is.
+    loads[0].settle(4, 4, false);
+    loads[0].end();
+    assert_eq!(loads[1].given(), Some(1));
 }
 
 #[test]

@@ -11,6 +11,7 @@ pub(super) struct Settings {
     pub quantiles: Vec<f64>,
     pub size: String,
     pub count_limit: u64,
+    pub left_out: bool,
     pub time_limit: u64,
     pub run_id: String,
     pub cluster_id: String,
@@ -93,6 +94,7 @@ impl Settings {
             summary: persist("/output/metrics/summary/persist")?,
             quantiles,
             size: scalar("/item/data/size", "1MB"),
+            left_out: false,
             count_limit: scalar("/load/op/limit/count", "0")
                 .parse()
                 .map_err(|_| invalid("load.op.limit.count"))?,

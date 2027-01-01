@@ -280,8 +280,9 @@ finished successfully.
   At most `item.output.queue.limit` objects wait for the next load. Then the
   load waits too.
 - A load with `load.op.recycle.mode` takes its objects again when it has had all
-  of them, but none on which an operation failed. It hands them on only at the
-  end.
+  of them, but none on which an operation failed. It hands them on only when it
+  reaches a limit of its own, so a step that stops earlier does not work on
+  them any more.
 - A load that reaches a limit of its own also stops the loads before it. Those
   after it still work on what it has finished. So a load without a limit can
   come before one with `load.op.limit.count`.
@@ -293,7 +294,8 @@ load can start.
 - If the weights add up to less than 100, they are scaled, and `messages.log`
   says to what. A load with a weight of zero or less never runs.
 - A load that has done its work leaves, and the others share the operations.
-  One that reaches `load.op.limit.fail.count` ends the step.
+  One that reaches `load.op.limit.fail.count` ends the step. With workers, each
+  one has its share of that limit, and ends only its own part of the step.
 - `storage.driver.limit.queue.input` is how far a load can be behind its share
   before the others wait for it.
 - A load with an ID of its own in `load.step.id` has its metrics and settings

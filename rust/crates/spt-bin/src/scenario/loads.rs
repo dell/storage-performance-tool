@@ -7,9 +7,7 @@ use crate::driver::{
 };
 use spt_engine::{Limits, Report, Workload};
 use spt_metrics::native::{Rows, StepMetrics};
-use std::{
-    collections::HashSet, path::Path, sync::atomic::Ordering::Release, thread, time::Duration,
-};
+use std::{collections::HashSet, path::Path, thread, time::Duration};
 
 /// What only all loads together can get wrong.
 pub(super) fn check(loads: &[ValidatedLoad]) -> Result<(), StepError> {
@@ -30,11 +28,33 @@ pub(super) fn check(loads: &[ValidatedLoad]) -> Result<(), StepError> {
     if let [first, .., last] = loads
         && last.place.handed()
         && last.output.is_some()
-        && let Some(longest) = first.items.longest_path(first.limits.count)
+        && let longest = first.items.longest_path(first.limits.count)
+        && let Some(name) = longest.or_else(|| first.items.destination())
     {
-        check_listed(&longest).map_err(|reason| first.place.explain(reason.into()))?;
+        check_listed(&name).map_err(|reason| first.place.explain(reason.into()))?;
     }
     Ok(())
+}
+
+/// Tell the metrics of each load of a step how many objects it works on, if
+/// that is known, and whether it repeats them.
+pub(super) fn bound<'a>(
+    kind: StepKind,
+    loads: impl Iterator<Item = (&'a mut MetricsConfig, Option<u64>, bool)>,
+) {
+    if !kind.several() {
+        return;
+    }
+    let mut handed = None;
+    for (n, (metrics, objects, repeats)) in loads.enumerate() {
+        // A later load of a pipeline has those that the one before finishes.
+        let objects = if kind == StepKind::Pipeline && n > 0 {
+            handed
+        } else {
+            objects
+        };
+        handed = metrics.bound(objects, repeats);
+    }
 }
 
 struct Load {
@@ -42,7 +62,6 @@ struct Load {
     redacted: Value,
     limits: Limits,
     step: Arc<Step>,
-    stop: AtomicBool,
 }
 
 impl Load {
@@ -50,21 +69,18 @@ impl Load {
         self.step.plan.stage.as_ref().expect("one of several loads")
     }
 
-    /// Another load has ended, so that this one has nothing more to do.
-    fn tell(&self, reason: Stop) {
-        self.stage().tell(reason);
-        self.stop.store(true, Release);
-    }
-
     /// The other loads have `taken` threads on the first processors.
     fn run(&self, taken: usize) -> Result<Report, String> {
         let step = self.step.clone();
         let result = match step.paths.clone() {
-            _ if step.plan.items.is_empty() => Ok(Report {
-                stop: Stop::Exhausted,
-                totals: Default::default(),
-                error: None,
-            }),
+            _ if step.plan.items.is_empty() => {
+                self.stage().stopped(Stop::Exhausted);
+                Ok(Report {
+                    stop: Stop::Exhausted,
+                    totals: Default::default(),
+                    error: None,
+                })
+            }
             Some(paths) => {
                 let work = Bound {
                     step,
@@ -86,7 +102,7 @@ impl Load {
     where
         W: Workload<Client: Carrier>,
     {
-        let (limits, stop) = (self.limits, &self.stop);
+        let (limits, stop) = (self.limits, self.stage().stop());
         let plan = self.step.plan.clone();
         if plan.ranges.is_some() {
             let work = Arc::new(Ranged(work, plan.clone()));
@@ -97,7 +113,6 @@ impl Load {
 }
 
 struct Loads<'a> {
-    kind: StepKind,
     all: Vec<Load>,
     /// Of the step.
     dir: &'a Path,
@@ -115,12 +130,10 @@ impl Loads<'_> {
     }
 
     fn stop_all(&self) {
-        for load in &self.all {
-            load.stop.store(true, Relaxed);
-        }
+        self.all[0].stage().stop_all();
     }
 
-    /// Run the load at `i`, and then stop those that have nothing more to do.
+    /// Run the load at `i`, which tells the others when it stops.
     fn run_one(&self, i: usize, taken: usize) -> Result<Report, String> {
         /// Nothing may wait for a load that has ended, however it did.
         struct End<'a>(&'a Loads<'a>, usize);
@@ -135,24 +148,9 @@ impl Loads<'_> {
         }
         let _end = End(self, i);
         let result = self.all[i].run(taken);
-        match &result {
-            Ok(report) if report.error.is_none() => match self.kind {
-                // This stops them all at the same time.
-                _ if matches!(report.stop, Stop::Cancelled | Stop::Deadline) => {}
-                // Nobody takes what these still finish.
-                StepKind::Pipeline => {
-                    let before = self.all[..i].iter().rev();
-                    before.for_each(|load| load.tell(Stop::Exhausted));
-                }
-                // As in a step with one load.
-                _ if matches!(report.stop, Stop::FailureLimit | Stop::NoByteProgress) => {
-                    let others = self.all.iter().enumerate().filter(|(n, _)| *n != i);
-                    others.for_each(|(_, load)| load.tell(report.stop));
-                }
-                _ => {}
-            },
-            // Without it, the step cannot succeed any more.
-            _ => self.stop_all(),
+        // Without it, the step cannot succeed any more.
+        if !matches!(&result, Ok(report) if report.error.is_none()) {
+            self.stop_all();
         }
         result
     }
@@ -223,11 +221,13 @@ pub(super) fn worst(stops: impl Iterator<Item = Stop>) -> Stop {
 }
 
 /// Create a directory for each of `ids` that is not the one of the step, which
-/// a weighted load can have.
+/// a weighted load can have. None of the item `lists` can be a result file in
+/// any of them.
 pub(super) fn open_beside<'a>(
     dir: &Path,
     step: &str,
     ids: impl Iterator<Item = &'a String>,
+    lists: impl Iterator<Item = &'a Path>,
     documents: &[Value],
 ) -> Result<Vec<(String, PathBuf)>, String> {
     let mut beside: Vec<(String, PathBuf)> = Vec::new();
@@ -236,6 +236,9 @@ pub(super) fn open_beside<'a>(
             beside.push((id.clone(), artifacts::open_beside(dir, id, documents)?));
         }
     }
+    let dirs = beside.iter().map(|(_, other)| &**other);
+    let dirs: Vec<_> = dirs.chain([dir]).collect();
+    artifacts::check_outputs(&dirs, lists)?;
     Ok(beside)
 }
 
@@ -277,25 +280,22 @@ fn together(reports: &[Report]) -> Report {
 }
 
 impl PreparedStep {
-    /// Run all loads of a step at the same time.
+    /// Run all loads of a step at the same time. Those in `beside` have IDs of
+    /// their own, and so directories.
     pub(super) fn run_several(
         self,
         dir: &Path,
+        beside: &[(String, PathBuf)],
         cancel: &AtomicBool,
         publish: &Publisher,
         mut share: Option<Share<'_>>,
     ) -> Result<(), String> {
         let Self {
             id,
-            documents,
             kind,
             mut loads,
             ..
         } = self;
-        // A weighted load can have an ID of its own, and so a directory. A
-        // worker leaves that to its controller.
-        let ids = loads.iter().map(|load| &load.id);
-        let beside = open_beside(dir, &id, ids.filter(|_| share.is_none()), &documents)?;
         let mut received = share.as_mut().map(|share| std::mem::take(&mut share.items));
         for (i, load) in loads.iter_mut().enumerate() {
             let file = match &mut received {
@@ -362,7 +362,6 @@ impl PreparedStep {
                 id: load.id,
                 redacted: load.redacted,
                 limits: load.limits,
-                stop: AtomicBool::new(false),
                 step: Arc::new(Step {
                     plan: Arc::new(load.plan),
                     client,
@@ -378,10 +377,9 @@ impl PreparedStep {
             }
         });
         let loads = Loads {
-            kind,
             all: all.collect(),
             dir,
-            beside: &beside,
+            beside,
         };
         let observe = |rows: Rows<'_>| match &share {
             Some(share) => {

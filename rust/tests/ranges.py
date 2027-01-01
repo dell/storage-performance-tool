@@ -14,7 +14,7 @@ import stages
 from integrity import fleet, stored
 from mixed import listing
 from rdma_integrity import prepare
-from stages import file, load, script, weighted
+from stages import file, listed, load, script, weighted
 
 RANGE = "range.read.csv"
 NUMBERS = ("size alignment selected accepted failed unattempted unresolved terminal_results generator_buffered "
@@ -256,6 +256,19 @@ def an_object_that_cannot_be_read_is_not_repeated(run, work):
     r = run(read(work, objects, "1000", repeat=True, limits={"time": "20s"}), objects={})
     (row,) = r.evidence()
     assert r.code == 1 and 20 <= row["failed"] == len(r.ranges()) < 24, (r.output, row)
+
+
+@case
+def only_the_object_of_an_endless_read_is_not_listed(run, work):
+    objects, out = stored(2), work.with_name(work.name + "-out.csv")
+    for more in ([], ["--storage-net-interfaces=lo"]):
+        out.unlink(missing_ok=True)
+        r = run(read(work, objects, "1000", "--storage-driver-limit-concurrency=1", "--load-op-wait-limit=1", *more,
+                     repeat=True, limits={"size": 1000}, output=file(out)),
+                objects=objects, damage=lambda n, _: time.sleep(2.5) if n == 2 else None)
+        custody = json.loads((r.steps[-1] / "custody.json").read_text())
+        assert r.code == 1 and len(r.ranges()) == 2 and custody["unresolved"] == custody["listed"] == 1, (r.output, custody)
+        assert listed(out) == sorted(objects)[:1], listed(out)
 
 
 @case

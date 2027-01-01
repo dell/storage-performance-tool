@@ -20,7 +20,7 @@ use spt_driver_s3::{Client, ClientConfig, RequestError};
 use spt_engine::{Connection, Failure, Sample, Stop, Workload};
 use spt_metrics::native::StepMetrics;
 use std::{
-    collections::BTreeSet,
+    collections::BTreeMap,
     fs::File,
     io::{self, BufWriter, Write},
     path::PathBuf,
@@ -38,8 +38,9 @@ pub struct Plan {
     pub op: OpType,
     pub output: Option<Mutex<BufWriter<File>>>,
     /// As in v5, a load that repeats its objects lists each of them once, at
-    /// its end, if the last operation on it succeeded.
-    pub latest: Option<Mutex<BTreeSet<u64>>>,
+    /// its end, if the last operation on it succeeded. This has the number of
+    /// that operation, as an earlier one can end later, and whether it did.
+    pub latest: Option<Mutex<BTreeMap<u64, (u64, bool)>>>,
     pub mock_root: Option<String>,
     pub storage_error: OnceLock<RequestError>,
     pub mix: Option<mixed::Mix>,
@@ -59,17 +60,19 @@ impl Plan {
             .map_or(index, |order| order.row(index))
     }
 
-    /// Write a finished item to `output`.
+    /// Write the item at `row` to `output`, on which the operation with this
+    /// `index` has succeeded.
     #[inline(always)]
     fn keep(
         &self,
         output: &Mutex<BufWriter<File>>,
+        index: u64,
         row: u64,
         path: &str,
         size: usize,
     ) -> Result<(), Failure> {
-        if let Some(latest) = &self.latest {
-            latest.lock().unwrap().insert(row);
+        if self.latest.is_some() {
+            self.repeated(index, row, true);
             return Ok(());
         }
         let name = listed_name(path, self.mock_root.as_deref());
@@ -78,11 +81,19 @@ impl Plan {
             .map_err(|_| Failure::Fatal("cannot persist item handoff".into()))
     }
 
-    /// An operation on the item has failed.
+    /// An operation on the item has failed, or nobody knows how it ended.
     #[cold]
-    fn lose(&self, row: u64) {
+    fn lose(&self, index: u64, row: u64) {
+        self.repeated(index, row, false);
+    }
+
+    fn repeated(&self, index: u64, row: u64, succeeded: bool) {
         if let Some(latest) = &self.latest {
-            latest.lock().unwrap().remove(&row);
+            let mut latest = latest.lock().unwrap();
+            let last = latest.entry(row).or_insert((index, succeeded));
+            if last.0 <= index {
+                *last = (index, succeeded);
+            }
         }
     }
 
@@ -98,21 +109,45 @@ impl Plan {
             return Ok(());
         };
         let mut output = output.lock().unwrap();
-        if let Some(latest) = &self.latest {
-            let mut path = String::new();
-            for &row in &*latest.lock().unwrap() {
+        let Some(latest) = &self.latest else {
+            return output.flush();
+        };
+        let mut latest = latest.lock().unwrap();
+        let mut path = String::new();
+        let written = succeeded(&latest)
+            .try_for_each(|row| {
                 let size = self.items.path(row, &mut path).map_err(io::Error::other)?;
                 let name = listed_name(&path, self.mock_root.as_deref());
-                self.items.write_row(&mut *output, row, name, size)?;
-            }
+                self.items.write_row(&mut *output, row, name, size)
+            })
+            .and_then(|()| output.flush());
+        if written.is_err() {
+            // Nobody knows which of them the file has.
+            latest.clear();
         }
-        output.flush()
+        written
     }
 
     /// How many items `output` lists, if that is not each success.
     pub fn listed(&self) -> Option<u64> {
         let latest = self.latest.as_ref()?.lock().unwrap();
-        Some(latest.len() as u64)
+        Some(succeeded(&latest).count() as u64)
+    }
+}
+
+/// The items whose last operation has succeeded.
+fn succeeded(latest: &BTreeMap<u64, (u64, bool)>) -> impl Iterator<Item = u64> {
+    let succeeded = latest.iter().filter(|(_, (_, succeeded))| *succeeded);
+    succeeded.map(|(&row, _)| row)
+}
+
+/// An operation with an index on the item at a row that is not over. Unless it
+/// is forgotten, it has not succeeded.
+struct Unfinished<'a>(&'a Plan, u64, u64);
+
+impl Drop for Unfinished<'_> {
+    fn drop(&mut self) {
+        self.0.lose(self.1, self.2);
     }
 }
 
@@ -148,17 +183,18 @@ pub struct Lane {
 impl Connection for Lane {
     async fn issue(&mut self, index: u64) -> Result<Sample, Failure> {
         let plan = &self.plan;
-        let index = plan.row(index);
+        let row = plan.row(index);
+        let unfinished = Unfinished(plan, index, row);
         let size = plan
             .items
-            .path(index, &mut self.path)
+            .path(row, &mut self.path)
             .map_err(Failure::Fatal)?;
         let sample = if let Some(client) = &mut self.client {
             let (method, data) = match plan.op {
                 OpType::Create => (
                     "PUT",
                     plan.items
-                        .payload(index, &self.path, &mut self.scratch)
+                        .payload(row, &self.path, &mut self.scratch)
                         .map_err(Failure::Fatal)?,
                 ),
                 OpType::Read => ("GET", &[] as &[u8]),
@@ -170,7 +206,6 @@ impl Connection for Lane {
                 .await
                 .map_err(|reason| {
                     plan.storage_error.get_or_init(|| reason);
-                    plan.lose(index);
                     Failure::Storage
                 })?;
             Sample {
@@ -190,8 +225,9 @@ impl Connection for Lane {
             }
         };
         if let Some(output) = &plan.output {
-            plan.keep(output, index, &self.path, size)?;
+            plan.keep(output, index, row, &self.path, size)?;
         }
+        std::mem::forget(unfinished);
         Ok(sample)
     }
 }

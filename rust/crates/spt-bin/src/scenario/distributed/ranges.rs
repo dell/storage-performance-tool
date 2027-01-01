@@ -96,6 +96,7 @@ mod tests {
             output: None,
             repeats: false,
             endless: false,
+            disabled: false,
             range: range.map(|length| Policy::new(length, None, 1).unwrap()),
             paths: (0..4).map(|_| None).collect(),
         }
