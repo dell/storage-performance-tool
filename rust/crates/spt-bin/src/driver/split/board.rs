@@ -329,7 +329,7 @@ impl State {
             progress.ending = Some(Ending::Concludes);
         }
         let told = progress.told;
-        progress.told = early;
+        progress.told |= early;
         let end = End {
             serial,
             object,

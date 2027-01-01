@@ -489,7 +489,7 @@ impl Connection for Lane {
     }
 
     fn settled(&mut self, result: Option<&Sample>) {
-        self.pending = None;
+        self.close();
         if let Some((mix, shard, choice)) = self.mixed.as_ref().and_then(|t| t.gauge(&self.plan)) {
             mix.end(shard, choice);
         }
@@ -525,9 +525,16 @@ impl Connection for Lane {
 }
 
 impl Lane {
+    /// Whether there is an attempt that nobody has counted, although the pool
+    /// of its NIC may have. There is none any more.
+    fn close(&mut self) -> bool {
+        let asked = self.rdma.as_mut().is_some_and(|lane| lane.take_asked());
+        self.pending.take().is_some() && asked
+    }
+
     /// The request of somebody else has ended.
     fn carried(&mut self, good: bool, bytes: u64) {
-        self.pending = None;
+        self.close();
         let counts = &mut self.slots[self.active].counts;
         if good {
             counts.succeeded += 1;
@@ -565,8 +572,8 @@ impl Carrier for Lane {
             return Ok(());
         };
         lane.unprepared(shared, nic);
-        self.leave();
         self.carried(false, 0);
+        self.leave();
         Err((failure, RequestError::RdmaPreparation))
     }
 
@@ -592,8 +599,7 @@ impl Carrier for Lane {
 
     fn leave(&mut self) {
         // One that the pool of its NIC has counted is an attempt.
-        let counted = self.rdma.as_ref().is_some_and(|lane| lane.has_asked());
-        if self.pending.take().is_some() && counted {
+        if self.close() {
             self.slots[self.active].counts.interrupted += 1;
         }
         let _ = self.withdraw();

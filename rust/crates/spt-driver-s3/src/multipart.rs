@@ -174,10 +174,16 @@ pub struct Reply {
     /// The header and the element of the checksum that a part has.
     wanted: Option<(&'static str, &'static str)>,
     body: Vec<u8>,
+    /// The status says that the request has failed.
+    failed: bool,
     refusal: Option<Refusal>,
 }
 
 impl Visitor for Reply {
+    fn status(&mut self, status: u16) {
+        self.failed = !(200..300).contains(&status);
+    }
+
     fn header(&mut self, name: &str, raw: &[u8]) {
         let text = || String::from_utf8_lossy(raw.trim_ascii()).into_owned();
         if name.eq_ignore_ascii_case("etag") {
@@ -255,7 +261,7 @@ impl Reply {
 
     /// The ID of the upload that was started.
     pub fn upload(&self) -> Result<String, RequestError> {
-        let id = upload_id(&self.body).filter(|id| !id.trim().is_empty());
+        let id = upload_id(&self.body).filter(|id| !self.failed && !id.trim().is_empty());
         id.ok_or(RequestError::NoUpload)
     }
 
@@ -503,11 +509,13 @@ mod tests {
 
     #[test]
     fn an_upload_has_the_id_of_the_answer() {
-        let id = |text: &[u8]| {
+        let answer = |status, text: &[u8]| {
             let mut reply = Reply::default();
+            reply.status(status);
             reply.body(text);
             reply.upload().ok()
         };
+        let id = |text: &[u8]| answer(200, text);
         let root = |inside: &str| {
             format!(
                 "<?xml version=\"1.0\"?>\n<InitiateMultipartUploadResult xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"><Bucket>b</Bucket><Key>UploadId</Key>{inside}</InitiateMultipartUploadResult>"
@@ -533,6 +541,8 @@ mod tests {
             Some("1")
         );
         assert_eq!(id(b"<a><UploadId>\xC3"), None);
+        // No upload has started, whatever it says.
+        assert_eq!(answer(500, b"<a><UploadId>1</UploadId></a>"), None);
     }
 
     #[test]

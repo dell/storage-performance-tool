@@ -526,7 +526,7 @@ pub(super) enum Moved {
 pub(super) struct LaneState {
     fabric: Option<Arc<fabric::Fabric>>,
     offer: Option<fabric::Transfer>,
-    // It waits for the buffer of an offer.
+    // The pool may have counted a request whose attempt has not ended yet.
     asked: bool,
     // The buffer of this offer no longer has its old content.
     altered: bool,
@@ -585,9 +585,7 @@ impl LaneState {
         }
         let fabric = self.fabric.as_ref().unwrap();
         self.asked = true;
-        let offered = fabric.offer(nic, body, size as u32).await;
-        self.asked = false;
-        match offered {
+        match fabric.offer(nic, body, size as u32).await {
             Ok(mut offer) => {
                 self.altered = judged && op == OpType::Read;
                 if self.altered {
@@ -621,15 +619,14 @@ impl LaneState {
         }
     }
 
-    /// Whether there is a buffer for the next request, or a wait for one that
-    /// the pool has counted.
-    pub(super) fn has_asked(&self) -> bool {
-        self.offer.is_some() || self.asked
+    /// Whether the pool has counted a request for a buffer since the last call.
+    /// The attempt that wanted it has to count then too.
+    pub(super) fn take_asked(&mut self) -> bool {
+        std::mem::take(&mut self.asked)
     }
 
     /// The path's connection failed before the token was sent.
     pub(super) fn withdraw(&mut self, shared: &Shared, nic: usize) -> Result<(), Failure> {
-        self.asked = false;
         let (Some(fabric), Some(offer)) = (&self.fabric, self.offer.take()) else {
             return Ok(());
         };

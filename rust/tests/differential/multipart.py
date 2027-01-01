@@ -187,7 +187,9 @@ class Pair(steps.Pair):
                 rows = [row for row in rows if row not in late]
                 # v5 forgets the path of an object that a later load has got already. The names of a weighted step are random.
                 named = lambda path: "" if self.case["kind"] == "Weighted" else path.rpartition("/")[2] if len(self.case["loads"]) > 1 else path
-                found[name] = sorted((row["Phase"], named(row["ItemPath"]), row["PartNumber"], row["Bytes"]) for row in rows)
+                # The server counts its versions in the order of the completions.
+                plain = lambda path: re.sub(r"~v\d+\.", "~v.", named(path))
+                found[name] = sorted((row["Phase"], plain(row["ItemPath"]), row["PartNumber"], row["Bytes"]) for row in rows)
         if (step / "multipart.lifecycle.csv").exists():
             with (step / "multipart.lifecycle.csv").open(newline="") as f:
                 # v5 has a name of its own for each status.
