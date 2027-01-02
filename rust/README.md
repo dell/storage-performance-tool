@@ -1584,11 +1584,13 @@ The controller splits counts, rates and size limits, distributes input rows
 in round-robin order and joins successful item lists in worker order. A step
 that verifies integrity sorts them instead. A load that uses each object of a
 list once gets a count that is split like the list, and the later loads of a
-pipeline get one that goes with what the loads before them had. In v5 they can
-leave out some objects although their count is high enough, for example one of 6
-objects for a count of 7 with 3 workers. That can still happen to a standalone
-DELETE that removes several objects at once, whose count is that of its
-requests. Each worker stops at its own
+pipeline get one that goes with the counts of the loads before them. In v5 they
+can leave out some objects although their count is high enough, for example one
+of 6 objects for a count of 7 with 3 workers. The shares are fixed before a step
+starts. So this can still happen to a later load of a pipeline if a load before
+it does less than its count says, because of a failure or a size limit, and to a
+standalone DELETE of several objects at once, whose count is that of its
+requests. Without a count, a load gets to all its objects. Each worker stops at its own
 share of a [size limit](#size-limits). One worker without byte progress
 fails the step. A counted recycling read needs at least one input row per
 participant. Omit the naming seed

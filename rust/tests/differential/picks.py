@@ -77,11 +77,11 @@ case("from-the-cli", objects=0, params={
     "ReadRandomObjects": True, "BaseTimestamp": verification.STAMP})
 
 
-def by_chance(name, asked):
-    """Check which objects have had the reads, in the order of these."""
+def by_chance(name, asked, even):
+    """Check which objects have had the reads, in the order of these. They are only `even` if all workers read as much."""
     each = Counter(asked)
     mean = len(asked) / len(each)
-    if len(each) > 1 and mean > 10:
+    if even and len(each) > 1 and mean > 10:
         assert max(abs(n - mean) for n in each.values()) < 5 * mean ** 0.5, (name, each)
     if len(each) > 1:
         assert len(set(asked[:len(each)])) < len(each), (name, "no object came twice", asked[:len(each)])
@@ -150,7 +150,7 @@ class Pair(ends.Pair):
         listed = [tuple(row) for path in (directory / "out").glob("list.csv") for row in csv.reader(path.open(newline=""))]
         if listed:
             assert Counter(row[0] for row in listed) == Counter(asked), (name, "another list")
-        found = sorted(asked) if self.name == "without-it" else by_chance(name, asked) if asked else None
+        found = sorted(asked) if self.name == "without-it" else by_chance(name, asked, case["nodes"] == 1 or case["done"]) if asked else None
         # A step without a success fails in v6 alone.
         return {"failed": code != 0 if done[0] else None, "done": case["done"], "both": (done[0] > 0, done[1] > 0), "listed": len(listed), "rows": sorted({row[1:] for row in listed}),
                 "objects": len(found) if found and case["params"] else found, "ends early": self.name == "too-many-fail" and float(rows[0]["StepDuration[s]"]) < 20}

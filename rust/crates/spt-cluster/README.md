@@ -28,7 +28,8 @@ give 4, 3 and 3, as its rows do, so that no object is left out. A later load
 of a pipeline gets its shares from those of the loads before it
 (`LinearPlan::after`): with an equal count they are the same, and otherwise no
 participant gets an operation that it has no object for while another one has
-too many. Ordinary counts below the participant count fail. Metadata steps
+too many. This is about the counts of those loads. Nobody knows at that time
+whether one of them will end before its count. Ordinary counts below the participant count fail. Metadata steps
 requiring exact output use a balanced split and may use a shorter prefix
 of participants. The planner supports these settings independently of
 the driver's ability to run the workload.
