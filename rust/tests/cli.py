@@ -18,6 +18,7 @@ import mixed
 from integrity import SECRET, fleet, free_port
 
 CASES = {}
+TITLE = "# Trace of SPT v6, with times in UTC"
 LINE = re.compile(r"\[\d{4}-\d\d-\d\d \d\d:\d\d:\d\d\] (.*)")
 
 
@@ -94,11 +95,26 @@ def a_generated_scenario_has_the_steps_of_the_run(run, work):
                     assert len(nodes) == (2 if distributed else 1), nodes
                 # Another run needs another directory, also for the lists of its steps.
                 assert "use a fresh step id" in run(command, directory=r.work, shell=True).end(1).output
-                (directory,) = re.findall(r"whole file:\n// (.*)$", text, re.M)
-                assert r.work / directory == results, directory
-                path.write_text(text.replace(directory, "again"))
+                (directory,) = re.findall(r"--log-dir=(\S+)", text)
+                assert r.work / directory == results and text.count(directory) == 1, text
                 run(command.replace(directory, "again"), directory=r.work, shell=True).end()
                 assert counts is None or server.count == {k: 2 * n for k, n in counts.items()}, server.count
+
+
+@case
+def a_scenario_repeats_the_same_operations(run, work):
+    """The objects have the name of the results directory, and other objects that of the next one."""
+    with storage({"/fixture/again/" + name: b"x" for name in ("a", "b")}) as server:
+        target = ["-b", "fixture", "-e", f"http://127.0.0.1:{server.server_port}"]
+        r = run(["run", "write", "-n", "3", "-o", "1KB", "--cleanup", "--log-dir=first", "--engine-override=item.naming.prefix=first/",
+                 "--engine-override=item.naming.type=serial", *target, "--generate-only"]).end()
+        (path,) = r.work.glob("*.js")
+        command = re.search(r"^// (spt engine .*)$", path.read_text(), re.M)[1]
+        for directory in ("first", "again"):
+            run(command.replace("--log-dir=first", f"--log-dir={directory}"), directory=r.work, shell=True).end()
+            assert (r.work / directory / "log").is_dir()
+        names = [name for name, *_ in server.log]
+        assert server.count == {"PUT": 6, "DELETE": 6} and sorted(server.objects) == ["/fixture/again/a", "/fixture/again/b"], names
 
 
 @case
@@ -126,20 +142,21 @@ def the_scenario_of_a_run_can_be_kept(run, work):
 def a_trace_has_everything_that_was_printed(run, work):
     mock = ["run", "mock", "-d", "2s", "--headless", "--force", "--trace-file=new/trace.txt"]
     r = run(["--debug", *mock]).end()
-    lines = (r.work / "new/trace.txt").read_text().splitlines()
+    title, *lines = (r.work / "new/trace.txt").read_text().splitlines()
+    assert title == TITLE, title
     told = [LINE.fullmatch(line)[1] for line in lines]
     assert sorted(told) == sorted(r.output.splitlines()), (told, r.output)
     assert r.output.startswith("Warning: ignoring --debug, which SPT v6 has no use for\nWarning: ignoring --force"), r.output
     assert sum("op/s" in line or "ops/s" in line for line in told) >= 2 and "Run Totals" in told, told
     again = run([*mock, "--trace-append"], directory=r.work).end()
-    both = (r.work / "new/trace.txt").read_text().splitlines()
-    assert both[:len(lines)] == lines and len(both) == len(lines) + len(again.output.splitlines()), both
+    title, *both = (r.work / "new/trace.txt").read_text().splitlines()
+    assert title == TITLE and both[:len(lines)] == lines and len(both) == len(lines) + len(again.output.splitlines()), both
     run(mock, directory=r.work).end()
     assert len((r.work / "new/trace.txt").read_text().splitlines()) < len(both)
     (r.work / "a.js").write_text("print('told by the script');\nCreateLoad.config({load: {op: {limit: {count: 5}}}}).run();\n")
     script = ["run", "--scenario", "a.js", "--headless"]
     again = run([*script, "--trace-file=script.txt"], directory=r.work).end()
-    told = [LINE.fullmatch(line)[1] for line in (r.work / "script.txt").read_text().splitlines()]
+    told = [LINE.fullmatch(line)[1] for line in (r.work / "script.txt").read_text().splitlines()[1:]]
     assert "[scenario] told by the script" in told and sorted(told) == sorted(again.output.splitlines()), told
 
 
@@ -153,18 +170,23 @@ def a_trace_replaces_nothing_but_a_trace(run, work):
         os.link(directory / "a.js", directory / "hard")
         os.mkfifo(directory / "pipe")
         (directory / "old").write_text("# Trace file: old\n# Generated: 2026-01-01 00:00:00\n")
-        (directory / "digits").write_text("[2026-13")
+        (directory / "hosts").write_text("Multi-Host Headless Mode Trace - 2 hosts\n")
+        (directory / "backup.log").write_text("[2026-12-31 21:14:53.042] [backup] disk error\n")
+        (directory / "almost").write_text(TITLE + " and more\n")
+        (directory / "empty").touch()
     r = run(args, before=files).end()
-    for name in ("a.js", "link", "hard", "digits"):
+    for name in ("a.js", "link", "hard", "backup.log", "almost"):
         for more in ([], ["--trace-append"]):
             again = run([*args, f"--trace-file={name}", *more], directory=r.work).end(1)
             assert again.output == f"spt: cannot open the trace file {name}: it exists and is no trace, so choose another name\n", again.output
-    assert (r.work / "a.js").read_text() == script
+    assert (r.work / "a.js").read_text() == script and "disk error" in (r.work / "backup.log").read_text()
     again = run([*args, "--trace-file=pipe"], directory=r.work).end(1)
     assert "cannot open the trace file pipe: No such device" in again.output, again.output
     # Those of v5 are traces too.
-    run([*args, "--trace-file=old"], directory=r.work).end()
-    assert all(map(LINE.fullmatch, (r.work / "old").read_text().splitlines()))
+    for name in ("old", "hosts", "empty", "empty"):
+        run([*args, f"--trace-file={name}"], directory=r.work).end()
+        title, *lines = (r.work / name).read_text().splitlines()
+        assert title == TITLE and lines and all(map(LINE.fullmatch, lines)), (title, lines)
     again = run([*args, "--trace-file=/dev/full"], directory=r.work).end()
     assert again.output.count("Warning: the trace file ends here: No space left") == 1, again.output
 
@@ -174,6 +196,8 @@ def a_wrong_value_hides_no_option(run, work):
     for args, text in (
         (["--log-file", "--generate-only"], "invalid or missing value for --log-file"),
         (["--log-level"], "invalid or missing value for --log-level"),
+        (["--log-level=wibble"], "invalid or missing value for --log-level"),
+        (["--log-file", ""], "invalid or missing value for --log-file"),
         (["--debug=maybe"], "invalid or missing value for --debug"),
         (["--minimal=maybe"], "invalid or missing value for --minimal, see spt run --help"),
         (["--force=maybe"], "invalid or missing value for --force, see spt run --help"),
@@ -182,8 +206,9 @@ def a_wrong_value_hides_no_option(run, work):
         assert r.output == f"spt: {text}\n" and not list(r.work.iterdir()), r.output
     r = run(["run", "mock", "-n", "5", "--minimal=F", "--headless=1", "--attach-existing=0", "--skip-image-pull=false"]).end()
     assert r.output.startswith("Warning: ignoring --skip-image-pull, --attach-existing, which"), r.output
-    r = run(["verify", "--api-port=9999", "--test-hosts=127.0.0.1"]).end()
-    assert "Warning: ignoring --api-port, as workers need no port\n" in r.output, r.output
+    for port in ("9999", ""):
+        r = run(["verify", f"--api-port={port}", "--test-hosts=127.0.0.1"]).end()
+        assert "Warning: ignoring --api-port, as workers need no port\n" in r.output, r.output
     assert "invalid --api-port" in run(["verify", "--api-port=x", "--test-hosts=127.0.0.1"]).end(2).output
 
 

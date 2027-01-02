@@ -14,7 +14,7 @@ use ratatui::{
 use serde_json::Value;
 use std::{
     fs::File,
-    io::{self, IsTerminal, LineWriter, Write},
+    io::{self, IsTerminal, LineWriter, Read, Write},
     path::Path,
     sync::{Arc, Mutex, mpsc},
     thread,
@@ -27,40 +27,49 @@ const OUTPUT_TIMEOUT: Duration = Duration::from_millis(250);
 static TRACE: Mutex<Option<File>> = Mutex::new(None);
 
 /// From now on, everything that this process tells its user also goes to
-/// `file`, with its time.
-pub fn trace(file: File) {
+/// `file`, with its time. A `new` one gets the line that says what it is.
+pub fn trace(file: File, new: bool) {
     *TRACE.lock().unwrap() = Some(file);
+    if new {
+        write_trace(|| format!("{TITLE}\n"));
+    }
 }
 
-/// What a trace begins with: the time of a line, or the headers of SPT v5. A
-/// zero stands for any digit.
-pub const TRACES: [&str; 3] = [
-    "[0000-00-00 00:00:00",
-    "# Trace file: ",
-    "Multi-Host Headless Mode Trace",
-];
+/// The first line of a trace.
+const TITLE: &str = "# Trace of SPT v6, with times in UTC";
+/// How those of v5 begin.
+const OLD_TITLES: [&str; 2] = ["# Trace file: ", "Multi-Host Headless Mode Trace - "];
 
-/// Whether a file with this beginning is a trace.
-pub fn is_trace(begin: &[u8]) -> bool {
-    let fits = |(known, c): (u8, &u8)| known == *c || (known == b'0' && c.is_ascii_digit());
-    TRACES
-        .iter()
-        .any(|text| begin.len() >= text.len() && text.bytes().zip(begin).all(fits))
+/// Whether this is a trace. Lines with a time are in all kinds of logs, so
+/// only the first line tells. It reads no more than that needs.
+pub fn is_trace(file: impl Read) -> io::Result<bool> {
+    let mut begin = Vec::new();
+    file.take(TITLE.len() as u64 + 1).read_to_end(&mut begin)?;
+    let old = OLD_TITLES.iter();
+    Ok(begin.strip_suffix(b"\n") == Some(TITLE.as_bytes())
+        || old
+            .map(|title| title.as_bytes())
+            .any(|title| begin.starts_with(title)))
 }
 
 /// Add lines to the trace, if there is one. An output that fails is no reason
 /// to stop a run.
 pub fn note(text: &str) {
+    write_trace(|| {
+        let now = OffsetDateTime::now_utc();
+        let (hour, minute, second) = now.to_hms();
+        let now = format!("{} {hour:02}:{minute:02}:{second:02}", now.date());
+        let lines = text.lines().map(|line| format!("[{now}] {line}\n"));
+        lines.collect()
+    });
+}
+
+fn write_trace(text: impl FnOnce() -> String) {
     let mut trace = TRACE.lock().unwrap();
     let Some(file) = &mut *trace else {
         return;
     };
-    let now = OffsetDateTime::now_utc();
-    let (hour, minute, second) = now.to_hms();
-    let now = format!("{} {hour:02}:{minute:02}:{second:02}", now.date());
-    let lines = text.lines().map(|line| format!("[{now}] {line}\n"));
-    let lines: String = lines.collect();
-    if let Err(e) = file.write_all(lines.as_bytes()) {
+    if let Err(e) = file.write_all(text().as_bytes()) {
         *trace = None;
         drop(trace);
         let _ = writeln!(io::stderr(), "Warning: the trace file ends here: {e}");
@@ -338,7 +347,7 @@ impl State {
             true => format!(" SPT   {steps} steps "),
             false => format!(" SPT   {operation}   {}   {:.1}s ", s.id, s.elapsed),
         };
-        if let Some((present, all)) = s.coverage {
+        if let Some((present, all)) = self.last.iter().find_map(|s| s.coverage) {
             header.push_str(&format!("  {present} of {all} workers "));
         }
         frame.render_widget(Line::from(header).black().on_cyan().bold(), title);

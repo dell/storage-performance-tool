@@ -212,24 +212,24 @@ program.destroy();
   they have started in the background. After two seconds it kills them. It does not find
   those that have left the process group of their program, as with `setsid`.
 - A redirect to a named pipe waits until somebody reads from it.
-- Scripts for `spt node` cannot start programs. There, and on Windows, `ProcessBuilder`
-  only knows the commands above.
+- On Windows, `ProcessBuilder` only knows `sleep` and `echo`. Scripts for `spt node` have
+  neither these nor programs.
 
 ## Look at a run from outside
 
 - `--api-port PORT` serves the measurements of the run on 127.0.0.1 while it lasts, like
   [the one of the engine](#monitor-and-control), for `spt status` or a scraper of
   `/metrics`. Unlike in v5, a run without this option listens on no port.
-- `--trace-file FILE` also writes everything that SPT and the `print()` of a script print
-  to a file, with the time (UTC) of each line. The output of programs that a script starts
-  is not in it. An older trace with this name is replaced, or kept with `--trace-append`.
-  SPT never writes into any other file that exists. Unlike in v5, a run does not make a
-  trace by itself.
+- `--trace-file FILE` also writes everything that SPT prints to a file, with the time (UTC)
+  of each line. That includes what a script prints, and its programs after `inheritIO()`.
+  An older trace with this name is replaced, or kept with `--trace-append`. SPT knows it by
+  its first line and never writes into any other file that exists. Unlike in v5, a run does
+  not make a trace by itself.
 - `--generate-only` writes the steps of a run to `spt-scenario-<run ID>.js` in the current
   directory, prints them and runs nothing. `--keep-scenario` writes them and runs them.
   The file begins with the command that runs it, on the same workers. It has no
-  credentials. Each run needs a results directory of its own, so replace its name in the
-  whole file before you run the steps again. In a run, SPT also cleans up after a failure,
+  credentials. Each run needs a results directory of its own, so give the command another
+  `--log-dir` before you run the steps again. In a run, SPT also cleans up after a failure,
   skips a cleanup without objects, and judges the evidence of a verification or a delete,
   which the script alone does not. `read-verify` and `delete` with `--items-file` cannot be
   written as a script, as SPT checks and copies the list before the steps.
@@ -1851,10 +1851,10 @@ Snapshots mask credential keys recursively, including HTTP headers and
 query arguments. Matching uses the [listed names](crates/spt-core/src/redaction.rs)
 without regard to case. Custom headers or parameters under other names
 can be visible in output. API responses also hide scenario values. Local JavaScript
-diagnostics, redirects of commands and what programs write to the output of SPT mask
-verbatim credential values from the starting configuration and of the variables with
-keys for S3, AWS and the API of SPT. A file that a program writes is not masked, also
-if the script has redirected its output. Trusted scripts can still transform values or
+diagnostics, what `echo` writes to a file and what programs write to the output of SPT
+mask verbatim credential values from the starting configuration and of the variables with
+keys for S3, AWS and the API of SPT. Files that other commands copy or programs write are
+not masked, also if the script has redirected their output. Trusted scripts can still transform values or
 supply literals of their own. Script output may be dropped if stderr stalls. Keep the
 result files for an authoritative record.
 Storage failures retain the first HTTP status or transport category without
@@ -1906,7 +1906,8 @@ rdma-core.
 ```sh
 docker run --rm --network host --volume "$PWD:/spt" spt run mock --duration 10s
 docker run --rm --network host --device /dev/infiniband --cap-add IPC_LOCK \
-    --ulimit memlock=-1 --volume "$PWD:/spt" spt verify --use-rdma --interfaces auto
+    --ulimit memlock=-1 --volume "$PWD:/spt" spt verify --use-rdma --interfaces auto \
+    --endpoints http://192.0.2.100:9000
 ```
 
 ## Checks

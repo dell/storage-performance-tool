@@ -88,10 +88,14 @@ def check_windows(path):
         fail(f"{path} needs {found[0].decode()}. Build it with RUSTFLAGS=-Ctarget-feature=+crt-static")
 
 
+def features(target):
+    return EVERYWHERE | (ON_LINUX if "linux" in target else set())
+
+
 def check_build(build, target, preview):
     if build["target"] != target:
         fail(f"this is a build for {build['target']}, not {target}")
-    expected = EVERYWHERE | (ON_LINUX if "linux" in target else set())
+    expected = features(target)
     if set(build["features"]) != expected:
         fail(f"the build has the features {build['features']}, expected {sorted(expected)}")
     if not preview and (build["development"] or build["source_dirty"] is not False or build["revision"] != head()):
@@ -137,10 +141,15 @@ def sums(options):
         # Each comes from a computer of its own, and only some of them could run here.
         for target, suffix in PLATFORMS.items():
             name = f"spt-{min(versions)}-{suffix}"
-            marks = set(re.findall(rb"spt-build-mark ([^;]{1,200});", unpacked(found[name])))
-            expected_mark = f"{target} {head()} development=false dirty=false"
-            if marks != {expected_mark.encode()}:
-                fail(f"{name} is a build {[mark.decode(errors='replace') for mark in marks]}, not {expected_mark}")
+            executable = unpacked(found[name])
+            for kind, wanted in (
+                ("build", {f"{min(versions)} {target} {head()} development=false dirty=false"}),
+                ("feature", features(target)),
+            ):
+                marks = re.findall(rb"spt-%s-mark ([^;]{1,200});" % kind.encode(), executable)
+                marks = {mark.decode(errors="replace") for mark in marks}
+                if marks != wanted:
+                    fail(f"{name} has the {kind} marks {sorted(marks)}, not {sorted(wanted)}")
     lines = [f"{hashlib.sha256(found[name].read_bytes()).hexdigest()}  {name}\n" for name in sorted(expected)]
     (options.directory / "SHA256SUMS").write_text("".join(lines), newline="\n")
     print("".join(lines), end="")
