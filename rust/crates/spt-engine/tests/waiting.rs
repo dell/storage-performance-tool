@@ -372,3 +372,59 @@ fn an_operation_ends_with_the_drain_or_not_at_all() {
     );
     assert_eq!(*work.recorded.lock().unwrap(), [false]);
 }
+
+/// Every operation waits until the window closes, and then fails.
+struct Woken(watch::Sender<bool>);
+
+struct WokenClient(watch::Receiver<bool>);
+
+impl Connection for WokenClient {
+    const WAITS: bool = true;
+
+    async fn issue(&mut self, _: u64) -> Result<Sample, Failure> {
+        self.0.wait_for(|closed| *closed).await.unwrap();
+        Err(Failure::Storage)
+    }
+
+    fn has_failed(&mut self) -> bool {
+        false
+    }
+}
+
+impl Workload for Woken {
+    type Client = WokenClient;
+    fn connect(&self, _: usize, _: usize) -> Result<WokenClient, String> {
+        Ok(WokenClient(self.0.subscribe()))
+    }
+    fn record(&self, _: usize, _: u64, _: Option<&Sample>) {}
+    fn gives_up(&self) -> bool {
+        false
+    }
+    fn byte_progress(&self) -> Option<spt_engine::ByteProgress> {
+        None
+    }
+    fn tick(&self, _: u64, _: bool) -> Result<(), String> {
+        Ok(())
+    }
+    fn close_window(&self, _: Stop, active: u64) {
+        assert_eq!(active, 8);
+        self.0.send_replace(true);
+        // The lanes go on before the step says that it stops.
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+#[test]
+fn nothing_begins_once_the_window_closes() {
+    let limits = Limits {
+        concurrency: 8,
+        shards: 2,
+        duration: Some(Duration::from_millis(100)),
+        ..limits()
+    };
+    let work = Arc::new(Woken(watch::channel(false).0));
+    let report = run(work, limits, &AtomicBool::new(false)).unwrap();
+    let totals = report.totals;
+    assert_eq!(report.stop, Stop::Deadline);
+    assert_eq!((totals.selected, totals.failed), (8, 8));
+}
