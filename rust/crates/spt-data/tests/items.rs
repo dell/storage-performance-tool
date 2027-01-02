@@ -299,18 +299,18 @@ fn listed_objects_have_their_versions() {
     view.set_version(0, 1, "");
     assert_eq!(version(&view, 0), pair("/b/a", "v"));
     assert_eq!(version(&view, 1), pair("/b/c~1", ""));
-    assert!(view.has_versions() && !view.has_unlisted(true));
+    assert!(view.has_versions(true) && !view.has_unlisted(true));
 
     // New objects with the names of a manifest have none of its versions.
     let file = Input::new(b"bucket,key,size,version_id\nb,a,1,own~1\n");
     let mut config = file.config();
     let existing = Items::from_config(&config, "READ").unwrap();
-    assert!(existing.has_versions() && existing.has_unlisted(true));
+    assert!(existing.has_versions(false) && existing.has_unlisted(true));
     config["item"]["output"] = json!({"path":"/new"});
     let items = Items::from_config(&config, "CREATE").unwrap();
     let views = items.share(1, Told::NOTHING);
     assert_eq!(version(&views[1], 0), pair("/new/a", ""));
-    assert!(!views[1].has_versions() && !views[1].has_unlisted(true));
+    assert!(!views[1].has_versions(true) && !views[1].has_unlisted(true));
 }
 
 #[test]
@@ -1125,7 +1125,7 @@ fn no_copy_takes_the_place_of_another_object() {
             "/b/a,0,3,0/0\n/b/c/b/a,1,3,0/0\n".into(),
             None,
         ),
-        // This is the same one.
+        // Two copies of one object.
         (
             "s3",
             false,
@@ -1134,6 +1134,8 @@ fn no_copy_takes_the_place_of_another_object() {
             "a,0,3,0/0\n/b/a,1,3,0/0\n".into(),
             None,
         ),
+        // The same one twice.
+        ("s3", false, "/b", "/c", "a,0,3,0/0\n".repeat(2), None),
         (
             "s3",
             false,
@@ -1166,13 +1168,14 @@ fn no_copy_takes_the_place_of_another_object() {
             manifest("aa,x,9,1\naa,x,9,2\n"),
             name,
         ),
+        // The bucket may not keep them.
         (
             "s3",
             true,
             "/b",
             "/c",
             manifest("aa,x,9,1\naa,x,9,2\n"),
-            None,
+            name,
         ),
         (
             "s3",
@@ -1180,6 +1183,32 @@ fn no_copy_takes_the_place_of_another_object() {
             "/b",
             "/c",
             "a~1,0,3,0/0\na~2,1,3,0/0\n".into(),
+            name,
+        ),
+        // Of these two, only one can be right.
+        (
+            "fs",
+            false,
+            "/d",
+            "/e",
+            "a,0,3,0/0\na,0,6,0/0\n".into(),
+            name,
+        ),
+        // A new object replaces the one without a version, whose name this is.
+        (
+            "s3",
+            false,
+            "/b",
+            "/b/sub",
+            manifest("b,a,3,\nb,sub/a,6,null\n"),
+            source,
+        ),
+        (
+            "s3",
+            false,
+            "/b",
+            "/b/sub",
+            manifest("b,a,3,\nb,sub/a,6,v\n"),
             None,
         ),
         ("fs", false, "/d", "/e", nested.into(), None),
@@ -1223,6 +1252,12 @@ fn no_copy_takes_the_place_of_another_object() {
             }
             (opened, _) => panic!("{case}{:?}", opened.err().map(|e| e.to_string())),
         }
+        // If the step also changes the copies, each of them has one row.
+        let mut plan = ItemPlan::parse(&config, "CREATE").unwrap();
+        plan.copied(driver == "fs");
+        plan.changed_once(driver == "fs");
+        let twice = case.contains("a,0,3,0/0\na,0,3,0/0\n");
+        assert_eq!(plan.open().is_ok(), refused.is_none() && !twice, "{case}");
         // New objects with these names have no sources.
         let mut plan = json!(config);
         plan["item"]["input"]["path"] = json!("");

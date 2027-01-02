@@ -982,6 +982,7 @@ def settings_are_checked_before_any_request(run, work):
             ("unsupported configuration expression in storage.net.http.headers.X-Own", [f"{header}-X-Own=#{{date:now()}}"]),
             *(("a configuration expression gives another one in storage-net-http-headers", [f"{header}-X-Own=%{{'{mark}'}}{{1}}"])
               for mark in "$#%"),
+            ("a configuration expression gives another one in storage.net.http.headers.X-Own", [f"{header}-X-Own=%{{'$'}}{{1}}-${{1}}"]),
             ("a configuration expression gives another one in storage-net-http-uri-args", ["--storage-net-http-uri-args-a=%{'%'}{1+1}"]),
             ("a header in storage.net.http.headers is set by SPT itself", [f"{header}-X-Amz-Date=${{1}}"]),
             ("unsupported configuration expression in storage.net.http.uri.args", ["--storage-net-http-uri-args-a=${b}"]),

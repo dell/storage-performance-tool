@@ -525,9 +525,10 @@ the whole path of its source below `item.output.path`, as in v5. The metrics cou
   sources below it. If only some sources can be their own copies, there is a warning, and
   these fail without a request. An older version can replace the latest one.
 - SPT refuses an item list if the copy of one object would replace another one that the step
-  copies too, as in a copy of `a` and `sub/a` to the directory `sub`. It also refuses several objects whose copies
-  would have the same name, unless they become versions of one object with `storage.object.versioning=true`.
-  v5 copies what is there when it is the turn of an object.
+  copies too, as in a copy of `a` and `sub/a` to the directory `sub`. It also refuses different sources whose copies
+  would have the same name, such as two versions of one object, also with `storage.object.versioning=true`, as
+  the bucket may not keep both. These rules are for the whole list, even if
+  a limit ends the step before. v5 copies what is there when it is the turn of an object.
 - Sources of a step with `storage.object.versioning=true` are the listed versions, or the
   current ones. If a manifest in `item.input.file` names versions, each step copies these,
   as its sizes are theirs.

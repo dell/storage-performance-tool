@@ -205,7 +205,7 @@ impl Template {
                 rest = tail;
             }
             let Some(every) = every else {
-                plain.push_str(&initial.text()?);
+                put(&mut plain, &initial.text()?, rest)?;
                 continue;
             };
             evaluate(body, &environment, Some(&initial))?.text()?;

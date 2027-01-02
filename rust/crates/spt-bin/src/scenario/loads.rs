@@ -160,6 +160,8 @@ impl Loads<'_> {
             fn drop(&mut self) {
                 let Self(loads, i) = *self;
                 loads.all[i].stage().end();
+                // The others can need much longer.
+                driver::files::give_up(&loads.all[i].step.plan);
                 if thread::panicking() {
                     loads.stop_all();
                 }

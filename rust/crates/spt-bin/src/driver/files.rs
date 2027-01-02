@@ -125,14 +125,18 @@ impl Plan {
     }
 }
 
-/// Once the lanes of these loads have ended, some calls can still go on for
-/// operations that the step gave up. Wait for them, and say how many do not
-/// end.
-pub(crate) fn settle<'a>(plans: impl Iterator<Item = &'a Plan> + Clone) -> Option<Note> {
-    let states = plans.filter_map(|plan| Some(&plan.files.as_ref()?.state));
-    for state in states.clone() {
-        state.stop.store(true, Relaxed);
+/// Once the lanes of a load have ended, some calls can still go on for operations
+/// that it gave up. Nothing that they have not done yet may happen now.
+pub(crate) fn give_up(plan: &Plan) {
+    if let Some(files) = &plan.files {
+        files.state.stop.store(true, Relaxed);
     }
+}
+
+/// Wait for these calls of all loads, and say how many do not end.
+pub(crate) fn settle<'a>(plans: impl Iterator<Item = &'a Plan> + Clone) -> Option<Note> {
+    plans.clone().for_each(give_up);
+    let states = plans.filter_map(|plan| Some(&plan.files.as_ref()?.state));
     let since = Instant::now();
     loop {
         let left: usize = states
