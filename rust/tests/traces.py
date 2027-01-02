@@ -335,10 +335,11 @@ def nothing_hides_that_rows_are_missing(run, work):
         errors, counts = (r.steps[0] / "errors.log").read_text(), json.loads((r.steps[0] / "custody.json").read_text())
         assert r.code == 1 and LOST in r.output and LOST in errors and counts["lost_lines"] is True, (mode, r.output, errors, counts)
     # Another reason comes first.
-    args = integrity.create(work.with_name(f"{work.name}-made"), 1000, "--storage-integrity-output-requireExactCount=true", ON, "--output-metrics-average-persist=false", size="1KB")
+    args = lambda *more: integrity.create(work.with_name(f"{work.name}-made-{len(more)}"), 1000, "--storage-integrity-output-requireExactCount=true", ON,
+                                          "--output-metrics-average-persist=false", *more, size="1KB")
     with fleet(work.with_name(f"{work.name}-both"), n=2) as workers:
         for more in [], workers.args:
-            r = run([*args, *more], mode="refuse-some", by=integrity.Run, stop=lambda server: server.requests > 10,
+            r = run(args(*more), mode="refuse-some", by=integrity.Run, stop=lambda server: server.requests > 10,
                     act=lambda process: resource.prlimit(workers.workers()[1] if more else process.pid, resource.RLIMIT_FSIZE, (30_000, 30_000)))
             errors = (r.steps[0] / "errors.log").read_text()
             assert r.code == 1 and "expected 1000 created objects, but 667 succeeded; " + LOST in r.output and LOST in errors, (r.output, errors)
