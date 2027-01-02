@@ -401,7 +401,9 @@ def inventory(work, sizes):
     """A read input and the matching stored objects."""
     path = work.parent / f"{work.name}.csv"
     path.write_text("".join(f"/fixture/o{i},{i:x},{n},0/0\n" for i, n in enumerate(sizes)))
-    return path, {f"/fixture/o{i}": os.urandom(n) for i, n in enumerate(sizes)}
+    # A list can name more data than there is memory.
+    alike = {n: os.urandom(n) for n in set(sizes)} if sum(sizes) > 256 * MIB else {}
+    return path, {f"/fixture/o{i}": alike.get(n) or os.urandom(n) for i, n in enumerate(sizes)}
 
 
 @case
@@ -465,7 +467,8 @@ def default_threshold_is_one_mebibyte(run, work):
 
 @case
 def declined_reads_need_the_fallback(run, work):
-    path, objects = inventory(work, [2 * MIB] * 2)
+    # A read does not repeat an object that it could not read.
+    path, objects = inventory(work, [2 * MIB] * 6)
     args = ["read", "--items-file", str(path), "-n", "6", *LO]
     for mode in ("ignored", "refused"):
         r = run(args, mode=mode, objects=objects)
@@ -493,7 +496,7 @@ def a_declined_write_always_fails(run, work):
 
 @case
 def bytes_header_rules(run, work):
-    path, objects = inventory(work, [MIB])
+    path, objects = inventory(work, [MIB] * 4)
     args = ["read", "--items-file", str(path), "-n", "4", *LO]
     r = run(args, mode="no-bytes", objects=objects)
     assert r.code == 1 and r.events["reg"] == 4, r.events
@@ -542,7 +545,7 @@ def a_failed_cleanup_ends_the_wait_for_its_buffer(run, work):
 @case
 def exhausted_addresses_are_explained(run, work):
     # Every refused request keeps its addresses, but not its memory.
-    path, objects = inventory(work, [16 * MIB])
+    path, objects = inventory(work, [16 * MIB] * 60)
     r = run(["read", "--items-file", str(path), "-n", "60", *LO, "--rdma-fallback"], mode="failing",
             objects=objects, limit=640 * MIB)
     assert r.code == 0 and 0 < r.count["GET rdma"] < 60 and r.count["GET http"] > 0, (r.count, r.output)
@@ -577,7 +580,7 @@ def cleanup_failure_after_a_finished_transfer_ends_the_wait(run, work):
 def an_endpoint_recovers_when_its_trial_had_no_buffer(run, work):
     # Most items can never have a buffer. One must not take the only trial
     # of the endpoint that was down.
-    path, objects = inventory(work, [2 * MIB] * 10 + [64 * KIB])
+    path, objects = inventory(work, ([2 * MIB] * 10 + [64 * KIB]) * 110)
     r = run(["read", "--items-file", str(path), "-d", "3s", "-t", "1", *LO, "--rdma-threshold", "0",
              "--rdma-pool-budget", "1MiB", "--rdma-pool-shortfall", "warn", "--engine-override",
              "load.op.limit.rate=400", "--engine-override", "load.op.shuffle=false"],

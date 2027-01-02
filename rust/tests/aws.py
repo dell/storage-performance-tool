@@ -571,7 +571,7 @@ OTHERS = {
               "tags-need-a-step-of-their-own", "each-operation-is-on-the-listed-version", "no-operation-goes-to-another-version",
               "an-answer-about-another-version-is-a-failure", "steps-with-tags-take-versions-from-a-manifest",
               "settings-are-checked-before-any-request"],
-    stages: ["bound-paths-do-the-same"],
+    stages: ["bound-paths-do-the-same", "a-single-load-leaves-out-what-failed"],
 }
 for suite in buckets, deletes, integrity, lists, mixed, multipart, options, stages:
     for name in suite.CASES.keys() - set(OTHERS.get(suite, ())):

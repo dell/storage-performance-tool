@@ -260,8 +260,9 @@ def a_time_limit_of_the_run_is_a_planned_end(run, work):
         assert r.code == 0 and "the run was stopped at the 1 s deadline" in r.output and len(r.steps) == 1, (step, r.output[-1500:])
     # It does not hide a failure, and nothing is proved before its end.
     items = work.with_name("limit.csv")
-    items.write_text("fixture/none,0,1024,0/0\n")
-    r = run(["read", f"--items-file={items}", "-d", "60s", "--auto-terminate-seconds=3"])
+    items.write_text("".join(f"fixture/none{i},0,1024,0/0\n" for i in range(1000)))
+    r = run(["read", f"--items-file={items}", "-d", "60s", "--engine-override=load.op.limit.rate=50",
+             "--auto-terminate-seconds=3"])
     assert r.code == 1 and r.count["GET"] > 1 and "0 succeeded" in r.output.splitlines()[-1], r.output
     r = run(["write-verify", "-n", "5000000", "-o", "1KB", "--auto-terminate-seconds=3", "-b", "pair"])
     assert r.code == 1 and "run cancelled" in r.output, r.output

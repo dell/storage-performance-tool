@@ -289,7 +289,7 @@ def a_single_load_leaves_out_what_failed(run, work):
     gone = set(sorted(everything)[::4])
     objects = {path: version for path, version in everything.items() if path not in gone}
     alone = ["--load-op-type=read", "--load-op-recycle-mode=true", f"--item-input-file={pool}"]
-    _, device = fake(Run.options)
+    device = fake(Run.options)
     routes = ([], ["--storage-net-interfaces=lo"], ["--storage-driver-type=s3-aws"],
               ["--storage-driver-type=s3-rdma", "--storage-net-interfaces=lo", "--storage-rdma-thresholdBytes=0"])
     with fleet(work, 2) as workers:
@@ -297,7 +297,7 @@ def a_single_load_leaves_out_what_failed(run, work):
             for more in ([], workers.args) if len(route) < 2 else ([],):
                 out.unlink(missing_ok=True)
                 args = [*alone, *route, *more]
-                r = run(script(work, "", [], *args, "--load-op-limit-count=100", f"--item-output-file={out}"), objects=objects, env=device)
+                r = run(script(work, "", [], *args, "--load-op-limit-count=100", f"--item-output-file={out}"), objects=objects, device=device)
                 seen, (row,) = Counter(requests(r, "GET")), r.rows()
                 failed = int(row["CountFail"])
                 # Another lane can ask for one of them before the first answer about it.
@@ -312,9 +312,10 @@ def a_single_load_leaves_out_what_failed(run, work):
                 # Without any object left, the load ends, also if it has a time limit or the lanes wait for their turns.
                 since = time.monotonic()
                 for rate in "0", "4":
-                    r = run(script(work, "", [], *args, f"--load-op-limit-rate={rate}", limits={"time": "60s"}), env=device)
+                    r = run(script(work, "", [], *args, f"--load-op-limit-rate={rate}", limits={"time": "60s"}), device=device)
                     counts = r.custody()
-                    assert r.code == 1 and 12 <= counts["failed"] <= 20 and counts["stop"] == "Exhausted", (route, rate, r.output, counts)
+                    # While the last ones have no answer yet, the four lanes ask for them again.
+                    assert r.code == 1 and 12 <= counts["failed"] <= 24 and counts["stop"] == "Exhausted", (route, rate, r.output, counts)
                 assert time.monotonic() - since < 40, route
 
 
