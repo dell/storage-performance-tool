@@ -240,6 +240,7 @@ impl Deletion {
                 journal: removed.journal.as_ref(),
                 tally: removed.tally,
                 stop: removed.stop,
+                worked: removed.done.times.worked(),
                 looked: removed.done.times.looked[Phase::After as usize].is_some(),
             })
         });

@@ -122,10 +122,7 @@ impl Ending<'_> {
         .write()?;
 
         let explained = settings.policy.explain(&tally, judged);
-        // The last answers can come so late that no more objects were needed.
-        let worked = self.times.worked().zip(self.duration);
-        let stopped = self.cancelled && worked.is_none_or(|(worked, whole)| worked < whole);
-        let dry = || parts().any(|part| part.ran_dry(stopped));
+        let dry = || parts().any(|part| part.ran_dry(self.cancelled, self.duration));
         let early = settings.timed && findings.missing == 0 && dry();
         let mut lines = Vec::new();
         if settings.timed
@@ -439,6 +436,7 @@ impl PreparedStep {
                 journal: journal.as_ref(),
                 tally,
                 stop: Some(report.stop),
+                worked: deletes.done().times.worked(),
                 looked: deletes.looked[Phase::After as usize].get().is_some(),
             };
             let ending = Ending {

@@ -1182,6 +1182,16 @@ def a_time_limit_of_the_run_hides_no_broken_budget(run, work):
             slow = limit + 3.0
             r = stopped(lambda op, *_: slow if op == "DELETE" else None, time=f"{limit + 1}s", code=0, lanes=40)
             assert not r.objects and r.custody(0)["stop"] == "Cancelled", (r.custody(0), r.output[-900:])
+            # That says nothing about another worker, whose last answer came before.
+            if more:
+                def waits(op, n, path, *_):
+                    if op != "DELETE":
+                        return None
+                    # The workers take turns at the rows of the list.
+                    names = [f"/{bucket}/{key}" for bucket, key, *_ in integrity.manifest(made)]
+                    return limit + (1.0 if names.index(path) % 2 else 6.0)
+                r = stopped(waits, time=f"{limit + 3}s", lanes=40)
+                assert "run cancelled: Standalone DELETE inventory slice exhausted" in r.output, r.output[-900:]
             # Without an answer that can never be known.
             r = stopped(lambda op, *_: slow if op == "DELETE" else None, time="30s", lanes=40, drain=1)
             assert "run cancelled with unreconciled operations" in r.output, r.output[-900:]
