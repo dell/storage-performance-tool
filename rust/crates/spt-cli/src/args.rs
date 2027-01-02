@@ -168,10 +168,20 @@ pub(super) struct Flags {
     pub engine_override: Vec<String>,
     #[command(flatten)]
     pub workers: super::verify::WorkerFlags,
-    #[arg(long, hide = true)]
-    pub attach_existing: bool,
-    #[arg(long, default_value_t = 0)]
+    /// Stop the run after so many seconds. It succeeds if nothing was wrong until then.
+    #[arg(long, default_value_t = 0, value_name = "SECONDS")]
     pub auto_terminate_seconds: u64,
+    /// Serve the measurements of the run on this port of 127.0.0.1, as spt engine does.
+    #[arg(long, value_name = "PORT")]
+    pub api_port: Option<String>,
+    /// Write the steps of the run as a JavaScript scenario to a file here, and run nothing.
+    #[arg(long, action=clap::ArgAction::Set, num_args=0..=1, require_equals=true, default_missing_value="true", default_value="false")]
+    pub generate_only: bool,
+    /// Write the same file and run the steps.
+    #[arg(long, action=clap::ArgAction::Set, num_args=0..=1, require_equals=true, default_missing_value="true", default_value="false")]
+    pub keep_scenario: bool,
+    #[arg(short = 'O', long, hide = true)]
+    pub output_dir: Option<PathBuf>,
     /// Each run makes its directory <label>-<timestamp> in this one (default ./results).
     #[arg(long, conflicts_with = "log_dir", alias = "output")]
     pub results_dir: Option<PathBuf>,
@@ -191,12 +201,14 @@ pub(super) struct Flags {
     /// Hide the throughput graph.
     #[arg(long)]
     pub minimal: bool,
-    #[arg(long, hide = true)]
-    pub spt_image: Option<String>,
-    #[arg(long, hide=true, action=clap::ArgAction::Set, num_args=0..=1, require_equals=true, default_missing_value="true")]
-    pub skip_image_pull: Option<bool>,
-    #[arg(long, hide = true)]
-    pub network_mode: Option<String>,
+    /// Also write what SPT prints to this file, with the time of each line.
+    #[arg(long, value_name = "FILE")]
+    pub trace_file: Option<PathBuf>,
+    /// Add to that file instead of replacing it.
+    #[arg(long, action=clap::ArgAction::Set, num_args=0..=1, require_equals=true, default_missing_value="true", default_value="false")]
+    pub trace_append: bool,
+    #[command(flatten)]
+    pub retired: super::retired::RetiredFlags,
 }
 
 #[derive(Default)]

@@ -1,6 +1,6 @@
 //! Read-only REST inspection. Validate every destination before contacting any.
 use super::args::Environment;
-use clap::{CommandFactory, Parser};
+use clap::Parser;
 use std::net::IpAddr;
 
 #[derive(Parser)]
@@ -22,7 +22,7 @@ struct Flags {
 }
 
 pub fn help() -> String {
-    Flags::command().render_long_help().to_string()
+    crate::command::<Flags>().render_long_help().to_string()
 }
 
 pub struct Status {
@@ -33,18 +33,18 @@ pub struct Status {
 
 pub use super::hosts::Host;
 
+pub(super) fn port(given: &str) -> Result<u16, &'static str> {
+    let port = given.parse::<u16>().ok();
+    port.filter(|port| *port != 0 && given.bytes().all(|b| b.is_ascii_digit()))
+        .ok_or("invalid --api-port, expected 1 to 65535")
+}
+
 pub fn parse(args: &[String]) -> Result<Status, String> {
-    let flags = Flags::try_parse_from(args)
-        .map_err(|_| "invalid status arguments, see spt status --help")?;
-    let port = if flags.api_port.is_empty() {
-        spt_core::DEFAULT_API_PORT
-    } else {
-        flags
-            .api_port
-            .parse::<u16>()
-            .ok()
-            .filter(|&port| port != 0 && flags.api_port.bytes().all(|b| b.is_ascii_digit()))
-            .ok_or("invalid --api-port, expected 1 to 65535")?
+    let flags: Flags =
+        crate::read(args).map_err(|_| "invalid status arguments, see spt status --help")?;
+    let port = match &*flags.api_port {
+        "" => spt_core::DEFAULT_API_PORT,
+        given => port(given)?,
     };
     let env = Environment::load()?;
     let list = flags

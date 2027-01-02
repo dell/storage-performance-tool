@@ -1,10 +1,8 @@
 //! Options of `spt replay`, which runs the workload of an archived run on the
 //! storage of today. The caller gets the archive and converts it, as nothing
 //! in here uses the network.
-use crate::{Environment, Flags, Run, args, refused};
-use clap::{
-    Arg, Command, CommandFactory, FromArgMatches, Parser, parser::ValueSource, value_parser,
-};
+use crate::{Environment, Flags, Generated, Run, args, refused, retired};
+use clap::{Arg, Command, FromArgMatches, Parser, parser::ValueSource, value_parser};
 use std::path::PathBuf;
 
 #[derive(Parser)]
@@ -18,12 +16,6 @@ struct Options {
     /// HTTP(S) URL of the folder that has the launch script and the scenario of the run.
     #[arg(long, value_name = "URL")]
     from: Option<String>,
-    /// Write the scenario, the settings and the report of the replay, and run nothing.
-    #[arg(long, action=clap::ArgAction::Set, num_args=0..=1, require_equals=true, default_missing_value="true", default_value="false")]
-    generate_only: bool,
-    /// Directory for these files (default: that of the results, or a temporary one with --generate-only).
-    #[arg(short = 'O', long, value_name = "DIR")]
-    output_dir: Option<PathBuf>,
     #[command(flatten)]
     run: Flags,
 }
@@ -33,9 +25,9 @@ pub const NAME: &str = "replay";
 
 /// The options of a run that a replay has too. The archive decides the rest.
 fn is_option(name: &str) -> bool {
-    const KNOWN: [&str; 27] = [
+    const KNOWN: [&str; 29] = [
         "access_key",
-        "attach_existing",
+        "api_port",
         "auth_version",
         "auto_results",
         "auto_terminate_seconds",
@@ -60,33 +52,36 @@ fn is_option(name: &str) -> bool {
         "secret_key",
         "slice_endpoints",
         "test_hosts",
+        "trace_append",
+        "trace_file",
         "verbose",
     ];
     let of_group = ["dns_", "endpoint_", "rdma_"];
     KNOWN.contains(&name)
         || of_group.iter().any(|group| name.starts_with(group))
-        || matches!(
-            name,
-            "use_rdma"
-                | "ssh_config"
-                | "worker_stage_dir"
-                | "spt_image"
-                | "skip_image_pull"
-                | "network_mode"
-        )
+        || retired::NAMES.contains(&name)
+        || matches!(name, "use_rdma" | "ssh_config" | "worker_stage_dir")
 }
 
 fn command() -> Command {
-    let adapt = |arg: Arg| match arg.get_id().as_str() {
+    let adapt = |arg: Arg| {
+        match arg.get_id().as_str() {
         // The one of a run is required.
         "workload" => Arg::new("workload")
             .value_parser(value_parser!(args::Workload))
             .hide(true),
         "label" => arg.default_value(NAME),
+        "generate_only" => arg.help(
+            "Write the scenario, the settings and the report of the replay, and run nothing.",
+        ),
+        "output_dir" => arg.hide(false).value_name("DIR").help(
+            "Directory for these files (default: that of the results, or a temporary one with --generate-only).",
+        ),
         name if is_option(name) => arg,
         _ => arg.hide(true),
+    }
     };
-    Options::command().mut_args(adapt)
+    crate::command::<Options>().mut_args(adapt)
 }
 
 pub fn help() -> String {
@@ -140,6 +135,8 @@ pub struct Replay {
     pub run: Run,
     flags: Flags,
     env: Environment,
+    /// About the options themselves.
+    warnings: Vec<String>,
     /// The keys that the user has not given.
     missing: Vec<&'static str>,
 }
@@ -167,10 +164,9 @@ pub fn parse(args: &[String]) -> Result<Replay, String> {
 fn resolve(options: Options, env: Environment) -> Result<Replay, String> {
     let Options {
         from,
-        generate_only,
-        output_dir,
         run: mut flags,
     } = options;
+    let output_dir = flags.output_dir.take();
     let from = from.unwrap_or_default();
     if from.trim().is_empty() {
         return Err("--from URL is required".into());
@@ -183,6 +179,8 @@ fn resolve(options: Options, env: Environment) -> Result<Replay, String> {
     }
     let (mut run, stamp) = flags.begin(&env)?;
     run.params.workload_type = NAME.into();
+    let generate_only = run.scenario == Generated::Only;
+    let warnings = run.warnings.clone();
     let mut missing = Vec::new();
     if generate_only {
         // Nobody uses them, and no file has them.
@@ -222,6 +220,7 @@ fn resolve(options: Options, env: Environment) -> Result<Replay, String> {
         run,
         flags,
         env,
+        warnings,
         missing,
     })
 }
@@ -241,11 +240,12 @@ impl Replay {
             mut flags,
             env,
             driver,
+            warnings,
             ..
         } = self;
         // It can have another way to the endpoints now.
         run.engine_args.clear();
-        run.warnings.clear();
+        run.warnings = warnings;
         run.notes.clear();
         flags.selection.add(workload.selection);
         flags.connect(&env, &mut run)?;

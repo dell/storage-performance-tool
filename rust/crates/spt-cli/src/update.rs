@@ -31,7 +31,7 @@ struct Flags {
 }
 
 pub fn help() -> String {
-    Flags::command().render_long_help().to_string()
+    crate::command::<Flags>().render_long_help().to_string()
 }
 
 pub struct Update {
@@ -58,8 +58,8 @@ pub fn parse(args: &[String]) -> Result<Update, String> {
 }
 
 fn resolve(args: &[String], env: &Environment) -> Result<Update, String> {
-    let flags = Flags::try_parse_from(args);
-    let flags = flags.map_err(|e| super::refused(&e, &Flags::command(), "update"))?;
+    let flags: Flags =
+        crate::read(args).map_err(|e| super::refused(&e, &Flags::command(), "update"))?;
     let output = flags.output;
     if flags.check && output.is_some() {
         return Err("--check cannot be combined with --output".into());

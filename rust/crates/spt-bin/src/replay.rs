@@ -23,7 +23,8 @@ const MAX_ARTIFACT: usize = 16 * 1024 * 1024;
 const REDIRECTS: usize = 10;
 
 pub fn run(args: &[String]) -> Outcome {
-    let request = spt_cli::replay::parse(args).map_err(argument)?;
+    let mut request = spt_cli::replay::parse(args).map_err(argument)?;
+    trace(&mut request.run)?;
     let (generate_only, output_dir) = (request.generate_only, request.output_dir.clone());
     let rt = control()?;
     let archive = fetch(&rt, &request.from).map_err(|e| refused(None, e))?;

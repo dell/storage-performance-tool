@@ -1,8 +1,8 @@
 //! Validate all verification requests before the controller opens any channel.
-use super::{args::Environment, hosts};
+use super::{args::Environment, hosts, retired::RetiredFlags};
 mod nics;
 mod pools;
-use clap::{CommandFactory, Parser};
+use clap::Parser;
 pub use nics::Preview;
 pub(crate) use nics::{entries as interface_entries, host_overrides};
 pub use pools::{Pools, Workload};
@@ -22,6 +22,11 @@ struct Flags {
     nics: nics::Options,
     #[command(flatten)]
     pools: Pools,
+    #[command(flatten)]
+    retired: RetiredFlags,
+    /// Workers need no port for it.
+    #[arg(long, hide = true)]
+    api_port: Option<String>,
 }
 
 #[derive(clap::Args, Default)]
@@ -44,7 +49,7 @@ pub(super) struct WorkerFlags {
 }
 
 pub fn help() -> String {
-    Flags::command().render_long_help().to_string()
+    crate::command::<Flags>().render_long_help().to_string()
 }
 
 pub struct Verify {
@@ -54,6 +59,8 @@ pub struct Verify {
     pub directory: Option<String>,
     pub config: Option<PathBuf>,
     pub slice: Option<String>,
+    /// About the options themselves.
+    pub warnings: Vec<String>,
 }
 
 impl Verify {
@@ -66,6 +73,7 @@ impl Verify {
             directory: self.directory.clone(),
             config: self.config.clone(),
             slice: self.slice.clone(),
+            warnings: Vec::new(),
         }
     }
 }
@@ -98,10 +106,12 @@ pub fn explicit(args: &[String]) -> Result<Verify, String> {
 }
 
 pub fn parse(args: &[String]) -> Result<Verify, String> {
-    let flags = Flags::try_parse_from(args)
-        .map_err(|_| "invalid verify arguments, see spt verify --help")?;
+    let flags: Flags =
+        crate::read(args).map_err(|_| "invalid verify arguments, see spt verify --help")?;
+    let warnings = flags.retired.check()?;
     let env = Environment::load()?;
     let mut options = resolve(flags.workers, &env)?;
+    options.warnings.extend(warnings);
     *options.preview = flags.nics.resolve(&env, &options.hosts)?;
     let mut pools = flags.pools;
     pools.resolve(
@@ -185,6 +195,7 @@ pub(super) fn resolve(flags: WorkerFlags, env: &Environment) -> Result<Verify, S
         directory: flags.worker_stage_dir,
         config: flags.ssh_config,
         slice: flags.cgroup_slice,
+        warnings: Vec::new(),
     })
 }
 

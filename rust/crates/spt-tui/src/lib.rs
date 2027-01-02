@@ -20,8 +20,29 @@ use std::{
     thread,
     time::Duration,
 };
+use time::OffsetDateTime;
 
 const OUTPUT_TIMEOUT: Duration = Duration::from_millis(250);
+
+static TRACE: Mutex<Option<File>> = Mutex::new(None);
+
+/// From now on, everything that this process tells its user also goes to
+/// `file`, with its time.
+pub fn trace(file: File) {
+    *TRACE.lock().unwrap() = Some(file);
+}
+
+/// An output that fails is no reason to stop a run.
+fn note(text: &str) {
+    if let Some(file) = &mut *TRACE.lock().unwrap() {
+        let now = OffsetDateTime::now_utc();
+        let (hour, minute, second) = now.to_hms();
+        let now = format!("{} {hour:02}:{minute:02}:{second:02}", now.date());
+        let lines = text.lines().map(|line| format!("[{now}] {line}\n"));
+        let lines: String = lines.collect();
+        let _ = file.write_all(lines.as_bytes());
+    }
+}
 
 /// Share with the engine's metrics callback via Arc. The worker never holds
 /// the pending slot while doing I/O, even when switching display modes.
@@ -65,9 +86,13 @@ impl Display {
                         (pending.latest.take(), pending.result.take())
                     };
                     if let Some(samples) = samples {
+                        for sample in &samples {
+                            note(&sample.line());
+                        }
                         state.draw(samples, &mut output);
                     }
                     if let Some((line, done)) = result {
+                        note(&line);
                         if state.screen.take().is_some() {
                             state.print(&mut output);
                         }
@@ -140,12 +165,18 @@ fn display_output() -> io::Result<LineWriter<File>> {
 
 /// A shell may redirect stderr to the same blocked pipe as progress output.
 pub fn diagnostic(message: String) {
-    bounded(move || writeln!(io::stderr(), "{message}"));
+    bounded(move || {
+        note(&message);
+        writeln!(io::stderr(), "{message}")
+    });
 }
 
 /// Print whole lines to stdout once the display has finished.
 pub fn report(text: String) {
-    bounded(move || display_output()?.write_all(text.as_bytes()));
+    bounded(move || {
+        note(&text);
+        display_output()?.write_all(text.as_bytes())
+    });
 }
 
 fn bounded(write: impl FnOnce() -> io::Result<()> + Send + 'static) {

@@ -350,6 +350,10 @@ fn select_worker_sessions_only_for_remote_multi_host_or_placed_runs() {
         "run mock --hosts 127.0.0.1,localhost",
         "run mock --min-hosts 2",
         "run mock --attach-existing",
+        "run mock --api-port 0",
+        "run mock --api-port 65536",
+        "run --scenario a.js --generate-only",
+        "run --scenario a.js --keep-scenario",
         "run mock --engine-override load.step.node.addrs=outside.example",
     ] {
         assert!(resolve(args, Environment::default()).is_err());
@@ -2000,4 +2004,58 @@ fn tables_options_are_checked() {
     assert_eq!(run.warnings, ["ignoring --table-bucket outside tables"]);
     let both = resolve("run --scenario a.js --test-vector tps", s3_env());
     assert!(both.is_err());
+}
+
+#[test]
+fn options_of_containers_have_no_effect_any_more() {
+    let run = |line: &str| resolve(line, Environment::default());
+    let plan = run(
+        "run mock -n 1 --force --rmi-port-start 40000 --rmi-port-count=9 --rmi-registry-port 1 --service-threads=4 --shutdown-on-complete=false --shutdown-linger 9 --auto-results-debug --create-prefix --attach-existing=false --trace-append=true -O there",
+    );
+    assert_eq!(
+        plan.unwrap().warnings,
+        [
+            "ignoring --attach-existing, --force, --service-threads, --rmi-port-start, --rmi-port-count, --rmi-registry-port, --shutdown-on-complete, --shutdown-linger, --auto-results-debug, --create-prefix, which SPT v6 has no use for",
+            "ignoring --output-dir, as results go below --results-dir",
+        ]
+    );
+    for line in [
+        "run mock --spt-image x",
+        "run mock --skip-image-pull",
+        "run mock --network-mode bridge",
+    ] {
+        let error = run(line).err().expect(line);
+        assert!(error.contains("SPT v6 runs natively"), "{error}");
+    }
+
+    let of = |line: &str| {
+        let mut all = args(line);
+        let warning = without_log(&mut all);
+        (all.join(" "), warning)
+    };
+    let (rest, warning) =
+        of("--debug --log-level debug run mock --log-file=a --log-append --debug=false -n 1");
+    assert_eq!(rest, "run mock -n 1");
+    let warning = warning.unwrap();
+    assert!(warning.starts_with("ignoring --debug, --log-level, --log-file, --log-append, which"));
+    assert_eq!(of("run mock -n 1"), ("run mock -n 1".into(), None));
+}
+
+#[test]
+fn a_switch_can_have_a_value() {
+    let run = |line: &str| resolve(line, Environment::default()).unwrap();
+    assert!(run("run mock --minimal --verbose=false").minimal);
+    assert!(run("run mock --minimal=true").minimal);
+    assert!(!run("run mock --minimal --minimal=false").minimal);
+    assert!(resolve("run mock --minimal=maybe", Environment::default()).is_err());
+    for (line, scenario) in [
+        ("run mock", Generated::Nothing),
+        ("run mock --generate-only=false", Generated::Nothing),
+        ("run mock --keep-scenario", Generated::Keep),
+        ("run mock --keep-scenario --generate-only", Generated::Only),
+    ] {
+        assert_eq!(run(line).scenario, scenario);
+    }
+    let run = run("run mock --api-port= --trace-file a --trace-append");
+    assert!(run.api_port.is_none() && run.trace.is_some_and(|trace| trace.append));
 }

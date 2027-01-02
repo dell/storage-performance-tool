@@ -10,6 +10,7 @@ workspace = true
 [dependencies]
 serde_json.workspace = true
 ratatui.workspace = true
+time.workspace = true
 
 [dev-dependencies]
 spt-metrics = { path = "../spt-metrics" }

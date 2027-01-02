@@ -80,13 +80,28 @@ pub fn run(
     let (headless, minimal) = (run.headless, run.minimal);
     let ledger = Arc::new(Ledger::default());
     let kept = ledger.clone();
-    scenario.publish = Arc::new(move |row| {
+    let listener = Arc::new(std::sync::OnceLock::<super::Listener>::new());
+    let served = listener.clone();
+    scenario.publish = Arc::new(move |mut row| {
+        if let Some(served) = served.get() {
+            (served.publish)(row.clone());
+            // The share of the entry node is only for those who ask for it.
+            if let Some(rows) = row.as_array_mut() {
+                rows.retain(|row| row["scope"] == "fleet");
+            }
+        }
         kept.keep(&row);
         ui.get_or_init(|| spt_tui::Display::new(headless, minimal))
             .update(&row);
     });
     let resolved = resolve_steps(scenario, Some(run), options, source)?;
     let ready = preflight(&resolved, scenario, options)?;
+    if super::generate::scenario(run)? {
+        return Ok(());
+    }
+    if let Some(served) = super::listen(rt, run, scenario)? {
+        let _ = listener.set(served);
+    }
     verification::stage(run, &scenario.cancel)?;
     let _input = deletion::stage(run, &scenario.cancel)?;
     let who = Some((&*run, &*ledger));
@@ -497,7 +512,7 @@ impl Execution<'_> {
     ) -> Result<(), String> {
         let cancel = &self.scenario.cancel;
         let (inputs, mut collection) = plan.prepare(self.build, control)?;
-        if self.run.is_none() {
+        if self.run.is_none_or(|run| run.api_port.is_some()) {
             collection.include_entry(&inputs[0])?;
         }
         let observed = collection.observe(fleet, inputs, cancel.clone(), control.signals, publish);

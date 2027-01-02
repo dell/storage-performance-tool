@@ -8,6 +8,9 @@ pub(super) use report::describe;
 
 pub fn run(args: &[String]) -> Outcome {
     let options = spt_cli::verify::parse(args).map_err(argument)?;
+    for warning in &options.warnings {
+        spt_tui::diagnostic(format!("Warning: {warning}"));
+    }
     let results = probe(&options)?;
     let mut passed = 0;
     let mut report = String::from("Native worker session verification\n");

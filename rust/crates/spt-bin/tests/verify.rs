@@ -150,7 +150,7 @@ async fn invalid_lists_and_options_fail_before_any_launch() {
             "-e",
             "http://user:private-marker@127.0.0.1",
         ],
-        &["--test-hosts=first", "--force-cleanup"],
+        &["--test-hosts=first", "--network-mode=host"],
     ] {
         assert!(run(verify(dir).args(flags), 2).await.is_empty());
     }

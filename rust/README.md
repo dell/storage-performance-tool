@@ -209,6 +209,32 @@ program.destroy();
   they have started. After two seconds it kills them.
 - Scripts for `spt node` cannot start programs, and neither can those on Windows.
 
+## Look at a run from outside
+
+- `--api-port PORT` serves the measurements of the run on 127.0.0.1 while it lasts, like
+  [the one of the engine](#monitor-and-control), for `spt status` or a scraper of
+  `/metrics`. Unlike in v5, a run without this option listens on no port.
+- `--trace-file FILE` also writes everything that SPT prints to a file, with the time (UTC)
+  of each line, and `--trace-append` adds to one that exists. Unlike in v5, a run does not
+  make such a file by itself.
+- `--generate-only` writes the steps of a run to `spt-scenario-<run ID>.js` in the current
+  directory, prints them and runs nothing. `--keep-scenario` writes them and runs them.
+  The file begins with the command that runs it. It has no credentials. In a run,
+  SPT also cleans up after a failure, skips a cleanup without objects, and judges the
+  evidence of a verification or a delete, which the script alone does not.
+
+### Options of v5 that are gone
+
+SPT needs no container, no Java and no ports between its processes any more.
+
+| Options | Now |
+|---|---|
+| `--spt-image`, `--skip-image-pull`, `--network-mode`, `--attach-existing` | Refused (exit 2). Each run brings its own executable to the workers. |
+| `--force`, `--force-cleanup`, `--rmi-port-start`, `--rmi-port-count`, `--rmi-registry-port`, `--service-threads`, `--shutdown-on-complete`, `--shutdown-linger`, `--auto-results-debug`, `--create-prefix`, and `--output-dir` of `spt run` | No effect, with a warning. |
+| `--debug`, `--log-level`, `--log-file`, `--log-append` | No effect, with a warning. Failures are in the `errors.log` of their step, and `--trace-file` has the rest. |
+
+`SPT_IMAGE`, `SPT_SKIP_IMAGE_PULL` and `SPT_SERVICE_THREADS` are ignored.
+
 ## Verify object integrity
 
 `write-verify` stores each object with the SHA-256 digest of its payload,
@@ -1833,6 +1859,39 @@ remains in `spt-bakeoff`, which enables the optional `spt-metrics/bakeoff`
 router for its schema 1 collector probe. Neither package is required to
 build the native CLI. Check out the original revision to reproduce past
 experiments with their original build commands and lockfile.
+
+## Make the files of a release
+
+A release has a compressed executable for each platform, with the names of v5
+(`spt-<version>-<platform>.gz`, or `.zip` for Windows), and their digests in `SHA256SUMS`.
+`spt update` and a controller whose workers have another platform read them.
+
+```sh
+export SPT_BUILD_RELEASE=true  # of a clean checkout
+scripts/build-linux.sh target/package
+scripts/package.py pack x86_64-unknown-linux-gnu target/package/release/spt dist
+scripts/package.py sums dist   # once the archives of all platforms are there
+docker build --tag spt --file Dockerfile dist
+```
+
+An executable for Linux needs at least the glibc of the system that it was linked on. So
+[build-linux.sh](scripts/build-linux.sh) links it in a container with glibc 2.28, and the
+result runs on RHEL 8, Debian 10, Ubuntu 20.04 and later systems. It loads the libraries
+of RDMA only if a run uses them. Those for macOS need version 11, and the one for Windows
+needs no other package. [package.py](scripts/package.py) checks all of that.
+The jobs `spt (…)` and `Files of a release` of the
+[workflow](../.github/workflows/rust.yml) do the same for each commit and keep the files
+as artifacts. They publish nothing.
+
+The image is only for those who need one, such as jobs in Kubernetes. It is the
+executable of the archive on Debian 12, with the certificates, the SSH client and
+rdma-core.
+
+```sh
+docker run --rm --network host --volume "$PWD:/spt" spt run mock --duration 10s
+docker run --rm --network host --device /dev/infiniband --cap-add IPC_LOCK \
+    --ulimit memlock=-1 --volume "$PWD:/spt" spt verify --use-rdma
+```
 
 ## Checks
 

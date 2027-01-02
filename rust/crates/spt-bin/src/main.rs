@@ -1,6 +1,7 @@
 mod controller;
 mod deletion;
 mod distributed;
+mod generate;
 mod nic_plan;
 mod notices;
 mod phases;
@@ -45,7 +46,16 @@ Usage: spt <command> [options]
   version   Print build metadata (also -v or --version)";
 
 fn main() -> ExitCode {
-    let args = env::args().skip(1).collect::<Vec<_>>();
+    let mut args = env::args().skip(1).collect::<Vec<_>>();
+    let mut others = args.clone();
+    let warning = spt_cli::without_log(&mut others);
+    // All options of an engine are its settings.
+    if let Some(warning) = warning
+        && !matches!(others.first().map(String::as_str), Some("engine" | "node"))
+    {
+        spt_tui::diagnostic(format!("Warning: {warning}"));
+        args = others;
+    }
     match command(&args) {
         Ok(()) => ExitCode::SUCCESS,
         Err((code, message)) => {
@@ -188,6 +198,7 @@ fn configure(run: &spt_cli::Run) -> Result<Config, (u8, String)> {
 
 /// `allowed` restricts the objects of a replay.
 fn execute(mut run: spt_cli::Run, allowed: Option<Arc<Allowed>>) -> Outcome {
+    trace(&mut run)?;
     if !run.warnings.is_empty() {
         spt_tui::diagnostic(format!("Warning: {}", run.warnings.join("\nWarning: ")));
     }
@@ -223,16 +234,23 @@ fn execute(mut run: spt_cli::Run, allowed: Option<Arc<Allowed>>) -> Outcome {
         })
         .collect::<Result<Vec<_>, _>>()
         .map_err(step_error)?;
+    if generate::scenario(&run)? {
+        return Ok(());
+    }
+    let listener = listen(&rt, &run, &scenario)?;
     verification::stage(&run, &scenario.cancel)?;
     let _input = deletion::stage(&run, &scenario.cancel)?;
     let display = Arc::new(spt_tui::Display::new(run.headless, run.minimal));
     let ui = display.clone();
     let ledger = Arc::new(results::Ledger::default());
     ledger.stop_after(rt.handle(), run.auto_terminate_seconds, &scenario.cancel);
-    let kept = ledger.clone();
+    let (kept, served) = (ledger.clone(), listener.as_ref().map(|l| l.publish.clone()));
     scenario.publish = Arc::new(move |row| {
         kept.keep(&row);
         ui.update(&row);
+        if let Some(served) = &served {
+            served(row);
+        }
     });
     let result = (|| -> Outcome {
         if let Some(source) = &source {
@@ -259,6 +277,65 @@ fn execute(mut run: spt_cli::Run, allowed: Option<Arc<Allowed>>) -> Outcome {
         spt_tui::report(report);
     }
     result
+}
+
+/// Let the user have a copy of the output, if they want one.
+fn trace(run: &mut spt_cli::Run) -> Outcome {
+    let Some(trace) = run.trace.take() else {
+        return Ok(());
+    };
+    let mut file = fs::OpenOptions::new();
+    file.create(true).write(true);
+    let file = match trace.append {
+        true => file.append(true),
+        false => file.truncate(true),
+    };
+    let file = file.open(&trace.path);
+    let path = trace.path.display();
+    spt_tui::trace(file.map_err(|e| failure(format!("cannot open the trace file {path}: {e}")))?);
+    Ok(())
+}
+
+/// Serve the measurements of a run until the returned value is gone.
+fn listen(
+    rt: &Runtime,
+    run: &spt_cli::Run,
+    scenario: &Scenario,
+) -> Result<Option<Listener>, (u8, String)> {
+    let Some(port) = run.api_port else {
+        return Ok(None);
+    };
+    let (schema, log) = (scenario.base.schema().clone(), run.output.join("log"));
+    let mut api = ApiConfig::new(build(), schema, scenario.base.redacted(), log);
+    api.bind.set_port(port);
+    api.bearer_token = env::var("SPT_API_TOKEN").ok();
+    Listener::open(rt, api, run.id).map(Some)
+}
+
+/// What answers questions about the measurements while this process has some.
+struct Listener {
+    publish: spt_api::Publisher,
+    end: tokio::sync::oneshot::Sender<()>,
+    task: tokio::task::JoinHandle<std::io::Result<()>>,
+}
+
+impl Listener {
+    fn open(rt: &Runtime, api: ApiConfig, id: i64) -> Result<Self, (u8, String)> {
+        let server = rt.block_on(Server::bind_metrics(api, id));
+        let (server, publish) = server.map_err(|e| failure(e.to_string()))?;
+        let (end, ended) = tokio::sync::oneshot::channel();
+        let task = rt.spawn(server.serve(async {
+            let _ = ended.await;
+        }));
+        Ok(Self { publish, end, task })
+    }
+
+    fn close(self, rt: &Runtime) -> Outcome {
+        let _ = self.end.send(());
+        rt.block_on(self.task)
+            .map_err(|_| failure("metrics server stopped unexpectedly".into()))?
+            .map_err(|e| failure(e.to_string()))
+    }
 }
 
 fn remove_temporary_items(run: &spt_cli::Run) -> Outcome {
@@ -479,16 +556,10 @@ fn standalone(args: &[String], node: bool) -> Outcome {
             )),
         }
     };
-    let (tx, rx) = tokio::sync::oneshot::channel();
-    let mut listener = None;
-    if opts.port.is_some() {
-        let (server, publish) = rt
-            .block_on(Server::bind_metrics(api, id))
-            .map_err(|e| failure(e.to_string()))?;
-        listener = Some(rt.spawn(server.serve(async {
-            let _ = rx.await;
-        })));
-        scenario.publish = publish;
+    let listener = opts.port.map(|_| Listener::open(&rt, api, id));
+    let listener = listener.transpose()?;
+    if let Some(listener) = &listener {
+        scenario.publish = listener.publish.clone();
     }
     let result = match prepared {
         Source::Fleet(workers, source, validated) => {
@@ -499,11 +570,8 @@ fn standalone(args: &[String], node: bool) -> Outcome {
             .map_err(failure),
         Source::Script(source) => script(&scenario, &source).map_err(failure),
     };
-    let _ = tx.send(());
-    if let Some(server) = listener {
-        rt.block_on(server)
-            .map_err(|_| failure("metrics server stopped unexpectedly".into()))?
-            .map_err(|e| failure(e.to_string()))?;
+    if let Some(listener) = listener {
+        listener.close(&rt)?;
     }
     result
 }

@@ -46,17 +46,65 @@ jobs:
           persist-credentials: false
       - name: Install stable Rust
         run: rustup toolchain install stable --profile minimal --no-self-update
-      - name: Build and exercise both native profiles
+      - name: Build and pack the executable of a release
+        env:
+          SPT_BUILD_RELEASE: "true"
+          MACOSX_DEPLOYMENT_TARGET: "11.0"
         run: |
-          build_native() {
-            cargo build --locked --release --target "$TARGET" -p spt-bin --bin spt "$@"
-            "target/$TARGET/release/spt" version --json
-            cargo test --locked --target "$TARGET" -p spt-bin --test version --test workload "$@"
-          }
-          build_native
-          build_native --no-default-features
+          if [[ $TARGET = *-linux-* ]]; then
+            scripts/build-linux.sh target/package
+            executable=target/package/release/spt
+          else
+            [[ $TARGET != *-windows-* ]] || export RUSTFLAGS=-Ctarget-feature=+crt-static
+            cargo build --locked --release --target "$TARGET" --target-dir target/package -p spt-bin --bin spt
+            executable=$(ls "target/package/$TARGET/release/spt" 2>/dev/null || ls "target/package/$TARGET/release/spt.exe")
+          fi
+          "$executable" version --json
+          "$(command -v python3 || command -v python)" scripts/package.py pack "$TARGET" "$executable" dist
+      - uses: actions/upload-artifact@v7
+        with:
+          name: spt-${{ matrix.target }}
+          path: rust/dist/
+          if-no-files-found: error
+      - name: Build and run the image
+        if: runner.os == 'Linux'
+        run: |
+          docker build --tag spt-package --file Dockerfile dist
+          docker run --rm spt-package run mock --object-count 1000 --threads 4
+      - name: Exercise both native profiles
+        run: |
+          cargo test --locked --target "$TARGET" -p spt-bin --test version --test workload
+          cargo build --locked --release --target "$TARGET" -p spt-bin --bin spt --no-default-features
+          "target/$TARGET/release/spt" version --json
+          cargo test --locked --target "$TARGET" -p spt-bin --test version --test workload --no-default-features
           cargo test --locked --target "$TARGET" -p spt-orchestrator --features controller --lib staging::process
           cargo test --locked --target "$TARGET" -p spt-bin --bin spt controller::
+
+  release:
+    name: Files of a release
+    needs: native
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: spt-*
+          path: rust/dist
+          merge-multiple: true
+      - name: Install stable Rust
+        run: rustup toolchain install stable --profile minimal --no-self-update
+      - name: Write the checksums and read the files as an update does
+        run: |
+          scripts/package.py sums dist
+          SPT_RELEASE_DIR="$PWD/dist" cargo test --locked -p spt-release --test packaged -- --ignored
+      # Milestone 4 publishes them.
+      - uses: actions/upload-artifact@v7
+        with:
+          name: release
+          path: rust/dist/
+          if-no-files-found: error
 
   governance:
     name: Dependency policy and offline builds
@@ -192,6 +240,7 @@ jobs:
           - name: Results of a run
             script: |
               sudo prlimit --pid $$ --memlock=unlimited:unlimited
+              python3 rust/tests/cli.py "$binary"
               python3 rust/tests/results.py "$binary"
               python3 rust/tests/replay.py "$binary"
           - name: Updates

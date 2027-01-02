@@ -11,6 +11,7 @@ mod plan;
 mod range;
 mod rdma;
 pub mod replay;
+mod retired;
 mod selection;
 pub mod status;
 mod storage;
@@ -20,8 +21,9 @@ pub mod verification;
 pub mod verify;
 
 use args::{Environment, Flags, Workload};
-use clap::{CommandFactory, Parser};
+use clap::{ArgAction, CommandFactory, Parser};
 use parts::{Parts, Whole};
+pub use retired::without_log;
 use serde_json::Value;
 use spt_results::Params;
 use std::path::{Path, PathBuf};
@@ -59,6 +61,25 @@ pub struct Run {
     /// What else to tell the user before the run.
     pub notes: Vec<String>,
     pub auto_terminate_seconds: u64,
+    /// Where to serve the measurements.
+    pub api_port: Option<u16>,
+    pub trace: Option<Trace>,
+    pub scenario: Generated,
+}
+
+/// A file for everything that the user gets to see.
+pub struct Trace {
+    pub path: PathBuf,
+    pub append: bool,
+}
+
+/// What to do with the steps as a JavaScript scenario.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Generated {
+    Nothing,
+    /// Write it, and run the steps.
+    Keep,
+    Only,
 }
 
 pub struct Step {
@@ -83,7 +104,28 @@ impl Step {
 }
 
 pub fn help() -> String {
-    Flags::command().render_long_help().to_string()
+    command::<Flags>().render_long_help().to_string()
+}
+
+/// The options of a command. As in v5, each switch also takes a value, such as
+/// `--verbose=false`.
+fn command<T: CommandFactory>() -> clap::Command {
+    T::command().mut_args(|arg| match arg.get_action() {
+        ArgAction::SetTrue => arg
+            .action(ArgAction::Set)
+            .num_args(0..=1)
+            .require_equals(true)
+            .default_missing_value("true")
+            .default_value("false")
+            .hide_default_value(true)
+            .hide_possible_values(true)
+            .value_name("BOOL"),
+        _ => arg,
+    })
+}
+
+fn read<T: Parser>(args: &[String]) -> Result<T, clap::Error> {
+    T::from_arg_matches(&command::<T>().try_get_matches_from(args)?)
 }
 
 /// Takes argv after the executable name, including "run". Handle help before parsing.
@@ -100,7 +142,7 @@ fn flags(args: &[String]) -> Result<Flags, String> {
                 .into(),
         );
     }
-    Flags::try_parse_from(args).map_err(|e| refused(&e, &Flags::command(), "run"))
+    read(args).map_err(|e| refused(&e, &Flags::command(), "run"))
 }
 
 /// Clap errors can quote unknown flags, values and positional arguments.
@@ -121,16 +163,11 @@ fn refused(error: &clap::Error, command: &clap::Command, name: &str) -> String {
 impl Flags {
     /// A run without any step yet, and the time in the names of its steps.
     fn begin(&mut self, env: &Environment) -> Result<(Run, String), String> {
-        if self.spt_image.is_some() || self.skip_image_pull.is_some() || self.network_mode.is_some()
-        {
-            return Err(
-                "SPT v6 runs natively. Remove --spt-image, --skip-image-pull and --network-mode"
-                    .into(),
-            );
-        }
-        if self.attach_existing {
-            return Err("native workers require a private launch, remove --attach-existing".into());
-        }
+        let mut warnings: Vec<_> = self.retired.check()?.into_iter().collect();
+        let port = self.api_port.as_deref().filter(|port| !port.is_empty());
+        let api_port = port.map(status::port).transpose()?;
+        let trace = self.trace_file.take();
+        let trace = trace.filter(|path| !path.as_os_str().is_empty());
         if self
             .workers
             .test_hosts
@@ -191,7 +228,12 @@ impl Flags {
             .or_else(|| self.results_dir.take().map(|root| below(&root)))
             .or_else(|| env.get("SPT_LOG_DIR").map(PathBuf::from))
             .unwrap_or_else(|| below(Path::new("./results")));
-        let mut run = Run {
+        if !self.auto_results {
+            warnings.push(
+                "native runs always write results locally, ignoring --auto-results=false".into(),
+            );
+        }
+        let run = Run {
             id: (now.unix_timestamp_nanos() / 1_000_000) as i64,
             fleet,
             host_interfaces,
@@ -209,22 +251,34 @@ impl Flags {
             deletion: None,
             headless: self.headless,
             minimal: self.minimal,
-            warnings: vec![],
+            warnings,
             notes: vec![],
             auto_terminate_seconds: self.auto_terminate_seconds,
+            api_port,
+            trace: trace.map(|path| Trace {
+                path,
+                append: self.trace_append,
+            }),
+            scenario: match (self.generate_only, self.keep_scenario) {
+                (true, _) => Generated::Only,
+                (false, true) => Generated::Keep,
+                _ => Generated::Nothing,
+            },
         };
-        if !self.auto_results {
-            run.warnings.push(
-                "native runs always write results locally, ignoring --auto-results=false".into(),
-            );
-        }
         Ok((run, stamp))
     }
 
     fn resolve(mut self, env: Environment) -> Result<Run, String> {
         let (mut run, stamp) = self.begin(&env)?;
+        if self.output_dir.is_some() {
+            let hint = "ignoring --output-dir, as results go below --results-dir";
+            run.warnings.push(hint.into());
+        }
         run.script = self.scenario.take();
         if let Some(path) = &run.script {
+            if run.scenario != Generated::Nothing {
+                return Err("--generate-only and --keep-scenario are for generated steps, not for --scenario".into());
+            }
             if path
                 .extension()
                 .is_none_or(|ext| !ext.eq_ignore_ascii_case("js"))

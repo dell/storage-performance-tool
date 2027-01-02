@@ -4,9 +4,10 @@ The [Rust workflow](../../.github/workflows/rust.yml) builds the `spt` executabl
 from [spt-bin](../../rust/crates/spt-bin/Cargo.toml) on Linux GNU and macOS
 (x86-64 and Arm64), and Windows MSVC (x86-64). Each runner builds and runs
 the release binary and tests the version interface twice. The first build
-uses Cargo defaults. The second, called `spec-core`, uses
-`--no-default-features`. These selections may currently resolve to the same
-graph. Neither implies a published release or changes the
+uses Cargo defaults and becomes
+[an archive for releases](../../rust/README.md#make-the-files-of-a-release).
+The second, called `spec-core`, uses `--no-default-features`. Neither implies a
+published release or changes the
 [build identity rules](../../rust/README.md#engine-build-identity).
 
 ## Inspect the selected code
@@ -51,9 +52,13 @@ and the Windows SDK on Windows. Have CMake available for native builds.
 | Rust bindings | AWS-LC and QuickJS ship generated bindings for the five targets. Regenerating bindings with `bindgen` also needs Clang headers and a loadable libclang. |
 | Linux bake-off | The experimental `spt-bakeoff` package can select io_uring and vendored OpenSSL. Building `openssl-src` requires Perl and Make. These are separate from the native CLI build. |
 
-The current CLI requires neither RDMA libraries nor `protoc`. For future
-Linux RDMA support, account for `libibverbs`, `libmlx5` and `librdmacm` as
-runtime libraries loaded with `dlopen`. Keep generated Prost sources in the
+The executable needs only the C library and libgcc on Linux, the libraries of the
+system on macOS, and nothing else on Windows, where the archive has the C runtime
+linked in. [package.py](../../rust/scripts/package.py) checks this for each archive.
+The Linux archives are linked with glibc 2.28, in the container image that
+[build-linux.sh](../../rust/scripts/build-linux.sh) names by its digest.
+RDMA runs load `libibverbs`, `libmlx5` and `librdmacm` with `dlopen`.
+The build requires no `protoc`. Keep generated Prost sources in the
 repository so offline builds need no protocol compiler. For uncompressed
 S3 Tables output, keep Parquet default features disabled to avoid adding
 native compression libraries.
