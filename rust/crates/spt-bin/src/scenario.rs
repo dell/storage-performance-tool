@@ -203,6 +203,8 @@ struct ValidatedLoad {
     cells: Option<cells::Settings>,
     /// Its objects get other content each time that they come again.
     renews: bool,
+    /// That, or it updates them.
+    changes: bool,
     split: Option<split::Settings>,
     deletes: Option<removal::Settings>,
     op: OpType,
@@ -602,6 +604,10 @@ impl ValidatedStep {
             loads.push(load);
         }
         loads::check(&loads)?;
+        if step.kind == StepKind::Pipeline && loads.iter().any(|load| load.changes) {
+            // The list of the first one has the objects of all.
+            loads[0].items.changed_once();
+        }
         Ok(Self {
             id: step_id(&step.config)?,
             home,
@@ -679,14 +685,13 @@ impl ValidatedLoad {
         }
         // The loads beside it can have the same naming settings, or work on
         // objects that an earlier step with these settings has created.
-        let items = match kind {
+        let mut items = match kind {
             StepKind::Weighted => items.apart(),
             _ => items,
         };
-        let items = match changes {
-            true => items.changed_once(),
-            false => items,
-        };
+        if changes {
+            items.changed_once();
+        }
         // The lists of a mixed step never end, and its items are always new.
         let finite = items.has_inventory() && mixed.is_none();
         // So do those of a LIST step.
@@ -828,6 +833,7 @@ impl ValidatedLoad {
             ranges,
             cells,
             renews,
+            changes,
             split,
             deletes,
             op,
@@ -1033,6 +1039,7 @@ impl ValidatedLoad {
             ranges,
             cells,
             renews,
+            changes: _,
             split,
             deletes,
             op,

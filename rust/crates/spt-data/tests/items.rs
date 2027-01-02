@@ -820,6 +820,118 @@ fn an_update_is_known_to_all_loads_that_share_the_object() {
 }
 
 #[test]
+fn a_changed_object_is_in_its_list_once() {
+    let manifest = |rows: &str| format!("bucket,key,size,version_id\n{rows}");
+    // Each name leads to where an operation goes.
+    for (driver, op, path, list, refused) in [
+        (
+            "s3",
+            "UPDATE",
+            "",
+            "/b/x,0,9,0/0\n/b/y,0,9,0/0\n".into(),
+            false,
+        ),
+        (
+            "s3",
+            "UPDATE",
+            "",
+            "/b/x,0,9,0/0\n/b/x,1,9,0/0\n".into(),
+            true,
+        ),
+        (
+            "s3",
+            "UPDATE",
+            "",
+            "/b/x,0,9,0/0\n/b/x~v,1,9,0/0\n".into(),
+            true,
+        ),
+        (
+            "s3",
+            "UPDATE",
+            "",
+            "/b/x,0,9,0/0\n/b/./x,1,9,0/0\n".into(),
+            false,
+        ),
+        (
+            "s3",
+            "UPDATE",
+            "/b",
+            "x,0,9,0/0\n/b/x,1,9,0/0\n".into(),
+            true,
+        ),
+        (
+            "s3",
+            "UPDATE",
+            "/b/d",
+            "~v,0,9,0/0\n~w,1,9,0/0\n".into(),
+            false,
+        ),
+        (
+            "s3",
+            "UPDATE",
+            "/b/d",
+            "~v,0,9,0/0\n/b/d/~v~w,1,9,0/0\n".into(),
+            true,
+        ),
+        ("s3", "UPDATE", "", manifest("aa,x,9,\nbb,x,9,\n"), false),
+        ("s3", "UPDATE", "", manifest("aa,x,9,1\naa,x,9,2\n"), true),
+        ("s3", "CREATE", "/b", manifest("aa,x,9,\nbb,x,9,\n"), true),
+        ("s3", "CREATE", "/b", manifest("aa,x,9,\nbb,y,9,\n"), false),
+        (
+            "fs",
+            "UPDATE",
+            "",
+            "/d/x,0,9,0/0\n/d/./x,1,9,0/0\n".into(),
+            true,
+        ),
+        (
+            "fs",
+            "UPDATE",
+            "",
+            "/d/x,0,9,0/0\n//d//x,1,9,0/0\n".into(),
+            true,
+        ),
+        (
+            "fs",
+            "UPDATE",
+            "",
+            "d/x,0,9,0/0\n/d/x,1,9,0/0\n".into(),
+            false,
+        ),
+        (
+            "fs",
+            "CREATE",
+            "d",
+            "d/x,0,9,0/0\n/d/x,1,9,0/0\n".into(),
+            false,
+        ),
+        ("fs", "CREATE", "d", "d/x,0,9,0/0\nx,1,9,0/0\n".into(), true),
+        ("fs", "CREATE", "/d", manifest("aa,x,9,\nbb,x,9,\n"), true),
+    ] {
+        let input = Input::new(list.as_bytes());
+        let place = if op == "CREATE" { "output" } else { "input" };
+        let mut config = json!({"item":{"input":{"file":input.0}},
+            "storage":{"driver":{"type":driver},"object":{"versioning":driver == "s3"}}});
+        config["item"][place]["path"] = path.into();
+        let mut plan = ItemPlan::parse(&config, op).unwrap();
+        plan.changed_once();
+        let opened = plan.open();
+        let case = format!("{driver} {op} {path:?} {list}");
+        match opened {
+            Err(reason) => {
+                let text = reason.to_string();
+                assert!(refused && text.contains("in several rows"), "{case}{text}");
+            }
+            Ok(_) => assert!(!refused, "{case}"),
+        }
+        assert!(
+            ItemPlan::parse(&config, op).unwrap().open().is_ok(),
+            "{case}"
+        );
+    }
+}
+
+#[test]
 fn the_data_can_be_that_of_a_file() {
     let data = Input::new(b"0123456789ABCDEF");
     let config = |layer: usize| {

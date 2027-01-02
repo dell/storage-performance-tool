@@ -266,7 +266,7 @@ impl Receipt {
         let mut kept = Vec::with_capacity(n);
         let mut others = rows;
         for (i, (load, counts)) in expected.loads.iter().zip(&loads).enumerate() {
-            let counted = load.splits || load.cells && expected.paths(i).is_some();
+            let cells = load.cells && expected.paths(i).is_some();
             let (rows, rest) = others.split_at(load.ops.len());
             others = rest;
             let of = |wanted: &'static [OpType]| {
@@ -274,7 +274,13 @@ impl Receipt {
                 let rows = rows.filter(move |(_, op)| wanted.contains(op));
                 sum(rows.map(|(row, _)| row), "/operations/success_count")
             };
-            if counts.requests.is_some() && !counted {
+            let proper = match &counts.requests {
+                // Each operation that succeeds has a request with data.
+                Some(of) if cells => [of.succeeded, of.payloads] == [counts.accepted; 2],
+                Some(_) => load.splits,
+                None => !cells,
+            };
+            if !proper {
                 return Err(INVALID);
             }
             let once = load.output.is_some() && load.repeats && expected.integrity.is_none();
@@ -292,7 +298,10 @@ impl Receipt {
                     Some(requests) => requests.payloads,
                     None => of(&[OpType::Create, OpType::Read])?,
                 },
-                requests: counts.requests.map(Requests::Parts),
+                requests: counts.requests.map(|requests| match cells {
+                    true => Requests::Single(requests.failed),
+                    false => Requests::Parts(requests),
+                }),
             });
             kept.push(match &load.output {
                 None => 0,

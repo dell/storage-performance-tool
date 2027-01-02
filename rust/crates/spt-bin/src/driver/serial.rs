@@ -101,13 +101,18 @@ impl<C> Lane<C> {
             self.before = before.map(|before| (row, before));
         }
     }
+
+    /// Nobody asks for the new content after all.
+    fn undo(&mut self) {
+        if let Some((row, before)) = self.before.take() {
+            self.plan.items.restore(row, before);
+        }
+    }
 }
 
 impl<C> Drop for Lane<C> {
     fn drop(&mut self) {
-        if let Some((row, before)) = self.before.take() {
-            self.plan.items.restore(row, before);
-        }
+        self.undo();
     }
 }
 
@@ -145,7 +150,11 @@ impl<C: Connection> Connection for Lane<C> {
 
     async fn prepare(&mut self, index: u64) -> Result<(), Failure> {
         self.renew(index);
-        self.lane.prepare(index).await
+        let prepared = self.lane.prepare(index).await;
+        if prepared.is_err() {
+            self.undo();
+        }
+        prepared
     }
 
     fn claimed(&mut self) {
@@ -160,15 +169,18 @@ impl<C: Connection> Connection for Lane<C> {
     }
 
     async fn issue(&mut self, index: u64) -> Result<Sample, Failure> {
-        if !C::DEFER_CLAIM {
-            self.renew(index);
-            self.before = None;
+        if C::DEFER_CLAIM {
+            // The others learn of a failure only when it is settled.
+            return self.lane.issue(index).await;
         }
+        self.renew(index);
+        let before = self.before.take();
         let result = self.lane.issue(index).await;
-        // Otherwise the others learn of a failure only when it is settled.
-        if !C::DEFER_CLAIM {
-            self.held = None;
+        if matches!(result, Err(Failure::Fatal(_))) {
+            self.before = before;
+            self.undo();
         }
+        self.held = None;
         result
     }
 
