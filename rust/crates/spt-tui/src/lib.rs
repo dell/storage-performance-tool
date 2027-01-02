@@ -40,11 +40,15 @@ pub fn trace(file: File, new: bool) {
 
 /// The first line of a trace.
 const TITLE: &str = "# Trace of SPT v6, with times in UTC";
-/// How the first two lines of those of v5 begin. The second one ends with a time.
-const OLD_TITLES: [[&str; 2]; 3] = [
-    ["# Trace file: ", "# Generated: "],
-    ["# TUI trace file: ", "# Generated: "],
-    ["Multi-Host Headless Mode Trace - ", "Started: "],
+/// How the first lines of those of v5 begin. The second one ends with a time.
+const OLD_TITLES: [[&str; 3]; 3] = [
+    ["# Trace file: ", "# Generated: ", "# Command: "],
+    ["# TUI trace file: ", "# Generated: ", "# Command: "],
+    [
+        "Multi-Host Headless Mode Trace - ",
+        "Started: ",
+        "Runtime: ",
+    ],
 ];
 
 /// Whether this is a trace. Lines with a time are in all kinds of logs, so
@@ -55,10 +59,11 @@ pub fn is_trace(file: impl Read) -> io::Result<bool> {
     file.take(8192).read_to_end(&mut begin)?;
     let mut lines = begin.split_inclusive(|byte| *byte == b'\n');
     let mut line = || lines.next().and_then(|line| line.strip_suffix(b"\n"));
-    let (first, second) = (line().unwrap_or_default(), line().unwrap_or_default());
-    let old = |title: &[&str; 2]| {
-        let time = second.strip_prefix(title[1].as_bytes());
-        first.starts_with(title[0].as_bytes()) && time.is_some_and(is_time)
+    let [first, second, third] = std::array::from_fn(|_| line().unwrap_or_default());
+    let old = |title: &[&str; 3]| {
+        let [name, time, next] = title.map(str::as_bytes);
+        let time = second.strip_prefix(time);
+        first.starts_with(name) && time.is_some_and(is_time) && third.starts_with(next)
     };
     Ok(first == TITLE.as_bytes() || OLD_TITLES.iter().any(old))
 }
@@ -90,7 +95,9 @@ fn write_trace(text: impl FnOnce() -> String) {
     let Some(Trace { file, new }) = &mut *trace else {
         return;
     };
-    let title = if std::mem::take(new) { TITLE } else { "" };
+    // Another run can have begun to add to the same file.
+    let first = std::mem::take(new) && file.metadata().is_ok_and(|file| file.len() == 0);
+    let title = if first { TITLE } else { "" };
     let end = if title.is_empty() { "" } else { "\n" };
     let text = format!("{title}{end}{}", text());
     if let Err(e) = file.write_all(text.as_bytes()) {
