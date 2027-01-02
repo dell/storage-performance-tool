@@ -8,6 +8,7 @@ import csv
 import json
 import os
 import re
+import socket
 import time
 from pathlib import Path
 
@@ -459,6 +460,20 @@ def a_changed_object_is_in_the_list_once(run, work):
                 # So it is if only a later load changes them.
                 r = run(script(work, [load("read", input=file(items)), load("update", data={"ranges": {"random": 2}})], *more), objects=objects)
                 assert r.code == 1 and text in r.output and not r.log, (r.output, r.log)
+            # The names say something else to a load that works on files.
+            named, other = ("".join(line.replace("/fixture/", place, 1) for line in lines[:2] for place in places)
+                            for places in (("/fixture/", "fixture/"), ("/fixture/d/", "/fixture/d/./")))
+            for listed, good in ((named, False), (other, True)):
+                odd.with_suffix(".names").write_text(listed)
+                first = load("noop", input=file(odd.with_suffix(".names")))
+                first["storage"] = {"driver": {"type": "fs"}}
+                second = load("update")
+                second["storage"] = {"driver": {"type": "s3"}}
+                there = {path: [("", b"x" * 10_000, {})] for path, *_ in rows(odd.with_suffix(".names"))}
+                r = run(script(work, [first, second], *more), objects=there)
+                assert (r.code == 0) == good and ("has an object in several rows" in r.output) != good, (listed, r.output, r.log)
+                assert {path for path, _ in r.asked_for("UPDATE")} == (set(there) if good else set()), r.log
+                assert not good or r.succeeded() == [("NOOP", 4), ("UPDATE", 4)], r.output
             # Two objects of a manifest can become the same new one.
             args = on("create", kept, None, "--item-output-path=/fixture", *renew, *more)
             kept.write_text("bucket,key,size,version_id\na,k,10000,\na,l,10000,\nb,k,10000,\n")
@@ -700,6 +715,32 @@ def an_object_without_such_a_range_is_only_a_failure(run, work):
                     assert args or "fewer cells than item.data.ranges.random" in r.says(), r.says()
                     sent = r.custody()["requests"]
                     assert sent == {"succeeded": 11, "failed": 0, "payloads": 11}, sent
+
+
+class Gone(Storage):
+    """It takes no connections any more after some requests, each of which needs one."""
+
+    def do_GET(self):
+        with self.server.lock:
+            self.server.count["RANGE"] += 1
+            last = self.server.count["RANGE"] == 12
+        self.reply(206, b"x", [("Content-Range", "bytes 0-0/1024"), ("Connection", "close")])
+        if last:
+            self.server.socket.shutdown(socket.SHUT_RDWR)
+
+
+@case
+def a_connection_that_fails_at_the_end_is_in_the_evidence(run, work):
+    """The step ends while lanes connect, some of whose operations have not begun."""
+    with fleet(work, 2) as workers:
+        for args in ([], workers.args):
+            r = run(engine("read", "--item-naming-prefix=/fixture/x", "--item-data-size=1KB", "--item-data-ranges-fixed=0-0",
+                           "--load-step-limit-time=2s", "--load-op-limit-fail-count=0", "--storage-net-interfaces=lo",
+                           "--storage-driver-threads=3", *args, threads=12), storage=Gone)
+            good, bad, _ = r.done()
+            assert r.code == 0 and good >= 12 and bad, (r.done(), r.output)
+            sent = r.custody()["requests"]
+            assert sent["succeeded"] == sent["payloads"] == good and sent["failed"] >= bad, (sent, r.done())
 
 
 @case

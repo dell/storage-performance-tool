@@ -835,7 +835,7 @@ fn a_changed_object_is_in_its_list_once() {
             "storage":{"driver":{"type":driver},"object":{"versioning":driver == "s3"}}});
         config["item"][place]["path"] = path.into();
         let mut plan = ItemPlan::parse(&config, op).unwrap();
-        plan.changed_once();
+        plan.changed_once(driver == "fs");
         let opened = plan.open();
         let case = format!("{driver} {op} {path:?} {list}");
         match opened {
@@ -849,6 +849,26 @@ fn a_changed_object_is_in_its_list_once() {
             ItemPlan::parse(&config, op).unwrap().open().is_ok(),
             "{case}"
         );
+    }
+    // A list can lead to different files and to one object elsewhere, and the
+    // other way round.
+    for (list, elsewhere, local) in [
+        ("b/x,0,9,0/0\n/b/x,1,9,0/0\n", true, false),
+        ("/b/x,0,9,0/0\n/b/./x,1,9,0/0\n", false, true),
+    ] {
+        let input = Input::new(list.as_bytes());
+        for driver in ["s3", "fs"] {
+            let config =
+                json!({"item":{"input":{"file":input.0}},"storage":{"driver":{"type":driver}}});
+            for changed in [&[false][..], &[true], &[false, true]] {
+                let mut plan = ItemPlan::parse(&config, "READ").unwrap();
+                changed.iter().for_each(|files| plan.changed_once(*files));
+                let refused = changed
+                    .iter()
+                    .any(|files| if *files { local } else { elsewhere });
+                assert_eq!(plan.open().is_err(), refused, "{driver} {list}{changed:?}");
+            }
+        }
     }
 }
 

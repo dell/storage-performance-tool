@@ -702,7 +702,9 @@ def parts_go_through_several_loads(run, work):
         loads[0]["load"]["op"]["recycle"] = {"mode": True}
         r = run(script(work, "Weighted", loads, *more, item=size), objects=objects)
         assert r.code == 0 and [done[:2] for done in r.done()] == [(60, 0)] * 2 and r.count["PART"] == 240, r.output
-        assert set(Counter(path for path, _ in r.about("RANGE")).values()) == {12}, r.about("RANGE")
+        # Lanes do not get their turns in order, so one object can come once more than another.
+        ranges = Counter(path for path, _ in r.about("RANGE"))
+        assert sum(ranges.values()) == 240 and len(ranges) == 20 and set(ranges.values()) <= {8, 12, 16}, ranges
         # The time is over for all of them at once.
         r = run(script(work, "Pipeline", [load("create"), load("read")], *more, item=size, limits={"time": "1s"}), damage=drawn_out())
         loads = r.custody()["loads"]

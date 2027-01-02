@@ -599,9 +599,15 @@ impl ValidatedStep {
             loads.push(load);
         }
         loads::check(&loads)?;
-        if step.kind == StepKind::Pipeline && loads.iter().any(|load| load.changes) {
-            // The list of the first one has the objects of all.
-            loads[0].items.changed_once();
+        if step.kind == StepKind::Pipeline {
+            // The list of the first one has the objects of all, whose names say
+            // something else to another driver.
+            for index in 0..loads.len() {
+                if loads[index].changes {
+                    let files = driver::files::are_used(configs[index].values());
+                    loads[0].items.changed_once(files);
+                }
+            }
         }
         Ok(Self {
             id: step_id(&step.config)?,
@@ -685,7 +691,7 @@ impl ValidatedLoad {
             _ => items,
         };
         if changes {
-            items.changed_once();
+            items.changed_once(driver::files::are_used(v));
         }
         // The lists of a mixed step never end, and its items are always new.
         let finite = items.has_inventory() && mixed.is_none();
