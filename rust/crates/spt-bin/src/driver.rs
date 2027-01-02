@@ -476,8 +476,7 @@ pub(crate) fn note(
 ) -> Result<(), &'static str> {
     let whole = split::Settings::note(settings, op, kind);
     let notes = whole.map(|note| ("INFO", note)).into_iter();
-    let delay = &settings["item"]["output"]["delay"];
-    let delayed = !delay.is_null() && delay.as_f64() != Some(0.) && delay != "0";
+    let delayed = !stages::delay(settings)?.is_zero();
     let idle = (delayed && !hands_over).then_some(
         "item.output.delay has no effect, as no other load gets the objects of this one",
     );

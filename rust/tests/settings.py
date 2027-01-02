@@ -419,8 +419,8 @@ def metadata_is_proven_after_another_attempt(run, work):
         r = run(integrity.read(made, *retry(), *more, provenance="external"), objects=r.objects, mode=first(1, "cut"), **device)
         assert r.code == 0 and r.done()[:2] == (30, 0) and sent(r, "GET") > 30 and r.total("CountCorrupt") == 0, r.output
         # The evidence says which attempt has found the damage.
-        r = run(integrity.read(made, *retry(), *more, f"--item-output-file={work}-none.csv"), objects=r.objects, mode=first(2), **device,
-                damage=lambda number, path, content, meta: (content[:-1] + b"?", meta))
+        r = run(integrity.read(made, *retry(), *more, f"--item-output-file={place}-none.csv"), objects=r.objects, mode=first(2), **device,
+                damage=lambda number, path, content, meta: (content[:-1] + bytes([content[-1] ^ 1]), meta))
         found = Counter((row["key"], row["attempt"]) for row in r.table("integrity.failures.csv", integrity.FAILURES))
         assert r.code == 1 and r.total("CountCorrupt") == 30 and {n for _, n in found} == {"1", "3"} and len(found) == 30, (r.output, found)
 
@@ -617,6 +617,11 @@ def what_has_no_use_is_said(run, work):
     out, = names(work, "out")
     r = run(data.create(5, out, "--item-output-delay=2s"))
     assert r.code == 0 and r.seconds < 2 and "item.output.delay has no effect" in r.says(), r.says()
+    out.unlink()
+    r = run(data.create(5, out, "--item-output-delay=0s"))
+    assert r.code == 0 and "item.output.delay" not in r.says(), r.says()
+    r = run(data.create(5, f"{out}-none", "--item-output-delay=later"))
+    assert r.code == 2 and "invalid item.output.delay" in r.output and not r.count["PUT"], r.output
     loads = [load("create", 5, output={"delay": "1s"}), load("read", output={"delay": "1s"})]
     for loads, times in (loads, 1), (loads[:1], 1), ([loads[0], load("read")], 0):
         r = run(stages.script(work, "Pipeline", loads))

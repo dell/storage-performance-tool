@@ -80,15 +80,20 @@ case("other-order", load("read", shuffle=True), args=["--load-batch-size=10"], d
 case("new-ones-in-another-order", load("create", 30, listed=False, shuffle=True), objects=0, args=["--load-batch-size=10"], done=[(30, 0)])
 
 
-def breaks(method, path, n):
-    """The storage breaks after some time."""
-    breaks.seen += 1
-    return 503 if breaks.seen > 800 and breaks.seen % 10 else 0.005
+class Breaks:
+    """The storage breaks after some time. Each run has one of its own."""
+
+    def __init__(self):
+        self.seen = 0
+
+    def __call__(self, method, path, n):
+        self.seen += 1
+        return 503 if self.seen > 800 and self.seen % 10 else 0.005
 
 
 case("more-failures-than-successes", load("create", time="30s", listed=False, out=False, limit={"fail": {"rate": True, "count": 1000000}}), objects=0,
-     faults=breaks, args=["--load-batch-size=128"], timed=True)
-case("too-many-failures", load("create", time="30s", listed=False, out=False, limit={"fail": {"count": 50}}), objects=0, faults=breaks,
+     faults=Breaks, args=["--load-batch-size=128"], timed=True)
+case("too-many-failures", load("create", time="30s", listed=False, out=False, limit={"fail": {"count": 50}}), objects=0, faults=Breaks,
      args=["--load-batch-size=128"], timed=True)
 
 
@@ -110,7 +115,8 @@ class Pair(mixes.Pair):
         home = directory / "out" if native else Path("/tmp/out")
         source = directory / "scenario.js"
         source.write_text(script.replace("STAGED", str(directory / "staged" if native else "/tmp/staged")).replace("OUT", str(home)))
-        faults, breaks.seen = Faults(case["faults"]), 0
+        faults = case["faults"]
+        faults = Faults(faults() if faults is Breaks else faults)
         server = faulty.Run.service(dict(case["objects"]), faults, False, None, faulty.Run.storage, self.options.gateway)
         with server:
             thread = threading.Thread(target=server.serve_forever, args=(0.05,))

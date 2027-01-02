@@ -9,7 +9,7 @@ pub struct Shuffle {
 impl Shuffle {
     pub fn validate(batch: u64) -> Result<(), String> {
         if !(1..=1_000_000).contains(&batch) {
-            return Err("shuffle requires input and load.batch.size from 1 to 1000000".into());
+            return Err("load.op.shuffle requires load.batch.size from 1 to 1000000".into());
         }
         Ok(())
     }

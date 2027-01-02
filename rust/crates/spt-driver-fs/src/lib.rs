@@ -106,7 +106,8 @@ pub fn copy(source: &str, path: &str, size: u64, stop: &AtomicBool) -> Result<u6
     let from = go_on(stop).and_then(|()| File::open(source));
     let mut from = from.map_err(to("open", source))?;
     let about = from.metadata().map_err(to("read", source))?;
-    let other = |reason: &str| Err(io::Error::other(reason));
+    // None of them goes away by itself.
+    let other = |reason: &str| Err(io::Error::new(io::ErrorKind::InvalidInput, reason));
     let proper = match std::fs::metadata(path) {
         _ if !about.is_file() => other("it is not a regular file"),
         _ if about.len() < size => other("it has fewer bytes than its list says"),

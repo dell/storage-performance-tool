@@ -148,6 +148,7 @@ pub fn verify(v: &Value, trusted: bool) -> Result<(), String> {
             return Err(format!("unsupported native setting {key}"));
         }
     }
+    crate::driver::stages::delay(v)?;
     let threshold = &v["output"]["metrics"]["threshold"];
     if !threshold.is_null() && threshold.as_f64() != Some(0.0) && threshold != "0" {
         return Err("output.metrics.threshold is unavailable. metrics.steady.total.csv has the metrics of the steady part of a step".into());

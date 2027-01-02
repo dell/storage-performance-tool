@@ -26,6 +26,19 @@ pub(crate) struct Settings {
     recycle: bool,
 }
 
+/// How long `item.output.delay` in the settings of a load is.
+pub(crate) fn delay(v: &Value) -> Result<Duration, &'static str> {
+    let delay = &v["item"]["output"]["delay"];
+    if delay.is_null() {
+        return Ok(Duration::ZERO);
+    }
+    let seconds = delay.as_u64().map(Duration::from_secs);
+    seconds
+        .or_else(|| spt_core::parse_duration(delay.as_str()?))
+        .filter(|delay| *delay <= Duration::from_secs(365 * 86400))
+        .ok_or("invalid item.output.delay")
+}
+
 impl Settings {
     pub fn parse(v: &Value) -> Result<Self, String> {
         let output = &v["item"]["output"];
@@ -37,16 +50,9 @@ impl Settings {
             n if n > 0 => Ok(n as u64),
             _ => Err(format!("{key} requires a positive integer")),
         };
-        let delay = &output["delay"];
-        let delay = delay
-            .as_u64()
-            .map(Duration::from_secs)
-            .or_else(|| spt_core::parse_duration(delay.as_str()?))
-            .filter(|delay| *delay <= Duration::from_secs(365 * 86400))
-            .ok_or("invalid item.output.delay")?;
         let waiting = positive(&output["queue"]["limit"], "item.output.queue.limit")?;
         Ok(Self {
-            delay,
+            delay: delay(v)?,
             waiting: usize::try_from(waiting).unwrap_or(usize::MAX),
             weight: number(&v["load"]["op"]["weight"], "load.op.weight")?,
             queued: positive(
