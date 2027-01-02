@@ -284,6 +284,27 @@ def a_failed_lookup_fails_its_operation(run, work):
 
 
 @case
+def a_late_lookup_costs_no_object_its_turn(run, work):
+    objects, seen = stored(6), Counter()
+    first, second, third, *_ = paths = sorted(objects)
+
+    def answer(name, n):
+        # The one for the second read of the second object, after that for the bucket.
+        time.sleep(0.65 * (n == 9))
+        return ["127.0.0.1"]
+
+    def broken(_, path, *rest):
+        seen[path] += 1
+        return "broken" if path == third and seen[path] == 2 else None
+    with names(answer) as (server, _):
+        items = stages.listing(work, objects, paths, "items")
+        r = run(engine("read", 12, STORE, LOOKS, server, f"--item-input-file={items}", "--load-op-recycle-mode=true", "--load-op-limit-rate=10", threads=2),
+                objects=objects, damage=broken)
+    # Once an object has failed, the others take turns in another way.
+    assert r.code == 0 and r.custody()["failed"] == 1 and seen == dict.fromkeys(paths, 2), (r.output, seen)
+
+
+@case
 def a_cancelled_step_waits_for_no_lookup(run, work):
     with names(lambda name, n: turns(name, n) if n < 40 else None) as (server, asked):
         r = run(engine("create", 5000, STORE, LOOKS, server, setting("dns-timeoutMilliSec", 30000), threads=4),

@@ -46,8 +46,9 @@ and execution failures exit 1. As in v5, a step that succeeds on some requests
 and fails on others can exit 0. Inspect the failure counts before using results.
 A step that repeats its objects, such as a read with a duration, leaves out those on
 which an operation has failed, and ends once no other is left, as in v5. Requests that are
-already under way can still ask for one of them. `messages.log`, or `messages.node-NNN.log`
-of each worker, says how many a step with one load left out.
+already under way can still ask for one of them. Each worker repeats its own objects, after it
+has had each of them once. If a count of operations ends the step, a worker can have fewer of them than objects.
+`messages.log`, or `messages.node-NNN.log` of each worker, says how many a step with one load left out.
 A positive `--load-op-limit-fail-count=N` allows N failures and requests a
 stop on the next failure. Already running requests may still finish. Zero
 disables the limit. The next step receives only successful items. A step
