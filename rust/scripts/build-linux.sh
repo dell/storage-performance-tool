@@ -4,10 +4,10 @@
 # An executable needs the library of C of the system that it was linked on, so
 # this links it in an old one. Cargo and its crates come from this host.
 set -euo pipefail
-cd "$(dirname "$0")/../.."
 target=${1:?a directory for the output of Cargo is needed}
 mkdir -p "$target"
 target=$(realpath "$target")
+cd "$(dirname "$0")/../.."
 
 # manylinux_2_28, 2027.01.01-2
 case $(uname -m) in

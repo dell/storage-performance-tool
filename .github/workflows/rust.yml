@@ -55,9 +55,12 @@ jobs:
             scripts/build-linux.sh target/package
             executable=target/package/release/spt
           else
-            [[ $TARGET != *-windows-* ]] || export RUSTFLAGS=-Ctarget-feature=+crt-static
+            executable=target/package/$TARGET/release/spt
+            if [[ $TARGET = *-windows-* ]]; then
+              export RUSTFLAGS=-Ctarget-feature=+crt-static
+              executable+=.exe
+            fi
             cargo build --locked --release --target "$TARGET" --target-dir target/package -p spt-bin --bin spt
-            executable=$(ls "target/package/$TARGET/release/spt" 2>/dev/null || ls "target/package/$TARGET/release/spt.exe")
           fi
           "$executable" version --json
           "$(command -v python3 || command -v python)" scripts/package.py pack "$TARGET" "$executable" dist
