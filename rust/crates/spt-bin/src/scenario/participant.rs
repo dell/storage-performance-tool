@@ -251,9 +251,12 @@ impl Participant {
         let failure = outcome.as_ref().err().map(String::as_str);
         let reason = match failure {
             Some("cannot write integrity evidence") => Some("Cannot write integrity evidence."),
-            Some(known @ (driver::paths::CLEANUP | listing::UNREAD | listing::LEFT_OUT)) => {
-                Some(known)
-            }
+            Some(
+                known @ (driver::paths::CLEANUP
+                | listing::UNREAD
+                | listing::LEFT_OUT
+                | spt_data::UNLISTABLE),
+            ) => Some(known),
             _ => None,
         };
         if let Some(reason) = reason {

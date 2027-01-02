@@ -974,7 +974,7 @@ def settings_are_checked_before_any_request(run, work):
     auth = f"--storage-auth-file={bad}"
     for text, args in (
             *((f"storage.net.http.headers.{name} is set by SPT itself", [f"{header}-{name}=1"])
-              for name in ("Host", "content-length", "Content-MD5", "Range", "Authorization", "x-amz-date", "x-amz-rdma-token",
+              for name in ("Host", "content-length", "Content-MD5", "Range", "Authorization", "x-amz-date", "x-amz-copy-source", "x-amz-rdma-token",
                            "X-Amz-Meta-SPT-Integrity-Size")),
             ("storage.net.http.headers.User-Agent is too long", [f"{header}-User-Agent={'a' * 513}"]),
             ("storage.net.http.headers.x-amz-checksum-crc32 cannot be combined", [f"{header}-x-amz-checksum-crc32=1", *checksum("sha1")]),

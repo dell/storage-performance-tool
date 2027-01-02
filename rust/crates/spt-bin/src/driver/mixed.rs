@@ -173,10 +173,7 @@ impl Settings {
             }
             (received, _) => Ok(received),
         };
-        let mut pool = existing(pool, &names.pool)?;
-        if pool.is_none() && names.path.is_some() {
-            pool = Some(ItemPlan::parse(v, "READ")?);
-        }
+        let pool = existing(pool, &names.pool)?;
         let deletes = existing(deletes, &names.deletes)?;
         let mut settings = Self {
             weights,
@@ -185,6 +182,10 @@ impl Settings {
             names,
             warning: ignored_rate(v),
         };
+        let mut pool = pool;
+        if pool.is_none() && settings.reads() && settings.names.path.is_some() {
+            pool = Some(ItemPlan::parse(v, "READ")?);
+        }
         if pool.is_none() && settings.reads() {
             return Err(NO_POOL.into());
         }

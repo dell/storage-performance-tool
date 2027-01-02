@@ -548,8 +548,9 @@ impl<C: Carrier + by_bucket::Located> Lane<C> {
             board.pass();
             return self.plain(desk, index, row, choice, turn).await;
         }
-        if plan.versions {
-            // This can only be found once, so not for the other lane above.
+        if plan.versions && op != OpType::Create {
+            // This can only be found once, so not for the other lane above. A
+            // new object has none.
             size = size.and_then(|_| self.locate(plan, choice.as_ref(), op, row, true));
         }
         let size = match size {

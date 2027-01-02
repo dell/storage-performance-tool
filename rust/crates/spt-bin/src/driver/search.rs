@@ -56,15 +56,17 @@ impl Searcher {
     ) -> Result<Self, String> {
         let path = search.path();
         let place = if spt_core::uses_s3(v) {
-            let bucket = path.trim_start_matches('/');
+            let bucket = path.strip_prefix('/').unwrap_or(path);
+            if bucket.is_empty() || bucket.starts_with('/') || bucket.ends_with('/') {
+                return Err(format!(
+                    "item.input.path {path:?} has no bucket to list, which is a name with at most one slash on each side"
+                ));
+            }
             if let Some((bucket, rest)) = bucket.split_once('/') {
                 return Err(format!(
                     "item.input.path names a place in the bucket {bucket:?}, and only a whole bucket can be listed. Use item.naming.prefix for what the keys start with, such as \"{}/\"",
                     rest.trim_matches('/')
                 ));
-            }
-            if bucket.is_empty() {
-                return Err("item.input.path has no bucket to list".into());
             }
             Place::Bucket(Box::new(client()?), bucket.to_owned())
         } else if super::files::are_used(v) {
@@ -73,8 +75,12 @@ impl Searcher {
             Place::Directory(parts.flat_map(|part| ["/", part]).collect())
         } else {
             let driver = v["storage"]["driver"]["type"].as_str().unwrap_or_default();
+            let list = match spt_core::uses_tables(v) {
+                true => "",
+                false => ". Name the objects in item.input.file",
+            };
             return Err(format!(
-                "the {driver} storage driver has nothing that a listing of item.input.path could find. Name the objects in item.input.file"
+                "the {driver} storage driver has nothing that a listing of item.input.path could find{list}"
             ));
         };
         let warning = into.map(|into| apart(into, path, &place)).transpose()?;
@@ -308,12 +314,12 @@ impl List<'_> {
             }
             let entry = entry.map_err(|reason| reason.to_string())?;
             let name = entry.file_name();
+            if !name.as_encoded_bytes().starts_with(self.prefix.as_bytes()) {
+                continue;
+            }
             let Some(name) = name.to_str() else {
                 return Err(format!("{name:?} is a name that no item list can have").into());
             };
-            if !name.starts_with(self.prefix) {
-                continue;
-            }
             // Of what a link leads to.
             match fs::metadata(entry.path()) {
                 Ok(about) if about.is_file() => self.add(path, name, about.len())?,

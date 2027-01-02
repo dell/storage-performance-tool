@@ -33,9 +33,10 @@ const HEADERS: &str = "storage-net-http-headers";
 const QUERY: &str = "storage-net-http-uri-args";
 const SEED: &str = "item-naming-seed";
 const OUTPUT: &str = "item-output-path";
+const PREFIX: &str = "item-naming-prefix";
 /// The settings that can be expressions. A step evaluates all but the seed
 /// again and again, if they ask for that.
-const EXPRESSIONS: [&str; 5] = [SEED, "item-naming-prefix", OUTPUT, HEADERS, QUERY];
+const EXPRESSIONS: [&str; 5] = [SEED, PREFIX, OUTPUT, HEADERS, QUERY];
 
 /// Name, type and default under `storage.rdma`. See ADR 0012.
 const NATIVE_RDMA: [(&str, &str, &str); 2] = [
@@ -289,8 +290,7 @@ impl Config {
         mut give: impl FnMut(&str, &Environment) -> Result<String, String>,
     ) -> Result<Option<String>, String> {
         let path = self.values["item"]["output"]["path"].as_str();
-        let Some(path) = path.filter(|path| path.contains("%{") && !expression::dynamic(path))
-        else {
+        let Some(path) = path.filter(|path| path.contains("%{")) else {
             return Ok(None);
         };
         if path.len() > expression::LIMIT {
@@ -667,5 +667,10 @@ fn resolve(path: &str, s: &str, env: &Environment) -> Result<Value, String> {
 }
 
 fn evaluate(path: &str, s: &str, env: &Environment) -> Result<Value, String> {
-    expression::resolve(s, path == SEED, env).map_err(|e| format!("{e} in {path}"))
+    let value = match [PREFIX, OUTPUT].contains(&path) && expression::dynamic(s) {
+        // All objects of a step share these.
+        true => expression::settle(s, env).map(Value::from),
+        false => expression::resolve(s, path == SEED, env),
+    };
+    value.map_err(|e| format!("{e} in {path}"))
 }

@@ -68,7 +68,7 @@ pub(crate) fn validate(v: &Value, op: OpType, kind: StepKind) -> Result<(), Stri
     let (path, file) = (text("/item/input/path"), text("/item/input/file"));
     if mixed && !path.is_empty() {
         return Err(format!(
-            "{setting} cannot be combined with item.input.path in a mixed step: its PUTs would copy from that path instead of writing new objects"
+            "{setting} cannot be combined with item.input.path in a mixed step, which would only read the objects of that bucket"
         ));
     }
     if mixed || op != OpType::Create {

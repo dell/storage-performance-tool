@@ -369,6 +369,8 @@ pub enum RequestError {
     },
     /// The same for a copy.
     NotCopied,
+    /// A copy that would only replace its source, so nothing was requested.
+    OntoItself,
     /// The server ignored or refused the RDMA offer.
     RdmaDeclined,
     /// The server accepted the offer, but its reply breaks the contract.
@@ -424,6 +426,9 @@ impl fmt::Display for RequestError {
             Self::NotCopied => {
                 f.write_str("the target did not copy the object, although its status said so")
             }
+            Self::OntoItself => f.write_str(
+                "the copy would have the same name as its source, so it was not requested",
+            ),
             Self::Refused { .. } => {
                 f.write_str("the target did not complete the upload, although its status said so")
             }

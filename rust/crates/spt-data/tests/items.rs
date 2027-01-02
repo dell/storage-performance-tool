@@ -160,7 +160,7 @@ fn loads_share_the_versions_that_objects_get() {
     let config = json!({"item":{"output":{"path":"/b"},"naming":{"type":"serial"}}});
     let items = Items::from_config(&config, "CREATE").unwrap();
     let mut views = items.share(2, Told::VERSIONS);
-    views[2].end();
+    views[2].end(false);
     let [creator, reader, last] = views.as_slice() else {
         unreachable!()
     };
@@ -208,7 +208,7 @@ fn loads_share_the_sizes_that_files_have() {
     let config = json!({"item":{"output":{"path":"/b"},"naming":{"type":"serial"}}});
     let items = || Items::from_config(&config, "CREATE").unwrap();
     let mut views = items().share(3, Told::SIZES);
-    views[3].end();
+    views[3].end(false);
     let [creator, reader, again, last] = views.as_slice() else {
         unreachable!()
     };
@@ -277,7 +277,17 @@ fn listed_objects_have_their_versions() {
     let mut view = items.share(0, Told::VERSIONS).remove(0);
     view.set_version(0, 1, "w");
     assert_eq!(version(&view, 1), pair("/b/c", "w"));
-    view.end();
+    // An operation that is tried again still needs it.
+    let again = Items::from_config(&config, "READ").unwrap();
+    let mut again = again.share(0, Told::VERSIONS).remove(0);
+    again.set_version(0, 1, "w");
+    again.end(true);
+    for _ in 0..2 {
+        assert_eq!(version(&again, 1), pair("/b/c", "w"));
+    }
+    again.forget(1);
+    assert_eq!(version(&again, 1), pair("/b/c", "v"));
+    view.end(false);
     assert_eq!(version(&view, 1), pair("/b/c", "w"));
     // Nobody needs the new one any more.
     assert_eq!(version(&view, 1), pair("/b/c", "v"));
@@ -846,7 +856,10 @@ fn new_objects_have_texts_of_their_own() {
         plan.preview_path(None, &mut bucket).unwrap();
         assert_eq!(bucket, "/b/");
         assert_eq!(plan.buckets().names(), ["b"]);
-        plan.evaluate(listed, counted).unwrap();
+        plan.evaluate(counted).unwrap();
+        if listed {
+            plan.will_be_listed();
+        }
         plan.open().unwrap()
     };
     // Nobody keeps what nobody asks for again.
@@ -868,7 +881,15 @@ fn new_objects_have_texts_of_their_own() {
     ] {
         assert_eq!(item(&views[view], row).0, path);
     }
-    views[1].end();
+    // So do the attempts of one operation.
+    let mut items = open("/b/", "#{n}/", false);
+    items.hold();
+    assert_eq!(item(&items, 0).0, "/b/0/1");
+    assert_eq!(item(&items, 1).0, "/b/1/2");
+    assert_eq!(item(&items, 0).0, "/b/0/1");
+    items.release(0);
+    assert_eq!(item(&items, 0).0, "/b/2/1");
+    views[1].end(false);
     views[1].forget_name(0);
     assert_eq!(item(&views[1], 1).0, "/b/1/2");
     assert_eq!(item(&views[1], 0).0, "/b/2/1");
@@ -877,10 +898,7 @@ fn new_objects_have_texts_of_their_own() {
     let items = open("/", "/b/#{n},", true);
     let mut path = String::new();
     let refused = items.path(0, &mut path).unwrap_err();
-    assert!(
-        refused.contains("gave \"/b/0,1\"") && refused.contains("a comma"),
-        "{refused}"
-    );
+    assert!(refused.contains("gave a name with a comma"), "{refused}");
     let items = open("/b/#{n}", "", false);
     (0..5).for_each(|i| drop(item(&items, i)));
     assert_eq!(
@@ -891,7 +909,7 @@ fn new_objects_have_texts_of_their_own() {
     let mut local = config("#{n}", "x");
     local["storage"]["driver"]["type"] = json!("fs");
     let mut plan = ItemPlan::parse(&local, "CREATE").unwrap();
-    plan.evaluate(false, counted).unwrap();
+    plan.evaluate(counted).unwrap();
     // A later load with another driver finds the same object in its own way.
     let views = plan.open().unwrap().share(1, Told::SIZES);
     for _ in 0..2 {
@@ -1124,6 +1142,13 @@ fn generated_names_can_repeat() {
         &plan("serial", 0, 1000, 36, 40),
         Some(1 << 40)
     )]));
+    // There is no larger number than the last one.
+    for (step, left, most) in [(4, 5, 2), (1_000_000, 1 << 45, 35_184_373)] {
+        let one = plan("serial", i64::MAX - left, step, 10, 19);
+        assert!(!repeat(&[(&one, Some(most - 1))]), "{step}");
+        assert!(repeat(&[(&one, Some(most + 1))]), "{step}");
+        assert!(repeat(&[(&one, None)]), "{step}");
+    }
     assert!(repeat(&[(&plan("serial", 0, 1, 36, 5), None)]));
     assert!(!repeat(&[(&plan("random", 5, 1, 36, 12), None)]));
     assert!(repeat(&[(&plan("random", 5, 1, 10, 2), Some(101))]));
@@ -1155,11 +1180,20 @@ fn generated_names_can_repeat() {
 /// Compare the answers with the names themselves, for many short sequences.
 #[test]
 fn repeated_names_are_found_exactly() {
-    for (radix, length) in [(2, 1), (2, 3), (3, 2), (10, 1), (7, 0)] {
-        let modulus = i64::from(radix) * i64::from(length) + 3;
+    // The last ones are close to the largest number.
+    for (radix, length, from) in [
+        (2, 1, 0),
+        (2, 3, 0),
+        (3, 2, 0),
+        (10, 1, 0),
+        (7, 0, 0),
+        (10, 19, i64::MAX - 40),
+        (36, 13, i64::MAX - 17),
+    ] {
+        let modulus = i64::from(radix) * i64::from(length.min(3)) + 3;
         for (step, apart) in (-modulus..=modulus).flat_map(|step| [(step, 1), (step, 3)]) {
             let plans = [-4i64, 0, 5].map(|seed| {
-                let naming = json!({"type":"serial","seed":seed * apart,"step":step,"radix":radix,"length":length,"prefix":"/b/"});
+                let naming = json!({"type":"serial","seed":from + seed * apart,"step":step,"radix":radix,"length":length,"prefix":"/b/"});
                 ItemPlan::parse(&json!({"item":{"naming":naming}}), "UPDATE").unwrap()
             });
             let all = plans.map(|plan| {

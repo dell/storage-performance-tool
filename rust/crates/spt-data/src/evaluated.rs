@@ -6,6 +6,9 @@ use spt_core::buckets::{can_change, divide};
 /// A text that can be another one each time that somebody asks for it.
 pub type Text = Box<dyn Fn() -> Result<String, String> + Send + Sync>;
 
+/// Why an object does not get what its expressions gave.
+pub const UNLISTABLE: &str = "item.output.path and item.naming.prefix gave a name with a comma or a line break, which no item list can have";
+
 /// What gives the texts before the names.
 pub(crate) struct Evaluated {
     path: Option<Text>,
@@ -42,7 +45,6 @@ impl Evaluated {
     pub fn new(
         path: &str,
         prefix: &str,
-        listed: bool,
         read: impl Fn(&str) -> Result<Text, String>,
     ) -> Result<Self, String> {
         let read = |setting, text: &str| {
@@ -52,9 +54,14 @@ impl Evaluated {
         Ok(Self {
             path: read("item.output.path", path)?,
             prefix: read("item.naming.prefix", prefix)?,
-            listed,
+            listed: false,
             known: None,
         })
+    }
+
+    /// An item list will have them.
+    pub fn list(&mut self) {
+        self.listed = true;
     }
 
     /// Others need the same names later.
@@ -109,9 +116,7 @@ impl Evaluated {
             Some(known) => known.get(row, make, give)?,
         }
         if self.listed && buf.contains(UNLISTED) {
-            return Err(format!(
-                "item.output.path and item.naming.prefix gave {buf:?}, and no item list can have a comma or a line break in a name"
-            ));
+            return Err(UNLISTABLE.into());
         }
         Ok(())
     }
