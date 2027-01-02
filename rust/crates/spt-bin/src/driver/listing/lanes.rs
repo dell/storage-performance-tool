@@ -98,14 +98,7 @@ impl<C: Carrier> Connection for Lane<C> {
 
     async fn prepare(&mut self, index: u64) -> Result<(), Failure> {
         self.began = Some(Instant::now());
-        let prepared = self.carrier.prepare(index).await;
-        if let (Err(_), Some(turn)) = (&prepared, &self.turn)
-            && let Some(client) = self.carrier.requester()
-        {
-            let prefix = shards(&self.step.plan).request(&turn.part).prefix;
-            client.unsent(OpType::List, prefix, "", RequestError::Transport);
-        }
-        prepared
+        self.carrier.prepare(index).await
     }
 
     fn claimed(&mut self) {
@@ -119,6 +112,12 @@ impl<C: Carrier> Connection for Lane<C> {
     fn settled(&mut self, result: Option<&Sample>) {
         self.carrier.settled(result);
         // Without a connection, nothing was issued.
+        if let Some(turn) = &self.turn
+            && let Some(client) = self.carrier.requester()
+        {
+            let prefix = shards(&self.step.plan).request(&turn.part).prefix;
+            client.unsent(OpType::List, prefix, "", RequestError::Transport);
+        }
         self.fail();
     }
 

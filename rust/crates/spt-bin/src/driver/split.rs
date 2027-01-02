@@ -13,7 +13,7 @@ use crate::artifacts;
 use board::{Board, End, Ending, How, Job, Limits, Object, Open, Part, Timing};
 use journal::{Fate, Journal};
 use serde_json::json;
-use spt_core::{range::Span, versions};
+use spt_core::range::Span;
 use spt_driver_s3::{
     multipart::{self, Action, Reply},
     range,
@@ -942,7 +942,7 @@ impl<C: Carrier + by_bucket::Located> Lane<C> {
                     false => OpType::Read,
                 };
                 if let Some(client) = carrier.requester() {
-                    client.unsent(op, &object.path, &object.version, trouble.1);
+                    client.unsent(op, &object.path, &part.version, trouble.1);
                 }
                 Err(trouble)
             }
@@ -1098,11 +1098,8 @@ impl<C: Carrier + by_bucket::Located> Lane<C> {
                     let reason = trouble.as_ref().map(|(_, reason)| *reason);
                     reason.unwrap_or(RequestError::Unsent)
                 });
-                let mut path = object.path.clone();
-                if !object.version.is_empty() {
-                    versions::add(&mut path, &object.version);
-                }
-                plan.traces.whole(&path, began, duration, result);
+                let named = [&*object.path, &*end.version];
+                plan.traces.whole(named, began, duration, result);
             }
             let choice = object.choice.as_ref();
             shared.record(choice, &object.path, self.shard, duration, sample);

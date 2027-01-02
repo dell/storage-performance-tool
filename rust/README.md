@@ -907,11 +907,14 @@ A failed request without a start was never sent. With `s3-aws`, 413 and 414 are 
 - The rows are in no strict order. Sort them by their start if you need one.
 - A step that could not write all of its rows, for example because the disk is full, fails and says so.
 - With [workers](#run-a-distributed-step), `op.trace.csv` has the rows of all, one worker after the other, and `op.trace.node-NNN.csv` those of one. The same goes for `timing.metrics.log`.
-- With `s3-aws`, a request has one row, however often the SDK has tried it. With `s3-tables`, a row is
-  one operation without a path, such as a file with its commit.
+  Each file of a worker can have 64 GiB, and all of them have 30 minutes to get to the controller after the step.
+- With `s3-aws`, a request has one row, however often the SDK has tried it. As in v5, its latency lasts
+  until all headers of the answer are there, and one without a connection has the time that the SDK spent on trying.
+- With `s3-tables`, a row is one operation without a path, such as a file with its commit.
 - [Standalone DELETE](#measure-deletes) steps refuse the setting, as in v5. Their `delete.requests.csv` has each request.
 - No item list can have one of these names in the directory of a step, whether the step writes the file or not. New files of the
-  `fs` driver cannot go below the directory of the results. Do not use item lists that name files there.
+  `fs` driver cannot go below the directory of the results, whether `item.output.path` or the prefix of their names leads there. Do not
+  use item lists or expressions that lead there either.
 
 With `output.metrics.timing.persist=true`, `timing.metrics.log` in the step directory has a line for each
 operation that succeeded: its latency and its duration in microseconds, with a space between them. Unlike with the trace,

@@ -18,7 +18,7 @@ use spt_results::{ENGINES, INDEX, PARAMS};
 use std::{
     fs::{self, File},
     io::{self, Write},
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf},
     time::SystemTime,
 };
 
@@ -106,17 +106,19 @@ pub(crate) fn check_outputs<'a>(
 
 /// Refuse a directory for the files of a load that holds the results of the steps.
 pub(crate) fn check_directory(home: &Path, files: &str) -> Result<(), String> {
-    // What is there can have another path than the one that leads to it.
+    // What is there can have another path than the one that leads to it, and what
+    // is not there yet can have a `..` after it.
     let real = |path: &Path| {
         let path = std::path::absolute(path).unwrap_or_else(|_| path.to_owned());
-        let known = |part: &Path| {
-            Some(
-                part.canonicalize()
-                    .ok()?
-                    .join(path.strip_prefix(part).ok()?),
-            )
-        };
-        path.ancestors().find_map(known).unwrap_or(path)
+        path.components().fold(PathBuf::new(), |mut real, part| {
+            match part {
+                Component::ParentDir => {
+                    real.pop();
+                }
+                part => real.push(part),
+            }
+            real.canonicalize().unwrap_or(real)
+        })
     };
     if real(Path::new(files)).starts_with(real(&home.join("log"))) {
         return Err("item.output.path cannot be a directory for the results of the steps".into());

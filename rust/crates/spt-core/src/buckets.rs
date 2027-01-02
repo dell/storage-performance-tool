@@ -4,7 +4,8 @@
 pub const MOST: usize = 1000;
 
 /// What an expression begins with.
-const MARKERS: [&str; 3] = ["${", "#{", "%{"];
+/// What an expression begins with.
+pub const MARKERS: [&str; 3] = ["${", "#{", "%{"];
 
 /// What has a meaning in a list, a request path or an expression.
 const RESERVED: [char; 8] = ['/', ',', '%', '\\', '?', '#', '{', '}'];

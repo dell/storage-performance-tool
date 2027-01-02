@@ -31,14 +31,43 @@ const PLAIN: [(Artifact, WorkerFile, &str, &str); 3] = [
 /// The logs of the step, which begin with the first worker that has one.
 pub(super) struct Logs<'a> {
     dir: &'a Path,
-    plain: [Option<BufWriter<File>>; PLAIN.len()],
+    /// Without a file once it did not take all rows.
+    plain: [Option<Option<BufWriter<File>>>; PLAIN.len()],
     fates: Option<BufWriter<File>>,
+    /// Whether rows of a trace are missing. The other logs have to be whole,
+    /// because they say what became of the uploads.
+    lost: bool,
 }
 
 fn create(dir: &Path, name: &str, header: &str) -> io::Result<BufWriter<File>> {
     let mut file = BufWriter::new(File::create_new(dir.join(name))?);
     file.write_all(header.as_bytes())?;
     Ok(file)
+}
+
+/// Write `rows` to both, or to the one that takes them if the other does not.
+fn copy(
+    mut rows: impl BufRead,
+    outs: &mut [io::Result<&mut BufWriter<File>>; 2],
+) -> io::Result<()> {
+    loop {
+        let block = rows.fill_buf()?;
+        let n = block.len();
+        for place in outs.iter_mut() {
+            if let Ok(out) = place
+                && let Err(reason) = match n {
+                    0 => out.flush(),
+                    _ => out.write_all(block),
+                }
+            {
+                *place = Err(reason);
+            }
+        }
+        if n == 0 {
+            return Ok(());
+        }
+        rows.consume(n);
+    }
 }
 
 /// The rows after the header of a log, which has to be this one.
@@ -60,6 +89,7 @@ impl<'a> Logs<'a> {
             dir,
             plain: Default::default(),
             fates: None,
+            lost: false,
         }
     }
 
@@ -69,23 +99,25 @@ impl<'a> Logs<'a> {
             let Some(file) = evidence.files.remove(&kind) else {
                 continue;
             };
-            let mut rows = rows(file, header)?;
+            let rows = rows(file, header)?;
             let mut own = create(self.dir, &own.name(index), header)?;
             let all = match log {
                 Some(all) => all,
-                none => none.insert(create(self.dir, name, header)?),
+                none => none.insert(create(self.dir, name, header).map(Some)?),
             };
-            loop {
-                let block = rows.fill_buf()?;
-                if block.is_empty() {
-                    break;
-                }
-                own.write_all(block)?;
-                all.write_all(block)?;
-                let n = block.len();
-                rows.consume(n);
+            let ended = || io::Error::other("the log has ended");
+            let mut outs = [Ok(&mut own), all.as_mut().ok_or_else(ended)];
+            copy(rows, &mut outs)?;
+            let [own, whole] = outs.map(|out| out.map(drop));
+            if kind == Artifact::Multipart {
+                own.and(whole)?;
+                continue;
             }
-            own.flush()?;
+            self.lost |= own.is_err() || whole.is_err();
+            if whole.is_err() {
+                // What comes after a gap would look as if it were all.
+                *all = None;
+            }
         }
         if let Some(file) = evidence.files.remove(&Artifact::MultipartLifecycle) {
             let mut rows = csv::ReaderBuilder::new()
@@ -114,9 +146,12 @@ impl<'a> Logs<'a> {
         Ok(())
     }
 
-    pub fn finish(self) -> io::Result<()> {
-        let mut logs = self.plain.into_iter().chain([self.fates]).flatten();
-        logs.try_for_each(|mut log| log.flush())
+    /// Whether rows of a trace are missing.
+    pub fn finish(self) -> io::Result<bool> {
+        if let Some(mut fates) = self.fates {
+            fates.flush()?;
+        }
+        Ok(self.lost)
     }
 }
 

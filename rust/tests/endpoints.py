@@ -274,7 +274,7 @@ def a_failed_lookup_fails_its_operation(run, work):
         # The first ones are about the bucket.
         return turns(name, n) if n < 4 else {1: 3, 2: [], 3: 2, 4: None}.get(n % 6, ["127.0.0.1"])
     with names(answer) as (server, asked):
-        r = run(engine("create", 60, STORE, LOOKS, server, setting("dns-timeoutMilliSec", 100)))
+        r = run(engine("create", 60, STORE, LOOKS, server, setting("dns-timeoutMilliSec", 500)))
     (row,) = r.rows()
     nodes, connections, (lookups, failures, _) = r.summary()
     succeeded, failed = int(row["CountSucc"]), int(row["CountFail"])

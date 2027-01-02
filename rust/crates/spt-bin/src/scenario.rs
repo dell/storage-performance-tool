@@ -752,7 +752,7 @@ impl ValidatedLoad {
         if driver::files::are_used(v) {
             driver::files::check(&items, op, mixed.as_ref())?;
             if let Some(files) = items.base_directory() {
-                artifacts::check_directory(home, files)?;
+                artifacts::check_directory(home, &files)?;
             }
         }
         if deletes.is_some() {

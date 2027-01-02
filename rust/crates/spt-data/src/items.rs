@@ -10,7 +10,7 @@ use crate::{CHUNK_SIZE, DEFAULT_LAYER_SIZE, SeedRingBuffer, SizeBounds, State, f
 use serde_json::Value;
 use spt_core::{
     OpType,
-    buckets::{Buckets, can_change},
+    buckets::{Buckets, MARKERS, can_change},
     versions,
 };
 use spt_integrity::{Completion, Record, publish::open};
@@ -643,9 +643,19 @@ impl ItemPlan {
         }
     }
 
-    /// What the paths of new objects begin with.
-    pub fn base_directory(&self) -> Option<&str> {
-        self.ring.as_ref().map(|_| &*self.paths[0])
+    /// The directory of all new files, as far as no expression leads to it.
+    pub fn base_directory(&self) -> Option<String> {
+        self.ring.as_ref()?;
+        let prefix = match &self.source {
+            Input::Generated(names) => names.prefix(),
+            _ => "",
+        };
+        let mut path = String::new();
+        local_path(&mut path, &self.paths, true, prefix);
+        let marks = MARKERS.iter().filter_map(|marker| path.find(*marker));
+        path.truncate(marks.min().unwrap_or(path.len()));
+        path.truncate(path.rfind('/')? + 1);
+        Some(path)
     }
 
     /// What the names of the new objects begin with, if the storage makes them

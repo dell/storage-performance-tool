@@ -970,7 +970,7 @@ impl Collection {
             }
             inputs.push((name, receipt.measurement));
         }
-        logs.finish()?;
+        all.counts.lost |= logs.finish()?;
         if complete {
             tables.leave(dir)?;
         }
@@ -994,7 +994,8 @@ impl Collection {
             artifacts::note(dir, id, &[("INFO", artifacts::CUT_SHORT.into())])?;
         }
         let nothing = all.cause.is_none() || (cut_short && totals.failed == 0);
-        let mut ok = whole && !totals.lost && (totals.accepted > 0 || nothing);
+        // Lost lines are one more reason, which hides none of the others.
+        let mut good = whole && (totals.accepted > 0 || nothing);
         let mut row = metrics.json();
         if complete {
             let mut custody = all.json();
@@ -1038,7 +1039,7 @@ impl Collection {
             if let Some((entry, removed)) = entry_row.as_mut().zip(removed[0].as_ref()) {
                 deletes.conclude_entry(entry, removed, &end.summary);
             }
-            ok = complete && !stopped && !failed && end.is_good();
+            good = complete && !stopped && !failed && end.is_good();
             if complete && let Some(reason) = end.error.take() {
                 writeln!(errors, "{reason}")?;
                 unproven = Some(reason);
@@ -1055,8 +1056,8 @@ impl Collection {
             if let Err(reason) = integrity::merge(settings, op, dir, manifest, proofs, &end, cancel)
             {
                 writeln!(errors, "{reason}")?;
-                unproven = ok.then_some(reason);
-                ok = false;
+                unproven = good.then_some(reason);
+                good = false;
             }
         }
         if corrupt > 0 {
@@ -1068,6 +1069,7 @@ impl Collection {
             let left = if self.loads[0].leaves { totals.cut } else { 0 };
             mixed::conclude(dir, id, path, &row, left).map_err(io::Error::other)?;
         }
+        let ok = good && !totals.lost;
         // A protective Halt on surviving workers is not an operator stop.
         let state = if cancelled || (complete && stopped) {
             "STOPPED"
@@ -1080,12 +1082,14 @@ impl Collection {
         drivers.tell(&mut row, complete);
         publish(pair(entry_row, row));
         if let Some(reason) = unproven {
-            return Ok(Err(reason));
+            if totals.lost {
+                writeln!(errors, "{}", traces::LOST)?;
+            }
+            return Ok(traces::judge(totals.lost, Err(reason)));
         }
         if ok {
             Ok(Ok(()))
         } else {
-            let found = totals.accepted > 0 || nothing;
             let result = if !complete {
                 Err("incomplete worker evidence")
             } else if self.deletes.is_some() && failed {
@@ -1100,7 +1104,7 @@ impl Collection {
                 Err("the listing of a worker is not whole, and its log says why")
             } else if stopped {
                 Err("run cancelled: no successful operations")
-            } else if totals.lost && found {
+            } else if good {
                 Ok(())
             } else {
                 Err("no successful operations")

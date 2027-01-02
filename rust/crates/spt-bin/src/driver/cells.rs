@@ -594,7 +594,7 @@ impl<C: Carrier> Lane<C> {
             client.unsent(op, &self.path, &self.version, reason);
         } else if self.plan.files.is_some() {
             let traces = &self.plan.traces;
-            traces.local(op, &self.path, Instant::now(), None);
+            traces.local(op, &self.path, None, None);
         }
     }
 

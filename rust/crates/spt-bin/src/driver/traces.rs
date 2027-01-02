@@ -5,11 +5,12 @@ use serde_json::Value;
 use spt_core::{
     OpType,
     trace::{Row, Status, TIMING, TRACE, Trace},
+    versions,
 };
 use spt_driver_fs as fs;
 use spt_driver_s3::{RequestError, status_of};
 use spt_engine::Sample;
-use std::{fs::File, io, path::Path, sync::Arc, time::Instant};
+use std::{borrow::Cow, fs::File, io, path::Path, sync::Arc, time::Instant};
 
 pub(crate) const LOST: &str = "cannot write all lines of op.trace.csv or timing.metrics.log";
 
@@ -114,15 +115,16 @@ impl Traces {
     }
 
     /// An operation is over that sent no request.
-    pub fn local(&self, op: OpType, path: &str, began: Instant, size: Option<u64>) {
+    /// Without a size it has failed.
+    pub fn local(&self, op: OpType, path: &str, began: Option<Instant>, size: Option<u64>) {
         if let Some(trace) = &self.operations {
             trace.write(Row {
                 status: match size {
                     Some(_) => Status::Succeeded,
                     None => Status::Client,
                 },
-                start: Some(began),
-                duration: size.map(|_| micros(began)),
+                start: began,
+                duration: size.and(began).map(micros),
                 size: Some(size.unwrap_or_default()),
                 ..Row::plain(op, path)
             });
@@ -162,22 +164,26 @@ impl Traces {
     }
 
     /// An object is over whose parts were read one by one, and each of them has a
-    /// row of its own.
+    /// row of its own. Its version is empty if it is not known or not asked for.
     pub fn whole(
         &self,
-        path: &str,
+        [path, version]: [&str; 2],
         began: Instant,
         duration: u64,
         result: Result<&Sample, RequestError>,
     ) {
         if let Some(trace) = &self.operations {
+            let mut named = Cow::Borrowed(path);
+            if !version.is_empty() {
+                versions::add(named.to_mut(), version);
+            }
             trace.write(Row {
                 status: result
                     .map_or_else(|reason| status_of(reason, false), |_| Status::Succeeded),
                 start: Some(began),
                 duration: Some(duration),
                 latency: result.map_or(0, |sample| sample.latency_us),
-                ..Row::plain(OpType::Read, path)
+                ..Row::plain(OpType::Read, &named)
             });
         }
     }

@@ -139,7 +139,8 @@ impl Tracer {
             }
             None => {
                 let sending = seen.sent.map_or(0, since);
-                self.latency = seen.answer.map_or(0, since).saturating_sub(sending);
+                let latency = |answer| since(answer).saturating_sub(sending).max(1);
+                self.latency = seen.answer.map_or(0, latency);
                 sending
             }
         };
@@ -404,7 +405,13 @@ impl Client {
     pub fn unsent(&mut self, op: OpType, path: &str, version: &str, reason: RequestError) {
         if let Some(tracer) = &mut self.tracer {
             tracer.begin(op, path, version, 0);
+            // Nobody looked for an endpoint if SPT itself does not send it.
+            let refused = matches!(reason, RequestError::NoRange(_) | RequestError::OntoItself);
+            let before = refused.then(|| std::mem::replace(&mut tracer.place, Place::Nowhere));
             self.trace_end(Some(reason), 0);
+            if let Some((tracer, place)) = self.tracer.as_mut().zip(before) {
+                tracer.lead_to(place);
+            }
         }
     }
 }
