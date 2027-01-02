@@ -158,6 +158,11 @@ impl<'a> LinearPlan<'a> {
     }
 
     /// Entry Node first, followed by participating workers in configured order.
+    /// The settings of all of them together.
+    pub fn base(&self) -> &Config {
+        self.base
+    }
+
     pub fn participants(&self) -> &[String] {
         &self.nodes.names
     }

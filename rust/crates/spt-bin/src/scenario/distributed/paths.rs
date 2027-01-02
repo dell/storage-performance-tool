@@ -104,6 +104,7 @@ impl<'a> Context<'a> {
         let empty = |start| row.iter().take(17).skip(start).all(str::is_empty);
         let identity = row.iter().skip(7).take(7).map(str::to_owned);
         let identity = identity.collect::<Vec<_>>();
+        let takes_buffers = self.takes_buffers();
         let used = self.used_by.entry(nic.to_owned()).or_default();
         match &row[5] {
             "path" if self.nics.is_empty() => {
@@ -137,6 +138,9 @@ impl<'a> Context<'a> {
                 if let Some(rdma) = rdma {
                     // Admission opens every device or none.
                     self.devices.insert(!row[8].is_empty());
+                    if !takes_buffers {
+                        used[0] = 0;
+                    }
                     if self.devices.len() > 1 || !buffers(row, rdma, *used)? {
                         return Err(INVALID);
                     }
@@ -159,6 +163,12 @@ impl<'a> Context<'a> {
             add(sum, n)?;
         }
         Ok(false)
+    }
+
+    /// Whether its requests can need a buffer for RDMA.
+    fn takes_buffers(&self) -> bool {
+        let data = |op: &OpType| matches!(op, OpType::Create | OpType::Read);
+        self.ops.iter().any(data) && !self.moved.requests.is_some_and(Requests::need_http)
     }
 
     /// Compare the sums with the other evidence.
@@ -310,8 +320,12 @@ fn transports(
     // step does not say what a path did.
     let done = number(18)?;
     let possible = match (ops, requests) {
-        // Other updates have no data.
-        (_, Some(Requests::Single(_))) => moved == [0, done],
+        // Other updates have no data. Requests for ranges never use RDMA.
+        ([OpType::Create | OpType::Read | OpType::Update], Some(requests))
+            if requests.need_http() =>
+        {
+            moved == [0, done]
+        }
         // Not every request about an object in parts has some.
         ([OpType::Create | OpType::Read], Some(Requests::Parts(_))) => sum <= done,
         ([OpType::Create | OpType::Read], _) => sum == done,
@@ -385,6 +399,7 @@ mod tests {
             range: None,
             splits: false,
             cells: false,
+            named: false,
             disabled: false,
             paths,
         }
@@ -486,6 +501,7 @@ mod tests {
             // The connection of one that has not begun can fail, too.
             (2, "4,1,2,0,1,16", true),
             (2, "5,1,2,1,1,16", false),
+            (2, "4,1,2,1,0,16", false),
             (3, "4,1,3,0,0,16", false),
         ] {
             let moved = Moved {
@@ -650,11 +666,19 @@ mod tests {
             .replace("48,,,2,1", "48,,,0,3")
             .replace("true,,2,1", "true,,0,3")
             .replace("0,0,1,2,0,0,1", "0,0,1,0,0,0,1");
-        for op in [OpType::Read, OpType::Update] {
+        let taken = ranges.replace("0,0,1,0,0,0,1", "0,0,1,2,0,0,1");
+        let waited = ranges.replace("0,0,1,0,0,0,1", "0,0,1,0,1,0,1");
+        for (op, requests) in [
+            (OpType::Read, Requests::Single(0)),
+            (OpType::Update, Requests::Single(0)),
+            (OpType::Read, Requests::Repeated(0)),
+        ] {
             loads[0].ops = vec![op];
-            let single = |data| with(data, &loads, 48, 3, Some(Requests::Single(0)));
-            assert!(single(&ranges).is_ok());
-            assert!(single(&data).is_err());
+            let ranged = |data| with(data, &loads, 48, 3, Some(requests));
+            assert!(ranged(&ranges).is_ok());
+            for bad in [&data, &taken, &waited] {
+                assert!(ranged(bad).is_err(), "{op:?} {bad}");
+            }
         }
         // A listing moves no object, whatever its replies hold.
         for op in [OpType::Delete, OpType::List, OpType::Stat] {
@@ -666,6 +690,8 @@ mod tests {
                 // It takes no buffer after the one registered in advance.
                 .replace("0,0,1,2,0,0,1", "0,0,1,0,0,0,1");
             assert!(verify(&bodyless, &loads).is_ok());
+            let taken = bodyless.replace("0,0,1,0,0,0,1", "0,0,1,2,0,0,1");
+            assert!(verify(&taken, &loads).is_err());
         }
         // One of three mixed operations had no payload. Only the end knows
         // that, a path moves at most as many as it accepted.

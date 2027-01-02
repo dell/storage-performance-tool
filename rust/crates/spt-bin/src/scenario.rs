@@ -566,6 +566,18 @@ fn check_listed(name: &str, op: OpType) -> Result<(), String> {
     ))
 }
 
+/// Each of up to `count` names that the loads with these settings generate has to
+/// be a new one, as the step changes what the objects have.
+fn check_names<'a>(
+    configs: impl IntoIterator<Item = &'a Config>,
+    count: Option<u64>,
+) -> Result<(), String> {
+    if spt_data::repeat_names(configs.into_iter().map(Config::values), count)? {
+        return Err("item.naming gives the same name to several objects, and the step changes the data of its objects, for which each needs a name of its own".into());
+    }
+    Ok(())
+}
+
 impl ValidatedStep {
     /// On a worker, `received` has the existing objects of each load.
     fn resolved(
@@ -599,14 +611,28 @@ impl ValidatedStep {
             loads.push(load);
         }
         loads::check(&loads)?;
-        if step.kind == StepKind::Pipeline {
-            // The list of the first one has the objects of all, whose names say
-            // something else to another driver.
-            for index in 0..loads.len() {
-                if loads[index].changes {
-                    let files = driver::files::are_used(configs[index].values());
-                    loads[0].items.changed_once(files);
-                }
+        if step.kind == StepKind::Pipeline && loads.iter().any(|load| load.changes) {
+            // The list of the first one has the objects of all, and says what
+            // they have in one place.
+            let acts = loads
+                .iter()
+                .zip(configs)
+                .filter(|(load, _)| load.op != OpType::Noop);
+            let mut places = acts.map(|(_, config)| {
+                let driver = &config.values()["storage"]["driver"]["type"];
+                // The others are all drivers of an S3 service.
+                let own = driver.as_str().filter(|d| ["fs", "dummy-mock"].contains(d));
+                own.unwrap_or("s3")
+            });
+            let place = places.next();
+            if places.any(|other| Some(other) != place) {
+                return Err("the loads of a pipeline that changes the data of objects cannot work in several kinds of storage, as its objects have something else in each".into());
+            }
+            loads[0].items.changed_once(place == Some("fs"));
+        }
+        for (load, config) in loads.iter().zip(configs) {
+            if load.items.is_changed() && !load.items.has_inventory() {
+                check_names([config], load.limits.count)?;
             }
         }
         Ok(Self {
@@ -646,7 +672,6 @@ impl ValidatedLoad {
         let ranges = ranges::Settings::parse(v, op, kind)?;
         let cells = cells::Settings::parse(v, op, kind)?;
         let renews = cells::renews(v, op, kind)?;
-        let changes = renews || op == OpType::Update && cells.is_some();
         let split = split::Settings::parse(v, op, kind)?;
         let deletes = removal::Settings::parse(v, op, kind)?;
         let mut integrity = integrity::Settings::parse(v, op, kind)?;
@@ -690,6 +715,8 @@ impl ValidatedLoad {
             StepKind::Weighted => items.apart(),
             _ => items,
         };
+        // New objects never come again.
+        let changes = renews && items.has_inventory() || op == OpType::Update && cells.is_some();
         if changes {
             items.changed_once(driver::files::are_used(v));
         }

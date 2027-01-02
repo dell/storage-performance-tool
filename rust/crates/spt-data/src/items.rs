@@ -163,9 +163,9 @@ pub struct ItemPlan {
     paths: Vec<String>,
     ring: Option<DataInput>,
     versions: bool,
-    /// Whether the step changes the objects elsewhere, and as files. Then each
-    /// has to have one row that fits it.
-    changes: [bool; 2],
+    /// Whether the step changes the objects, and if so, whether they are files.
+    /// Then each has to have one row that fits it.
+    changes: Option<bool>,
 }
 
 /// Finds out whether a list leads to an object twice, which a step would
@@ -175,11 +175,11 @@ pub struct Once {
     paths: Vec<String>,
     create: bool,
     versions: bool,
+    /// A name can lead to another object elsewhere than as a file.
+    files: bool,
     path: String,
     hashers: [std::hash::RandomState; 2],
-    /// A name can lead to another object elsewhere than as a file. So there is
-    /// one for each of the two that the step changes.
-    seen: [Option<Vec<u128>>; 2],
+    seen: Vec<u128>,
     /// There is no memory for more of them.
     full: bool,
 }
@@ -187,20 +187,18 @@ pub struct Once {
 impl Once {
     /// The next object has this name in an item list.
     pub fn name(&mut self, name: &str) {
-        for files in [false, true] {
-            self.path.clear();
-            if files {
-                local_path(&mut self.path, &self.paths, self.create, name);
-            } else {
-                // Another version is the same object.
-                let name = match self.versions {
-                    true => split(&self.paths, name).0,
-                    false => name,
-                };
-                file_path(&mut self.path, &self.paths, self.create, name);
-            }
-            self.add(files);
+        self.path.clear();
+        if self.files {
+            local_path(&mut self.path, &self.paths, self.create, name);
+        } else {
+            // Another version is the same object.
+            let name = match self.versions {
+                true => split(&self.paths, name).0,
+                false => name,
+            };
+            file_path(&mut self.path, &self.paths, self.create, name);
         }
+        self.add();
     }
 
     /// The next object is in this row of an item list.
@@ -211,22 +209,17 @@ impl Once {
 
     /// The next object is in this record of a manifest.
     pub fn record(&mut self, record: &Record) {
-        for files in [false, true] {
-            self.path.clear();
-            if files && self.create {
-                local_path(&mut self.path, &self.paths, true, &record.key);
-            } else {
-                record_path(&mut self.path, &self.paths, self.create, record);
-            }
-            self.add(files);
+        self.path.clear();
+        if self.files && self.create {
+            local_path(&mut self.path, &self.paths, true, &record.key);
+        } else {
+            record_path(&mut self.path, &self.paths, self.create, record);
         }
+        self.add();
     }
 
-    fn add(&mut self, files: bool) {
-        let Some(seen) = &mut self.seen[usize::from(files)] else {
-            return;
-        };
-        self.full = self.full || seen.try_reserve(1).is_err();
+    fn add(&mut self) {
+        self.full = self.full || self.seen.try_reserve(1).is_err();
         if self.full {
             return;
         }
@@ -238,23 +231,20 @@ impl Once {
         // This function keeps two slashes at the start.
         let path = self.path.trim_start_matches('/');
         let path = &self.path[(self.path.len() - path.len()).saturating_sub(1)..];
-        let file = files.then(|| std::path::absolute(path).ok());
-        seen.push(match file.flatten() {
+        let file = self.files.then(|| std::path::absolute(path).ok());
+        self.seen.push(match file.flatten() {
             Some(file) => hash(file.as_os_str()),
             None => hash(self.path.as_ref()),
         });
     }
 
     /// After all of them.
-    pub fn check(self) -> Result<(), String> {
+    pub fn check(mut self) -> Result<(), String> {
         if self.full {
             return Err("there is not enough memory to compare the objects of the item list, which needs at least 16 bytes for each".into());
         }
-        let once = self.seen.into_iter().flatten().all(|mut seen| {
-            seen.sort_unstable();
-            seen.windows(2).all(|pair| pair[0] != pair[1])
-        });
-        if once {
+        self.seen.sort_unstable();
+        if self.seen.windows(2).all(|pair| pair[0] != pair[1]) {
             return Ok(());
         }
         Err("the item list has an object in several rows, and the step changes the data of its objects, for which each needs one row".into())
@@ -384,7 +374,7 @@ impl ItemPlan {
             paths: vec![format!("/{bucket}")],
             ring: None,
             versions: false,
-            changes: [false; 2],
+            changes: None,
         })
     }
 
@@ -518,30 +508,32 @@ impl ItemPlan {
             paths,
             ring,
             versions: versions::are_used(config),
-            changes: [false; 2],
+            changes: None,
         })
     }
 
     /// The step changes the data of the objects, which are `files` or elsewhere.
     /// Then a list cannot have any of them twice, as nobody could say what it
-    /// has in the end. The loads of a pipeline can do both.
+    /// has in the end.
     pub fn changed_once(&mut self, files: bool) {
-        self.changes[usize::from(files)] = true;
+        self.changes = Some(files);
     }
 
-    fn is_changed(&self) -> bool {
-        self.changes != [false; 2]
+    /// Whether [Self::changed_once] has said so.
+    pub fn is_changed(&self) -> bool {
+        self.changes.is_some()
     }
 
     /// Judges the objects of the list, if the step changes them.
     pub fn once(&self) -> Option<Once> {
-        self.is_changed().then(|| Once {
+        self.changes.map(|files| Once {
+            files,
             paths: self.paths.clone(),
             create: self.ring.is_some(),
             versions: self.versions,
             path: String::new(),
             hashers: Default::default(),
-            seen: self.changes.map(|changed| changed.then(Vec::new)),
+            seen: Vec::new(),
             full: false,
         })
     }
