@@ -89,7 +89,8 @@ belong to admission.
   driver makes a `Template` of each, which gives the text for one request after
   the other.
   An output path stays as it was given until `Config::settle_output` evaluates
-  it for one step, whose loads share the result.
+  its `%{...}` for one step, whose loads share the result. That path and a naming
+  prefix can have the others too, for which the step makes a `Template` as well.
   The shipped HTTP Date resolves its initial value once. Refreshing Date
   remains the transport's responsibility.
 * The [Java registry](../../../engine/core/spt-base/src/main/java/com/dell/spt/base/config/el/Language.java)
@@ -106,8 +107,8 @@ belong to admission.
   the full JUEL language and arbitrary Java method calls are unsupported.
   Numeric edge cases and random streams can differ from the JVM.
 * Input and output are limited to 16 KiB per expression-bearing value,
-  nesting to 24 levels and argument lists to 64 elements. Outside of headers
-  and arguments, dynamic `${...}` and `#{...}` expressions and self-reference
+  nesting to 24 levels and argument lists to 64 elements. Outside of headers,
+  arguments, output paths and naming prefixes, dynamic `${...}` and `#{...}` expressions and self-reference
   fail explicitly. In a script, a later `config()` may still
   replace a dynamic one. Evaluation starts no threads and runs no JavaScript.
   Only steps with a `Template` evaluate anything for an operation.

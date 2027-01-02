@@ -111,7 +111,7 @@ pub(crate) fn check(items: &ItemPlan, op: OpType, mix: Option<&Settings>) -> Res
 
 impl Plan {
     /// The items of an operation, which those of a mixed step choose.
-    fn source(&self, choice: Option<&Choice>) -> &Items {
+    pub(crate) fn source(&self, choice: Option<&Choice>) -> &Items {
         let chosen = self.mix.as_ref().zip(choice);
         chosen.map_or(&self.items, |(mix, choice)| mix.source(&self.items, choice))
     }
@@ -257,16 +257,16 @@ fn micros(time: Duration) -> u64 {
     time.as_micros().max(1) as u64
 }
 
-/// Do an operation on the file at `row`, and replace `path` by its own.
+/// Do an operation on the file at `row`, which has this `path` and, as far as its
+/// list knows, this `size`.
 pub(crate) async fn perform(
     plan: &Arc<Plan>,
     files: &Files,
     (op, row, choice): (OpType, u64, Option<Choice>),
+    size: usize,
     path: &mut String,
     scratch: &mut Vec<u8>,
 ) -> Result<Sample, Failure> {
-    let items = plan.source(choice.as_ref());
-    let size = items.local_path(row, path).map_err(Failure::Fatal)?;
     if op == OpType::Noop {
         return Ok(Sample {
             bytes: 0,

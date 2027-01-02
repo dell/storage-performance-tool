@@ -56,7 +56,7 @@ impl Environment {
 
 /// Whether v5 evaluates the text again and again during a step.
 pub(super) fn dynamic(text: &str) -> bool {
-    text.contains("${") || text.contains("#{")
+    spt_core::buckets::can_change(text)
 }
 
 pub(super) fn resolve(input: &str, seed: bool, env: &Environment) -> Result<Value> {

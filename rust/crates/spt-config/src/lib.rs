@@ -33,10 +33,9 @@ const HEADERS: &str = "storage-net-http-headers";
 const QUERY: &str = "storage-net-http-uri-args";
 const SEED: &str = "item-naming-seed";
 const OUTPUT: &str = "item-output-path";
-/// The settings that can be expressions. A step can only evaluate those of
-/// [REPEATED] again and again.
+/// The settings that can be expressions. A step evaluates all but the seed
+/// again and again, if they ask for that.
 const EXPRESSIONS: [&str; 5] = [SEED, "item-naming-prefix", OUTPUT, HEADERS, QUERY];
-const REPEATED: [&str; 2] = [HEADERS, QUERY];
 
 /// Name, type and default under `storage.rdma`. See ADR 0012.
 const NATIVE_RDMA: [(&str, &str, &str); 2] = [
@@ -505,13 +504,11 @@ fn check(values: &Value) -> Result<(), String> {
             "storage driver unavailable in this build profile, rebuild with --features {feature}"
         ));
     }
-    for path in EXPRESSIONS.iter().filter(|path| !REPEATED.contains(path)) {
-        let value = path.split('-').fold(values, |value, part| &value[part]);
-        if value.as_str().is_some_and(expression::dynamic) {
-            return Err(format!(
-                "unsupported dynamic configuration expression in {path}"
-            ));
-        }
+    let seed = SEED.split('-').fold(values, |value, part| &value[part]);
+    if seed.as_str().is_some_and(expression::dynamic) {
+        return Err(format!(
+            "unsupported dynamic configuration expression in {SEED}"
+        ));
     }
     Ok(())
 }

@@ -462,6 +462,90 @@ These points differ from v5:
 - READ of several ranges can also compare its data, and counts only the bytes of the ranges.
   v5 takes the lines between them in the answer for data, so each comparison fails.
 
+## Find objects, copy them and name them
+
+Steps of scripts, and of `spt engine`, do not need an item list for objects that are there:
+
+```javascript
+ReadLoad.config({
+    "item": {"input": {"path": "/my-bucket"}, "naming": {"prefix": "logs/"}}
+}).run();
+CreateLoad.config({
+    "item": {"input": {"path": "/my-bucket"}, "naming": {"prefix": "logs/"},
+             "output": {"path": "/other-bucket/copies", "file": "copies.csv"}}
+}).run();
+```
+
+The first step reads all objects of the bucket `my-bucket` whose keys start with `logs/`. The
+second one copies them, so that `logs/a` becomes `copies/my-bucket/logs/a` in `other-bucket`.
+
+### Objects that are there
+
+`item.input.path` without `item.input.file` names a bucket, or a directory with the
+[fs driver](#create-read-and-delete-files). As in v5, SPT lists it once before the step
+starts, and chooses the names that start with `item.naming.prefix`.
+
+- READ, UPDATE, STAT, DELETE and NOOP work on these objects, and so do the first load of a
+  pipeline, the loads of a weighted step, and the objects that a mixed step reads. With [workers](#run-a-distributed-step), the
+  controller lists them and deals them out.
+- The listing ends at `load.op.limit.count` objects, unless the step repeats them.
+- As in v5, the name of an object of SPT says where its data begins, if `item.naming.radix` is the
+  one of the step that made it. So `item.data.verify=true` works, but not after an UPDATE of
+  some of its data, or with other names. Without the comparison, the data of other names begins at 0 in the output list,
+  and `errors.log` has a warning.
+- In a directory, only the files themselves count, without those further below. Links to files do as well.
+
+Differences from v5:
+
+- A step that finds nothing fails, as does one that cannot list the place. v5 ends without an operation.
+- SPT asks up to three times for a page if the service is busy or has no answer.
+- The path can be written without a slash at its start, where v5 finds nothing.
+- Names with a comma or a line break are refused, because no item list can have them. With
+  `storage.object.versioning=true`, so are keys that look as if they had a version.
+- SPT refuses a path below a bucket, such as `/my-bucket/logs`, and says what to write
+  instead, because S3 can only list whole buckets. The mock has nothing to list.
+
+### Copies
+
+A CREATE step with `item.input.path` has the service copy these objects, or those in
+`item.input.file`, with one request for each and without moving their data. Each copy gets
+the whole path of its source below `item.output.path`, as in v5. The metrics count the sizes of the sources.
+
+- The path of the copies cannot be the bucket of the sources, or a directory that has the
+  sources below it. If only some sources can be their own copies, there is a warning.
+- Sources of a step with `storage.object.versioning=true` are the listed versions, or the
+  current ones.
+- The fs driver copies the data itself. It never copies a file onto itself, and a source
+  that is shorter than its list says is a failure.
+- SPT refuses copies with `storage.checksum.enabled`, tags, `storage.integrity.mode=metadata`,
+  several target buckets or `load.op.recycle.content.update`, and with
+  `item.data.ranges.threshold` if an object reaches it. v5 has no copies in parts either.
+- As in v5, an answer with status 200 and an error document is a failure.
+- With `s3-rdma`, copies go over HTTP, as they have no data.
+
+### Names that change
+
+`item.output.path` and `item.naming.prefix` can have the
+[expressions](#headers-and-arguments-that-change) `${...}` and `#{...}`, which give each new
+object a directory or a start of its name of its own:
+
+```javascript
+CreateLoad.config({
+    "load": {"op": {"limit": {"count": 1000}}},
+    "item": {"output": {"path": "/my-bucket/${path:random(16, 2)}"}, "naming": {"prefix": "${this.last() + 1}%{0}-"}}
+}).run();
+```
+
+- Each of them needs a value when the step starts, [as in a header](#headers-and-arguments-that-change).
+- The bucket cannot change. Neither can names of steps with several target buckets, of mixed steps, or of
+  objects from a listing or an item list. SPT refuses those before the step.
+- Each load and each worker has values of its own. A name with a comma ends the step if there
+  is an `item.output.file`.
+- In a pipeline, SPT remembers the names until the last load has had them.
+- Operations run at the same time, so which object gets which value can differ between two runs.
+- v5 takes the first 256 values of a prefix before it names an object, so a number there begins
+  with 257.
+
 ## Run a mixed workload
 
 `mixed` issues GET, STAT, PUT and DELETE requests at the same time. It first
@@ -868,8 +952,8 @@ for these points:
   the other workers look at theirs, so a bucket that only another worker misses does not
   prevent that.
 - An engine override cannot replace the whole map `storage.targetBucket`.
-- `item.output.path` can have an initialization expression after the name of the base
-  bucket. Only steps that create objects evaluate it. All loads of a step that share
+- `item.output.path` can have a `%{...}` expression after the name of the base
+  bucket, but none [that changes](#names-that-change). Only steps that create objects evaluate it. All loads of a step that share
   the path then have a row for each of its buckets.
 - A bucket that only `item.naming.prefix` names has to exist. v5 does not look for it.
 - The windows of all buckets end with that of the step.
@@ -1098,17 +1182,17 @@ spt engine --storage-driver-type=fs --load-op-type=read --item-input-file=/tmp/f
 
 - CREATE writes files below `item.output.path`, and directories that are missing. It
   replaces a file that is there. DELETE removes files, but no directories.
-- READ, UPDATE and DELETE need `item.input.file`. UPDATE and comparing reads work [as with
+- READ, UPDATE and DELETE need `item.input.file`, or a directory in [`item.input.path`](#objects-that-are-there). CREATE with that copies its files. UPDATE and comparing reads work [as with
   objects](#update-objects-and-verify-their-data). An UPDATE makes no file that is missing. A file that is shorter than its list says is read
   to its end without an error, and `item.output.file` gets its real size.
 - A relative path is below the working directory of the process. Use absolute paths with
-  [workers](#run-a-distributed-step). Each works on the file system that it sees. A directory
-  in `item.input.path`, for a list with plain names, has to be absolute.
+  [workers](#run-a-distributed-step). Each works on the file system that it sees, and the
+  controller lists directories there. A directory in `item.input.path` has to be absolute.
 - A step without a time limit waits for a call that does not return, as on a network mount
   whose server is away. Ctrl-C ends it, and so does `load.step.limit.time`.
 - Pipelines, weighted and mixed steps work, without STAT. The first load of a pipeline
   names the files, so it needs `fs` as well if a later one has that.
-- SPT refuses lists, tags, versions, parts, checksums, metadata-only reads and
+- SPT refuses LIST, tags, versions, parts, checksums, metadata-only reads and
   `storage.integrity.mode=metadata`, as well as a choice of NICs or endpoints. With workers
   it also refuses `storage.auth.file`. Other settings of `storage.net`, `storage.auth` and
   the like have no effect on files.
@@ -1123,7 +1207,7 @@ These points differ from v5:
 - A new file that cannot be closed, as on a network file system without room, is a failure
   and counts in the duration. v5 only warns.
 - `errors.log` names the first file with a problem and the reason.
-- A step without a list for READ or DELETE, or without a directory for CREATE, is refused. v5
+- A step without a list or a directory to list for READ or DELETE, or without a directory for CREATE, is refused. v5
   never ends a READ of a name without a directory, and looks for a relative `item.input.path`
   below the root of the file system.
 - A name in `storage.targetBucket.names` is refused. In v5, it replaces the first part of the
@@ -1797,6 +1881,7 @@ python3 rust/tests/differential/stages.py rust/target/debug/spt
 python3 rust/tests/differential/language.py rust/target/debug/spt
 python3 rust/tests/differential/ranges.py rust/target/debug/spt
 python3 rust/tests/differential/multipart.py rust/target/debug/spt
+python3 rust/tests/differential/copies.py rust/target/debug/spt
 python3 rust/tests/differential/aws.py rust/target/debug/spt
 python3 rust/tests/examples.py rust/target/debug/spt
 python3 rust/tests/node.py rust/target/debug/spt --seconds 300

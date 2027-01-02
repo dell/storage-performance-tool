@@ -89,6 +89,24 @@ impl<T> Latest<T> {
         *value
     }
 
+    /// Have somebody `take` the value of the object, which has the one that this
+    /// can `make` if there was none.
+    pub fn get<E>(
+        &self,
+        row: u64,
+        make: impl FnOnce() -> Result<T, E>,
+        take: impl FnOnce(&T),
+    ) -> Result<(), E> {
+        use std::collections::hash_map::Entry::{Occupied, Vacant};
+        let mut part = self.part(row).lock().unwrap();
+        let (_, value) = match part.entry(row) {
+            Occupied(entry) => entry.into_mut(),
+            Vacant(entry) => entry.insert(((self.place, 0), make()?)),
+        };
+        take(value);
+        Ok(())
+    }
+
     /// Nobody uses this object any more.
     pub fn forget(&self, row: u64) {
         self.part(row).lock().unwrap().remove(&row);

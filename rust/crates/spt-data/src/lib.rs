@@ -3,6 +3,7 @@
 mod bounds;
 mod bucket_set;
 mod canonical;
+mod evaluated;
 mod items;
 mod layers;
 mod manifest;
@@ -18,6 +19,7 @@ mod state;
 pub use bounds::{SizeBounds, size_exponent};
 pub use bucket_set::BucketSet;
 pub use canonical::{Origin, is_manifest, visit_manifest};
+pub use evaluated::Text;
 pub use items::{ItemError, ItemPlan, Items, Once, Told, UNLISTED};
 pub use layers::{Layers, Wanted};
 pub use manifest::{item_size, open_existing, visit_inventory};

@@ -1,4 +1,4 @@
-"""Steps that find their objects in the storage, and steps whose new objects are copies.
+"""Steps that find their objects in the storage, steps whose new objects are copies, and names with expressions.
 
 The server lists what it has and makes the copies itself. It checks the
 signature of every request, so also what a copy says about its source.
@@ -14,6 +14,7 @@ import data
 import endpoints
 import integrity
 import listing
+import multipart
 import options
 import stages
 from aws import by_sdk
@@ -52,7 +53,9 @@ class Storage(data.Parts, options.Storage, listing.Storage):
         # The SDK has no length for a request without content.
         assert self.headers["Content-Length"] in ("0", None) and self.headers["Range"] is None, self.headers.items()
         # Everything is encoded, except what separates the parts of the path.
-        assert re.fullmatch(r"/[^/?]+/[A-Za-z0-9/._~%-]+(\?versionId=[A-Za-z0-9._~%-]+)?", source), source
+        # v5 leaves two signs as they are.
+        plain = "" if self.server.sorts else "+="
+        assert re.fullmatch(rf"/[^/?]+/[A-Za-z0-9/._~%{plain}-]+(\?versionId=[A-Za-z0-9._~%-]+)?", source), source
         place, _, query = source.partition("?")
         version = parse_qs(query).get("versionId", [""])[0]
         server, path = self.server, self.target()[0]
@@ -85,6 +88,10 @@ class Run(data.Told, options.Run):
 class Chosen(Run):
     """The server has three addresses."""
     service = type("Nodes", (endpoints.Nodes, options.Server), {})
+
+
+class InParts(data.Told, multipart.Run):
+    """It knows uploads, and no copies."""
 
 
 def launch(*args, by=Run, **settings):
@@ -431,6 +438,135 @@ def files_are_found_and_copied(run, work):
     assert r.code == 1 and f"cannot list the directory {top}/none: " in r.output, r.output
     r = run(fs(engine("delete", path=top, prefix="obj")))
     assert r.code == 0 and {p.name for p in top.iterdir()} == {"below", "other", "link", "obj-gone"}, r.output
+
+
+NUMBER = "${this.last() + 1}%{0}"
+
+
+def numbered(n, out=None, *args, path="/fixture/${path:random(16, 2)}", prefix=NUMBER + "-", **settings):
+    """New objects in random directories, whose names start with a number."""
+    return data.engine("create", f"--load-op-limit-count={n}", f"--item-output-path={path}", f"--item-naming-prefix={prefix}",
+                       *[f"--item-output-file={out}"] * bool(out), "--item-data-size=10000B", *args, **settings)
+
+
+def places(r, root="/fixture/"):
+    """The numbers in the names of the objects, each of which is in one or two directories."""
+    names_ = [re.fullmatch(re.escape(root) + r"([0-9a-f]/){1,2}(\d+)-[0-9a-z]+(~.*)?", path) for path in r.objects]
+    assert all(names_), sorted(r.objects)[:5]
+    return sorted(int(name.group(2)) for name in names_)
+
+
+@case
+def each_new_object_has_its_own_values(run, work):
+    out, = names(work, "out")
+    parts = ["--item-data-ranges-threshold=4KB"]
+    device, sdk = fake(Run.options), by_sdk(Here)
+    for more, settings in (([], {}), (["--item-data-dedupable=false"], {}), (parts, {"by": InParts}), (["--storage-net-interfaces=lo"], {}),
+                           (ENGINE, {"device": device}), ([endpoints.ALL, endpoints.TURNS], {"by": Chosen}), ([], {"by": sdk})):
+        out.unlink(missing_ok=True)
+        r = run(numbered(40, out, *more), **settings)
+        assert r.code == 0 and r.done() == (40, 0, 400_000), (more, r.output, r.says())
+        assert places(r) == list(range(1, 41)) and {row[0] for row in rows(out)} == set(r.objects), (more, sorted(r.objects))
+        assert len({path.split("/")[2] for path in r.objects}) > 5, sorted(r.objects)
+        r = run(data.on("read", out, None, *[text for text in more if "dedup" in text], verify=True), objects=r.objects)
+        assert r.code == 0 and r.done() == (40, 0, 400_000), (more, r.output, r.says())
+    # Only the buckets are known before.
+    r = run(numbered(5, path="/new/#{date:formatNowIso8601()}"), mode=Has([]))
+    assert r.code == 0 and r.server.mode.there == {"new"} and len(r.objects) == 5, (r.output, r.server.mode.there)
+    assert all(re.match(r"/new/20\d\d-\d\d-\d\dT[0-9:]{8},\d{3}/\d-", path) for path in r.objects), r.objects.keys()
+    r = run(numbered(5, path="/", prefix="/fixture/" + NUMBER + "/"))
+    assert r.code == 0 and {path.split("/")[2] for path in r.objects} == set("12345"), (r.output, r.objects.keys())
+
+
+@case
+def a_list_cannot_have_every_value(run, work):
+    out, = names(work, "out")
+    path = "/fixture/#{date:formatNowIso8601()}"
+    r = run(numbered(5, out, path=path))
+    assert r.code == 1 and "no item list can have a comma" in r.output + r.says() and not r.count["PUT"], (r.output, r.says())
+    r = run(integrity.create(work, 20, f"--item-naming-prefix={path[9:]}/"))
+    assert r.code == 0 and sorted(f"/{row[0]}/{row[1]}" for row in integrity.committed(Path(f"{work}.csv"), "create")) == sorted(r.objects), r.output
+
+
+@case
+def later_loads_know_the_names(run, work):
+    settings = {"output": {"path": "/fixture/${path:random(16, 2)}"}, "naming": {"prefix": NUMBER + "-"}}
+    loads = [load("create", 30, **settings), load("read", data={"verify": True}), load("update", data={"ranges": {"random": 2}}),
+             load("read", data={"verify": True}), load("delete")]
+    again = [loads[0], stages.repeated("read", 100)]
+    # One answer of five is a failure, after which nobody knows the name any more.
+    class Flaky(Storage):
+        def do_PUT(self):
+            with self.server.lock:
+                self.server.count["tries"] += 1
+                fails = self.server.count["tries"] % 5 == 0 and self.headers["Range"] is None
+            if not fails:
+                return super().do_PUT()
+            self.receive()
+            self.reply(500)
+    with fleet(work) as workers:
+        for more in ([], workers.args):
+            r = run(stages.script(work, "Pipeline", loads, *more))
+            assert r.code == 0 and {n for _, n in r.succeeded()} == {30} and not r.objects, (r.output, r.says())
+            r = run(stages.script(work, "Pipeline", loads[:2], *more))
+            # Each worker counts for itself.
+            assert r.code == 0 and places(r) == sorted([*range(1, 11)] * 3 if more else range(1, 31)), (r.output, sorted(r.objects))
+            r = run(stages.script(work, "Pipeline", again, *more))
+            assert r.code == 0 and r.succeeded() == [("CREATE", 30), ("READ", 100)], (r.output, r.says())
+            r = run(stages.script(work, "Pipeline", [loads[0], loads[1]], *more), storage=Flaky)
+            assert r.code == 0 and r.succeeded() == [("CREATE", 24), ("READ", 24)], (r.output, r.says())
+
+
+@case
+def files_and_mocks_have_such_names_too(run, work):
+    top, (out,) = work.with_name(f"{work.name}-data"), names(work, "out")
+    fs = "--storage-driver-type=fs"
+    with fleet(work) as workers:
+        for more in ([], workers.args):
+            out.unlink(missing_ok=True)
+            r = run(numbered(12, out, fs, *more, path=f"{top}/{len(more)}/" + "${path:random(16, 2)}"))
+            assert r.code == 0 and r.done() == (12, 0, 120_000), (r.output, r.says())
+            listed = {row[0] for row in rows(out)}
+            assert listed == {str(path) for path in (top / str(len(more))).rglob("*") if path.is_file()} and len(listed) == 12, listed
+            # Each value goes to one file.
+            numbers = sorted(int(Path(path).name.partition("-")[0]) for path in listed)
+            assert numbers == (sorted([*range(1, 5)] * 3) if more else [*range(1, 13)]), numbers
+            r = run([*data.on("read", out, None, *more, verify=True), fs])
+            assert r.code == 0 and r.done() == (12, 0, 120_000), (r.output, r.says())
+    # A later load knows where the files are, below the directory of the process.
+    names_ = {"output": {"path": "new/${path:random(16, 2)}"}, "naming": {"prefix": NUMBER + "-"}}
+    r = run([*stages.script(work, "Pipeline", [load("create", 12, **names_), load("read")]), fs])
+    assert r.code == 0 and r.succeeded() == [("CREATE", 12), ("READ", 12)], (r.output, r.says())
+    found = [path for path in (r.work / "new").rglob("*") if path.is_file()]
+    assert sorted(int(path.name.partition("-")[0]) for path in found) == [*range(1, 13)], found
+    out.unlink()
+    r = run(numbered(12, out, "--storage-driver-type=dummy-mock"))
+    assert r.code == 0 and len({row[0] for row in rows(out)}) == 12, (r.output, rows(out))
+
+
+@case
+def what_has_to_be_known_before_is_refused(run, work):
+    listed, = names(work, "listed")
+    listed.write_text("/fixture/a,0,1000,0/0\n")
+    mixed = work.with_name(f"{work.name}-mixed.js")
+    config = {"load": {"op": {"weights": {"put": 60, "delete": 40, "get": 0, "stat": 0}, "limit": {"count": 30}}}, "item": {"output": {"path": "/fixture/${rnd.nextInt(5)}"}}}
+    mixed.write_text(f"MixedLoad.config({integrity.json.dumps(config)}).run();\n")
+    for args, text in (
+            (numbered(5, path="/fixture${rnd.nextInt(5)}/x"), "the bucket in item.output.path cannot be an expression that changes"),
+            (numbered(5, path="", prefix="fixture#{rnd.nextInt(5)}/"), "the bucket in item.naming.prefix cannot be"),
+            (numbered(5, None, "--storage-targetBucket-count=2"), "need a single target bucket"),
+            (numbered(5, None, f"--item-input-file={listed}"), "for objects with new names"),
+            (numbered(5, path="/fixture/${rnd.nextInt(0)}"), "invalid configuration expression in item.output.path"),
+            (numbered(5, prefix="${nothing()}"), "configuration expression in item.naming.prefix"),
+            (copy(into="/other/${rnd.nextInt(5)}"), "for objects with new names"),
+            (engine("read", prefix="${rnd.nextInt(5)}"), "if it chooses the objects in item.input.path"),
+            (["engine", f"--run-scenario={mixed}", "--run-id=77"], "of a mixed step cannot have expressions")):
+        r = run(args, objects=stored(2))
+        assert r.code in (1, 2) and text in r.output and not r.count["PUT"] and not r.count["LIST"], (args, r.output)
+    # Who creates nothing has no use for them.
+    r = run(data.engine("read", f"--item-input-file={listed}", "--item-output-path=/a${rnd.nextInt(5)}", "--item-naming-prefix=${nothing()}"),
+            objects={"/fixture/a": [("", b"x" * 1000, {})]})
+    assert r.code == 0 and r.done() == (1, 0, 1000), r.output
 
 
 if __name__ == "__main__":

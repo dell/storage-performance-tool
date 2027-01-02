@@ -344,7 +344,9 @@ impl Connection for Lane {
         let special = self.client.as_ref().is_some_and(Client::is_special);
         // As in v5, other steps only name the version of an object, which a
         // manifest can have, to delete it.
-        let size = if special || plan.op == OpType::Delete {
+        let size = if self.client.is_none() && plan.files.is_some() {
+            plan.items.local_path(row, &mut self.path)
+        } else if special || plan.op == OpType::Delete {
             plan.items
                 .locate(plan.op, row, &mut self.path, &mut self.version)
         } else {
@@ -397,7 +399,7 @@ impl Connection for Lane {
             }
             let work = (plan.op, row, None);
             let (path, scratch) = (&mut self.path, &mut self.scratch);
-            let sample = files::perform(plan, files, work, path, scratch).await?;
+            let sample = files::perform(plan, files, work, size, path, scratch).await?;
             if plan.op == OpType::Read {
                 // It may have been cut since somebody listed it.
                 size = sample.bytes as usize;

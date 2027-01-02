@@ -22,8 +22,8 @@ SERIAL = {"type": "serial", "seed": 5, "radix": 10}
 CASES = {}
 
 
-def step(op, name=None, out=None, listed=None, path=None, size="10KB", count=0, naming=None, threads=2, **more):
-    """`out` and `listed` are names of lists, `path` is a directory for new files."""
+def step(op, name=None, out=None, listed=None, path=None, found=None, size="10KB", count=0, naming=None, threads=2, **more):
+    """`out` and `listed` are names of lists, `path` is a directory for new files and `found` one with others."""
     item = {"data": {"size": size}, "naming": SERIAL | (naming or {})}
     if out:
         item["output"] = {"file": f"HOME/{out}.csv"}
@@ -31,6 +31,8 @@ def step(op, name=None, out=None, listed=None, path=None, size="10KB", count=0, 
         item.setdefault("output", {})["path"] = path
     if listed:
         item["input"] = {"file": f"HOME/{listed}.csv"}
+    if found:
+        item["input"] = {"path": found}
     return {"item": item, "load": {"op": {"type": op, "limit": {"count": count}, **more}, "step": {"id": name or op}},
             "storage": {"driver": {"type": "fs", "limit": {"concurrency": threads}}}}
 
@@ -69,6 +71,13 @@ case("delete-what-is-gone", step("create", path=DATA, count=4, out="made", threa
 case("copy-the-names", step("create", "one", path=f"{DATA}/one", count=4, out="made", naming={"prefix": "d/"}),
      step("create", "two", path=f"{DATA}/two", listed="made", out="again"))
 case("overwrite", step("create", "one", path=DATA, count=4, size="20KB"), step("create", "two", path=DATA, count=3, size="5KB"))
+below = step("create", "below", path=f"{DATA}/below", count=2)
+case("find-files", step("create", path=DATA, count=6), below, step("read", found=DATA, out="read"), step("delete", found=f"{DATA}/"))
+case("find-some-files", step("create", "one", path=DATA, count=6, naming={"prefix": "a-"}), step("create", "two", path=DATA, count=6),
+     step("read", found=DATA, out="read", naming={"prefix": "a-"}))
+case("copy-files", step("create", "one", path=DATA, count=6, out="made"), below,
+     step("create", "two", path=f"{DATA}/copies/new", found=DATA, out="copied"))
+case("numbered-directories", step("create", path=f"{DATA}/${{this.last() + 2}}%{{5}}", count=6, threads=1, out="made"))
 case("not-a-directory", step("create", "one", path=DATA, count=1, size="1"), step("create", "two", path=f"{DATA}/6", count=3),
      fails=True)
 pipeline("create-and-read", "read")

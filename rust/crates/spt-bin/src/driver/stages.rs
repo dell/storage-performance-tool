@@ -742,6 +742,12 @@ pub(crate) fn settle(plan: &Plan, index: u64, row: u64, succeeded: bool) {
     if stage.is_last() && (!succeeded || plan.items.ends()) {
         plan.items.forget(row);
     }
+    // A later load can still be at work on other operations with an object of
+    // which one has failed.
+    let is_new = plan.op == OpType::Create && !succeeded;
+    if is_new || stage.is_last() && plan.items.ends() {
+        plan.items.forget_name(row);
+    }
     stage.settle(index, row, succeeded);
 }
 

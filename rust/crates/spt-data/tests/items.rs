@@ -819,6 +819,143 @@ fn an_update_is_known_to_all_loads_that_share_the_object() {
     assert_eq!(row(&first, 1), "bucket/b,20,7,2/03\n");
 }
 
+/// Each use of a text has the next number in the place of `#{n}`.
+fn counted(text: &str) -> Result<spt_data::Text, String> {
+    let (before, after) = text.split_once("#{n}").ok_or("no number")?;
+    let (before, after) = (before.to_owned(), after.to_owned());
+    let n = std::sync::atomic::AtomicU64::new(0);
+    Ok(Box::new(move || {
+        let n = n.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if n == 5 {
+            return Err("nothing".into());
+        }
+        Ok(format!("{before}{n}{after}"))
+    }))
+}
+
+#[test]
+fn new_objects_have_texts_of_their_own() {
+    let config = |path: &str, prefix: &str| {
+        json!({"item":{"output":{"path":path},"naming":{"type":"serial","prefix":prefix},"data":{"size":"7"}},
+            "storage":{"driver":{"type":"s3"}}})
+    };
+    let open = |path, prefix, listed| {
+        let mut plan = ItemPlan::parse(&config(path, prefix), "CREATE").unwrap();
+        assert!(plan.is_evaluated() && plan.longest_path(None).is_none());
+        let mut bucket = String::new();
+        plan.preview_path(None, &mut bucket).unwrap();
+        assert_eq!(bucket, "/b/");
+        assert_eq!(plan.buckets().names(), ["b"]);
+        plan.evaluate(listed, counted).unwrap();
+        plan.open().unwrap()
+    };
+    // Nobody keeps what nobody asks for again.
+    let items = open("/b/#{n}/x", "p", false);
+    assert_eq!(item(&items, 0), ("/b/0/x/p1".into(), 7));
+    assert_eq!(item(&items, 0).0, "/b/1/x/p1");
+    let mut out = vec![];
+    items.write_row(&mut out, 0, "/b/1/x/p1", 7).unwrap();
+    assert_eq!(out, b"/b/1/x/p1,1,7,0/0\n");
+    assert_eq!(items.len(), None);
+    assert!(items.is_generated() && !items.keep_places());
+    // The loads of a step share the names, until nobody uses them any more.
+    let mut views = open("/b/", "#{n}/", false).share(1, Told::VERSIONS);
+    for (view, row, path) in [
+        (0, 0, "/b/0/1"),
+        (0, 1, "/b/1/2"),
+        (1, 0, "/b/0/1"),
+        (1, 1, "/b/1/2"),
+    ] {
+        assert_eq!(item(&views[view], row).0, path);
+    }
+    views[1].end();
+    views[1].forget_name(0);
+    assert_eq!(item(&views[1], 1).0, "/b/1/2");
+    assert_eq!(item(&views[1], 0).0, "/b/2/1");
+    // A prefix can also have the bucket.
+    assert_eq!(item(&open("", "b/#{n},", false), 0).0, "/b/0,1");
+    let items = open("/", "/b/#{n},", true);
+    let mut path = String::new();
+    let refused = items.path(0, &mut path).unwrap_err();
+    assert!(
+        refused.contains("gave \"/b/0,1\"") && refused.contains("a comma"),
+        "{refused}"
+    );
+    let items = open("/b/#{n}", "", false);
+    (0..5).for_each(|i| drop(item(&items, i)));
+    assert_eq!(
+        items.path(5, &mut path),
+        Err("nothing in item.output.path".into())
+    );
+    // A file goes where the text says.
+    let mut local = config("#{n}", "x");
+    local["storage"]["driver"]["type"] = json!("fs");
+    let mut plan = ItemPlan::parse(&local, "CREATE").unwrap();
+    plan.evaluate(false, counted).unwrap();
+    // A later load with another driver finds the same object in its own way.
+    let views = plan.open().unwrap().share(1, Told::SIZES);
+    for _ in 0..2 {
+        views[0].local_path(3, &mut path).unwrap();
+        assert_eq!(path, "0/x4");
+        views[1].path(3, &mut path).unwrap();
+        assert_eq!(path, "/0/x4");
+    }
+
+    let refused = |path, prefix, op, more: serde_json::Value| {
+        let mut config = config(path, prefix);
+        for (place, value) in more.as_object().unwrap() {
+            let parts = place
+                .split('.')
+                .fold(&mut config, |value, part| &mut value[part]);
+            *parts = value.clone();
+        }
+        let plan = ItemPlan::parse(&config, op).and_then(ItemPlan::open);
+        plan.err()
+            .map(|error| error.to_string())
+            .unwrap_or_default()
+    };
+    let none = || json!({});
+    for (error, text) in [
+        (
+            refused("/b#{n}/x", "", "CREATE", none()),
+            "the bucket in item.output.path cannot be",
+        ),
+        (
+            refused("/", "b#{n}/x", "CREATE", none()),
+            "the bucket in item.naming.prefix cannot be",
+        ),
+        (
+            refused("/b/${n}", "", "CREATE", none()),
+            "nobody can evaluate",
+        ),
+        (
+            refused("/b/${n}", "", "CREATE", json!({"item.input.file":"x"})),
+            "only have expressions such as ${...} or #{...} for objects with new names",
+        ),
+        (
+            refused("/b/${n}", "", "CREATE", json!({"item.input.path":"/a"})),
+            "for objects with new names",
+        ),
+        (
+            refused(
+                "/b/${n}",
+                "",
+                "CREATE",
+                json!({"storage.targetBucket":{"count":2}}),
+            ),
+            "need a single target bucket",
+        ),
+        (
+            refused("/b/${n}", "#{n}", "READ", json!({"item.input.path":"/a"})),
+            "if it chooses the objects",
+        ),
+    ] {
+        assert!(error.contains(text), "{text}: {error}");
+    }
+    let plan = ItemPlan::parse(&config("/b/${n}", ""), "READ").unwrap();
+    assert!(!plan.is_evaluated());
+}
+
 #[test]
 fn a_changed_object_is_in_its_list_once() {
     let manifest = |rows: &str| format!("bucket,key,size,version_id\n{rows}");

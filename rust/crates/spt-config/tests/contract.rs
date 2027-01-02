@@ -325,8 +325,6 @@ fn invalid_or_unbounded_expressions_fail_closed() {
         "%{path:random(1,2147483647)}",
         "%{rnd.nextInt(0)}",
         "%{date:format('invalid')}",
-        "${this.last() + 1}",
-        "#{time:nanos()}",
         &format!("%{{{}1{}}}", "(".repeat(500), ")".repeat(500)),
         &format!("%{{{}}}", "1".repeat(20000)),
     ] {
@@ -342,26 +340,17 @@ fn invalid_or_unbounded_expressions_fail_closed() {
         assert!(flags(&mut c, &[&format!("--item-naming-seed={seed}")]).is_err());
     }
     // A later config() may replace one that only a running step can evaluate.
-    for (given, last) in [
-        (
-            json!({"item":{"output":{"path":"/a/${path:random(16, 2)}"}}}),
-            json!({"item-output-path":"/a"}),
-        ),
-        (
-            json!({"item-naming-seed":"${1}"}),
-            json!({"item-naming-seed":1}),
-        ),
-    ] {
-        let mut step = c.clone();
-        step.merge(&given).unwrap();
-        let refused = step.check().unwrap_err();
-        assert!(refused.contains("dynamic configuration expression in "));
-        step.merge(&last).unwrap();
-        step.check().unwrap();
-    }
-    // A running step evaluates these, and the driver looks at them first.
+    let mut step = c.clone();
+    step.merge(&json!({"item-naming-seed":"${1}"})).unwrap();
+    let refused = step.check().unwrap_err();
+    assert!(refused.contains("dynamic configuration expression in item-naming-seed"));
+    step.merge(&json!({"item-naming-seed":1})).unwrap();
+    step.check().unwrap();
+    // A running step evaluates these, and somebody looks at them first.
     let text = "${this.last() + 1}%{0}";
     for path in [
+        "item-output-path",
+        "item-naming-prefix",
         "storage-net-http-headers-X-Test",
         "storage-net-http-uri-args-x",
     ] {

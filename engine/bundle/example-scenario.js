@@ -36,8 +36,11 @@ var sharedConfig = {
         "data": {
             "size": "1MB"
         },
+        "naming": {
+            "prefix": "spt-test/"  // What the object names start with
+        },
         "output": {
-            "path": "/your-bucket/spt-test"  // Bucket and path prefix
+            "path": "/your-bucket"  // Your bucket
         }
     }
 };
@@ -75,7 +78,7 @@ Load
         },
         "item": {
             "input": {
-                "path": "/your-bucket/spt-test"
+                "path": "/your-bucket"  // Lists the objects with the prefix
             }
         }
     })
@@ -93,7 +96,7 @@ Load
         },
         "item": {
             "input": {
-                "path": "/your-bucket/spt-test"
+                "path": "/your-bucket"  // Lists the objects with the prefix
             }
         }
     })

@@ -1,5 +1,6 @@
 use crate::bucket_set::BucketSet;
 use crate::canonical::{Canonical, Origin, is_manifest};
+use crate::evaluated::{self, Evaluated, Text};
 use crate::manifest::{Manifest, Row, first_segment, has_path, open_existing};
 use crate::names::{Sizes, States, Versions};
 use crate::naming::Naming;
@@ -7,7 +8,11 @@ use crate::payload::{Content, DataInput, PreparedPayload};
 use crate::search::Search;
 use crate::{CHUNK_SIZE, DEFAULT_LAYER_SIZE, SeedRingBuffer, SizeBounds, State, fnv1a_64};
 use serde_json::Value;
-use spt_core::{OpType, buckets::Buckets, versions};
+use spt_core::{
+    OpType,
+    buckets::{Buckets, can_change},
+    versions,
+};
 use spt_integrity::{Completion, Record, publish::open};
 use std::{
     hash::BuildHasher,
@@ -110,6 +115,8 @@ enum Source {
     /// Those of another load of the same step, and what the loads tell each
     /// other about them.
     Shared(Arc<Items>, Notes),
+    /// Like [Self::Generated], and each object has texts of its own before its name.
+    Evaluated(Naming, Evaluated),
 }
 
 /// Keep bad settings distinct from a failing or malformed inventory.
@@ -173,6 +180,8 @@ pub struct ItemPlan {
     files: bool,
     /// The step changes the objects, so each has to have one row that fits it.
     changes: bool,
+    /// Somebody knows what the expressions before the names mean.
+    evaluated: Option<Evaluated>,
 }
 
 /// Finds out whether a list leads to an object twice, which a step would
@@ -383,6 +392,7 @@ impl ItemPlan {
             versions: false,
             files: false,
             changes: false,
+            evaluated: None,
         })
     }
 
@@ -432,6 +442,9 @@ impl ItemPlan {
             return Err("received inventory cannot specify an input file".into());
         }
         let mut plan = Self::parse_source(&without_input(config), op, None)?;
+        if plan.ring.is_some() {
+            constant(&plan.paths[0])?;
+        }
         plan.from = source_path(config, op)?;
         plan.source = Input::Indexed(manifest.0);
         Ok(plan)
@@ -500,6 +513,24 @@ impl ItemPlan {
         if paths.len() > 1 && !matches!(source, Input::Generated(_)) {
             return Err("multiple target buckets require generated items".into());
         }
+        match &source {
+            Input::Generated(names)
+                if create && evaluated::is_needed(&paths[0], names.prefix()) =>
+            {
+                if paths.len() > 1 {
+                    return Err("expressions such as ${...} or #{...} in the names of new objects need a single target bucket".into());
+                }
+                if spt_core::uses_s3(config) {
+                    evaluated::check(&paths[0], names.prefix())?;
+                }
+            }
+            Input::Generated(_) => {}
+            _ if create => constant(&paths[0])?,
+            Input::Search(search) if can_change(search.prefix()) => {
+                return Err("item.naming.prefix cannot have an expression that changes if it chooses the objects in item.input.path".into());
+            }
+            _ => {}
+        }
         let ring = if create {
             Some(DataInput::parse(config)?)
         } else {
@@ -514,7 +545,35 @@ impl ItemPlan {
             versions: versions::are_used(config),
             files: config["storage"]["driver"]["type"] == "fs",
             changes: false,
+            evaluated: None,
         })
+    }
+
+    /// Whether each new object needs a text of its own before its name.
+    pub fn is_evaluated(&self) -> bool {
+        let create = self.ring.is_some();
+        matches!(&self.source, Input::Generated(names) if create && evaluated::is_needed(&self.paths[0], names.prefix()))
+    }
+
+    /// Have `read` say what the expressions in these texts mean, if there are any.
+    /// It refuses one that has no value now. The names have to fit in a list
+    /// if the objects are `listed`.
+    pub fn evaluate(
+        &mut self,
+        listed: bool,
+        read: impl Fn(&str) -> Result<Text, String>,
+    ) -> Result<(), String> {
+        if let Input::Generated(names) = &self.source
+            && self.is_evaluated()
+        {
+            self.evaluated = Some(Evaluated::new(
+                &self.paths[0],
+                names.prefix(),
+                listed,
+                read,
+            )?);
+        }
+        Ok(())
     }
 
     /// What the names of the new objects begin with, if the storage makes them
@@ -577,7 +636,14 @@ impl ItemPlan {
     pub fn preview_path(&self, row: Option<(u64, &[u8])>, buf: &mut String) -> Result<(), String> {
         buf.clear();
         match (&self.source, row) {
-            (Input::Generated(names), None) => join(buf, &self.paths[0], names.prefix()),
+            (Input::Generated(names), None) => {
+                join(buf, &self.paths[0], names.prefix());
+                if self.is_evaluated() {
+                    // Nobody knows more than the bucket.
+                    buf.truncate(1 + first_segment(buf).len());
+                    buf.push('/');
+                }
+            }
             (Input::File(_) | Input::Existing(_) | Input::Search(_), Some((index, bytes))) => {
                 let row = Row::parse(bytes, index)?;
                 if self.changes && row.is_odd() {
@@ -601,6 +667,9 @@ impl ItemPlan {
         let Input::Generated(names) = &self.source else {
             return None;
         };
+        if self.is_evaluated() {
+            return None;
+        }
         let mut path = String::new();
         names.longest(&self.paths, count, &mut path);
         Some(path)
@@ -645,8 +714,14 @@ impl ItemPlan {
         {
             self.source = Input::Received(list);
         }
+        if self.is_evaluated() && self.evaluated.is_none() {
+            return Err("nobody can evaluate the expressions in the names of new objects".into());
+        }
         let source = match self.source {
-            Input::Generated(names) => Source::Generated(names),
+            Input::Generated(names) => match self.evaluated {
+                Some(evaluated) => Source::Evaluated(names, evaluated),
+                None => Source::Generated(names),
+            },
             Input::Received(inventory) => Source::File(inventory),
             Input::File(path) => {
                 let file = open(path.as_ref());
@@ -713,6 +788,14 @@ fn names(file: &str, once: &mut Once, stop: &dyn Fn() -> bool) -> Result<Option<
     Manifest::visited(open, stop, |name| once.name(name)).map(Some)
 }
 
+/// Refuse a path that is another one for each object.
+fn constant(path: &str) -> Result<(), ItemError> {
+    if can_change(path) {
+        return Err("item.output.path can only have expressions such as ${...} or #{...} for objects with new names, which those of item.input.file and item.input.path do not get".into());
+    }
+    Ok(())
+}
+
 /// What comes before the names of the objects that a load copies. None if it
 /// does something else. As in v5, a path next to a list makes the difference
 /// between copies and new objects with the same names.
@@ -744,7 +827,12 @@ fn without_input(config: &Value) -> Value {
 impl Items {
     /// These items and another view of them, which has the same indices, for
     /// each of `n` further loads.
-    pub fn share(self, n: usize, told: Told) -> Vec<Self> {
+    pub fn share(mut self, n: usize, told: Told) -> Vec<Self> {
+        if let Source::Evaluated(_, evaluated) = &mut self.source
+            && n > 0
+        {
+            evaluated.keep();
+        }
         let items = Arc::new(self);
         let notes = Notes::new(told);
         let view = |place| Self {
@@ -820,6 +908,10 @@ impl Items {
                 let id = names.id(row);
                 let stamp = stamped.then(|| names.object_id(id, path)).transpose()?;
                 Ok((State::new(id, self.size as u64, 0), stamp))
+            }
+            Source::Evaluated(names, _) => {
+                let state = State::new(names.id(row), self.size as u64, 0);
+                Ok((state, stamped.then(|| fnv1a_64(path.as_bytes()))))
             }
             Source::File(file) | Source::Versioned(file) => file.with_row(row, |listed| {
                 let stamp = stamped.then(|| fnv1a_64(listed.name.as_bytes()));
@@ -908,6 +1000,15 @@ impl Items {
         notes.states.iter().for_each(|known| known.forget(row));
     }
 
+    /// No load asks for the name of the object at `row` any more.
+    pub fn forget_name(&self, row: u64) {
+        if let Source::Shared(items, _) = &self.source
+            && let Source::Evaluated(_, evaluated) = &items.source
+        {
+            evaluated.forget(row);
+        }
+    }
+
     /// Like [Self::versioned_path], and nobody asks for this object again.
     pub fn last_path(
         &self,
@@ -925,7 +1026,7 @@ impl Items {
     /// A finite source returns its row count, even for an empty file.
     pub fn len(&self) -> Option<u64> {
         match &self.source {
-            Source::Generated(_) | Source::Listing(_) => None,
+            Source::Generated(_) | Source::Evaluated(..) | Source::Listing(_) => None,
             Source::File(file) | Source::Versioned(file) => Some(file.len()),
             Source::Canonical(manifest) => Some(manifest.sizes().items),
             Source::Shared(items, _) => items.len(),
@@ -962,7 +1063,9 @@ impl Items {
         let base = || first_segment(&self.paths[0]);
         let mut buckets = Buckets::default();
         match &self.source {
-            Source::Generated(names) => return places(&self.paths, names),
+            Source::Generated(names) | Source::Evaluated(names, _) => {
+                return places(&self.paths, names);
+            }
             Source::Shared(items, _) => return items.buckets(),
             Source::Listing(_) => buckets.add(base()),
             Source::Canonical(manifest) if self.ring.is_none() => {
@@ -985,7 +1088,7 @@ impl Items {
     /// those buckets.
     pub fn keep_places(&self) -> bool {
         match &self.source {
-            Source::Generated(_) => self.has_no_path(),
+            Source::Generated(_) | Source::Evaluated(..) => self.has_no_path(),
             Source::File(_) | Source::Versioned(_) => self.ring.is_some() && self.has_no_path(),
             Source::Shared(items, _) => items.keep_places(),
             _ => false,
@@ -999,7 +1102,7 @@ impl Items {
     /// Whether the step gives its objects new names.
     pub fn is_generated(&self) -> bool {
         match &self.source {
-            Source::Generated(_) => true,
+            Source::Generated(_) | Source::Evaluated(..) => true,
             Source::Shared(items, _) => items.is_generated(),
             _ => false,
         }
@@ -1049,7 +1152,7 @@ impl Items {
     /// Every size this step can transfer, known before its first operation.
     pub fn sizes(&self) -> SizeBounds {
         match &self.source {
-            Source::Generated(_) => SizeBounds {
+            Source::Generated(_) | Source::Evaluated(..) => SizeBounds {
                 items: 1,
                 ranges: vec![[self.size as u64; 2]],
             },
@@ -1127,6 +1230,10 @@ impl Items {
                 let listed = items.path(index, buf)?;
                 Ok(notes.size(index, listed))
             }
+            Source::Evaluated(names, evaluated) => {
+                evaluated.path(names, index, &self.paths[0], join, buf)?;
+                Ok(self.size)
+            }
         }
     }
 
@@ -1159,6 +1266,15 @@ impl Items {
             Source::Shared(items, notes) => {
                 let listed = items.local_path(index, buf)?;
                 Ok(notes.size(index, listed))
+            }
+            Source::Evaluated(names, evaluated) => {
+                let join = |buf: &mut String, path: &str, name: &str| {
+                    let start = local_base(buf, path);
+                    buf.push_str(name);
+                    local_join(buf, start);
+                };
+                evaluated.path(names, index, &self.paths[0], join, buf)?;
+                Ok(self.size)
             }
         }
     }
@@ -1377,6 +1493,10 @@ impl Items {
                 };
                 (id, self.size, 0, stamp)
             }
+            Source::Evaluated(names, _) => {
+                let stamp = (!ring.is_dedupable()).then(|| fnv1a_64(path.as_bytes()));
+                (names.id(index), self.size, 0, stamp)
+            }
             Source::File(file) | Source::Versioned(file) => file.with_row(index, |row| {
                 let stamp = (!ring.is_dedupable()).then(|| fnv1a_64(row.name.as_bytes()));
                 (row.offset, row.size, row.layer, stamp)
@@ -1419,7 +1539,7 @@ impl Items {
             Some(row) => row.write(writer, path, size),
             None => {
                 let offset = match &self.source {
-                    Source::Generated(names) => names.id(index),
+                    Source::Generated(names) | Source::Evaluated(names, _) => names.id(index),
                     // Such a row has no place for a version.
                     _ => 0,
                 };
@@ -1476,7 +1596,9 @@ impl Items {
                     write(writer, path, Some(if new { row.whole() } else { row }))
                 })
                 .map_err(io::Error::other)?,
-            Source::Generated(_) | Source::Canonical(_) => write(writer, path, None),
+            Source::Generated(_) | Source::Evaluated(..) | Source::Canonical(_) => {
+                write(writer, path, None)
+            }
             Source::Listing(_) | Source::Shared(..) => {
                 Err(io::Error::other("items need the canonical format"))
             }

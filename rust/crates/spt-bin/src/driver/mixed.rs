@@ -623,7 +623,9 @@ impl MixedLane {
         } else if let Some(files) = &plan.files {
             let work = (choice.op, choice.row, Some(*choice));
             let (path, scratch) = (&mut self.path, &mut self.scratch);
-            files::perform(plan, files, work, path, scratch).await?
+            let size = plan.source(Some(choice)).local_path(choice.row, path);
+            let size = size.map_err(Failure::Fatal)?;
+            files::perform(plan, files, work, size, path, scratch).await?
         } else {
             Sample {
                 bytes: match choice.op {

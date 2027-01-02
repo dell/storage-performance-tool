@@ -770,6 +770,13 @@ impl ValidatedLoad {
             }
             _ => output.filter(|_| !place.hands_over()),
         };
+        if mixed.is_some() && items.is_evaluated() {
+            return Err("item.output.path and item.naming.prefix of a mixed step cannot have expressions such as ${...} or #{...}".into());
+        }
+        items.evaluate(output.is_some() && integrity.is_none(), |text| {
+            let text = spt_config::Template::parse(text)?;
+            Ok(Box::new(move || text.now().map_err(Into::into)))
+        })?;
         let target = driver::TargetSettings::from_config(v, op)?;
         let tables = Tables::open(v)?;
         let pool = match &mixed {

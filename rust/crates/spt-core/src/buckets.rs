@@ -97,6 +97,11 @@ pub fn is_dynamic(path: &str) -> bool {
     has_marker(divide(path.trim_start_matches('/')).0)
 }
 
+/// Whether a text has an expression that is evaluated again and again.
+pub fn can_change(text: &str) -> bool {
+    text.contains("${") || text.contains("#{")
+}
+
 /// Whether there is an expression in a text.
 pub fn has_marker(text: &str) -> bool {
     MARKERS.iter().any(|marker| text.contains(marker))

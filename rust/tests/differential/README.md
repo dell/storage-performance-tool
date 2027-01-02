@@ -243,6 +243,17 @@ Names and times are left out. The intended differences are in the
 [guide](../../README.md#store-and-read-objects-in-parts). No case stops a step early,
 because v5 then leaves uploads open.
 
+## Found objects, copies and names that change
+
+```sh
+python3 -B rust/tests/differential/copies.py rust/target/debug/spt
+```
+
+[copies.py](copies.py) compares which objects each engine finds in a bucket, the sources and places of
+copies, the item lists, the warnings, and the objects that are left. Names with values of chance are
+compared without those. The intended differences are in the
+[guide](../../README.md#find-objects-copy-them-and-name-them). `files.py` does the same for directories.
+
 ## Listings
 
 ```sh

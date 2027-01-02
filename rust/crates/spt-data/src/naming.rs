@@ -165,6 +165,11 @@ impl Naming {
     /// Only the name, as v5 gives it to an object.
     pub(crate) fn name(&self, index: u64, buf: &mut String) {
         buf.push_str(&self.prefix);
+        self.end(index, buf);
+    }
+
+    /// What comes after the prefix.
+    pub(crate) fn end(&self, index: u64, buf: &mut String) {
         buf.push_str(self.suffix(self.id(index), &mut [0; SUFFIX_BYTES]));
     }
 

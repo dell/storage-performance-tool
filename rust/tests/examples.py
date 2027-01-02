@@ -10,6 +10,7 @@ import subprocess
 import time
 from pathlib import Path
 
+import copies
 import data
 import integrity
 import listing
@@ -22,7 +23,7 @@ VERIFICATION = [f"engine/core/spt-base/doc/usage/input/scenarios/s3_integrity_{n
                 for name in ("write_verify", "seed", "read_verify")]
 ROBOT = "engine/extensions/storage-drivers/{}/src/test/robot/api/storage/data/"
 # Not there yet.
-PATHS = "item.input.path listing and storage-side copy are unsupported"
+AGAIN = "use a fresh step id"
 FINISH = "native runs require load.op.wait.finish"
 UNLIMITED = "invalid concurrency"
 
@@ -91,7 +92,7 @@ ITEMS = {"ITEM_LIST_FILE": "items.csv", "ITEM_LIST_FILE_0": "items0.csv", "ITEM_
          "ITEMS_FILE_0": "items0.csv", "ITEMS_FILE_1": "items1.csv", "ITEMS_FILE_2": "items2.csv"}
 STEPS = {"STEP_ID_CREATE": "create", "STEP_ID_UPDATE": "update", "STEP_ID_READ": "read", "COUNT_LIMIT": "20"}
 ZONES = {"ZONE1_ADDRS": "127.0.0.1", "ZONE2_ADDRS": "localhost"}
-COPY = {"ITEM_SRC_PATH": "/fixture/src", "ITEM_DST_PATH": "/fixture/dst"}
+COPY = {"ITEM_SRC_PATH": "/src", "ITEM_DST_PATH": "/dst"}
 
 
 # These change parts of objects.
@@ -119,7 +120,7 @@ scenario("endurance/pipeline_test", [None], endless=2, more=handed_on, **PARTS)
 scenario("endurance/parallel_pipeline_and_infinite_loop_test", endless=3, shorter=[("5s", "1s")], **PARTS)
 scenario("rampup", [20] * 20, shorter=[("limitCount = 1000000", "limitCount = 20"), ("< 1024", "< 100"), ('"1MB", "100MB", "10GB"', '"100KB"')],
          **PARTS)
-scenario("concurrent_path_listing", refused=PATHS,
+scenario("concurrent_path_listing", [None], refused=AGAIN, objects=copies.stored(200), by=copies.Run,
          env={"CONCURRENCY_LEVEL": "3", "ITEM_INPUT_PATH": "/fixture", "LOAD_STEP_ID": "list"})
 # Its patterns are not those of v5 either, so that they are only names there.
 scenario("parameterized/s3-multiuser", [200], shorter=[("10000", "200")],
@@ -127,7 +128,7 @@ scenario("parameterized/s3-multiuser", [200], shorter=[("10000", "200")],
 scenario("system/circular_append_test", [5, 15],
          env={**ITEMS, "ITEM_DATA_SIZE": "1KB", "BASE_ITEMS_COUNT": "5", "APPEND_COUNT": "3"}, **PARTS)
 scenario("system/circular_read_limit_by_time_test", [1, None], shorter=[("1m", "2s")], env={"FILE_NAME": "one.csv"})
-scenario("system/copy_using_input_path_test", [200], refused=PATHS, shorter=[("100000", "200")], env=COPY)
+scenario("system/copy_using_input_path_test", [200, 200], shorter=[("100000", "200")], env=COPY, by=copies.Run)
 scenario("system/multipart_create_test", [None], args=["--item-data-size=10KB"],
          env={"PART_SIZE": "4KB", "SIZE_LIMIT": "100KB", "ITEM_OUTPUT_FILE": "parts.csv"})
 scenario("system/multipart_upload_with_checksums", [10, 10], shorter=[("1GB", "10KB"), ("64MB", "4KB")])
@@ -136,7 +137,7 @@ scenario("system/multiple_random_update_and_multiple_fixed_read_test", [20] * 3,
 scenario("system/pipeline_with_delay_test", [None], endless=4, shorter=[("20s", "1s")], env=ZONES, more=handed_on)
 # The list of the objects does not have their updates.
 scenario("system/read_custom_content_verification_fail_test", [100, 100, 0], damaged=100, shorter=[("10000", "100")], **PARTS)
-scenario("system/read_using_variable_path_test", refused="unsupported dynamic configuration expression in item-output-path",
+scenario("system/read_using_variable_path_test", [20, 20],
          env={**ITEMS, "ITEM_DATA_SIZE": "1KB", "ITEM_OUTPUT_PATH": "/fixture/", "STEP_LIMIT_COUNT": "20"})
 scenario("system/read_verification_after_circular_update_test", [1000, 1000, 10000], env=STEPS, shorter=[("sleep 5", "sleep 0.1")], **PARTS)
 scenario("system/single_fixed_update_and_single_random_read_test", [1000] * 3, env=STEPS, **TEN)
@@ -147,8 +148,8 @@ scenario("system/tls_read_using_input_file_test", [200, 200], args=["--storage-d
 scenario("system/unlimited_concurrency_limit_by_rate_test", refused=UNLIMITED)
 scenario("system/weighted_load_test", [200, None], shorter=[("10000", "200"), ('"time" : 50', '"time" : 2')],
          env={"ITEM_OUTPUT_PATH": "/fixture/new"})
-scenario("types/additional/copy_load_using_env_vars", refused=PATHS,
-         env={"ITEM_INPUT_FILE": "", "ITEM_INPUT_PATH": "/fixture/src", "ITEM_OUTPUT_PATH": "/fixture/dst"})
+scenario("types/additional/copy_load_using_env_vars", [20], objects=copies.stored(20), by=copies.Run,
+         env={"ITEM_INPUT_FILE": "", "ITEM_INPUT_PATH": "/fixture", "ITEM_OUTPUT_PATH": "/other/dst"})
 scenario("types/additional/load_type", [None] * 5,
          env={**ITEMS, "FIRST_STEP_DURATION_LIMIT": "1s", "UPDATE_RANDOM_RANGES_COUNT": "2"}, **PARTS)
 # It has a setting that v5 does not know either.
@@ -167,8 +168,8 @@ scenario("s3_list_benchmark", [1], storage=listing.Storage,
 for kind, name in [("implementations/s3", "s3"), ("implementations/swift", "swift"), ("protocols/fs", "fs")]:
     place = ROBOT.format(kind)
     finish = FINISH if "s3" in kind else None
-    example(place + "copy_using_input_path.js", [] if finish else [None], refused=finish or PATHS, env=COPY,
-            shorter=[("3m", "1s")])
+    example(place + "copy_using_input_path.js", [] if finish else [None] * 2, refused=finish, env=COPY, shorter=[("3m", "1s")],
+            by=copies.Run)
     example(place + "custom_headers.js", refused=finish, endless=False if finish else 1)
     for way in ["read", "update"]:
         example(place + way + "_multiple_random_byte_ranges.js", refused=finish, endless=False if finish else 1,
@@ -176,10 +177,10 @@ for kind, name in [("implementations/s3", "s3"), ("implementations/swift", "swif
 example("engine/core/spt-base/src/test/robot/api/remote/data/scenario_dummy.js", endless=1)
 example("cli/internal/replay/testdata/backlog/js_processbuilder_noload.js", files={"ssh": "#!/bin/sh\necho ssh to $1\n"},
         env={"CLIENT": "client.example", "BUCKET": "fixture", "PATH": f".:{os.defpath}"}, more=shown("ssh to client.example"))
-example("engine/bundle/example-scenario.js", [50], refused=PATHS,
+example("engine/bundle/example-scenario.js", [50, 50, 50], by=copies.Run,
         shorter=[('"your-s3-endpoint:9000"', '"127.0.0.1:" + TEST_PORT'), ('"count": 1000', '"count": 50'),
-                 ('"size": "1MB"', '"size": "1KB"')],
-        env={"TEST_PORT": "PORT"}, more=shown("Starting create operation...", "Starting read operation..."))
+                 ('"size": "1MB"', '"size": "1KB"'), ("your-secret-key", integrity.SECRET)],
+        env={"TEST_PORT": "PORT"}, more=shown("Starting create operation...", "Starting read operation...", "Scenario completed!"))
 
 
 def qualified(run, work):
