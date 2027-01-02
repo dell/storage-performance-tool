@@ -688,8 +688,9 @@ buffers of the others. Up to 64 steps of a script can run at the same time, and 
 in a request to `spt node`. They use different processors as long as there are
 enough. The metrics of the REST API have rows for all steps that run.
 With [workers](#run-a-distributed-step), a step that starts while others run gets worker processes
-of its own on the same hosts. They take some seconds to start, so steps that should begin
-together with workers are better loads of a [weighted step](#run-several-loads-in-one-step).
+of its own on the same hosts. They take some seconds to start, and each host without this
+executable on its `PATH` gets it once more. So steps that should begin together with workers
+are better loads of a [weighted step](#run-several-loads-in-one-step).
 
 These points differ from v5:
 

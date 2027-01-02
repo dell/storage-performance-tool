@@ -304,6 +304,8 @@ jobs:
         shell: bash
     env:
       CARGO_PROFILE_DEV_DEBUG: "0"
+      # The suites send the executable to workers very often.
+      CARGO_PROFILE_DEV_STRIP: symbols
       binary: rust/target/debug/spt
     steps:
       - uses: actions/checkout@v7

@@ -34,8 +34,9 @@ pub const BUCKETS: &str = "worker target bucket check failed";
 pub const REJECTED: &str = "worker rejected step preparation";
 /// Nobody knows whether any of the objects is missing.
 pub const UNSEARCHED: &str = "run cancelled before the step had looked for all its objects";
-/// At least one of them is, and no worker has begun to delete.
-pub const MISSED: &str = "run cancelled after the step had found out that objects are missing";
+/// At least one of them is, or nobody can tell, and no worker has begun to
+/// delete.
+pub const MISSED: &str = "run cancelled after the step had not found all its objects";
 
 /// What a participant said about its step.
 #[derive(Clone, Debug)]
@@ -756,8 +757,8 @@ async fn search<S: Session>(members: &[Member<S>], admission: &Arc<Admission>) -
             Ok(())
         });
     }
+    // A cancellation that comes after all answers does not change them.
     votes(&mut tasks, admission).await?;
-    admission.check()?;
     Ok(missing.load(Ordering::Acquire))
 }
 
