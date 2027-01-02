@@ -368,8 +368,12 @@ impl Preflight<'_> {
 struct Crew(Mutex<Vec<Fleet<RemoteWorker>>>);
 
 impl Crew {
-    fn take(&self) -> Option<Fleet<RemoteWorker>> {
-        self.0.lock().unwrap().pop()
+    /// One that has lost a worker only waits for its end here. But phases that
+    /// follow each other have no other one.
+    fn take(&self, whole: bool) -> Option<Fleet<RemoteWorker>> {
+        let mut all = self.0.lock().unwrap();
+        let usable = |fleet: &Fleet<_>| !(whole && fleet.has_lost());
+        all.iter().rposition(usable).map(|i| all.remove(i))
     }
 
     fn put(&self, fleet: Fleet<RemoteWorker>) {
@@ -430,7 +434,12 @@ impl Runner for Execution<'_> {
 
     fn run(&self, step: Resolved, control: Control, publish: &Publisher) -> Result<(), StepError> {
         let plan = DistributedStep::validate(&step, &self.scenario.home)?;
-        self.execute(plan, control, publish)
+        // A step that gets no workers leaves no directory.
+        let fleet = match self.crew.take(true) {
+            Some(fleet) => fleet,
+            None => self.recruit().map_err(StepError::Execution)?,
+        };
+        self.execute(fleet, plan, control, publish)
             .map_err(StepError::Execution)
     }
 }
@@ -474,15 +483,11 @@ impl Execution<'_> {
 
     fn execute(
         &self,
+        mut fleet: Fleet<RemoteWorker>,
         plan: DistributedStep<'_>,
         control: Control,
         publish: &Publisher,
     ) -> Result<(), String> {
-        // A step that gets no workers leaves no directory.
-        let mut fleet = match self.crew.take() {
-            Some(fleet) => fleet,
-            None => self.recruit()?,
-        };
         let result = self.execute_on(&mut fleet, plan, control, publish);
         self.crew.put(fleet);
         result
@@ -509,7 +514,8 @@ impl Execution<'_> {
         let scenario = self.scenario;
         let execute = |plan: DistributedStep<'_>| {
             let control = Control::from(&scenario.cancel);
-            self.execute(plan, control, &scenario.publish)
+            let fleet = self.crew.take(false).expect("no other step has it");
+            self.execute(fleet, plan, control, &scenario.publish)
                 .map_err(failure)
         };
         if let Some(source) = source {

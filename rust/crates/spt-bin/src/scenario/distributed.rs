@@ -324,9 +324,13 @@ impl<'a> DistributedStep<'a> {
     /// How many threads it has on each host, as far as the controller knows.
     pub fn threads(step: &Resolved) -> usize {
         let threads = |load: &Config| {
-            let threads = load.values()["storage"]["driver"]["threads"].as_u64();
-            let threads = threads.filter(|n| *n > 0);
-            threads.map_or(settings::DEFAULT_SHARDS, |n| n as usize)
+            let driver = &load.values()["storage"]["driver"];
+            let given = |n: &Value| n.as_u64().filter(|n| *n > 0);
+            let threads =
+                given(&driver["threads"]).map_or(settings::DEFAULT_SHARDS, |n| n as usize);
+            // Each needs an operation.
+            let lanes = given(&driver["limit"]["concurrency"]);
+            lanes.map_or(threads, |lanes| threads.min(lanes as usize))
         };
         step.each().iter().map(threads).sum()
     }
@@ -622,7 +626,10 @@ impl Collection {
                 },
                 _ = tokio::time::sleep(TICK) => {
                     let Some(started) = observer.started() else { continue };
-                    signals.begin();
+                    // Otherwise no operation begins.
+                    if !observer.is_withheld() {
+                        signals.begin();
+                    }
                     if signals.leave().is_some() {
                         observer.leave();
                     }

@@ -80,12 +80,11 @@ pub fn open_beside(step: &Path, id: &str, settings: &[Value]) -> Result<PathBuf,
     Ok(dir)
 }
 
-/// Refuse an item list that is a result file in one of the directories of a
-/// step, which are all there by now, or in the `home` of its run. Writing the
+/// Refuse an item list that is a result file in the directory of any step,
+/// which can run at the same time, or in the `home` of the run. Writing the
 /// result would replace the list.
 pub(crate) fn check_outputs<'a>(
     home: &Path,
-    dirs: &[&Path],
     lists: impl IntoIterator<Item = &'a Path>,
 ) -> Result<(), String> {
     let summary = spt_results::stored(home);
@@ -96,24 +95,23 @@ pub(crate) fn check_outputs<'a>(
         let of_run = of_run.iter().any(|own| own.eq_ignore_ascii_case(&name));
         let name = name.to_ascii_lowercase();
         let of_step = RESULTS.contains(&&*name) || WorkerFile::registered(&name).is_some();
-        let dirs = match (of_run, of_step) {
-            (true, _) => &[home][..],
-            (_, true) => dirs,
-            _ => continue,
-        };
+        if !of_run && !of_step {
+            continue;
+        }
         // An empty one is the working directory.
         let parent = Path::new(".").join(list.parent().unwrap_or(Path::new("")));
         let parent = parent.canonicalize();
         let parent = parent.map_err(|_| "cannot create fresh item output")?;
-        for dir in dirs {
-            let dir = dir.canonicalize();
-            if dir.map_err(|_| "cannot find the step directory")? == parent {
-                let whose = if of_run { "run" } else { "step" };
-                return Err(format!(
-                    "item.output.file cannot be a result file of the {whose}"
-                ));
-            }
-        }
+        let is = |dir: &Path, known: &Path| known.canonicalize().is_ok_and(|known| known == dir);
+        let steps = home.join("log");
+        let whose = match parent.parent() {
+            _ if of_run && is(&parent, home) => "the run",
+            Some(above) if of_step && is(above, &steps) => "a step",
+            _ => continue,
+        };
+        return Err(format!(
+            "item.output.file cannot be a result file of {whose}"
+        ));
     }
     Ok(())
 }
