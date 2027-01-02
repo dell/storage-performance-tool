@@ -90,6 +90,10 @@ class Ports(endpoints.Nodes):
         return self.ports().index(port)
 
 
+class Missing(Exception):
+    pass
+
+
 class Pair(steps.Pair):
     handler = type("Handler", (endpoints.Seen, steps.mixes.mixed.Storage), {})
     service = Ports
@@ -132,6 +136,12 @@ class Pair(steps.Pair):
             # However often they look at the bucket.
             found["questions"] = len(asked) - self.checks
         return found
+
+    def balance(self, server, found):
+        if self.case["rows"] == [0] and not self.is_native and not any(
+                step.get("metrics.total.csv") for step in found["steps"].values()):
+            raise Missing
+        super().balance(server, found)
 
     def asked(self, server):
         found = super().asked(server)
@@ -180,8 +190,16 @@ class Pair(steps.Pair):
 
 
 def compare(options, name, top):
-    pair = Pair(options, name, top / name)
-    java, java_output = pair.engine(False), pair.output + pair.log
+    for again in range(1, 6):
+        pair = Pair(options, name, top / f"{name}-{again}")
+        try:
+            java, java_output = pair.engine(False), pair.output + pair.log
+            break
+        except Missing:
+            # v5 can end such a step without a result.
+            if again == 5:
+                raise
+            print(f"{name}: v5 wrote no result, once more", flush=True)
     native, native_output = pair.engine(True), pair.output + pair.log
     if pair.case["rows"] == [0]:
         assert native["failed"]

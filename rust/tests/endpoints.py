@@ -8,6 +8,7 @@ answers the lookups.
 import csv
 import hashlib
 import hmac
+import itertools
 import json
 import re
 import socket
@@ -44,14 +45,19 @@ def signature(handler):
 class Seen:
     """Notes where each request comes in, and on which connection."""
 
+    arrivals = itertools.count(1)
+    accepted = None
+
     def parse_request(self):
         if not super().parse_request():
             return False
+        # A later connection can come from the same port.
+        self.accepted = self.accepted or next(self.arrivals)
         address, port = self.connection.getsockname()
         assert self.headers["Authorization"].endswith("Signature=" + signature(self)), (self.command, self.headers["Host"])
         kind = "BUCKET" if self.path.count("/") == 1 and "?" not in self.path else self.command
         with self.server.lock:
-            self.server.seen.append((kind, self.server.number(address, port), self.client_address,
+            self.server.seen.append((kind, self.server.number(address, port), self.accepted,
                                      self.headers["Host"].removesuffix(f":{port}"), self.headers["Connection"]))
         return True
 
