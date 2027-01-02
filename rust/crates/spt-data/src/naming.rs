@@ -1,7 +1,7 @@
 use crate::items::{integer, join, setting};
 use crate::{fnv1a_64, fnv1a_continue, xor_shift};
 use serde_json::Value;
-use spt_core::buckets::can_change;
+use spt_core::buckets::{MARKERS, can_change};
 use std::cell::RefCell;
 use std::sync::Mutex;
 
@@ -255,15 +255,21 @@ impl Naming {
         self
     }
 
-    pub(crate) fn names(&self) -> Names {
+    /// `evaluated` says whether the prefix is more than a text.
+    pub(crate) fn names(&self, evaluated: bool) -> Names {
         // What no number can have after the last expression marks its end. So
         // does the slash of a shard.
-        let end = self.prefix.rsplit('}').next().unwrap_or_default();
+        let mut end = &*self.prefix;
+        while let Some(start) = MARKERS.iter().filter_map(|marker| end.find(*marker)).min()
+            && let Some((_, after)) = end[start..].split_once('}')
+        {
+            end = after;
+        }
         let digits = &DIGITS[..self.radix as usize];
         let marked = self.shards != 0 || end.bytes().any(|byte| !digits.contains(&byte));
         Names {
             sequence: self.sequence,
-            open: can_change(&self.prefix) && !marked,
+            open: evaluated && can_change(&self.prefix) && !marked,
         }
     }
 
