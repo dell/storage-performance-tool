@@ -45,8 +45,9 @@ and fails the run. Ctrl-C and SIGTERM request a stop. Argument errors exit 2
 and execution failures exit 1. As in v5, a step that succeeds on some requests
 and fails on others can exit 0. Inspect the failure counts before using results.
 A step that repeats its objects, such as a read with a duration, leaves out those on
-which an operation has failed, and ends once no other is left, as in v5. `messages.log`
-says how many it left out.
+which an operation has failed, and ends once no other is left, as in v5. Requests that are
+already under way can still ask for one of them. `messages.log`, or `messages.node-NNN.log`
+of each worker, says how many a step with one load left out.
 A positive `--load-op-limit-fail-count=N` allows N failures and requests a
 stop on the next failure. Already running requests may still finish. Zero
 disables the limit. The next step receives only successful items. A step
@@ -869,7 +870,8 @@ reader.stop();
   for `load.op.wait.limit` seconds at most. That is no failure of the step.
 - `run()` is `start()` and `await()` in one.
 - A step without a count, size or time limit that creates new objects, or repeats those
-  of a list, runs until `stop()`, Ctrl-C or `--auto-terminate-seconds` ends it.
+  of a list, runs until `stop()`, Ctrl-C or `--auto-terminate-seconds` ends it, or until
+  an operation has failed on each object of the list.
 - `load.step.limit.time` counts from the start of the step and ends it whether or
   not the script waits for it.
 - When the script ends, SPT stops the steps that still run and warns about each.

@@ -159,6 +159,11 @@ impl Ranges {
         &self.settings
     }
 
+    /// What it leaves out if it repeats its objects.
+    pub fn gone(&self) -> Option<&Gone> {
+        self.gone.as_ref()
+    }
+
     /// Wait for a turn. `false` if there is nothing to take it for.
     async fn turn(&self, gone: &Gone) -> bool {
         if !self.pace.is_limited() {
