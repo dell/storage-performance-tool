@@ -140,7 +140,7 @@ class Storage(buckets.Storage):
         return self.reply(status or 200, VERSIONING.format(f"<Status>{state}</Status>" if state else "").encode())
 
     def tagging(self):
-        path, server = self.target()[0], self.server
+        (path, version), server = self.target(), self.server
         body = self.receive()[0] if self.command == "PUT" else None
         with server.lock:
             there = path in server.objects
@@ -148,7 +148,8 @@ class Storage(buckets.Storage):
                 assert self.headers["Content-MD5"] == hashed("md5")(body), self.headers.items()
                 server.tags[path] = body
             tags = server.tags.pop(path, b"") if self.command == "DELETE" else server.tags.get(path, b"")
-        self.reply(404 if not there else 204 if self.command == "DELETE" else 200, tags if self.command == "GET" and there else b"")
+        named = [("x-amz-version-id", version or server.objects[path][-1][0])] if there and server.versioned else []
+        self.reply(404 if not there else 204 if self.command == "DELETE" else 200, tags if self.command == "GET" and there else b"", named)
 
     def do_GET(self):
         self.tagging() if self.about("tagging") else self.versioning() if self.about("versioning") else super().do_GET()
