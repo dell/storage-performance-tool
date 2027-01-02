@@ -1217,7 +1217,9 @@ impl ValidatedLoad {
         // New objects never come again.
         let renews = renews && repeats;
         let changes = renews || updates;
-        let turns = if changes { Gone::counted } else { Gone::later };
+        // A lane looks at the size of an object before it asks for it.
+        let asks = changes || payloads.split.is_some();
+        let turns = if asks { Gone::counted } else { Gone::later };
         let plan = Plan {
             gone: rows.filter(|_| ranges.is_none()).map(turns),
             serial: rows.filter(|_| changes).map(Serial::new),
