@@ -421,11 +421,11 @@ impl Execution<'_> {
                         &load.config,
                         &load.appended,
                     );
-                    let step = step.map_err(StepError::message)?;
-                    let step = admitted(&step, self.admitted)?;
+                    let told = |e| spt_bin::to_script(e, &scenario.cancel);
+                    let step = admitted(&step.map_err(told)?, self.admitted)?;
                     let plan = DistributedStep::validate(&step, &scenario.home);
-                    self.execute(plan.map_err(StepError::message)?)
-                        .map_err(|e| spt_bin::to_script(e, &scenario.cancel))
+                    let result = self.execute(plan.map_err(told)?);
+                    result.map_err(|e| told(StepError::Execution(e)))
                 },
             )
             .map_err(|e| failure(script_error(e)));

@@ -47,10 +47,12 @@ pub fn is_cancellation(error: &str) -> bool {
 
 /// The error of a step that has begun to prepare, for its script. A script
 /// has a text of its own for a cancellation.
-pub fn to_script(error: String, cancel: &AtomicBool) -> String {
-    match cancel.load(Relaxed) && is_cancellation(&error) {
-        true => spt_js::CANCELLED.into(),
-        false => error,
+pub fn to_script(error: StepError, cancel: &AtomicBool) -> String {
+    match error {
+        StepError::Execution(e) if cancel.load(Relaxed) && is_cancellation(&e) => {
+            spt_js::CANCELLED.into()
+        }
+        error => error.message(),
     }
 }
 
@@ -104,16 +106,24 @@ mod tests {
             "MixedLoad: seed items file could not be read: cancelled",
             "cannot commit the integrity manifest: cancelled",
         ] {
-            assert_eq!(to_script(text.into(), &cancelled), spt_js::CANCELLED);
+            let error = StepError::Execution(text.into());
+            assert_eq!(to_script(error, &cancelled), spt_js::CANCELLED);
         }
         for (text, cancel) in [
             (UNRECONCILED, &cancelled),
             ("item.type data is required, not cancelled", &cancelled),
             (spt_cluster::fleet::UNSEARCHED, &cancelled),
+            (spt_cluster::fleet::MISSED, &cancelled),
             ("run cancelled: no successful operations", &cancelled),
             ("worker preparation cancelled", &running),
         ] {
-            assert_eq!(to_script(text.into(), cancel), text);
+            let error = StepError::Execution(text.into());
+            assert_eq!(to_script(error, cancel), text);
         }
+        let settings = StepError::Configuration("no such setting: cancelled".into());
+        assert_eq!(
+            to_script(settings, &cancelled),
+            "no such setting: cancelled"
+        );
     }
 }

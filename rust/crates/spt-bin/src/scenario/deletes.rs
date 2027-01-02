@@ -93,8 +93,6 @@ pub(super) struct Ending<'a> {
     pub cancelled: bool,
     /// More had failed than the step may fail.
     pub exceeded: bool,
-    /// An engine had requested all its objects.
-    pub exhausted: bool,
     /// How long requests could take after a stop.
     pub drain: Duration,
     /// When the step began.
@@ -122,10 +120,8 @@ impl Ending<'_> {
         .write()?;
 
         let explained = settings.policy.explain(&tally, judged);
-        // A stop that came while the last requests waited for their answers is
-        // not the reason why the objects did not last.
-        let dry = self.exhausted || self.cancelled && parts().any(Part::has_sent_all);
-        let early = settings.timed && dry && findings.missing == 0;
+        let dry = || parts().any(|part| part.ran_dry(self.cancelled));
+        let early = settings.timed && findings.missing == 0 && dry();
         let mut lines = Vec::new();
         if settings.timed
             && let Some((scheduled, drain)) = self.times.scheduled.zip(self.times.drain)
@@ -437,6 +433,7 @@ impl PreparedStep {
                 marks: &deletes.marks,
                 journal: journal.as_ref(),
                 tally,
+                stop: Some(report.stop),
                 looked: deletes.looked[Phase::After as usize].get().is_some(),
             };
             let ending = Ending {
@@ -450,7 +447,6 @@ impl PreparedStep {
                 known,
                 cancelled,
                 exceeded: deletes.is_exceeded(),
-                exhausted: report.stop == Stop::Exhausted,
                 drain: limits.drain,
                 began,
             };

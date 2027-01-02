@@ -9,6 +9,7 @@ use super::{
 };
 use aws_lc_rs::digest::{Context, SHA256};
 use serde::{Serialize, Serializer, ser::SerializeMap};
+use spt_core::Stop;
 use spt_data::Items;
 use spt_integrity::{Completion, HEADER, Record, write_record};
 use std::{
@@ -99,13 +100,25 @@ pub(crate) struct Part<'a> {
     /// None if it never began.
     pub journal: Option<&'a File>,
     pub tally: Tally,
+    /// Why it sent no more requests, if it sent any.
+    pub stop: Option<Stop>,
     /// It has looked for all its objects after the deletes.
     pub looked: bool,
 }
 
 impl Part<'_> {
-    /// Whether it had no object left for another request.
-    pub fn has_sent_all(&self) -> bool {
+    /// Whether it had no object left for another request before its time was
+    /// over. A stop that came while the last requests waited for their answers
+    /// is not the reason why the objects did not last.
+    pub fn ran_dry(&self, cancelled: bool) -> bool {
+        match self.stop {
+            Some(Stop::Exhausted) => true,
+            Some(Stop::Cancelled) => cancelled && self.has_sent_all(),
+            _ => false,
+        }
+    }
+
+    fn has_sent_all(&self) -> bool {
         let Tally {
             full,
             partial,

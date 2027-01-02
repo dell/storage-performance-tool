@@ -1137,7 +1137,7 @@ def a_time_limit_of_the_run_hides_no_broken_budget(run, work):
                      "load": {"op": {"limit": {"count": 40}}, "step": {"id": "first"}}}
             source = {"provenance": "engine_step", "expectedProducerId": "first"}
 
-            def stopped(damage, time="0", **settings):
+            def stopped(damage, time="0", code=1, lanes=2, limit=limit, **settings):
                 """A short run that creates objects and deletes them like that."""
                 for old in made.parent.glob(made.stem + "*"):
                     old.unlink()
@@ -1145,9 +1145,10 @@ def a_time_limit_of_the_run_hides_no_broken_budget(run, work):
                     "integrity": {"mode": "metadata", "algorithm": "sha256", "input": source}})
                 remove["load"]["op"]["delete"] |= settings | {"duration": time != "0"}
                 remove["load"]["step"]["limit"] = {"time": time}
+                remove["storage"]["driver"] = {"type": "s3", "limit": {"concurrency": lanes}}
                 script.write_text(f"CreateLoad.config({json.dumps(write)}).run();\nDeleteLoad.config({json.dumps(remove)}).run();\n")
                 r = run(["--scenario", str(script), f"--auto-terminate-seconds={limit}", *target, *more], damage=damage)
-                assert r.code == 1, (more, r.output[-900:])
+                assert r.code == code, (more, r.output[-900:])
                 return r
             # The step is over its budget and still waits for the first answer.
             r = stopped(lambda op, n, *_: None if op != "DELETE" else late if n == 1 else 403)
@@ -1172,6 +1173,10 @@ def a_time_limit_of_the_run_hides_no_broken_budget(run, work):
             r = stopped(lambda op, n, *_: late if op == "DELETE" and n > last else None, time="30s")
             assert "run cancelled: Standalone DELETE inventory slice exhausted" in r.output, r.output[-900:]
             assert more or not r.objects, r.objects
+            # A step whose own time was over before is complete, also if it waits for all its objects.
+            r = stopped(lambda op, *_: limit + 3.0 if op == "DELETE" else None, time="1s", code=0, lanes=40, limit=limit + 2)
+            assert f"stopped at the {limit + 2} s deadline" in r.output and not r.objects, r.output[-900:]
+            assert r.custody(0)["stop"] == "Deadline", r.custody(0)
             # Nobody knows yet whether all objects are there.
             r = stopped(lambda op, n, *_: None if op != "HEAD" else 404 if n == 3 else time.sleep(late) if n > 3 else None,
                         preValidation=True, verificationTimeoutMillis=20000)

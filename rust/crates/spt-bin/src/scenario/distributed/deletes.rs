@@ -238,6 +238,7 @@ impl Deletion {
                 marks: &removed.marks,
                 journal: removed.journal.as_ref(),
                 tally: removed.tally,
+                stop: removed.stop,
                 looked: removed.done.times.looked[Phase::After as usize].is_some(),
             })
         });
@@ -264,7 +265,6 @@ impl Deletion {
             known: here().count() == removed.len() && here().all(|removed| removed.known) && !gap,
             cancelled,
             exceeded: self.exceeded.load(Relaxed),
-            exhausted: here().any(|removed| removed.exhausted),
             drain: self.drain,
             began: self.began,
             parts: &parts,
@@ -300,8 +300,8 @@ pub(super) struct Removed {
     journal: Option<File>,
     /// Its numbers agree.
     known: bool,
-    /// It had requested all its objects.
-    exhausted: bool,
+    /// Why it sent no more requests.
+    stop: Option<Stop>,
 }
 
 impl Removed {
@@ -324,7 +324,7 @@ impl Removed {
             marks: Marks::new(0),
             journal: None,
             known: true,
-            exhausted: true,
+            stop: Some(Stop::Exhausted),
         })
     }
 
@@ -357,7 +357,7 @@ impl Removed {
             batches,
             marks,
             journal: (!expected.withheld).then_some(journal),
-            exhausted: stop == Stop::Exhausted.name(),
+            stop: stop.as_str().and_then(Stop::from_name),
         }))
     }
 }
@@ -462,7 +462,7 @@ mod tests {
             marks: Marks::new(11),
             journal: None,
             known: true,
-            exhausted: false,
+            stop: Some(Stop::Deadline),
         };
         let all = Marks::new(21);
         for (marks, row) in [(&removed.marks, 0), (&all, 0), (&all, 1)] {

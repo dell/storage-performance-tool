@@ -34,6 +34,8 @@ pub const BUCKETS: &str = "worker target bucket check failed";
 pub const REJECTED: &str = "worker rejected step preparation";
 /// Nobody knows whether any of the objects is missing.
 pub const UNSEARCHED: &str = "run cancelled before the step had looked for all its objects";
+/// At least one of them is, and no worker has begun to delete.
+pub const MISSED: &str = "run cancelled after the step had found out that objects are missing";
 
 /// What a participant said about its step.
 #[derive(Clone, Debug)]
@@ -411,7 +413,7 @@ impl<S: Session> Fleet<S> {
             self.shutdown_confirmed = true;
             // Nobody judges any more what the search has found.
             let reason = match observer.withheld.load(Ordering::Acquire) {
-                true => UNSEARCHED,
+                true => MISSED,
                 false => "worker preparation cancelled",
             };
             return ready.and(Err(reason));
