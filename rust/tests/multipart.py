@@ -837,7 +837,7 @@ def parts_go_over_rdma(run, work):
     bad = lambda kind, n, *_: {"PART": 503 if n in (3, 9) else None, "COMPLETE": 500 if n == 4 else None}.get(kind)
     r = run(engine("create", 20, *ENGINE), device=device, damage=bad)
     assert r.code == 0 and r.done()[0][:2] == (19, 1) and r.count["PART"] == 82 and r.count["ABORT"] == 1, (r.output, r.count)
-    r = run(engine("create", 0, *ENGINE, "--load-step-limit-time=1s", size="300KB"), device=device, damage=drawn_out())
+    r = run(engine("create", 0, *ENGINE, "--load-step-limit-time=1s", size="300KB"), device=device, damage=drawn_out(lambda number, _: number >= 3))
     assert r.code == 0 and r.custody()["failed"] == 0 and r.custody()["cut"] == r.count["ABORT"] > 0, r.output
     # A stop finds most lanes waiting for the only buffer. Each of these waits is an attempt too, which a controller checks.
     few = ["--storage-rdma-poolBudget=1MB", "--storage-rdma-poolShortfall=warn", "--storage-driver-limit-concurrency=16"]
