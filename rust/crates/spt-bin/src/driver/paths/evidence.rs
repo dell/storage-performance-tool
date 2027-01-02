@@ -49,8 +49,8 @@ impl Counts {
 pub(crate) enum Requests {
     /// The last one of an operation decides about it. As many have failed.
     Repeated(u64),
-    /// Each operation has one, except some that failed before. So many have
-    /// failed.
+    /// Each operation has one over HTTP, except some that failed before. So
+    /// many have failed.
     Single(u64),
     /// For the parts of objects, and others.
     Parts(split::Requests),
@@ -79,11 +79,14 @@ pub(crate) fn agree(
                 && unresolved <= c.unresolved
                 && unfinished <= left
         }
+        // The step can end between a failed connection and the claim of its
+        // operation, which then counts as one that nobody tried.
         Some(Requests::Single(others)) => {
+            let unclaimed = others.saturating_sub(c.failed);
             (succeeded, failed) == (c.accepted, others)
-                && others <= c.failed
+                && unclaimed <= c.unattempted
                 && unresolved <= c.unresolved
-                && unfinished <= left
+                && unfinished.saturating_add(unclaimed) <= left
         }
         // An object can have several of them under way, and one that has failed
         // an abort. Those that never went out can be of an object that has not

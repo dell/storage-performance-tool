@@ -311,7 +311,7 @@ fn transports(
     let done = number(18)?;
     let possible = match (ops, requests) {
         // Other updates have no data.
-        (_, Some(Requests::Single(_))) => sum == done,
+        (_, Some(Requests::Single(_))) => moved == [0, done],
         // Not every request about an object in parts has some.
         ([OpType::Create | OpType::Read], Some(Requests::Parts(_))) => sum <= done,
         ([OpType::Create | OpType::Read], _) => sum == done,
@@ -484,8 +484,11 @@ mod tests {
             (0, "3,1,0,1,1,16", true),
             (0, "1,1,0,0,0,16", true),
             (0, "0,0,0,0,0,16", false),
-            (2, "5,1,2,1,1,16", false),
             (1, "5,1,1,1,2,16", false),
+            // The connection of one that has not begun can fail, too.
+            (2, "4,1,2,0,1,16", true),
+            (2, "5,1,2,1,1,16", false),
+            (3, "4,1,3,0,0,16", false),
         ] {
             let moved = Moved {
                 requests: Some(Requests::Single(requests)),
@@ -566,7 +569,7 @@ mod tests {
             2,9,read,0,0,none,,,,,,,,,,,,0,0,0,0,0,0,,,0,0,,,,,\n\
             2,9,read,0,,end,,,,,,,,,,,,3,3,0,0,0,48,true,,2,1,,,,,\n"
         );
-        let with = |data: &str, loads: &[Load], bytes, payloads| {
+        let with = |data: &str, loads: &[Load], bytes, payloads, requests| {
             let expected = Expected {
                 integrity: None,
                 deletes: None,
@@ -582,14 +585,14 @@ mod tests {
                 counts: counts.clone(),
                 bytes,
                 payloads,
-                requests: None,
+                requests,
             };
             check(&expected, file(data), &[moved])
         };
         let verify = |data: &str, loads: &[Load]| match &*loads[0].ops {
-            [OpType::Create | OpType::Read] => with(data, loads, 48, 3),
-            [_] => with(data, loads, 0, 0),
-            _ => with(data, loads, 48, 2),
+            [OpType::Create | OpType::Read] => with(data, loads, 48, 3, None),
+            [_] => with(data, loads, 0, 0, None),
+            _ => with(data, loads, 48, 2, None),
         };
         assert_eq!(
             verify(&data, &loads).unwrap().unwrap(),
@@ -633,7 +636,7 @@ mod tests {
                 .replace(",48,", &format!(",{bytes},"))
                 .replace(",,2,1,", ",,3,0,")
                 .replace("0,0,1,2,0,0,1", "0,0,1,3,0,0,1");
-            with(&data, &loads, bytes, 3)
+            with(&data, &loads, bytes, 3, None)
         };
         assert!(full(3 << 30).is_ok());
         assert!(full((3 << 30) + 1).is_err());
@@ -644,6 +647,17 @@ mod tests {
         assert_ne!(pooled, over_http);
         assert!(verify(&pooled, &loads).is_err());
         loads[0].paths = vec![Some(planned(false, true))];
+        // Ranges are never over RDMA, and take no buffer.
+        let ranges = data
+            .replace("48,,,2,1", "48,,,0,3")
+            .replace("true,,2,1", "true,,0,3")
+            .replace("0,0,1,2,0,0,1", "0,0,1,0,0,0,1");
+        for op in [OpType::Read, OpType::Update] {
+            loads[0].ops = vec![op];
+            let single = |data| with(data, &loads, 48, 3, Some(Requests::Single(0)));
+            assert!(single(&ranges).is_ok());
+            assert!(single(&data).is_err());
+        }
         // A listing moves no object, whatever its replies hold.
         for op in [OpType::Delete, OpType::List, OpType::Stat] {
             loads[0].ops = vec![op];
