@@ -74,8 +74,8 @@ import static com.github.akurilov.confuse.Config.deepToMap;
  * <ol>
  *   <li>Written to {@code item.output.file}, by default {@code put-remaining.csv} in the step's
  *       log directory, for post-run cleanup. Exact remaining-set generation is deferred.
- *   <li>Pushed into the {@link PoolItemInput} delete queue so freshly-written objects
- *       are eligible for deletion in the same run.
+ *   <li>Pushed into the {@link PoolItemInput} delete queue when the mix has DELETE, so
+ *       freshly-written objects are eligible for deletion in the same run.
  * </ol>
  */
 @SuppressWarnings({"unchecked", "rawtypes"
@@ -505,6 +505,9 @@ public final class MixedLoadStepLocal extends LoadStepLocalBase {
 		warnIfRateLimitSet(stepId, rateLimit);
 
 		// ── 15. Wire operation results output (for put-remaining routing) ──
+		// Only DELETE takes items from the delete queue. Without it the queue would hold every created
+		// item until the step ends, and a long step would run out of heap.
+		final boolean queueForDelete = deleteWeight > 0;
 		stepCtx.operationsResultsOutput(new Output() {
 			@Override
 			public boolean put(final Object op) {
@@ -522,8 +525,9 @@ public final class MixedLoadStepLocal extends LoadStepLocalBase {
 				if (op instanceof Operation) {
 					final Operation o = (Operation) op;
 					if (Operation.Status.SUCC.equals(o.status()) && OpType.CREATE.equals(o.type())) {
-						// Feed delete queue
-						pool.addDeleteItem((Item) o.item());
+						if (queueForDelete) {
+							pool.addDeleteItem((Item) o.item());
+						}
 						// Write to put-remaining.csv — pass the Operation, not the Item,
 						// because ItemInfoFileOutput<O extends Operation> expects an Operation
 						if (putRemainingFileOut != null) {
