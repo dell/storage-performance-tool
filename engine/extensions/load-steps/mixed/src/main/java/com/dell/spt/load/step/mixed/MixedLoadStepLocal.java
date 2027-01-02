@@ -74,8 +74,8 @@ import static com.github.akurilov.confuse.Config.deepToMap;
  * <ol>
  *   <li>Written to {@code item.output.file}, by default {@code put-remaining.csv} in the step's
  *       log directory, for post-run cleanup. Exact remaining-set generation is deferred.
- *   <li>Pushed into the {@link PoolItemInput} delete queue so freshly-written objects
- *       are eligible for deletion in the same run.
+ *   <li>Pushed into the {@link PoolItemInput} delete queue when the mix has DELETE, so
+ *       freshly-written objects are eligible for deletion in the same run.
  * </ol>
  */
 @SuppressWarnings({"unchecked", "rawtypes"

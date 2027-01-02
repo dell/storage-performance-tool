@@ -91,7 +91,7 @@ public final class PoolItemInput<I extends Item> {
 	}
 
 	/**
-	 * Adds an item to the delete queue. Called when a PUT operation succeeds.
+	 * Adds an item to the delete queue. Called when a PUT operation succeeds in a mix with DELETE.
 	 * Thread-safe, non-blocking.
 	 */
 	public void addDeleteItem(final I item) {
