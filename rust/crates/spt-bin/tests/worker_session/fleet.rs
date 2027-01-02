@@ -566,7 +566,7 @@ async fn verified_receipts_preserve_unresolved_custody_on_halt() {
             collection
                 .finish(slots.unwrap(), started, &publish, &AtomicBool::new(true))
                 .unwrap_err(),
-            "run cancelled"
+            "run cancelled with unreconciled operations"
         );
         let dir = home.path().join("log/create");
         let counts: serde_json::Value =

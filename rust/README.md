@@ -117,8 +117,9 @@ exactly the directory of the run. It has these files:
   of a run that was stopped does not depend on its summary.
 - `--auto-terminate-seconds N` stops the whole run after N seconds, or that long
   after the workers have started. The run then exits 0 if none of its phases has only
-  failures and every request got its result within the drain time. A verification exits 1,
-  as it has not checked all objects.
+  failures, every request got its result within the drain time, no delete step broke its
+  failure budget and no worker was lost. A verification exits 1, as it has not checked
+  all objects.
 - A step that ended early says why, for example because of its failure limit.
   v6 takes the reason from `custody.json`. v5 infers it from the limits and counts.
 - With S3-RDMA, the phase has a line with the requests that moved their payload
@@ -1640,9 +1641,10 @@ spt update --yes --output ./spt-new
 
 `spt update` finds the latest release for this platform on GitHub, asks, downloads it,
 compares it with the `SHA256SUMS` of the release, and puts it in the place
-of the running executable, with the same owner and permissions. Nothing changes if any
-of that fails, or if somebody else has replaced the executable in the meantime. `--check` only
-looks, and exits with 10 if there is a newer release. `--pre` takes prereleases too.
+of the running executable, with the same permissions, and the same owner if SPT may
+set it. Nothing changes if any of that fails, or if somebody else has replaced the
+executable in the meantime. `--check` only looks, and exits with 10 if there is a newer
+release. `--pre` takes prereleases too.
 
 - Workers need no update of their own, as each run brings its executable with it.
 - A development build does not replace itself, and Windows does not replace a

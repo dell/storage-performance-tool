@@ -277,6 +277,35 @@ def a_list_of_this_host_leads_to_no_other_bucket(run, work):
         items.write_text("fixture/a,0,1,0/0\n/fixture/b,0,1,0/0\n")
         r = run(replay(source, "-b", "fixture"), storage=Gone)
     assert r.code == 0 and r.sent() == {"DELETE": 2}, r.output
+    # The directory of the results can have files already.
+    for file, before, code in (("old.csv", "", 1), ("new.csv", "cat HOME/old.csv > HOME/new.csv", 1),
+                               ("new.csv", "cat HOME/made.csv >> HOME/new.csv", 1),
+                               ("new.csv", "cat HOME/made.csv > HOME/old.csv; split -l 1 HOME/old.csv HOME/new.; mv HOME/new.aa HOME/new.csv", 0)):
+        before = before.replace("HOME", "${MONGOOSE_DIR}")
+        made = load("W", "create", count=1)
+        made["config"]["item"] = {"output": {"file": "${MONGOOSE_DIR}/made.csv"}}
+        step["config"]["item"]["input"]["file"] = "${MONGOOSE_DIR}/" + file
+        home = work / f"home-{len(before)}"
+        home.mkdir(parents=True)
+        for name in ("old.csv", "new.csv"):
+            (home / name).write_text("other/a,0,1,0/0\n")
+        scenario = steps(made, *([command(before)] if before else []), step)
+        with archive("old.json", scenario) as source:
+            r = run(replay(source, "-b", "fixture"), directory=home, storage=Gone)
+        assert r.code == code and bool(r.count) != bool(code), (file, before, r.code, r.output)
+        assert code == 0 or 'names objects of the bucket "other"' in r.output, r.output
+
+
+@case
+def a_list_can_name_each_bucket_of_a_step(run, work):
+    items = work.with_name("several.csv")
+    items.write_text("fixture-0/a,0,1,0/0\nfixture-1/b,0,1,0/0\n")
+    for count in (2, "2"):
+        step = load("D", "delete", count=2)
+        step["config"] |= {"item": {"input": {"file": str(items)}}, "storage": {"targetBucket": {"count": count}}}
+        with archive("old.json", steps(step)) as source:
+            r = run(replay(source, "-b", "fixture"), storage=Gone)
+        assert r.code == 0 and r.sent() == {"DELETE": 2}, (count, r.output)
 
 
 @case

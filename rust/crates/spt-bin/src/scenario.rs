@@ -328,11 +328,11 @@ impl Scenario {
             self.trusted,
             self.cancel.clone(),
             |load| {
-                self.resolve(&load.class, &load.config, &load.appended)
-                    .and_then(|step| self.validated(&step))
+                let step = self.resolve(&load.class, &load.config, &load.appended);
+                step.and_then(|step| self.validated(&step))
                     .and_then(|step| step.prepare_until(&self.cancel))
-                    .map_err(StepError::message)?
-                    .execute(&self.cancel, &self.publish)
+                    .map_err(StepError::message)
+                    .and_then(|step| step.execute(&self.cancel, &self.publish))
                     .map_err(crate::to_script)
             },
         )
@@ -1540,7 +1540,11 @@ impl Verdict {
             false => self.nothing,
         };
         if ok == 0 && !nothing {
-            return Err(format!("step failed ({ok} succeeded, {failed} failed)"));
+            let reason = format!("step failed ({ok} succeeded, {failed} failed)");
+            return Err(match self.cancelled {
+                true => format!("{CANCELLED}: {reason}"),
+                false => reason,
+            });
         }
         if self.cancelled {
             return Err(CANCELLED.into());

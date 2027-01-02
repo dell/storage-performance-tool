@@ -268,6 +268,23 @@ def the_end_of_the_run_hides_no_failure(run, work):
 
 
 @case
+def a_time_limit_hides_no_lost_worker(run, work):
+    script = work.with_name("pause.js")
+    script.write_text("""Load.config({"storage": {"driver": {"type": "dummy-mock"}},
+                                       "load": {"op": {"limit": {"count": 50}}, "step": {"id": "first"}}}).run();
+        spt.sleep(60000);""")
+    args = ["--scenario", str(script), "--auto-terminate-seconds=6"]
+    with fleet(work, 2) as workers:
+        r = run([*args, *workers.args])
+        assert r.code == 0 and "the run was stopped at the 6 s deadline" in r.output, r.output
+        home = work / "lost"
+        first = lambda _: (home / "log/first/metrics.total.csv").exists()
+        r = run([*args, *workers.args], directory=home, stop=first, act=workers.kill_one)
+    assert r.code == 1 and "deadline" not in r.output and r.seconds > 5, (r.code, r.seconds, r.output)
+    assert r.params()["lifecycle"]["workload"]["error"] == "worker shutdown unconfirmed", r.params()
+
+
+@case
 def a_refused_run_leaves_nothing(run, work):
     for args, code in ((write(5, "--engine-override=storage.net.timeoutMilliSec=-7"), 2), (["read", "--items-file=none.csv"], 1),
                        (["--scenario", "none.js"], 1)):

@@ -30,9 +30,21 @@ impl Target {
         &self.path
     }
 
-    /// Whether `path` names the same file, in whatever way.
+    /// Whether replacing `path` would replace it. Another link to the same file
+    /// has a life of its own.
     pub fn is(&self, path: &Path) -> bool {
-        Self::at(path).is_ok_and(|other| self.path == other.path || same(&self.found, &other.found))
+        let place = |path: &Path| fs::metadata(directory(path)).ok();
+        let Ok(other) = Self::at(path) else {
+            return false;
+        };
+        let together = || {
+            self.path.file_name() == other.path.file_name()
+                && place(&self.path)
+                    .zip(place(&other.path))
+                    .is_some_and(|(one, other)| same(&one, &other))
+        };
+        self.path == other.path
+            || same(&self.found, &other.found) && (links(&other.found) == 1 || together())
     }
 
     /// Whether it could be replaced now. The file itself can be read-only.
@@ -40,8 +52,9 @@ impl Target {
         new_in(directory(&self.path), ".spt-access-")?.close()
     }
 
-    /// Replace it, and keep its owner and permissions. Somebody else can have
-    /// replaced it in the meantime, perhaps with something newer.
+    /// Replace it, and keep its permissions, and its owner if this process may
+    /// do that. Somebody else can have replaced it in the meantime, perhaps
+    /// with something newer.
     pub fn replace(&self, with: impl FnOnce(&mut fs::File) -> io::Result<()>) -> io::Result<()> {
         put(&self.path, with, |file| {
             keep(file, &self.found)?;
@@ -69,12 +82,23 @@ fn same(_: &fs::Metadata, _: &fs::Metadata) -> bool {
 }
 
 #[cfg(unix)]
+fn links(file: &fs::Metadata) -> u64 {
+    std::os::unix::fs::MetadataExt::nlink(file)
+}
+
+#[cfg(not(unix))]
+fn links(_: &fs::Metadata) -> u64 {
+    1
+}
+
+#[cfg(unix)]
 fn keep(file: &fs::File, old: &fs::Metadata) -> io::Result<()> {
     use std::os::unix::fs::{MetadataExt, fchown};
     let new = file.metadata()?;
     if (new.uid(), new.gid()) != (old.uid(), old.gid()) {
-        fchown(file, Some(old.uid()), Some(old.gid()))
-            .map_err(|e| io::Error::new(e.kind(), format!("cannot keep its owner: {e}")))?;
+        // In a directory that several may write to, the new file has the owner
+        // who made it.
+        let _ = fchown(file, Some(old.uid()), Some(old.gid()));
     }
     // Some file systems have no permissions.
     permit(
@@ -146,7 +170,7 @@ mod tests {
         assert!(target.is(&link) && target.is(&file) && !target.is(&dir.path().join("none")));
         let copy = dir.path().join("copy");
         fs::hard_link(&file, &copy).unwrap();
-        assert!(target.is(&copy));
+        assert!(target.is(&file) && target.is(&link) && !target.is(&copy));
         fs::remove_file(copy).unwrap();
         target.check().unwrap();
         let failed = target.replace(|f| {

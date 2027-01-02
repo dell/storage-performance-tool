@@ -964,10 +964,7 @@ impl Collection {
                 deletes.conclude_entry(entry, removed, &end.summary);
             }
             ok = complete && !stopped && !failed && end.is_good();
-            if complete
-                && !stopped
-                && let Some(reason) = end.error.take()
-            {
+            if complete && let Some(reason) = end.error.take() {
                 writeln!(errors, "{reason}")?;
                 unproven = Some(reason);
             }
@@ -1023,6 +1020,8 @@ impl Collection {
                 CANCELLED
             } else if gap && !stopped {
                 "the listing of a worker is not whole, and its log says why"
+            } else if stopped {
+                "run cancelled: no successful operations"
             } else {
                 "no successful operations"
             };

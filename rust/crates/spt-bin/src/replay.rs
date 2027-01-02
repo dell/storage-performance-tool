@@ -169,11 +169,6 @@ fn check(run: &spt_cli::Run, base: &Config, script: &str, bucket: &str) -> Resul
     if cfg!(not(unix)) && (commands || script.contains(".mkdirs();")) {
         return Err("it prepares item files, which needs Linux or macOS".into());
     }
-    let loads = events.into_iter().filter_map(|event| match event {
-        Event::Load(load) => Some(load),
-        Event::Command(_) | Event::Sleep(_) => None,
-    });
-    let loads: Vec<_> = loads.collect();
     let scenario = Scenario {
         base: base.clone(),
         home: run.output.clone(),
@@ -181,58 +176,132 @@ fn check(run: &spt_cli::Run, base: &Config, script: &str, bucket: &str) -> Resul
         cancel: Arc::default(),
         publish: Arc::new(|_| {}),
     };
+    let mut steps = Vec::new();
+    let mut loads = Vec::new();
+    for event in &events {
+        if let Event::Load(load) = event {
+            let step = scenario.resolve(&load.class, &load.config, &load.appended);
+            steps.push(step.map_err(StepError::message)?);
+            loads.push(load.clone());
+        }
+    }
     if let Some(fleet) = &run.fleet {
         distributed::check(&scenario, run, fleet, &loads).map_err(|(_, e)| e)?;
     } else {
-        loads.iter().try_for_each(|load| {
-            let step = scenario.resolve(&load.class, &load.config, &load.appended);
-            let step = step.and_then(|step| scenario.validated(&step));
+        steps.iter().try_for_each(|step| {
+            let step = scenario.validated(step);
             step.map(drop).map_err(StepError::message)
         })?;
     }
-    loads
-        .iter()
-        .flat_map(|load| &load.config)
-        .try_for_each(|settings| stays(settings, bucket, base, &run.output))
-}
-
-/// Refuse lists of this host that lead to another bucket than that of the
-/// user. An archive can name any file, and a step could delete its objects.
-fn stays(
-    settings: &serde_json::Value,
-    bucket: &str,
-    base: &Config,
-    home: &Path,
-) -> Result<(), String> {
-    let count = settings["storage"]["targetBucket"]["count"].as_u64();
-    let count = count.and_then(|count| usize::try_from(count).ok());
-    let several = count.filter(|count| *count > 1).map(|count| {
-        let names = spt_core::buckets::generated(bucket, count);
-        names.map(|names| names.into_iter().collect::<HashSet<_>>())
-    });
-    let several = several.transpose()?.unwrap_or_default();
-    let item = &settings["item"]["input"]["file"];
-    for list in [item, &settings["load"]["op"]["delete"]["input"]["file"]] {
-        // The steps before it make those of the run.
-        let Some(list) = list
-            .as_str()
-            .filter(|list| !Path::new(list).starts_with(home))
-        else {
-            continue;
-        };
-        let items = spt_data::ItemPlan::existing(base.values(), list)
-            .and_then(spt_data::ItemPlan::open)
-            .map_err(|e| format!("the list {list} {e}"))?;
-        let buckets = items.buckets();
-        let own = |name: &str| matches!(name, "") || name == bucket || several.contains(name);
-        if let Some(other) = buckets.names().iter().find(|name| !own(name)) {
-            return Err(format!(
-                "the list {list} names objects of the bucket {other:?}, and this replay is for \
-                 {bucket:?}"
-            ));
+    let mut lists = Lists {
+        bucket,
+        base,
+        home: &run.output,
+        buckets: HashSet::new(),
+        made: HashSet::new(),
+        parts: Vec::new(),
+    };
+    for step in &steps {
+        let count = step.config.values()["storage"]["targetBucket"]["count"].as_u64();
+        let count = count.and_then(|count| usize::try_from(count).ok());
+        if let Some(count) = count.filter(|count| *count > 1) {
+            let names = spt_core::buckets::generated(bucket, count)?;
+            lists.buckets.extend(names);
+        }
+    }
+    let mut steps = steps.iter();
+    for event in &events {
+        match event {
+            Event::Load(_) => lists.step(steps.next().unwrap().config.values())?,
+            Event::Command(command) => lists.command(command)?,
+            Event::Sleep(_) => {}
         }
     }
     Ok(())
+}
+
+/// Files that are there before a replay. An archive can name any of them, and a
+/// step could delete what a list names. So none may lead to another bucket than
+/// the one of the user.
+struct Lists<'a> {
+    bucket: &'a str,
+    base: &'a Config,
+    home: &'a Path,
+    /// What the steps may use besides it.
+    buckets: HashSet<String>,
+    /// What the replay makes before it uses it.
+    made: HashSet<PathBuf>,
+    /// How the names of more of these begin.
+    parts: Vec<String>,
+}
+
+impl Lists<'_> {
+    fn step(&mut self, settings: &serde_json::Value) -> Result<(), String> {
+        let (item, load) = (&settings["item"], &settings["load"]);
+        for list in [
+            &item["input"]["file"],
+            &load["op"]["delete"]["input"]["file"],
+        ] {
+            if let Some(list) = list.as_str().filter(|list| !list.is_empty()) {
+                self.check(Path::new(list))?;
+            }
+        }
+        if let Some(output) = item["output"]["file"].as_str() {
+            self.made.insert(output.into());
+        }
+        Ok(())
+    }
+
+    fn command(&mut self, command: &spt_js::Command) -> Result<(), String> {
+        let dir = self.home.join(command.cwd.as_deref().unwrap_or_default());
+        let args: Vec<_> = command.argv.iter().map(String::as_str).collect();
+        let (from, to) = match &args[..] {
+            ["cp" | "mv", from, to] => (std::slice::from_ref(from), Some(to)),
+            ["cat", from @ ..] => (from, None),
+            ["split", "-l", _, from, prefix @ ..] => {
+                let prefix = dir.join(prefix.first().unwrap_or(&"x"));
+                self.parts.push(prefix.to_string_lossy().into());
+                (std::slice::from_ref(from), None)
+            }
+            ["shuf" | "sed", .., from] => (std::slice::from_ref(from), None),
+            _ => return Ok(()),
+        };
+        from.iter()
+            .try_for_each(|from| self.check(&dir.join(from)))?;
+        self.made.extend(to.map(|to| dir.join(to)));
+        if let Some(output) = &command.output {
+            let path = self.home.join(&output.path);
+            if output.append {
+                self.check(&path)?;
+            }
+            self.made.insert(path);
+        }
+        Ok(())
+    }
+
+    fn check(&self, list: &Path) -> Result<(), String> {
+        let shown = list.display();
+        let text = list.to_string_lossy();
+        let is_part = |prefix: &String| text.starts_with(&**prefix);
+        let made = self.made.contains(list) || self.parts.iter().any(is_part);
+        // Something else can make a file of the run, or its step fails.
+        if made || list.starts_with(self.home) && !list.exists() {
+            return Ok(());
+        }
+        let items = spt_data::ItemPlan::existing(self.base.values(), &text)
+            .and_then(spt_data::ItemPlan::open)
+            .map_err(|e| format!("the list {shown} {e}"))?;
+        let buckets = items.buckets();
+        let own = |name: &str| ["", self.bucket].contains(&name) || self.buckets.contains(name);
+        if let Some(other) = buckets.names().iter().find(|name| !own(name)) {
+            return Err(format!(
+                "the list {shown} names objects of the bucket {other:?}, and this replay is for \
+                 {:?}",
+                self.bucket
+            ));
+        }
+        Ok(())
+    }
 }
 
 /// A private directory that stays.

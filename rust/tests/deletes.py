@@ -1118,6 +1118,30 @@ def a_cleanup_takes_no_list_of_others(run, work):
 
 
 @case
+def a_time_limit_of_the_run_hides_no_broken_budget(run, work):
+    service = {"driver": {"type": "s3", "limit": {"concurrency": 2}}}
+    given = {"net.node.addrs": "127.0.0.1", "net.node.port": "PORT", "auth.uid": "fixture", "auth.secret": integrity.SECRET,
+             "auth.version": "4"}
+    target = [f"--engine-override=storage.{name}={value}" for name, value in given.items()]
+    with fleet(work, 2) as workers:
+        for i, more in enumerate(([], workers.args)):
+            made, script = work.with_name(f"limited-{i}.csv"), work.with_name(f"limited-{i}.js")
+            write = {"storage": service | {"integrity": {"mode": "metadata", "algorithm": "sha256"}},
+                     "item": {"data": {"size": "10"}, "output": {"path": "/fixture", "file": str(made)}},
+                     "load": {"op": {"limit": {"count": 40}}, "step": {"id": "first"}}}
+            source = {"provenance": "engine_step", "expectedProducerId": "first"}
+            remove = config(made, 1, budget=budget(2), storage=service | {
+                "integrity": {"mode": "metadata", "algorithm": "sha256", "input": source}})
+            script.write_text(f"CreateLoad.config({json.dumps(write)}).run();\nDeleteLoad.config({json.dumps(remove)}).run();\n")
+            # The step is over its budget and still waits for the first answer.
+            r = run(["--scenario", str(script), "--auto-terminate-seconds=2", *target, *more],
+                    damage=lambda op, n, *_: None if op != "DELETE" else "late" if n == 1 else 403)
+            assert r.code == 1 and "run cancelled: Standalone DELETE failed-object budget" in r.output, (more, r.code, r.output[-900:])
+            log = (r.steps[0] / "messages.log").read_text()
+            assert r.steps[0].name == "delete" and "was cancelled; failure-budget status only" in log, log
+
+
+@case
 def a_worker_lost_in_a_cleanup_does_not_change_the_verdict(run, work):
     def damage(op, n, path, version):
         time.sleep(0.1 if op == "DELETE" else 0)

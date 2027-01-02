@@ -146,7 +146,12 @@ impl Ending<'_> {
                 findings.missing
             ))
         } else if self.cancelled {
-            None
+            // The end of a run that was planned hides no breach of the budget.
+            let broken =
+                self.exceeded || tally.broken > 0 || settings.policy.is_exceeded(&tally, None);
+            broken.then(|| {
+                format!("{CANCELLED}: Standalone DELETE failed-object budget: {explained}")
+            })
         } else if early {
             Some(EXHAUSTED.into())
         } else if judged.0 != Outcome::Failed {

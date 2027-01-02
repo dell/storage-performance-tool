@@ -340,15 +340,21 @@ impl Preflight<'_> {
                     .and_then(|steps| execution.phases(run, source, plans(&steps, scenario)?))
             }
         };
-        let closed = rt.block_on(fleet.close()).map_err(|e| failure(e.into()));
-        // A worker that was lost in a phase that only tidies up is no reason
-        // to doubt the result.
-        let expired = || ledger.is_some_and(|ledger| ledger.is_expired(&result));
-        if closed.is_err() && (result.is_err() || spoiled) && !expired() {
-            spt_tui::diagnostic("Worker shutdown could not be confirmed.".to_owned());
+        let Err(reason) = rt.block_on(fleet.close()) else {
             return result;
+        };
+        // The planned end of a run is a good result, but not without a worker.
+        let good = match &result {
+            Ok(()) => true,
+            Err(_) => ledger.is_some_and(|ledger| ledger.is_expired(&result)),
+        };
+        // One that was lost in a phase that only tidies up is no reason to
+        // doubt the result.
+        if good && !spoiled {
+            return Err(failure(reason.into()));
         }
-        result.and(closed)
+        spt_tui::diagnostic("Worker shutdown could not be confirmed.".to_owned());
+        result
     }
 }
 
@@ -407,19 +413,21 @@ impl Execution<'_> {
                 scenario.trusted,
                 scenario.cancel.clone(),
                 |load| {
-                    let step = resolve(
-                        scenario,
-                        run,
-                        self.hosts,
-                        &load.class,
-                        &load.config,
-                        &load.appended,
-                    )
-                    .map_err(StepError::message)?;
-                    let step = admitted(&step, self.admitted)?;
-                    let plan = DistributedStep::validate(&step, &scenario.home)
-                        .map_err(StepError::message)?;
-                    self.execute(plan).map_err(spt_bin::to_script)
+                    let mut execute = || {
+                        let step = resolve(
+                            scenario,
+                            run,
+                            self.hosts,
+                            &load.class,
+                            &load.config,
+                            &load.appended,
+                        );
+                        let step = step.map_err(StepError::message)?;
+                        let step = admitted(&step, self.admitted)?;
+                        let plan = DistributedStep::validate(&step, &scenario.home);
+                        self.execute(plan.map_err(StepError::message)?)
+                    };
+                    execute().map_err(spt_bin::to_script)
                 },
             )
             .map_err(|e| failure(script_error(e)));
