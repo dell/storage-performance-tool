@@ -3,7 +3,7 @@ name: Native Rust
 
 'on':
   push:
-    branches: ["main", "feat/rust-v6-*"]
+    branches: ["main", "v6", "feat/rust-v6-*"]
   pull_request:
   workflow_dispatch:
 
