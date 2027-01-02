@@ -4,6 +4,7 @@ The storage of `integrity.py` answers list requests page by page, and can give
 wrong answers. A selection has to name exactly what the server holds.
 """
 
+import itertools
 import json
 import re
 import time
@@ -421,8 +422,9 @@ def workers_list_everything_together(run, work):
             assert (share["accepted"], share["listed_objects"], share["listed_delete_markers"]) == (5, 45, 0), share
         assert not list(r.steps[0].glob("integrity.*"))
         # One bad page on one worker spoils the selection.
+        bad = itertools.count()
         r = run(read_verify(*workers.args), objects=objects,
-                mode=lambda n, query, text: 503 if n == 20 and "delimiter" not in query else text)
+                mode=lambda n, query, text: 503 if n >= 20 and "delimiter" not in query and next(bad) == 0 else text)
         assert r.code == 1 and not r.count["GET"], r.output
         assert "LIST discovery recorded 1 failed operation(s)" in r.output, r.output
         # Nor is it whole without a name that the probes had shown.

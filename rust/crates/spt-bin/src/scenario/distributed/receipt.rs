@@ -206,13 +206,14 @@ impl Receipt {
         let (ids, ops): (Vec<_>, Vec<_>) = planned.unzip();
         let state = &rows.first().ok_or(INVALID)?["state"];
         // The worker's log says why. Lost lines make a step fail as well, and hide
-        // nothing that it knows of.
+        // nothing that it knows of. Only a listing that selects objects has to
+        // come to its end.
         let cut_short = custody["stop"] == Stop::Script.name();
         let known = counts.found.is_some_and(|found| found.gap);
         let ended = custody["stop"] == Stop::Exhausted.name() && counts.accepted > 0;
         let gap = op == OpType::List
             && state == "FAILED"
-            && (known || cut_short || ended && !counts.lost)
+            && (known || cut_short && expected.integrity.is_some() || ended && !counts.lost)
             && end.terminal;
         // Only the controller judges what became of the objects.
         let removes = expected.deletes.is_some();

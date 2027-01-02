@@ -258,6 +258,7 @@ impl Participant {
                 known @ (driver::paths::CLEANUP
                 | listing::UNREAD
                 | listing::LEFT_OUT
+                | super::CUT_SHORT
                 | spt_data::UNLISTABLE),
             ) => Some(known),
             _ => None,

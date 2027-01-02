@@ -16,6 +16,7 @@ import copies
 import data
 import endpoints
 import integrity
+import language
 import listing
 import lists
 import mixed
@@ -323,6 +324,24 @@ def a_path_can_have_any_sign(run, work):
         assert r.code == 0 and len(rows) == 4 and all(row.path.startswith(begins) for row in rows), (prefix, r.output, rows)
 
 
+def small_files(pid, limit=30_000):
+    resource.prlimit(pid, resource.RLIMIT_FSIZE, (limit, limit))
+
+
+def no_space(workers, limit=30_000):
+    """One of the two workers has no space for its rows. Those of a run before this one can still be there."""
+    def writes(pid):
+        try:
+            return any(integrity.link_of(link).endswith(TRACE) for link in Path(f"/proc/{pid}/fd").iterdir())
+        except OSError:
+            return False
+    until = time.monotonic() + 10
+    while len(found := [pid for pid in integrity.descendants(workers.server.pid) if writes(pid)]) != 2:
+        assert time.monotonic() < until, found
+        time.sleep(0.01)
+    small_files(found[-1], limit)
+
+
 @case
 def nothing_hides_that_rows_are_missing(run, work):
     class Refuses(integrity.Storage):
@@ -333,31 +352,40 @@ def nothing_hides_that_rows_are_missing(run, work):
     for mode in "", "refuses":
         args = data.engine("create", "--load-op-limit-count=1000", INTO, "--item-data-size=1KB", ON, "--output-metrics-average-persist=false")
         r = run(args, mode=mode, handler=Refuses, by=integrity.Run, stop=lambda server: server.requests > 10,
-                act=lambda process: resource.prlimit(process.pid, resource.RLIMIT_FSIZE, (30_000, 30_000)))
+                act=lambda process: small_files(process.pid))
         errors, counts = (r.steps[0] / "errors.log").read_text(), json.loads((r.steps[0] / "custody.json").read_text())
         assert r.code == 1 and LOST in r.output and LOST in errors and counts["lost_lines"] is True, (mode, r.output, errors, counts)
-    # Another reason comes first.
+    # Another reason comes first. The requests take a while, so that both workers are at work when one of them loses its space.
+    class Slow(integrity.Storage):
+        def do_PUT(self):
+            time.sleep(0.005)
+            super().do_PUT()
+
+        def do_GET(self):
+            time.sleep(0.003)
+            super().do_GET()
     args = lambda name, *more: integrity.create(work.with_name(f"{work.name}-made-{name}"), 1000, "--storage-integrity-output-requireExactCount=true", ON,
                                           "--output-metrics-average-persist=false", *more, size="1KB")
     with fleet(work.with_name(f"{work.name}-both"), n=2) as workers:
         for more in [], workers.args:
-            r = run(args(len(more), *more), mode="refuse-some", by=integrity.Run, stop=lambda server: server.requests > 10,
-                    act=lambda process: resource.prlimit(workers.workers()[1] if more else process.pid, resource.RLIMIT_FSIZE, (30_000, 30_000)))
+            r = run(args(len(more), *more), mode="refuse-some", handler=Slow, by=integrity.Run, stop=lambda server: server.requests > 10,
+                    act=lambda process: no_space(workers) if more else small_files(process.pid))
             errors = (r.steps[0] / "errors.log").read_text()
             assert r.code == 1 and "expected 1000 created objects, but 667 succeeded; " + LOST in r.output and LOST in errors, (r.output, errors)
         r = run(args("none", *workers.args), mode="refuses", handler=Refuses, by=integrity.Run, stop=lambda server: server.requests > 10,
-                act=lambda process: resource.prlimit(workers.workers()[1], resource.RLIMIT_FSIZE, (30_000, 30_000)))
+                act=lambda _: no_space(workers))
         errors, missing = (r.steps[0] / "errors.log").read_text(), "expected 1000 created objects, but 0 succeeded"
         assert r.code == 1 and f"no successful operations; {LOST}; {missing}" in r.output and LOST in errors and missing in errors, (r.output, errors)
     args = on("read", listed(work, stored(3000)), None, ON, TIMES)
-    for weak, limit in (False, 30_000), (True, 30_000), (False, 150_000):
+    for weak, limit in (False, 30_000), (True, 100_000), (False, 150_000):
         # Either one of the workers has no space for its files, or the controller has none for theirs, or only for each alone.
         with fleet(work.with_name(f"{work.name}-{weak}-{limit}"), n=2) as workers:
             def act(process):
-                resource.prlimit(workers.workers()[1] if weak else process.pid, resource.RLIMIT_FSIZE, (limit, limit))
-            r = run([*args, *workers.args], objects=stored(3000), stop=lambda server: server.requests > 100, act=act, by=integrity.Run)
+                no_space(workers) if weak else small_files(process.pid, limit)
+            r = run([*args, *workers.args], objects=stored(3000), stop=lambda server: server.requests > 100, act=act, handler=Slow, by=integrity.Run)
         errors = (r.steps[0] / "errors.log").read_text()
         if weak or limit > 30_000:
+            assert LOST in r.output, (r.output, errors, [(file.name, file.stat().st_size) for file in r.steps[0].iterdir()])
             own, counts = [file.read_text() for file in r.steps[0].glob("errors.node-*.log")], r.custody()
             assert r.code == 1 and LOST in r.output and LOST in errors and sum(LOST in text for text in own) == weak and counts["lost_lines"] is True and counts["accepted"] == 3000, (r.output, errors, own)
             lines = [file.read_bytes().count(b"\n") for file in r.steps[0].glob("op.trace.node-*.csv")]
@@ -369,7 +397,7 @@ def nothing_hides_that_rows_are_missing(run, work):
     with fleet(work.with_name(f"{work.name}-list"), n=2) as workers:
         r = run([*lists.lists("--load-op-list-max_keys=1", ON, prefix=prefix, threads=1), *workers.args], objects=lists.named([f"{prefix}{i:04}" for i in range(150)]),
                 mode=lists.slow(0.003), by=lists.Run, stop=lambda server: server.count["LIST"] > 8,
-                act=lambda process: resource.prlimit(workers.workers()[1], resource.RLIMIT_FSIZE, (30_000, 30_000)))
+                act=lambda _: no_space(workers))
     errors = (r.steps[0] / "errors.log").read_text()
     assert r.code == 1 and LOST in errors and "listing" not in errors + r.output and r.custody()["accepted"] == 300, (r.output, errors)
     # But they do not hide that one is not.
@@ -379,9 +407,24 @@ def nothing_hides_that_rows_are_missing(run, work):
         for limit in resource.RLIM_INFINITY, 30_000:
             r = run(listing.discover(work, "--load-op-list-max_keys=1", ON, *workers.args), objects=objects, mode=hide, by=listing.Run,
                     stop=lambda server: server.count["LIST"] > 20,
-                    act=lambda process: resource.prlimit(workers.workers()[1], resource.RLIMIT_FSIZE, (limit, limit)))
+                    act=lambda _: no_space(workers, limit))
             assert r.code == 1 and "the listing of a worker is not whole" in r.output and listing.nothing(selection), (limit, r.output)
             assert (LOST in r.output) == (limit == 30_000) and r.custody()["listing_gap"] is True, (limit, r.output, r.custody())
+    # A listing that the script stops is only too short if it selects objects.
+    source = """const one = ListLoad.config({load: {step: {id: "list"}, op: {list: {max_keys: 1}}}, item: {type: "path", input: {path: "/fixture"},
+        naming: {prefix: "%s"}}}).start();\nexpect(one.await(2000, MILLISECONDS), false);""" % prefix
+    with fleet(work.with_name(f"{work.name}-cut"), n=2) as workers:
+        r = run(language.script(work, source, "--storage-driver-limit-concurrency=1", ON, *workers.args), objects=lists.named([f"{prefix}{i:04}" for i in range(2000)]),
+                mode=lists.slow(0.003), by=lists.Run, stop=lambda server: server.count["LIST"] > 8, act=lambda _: no_space(workers))
+        assert r.code == 1 and LOST in r.output and "listing" not in r.output, r.output
+        selection = Path(f"{work}-stopped.csv")
+        source = """const one = ListLoad.config({load: {step: {id: "list"}, op: {list: {max_keys: 1}}}, storage: {integrity: {mode: "metadata"}},
+            item: {type: "path", input: {path: "/fixture"}, output: {file: "%s"}}}).start();\nexpect(one.await(1000, MILLISECONDS), false);""" % selection
+        r = run(language.script(work, source, ON, *workers.args), objects=listing.named([f"d{i}/{j:03}" for i in range(5) for j in range(999)]),
+                mode=lambda *more: time.sleep(0.003) or more[-1], by=listing.Run)
+    logs = [path.read_text() for path in r.steps[0].glob("errors.node-*.log")]
+    assert r.code == 1 and "the listing of a worker is not whole" in r.output and listing.nothing(selection), r.output
+    assert len(logs) == 2 and all("the scenario stopped a LIST that selects objects before its end" in log for log in logs), logs
 
 
 @case
