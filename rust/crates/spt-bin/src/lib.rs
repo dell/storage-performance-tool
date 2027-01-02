@@ -30,7 +30,10 @@ const UNRECONCILED: &str = "run cancelled with unreconciled operations";
 /// Whether a step of a cancelled run says with this only that it has stopped.
 /// What was under way then says so in its own words.
 pub fn is_cancellation(error: &str) -> bool {
-    error == "cancelled" || error.ends_with(" cancelled")
+    let preparations = ["preparation", "start", "input"];
+    let mut stopped = preparations.iter().map(|what| format!(" {what} cancelled"));
+    ["cancelled", CANCELLED, spt_js::CANCELLED].contains(&error)
+        || stopped.any(|end| error.ends_with(&end))
 }
 
 /// The error of a step for its script, which has a text of its own for a
@@ -93,6 +96,8 @@ mod tests {
         }
         for (text, cancel) in [
             (UNRECONCILED, &cancelled),
+            ("item.type data is required, not cancelled", &cancelled),
+            (spt_cluster::fleet::UNSEARCHED, &cancelled),
             ("run cancelled: no successful operations", &cancelled),
             ("worker preparation cancelled", &running),
         ] {

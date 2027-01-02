@@ -32,6 +32,8 @@ const LOST: &str = "worker session lost";
 /// An [Observer] can know more about it.
 pub const BUCKETS: &str = "worker target bucket check failed";
 pub const REJECTED: &str = "worker rejected step preparation";
+/// Nobody knows whether any of the objects is missing.
+pub const UNSEARCHED: &str = "run cancelled before the step had looked for all its objects";
 
 /// What a participant said about its step.
 #[derive(Clone, Debug)]
@@ -393,7 +395,10 @@ impl<S: Session> Fleet<S> {
             // Nobody knows how long it takes to look for all objects.
             let admission = Admission::new(None, &cancel);
             let missing = search(&members[..n], &admission).await;
-            ready = missing.map(|missing| observer.withheld.store(missing, Ordering::Release));
+            ready = match cancel.load(Ordering::Acquire) {
+                true => Err(UNSEARCHED),
+                false => missing.map(|missing| observer.withheld.store(missing, Ordering::Release)),
+            };
         }
         if ready.is_err() || cancel.load(Ordering::Acquire) {
             // Close prepared sessions explicitly. Dropping a local worker

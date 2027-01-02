@@ -237,6 +237,12 @@ def a_time_limit_of_the_run_is_a_planned_end(run, work):
             assert r.code == 0 and "the run was stopped at the 3 s deadline" in r.output, r.output
             assert r.params()["lifecycle"]["workload"] == {"state": "STOPPED"}, r.params()
             assert r.warnings() == ["The run was stopped before its end"], r.output
+    # A run that has not begun to work has no result.
+    items = work.with_name("many.csv")
+    items.write_text("fixture/a,0,1,0/0\n" * 3_000_000)
+    r = run(["read", f"--items-file={items}", "-n", "1", "--auto-terminate-seconds=1"])
+    assert r.code == 1 and "the 1 s deadline was over before the first step began" in r.output, r.output
+    assert not r.steps and not r.count, r.count
     # It does not hide a failure, and nothing is proved before its end.
     items = work.with_name("limit.csv")
     items.write_text("fixture/none,0,1024,0/0\n")

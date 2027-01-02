@@ -117,9 +117,10 @@ exactly the directory of the run. It has these files:
   of a run that was stopped does not depend on its summary.
 - `--auto-terminate-seconds N` stops the whole run after N seconds, or that long
   after the workers have started. The run then exits 0 if none of its phases has only
-  failures, every request got its result within the drain time, no delete step broke its
-  failure budget and no worker was lost. A verification exits 1, as it has not checked
-  all objects.
+  failures, every request got its result within the drain time and no worker was lost.
+  It exits 1 if a delete step has broken its failure budget, found kept objects, run out
+  of objects before its time or not yet looked for all its objects, or if no step has
+  begun. So does a verification, as it has not checked all objects.
 - A step that ended early says why, for example because of its failure limit.
   v6 takes the reason from `custody.json`. v5 infers it from the limits and counts.
 - With S3-RDMA, the phase has a line with the requests that moved their payload

@@ -45,6 +45,9 @@ pub(crate) struct Marks(Box<[AtomicU8]>);
 impl Marks {
     /// The bits of a fate. Those of each phase follow.
     const FATE: u8 = 3;
+    /// The object was there after the last request, and no later look has shown
+    /// that it is gone.
+    const KEPT: u8 = 1 << 6;
 
     pub fn new(rows: u64) -> Self {
         Self((0..rows).map(|_| AtomicU8::new(0)).collect())
@@ -59,7 +62,7 @@ impl Marks {
     /// The same of an engine that only looked in these phases.
     pub fn seen(looks: Vec<u8>, phases: [bool; 2]) -> Option<Self> {
         let [before, after] = phases.map(|looked| if looked { 3 } else { 0 });
-        let known = before << 2 | after << 4;
+        let known = before << 2 | after << 4 | if phases[1] { Self::KEPT } else { 0 };
         (looks.iter())
             .all(|look| look & !known == 0)
             .then(|| Self(looks.into_iter().map(AtomicU8::new).collect()))
@@ -106,6 +109,20 @@ impl Marks {
 
     pub(crate) fn see(&self, row: u64, phase: Phase, presence: Presence) {
         self.set(row, 2 + 2 * phase as u32, presence as u8);
+        let mark = &self.0[row as usize];
+        match presence {
+            Presence::Present if phase == Phase::After => mark.fetch_or(Self::KEPT, Relaxed),
+            Presence::Absent if phase == Phase::After => mark.fetch_and(!Self::KEPT, Relaxed),
+            _ => return,
+        };
+    }
+
+    /// How many objects the service has kept, although it said they are gone.
+    /// An unclear answer later does not change that.
+    pub fn kept(&self) -> u64 {
+        let rows = (0..self.len()).filter(|row| self.fate(*row) == Fate::Accepted);
+        rows.filter(|row| self.0[*row as usize].load(Relaxed) & Self::KEPT != 0)
+            .count() as u64
     }
 
     /// How many objects had each fate, by what was found afterwards.
@@ -307,8 +324,12 @@ mod tests {
         assert!(marks.is_open(1, Phase::After) && !marks.is_open(1, Phase::Before));
         marks.see(1, Phase::After, Presence::Present);
         assert!(marks.is_open(1, Phase::After));
+        marks.see(1, Phase::After, Presence::Unresolved);
+        assert_eq!((marks.kept(), marks.looks()[1] >> 2), (1, 0b11110));
+        assert!(Marks::seen(marks.looks(), [true, true]).is_some());
+        assert!(Marks::seen(marks.looks(), [true, false]).is_none());
         marks.see(1, Phase::After, Presence::Absent);
-        assert!(!marks.is_open(1, Phase::After));
+        assert!(!marks.is_open(1, Phase::After) && marks.kept() == 0);
         assert_eq!(marks.fate(1), Fate::Accepted);
         assert_eq!(marks.presence(1, Phase::Before), Presence::Present);
         assert_eq!(marks.presence(0, Phase::After), Presence::Unseen);

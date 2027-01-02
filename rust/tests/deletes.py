@@ -1131,34 +1131,41 @@ def a_time_limit_of_the_run_hides_no_broken_budget(run, work):
                      "item": {"data": {"size": "10"}, "output": {"path": "/fixture", "file": str(made)}},
                      "load": {"op": {"limit": {"count": 40}}, "step": {"id": "first"}}}
             source = {"provenance": "engine_step", "expectedProducerId": "first"}
-            remove = config(made, 1, budget=budget(2), storage=service | {
-                "integrity": {"mode": "metadata", "algorithm": "sha256", "input": source}})
-            script.write_text(f"CreateLoad.config({json.dumps(write)}).run();\nDeleteLoad.config({json.dumps(remove)}).run();\n")
+
+            def stopped(damage, time="0", **settings):
+                """A run of 2 s that creates objects and deletes them like that."""
+                for old in made.parent.glob(made.stem + "*"):
+                    old.unlink()
+                remove = config(made, 1, budget=budget(2), storage=service | {
+                    "integrity": {"mode": "metadata", "algorithm": "sha256", "input": source}})
+                remove["load"]["op"]["delete"] |= settings | {"duration": time != "0"}
+                remove["load"]["step"]["limit"] = {"time": time}
+                script.write_text(f"CreateLoad.config({json.dumps(write)}).run();\nDeleteLoad.config({json.dumps(remove)}).run();\n")
+                r = run(["--scenario", str(script), "--auto-terminate-seconds=2", *target, *more], damage=damage)
+                assert r.code == 1, (more, r.output[-900:])
+                return r
             # The step is over its budget and still waits for the first answer.
-            r = run(["--scenario", str(script), "--auto-terminate-seconds=2", *target, *more],
-                    damage=lambda op, n, *_: None if op != "DELETE" else "late" if n == 1 else 403)
-            assert r.code == 1 and "run cancelled: Standalone DELETE failed-object budget" in r.output, (more, r.code, r.output[-900:])
+            r = stopped(lambda op, n, *_: None if op != "DELETE" else "late" if n == 1 else 403)
+            assert "run cancelled: Standalone DELETE failed-object budget" in r.output, r.output[-900:]
             log = (r.steps[0] / "messages.log").read_text()
             assert r.steps[0].name == "delete" and "was cancelled; failure-budget status only" in log, log
             # The objects are still there. The first worker waits for an answer, and the other knows it for certain.
-            made.unlink()
-            for old in made.parent.glob(made.stem + "*.complete.json"):
-                old.unlink()
-            remove["load"]["op"]["delete"] |= AFTER | {"verificationTimeoutMillis": 300 if more else 20000}
-            script.write_text(f"CreateLoad.config({json.dumps(write)}).run();\nDeleteLoad.config({json.dumps(remove)}).run();\n")
-            r = run(["--scenario", str(script), "--auto-terminate-seconds=2", *target, *more],
-                    damage=lambda op, n, *_: None if op != "DELETE" else "late" if n == 1 and more else "kept")
-            assert r.code == 1 and "run cancelled: Standalone DELETE post-verification reported" in r.output, r.output[-900:]
-            # Nothing has failed while the step still looks for its objects.
-            remove["load"]["op"]["delete"] |= {"postVerification": False, "preValidation": True,
-                                               "verificationTimeoutMillis": 20000}
-            for old in made.parent.glob(made.stem + "*"):
-                if old.suffix != ".js":
-                    old.unlink()
-            script.write_text(f"CreateLoad.config({json.dumps(write)}).run();\nDeleteLoad.config({json.dumps(remove)}).run();\n")
-            r = run(["--scenario", str(script), "--auto-terminate-seconds=2", *target, *more],
-                    damage=lambda op, *_: time.sleep(1) if op == "HEAD" else None)
-            assert r.code == 0 and "the run was stopped at the 2 s deadline" in r.output, (more, r.code, r.output[-900:])
+            r = stopped(lambda op, n, *_: None if op != "DELETE" else "late" if n == 1 and more else "kept",
+                        **AFTER | {"verificationTimeoutMillis": 300 if more else 20000})
+            assert "run cancelled: Standalone DELETE post-verification reported" in r.output, r.output[-900:]
+            # Later looks without an answer do not change that.
+            if not more:
+                r = stopped(lambda op, n, *_: "kept" if op == "DELETE" else 500 if op == "HEAD" and n > 40 else None,
+                            **AFTER | {"verificationTimeoutMillis": 20000})
+                assert "run cancelled: Standalone DELETE post-verification reported" in r.output, r.output[-900:]
+            # There were too few objects for the time.
+            r = stopped(lambda op, *_: time.sleep(3) if op == "HEAD" else None, time="30s",
+                        **AFTER | {"verificationTimeoutMillis": 20000})
+            assert "run cancelled: Standalone DELETE inventory slice exhausted" in r.output, r.output[-900:]
+            # Nobody knows yet whether all objects are there.
+            r = stopped(lambda op, n, *_: None if op != "HEAD" else 404 if n == 3 else time.sleep(2.5) if n > 3 else None,
+                        preValidation=True, verificationTimeoutMillis=20000)
+            assert "run cancelled before the step had looked for all its objects" in r.output, r.output[-900:]
             assert not r.count["DELETE"] and len(r.objects) == 40, (r.count, r.output)
 
 

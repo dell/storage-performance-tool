@@ -60,7 +60,7 @@ impl Findings {
     }
 
     /// Objects that the service said are gone, and a later look found.
-    pub fn kept(&self) -> u64 {
+    fn kept(&self) -> u64 {
         self.after(Fate::Accepted, Presence::Present)
     }
 

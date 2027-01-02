@@ -11,7 +11,7 @@ use crate::driver::{
     },
     paths::Bound,
 };
-use spt_cluster::session::Progress;
+use spt_cluster::{fleet::UNSEARCHED, session::Progress};
 use spt_integrity::{Completion, publish::unnamed};
 use std::{path::Path, time::Duration};
 
@@ -154,15 +154,18 @@ impl Ending<'_> {
             // The end of a run that was planned hides no breach of the budget,
             // and nothing that an engine has found out before it. An object
             // may not be gone at the first look, but then nobody knows better.
+            let kept: u64 = parts().map(|part| part.marks.kept()).sum();
             let broken =
                 self.exceeded || tally.broken > 0 || settings.policy.is_exceeded(&tally, None);
             let wrong = |part: &Part| !Findings::of(part.marks, settings.before).is_good();
-            if findings.kept() > 0 || parts().any(|part| part.looked && wrong(part)) {
+            if kept > 0 || parts().any(|part| part.looked && wrong(part)) {
                 Some(format!("{CANCELLED}: {UNCONFIRMED}"))
             } else if broken {
                 Some(format!(
                     "{CANCELLED}: Standalone DELETE failed-object budget: {explained}"
                 ))
+            } else if early {
+                Some(format!("{CANCELLED}: {EXHAUSTED}"))
             } else if !self.known {
                 Some(format!("{CANCELLED}: {UNSETTLED}"))
             } else {
@@ -208,7 +211,13 @@ fn look(
     cancel: &AtomicBool,
 ) -> Result<(), String> {
     let deletes = plan.deletes.as_ref().expect("a step that deletes");
-    if let Some(warning) = presence::look(client, plan, phase, lanes, cancel)? {
+    let looked = presence::look(client, plan, phase, lanes, cancel);
+    let looked = looked.map_err(|reason| match phase {
+        // Some may be missing, and nobody has judged that yet.
+        Phase::Before if cancel.load(Relaxed) => UNSEARCHED.into(),
+        _ => reason,
+    });
+    if let Some(warning) = looked? {
         deletes.warnings.lock().unwrap().push(warning);
     }
     Ok(())

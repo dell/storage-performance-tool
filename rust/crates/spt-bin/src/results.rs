@@ -171,6 +171,13 @@ pub fn conclude(
         index.is_ok_and(|index| !index.steps.is_empty())
     };
     if known.is_empty() && !found_any() {
+        let result = match limited {
+            true => Err(failure(format!(
+                "auto-terminate: the {} s deadline was over before the first step began",
+                run.auto_terminate_seconds
+            ))),
+            false => result,
+        };
         let (result, proof) = verification::conclude(rt, run, result);
         return (result, proof.unwrap_or_default());
     }
