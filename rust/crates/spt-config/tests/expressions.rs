@@ -171,7 +171,10 @@ fn local_environment_is_explicit_and_isolated() {
     }
     let mut local = Config::load_local().unwrap();
     assert_eq!(prefix(&mut local, NONDETERMINISTIC[5]), "fixture");
-    assert_eq!(prefix(&mut local, "env:get('LOAD_STEP_ID')"), "%{1+1}");
+    // Nobody evaluates what a variable has.
+    let nested = json!({"item":{"naming":{"prefix":"%{env:get('LOAD_STEP_ID')}"}}});
+    let reason = local.merge(&nested).unwrap_err();
+    assert!(reason.contains("gives another one"), "{reason}");
     assert_eq!(prefix(&mut local, "env:get('S3_REGION')"), "");
     let mut step = local.clone();
     let overlay = json!({"item":{"output":{"path":"/%{env:get('S3_BUCKET')}"},"naming":{"seed":"%{int64:xor(env:get('COUNT_LIMIT'),1)}"}}});
@@ -203,17 +206,23 @@ fn local_environment_is_explicit_and_isolated() {
         "/a/%{'#'}%{'{1'}}",
         "/a/%{'$'}{1}",
         "/a/%{'${1}'}",
+        "/%{'%'}{'b'}/${1}",
+        "/%{'%{1}'}/${1}",
+        "/%{'%'}{'b'}",
     ] {
-        let mut step = step.clone();
         for overlay in [
             json!({"item":{"output":{"path":text}}}),
             json!({"item":{"naming":{"prefix":text}}}),
         ] {
+            let mut step = step.clone();
             let merged = step.merge(&overlay);
             let all = merged.and_then(|()| step.settle_output(&mut HashMap::new()));
+            let reason = all.unwrap_err();
+            // An expression ends at the first brace, also within a text.
+            let whole = !text.contains("1}'}");
             assert!(
-                all.is_err_and(|e| e.contains("invalid configuration expression")),
-                "{text}"
+                reason.contains("expression gives another one") == whole,
+                "{text}: {reason}"
             );
         }
     }

@@ -980,9 +980,9 @@ def settings_are_checked_before_any_request(run, work):
             ("storage.net.http.headers.x-amz-checksum-crc32 cannot be combined", [f"{header}-x-amz-checksum-crc32=1", *checksum("sha1")]),
             ("storage.net.http.headers.X-Own has characters that a header cannot have", [f"{header}-X-Own=\u00fc"]),
             ("unsupported configuration expression in storage.net.http.headers.X-Own", [f"{header}-X-Own=#{{date:now()}}"]),
-            *(("an expression in storage-net-http-headers gives another one", [f"{header}-X-Own=%{{'{mark}'}}{{1}}"])
+            *(("a configuration expression gives another one in storage-net-http-headers", [f"{header}-X-Own=%{{'{mark}'}}{{1}}"])
               for mark in "$#%"),
-            ("an expression in storage-net-http-uri-args gives another one", ["--storage-net-http-uri-args-a=%{'%'}{1+1}"]),
+            ("a configuration expression gives another one in storage-net-http-uri-args", ["--storage-net-http-uri-args-a=%{'%'}{1+1}"]),
             ("a header in storage.net.http.headers is set by SPT itself", [f"{header}-X-Amz-Date=${{1}}"]),
             ("unsupported configuration expression in storage.net.http.uri.args", ["--storage-net-http-uri-args-a=${b}"]),
             ("storage.net.http.uri.args has an argument that only SPT itself sends", ["--storage-net-http-uri-args-a=${'1&tagging'}"]),

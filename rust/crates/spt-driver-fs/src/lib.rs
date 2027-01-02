@@ -95,16 +95,21 @@ pub fn copy(source: &str, path: &str, size: u64, stop: &AtomicBool) -> Result<u6
     let mut file = file.map_err(to("open", path))?;
     // Only now is it sure where the path leads, as it can have had directories
     // that were missing.
-    let free = file.metadata().and_then(|there| {
-        if is_same(source, &about, path, &there) {
-            return other("the copy would replace it, as it has the same place");
-        }
+    match is_same(&from, &file) {
+        Ok(true) => other("the copy would replace it, as it has the same place"),
+        same => same.map(|_| ()),
+    }
+    .map_err(to("copy", source))?;
+    let empty = || {
+        let there = file.metadata()?;
+        // To open the file can have taken until after the stop.
+        go_on(stop)?;
         match there.is_file() && there.len() > 0 {
             true => file.set_len(0),
             false => Ok(()),
         }
-    });
-    free.map_err(to("copy", source))?;
+    };
+    empty().map_err(to("write", path))?;
     let mut done = 0;
     while done < size {
         // The system moves the bytes on its own if it can.
@@ -120,17 +125,35 @@ pub fn copy(source: &str, path: &str, size: u64, stop: &AtomicBool) -> Result<u6
     Ok(done)
 }
 
-/// Whether both paths lead to one file.
-#[cfg(unix)]
-fn is_same(_: &str, a: &std::fs::Metadata, _: &str, b: &std::fs::Metadata) -> bool {
-    use std::os::unix::fs::MetadataExt;
-    (a.dev(), a.ino()) == (b.dev(), b.ino())
+/// Whether both are one file, whatever their paths are.
+fn is_same(a: &File, b: &File) -> io::Result<bool> {
+    Ok(identity(a)? == identity(b)?)
 }
 
-#[cfg(not(unix))]
-fn is_same(a: &str, _: &std::fs::Metadata, b: &str, _: &std::fs::Metadata) -> bool {
-    let whole = std::fs::canonicalize;
-    whole(a).is_ok_and(|a| whole(b).is_ok_and(|b| a == b))
+#[cfg(unix)]
+fn identity(file: &File) -> io::Result<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    let about = file.metadata()?;
+    Ok((about.dev(), about.ino()))
+}
+
+#[cfg(windows)]
+fn identity(file: &File) -> io::Result<(u32, u32, u32)> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle,
+    };
+    // SAFETY: the structure only has numbers.
+    let mut about: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+    // SAFETY: the handle is that of an open file, and the structure is ours.
+    match unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut about) } {
+        0 => Err(io::Error::last_os_error()),
+        _ => Ok((
+            about.dwVolumeSerialNumber,
+            about.nFileIndexHigh,
+            about.nFileIndexLow,
+        )),
+    }
 }
 
 /// Open a file to write it, `empty` or with what is there.
@@ -452,12 +475,15 @@ mod tests {
         assert!(fail(&from, &to, size + 1).ends_with("it has fewer bytes than its list says"));
         assert!(fail(&at(""), &to, 0).ends_with("it is not a regular file"));
         assert!(fail(&at("none"), &to, 0).starts_with("cannot open "));
+        std::fs::hard_link(&from, at("twin")).unwrap();
+        let mut paths = vec!["a", "./a", "twin"];
         #[cfg(unix)]
-        std::os::unix::fs::symlink(&from, at("link")).unwrap();
-        #[cfg(not(unix))]
-        std::fs::hard_link(&from, at("link")).unwrap();
-        // The last one only leads there once its directory exists.
-        for path in ["a", "./a", "link", "none/../a"] {
+        {
+            std::os::unix::fs::symlink(&from, at("link")).unwrap();
+            // The last one only leads there once its directory exists.
+            paths.extend(["link", "none/../a"]);
+        }
+        for path in paths {
             let text = fail(&from, &at(path), 5);
             assert!(text.ends_with("as it has the same place"), "{text}");
         }

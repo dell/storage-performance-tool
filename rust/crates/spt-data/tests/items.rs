@@ -1095,6 +1095,164 @@ fn a_changed_object_is_in_its_list_once() {
 }
 
 #[test]
+fn no_copy_takes_the_place_of_another_object() {
+    let manifest = |rows: &str| format!("bucket,key,size,version_id\n{rows}");
+    let (name, source) = (
+        Some("would have the same name"),
+        Some("would replace another"),
+    );
+    let nested = "a,0,3,0/0\nsub/a,1,3,0/0\n";
+    for (driver, versions, from, into, list, refused) in [
+        ("s3", false, "/b", "/c", nested.into(), None),
+        ("s3", false, "/b", "/b/sub", nested.into(), source),
+        ("s3", true, "/b", "/b/sub", nested.into(), source),
+        // The older version stays.
+        (
+            "s3",
+            true,
+            "/b",
+            "/b/sub",
+            nested.replace("sub/a", "sub/a~v"),
+            None,
+        ),
+        ("s3", false, "b", "b/sub", nested.into(), source),
+        // An earlier run has made the second one, which is no longer copied.
+        (
+            "s3",
+            false,
+            "/b",
+            "/b/c",
+            "/b/a,0,3,0/0\n/b/c/b/a,1,3,0/0\n".into(),
+            None,
+        ),
+        // This is the same one.
+        (
+            "s3",
+            false,
+            "/b",
+            "/c",
+            "a,0,3,0/0\n/b/a,1,3,0/0\n".into(),
+            None,
+        ),
+        (
+            "s3",
+            false,
+            "/b",
+            "/c",
+            "a,0,3,0/0\n/c/a,1,3,0/0\n".into(),
+            name,
+        ),
+        (
+            "s3",
+            false,
+            "/b",
+            "/c",
+            manifest("aa,x,9,\nbb,y,9,\n"),
+            None,
+        ),
+        (
+            "s3",
+            false,
+            "/b",
+            "/c",
+            manifest("aa,x,9,\nbb,x,9,\n"),
+            name,
+        ),
+        (
+            "s3",
+            false,
+            "/b",
+            "/c",
+            manifest("aa,x,9,1\naa,x,9,2\n"),
+            name,
+        ),
+        (
+            "s3",
+            true,
+            "/b",
+            "/c",
+            manifest("aa,x,9,1\naa,x,9,2\n"),
+            None,
+        ),
+        (
+            "s3",
+            true,
+            "/b",
+            "/c",
+            "a~1,0,3,0/0\na~2,1,3,0/0\n".into(),
+            None,
+        ),
+        ("fs", false, "/d", "/e", nested.into(), None),
+        ("fs", false, "/d", "/d/sub", nested.into(), source),
+        ("fs", false, "/d", "//d/./sub/", nested.into(), source),
+        (
+            "fs",
+            false,
+            "/d/.",
+            "/d/sub",
+            "/d/a,0,3,0/0\n/d/sub/a,1,3,0/0\n".into(),
+            None,
+        ),
+        (
+            "fs",
+            false,
+            "/d",
+            "/d/.",
+            "/d/a,0,3,0/0\n/d/b,1,3,0/0\n".into(),
+            None,
+        ),
+        (
+            "fs",
+            false,
+            "/d",
+            "/e",
+            manifest("aa,x,9,\nbb,x,9,\n"),
+            name,
+        ),
+    ] {
+        let input = Input::new(list.as_bytes());
+        let config = json!({"item":{"input":{"file":input.0,"path":from},"output":{"path":into}},
+            "storage":{"driver":{"type":driver},"object":{"versioning":versions}}});
+        let case = format!("{driver} {versions} {from} {into} {list}");
+        let mut plan = ItemPlan::parse(&config, "CREATE").unwrap();
+        plan.copied(driver == "fs");
+        match (plan.open(), refused) {
+            (Ok(_), None) => {}
+            (Err(reason), Some(text)) => {
+                assert!(reason.to_string().contains(text), "{case}{reason}");
+            }
+            (opened, _) => panic!("{case}{:?}", opened.err().map(|e| e.to_string())),
+        }
+        // New objects with these names have no sources.
+        let mut plan = json!(config);
+        plan["item"]["input"]["path"] = json!("");
+        let mut plan = ItemPlan::parse(&plan, "CREATE").unwrap();
+        plan.copied(driver == "fs");
+        assert!(plan.open().is_ok(), "{case}");
+    }
+}
+
+#[test]
+fn paths_of_files_have_several_texts() {
+    for (name, path, inside) in [
+        ("/a/b", "/a", true),
+        ("/a/b", "//a/./", true),
+        ("/./a//b", "/a/b", true),
+        ("/ab", "/a", false),
+        ("/a", "/a/b", false),
+        ("/a", "/", true),
+        ("a/b", "a//", true),
+        ("a", "/", false),
+        ("/a", "a", false),
+        // These are two directories if the first one is part of a name.
+        ("a/b", "./a", false),
+        ("./a/b", "./a", true),
+    ] {
+        assert_eq!(spt_data::is_in(name, path), inside, "{name} {path}");
+    }
+}
+
+#[test]
 fn generated_names_can_repeat() {
     let plan = |kind: &str, seed: i64, step: i64, radix: u32, length: u32| {
         let naming = json!({"type":kind,"seed":seed,"step":step,"radix":radix,"length":length,"prefix":"/b/"});

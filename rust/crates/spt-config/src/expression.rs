@@ -12,6 +12,7 @@ use time::OffsetDateTime;
 pub(super) const LIMIT: usize = 16 * 1024;
 const INVALID: &str = "invalid configuration expression";
 const UNSUPPORTED: &str = "unsupported configuration expression";
+const NESTED: &str = "a configuration expression gives another one";
 const TOO_LARGE: &str = "configuration expression exceeds limit";
 type Result<T> = std::result::Result<T, &'static str>;
 
@@ -88,14 +89,14 @@ pub(super) fn settle(text: &str, env: &Environment) -> Result<String> {
     Ok(out)
 }
 
-/// Append what an expression gave. It is no expression, also not together with the
-/// text on both sides of it, as somebody would evaluate that later.
+/// Append what an expression gave. It is no expression or a part of one, also not
+/// together with the text on both sides of it, as somebody would evaluate that later.
 fn put(out: &mut String, value: &str, tail: &str) -> Result<()> {
     let joins = |text: &str, next: &str| text.ends_with(['$', '#', '%']) && next.starts_with('{');
     let before = joins(out, value);
     out.push_str(value);
     if before || joins(out, tail) || spt_core::buckets::has_marker(value) {
-        return Err(INVALID);
+        return Err(NESTED);
     }
     Ok(())
 }
@@ -127,7 +128,7 @@ pub(super) fn resolve(input: &str, seed: bool, env: &Environment) -> Result<Valu
             };
         }
         out.push_str(prefix);
-        out.push_str(&result.text()?);
+        put(&mut out, &result.text()?, suffix)?;
         if out.len() > LIMIT {
             return Err(TOO_LARGE);
         }
@@ -136,10 +137,6 @@ pub(super) fn resolve(input: &str, seed: bool, env: &Environment) -> Result<Valu
     out.push_str(rest);
     if out.len() > LIMIT {
         return Err(TOO_LARGE);
-    }
-    // What the expressions gave is a plain text.
-    if dynamic(&out) {
-        return Err(INVALID);
     }
     Ok(Value::String(out))
 }

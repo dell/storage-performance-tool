@@ -5,8 +5,11 @@ signature of every request, so also what a copy says about its source.
 """
 
 import csv
+import fcntl
 import os
 import re
+import signal
+import threading
 import time
 from pathlib import Path
 from urllib.parse import parse_qs, unquote
@@ -389,6 +392,35 @@ def a_manifest_says_which_versions_to_copy(run, work):
         assert copied == {path: versions[0][0] for path, versions in r.objects.items()}, copied
 
 
+@case
+def no_copy_takes_the_place_of_another_object(run, work):
+    listed, = names(work, "listed")
+    at = lambda *each: {f"/{path}": [("", data, {})] for path, data in each}
+    nested = at(("fixture/a", b"abc"), ("fixture/sub/a", b"XYZ"))
+    versions = {"/fixture/k": [("v1", b"old", {}), ("v2", b"newest", {})]}
+    head, rows_ = "bucket,key,size,version_id\n", "a,0,3,0/0\nsub/a,1,3,0/0\n"
+    both = head + "fixture,k,3,v1\nfixture,k,6,v2\n"
+    name, source = "several objects whose copies would have the same name", "would replace another one that the step copies too"
+    with fleet(work, n=2) as workers:
+        for by in (Run, by_sdk(Here)):
+            for more in ([], workers.args):
+                for objects, text, into, reason in (
+                        (nested, rows_, "/fixture/sub", source), (versions, both, "/other", name),
+                        (at(("fixture/k", b"old"), ("other/k", b"new")), head + "fixture,k,3,\nother,k,3,\n", "/other/new", name)):
+                    listed.write_text(text)
+                    r = run(copy(f"--item-input-file={listed}", *more, into=into), objects=objects, by=by)
+                    assert r.code == 1 and reason in r.output and not r.count["COPY"] and r.objects == objects, (r.output, r.count)
+    # Each copy gets its own version here.
+    listed.write_text(both)
+    r = run(copy(f"--item-input-file={listed}", "--storage-object-versioning=true", into="/other"), objects=versions, mode=Has(versioning="Enabled"))
+    assert r.code == 0 and r.done() == (2, 0, 9) and {data for _, data, _ in r.objects["/other/k"]} == {b"old", b"newest"}, (r.output, r.objects)
+    # Copies of an earlier run are not copied, but replaced.
+    objects = at(("fixture/a", b"new"), ("fixture/c/fixture/a", b"old"))
+    listed.write_text("/fixture/a,0,3,0/0\n/fixture/c/fixture/a,1,3,0/0\n")
+    r = run(copy(f"--item-input-file={listed}", into="/fixture/c"), objects=objects)
+    assert r.code == 0 and r.done() == (1, 1, 3) and held(r, "/fixture/c/") == {"fixture/a": b"new"}, (r.output, r.objects)
+
+
 class Here:
     """This suite for `by_sdk`."""
     Run = Run
@@ -495,7 +527,7 @@ def files_are_found_and_copied(run, work):
     r = run(fs(copy(f"--item-input-file={out}", path=top, into=top)))
     assert r.code == 1 and r.done() == (0, 2, 0) and (top / "other").read_bytes() == b"abc", (r.output, r.says())
     # Other texts for the same directory.
-    for into in (f"{top}//", f"/{top}/", f"{work.parent}//{top.name}"):
+    for into in (f"{top}//", f"/{top}/", f"{work.parent}//{top.name}", f"{top}/.", f"{work.parent}/./{top.name}"):
         r = run(fs(copy(path=top, into=into)))
         assert r.code == 2 and "or one of its parent directories: each copy" in r.output, r.output
         r = run(fs(copy(f"--item-input-file={out}", path=top, into=into)))
@@ -505,10 +537,41 @@ def files_are_found_and_copied(run, work):
     r = run(fs(copy(f"--item-input-file={out}", path=top, into=f"{top}/absent/..")))
     assert r.code == 1 and (top / "other").read_bytes() == b"abc" and "as it has the same place" in r.says(), (r.output, r.says())
     (top / "absent").rmdir()
+    # Nor can one file take the place of another.
+    (top / "below/other").write_bytes(b"XYZ")
+    out.write_text("other,0,3,0/0\nbelow/other,1,3,0/0\n")
+    r = run(fs(copy(f"--item-input-file={out}", path=top, into=f"{top}/./below")))
+    assert r.code == 1 and "would replace another one that the step copies too" in r.output and (top / "below/other").read_bytes() == b"XYZ", r.output
+    (top / "below/other").unlink()
+    # Files have no versions.
+    for version, code in ("", 0), ("v1", 2):
+        out.write_text(f"bucket,key,size,version_id\n{top.parts[1]},{'/'.join(top.parts[2:])}/other,3,{version}\n")
+        for args in (copy(f"--item-input-file={out}", path=top, into=to), data.on("read", out, None)):
+            r = run(fs(args))
+            assert r.code == code and ("the fs storage driver has no versions of objects" in r.output) == bool(version), (args, r.output)
     r = run(fs(engine("read", path=f"{top}/none")))
     assert r.code == 1 and f"cannot list the directory {top}/none: " in r.output, r.output
     r = run(fs(engine("delete", path=top, prefix="obj")))
     assert r.code == 0 and {p.name for p in top.iterdir()} == {"below", "other", "link", "obj-gone"}, r.output
+
+
+@case
+def a_late_copy_empties_no_file(run, work):
+    source, target, (listed, ) = work.with_name(f"{work.name}-source"), work.with_name(f"{work.name}-target"), names(work, "listed")
+    source.mkdir(), target.mkdir()
+    (source / "a").write_bytes(b"abc"), (target / "a").write_bytes(b"still here")
+    for size in 3, 0:
+        listed.write_text(f"a,0,{size},0/0\n")
+        # Whoever wants to write the file waits until the lease is over.
+        with (target / "a").open("rb") as held:
+            fcntl.fcntl(held, fcntl.F_SETSIG, signal.SIGURG)
+            fcntl.fcntl(held, fcntl.F_SETLEASE, fcntl.F_RDLCK)
+            timer = threading.Timer(3, fcntl.fcntl, (held, fcntl.F_SETLEASE, fcntl.F_UNLCK))
+            timer.start()
+            r = run(copy(f"--item-input-file={listed}", "--storage-driver-type=fs", "--load-step-limit-time=1s", "--load-op-wait-limit=1",
+                         path=source, into=target))
+            timer.join()
+        assert r.code == 1 and (target / "a").read_bytes() == b"still here", (r.output, r.says())
 
 
 NUMBER = "${this.last() + 1}%{0}"
@@ -586,10 +649,10 @@ def some_expressions_have_one_value_for_all(run, work):
                 assert len({part(path) for path in r.objects}) == 1, r.objects.keys()
     # What it gives is a plain text.
     r = run(numbered(5, path="/fixture/%{env:get('S3_REGION')}/${rnd.nextInt(5)}"), env={"S3_REGION": "${nothing()}"})
-    assert r.code == 2 and "invalid configuration expression in item-output-path" in r.output and not r.count["PUT"], r.output
+    assert r.code == 2 and "a configuration expression gives another one in item-output-path" in r.output and not r.count["PUT"], r.output
     for path in ("/fixture/%{'$'}{this.last()+1}-${1}", "/fixture/%{env:get('S3_REGION')}"):
         r = run(numbered(5, path=path, prefix="x"), env={"S3_REGION": "${this.last()+1}"})
-        assert r.code == 2 and "invalid configuration expression in item-output-path" in r.output and not r.count["PUT"], r.output
+        assert r.code == 2 and "a configuration expression gives another one in item-output-path" in r.output and not r.count["PUT"], r.output
 
 
 @case

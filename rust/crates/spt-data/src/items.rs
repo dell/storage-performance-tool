@@ -180,15 +180,20 @@ pub struct ItemPlan {
     /// Whether the step changes the objects, and if so, whether they are files.
     /// Then each has to have one row that fits it.
     changes: Option<bool>,
+    /// The same for a step that copies them, where no copy can take the place
+    /// of another object of the list.
+    copies: Option<bool>,
     /// Somebody knows what the expressions before the names mean.
     evaluated: Option<Evaluated>,
 }
 
 /// Finds out whether a list leads to an object twice, which a step would
-/// change. It keeps a number for each object, long enough that two never share
-/// one.
+/// change or write. It keeps a number for each object, long enough that two
+/// never share one.
 pub struct Once {
     paths: Vec<String>,
+    /// Like [ItemPlan::from], if the step copies the objects.
+    from: Option<String>,
     create: bool,
     versions: bool,
     /// A name can lead to another object elsewhere than as a file.
@@ -196,6 +201,8 @@ pub struct Once {
     path: String,
     hashers: [std::hash::RandomState; 2],
     seen: Vec<u128>,
+    /// Each copy and its source.
+    copies: Vec<[u128; 2]>,
     /// There is no memory for more of them.
     full: bool,
 }
@@ -214,7 +221,16 @@ impl Once {
             };
             file_path(&mut self.path, &self.paths, self.create, name);
         }
-        self.add();
+        let object = self.number();
+        let Some(from) = &self.from else {
+            return self.add(object);
+        };
+        let (name, version) = match self.versions {
+            true => split(std::slice::from_ref(from), name),
+            false => (name, ""),
+        };
+        source_path_of(&mut self.path, from, self.files, name);
+        self.copy(object, version);
     }
 
     /// The next object is in this row of an item list.
@@ -231,14 +247,41 @@ impl Once {
         } else {
             record_path(&mut self.path, &self.paths, self.create, record);
         }
-        self.add();
+        let object = self.number();
+        if self.from.is_none() {
+            return self.add(object);
+        }
+        self.path.clear();
+        record.path(&mut self.path);
+        self.copy(object, &record.version);
     }
 
-    fn add(&mut self) {
+    fn add(&mut self, object: u128) {
         self.full = self.full || self.seen.try_reserve(1).is_err();
-        if self.full {
+        if !self.full {
+            self.seen.push(object);
+        }
+    }
+
+    /// The source of this copy has `path` and this version, or the latest one.
+    fn copy(&mut self, object: u128, version: &str) {
+        if !version.is_empty() {
+            self.path.push('\0');
+            self.path.push_str(version);
+        }
+        let source = self.number();
+        // That one never begins.
+        if source == object {
             return;
         }
+        self.full = self.full || self.copies.try_reserve(1).is_err();
+        if !self.full {
+            self.copies.push([object, source]);
+        }
+    }
+
+    /// The one of the object with `path`.
+    fn number(&self) -> u128 {
         let hash = |path: &std::ffi::OsStr| {
             let [high, low] = self.hashers.each_ref().map(|hasher| hasher.hash_one(path));
             u128::from(high) << 64 | u128::from(low)
@@ -248,16 +291,33 @@ impl Once {
         let path = self.path.trim_start_matches('/');
         let path = &self.path[(self.path.len() - path.len()).saturating_sub(1)..];
         let file = self.files.then(|| std::path::absolute(path).ok());
-        self.seen.push(match file.flatten() {
+        match file.flatten() {
             Some(file) => hash(file.as_os_str()),
             None => hash(self.path.as_ref()),
-        });
+        }
     }
 
     /// After all of them.
     pub fn check(mut self) -> Result<(), String> {
         if self.full {
-            return Err("there is not enough memory to compare the objects of the item list, which needs at least 16 bytes for each".into());
+            return Err("there is not enough memory to compare the objects of the item list, which needs at least 16 bytes for each, and 32 for a copy".into());
+        }
+        self.copies.sort_unstable();
+        // With versions, each of them stays.
+        let keeps = self.versions && !self.files;
+        if !keeps
+            && (self.copies.windows(2)).any(|pair| pair[0][0] == pair[1][0] && pair[0] != pair[1])
+        {
+            return Err("the item list has several objects whose copies would have the same name, so only one of them would be left".into());
+        }
+        let replaces = |[_, source]: &[u128; 2]| {
+            let first = self.copies.partition_point(|[object, _]| object < source);
+            self.copies
+                .get(first)
+                .is_some_and(|[object, _]| object == source)
+        };
+        if self.copies.iter().any(replaces) {
+            return Err("the copy of an object in the item list would replace another one that the step copies too. Choose a different item.output.path".into());
         }
         self.seen.sort_unstable();
         if self.seen.windows(2).all(|pair| pair[0] != pair[1]) {
@@ -397,6 +457,7 @@ impl ItemPlan {
             from: None,
             versions: false,
             changes: None,
+            copies: None,
             evaluated: None,
         })
     }
@@ -549,6 +610,7 @@ impl ItemPlan {
             from: source_path(config, op)?,
             versions: versions::are_used(config),
             changes: None,
+            copies: None,
             evaluated: None,
         })
     }
@@ -624,16 +686,24 @@ impl ItemPlan {
         self.changes.is_some()
     }
 
-    /// Judges the objects of the list, if the step changes them.
+    /// The step copies the objects, if it has sources at all. These and the
+    /// copies are `files` or elsewhere.
+    pub fn copied(&mut self, files: bool) {
+        self.copies = self.from.is_some().then_some(files);
+    }
+
+    /// Judges the objects of the list, if the step changes or copies them.
     pub fn once(&self) -> Option<Once> {
-        self.changes.map(|files| Once {
+        self.changes.or(self.copies).map(|files| Once {
             files,
             paths: self.paths.clone(),
+            from: self.copies.and(self.from.clone()),
             create: self.ring.is_some(),
             versions: self.versions,
             path: String::new(),
             hashers: Default::default(),
             seen: Vec::new(),
+            copies: Vec::new(),
             full: false,
         })
     }
@@ -1155,7 +1225,10 @@ impl Items {
     /// Whether a manifest names a version of any existing object.
     pub fn has_versions(&self) -> bool {
         match &self.source {
-            Source::Canonical(manifest) => self.ring.is_none() && manifest.has_versions(),
+            Source::Canonical(manifest) => {
+                // New objects get their own, but copies need those of their sources.
+                (self.ring.is_none() || self.from.is_some()) && manifest.has_versions()
+            }
             Source::Shared(items, _) => items.has_versions(),
             _ => false,
         }
@@ -1312,14 +1385,7 @@ impl Items {
         let from = self.from.as_ref().ok_or("only a copy has a source")?;
         path.clear();
         version.clear();
-        let mut place = |name: &str| {
-            if !local {
-                return join(path, from, name);
-            }
-            let start = local_base(path, from);
-            path.push_str(name);
-            local_join(path, start);
-        };
+        let mut place = |name: &str| source_path_of(path, from, local, name);
         match &self.source {
             Source::File(file) => file.with_row(index, |row| place(row.name)),
             Source::Versioned(file) => file.with_row(index, |row| {
@@ -1665,6 +1731,18 @@ fn local_path(buf: &mut String, paths: &[String], create: bool, name: &str) {
     }
 }
 
+/// Replace the buffer with the path of an object to copy, which can be a local
+/// file.
+fn source_path_of(buf: &mut String, from: &str, local: bool, name: &str) {
+    buf.clear();
+    if !local {
+        return join(buf, from, name);
+    }
+    let start = local_base(buf, from);
+    buf.push_str(name);
+    local_join(buf, start);
+}
+
 /// Put a path before the name of a file that comes next, and say where that
 /// starts.
 fn local_base(buf: &mut String, path: &str) -> usize {
@@ -1687,12 +1765,13 @@ fn local_join(buf: &mut String, start: usize) {
 }
 
 /// Whether the name of a file is this path or begins with it, however many
-/// slashes each of them has.
+/// slashes each of them has. Whole paths can also have the directory ".".
 pub fn is_in(name: &str, path: &str) -> bool {
-    let parts = |text| str::split(text, '/').filter(|part| !part.is_empty());
+    let whole = name.starts_with('/');
+    let counts = move |part: &&str| !(part.is_empty() || whole && *part == ".");
+    let parts = |text| str::split(text, '/').filter(counts);
     let mut name_parts = parts(name);
-    name.starts_with('/') == path.starts_with('/')
-        && parts(path).all(|part| name_parts.next() == Some(part))
+    whole == path.starts_with('/') && parts(path).all(|part| name_parts.next() == Some(part))
 }
 
 /// A listed name without its version, and that. It does not have a path of the
