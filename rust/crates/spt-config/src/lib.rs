@@ -378,13 +378,27 @@ impl Config {
         Ok(())
     }
 
+    /// Whether an argument such as `--storage-auth-secret=VALUE` sets a
+    /// credential. Their names can have dashes too.
+    pub fn is_secret(&self, arg: &str) -> bool {
+        let name = arg.split_once('=').map_or(arg, |(name, _)| name);
+        let name = name.trim_start_matches('-');
+        let target = self.alias(name).and_then(|alias| alias["target"].as_str());
+        let name = target.unwrap_or(name);
+        let name = name.split_once('=').map_or(name, |(name, _)| name);
+        let ends = name.match_indices('-').map(|(i, _)| &name[i + 1..]);
+        ends.chain([name]).any(spt_core::redaction::is_credential)
+    }
+
+    /// Resolve aliases against the shipped table only. Never let input supply a
+    /// replacement table, which would also make diagnostics attacker-controlled.
+    fn alias(&self, name: &str) -> Option<&Value> {
+        let aliases = self.values["aliasing"].as_array();
+        aliases?.iter().find(|alias| alias["name"] == name)
+    }
+
     fn find<'a>(&'a self, name: &'a str, input: &'a Value) -> Result<Place<'a>, String> {
-        // Resolve aliases against the shipped table only. Never let input supply a
-        // replacement table, which would also make diagnostics attacker-controlled.
-        let aliases = self.values["aliasing"]
-            .as_array()
-            .ok_or("missing alias table")?;
-        let (name, input) = if let Some(alias) = aliases.iter().find(|a| a["name"] == name) {
+        let (name, input) = if let Some(alias) = self.alias(name) {
             let target = alias["target"].as_str().ok_or_else(|| {
                 let reason = alias["reason"].as_str().unwrap_or("no longer supported");
                 format!("--{name} is unsupported. {reason}")

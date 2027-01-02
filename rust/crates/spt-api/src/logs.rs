@@ -162,7 +162,8 @@ pub(crate) async fn fetch(
         if !valid_step(step) {
             return Err(MISSING);
         }
-        let dir = node.logs.step(step).map_err(|_| MISSING)?;
+        let dir = node.logs().and_then(|logs| logs.step(step));
+        let dir = dir.map_err(|_| MISSING)?;
         if name == "index.json" {
             let mut workers = std::collections::BTreeSet::new();
             dir.visit(|name| {

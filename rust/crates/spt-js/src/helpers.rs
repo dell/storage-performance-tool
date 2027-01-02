@@ -335,6 +335,9 @@ fn diagnostic(text: String) -> Result<(), &'static str> {
             .name("spt-script-log".into())
             .spawn(move || {
                 for (line, ack) in rx {
+                    if let Some(copy) = crate::COPY.get() {
+                        copy(&line);
+                    }
                     let _ = ack.send(io::stderr().lock().write_all(line.as_bytes()).is_ok());
                 }
             });

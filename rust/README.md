@@ -214,14 +214,19 @@ program.destroy();
 - `--api-port PORT` serves the measurements of the run on 127.0.0.1 while it lasts, like
   [the one of the engine](#monitor-and-control), for `spt status` or a scraper of
   `/metrics`. Unlike in v5, a run without this option listens on no port.
-- `--trace-file FILE` also writes everything that SPT prints to a file, with the time (UTC)
-  of each line, and `--trace-append` adds to one that exists. Unlike in v5, a run does not
-  make such a file by itself.
+- `--trace-file FILE` also writes everything that SPT and the `print()` of a script print
+  to a file, with the time (UTC) of each line. The output of programs that a script starts
+  is not in it. An older trace with this name is replaced, or kept with `--trace-append`.
+  SPT never writes into any other file that exists. Unlike in v5, a run does not make a
+  trace by itself.
 - `--generate-only` writes the steps of a run to `spt-scenario-<run ID>.js` in the current
   directory, prints them and runs nothing. `--keep-scenario` writes them and runs them.
-  The file begins with the command that runs it. It has no credentials. In a run,
-  SPT also cleans up after a failure, skips a cleanup without objects, and judges the
-  evidence of a verification or a delete, which the script alone does not.
+  The file begins with the command that runs it, on the same workers. It has no
+  credentials. Each run needs a results directory of its own, so replace its name in the
+  whole file before you run the steps again. In a run, SPT also cleans up after a failure,
+  skips a cleanup without objects, and judges the evidence of a verification or a delete,
+  which the script alone does not. `read-verify` and `delete` with `--items-file` cannot be
+  written as a script, as SPT checks and copies the list before the steps.
 
 ### Options of v5 that are gone
 
@@ -229,8 +234,8 @@ SPT needs no container, no Java and no ports between its processes any more.
 
 | Options | Now |
 |---|---|
-| `--spt-image`, `--skip-image-pull`, `--network-mode`, `--attach-existing` | Refused (exit 2). Each run brings its own executable to the workers. |
-| `--force`, `--force-cleanup`, `--rmi-port-start`, `--rmi-port-count`, `--rmi-registry-port`, `--service-threads`, `--shutdown-on-complete`, `--shutdown-linger`, `--auto-results-debug`, `--create-prefix`, and `--output-dir` of `spt run` | No effect, with a warning. |
+| `--spt-image`, `--skip-image-pull`, `--network-mode`, `--attach-existing` | Refused (exit 2). Each run brings its own executable to the workers. `--skip-image-pull=false` and `--attach-existing=false` have no effect, with a warning. |
+| `--force`, `--force-cleanup`, `--rmi-port-start`, `--rmi-port-count`, `--rmi-registry-port`, `--service-threads`, `--shutdown-on-complete`, `--shutdown-linger`, `--auto-results-debug`, `--create-prefix`, `--output-dir` of `spt run`, and `--api-port` of `spt verify` | No effect, with a warning. |
 | `--debug`, `--log-level`, `--log-file`, `--log-append` | No effect, with a warning. Failures are in the `errors.log` of their step, and `--trace-file` has the rest. |
 
 `SPT_IMAGE`, `SPT_SKIP_IMAGE_PULL` and `SPT_SERVICE_THREADS` are ignored.
@@ -1879,7 +1884,8 @@ An executable for Linux needs at least the glibc of the system that it was linke
 [build-linux.sh](scripts/build-linux.sh) links it in a container with glibc 2.28, and the
 result runs on RHEL 8, Debian 10, Ubuntu 20.04 and later systems. It loads the libraries
 of RDMA only if a run uses them. Those for macOS need version 11, and the one for Windows
-needs no other package. [package.py](scripts/package.py) checks all of that.
+needs no other package. [package.py](scripts/package.py) checks all of that, and that all
+archives are release builds of the commit that is checked out.
 The jobs `spt (…)` and `Files of a release` of the
 [workflow](../.github/workflows/rust.yml) do the same for each commit and keep the files
 as artifacts. They publish nothing.
@@ -1891,7 +1897,7 @@ rdma-core.
 ```sh
 docker run --rm --network host --volume "$PWD:/spt" spt run mock --duration 10s
 docker run --rm --network host --device /dev/infiniband --cap-add IPC_LOCK \
-    --ulimit memlock=-1 --volume "$PWD:/spt" spt verify --use-rdma
+    --ulimit memlock=-1 --volume "$PWD:/spt" spt verify --use-rdma --interfaces auto
 ```
 
 ## Checks

@@ -19,13 +19,16 @@ use std::{
     path::Path,
     rc::Rc,
     sync::{
-        Arc,
+        Arc, OnceLock,
         atomic::{AtomicBool, Ordering},
         mpsc,
     },
     thread,
     time::{Duration, Instant},
 };
+
+/// Takes a copy of what scripts print, if somebody has set it.
+pub static COPY: OnceLock<fn(&str)> = OnceLock::new();
 
 const MAX_SOURCE: usize = 1024 * 1024;
 const SCRIPT_TIME: Duration = Duration::from_secs(5);

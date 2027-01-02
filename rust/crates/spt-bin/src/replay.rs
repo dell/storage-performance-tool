@@ -22,7 +22,7 @@ const TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_ARTIFACT: usize = 16 * 1024 * 1024;
 const REDIRECTS: usize = 10;
 
-pub fn run(args: &[String]) -> Outcome {
+pub fn run(args: &[String], warning: Option<String>) -> Outcome {
     let mut request = spt_cli::replay::parse(args).map_err(argument)?;
     trace(&mut request.run)?;
     let (generate_only, output_dir) = (request.generate_only, request.output_dir.clone());
@@ -39,6 +39,7 @@ pub fn run(args: &[String]) -> Outcome {
     let mut run = request
         .run(workload(&replay))
         .map_err(|e| refused(Some(&replay), problem(class::ENDPOINT_SELECTION, e)))?;
+    run.warnings.splice(..0, warning);
     let base = configure(&run)?;
     // No step may begin if a later one cannot.
     let allowed = match check(&run, &base, &script, &replay.bucket) {
@@ -65,6 +66,7 @@ pub fn run(args: &[String]) -> Outcome {
         .map_err(|e| failure(format!("cannot write the files of the replay: {e}")))?;
     print(format!("{}{text}", replay.preflight()));
     if generate_only {
+        warn(&run);
         return Ok(());
     }
     if spt_tui::interactive(run.headless) {

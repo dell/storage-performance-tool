@@ -5,7 +5,7 @@ use spt_core::size::parse_whole;
 #[derive(clap::Args, Default)]
 pub(super) struct RdmaFlags {
     /// Same as --s3-driver rdma (SPT_RDMA). DELETE requests use HTTP.
-    #[arg(long, action=clap::ArgAction::Set, num_args=0..=1, require_equals=true, default_missing_value="true")]
+    #[arg(long)]
     pub use_rdma: Option<bool>,
     /// Address of the RDMA interface, without --interfaces (RDMA_LOCAL_IP).
     #[arg(long, value_name = "IP")]
@@ -17,7 +17,7 @@ pub(super) struct RdmaFlags {
     #[arg(long, value_name = "SIZE")]
     pub rdma_threshold: Option<String>,
     /// Continue over HTTP when RDMA is unavailable (RDMA_FALLBACK_ENABLED).
-    #[arg(long, action=clap::ArgAction::Set, num_args=0..=1, require_equals=true, default_missing_value="true")]
+    #[arg(long)]
     pub rdma_fallback: Option<bool>,
     /// Request timeout, default 30000. Zero disables it (RDMA_TIMEOUT_MS).
     /// A connection without traffic still ends after storage.net.timeoutMilliSec.
@@ -25,10 +25,10 @@ pub(super) struct RdmaFlags {
     pub rdma_timeout_ms: Option<i64>,
     /// Accept a GET reply without x-amz-rdma-bytes-transferred and count the
     /// requested size (RDMA_ALLOW_MISSING_BYTES_HEADER).
-    #[arg(long, action=clap::ArgAction::Set, num_args=0..=1, require_equals=true, default_missing_value="true")]
+    #[arg(long)]
     pub rdma_allow_missing_bytes_header: Option<bool>,
     /// Reuse registered buffers, default true (RDMA_BUFFER_POOL).
-    #[arg(long, action=clap::ArgAction::Set, num_args=0..=1, require_equals=true, default_missing_value="true")]
+    #[arg(long)]
     pub rdma_buffer_pool: Option<bool>,
     /// What a pool larger than its budget does, fail (default) or warn. Warn
     /// makes operations wait for a buffer (RDMA_POOL_SHORTFALL).

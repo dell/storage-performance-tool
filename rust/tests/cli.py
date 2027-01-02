@@ -29,8 +29,10 @@ def case(function):
 class Spt:
     """One process in a directory of its own, and what it printed."""
 
-    def __init__(self, options, work, args, env=(), shell=False):
+    def __init__(self, options, work, args, env=(), shell=False, before=None):
         self.work = work
+        if before:
+            before(work)
         command = args if shell else [options.binary, *args]
         self.process = subprocess.Popen(
             command, cwd=work, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, shell=shell,
@@ -80,10 +82,23 @@ def a_generated_scenario_has_the_steps_of_the_run(run, work):
                 names = re.findall(r'^      "id": "(.+)"', text, re.M)
                 assert len(names) == text.count(".run();") > 0, text
                 (command,) = re.findall(r"^// (spt engine .*)$", text, re.M)
+                distributed = set(workers.args) <= set(args)
+                assert all((option in command) == distributed for option in workers.args), command
                 again = run(command, directory=r.work, shell=True).end()
                 assert counts is None or server.count == counts, (server.count, again.output)
                 (results,) = (r.work / "results").iterdir()
                 assert sorted(path.name for path in (results / "log").iterdir()) == sorted(names), names
+                # Each worker has done its part.
+                for name in names:
+                    nodes = list((results / "log" / name).glob("operation.lifecycle.node-*.csv"))
+                    assert len(nodes) == (2 if distributed else 1), nodes
+                # Another run needs another directory, also for the lists of its steps.
+                assert "use a fresh step id" in run(command, directory=r.work, shell=True).end(1).output
+                (directory,) = re.findall(r"whole file:\n// (.*)$", text, re.M)
+                assert r.work / directory == results, directory
+                path.write_text(text.replace(directory, "again"))
+                run(command.replace(directory, "again"), directory=r.work, shell=True).end()
+                assert counts is None or server.count == {k: 2 * n for k, n in counts.items()}, server.count
 
 
 @case
@@ -96,25 +111,80 @@ def the_scenario_of_a_run_can_be_kept(run, work):
     assert "see spt run --help" in run(["run", "mock", "-n", "0x", "--generate-only"]).end(2).output
     r = run(["run", "write", "-e", "http://127.0.0.1:1", "-b", "a", "--engine-override=load.op.limit.count=x", "--generate-only"])
     assert not r.end(2).output.startswith("Generated") and not list(r.work.iterdir()), r.output
+    target = ["-e", "http://127.0.0.1:1", "-b", "a", "--generate-only"]
+    # Some settings have another name that says nothing about a credential.
+    r = run(["run", "write", "-n", "1", *target, f"--engine-override=atmos-subtenant={SECRET}"]).end()
+    (path,) = r.work.iterdir()
+    assert "atmos" not in path.read_text() and SECRET not in path.read_text()
+    (r.work / "items.csv").write_text("/a/b,0,1,0/0\n")
+    for workload in ("read-verify", "delete"):
+        again = run(["run", workload, "--items-file=items.csv", *target], directory=r.work).end(2)
+        assert "only spt run can check such a list" in again.output, again.output
 
 
 @case
 def a_trace_has_everything_that_was_printed(run, work):
-    mock = ["run", "mock", "-d", "2s", "--headless", "--force", "--trace-file=trace.txt"]
+    mock = ["run", "mock", "-d", "2s", "--headless", "--force", "--trace-file=new/trace.txt"]
     r = run(["--debug", *mock]).end()
-    lines = (r.work / "trace.txt").read_text().splitlines()
+    lines = (r.work / "new/trace.txt").read_text().splitlines()
     told = [LINE.fullmatch(line)[1] for line in lines]
-    assert sorted(told) == sorted(r.output.splitlines()[1:]), (told, r.output)
+    assert sorted(told) == sorted(r.output.splitlines()), (told, r.output)
     assert r.output.startswith("Warning: ignoring --debug, which SPT v6 has no use for\nWarning: ignoring --force"), r.output
     assert sum("op/s" in line or "ops/s" in line for line in told) >= 2 and "Run Totals" in told, told
     again = run([*mock, "--trace-append"], directory=r.work).end()
-    both = (r.work / "trace.txt").read_text().splitlines()
+    both = (r.work / "new/trace.txt").read_text().splitlines()
     assert both[:len(lines)] == lines and len(both) == len(lines) + len(again.output.splitlines()), both
     run(mock, directory=r.work).end()
-    assert len((r.work / "trace.txt").read_text().splitlines()) < len(both)
-    r = run(["run", "mock", "-n", "5", "--trace-file=none/trace.txt"])
-    assert r.end(1).output.startswith("spt: cannot open the trace file none/trace.txt: No such file"), r.output
-    assert not list(r.work.iterdir())
+    assert len((r.work / "new/trace.txt").read_text().splitlines()) < len(both)
+    (r.work / "a.js").write_text("print('told by the script');\nCreateLoad.config({load: {op: {limit: {count: 5}}}}).run();\n")
+    script = ["run", "--scenario", "a.js", "--headless"]
+    again = run([*script, "--trace-file=script.txt"], directory=r.work).end()
+    told = [LINE.fullmatch(line)[1] for line in (r.work / "script.txt").read_text().splitlines()]
+    assert "[scenario] told by the script" in told and sorted(told) == sorted(again.output.splitlines()), told
+
+
+@case
+def a_trace_replaces_nothing_but_a_trace(run, work):
+    script = "CreateLoad.config({load: {op: {limit: {count: 5}}}}).run();\n"
+    args = ["run", "--scenario", "a.js", "--headless"]
+    def files(directory):
+        (directory / "a.js").write_text(script)
+        (directory / "link").symlink_to("a.js")
+        os.link(directory / "a.js", directory / "hard")
+        os.mkfifo(directory / "pipe")
+        (directory / "old").write_text("# Trace file: old\n# Generated: 2026-01-01 00:00:00\n")
+        (directory / "digits").write_text("[2026-13")
+    r = run(args, before=files).end()
+    for name in ("a.js", "link", "hard", "digits"):
+        for more in ([], ["--trace-append"]):
+            again = run([*args, f"--trace-file={name}", *more], directory=r.work).end(1)
+            assert again.output == f"spt: cannot open the trace file {name}: it exists and is no trace, so choose another name\n", again.output
+    assert (r.work / "a.js").read_text() == script
+    again = run([*args, "--trace-file=pipe"], directory=r.work).end(1)
+    assert "cannot open the trace file pipe: No such device" in again.output, again.output
+    # Those of v5 are traces too.
+    run([*args, "--trace-file=old"], directory=r.work).end()
+    assert all(map(LINE.fullmatch, (r.work / "old").read_text().splitlines()))
+    again = run([*args, "--trace-file=/dev/full"], directory=r.work).end()
+    assert again.output.count("Warning: the trace file ends here: No space left") == 1, again.output
+
+
+@case
+def a_wrong_value_hides_no_option(run, work):
+    for args, text in (
+        (["--log-file", "--generate-only"], "invalid or missing value for --log-file"),
+        (["--log-level"], "invalid or missing value for --log-level"),
+        (["--debug=maybe"], "invalid or missing value for --debug"),
+        (["--minimal=maybe"], "invalid or missing value for --minimal, see spt run --help"),
+        (["--force=maybe"], "invalid or missing value for --force, see spt run --help"),
+    ):
+        r = run(["run", "mock", "-n", "5", *args]).end(2)
+        assert r.output == f"spt: {text}\n" and not list(r.work.iterdir()), r.output
+    r = run(["run", "mock", "-n", "5", "--minimal=F", "--headless=1", "--attach-existing=0", "--skip-image-pull=false"]).end()
+    assert r.output.startswith("Warning: ignoring --skip-image-pull, --attach-existing, which"), r.output
+    r = run(["verify", "--api-port=9999", "--test-hosts=127.0.0.1"]).end()
+    assert "Warning: ignoring --api-port, as workers need no port\n" in r.output, r.output
+    assert "invalid --api-port" in run(["verify", "--api-port=x", "--test-hosts=127.0.0.1"]).end(2).output
 
 
 @case
@@ -140,6 +210,22 @@ def a_run_serves_its_measurements(run, work):
             with socket.create_server(("127.0.0.1", free)):
                 r = run(["run", "mock", "-n", "5", f"--api-port={free}", *more]).end(1)
                 assert "in use" in r.output, r.output
+
+
+@case
+def a_run_goes_on_between_its_phases(run, work):
+    free = free_port()
+    with storage() as server:
+        r = run(["run", "read", "-n", "30", "--seed-objects=10", "--read-phase-pause-seconds=3", "-b", "fixture", "--headless",
+                 "-e", f"http://127.0.0.1:{server.server_port}", f"--api-port={free}"])
+        seen = []
+        while r.process.poll() is None:
+            with contextlib.suppress(OSError, ValueError):
+                with urllib.request.urlopen(f"http://127.0.0.1:{free}/status", timeout=5) as answer:
+                    seen.append(json.load(answer)["state"])
+            time.sleep(0.05)
+        r.end()
+    assert len(seen) > 20 and set(seen) == {"RUNNING"}, seen
 
 
 @case

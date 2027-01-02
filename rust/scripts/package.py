@@ -4,10 +4,11 @@
     package.py pack TARGET EXECUTABLE DIRECTORY   one archive, on the platform of TARGET
     package.py sums DIRECTORY                     SHA256SUMS of the archives of all platforms
 
-`pack` runs the executable, so that only a release build of a clean checkout
-for TARGET becomes an archive, and checks that it needs nothing that its users
-may lack. `--preview` takes any other build too. Equal executables give equal
-archives. `spt update` and the download of workers expect these names.
+`pack` runs the executable, so that only a release build of this commit for
+TARGET becomes an archive, and checks that it needs nothing that its users may
+lack. `sums` checks that all archives are such builds. `--preview` takes any
+other build too. Equal executables give equal archives. `spt update` and the
+download of workers expect these names.
 """
 
 import argparse
@@ -34,6 +35,7 @@ ON_LINUX = {"s3-rdma", "worker-session"}
 # The oldest systems that an archive runs on. MACOSX_DEPLOYMENT_TARGET of the
 # build and the image of build-linux.sh have to be as old.
 GLIBC = (2, 28)
+GCC = (8,)
 MACOS = (11, 0)
 LINUX_LIBRARIES = {"libc.so.6", "libm.so.6", "libgcc_s.so.1", "libdl.so.2", "libpthread.so.0", "librt.so.1",
                    "ld-linux-x86-64.so.2", "ld-linux-aarch64.so.1"}
@@ -51,21 +53,30 @@ def numbers(text):
     return tuple(int(n) for n in text.split("."))
 
 
+def head():
+    """The commit that a release is made from."""
+    return output("git", "-C", str(pathlib.Path(__file__).parent), "rev-parse", "HEAD").strip()
+
+
 def check_linux(path):
     """A newer library of C than GLIBC, or any other one, would stop the executable at its start."""
-    needed = set(re.findall(r"\(NEEDED\).*\[(.+)\]", output("readelf", "--dynamic", "--wide", str(path))))
+    dynamic = output("readelf", "--dynamic", "--wide", str(path))
+    needed = set(re.findall(r"\(NEEDED\).*\[(.+)\]", dynamic))
     if not needed or needed - LINUX_LIBRARIES:
         fail(f"{path} needs the libraries {sorted(needed)}")
-    symbols = set(re.findall(r"\bGLIBC_([0-9.]+)", output("readelf", "--version-info", "--wide", str(path))))
-    newest = max(map(numbers, symbols))
-    if newest > GLIBC:
-        fail(f"{path} needs glibc {newest}, releases are for {GLIBC}. Build it with scripts/build-linux.sh")
+    if found := re.search(r"\((?:RPATH|RUNPATH)\).*", dynamic):
+        fail(f"{path} looks for libraries in a place of its own: {found[0]}")
+    for name, most in (("GLIBC", GLIBC), ("GCC", GCC)):
+        versions = re.findall(rf"\b{name}_(\w[\w.]*)", output("readelf", "--version-info", "--wide", str(path)))
+        newest = max((numbers(v) if v[0].isdigit() else (999,) for v in versions), default=None)
+        if not newest or newest > most:
+            fail(f"{path} needs {name} {newest}, releases are for {most}. Build it with scripts/build-linux.sh")
 
 
 def check_macos(path):
     libraries = re.findall(r"^\t(.+?) \(compatibility", output("otool", "-L", str(path)), re.M)
-    if other := [name for name in libraries if not name.startswith(("/usr/lib/", "/System/Library/"))]:
-        fail(f"{path} needs the libraries {other}")
+    if not libraries or not all(name.startswith(("/usr/lib/", "/System/Library/")) for name in libraries):
+        fail(f"{path} needs the libraries {libraries}")
     oldest = re.findall(r"^ *(?:minos|version) ([0-9.]+)$", output("vtool", "-show-build", str(path)), re.M)
     if not oldest or numbers(oldest[0]) > MACOS:
         fail(f"{path} needs macOS {oldest}, releases are for {MACOS}. Set MACOSX_DEPLOYMENT_TARGET")
@@ -83,8 +94,16 @@ def check_build(build, target, preview):
     expected = EVERYWHERE | (ON_LINUX if "linux" in target else set())
     if set(build["features"]) != expected:
         fail(f"the build has the features {build['features']}, expected {sorted(expected)}")
-    if not preview and (build["development"] or build["source_dirty"] is not False):
-        fail("releases need a build with SPT_BUILD_RELEASE=true of a clean checkout")
+    if not preview and (build["development"] or build["source_dirty"] is not False or build["revision"] != head()):
+        fail(f"releases need a build with SPT_BUILD_RELEASE=true of a clean checkout of {head()}")
+
+
+def unpacked(archive):
+    if archive.suffix != ".zip":
+        return gzip.decompress(archive.read_bytes())
+    with zipfile.ZipFile(archive) as file:
+        (name,) = file.namelist()
+        return file.read(name)
 
 
 def pack(options):
@@ -114,6 +133,14 @@ def sums(options):
     expected = {f"spt-{version}-{suffix}" for version in versions for suffix in PLATFORMS.values()}
     if len(versions) != 1 or set(found) != expected:
         fail(f"expected one archive of the same version for each platform, found {sorted(found)}")
+    if not options.preview:
+        # Each comes from a computer of its own, and only some of them could run here.
+        for target, suffix in PLATFORMS.items():
+            name = f"spt-{min(versions)}-{suffix}"
+            marks = set(re.findall(rb"spt-build-mark ([^;]{1,200});", unpacked(found[name])))
+            expected_mark = f"{target} {head()} development=false dirty=false"
+            if marks != {expected_mark.encode()}:
+                fail(f"{name} is a build {[mark.decode(errors='replace') for mark in marks]}, not {expected_mark}")
     lines = [f"{hashlib.sha256(found[name].read_bytes()).hexdigest()}  {name}\n" for name in sorted(expected)]
     (options.directory / "SHA256SUMS").write_text("".join(lines), newline="\n")
     print("".join(lines), end="")
@@ -129,6 +156,7 @@ def main():
     command.add_argument("directory", type=pathlib.Path)
     command.set_defaults(run=pack)
     command = commands.add_parser("sums")
+    command.add_argument("--preview", action="store_true", help="take archives of other builds too")
     command.add_argument("directory", type=pathlib.Path)
     command.set_defaults(run=sums)
     options = parser.parse_args()

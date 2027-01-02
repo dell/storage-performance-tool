@@ -2027,18 +2027,6 @@ fn options_of_containers_have_no_effect_any_more() {
         let error = run(line).err().expect(line);
         assert!(error.contains("SPT v6 runs natively"), "{error}");
     }
-
-    let of = |line: &str| {
-        let mut all = args(line);
-        let warning = without_log(&mut all);
-        (all.join(" "), warning)
-    };
-    let (rest, warning) =
-        of("--debug --log-level debug run mock --log-file=a --log-append --debug=false -n 1");
-    assert_eq!(rest, "run mock -n 1");
-    let warning = warning.unwrap();
-    assert!(warning.starts_with("ignoring --debug, --log-level, --log-file, --log-append, which"));
-    assert_eq!(of("run mock -n 1"), ("run mock -n 1".into(), None));
 }
 
 #[test]

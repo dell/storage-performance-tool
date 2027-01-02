@@ -54,8 +54,10 @@ marks the last fleet observation partial. Starting a run clears both views.
 For a locally managed engine, use
 `let (server, publish) = Server::bind_metrics(cfg, run_id).await?;` and pass a
 shutdown future to `server.serve(...)`. This mode omits `/run` and `/shutdown`.
-The caller owns cancellation and cleanup. The last published row supplies the
-step ID and terminal state (`state` or `terminal: true`).
+The caller owns cancellation and cleanup, and makes `cfg.log_root` when the run
+has files. The last published row supplies the step ID. `/status` says RUNNING
+for as long as the server exists, as only the caller knows whether another step
+follows.
 
 ## Access and shutdown
 

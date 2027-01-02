@@ -50,7 +50,7 @@ pub(super) struct TableFlags {
     #[arg(long, value_name = "DURATION")]
     compaction_timeout: Option<String>,
     /// Use a table bucket, namespace and table that exist.
-    #[arg(long, action=clap::ArgAction::Set, num_args=0..=1, require_equals=true, default_missing_value="true")]
+    #[arg(long)]
     no_provision: Option<bool>,
 }
 

@@ -96,7 +96,7 @@ pub fn run(
     });
     let resolved = resolve_steps(scenario, Some(run), options, source)?;
     let ready = preflight(&resolved, scenario, options)?;
-    if super::generate::scenario(run)? {
+    if super::generate::scenario(run, &scenario.base, Some(options))? {
         return Ok(());
     }
     if let Some(served) = super::listen(rt, run, scenario)? {

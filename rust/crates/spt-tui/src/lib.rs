@@ -32,15 +32,38 @@ pub fn trace(file: File) {
     *TRACE.lock().unwrap() = Some(file);
 }
 
-/// An output that fails is no reason to stop a run.
-fn note(text: &str) {
-    if let Some(file) = &mut *TRACE.lock().unwrap() {
-        let now = OffsetDateTime::now_utc();
-        let (hour, minute, second) = now.to_hms();
-        let now = format!("{} {hour:02}:{minute:02}:{second:02}", now.date());
-        let lines = text.lines().map(|line| format!("[{now}] {line}\n"));
-        let lines: String = lines.collect();
-        let _ = file.write_all(lines.as_bytes());
+/// What a trace begins with: the time of a line, or the headers of SPT v5. A
+/// zero stands for any digit.
+pub const TRACES: [&str; 3] = [
+    "[0000-00-00 00:00:00",
+    "# Trace file: ",
+    "Multi-Host Headless Mode Trace",
+];
+
+/// Whether a file with this beginning is a trace.
+pub fn is_trace(begin: &[u8]) -> bool {
+    let fits = |(known, c): (u8, &u8)| known == *c || (known == b'0' && c.is_ascii_digit());
+    TRACES
+        .iter()
+        .any(|text| begin.len() >= text.len() && text.bytes().zip(begin).all(fits))
+}
+
+/// Add lines to the trace, if there is one. An output that fails is no reason
+/// to stop a run.
+pub fn note(text: &str) {
+    let mut trace = TRACE.lock().unwrap();
+    let Some(file) = &mut *trace else {
+        return;
+    };
+    let now = OffsetDateTime::now_utc();
+    let (hour, minute, second) = now.to_hms();
+    let now = format!("{} {hour:02}:{minute:02}:{second:02}", now.date());
+    let lines = text.lines().map(|line| format!("[{now}] {line}\n"));
+    let lines: String = lines.collect();
+    if let Err(e) = file.write_all(lines.as_bytes()) {
+        *trace = None;
+        drop(trace);
+        let _ = writeln!(io::stderr(), "Warning: the trace file ends here: {e}");
     }
 }
 

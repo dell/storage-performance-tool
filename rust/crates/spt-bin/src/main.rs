@@ -20,6 +20,7 @@ use spt_bin::{Allowed, CANCELLED, Scenario, StepError, build, validate_sizes};
 use spt_config::Config;
 use std::{
     env, fs,
+    io::{self, Read},
     net::{IpAddr, Ipv4Addr},
     path::{Path, PathBuf},
     process::ExitCode,
@@ -46,17 +47,8 @@ Usage: spt <command> [options]
   version   Print build metadata (also -v or --version)";
 
 fn main() -> ExitCode {
-    let mut args = env::args().skip(1).collect::<Vec<_>>();
-    let mut others = args.clone();
-    let warning = spt_cli::without_log(&mut others);
-    // All options of an engine are its settings.
-    if let Some(warning) = warning
-        && !matches!(others.first().map(String::as_str), Some("engine" | "node"))
-    {
-        spt_tui::diagnostic(format!("Warning: {warning}"));
-        args = others;
-    }
-    match command(&args) {
+    let args = env::args().skip(1).collect::<Vec<_>>();
+    match start(args) {
         Ok(()) => ExitCode::SUCCESS,
         Err((code, message)) => {
             if !message.is_empty() {
@@ -82,7 +74,25 @@ fn step_error(error: StepError) -> (u8, String) {
     }
 }
 
-fn command(args: &[String]) -> Outcome {
+fn start(mut args: Vec<String>) -> Outcome {
+    // All options of an engine are its settings.
+    if matches!(args.first().map(String::as_str), Some("engine" | "node")) {
+        return command(&args, None);
+    }
+    let warning = spt_cli::without_log(&mut args).map_err(argument)?;
+    match args.first().map(String::as_str) {
+        // Their warnings also belong into the trace.
+        Some("run" | "replay") => command(&args, warning),
+        _ => {
+            if let Some(warning) = warning {
+                spt_tui::diagnostic(format!("Warning: {warning}"));
+            }
+            command(&args, None)
+        }
+    }
+}
+
+fn command(args: &[String], warning: Option<String>) -> Outcome {
     let Some((name, rest)) = args.split_first() else {
         return Err(argument(HELP.into()));
     };
@@ -99,9 +109,13 @@ fn command(args: &[String]) -> Outcome {
         "version" if help => println!("Usage: spt version [--json]"),
         "help" | "--help" | "-h" => println!("{HELP}"),
         "run" if help => println!("{}", spt_cli::help()),
-        "run" => return execute(spt_cli::parse(args).map_err(argument)?, None),
+        "run" => {
+            let mut run = spt_cli::parse(args).map_err(argument)?;
+            run.warnings.splice(..0, warning);
+            return execute(run, None);
+        }
         "replay" if help => println!("{}", spt_cli::replay::help()),
-        "replay" => return replay::run(args),
+        "replay" => return replay::run(args, warning),
         "verify" if help => println!("{}", spt_cli::verify::help()),
         "verify" => return verify::run(args),
         "nic-plan" if help => println!("{}", spt_cli::nic_plan::help()),
@@ -199,9 +213,7 @@ fn configure(run: &spt_cli::Run) -> Result<Config, (u8, String)> {
 /// `allowed` restricts the objects of a replay.
 fn execute(mut run: spt_cli::Run, allowed: Option<Arc<Allowed>>) -> Outcome {
     trace(&mut run)?;
-    if !run.warnings.is_empty() {
-        spt_tui::diagnostic(format!("Warning: {}", run.warnings.join("\nWarning: ")));
-    }
+    warn(&run);
     if !run.notes.is_empty() {
         spt_tui::diagnostic(run.notes.join("\n"));
     }
@@ -234,7 +246,7 @@ fn execute(mut run: spt_cli::Run, allowed: Option<Arc<Allowed>>) -> Outcome {
         })
         .collect::<Result<Vec<_>, _>>()
         .map_err(step_error)?;
-    if generate::scenario(&run)? {
+    if generate::scenario(&run, &scenario.base, None)? {
         return Ok(());
     }
     let listener = listen(&rt, &run, &scenario)?;
@@ -279,21 +291,63 @@ fn execute(mut run: spt_cli::Run, allowed: Option<Arc<Allowed>>) -> Outcome {
     result
 }
 
+fn warn(run: &spt_cli::Run) {
+    if !run.warnings.is_empty() {
+        spt_tui::diagnostic(format!("Warning: {}", run.warnings.join("\nWarning: ")));
+    }
+}
+
 /// Let the user have a copy of the output, if they want one.
 fn trace(run: &mut spt_cli::Run) -> Outcome {
     let Some(trace) = run.trace.take() else {
         return Ok(());
     };
-    let mut file = fs::OpenOptions::new();
-    file.create(true).write(true);
-    let file = match trace.append {
-        true => file.append(true),
-        false => file.truncate(true),
-    };
-    let file = file.open(&trace.path);
-    let path = trace.path.display();
-    spt_tui::trace(file.map_err(|e| failure(format!("cannot open the trace file {path}: {e}")))?);
+    let file = open_trace(&trace).map_err(|e| {
+        let path = trace.path.display();
+        failure(format!("cannot open the trace file {path}: {e}"))
+    })?;
+    let _ = spt_js::COPY.set(spt_tui::note);
+    spt_tui::trace(file);
     Ok(())
+}
+
+fn open_trace(trace: &spt_cli::Trace) -> io::Result<fs::File> {
+    if let Some(parent) = trace.path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let mut options = fs::OpenOptions::new();
+    options.create(true).write(true).append(trace.append);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        // Opening a pipe that nobody reads would never end.
+        options.custom_flags(rustix::fs::OFlags::NONBLOCK.bits() as i32);
+    }
+    let file = options.open(&trace.path)?;
+    let metadata = file.metadata()?;
+    // The user may have named a scenario, or the evidence of another run.
+    if metadata.is_file() && metadata.len() > 0 {
+        let mut begin = Vec::new();
+        let size = spt_tui::TRACES.iter().map(|text| text.len()).max();
+        let size = size.unwrap_or_default() as u64;
+        fs::File::open(&trace.path)?
+            .take(size)
+            .read_to_end(&mut begin)?;
+        if !spt_tui::is_trace(&begin) {
+            return Err(io::Error::other(
+                "it exists and is no trace, so choose another name",
+            ));
+        }
+        if !trace.append {
+            file.set_len(0)?;
+        }
+    }
+    #[cfg(unix)]
+    if !metadata.is_file() {
+        use rustix::fs::{OFlags, fcntl_getfl, fcntl_setfl};
+        fcntl_setfl(&file, fcntl_getfl(&file)? - OFlags::NONBLOCK)?;
+    }
+    Ok(file)
 }
 
 /// Serve the measurements of a run until the returned value is gone.
