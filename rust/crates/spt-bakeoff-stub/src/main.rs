@@ -1,5 +1,6 @@
 //! Self-contained multi-threaded in-memory HTTP & TLS 1.3 (x25519 / X25519MLKEM768) S3 target stub
-//! for `wrk2` (LXC 122) Part A-2 and Part B-2 bake-off sessions.
+//! for comparisons of load generators. Besides whole objects it answers ranges, uploads in parts,
+//! deletes of many objects and listings, in `other.rs`. It stores nothing.
 //!
 //! Invariants enforced (per `bakeoff-spec.md` §3 & §4.1):
 //! - Zero disk I/O (fixed deterministic in-memory payload for GET; drains and discards PUT bodies)
@@ -7,6 +8,8 @@
 //! - Per-cell allowed server key-exchange group enforcement (`x25519` or `X25519MLKEM768`)
 //! - Optional server-initiated `Connection: close` for handshake cells (`tls-*-hs-4k-c16-paced`)
 //! - Local admin endpoint `/admin/stats` exporting full/resumed/per-group handshake counts
+
+mod other;
 
 use axum::{Json, Router, routing::get};
 use clap::{Parser, ValueEnum};
@@ -42,9 +45,9 @@ enum PinnedCipher {
     about = "In-memory HTTP/TLS S3 target stub for wrk2"
 )]
 struct Args {
-    /// Listen address for S3 HTTP/HTTPS traffic.
-    #[arg(long, default_value = "0.0.0.0:18333")]
-    listen: String,
+    /// Listen addresses for S3 HTTP/HTTPS traffic, separated by commas.
+    #[arg(long, default_value = "0.0.0.0:18333", value_delimiter = ',')]
+    listen: Vec<String>,
 
     /// Admin HTTP listen address for `/admin/stats` and `/health`.
     #[arg(long, default_value = "127.0.0.1:18334")]
@@ -57,6 +60,10 @@ struct Args {
     /// Payload size in bytes returned for GET requests.
     #[arg(long, default_value_t = 4096)]
     get_object_size: usize,
+
+    /// Objects in each listing. Without it a listing never ends.
+    #[arg(long, default_value_t = u64::MAX)]
+    list_keys: u64,
 
     /// Enable TLS 1.3 using the provided ECDSA P-256 cert & key PEM files.
     #[arg(long)]
@@ -84,6 +91,7 @@ struct StubCounters {
     requests_total: AtomicU64,
     put_requests: AtomicU64,
     get_requests: AtomicU64,
+    other_requests: AtomicU64,
     full_handshakes: AtomicU64,
     resumed_handshakes: AtomicU64,
     group_x25519: AtomicU64,
@@ -105,6 +113,7 @@ struct StatsSnapshot {
     requests_total: u64,
     put_requests: u64,
     get_requests: u64,
+    other_requests: u64,
     full_handshakes: u64,
     resumed_handshakes: u64,
     group_x25519: u64,
@@ -243,6 +252,7 @@ async fn run_stub(args: Args) -> Result<(), String> {
                             requests_total: c.requests_total.load(Ordering::Relaxed),
                             put_requests: c.put_requests.load(Ordering::Relaxed),
                             get_requests: c.get_requests.load(Ordering::Relaxed),
+                            other_requests: c.other_requests.load(Ordering::Relaxed),
                             full_handshakes: c.full_handshakes.load(Ordering::Relaxed),
                             resumed_handshakes: c.resumed_handshakes.load(Ordering::Relaxed),
                             group_x25519: c.group_x25519.load(Ordering::Relaxed),
@@ -264,11 +274,37 @@ async fn run_stub(args: Args) -> Result<(), String> {
         }
     });
 
-    let listener = TcpListener::bind(&args.listen)
-        .await
-        .map_err(|e| format!("bind {}: {e}", args.listen))?;
-    let close_after = args.connection_close;
+    let mut doors = tokio::task::JoinSet::new();
+    for address in args.listen {
+        let listener = TcpListener::bind(&address)
+            .await
+            .map_err(|e| format!("bind {address}: {e}"))?;
+        let (acceptor, get_body, counters) = (acceptor.clone(), get_body.clone(), counters.clone());
+        doors.spawn(accept(
+            listener,
+            acceptor,
+            get_body,
+            counters,
+            args.connection_close,
+            args.list_keys,
+        ));
+    }
+    // Each of them only ends with an error.
+    match doors.join_next().await {
+        Some(Ok(ended)) => ended,
+        Some(Err(e)) => Err(e.to_string()),
+        None => Err("nowhere to listen".to_string()),
+    }
+}
 
+async fn accept(
+    listener: TcpListener,
+    acceptor: Option<TlsAcceptor>,
+    get_body: Arc<Vec<u8>>,
+    counters: Arc<StubCounters>,
+    close_after: bool,
+    list_keys: u64,
+) -> Result<(), String> {
     loop {
         let (tcp, _) = listener
             .accept()
@@ -300,14 +336,14 @@ async fn run_stub(args: Args) -> Result<(), String> {
                                 cnt.group_other.fetch_add(1, Ordering::Relaxed);
                             }
                         }
-                        let _ = serve_http1(stream, &body, &cnt, close_after).await;
+                        let _ = serve_http1(stream, &body, &cnt, close_after, list_keys).await;
                     }
                     Err(_) => {
                         cnt.handshake_errors.fetch_add(1, Ordering::Relaxed);
                     }
                 },
                 None => {
-                    let _ = serve_http1(tcp, &body, &cnt, close_after).await;
+                    let _ = serve_http1(tcp, &body, &cnt, close_after, list_keys).await;
                 }
             }
         });
@@ -319,7 +355,9 @@ async fn serve_http1<S: AsyncRead + AsyncWrite + Unpin>(
     get_body: &[u8],
     counters: &StubCounters,
     close_after: bool,
+    list_keys: u64,
 ) -> io::Result<()> {
+    let mut answer = String::new();
     let mut read_buf = vec![0u8; 64 * 1024];
     let mut accum = Vec::with_capacity(64 * 1024);
     let conn_hdr = if close_after {
@@ -350,7 +388,7 @@ async fn serve_http1<S: AsyncRead + AsyncWrite + Unpin>(
 
     loop {
         accum.clear();
-        let (method_kind, head_len, content_len) = loop {
+        let (method_kind, head_len, content_len, other) = loop {
             let n = stream.read(&mut read_buf).await?;
             if n == 0 {
                 return Ok(());
@@ -367,15 +405,24 @@ async fn serve_http1<S: AsyncRead + AsyncWrite + Unpin>(
                         _ => 3u8,
                     };
                     let mut cl = 0usize;
+                    let mut range = None;
                     for h in req.headers.iter() {
                         if h.name.eq_ignore_ascii_case("content-length")
                             && let Ok(s) = std::str::from_utf8(h.value)
                             && let Ok(v) = s.trim().parse::<usize>()
                         {
                             cl = v;
+                        } else if h.name.eq_ignore_ascii_case("range") {
+                            range = other::range(h.value, get_body.len());
                         }
                     }
-                    break (kind, hl, cl);
+                    let other = other::kind(
+                        req.method.unwrap_or_default(),
+                        req.path.unwrap_or_default(),
+                        range,
+                        list_keys,
+                    );
+                    break (kind, hl, cl, other);
                 }
                 Ok(httparse::Status::Partial) => {
                     if accum.len() > 64 * 1024 {
@@ -393,6 +440,13 @@ async fn serve_http1<S: AsyncRead + AsyncWrite + Unpin>(
 
         // Drain request body
         let mut received = accum.len() - head_len;
+        let keeps_body = matches!(other, Some(other::Other::DeleteMany));
+        if keeps_body && content_len > other::MOST_BODY {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "a list that is too long",
+            ));
+        }
         while received < content_len {
             let need = (content_len - received).min(read_buf.len());
             let n = stream.read(&mut read_buf[..need]).await?;
@@ -400,9 +454,24 @@ async fn serve_http1<S: AsyncRead + AsyncWrite + Unpin>(
                 return Ok(());
             }
             received += n;
+            if keeps_body {
+                accum.extend_from_slice(&read_buf[..n]);
+            }
         }
 
         counters.requests_total.fetch_add(1, Ordering::Relaxed);
+        if let Some(other) = other {
+            counters.other_requests.fetch_add(1, Ordering::Relaxed);
+            let span = other.answer(&accum[head_len..], get_body.len(), conn_hdr, &mut answer);
+            stream.write_all(answer.as_bytes()).await?;
+            stream.write_all(&get_body[span]).await?;
+            stream.flush().await?;
+            if close_after {
+                let _ = stream.shutdown().await;
+                return Ok(());
+            }
+            continue;
+        }
         match method_kind {
             0 => {
                 counters.put_requests.fetch_add(1, Ordering::Relaxed);
