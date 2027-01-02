@@ -7,7 +7,7 @@ use std::{
     fs::File,
     sync::{
         Arc, OnceLock,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     time::Duration,
 };
@@ -583,18 +583,6 @@ async fn votes(tasks: &mut JoinSet<Result<()>>, admission: &Admission) -> Result
     result
 }
 
-async fn wait_prepared(
-    control: &mut Controller,
-    ordinal: u64,
-    admission: &Admission,
-    failed: &'static str,
-) -> Result<()> {
-    match prepared(control, ordinal, admission).await?.phase() {
-        Phase::Prepared => Ok(()),
-        _ => Err(failed),
-    }
-}
-
 /// Wait until a participant has done what it was asked to, or has failed.
 async fn prepared(
     control: &mut Controller,
@@ -734,31 +722,33 @@ async fn prepare<S: Session>(
 async fn search<S: Session>(members: &[Member<S>], admission: &Arc<Admission>) -> Result<bool> {
     let mut tasks = JoinSet::new();
     let missing = Arc::new(AtomicBool::new(false));
+    let answers = Arc::new(AtomicUsize::new(0));
     for member in members {
         let ordinal = member.ordinal;
         let session = member.session.clone();
         let admission = admission.clone();
-        let missing = missing.clone();
+        let (missing, answers) = (missing.clone(), answers.clone());
         tasks.spawn(async move {
             let mut guard = session.lock().await;
             let control = guard.as_mut().ok_or(LOST)?.control();
             admission.check()?;
             control.validate(ordinal).await?;
-            wait_prepared(
-                control,
-                ordinal,
-                &admission,
-                "a worker could not look for its objects",
-            )
-            .await?;
-            if control.ask(ordinal).await?.missing > 0 {
+            let reply = prepared(control, ordinal, &admission).await?;
+            if reply.phase() != Phase::Prepared {
+                return Err("a worker could not look for its objects");
+            }
+            if reply.missing > 0 {
                 missing.store(true, Ordering::Release);
             }
+            answers.fetch_add(1, Ordering::Release);
             Ok(())
         });
     }
     // A cancellation that comes after all answers does not change them.
-    votes(&mut tasks, admission).await?;
+    let votes = votes(&mut tasks, admission).await;
+    if answers.load(Ordering::Acquire) < members.len() {
+        votes?;
+    }
     Ok(missing.load(Ordering::Acquire))
 }
 
