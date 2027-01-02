@@ -250,24 +250,33 @@ impl LinearPlan<'_> {
         mut validate: impl FnMut(&str) -> Result<(), String>,
     ) -> Result<Vec<Inventory>, String> {
         let mut path = String::new();
+        let mut once = items.once();
         if !spt_data::is_manifest(&file) {
-            let mut once = spt_data::Once::default();
             let shares = self.divide(file, cancel, |index, row| {
                 items.preview_path(Some((index, row)), &mut path)?;
-                if let Some(object) = items.changed(&path) {
-                    once.add(object);
+                if let Some(once) = &mut once {
+                    once.row(index, row)?;
                 }
                 validate(&path)
             })?;
-            once.check()?;
+            if let Some(once) = once {
+                once.check()?;
+            }
             return Ok(shares);
         }
         let divided = self.scatter_manifest(source, None, |record| {
             going_on(cancel)?;
             items.record_path(record, &mut path);
+            if let Some(once) = &mut once {
+                once.record(record);
+            }
             validate(&path)
         });
-        Ok(divided?.0)
+        let (shares, _) = divided?;
+        if let Some(once) = once {
+            once.check()?;
+        }
+        Ok(shares)
     }
 
     /// Whether the participants can do their work with these shares.

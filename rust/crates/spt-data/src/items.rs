@@ -163,27 +163,85 @@ pub struct ItemPlan {
     paths: Vec<String>,
     ring: Option<DataInput>,
     versions: bool,
+    files: bool,
     /// The step changes the objects, so each has to have one row that fits it.
     changes: bool,
 }
 
-/// Finds out whether a list has an object twice. It keeps a number for each
-/// name, which is long enough that two names never share one.
-#[derive(Default)]
+/// Finds out whether a list leads to an object twice, which a step would
+/// change. It keeps a number for each object, long enough that two never share
+/// one.
 pub struct Once {
+    paths: Vec<String>,
+    create: bool,
+    versions: bool,
+    files: bool,
+    path: String,
     hashers: [std::hash::RandomState; 2],
     seen: Vec<u128>,
+    /// There is no memory for more of them.
+    full: bool,
 }
 
 impl Once {
-    /// The next object has this path.
-    pub fn add(&mut self, path: &str) {
-        let [high, low] = self.hashers.each_ref().map(|hasher| hasher.hash_one(path));
-        self.seen.push(u128::from(high) << 64 | u128::from(low));
+    /// The next object has this name in an item list.
+    pub fn name(&mut self, name: &str) {
+        self.path.clear();
+        if self.files {
+            local_path(&mut self.path, &self.paths, self.create, name);
+        } else {
+            // Another version is the same object.
+            let name = match self.versions {
+                true => split(&self.paths, name).0,
+                false => name,
+            };
+            file_path(&mut self.path, &self.paths, self.create, name);
+        }
+        self.add();
+    }
+
+    /// The next object is in this row of an item list.
+    pub fn row(&mut self, index: u64, bytes: &[u8]) -> Result<(), String> {
+        self.name(Row::parse(bytes, index)?.name);
+        Ok(())
+    }
+
+    /// The next object is in this record of a manifest.
+    pub fn record(&mut self, record: &Record) {
+        self.path.clear();
+        if self.files && self.create {
+            local_path(&mut self.path, &self.paths, true, &record.key);
+        } else {
+            record_path(&mut self.path, &self.paths, self.create, record);
+        }
+        self.add();
+    }
+
+    fn add(&mut self) {
+        let hash = |path: &std::ffi::OsStr| {
+            let [high, low] = self.hashers.each_ref().map(|hasher| hasher.hash_one(path));
+            u128::from(high) << 64 | u128::from(low)
+        };
+        // A file can have several paths, here without "." and empty segments.
+        // This function keeps two slashes at the start.
+        let path = self.path.trim_start_matches('/');
+        let path = &self.path[(self.path.len() - path.len()).saturating_sub(1)..];
+        let file = self.files.then(|| std::path::absolute(path).ok());
+        let hash = match file.flatten() {
+            Some(file) => hash(file.as_os_str()),
+            None => hash(self.path.as_ref()),
+        };
+        self.full |= self.seen.try_reserve(1).is_err();
+        if !self.full {
+            self.seen.push(hash);
+        }
     }
 
     /// After all of them.
     pub fn check(mut self) -> Result<(), String> {
+        if self.full {
+            return Err("there is not enough memory to compare the objects of the item list, which needs 16 bytes for each".into());
+        }
         self.seen.sort_unstable();
         if self.seen.windows(2).all(|pair| pair[0] != pair[1]) {
             return Ok(());
@@ -315,6 +373,7 @@ impl ItemPlan {
             paths: vec![format!("/{bucket}")],
             ring: None,
             versions: false,
+            files: false,
             changes: false,
         })
     }
@@ -449,30 +508,29 @@ impl ItemPlan {
             paths,
             ring,
             versions: versions::are_used(config),
+            files: config["storage"]["driver"]["type"] == "fs",
             changes: false,
         })
     }
 
     /// The step changes the data of the objects. Then a list cannot have any of
     /// them twice, as nobody could say what it has in the end.
-    pub fn changed_once(self) -> Self {
-        Self {
-            changes: true,
-            ..self
-        }
+    pub fn changed_once(&mut self) {
+        self.changes = true;
     }
 
-    /// The object in the row that [Self::preview_path] has shown last, for
-    /// [Once], if the step changes it. Versions in a list make no difference.
-    pub fn changed<'a>(&self, path: &'a str) -> Option<&'a str> {
-        let path = || {
-            if self.versions {
-                versions::split(path).0
-            } else {
-                path
-            }
-        };
-        self.changes.then(path)
+    /// Judges the objects of the list, if the step changes them.
+    pub fn once(&self) -> Option<Once> {
+        self.changes.then(|| Once {
+            paths: self.paths.clone(),
+            create: self.ring.is_some(),
+            versions: self.versions,
+            files: self.files,
+            path: String::new(),
+            hashers: Default::default(),
+            seen: Vec::new(),
+            full: false,
+        })
     }
 
     /// Resolve a path during preflight without opening a payload ring or
@@ -542,9 +600,10 @@ impl ItemPlan {
     }
 
     pub fn open_until(mut self, stop: &dyn Fn() -> bool) -> Result<Items, ItemError> {
-        if self.changes
+        let mut once = self.once();
+        if let Some(once) = &mut once
             && let Input::File(path) = &self.source
-            && let Some(list) = self.once(path, stop).map_err(ItemError::Inventory)?
+            && let Some(list) = names(path, once, stop).map_err(ItemError::Inventory)?
         {
             self.source = Input::Received(list);
         }
@@ -579,6 +638,19 @@ impl ItemPlan {
         {
             return Err(ItemError::Inventory(odd(row)));
         }
+        if let Some(mut once) = once {
+            if let Source::Canonical(list) = &source {
+                let records = list.visit(0..list.sizes().items, |record| {
+                    if stop() {
+                        return Err("inventory preparation cancelled".into());
+                    }
+                    once.record(&record);
+                    Ok(())
+                });
+                records.map_err(ItemError::Inventory)?;
+            }
+            once.check().map_err(ItemError::Inventory)?;
+        }
         let ring = self.ring.as_ref().map(DataInput::ring).transpose()?;
         Ok(Items {
             source,
@@ -588,24 +660,17 @@ impl ItemPlan {
             ends: false,
         })
     }
+}
 
-    /// Open the item file at `file`, which has each object once. None for a
-    /// manifest.
-    fn once(&self, file: &str, stop: &dyn Fn() -> bool) -> Result<Option<Manifest>, String> {
-        let open = open(file.as_ref());
-        let open = open.map_err(|e| format!("cannot open items file ({})", e.kind()))?;
-        if is_manifest(&open) {
-            return Ok(None);
-        }
-        let (mut once, mut path) = (Once::default(), String::new());
-        let list = Manifest::visited(open, stop, |name| {
-            path.clear();
-            file_path(&mut path, &self.paths, self.ring.is_some(), name);
-            once.add(self.changed(&path).unwrap_or(&path));
-        })?;
-        once.check()?;
-        Ok(Some(list))
+/// Open the item file at `file`, and show `once` the names in it. None for a
+/// manifest.
+fn names(file: &str, once: &mut Once, stop: &dyn Fn() -> bool) -> Result<Option<Manifest>, String> {
+    let open = open(file.as_ref());
+    let open = open.map_err(|e| format!("cannot open items file ({})", e.kind()))?;
+    if is_manifest(&open) {
+        return Ok(None);
     }
+    Manifest::visited(open, stop, |name| once.name(name)).map(Some)
 }
 
 /// The objects in the open `file` at `path`. As in v5, its header tells a
@@ -1009,23 +1074,13 @@ impl Items {
                 Ok(self.size)
             }
             Source::File(file) | Source::Versioned(file) => file.with_row(index, |row| {
-                if create {
-                    let start = local_base(buf, &self.paths[0]);
-                    buf.push_str(row.name);
-                    local_join(buf, start);
-                } else if has_path(row.name) || self.paths[0].is_empty() {
-                    buf.push_str(row.name);
-                } else {
-                    file_path(buf, &self.paths, false, row.name);
-                }
+                local_path(buf, &self.paths, create, row.name);
                 row.size
             }),
             Source::Canonical(manifest) => {
                 let record = manifest.record(index)?;
                 if create {
-                    let start = local_base(buf, &self.paths[0]);
-                    buf.push_str(&record.key);
-                    local_join(buf, start);
+                    local_path(buf, &self.paths, true, &record.key);
                 } else {
                     record.path(buf);
                 }
@@ -1339,6 +1394,19 @@ fn file_path(buf: &mut String, paths: &[String], create: bool, name: &str) {
         &paths[0]
     };
     join(buf, base, name);
+}
+
+/// The same for a file.
+fn local_path(buf: &mut String, paths: &[String], create: bool, name: &str) {
+    if create {
+        let start = local_base(buf, &paths[0]);
+        buf.push_str(name);
+        local_join(buf, start);
+    } else if has_path(name) || paths[0].is_empty() {
+        buf.push_str(name);
+    } else {
+        file_path(buf, paths, false, name);
+    }
 }
 
 /// Put a path before the name of a file that comes next, and say where that

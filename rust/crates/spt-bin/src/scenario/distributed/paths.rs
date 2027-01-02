@@ -91,8 +91,7 @@ impl<'a> Context<'a> {
     /// Check the next row. The result is whether it was the last one.
     fn row(&mut self, row: &StringRecord, values: [u64; 6]) -> Result<bool> {
         let rdma = self.planned.rdma.as_ref();
-        let parts = matches!(self.moved.requests, Some(Requests::Parts(_)));
-        let moved = transports(row, rdma, self.ops, parts)?;
+        let moved = transports(row, rdma, self.ops, self.moved.requests)?;
         let sum = values[1..5].iter().try_fold(0u64, |a, b| a.checked_add(*b));
         if row[4] != self.index
             || !row[23].is_empty()
@@ -276,13 +275,12 @@ pub(super) fn check(
     Ok(Some(writer.into_inner().map_err(|_| INVALID)?))
 }
 
-/// Payloads by transport. Plain S3 leaves every RDMA column empty. The requests
-/// about objects in `parts` do not all have one.
+/// Payloads by transport. Plain S3 leaves every RDMA column empty.
 fn transports(
     row: &StringRecord,
     rdma: Option<&PlannedRdma>,
     ops: &[OpType],
-    parts: bool,
+    requests: Option<Requests>,
 ) -> Result<[u64; 2]> {
     let empty = |cells: std::ops::Range<usize>| cells.into_iter().all(|i| row[i].is_empty());
     let number = |i: usize| row[i].parse::<u64>().map_err(|_| INVALID);
@@ -311,11 +309,13 @@ fn transports(
     // Only data of objects is a payload, and a listing counts none. A mixed
     // step does not say what a path did.
     let done = number(18)?;
-    let possible = match ops {
-        [OpType::Create | OpType::Read] if !parts => sum == done,
+    let possible = match (ops, requests) {
         // Other updates have no data.
-        [OpType::Create | OpType::Read | OpType::Update] if parts => sum <= done,
-        [_] => sum == 0,
+        (_, Some(Requests::Single(_))) => sum == done,
+        // Not every request about an object in parts has some.
+        ([OpType::Create | OpType::Read], Some(Requests::Parts(_))) => sum <= done,
+        ([OpType::Create | OpType::Read], _) => sum == done,
+        ([_], _) => sum == 0,
         _ => sum <= done,
     };
     if !possible || (&row[5] == "path" && !device && moved[0] > 0) {
@@ -470,6 +470,23 @@ mod tests {
         ] {
             let moved = Moved {
                 requests: Some(Requests::Repeated(attempts)),
+                ..moved.clone()
+            };
+            let data = data.replace("4,1,1,1,1,16", values);
+            let result = check(&expected, file(&data), std::slice::from_ref(&moved));
+            assert_eq!(result.is_ok(), fits, "{values}");
+        }
+        // Operations that fail without a request leave fewer failed ones.
+        for (requests, values, fits) in [
+            (1, "4,1,1,1,1,16", true),
+            (0, "3,1,0,1,1,16", true),
+            (0, "1,1,0,0,0,16", true),
+            (0, "0,0,0,0,0,16", false),
+            (2, "5,1,2,1,1,16", false),
+            (1, "5,1,1,1,2,16", false),
+        ] {
+            let moved = Moved {
+                requests: Some(Requests::Single(requests)),
                 ..moved.clone()
             };
             let data = data.replace("4,1,1,1,1,16", values);

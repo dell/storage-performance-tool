@@ -359,10 +359,9 @@ pub(crate) fn finish(
         .filter_map(|(i, load)| {
             let plan = &load.step.plan;
             let ranges = || plan.ranges.as_ref()?.counts().attempts.sum();
-            let parts = || plan.sent();
             let requests = match &plan.deletes {
                 Some(deletes) => Some(Requests::Repeated(deletes.attempts())),
-                None => (ranges().map(Requests::Repeated)).or_else(|| parts().map(Requests::Parts)),
+                None => (ranges().map(Requests::Repeated)).or_else(|| plan.requests()),
             };
             let end = End {
                 report: load.report,

@@ -442,7 +442,7 @@ def a_stopped_write_changes_no_list(run, work):
 
 @case
 def a_changed_object_is_in_the_list_once(run, work):
-    made, twice, odd = names(work, "made", "twice", "odd")
+    made, twice, odd, kept = names(work, "made", "twice", "odd", "kept")
     r = run(create(6, made))
     objects, lines = r.objects, made.read_text().splitlines(keepends=True)
     twice.write_text("".join([*lines, lines[2].replace(",0/0", ",1/0")]))
@@ -456,6 +456,17 @@ def a_changed_object_is_in_the_list_once(run, work):
                              on("create", items, None, *renew, *more)):
                     r = run(args, objects=objects)
                     assert r.code == 1 and text in r.output and not r.log, (args, r.output, r.log)
+                # So it is if only a later load changes them.
+                r = run(script(work, [load("read", input=file(items)), load("update", data={"ranges": {"random": 2}})], *more), objects=objects)
+                assert r.code == 1 and text in r.output and not r.log, (r.output, r.log)
+            # Two objects of a manifest can become the same new one.
+            args = on("create", kept, None, "--item-output-path=/fixture", *renew, *more)
+            kept.write_text("bucket,key,size,version_id\na,k,10000,\na,l,10000,\nb,k,10000,\n")
+            r = run(args)
+            assert r.code == 1 and "has an object in several rows" in r.output and not r.log, (r.output, r.log)
+            kept.write_text("bucket,key,size,version_id\na,k,10000,\na,l,10000,\nb,m,10000,\n")
+            r = run(args)
+            assert r.code == 0 and r.done() == (20, 0, 200_000) and set(r.objects) == {f"/fixture/{key}" for key in "klm"}, (r.output, r.done())
             # Others leave their objects alone.
             r = run(on("read", twice, None, *more, verify=True), objects=objects)
             assert r.code == 0 and r.done() == (6, 1, 60_000), (r.output, r.says())

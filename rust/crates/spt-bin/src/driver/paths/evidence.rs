@@ -49,6 +49,9 @@ impl Counts {
 pub(crate) enum Requests {
     /// The last one of an operation decides about it. As many have failed.
     Repeated(u64),
+    /// Each operation has one, except some that failed before. So many have
+    /// failed.
+    Single(u64),
     /// For the parts of objects, and others.
     Parts(split::Requests),
 }
@@ -73,6 +76,12 @@ pub(crate) fn agree(
         // A read that waits for its next request has none.
         Some(Requests::Repeated(others)) => {
             (succeeded, failed) == (c.accepted, others)
+                && unresolved <= c.unresolved
+                && unfinished <= left
+        }
+        Some(Requests::Single(others)) => {
+            (succeeded, failed) == (c.accepted, others)
+                && others <= c.failed
                 && unresolved <= c.unresolved
                 && unfinished <= left
         }

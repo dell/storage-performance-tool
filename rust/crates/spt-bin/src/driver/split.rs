@@ -5,6 +5,7 @@ use super::{
     carrier::{Carrier, Trouble},
     integrity::Identity,
     mixed::Choice,
+    paths::evidence,
     stages::{self, Stage},
     *,
 };
@@ -115,10 +116,12 @@ impl Sent {
 
 impl Plan {
     /// Those of a load that counts them.
-    pub fn sent(&self) -> Option<Requests> {
-        let split = self.split.as_ref().map(|split| &split.sent);
-        let cells = self.cells.as_ref().map(|cells| &cells.sent);
-        Some(split.or(cells)?.requests())
+    pub fn requests(&self) -> Option<evidence::Requests> {
+        if let Some(cells) = &self.cells {
+            return Some(evidence::Requests::Single(cells.sent.requests().failed));
+        }
+        let split = self.split.as_ref()?;
+        Some(evidence::Requests::Parts(split.sent.requests()))
     }
 }
 
@@ -131,8 +134,8 @@ pub(crate) fn requests(
     metrics: &StepMetrics,
     totals: &CustodyTotals,
 ) -> Option<Requests> {
-    if paths && plan.cells.is_some() {
-        return plan.sent();
+    if let Some(cells) = plan.cells.as_ref().filter(|_| paths) {
+        return Some(cells.sent.requests());
     }
     let settings = plan.parts?;
     Some(match &plan.split {

@@ -23,8 +23,9 @@ reserves `spt node --worker-session` for private control over one-way pipes
 and authenticated RPCs. The private protocol supports preparing and
 starting individual native steps and fetching their terminal files.
 Only trusted launchers may send work. A worker can contact configured
-S3 endpoints. It accepts no scripts, and the only host path that it takes from a controller
-is that of `item.data.input.file`, which it reads. Use plain `spt node` for REST.
+S3 endpoints. It accepts no scripts. The only host path that it takes from a controller is that of
+`item.data.input.file`, which it reads, except with the `fs` driver, where it works on the files that
+its controller names. Use plain `spt node` for REST.
 
 ## Run a local step
 
@@ -425,20 +426,25 @@ list that the last UPDATE has written. Reads with an older one fail. Use the sam
   ranges themselves count. An operation fails without a request if the object does not
   have the bytes, if two ranges have a byte in common, or if the object has fewer than N cells.
 - The list for a step that changes data can have each object only once. Otherwise the step
-  does not start, as nobody could say what the object has in the end.
+  does not start, as nobody could say what the object has in the end. While it looks for that,
+  SPT needs 16 bytes of memory for each object. It cannot tell if a file is reached through a
+  link or through `..`. Nor does it compare the lists of different loads, so the loads of a weighted step, and
+  steps that run at the same time, must not change the same objects. Otherwise their lists
+  can say something else than the objects have.
 - An UPDATE changes the current version of an object, also if the list names another one. So
   use the list of the last UPDATE with versioning as well.
 - Repeated updates of an object wait for each other, as in v5. So no more of them go on at the
   same time than there are objects.
 - A file has to end where its list says. An UPDATE of a whole file cuts off what it has beyond
-  that, and a READ with `item.data.verify` fails, also if it asks for ranges such as `5000-` or `-100`.
+  that, and a READ with `item.data.verify` of the whole file, or of a range up to its end such as `5000-` or
+  `-100`, fails. Reads of other ranges do not look at the end.
 - Mixed steps, metadata integrity mode, tags and `load.op.read.range` do not go with ranges,
   updates or `item.data.verify`. Neither does an integrity manifest with updates and
   `item.data.verify`, as it does not say what the objects have.
 - The `s3-aws` driver only updates whole objects. With `s3-rdma`, reads of ranges and all
   updates use HTTP. Both refuse `item.data.verify`.
-- `load.op.recycle.content.update` needs a step with a single load and whole objects, without
-  `item.data.ranges.threshold`.
+- `load.op.recycle.content.update` needs a step with a single load and whole objects. A CREATE
+  also needs `item.data.ranges.threshold=0`, which an UPDATE ignores.
 - `item.data.verify` has no effect with `item.data.dedupable=false` or the mock, and
   `messages.log` says so.
 
@@ -1160,8 +1166,8 @@ own client, like the other S3 drivers.
   drivers, and `parts.upload.csv` has them.
 - `messages.log` also counts stalled, late and unanswered requests, and uploads that may
   still be open at the service.
-- SPT refuses a choice of NICs or endpoints, ranged and metadata-only reads, and updates of a
-  part of an object. A warning names settings without effect, such as headers, query arguments,
+- SPT refuses a choice of NICs or endpoints, ranged, verified and metadata-only reads, and updates of a
+  part of an object or of its tags. A warning names settings without effect, such as headers, query arguments,
   `storage.auth.file` and the other `storage.crt` settings. Requests always have signatures of
   version 4, whatever `storage.auth.version` is.
 
