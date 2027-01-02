@@ -427,7 +427,7 @@ impl Execution<'_> {
                         let plan = DistributedStep::validate(&step, &scenario.home);
                         self.execute(plan.map_err(StepError::message)?)
                     };
-                    execute().map_err(spt_bin::to_script)
+                    execute().map_err(|e| spt_bin::to_script(e, &scenario.cancel))
                 },
             )
             .map_err(|e| failure(script_error(e)));

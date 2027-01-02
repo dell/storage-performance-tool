@@ -247,7 +247,7 @@ class Run:
     service, driver = Server, "s3"
 
     def __init__(self, options, work, args, objects=None, mode="", versioned=False, damage=None, stop=None,
-                 act=None, env=None, handler=Storage):
+                 act=None, env=None, handler=Storage, relative=False):
         self.work = work
         with self.service(dict(objects or {}), mode, versioned, damage, handler) as server:
             server.driver = self.driver
@@ -265,10 +265,10 @@ class Run:
                 target = [] if {"--scenario", "-e"} & set(args) else ["-e", f"http://127.0.0.1:{port}"]
                 target += ["-b", "fixture"] if not {"--scenario", "-b", "--buckets", "replay"} & set(args) else []
                 command = ["run"] if args[0] != "replay" else []
-                command += [*args, "--headless", *target, "--log-dir", str(work)]
+                command += [*args, "--headless", *target, "--log-dir", work.name if relative else str(work)]
             started = time.monotonic()
             process = subprocess.Popen(
-                [options.binary, *command], cwd=work, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                [options.binary, *command], cwd=work.parent if relative else work, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                 # Python ignores SIGXFSZ. A process that inherits this gets an error like that of a full disk.
                 restore_signals=act is None,
                 env={"HOME": str(work), "PATH": os.defpath, "S3_ACCESS_KEY": "fixture",

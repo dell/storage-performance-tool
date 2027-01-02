@@ -21,6 +21,7 @@ fn fixture() -> (tempfile::TempDir, Scenario) {
         trusted: true,
         cancel: Arc::new(AtomicBool::new(false)),
         publish: Arc::new(|_| {}),
+        allowed: None,
     };
     (home, scenario)
 }

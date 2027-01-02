@@ -291,6 +291,7 @@ fn three_real_mock_steps_conserve_count_and_distinct_serial_names() {
             trusted: true,
             cancel: Arc::new(AtomicBool::new(false)),
             publish: Arc::new(|_| {}),
+            allowed: None,
         };
         scenario.step("Load", &json!({})).unwrap();
         let custody: Value =

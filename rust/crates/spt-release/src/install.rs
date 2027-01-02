@@ -97,8 +97,9 @@ fn keep(file: &fs::File, old: &fs::Metadata) -> io::Result<()> {
     let new = file.metadata()?;
     if (new.uid(), new.gid()) != (old.uid(), old.gid()) {
         // In a directory that several may write to, the new file has the owner
-        // who made it.
-        let _ = fchown(file, Some(old.uid()), Some(old.gid()));
+        // who made it. The group is often allowed.
+        let _ = fchown(file, None, Some(old.gid()));
+        let _ = fchown(file, Some(old.uid()), None);
     }
     // Some file systems have no permissions.
     permit(

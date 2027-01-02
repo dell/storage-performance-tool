@@ -40,13 +40,17 @@ pub fn run(args: &[String]) -> Outcome {
         .map_err(|e| refused(Some(&replay), problem(class::ENDPOINT_SELECTION, e)))?;
     let base = configure(&run)?;
     // No step may begin if a later one cannot.
-    if let Err(e) = check(&run, &base, &script, &replay.bucket) {
-        let e = problem(class::SETTING, e);
-        if !generate_only {
-            return Err(refused(Some(&replay), e));
+    let allowed = match check(&run, &base, &script, &replay.bucket) {
+        Ok(allowed) => Some(Arc::new(allowed)),
+        Err(e) => {
+            let e = problem(class::SETTING, e);
+            if !generate_only {
+                return Err(refused(Some(&replay), e));
+            }
+            replay.warn(format!("this host cannot run the scenario: {}", e.text));
+            None
         }
-        replay.warn(format!("this host cannot run the scenario: {}", e.text));
-    }
+    };
     if !generate_only {
         results::replaceable(&run).map_err(|e| failure(e.to_string()))?;
     }
@@ -72,7 +76,7 @@ pub fn run(args: &[String]) -> Outcome {
     ));
     run.script = Some(dir.join(SCENARIO));
     drop(rt);
-    execute(run)
+    execute(run, allowed)
 }
 
 /// The output can be closed, which is no reason to stop a run.
@@ -159,10 +163,11 @@ fn workload(replay: &Replay) -> Workload {
     }
 }
 
-/// Whether SPT can run every step of the scenario.
-fn check(run: &spt_cli::Run, base: &Config, script: &str, bucket: &str) -> Result<(), String> {
-    let home = run.output.to_string_lossy();
-    let events = spt_js::record(script, &Default::default(), &home)?;
+/// Whether SPT can run every step of the scenario. Returns in which buckets its
+/// item lists may have objects.
+fn check(run: &spt_cli::Run, base: &Config, script: &str, bucket: &str) -> Result<Allowed, String> {
+    let home = std::path::absolute(&run.output).map_err(|e| e.to_string())?;
+    let events = spt_js::record(script, &Default::default(), &home.to_string_lossy())?;
     let commands = events
         .iter()
         .any(|event| matches!(event, Event::Command(_)));
@@ -171,10 +176,11 @@ fn check(run: &spt_cli::Run, base: &Config, script: &str, bucket: &str) -> Resul
     }
     let scenario = Scenario {
         base: base.clone(),
-        home: run.output.clone(),
+        home: home.clone(),
         trusted: true,
         cancel: Arc::default(),
         publish: Arc::new(|_| {}),
+        allowed: None,
     };
     let mut steps = Vec::new();
     let mut loads = Vec::new();
@@ -193,115 +199,27 @@ fn check(run: &spt_cli::Run, base: &Config, script: &str, bucket: &str) -> Resul
             step.map(drop).map_err(StepError::message)
         })?;
     }
-    let mut lists = Lists {
-        bucket,
-        base,
-        home: &run.output,
-        buckets: HashSet::new(),
-        made: HashSet::new(),
-        parts: Vec::new(),
+    let mut allowed = Allowed {
+        bucket: bucket.into(),
+        others: HashSet::new(),
     };
     for step in &steps {
         let count = step.config.values()["storage"]["targetBucket"]["count"].as_u64();
         let count = count.and_then(|count| usize::try_from(count).ok());
         if let Some(count) = count.filter(|count| *count > 1) {
             let names = spt_core::buckets::generated(bucket, count)?;
-            lists.buckets.extend(names);
+            allowed.others.extend(names);
         }
     }
-    let mut steps = steps.iter();
-    for event in &events {
-        match event {
-            Event::Load(_) => lists.step(steps.next().unwrap().config.values())?,
-            Event::Command(command) => lists.command(command)?,
-            Event::Sleep(_) => {}
+    // The replay itself can make those below its directory, so each step looks
+    // at its own again.
+    let configs = steps.iter().flat_map(|step| step.each());
+    for list in configs.flat_map(Allowed::lists) {
+        if !list.starts_with(&home) {
+            allowed.check(base, list)?;
         }
     }
-    Ok(())
-}
-
-/// Files that are there before a replay. An archive can name any of them, and a
-/// step could delete what a list names. So none may lead to another bucket than
-/// the one of the user.
-struct Lists<'a> {
-    bucket: &'a str,
-    base: &'a Config,
-    home: &'a Path,
-    /// What the steps may use besides it.
-    buckets: HashSet<String>,
-    /// What the replay makes before it uses it.
-    made: HashSet<PathBuf>,
-    /// How the names of more of these begin.
-    parts: Vec<String>,
-}
-
-impl Lists<'_> {
-    fn step(&mut self, settings: &serde_json::Value) -> Result<(), String> {
-        let (item, load) = (&settings["item"], &settings["load"]);
-        for list in [
-            &item["input"]["file"],
-            &load["op"]["delete"]["input"]["file"],
-        ] {
-            if let Some(list) = list.as_str().filter(|list| !list.is_empty()) {
-                self.check(Path::new(list))?;
-            }
-        }
-        if let Some(output) = item["output"]["file"].as_str() {
-            self.made.insert(output.into());
-        }
-        Ok(())
-    }
-
-    fn command(&mut self, command: &spt_js::Command) -> Result<(), String> {
-        let dir = self.home.join(command.cwd.as_deref().unwrap_or_default());
-        let args: Vec<_> = command.argv.iter().map(String::as_str).collect();
-        let (from, to) = match &args[..] {
-            ["cp" | "mv", from, to] => (std::slice::from_ref(from), Some(to)),
-            ["cat", from @ ..] => (from, None),
-            ["split", "-l", _, from, prefix @ ..] => {
-                let prefix = dir.join(prefix.first().unwrap_or(&"x"));
-                self.parts.push(prefix.to_string_lossy().into());
-                (std::slice::from_ref(from), None)
-            }
-            ["shuf" | "sed", .., from] => (std::slice::from_ref(from), None),
-            _ => return Ok(()),
-        };
-        from.iter()
-            .try_for_each(|from| self.check(&dir.join(from)))?;
-        self.made.extend(to.map(|to| dir.join(to)));
-        if let Some(output) = &command.output {
-            let path = self.home.join(&output.path);
-            if output.append {
-                self.check(&path)?;
-            }
-            self.made.insert(path);
-        }
-        Ok(())
-    }
-
-    fn check(&self, list: &Path) -> Result<(), String> {
-        let shown = list.display();
-        let text = list.to_string_lossy();
-        let is_part = |prefix: &String| text.starts_with(&**prefix);
-        let made = self.made.contains(list) || self.parts.iter().any(is_part);
-        // Something else can make a file of the run, or its step fails.
-        if made || list.starts_with(self.home) && !list.exists() {
-            return Ok(());
-        }
-        let items = spt_data::ItemPlan::existing(self.base.values(), &text)
-            .and_then(spt_data::ItemPlan::open)
-            .map_err(|e| format!("the list {shown} {e}"))?;
-        let buckets = items.buckets();
-        let own = |name: &str| ["", self.bucket].contains(&name) || self.buckets.contains(name);
-        if let Some(other) = buckets.names().iter().find(|name| !own(name)) {
-            return Err(format!(
-                "the list {shown} names objects of the bucket {other:?}, and this replay is for \
-                 {:?}",
-                self.bucket
-            ));
-        }
-        Ok(())
-    }
+    Ok(allowed)
 }
 
 /// A private directory that stays.

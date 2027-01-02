@@ -20,6 +20,11 @@ const SOURCE: &str = "LinearLoadStepClient";
 
 const EXHAUSTED: &str = "Standalone DELETE inventory slice exhausted before the requested duration; increase --seed-objects for a seeded run or provide/select a larger frozen inventory";
 
+const UNCONFIRMED: &str =
+    "Standalone DELETE post-verification reported correctness or inconclusive failures";
+
+const UNSETTLED: &str = "Standalone DELETE terminal object lifecycle does not reconcile";
+
 /// What the engine reports if no request can start.
 fn nothing() -> spt_engine::Report {
     spt_engine::Report {
@@ -146,21 +151,29 @@ impl Ending<'_> {
                 findings.missing
             ))
         } else if self.cancelled {
-            // The end of a run that was planned hides no breach of the budget.
+            // The end of a run that was planned hides no breach of the budget,
+            // and nothing that an engine has found out before it. An object
+            // may not be gone at the first look, but then nobody knows better.
             let broken =
                 self.exceeded || tally.broken > 0 || settings.policy.is_exceeded(&tally, None);
-            broken.then(|| {
-                format!("{CANCELLED}: Standalone DELETE failed-object budget: {explained}")
-            })
+            let wrong = |part: &Part| !Findings::of(part.marks, settings.before).is_good();
+            if findings.kept() > 0 || parts().any(|part| part.looked && wrong(part)) {
+                Some(format!("{CANCELLED}: {UNCONFIRMED}"))
+            } else if broken {
+                Some(format!(
+                    "{CANCELLED}: Standalone DELETE failed-object budget: {explained}"
+                ))
+            } else if !self.known {
+                Some(format!("{CANCELLED}: {UNSETTLED}"))
+            } else {
+                None
+            }
         } else if early {
             Some(EXHAUSTED.into())
         } else if judged.0 != Outcome::Failed {
             None
         } else if !findings.is_good() {
-            Some(
-                "Standalone DELETE post-verification reported correctness or inconclusive failures"
-                    .into(),
-            )
+            Some(UNCONFIRMED.into())
         } else if tally.unresolved > 0 {
             Some(format!(
                 "Standalone DELETE has {} unresolved object identity/identities after the configured {}-second drain bound",
@@ -168,7 +181,7 @@ impl Ending<'_> {
                 self.drain.as_secs()
             ))
         } else if !self.known {
-            Some("Standalone DELETE terminal object lifecycle does not reconcile".into())
+            Some(UNSETTLED.into())
         } else {
             Some(format!(
                 "Standalone DELETE failed-object budget: {explained}"
@@ -412,6 +425,7 @@ impl PreparedStep {
                 marks: &deletes.marks,
                 journal: journal.as_ref(),
                 tally,
+                looked: deletes.looked[Phase::After as usize].get().is_some(),
             };
             let ending = Ending {
                 directory: &directory,

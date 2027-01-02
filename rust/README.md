@@ -145,7 +145,8 @@ spt replay --from https://archive.example.com/results/42/ --bucket mine --headle
   setting that turns TLS on or off, and a warning says if the endpoints disagree with it.
   Without `--bucket` and `S3_BUCKET`, the bucket has the name of the old one.
 - If a step names an item file of this host by its absolute path, the file has to be
-  there, and SPT refuses the replay if it names an object of another bucket.
+  there. SPT refuses each item list that names an object of another bucket: such a
+  file before the start, and one below the results directory when its step begins.
 - The archive decides sizes, limits, concurrency and the order of the steps. SPT
   refuses options such as `--threads`, and changes no concurrency if there are more or
   fewer endpoints or workers than in the archive.

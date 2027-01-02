@@ -15,7 +15,7 @@ mod worker;
 
 use serde_json::json;
 use spt_api::{ApiConfig, Server};
-use spt_bin::{CANCELLED, Scenario, StepError, build, validate_sizes};
+use spt_bin::{Allowed, CANCELLED, Scenario, StepError, build, validate_sizes};
 use spt_config::Config;
 use std::{
     env, fs,
@@ -89,7 +89,7 @@ fn command(args: &[String]) -> Outcome {
         "version" if help => println!("Usage: spt version [--json]"),
         "help" | "--help" | "-h" => println!("{HELP}"),
         "run" if help => println!("{}", spt_cli::help()),
-        "run" => return execute(spt_cli::parse(args).map_err(argument)?),
+        "run" => return execute(spt_cli::parse(args).map_err(argument)?, None),
         "replay" if help => println!("{}", spt_cli::replay::help()),
         "replay" => return replay::run(args),
         "verify" if help => println!("{}", spt_cli::verify::help()),
@@ -186,7 +186,8 @@ fn configure(run: &spt_cli::Run) -> Result<Config, (u8, String)> {
     Ok(base)
 }
 
-fn execute(mut run: spt_cli::Run) -> Outcome {
+/// `allowed` restricts the objects of a replay.
+fn execute(mut run: spt_cli::Run, allowed: Option<Arc<Allowed>>) -> Outcome {
     if !run.warnings.is_empty() {
         spt_tui::diagnostic(format!("Warning: {}", run.warnings.join("\nWarning: ")));
     }
@@ -202,6 +203,7 @@ fn execute(mut run: spt_cli::Run) -> Outcome {
         trusted: true,
         cancel: cancellation(&rt),
         publish: Arc::new(|_| {}),
+        allowed,
     };
     notices::before(&scenario, &run);
     if let Some(options) = run.fleet.take() {
@@ -408,6 +410,7 @@ fn standalone(args: &[String], node: bool) -> Outcome {
                     trusted: false,
                     cancel,
                     publish,
+                    allowed: None,
                 };
                 if let Some(workers) = &opts.fleet {
                     // Reject disallowed base settings before opening any worker channel.
@@ -448,6 +451,7 @@ fn standalone(args: &[String], node: bool) -> Outcome {
         trusted: true,
         cancel: cancellation(&rt),
         publish: Arc::new(|_| {}),
+        allowed: None,
     };
     let path = scenario.base.values()["run"]["scenario"]
         .as_str()

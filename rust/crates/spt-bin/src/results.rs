@@ -72,7 +72,7 @@ impl Ledger {
     /// Whether a run has ended with this result only because its time was over.
     pub fn is_expired(&self, result: &Outcome) -> bool {
         fence(SeqCst);
-        let cancelled = matches!(result, Err((_, error)) if error == CANCELLED);
+        let cancelled = matches!(result, Err((_, error)) if spt_bin::is_cancellation(error));
         cancelled && self.expired.load(SeqCst)
     }
 

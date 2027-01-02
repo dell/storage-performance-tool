@@ -21,7 +21,7 @@ use spt_engine::{Stop, Workload};
 use spt_metrics::native::MetricsConfig;
 use spt_nic::pool::Group;
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     fs::File,
     io::{BufWriter, Write},
     path::PathBuf,
@@ -293,6 +293,48 @@ pub struct Scenario {
     pub trusted: bool,
     pub cancel: Arc<AtomicBool>,
     pub publish: Publisher,
+    /// Only the objects of these buckets may be in the item lists of its steps.
+    pub allowed: Option<Arc<Allowed>>,
+}
+
+/// The buckets of a replay. Its archive can name any list of this host, and a
+/// step could delete what that names.
+pub struct Allowed {
+    /// The one of the user.
+    pub bucket: String,
+    /// What the steps may use besides it.
+    pub others: HashSet<String>,
+}
+
+impl Allowed {
+    /// What the settings of a load take their objects from.
+    pub fn lists(config: &Config) -> impl Iterator<Item = &std::path::Path> {
+        let (item, load) = (&config.values()["item"], &config.values()["load"]);
+        let lists = [
+            &item["input"]["file"],
+            &load["op"]["delete"]["input"]["file"],
+        ];
+        let lists = lists.into_iter().filter_map(Value::as_str);
+        lists.filter(|list| !list.is_empty()).map(AsRef::as_ref)
+    }
+
+    /// Refuse a `list` with objects in any other bucket.
+    pub fn check(&self, base: &Config, list: &std::path::Path) -> Result<(), String> {
+        let shown = list.display();
+        let items = ItemPlan::existing(base.values(), &list.to_string_lossy())
+            .and_then(ItemPlan::open)
+            .map_err(|e| format!("the list {shown} {e}"))?;
+        let buckets = items.buckets();
+        let own = |name: &str| ["", &self.bucket].contains(&name) || self.others.contains(name);
+        match buckets.names().iter().find(|name| !own(name)) {
+            Some(other) => Err(format!(
+                "the list {shown} names objects of the bucket {other:?}, and this replay is for \
+                 {:?}",
+                self.bucket
+            )),
+            None => Ok(()),
+        }
+    }
 }
 
 impl Scenario {
@@ -333,7 +375,7 @@ impl Scenario {
                     .and_then(|step| step.prepare_until(&self.cancel))
                     .map_err(StepError::message)
                     .and_then(|step| step.execute(&self.cancel, &self.publish))
-                    .map_err(crate::to_script)
+                    .map_err(|e| crate::to_script(e, &self.cancel))
             },
         )
     }
@@ -481,6 +523,13 @@ impl Scenario {
         };
         for load in step.each() {
             load.check()?;
+        }
+        // Commands and earlier steps are done by now, and the step is next.
+        if let Some(allowed) = &self.allowed {
+            let lists = step.each().iter().flat_map(Allowed::lists);
+            for list in lists.filter(|list| list.exists()) {
+                allowed.check(&self.base, list)?;
+            }
         }
         Ok(step)
     }

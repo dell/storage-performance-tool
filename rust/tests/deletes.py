@@ -852,7 +852,8 @@ def no_worker_starts_if_another_misses_an_object(run, work):
         # The looks have as much time as they need, each in its own limit.
         r = run(delete(work, objects, 3, *workers.args, limits={"time": "3s"}, **BEFORE), objects=objects,
                 damage=lambda op, *_: time.sleep(0.5) if op == "HEAD" else None)
-        assert r.code == 1 and "inventory slice exhausted" in r.output and not r.objects, (r.output, r.evidence(3), r.objects)
+        # The first worker without work ends the step for all.
+        assert r.code == 1 and "inventory slice exhausted" in r.output and len(r.objects) < 40, (r.output, r.evidence(3))
 
 
 @case
@@ -1139,6 +1140,26 @@ def a_time_limit_of_the_run_hides_no_broken_budget(run, work):
             assert r.code == 1 and "run cancelled: Standalone DELETE failed-object budget" in r.output, (more, r.code, r.output[-900:])
             log = (r.steps[0] / "messages.log").read_text()
             assert r.steps[0].name == "delete" and "was cancelled; failure-budget status only" in log, log
+            # The objects are still there. The first worker waits for an answer, and the other knows it for certain.
+            made.unlink()
+            for old in made.parent.glob(made.stem + "*.complete.json"):
+                old.unlink()
+            remove["load"]["op"]["delete"] |= AFTER | {"verificationTimeoutMillis": 300 if more else 20000}
+            script.write_text(f"CreateLoad.config({json.dumps(write)}).run();\nDeleteLoad.config({json.dumps(remove)}).run();\n")
+            r = run(["--scenario", str(script), "--auto-terminate-seconds=2", *target, *more],
+                    damage=lambda op, n, *_: None if op != "DELETE" else "late" if n == 1 and more else "kept")
+            assert r.code == 1 and "run cancelled: Standalone DELETE post-verification reported" in r.output, r.output[-900:]
+            # Nothing has failed while the step still looks for its objects.
+            remove["load"]["op"]["delete"] |= {"postVerification": False, "preValidation": True,
+                                               "verificationTimeoutMillis": 20000}
+            for old in made.parent.glob(made.stem + "*"):
+                if old.suffix != ".js":
+                    old.unlink()
+            script.write_text(f"CreateLoad.config({json.dumps(write)}).run();\nDeleteLoad.config({json.dumps(remove)}).run();\n")
+            r = run(["--scenario", str(script), "--auto-terminate-seconds=2", *target, *more],
+                    damage=lambda op, *_: time.sleep(1) if op == "HEAD" else None)
+            assert r.code == 0 and "the run was stopped at the 2 s deadline" in r.output, (more, r.code, r.output[-900:])
+            assert not r.count["DELETE"] and len(r.objects) == 40, (r.count, r.output)
 
 
 @case

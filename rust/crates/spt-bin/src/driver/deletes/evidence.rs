@@ -99,6 +99,8 @@ pub(crate) struct Part<'a> {
     /// None if it never began.
     pub journal: Option<&'a File>,
     pub tally: Tally,
+    /// It has looked for all its objects after the deletes.
+    pub looked: bool,
 }
 
 impl Part<'_> {

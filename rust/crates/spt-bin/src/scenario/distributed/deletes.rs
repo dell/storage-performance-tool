@@ -6,7 +6,7 @@ use crate::{
     driver::deletes::{
         Batches, Done, Findings, Outcome, Selection, Settings, Summary, Tally, Times, describe,
         evidence::{self, Part},
-        presence::Marks,
+        presence::{Marks, Phase},
         share::{Share, Together},
     },
     scenario::deletes::Ending,
@@ -238,6 +238,7 @@ impl Deletion {
                 marks: &removed.marks,
                 journal: removed.journal.as_ref(),
                 tally: removed.tally,
+                looked: removed.done.times.looked[Phase::After as usize].is_some(),
             })
         });
         let parts: Vec<_> = parts.collect();

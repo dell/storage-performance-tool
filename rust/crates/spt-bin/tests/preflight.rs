@@ -190,6 +190,7 @@ fn generated_names_must_fit_the_storage_and_the_items_file() {
         base,
         cancel: Arc::new(AtomicBool::new(false)),
         publish: Arc::new(|_| {}),
+        allowed: None,
     };
     let refused = |class: &str, settings: serde_json::Value| {
         let result = runner.validate(class, &settings, &[]);
@@ -235,6 +236,7 @@ fn only_the_last_driver_and_operation_count() {
         base: Config::load().unwrap(),
         cancel: Arc::new(AtomicBool::new(false)),
         publish: Arc::new(|_| {}),
+        allowed: None,
     };
     let [mock, retired] = ["dummy-mock", "swift"]
         .map(|driver| json!({"storage-driver-type":driver,"load-op-limit-count":1}));
@@ -283,6 +285,7 @@ fn runner_checks_final_overlay_and_publishes_after_closing_files() {
             }
             saved.lock().unwrap().push(row);
         }),
+        allowed: None,
     };
     for overlay in [
         json!({"item-output-file":"escape"}),

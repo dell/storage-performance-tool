@@ -120,6 +120,7 @@ fn rows(n: usize, gone: usize, more: Value) -> (Vec<Value>, Result<(), String>) 
         trusted: true,
         cancel: Arc::new(AtomicBool::new(false)),
         publish: Arc::new(move |row| sink.lock().unwrap().push(row)),
+        allowed: None,
     };
     let result = scenario.step("DeleteLoad", &more);
     drop(scenario);

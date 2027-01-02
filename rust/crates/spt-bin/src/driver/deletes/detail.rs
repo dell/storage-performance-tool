@@ -59,10 +59,14 @@ impl Findings {
             .sum()
     }
 
-    /// Objects that the service said are gone, and nobody confirms that.
-    fn wrong(&self) -> u64 {
+    /// Objects that the service said are gone, and a later look found.
+    pub fn kept(&self) -> u64 {
         self.after(Fate::Accepted, Presence::Present)
-            + self.after(Fate::Accepted, Presence::Unresolved)
+    }
+
+    /// Those, and the ones that nobody has confirmed to be gone.
+    fn wrong(&self) -> u64 {
+        self.kept() + self.after(Fate::Accepted, Presence::Unresolved)
     }
 
     /// Requested objects without a clear answer.
