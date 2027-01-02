@@ -880,10 +880,7 @@ fn new_objects_have_texts_of_their_own() {
     let items = open("/", "/b/#{n},", true);
     let mut path = String::new();
     let refused = items.path(0, &mut path).unwrap_err();
-    assert!(
-        refused.contains("gave \"/b/0,1\"") && refused.contains("a comma"),
-        "{refused}"
-    );
+    assert!(refused.contains("gave a name with a comma"), "{refused}");
     let items = open("/b/#{n}", "", false);
     (0..5).for_each(|i| drop(item(&items, i)));
     assert_eq!(
