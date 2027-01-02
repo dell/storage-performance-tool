@@ -325,10 +325,11 @@ def every_load_measures_the_same_buckets(run, work):
         assert r.code == 0 and r.count["DELETE"] == 6, (path, r.output)
         totals, _ = r.measured(numbered(2))
         assert [{name: row["CountSucc"] for name, row in total.items()} for total in totals] == [{"ps-0": "3", "ps-1": "3", "": "0"}] * 3, totals
-    # What an expression gives can look like another one.
     path = "/ps/%{env:get('ITEM_OUTPUT_PATH')}"
     r = run(engine("create", 20, count(2), serial, path=path), mode=Has(), env={"ITEM_OUTPUT_PATH": "%{1+1}"})
-    assert r.code == 0 and {path.split("/")[2] for path in r.objects} == {"%{1+1}"}, (r.output, r.objects)
+    assert r.code == 2 and "a configuration expression gives another one in item-output-path" in r.output and not r.objects, (r.output, r.objects)
+    r = run(engine("create", 20, count(2), serial, path=path), mode=Has(), env={"ITEM_OUTPUT_PATH": "1+1}"})
+    assert r.code == 0 and {path.split("/")[2] for path in r.objects} == {"1+1}"}, (r.output, r.objects)
     assert r.measured(numbered(2))[0][0]["ps-1"]["CountSucc"] == "10"
     # A step that only reads does not need it, whatever is wrong with it.
     for path in "/ps/%{rnd.nextInt(env:get('COUNT_LIMIT'))}", "/ps/%{nothing}":
