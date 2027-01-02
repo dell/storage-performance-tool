@@ -720,9 +720,13 @@ fn a_copy_has_a_source_and_all_that_it_has() {
     config["item"]["input"]["path"] = json!("/other");
     config["item"]["output"]["path"] = json!("/to");
     let items = Items::from_config(&config, "CREATE").unwrap();
-    assert_eq!(source(&items, 0, false), pair("/b/k/l", "w"));
+    // Only a step that works with versions asks for that of a manifest.
+    assert_eq!(source(&items, 0, false), pair("/b/k/l", ""));
     assert_eq!(item(&items, 0), ("/to/k/l".into(), 9));
     assert_eq!(buckets(&items), Some(vec!["b".into()]));
+    config["storage"] = json!({"driver":{"type":"s3"},"object":{"versioning":true}});
+    let items = Items::from_config(&config, "CREATE").unwrap();
+    assert_eq!(source(&items, 0, false), pair("/b/k/l", "w"));
 }
 
 #[test]
