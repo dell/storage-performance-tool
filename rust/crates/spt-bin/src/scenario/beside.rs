@@ -118,6 +118,11 @@ struct Started<'scope> {
 }
 
 impl Started<'_> {
+    fn runs(&self) -> bool {
+        let thread = self.thread.as_ref();
+        thread.is_some_and(|thread| !thread.is_finished())
+    }
+
     fn join(&mut self, cancel: &AtomicBool) -> Result<(), String> {
         let Some(thread) = self.thread.take() else {
             return Ok(());
@@ -135,17 +140,23 @@ struct Together<'scope, 'env, R> {
     board: Arc<Board>,
     most: usize,
     all: Vec<Started<'scope>>,
+    /// The script has come to its end.
+    over: bool,
 }
 
 impl<R: Runner> Together<'_, '_, R> {
     fn check(&self, load: &Load) -> Result<R::Step, String> {
+        if self.all.iter().filter(|one| one.runs()).count() >= self.most {
+            let most = self.most;
+            return Err(format!("more than {most} steps at the same time"));
+        }
         let step = self.runner.check(load);
         step.map_err(|e| crate::to_script(e, self.cancel))
     }
 
     /// The first processor that has as many free ones after it.
     fn place(&self, threads: usize) -> usize {
-        let running = self.all.iter().filter(|one| one.thread.is_some());
+        let running = self.all.iter().filter(|one| one.runs());
         let mut taken: Vec<_> = running.map(|one| (one.first, one.threads)).collect();
         taken.sort_unstable();
         taken.into_iter().fold(0, |first, (other, n)| {
@@ -157,19 +168,28 @@ impl<R: Runner> Together<'_, '_, R> {
         })
     }
 
-    /// The script has come to its `end`, and so do its steps.
-    fn finish(mut self, end: Result<(), String>) -> Result<(), String> {
-        let mut result = end;
-        for one in &self.all {
-            let running = (one.thread.as_ref()).is_some_and(|thread| !thread.is_finished());
-            if running && result.is_ok() {
-                spt_tui::diagnostic(format!(
-                    "Warning: {}: the scenario is over and did not wait for this step, which stops now. Use its await() or close()",
-                    one.id
-                ));
-            }
+    /// The script has come to its end, a good one or not, and so do its steps.
+    fn leave(&mut self, good: bool) {
+        if std::mem::replace(&mut self.over, true) {
+            return;
         }
-        self.leave();
+        let left = self.all.iter().filter(|one| good && one.runs());
+        let left: Vec<_> = left.map(|one| format!(
+            "Warning: {}: the scenario is over and did not wait for this step, which stops now. Use its await() or close()",
+            one.id
+        )).collect();
+        let all = self.all.iter();
+        all.for_each(|one| one.signals.end(Leave::Forgotten));
+        // Only now, as somebody can keep SPT waiting who does not read this.
+        if !left.is_empty() {
+            spt_tui::diagnostic(left.join("\n"));
+        }
+    }
+
+    /// The script has come to this `end`.
+    fn finish(mut self, end: Result<(), String>) -> Result<(), String> {
+        self.leave(end.is_ok());
+        let mut result = end;
         for one in &mut self.all {
             let Err(reason) = one.join(self.cancel) else {
                 continue;
@@ -185,11 +205,6 @@ impl<R: Runner> Together<'_, '_, R> {
             }
         }
         result
-    }
-
-    fn leave(&self) {
-        let all = self.all.iter();
-        all.for_each(|one| one.signals.end(Leave::Forgotten));
     }
 }
 
@@ -212,11 +227,6 @@ impl<R: Runner> Steps for &mut Together<'_, '_, R> {
     }
 
     fn start(&mut self, load: Load) -> Result<usize, String> {
-        let ended = |one: &Started| one.thread.as_ref().is_none_or(|t| t.is_finished());
-        if self.all.iter().filter(|one| !ended(one)).count() == self.most {
-            let most = self.most;
-            return Err(format!("more than {most} steps at the same time"));
-        }
         let step = self.check(&load)?;
         let threads = R::threads(&step);
         let (id, first) = (R::id(&step).to_owned(), self.place(threads));
@@ -273,6 +283,10 @@ impl<R: Runner> Steps for &mut Together<'_, '_, R> {
         one.join(self.cancel)?;
         Ok(ended)
     }
+
+    fn over(&mut self, good: bool) {
+        self.leave(good);
+    }
 }
 
 /// Execute the script `source` of a scenario, whose steps are for `runner`.
@@ -300,6 +314,7 @@ pub fn script(scenario: &Scenario, runner: &impl Runner, source: &str) -> Result
                 false => MOST_OF_REQUEST,
             },
             all: Vec::new(),
+            over: false,
         };
         let (home, cancel) = (&scenario.home, scenario.cancel.clone());
         let end = spt_js::execute(
@@ -476,9 +491,11 @@ mod tests {
         for (trusted, most) in [(true, MOST_LOADS), (false, MOST_OF_REQUEST)] {
             let all = format!("for (let i = 0; i < {most}; i++) step('s' + i).start();");
             assert_eq!(told(&all, trusted).0, Ok(()));
-            let more = format!("{all} step('more').start()");
-            let reason = told(&more, trusted).0.unwrap_err();
-            assert_eq!(reason, format!("more than {most} steps at the same time"));
+            for how in ["start", "run"] {
+                let more = format!("{all} step('more').{how}()");
+                let reason = told(&more, trusted).0.unwrap_err();
+                assert_eq!(reason, format!("more than {most} steps at the same time"));
+            }
         }
     }
 

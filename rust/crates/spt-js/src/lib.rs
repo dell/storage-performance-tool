@@ -19,13 +19,16 @@ use std::{
     path::Path,
     rc::Rc,
     sync::{
-        Arc,
+        Arc, OnceLock,
         atomic::{AtomicBool, Ordering},
         mpsc,
     },
     thread,
     time::{Duration, Instant},
 };
+
+/// Takes a copy of what scripts print, if somebody has set it.
+pub static COPY: OnceLock<fn(&str)> = OnceLock::new();
 
 const MAX_SOURCE: usize = 1024 * 1024;
 const SCRIPT_TIME: Duration = Duration::from_secs(5);
@@ -42,6 +45,9 @@ pub trait Steps {
     /// Wait for the end of a started step, but not longer than `most`. False if
     /// it had to be stopped then.
     fn wait(&mut self, step: usize, most: Option<Duration>) -> Result<bool, String>;
+    /// The script is over, and `good` if nothing has failed. Steps that still
+    /// run have to end, while its programs may take a while to do so.
+    fn over(&mut self, _good: bool) {}
 }
 
 /// It can only run one step after the other.
@@ -293,15 +299,23 @@ impl ScenarioRuntime for QuickJs {
                 .map_err(|e| format!("cannot start scenario runtime: {e}"))?;
             let mut result = Ok(());
             for Request { ask, reply } in requests {
+                let good = result.is_ok();
+                let done = match ask {
+                    Ask::Over(script) => {
+                        steps.over(good && script);
+                        let _ = reply.send(None);
+                        continue;
+                    }
+                    _ if !good => {
+                        let _ = reply.send(None);
+                        continue;
+                    }
+                    Ask::Run(load) => steps.run(load).map(|()| 0),
+                    Ask::Start(load) => steps.start(load),
+                    Ask::Wait(step, most) => steps.wait(step, most).map(usize::from),
+                };
                 let mut answer = None;
-                if result.is_ok() {
-                    let done = match ask {
-                        Ask::Run(load) => steps.run(load).map(|()| 0),
-                        Ask::Start(load) => steps.start(load),
-                        Ask::Wait(step, most) => steps.wait(step, most).map(usize::from),
-                    };
-                    result = done.map(|number| answer = Some(number));
-                }
+                result = done.map(|number| answer = Some(number));
                 let _ = reply.send(answer);
             }
             let script = worker.join().map_err(|_| "JavaScript runtime failed")?;
@@ -320,6 +334,9 @@ enum Ask {
     Run(Load),
     Start(Load),
     Wait(usize, Option<Duration>),
+    /// Whether the script was good. The answer comes once its steps know that
+    /// they have to end.
+    Over(bool),
 }
 
 struct Request {
@@ -389,7 +406,7 @@ fn run(
 ) -> Result<(), String> {
     let engine = Rc::new(Engine {
         budget: budget.clone(),
-        asks,
+        asks: asks.clone(),
     });
     let result = context.with(|ctx| {
         let eval = || -> rquickjs::Result<()> {
@@ -420,8 +437,16 @@ fn run(
             diagnostic(&ctx, e)
         })
     });
+    // The time that its programs take to end is not that of the script, and
+    // whatever happens in it changes no result.
+    let result = finish(context, &budget, result);
+    let (reply, over) = mpsc::sync_channel(0);
+    let ask = Ask::Over(result.is_ok());
+    if asks.send(Request { ask, reply }).is_ok() {
+        let _ = over.recv();
+    }
     budget.programs.end_all();
-    finish(context, &budget, result)
+    result
 }
 
 /// Run a script with the scenario API on top of these host functions.
@@ -469,7 +494,7 @@ mod tests {
         let source = "while (true) {}";
         let (context, budget) =
             runtime(source, Arc::default(), Duration::from_millis(50), false).unwrap();
-        let (tx, _rx) = mpsc::sync_channel(0);
+        let (tx, _) = mpsc::sync_channel(0);
         let result = run(&context, budget, source, &Value::Null, Path::new("."), tx);
         assert!(result.unwrap_err().contains("time limit"));
     }

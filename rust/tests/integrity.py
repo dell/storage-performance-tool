@@ -273,7 +273,8 @@ class Run:
             process = subprocess.Popen(
                 [options.binary, *command], cwd=work.parent if relative else work, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                 # Python ignores SIGXFSZ. A process that inherits this gets an error like that of a full disk.
-                restore_signals=act is None,
+                # No run has a terminal.
+                restore_signals=act is None, start_new_session=True,
                 env={"HOME": str(work), "PATH": os.defpath, "S3_ACCESS_KEY": "fixture",
                      "S3_SECRET_KEY": SECRET, "HOSTNAME": "fixture-node",
                      **({"SPT_S3_DRIVER": "aws"} if self.driver == "s3-aws" else {}),

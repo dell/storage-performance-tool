@@ -558,7 +558,10 @@ async fn shutdown_joins_active_work_and_releases_the_listener() {
 #[tokio::test]
 async fn metrics_only_has_no_run_or_shutdown_control() {
     let root = tempfile::tempdir().unwrap();
-    let (server, publish) = Server::bind_metrics(config(&root), 19).await.unwrap();
+    let log = root.path().join("log");
+    let mut cfg = config(&root);
+    cfg.log_root = log.clone();
+    let (server, publish) = Server::bind_metrics(cfg, 19).await.unwrap();
     let c = Client(server.local_addr().unwrap());
     let (send, shutdown) = tokio::sync::oneshot::channel();
     let task = tokio::spawn(server.serve(async { shutdown.await.unwrap() }));
@@ -573,8 +576,15 @@ async fn metrics_only_has_no_run_or_shutdown_control() {
     assert_eq!(data[0]["run_id"], "19");
     assert_eq!(data[0]["operations"]["success_count"], 999);
     assert_eq!(c.get("/status").await.json()["step_id"], "external");
+    // Another step can follow, and only this process knows that.
     publish(json!({"step_id":"external","test_state":2,"terminal":true}));
-    assert_eq!(c.get("/status").await.json()["state"], "COMPLETED");
+    assert_eq!(c.get("/status").await.json()["state"], "RUNNING");
+    // The run makes the directory of its steps, if it gets that far.
+    assert_eq!(c.get("/logs/external/config.yaml").await.0, 404);
+    assert!(!log.exists());
+    std::fs::create_dir_all(log.join("external")).unwrap();
+    std::fs::write(log.join("external/config.yaml"), "a: 1").unwrap();
+    assert_eq!(c.get("/logs/external/config.yaml").await.0, 200);
     send.send(()).unwrap();
     timeout(WAIT, task).await.unwrap().unwrap().unwrap();
     publish(json!({"step_id":"late"}));
@@ -623,7 +633,6 @@ async fn native_samples_keep_counts_and_terminal_state() {
     assert_eq!(sample[0]["terminal"], true);
     assert_eq!(sample[0]["operations"]["failed_count"], 1);
     assert_eq!(sample[0]["bandwidth"]["bytes_total"], 512);
-    assert_eq!(c.get("/status").await.json()["state"], "COMPLETED");
     send.send(()).unwrap();
     timeout(WAIT, task).await.unwrap().unwrap().unwrap();
 }

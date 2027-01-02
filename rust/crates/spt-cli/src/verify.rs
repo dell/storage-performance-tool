@@ -24,7 +24,7 @@ struct Flags {
     pools: Pools,
     #[command(flatten)]
     retired: RetiredFlags,
-    /// Workers need no port for it.
+    /// Workers need no port.
     #[arg(long, hide = true)]
     api_port: Option<String>,
 }
@@ -112,6 +112,13 @@ pub fn parse(args: &[String]) -> Result<Verify, String> {
     let env = Environment::load()?;
     let mut options = resolve(flags.workers, &env)?;
     options.warnings.extend(warnings);
+    if let Some(port) = flags.api_port {
+        if !port.is_empty() {
+            super::status::port(&port)?;
+        }
+        let hint = "ignoring --api-port, as workers need no port";
+        options.warnings.push(hint.into());
+    }
     *options.preview = flags.nics.resolve(&env, &options.hosts)?;
     let mut pools = flags.pools;
     pools.resolve(

@@ -14,7 +14,7 @@ use ratatui::{
 use serde_json::Value;
 use std::{
     fs::File,
-    io::{self, IsTerminal, LineWriter, Write},
+    io::{self, IsTerminal, LineWriter, Read, Write},
     path::Path,
     sync::{Arc, Mutex, mpsc},
     thread,
@@ -27,20 +27,52 @@ const OUTPUT_TIMEOUT: Duration = Duration::from_millis(250);
 static TRACE: Mutex<Option<File>> = Mutex::new(None);
 
 /// From now on, everything that this process tells its user also goes to
-/// `file`, with its time.
-pub fn trace(file: File) {
+/// `file`, with its time. A `new` one gets the line that says what it is.
+pub fn trace(file: File, new: bool) {
     *TRACE.lock().unwrap() = Some(file);
+    if new {
+        write_trace(|| format!("{TITLE}\n"));
+    }
 }
 
-/// An output that fails is no reason to stop a run.
-fn note(text: &str) {
-    if let Some(file) = &mut *TRACE.lock().unwrap() {
+/// The first line of a trace.
+const TITLE: &str = "# Trace of SPT v6, with times in UTC";
+/// How those of v5 begin.
+const OLD_TITLES: [&str; 2] = ["# Trace file: ", "Multi-Host Headless Mode Trace - "];
+
+/// Whether this is a trace. Lines with a time are in all kinds of logs, so
+/// only the first line tells. It reads no more than that needs.
+pub fn is_trace(file: impl Read) -> io::Result<bool> {
+    let mut begin = Vec::new();
+    file.take(TITLE.len() as u64 + 1).read_to_end(&mut begin)?;
+    let old = OLD_TITLES.iter();
+    Ok(begin.strip_suffix(b"\n") == Some(TITLE.as_bytes())
+        || old
+            .map(|title| title.as_bytes())
+            .any(|title| begin.starts_with(title)))
+}
+
+/// Add lines to the trace, if there is one. An output that fails is no reason
+/// to stop a run.
+pub fn note(text: &str) {
+    write_trace(|| {
         let now = OffsetDateTime::now_utc();
         let (hour, minute, second) = now.to_hms();
         let now = format!("{} {hour:02}:{minute:02}:{second:02}", now.date());
         let lines = text.lines().map(|line| format!("[{now}] {line}\n"));
-        let lines: String = lines.collect();
-        let _ = file.write_all(lines.as_bytes());
+        lines.collect()
+    });
+}
+
+fn write_trace(text: impl FnOnce() -> String) {
+    let mut trace = TRACE.lock().unwrap();
+    let Some(file) = &mut *trace else {
+        return;
+    };
+    if let Err(e) = file.write_all(text().as_bytes()) {
+        *trace = None;
+        drop(trace);
+        let _ = writeln!(io::stderr(), "Warning: the trace file ends here: {e}");
     }
 }
 
@@ -265,11 +297,15 @@ impl State {
         self.last = samples;
     }
 
-    /// One operation of a mixed step.
-    fn operation(sample: &Sample) -> Line<'static> {
+    /// One operation of a mixed step, or of one of several steps.
+    fn operation(sample: &Sample, several: bool) -> Line<'static> {
         let failed = format!("  failed {}", sample.fail);
+        let name = match several {
+            true => format!(" {} {:<7}", sample.id, sample.operation),
+            false => format!(" {:<7}", sample.operation),
+        };
         Line::from(vec![
-            format!(" {:<7}", sample.operation).bold(),
+            name.bold(),
             format!("{:>12}", sample.success).green(),
             if sample.fail == 0 {
                 failed.white()
@@ -305,8 +341,13 @@ impl State {
             0..=4 => names.join(" + "),
             n => format!("{n} loads"),
         };
-        let mut header = format!(" SPT   {operation}   {}   {:.1}s ", s.id, s.elapsed);
-        if let Some((present, all)) = s.coverage {
+        let steps = self.last.chunk_by(|one, next| one.id == next.id).count();
+        let several = steps > 1;
+        let mut header = match several {
+            true => format!(" SPT   {steps} steps "),
+            false => format!(" SPT   {operation}   {}   {:.1}s ", s.id, s.elapsed),
+        };
+        if let Some((present, all)) = self.last.iter().find_map(|s| s.coverage) {
             header.push_str(&format!("  {present} of {all} workers "));
         }
         frame.render_widget(Line::from(header).black().on_cyan().bold(), title);
@@ -331,8 +372,9 @@ impl State {
             lines.push(Line::from(details));
         }
         if mixed {
-            lines = self.last.iter().map(Self::operation).collect();
-            if let Some(percent) = s.progress {
+            let of = |sample| Self::operation(sample, several);
+            lines = self.last.iter().map(of).collect();
+            if let Some(percent) = s.progress.filter(|_| !several) {
                 lines.push(Line::from(format!(" {percent:.0}%")));
             }
         }
@@ -506,6 +548,27 @@ mod tests {
             display.pending.lock().unwrap().latest.as_ref().unwrap()[0].success,
             500
         );
+    }
+
+    #[test]
+    fn several_steps_have_no_common_name_or_progress() {
+        let row = |id, op, success| {
+            json!({"step_id":id,"op_type":op,"count_succ":success,"count_fail":0,"tp_avg":1.0,
+                "completion_percent":10.0,"overall_completion_percent":40.0})
+        };
+        let rows = [
+            row("one", "READ", 30),
+            row("one", "STAT", 7),
+            row("two", "CREATE", 5),
+        ];
+        let mut state = State::default();
+        state.record(rows.iter().map(|row| Sample::read(row).unwrap()).collect());
+        let mut terminal = Terminal::new(TestBackend::new(80, 16)).unwrap();
+        terminal.draw(|frame| state.render(frame)).unwrap();
+        let view = terminal.backend().to_string();
+        let shown = ["SPT   2 steps ", "one READ", "one STAT", "two CREATE"];
+        assert!(shown.iter().all(|text| view.contains(text)), "{view}");
+        assert!(!view.contains('%') && !view.contains("READ +"), "{view}");
     }
 
     #[test]

@@ -110,7 +110,7 @@ pub(super) struct Flags {
     #[command(flatten)]
     pub rdma: super::rdma::RdmaFlags,
     /// Check existing buckets only when false.
-    #[arg(long, action=clap::ArgAction::Set, num_args=0..=1, require_equals=true, default_missing_value="true", default_value="true")]
+    #[arg(long, default_value = "true")]
     pub provision_target_bucket: bool,
     /// Parallel clients (THREADS, default 1).
     #[arg(short = 't', long, alias = "concurrency")]
@@ -122,7 +122,7 @@ pub(super) struct Flags {
     #[arg(long)]
     pub object_data_compressibility: Option<f64>,
     /// Set false to resist deduplication.
-    #[arg(long, action=clap::ArgAction::Set, num_args=0..=1, require_equals=true, default_missing_value="true")]
+    #[arg(long)]
     pub object_data_dedupable: Option<bool>,
     #[command(flatten)]
     pub parts: super::parts::PartFlags,
@@ -142,10 +142,10 @@ pub(super) struct Flags {
     #[arg(long)]
     pub items_file: Option<PathBuf>,
     /// Save a write inventory under the create step.
-    #[arg(long, action=clap::ArgAction::Set, num_args=0..=1, require_equals=true, default_missing_value="true")]
+    #[arg(long)]
     pub save_items: Option<bool>,
     /// Delete objects in the inventory after the run, including items supplied for a read. For delete, what it has left.
-    #[arg(long, action=clap::ArgAction::Set, num_args=0..=1, require_equals=true, default_missing_value="true")]
+    #[arg(long)]
     pub cleanup: Option<bool>,
     #[command(flatten)]
     pub mixed: super::mixed::MixedFlags,
@@ -175,10 +175,10 @@ pub(super) struct Flags {
     #[arg(long, value_name = "PORT")]
     pub api_port: Option<String>,
     /// Write the steps of the run as a JavaScript scenario to a file here, and run nothing.
-    #[arg(long, action=clap::ArgAction::Set, num_args=0..=1, require_equals=true, default_missing_value="true", default_value="false")]
+    #[arg(long)]
     pub generate_only: bool,
     /// Write the same file and run the steps.
-    #[arg(long, action=clap::ArgAction::Set, num_args=0..=1, require_equals=true, default_missing_value="true", default_value="false")]
+    #[arg(long)]
     pub keep_scenario: bool,
     #[arg(short = 'O', long, hide = true)]
     pub output_dir: Option<PathBuf>,
@@ -191,12 +191,12 @@ pub(super) struct Flags {
     #[arg(long, default_value = "mt")]
     pub label: String,
     /// Use line-oriented metrics even on a terminal.
-    #[arg(long, action=clap::ArgAction::Set, num_args=0..=1, require_equals=true, default_missing_value="true", default_value="false")]
+    #[arg(long)]
     pub headless: bool,
     /// Show live text metrics (already enabled in native headless mode).
     #[arg(long)]
     pub verbose: bool,
-    #[arg(long, action=clap::ArgAction::Set, num_args=0..=1, require_equals=true, default_missing_value="true", default_value="true")]
+    #[arg(long, default_value = "true")]
     pub auto_results: bool,
     /// Hide the throughput graph.
     #[arg(long)]
@@ -205,7 +205,7 @@ pub(super) struct Flags {
     #[arg(long, value_name = "FILE")]
     pub trace_file: Option<PathBuf>,
     /// Add to that file instead of replacing it.
-    #[arg(long, action=clap::ArgAction::Set, num_args=0..=1, require_equals=true, default_missing_value="true", default_value="false")]
+    #[arg(long)]
     pub trace_append: bool,
     #[command(flatten)]
     pub retired: super::retired::RetiredFlags,
@@ -258,7 +258,16 @@ impl Environment {
     }
 }
 
-/// An option that v5 also reads from the environment, in Go's spellings.
+/// A switch in Go's spellings.
+pub(super) fn boolean(text: &str) -> Result<bool, &'static str> {
+    match text {
+        "1" | "t" | "T" | "TRUE" | "true" | "True" => Ok(true),
+        "0" | "f" | "F" | "FALSE" | "false" | "False" => Ok(false),
+        _ => Err("expected true or false"),
+    }
+}
+
+/// An option that v5 also reads from the environment.
 pub(super) fn switch(
     flag: Option<bool>,
     env: &Environment,
@@ -267,12 +276,8 @@ pub(super) fn switch(
     if flag.is_some() {
         return Ok(flag);
     }
-    match env.get(key) {
-        None => Ok(None),
-        Some("1" | "t" | "T" | "TRUE" | "true" | "True") => Ok(Some(true)),
-        Some("0" | "f" | "F" | "FALSE" | "false" | "False") => Ok(Some(false)),
-        Some(_) => Err(format!("invalid {key}")),
-    }
+    let value = env.get(key).map(boolean).transpose();
+    value.map_err(|_| format!("invalid {key}"))
 }
 
 /// Settings with entries of any name.

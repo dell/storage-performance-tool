@@ -147,7 +147,8 @@ def check(binary, mode, work, bound):
                 ]
             elif mode == "bytes":
                 inventory = work / "items.csv"
-                inventory.write_text("/fixture/a,0,1024,0/0\n")
+                # No more requests go to the object that has failed.
+                inventory.write_text("/fixture/a,0,1024,0/0\n/fixture/b,0,1024,0/0\n")
                 args = [
                     "read",
                     "--items-file",

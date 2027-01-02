@@ -3,12 +3,20 @@
 //! Each is the leader of a group of its own, which ends with the scenario.
 use super::{Command as Given, Redirect, Secrets, diagnostic};
 use crate::Budget;
-use rustix::process::{Pid, Signal, WaitId, WaitIdOptions, kill_process_group, waitid};
+use rustix::{
+    fs::{OFlags, fcntl_getfl, fcntl_setfl},
+    io::Errno,
+    process::{Pid, Signal, kill_process_group, test_kill_process, test_kill_process_group},
+};
 use std::{
     collections::VecDeque,
     fs::File,
     io::{self, BufRead, BufReader, PipeReader, Read},
-    os::unix::process::CommandExt,
+    os::unix::{
+        fs::{FileTypeExt, OpenOptionsExt},
+        process::{CommandExt, ExitStatusExt},
+    },
+    path::Path,
     process::{Child, Command, Stdio},
     rc::Rc,
     sync::{Arc, Condvar, Mutex},
@@ -91,6 +99,9 @@ impl Stream {
                 let text = String::from_utf8_lossy(&line);
                 let text = text.strip_suffix('\n').unwrap_or(&text);
                 let text = text.strip_suffix('\r').unwrap_or(text);
+                if n == 0 {
+                    output.text = VecDeque::new();
+                }
                 return Ok((n > 0).then(|| text.to_owned()));
             }
             budget.idle()?;
@@ -111,9 +122,11 @@ impl Stream {
 
 struct Process {
     child: Child,
-    /// Its exit code. Nobody has asked the system to forget it, so that no
-    /// other process can get its number.
     code: Option<i32>,
+    /// Nothing of it runs any more, so that another process can get its number.
+    gone: bool,
+    /// Its last lines are to be seen, or nobody waits for them any more.
+    settled: bool,
     /// What the script can read of its output and its errors.
     read: [Option<Arc<Stream>>; 2],
     /// What goes to the output of SPT.
@@ -125,27 +138,77 @@ impl Process {
         Pid::from_child(&self.child)
     }
 
-    fn code(&mut self) -> Result<Option<i32>, String> {
+    /// Its exit code, if it has ended.
+    fn look(&mut self) -> Result<Option<i32>, String> {
         if self.code.is_none() {
-            let options = WaitIdOptions::EXITED | WaitIdOptions::NOHANG | WaitIdOptions::NOWAIT;
-            let status = waitid(WaitId::Pid(self.pid()), options);
+            let status = self.child.try_wait();
             let status = status.map_err(|e| format!("cannot wait for a program: {e}"))?;
             self.code = status.map(|status| {
-                let signal = status.terminating_signal().map(|signal| 128 + signal);
-                status.exit_status().or(signal).unwrap_or(-1)
+                let signal = status.signal().map(|signal| 128 + signal);
+                status.code().or(signal).unwrap_or(-1)
             });
-            if self.code.is_some() {
-                let until = Instant::now() + LAST_LINES;
-                self.shown.iter().for_each(|one| one.settle(until));
-            }
+            self.runs();
         }
         Ok(self.code)
     }
 
-    fn signal(&self, signal: Signal) {
-        // All of them can have ended.
-        let _ = kill_process_group(self.pid(), signal);
+    /// The same once its last lines are to be seen.
+    fn code(&mut self) -> Result<Option<i32>, String> {
+        let code = self.look()?;
+        if code.is_some() && !std::mem::replace(&mut self.settled, true) {
+            self.settle(Instant::now() + LAST_LINES);
+        }
+        Ok(code)
     }
+
+    fn settle(&self, until: Instant) {
+        self.shown.iter().for_each(|one| one.settle(until));
+    }
+
+    /// Whether it or something that it has left in the background still runs.
+    /// Its number belongs to them for as long as they do, and no new process
+    /// gets it. So one that has it after the end of this one is a stranger.
+    fn runs(&mut self) -> bool {
+        if self.code.is_some() && !self.gone {
+            let gone = Err(Errno::SRCH);
+            self.gone = test_kill_process_group(self.pid()) == gone
+                || test_kill_process(self.pid()) != gone;
+        }
+        !self.gone
+    }
+
+    fn signal(&mut self, signal: Signal) {
+        if self.runs() {
+            // All of them can have ended by now.
+            let _ = kill_process_group(self.pid(), signal);
+        }
+    }
+}
+
+/// Open the target of an output. A pipe needs somebody who reads it, and the
+/// script waits for that as the program would.
+fn open(budget: &Budget, path: &Path, append: bool) -> Result<File, String> {
+    let mut options = File::options();
+    options.create(true).append(append);
+    options.write(true).truncate(!append);
+    options.custom_flags(OFlags::NONBLOCK.bits() as i32);
+    let failed = |e: io::Error| format!("cannot write {}: {e}", path.display());
+    let file = loop {
+        match options.open(path) {
+            // A socket has the same error, and a terminal that there is not.
+            Err(e)
+                if e.raw_os_error() == Some(Errno::NXIO.raw_os_error())
+                    && path.metadata().is_ok_and(|file| file.file_type().is_fifo()) =>
+            {
+                budget.idle()?;
+                thread::sleep(POLL);
+            }
+            file => break file.map_err(failed)?,
+        }
+    };
+    let flags = fcntl_getfl(&file).map_err(|e| failed(e.into()))?;
+    fcntl_setfl(&file, flags - OFlags::NONBLOCK).map_err(|e| failed(e.into()))?;
+    Ok(file)
 }
 
 /// The programs of a scenario, by their numbers.
@@ -161,7 +224,17 @@ fn connect(read: impl FnOnce(PipeReader) + Send + 'static) -> io::Result<io::Pip
 }
 
 impl Processes {
-    pub(super) fn start(&mut self, given: &Given, secrets: &Rc<Secrets>) -> Result<usize, String> {
+    pub(super) fn start(
+        &mut self,
+        budget: &Budget,
+        given: &Given,
+        secrets: &Rc<Secrets>,
+    ) -> Result<usize, String> {
+        // See what has ended, before others can get the number.
+        for process in &mut self.0 {
+            let _ = process.look();
+            process.runs();
+        }
         let (program, args) = given.argv.split_first().ok_or("a program has no name")?;
         let mut command = Command::new(program);
         command.args(args).stdin(Stdio::null()).process_group(0);
@@ -190,13 +263,9 @@ impl Processes {
             }
             Some(Redirect::To(path) | Redirect::AppendTo(path)) => {
                 let append = matches!(target, Some(Redirect::AppendTo(_)));
-                let mut options = File::options();
-                options.create(true).append(append);
-                options.write(true).truncate(!append);
-                let file = options.open(path);
-                file.and_then(|file| Ok((file.try_clone()?, file)))
-                    .map(|(first, second)| (Stdio::from(first), Stdio::from(second)))
-                    .map_err(|e| format!("cannot write {}: {e}", path.display()))
+                let file = open(budget, path, append)?;
+                let second = file.try_clone().map_err(failed)?;
+                Ok((Stdio::from(file), Stdio::from(second)))
             }
         };
         let (out, both) = to(&given.stdout, 0)?;
@@ -209,6 +278,8 @@ impl Processes {
         self.0.push(Process {
             child,
             code: None,
+            gone: false,
+            settled: false,
             read,
             shown,
         });
@@ -269,7 +340,7 @@ impl Processes {
         let mut running = |signal| {
             let mut n = 0;
             for process in &mut all {
-                if matches!(process.code(), Ok(None)) {
+                if matches!(process.look(), Ok(None)) {
                     n += 1;
                     if let Some(signal) = signal {
                         process.signal(signal);
@@ -284,11 +355,13 @@ impl Processes {
             thread::sleep(POLL);
             open = running(None);
         }
-        for mut process in all {
+        for process in &mut all {
             // Also what it has left in the background.
             process.signal(Signal::KILL);
             let _ = process.child.wait();
         }
+        let until = Instant::now() + LAST_LINES;
+        all.iter().for_each(|process| process.settle(until));
     }
 }
 

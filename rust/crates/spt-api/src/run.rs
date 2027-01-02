@@ -142,27 +142,6 @@ impl Slot {
                 if let Some(step) = rows.last().and_then(|row| row.get("step_id")) {
                     slot.status["step_id"] = step.clone();
                 }
-                if node.worker.is_none()
-                    && let Some(last) = rows.last()
-                {
-                    let state = |row: &Value| match row["state"].as_str() {
-                        Some("FAILED" | "STOPPED" | "COMPLETED") => row["state"].clone(),
-                        _ if row["terminal"] == true => json!("COMPLETED"),
-                        _ => json!("RUNNING"),
-                    };
-                    // Each step has its rows together, and several can run.
-                    let steps = rows.chunk_by(|one, next| one["step_id"] == next["step_id"]);
-                    let states = steps.filter_map(|rows| rows.last().map(state));
-                    let running = states.into_iter().any(|state| state == "RUNNING");
-                    let state = match running {
-                        true => json!("RUNNING"),
-                        false => state(last),
-                    };
-                    if slot.status["state"] != state {
-                        slot.status["state"] = state;
-                        slot.status["since"] = json!(timestamp());
-                    }
-                }
                 (slot.fleet, slot.rows) = rows.into_iter().partition(|row| row["scope"] == "fleet");
             }
         });

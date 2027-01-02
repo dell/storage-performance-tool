@@ -526,7 +526,7 @@ def a_list_is_never_one_of_the_results(run, work):
         if name == "first/objects.csv":
             assert r.code == 0 and len(listed(out)) == 5, r.output
         else:
-            assert r.code == 1 and "cannot be a result file of the step" in r.output and not requests(r, "PUT"), (name, r.output)
+            assert r.code == 1 and "cannot be a result file of a step" in r.output and not requests(r, "PUT"), (name, r.output)
     # Links lead there as well, even if nothing is there before the step.
     for i, name in enumerate(["link/../first/metrics.total.csv", "link/result.xml", "none/result.xml"]):
         home = work / f"linked-{i}"
@@ -534,7 +534,7 @@ def a_list_is_never_one_of_the_results(run, work):
         (home / "link").symlink_to("log/last")
         last["item"]["output"] = file(home / name)
         r = run(script(work, "Weighted", [first, last]), directory=home)
-        reason = "cannot create fresh item output" if name.startswith("none") else "cannot be a result file of the step"
+        reason = "cannot create fresh item output" if name.startswith("none") else "cannot be a result file of a step"
         assert r.code == 1 and reason in r.output and not requests(r, "PUT"), (name, r.output)
 
 

@@ -5,7 +5,6 @@ use crate::{
     plan::Plan,
     verification::{INPUT, STAGER, WRITTEN, describe, refuse, step_id},
 };
-use clap::ArgAction::Set;
 use serde_json::{Value, json};
 use std::{path::PathBuf, time::Duration};
 
@@ -38,10 +37,10 @@ pub(super) struct DeleteFlags {
     #[arg(long, allow_negative_numbers = true)]
     pub delete_batch_size: Option<i64>,
     /// delete, DESTRUCTIVE: take the objects that are under --prefix now, whoever created them.
-    #[arg(long, action=Set, num_args=0..=1, require_equals=true, default_missing_value="true")]
+    #[arg(long)]
     pub delete_existing: Option<bool>,
     /// delete, let --delete-existing --prefix='' select the whole bucket.
-    #[arg(long, action=Set, num_args=0..=1, require_equals=true, default_missing_value="true")]
+    #[arg(long)]
     pub allow_empty_prefix: Option<bool>,
     /// delete, objects that may fail before the run stops and fails (default 100000).
     #[arg(long, allow_negative_numbers = true)]
@@ -53,10 +52,10 @@ pub(super) struct DeleteFlags {
     #[arg(long)]
     pub failure_budget_grace: Option<String>,
     /// delete, do not start unless every object is there. Also turns on --verify.
-    #[arg(long, action=Set, num_args=0..=1, require_equals=true, default_missing_value="true")]
+    #[arg(long)]
     pub validate_inventory: Option<bool>,
     /// delete, look for every object again after the measurement (default false).
-    #[arg(long, action=Set, num_args=0..=1, require_equals=true, default_missing_value="true")]
+    #[arg(long)]
     pub verify: Option<bool>,
     /// delete, time for each of these two checks (default 30s).
     #[arg(long)]

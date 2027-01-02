@@ -204,7 +204,8 @@ def a_preview_contacts_no_storage(run, work):
         defaults = (home / "preview/defaults.yaml").read_text()
         assert "192.0.2.1" in defaults and "fixture" not in defaults and "unknown" not in defaults, defaults
         # Again, and then without a place for it.
-        assert spt(r, "replay", *line, "--output-dir=preview", cwd=home).count("Generated files") == 1
+        shown = spt(r, "--debug", "replay", *line, "--output-dir=preview", "--force", cwd=home)
+        assert shown.count("Generated files") == 1 and all(f"Warning: ignoring {o}, which" in shown for o in ("--debug", "--force")), shown
         shown = spt(r, "replay", *line, cwd=home, env={"TMPDIR": str(home)})
         (kept,) = [path for path in home.iterdir() if path.name.startswith("spt-replay-")]
         assert f"  Scenario: {kept}/replay-scenario.js\n" in shown and {p.name for p in kept.iterdir()} == names, shown

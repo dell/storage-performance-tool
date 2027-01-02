@@ -110,7 +110,14 @@ impl Ending<'_> {
         let findings = Findings::sum(findings);
         let tally = Tally::sum(parts().map(|part| part.tally)).ok_or("impossible delete counts")?;
         let good = findings.is_good();
-        let judged = (settings.policy).judge(&tally, self.known, good, self.exceeded);
+        let stopped = || parts().any(|part| part.stop == Some(Stop::Script));
+        let judged = if tally.attempted() == 0 && self.known && good && stopped() {
+            // Nothing has failed.
+            let reason = "the scenario stopped it before its first request";
+            (Outcome::Clean, reason)
+        } else {
+            (settings.policy).judge(&tally, self.known, good, self.exceeded)
+        };
         Evidence {
             dir: self.directory,
             settings,
