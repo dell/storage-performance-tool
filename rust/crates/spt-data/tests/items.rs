@@ -1076,16 +1076,46 @@ fn a_changed_object_is_in_its_list_once() {
         for driver in ["s3", "fs"] {
             let config =
                 json!({"item":{"input":{"file":input.0}},"storage":{"driver":{"type":driver}}});
-            for changed in [&[false][..], &[true], &[false, true]] {
+            for (files, refused) in [(false, elsewhere), (true, local)] {
                 let mut plan = ItemPlan::parse(&config, "READ").unwrap();
-                changed.iter().for_each(|files| plan.changed_once(*files));
-                let refused = changed
-                    .iter()
-                    .any(|files| if *files { local } else { elsewhere });
-                assert_eq!(plan.open().is_err(), refused, "{driver} {list}{changed:?}");
+                plan.changed_once(files);
+                assert_eq!(plan.open().is_err(), refused, "{driver} {list}{files}");
             }
         }
     }
+}
+
+#[test]
+fn generated_names_can_repeat() {
+    let naming = |kind: &str, seed: i64, step: i64, radix: u32, length: u32| json!({"item":{"naming":{"type":kind,"seed":seed,"step":step,"radix":radix,"length":length}}});
+    let repeat = |all: &[Value], count| spt_data::repeat_names(all, count).unwrap();
+    for (seed, step, radix, length, most) in [
+        (0, 1, 2, 1, 2),
+        (0, 1, 10, 3, 1000),
+        (7, 15, 10, 3, 200),
+        (5, 1000, 10, 3, 1),
+        (0, 0, 36, 12, 1),
+        (3, 36, 36, 9, 36u64.pow(8)),
+        // Smaller ones come until the sequence passes zero.
+        (20, -5, 36, 2, 4),
+        // Java has no larger numbers.
+        (1, 1, 36, 40, 1 << 20),
+    ] {
+        let one = [naming("serial", seed, step, radix, length)];
+        assert!(!repeat(&one, Some(most)), "{one:?}");
+        assert_eq!(repeat(&one, Some(most + 1)), length != 40, "{one:?}");
+    }
+    assert!(!repeat(&[naming("serial", 0, 1, 36, 12)], None));
+    assert!(repeat(&[naming("serial", 0, 1, 36, 5)], None));
+    assert!(!repeat(&[naming("random", 5, 1, 36, 12)], None));
+    assert!(repeat(&[naming("random", 5, 1, 10, 2)], Some(101)));
+    // Two workers, which have every second name, or the same ones.
+    let two = [0, 1].map(|seed| naming("serial", seed, 2, 10, 2));
+    assert!(!repeat(&two, Some(50)));
+    assert!(repeat(&two, Some(51)));
+    let two = [5, 6].map(|seed| naming("random", seed, 1, 36, 12));
+    assert!(!repeat(&two, Some(1000)));
+    assert!(repeat(&[two[0].clone(), two[0].clone()], Some(1)));
 }
 
 #[test]

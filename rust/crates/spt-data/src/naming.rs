@@ -45,6 +45,39 @@ struct Block {
     ids: [i64; BLOCK],
 }
 
+/// So many names are compared one by one.
+const COMPARED: u64 = 1 << 20;
+
+/// Whether loads with these settings, which generate up to `count` names each,
+/// make one of them twice. This is exact for a sequence of serial names that
+/// grow, and looks at the first million of any others.
+pub fn repeat_names<'a>(
+    settings: impl IntoIterator<Item = &'a Value>,
+    count: Option<u64>,
+) -> Result<bool, String> {
+    let names = settings
+        .into_iter()
+        .map(|v| Naming::new(&v["item"]["naming"]));
+    let names = names.collect::<Result<Vec<_>, _>>()?;
+    if let [names] = &*names
+        && let Some((_, step)) = names.sequence.ascending()
+    {
+        let modulus = names.sequence.modulus as u64;
+        let (mut period, mut rest) = (modulus, step % modulus);
+        while rest != 0 {
+            (period, rest) = (rest, period % rest);
+        }
+        // Nobody waits for more than these.
+        return Ok(count.unwrap_or(1 << 48) > modulus / period);
+    }
+    let most = COMPARED / names.len().max(1) as u64;
+    let each = count.map_or(most, |n| n.min(most));
+    let ids = |names: &Naming| (0..each).map(|i| names.id(i)).collect::<Vec<_>>();
+    let mut ids: Vec<_> = names.iter().flat_map(ids).collect();
+    ids.sort_unstable();
+    Ok(ids.windows(2).any(|pair| pair[0] == pair[1]))
+}
+
 thread_local! {
     static LOCAL: RefCell<Option<Block>> = const { RefCell::new(None) };
 }

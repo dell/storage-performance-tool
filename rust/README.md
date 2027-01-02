@@ -427,12 +427,17 @@ list that the last UPDATE has written. Reads with an older one fail. Use the sam
   have the bytes, if two ranges have a byte in common, or if the object has fewer than N cells.
 - The list for a step that changes data can have each object only once. Otherwise the step
   does not start, as nobody could say what the object has in the end. While it looks for that,
-  SPT needs 16 to 32 bytes of memory for each object, and twice as much for a pipeline that
-  changes both files and S3 objects. It cannot tell if a file is reached through a
+  SPT needs 16 to 32 bytes of memory for each object. It cannot tell if a file is reached through a
   link or through `..`, or by a name that differs only in upper and lower case, which some
   file systems take for the same. Nor does it compare the lists of different loads, so the loads of a weighted step, and
   steps that run at the same time, must not change the same objects. Otherwise their lists
   can say something else than the objects have.
+- All loads of a pipeline that changes data have to work on the same objects, as SPT knows
+  one content for each. So they use one kind of storage, files, S3 or the mock, except a
+  load with `load.op.type=noop`.
+- If SPT makes the names of the objects that a step changes, each has to be a new one. So the
+  step does not start if serial names begin again before its `load.op.limit.count`, or at any
+  time if it has no such limit. Of random names, SPT only compares the first million.
 - An UPDATE changes the current version of an object, also if the list names another one. So
   use the list of the last UPDATE with versioning as well.
 - Repeated updates of an object wait for each other, as in v5. So no more of them go on at the

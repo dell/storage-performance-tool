@@ -56,6 +56,13 @@ pub(crate) enum Requests {
     Parts(split::Requests),
 }
 
+impl Requests {
+    /// RDMA moves whole objects, or parts that are objects to it.
+    pub(crate) fn need_http(self) -> bool {
+        matches!(self, Self::Repeated(_) | Self::Single(_))
+    }
+}
+
 /// Whether the requests on the paths of a load belong to its operations. Of
 /// these, some have succeeded, some have failed, some were interrupted before
 /// they went out, and the last ones have no answer.
@@ -84,9 +91,8 @@ pub(crate) fn agree(
         Some(Requests::Single(others)) => {
             let unclaimed = others.saturating_sub(c.failed);
             (succeeded, failed) == (c.accepted, others)
-                && unclaimed <= c.unattempted
                 && unresolved <= c.unresolved
-                && unfinished.saturating_add(unclaimed) <= left
+                && interrupted.saturating_add(unclaimed) <= c.unattempted
         }
         // An object can have several of them under way, and one that has failed
         // an abort. Those that never went out can be of an object that has not

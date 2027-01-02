@@ -202,8 +202,9 @@ class Pair(staged.Pair):
                 for key in row if chance else ():
                     if key.startswith(("requests_", "objects_", "batch_")):
                         row[key] = "N"
-            # Which request ends first is chance.
-            free = name.startswith(("delete.requests.node", "delete.objects.node")) and self.case["threads"] > 1
+            # Which request ends first is chance. In v5, one that it cannot send can come before the one it began with.
+            chosen = self.case["threads"] > 1 or self.name == "not-for-xml"
+            free = name.startswith(("delete.requests.node", "delete.objects.node")) and chosen
             found[name] = header, sorted(map(str, rows)) if free else rows
         if "delete.complete.json" in files:
             complete = json.loads((step / "delete.complete.json").read_text())

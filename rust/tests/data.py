@@ -488,6 +488,64 @@ def a_changed_object_is_in_the_list_once(run, work):
 
 
 @case
+def a_pipeline_changes_one_kind_of_storage(run, work):
+    made, = names(work, "made")
+    objects = run(create(6, made)).objects
+    random = {"ranges": {"random": 3}}
+
+    def by(driver, *args, **item):
+        return {**load(*args, **item), "storage": {"driver": {"type": driver}}}
+
+    with fleet(work) as workers:
+        for more in ([], workers.args):
+            for loads in (
+                [by("fs", "update", input=file(made), data=random), by("s3", "update", data=random)],
+                [by("fs", "create", input=file(made), output={"path": str(work)}), by("s3", "update")],
+                [by("s3", "create", 6), by("dummy-mock", "update", data=random)],
+                [by("s3", "update", input=file(made), data=random), by("s3", "read"), by("dummy-mock", "delete")],
+            ):
+                r = run(script(work, loads, *more), objects=objects)
+                text = "the loads of a pipeline that changes the data of objects cannot work in several kinds of storage"
+                assert r.code == 1 and text in r.output and not r.log and contents(r) == {path: body for path, ((_, body, _),) in objects.items()}, (r.output, r.log)
+            # Without a change each can have its own.
+            r = run(script(work, [by("s3", "create", 6), by("dummy-mock", "read")], *more))
+            assert r.code == 0 and r.succeeded() == [("CREATE", 6), ("READ", 6)], r.output
+
+
+@case
+def a_step_changes_a_name_once(run, work):
+    out, = names(work, "out")
+    naming = ["--item-naming-type=serial", "--item-naming-radix=10", "--item-naming-length=1", "--item-naming-seed=4",
+              "--item-naming-step=1", "--item-naming-prefix=/fixture/"]
+    objects = run(create(10, out, *naming[:-1])).objects
+    assert len(objects) == 10, objects
+
+    def update(n, *more, naming=naming):
+        out.unlink(missing_ok=True)
+        args = engine("update", f"--load-op-limit-count={n}", "--item-data-size=10000B", "--item-data-ranges-random=7", f"--item-output-file={out}")
+        return run([*args, *naming, *more], objects=objects)
+
+    with fleet(work) as workers:
+        for more, most in (([], 10), (workers.args, 9)):
+            r = update(most, *more)
+            assert r.code == 0 and r.done()[:2] == (most, 0) and len({name for name, *_ in rows(out)}) == most, (r.output, r.done())
+            r = run(on("read", out, None, *more, verify=True), objects=r.objects)
+            assert r.code == 0 and r.done()[:2] == (most, 0), (r.output, r.says())
+            # Three workers would have four of them each.
+            for n in (most + 1, 0):
+                r = update(n, *more)
+                assert r.code in (1, 2) and "item.naming gives the same name to several objects" in r.output and not r.log, (n, r.output, r.log)
+            # So it is with those that a pipeline makes.
+            loads = [load("create", most + 1), load("update", data={"ranges": {"random": 1}})]
+            r = run(script(work, loads, *naming[:-1], *more))
+            assert r.code in (1, 2) and "item.naming gives the same name to several objects" in r.output and not r.log, (r.output, r.log)
+        # All of them would have the same ones.
+        random = ["--item-naming-type=random", "--item-naming-seed=5", "--item-naming-prefix=/fixture/"]
+        r = update(9, *workers.args, naming=random)
+        assert r.code in (1, 2) and "item.naming gives the same name to several objects" in r.output and not r.log, (r.output, r.log)
+
+
+@case
 def an_object_that_fails_is_not_updated_again(run, work):
     made, out = names(work, "made", "out")
     r = run(create(9, made))

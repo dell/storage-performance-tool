@@ -67,6 +67,8 @@ struct Load {
     splits: bool,
     /// Its operations do so on a bound route.
     cells: bool,
+    /// It changes objects, or others do after it, whose names it generates.
+    named: bool,
     /// Beside the others it gets no operation.
     disabled: bool,
     /// For each participant, if it chooses the NICs of the load.
@@ -213,13 +215,41 @@ impl<'a> DistributedStep<'a> {
     }
 
     /// Judge the seeds of each load that `counts`.
-    fn check_seeds(&self, counts: impl Fn(usize) -> bool) -> Result<(), &'static str> {
+    fn check_seeds(&self, counts: impl Fn(usize) -> bool) -> Result<(), StepError> {
         let mixed = self.slices.kind == StepKind::Mixed;
         for (n, objects) in self.objects.iter().enumerate() {
             // Only a mixed step creates objects beside its input.
             if counts(n) && (mixed || !objects.has_input()) {
                 spt_cluster::fleet::validate_seeds(&self.inputs, n)?;
             }
+            if counts(n) && self.loads[n].named {
+                self.check_names(n)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// All workers together generate each name of the load `n` once.
+    fn check_names(&self, n: usize) -> Result<(), String> {
+        let shares = || self.inputs.iter().map(|input| &input.loads[n].config);
+        let count = |share: &Config| settings::limits(share.values()).map(|limits| limits.count);
+        let counts = shares().map(count).collect::<Result<Vec<_>, _>>()?;
+        // No limit is more than any.
+        let count = counts
+            .iter()
+            .copied()
+            .max_by_key(|count| count.unwrap_or(u64::MAX));
+        let count = count.flatten();
+        check_names(shares(), count)?;
+        // Of a sequence of serial names, each has its share.
+        let whole = self.slices.loads[n].base();
+        let naming = &whole.values()["item"]["naming"]["type"];
+        if naming
+            .as_str()
+            .is_some_and(|name| name.eq_ignore_ascii_case("serial"))
+        {
+            let workers = self.inputs.len() as u64;
+            return check_names([whole], count.map(|count| count.saturating_mul(workers)));
         }
         Ok(())
     }
@@ -266,6 +296,7 @@ impl<'a> DistributedStep<'a> {
                         range: load.ranges,
                         splits: load.split.is_some(),
                         cells: load.cells.is_some(),
+                        named: load.items.is_changed() && !load.items.has_inventory(),
                         disabled: kind == StepKind::Weighted
                             && load.stage.is_some_and(|stage| !stage.has_weight()),
                         paths: Vec::new(),
