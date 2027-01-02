@@ -70,7 +70,9 @@ WORKLOADS = {
         kind="Pipeline", loads=tuple({"load": {"op": {"type": op}}} for op in ("create", "read", "delete"))),
     "weighted-4k": Workload(
         "writes and reads side by side", 64, {"CREATE": 0.2, "READ": 0.8}, item=OUTPUT, kind="Weighted",
-        loads=({"load": {"op": {"type": "create", "weight": 20}}},
+        # Otherwise the writes can be a million behind their share before the reads wait for them.
+        loads=({"load": {"op": {"type": "create", "weight": 20}},
+                "storage": {"driver": {"limit": {"queue": {"input": 1024}}}}},
                {"load": {"op": {**AGAIN, "weight": 80}}, "item": POOL_LIST}), pool=True),
     "range-64k": Workload(
         "a random range of 64 KiB of an object of 1 MiB", 64, {"READ": 1}, item=POOL_LIST,
@@ -188,7 +190,7 @@ def judge(workload, step, seconds, requests, *, slack=0.02, late=10, slow=False)
         return [f"the kinds are {sorted(rows)}"]
     wrong = []
     done = {kind: int(row["CountSucc"]) for kind, row in rows.items()}
-    failed = sum(int(row["CountFail"]) for row in rows.values())
+    failed = sum(int(row["CountFail"]) + int(row["CountCorrupt"]) for row in rows.values())
     if failed:
         wrong.append(f"{failed} operations have failed")
     if not all(done.values()):

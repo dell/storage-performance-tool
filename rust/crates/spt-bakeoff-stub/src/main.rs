@@ -405,7 +405,7 @@ async fn serve_http1<S: AsyncRead + AsyncWrite + Unpin>(
     let head_resp = format!(
         "HTTP/1.1 200 OK\r\nETag: \"00000000000000000000000000000000\"\r\nContent-Length: 0\r\n{conn_hdr}\r\n"
     );
-    let delete_resp = format!("HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n{conn_hdr}\r\n");
+    let delete_resp = format!("HTTP/1.1 204 No Content\r\n{conn_hdr}\r\n");
 
     loop {
         accum.clear();
