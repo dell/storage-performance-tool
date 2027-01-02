@@ -664,7 +664,9 @@ impl ValidatedLoad {
     /// many of them.
     fn names(&self) -> Option<(Names, Option<u64>)> {
         let names = self.items.names()?;
-        (self.items.is_changed() && !self.is_disabled()).then_some((names, self.limits.count))
+        self.items
+            .is_changed()
+            .then_some((names, self.limits.count))
     }
 
     fn resolved(
@@ -737,7 +739,8 @@ impl ValidatedLoad {
         };
         // New objects never come again.
         let changes = renews && items.has_inventory() || op == OpType::Update && cells.is_some();
-        if changes {
+        // A load without operations changes none.
+        if changes && !never {
             items.changed_once(driver::files::are_used(v));
         }
         // The lists of a mixed step never end, and its items are always new.

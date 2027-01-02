@@ -542,9 +542,11 @@ def a_step_changes_a_name_once(run, work):
             r = run(script(work, loads, *naming[:-1], *more))
             assert r.code in (1, 2) and "item.naming gives the same name to several objects" in r.output and not r.log, (r.output, r.log)
             # A load that gets no operation has no need for them.
-            idle = stages.weighted("update", 0)
-            r = run(stages.script(work, "Weighted", [stages.limited(stages.weighted("create", 9), count=9), stages.limited(idle, count=11)], *naming, *more))
-            assert r.code == 0 and r.succeeded()[0] == ("CREATE", 9), r.output
+            twice = work.with_name(f"{work.name}-twice.csv")
+            twice.write_text("".join(f"/fixture/{name},0,10240,0/0\n" for name in "aba"))
+            for idle in stages.limited(stages.weighted("update", 0), count=11), stages.weighted("update", 0, input=stages.file(twice)):
+                r = run(stages.script(work, "Weighted", [stages.limited(stages.weighted("create", 9), count=9), idle], *naming, *more))
+                assert r.code == 0 and r.succeeded()[0] == ("CREATE", 9), r.output
         # All of them would have the same ones.
         random = ["--item-naming-type=random", "--item-naming-seed=5", "--item-naming-prefix=/fixture/"]
         r = update(9, *workers.args, naming=random)

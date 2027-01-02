@@ -33,7 +33,7 @@ impl Sequence {
     }
 
     /// The first `count` IDs of serial names, and whether some of them come
-    /// twice beside those that repeat in a run. None if that is not known.
+    /// twice beside those that repeat in a run. None if the names are random.
     fn runs(self, count: u64) -> Option<(bool, [Run; 2])> {
         let modulus = self.modulus as u64;
         let step = self.step?;
@@ -45,10 +45,24 @@ impl Sequence {
             modulus,
         };
         let first = self.advance(self.seed) as u64;
-        if step >= 0 {
-            let last = u128::from(first) + u128::from(count) * u128::from(size);
-            let known = self.ascending().is_some() || last < u128::from(modulus);
-            return known.then(|| (false, [run(first, count), run(0, 0)]));
+        if self.ascending().is_some() {
+            return Some((false, [run(first, count), run(0, 0)]));
+        }
+        if step > 0 {
+            // They rise until a sum is too large for a signed number, which makes
+            // it negative. From there two of them take turns as well, unless the
+            // first one is so small that they rise again.
+            let rising = count.min((modulus - 1 - first) / size + 1);
+            let next = self.advance((first + (rising - rising.min(1)) * size) as i64) as u64;
+            let others = count - rising;
+            let (twice, others) = match next {
+                0 | 1 => (
+                    u128::from(others) * u128::from(size) >= u128::from(modulus),
+                    others,
+                ),
+                _ => (others > 1, others.min(1)),
+            };
+            return Some((twice, [run(first, rising), run(next, others)]));
         }
         // They fall until they pass zero. From there two of them take turns.
         let falling = count.min(first / size + 1);

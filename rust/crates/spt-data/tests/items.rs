@@ -908,6 +908,13 @@ fn generated_names_can_repeat() {
         &plan("serial", 0, 1000, 36, 40),
         Some(1 << 40)
     )]));
+    // There is no larger number than the last one.
+    for (step, left, most) in [(4, 5, 2), (1_000_000, 1 << 45, 35_184_373)] {
+        let one = plan("serial", i64::MAX - left, step, 10, 19);
+        assert!(!repeat(&[(&one, Some(most - 1))]), "{step}");
+        assert!(repeat(&[(&one, Some(most + 1))]), "{step}");
+        assert!(repeat(&[(&one, None)]), "{step}");
+    }
     assert!(repeat(&[(&plan("serial", 0, 1, 36, 5), None)]));
     assert!(!repeat(&[(&plan("random", 5, 1, 36, 12), None)]));
     assert!(repeat(&[(&plan("random", 5, 1, 10, 2), Some(101))]));
@@ -939,11 +946,20 @@ fn generated_names_can_repeat() {
 /// Compare the answers with the names themselves, for many short sequences.
 #[test]
 fn repeated_names_are_found_exactly() {
-    for (radix, length) in [(2, 1), (2, 3), (3, 2), (10, 1), (7, 0)] {
-        let modulus = i64::from(radix) * i64::from(length) + 3;
+    // The last ones are close to the largest number.
+    for (radix, length, from) in [
+        (2, 1, 0),
+        (2, 3, 0),
+        (3, 2, 0),
+        (10, 1, 0),
+        (7, 0, 0),
+        (10, 19, i64::MAX - 40),
+        (36, 13, i64::MAX - 17),
+    ] {
+        let modulus = i64::from(radix) * i64::from(length.min(3)) + 3;
         for (step, apart) in (-modulus..=modulus).flat_map(|step| [(step, 1), (step, 3)]) {
             let plans = [-4i64, 0, 5].map(|seed| {
-                let naming = json!({"type":"serial","seed":seed * apart,"step":step,"radix":radix,"length":length,"prefix":"/b/"});
+                let naming = json!({"type":"serial","seed":from + seed * apart,"step":step,"radix":radix,"length":length,"prefix":"/b/"});
                 ItemPlan::parse(&json!({"item":{"naming":naming}}), "UPDATE").unwrap()
             });
             let all = plans.map(|plan| {

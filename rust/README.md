@@ -1116,7 +1116,7 @@ spt engine --storage-driver-type=fs --load-op-type=read --item-input-file=/tmp/f
 - A step without a time limit waits for a call that does not return, as on a network mount
   whose server is away. Ctrl-C ends it, and so does `load.step.limit.time`.
 - Pipelines, weighted and mixed steps work, without STAT. The first load of a pipeline
-  names the files, so it needs `fs` as well if a later one has that.
+  names the files, so it needs `fs` as well if a later one has that, other than a NOOP.
 - SPT refuses lists, tags, versions, parts, checksums, metadata-only reads and
   `storage.integrity.mode=metadata`, as well as a choice of NICs or endpoints. With workers
   it also refuses `storage.auth.file`. Other settings of `storage.net`, `storage.auth` and
