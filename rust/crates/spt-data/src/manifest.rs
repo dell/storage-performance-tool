@@ -152,14 +152,14 @@ pub(crate) struct Manifest {
 
 impl Manifest {
     pub(crate) fn from_file(file: File, cancelled: impl FnMut() -> bool) -> Result<Self, String> {
-        Self::visited(file, cancelled, |_| {})
+        Self::visited(file, cancelled, |_, _| {})
     }
 
-    /// The same, and show `visit` the name in each row.
+    /// The same, and show `visit` the name and the size in each row.
     pub(crate) fn visited(
         file: File,
         mut cancelled: impl FnMut() -> bool,
-        mut visit: impl FnMut(&str),
+        mut visit: impl FnMut(&str, u64),
     ) -> Result<Self, String> {
         let meta = file.metadata().map_err(|_| "cannot inspect items file")?;
         if !meta.is_file() {
@@ -184,7 +184,7 @@ impl Manifest {
                 break;
             };
             sizes.record(listed.size);
-            visit(listed.name);
+            visit(listed.name, listed.size);
             if listed.odd {
                 odd.get_or_insert(count);
             }

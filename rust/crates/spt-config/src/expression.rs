@@ -2,6 +2,7 @@
 //! ambient environment lookup or background tasks. Most are for the start of a
 //! step. A [Template] has those that are evaluated again and again.
 use serde_json::Value;
+use spt_core::buckets::has_marker;
 use std::{
     collections::BTreeMap,
     sync::{Mutex, OnceLock},
@@ -95,7 +96,7 @@ fn put(out: &mut String, value: &str, tail: &str) -> Result<()> {
     let joins = |text: &str, next: &str| text.ends_with(['$', '#', '%']) && next.starts_with('{');
     let before = joins(out, value);
     out.push_str(value);
-    if before || joins(out, tail) || spt_core::buckets::has_marker(value) {
+    if before || joins(out, tail) || has_marker(value) {
         return Err(NESTED);
     }
     Ok(())
@@ -205,10 +206,14 @@ impl Template {
                 rest = tail;
             }
             let Some(every) = every else {
-                plain.push_str(&initial.text()?);
+                put(&mut plain, &initial.text()?, rest)?;
                 continue;
             };
-            evaluate(body, &environment, Some(&initial))?.text()?;
+            let first = evaluate(body, &environment, Some(&initial))?.text()?;
+            let given = initial.text().unwrap_or_default();
+            if [first, given].iter().any(|text| has_marker(text)) {
+                return Err(NESTED);
+            }
             pieces.push(Piece::Text(std::mem::take(&mut plain)));
             pieces.push(Piece::Live(Live {
                 body: body.into(),

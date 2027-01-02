@@ -45,8 +45,10 @@ and fails the run. Ctrl-C and SIGTERM request a stop. Argument errors exit 2
 and execution failures exit 1. As in v5, a step that succeeds on some requests
 and fails on others can exit 0. Inspect the failure counts before using results.
 A step that repeats its objects, such as a read with a duration, leaves out those on
-which an operation has failed, and ends once no other is left, as in v5. `messages.log`
-says how many it left out.
+which an operation has failed, and ends once no other is left, as in v5. Requests that are
+already under way can still ask for one of them. Each worker repeats its own objects, after it
+has had each of them once. If a count of operations ends the step, a worker can have fewer of them than objects.
+`messages.log`, or `messages.node-NNN.log` of each worker, says how many a step with one load left out.
 A positive `--load-op-limit-fail-count=N` allows N failures and requests a
 stop on the next failure. Already running requests may still finish. Zero
 disables the limit. The next step receives only successful items. A step
@@ -440,6 +442,9 @@ list that the last UPDATE has written. Reads with an older one fail. Use the sam
   first 2^48 of each worker if it has no such limit. Of random names, SPT only compares the
   first million. This is not about a CREATE alone. Its objects have the data that belongs to
   their names, so one that is written twice is the same as before, and its list has it twice.
+- If such a step has an `item.naming.prefix` that [can change](#names-that-change), the prefix has to
+  end with a character that no number has, such as `-`. Otherwise nobody could tell `1` after `11` from
+  `11` after `1`.
 - An UPDATE changes the current version of an object, also if the list names another one. So
   use the list of the last UPDATE with versioning as well.
 - Repeated updates of an object wait for each other, as in v5. So no more of them go on at the
@@ -525,9 +530,10 @@ the whole path of its source below `item.output.path`, as in v5. The metrics cou
   sources below it. If only some sources can be their own copies, there is a warning, and
   these fail without a request. An older version can replace the latest one.
 - SPT refuses an item list if the copy of one object would replace another one that the step
-  copies too, as in a copy of `a` and `sub/a` to the directory `sub`. It also refuses several objects whose copies
-  would have the same name, unless they become versions of one object with `storage.object.versioning=true`.
-  v5 copies what is there when it is the turn of an object.
+  copies too, as in a copy of `a` and `sub/a` to the directory `sub`. It also refuses different sources whose copies
+  would have the same name, such as two versions of one object, also with `storage.object.versioning=true`, as
+  the bucket may not keep both. These rules are for the whole list, even if
+  a limit ends the step before. v5 copies what is there when it is the turn of an object.
 - Sources of a step with `storage.object.versioning=true` are the listed versions, or the
   current ones. If a manifest in `item.input.file` names versions, each step copies these,
   as its sizes are theirs.
@@ -562,6 +568,9 @@ CreateLoad.config({
 - Each load and each worker has values of its own. A name with a comma ends the step if there
   is an `item.output.file`.
 - In a pipeline, SPT remembers the names until the last load has had them.
+- End a prefix with a constant, such as the `-` above. After an expression, two objects can get the same name
+  from different values and numbers, and the later one replaces the other. A step that changes
+  its objects refuses such a prefix.
 - Operations run at the same time, so which object gets which value can differ between two runs.
 - v5 takes the first 256 values of a prefix before it names an object, so a number there begins
   with 257.
@@ -1018,7 +1027,8 @@ reader.stop();
   for `load.op.wait.limit` seconds at most. That is no failure of the step.
 - `run()` is `start()` and `await()` in one.
 - A step without a count, size or time limit that creates new objects, or repeats those
-  of a list, runs until `stop()`, Ctrl-C or `--auto-terminate-seconds` ends it.
+  of a list, runs until `stop()`, Ctrl-C or `--auto-terminate-seconds` ends it, or until
+  an operation has failed on each object of the list.
 - `load.step.limit.time` counts from the start of the step and ends it whether or
   not the script waits for it.
 - When the script ends, SPT stops the steps that still run and warns about each.
@@ -1205,7 +1215,7 @@ of the command line. Those in the script have their own. Differences from v5:
   get the same one.
 - An expression needs a value when the step starts. Otherwise the step is refused, while v5
   sends an empty text. Write a first value behind an expression with `this.last()`.
-- SPT refuses an expression whose text is another one. v5 evaluates some of them again.
+- SPT refuses an expression whose text, or first value, is another one. v5 evaluates some of them again.
 - If a later evaluation fails, `${...}` is empty, as in v5, and `#{...}` keeps its value.
 - A request fails, and is not sent, if an expression gives it a header or argument that
   SPT sets itself, that is there already, or that HTTP does not permit. `errors.log` names
