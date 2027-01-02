@@ -305,7 +305,7 @@ class Run:
 
         assert not list(work.glob(".spt-*")), "staged files were left behind"
         for path in work.iterdir():
-            assert not path.is_file() or SECRET not in path.read_text(), path
+            assert not path.is_file() or SECRET.encode() not in path.read_bytes(), path
 
     def report(self):
         """Where the summary of a run is."""
@@ -1139,8 +1139,11 @@ def a_smaller_selection_hides_no_object(run, work):
     def move(process):
         """Do the same behind a link to the directory."""
         moved = directory.with_name(directory.name + "-moved")
+        # Otherwise it could make the directory again before the link is there.
+        process.send_signal(signal.SIGSTOP)
         directory.rename(moved)
         directory.symlink_to(moved)
+        process.send_signal(signal.SIGCONT)
         forge(process)
     replaced, pipes = "completion record was replaced after this run published it", []
     # The last run reads as many objects as the changed files name.

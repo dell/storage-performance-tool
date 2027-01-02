@@ -2,7 +2,7 @@ use crate::bucket_set::BucketSet;
 use crate::canonical::{Canonical, Origin, is_manifest};
 use crate::manifest::{Manifest, Row, first_segment, has_path, open_existing};
 use crate::names::{Sizes, States, Versions};
-use crate::naming::Naming;
+use crate::naming::{Names, Naming};
 use crate::payload::{Content, DataInput, PreparedPayload};
 use crate::{CHUNK_SIZE, DEFAULT_LAYER_SIZE, SeedRingBuffer, SizeBounds, State, fnv1a_64};
 use serde_json::Value;
@@ -585,6 +585,14 @@ impl ItemPlan {
 
     pub fn has_inventory(&self) -> bool {
         !matches!(self.source, Input::Generated(_))
+    }
+
+    /// Those that the load generates.
+    pub fn names(&self) -> Option<Names> {
+        match &self.source {
+            Input::Generated(names) => Some(names.names()),
+            _ => None,
+        }
     }
 
     /// Every bucket that a generated name can lead to. None for a list, which

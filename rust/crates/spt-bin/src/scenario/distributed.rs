@@ -67,8 +67,9 @@ struct Load {
     splits: bool,
     /// Its operations do so on a bound route.
     cells: bool,
-    /// It changes objects, or others do after it, whose names it generates.
-    named: bool,
+    /// For each participant, the names that it generates for objects which the
+    /// step changes, and how many.
+    names: Vec<(Names, Option<u64>)>,
     /// Beside the others it gets no operation.
     disabled: bool,
     /// For each participant, if it chooses the NICs of the load.
@@ -222,34 +223,9 @@ impl<'a> DistributedStep<'a> {
             if counts(n) && (mixed || !objects.has_input()) {
                 spt_cluster::fleet::validate_seeds(&self.inputs, n)?;
             }
-            if counts(n) && self.loads[n].named {
-                self.check_names(n)?;
+            if counts(n) {
+                check_names(&self.loads[n].names)?;
             }
-        }
-        Ok(())
-    }
-
-    /// All workers together generate each name of the load `n` once.
-    fn check_names(&self, n: usize) -> Result<(), String> {
-        let shares = || self.inputs.iter().map(|input| &input.loads[n].config);
-        let count = |share: &Config| settings::limits(share.values()).map(|limits| limits.count);
-        let counts = shares().map(count).collect::<Result<Vec<_>, _>>()?;
-        // No limit is more than any.
-        let count = counts
-            .iter()
-            .copied()
-            .max_by_key(|count| count.unwrap_or(u64::MAX));
-        let count = count.flatten();
-        check_names(shares(), count)?;
-        // Of a sequence of serial names, each has its share.
-        let whole = self.slices.loads[n].base();
-        let naming = &whole.values()["item"]["naming"]["type"];
-        if naming
-            .as_str()
-            .is_some_and(|name| name.eq_ignore_ascii_case("serial"))
-        {
-            let workers = self.inputs.len() as u64;
-            return check_names([whole], count.map(|count| count.saturating_mul(workers)));
         }
         Ok(())
     }
@@ -276,6 +252,7 @@ impl<'a> DistributedStep<'a> {
                 weights = loads::explain_weights(kind, &checked.loads);
             }
             for (n, mut load) in checked.loads.into_iter().enumerate() {
+                let names = load.names();
                 let paths = load.target.as_ref();
                 let paths = paths.and_then(driver::TargetSettings::planned);
                 if i == 0 {
@@ -296,9 +273,8 @@ impl<'a> DistributedStep<'a> {
                         range: load.ranges,
                         splits: load.split.is_some(),
                         cells: load.cells.is_some(),
-                        named: load.items.is_changed() && !load.items.has_inventory(),
-                        disabled: kind == StepKind::Weighted
-                            && load.stage.is_some_and(|stage| !stage.has_weight()),
+                        names: Vec::new(),
+                        disabled: load.is_disabled(),
                         paths: Vec::new(),
                     });
                     if let Some(settings) = load.deletes.take() {
@@ -308,6 +284,7 @@ impl<'a> DistributedStep<'a> {
                     objects.push(Objects::of(load, v));
                 }
                 loads[n].paths.push(paths);
+                loads[n].names.extend(names);
             }
             if kind == StepKind::Pipeline && loads.last().is_some_and(|load| load.output.is_some())
             {

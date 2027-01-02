@@ -19,7 +19,7 @@ use serde_json::{Value, json};
 use spt_api::Publisher;
 use spt_config::Config;
 use spt_core::{MOST_LOADS, OpType, StepKind};
-use spt_data::{ItemError, ItemPlan, Items, Told};
+use spt_data::{ItemError, ItemPlan, Items, Names, Told};
 use spt_engine::{Control, Stop, Workload};
 use spt_metrics::native::MetricsConfig;
 use spt_nic::pool::Group;
@@ -566,13 +566,10 @@ fn check_listed(name: &str, op: OpType) -> Result<(), String> {
     ))
 }
 
-/// Each of up to `count` names that the loads with these settings generate has to
-/// be a new one, as the step changes what the objects have.
-fn check_names<'a>(
-    configs: impl IntoIterator<Item = &'a Config>,
-    count: Option<u64>,
-) -> Result<(), String> {
-    if spt_data::repeat_names(configs.into_iter().map(Config::values), count)? {
+/// Each of the names that a load generates on all hosts, up to so many on each,
+/// has to be a new one, as the step changes what the objects have.
+fn check_names(shares: &[(Names, Option<u64>)]) -> Result<(), String> {
+    if spt_data::repeat_names(shares) {
         return Err("item.naming gives the same name to several objects, and the step changes the data of its objects, for which each needs a name of its own".into());
     }
     Ok(())
@@ -610,6 +607,17 @@ impl ValidatedStep {
             }
             loads.push(load);
         }
+        if step.kind == StepKind::Pipeline {
+            // A NOOP passes the names on as they are, so it goes by the storage
+            // that the load before it works on.
+            let mut files = loads[0].files;
+            for load in &mut loads[1..] {
+                match load.op {
+                    OpType::Noop => load.files = files,
+                    _ => files = load.files,
+                }
+            }
+        }
         loads::check(&loads)?;
         if step.kind == StepKind::Pipeline && loads.iter().any(|load| load.changes) {
             // The list of the first one has the objects of all, and says what
@@ -630,9 +638,9 @@ impl ValidatedStep {
             }
             loads[0].items.changed_once(place == Some("fs"));
         }
-        for (load, config) in loads.iter().zip(configs) {
-            if load.items.is_changed() && !load.items.has_inventory() {
-                check_names([config], load.limits.count)?;
+        for load in &loads {
+            if let Some(names) = load.names() {
+                check_names(&[names])?;
             }
         }
         Ok(Self {
@@ -647,6 +655,18 @@ impl ValidatedStep {
 }
 
 impl ValidatedLoad {
+    /// Whether the other loads of its step get all the operations.
+    fn is_disabled(&self) -> bool {
+        self.place.kind == StepKind::Weighted && self.stage.is_some_and(|stage| !stage.has_weight())
+    }
+
+    /// The names that it generates for objects which the step changes, and how
+    /// many of them.
+    fn names(&self) -> Option<(Names, Option<u64>)> {
+        let names = self.items.names()?;
+        (self.items.is_changed() && !self.is_disabled()).then_some((names, self.limits.count))
+    }
+
     fn resolved(
         config: &Config,
         home: &std::path::Path,
