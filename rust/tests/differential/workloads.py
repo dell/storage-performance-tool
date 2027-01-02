@@ -3,7 +3,7 @@
 Both engines run the same script against `spt-bakeoff-stub`, which answers from
 memory. Everything above `main` needs only the standard library, so that another
 harness can use this file: `script` and `item_lists` prepare a step, and
-`totals` and `judge` read its results. Run as a program, it checks that both
+`judge` reads its results. Run as a program, it checks that both
 engines do what each workload says. It runs them for some seconds, so that it
 says nothing about their speed.
 
@@ -22,6 +22,8 @@ RUN_ID = 77
 # The environment variables with the credentials.
 KEY_ID, KEY = "S3_ACCESS_KEY", "S3_SECRET_KEY"
 MANIFEST = ("bucket", "key", "size", "version_id")
+# The names of the stub for the requests of operations that need one each.
+PLAIN = {"READ": "get_requests", "STAT": "head_requests", "CREATE": "put_requests", "DELETE": "delete_requests"}
 # More objects than any engine reads at the same time.
 POOL = 4096
 
@@ -40,7 +42,9 @@ class Workload:
     loads: tuple = ()
     size: int = 4 * KIB  # of an object
     rate: int = 0  # operations in a second, or as many as possible
-    requests: float = 1  # for each operation, as the engines count them: LIST counts the keys
+    # Requests for each operation, by the names of the stub, if they are not the PLAIN ones. LIST counts the keys.
+    asks: dict = field(default_factory=dict)
+    moves: int = 0  # bytes of each READ, if it is not of the whole object
     batch: int = 1  # objects in each DELETE
     doors: int = 1  # addresses of the target
     pool: bool = False  # objects to read, which a step starts again and again
@@ -70,20 +74,23 @@ WORKLOADS = {
                {"load": {"op": {**AGAIN, "weight": 80}}, "item": POOL_LIST}), pool=True),
     "range-64k": Workload(
         "a random range of 64 KiB of an object of 1 MiB", 64, {"READ": 1}, item=POOL_LIST,
-        op={**AGAIN, "read": {"range": {"size": "64KB"}}}, size=MIB, pool=True),
+        op={**AGAIN, "read": {"range": {"size": "64KB"}}}, size=MIB, moves=64 * KIB,
+        asks={"other_requests": 1}, pool=True),
     "split-read-16m": Workload(
         "objects of 16 MiB in parts of 4 MiB", 16, {"READ": 1}, item=POOL_LIST | parted("16MB", "4MB"), op=AGAIN,
-        size=16 * MIB, rate=40, requests=4, pool=True),
+        size=16 * MIB, rate=40, asks={"other_requests": 4}, pool=True),
     "multipart-16m": Workload(
         "uploads of 16 MiB in parts of 4 MiB", 16, {"CREATE": 1}, item=OUTPUT | parted("16MB", "4MB"),
-        op={"type": "create"}, size=16 * MIB, rate=40, requests=6),
+        op={"type": "create"}, size=16 * MIB, rate=40, asks={"put_requests": 4, "other_requests": 2}),
     "delete-single": Workload(
         "one object with each request", 64, {"DELETE": 1}, rate=5000, batch=1, manifest=True),
     "delete-batch": Workload(
-        "1,000 objects with each request", 16, {"DELETE": 1}, rate=5, batch=1000, manifest=True),
+        "1,000 objects with each request", 16, {"DELETE": 1}, rate=5, batch=1000, asks={"other_requests": 1},
+        manifest=True),
     "list-1000": Workload(
         "1,000 keys on each page", 1, {"LIST": 1}, item={"type": "path", "input": {"path": "/BUCKET"}},
-        op={"type": "list", "list": {"max_keys": 1000, "sharding": {"mode": "none"}}}, requests=0.001),
+        op={"type": "list", "list": {"max_keys": 1000, "sharding": {"mode": "none"}}},
+        asks={"other_requests": 0.001}),
     "verified-read-1m": Workload(
         "each byte is compared", 16, {"READ": 1}, item=POOL_LIST | {"data": {"verify": True}}, op=AGAIN, size=MIB,
         rate=600, pool=True),
@@ -163,29 +170,67 @@ def item_lists(workload, *, seconds, bucket):
     return files
 
 
-def totals(path):
-    """The last row of each kind in `metrics.total.csv`."""
+def table(path):
     with Path(path).open(newline="") as f:
-        return {row["OpType"]: row for row in csv.DictReader(f)}
+        return list(csv.DictReader(f))
 
 
-def judge(workload, rows, seconds, *, slack=0.02):
-    """What is wrong with the totals of a step of this length."""
-    wrong = []
+def uneven(numbers, count, slack):
+    """Whether these are not equal parts of their sum."""
+    return len(numbers) != count or any(abs(n * count / sum(numbers) - 1) > slack for n in numbers)
+
+
+def judge(workload, step, seconds, requests, *, slack=0.02, late=10, slow=False):
+    """What is wrong with the results of a step of this length. `step` is the directory with them, and `requests` are
+    the numbers of the stub. The step can end `late` by some seconds. A `slow` engine may miss the offered rate."""
+    rows = {row["OpType"]: row for row in table(step / "metrics.total.csv")}
     if set(rows) != set(workload.parts):
         return [f"the kinds are {sorted(rows)}"]
+    wrong = []
     done = {kind: int(row["CountSucc"]) for kind, row in rows.items()}
     failed = sum(int(row["CountFail"]) for row in rows.values())
     if failed:
         wrong.append(f"{failed} operations have failed")
+    if not all(done.values()):
+        return [*wrong, f"the operations are {done}"]
     total = sum(done.values())
+    asks = sum(workload.asks.values()) or 1
     for kind, part in workload.parts.items():
-        if not done[kind]:
-            wrong.append(f"no {kind}")
-        elif part is not None and abs(done[kind] / total - part) > slack:
+        row = rows[kind]
+        if part is not None and abs(done[kind] / total - part) > slack:
             wrong.append(f"{kind} is {done[kind] / total:.3f} of all, not {part}")
-    if workload.rate and not 1 - 3 * slack < total / (workload.rate * seconds) < 1 + 3 * slack:
+        if not seconds - 0.5 <= float(row["StepDuration[s]"]) <= seconds + late:
+            wrong.append(f"{kind} took {row['StepDuration[s]']} s")
+        if int(row["Concurrency"]) != workload.threads:
+            wrong.append(f"{kind} had {row['Concurrency']} threads")
+        each = {"CREATE": workload.size, "READ": workload.moves or workload.size}.get(kind, 0)
+        # v5 also counts the parts of objects that it has not finished.
+        most = workload.threads * each if asks > 1 else 0
+        if not 0 <= int(row["Size"]) - done[kind] * each <= most:
+            wrong.append(f"{kind} has moved {row['Size']} bytes with {done[kind]} operations")
+    planned = workload.rate * seconds
+    if planned and not (0 if slow else 1 - 3 * slack) * planned < total < (1 + slack) * planned + workload.threads:
         wrong.append(f"{total} operations in {seconds} s are not {workload.rate} in each second")
+    if workload.manifest:
+        found = json.loads((step / "delete.complete.json").read_text())
+        gone = found["target_rows"] - found["residual_rows"]
+        if found["status"] != "complete" or found["request_rows"] != total or gone != total * workload.batch:
+            wrong.append(f"{total} requests have deleted {gone} objects, or {found['request_rows']} requests have")
+    buckets = workload.storage.get("targetBucket", {}).get("count")
+    if buckets:
+        members = [int(row["CountSucc"]) for row in table(step / "metrics.bucket.total.csv")
+                   if row["BucketKind"] == "member"]
+        if sum(members) != total or uneven(members, buckets, 5 * slack):
+            wrong.append(f"the buckets have {members}")
+    expected = ({name: number * total for name, number in workload.asks.items()} if workload.asks else
+                {PLAIN[kind]: number for kind, number in done.items()})
+    # The engines also look for the buckets, and give up what is under way at the end.
+    spare = 40 + workload.threads * max(1, asks)
+    for name in (*PLAIN.values(), "other_requests"):
+        if not -1 <= requests[name] - expected.get(name, 0) <= spare:
+            wrong.append(f"{requests[name]} {name} are not {expected.get(name, 0):.0f}")
+    if uneven(requests["doors"], workload.doors, 5 * slack):
+        wrong.append(f"the addresses got {requests['doors']} requests")
     return wrong
 
 
@@ -202,6 +247,7 @@ def main():
     import urllib.request
 
     import run
+    import sizes
 
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("binary", type=Path)
@@ -209,7 +255,7 @@ def main():
     parser.add_argument("workloads", nargs="*", help=", ".join(WORKLOADS))
     parser.add_argument("--jobs", type=int, default=4)
     parser.add_argument("--seconds", type=int, default=8)
-    parser.add_argument("--image", default=run.IMAGE)
+    parser.add_argument("--image", default=sizes.IMAGE)
     parser.add_argument("--keep", type=Path, metavar="DIR", help="leave all files in this new directory")
     parser.add_argument("--verbose", action="store_true")
     options = parser.parse_args()
@@ -271,16 +317,12 @@ def main():
         path = directory / "out/log" / step
         if not (path / "metrics.total.csv").exists():
             return [*found, "no results", *said]
-        rows = totals(path / "metrics.total.csv")
-        found += judge(workload, rows, options.seconds, slack=0.05)
-        succeeded = sum(int(row["CountSucc"]) for row in rows.values())
-        # The engines also look for the bucket, and give up what is under way at the end.
-        asked = succeeded * workload.requests
-        if not 0.98 * asked - 1 < answered["requests_total"] < 1.02 * asked + 20 + workload.threads * 8:
-            found.append(f"{answered['requests_total']} requests for {succeeded} operations")
+        found += judge(WORKLOADS[name], path, options.seconds, answered, slack=0.05)
         if options.verbose:
-            print(step, {kind: int(row["CountSucc"]) for kind, row in rows.items()}, answered["requests_total"],
-                  "requests", flush=True)
+            rows = {row["OpType"]: (row["CountSucc"], row["Size"], row["StepDuration[s]"])
+                    for row in table(path / "metrics.total.csv")}
+            print(step, rows, {key: value for key, value in answered.items() if key.endswith("requests")},
+                  answered["doors"], flush=True)
         return [*found, *said] if found else []
 
     def java(directory, container, args):

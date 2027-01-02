@@ -88,9 +88,12 @@ struct Args {
 
 #[derive(Default)]
 struct StubCounters {
-    requests_total: AtomicU64,
+    /// All requests at each address to listen on.
+    doors: Vec<AtomicU64>,
     put_requests: AtomicU64,
     get_requests: AtomicU64,
+    head_requests: AtomicU64,
+    delete_requests: AtomicU64,
     other_requests: AtomicU64,
     full_handshakes: AtomicU64,
     resumed_handshakes: AtomicU64,
@@ -111,8 +114,14 @@ struct ThreadCpuStat {
 #[derive(Serialize)]
 struct StatsSnapshot {
     requests_total: u64,
+    doors: Vec<u64>,
     put_requests: u64,
+    /// Of whole objects.
     get_requests: u64,
+    head_requests: u64,
+    /// Each of one object, or of an upload that is given up.
+    delete_requests: u64,
+    /// Ranges, listings, and the steps of uploads in parts and of deletes of many objects.
     other_requests: u64,
     full_handshakes: u64,
     resumed_handshakes: u64,
@@ -236,7 +245,10 @@ async fn run_stub(args: Args) -> Result<(), String> {
         copied += s.len();
     }
     let get_body = Arc::new(get_body);
-    let counters = Arc::new(StubCounters::default());
+    let counters = Arc::new(StubCounters {
+        doors: args.listen.iter().map(|_| AtomicU64::new(0)).collect(),
+        ..StubCounters::default()
+    });
 
     // Admin HTTP server (/admin/stats, /health)
     let counters_admin = Arc::clone(&counters);
@@ -248,10 +260,15 @@ async fn run_stub(args: Args) -> Result<(), String> {
                 get(move || {
                     let c = Arc::clone(&counters_admin);
                     async move {
+                        let doors: Vec<u64> =
+                            c.doors.iter().map(|n| n.load(Ordering::Relaxed)).collect();
                         Json(StatsSnapshot {
-                            requests_total: c.requests_total.load(Ordering::Relaxed),
+                            requests_total: doors.iter().sum(),
+                            doors,
                             put_requests: c.put_requests.load(Ordering::Relaxed),
                             get_requests: c.get_requests.load(Ordering::Relaxed),
+                            head_requests: c.head_requests.load(Ordering::Relaxed),
+                            delete_requests: c.delete_requests.load(Ordering::Relaxed),
                             other_requests: c.other_requests.load(Ordering::Relaxed),
                             full_handshakes: c.full_handshakes.load(Ordering::Relaxed),
                             resumed_handshakes: c.resumed_handshakes.load(Ordering::Relaxed),
@@ -275,13 +292,14 @@ async fn run_stub(args: Args) -> Result<(), String> {
     });
 
     let mut doors = tokio::task::JoinSet::new();
-    for address in args.listen {
+    for (door, address) in args.listen.into_iter().enumerate() {
         let listener = TcpListener::bind(&address)
             .await
             .map_err(|e| format!("bind {address}: {e}"))?;
         let (acceptor, get_body, counters) = (acceptor.clone(), get_body.clone(), counters.clone());
         doors.spawn(accept(
             listener,
+            door,
             acceptor,
             get_body,
             counters,
@@ -299,6 +317,7 @@ async fn run_stub(args: Args) -> Result<(), String> {
 
 async fn accept(
     listener: TcpListener,
+    door: usize,
     acceptor: Option<TlsAcceptor>,
     get_body: Arc<Vec<u8>>,
     counters: Arc<StubCounters>,
@@ -336,14 +355,15 @@ async fn accept(
                                 cnt.group_other.fetch_add(1, Ordering::Relaxed);
                             }
                         }
-                        let _ = serve_http1(stream, &body, &cnt, close_after, list_keys).await;
+                        let _ =
+                            serve_http1(stream, door, &body, &cnt, close_after, list_keys).await;
                     }
                     Err(_) => {
                         cnt.handshake_errors.fetch_add(1, Ordering::Relaxed);
                     }
                 },
                 None => {
-                    let _ = serve_http1(tcp, &body, &cnt, close_after, list_keys).await;
+                    let _ = serve_http1(tcp, door, &body, &cnt, close_after, list_keys).await;
                 }
             }
         });
@@ -352,6 +372,7 @@ async fn accept(
 
 async fn serve_http1<S: AsyncRead + AsyncWrite + Unpin>(
     mut stream: S,
+    door: usize,
     get_body: &[u8],
     counters: &StubCounters,
     close_after: bool,
@@ -459,9 +480,13 @@ async fn serve_http1<S: AsyncRead + AsyncWrite + Unpin>(
             }
         }
 
-        counters.requests_total.fetch_add(1, Ordering::Relaxed);
+        counters.doors[door].fetch_add(1, Ordering::Relaxed);
         if let Some(other) = other {
-            counters.other_requests.fetch_add(1, Ordering::Relaxed);
+            let counter = match other {
+                other::Other::Head => &counters.head_requests,
+                _ => &counters.other_requests,
+            };
+            counter.fetch_add(1, Ordering::Relaxed);
             let span = other.answer(&accum[head_len..], get_body.len(), conn_hdr, &mut answer);
             stream.write_all(answer.as_bytes()).await?;
             stream.write_all(&get_body[span]).await?;
@@ -478,9 +503,11 @@ async fn serve_http1<S: AsyncRead + AsyncWrite + Unpin>(
                 stream.write_all(put_resp.as_bytes()).await?;
             }
             1 => {
+                counters.head_requests.fetch_add(1, Ordering::Relaxed);
                 stream.write_all(head_resp.as_bytes()).await?;
             }
             2 => {
+                counters.delete_requests.fetch_add(1, Ordering::Relaxed);
                 stream.write_all(delete_resp.as_bytes()).await?;
             }
             _ => {

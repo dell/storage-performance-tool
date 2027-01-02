@@ -335,6 +335,6 @@ python3 -B rust/tests/differential/workloads.py rust/target/debug/spt rust/targe
 
 [workloads.py](workloads.py) defines steps for comparisons of the speed of both engines, such as
 mixed steps, pipelines, ranges, uploads in parts, deletes and listings. Here they run for some
-seconds each against a target in memory, and the results have to show the kinds, shares and rates
-of operations that the workload names, without failures, and as many requests as the target has
-counted. Nothing here measures speed.
+seconds each against a target in memory. The results have to show the kinds, shares, rate, bytes
+and threads that the workload names, without failures, and the target has to have counted the
+requests that these operations need, by their methods and addresses. Nothing here measures speed.
