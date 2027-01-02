@@ -760,6 +760,8 @@ impl ValidatedLoad {
         // A load without operations changes none.
         if changes && !never {
             items.changed_once(driver::files::are_used(v));
+        } else if !never {
+            items.copied(driver::files::are_used(v));
         }
         // The lists of a mixed step never end, and its items are always new.
         let finite = items.has_inventory() && mixed.is_none();
@@ -1220,6 +1222,9 @@ impl ValidatedLoad {
         }
         if cells.as_ref().is_some_and(cells::Settings::needs_data) && items.is_manifest() {
             return Err("an integrity manifest does not say what its objects have, so item.data.verify=true and updates of their data need an item list".into());
+        }
+        if files && op != OpType::Noop && items.has_versions() {
+            return Err("the fs storage driver has no versions of objects, which the manifest in item.input.file names".into());
         }
         let updates = op == OpType::Update && cells.is_some();
         let cells = cells.map(cells::Settings::open).transpose()?;

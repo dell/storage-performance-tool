@@ -524,11 +524,16 @@ the whole path of its source below `item.output.path`, as in v5. The metrics cou
 - The path of the copies cannot be the bucket of the sources, or a directory that has the
   sources below it. If only some sources can be their own copies, there is a warning, and
   these fail without a request. An older version can replace the latest one.
+- SPT refuses an item list if the copy of one object would replace another one that the step
+  copies too, as in a copy of `a` and `sub/a` to the directory `sub`. It also refuses several objects whose copies
+  would have the same name, unless they become versions of one object with `storage.object.versioning=true`.
+  v5 copies what is there when it is the turn of an object.
 - Sources of a step with `storage.object.versioning=true` are the listed versions, or the
   current ones. If a manifest in `item.input.file` names versions, each step copies these,
   as its sizes are theirs.
 - The fs driver copies the data itself. It never copies a file onto itself, and a source
-  that is shorter than its list says is a failure.
+  that is shorter than its list says is a failure. SPT compares the paths of different files as they
+  are written, so it does not see that links or `..` lead to the same one. Manifests with versions are refused.
 - SPT refuses copies with `storage.checksum.enabled`, tags, `storage.integrity.mode=metadata`,
   several target buckets or `load.op.recycle.content.update`, and with
   `item.data.ranges.threshold` if an object reaches it. v5 has no copies in parts either.

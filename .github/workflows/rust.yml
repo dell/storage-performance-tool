@@ -82,6 +82,7 @@ jobs:
           cargo test --locked --target "$TARGET" -p spt-bin --test version --test workload --no-default-features
           cargo test --locked --target "$TARGET" -p spt-orchestrator --features controller --lib staging::process
           cargo test --locked --target "$TARGET" -p spt-bin --bin spt controller::
+          cargo test --locked --target "$TARGET" -p spt-driver-fs
 
   release:
     name: Files of a release
