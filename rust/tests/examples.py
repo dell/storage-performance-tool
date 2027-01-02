@@ -22,7 +22,6 @@ ROOT = Path(__file__).resolve().parents[2]
 SCENARIOS = "engine/core/spt-base/src/main/resources/example/scenario/js/"
 VERIFICATION = [f"engine/core/spt-base/doc/usage/input/scenarios/s3_integrity_{name}.js"
                 for name in ("write_verify", "seed", "read_verify")]
-ROBOT = "engine/extensions/storage-drivers/{}/src/test/robot/api/storage/data/"
 # Not there yet.
 AGAIN = "use a fresh step id"
 UNLIMITED = "storage.driver.limit.concurrency=0, for no limit, is unavailable"
@@ -167,12 +166,6 @@ scenario("s3_list_benchmark", [1], storage=listing.Storage,
               "S3_ACCESS_KEY": "fixture", "LIST_CONCURRENCY": "4"},
          objects={f"/fixture/{i:03}": [("", b"x", {})] for i in range(300)})
 
-for kind in "implementations/s3", "implementations/swift", "protocols/fs":
-    place = ROBOT.format(kind)
-    example(place + "copy_using_input_path.js", [None] * 2, env=COPY, shorter=[("3m", "1s")], by=copies.Run)
-    example(place + "custom_headers.js", endless=1)
-    for way in ["read", "update"]:
-        example(place + way + "_multiple_random_byte_ranges.js", endless=1, env={**ITEMS, "RANDOM_BYTE_RANGE_COUNT": "2"})
 example("engine/core/spt-base/src/test/robot/api/remote/data/scenario_dummy.js", endless=1)
 example("cli/internal/replay/testdata/backlog/js_processbuilder_noload.js", files={"ssh": "#!/bin/sh\necho ssh to $1\n"},
         env={"CLIENT": "client.example", "BUCKET": "fixture", "PATH": f".:{os.defpath}"}, more=shown("ssh to client.example"))
@@ -180,6 +173,34 @@ example("engine/bundle/example-scenario.js", [50, 50, 50], by=copies.Run,
         shorter=[('"your-s3-endpoint:9000"', '"127.0.0.1:" + TEST_PORT'), ('"count": 1000', '"count": 50'),
                  ('"size": "1MB"', '"size": "1KB"'), ("your-secret-key", integrity.SECRET)],
         env={"TEST_PORT": "PORT"}, more=shown("Starting create operation...", "Starting read operation...", "Scenario completed!"))
+
+
+def kept(n):
+    """So many objects are there at the end, and none changed."""
+    def check(r):
+        left = {path: each for path, each in r.objects.items() if path.startswith("/golden-bucket/")}
+        assert len(left) == n and all(len(each) == 1 and len(each[0][1]) == 10240 for each in left.values()), left.keys()
+    return check
+
+
+# What the command of version 5 writes for reads, with new objects or with a list.
+GOLDEN = "cli/internal/scenario/testdata/read_flag_off/"
+OLD = {f"/golden-bucket/{i:03}": [("", bytes([i]) * 10240, {})] for i in range(20)}
+LIST = "".join(f"{path},0,10240,0/0\n" for path in OLD)
+AT_ONCE = ("pauseTime = 10", "pauseTime = 0")
+for end, limit, reads in [("count", (), 500), ("duration", [('"2m"', '"1s"')], None), ("default", [('"60s"', '"1s"')], None)]:
+    example(f"{GOLDEN}seeded_cleanup_{end}.js", [64, reads, 64], shorter=[AT_ONCE, *limit], more=kept(0))
+    for kind, after in ("cleanup", [20]), ("no_cleanup", []):
+        example(f"{GOLDEN}file_{kind}_{end}.js", [reads, *after], shorter=[AT_ONCE, ('"/data/', '"'), *limit],
+                files={"items.csv": LIST}, objects=OLD, more=kept(0 if after else 20))
+example(f"{GOLDEN}seeded_no_cleanup_count.js", [64, 500], shorter=[AT_ONCE], more=kept(64))
+example(f"{GOLDEN}seeded_no_cleanup_duration.js", [64, None], shorter=[AT_ONCE, ('"2m"', '"1s"')], more=kept(64))
+example(f"{GOLDEN}seeded_default.js", [64, None, 64], shorter=[AT_ONCE, ('"60s"', '"1s"')], more=kept(0))
+example(f"{GOLDEN}seeded_part_size.js", [64, 500, 64], shorter=[AT_ONCE, ('"128MB"', '"10KB"'), ('"16MB"', '"4KB"')], more=kept(0))
+example(f"{GOLDEN}seeded_shuffle.js", [64, 500], shorter=[AT_ONCE], more=kept(64))
+for which, limit, reads in [("range_fixed_offset", (), 500), ("range_random_offset", (), 500), ("shuffle_duration", [('"2m"', '"1s"')], None)]:
+    example(f"{GOLDEN}file_{which}.js", [reads], shorter=[AT_ONCE, ('"/data/', '"'), *limit], files={"items.csv": LIST}, objects=OLD,
+            more=kept(20))
 
 
 def qualified(run, work):

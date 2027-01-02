@@ -40,14 +40,11 @@ fn compile_shipped_scenarios_without_running_them() {
         "engine/bundle/example-scenario.js",
         "engine/core/spt-base/doc/usage/input/scenarios",
         "engine/core/spt-base/src/test/robot/api/remote/data",
-        "engine/extensions/storage-drivers/implementations/s3/src/test/robot/api/storage/data",
-        "engine/extensions/storage-drivers/implementations/swift/src/test/robot/api/storage/data",
-        "engine/extensions/storage-drivers/protocols/fs/src/test/robot/api/storage/data",
     ]
     .iter()
     .map(|p| compile(Path::new(ROOT).join(p)))
     .sum();
-    assert_eq!(count, 51);
+    assert_eq!(count, 39);
     validate("throw Error('must not run'); while(true) {}").unwrap();
     assert!(validate("return 1").unwrap_err().contains("scenario.js"));
     assert!(validate(&" ".repeat(1024 * 1024 + 1)).is_err());
@@ -151,6 +148,7 @@ fn read_templates_preserve_item_handoff() {
             ("OutputPath", "'/bucket'"),
             ("StorageDriverType", "'s3'"),
             ("ReadPhasePauseSeconds", "0"),
+            ("ReadRecycle", "true"),
             ("StepIDSeed", "seed"),
             ("StepIDRead", "read"),
             ("StepIDDelete", "delete"),

@@ -13,6 +13,8 @@ import com.dell.spt.base.item.io.RemainingItemCountInput;
 import com.dell.spt.base.item.io.TerminalItemInputException;
 import com.dell.spt.base.integrity.IntegrityTerminalException;
 import com.dell.spt.base.item.op.Operation;
+import com.dell.spt.base.item.op.OpType;
+import com.dell.spt.base.item.op.data.DataOperationImpl;
 import com.dell.spt.base.item.op.OperationAssembler;
 import com.dell.spt.base.item.op.OperationAssemblyResult;
 import com.dell.spt.base.item.op.OperationAssemblyStopReason;
@@ -29,6 +31,7 @@ import com.github.akurilov.commons.collection.CircularBuffer;
 import com.github.akurilov.commons.concurrent.throttle.IndexThrottle;
 import com.github.akurilov.commons.concurrent.throttle.Throttle;
 import com.github.akurilov.commons.io.Input;
+import com.github.akurilov.commons.io.file.FileInput;
 import com.github.akurilov.commons.io.Output;
 import java.io.EOFException;
 import java.io.IOException;
@@ -57,6 +60,7 @@ import java.util.concurrent.atomic.LongAdder;
 import java.util.concurrent.locks.Lock;
 import java.util.concurrent.locks.LockSupport;
 import java.util.concurrent.locks.ReentrantLock;
+import java.util.concurrent.locks.ReentrantReadWriteLock;
 import org.apache.logging.log4j.Level;
 import org.apache.logging.log4j.ThreadContext;
 
@@ -88,7 +92,7 @@ public class LoadGeneratorImpl<I extends Item, O extends Operation<I>> extends T
 
 	private record SchedulingExhaustion(long observedAtNanos) {}
 
-	private volatile boolean recycleQueueFullState = false;
+	private final AtomicBoolean recycleQueueFullState = new AtomicBoolean(false);
 	private volatile boolean itemInputFinishFlag = false;
 	private volatile boolean opInputFinishFlag = false;
 	private volatile boolean outputFinishFlag = false;
@@ -103,7 +107,11 @@ public class LoadGeneratorImpl<I extends Item, O extends Operation<I>> extends T
 	private final Lock inputLock = new ReentrantLock();
 	private final int batchSize;
 	private final long countLimit;
-	private final Queue<O> recycleQueue;
+	/** The most recycled reads {@link #pollReads} takes under one hold of the admission lock. */
+	static final int RECYCLED_READS_PER_LOCK = 64;
+	private final boolean fileRead;
+	// Swapped under admissionLock at file-read recovery. The dry check reads it without the lock.
+	private volatile Queue<O> recycleQueue;
 	private final int recycleQueueCapacity;
 	private final AtomicInteger recycleQueueSize = new AtomicInteger();
 
@@ -157,7 +165,13 @@ public class LoadGeneratorImpl<I extends Item, O extends Operation<I>> extends T
 	private volatile boolean admissionDeadlineSet;
 	private final AtomicBoolean assemblerFinished = new AtomicBoolean(false);
 	private final Lock assemblyLock = new ReentrantLock();
-	private final Lock admissionLock = new ReentrantLock();
+	// Every completing event loop recycles under the shared side, as do the generator's polls of
+	// recycled reads and its admission checks; those only touch concurrent structures and need only
+	// that no exclusive section (admission close, recovery, swaps) runs meanwhile. Every other
+	// section takes the exclusive side, as it took the single lock before.
+	private final ReentrantReadWriteLock admissionRwLock = new ReentrantReadWriteLock();
+	private final Lock admissionLock = admissionRwLock.writeLock();
+	private final Lock recycleLock = admissionRwLock.readLock();
 	private final long standaloneDeleteInputIdentityCount;
 	private final Set<IdentityKey<O>> bufferedOperations = ConcurrentHashMap.newKeySet();
 	private volatile OperationLifecycleTracker<O> operationLifecycle = OperationLifecycleTracker.disabled();
@@ -273,6 +287,7 @@ public class LoadGeneratorImpl<I extends Item, O extends Operation<I>> extends T
 		this.opOutput = opOutput;
 		this.batchSize = batchSize;
 		this.countLimit = countLimit > 0 ? countLimit : Long.MAX_VALUE;
+		this.fileRead = recycleFlag && itemInput instanceof FileInput<?> && opAssembler.opType() == OpType.READ;
 		this.recycleQueue = new ConcurrentLinkedQueue<>();
 		this.recycleQueueCapacity = recycleQueueSize;
 		this.recycleFlag = recycleFlag;
@@ -349,7 +364,17 @@ public class LoadGeneratorImpl<I extends Item, O extends Operation<I>> extends T
 						// when ops return quickly from the server.
 						var spins = 0;
 						while (n < limit) {
-							recycledOp = recycleQueue.poll();
+							if (fileRead) {
+								final var polled = pollReads(opBuff, limit - n);
+								if (polled > 0) {
+									n += polled;
+									spins = 0;
+									continue;
+								}
+								recycledOp = null;
+							} else {
+								recycledOp = recycleQueue.poll();
+							}
 							if (recycledOp != null) {
 								opBuff.add(recycledOp);
 								n++;
@@ -743,11 +768,11 @@ public class LoadGeneratorImpl<I extends Item, O extends Operation<I>> extends T
 	}
 
 	private boolean isAdmissionOpen() {
-		admissionLock.lock();
+		recycleLock.lock();
 		try {
 			return admissionAllowedLocked();
 		} finally {
-			admissionLock.unlock();
+			recycleLock.unlock();
 		}
 	}
 
@@ -1031,24 +1056,69 @@ public class LoadGeneratorImpl<I extends Item, O extends Operation<I>> extends T
 		return aggregateUnattemptedItemsCounter.sum();
 	}
 
+	/**
+	 * A poll and the next admission must be indivisible with respect to recovery, which takes the
+	 * exclusive side of the admission lock. Moves up to {@code maxCount} recycled reads, at most
+	 * {@link #RECYCLED_READS_PER_LOCK}, into {@code opBuff} under one hold of the lock's shared side,
+	 * which every completing event loop takes in {@link #recycle}. Taking the lock once per
+	 * operation left this thread, the only one feeding the driver, parked behind the event loops
+	 * for much of the run.
+	 */
+	private int pollReads(final CircularBuffer<O> opBuff, final int maxCount) {
+		if (maxCount <= 0 || recycleQueue.isEmpty()) {
+			return 0;
+		}
+		final var limit = Math.min(maxCount, RECYCLED_READS_PER_LOCK);
+		var polled = 0;
+		recycleLock.lock();
+		try {
+			O op;
+			while (polled < limit && (op = recycleQueue.poll()) != null) {
+				if (isDeferredRead(op)) {
+					operationLifecycle.generatorBuffered(op);
+					bufferedOperations.add(identityKey(op));
+				}
+				opBuff.add(op);
+				polled++;
+			}
+		} finally {
+			recycleLock.unlock();
+		}
+		return polled;
+	}
+
+	private boolean isDeferredRead(final O op) {
+		return operationLifecycle.isEnabled() && op.getClass() == DataOperationImpl.class
+						&& op.lifecycle().state() == OperationLifecycleState.NEW;
+	}
+
 	@Override
 	public final void recycle(final O op) {
-		admissionLock.lock();
+		recycleLock.lock();
 		try {
 			if (!admissionAllowedLocked()) {
 				operationLifecycle.unattempted(op);
 				return;
 			}
-			operationLifecycle.generatorBuffered(op);
-			bufferedOperations.add(identityKey(op));
+			// A successful read returns a result copy sharing the completing operation's lifecycle.
+			// Detach it now, but don't admit its next pass until we actually reuse it. Otherwise
+			// both admission registries grow (and resize under this lock) for the entire file.
+			if (fileRead && operationLifecycle.isEnabled() && op.getClass() == DataOperationImpl.class
+							&& op.status() == Operation.Status.SUCC && op.lifecycle().state() == OperationLifecycleState.COMPLETING) {
+				op.startNextLifecycle();
+			} else {
+				operationLifecycle.generatorBuffered(op);
+				bufferedOperations.add(identityKey(op));
+			}
 			recycleQueue.add(op);
 			final var size = recycleQueueSize.incrementAndGet();
-			if (!recycleQueueFullState && size > recycleQueueCapacity) {
-				recycleQueueFullState = true;
+			// Several event loops may get here at once under the shared side; one of them warns.
+			if (size > recycleQueueCapacity && !recycleQueueFullState.get()
+							&& recycleQueueFullState.compareAndSet(false, true)) {
 				Loggers.ERR.warn("{}: recycle queue exceeded configured capacity ({})", name, recycleQueueCapacity);
 			}
 		} finally {
-			admissionLock.unlock();
+			recycleLock.unlock();
 		}
 	}
 
@@ -1243,7 +1313,8 @@ public class LoadGeneratorImpl<I extends Item, O extends Operation<I>> extends T
 	public final List<O> recoverBufferedOperations() {
 		// Allocated up front: an entry collected just before a settlement throws must still reach output.
 		final List<RetryEntry<O>> settledRetries = new ArrayList<>();
-		final List<O> unattemptedOperations;
+		final List<O> unattempted;
+		Queue<O> readTail = null;
 		assemblyLock.lock();
 		try {
 			admissionLock.lock();
@@ -1267,27 +1338,45 @@ public class LoadGeneratorImpl<I extends Item, O extends Operation<I>> extends T
 					}
 					retainedRetries.clear();
 				}
-				O op;
-				while ((op = recycleQueue.poll()) != null) {
-					recovered.put(identityKey(op), op);
+				if (fileRead && operationLifecycle.isEnabled()) {
+					// All admitted operations were collected above. Take the FIFO in constant
+					// time so a response arriving during recovery can finish publishing.
+					readTail = recycleQueue;
+					recycleQueue = new ConcurrentLinkedQueue<>();
+				} else {
+					O op;
+					while ((op = recycleQueue.poll()) != null) {
+						recovered.put(identityKey(op), op);
+					}
 				}
 				recycleQueueSize.set(0);
-				final var unattempted = new ArrayList<O>(recovered.size());
+				unattempted = new ArrayList<O>(recovered.size());
 				for (final O buffered : recovered.values()) {
 					if (operationLifecycle.unattempted(buffered)) {
 						unattempted.add(buffered);
 					}
 				}
-				unattemptedOperations = List.copyOf(unattempted);
 			} finally {
 				admissionLock.unlock();
+			}
+			if (readTail != null) {
+				// Preserve terminal selection and recovery identities. NEW -> UNATTEMPTED
+				// counts one unused pass without ever inserting it in the dispatch registries.
+				O read;
+				while ((read = readTail.poll()) != null) {
+					// A non-deferred result may already have been recovered above.
+					// The lifecycle transition accepts each identity only once.
+					if (operationLifecycle.unattempted(read)) {
+						unattempted.add(read);
+					}
+				}
 			}
 		} finally {
 			assemblyLock.unlock();
 			// After both locks; retries settled before a later step of this block threw still reach output.
 			publishSettledRangeRetries(settledRetries);
 		}
-		return unattemptedOperations;
+		return List.copyOf(unattempted);
 	}
 
 	private void recoverUnconsumedStandaloneDeleteItems() {

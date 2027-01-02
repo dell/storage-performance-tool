@@ -37,7 +37,7 @@ func TestGenerateRunSummaryCreatesFileAndSnippet(t *testing.T) {
 
 	// Manifest referencing metrics file
 	manifest := &results.Manifest{
-		BaseURL:     "http://spt-test-1.cec.delllabs.net:9999",
+		BaseURL:     "http://spt-node-1.example:9999",
 		OutputDir:   runDir,
 		GeneratedAt: time.Now().UTC(),
 		Steps: []results.StepManifest{
@@ -67,7 +67,7 @@ func TestGenerateRunSummaryCreatesFileAndSnippet(t *testing.T) {
 		WorkloadType:       "write",
 		SptImage:           "ghcr.io/dell/storage-performance-tool",
 		APIPort:            "9999",
-		BaseURL:            "http://spt-test-1.cec.delllabs.net:9999",
+		BaseURL:            "http://spt-node-1.example:9999",
 		Label:              "mt",
 		ResultsDir:         "./results",
 		ResultsRoot:        filepath.Base(runDir),
@@ -81,7 +81,7 @@ func TestGenerateRunSummaryCreatesFileAndSnippet(t *testing.T) {
 			KeepScenario: true,
 		},
 		Hosts: []runHostMetadata{
-			{Host: "spt-test-1.cec.delllabs.net", User: "root", Original: "root@spt-test-1.cec.delllabs.net"},
+			{Host: "spt-node-1.example", User: "root", Original: "root@spt-node-1.example"},
 		},
 		ExpectedStepIDs: []string{stepID},
 		ActualStepIDs:   []string{stepID},

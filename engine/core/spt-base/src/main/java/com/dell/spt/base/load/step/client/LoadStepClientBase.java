@@ -30,6 +30,7 @@ import com.dell.spt.base.data.DataInput;
 import com.dell.spt.base.env.Extension;
 import com.dell.spt.base.config.IllegalConfigurationException;
 import com.dell.spt.base.config.NicSetConfig;
+import com.dell.spt.base.config.RandomItemsConfig;
 import com.dell.spt.base.integrity.IntegrityConfig;
 import com.dell.spt.base.integrity.IntegrityInputProvenance;
 import com.dell.spt.base.integrity.IntegrityManifestCompletion;
@@ -41,6 +42,7 @@ import com.dell.spt.base.item.ItemFactory;
 import com.dell.spt.base.item.ItemType;
 import com.dell.spt.base.item.io.CsvItemInput;
 import com.dell.spt.base.item.io.ItemInputFactory;
+import com.dell.spt.base.item.io.RandomItemInput;
 import com.dell.spt.base.item.op.OpType;
 import com.dell.spt.base.item.op.deletion.DeleteObjectLifecycleSnapshot;
 import com.dell.spt.base.load.failure.ObjectFailureBudgetConfig;
@@ -1221,6 +1223,15 @@ public abstract class LoadStepClientBase<T extends LoadStepClient<T>>
 		final var integrityConfig = IntegrityConfig.fromStorage(storageConfig);
 		if (integrityConfig.enabled()
 						&& (OpType.READ.equals(opType) || OpType.DELETE.equals(opType))) {
+			// Picks with replacement can't give integrity's each-object-once reading. A random-items step of any
+			// other op type is refused by the load generator builder. It stays outside the slicing below, whose
+			// failures are reported as INPUT, so this one keeps its CONFIGURATION category.
+			if (RandomItemsConfig.enabled(opConfig)) {
+				throw terminalFailure(
+								IntegrityTerminalException.Category.CONFIGURATION,
+								"load-op-randomItems can't be used with integrity verification, which reads each object once",
+								null);
+			}
 			integrityConfig.requireInputProvenance(opType.name());
 			if (OpType.READ.equals(opType) && itemDataInputFile != null && !itemDataInputFile.isEmpty()) {
 				throw terminalFailure(
@@ -1287,7 +1298,8 @@ public abstract class LoadStepClientBase<T extends LoadStepClient<T>>
 				}
 				if (!skipScatter && itemInput != null) {
 					final var slicer = new ItemInputFileSlicer(
-									loadStepId(), fileMgrs, configSlices, itemInput, batchSize, integrityConfig.enabled(), itemSizeRecording);
+									loadStepId(), fileMgrs, configSlices, itemInput, batchSize, integrityConfig.enabled(), itemSizeRecording,
+									distributedItemCheck(config, opType, suppliesItems, mixesOperations()));
 					itemInputFileSlicers.add(slicer);
 					Loggers.MSG.debug("{}: item input file slicer initialized", loadStepId());
 					if (!integrityConfig.enabled() && slicer.distributedItems() == 0) {
@@ -1459,8 +1471,21 @@ public abstract class LoadStepClientBase<T extends LoadStepClient<T>>
 	 * step anyway, so a duration run with an idle engine runs as before. Only the base configuration's
 	 * time limit ends a step: a context's is never enforced. No items at all is for
 	 * {@link #requireAnItemFromAFile}.
+	 *
+	 * <p>A random-items step needs an item on every engine whether it is limited by count or by time:
+	 * each engine loads its own share to pick from, and one with none can't start.
 	 */
 	void requireAnItemPerEngine(final Config config, final long items, final int engines) {
+		if (items > 0 && items < engines && randomItemsRequested(config)) {
+			final String input = itemInputFile(config.configVal("item")) != null ? "the items file" : "the item input";
+			throw new RunTerminalException(
+							IntegrityTerminalException.Category.INPUT,
+							loadStepId(),
+							input + " has " + items + (items == 1 ? " item" : " items") + " for " + engines
+											+ " engines; with --random-objects each engine needs at least one: add items, or pass"
+											+ " fewer --test-hosts",
+							null);
+		}
 		if (items == 0
 						|| items >= engines
 						|| !config.boolVal("load-op-recycle-mode")
@@ -1476,6 +1501,24 @@ public abstract class LoadStepClientBase<T extends LoadStepClient<T>>
 										+ " engines; each engine needs at least one in a step limited by count: add items, or pass"
 										+ " fewer --test-hosts",
 						null);
+	}
+
+	/**
+	 * The check of each item the entry node distributes, or {@code null}: a random-items read refuses a
+	 * manifest row its engines would refuse, before any of them starts reading its share. Any other step
+	 * that asks for random items is refused with its own reason when its generator is built, and a mixed
+	 * step doesn't read at random.
+	 */
+	static Consumer<Item> distributedItemCheck(
+					final Config config, final OpType opType, final boolean suppliesItems, final boolean mixesOperations) {
+		return suppliesItems && OpType.READ.equals(opType) && !mixesOperations && randomItemsRequested(config)
+						? RandomItemInput::refuseManifestRow
+						: null;
+	}
+
+	/** Whether the step asks for random items; false when the op schema predates the setting. */
+	static boolean randomItemsRequested(final Config config) {
+		return RandomItemsConfig.enabled(config.configVal("load").configVal("op"));
 	}
 
 	/**

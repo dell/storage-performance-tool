@@ -64,6 +64,7 @@ const (
 	flagAttachExistingWorkers = "attach-existing"
 	flagReadShuffle           = "shuffle"
 	flagReadShuffleBatchSize  = "shuffle-batch-size"
+	flagRandomObjects         = "random-objects"
 	flagReadPhasePauseSeconds = "read-phase-pause-seconds"
 	flagEngineOverride        = "engine-override"
 	flagPrefixShards          = "prefix-shards"
@@ -3061,8 +3062,8 @@ func init() {
 
 	// Multipart Upload Options
 	runCmd.Flags().String("part-size", "", "Enable multipart upload with the given part size (e.g., 5MiB, 64MiB, 256MiB; legacy MB also accepted)")
-	runCmd.Flags().Int("mpu-concurrent-objects", 0, "Max concurrent multipart objects in flight (0 = unlimited)")
-	runCmd.Flags().Int("mpu-concurrent-parts", 0, "Max concurrent parts in flight per multipart object (0 = unlimited)")
+	runCmd.Flags().Int("mpu-concurrent-objects", 0, "Max multipart uploads in flight, or split reads being started (0 = derived from --threads)")
+	runCmd.Flags().Int("mpu-concurrent-parts", 0, "Max concurrent parts or ranges in flight per multipart upload or split read (0 = derived from --threads)")
 
 	// Test Behavior Options
 	runCmd.Flags().Int("seed-objects", constants.DefaultSeedObjectCount, "Number of objects to pre-create for read benchmarks and duration-based standalone DELETE")
@@ -3084,6 +3085,7 @@ func init() {
 	runCmd.Flags().String(flagIntegrityRuntimeIdentityTier, constants.IntegrityRuntimeIdentityTierImage, "Distributed verification or guarded-prefix DELETE identity tier: image or payload (env: SPT_INTEGRITY_RUNTIME_IDENTITY_TIER)")
 	runCmd.Flags().Bool(flagReadShuffle, false, "Read workload: shuffle items within each fetched batch before issuing reads (widens randomness, increases engine buffer usage, and does not guarantee storage-cache avoidance)")
 	runCmd.Flags().Int(flagReadShuffleBatchSize, 0, fmt.Sprintf("Read workload: batch size to use with --shuffle (0 = use the bounded default, max %d)", constants.ReadShuffleMaxBatchSize))
+	runCmd.Flags().Bool(flagRandomObjects, false, "Read workload: pick each read's object uniformly at random, with replacement, from the engine's share of the item list instead of reading the list in order (each engine holds its share in memory; unlike --shuffle, which only reorders each batch)")
 	runCmd.Flags().Int(flagReadPhasePauseSeconds, scenario.DefaultReadPhasePauseSeconds, "Read workload: seconds to settle between seed, read, and cleanup phases")
 	runCmd.Flags().Bool("force", false, "Resolve port conflicts and permit known engine build mismatches; does not override invalid build information or collection failures")
 
@@ -3364,6 +3366,8 @@ func buildScenarioParams(workloadType string, cmd *cobra.Command) (scenario.Para
 
 	readShuffleBatchSize, _ := cmd.Flags().GetInt(flagReadShuffleBatchSize)
 	params.ReadShuffleBatchSize = readShuffleBatchSize
+
+	params.ReadRandomObjects, _ = cmd.Flags().GetBool(flagRandomObjects)
 
 	readPhasePauseSeconds, _ := cmd.Flags().GetInt(flagReadPhasePauseSeconds)
 	params.ReadPhasePauseSeconds = readPhasePauseSeconds

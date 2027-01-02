@@ -29,7 +29,7 @@ ZIP_FILE := bundle/build/distributions/spt-bundle-$(SPT_VERSION).zip
 BUILD_OPTS := --no-daemon
 
 # Phony targets (not files)
-.PHONY: all build clean distclean test test-coverage bundle help check lint spotless docker docker-local docker-run docker-push
+.PHONY: all build clean distclean test test-coverage bundle help check lint spotless docker docker-local docker-run
 .PHONY: test-integration test-performance test-all test-coverage-all test-build-info errorprone
 
 # Help target - displays available targets
@@ -57,10 +57,6 @@ help:
 	@echo "  make docker     - Build Docker image"
 	@echo "  make docker-local - Build local dev Docker image tagged ghcr.io/dell/storage-performance-tool:spt_dev"
 	@echo "  make docker-run - Run Spt in Docker container"
-	@echo "  make docker-push- Push Docker image to Dell registry"
-	@echo "  make docker-build-push - Build and push with authentication"
-	@echo "  make docker-setup - Instructions for Harbor robot account setup"
-	@echo "  make docker-login - Manual login to Harbor registry"
 	@echo "  make docker-scenario SCENARIO=file.js - Run with custom scenario"
 	@echo "  make docker-scenarios - List built-in scenarios"
 	@echo "  make docker-compose-run - Run Spt with Docker Compose"
@@ -302,52 +298,6 @@ docker-test: docker
 		--item-data-size=1MB \
 		--load-op-limit-count=10 \
 		--load-op-limit-time=10s
-
-# Login to Dell Harbor registry (interactive)
-docker-login:
-	@echo "Logging into Dell Harbor registry..."
-	@echo "Note: Use robot account credentials or personal CLI secret"
-	@echo "Robot account format: robot\$$spt+name"
-	@docker login $(DOCKER_REGISTRY)
-
-# Push Docker image to Dell registry (automated with credentials)
-docker-push: docker
-	@echo "Pushing Spt Docker image to Dell registry..."
-	@if [ -f .env ] || [ -n "$$HARBOR_ROBOT_USER" ]; then \
-		./tools/docker-push-with-auth.sh --push-only; \
-	else \
-		echo "No credentials found. Using Gradle (requires manual login)..."; \
-		echo "Run 'make docker-login' first or set up .env file"; \
-		$(GRADLE) :bundle:dockerPushImage; \
-	fi
-
-# Build and push with automated authentication
-docker-build-push:
-	@echo "Building and pushing Docker image with authentication..."
-	@./tools/docker-push-with-auth.sh
-
-# Setup Harbor robot account
-docker-setup:
-	@echo "Harbor Robot Account Setup"
-	@echo "=========================="
-	@echo ""
-	@echo "1. Login to Harbor: https://$(DOCKER_REGISTRY)"
-	@echo "2. Navigate to project: spt"
-	@echo "3. Go to 'Robot Accounts' tab"
-	@echo "4. Click 'New Robot Account'"
-	@echo "5. Name: spt-ci (or your preferred name)"
-	@echo "6. Expiration: Set as needed (or never)"
-	@echo "7. Permissions: Select 'Push' and 'Pull' for spt"
-	@echo "8. Click 'Add' and copy the token (shown only once!)"
-	@echo ""
-	@echo "9. Create .env file from template:"
-	@echo "   cp .env.example .env"
-	@echo ""
-	@echo "10. Edit .env and add:"
-	@echo "    HARBOR_ROBOT_USER=robot\$$spt+spt-ci"
-	@echo "    HARBOR_ROBOT_TOKEN=<your-token-here>"
-	@echo ""
-	@echo "Then use: make docker-build-push"
 
 # Build all Docker images (including testing image)
 docker-all:

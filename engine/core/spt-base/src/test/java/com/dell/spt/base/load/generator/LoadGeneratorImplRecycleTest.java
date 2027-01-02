@@ -25,6 +25,7 @@ import com.dell.spt.base.storage.driver.ListOptions;
 import com.dell.spt.base.storage.driver.StorageDriver;
 import com.github.akurilov.commons.concurrent.throttle.Throttle;
 import com.github.akurilov.commons.io.Input;
+import com.github.akurilov.commons.io.file.FileInput;
 import com.github.akurilov.commons.io.Output;
 import java.io.IOException;
 import java.util.ArrayList;
@@ -34,6 +35,7 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.concurrent.locks.Lock;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -84,6 +86,244 @@ class LoadGeneratorImplRecycleTest {
 	@AfterEach
 	void tearDown() {
 		generator.close();
+	}
+
+	@Test
+	void aReadCompletionCanPublishWhileTheUnusedTailIsRecovered() throws Exception {
+		final var tracker = spy(new OperationLifecycleTracker<DataOperation<DataItem>>());
+		final FileInput<DataItem> file = mock(FileInput.class);
+		try (var reads = new LoadGeneratorImpl<>(file, opsBuilder, List.of(), output, BATCH_SIZE, 0, 2, true, false)) {
+			reads.operationLifecycle(tracker);
+			final var first = newOp("first");
+			final var last = newOp("last");
+			for (final var op : List.of(first, last)) {
+				op.status(Operation.Status.SUCC);
+				assertTrue(tracker.dispatched(op));
+				assertTrue(tracker.completionStarted(op));
+			}
+			final var unused = (DataOperation<DataItem>) first.result();
+			reads.recycle(unused);
+			assertTrue(tracker.terminal(first));
+			reads.closeAdmission();
+			final var recovering = new CountDownLatch(1);
+			final var proceed = new CountDownLatch(1);
+			doAnswer(call -> {
+				recovering.countDown();
+				assertTrue(proceed.await(10, TimeUnit.SECONDS));
+				return call.callRealMethod();
+			}).when(tracker).unattempted(same(unused));
+
+			try (var executor = java.util.concurrent.Executors.newVirtualThreadPerTaskExecutor()) {
+				final var recovery = executor.submit(reads::recoverBufferedOperations);
+				try {
+					assertTrue(recovering.await(5, TimeUnit.SECONDS));
+					assertTrue(executor.submit(() -> {
+						reads.recycle((DataOperation<DataItem>) last.result());
+						return tracker.terminal(last);
+					}).get(5, TimeUnit.SECONDS));
+				} finally {
+					proceed.countDown();
+				}
+				assertEquals(List.of(unused), recovery.get(5, TimeUnit.SECONDS));
+			}
+			assertTrue(tracker.counters().reconciled());
+			assertEquals(2, tracker.counters().accepted());
+			assertEquals(1, tracker.counters().unattempted());
+		}
+	}
+
+	@Test
+	void fileReadWithoutTrackingStillRecoversEachUnusedResultOnce() throws Exception {
+		final FileInput<DataItem> file = mock(FileInput.class);
+		try (var reads = new LoadGeneratorImpl<>(file, opsBuilder, List.of(), output, BATCH_SIZE, 0, 2, true, false)) {
+			reads.operationLifecycle(OperationLifecycleTracker.disabled());
+			final var original = newOp("unused");
+			original.status(Operation.Status.SUCC);
+			final var result = (DataOperation<DataItem>) original.result();
+			reads.recycle(result);
+			reads.closeAdmission();
+			assertEquals(List.of(result), reads.recoverBufferedOperations());
+			assertTrue(reads.recoverBufferedOperations().isEmpty());
+			assertTrue(reads.isNothingToRecycle());
+		}
+	}
+
+	@Test
+	void fileReadDefersNextAdmissionAndRecoversTheUnusedTailOnce() throws Exception {
+		final var tracker = new OperationLifecycleTracker<DataOperation<DataItem>>();
+		final FileInput<DataItem> file = mock(FileInput.class);
+		try (var reads = new LoadGeneratorImpl<>(file, opsBuilder, List.of(), output, BATCH_SIZE, 2, 2, true, false)) {
+			reads.operationLifecycle(tracker);
+			final var results = new ArrayList<DataOperation<DataItem>>();
+			for (int i = 0; i < 12; i++) {
+				final var original = newOp("read-" + i);
+				assertTrue(tracker.dispatched(original));
+				original.status(Operation.Status.SUCC);
+				assertTrue(tracker.completionStarted(original));
+				final var result = (DataOperation<DataItem>) original.result();
+				reads.recycle(result);
+				assertTrue(tracker.terminal(original));
+				assertNotSame(original.lifecycle(), result.lifecycle());
+				results.add(result);
+			}
+			assertFalse(reads.isNothingToRecycle());
+			assertFalse(tracker.hasOutstandingOperations(), "idle read results should not grow the admission registries");
+			reads.doWork(); // EOF
+			reads.doWork(); // count permits only two
+			assertEquals(2, output.received.size());
+			for (int i = 0; i < 2; i++) {
+				assertSame(results.get(i), output.received.get(i));
+				assertEquals(OperationLifecycleState.GENERATOR_BUFFERED, results.get(i).lifecycle().state());
+				assertTrue(tracker.driverQueued(results.get(i)));
+			}
+			reads.closeAdmission();
+			final var recovered = reads.recoverBufferedOperations();
+			assertEquals(10, recovered.size());
+			for (int i = 2; i < results.size(); i++) {
+				assertSame(results.get(i), recovered.get(i - 2));
+				assertEquals(OperationLifecycleState.UNATTEMPTED, results.get(i).lifecycle().state());
+			}
+			assertTrue(reads.recoverBufferedOperations().isEmpty());
+			assertTrue(reads.isNothingToRecycle());
+			assertEquals(10, tracker.snapshot().unattempted());
+			assertEquals(2, tracker.snapshot().driverQueued());
+			assertEquals(24, tracker.counters().selected());
+		}
+	}
+
+	@Test
+	void fileReadTakesMoreRecycledReadsThanOneLockHoldInOrder() throws Exception {
+		final var tracker = new OperationLifecycleTracker<DataOperation<DataItem>>();
+		final FileInput<DataItem> file = mock(FileInput.class);
+		final int count = 2 * LoadGeneratorImpl.RECYCLED_READS_PER_LOCK + 5;
+		try (var reads = new LoadGeneratorImpl<>(file, opsBuilder, List.of(), output, 4 * count, 0, 4 * count, true, false)) {
+			reads.operationLifecycle(tracker);
+			final var results = new ArrayList<DataOperation<DataItem>>();
+			for (int i = 0; i < count; i++) {
+				final var original = newOp("read-" + i);
+				assertTrue(tracker.dispatched(original));
+				original.status(Operation.Status.SUCC);
+				assertTrue(tracker.completionStarted(original));
+				final var result = (DataOperation<DataItem>) original.result();
+				reads.recycle(result);
+				assertTrue(tracker.terminal(original));
+				results.add(result);
+			}
+			reads.doWork(); // EOF
+			reads.doWork();
+			assertEquals(results, output.received, "every recycled read, in recycle order, over several lock holds");
+			for (final var result : results) {
+				assertEquals(OperationLifecycleState.GENERATOR_BUFFERED, result.lifecycle().state());
+			}
+			assertTrue(reads.isNothingToRecycle());
+		}
+	}
+
+	/** Completing event loops recycle at the same time: one inside recycle() must not hold up another. */
+	@Test
+	void aRecyclerDoesNotWaitForAnotherRecycler() throws Exception {
+		final var tracker = spy(new OperationLifecycleTracker<DataOperation<DataItem>>());
+		final FileInput<DataItem> file = mock(FileInput.class);
+		try (var reads = new LoadGeneratorImpl<>(file, opsBuilder, List.of(), output, BATCH_SIZE, 0, 10, true, false)) {
+			reads.operationLifecycle(tracker);
+			final var slow = newOp("slow");
+			final var inside = new CountDownLatch(1);
+			final var release = new CountDownLatch(1);
+			doAnswer(call -> {
+				inside.countDown();
+				assertTrue(release.await(10, TimeUnit.SECONDS));
+				return call.callRealMethod();
+			}).when(tracker).generatorBuffered(same(slow));
+			try (var executor = java.util.concurrent.Executors.newVirtualThreadPerTaskExecutor()) {
+				final var first = executor.submit(() -> reads.recycle(slow));
+				try {
+					assertTrue(inside.await(5, TimeUnit.SECONDS));
+					executor.submit(() -> reads.recycle(newOp("fast"))).get(5, TimeUnit.SECONDS);
+				} finally {
+					release.countDown();
+				}
+				first.get(5, TimeUnit.SECONDS);
+			}
+		}
+	}
+
+	/** One hold per read left the generator, the only thread feeding the driver, parked behind the event loops. */
+	@Test
+	void fileReadTakesTheAdmissionLockOncePerRunOfRecycledReads() throws Exception {
+		final FileInput<DataItem> file = mock(FileInput.class);
+		final int runs = 3;
+		final int count = runs * LoadGeneratorImpl.RECYCLED_READS_PER_LOCK;
+		try (var reads = new LoadGeneratorImpl<>(file, opsBuilder, List.of(), output, count, 0, count, true, false)) {
+			reads.operationLifecycle(OperationLifecycleTracker.disabled());
+			reads.doWork(); // EOF
+			for (int i = 0; i < count; i++) {
+				reads.recycle(newOp("read-" + i));
+			}
+			final var holds = new AtomicInteger();
+			for (final var name : List.of("recycleLock", "admissionLock")) {
+				final var field = LoadGeneratorImpl.class.getDeclaredField(name);
+				field.setAccessible(true);
+				final var lock = spy((Lock) field.get(reads));
+				doAnswer(call -> {
+					holds.incrementAndGet();
+					return call.callRealMethod();
+				}).when(lock).lock();
+				field.set(reads, lock);
+			}
+			reads.doWork();
+			assertEquals(count, output.received.size());
+			assertEquals(runs + 1, holds.get(), "one hold per run, and one for the admission check before the output");
+		}
+	}
+
+	@Test
+	void concurrentReadRecyclersLoseAndRepeatNothing() throws Exception {
+		final var tracker = new OperationLifecycleTracker<DataOperation<DataItem>>();
+		final FileInput<DataItem> file = mock(FileInput.class);
+		final int threads = 8;
+		final int perThread = 500;
+		// doWork() runs on this thread only, so the collecting output needs no synchronization
+		final var received = output.received;
+		try (var reads = new LoadGeneratorImpl<>(file, opsBuilder, List.of(), output, 256, 0, threads * perThread, true, false)) {
+			reads.operationLifecycle(tracker);
+			reads.doWork(); // EOF
+			final var results = new CopyOnWriteArrayList<DataOperation<DataItem>>();
+			final var start = new CountDownLatch(1);
+			try (var executor = java.util.concurrent.Executors.newFixedThreadPool(threads)) {
+				final var recyclers = new ArrayList<java.util.concurrent.Future<?>>();
+				for (int t = 0; t < threads; t++) {
+					final int thread = t;
+					recyclers.add(executor.submit(() -> {
+						start.await();
+						for (int i = 0; i < perThread; i++) {
+							final var original = newOp("read-" + thread + "-" + i);
+							assertTrue(tracker.dispatched(original));
+							original.status(Operation.Status.SUCC);
+							assertTrue(tracker.completionStarted(original));
+							final var result = (DataOperation<DataItem>) original.result();
+							results.add(result);
+							reads.recycle(result);
+						}
+						return null;
+					}));
+				}
+				start.countDown();
+				final long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
+				while (received.size() < threads * perThread && System.nanoTime() < deadline) {
+					reads.doWork();
+				}
+				for (final var recycler : recyclers) {
+					recycler.get(5, TimeUnit.SECONDS);
+				}
+			}
+			assertEquals(threads * perThread, received.size());
+			final var unique = java.util.Collections.newSetFromMap(
+							new java.util.IdentityHashMap<DataOperation<DataItem>, Boolean>());
+			unique.addAll(received);
+			assertEquals(threads * perThread, unique.size(), "no recycled read is sent twice");
+			assertTrue(unique.containsAll(results), "every recycled read is sent");
+			assertTrue(reads.isNothingToRecycle());
+		}
 	}
 
 	/**

@@ -212,7 +212,7 @@ final class S3MultipartRequestTimingTest {
 
 		final var start = System.nanoTime();
 		assertTrue(run.driver().put(read));
-		final var results = await(run, name);
+		final var results = await(run, name, PARTS);
 		final var wallMicros = (System.nanoTime() - start) / 1_000;
 
 		final var composites = results.stream().filter(result -> result instanceof CompositeDataOperation<?>).toList();
@@ -251,23 +251,29 @@ final class S3MultipartRequestTimingTest {
 		final var upload = new CompositeDataOperationImpl<DataItem>(0, OpType.CREATE, new DataItemImpl(name, 7, (long) parts * ITEM_SIZE),
 						null, "/bucket", CREDENTIAL, null, 0, ITEM_SIZE);
 		assertTrue(run.driver().put(upload));
-		return await(run, name);
+		return await(run, name, parts);
 	}
 
 	/**
-	 * Every result of the composite operation on {@code name}, in order, up to its own final
-	 * result, once nothing is in flight. An item name in a result is its full path.
+	 * Every result of the composite operation on {@code name}, in the order they were published, once
+	 * it has ended and nothing is in flight. A part that ended on another event loop can be published
+	 * after the operation's own final result, so an operation that succeeded is complete only with a
+	 * success for each of its {@code parts}. An item name in a result is its full path.
 	 */
-	private static List<Operation<?>> await(final Run run, final String name) throws InterruptedException {
+	private static List<Operation<?>> await(final Run run, final String name, final int parts) throws InterruptedException {
 		final var deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(RESULT_TIMEOUT_SECONDS);
 		final List<Operation<?>> results = new ArrayList<>();
+		CompositeDataOperation<?> last = null;
 		while (System.nanoTime() < deadline) {
 			final var result = run.results().poll();
 			if (result != null) {
 				assertTrue(result.item().name().endsWith("/" + name), result::toString);
 				results.add(result);
-			} else if (!results.isEmpty() && results.get(results.size() - 1) instanceof CompositeDataOperation<?> last
-							&& (last.allSubOperationsDone() || last.status() != SUCC) && run.driver().activeOpCount() == 0) {
+				if (result instanceof CompositeDataOperation<?> composite) {
+					last = composite;
+				}
+			} else if (last != null && run.driver().activeOpCount() == 0 && (last.status() != SUCC
+							|| last.allSubOperationsDone() && parts(results).stream().filter(part -> part.status() == SUCC).count() >= parts)) {
 				return results;
 			}
 		}
@@ -275,8 +281,9 @@ final class S3MultipartRequestTimingTest {
 	}
 
 	private static Operation<?> finalResult(final List<Operation<?>> results) {
-		final var last = results.get(results.size() - 1);
-		assertTrue(last instanceof CompositeDataOperation<?> composite && composite.allSubOperationsDone(), results::toString);
+		final var composites = results.stream().filter(result -> result instanceof CompositeDataOperation<?>).toList();
+		final var last = composites.get(composites.size() - 1);
+		assertTrue(((CompositeDataOperation<?>) last).allSubOperationsDone(), results::toString);
 		return last;
 	}
 

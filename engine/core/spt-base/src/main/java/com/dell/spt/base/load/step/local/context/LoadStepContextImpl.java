@@ -120,6 +120,7 @@ public class LoadStepContextImpl<I extends Item, O extends Operation<I>> extends
 	private final boolean failRateLimitFlag;
 	private final ConcurrentMap<I, O> latestSuccOpResultByItem;
 	private final boolean recycleFlag;
+	private final boolean fileRead;
 	// Read and written only by the metrics manager thread, through schedulingDrained().
 	private int drainedObservations;
 	private final boolean listPathWorkload;
@@ -403,6 +404,8 @@ public class LoadStepContextImpl<I extends Item, O extends Operation<I>> extends
 		final boolean listPathWorkload = OpType.LIST.equals(opType) && (itemType == null || ItemType.PATH.equals(itemType));
 		this.listPathWorkload = listPathWorkload;
 		this.recycleFlag = listPathWorkload || recycleConfig.boolVal("mode");
+		this.fileRead = recycleFlag && opType == OpType.READ && rangeRuntime == null
+						&& itemConfig != null && itemConfig.stringVal("input-file") != null;
 		this.updateContents = recycleConfig.boolVal("content-update");
 		this.retryFlag = opConfig.boolVal("retry");
 		this.retryLimit = opConfig.intVal("retryLimit");
@@ -977,8 +980,8 @@ public class LoadStepContextImpl<I extends Item, O extends Operation<I>> extends
 					// Metadata discovery must publish every page before the mutable LIST op is recycled.
 					if (outputDuplicates || (opResult instanceof ListOperation && driver.metadataIntegrityEnabled())) {
 						outputResults(opResult);
-					} else {
-						// this way we only add duplicate items once to the output list
+					} else if (!fileRead || opsResultsOutput != null) {
+						// A read without item output needs no second copy of the entire manifest.
 						latestSuccOpResultByItem.put(opResult.item(), opResult);
 					}
 
@@ -1101,8 +1104,8 @@ public class LoadStepContextImpl<I extends Item, O extends Operation<I>> extends
 						// Metadata discovery must publish every page before the mutable LIST op is recycled.
 						if (outputDuplicates || (opResult instanceof ListOperation && driver.metadataIntegrityEnabled())) {
 							outputResults(opResult);
-						} else {
-							// this way we only add duplicate items once to the output list
+						} else if (!fileRead || opsResultsOutput != null) {
+							// A read without item output needs no second copy of the entire manifest.
 							latestSuccOpResultByItem.put(opResult.item(), opResult);
 						}
 

@@ -97,7 +97,7 @@ public class RdmaConfigTest {
 		when(mockCfg.longVal("thresholdBytes")).thenReturn(4_194_304L);
 		when(mockCfg.boolVal("fallback")).thenReturn(false);
 		when(mockCfg.stringVal("device")).thenReturn("mlx5_bond_0");
-		when(mockCfg.stringVal("localIp")).thenReturn("10.247.128.125");
+		when(mockCfg.stringVal("localIp")).thenReturn("192.0.2.125");
 		when(mockCfg.stringVal("logLevel")).thenReturn("DEBUG");
 		when(mockCfg.longVal("timeoutMs")).thenReturn(60_000L);
 		when(mockCfg.boolVal("allowMissingBytesHeader")).thenReturn(true);
@@ -108,7 +108,7 @@ public class RdmaConfigTest {
 		assertEquals(4_194_304L, config.getThresholdBytes());
 		assertFalse(config.isFallbackEnabled());
 		assertEquals("mlx5_bond_0", config.getDevice());
-		assertEquals("10.247.128.125", config.getLocalIp());
+		assertEquals("192.0.2.125", config.getLocalIp());
 		assertEquals("DEBUG", config.getLogLevel());
 		assertEquals(60_000L, config.getTimeoutMs());
 	}

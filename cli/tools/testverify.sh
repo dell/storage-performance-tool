@@ -11,7 +11,7 @@ ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")"/.. && pwd)"
 #   HOSTS      - CSV of user@host targets
 #   MIN_HOSTS  - Minimum number of hosts required to pass
 
-HOSTS=${HOSTS:-"root@spt-test-1.cec.delllabs.net,root@spt-test-2.cec.delllabs.net,root@spt-test-3.cec.delllabs.net,root@spt-test-4.cec.delllabs.net"}
+HOSTS=${HOSTS:-"root@spt-node-1.example,root@spt-node-2.example,root@spt-node-3.example,root@spt-node-4.example"}
 MIN_HOSTS=${MIN_HOSTS:-2}
 
 # Simple arg parsing

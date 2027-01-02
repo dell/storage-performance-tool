@@ -64,7 +64,13 @@ const (
 	ErrReadShuffleBatchRequiresToggle = "--shuffle-batch-size requires --shuffle"
 	ErrReadShuffleBatchPositive       = "--shuffle-batch-size must be > 0"
 	ErrReadShuffleBatchTooLarge       = "--shuffle-batch-size must be <= %d"
-	ErrReadPhasePausePositive         = "--read-phase-pause-seconds must be > 0"
+	ErrRandomObjectsMixed             = "--random-objects flag is not supported for mixed workload: its reads already pick objects at random"
+	ErrRandomObjectsWithShuffle       = "--random-objects can't be combined with --shuffle"
+	ErrRandomObjectsOverride          = "--random-objects can't be combined with an engine override that turns on %s"
+	// ErrRandomItemsOverride refuses the raw engine setting: an override reaches every step of the run,
+	// and --random-objects sets it on the read step alone.
+	ErrRandomItemsOverride    = "engine override %q is not supported: it would apply to every step of the run; use --random-objects with the read workload"
+	ErrReadPhasePausePositive = "--read-phase-pause-seconds must be > 0"
 )
 
 // Spt parameter constants

@@ -1906,10 +1906,10 @@ task dockerBuildImage(type: DockerBuildImage) {
     }
 }
 
-// Task to push Docker image to Dell registry
+// Task to push Docker image to the configured registry
 task dockerPushImage(type: DockerPushImage) {
 	group = 'docker'
-	description = 'Pushes the Spt Docker image to Dell internal registry'
+	description = 'Pushes the Spt Docker image to the configured registry'
 	
 	dependsOn dockerBuildImage
 	
@@ -1921,7 +1921,7 @@ task dockerPushImage(type: DockerPushImage) {
 	}
 	
 	doFirst {
-		println "Pushing Docker image to Dell registry: ${dockerImageFullName}"
+		println "Pushing Docker image: ${dockerImageFullName}"
 		println "Note: Ensure you are logged in to ${dockerRegistry} via 'docker login ${dockerRegistry}'"
 	}
 	

@@ -1442,6 +1442,34 @@ public class LoadStepContextImplTest {
 		assertTrue(farDelay >= 0 && farDelay <= 1000, "large attempt delay out of bounds: " + farDelay);
 	}
 
+	@org.junit.jupiter.params.ParameterizedTest
+	@org.junit.jupiter.params.provider.ValueSource(booleans = {false, true
+	})
+	void fileReadRetainsSingleAndBatchedResultsOnlyForItemOutput(final boolean output) throws Exception {
+		testConfig.val("load-op-type", "read");
+		testConfig.val("load-op-recycle-mode", true);
+		testConfig.val("load-op-output-duplicates", false);
+		final var retained = LoadStepContextImpl.class.getDeclaredField("latestSuccOpResultByItem");
+		retained.setAccessible(true);
+		final String id = "file-read-output-" + output;
+		final MetricsContext metrics = buildMetricsCtx(id);
+		final LoadStepContextImpl<DataItem, Operation<DataItem>> ctx = new LoadStepContextImpl<>(
+						id, generator, mockDriver, metrics, null, testConfig.configVal("load"), false,
+						null, null, testConfig.configVal("item"));
+		final var results = new CollectingOpOutput<DataItem>();
+		if (output) {
+			ctx.operationsResultsOutput(results);
+		}
+		final var first = newSuccDataOp("first", 1024, OpType.READ);
+		final var second = newSuccDataOp("second", 1024, OpType.READ);
+		assertTrue(ctx.put(first));
+		assertEquals(1, ctx.put(List.of(second), 0, 1));
+		assertEquals(output ? 2 : 0, ((Map<?, ?>) retained.get(ctx)).size());
+		ctx.doStop();
+		assertEquals(output ? 2 : 0, results.received.size());
+		metrics.close();
+	}
+
 	@Test
 	public void doStopFlushesLatestResultsHandlesBackpressureAndPoisons() throws Exception {
 		// configure recycle so that successful ops are retained for final flush
@@ -3663,7 +3691,12 @@ public class LoadStepContextImplTest {
 	}
 
 	private DataOperation<DataItem> newSuccDataOp(final String name, final long size) {
-		final DataOperation<DataItem> op = baseDataOp(name, size);
+		return newSuccDataOp(name, size, OpType.CREATE);
+	}
+
+	private DataOperation<DataItem> newSuccDataOp(final String name, final long size, final OpType type) {
+		final DataItem item = new DataItemImpl(name, 0, size);
+		final DataOperation<DataItem> op = new DataOperationImpl<>(0, type, item, "/in", "/out", null, List.of(), 0);
 		// simulate full successful timing and bytes
 		op.reset();
 		op.startRequest();
