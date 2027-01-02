@@ -31,6 +31,32 @@ impl Sequence {
         (step >= 0 && self.modulus - 1 <= i64::MAX - i64::from(step))
             .then(|| (self.advance(self.seed) as u64, step as u64))
     }
+
+    /// The first `count` IDs of serial names, and whether some of them come
+    /// twice beside those that repeat in a run. None if that is not known.
+    fn runs(self, count: u64) -> Option<(bool, [Run; 2])> {
+        let modulus = self.modulus as u64;
+        let step = self.step?;
+        let size = u64::from(step.unsigned_abs());
+        let run = |first, count| Run {
+            first,
+            step: size,
+            count,
+            modulus,
+        };
+        let first = self.advance(self.seed) as u64;
+        if step >= 0 {
+            let last = u128::from(first) + u128::from(count) * u128::from(size);
+            let known = self.ascending().is_some() || last < u128::from(modulus);
+            return known.then(|| (false, [run(first, count), run(0, 0)]));
+        }
+        // They fall until they pass zero. From there two of them take turns.
+        let falling = count.min(first / size + 1);
+        let lowest = first - falling.saturating_sub(1) * size;
+        let next = self.advance(lowest as i64) as u64;
+        let others = count - falling;
+        Some((others > 1, [run(lowest, falling), run(next, others.min(1))]))
+    }
 }
 
 // One immutable sequence block per worker. A step only shares the recurrence
@@ -48,34 +74,86 @@ struct Block {
 /// So many names are compared one by one.
 const COMPARED: u64 = 1 << 20;
 
-/// Whether loads with these settings, which generate up to `count` names each,
-/// make one of them twice. This is exact for a sequence of serial names that
-/// grow, and looks at the first million of any others.
-pub fn repeat_names<'a>(
-    settings: impl IntoIterator<Item = &'a Value>,
-    count: Option<u64>,
-) -> Result<bool, String> {
-    let names = settings
-        .into_iter()
-        .map(|v| Naming::new(&v["item"]["naming"]));
-    let names = names.collect::<Result<Vec<_>, _>>()?;
-    if let [names] = &*names
-        && let Some((_, step)) = names.sequence.ascending()
-    {
-        let modulus = names.sequence.modulus as u64;
-        let (mut period, mut rest) = (modulus, step % modulus);
-        while rest != 0 {
-            (period, rest) = (rest, period % rest);
-        }
-        // Nobody waits for more than these.
-        return Ok(count.unwrap_or(1 << 48) > modulus / period);
+/// Nobody waits for more than these of a load without a limit.
+const ENDLESS: u64 = 1 << 48;
+
+/// What tells the names that a load generates apart, without their prefix.
+#[derive(Clone, Copy)]
+pub struct Names(Sequence);
+
+/// Whether loads which generate up to so many names each make one of them
+/// twice. This is exact for serial names, and looks at the first million of
+/// random ones.
+pub fn repeat_names(loads: &[(Names, Option<u64>)]) -> bool {
+    let runs = loads
+        .iter()
+        .map(|(names, count)| names.0.runs(count.unwrap_or(ENDLESS)));
+    if let Some(runs) = runs.collect::<Option<Vec<_>>>() {
+        let (twice, runs): (Vec<_>, Vec<_>) = runs.into_iter().unzip();
+        let runs: Vec<_> = runs.into_iter().flatten().collect();
+        return twice.contains(&true)
+            || runs.iter().enumerate().any(|(i, run)| {
+                run.repeats() || runs[i + 1..].iter().any(|other| run.meets(other))
+            });
     }
-    let most = COMPARED / names.len().max(1) as u64;
-    let each = count.map_or(most, |n| n.min(most));
-    let ids = |names: &Naming| (0..each).map(|i| names.id(i)).collect::<Vec<_>>();
-    let mut ids: Vec<_> = names.iter().flat_map(ids).collect();
+    let most = COMPARED / loads.len().max(1) as u64;
+    let ids = loads.iter().flat_map(|(names, count)| {
+        let mut id = names.0.seed;
+        (0..count.map_or(most, |n| n.min(most))).map(move |_| {
+            id = names.0.advance(id);
+            id
+        })
+    });
+    let mut ids: Vec<_> = ids.collect();
     ids.sort_unstable();
-    Ok(ids.windows(2).any(|pair| pair[0] == pair[1]))
+    ids.windows(2).any(|pair| pair[0] == pair[1])
+}
+
+/// The IDs from `first` in steps of `step`, which begin again at `modulus`.
+struct Run {
+    first: u64,
+    step: u64,
+    count: u64,
+    modulus: u64,
+}
+
+impl Run {
+    /// After so many steps it is back at the first one.
+    fn period(&self) -> u64 {
+        self.modulus / common(self.modulus, self.step).0
+    }
+
+    fn repeats(&self) -> bool {
+        self.count > self.period()
+    }
+
+    /// Whether two runs which do not repeat have an ID in common. The shares of
+    /// a load only differ in where they start.
+    fn meets(&self, other: &Self) -> bool {
+        debug_assert!(self.step == other.step && self.modulus == other.modulus);
+        let (modulus, period) = (i128::from(self.modulus), i128::from(self.period()));
+        let apart = (i128::from(other.first) - i128::from(self.first)).rem_euclid(modulus);
+        let (common, inverse) = common(self.modulus, self.step);
+        if self.count == 0 || other.count == 0 || apart % i128::from(common) != 0 {
+            return false;
+        }
+        // So many steps lead from the start of this one to that of the other.
+        let steps = (apart / i128::from(common) * inverse).rem_euclid(period);
+        steps < i128::from(self.count) || period - steps < i128::from(other.count)
+    }
+}
+
+/// The greatest common divisor, and by what the step has to be multiplied to
+/// give it, apart from multiples of the modulus.
+fn common(modulus: u64, step: u64) -> (u64, i128) {
+    let (mut last, mut rest) = (modulus, step % modulus);
+    let (mut before, mut factor) = (0i128, 1i128);
+    while rest != 0 {
+        let times = i128::from(last / rest);
+        (last, rest) = (rest, last % rest);
+        (before, factor) = (factor, before - times * factor);
+    }
+    (last, before)
 }
 
 thread_local! {
@@ -149,6 +227,10 @@ impl Naming {
             .push_str(std::str::from_utf8(&bytes[start..]).unwrap());
         self.prefix.push('-');
         self
+    }
+
+    pub(crate) fn names(&self) -> Names {
+        Names(self.sequence)
     }
 
     pub(crate) fn id(&self, index: u64) -> u64 {

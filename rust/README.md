@@ -436,8 +436,10 @@ list that the last UPDATE has written. Reads with an older one fail. Use the sam
   one content for each. So they use one kind of storage, files, S3 or the mock, except a
   load with `load.op.type=noop`.
 - If SPT makes the names of the objects that a step changes, each has to be a new one. So the
-  step does not start if serial names begin again before its `load.op.limit.count`, or at any
-  time if it has no such limit. Of random names, SPT only compares the first million.
+  step does not start if serial names repeat within its `load.op.limit.count`, or within the
+  first 2^48 of each worker if it has no such limit. Of random names, SPT only compares the
+  first million. This is not about a CREATE alone. Its objects have the data that belongs to
+  their names, so one that is written twice is the same as before, and its list has it twice.
 - An UPDATE changes the current version of an object, also if the list names another one. So
   use the list of the last UPDATE with versioning as well.
 - Repeated updates of an object wait for each other, as in v5. So no more of them go on at the

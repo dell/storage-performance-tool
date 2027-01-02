@@ -401,7 +401,7 @@ mod tests {
             range: None,
             splits: false,
             cells: false,
-            named: false,
+            names: Vec::new(),
             disabled: false,
             paths,
         }

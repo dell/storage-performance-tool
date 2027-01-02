@@ -12,7 +12,7 @@ pub use manifest::MAX_ROW as MAX_ITEM_ROW;
 pub use manifest_size::{MANIFEST_HEADER, manifest_size};
 mod names;
 mod naming;
-pub use naming::repeat_names;
+pub use naming::{Names, repeat_names};
 mod payload;
 mod search;
 mod state;

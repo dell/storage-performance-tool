@@ -1087,8 +1087,14 @@ fn a_changed_object_is_in_its_list_once() {
 
 #[test]
 fn generated_names_can_repeat() {
-    let naming = |kind: &str, seed: i64, step: i64, radix: u32, length: u32| json!({"item":{"naming":{"type":kind,"seed":seed,"step":step,"radix":radix,"length":length}}});
-    let repeat = |all: &[Value], count| spt_data::repeat_names(all, count).unwrap();
+    let plan = |kind: &str, seed: i64, step: i64, radix: u32, length: u32| {
+        let naming = json!({"type":kind,"seed":seed,"step":step,"radix":radix,"length":length,"prefix":"/b/"});
+        ItemPlan::parse(&json!({"item":{"naming":naming}}), "UPDATE").unwrap()
+    };
+    let repeat = |all: &[(&ItemPlan, Option<u64>)]| {
+        let names = all.iter().map(|(plan, n)| (plan.names().unwrap(), *n));
+        spt_data::repeat_names(&names.collect::<Vec<_>>())
+    };
     for (seed, step, radix, length, most) in [
         (0, 1, 2, 1, 2),
         (0, 1, 10, 3, 1000),
@@ -1098,24 +1104,95 @@ fn generated_names_can_repeat() {
         (3, 36, 36, 9, 36u64.pow(8)),
         // Smaller ones come until the sequence passes zero.
         (20, -5, 36, 2, 4),
+        (21, -5, 36, 2, 5),
+        (1 << 20, -1, 10, 7, 1 << 20),
         // Java has no larger numbers.
-        (1, 1, 36, 40, 1 << 20),
+        (1, 1, 36, 40, i64::MAX as u64),
     ] {
-        let one = [naming("serial", seed, step, radix, length)];
-        assert!(!repeat(&one, Some(most)), "{one:?}");
-        assert_eq!(repeat(&one, Some(most + 1)), length != 40, "{one:?}");
+        let one = plan("serial", seed, step, radix, length);
+        assert!(
+            !repeat(&[(&one, Some(most))]),
+            "{seed} {step} {radix} {length}"
+        );
+        assert!(
+            repeat(&[(&one, Some(most + 1))]),
+            "{seed} {step} {radix} {length}"
+        );
     }
-    assert!(!repeat(&[naming("serial", 0, 1, 36, 12)], None));
-    assert!(repeat(&[naming("serial", 0, 1, 36, 5)], None));
-    assert!(!repeat(&[naming("random", 5, 1, 36, 12)], None));
-    assert!(repeat(&[naming("random", 5, 1, 10, 2)], Some(101)));
+    assert!(!repeat(&[(&plan("serial", 0, 1, 36, 12), None)]));
+    assert!(!repeat(&[(
+        &plan("serial", 0, 1000, 36, 40),
+        Some(1 << 40)
+    )]));
+    assert!(repeat(&[(&plan("serial", 0, 1, 36, 5), None)]));
+    assert!(!repeat(&[(&plan("random", 5, 1, 36, 12), None)]));
+    assert!(repeat(&[(&plan("random", 5, 1, 10, 2), Some(101))]));
     // Two workers, which have every second name, or the same ones.
-    let two = [0, 1].map(|seed| naming("serial", seed, 2, 10, 2));
-    assert!(!repeat(&two, Some(50)));
-    assert!(repeat(&two, Some(51)));
-    let two = [5, 6].map(|seed| naming("random", seed, 1, 36, 12));
-    assert!(!repeat(&two, Some(1000)));
-    assert!(repeat(&[two[0].clone(), two[0].clone()], Some(1)));
+    let [a, b] = [0, 1].map(|seed| plan("serial", seed, 2, 10, 2));
+    assert!(!repeat(&[(&a, Some(50)), (&b, Some(50))]));
+    assert!(repeat(&[(&a, Some(51)), (&b, Some(49))]));
+    let [a, b] = [5, 6].map(|seed| plan("random", seed, 1, 36, 12));
+    assert!(!repeat(&[(&a, Some(1000)), (&b, Some(1000))]));
+    assert!(repeat(&[(&a, Some(1)), (&a, Some(1))]));
+    // This seed starts below zero, so the first one gets to where the second
+    // one started.
+    let [a, b] = [-9, -5].map(|seed| plan("serial", seed, 8, 19, 5));
+    assert!(!repeat(&[(&a, Some(619_025)), (&b, Some(619_026))]));
+    assert!(repeat(&[(&a, Some(619_026)), (&b, Some(619_026))]));
+    // Who has no fixed seed draws one only once.
+    let naming = json!({"type":"random","seed":null,"length":1,"radix":3,"prefix":"/b/"});
+    for _ in 0..50 {
+        let plan = ItemPlan::parse(&json!({"item":{"naming":naming}}), "UPDATE").unwrap();
+        let found = repeat(&[(&plan, Some(2))]);
+        let items = plan.open().unwrap();
+        let [mut one, mut two] = [String::new(), String::new()];
+        items.path(0, &mut one).unwrap();
+        items.path(1, &mut two).unwrap();
+        assert_eq!(found, one == two, "{one} {two}");
+    }
+}
+
+/// Compare the answers with the names themselves, for many short sequences.
+#[test]
+fn repeated_names_are_found_exactly() {
+    for (radix, length) in [(2, 1), (2, 3), (3, 2), (10, 1), (7, 0)] {
+        let modulus = i64::from(radix) * i64::from(length) + 3;
+        for (step, apart) in (-modulus..=modulus).flat_map(|step| [(step, 1), (step, 3)]) {
+            let plans = [-4i64, 0, 5].map(|seed| {
+                let naming = json!({"type":"serial","seed":seed * apart,"step":step,"radix":radix,"length":length,"prefix":"/b/"});
+                ItemPlan::parse(&json!({"item":{"naming":naming}}), "UPDATE").unwrap()
+            });
+            let all = plans.map(|plan| {
+                let names = plan.names().unwrap();
+                let items = plan.open().unwrap();
+                let paths = (0..9).map(move |i| {
+                    let mut path = String::new();
+                    items.path(i, &mut path).unwrap();
+                    path
+                });
+                (names, paths.collect::<Vec<_>>())
+            });
+            for counts in (0..1000).map(|n| [n % 10, n / 10 % 10, n / 100]) {
+                let loads = all
+                    .iter()
+                    .zip(counts)
+                    .map(|((names, _), n)| (*names, Some(n as u64)));
+                let paths = all
+                    .iter()
+                    .zip(counts)
+                    .flat_map(|((_, paths), n)| &paths[..n]);
+                let found = spt_data::repeat_names(&loads.collect::<Vec<_>>());
+                let once: std::collections::HashSet<_> = paths.collect();
+                let wanted = once.len() < counts.iter().sum();
+                assert_eq!(
+                    found,
+                    wanted,
+                    "{radix}^{length} {step} {apart} {counts:?} {all:?}",
+                    all = all.each_ref().map(|(_, paths)| paths)
+                );
+            }
+        }
+    }
 }
 
 #[test]

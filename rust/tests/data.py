@@ -526,23 +526,53 @@ def a_step_changes_a_name_once(run, work):
         return run([*args, *naming, *more], objects=objects)
 
     with fleet(work) as workers:
-        for more, most in (([], 10), (workers.args, 9)):
+        # One of them has two names and the others one.
+        r = update(4, *workers.args, "--item-naming-radix=4")
+        assert r.code == 0 and r.done()[:2] == (4, 0) and {name for name, *_ in rows(out)} == {f"/fixture/{i}" for i in range(4)}, r.output
+        for more, most in (([], 10), (workers.args, 9), (workers.args, 7)):
             r = update(most, *more)
             assert r.code == 0 and r.done()[:2] == (most, 0) and len({name for name, *_ in rows(out)}) == most, (r.output, r.done())
             r = run(on("read", out, None, *more, verify=True), objects=r.objects)
             assert r.code == 0 and r.done()[:2] == (most, 0), (r.output, r.says())
-            # Three workers would have four of them each.
-            for n in (most + 1, 0):
+            for n in (11, 0):
                 r = update(n, *more)
                 assert r.code in (1, 2) and "item.naming gives the same name to several objects" in r.output and not r.log, (n, r.output, r.log)
             # So it is with those that a pipeline makes.
-            loads = [load("create", most + 1), load("update", data={"ranges": {"random": 1}})]
+            loads = [load("create", 11), load("update", data={"ranges": {"random": 1}})]
             r = run(script(work, loads, *naming[:-1], *more))
             assert r.code in (1, 2) and "item.naming gives the same name to several objects" in r.output and not r.log, (r.output, r.log)
+            # A load that gets no operation has no need for them.
+            idle = stages.weighted("update", 0)
+            r = run(stages.script(work, "Weighted", [stages.limited(stages.weighted("create", 9), count=9), stages.limited(idle, count=11)], *naming, *more))
+            assert r.code == 0 and r.succeeded()[0] == ("CREATE", 9), r.output
         # All of them would have the same ones.
         random = ["--item-naming-type=random", "--item-naming-seed=5", "--item-naming-prefix=/fixture/"]
         r = update(9, *workers.args, naming=random)
         assert r.code in (1, 2) and "item.naming gives the same name to several objects" in r.output and not r.log, (r.output, r.log)
+
+
+@case
+def a_load_without_storage_keeps_the_names(run, work):
+    """It has those of the load before it, whatever it says itself."""
+    def by(driver, op, **item):
+        return load(op, **item) | {"storage": {"driver": {"type": driver}}}
+
+    items = work.with_name(f"{work.name}-items.csv")
+    items.write_text("one,0,128,0/0\n")
+    for driver in "fs", "dummy-mock", "s3":
+        for first in "read", "update":
+            place, out = (work.with_name(f"{work.name}-{driver}-{first}{end}") for end in ("", ".csv"))
+            place.mkdir(), (place / "one").write_bytes(b"x" * 128)
+            loads = [by("fs", first, input=file(items)), by(driver, "noop", output=file(out))]
+            r = run(script(work, loads, size="128B"), directory=place)
+            assert r.code == 0 and [name for name, *_ in rows(out)] == ["one"], (r.output, r.says())
+    # It can be between others.
+    for driver in "fs", "dummy-mock":
+        out = work.with_name(f"{work.name}-{driver}.csv")
+        r = run(script(work, [load("create", 4), by(driver, "noop"), load("update", data={"ranges": {"random": 2}}, output=file(out))]))
+        assert r.code == 0 and r.succeeded() == [("CREATE", 4), ("NOOP", 4), ("UPDATE", 4)], r.output
+        r = run(on("read", out, verify=True), objects=r.objects)
+        assert r.code == 0 and r.done()[:2] == (4, 0), r.output
 
 
 @case
