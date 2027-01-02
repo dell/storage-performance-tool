@@ -213,6 +213,7 @@ def main():
     parser.add_argument("--keep", type=Path, metavar="DIR", help="leave all files in this new directory")
     parser.add_argument("--verbose", action="store_true")
     options = parser.parse_args()
+    binary, stub = options.binary.resolve(), options.stub.resolve()
     patience = options.seconds + 90
     network = "spt-workloads-" + secrets.token_hex(4)
     credentials = {KEY_ID: secrets.token_hex(8), KEY: secrets.token_hex(16)}
@@ -237,7 +238,7 @@ def main():
         script_path.write_text(script(workload, step=step, seconds=options.seconds, bucket=bucket, doors=doors,
                                       lists=lists if native else "/tmp/lists"))
         args = ["--storage-driver-type=s3", "--output-metrics-average-period=1s"]
-        target = subprocess.Popen([options.stub, "--listen", ",".join(doors), "--admin-listen", admin,
+        target = subprocess.Popen([stub, "--listen", ",".join(doors), "--admin-listen", admin,
                                    "--worker-threads=2", f"--get-object-size={workload.size}"],
                                   stdout=subprocess.DEVNULL)
         try:
@@ -252,7 +253,7 @@ def main():
                     time.sleep(0.05)
             if native:
                 done = subprocess.run(
-                    [options.binary, "engine", "--log-dir", directory / "out", f"--run-scenario={script_path}", *args],
+                    [binary, "engine", "--log-dir", directory / "out", f"--run-scenario={script_path}", *args],
                     capture_output=True, check=False, timeout=patience, cwd=directory,
                     env={"PATH": os.defpath, **credentials})
                 code, output = done.returncode, done.stdout + done.stderr
