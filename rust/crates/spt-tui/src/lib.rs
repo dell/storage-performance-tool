@@ -284,7 +284,7 @@ impl State {
             true => format!(" SPT   {steps} steps "),
             false => format!(" SPT   {operation}   {}   {:.1}s ", s.id, s.elapsed),
         };
-        if let Some((present, all)) = s.coverage {
+        if let Some((present, all)) = self.last.iter().find_map(|s| s.coverage) {
             header.push_str(&format!("  {present} of {all} workers "));
         }
         frame.render_widget(Line::from(header).black().on_cyan().bold(), title);

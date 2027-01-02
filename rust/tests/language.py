@@ -8,6 +8,7 @@ import csv
 import json
 import os
 import signal
+import socket
 import threading
 import time
 import urllib.request
@@ -262,6 +263,26 @@ def the_result_files_of_all_steps_are_kept(run, work):
                 assert [s.name for s in r.steps] == ["a", "b"] and r.step("a")["stop"] == "Script", r.output
                 with (r.steps[0] / "operation.lifecycle.csv").open(newline="") as f:
                     assert len(list(csv.DictReader(f))) == (3 if args else 1), r.output
+            # The evidence of a delete has names that other steps can use for their lists.
+            for place, free in (("delete/delete.objects.csv", False), ("delete/items.csv", False),
+                                ("delete/items.node-000.csv", False), ("delete/delete.complete.json", False),
+                                ("delete/verify-input.complete.json", False), ("later/items.csv", True)):
+                objects = deletes.held(12)
+                settings = deletes.config(deletes.inventory(work, objects), 1, threads=1)
+                source = f"""
+                    const all = DeleteLoad.config({json.dumps(settings)}).start();
+                    create("later", {{file: "log/{place}", count: 6}}).run();
+                    all.await();"""
+                slow = lambda op, *_: 0.16 if op == "DELETE" else None
+                r = run(script(work, source, *args), objects=objects, storage=deletes.Storage, damage=slow)
+                if free:
+                    assert r.code == 0 and len(rows(r.work / "log" / place)) == 6, r.output
+                    assert (r.work / "log/delete/delete.complete.json").exists(), r.output
+                else:
+                    # Workers are asked for only once it is known that the file does not exist.
+                    told = "item.output.file cannot be a result file of a step", "cannot create fresh item output"
+                    assert r.code == 1 and any(text in r.output for text in told), r.output
+                    assert not r.count["PUT"], (place, r.count)
 
 
 @case
@@ -474,6 +495,40 @@ def a_program_can_write_to_a_pipe(run, work):
     # Nobody reads, and Ctrl-C still works.
     r = run(script(work, source), stop=lambda server: server.count["PUT"] == 5, act=later)
     assert r.code == 1 and r.seconds < 10 and "cancelled" in r.output, (r.seconds, r.output)
+
+
+@case
+def other_targets_of_a_program_do_not_wait(run, work):
+    path = work.with_name("socket")
+    with socket.socket(socket.AF_UNIX) as listener:
+        listener.bind(os.path.relpath(path))
+        source = f"""
+            let caught = 0;
+            for (const target of ["{path}", "/dev/tty", "{path}/none"]) {{
+                try {{
+                    sh("echo one").redirectOutput(new java.io.File(target)).start();
+                }} catch (e) {{
+                    caught += 1;
+                }}
+            }}
+            expect(caught, 3);
+            create("a", {{count: 5}}).run();"""
+        r = run(script(work, source))
+    assert r.code == 0 and r.seconds < 10 and r.count["PUT"] == 5, (r.seconds, r.output)
+
+
+@case
+def steps_end_before_somebody_reads_why(run, work):
+    """Nobody reads the output of SPT before the program has ended."""
+    ended = work.with_name("ended.txt")
+    source = f"""
+        for (let i = 0; i < 100; i++) print("x".repeat(1000));
+        for (let i = 0; i < 8; i++) create(`a${{i}}`).start();
+        sh("trap 'date +%s.%N > {ended}; exit' TERM; while :; do sleep 0.01; done").start();
+        java.lang.Thread.sleep(1000);"""
+    r = run(script(work, source), stop=lambda server: ended.exists() and ended.read_text(), act=lambda process: None)
+    late = r.server.failures["last"] - float(ended.read_text())
+    assert r.code == 0 and late < 0.05, f"steps went on for {late} s after the program"
 
 
 if __name__ == "__main__":

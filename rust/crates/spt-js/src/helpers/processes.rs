@@ -6,14 +6,14 @@ use crate::Budget;
 use rustix::{
     fs::{OFlags, fcntl_getfl, fcntl_setfl},
     io::Errno,
-    process::{Pid, Signal, kill_process_group, test_kill_process_group},
+    process::{Pid, Signal, kill_process_group, test_kill_process, test_kill_process_group},
 };
 use std::{
     collections::VecDeque,
     fs::File,
     io::{self, BufRead, BufReader, PipeReader, Read},
     os::unix::{
-        fs::OpenOptionsExt,
+        fs::{FileTypeExt, OpenOptionsExt},
         process::{CommandExt, ExitStatusExt},
     },
     path::Path,
@@ -125,6 +125,8 @@ struct Process {
     code: Option<i32>,
     /// Nothing of it runs any more, so that another process can get its number.
     gone: bool,
+    /// Its last lines are to be seen, or nobody waits for them any more.
+    settled: bool,
     /// What the script can read of its output and its errors.
     read: [Option<Arc<Stream>>; 2],
     /// What goes to the output of SPT.
@@ -145,15 +147,15 @@ impl Process {
                 let signal = status.signal().map(|signal| 128 + signal);
                 status.code().or(signal).unwrap_or(-1)
             });
+            self.runs();
         }
         Ok(self.code)
     }
 
     /// The same once its last lines are to be seen.
     fn code(&mut self) -> Result<Option<i32>, String> {
-        let known = self.code.is_some();
         let code = self.look()?;
-        if code.is_some() && !known {
+        if code.is_some() && !std::mem::replace(&mut self.settled, true) {
             self.settle(Instant::now() + LAST_LINES);
         }
         Ok(code)
@@ -164,10 +166,13 @@ impl Process {
     }
 
     /// Whether it or something that it has left in the background still runs.
-    /// Its number belongs to them for as long as they do.
+    /// Its number belongs to them for as long as they do, and no new process
+    /// gets it. So one that has it after the end of this one is a stranger.
     fn runs(&mut self) -> bool {
         if self.code.is_some() && !self.gone {
-            self.gone = test_kill_process_group(self.pid()) == Err(Errno::SRCH);
+            let gone = Err(Errno::SRCH);
+            self.gone = test_kill_process_group(self.pid()) == gone
+                || test_kill_process(self.pid()) != gone;
         }
         !self.gone
     }
@@ -190,7 +195,11 @@ fn open(budget: &Budget, path: &Path, append: bool) -> Result<File, String> {
     let failed = |e: io::Error| format!("cannot write {}: {e}", path.display());
     let file = loop {
         match options.open(path) {
-            Err(e) if e.raw_os_error() == Some(Errno::NXIO.raw_os_error()) => {
+            // A socket has the same error, and a terminal that there is not.
+            Err(e)
+                if e.raw_os_error() == Some(Errno::NXIO.raw_os_error())
+                    && path.metadata().is_ok_and(|file| file.file_type().is_fifo()) =>
+            {
                 budget.idle()?;
                 thread::sleep(POLL);
             }
@@ -270,6 +279,7 @@ impl Processes {
             child,
             code: None,
             gone: false,
+            settled: false,
             read,
             shown,
         });

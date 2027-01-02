@@ -300,6 +300,7 @@ impl ScenarioRuntime for QuickJs {
                 let done = match ask {
                     Ask::Over(script) => {
                         steps.over(good && script);
+                        let _ = reply.send(None);
                         continue;
                     }
                     _ if !good => {
@@ -330,7 +331,8 @@ enum Ask {
     Run(Load),
     Start(Load),
     Wait(usize, Option<Duration>),
-    /// Nobody waits for an answer. It has whether the script was good.
+    /// Whether the script was good. The answer comes once its steps know that
+    /// they have to end.
     Over(bool),
 }
 
@@ -435,9 +437,11 @@ fn run(
     // The time that its programs take to end is not that of the script, and
     // whatever happens in it changes no result.
     let result = finish(context, &budget, result);
-    let (reply, _) = mpsc::sync_channel(0);
+    let (reply, over) = mpsc::sync_channel(0);
     let ask = Ask::Over(result.is_ok());
-    let _ = asks.send(Request { ask, reply });
+    if asks.send(Request { ask, reply }).is_ok() {
+        let _ = over.recv();
+    }
     budget.programs.end_all();
     result
 }

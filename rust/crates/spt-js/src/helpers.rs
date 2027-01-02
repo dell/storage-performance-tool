@@ -279,7 +279,9 @@ fn programs<'js>(
     host.set("exited", Function::new(ctx.clone(), exited)?)?;
     let own = budget.clone();
     let end = move |ctx: Ctx<'_>, process: usize, force: bool| {
+        let start = Instant::now();
         let ended = (own.programs.all.borrow_mut()).end(process, force);
+        own.excuse(start);
         ended.map_err(|e| throw(&ctx, e))
     };
     host.set("end", Function::new(ctx.clone(), end)?)
