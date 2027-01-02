@@ -431,6 +431,7 @@ fn a_read_repeats_its_objects_unless_told_otherwise() {
             (format!("{recycle}=FALSE"), false),
             (format!("{recycle}=\"false\""), false),
             (format!("{recycle}='false'"), false),
+            (format!("{recycle}=\"f\\x61lse\""), false),
             (format!("{recycle}=true"), true),
             (format!("{recycle}=false {recycle}=true"), true),
         ] {

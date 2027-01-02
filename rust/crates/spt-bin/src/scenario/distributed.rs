@@ -146,12 +146,14 @@ pub struct Slices<'a> {
 
 impl<'a> Slices<'a> {
     pub fn new(step: &'a Resolved) -> Result<Self, StepError> {
-        let each = step.each();
-        let loads = each.iter().map(|load| match step.kind {
-            StepKind::Pipeline => LinearPlan::after(load, &each[0]),
-            _ => LinearPlan::new(load),
-        });
-        let loads = loads.collect::<Result<Vec<_>, _>>()?;
+        let mut loads = Vec::new();
+        for load in step.each() {
+            loads.push(match step.kind {
+                StepKind::Pipeline => LinearPlan::after(load, &loads)?,
+                StepKind::Mixed => LinearPlan::mixed(load)?,
+                _ => LinearPlan::new(load)?,
+            });
+        }
         let same = |load: &LinearPlan| load.participants() == loads[0].participants();
         if !loads.iter().all(same) {
             return Err("every load of a step needs the same load.step.node.addrs".into());

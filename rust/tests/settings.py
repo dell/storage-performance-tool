@@ -12,6 +12,7 @@ from collections import Counter
 from urllib.parse import parse_qs, urlsplit
 
 import data
+import deletes
 import endpoints
 import integrity
 import options
@@ -719,6 +720,16 @@ def workers_leave_no_object_out(run, work):
         for count in 7, 0:
             r = run(stages.script(work, "Pipeline", [load("read", count, input=file(items)), load("delete", 7)], *workers.args), objects=everything)
             assert r.code == 0 and r.succeeded() == [("READ", 7), ("DELETE", 7)] and not r.objects, (count, r.output, r.succeeded())
+        # Nor if they may do more than there is, or the first one repeats its objects.
+        items = listed(work, everything := stored(6), "fewer")
+        for first in load("create", 6), load("read", 7, input=file(items)), repeated("read", 9, input=file(items)):
+            new = first["load"]["op"]["type"] == "create"
+            r = run(stages.script(work, "Pipeline", [first, load("delete", 7)], *workers.args), objects={} if new else everything)
+            assert r.code == 0 and r.succeeded()[1] == ("DELETE", 6) and not r.objects, (first, r.output, r.succeeded())
+        # A DELETE of several objects asks as often as in v5, and so for all of these.
+        buckets = deletes.held(2, "/aaa/o") | deletes.held(4, "/bbb/o") | deletes.held(2, "/ccc/o")
+        r = run(deletes.delete(work, buckets, 2, *workers.args, op={"limit": {"count": 7}}), objects=buckets, storage=deletes.Storage)
+        assert r.code == 0 and not r.objects, (r.output, sorted(r.objects))
 
 
 @case

@@ -300,6 +300,13 @@ jobs:
           - name: Same rows about each request as v5
             java: true
             script: python3 rust/tests/differential/traces.py "$binary" --jobs 4
+          - name: Same random reads as v5
+            java: true
+            script: |
+              # Only this comparison needs a later version of v5.
+              image=$(cd rust/tests/differential && python3 -c 'import picks; print(picks.IMAGE)')
+              docker pull "$image" || { sleep 20; docker pull "$image"; }
+              python3 rust/tests/differential/picks.py "$binary" --jobs 4
           - name: Same deletes as v5
             java: true
             script: python3 rust/tests/differential/deletes.py "$binary" --jobs 2

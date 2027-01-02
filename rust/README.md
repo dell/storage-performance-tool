@@ -1581,11 +1581,14 @@ failures. The first admitted host in input order is the Entry Node.
 After admission the set stays fixed. A lost participant fails the run
 even if enough other workers remain. Concurrency applies to each worker.
 The controller splits counts, rates and size limits, distributes input rows
-in round-robin order and joins successful item lists in worker order. A load
-that uses each object of a list once gets a count that is split like the list.
-In v5 such a load can leave out some objects although its count is high enough,
-for example one of 6 objects for a count of 7 with 3 workers. A step
-that verifies integrity sorts them instead. Each worker stops at its own
+in round-robin order and joins successful item lists in worker order. A step
+that verifies integrity sorts them instead. A load that uses each object of a
+list once gets a count that is split like the list, and the later loads of a
+pipeline get one that goes with what the loads before them had. In v5 they can
+leave out some objects although their count is high enough, for example one of 6
+objects for a count of 7 with 3 workers. That can still happen to a standalone
+DELETE that removes several objects at once, whose count is that of its
+requests. Each worker stops at its own
 share of a [size limit](#size-limits). One worker without byte progress
 fails the step. A counted recycling read needs at least one input row per
 participant. Omit the naming seed
@@ -2081,6 +2084,7 @@ python3 rust/tests/differential/multipart.py rust/target/debug/spt
 python3 rust/tests/differential/copies.py rust/target/debug/spt
 python3 rust/tests/differential/settings.py rust/target/debug/spt
 python3 rust/tests/differential/traces.py rust/target/debug/spt
+python3 rust/tests/differential/picks.py rust/target/debug/spt
 python3 rust/tests/differential/aws.py rust/target/debug/spt
 python3 rust/tests/settings.py rust/target/debug/spt
 python3 rust/tests/traces.py rust/target/debug/spt

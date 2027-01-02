@@ -12,6 +12,7 @@ workspace = true
 spt-core = { path = "../spt-core" }
 spt-results = { path = "../spt-results" }
 serde_json.workspace = true
+serde_yaml_ng = "0.10"
 clap.workspace = true
 dotenvy.workspace = true
 http.workspace = true

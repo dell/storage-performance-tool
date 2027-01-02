@@ -41,12 +41,38 @@ impl<'a> LinearPlan<'a> {
     /// Call after resolving the step id and overlays, before worker startup.
     /// The caller still validates each participant's driver and runtime limits.
     pub fn new(base: &'a Config) -> Result<Self, &'static str> {
-        Self::after(base, base)
+        Self::plan(base, once_each(base.values()), None)
     }
 
-    /// The same for a load that gets its objects from others, of which this is
-    /// the `first`. As many have to get to this load as the first one works on.
-    pub fn after(base: &'a Config, first: &Config) -> Result<Self, &'static str> {
+    /// The same for a mixed step, whose count is about several operations.
+    pub fn mixed(base: &'a Config) -> Result<Self, &'static str> {
+        Self::plan(base, false, None)
+    }
+
+    /// The same for a load of a pipeline, which gets its objects from those
+    /// `before` it.
+    pub fn after(base: &'a Config, before: &[Self]) -> Result<Self, &'static str> {
+        let Some(first) = before.first() else {
+            return Self::new(base);
+        };
+        let mut counts = before.iter().filter(|load| load.count.total > 0);
+        let room = counts.next().map(|load| {
+            let room = load.count.parts.clone();
+            counts.fold(room, |room, load| {
+                let both = room.iter().zip(&load.count.parts);
+                both.map(|(a, b)| *a.min(b)).collect()
+            })
+        });
+        Self::plan(base, has_list(first.base.values()), room)
+    }
+
+    /// The count is `balanced` if the participants get the objects in turn. A
+    /// participant has no more of them than `room` says.
+    fn plan(
+        base: &'a Config,
+        balanced: bool,
+        room: Option<Vec<u64>>,
+    ) -> Result<Self, &'static str> {
         let v = base.values();
         let mut nodes = Nodes::parse(v)?;
         let op = &v["load"]["op"];
@@ -70,8 +96,13 @@ impl<'a> LinearPlan<'a> {
         if total > 0 && total < n {
             return Err("operation count is below the Engine Participant count");
         }
-        let balanced = exact || once_each(first.values()) || empty_tail(total, n);
-        let count = Split::new(total, n, balanced);
+        let balanced = exact || balanced || empty_tail(total, n);
+        let mut count = Split::new(total, n, balanced);
+        if total > 0
+            && let Some(room) = room.filter(|room| room.len() as u64 == n)
+        {
+            count.fit(&room);
+        }
         let failures = limit["fail"]["count"]
             .as_u64()
             .ok_or("invalid failure limit")?;
@@ -267,13 +298,25 @@ impl<'a> LinearPlan<'a> {
     }
 }
 
-/// Whether the load takes each object of a list once. The participants get its
-/// rows in turn, so only a balanced count has as many operations as rows for
-/// each of them. With Java's split some rows could stay without their turn.
-fn once_each(v: &serde_json::Value) -> bool {
+fn has_list(v: &serde_json::Value) -> bool {
     let input = &v["item"]["input"];
     let given = |name: &str| input[name].as_str().is_some_and(|s| !s.is_empty());
-    (given("file") || given("path")) && v["load"]["op"]["recycle"]["mode"] != true
+    given("file") || given("path")
+}
+
+/// Whether the load has one operation for each object of a list. The
+/// participants get its rows in turn, so only a balanced count has as many
+/// operations as rows for each of them. With Java's split some rows could stay
+/// without their turn.
+fn once_each(v: &serde_json::Value) -> bool {
+    let op = &v["load"]["op"];
+    let lists = op["type"]
+        .as_str()
+        .is_some_and(|op| op.eq_ignore_ascii_case("list"));
+    let delete = &op["delete"];
+    let batches = delete["standalone"] == true && delete["batchSize"] != 1;
+    let repeats = op["recycle"]["mode"] == true || op["randomItems"] == true;
+    has_list(v) && !lists && !batches && !repeats
 }
 
 fn empty_tail(total: u64, n: u64) -> bool {
@@ -285,32 +328,46 @@ fn empty_tail(total: u64, n: u64) -> bool {
 // an empty tail the first r slices get q+1.
 struct Split {
     total: u64,
-    share: u64,
-    extra: u64,
+    parts: Vec<u64>,
 }
 
 impl Split {
     fn new(total: u64, n: u64, balanced: bool) -> Self {
-        if balanced {
-            Self {
-                total,
-                share: total / n,
-                extra: total % n,
+        let part = |i| {
+            if balanced {
+                total / n + u64::from(i < total % n)
+            } else {
+                let share = total.div_ceil(n);
+                share.min(total.saturating_sub(share.saturating_mul(i)))
             }
-        } else {
-            Self {
-                total,
-                share: total.div_ceil(n),
-                extra: 0,
-            }
+        };
+        Self {
+            total,
+            parts: (0..n).map(part).collect(),
         }
     }
+
     fn at(&self, index: usize) -> u64 {
-        let i = index as u64;
-        if self.extra != 0 {
-            self.share + u64::from(i < self.extra)
-        } else {
-            self.share.min(self.total - self.share * i)
+        self.parts[index]
+    }
+
+    /// Give no participant an operation for which it cannot have an object as
+    /// long as others can. Each of them gets at most as many as `room` says.
+    fn fit(&mut self, room: &[u64]) {
+        let all: u64 = room.iter().sum();
+        if self.total >= all {
+            let more = Self::new(self.total - all, room.len() as u64, true);
+            self.parts = room.iter().zip(more.parts).map(|(a, b)| a + b).collect();
+            return;
+        }
+        let mut left = 0;
+        for (part, room) in self.parts.iter_mut().zip(room) {
+            left += part.saturating_sub(*room);
+            *part = (*part).min(*room);
+        }
+        for (part, room) in self.parts.iter_mut().zip(room) {
+            let more = left.min(room - *part);
+            (*part, left) = (*part + more, left - more);
         }
     }
 }

@@ -36,6 +36,11 @@ bytes for fixed sizes, including fractional units. It also tests engine
 flags directly against Java. The preview rejects ranges, overflow and
 positive sizes that truncate to zero, even if the Go flag check accepts them.
 
+## Reads of random objects
+
+[picks.py](picks.py) compares them with v5.18.0-alpha.2, the first version that
+has them. Its image has to be there too, with the digest that the script names.
+
 ## What the reference covers
 
 - Seven serial writes exercise `%{int64:xor(6,3)}` as the naming seed. The

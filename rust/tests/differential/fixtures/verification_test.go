@@ -44,7 +44,7 @@ func save(t *testing.T, name string, data []byte) {
 func TestGenerate(t *testing.T) {
 	j, dir := load(t)
 	p := j.Params
-	if p.ItemsFile != "" {
+	if p.ItemsFile != "" && p.WorkloadType != "read" {
 		staging, manifest, completion, err := integrity.StageInputManifest(p.ItemsFile, p.RunID)
 		if err != nil {
 			save(t, filepath.Join(dir, "refused"), []byte(err.Error()))
@@ -66,6 +66,8 @@ func TestGenerate(t *testing.T) {
 		generate = scenario.GenerateReadVerifyScenario
 	case "mixed":
 		generate = scenario.GenerateMixedScenario
+	case "read":
+		generate = scenario.GenerateReadScenario
 	}
 	script, err := generate(p)
 	if err != nil {

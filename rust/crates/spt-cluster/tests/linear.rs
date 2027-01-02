@@ -340,9 +340,84 @@ fn a_count_gives_each_row_of_a_list_its_turn() {
     let recycle = "--load-op-recycle-mode=true";
     for input in ["--item-input-file=a.csv", "--item-input-path=/bucket"] {
         assert_eq!(shares(&[input]), [4, 3, 3]);
-        assert_eq!(shares(&[input, recycle]), [4, 4, 2]);
+        for other in [
+            &[recycle][..],
+            &["--load-op-randomItems=true"],
+            &["--load-op-type=list"],
+            &[
+                "--load-op-type=delete",
+                "--load-op-delete-standalone=true",
+                "--load-op-delete-batchSize=2",
+            ],
+        ] {
+            assert_eq!(shares(&[&[input], other].concat()), [4, 4, 2], "{other:?}");
+        }
     }
     assert_eq!(shares(&[]), [4, 4, 2]);
+    let mixed = config(&[
+        "--load-step-id=work",
+        "--load-step-node-addrs=one,two",
+        "--load-op-limit-count=10",
+        "--item-input-file=a.csv",
+    ]);
+    let plan = LinearPlan::mixed(&mixed).unwrap();
+    assert_eq!(counts(&plan, 3), [4, 4, 2]);
+}
+
+fn counts(plan: &LinearPlan<'_>, n: usize) -> Vec<u64> {
+    let slice = |i| plan.slice(i).unwrap().values()["load"]["op"]["limit"]["count"].as_u64();
+    (0..n).map(|i| slice(i).unwrap()).collect()
+}
+
+#[test]
+fn a_later_load_gets_to_what_the_ones_before_it_had() {
+    let nodes = ["a", "b", "c", "d"];
+    let load = |n: usize, count: u64, more: &[&str]| {
+        let nodes = format!("--load-step-node-addrs={}", nodes[..n - 1].join(","));
+        let count = format!("--load-op-limit-count={count}");
+        config(&[&["--load-step-id=work", &nodes, &count], more].concat())
+    };
+    let input = "--item-input-file=a.csv";
+    for n in 2..=5 {
+        for first in n as u64..=17 {
+            for second in n as u64..=17 {
+                // New objects.
+                let (one, two) = (load(n, first, &[]), load(n, second, &[]));
+                let plans = [LinearPlan::new(&one).unwrap()];
+                let after = LinearPlan::after(&two, &plans).unwrap();
+                let (had, gets) = (counts(&plans[0], n), counts(&after, n));
+                let used = |gets: &[u64], had: &[u64]| -> u64 {
+                    gets.iter().zip(had).map(|(a, b)| a.min(b)).sum()
+                };
+                assert_eq!(gets.iter().sum::<u64>(), second);
+                assert_eq!(used(&gets, &had), first.min(second), "{had:?} {gets:?}");
+                assert!(first != second || gets == had);
+                // And one more load.
+                let plans = [plans.into_iter().next().unwrap(), after];
+                let third = load(n, first.max(second), &[]);
+                let last = counts(&LinearPlan::after(&third, &plans).unwrap(), n);
+                let had: Vec<_> = had.iter().zip(&gets).map(|(a, b)| *a.min(b)).collect();
+                assert_eq!(used(&last, &had), first.min(second));
+                // Those of a list, which the first one may use again.
+                for more in [&[input][..], &[input, "--load-op-recycle-mode=true"]] {
+                    let one = load(n, first, more);
+                    let plans = [LinearPlan::new(&one).unwrap()];
+                    let gets = counts(&LinearPlan::after(&two, &plans).unwrap(), n);
+                    // Of a list with as many objects as the second count.
+                    let (rows, of) = (second, n as u64);
+                    let rows = (0..of).map(|i| rows / of + u64::from(i < rows % of));
+                    let had = counts(&plans[0], n);
+                    for ((rows, had), gets) in rows.zip(had).zip(gets) {
+                        assert!(gets >= rows.min(had), "{n} {first} {second}");
+                    }
+                }
+            }
+        }
+    }
+    let (any, some) = (load(3, 0, &[]), load(3, 10, &[]));
+    let plans = [LinearPlan::new(&any).unwrap()];
+    let after = LinearPlan::after(&some, &plans).unwrap();
+    assert_eq!(counts(&after, 3), [4, 4, 2]);
 }
 
 #[test]

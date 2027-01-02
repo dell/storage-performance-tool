@@ -3608,6 +3608,7 @@ dependencies = [
  "dotenvy",
  "http",
  "serde_json",
+ "serde_yaml_ng",
  "spt-core",
  "spt-results",
  "time",

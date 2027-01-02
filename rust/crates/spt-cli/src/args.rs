@@ -295,16 +295,9 @@ const MAPS: [&str; 3] = [
 /// The text of a value that is in quotes as a whole. To v5 the values are YAML.
 fn unquoted(value: &str) -> Cow<'_, str> {
     let text = value.trim();
-    let inner = text.strip_prefix('\'');
-    if let Some(inner) = inner.and_then(|s| s.strip_suffix('\''))
-        && !inner.replace("''", "").contains('\'')
-    {
-        return inner.replace("''", "'").into();
-    }
-    match serde_json::from_str::<String>(text) {
-        Ok(text) => text.into(),
-        Err(_) => value.into(),
-    }
+    let quoted = text.starts_with(['\'', '"']);
+    let text = quoted.then(|| serde_yaml_ng::from_str(text).ok());
+    text.flatten().map_or(value.into(), Cow::Owned)
 }
 
 pub fn overrides(values: &[String]) -> Result<Vec<String>, String> {
