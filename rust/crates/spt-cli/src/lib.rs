@@ -26,7 +26,10 @@ use parts::{Parts, Whole};
 pub use retired::without_log;
 use serde_json::Value;
 use spt_results::Params;
-use std::path::{Path, PathBuf};
+use std::{
+    any::TypeId,
+    path::{Path, PathBuf},
+};
 
 pub const EXIT_SUCCESS: u8 = 0;
 pub const EXIT_FAILURE: u8 = 1;
@@ -110,17 +113,24 @@ pub fn help() -> String {
 /// The options of a command. As in v5, each switch also takes a value, such as
 /// `--verbose=false`.
 fn command<T: CommandFactory>() -> clap::Command {
-    T::command().mut_args(|arg| match arg.get_action() {
-        ArgAction::SetTrue => arg
+    T::command().mut_args(|arg| {
+        if arg.get_value_parser().type_id() != TypeId::of::<bool>() {
+            return arg;
+        }
+        // Those without a default can be absent, which `Option<bool>` tells.
+        let plain = matches!(arg.get_action(), ArgAction::SetTrue);
+        let plain = plain && arg.get_default_values().is_empty();
+        let arg = arg
             .action(ArgAction::Set)
             .num_args(0..=1)
             .require_equals(true)
             .default_missing_value("true")
-            .default_value("false")
-            .hide_default_value(true)
-            .hide_possible_values(true)
-            .value_name("BOOL"),
-        _ => arg,
+            .value_parser(args::boolean)
+            .value_name("BOOL");
+        match plain {
+            true => arg.default_value("false").hide_default_value(true),
+            false => arg,
+        }
     })
 }
 
@@ -150,7 +160,9 @@ fn refused(error: &clap::Error, command: &clap::Command, name: &str) -> String {
     let arg = error
         .get(clap::error::ContextKind::InvalidArg)
         .map(ToString::to_string);
-    if let Some(flag) = arg.as_deref().and_then(|s| s.split_whitespace().next())
+    // Such as `--minimal[=<BOOL>]`.
+    let end = |c: char| c.is_whitespace() || "[=".contains(c);
+    if let Some(flag) = arg.as_deref().and_then(|s| s.split(end).next())
         && command
             .get_arguments()
             .any(|a| a.get_long() == flag.strip_prefix("--") && a.get_long().is_some())
@@ -384,6 +396,14 @@ impl Flags {
                 parts,
             },
         )?;
+        let supplied = match (&run.verification, &run.deletion) {
+            (Some(run), _) => matches!(run.source, verification::Source::Supplied(_)),
+            (_, Some(run)) => run.supplied.is_some(),
+            _ => false,
+        };
+        if supplied && run.scenario != Generated::Nothing {
+            return Err("--generate-only and --keep-scenario need no --items-file for read-verify and delete, as only spt run can check such a list".into());
+        }
         let cleans = |step: &Step| {
             let after = step.id().is_some_and(|id| id.ends_with("-cleanup"));
             after || (workload != Workload::Delete && step.class == "DeleteLoad")

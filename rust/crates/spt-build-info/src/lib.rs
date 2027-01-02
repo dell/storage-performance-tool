@@ -86,6 +86,19 @@ impl EngineBuildInfo {
     pub fn current(mut features: Vec<String>) -> Self {
         features.sort();
         features.dedup();
+        // scripts/package.py looks for it in executables for other platforms.
+        const MARK: &str = concat!(
+            "spt-build-mark ",
+            env!("SPT_TARGET_TRIPLE"),
+            " ",
+            env!("SPT_GIT_REVISION"),
+            " development=",
+            env!("SPT_DEVELOPMENT"),
+            " dirty=",
+            env!("SPT_SOURCE_DIRTY"),
+            ";"
+        );
+        std::hint::black_box(MARK);
         let source_dirty = match env!("SPT_SOURCE_DIRTY") {
             "true" => Some(true),
             "false" => Some(false),

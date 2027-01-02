@@ -23,7 +23,7 @@ use std::{
     io,
     net::{Ipv4Addr, SocketAddr},
     path::PathBuf,
-    sync::{Arc, Mutex, atomic::AtomicBool},
+    sync::{Arc, Mutex, OnceLock, atomic::AtomicBool},
     time::Duration,
 };
 use subtle::ConstantTimeEq;
@@ -84,12 +84,24 @@ impl ApiConfig {
     }
 }
 
+impl Node {
+    fn logs(&self) -> io::Result<&Directory> {
+        if let Some(logs) = self.logs.get() {
+            return Ok(logs);
+        }
+        let logs = Directory::root(&self.log_root)?;
+        Ok(self.logs.get_or_init(|| logs))
+    }
+}
+
 struct Node {
     version: EngineBuildInfo,
     schema: Value,
     config: Value,
     identity: Value,
-    logs: Directory,
+    log_root: PathBuf,
+    /// Whoever only shows measurements leaves it to others to make it.
+    logs: OnceLock<Directory>,
     worker: Option<Arc<Worker>>,
     run: Mutex<run::Slot>,
     shutdown: watch::Sender<bool>,
@@ -115,7 +127,8 @@ impl Server {
         Self::listen(config, Some(Arc::new(worker))).await
     }
 
-    /// Expose read-only monitoring for one externally managed run.
+    /// Expose read-only monitoring for one externally managed run. It counts
+    /// as running for as long as the server does.
     pub async fn bind_metrics(config: ApiConfig, run_id: i64) -> io::Result<(Self, Publisher)> {
         let server = Self::listen(config, None).await?;
         let (_, publish) = server
@@ -131,8 +144,6 @@ impl Server {
         config.validate_auth()?;
         let listener = TcpListener::bind(config.bind).await?;
         let addr = listener.local_addr()?;
-        std::fs::create_dir_all(&config.log_root)?;
-        let logs = Directory::root(&config.log_root)?;
         redact(&mut config.redacted_config);
         let mut identity = json!({"scope":"node", "role":"worker", "node_id":addr.to_string()});
         for (key, path) in [
@@ -154,11 +165,16 @@ impl Server {
             schema: config.schema,
             config: config.redacted_config,
             identity,
-            logs,
+            log_root: config.log_root,
+            logs: OnceLock::new(),
             worker,
             run: Mutex::new(run::Slot::new()),
             shutdown: watch::channel(false).0,
         });
+        if node.worker.is_some() {
+            std::fs::create_dir_all(&node.log_root)?;
+            node.logs()?;
+        }
         let app = Router::new()
             .route("/status", get(run::status))
             .route(

@@ -252,7 +252,10 @@ fn programs<'js>(
                 return Err(UNTRUSTED.into());
             }
             let given = serde_json::from_str(&json).map_err(|_| "invalid program or options")?;
-            own.programs.all.borrow_mut().start(&given, &hidden)
+            let start = Instant::now();
+            let started = (own.programs.all.borrow_mut()).start(&own, &given, &hidden);
+            own.excuse(start);
+            started
         };
         start().map_err(|e| throw(&ctx, e))
     };
@@ -335,6 +338,9 @@ fn diagnostic(text: String) -> Result<(), &'static str> {
             .name("spt-script-log".into())
             .spawn(move || {
                 for (line, ack) in rx {
+                    if let Some(copy) = crate::COPY.get() {
+                        copy(&line);
+                    }
                     let _ = ack.send(io::stderr().lock().write_all(line.as_bytes()).is_ok());
                 }
             });

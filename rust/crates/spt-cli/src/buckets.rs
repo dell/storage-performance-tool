@@ -26,7 +26,7 @@ pub(super) struct BucketFlags {
     pub buckets_file: Option<String>,
     /// Measure each of several buckets, and write metrics.bucket.total.csv and
     /// metrics.bucket.steady.total.csv.
-    #[arg(long, action = clap::ArgAction::Set, num_args = 0..=1, require_equals = true, default_missing_value = "true", default_value = "true")]
+    #[arg(long, default_value = "true")]
     pub bucket_metrics: bool,
 }
 

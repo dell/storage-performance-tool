@@ -49,10 +49,10 @@ pub(super) struct IntegrityFlags {
     #[arg(long)]
     pub versions: Option<Versions>,
     /// write-verify, stop after the writes and verify them in a later run (SPT_DEFER_VERIFICATION).
-    #[arg(long, action=clap::ArgAction::Set, num_args=0..=1, require_equals=true, default_missing_value="true")]
+    #[arg(long)]
     pub defer_verification: Option<bool>,
     /// read-verify, accept that no object was selected.
-    #[arg(long, action=clap::ArgAction::Set, num_args=0..=1, require_equals=true, default_missing_value="true")]
+    #[arg(long)]
     pub allow_empty_selection: Option<bool>,
     /// Failed objects to name on the console (SPT_INTEGRITY_MAX_CONSOLE_FAILURES, default 20).
     #[arg(long)]

@@ -18,7 +18,7 @@ pub struct Pools {
     #[arg(long)]
     pub capacity: bool,
     /// Check RDMA device attachment as well as the IPv4 plan.
-    #[arg(long,action=clap::ArgAction::Set,num_args=0..=1,require_equals=true,default_missing_value="true")]
+    #[arg(long)]
     pub use_rdma: Option<bool>,
     /// Check a positive pool budget against each selected worker's capacity.
     #[arg(long,value_name="SIZE",value_parser=pool_budget)]
@@ -53,7 +53,7 @@ pub struct Pools {
     #[arg(skip)]
     pub threshold_bytes: u64,
     /// Whether the run reuses and pre-warms its buffers (RDMA_BUFFER_POOL).
-    #[arg(long,action=clap::ArgAction::Set,num_args=0..=1,require_equals=true,default_missing_value="true")]
+    #[arg(long)]
     pub rdma_buffer_pool: Option<bool>,
 }
 

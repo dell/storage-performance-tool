@@ -32,15 +32,38 @@ pub fn trace(file: File) {
     *TRACE.lock().unwrap() = Some(file);
 }
 
-/// An output that fails is no reason to stop a run.
-fn note(text: &str) {
-    if let Some(file) = &mut *TRACE.lock().unwrap() {
-        let now = OffsetDateTime::now_utc();
-        let (hour, minute, second) = now.to_hms();
-        let now = format!("{} {hour:02}:{minute:02}:{second:02}", now.date());
-        let lines = text.lines().map(|line| format!("[{now}] {line}\n"));
-        let lines: String = lines.collect();
-        let _ = file.write_all(lines.as_bytes());
+/// What a trace begins with: the time of a line, or the headers of SPT v5. A
+/// zero stands for any digit.
+pub const TRACES: [&str; 3] = [
+    "[0000-00-00 00:00:00",
+    "# Trace file: ",
+    "Multi-Host Headless Mode Trace",
+];
+
+/// Whether a file with this beginning is a trace.
+pub fn is_trace(begin: &[u8]) -> bool {
+    let fits = |(known, c): (u8, &u8)| known == *c || (known == b'0' && c.is_ascii_digit());
+    TRACES
+        .iter()
+        .any(|text| begin.len() >= text.len() && text.bytes().zip(begin).all(fits))
+}
+
+/// Add lines to the trace, if there is one. An output that fails is no reason
+/// to stop a run.
+pub fn note(text: &str) {
+    let mut trace = TRACE.lock().unwrap();
+    let Some(file) = &mut *trace else {
+        return;
+    };
+    let now = OffsetDateTime::now_utc();
+    let (hour, minute, second) = now.to_hms();
+    let now = format!("{} {hour:02}:{minute:02}:{second:02}", now.date());
+    let lines = text.lines().map(|line| format!("[{now}] {line}\n"));
+    let lines: String = lines.collect();
+    if let Err(e) = file.write_all(lines.as_bytes()) {
+        *trace = None;
+        drop(trace);
+        let _ = writeln!(io::stderr(), "Warning: the trace file ends here: {e}");
     }
 }
 
@@ -265,11 +288,15 @@ impl State {
         self.last = samples;
     }
 
-    /// One operation of a mixed step.
-    fn operation(sample: &Sample) -> Line<'static> {
+    /// One operation of a mixed step, or of one of several steps.
+    fn operation(sample: &Sample, several: bool) -> Line<'static> {
         let failed = format!("  failed {}", sample.fail);
+        let name = match several {
+            true => format!(" {} {:<7}", sample.id, sample.operation),
+            false => format!(" {:<7}", sample.operation),
+        };
         Line::from(vec![
-            format!(" {:<7}", sample.operation).bold(),
+            name.bold(),
             format!("{:>12}", sample.success).green(),
             if sample.fail == 0 {
                 failed.white()
@@ -305,7 +332,12 @@ impl State {
             0..=4 => names.join(" + "),
             n => format!("{n} loads"),
         };
-        let mut header = format!(" SPT   {operation}   {}   {:.1}s ", s.id, s.elapsed);
+        let steps = self.last.chunk_by(|one, next| one.id == next.id).count();
+        let several = steps > 1;
+        let mut header = match several {
+            true => format!(" SPT   {steps} steps "),
+            false => format!(" SPT   {operation}   {}   {:.1}s ", s.id, s.elapsed),
+        };
         if let Some((present, all)) = s.coverage {
             header.push_str(&format!("  {present} of {all} workers "));
         }
@@ -331,8 +363,9 @@ impl State {
             lines.push(Line::from(details));
         }
         if mixed {
-            lines = self.last.iter().map(Self::operation).collect();
-            if let Some(percent) = s.progress {
+            let of = |sample| Self::operation(sample, several);
+            lines = self.last.iter().map(of).collect();
+            if let Some(percent) = s.progress.filter(|_| !several) {
                 lines.push(Line::from(format!(" {percent:.0}%")));
             }
         }
@@ -506,6 +539,27 @@ mod tests {
             display.pending.lock().unwrap().latest.as_ref().unwrap()[0].success,
             500
         );
+    }
+
+    #[test]
+    fn several_steps_have_no_common_name_or_progress() {
+        let row = |id, op, success| {
+            json!({"step_id":id,"op_type":op,"count_succ":success,"count_fail":0,"tp_avg":1.0,
+                "completion_percent":10.0,"overall_completion_percent":40.0})
+        };
+        let rows = [
+            row("one", "READ", 30),
+            row("one", "STAT", 7),
+            row("two", "CREATE", 5),
+        ];
+        let mut state = State::default();
+        state.record(rows.iter().map(|row| Sample::read(row).unwrap()).collect());
+        let mut terminal = Terminal::new(TestBackend::new(80, 16)).unwrap();
+        terminal.draw(|frame| state.render(frame)).unwrap();
+        let view = terminal.backend().to_string();
+        let shown = ["SPT   2 steps ", "one READ", "one STAT", "two CREATE"];
+        assert!(shown.iter().all(|text| view.contains(text)), "{view}");
+        assert!(!view.contains('%') && !view.contains("READ +"), "{view}");
     }
 
     #[test]
