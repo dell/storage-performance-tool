@@ -8,7 +8,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 
 ### Added
 
-- **Native reads of random objects** — `spt run read --random-objects` and `load.op.randomItems` work as in the Java engine, with or without workers. SPT chooses each object when its read begins, so no reads are built ahead. `spt run read` also follows `--engine-override load.op.recycle.mode=false` now.
+- **Native reads of random objects** — `spt run read --random-objects` and `load.op.randomItems` read any of the objects each time, with or without workers, as in the Java engine. Lists can also be manifests whose keys have leading or double slashes, or that name versions if `storage.object.versioning=true`. `spt run read` also follows `--engine-override load.op.recycle.mode=false` now, and reads each object once then. Unlike in v5, workers that share a count leave none of them out.
 
 - **Native operation traces** — With or without workers, `output.metrics.trace.persist=true` writes a row for each request to `op.trace.csv`, in v5's columns, for every kind of load except standalone DELETE, and `output.metrics.timing.persist=true` the latency and duration of each successful operation to `timing.metrics.log`. Both are in the directory of the step, and for v5's `/tmp/spt/timingMetrics_ID` this is a new place. See [traces](rust/README.md#write-down-every-request).
 

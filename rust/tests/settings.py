@@ -701,6 +701,24 @@ def workers_choose_from_their_own_objects(run, work):
         for limit in random[1], "--load-step-limit-time=5s":
             r = run(on("read", two, None, random[0], limit, *workers.args), objects=everything)
             assert r.code == 1 and "load.op.randomItems needs an object for each worker" in r.output and not r.count["GET"], r.output
+            # The controller knows before the step has a directory.
+            assert not r.steps, r.steps
+
+
+@case
+def workers_leave_no_object_out(run, work):
+    with fleet(work) as workers:
+        for n, op in (6, "read"), (7, "read"), (7, "stat"), (8, "read"):
+            everything = stored(n)
+            items, (out,) = listed(work, everything, f"{op}-{n}"), names(work, f"out-{op}-{n}")
+            r = run(on(op, items, out, "--load-op-limit-count=7", *workers.args), objects=everything, mode=Faults(lambda *_: None))
+            asked = r.server.mode.attempts("GET" if op == "read" else "HEAD")
+            assert r.code == 0 and r.done()[0] == min(n, 7) == len(rows(out)) == len(asked) and set(asked.values()) == {1}, (n, op, r.output, asked)
+        # Nor do the later loads of a pipeline, whether the first one has a count or not.
+        items = listed(work, everything := stored(7), "pipeline")
+        for count in 7, 0:
+            r = run(stages.script(work, "Pipeline", [load("read", count, input=file(items)), load("delete", 7)], *workers.args), objects=everything)
+            assert r.code == 0 and r.succeeded() == [("READ", 7), ("DELETE", 7)] and not r.objects, (count, r.output, r.succeeded())
 
 
 @case

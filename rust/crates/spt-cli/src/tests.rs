@@ -429,6 +429,8 @@ fn a_read_repeats_its_objects_unless_told_otherwise() {
             (String::new(), true),
             (format!("{recycle}=false"), false),
             (format!("{recycle}=FALSE"), false),
+            (format!("{recycle}=\"false\""), false),
+            (format!("{recycle}='false'"), false),
             (format!("{recycle}=true"), true),
             (format!("{recycle}=false {recycle}=true"), true),
         ] {
@@ -437,9 +439,15 @@ fn a_read_repeats_its_objects_unless_told_otherwise() {
                 (json!(mode), json!(null))
             );
         }
+        let random = format!("{files} --random-objects=false");
+        assert_eq!(read(&random), (json!(true), json!(null)));
         let random = format!("{files} --random-objects");
         assert_eq!(read(&random), (json!(false), json!(true)));
         let random = format!("{random} {recycle}=false");
+        assert_eq!(read(&random), (json!(false), json!(true)));
+        // The last one counts, whatever its name.
+        let shuffle = "--engine-override load.op.shuffle=true --engine-override";
+        let random = format!("{random} {shuffle} load-generator-shuffle=false");
         assert_eq!(read(&random), (json!(false), json!(true)));
     }
     let seeded = run("run read -n 5 --random-objects --cleanup");
@@ -454,6 +462,8 @@ fn a_read_repeats_its_objects_unless_told_otherwise() {
             "already choose their objects",
         ),
         ("write --random-objects", "not supported for write"),
+        ("write --random-objects=false", "not supported for write"),
+        ("mixed -d 1s --random-objects=false", "already choose"),
         ("list --random-objects", "not supported for list"),
         (
             "read-verify --random-objects",
@@ -461,6 +471,10 @@ fn a_read_repeats_its_objects_unless_told_otherwise() {
         ),
         (
             "read --random-objects --engine-override load.op.shuffle=true",
+            "load.op.shuffle=true",
+        ),
+        (
+            "read --random-objects --engine-override load-generator-shuffle=true",
             "load.op.shuffle=true",
         ),
         (

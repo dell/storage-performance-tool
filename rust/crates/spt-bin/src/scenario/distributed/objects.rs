@@ -31,7 +31,9 @@ impl Objects {
     /// same files. `v` has the settings of all of them together.
     pub fn of(load: ValidatedLoad, v: &Value, n: usize) -> Result<Self, String> {
         let buckets = load.target.is_some();
-        let all = settings::limits(v)?.count.filter(|_| load.mixed.is_none());
+        let some = load.mixed.is_none() && !load.random;
+        let all = settings::limits(v)?.count.filter(|_| some);
+        let random = load.random && !load.is_disabled();
         let search = load.search.map(|search| search.for_workers(all, n));
         let (op, mock_root) = (load.op, load.mock_root);
         let listed = load.output.is_some() && load.integrity.is_none();
@@ -56,7 +58,7 @@ impl Objects {
                     files: [file.map(PathBuf::from), None],
                     lists: [Some(load.items), None],
                     buckets,
-                    each_reads: false,
+                    each_reads: random,
                     op,
                     mock_root,
                     listed,
@@ -139,6 +141,9 @@ impl Objects {
                 }
             }
         };
+        if self.each_reads && shares.iter().any(|share| share.description().rows == 0) {
+            return Err(Random::NO_OBJECTS.into());
+        }
         Ok([Some(shares), None])
     }
 

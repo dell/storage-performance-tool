@@ -503,7 +503,8 @@ starts, and chooses the names that start with `item.naming.prefix`.
 - READ, UPDATE, STAT, DELETE and NOOP work on these objects, and so do the first load of a
   pipeline, the loads of a weighted step, and the objects that a mixed step reads. With [workers](#run-a-distributed-step), the
   controller lists them and deals them out.
-- The listing ends at `load.op.limit.count` objects. Steps that repeat them only repeat these.
+- The listing ends at `load.op.limit.count` objects. Steps that repeat them only repeat these. Mixed
+  steps and [`load.op.randomItems`](#change-the-order-or-the-list) use all there are.
 - As in v5, the name of an object of SPT says where its data begins, if `item.naming.radix` is the
   one of the step that made it. So `item.data.verify=true` works, but not after an UPDATE of
   some of its data, or with other names. Without the comparison, the data of other names begins at 0 in the output list,
@@ -847,7 +848,7 @@ about that after a mixed step.
   limit ends the load. With workers each one takes objects from its own share, and needs at
   least one. The list in `item.output.file` has a row for every successful operation. The setting is refused with
   `load.op.recycle.mode`, `load.op.shuffle`, metadata mode and a manifest that names versions
-  (unless `storage.object.versioning=true`), and for the loads of a pipeline. In a mixed step
+  (unless `storage.object.versioning=true`), and for the loads of a pipeline of several. In a mixed step
   it changes nothing, as its reads always do this.
 - A load that repeats its objects lists each of them once in `item.output.file`. With
   `load.op.output.duplicates=true` it has a row for every successful operation. Loads that change data
@@ -1579,7 +1580,10 @@ failures. The first admitted host in input order is the Entry Node.
 After admission the set stays fixed. A lost participant fails the run
 even if enough other workers remain. Concurrency applies to each worker.
 The controller splits counts, rates and size limits, distributes input rows
-in round-robin order and joins successful item lists in worker order. A step
+in round-robin order and joins successful item lists in worker order. A load
+that uses each object of a list once gets a count that is split like the list.
+In v5 such a load can leave out some objects although its count is high enough,
+for example one of 6 objects for a count of 7 with 3 workers. A step
 that verifies integrity sorts them instead. Each worker stops at its own
 share of a [size limit](#size-limits). One worker without byte progress
 fails the step. A counted recycling read needs at least one input row per

@@ -172,6 +172,26 @@ def a_step_finds_its_objects(run, work):
 
 
 @case
+def a_read_of_any_object_finds_all_of_them(run, work):
+    objects = stored(1200)
+    random = ["--load-op-randomItems=true", "--load-op-limit-count=30"]
+    directory = work.with_name(f"{work.name}-files")
+    directory.mkdir()
+    for i in range(300):
+        (directory / f"{i:04}").write_bytes(b"x")
+    with fleet(work) as workers:
+        for more in [], workers.args:
+            r = run(engine("read", *random, *more), objects=objects)
+            asked = [path for kind, path, *_ in r.log if kind == "GET AT"]
+            # Each comes from the first 30 with a chance of 1 in 40.
+            assert r.code == 0 and r.done()[:2] == (30, 0) and r.count["LIST"] == 2, (r.output, r.count)
+            assert len(asked) == 30 and sum(path in sorted(objects)[:30] for path in asked) < 15, asked
+    out, = names(work, "out")
+    r = run(engine("read", *random, "--storage-driver-type=fs", f"--item-output-file={out}", path=directory))
+    assert r.code == 0 and len(rows(out)) == 30 and len({row[0] for row in rows(out)}) > 20, (r.output, rows(out))
+
+
+@case
 def names_tell_what_the_objects_have(run, work):
     out, = names(work, "out")
     for more in ([], ["--item-naming-type=serial", "--item-naming-radix=16"]):

@@ -1,5 +1,6 @@
 use clap::{Parser, ValueEnum};
 use std::{
+    borrow::Cow,
     collections::HashMap,
     env,
     fs::File,
@@ -166,7 +167,7 @@ pub(super) struct Flags {
     /// Read any of the objects each time, also one that was read or has failed before.
     /// With workers, each one chooses from its share of them.
     #[arg(long)]
-    pub random_objects: bool,
+    pub random_objects: Option<bool>,
     /// Repeatable engine setting, path=value.
     #[arg(long)]
     pub engine_override: Vec<String>,
@@ -291,6 +292,21 @@ const MAPS: [&str; 3] = [
     "storage.object.tagging.tags.",
 ];
 
+/// The text of a value that is in quotes as a whole. To v5 the values are YAML.
+fn unquoted(value: &str) -> Cow<'_, str> {
+    let text = value.trim();
+    let inner = text.strip_prefix('\'');
+    if let Some(inner) = inner.and_then(|s| s.strip_suffix('\''))
+        && !inner.replace("''", "").contains('\'')
+    {
+        return inner.replace("''", "'").into();
+    }
+    match serde_json::from_str::<String>(text) {
+        Ok(text) => text.into(),
+        Err(_) => value.into(),
+    }
+}
+
 pub fn overrides(values: &[String]) -> Result<Vec<String>, String> {
     values
         .iter()
@@ -330,6 +346,7 @@ pub fn overrides(values: &[String]) -> Result<Vec<String>, String> {
                 );
             }
             let entry = if map.is_some() { "-" } else { "" };
+            let value = unquoted(value);
             Ok(format!("--{path}{entry}{name}={value}"))
         })
         .collect()

@@ -57,7 +57,10 @@ def example(path, steps=(), refused=None, shorter=(), args=(), endless=False, mo
         assert r.code == (1 if refused or endless or damaged else 0), (r.code, r.output)
         for text in [refused or "", "run cancelled" if endless else ""]:
             assert text in r.output, r.output
-        done = [json.loads((step / "custody.json").read_text()) for step in r.steps]
+        # One can still get ready when the end comes.
+        begun = [step for step in r.steps if (step / "custody.json").exists()]
+        assert len(r.steps) - len(begun) <= bool(endless), (begun, r.steps, r.output)
+        done = [json.loads((step / "custody.json").read_text()) for step in begun]
         # Some steps do not wait for their last operations.
         assert all(step["unresolved"] == step.get("cut", 0) for step in done), done
         found = [step["accepted"] for step in done]

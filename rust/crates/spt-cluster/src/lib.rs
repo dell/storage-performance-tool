@@ -41,6 +41,12 @@ impl<'a> LinearPlan<'a> {
     /// Call after resolving the step id and overlays, before worker startup.
     /// The caller still validates each participant's driver and runtime limits.
     pub fn new(base: &'a Config) -> Result<Self, &'static str> {
+        Self::after(base, base)
+    }
+
+    /// The same for a load that gets its objects from others, of which this is
+    /// the `first`. As many have to get to this load as the first one works on.
+    pub fn after(base: &'a Config, first: &Config) -> Result<Self, &'static str> {
         let v = base.values();
         let mut nodes = Nodes::parse(v)?;
         let op = &v["load"]["op"];
@@ -64,7 +70,8 @@ impl<'a> LinearPlan<'a> {
         if total > 0 && total < n {
             return Err("operation count is below the Engine Participant count");
         }
-        let count = Split::new(total, n, exact || empty_tail(total, n));
+        let balanced = exact || once_each(first.values()) || empty_tail(total, n);
+        let count = Split::new(total, n, balanced);
         let failures = limit["fail"]["count"]
             .as_u64()
             .ok_or("invalid failure limit")?;
@@ -260,12 +267,22 @@ impl<'a> LinearPlan<'a> {
     }
 }
 
+/// Whether the load takes each object of a list once. The participants get its
+/// rows in turn, so only a balanced count has as many operations as rows for
+/// each of them. With Java's split some rows could stay without their turn.
+fn once_each(v: &serde_json::Value) -> bool {
+    let input = &v["item"]["input"];
+    let given = |name: &str| input[name].as_str().is_some_and(|s| !s.is_empty());
+    (given("file") || given("path")) && v["load"]["op"]["recycle"]["mode"] != true
+}
+
 fn empty_tail(total: u64, n: u64) -> bool {
     total > 0 && (n - 1) * total.div_ceil(n) >= total
 }
 
 // Java's ceiling split keeps the original shares whenever every slice
-// gets work. For exact output or an empty tail the first r slices get q+1.
+// gets work. For exact output, a list whose objects get one operation each or
+// an empty tail the first r slices get q+1.
 struct Split {
     total: u64,
     share: u64,

@@ -106,8 +106,9 @@ CLI selections with engine interface overrides.
 
 Use one `--engine-override path=value` per setting or separate environment
 entries with semicolons or newlines. These are scalar or comma-list engine
-setters. The CLI converts dotted paths to dashed paths and leaves value coercion
-and expression evaluation to the engine. Whole YAML map replacements are
+setters. The CLI converts dotted paths to dashed paths, takes the quotes off a
+value that is in quotes as a whole, and leaves value coercion and expression
+evaluation to the engine. Whole YAML map replacements are
 outside this slice.
 
 For inventory reads, `--shuffle` randomizes selection within batches of up to
@@ -119,7 +120,9 @@ Concurrent requests may complete in a different order.
 `--random-objects` lets each read take [any of the objects](../../README.md#change-the-order-or-the-list)
 instead. It cannot be used with `--shuffle`, nor with an override that turns on
 `load.op.shuffle` or `load.op.recycle.mode`. SPT refuses an override of
-`load.op.randomItems`, which would reach every phase of the run.
+`load.op.randomItems`, which would reach every phase of the run. Only a script of
+your own (`--scenario`) takes it, as any other engine setting. Its steps that
+cannot read objects at random fail then.
 
 With `--range-size`, the read phase requests only a part of each object. See
 [ranges](../../README.md#read-a-part-of-each-object).
@@ -165,7 +168,8 @@ deletion of the supplied inventory**, even if the read count is smaller.
 The inventory path is `<home_dir>/log/<create-or-seed-id>/items.csv`.
 A seed uses `PreconditionLoad`. Both timed and counted `ReadLoad` steps set
 `load.op.recycle.mode` as in the v5.17.5 templates, and an override of it with
-`false` has the read end after one pass. Only the requested limit
+`false` has the read end after one pass, in which it reads each object once
+unless the limit comes first. Only the requested limit
 is set. A final `DeleteLoad` consumes the original list without recycling.
 Existing-object phases disable bucket provisioning. When `temporary_items: Option<PathBuf>`
 is set for a write with cleanup and no `--save-items`, remove that inventory

@@ -100,7 +100,7 @@ impl Searcher {
         self
     }
 
-    /// Any object can be the next one of a mixed step.
+    /// Find all there is, however few operations the load has.
     pub fn for_all(mut self) -> Self {
         self.limit = None;
         self

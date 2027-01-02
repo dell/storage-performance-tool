@@ -146,7 +146,11 @@ pub struct Slices<'a> {
 
 impl<'a> Slices<'a> {
     pub fn new(step: &'a Resolved) -> Result<Self, StepError> {
-        let loads = step.each().iter().map(LinearPlan::new);
+        let each = step.each();
+        let loads = each.iter().map(|load| match step.kind {
+            StepKind::Pipeline => LinearPlan::after(load, &each[0]),
+            _ => LinearPlan::new(load),
+        });
         let loads = loads.collect::<Result<Vec<_>, _>>()?;
         let same = |load: &LinearPlan| load.participants() == loads[0].participants();
         if !loads.iter().all(same) {
@@ -575,7 +579,7 @@ impl Collection {
         let mut errors = File::options()
             .append(true)
             .open(self.dir.join("errors.log"))?;
-        writeln!(errors, "NIC admission failed: {reason}. No worker started.")?;
+        writeln!(errors, "No worker started: {reason}.")?;
         (0..self.slots.len()).try_for_each(|i| self.missing_paths(i))
     }
 

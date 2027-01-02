@@ -944,9 +944,10 @@ impl ValidatedLoad {
                 };
                 let into = items.copies_to();
                 let searcher = Searcher::new(v, op, search, into, limits.count, client)?;
-                Ok::<_, String>(match &mixed {
-                    Some(_) => searcher.for_all(),
-                    None => searcher,
+                // Any object can be the next one of these.
+                Ok::<_, String>(match mixed.is_some() || random {
+                    true => searcher.for_all(),
+                    false => searcher,
                 })
             })
             .transpose()?;

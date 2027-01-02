@@ -2,7 +2,10 @@ use crate::{
     Flags, Run, Step, Workload, delete, params, parts::Parts, storage::Target, verification,
 };
 use serde_json::{Value, json};
-use std::path::{Path, PathBuf};
+use std::{
+    path::{Path, PathBuf},
+    slice,
+};
 
 impl Flags {
     pub fn plan(
@@ -228,8 +231,8 @@ impl Flags {
             // for a count, unless an override says otherwise.
             let recycle = params::setting(&engine_args, "load-op-recycle-mode");
             let once = recycle.is_some_and(|mode| mode.trim().eq_ignore_ascii_case("false"));
-            step["load"]["op"]["recycle"]["mode"] = json!(!once && !self.random_objects);
-            if self.random_objects {
+            step["load"]["op"]["recycle"]["mode"] = json!(!once && !self.takes_any_object());
+            if self.takes_any_object() {
                 step["load"]["op"]["randomItems"] = json!(true);
             }
             if let Some(range) = range {
@@ -254,6 +257,11 @@ impl Flags {
         Ok(())
     }
 
+    /// Whether each read takes any of the objects.
+    pub(super) fn takes_any_object(&self) -> bool {
+        self.random_objects == Some(true)
+    }
+
     /// An override would reach every step of a run, and each object of a read
     /// at random can come again anyway.
     pub(super) fn check_random_objects(
@@ -265,7 +273,8 @@ impl Flags {
         if params::setting(overrides, SETTING).is_some() {
             return Err("the engine override load.op.randomItems would reach every step of the run. Use --random-objects with read instead".into());
         }
-        if !self.random_objects {
+        // As in v5, others refuse it with any value.
+        if self.random_objects.is_none() {
             return Ok(());
         }
         match workload {
@@ -280,15 +289,28 @@ impl Flags {
                 ));
             }
         }
+        if !self.takes_any_object() {
+            return Ok(());
+        }
         if self.shuffle {
             return Err("--random-objects cannot be used with --shuffle".into());
         }
-        for (option, path) in [
-            ("load-op-shuffle", "load.op.shuffle"),
-            ("load-op-recycle-mode", "load.op.recycle.mode"),
+        for (names, path) in [
+            (
+                &["load-op-shuffle", "load-generator-shuffle"][..],
+                "load.op.shuffle",
+            ),
+            (&["load-op-recycle-mode"], "load.op.recycle.mode"),
         ] {
-            let given = params::setting(overrides, option).unwrap_or_default();
-            if given.trim().eq_ignore_ascii_case("true") {
+            let given = overrides.iter().rev().find_map(|arg| {
+                let set = |name: &&str| params::setting(slice::from_ref(arg), name);
+                names.iter().find_map(set)
+            });
+            if given
+                .unwrap_or_default()
+                .trim()
+                .eq_ignore_ascii_case("true")
+            {
                 return Err(format!(
                     "--random-objects cannot be used with the engine override {path}=true"
                 ));

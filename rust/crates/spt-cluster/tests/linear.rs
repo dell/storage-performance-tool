@@ -325,6 +325,27 @@ fn disabled_interfaces_and_serial_seed_wrap() {
 }
 
 #[test]
+fn a_count_gives_each_row_of_a_list_its_turn() {
+    let shares = |more: &[&str]| {
+        let args = [
+            "--load-step-id=work",
+            "--load-step-node-addrs=one,two",
+            "--load-op-limit-count=10",
+        ];
+        let base = config(&[&args, more].concat());
+        let plan = LinearPlan::new(&base).unwrap();
+        let count = |i| plan.slice(i).unwrap().values()["load"]["op"]["limit"]["count"].clone();
+        (0..3).map(count).collect::<Vec<_>>()
+    };
+    let recycle = "--load-op-recycle-mode=true";
+    for input in ["--item-input-file=a.csv", "--item-input-path=/bucket"] {
+        assert_eq!(shares(&[input]), [4, 3, 3]);
+        assert_eq!(shares(&[input, recycle]), [4, 4, 2]);
+    }
+    assert_eq!(shares(&[]), [4, 4, 2]);
+}
+
+#[test]
 fn distributed_identity_and_endpoints_are_checked_before_any_slice() {
     for id in [Value::Null, json!(""), json!(" ")] {
         let mut base = config(&["--load-step-node-addrs=one,two"]);
