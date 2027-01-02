@@ -1,13 +1,12 @@
 //! Reads of a part of each object. Every read draws its own range, or all use
 //! the same one. Only an answer with exactly that range counts.
-use super::{carrier::Carrier, pace::Pace, *};
+use super::{carrier::Carrier, gone::Gone, pace::Pace, *};
 use spt_core::range::{Policy, Span};
 use spt_driver_s3::range::Reply;
 use spt_engine::Limits;
-use std::{future::pending, sync::atomic::AtomicU64};
+use std::future::pending;
 use tokio::{
     sync::watch,
-    task::yield_now,
     time::{sleep, sleep_until},
 };
 
@@ -125,73 +124,6 @@ impl Counts {
     }
 }
 
-/// As documented for v5, a load that repeats its objects does not repeat those
-/// that it could not read.
-struct Gone {
-    rows: Box<[AtomicU64]>,
-    left: AtomicU64,
-    turn: AtomicU64,
-    /// None is left.
-    all: watch::Sender<bool>,
-}
-
-impl Gone {
-    fn new(rows: u64) -> Self {
-        Self {
-            rows: (0..rows.div_ceil(64)).map(|_| AtomicU64::new(0)).collect(),
-            left: AtomicU64::new(rows),
-            turn: AtomicU64::new(0),
-            all: watch::Sender::new(false),
-        }
-    }
-
-    fn place(&self, row: u64) -> (&AtomicU64, u64) {
-        (&self.rows[(row / 64) as usize], 1 << (row % 64))
-    }
-
-    fn has(&self, row: u64) -> bool {
-        let (word, bit) = self.place(row);
-        word.load(Relaxed) & bit != 0
-    }
-
-    fn add(&self, row: u64) {
-        let (word, bit) = self.place(row);
-        if word.fetch_or(bit, Relaxed) & bit == 0 && self.left.fetch_sub(1, Relaxed) == 1 {
-            self.all.send_replace(true);
-        }
-    }
-
-    /// Wait for a turn. `false` if there is nothing to take it for.
-    async fn turn(&self, pace: &Pace) -> bool {
-        if !pace.is_limited() {
-            return true;
-        }
-        let mut all = self.all.subscribe();
-        tokio::select! {
-            biased;
-            _ = all.wait_for(|all| *all) => false,
-            () = pace.turn() => true,
-        }
-    }
-
-    /// The next index whose row is not gone.
-    async fn next(&self, row: impl Fn(u64) -> u64) -> Option<u64> {
-        let mut skipped = 0u32;
-        while self.left.load(Relaxed) > 0 {
-            let index = self.turn.fetch_add(1, Relaxed);
-            if !self.has(row(index)) {
-                return Some(index);
-            }
-            skipped += 1;
-            if skipped.is_multiple_of(1024) {
-                // The other lanes have to answer in between.
-                yield_now().await;
-            }
-        }
-        None
-    }
-}
-
 /// What the lanes of a load that reads ranges share.
 pub(crate) struct Ranges {
     settings: Settings,
@@ -227,6 +159,19 @@ impl Ranges {
         &self.settings
     }
 
+    /// Wait for a turn. `false` if there is nothing to take it for.
+    async fn turn(&self, gone: &Gone) -> bool {
+        if !self.pace.is_limited() {
+            return true;
+        }
+        let mut over = gone.watch();
+        tokio::select! {
+            biased;
+            _ = over.wait_for(|over| *over) => false,
+            () = self.pace.turn() => true,
+        }
+    }
+
     /// Wait until another read can fail without a request. A list of objects
     /// that are all too small would be over in no time otherwise, or keep the
     /// processors busy.
@@ -244,7 +189,7 @@ impl Ranges {
     /// left that it can read.
     async fn unless_over(&self, wait: impl Future<Output = ()>) -> bool {
         let mut closed = self.closed.subscribe();
-        let mut all = self.gone.as_ref().map(|gone| gone.all.subscribe());
+        let mut all = self.gone.as_ref().map(|gone| gone.watch());
         let nothing_left = async {
             match &mut all {
                 Some(all) => drop(all.wait_for(|all| *all).await),
@@ -393,7 +338,7 @@ impl<C: Carrier> Connection for Lane<C> {
         let plan = self.plan.clone();
         let ranges = plan.ranges.as_ref()?;
         let index = match &ranges.gone {
-            Some(gone) if !gone.turn(&ranges.pace).await => return None,
+            Some(gone) if !ranges.turn(gone).await => return None,
             Some(gone) => gone.next(|index| plan.row(index)).await?,
             None => {
                 ranges.pace.turn().await;
@@ -604,22 +549,5 @@ mod tests {
         let most: Vec<_> = (0..5).map(|n| backoff(n, 1.).as_millis()).collect();
         assert_eq!(most, [200, 400, 800, 1000, 1000]);
         assert_eq!(backoff(u32::MAX, 0.5), Duration::from_millis(500));
-    }
-
-    #[tokio::test]
-    async fn what_is_gone_is_left_out_until_nothing_is_left() {
-        let gone = Gone::new(70);
-        let row = |index| index % 70;
-        for lost in (0..70).filter(|row| ![3, 69].contains(row)) {
-            gone.add(lost);
-            gone.add(lost);
-        }
-        for next in [3, 69, 73, 139] {
-            assert_eq!(gone.next(row).await, Some(next));
-        }
-        gone.add(3);
-        assert_eq!(gone.next(row).await, Some(209));
-        gone.add(69);
-        assert_eq!(gone.next(row).await, None);
     }
 }

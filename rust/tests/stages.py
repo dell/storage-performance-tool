@@ -283,6 +283,42 @@ def a_repeated_object_is_listed_once(run, work):
 
 
 @case
+def a_single_load_leaves_out_what_failed(run, work):
+    everything = stored(12)
+    pool, out = listing(work, everything, everything, "pool"), work.with_name(work.name + "-out.csv")
+    gone = set(sorted(everything)[::4])
+    objects = {path: version for path, version in everything.items() if path not in gone}
+    alone = ["--load-op-type=read", "--load-op-recycle-mode=true", f"--item-input-file={pool}"]
+    _, device = fake(Run.options)
+    routes = ([], ["--storage-net-interfaces=lo"], ["--storage-driver-type=s3-aws"],
+              ["--storage-driver-type=s3-rdma", "--storage-net-interfaces=lo", "--storage-rdma-thresholdBytes=0"])
+    with fleet(work, 2) as workers:
+        for route in routes:
+            for more in ([], workers.args) if len(route) < 2 else ([],):
+                out.unlink(missing_ok=True)
+                args = [*alone, *route, *more]
+                r = run(script(work, "", [], *args, "--load-op-limit-count=100", f"--item-output-file={out}"), objects=objects, env=device)
+                seen, (row,) = Counter(requests(r, "GET")), r.rows()
+                failed = int(row["CountFail"])
+                # Another lane can ask for one of them before the first answer about it.
+                assert r.code == 0 and 3 <= failed <= 6 and int(row["CountSucc"]) == 100 - failed, (route, r.output)
+                assert sum(seen[path] for path in gone) == failed and r.custody()["stop"] == "Exhausted", seen
+                # The others take turns all the same.
+                logs = "".join(path.read_text() for path in r.steps[-1].glob("messages*.log"))
+                assert more or "3 of 12 objects were not used again" in logs, logs
+                left = [seen[path] for path in objects]
+                assert sum(left) == 100 - failed and (more or max(left) - min(left) <= 4), (route, left)
+                assert sorted(listed(out)) == sorted(objects), (route, listed(out))
+                # Without any object left, the load ends, also if it has a time limit or the lanes wait for their turns.
+                since = time.monotonic()
+                for rate in "0", "4":
+                    r = run(script(work, "", [], *args, f"--load-op-limit-rate={rate}", limits={"time": "60s"}), env=device)
+                    counts = r.custody()
+                    assert r.code == 1 and 12 <= counts["failed"] <= 20 and counts["stop"] == "Exhausted", (route, rate, r.output, counts)
+                assert time.monotonic() - since < 40, route
+
+
+@case
 def a_failure_limit_ends_the_step(run, work):
     gone = stored(5)
     read = limited(weighted("read", 50, input=file(listing(work, gone, gone, "missing"))), fail={"count": 1})

@@ -260,6 +260,7 @@ impl Shared {
         tokio::select! {
             biased;
             () = desk.closing() => {}
+            () = self.step.plan.is_used_up() => {}
             () = work => {}
         }
         self.board.end();
@@ -488,13 +489,15 @@ impl<C: Carrier + by_bucket::Located> Lane<C> {
     async fn fetch(&mut self, desk: Desk<'_>, ticket: Option<u64>) {
         let shared = self.shared.clone();
         let (plan, board) = (&shared.step.plan, &shared.board);
-        let Some(index) = ticket.or_else(|| desk.next()) else {
+        let next = ticket.or_else(|| desk.next());
+        let Some(index) = next.filter(|_| plan.goes_on()) else {
             board.end();
             board.pass();
             self.carrier.leave();
             return;
         };
         let turn = shared.stage().map(Waiting);
+        let index = plan.turn(index).await;
         let choice = plan
             .mix
             .as_ref()

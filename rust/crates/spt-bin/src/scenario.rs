@@ -5,7 +5,9 @@ use crate::{
         buckets::Targets,
         by_bucket::{self, Located},
         carrier::Carrier,
-        deletes as removal, integrity, listing, mixed, pace, ranges,
+        deletes as removal,
+        gone::Gone,
+        integrity, listing, mixed, pace, ranges,
         selecting::Selecting,
         split, stages,
         tables::Tables,
@@ -1115,7 +1117,9 @@ impl ValidatedLoad {
                 pace,
             ))
         });
+        let rows = items.len().filter(|_| repeats && stage.is_none());
         let plan = Plan {
+            gone: rows.filter(|_| ranges.is_none()).map(Gone::later),
             ranges,
             shards,
             split: payloads.split.map(split::Split::new),
@@ -1364,7 +1368,7 @@ impl PreparedStep {
         let notes = notes.chain(shards.and_then(|s| s.summary()));
         let tables = step.plan.tables.iter();
         let notes = notes.chain(tables.flat_map(|tables| tables.summary()));
-        let notes: Vec<_> = notes.chain(late).collect();
+        let notes: Vec<_> = notes.chain(late).chain(step.plan.left_out()).collect();
         artifacts::note(&step.directory, &id, &notes)
             .map_err(|_| "cannot write the notes of the step")?;
         if let Some(paths) = &paths

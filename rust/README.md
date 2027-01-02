@@ -43,6 +43,9 @@ unresolved operations, and more for [objects in parts](#store-and-read-objects-i
 and fails the run. Ctrl-C and SIGTERM request a stop. Argument errors exit 2
 and execution failures exit 1. As in v5, a step that succeeds on some requests
 and fails on others can exit 0. Inspect the failure counts before using results.
+A step that repeats its objects, such as a read with a duration, leaves out those on
+which an operation has failed, and ends once no other is left, as in v5. `messages.log`
+says how many it left out.
 A positive `--load-op-limit-fail-count=N` allows N failures and requests a
 stop on the next failure. Already running requests may still finish. Zero
 disables the limit. The next step receives only successful items. A step

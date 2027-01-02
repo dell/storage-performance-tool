@@ -255,9 +255,8 @@ impl Connection for Lane {
     const DEFER_CLAIM: bool = true;
 
     fn ready(&mut self) -> bool {
-        self.checked
-            .as_deref_mut()
-            .is_none_or(|(checker, _)| checker.ready())
+        let checked = self.checked.as_deref_mut();
+        checked.is_none_or(|(checker, _)| checker.ready()) && self.plan.goes_on()
     }
 
     fn try_acquire(&mut self) -> bool {
@@ -304,7 +303,8 @@ impl Connection for Lane {
                 )
                 .map_err(Failure::Fatal)?;
         } else {
-            (self.number, self.index) = (index, plan.row(index));
+            self.number = plan.turn(index).await;
+            self.index = plan.row(self.number);
         }
         if self.op == OpType::List {
             self.size = 0;

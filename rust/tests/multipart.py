@@ -517,6 +517,25 @@ def a_read_needs_all_its_parts(run, work):
             assert r.code == 1 and r.done()[0][:2] == (0, 9), r.output
 
 
+@case
+def a_load_repeats_only_what_it_can_read(run, work):
+    objects = stored(9, 100000)
+    for i, path in enumerate(objects):
+        if i % 3 == 0:
+            objects[path] = [("", b"x" * 10, {})]
+    gone = sorted(objects)[3:5]
+    left = {path: v for path, v in objects.items() if path not in gone}
+    again = lambda *args: read(work, objects, "--load-op-recycle-mode=true", *args)
+    for more in ([], LO):
+        for rate in "0", "60":
+            r = run(again("--load-op-limit-count=60", f"--load-op-limit-rate={rate}", *more), objects=left)
+            counts = r.custody()
+            assert r.code == 0 and counts["accepted"] + counts["failed"] == 60 and 2 <= counts["failed"] <= 8, (r.output, counts)
+            r = run(again("--load-step-limit-time=60s", f"--load-op-limit-rate={rate}", *more))
+            counts = r.custody()
+            assert r.code == 1 and counts["stop"] == "Exhausted" and 9 <= counts["failed"] <= 40, (r.output, counts)
+
+
 def drawn_out(late=lambda number, seconds: number >= 9):
     """The parts of each object take so long from that one on that no step has time for all of them."""
     begun, slow = [], {}

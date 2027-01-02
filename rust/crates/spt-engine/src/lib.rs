@@ -140,8 +140,8 @@ pub trait Connection {
     }
 
     /// Secure the work of the next operation before it is claimed. `false`
-    /// ends the lane. Only for steps whose operations lead to further ones,
-    /// so that no count is known in advance.
+    /// ends the lane. Only for steps that do not know in advance how many
+    /// operations they have. This can be called several times for one.
     #[inline(always)]
     fn ready(&mut self) -> bool {
         true
@@ -542,9 +542,11 @@ async fn lane<W: Workload>(
         if state.limits.rate > 0.0 {
             let seconds = turn as f64 / state.limits.rate;
             while seconds > since.elapsed().as_secs_f64() {
+                // Others can also have found out that nothing is left.
                 if state.stopping.load(Relaxed)
                     || state.fatal.load(Relaxed)
                     || state.limit_reached()
+                    || !client.ready()
                 {
                     return;
                 }

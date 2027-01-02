@@ -4,6 +4,7 @@ pub(crate) mod by_bucket;
 pub(crate) mod carrier;
 pub(crate) mod deletes;
 pub(crate) mod files;
+pub(crate) mod gone;
 pub(crate) mod integrity;
 pub(crate) mod listing;
 pub(crate) mod mixed;
@@ -62,6 +63,9 @@ pub struct Plan {
     pub mix: Option<mixed::Mix>,
     /// Only if the step has several loads.
     pub stage: Option<stages::Stage>,
+    /// Only if the load repeats its objects and has none of its own ways to
+    /// choose the next one.
+    pub gone: Option<gone::Gone>,
     /// Only for reads of a part of each object.
     pub ranges: Option<ranges::Ranges>,
     /// Only for a step that deletes many objects with one request.
@@ -82,6 +86,43 @@ impl Plan {
         self.shuffle
             .as_ref()
             .map_or(index, |order| order.row(index))
+    }
+
+    /// Whether an object is left for another operation.
+    #[inline(always)]
+    fn goes_on(&self) -> bool {
+        self.gone.as_ref().is_none_or(|gone| !gone.is_over())
+    }
+
+    /// What a load that repeats its objects has left out of them.
+    pub fn left_out(&self) -> Option<crate::artifacts::Note> {
+        let (lost, all) = self.gone.as_ref()?.lost()?;
+        let text = format!(
+            "{lost} of {all} objects were not used again after an operation on them that had not succeeded"
+        );
+        Some(("WARN", text))
+    }
+
+    /// Wait until no object is left for another operation, if that can be.
+    async fn is_used_up(&self) {
+        match &self.gone {
+            Some(gone) => drop(gone.watch().wait_for(|over| *over).await),
+            None => std::future::pending().await,
+        }
+    }
+
+    /// The index of an operation, or another one in its place if objects are
+    /// gone. If the last of them is lost at that moment, the operation fails
+    /// on it again, as it has begun.
+    #[inline(always)]
+    async fn turn(&self, index: u64) -> u64 {
+        match &self.gone {
+            Some(gone) if gone.replaces(index) => {
+                let next = Box::pin(gone.next(|index| self.row(index)));
+                next.await.unwrap_or(index)
+            }
+            _ => index,
+        }
     }
 
     /// Write the item at `row` to `output`, on which the operation with this
@@ -118,6 +159,9 @@ impl Plan {
     #[cold]
     fn lose(&self, index: u64, row: u64) {
         self.repeated(index, row, false);
+        if let Some(gone) = &self.gone {
+            gone.add(row);
+        }
     }
 
     fn repeated(&self, index: u64, row: u64, succeeded: bool) {
@@ -250,6 +294,10 @@ impl carrier::Direct for Lane {
 }
 
 impl Connection for Lane {
+    fn ready(&mut self) -> bool {
+        self.plan.goes_on()
+    }
+
     /// Only for [selecting::Lane].
     async fn prepare(&mut self, _: u64) -> Result<(), Failure> {
         prepare(&mut self.client).await
@@ -261,6 +309,7 @@ impl Connection for Lane {
 
     async fn issue(&mut self, index: u64) -> Result<Sample, Failure> {
         let plan = &self.plan;
+        let index = plan.turn(index).await;
         let row = plan.row(index);
         let unfinished = Unfinished(plan, index, row);
         let special = self.client.as_ref().is_some_and(Client::is_special);
