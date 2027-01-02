@@ -53,8 +53,8 @@ class Storage(data.Parts, options.Storage, listing.Storage):
         # The SDK has no length for a request without content.
         assert self.headers["Content-Length"] in ("0", None) and self.headers["Range"] is None, self.headers.items()
         # Everything is encoded, except what separates the parts of the path.
-        # v5 leaves two signs as they are.
-        plain = "" if self.server.sorts else "+="
+        # v5 leaves some signs as they are.
+        plain = "" if self.server.sorts else "+=&"
         assert re.fullmatch(rf"/[^/?]+/[A-Za-z0-9/._~%{plain}-]+(\?versionId=[A-Za-z0-9._~%-]+)?", source), source
         place, _, query = source.partition("?")
         version = parse_qs(query).get("versionId", [""])[0]
