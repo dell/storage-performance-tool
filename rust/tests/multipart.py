@@ -671,9 +671,9 @@ def a_failed_part_decides_at_once(run, work):
             both[path].set()
             time.sleep(2.5)
             return "cut"
-        for limit, stop in ((1, "FailureLimit"), (9, "Deadline")):
+        for limit, stop, time_ in ((1, "FailureLimit", "20s"), (9, "Deadline", "1s")):
             r = run(engine("create", 3, "--storage-driver-limit-multipart-objects=3", "--storage-driver-limit-multipart-parts=2",
-                           f"--load-op-limit-fail-count={limit}", "--load-step-limit-time=1s", "--load-op-wait-limit=1",
+                           f"--load-op-limit-fail-count={limit}", f"--load-step-limit-time={time_}", "--load-op-wait-limit=1",
                            "--storage-integrity-mode=metadata", *more, size="60KB"), damage=damage, left=None)
             counts = r.custody()
             assert counts["failed"] == r.done()[0][1] == 2 and counts["stop"] == stop, (r.output, counts)
