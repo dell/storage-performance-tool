@@ -1659,7 +1659,12 @@ impl PreparedStep {
         let flushed = step.plan.conclude();
         let listing = evidence.as_ref().and_then(|e| e.listing.as_ref());
         let pages = || Some(step.plan.shards.as_ref()?.found());
-        let found = listing.map(listing::Listing::found).or_else(pages);
+        let mut found = listing.map(listing::Listing::found).or_else(pages);
+        let ended = report.stop == Stop::Exhausted && report.totals.failed == 0;
+        let gap = listing.filter(|_| ended).and_then(listing::Listing::gap);
+        if let Some(found) = &mut found {
+            found.gap = gap.is_some();
+        }
         let load = artifacts::Finished {
             step: &step,
             redacted: &redacted,
@@ -1680,12 +1685,7 @@ impl PreparedStep {
         // The metrics of a listing count what its pages named.
         let expected = found.map_or(Some(totals.accepted), |found| found.entries());
         let reconciled = report.is_reconciled() && (Some(ok), failed) == (expected, totals.failed);
-        if let Some(listing) = listing
-            && reconciled
-            && report.stop == Stop::Exhausted
-            && failed == 0
-            && let Some(reason) = listing.gap()
-        {
+        if reconciled && let Some(reason) = gap {
             report.error.get_or_insert(reason.into());
         }
         if listing.is_some() && report.stop == Stop::Script {

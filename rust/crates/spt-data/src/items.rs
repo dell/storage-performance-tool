@@ -650,8 +650,9 @@ impl ItemPlan {
             Input::Generated(names) => names.prefix(),
             _ => "",
         };
+        // The rest of a name decides whether it has the whole path.
         let mut path = String::new();
-        local_path(&mut path, &self.paths, true, prefix);
+        local_path(&mut path, &self.paths, true, &format!("{prefix}0"));
         let marks = MARKERS.iter().filter_map(|marker| path.find(*marker));
         path.truncate(marks.min().unwrap_or(path.len()));
         path.truncate(path.rfind('/')? + 1);

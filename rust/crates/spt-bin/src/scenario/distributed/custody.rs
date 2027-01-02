@@ -186,6 +186,7 @@ impl Counts {
             let add = |a: u64, b: u64| a.checked_add(b).ok_or("fleet custody overflow");
             total.objects = add(total.objects, found.objects)?;
             total.delete_markers = add(total.delete_markers, found.delete_markers)?;
+            total.gap |= found.gap;
         }
         Ok(())
     }
@@ -417,6 +418,7 @@ mod tests {
             found: Some(Found {
                 objects,
                 delete_markers,
+                gap: false,
             }),
             ..Default::default()
         };

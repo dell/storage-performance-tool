@@ -104,21 +104,36 @@ pub(crate) fn check_outputs<'a>(
     Ok(())
 }
 
+/// Where a path leads from a directory, by at most so many more `links` to what
+/// is not there. What is there can have another path than the one that leads to
+/// it. What is not there yet can have a `..` after it, and links lead to it too.
+fn lead(from: PathBuf, path: &Path, links: &mut u8) -> PathBuf {
+    path.components().fold(from, |mut real, part| {
+        match part {
+            Component::ParentDir => {
+                real.pop();
+            }
+            part => real.push(part),
+        }
+        if let Ok(known) = real.canonicalize() {
+            return known;
+        }
+        match real.read_link() {
+            Ok(target) if *links > 0 => {
+                *links -= 1;
+                real.pop();
+                lead(real, &target, links)
+            }
+            _ => real,
+        }
+    })
+}
+
 /// Refuse a directory for the files of a load that holds the results of the steps.
 pub(crate) fn check_directory(home: &Path, files: &str) -> Result<(), String> {
-    // What is there can have another path than the one that leads to it, and what
-    // is not there yet can have a `..` after it.
     let real = |path: &Path| {
         let path = std::path::absolute(path).unwrap_or_else(|_| path.to_owned());
-        path.components().fold(PathBuf::new(), |mut real, part| {
-            match part {
-                Component::ParentDir => {
-                    real.pop();
-                }
-                part => real.push(part),
-            }
-            real.canonicalize().unwrap_or(real)
-        })
+        lead(PathBuf::new(), &path, &mut 40)
     };
     if real(Path::new(files)).starts_with(real(&home.join("log"))) {
         return Err("item.output.path cannot be a directory for the results of the steps".into());

@@ -290,6 +290,7 @@ impl Shards {
         let found = Found {
             objects: page.entries.len() as u64,
             delete_markers: page.delete_markers,
+            gap: false,
         };
         let names = found.objects + found.delete_markers;
         let mut state = self.state();

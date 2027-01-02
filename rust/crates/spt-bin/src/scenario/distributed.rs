@@ -1029,7 +1029,7 @@ impl Collection {
             }
         }
         // The other results are on disk, so that a failure here hides none.
-        let mut unproven = None;
+        let (mut unproven, mut beside) = (None, None);
         if let Some(deletes) = &self.deletes {
             let stopped = cancelled || (complete && stopped);
             let place = (&**dir, &**id);
@@ -1056,7 +1056,11 @@ impl Collection {
             if let Err(reason) = integrity::merge(settings, op, dir, manifest, proofs, &end, cancel)
             {
                 writeln!(errors, "{reason}")?;
-                unproven = good.then_some(reason);
+                match good {
+                    true => unproven = Some(reason),
+                    // It is no news that a run which was stopped has none.
+                    false => beside = (!stopped && !cancelled).then_some(reason),
+                }
                 good = false;
             }
         }
@@ -1113,7 +1117,10 @@ impl Collection {
             if let Err(reason) = &result {
                 writeln!(errors, "{reason}")?;
             }
-            Ok(result)
+            Ok(match beside {
+                Some(other) => result.map_err(|reason| format!("{reason}; {other}")),
+                None => result,
+            })
         }
     }
 }

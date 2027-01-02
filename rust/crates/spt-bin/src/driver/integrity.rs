@@ -1233,6 +1233,7 @@ impl Checker {
             Found {
                 objects,
                 delete_markers,
+                ..
             },
             rest,
         ) = listing.advance(part, page);
