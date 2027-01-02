@@ -562,7 +562,7 @@ OTHERS = {
             "a-lane-that-waits-takes-all-paths"],
     mixed: ["bound-paths-do-the-same", "a-refused-payload-never-reaches-an-object-to-read"],
     multipart: ["parts-go-over-rdma", "the-command-stores-and-reads-parts", "settings-are-checked-before-any-request",
-                "every-part-has-its-checksum", "the-limits-bound-what-is-under-way",
+                "every-part-has-its-checksum", "the-limits-bound-what-is-under-way", "a-lane-keeps-the-object-that-it-has-chosen",
                 # The SDK shows an answer only when it is complete.
                 "an-id-that-has-arrived-is-known"],
     options: ["headers-go-with-every-request", "arguments-go-with-objects-and-buckets", "expressions-give-each-request-its-own",
