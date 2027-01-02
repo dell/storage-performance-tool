@@ -118,6 +118,28 @@ def a_scenario_repeats_the_same_operations(run, work):
 
 
 @case
+def a_list_of_the_user_stays_where_it_is(run, work):
+    """Another results directory can have another list with the same name."""
+    def lists(directory):
+        for name, key in (("first", "mine"), ("again", "other")):
+            (directory / name).mkdir()
+            (directory / name / "items.csv").write_text(f"/fixture/{key},0,1,0/0\n")
+    kinds = (["read", "-n", "4", "--items-file=first/items.csv", "--read-phase-pause-seconds=1", "--cleanup"],
+             ["mixed", "-d", "1s", "--delete-items-file=first/items.csv", "--read-items-file=first/items.csv", "--stat-distrib=0",
+              "--get-distrib=0", "--put-distrib=50", "--delete-distrib=50"])
+    for kind in kinds:
+        objects = {f"/fixture/{key}": [("", b"x", {})] for key in ("mine", "other")}
+        with storage(objects, handler=mixed.Storage) as server:
+            target = ["-b", "fixture", "-e", f"http://127.0.0.1:{server.server_port}"]
+            r = run(["run", *kind, "-o", "1KB", "--log-dir=first", *target, "--generate-only"], before=lists).end()
+            (path,) = r.work.glob("*.js")
+            command = re.search(r"^// (spt engine .*)$", path.read_text(), re.M)[1]
+            run(command.replace("--log-dir=first", "--log-dir=again"), directory=r.work, shell=True).end()
+            assert (r.work / "again/log").is_dir() and "/fixture/other" in server.objects, server.log
+            assert "/fixture/mine" not in server.objects, server.log
+
+
+@case
 def the_scenario_of_a_run_can_be_kept(run, work):
     r = run(["run", "mock", "-n", "50", "--keep-scenario", "--headless"]).end()
     (path,) = r.work.glob("*.js")
@@ -170,12 +192,14 @@ def a_trace_replaces_nothing_but_a_trace(run, work):
         os.link(directory / "a.js", directory / "hard")
         os.mkfifo(directory / "pipe")
         (directory / "old").write_text("# Trace file: old\n# Generated: 2026-01-01 00:00:00\n")
-        (directory / "hosts").write_text("Multi-Host Headless Mode Trace - 2 hosts\n")
+        (directory / "hosts").write_text("Multi-Host Headless Mode Trace - 2 hosts\nStarted: 2026-01-01 00:00:00\n")
+        (directory / "screen").write_text("# TUI trace file: screen\n# Generated: 2026-01-01 00:00:00\n# Command: spt\n")
+        (directory / "settings.yaml").write_text("# Trace file: logs/client.log\ntrace: logs/client.log\n")
         (directory / "backup.log").write_text("[2026-12-31 21:14:53.042] [backup] disk error\n")
         (directory / "almost").write_text(TITLE + " and more\n")
-        (directory / "empty").touch()
+        (directory / "empty").touch(0o200)
     r = run(args, before=files).end()
-    for name in ("a.js", "link", "hard", "backup.log", "almost"):
+    for name in ("a.js", "link", "hard", "backup.log", "almost", "settings.yaml"):
         for more in ([], ["--trace-append"]):
             again = run([*args, f"--trace-file={name}", *more], directory=r.work).end(1)
             assert again.output == f"spt: cannot open the trace file {name}: it exists and is no trace, so choose another name\n", again.output
@@ -183,12 +207,19 @@ def a_trace_replaces_nothing_but_a_trace(run, work):
     again = run([*args, "--trace-file=pipe"], directory=r.work).end(1)
     assert "cannot open the trace file pipe: No such device" in again.output, again.output
     # Those of v5 are traces too.
-    for name in ("old", "hosts", "empty", "empty"):
+    for name in ("old", "hosts", "screen", "empty", "empty"):
         run([*args, f"--trace-file={name}"], directory=r.work).end()
+        (r.work / name).chmod(0o600)
         title, *lines = (r.work / name).read_text().splitlines()
         assert title == TITLE and lines and all(map(LINE.fullmatch, lines)), (title, lines)
     again = run([*args, "--trace-file=/dev/full"], directory=r.work).end()
     assert again.output.count("Warning: the trace file ends here: No space left") == 1, again.output
+    # Somebody has opened a pipe, and reads nothing.
+    with open(os.open(r.work / "pipe", os.O_RDWR | os.O_NONBLOCK), "wb", buffering=0) as pipe:
+        while pipe.write(b"x" * 4096):
+            pass
+        again = run([*args, "--trace-file=pipe"], directory=r.work).end()
+        assert (r.work / "results").is_dir(), again.output
 
 
 @case

@@ -242,12 +242,12 @@ pub(super) fn worst(stops: impl Iterator<Item = Stop>) -> Stop {
 
 /// Create a directory for each of `ids` that is not the one of the step, which
 /// a weighted load can have. None of the item `lists` can be a result file in
-/// any of them.
+/// any of them, and neither can the record of one that has a record.
 pub(super) fn open_beside<'a>(
     dir: &Path,
     step: &str,
     ids: impl Iterator<Item = &'a String>,
-    lists: impl Iterator<Item = &'a Path>,
+    lists: impl Iterator<Item = (&'a Path, bool)>,
     documents: &[Value],
 ) -> Result<Vec<(String, PathBuf)>, String> {
     let mut beside: Vec<(String, PathBuf)> = Vec::new();

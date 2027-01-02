@@ -3,6 +3,7 @@ use super::*;
 use serde_json::Value;
 use spt_cli::{Generated, Run, Step, verify::Verify};
 use std::{
+    collections::HashSet,
     fmt::Write as _,
     fs::OpenOptions,
     io::{self, Write as _},
@@ -52,13 +53,45 @@ fn text(run: &Run, command: &str, distributed: bool) -> String {
     if distributed && !run.host_interfaces.is_empty() {
         note("The network interfaces of single hosts are not in here.");
     }
+    let own = Own::of(run);
     for step in &run.steps {
-        append(&mut text, step, &run.output);
+        append(&mut text, step, &own);
     }
     text
 }
 
-fn append(text: &mut String, step: &Step, results: &Path) {
+/// The files that a run makes. Its user can have others in the same directory.
+struct Own<'a> {
+    results: &'a Path,
+    lists: HashSet<&'a Path>,
+    /// Each step finds its own one missing.
+    steps: Vec<PathBuf>,
+}
+
+impl<'a> Own<'a> {
+    fn of(run: &'a Run) -> Self {
+        let settings = run
+            .steps
+            .iter()
+            .flat_map(|step| std::iter::once(&step.overlay).chain(&step.loads));
+        let list = |v: &'a Value| v["item"]["output"]["file"].as_str();
+        let id = |v: &Value| Some(v["load"]["step"]["id"].as_str()?.to_owned());
+        let logs = run.output.join("log");
+        Self {
+            results: &run.output,
+            lists: settings.clone().filter_map(list).map(Path::new).collect(),
+            steps: settings.filter_map(id).map(|id| logs.join(id)).collect(),
+        }
+    }
+
+    /// Where the run makes this file in the directory of its results.
+    fn place<'p>(&self, file: &'p Path) -> Option<&'p Path> {
+        let own = self.lists.contains(file) || self.steps.iter().any(|dir| file.starts_with(dir));
+        file.strip_prefix(self.results).ok().filter(|_| own)
+    }
+}
+
+fn append(text: &mut String, step: &Step, own: &Own<'_>) {
     text.push('\n');
     if step.pause_seconds > 0 {
         let _ = writeln!(text, "spt.sleep({});", step.pause_seconds * 1000);
@@ -69,45 +102,39 @@ fn append(text: &mut String, step: &Step, results: &Path) {
     if step.optional.is_some() {
         text.push_str("// spt run leaves this out if there is no object in the list.\n");
     }
-    let _ = write!(
-        text,
-        "{}.config({})",
-        step.class,
-        code(&step.overlay, results)
-    );
+    let _ = write!(text, "{}.config({})", step.class, code(&step.overlay, own));
     for load in &step.loads {
-        let _ = write!(text, ".append({})", code(load, results));
+        let _ = write!(text, ".append({})", code(load, own));
     }
     text.push_str(".run();\n");
 }
 
-/// Settings as JavaScript. Files of the run are in whatever directory the
-/// scenario runs, so that nobody has to replace names in the text.
-fn code(settings: &Value, results: &Path) -> String {
+/// Settings as JavaScript. Files that the run makes are in whatever directory
+/// the scenario runs, so that nobody has to replace names in the text.
+fn code(settings: &Value, own: &Own<'_>) -> String {
     // No path has this character, and JSON writes it in another way.
     const HOME: &str = "\0";
-    fn mark(settings: &mut Value, results: &Path) {
+    fn mark(settings: &mut Value, own: &Own<'_>) {
         match settings {
             Value::Object(all) => {
                 for (name, value) in all {
-                    let own = value.as_str().filter(|_| name == "file");
-                    let own = own.and_then(|path| Path::new(path).strip_prefix(results).ok());
-                    match own {
-                        Some(own) => {
-                            let parts = own.components().map(|part| part.as_os_str());
+                    let file = value.as_str().filter(|_| name == "file");
+                    match file.and_then(|file| own.place(Path::new(file))) {
+                        Some(place) => {
+                            let parts = place.components().map(|part| part.as_os_str());
                             let parts: Vec<_> = parts.map(|part| part.to_string_lossy()).collect();
                             *value = format!("{HOME}/{}", parts.join("/")).into();
                         }
-                        None => mark(value, results),
+                        None => mark(value, own),
                     }
                 }
             }
-            Value::Array(all) => all.iter_mut().for_each(|value| mark(value, results)),
+            Value::Array(all) => all.iter_mut().for_each(|value| mark(value, own)),
             _ => {}
         }
     }
     let mut settings = settings.clone();
-    mark(&mut settings, results);
+    mark(&mut settings, own);
     format!("{settings:#}").replace("\"\\u0000/", "spt.homeDir() + \"/")
 }
 
@@ -174,19 +201,33 @@ mod tests {
     }
 
     #[test]
-    fn only_files_of_the_run_follow_its_directory() {
-        let settings = json!({"item": {
-            "input": {"file": "a/b/log/x/items.csv"},
-            "output": {"file": "a/bc/items.csv", "path": "a/b/log"},
-            "naming": {"prefix": "a/b/"}
-        }});
-        let text = code(&settings, Path::new("a/b"));
-        assert!(
-            text.contains(r#""file": spt.homeDir() + "/log/x/items.csv""#),
-            "{text}"
-        );
-        for other in [r#""a/bc/items.csv""#, r#""a/b/log""#, r#""a/b/""#] {
-            assert!(text.contains(other), "{text}");
+    fn only_files_that_the_run_makes_follow_its_directory() {
+        let own = Own {
+            results: Path::new("a/b"),
+            lists: HashSet::from([Path::new("a/b/c.csv"), Path::new("a/bc/items.csv")]),
+            steps: vec!["a/b/log/x".into()],
+        };
+        let settings = json!({
+            "item": {
+                "input": {"file": "a/b/log/x/items.csv"},
+                "output": {"file": "a/b/c.csv", "path": "a/b/log"},
+                "naming": {"prefix": "a/b/"}
+            },
+            "more": [{"file": "a/bc/items.csv"}, {"file": "a/b/items.csv"}, {"file": "a/b/log/xy"}]
+        });
+        let text = code(&settings, &own);
+        for file in ["log/x/items.csv", "c.csv"] {
+            let file = format!(r#""file": spt.homeDir() + "/{file}""#);
+            assert!(text.contains(&file), "{text}");
+        }
+        for other in [
+            "a/b/log",
+            "a/b/",
+            "a/bc/items.csv",
+            "a/b/items.csv",
+            "a/b/log/xy",
+        ] {
+            assert!(text.contains(&format!("\"{other}\"")), "{text}");
         }
     }
 

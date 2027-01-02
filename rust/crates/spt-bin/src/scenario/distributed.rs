@@ -426,7 +426,9 @@ impl<'a> DistributedStep<'a> {
         let slots = slots.collect();
         let dir = artifacts::open_for_engine(&home, &id, &documents, build)?;
         let ids = loads.iter().map(|load| &load.id);
+        let recorded = integrity.is_some();
         let lists = loads.iter().filter_map(|load| load.output.as_deref());
+        let lists = lists.map(|list| (list, recorded));
         let beside = loads::open_beside(&dir, &id, ids, lists, &documents)?;
         if let Some(warning) = &warning {
             mixed::warn(&dir, &id, warning)?;
