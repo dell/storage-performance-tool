@@ -1069,7 +1069,7 @@ impl ValidatedStep {
                     &base
                 };
                 check_listed(worst, op).map_err(|reason| place.explain(reason.into()))?;
-                if tags && !versions && items.has_versions() {
+                if tags && !versions && items.has_versions(false) {
                     let reason = "an item.output.file has the versions of a manifest only with storage.object.versioning=true";
                     return Err(place.explain(reason.into()));
                 }
@@ -1223,8 +1223,12 @@ impl ValidatedLoad {
         if cells.as_ref().is_some_and(cells::Settings::needs_data) && items.is_manifest() {
             return Err("an integrity manifest does not say what its objects have, so item.data.verify=true and updates of their data need an item list".into());
         }
-        if files && op != OpType::Noop && items.has_versions() {
-            return Err("the fs storage driver has no versions of objects, which the manifest in item.input.file names".into());
+        let has_versions = |list: &Items| list.has_versions(true);
+        if files
+            && op != OpType::Noop
+            && (has_versions(&items) || (mix.iter().flat_map(mixed::Mix::lists)).any(has_versions))
+        {
+            return Err("the fs storage driver has no versions of objects, which a manifest of this step names".into());
         }
         let updates = op == OpType::Update && cells.is_some();
         let cells = cells.map(cells::Settings::open).transpose()?;
@@ -1329,12 +1333,10 @@ impl ValidatedLoad {
         // New objects never come again.
         let renews = renews && repeats;
         let changes = renews || updates;
-        // Another attempt must not get another object.
-        let turns = if changes || retry.is_some() {
-            Gone::counted
-        } else {
-            Gone::later
-        };
+        // Another attempt must not get another object, and a lane with split
+        // reads looks at the size of one before it asks for it.
+        let asks = changes || retry.is_some() || payloads.split.is_some();
+        let turns = if asks { Gone::counted } else { Gone::later };
         let plan = Plan {
             gone: rows.filter(|_| ranges.is_none()).map(turns),
             serial: rows.filter(|_| changes).map(Serial::new),

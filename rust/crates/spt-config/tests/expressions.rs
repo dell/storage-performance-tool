@@ -342,6 +342,8 @@ fn a_template_is_evaluated_for_each_use() {
         "${env:get('canary')}",
         "${1}%{1 / 0}",
         "${1 / 0}",
+        "%{'$'}{1}-${1}",
+        "${1}-%{'%{1}'}",
     ] {
         let reason = Template::parse(bad).err().unwrap();
         assert!(

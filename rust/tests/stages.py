@@ -320,6 +320,34 @@ def a_single_load_leaves_out_what_failed(run, work):
 
 
 @case
+def each_object_has_a_turn_before_any_repeats(run, work):
+    everything = stored(6)
+    paths = sorted(everything)
+    pool = listing(work, everything, paths, "pool")
+    def read(count, *args, broken=None, objects=everything, lanes=1):
+        r = run(script(work, "", [], "--load-op-type=read", "--load-op-recycle-mode=true", f"--item-input-file={pool}",
+                       f"--load-op-limit-count={count}", f"--storage-driver-limit-concurrency={lanes}", *args), objects=objects, damage=broken)
+        return r, requests(r, "GET")
+    for route in ([], ["--storage-net-interfaces=lo"]):
+        for gone in paths[0], paths[1], paths[5]:
+            left = {path: version for path, version in everything.items() if path != gone}
+            for more in ([], ["--load-op-shuffle=true", "--load-batch-size=4"]):
+                for count in 2, 6, 15:
+                    r, asked = read(count, *route, *more, objects=left)
+                    first, seen = asked[:6], Counter(asked)
+                    assert r.code == 0 and len(asked) == count and len(set(first)) == min(count, 6), (route, gone, count, r.output, asked)
+                    assert more or first == paths[:count], asked
+                    assert seen[gone] == (gone in first) and max(seen[path] - seen[other] for path in left for other in left) <= 1, asked
+    # After a failure in a later round, it goes on with the next one.
+    seen = Counter()
+    def broken(_, path, *rest):
+        seen[path] += 1
+        return "broken" if path == paths[4] and seen[path] == 2 else None
+    r, asked = read(15, broken=broken)
+    assert r.code == 0 and asked == [*paths, *paths[:5], paths[5], *paths[:3]], asked
+
+
+@case
 def a_failure_limit_ends_the_step(run, work):
     gone = stored(5)
     read = limited(weighted("read", 50, input=file(listing(work, gone, gone, "missing"))), fail={"count": 1})

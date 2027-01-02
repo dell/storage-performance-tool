@@ -156,6 +156,11 @@ impl Ranges {
         &self.settings
     }
 
+    /// What it leaves out if it repeats its objects.
+    pub fn gone(&self) -> Option<&Gone> {
+        self.gone.as_ref()
+    }
+
     /// Wait until another read can fail without a request. A list of objects
     /// that are all too small would be over in no time otherwise, or keep the
     /// processors busy.

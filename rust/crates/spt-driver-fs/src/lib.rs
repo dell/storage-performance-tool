@@ -516,7 +516,10 @@ mod tests {
         let fail = |from: &str, to: &str, size| copy(from, to, size, &go).unwrap_err().to_string();
         let size = data.len() as u64;
         assert!(fail(&from, &to, size + 1).ends_with("it has fewer bytes than its list says"));
-        assert!(fail(&at(""), &to, 0).ends_with("it is not a regular file"));
+        let directory = fail(&at(""), &to, 0);
+        // Windows opens none.
+        let closed = cfg!(windows) && directory.starts_with("cannot open ");
+        assert!(closed || directory.ends_with("it is not a regular file"));
         assert!(fail(&at("none"), &to, 0).starts_with("cannot open "));
         std::fs::hard_link(&from, at("twin")).unwrap();
         let mut paths = vec!["a", "./a", "twin"];

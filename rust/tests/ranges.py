@@ -257,6 +257,7 @@ def an_object_that_cannot_be_read_is_not_repeated(run, work):
         assert r.code == 0 and row["http_failures"] == len(gone) == row["http_attempt_failures"], (r.output, row)
         asked = Counter(path for path, *_ in r.ranges())
         assert all(asked[path] == 1 for path in gone), asked
+        assert f"{len(gone)} of {len(objects)} objects were not used again" in (r.steps[-1] / "messages.log").read_text(), r.output
         counts = [asked[path] for path in left]
         assert min(counts) > 5 and max(counts) - min(counts) <= 2, asked
         assert row["selected"] == (count or row["selected"]), row
