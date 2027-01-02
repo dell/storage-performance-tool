@@ -8,6 +8,7 @@ import csv
 import fcntl
 import os
 import re
+import shutil
 import signal
 import threading
 import time
@@ -18,6 +19,7 @@ import data
 import endpoints
 import integrity
 import listing
+import mixed
 import multipart
 import options
 import stages
@@ -400,7 +402,7 @@ def no_copy_takes_the_place_of_another_object(run, work):
     versions = {"/fixture/k": [("v1", b"old", {}), ("v2", b"newest", {})]}
     head, rows_ = "bucket,key,size,version_id\n", "a,0,3,0/0\nsub/a,1,3,0/0\n"
     both = head + "fixture,k,3,v1\nfixture,k,6,v2\n"
-    name, source = "several objects whose copies would have the same name", "would replace another one that the step copies too"
+    name, source = "different sources whose copies would have the same name", "would replace another one that the step copies too"
     with fleet(work, n=2) as workers:
         for by in (Run, by_sdk(Here)):
             for more in ([], workers.args):
@@ -410,10 +412,14 @@ def no_copy_takes_the_place_of_another_object(run, work):
                     listed.write_text(text)
                     r = run(copy(f"--item-input-file={listed}", *more, into=into), objects=objects, by=by)
                     assert r.code == 1 and reason in r.output and not r.count["COPY"] and r.objects == objects, (r.output, r.count)
-    # Each copy gets its own version here.
-    listed.write_text(both)
-    r = run(copy(f"--item-input-file={listed}", "--storage-object-versioning=true", into="/other"), objects=versions, mode=Has(versioning="Enabled"))
-    assert r.code == 0 and r.done() == (2, 0, 9) and {data for _, data, _ in r.objects["/other/k"]} == {b"old", b"newest"}, (r.output, r.objects)
+    # Not every bucket keeps versions, whatever the step wants. Without them, an object is replaced.
+    null = {"/fixture/a": [("", b"abc", {})], "/fixture/sub/a": [("null", b"XYZXYZ", {})]}
+    for versioning, text, objects, into, reason in (
+            ("true", both, versions, "/other", name), ("true", both, versions, "/fixture/sub", name),
+            ("false", head + "fixture,a,3,\nfixture,sub/a,6,null\n", null, "/fixture/sub", source)):
+        listed.write_text(text)
+        r = run(copy(f"--item-input-file={listed}", f"--storage-object-versioning={versioning}", into=into), objects=objects, mode=Has(versioning="Enabled"))
+        assert r.code == 1 and reason in r.output and not r.count["COPY"] and r.objects == objects, (r.output, r.objects)
     # Copies of an earlier run are not copied, but replaced.
     objects = at(("fixture/a", b"new"), ("fixture/c/fixture/a", b"old"))
     listed.write_text("/fixture/a,0,3,0/0\n/fixture/c/fixture/a,1,3,0/0\n")
@@ -545,6 +551,10 @@ def files_are_found_and_copied(run, work):
     r = run(fs(copy(f"--item-input-file={out}", path=top, into=f"{top}/./below")))
     assert r.code == 1 and "would replace another one that the step copies too" in r.output and (top / "below/other").read_bytes() == b"XYZ", r.output
     (top / "below/other").unlink()
+    # These are two sizes of one file.
+    out.write_text("other,0,3,0/0\nother,0,2,0/0\n")
+    r = run(fs(copy(f"--item-input-file={out}", path=top, into=to)))
+    assert r.code == 1 and "different sources whose copies would have the same name" in r.output, r.output
     # Files have no versions.
     for version, code in ("", 0), ("v1", 2):
         out.write_text(f"bucket,key,size,version_id\n{top.parts[1]},{'/'.join(top.parts[2:])}/other,3,{version}\n")
@@ -574,6 +584,84 @@ def a_late_copy_empties_no_file(run, work):
                          path=source, into=target))
             timer.join()
         assert r.code == 1 and (target / "a").read_bytes() == b"still here", (r.output, r.says())
+
+
+@case
+def a_load_that_is_over_empties_no_file(run, work):
+    source, target, *lists = [work.with_name(f"{work.name}-{name}") for name in ("source", "target", "first", "second")]
+    source.mkdir(), target.mkdir()
+    loads, leases = [], []
+    for name, listed, wait in zip("ab", lists, (1, 8)):
+        (source / name).write_bytes(b"abc"), (target / name).write_bytes(b"still here")
+        listed.write_text(f"{name},0,3,0/0\n")
+        loads.append(stages.weighted("create", 50, input={**file(listed), "path": str(source)}, output={"path": str(target)}))
+        loads[-1]["load"]["op"]["wait"] = {"limit": wait}
+    # The first one gives up long before the second one has to, whose file is free soon enough.
+    with (target / "a").open("rb") as a, (target / "b").open("rb") as b:
+        for held, seconds in (a, 3.5), (b, 5):
+            fcntl.fcntl(held, fcntl.F_SETSIG, signal.SIGURG)
+            fcntl.fcntl(held, fcntl.F_SETLEASE, fcntl.F_RDLCK)
+            leases.append(threading.Timer(seconds, fcntl.fcntl, (held, fcntl.F_SETLEASE, fcntl.F_UNLCK)))
+            leases[-1].start()
+        r = run(stages.script(work, "Weighted", loads, "--storage-driver-type=fs", limits={"time": "1s"}))
+        for timer in leases:
+            timer.join()
+    there = {path.name: path.read_bytes() for path in target.iterdir()}
+    assert r.code == 1 and there == {"a": b"still here", "b": b"abc"}, (there, r.output, r.says())
+
+
+@case
+def a_pipeline_can_copy_objects_and_go_on(run, work):
+    listed, out = names(work, "listed", "out")
+    source, target = work.with_name(f"{work.name}-source"), work.with_name(f"{work.name}-target")
+    r = run(data.engine("create", "--load-op-limit-count=2", "--item-data-size=10000B", "--storage-driver-type=fs", f"--item-output-path={source}", f"--item-output-file={listed}"))
+    assert r.code == 0, r.output
+    first, second = listed.read_text().splitlines(True)
+    update = load("update")
+    update["item"] = {"data": {"ranges": {"random": 2}}, "output": file(out)}
+    with fleet(work, n=2) as workers:
+        for more in ([], workers.args):
+            # Two changes of one copy would leave nobody who knows what it has.
+            for rows_, good in (first + second, True), (first * 5, False):
+                listed.write_text(rows_)
+                out.unlink(missing_ok=True)
+                loads = [load("create", input={**file(listed), "path": str(source)}, output={"path": str(target)}), update]
+                r = run(stages.script(work, "Pipeline", loads, "--storage-driver-type=fs", *more))
+                assert (r.code == 0) == good == ("has an object in several rows" not in r.output), r.output
+                assert good or not out.exists(), out.read_text()
+            listed.write_text(first + second)
+            out.unlink(missing_ok=True)
+            loads = [load("create", input={**file(listed), "path": str(source)}, output={"path": str(target)}), update]
+            r = run(stages.script(work, "Pipeline", loads, "--storage-driver-type=fs", *more))
+            assert r.code == 0 and run(data.on("read", out, None, "--storage-driver-type=fs", *more, verify=True)).done() == (2, 0, 20_000), r.output
+    # New objects have no version of their sources.
+    listed.write_text("bucket,key,size,version_id\nfixture,a,3,v1\n")
+    out.unlink()
+    read = load("read", output=file(out))
+    read["storage"] = {"object": {"tagging": {"enabled": True}}}
+    loads = [load("create", input={**file(listed), "path": "/fixture"}, output={"path": "/other"}), read]
+    r = run(stages.script(work, "Pipeline", loads), objects={"/fixture/a": [("v1", b"abc", {}), ("v2", b"newest", {})]})
+    assert r.code == 0 and [row[0] for row in rows(out)] == ["/other/a"], (r.output, r.says())
+
+
+@case
+def files_of_a_mixed_step_have_no_versions(run, work):
+    listed, = names(work, "listed")
+    top, to = work.with_name(f"{work.name}-data"), work.with_name(f"{work.name}-new")
+    top.mkdir()
+    for name in "ab":
+        (top / name).write_bytes(b"newest")
+    with fleet(work, n=2) as workers:
+        for more in ([], workers.args):
+            for weights, place in ({"put": 50, "delete": 50}, "deletes"), ({"put": 50, "get": 50}, "pool"):
+                for version, good in ("old", False), ("", True):
+                    listed.write_text("bucket,key,size,version_id\n" + "".join(f"{top.parts[1]},{'/'.join(top.parts[2:])}/{name},6,{version}\n" for name in "ab"))
+                    r = run(mixed.script(work, weights, {}, "--load-op-limit-count=40", "--storage-driver-type=fs", *more, output=str(to), **{place: listed}))
+                    assert (r.code == 0) == good == ("the fs storage driver has no versions of objects" not in r.output), (weights, r.output)
+                    assert good or sorted(top.iterdir()) == [top / "a", top / "b"] and not to.exists(), (weights, r.output)
+                    shutil.rmtree(to, ignore_errors=True)
+                    for name in "ab":
+                        (top / name).write_bytes(b"newest")
 
 
 NUMBER = "${this.last() + 1}%{0}"
@@ -655,6 +743,27 @@ def some_expressions_have_one_value_for_all(run, work):
     for path in ("/fixture/%{'$'}{this.last()+1}-${1}", "/fixture/%{env:get('S3_REGION')}"):
         r = run(numbered(5, path=path, prefix="x"), env={"S3_REGION": "${this.last()+1}"})
         assert r.code == 2 and "a configuration expression gives another one in item-output-path" in r.output and not r.count["PUT"], r.output
+    for path in "${this.last()}%{env:get('S3_REGION')}", "${env:get('S3_REGION')}":
+        r = run(numbered(5, prefix=path), env={"S3_REGION": "${1}"})
+        assert r.code == 2 and "a configuration expression gives another one in item.naming.prefix" in r.output and not r.count["PUT"], r.output
+
+
+@case
+def a_changed_object_has_a_name_of_its_own(run, work):
+    out, = names(work, "out")
+    def made(prefix, *more):
+        # With this prefix, the first and the last one could both be 111.
+        naming = {"type": "serial", "seed": 0, "step": 1, "radix": 10, "prefix": "${this.last() - 1}%{12}" + prefix}
+        loads = [load("create", 11, output={"path": "/fixture"}, naming=naming), load("update", output=file(out))]
+        return run(stages.script(work, "Pipeline", loads, "--storage-driver-limit-concurrency=1", *more))
+    with fleet(work) as workers:
+        for more in [], workers.args:
+            r = made("", *more)
+            assert r.code == 1 and "item.naming.prefix ends with an expression that changes, so several objects could get the same name" in r.output and not r.count["PUT"], r.output
+    r = made("-")
+    assert r.code == 0 and len(r.objects) == 11 == len({row[0] for row in rows(out)}), (r.output, rows(out))
+    r = run(data.on("read", out, None, verify=True), objects=r.objects)
+    assert r.code == 0 and r.done()[:2] == (11, 0), (r.output, r.says())
 
 
 @case

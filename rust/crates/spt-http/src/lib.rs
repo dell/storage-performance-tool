@@ -253,6 +253,9 @@ pub struct Response {
 /// Sees the final response while it arrives. An I/O or framing error can
 /// still follow, so use the results only after the request has succeeded.
 pub trait Visitor {
+    /// The whole request was out at `sent`, and its answer began at `came`.
+    #[inline(always)]
+    fn answered(&mut self, _sent: Instant, _came: Instant) {}
     /// Comes before the headers.
     #[inline(always)]
     fn status(&mut self, _status: u16) {}

@@ -18,7 +18,7 @@ use spt_results::{ENGINES, INDEX, PARAMS};
 use std::{
     fs::{self, File},
     io::{self, Write},
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf},
     time::SystemTime,
 };
 
@@ -100,6 +100,28 @@ pub(crate) fn check_outputs<'a>(
             let record = Completion::path(list);
             check_output(home, &record, "the completion record of item.output.file")?;
         }
+    }
+    Ok(())
+}
+
+/// Refuse a directory for the files of a load that holds the results of the steps.
+pub(crate) fn check_directory(home: &Path, files: &str) -> Result<(), String> {
+    // What is there can have another path than the one that leads to it, and what
+    // is not there yet can have a `..` after it.
+    let real = |path: &Path| {
+        let path = std::path::absolute(path).unwrap_or_else(|_| path.to_owned());
+        path.components().fold(PathBuf::new(), |mut real, part| {
+            match part {
+                Component::ParentDir => {
+                    real.pop();
+                }
+                part => real.push(part),
+            }
+            real.canonicalize().unwrap_or(real)
+        })
+    };
+    if real(Path::new(files)).starts_with(real(&home.join("log"))) {
+        return Err("item.output.path cannot be a directory for the results of the steps".into());
     }
     Ok(())
 }
@@ -256,10 +278,22 @@ pub(crate) struct Finished<'a> {
     pub report: &'a Report,
 }
 
+impl Finished<'_> {
+    /// Whether lines are missing in the files with its requests or their times.
+    fn has_lost(&self) -> bool {
+        self.step.plan.traces.have_lost()
+    }
+}
+
 /// Where the operations of a load or a step are, the number of items that it
 /// `listed`, if that is not each success, and its requests, if large objects
-/// have parts.
-fn custody(report: &Report, listed: Option<u64>, parts: Option<split::Requests>) -> Value {
+/// have parts. The traces of a step can have `lost` lines.
+fn custody(
+    report: &Report,
+    listed: Option<u64>,
+    parts: Option<split::Requests>,
+    lost: bool,
+) -> Value {
     let c = report.totals;
     let mut custody = json!({"selected":c.selected,"attempted":c.attempted(),"accepted":c.accepted,"failed":c.failed,
       "unattempted":c.unattempted,"unresolved":c.unresolved,"in_custody":c.in_custody,
@@ -274,6 +308,9 @@ fn custody(report: &Report, listed: Option<u64>, parts: Option<split::Requests>)
     }
     if let Some(parts) = parts {
         custody["requests"] = parts.json();
+    }
+    if lost {
+        custody["lost_lines"] = json!(true);
     }
     custody
 }
@@ -397,6 +434,7 @@ pub(crate) fn finish(
         ];
         note(dir, id, &notes)?;
     }
+    let lost = loads.iter().any(Finished::has_lost);
     let listed = loads.iter().filter_map(|load| load.step.plan.listed());
     let parts = |load: &Finished<'_>| {
         let Finished { step, report, .. } = load;
@@ -407,13 +445,15 @@ pub(crate) fn finish(
         report,
         listed.reduce(|sum, n| sum + n),
         loads.iter().filter_map(parts).reduce(split::Requests::add),
+        lost,
     );
     if let Some(found) = found {
         found.describe(&mut total);
     }
     if let [_, _, ..] = loads {
+        // All of them write to the same files.
         let custody =
-            |load: &Finished<'_>| custody(load.report, load.step.plan.listed(), parts(load));
+            |load: &Finished<'_>| custody(load.report, load.step.plan.listed(), parts(load), lost);
         total["loads"] = loads.iter().map(custody).collect();
     }
     serde_json::to_writer(File::create_new(dir.join("custody.json"))?, &total)?;

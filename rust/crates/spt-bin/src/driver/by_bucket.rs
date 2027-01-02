@@ -46,7 +46,7 @@ impl<C: Located> Lane<C> {
         let op = mixed.map_or(plan.op, |mix| mix.operations()[mix.settled(self.shard)]);
         let path = listed_name(self.lane.path(), plan.mock_root.as_deref());
         let size = result.map(|sample| sample.bytes);
-        plan.traces.local(op, path, began, size);
+        plan.traces.local(op, path, Some(began), size);
     }
 
     /// The engine records the operation next, on the same thread.
@@ -163,7 +163,7 @@ pub(crate) fn run<W: Workload<Client: Located>>(
     }
     let asks = step.client.is_some() || step.paths.is_some() || plan.files.is_some();
     let work = Sorting {
-        writes: plan.op == OpType::Noop || !asks,
+        writes: plan.traces.operations.is_some() && (plan.op == OpType::Noop || !asks),
         work,
         step: step.clone(),
         last: (0..limits.shards).map(|_| Last::default()).collect(),

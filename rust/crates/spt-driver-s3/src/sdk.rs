@@ -132,7 +132,9 @@ impl Client {
                 let mut watch = Watch::new(visit);
                 tracer.start();
                 let sent = sender.send(call, &mut watch).await;
-                tracer.stop(sent.as_ref().ok(), watch.seen);
+                let (seen, named) = (watch.seen, watch.named);
+                tracer.stop(sent.as_ref().ok(), seen);
+                tracer.name(named);
                 sent?
             }
         };

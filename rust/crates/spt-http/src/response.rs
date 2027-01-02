@@ -211,6 +211,7 @@ pub(super) async fn read<S: AsyncRead + Unpin>(
     let flushed = Instant::now();
     input.more().await?;
     let first = Instant::now();
+    visit.answered(flushed, first);
     let head = input.head(visit).await?;
     wanted(visit)?;
     let bytes = if is_head || head.status == 204 || head.status == 304 {

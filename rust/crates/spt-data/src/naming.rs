@@ -1,6 +1,7 @@
 use crate::items::{integer, join, setting};
 use crate::{fnv1a_64, fnv1a_continue, xor_shift};
 use serde_json::Value;
+use spt_core::buckets::{MARKERS, can_change};
 use std::cell::RefCell;
 use std::sync::Mutex;
 
@@ -93,7 +94,18 @@ const ENDLESS: u64 = 1 << 48;
 
 /// What tells the names that a load generates apart, without their prefix.
 #[derive(Clone, Copy)]
-pub struct Names(Sequence);
+pub struct Names {
+    sequence: Sequence,
+    /// Whether the prefix can be another one each time and nothing says where it
+    /// ends. So `1` and `11` are the same name after `11` and `1`.
+    open: bool,
+}
+
+impl Names {
+    pub fn are_open(&self) -> bool {
+        self.open
+    }
+}
 
 /// Whether loads which generate up to so many names each make one of them
 /// twice. This is exact for serial names, and looks at the first million of
@@ -101,7 +113,7 @@ pub struct Names(Sequence);
 pub fn repeat_names(loads: &[(Names, Option<u64>)]) -> bool {
     let runs = loads
         .iter()
-        .map(|(names, count)| names.0.runs(count.unwrap_or(ENDLESS)));
+        .map(|(names, count)| names.sequence.runs(count.unwrap_or(ENDLESS)));
     if let Some(runs) = runs.collect::<Option<Vec<_>>>() {
         let (twice, runs): (Vec<_>, Vec<_>) = runs.into_iter().unzip();
         let runs: Vec<_> = runs.into_iter().flatten().collect();
@@ -112,9 +124,9 @@ pub fn repeat_names(loads: &[(Names, Option<u64>)]) -> bool {
     }
     let most = COMPARED / loads.len().max(1) as u64;
     let ids = loads.iter().flat_map(|(names, count)| {
-        let mut id = names.0.seed;
+        let mut id = names.sequence.seed;
         (0..count.map_or(most, |n| n.min(most))).map(move |_| {
-            id = names.0.advance(id);
+            id = names.sequence.advance(id);
             id
         })
     });
@@ -243,8 +255,22 @@ impl Naming {
         self
     }
 
-    pub(crate) fn names(&self) -> Names {
-        Names(self.sequence)
+    /// `evaluated` says whether the prefix is more than a text.
+    pub(crate) fn names(&self, evaluated: bool) -> Names {
+        // What no number can have after the last expression marks its end. So
+        // does the slash of a shard.
+        let mut end = &*self.prefix;
+        while let Some(start) = MARKERS.iter().filter_map(|marker| end.find(*marker)).min()
+            && let Some((_, after)) = end[start..].split_once('}')
+        {
+            end = after;
+        }
+        let digits = &DIGITS[..self.radix as usize];
+        let marked = self.shards != 0 || end.bytes().any(|byte| !digits.contains(&byte));
+        Names {
+            sequence: self.sequence,
+            open: evaluated && can_change(&self.prefix) && !marked,
+        }
     }
 
     pub(crate) fn id(&self, index: u64) -> u64 {
@@ -347,8 +373,9 @@ impl Naming {
     }
 }
 
+const DIGITS: &[u8] = b"0123456789abcdefghijklmnopqrstuvwxyz";
+
 fn digits(bytes: &mut [u8], mut n: u64, radix: u64, width: usize) -> usize {
-    const DIGITS: &[u8] = b"0123456789abcdefghijklmnopqrstuvwxyz";
     let mut start = bytes.len();
     loop {
         start -= 1;

@@ -45,8 +45,10 @@ and fails the run. Ctrl-C and SIGTERM request a stop. Argument errors exit 2
 and execution failures exit 1. As in v5, a step that succeeds on some requests
 and fails on others can exit 0. Inspect the failure counts before using results.
 A step that repeats its objects, such as a read with a duration, leaves out those on
-which an operation has failed, and ends once no other is left, as in v5. `messages.log`
-says how many it left out.
+which an operation has failed, and ends once no other is left, as in v5. Requests that are
+already under way can still ask for one of them. Each worker repeats its own objects, after it
+has had each of them once. If a count of operations ends the step, a worker can have fewer of them than objects.
+`messages.log`, or `messages.node-NNN.log` of each worker, says how many a step with one load left out.
 A positive `--load-op-limit-fail-count=N` allows N failures and requests a
 stop on the next failure. Already running requests may still finish. Zero
 disables the limit. The next step receives only successful items. A step
@@ -439,7 +441,11 @@ list that the last UPDATE has written. Reads with an older one fail. Use the sam
   step does not start if serial names repeat within its `load.op.limit.count`, or within the
   first 2^48 of each worker if it has no such limit. Of random names, SPT only compares the
   first million. This is not about a CREATE alone. Its objects have the data that belongs to
-  their names, so one that is written twice is the same as before, and its list has it twice.
+  their names, so one that is written twice is the same as before, and its list has it twice. Only
+  with a [prefix that changes](#names-that-change) can the second one have other data.
+- If a step that changes objects has an `item.naming.prefix` that [can change](#names-that-change), the prefix has to
+  end with a character that no number has, such as `-`. Otherwise nobody could tell `1` after `11` from
+  `11` after `1`.
 - An UPDATE changes the current version of an object, also if the list names another one. So
   use the list of the last UPDATE with versioning as well.
 - Repeated updates of an object wait for each other, as in v5. So no more of them go on at the
@@ -525,9 +531,10 @@ the whole path of its source below `item.output.path`, as in v5. The metrics cou
   sources below it. If only some sources can be their own copies, there is a warning, and
   these fail without a request. An older version can replace the latest one.
 - SPT refuses an item list if the copy of one object would replace another one that the step
-  copies too, as in a copy of `a` and `sub/a` to the directory `sub`. It also refuses several objects whose copies
-  would have the same name, unless they become versions of one object with `storage.object.versioning=true`.
-  v5 copies what is there when it is the turn of an object.
+  copies too, as in a copy of `a` and `sub/a` to the directory `sub`. It also refuses different sources whose copies
+  would have the same name, such as two versions of one object, also with `storage.object.versioning=true`, as
+  the bucket may not keep both. These rules are for the whole list, even if
+  a limit ends the step before. v5 copies what is there when it is the turn of an object.
 - Sources of a step with `storage.object.versioning=true` are the listed versions, or the
   current ones. If a manifest in `item.input.file` names versions, each step copies these,
   as its sizes are theirs.
@@ -537,7 +544,8 @@ the whole path of its source below `item.output.path`, as in v5. The metrics cou
 - SPT refuses copies with `storage.checksum.enabled`, tags, `storage.integrity.mode=metadata`,
   several target buckets or `load.op.recycle.content.update`, and with
   `item.data.ranges.threshold` if an object reaches it. v5 has no copies in parts either.
-- As in v5, an answer with status 200 and an error document is a failure.
+- As in v5, an answer with status 200 and an error document is a failure. With `load.op.retry`, the copy is
+  only tried again if the document says that the service was busy or had a problem of its own.
 - With `s3-rdma`, copies go over HTTP, as they have no data.
 
 ### Names that change
@@ -561,6 +569,9 @@ CreateLoad.config({
 - Each load and each worker has values of its own. A name with a comma ends the step if there
   is an `item.output.file`.
 - In a pipeline, SPT remembers the names until the last load has had them.
+- End a prefix with a constant, such as the `-` above. After an expression, two objects can get the same name
+  from different values and numbers. The later one replaces the other, a list has both, and a verified
+  read of that list fails for one of them. A step that changes its objects refuses such a prefix.
 - Operations run at the same time, so which object gets which value can differ between two runs.
 - v5 takes the first 256 values of a prefix before it names an object, so a number there begins
   with 257.
@@ -874,18 +885,18 @@ the names of its columns:
 | Column | Meaning |
 | ------ | ------- |
 | Endpoint | Host and port that the request went to. Empty for operations without requests of their own, files, and `s3-aws`, whose SDK chooses it |
-| Path | `/bucket/key`, up to its first comma. For a page of a listing, its prefix |
+| Path | `/bucket/key`, up to its first comma. With `storage.object.versioning=true`, the version follows after a `~`. For a page of a listing, its prefix |
 | Operation | `CREATE`, `READ`, `UPDATE`, `STAT`, `DELETE`, `LIST` or `NOOP` |
 | Status | `SUCC`, or a kind of failure |
 | Start | Microseconds since 1970 |
 | Duration | Microseconds until the end of the answer |
 | Latency | Microseconds from the end of the request until the answer began |
 | Data latency | Microseconds from the end of the request until the data of a READ began |
-| Size | Bytes of the object that were sent, copied or received. A failed write counts all of them, but not with `s3-aws`, and a failed read none |
+| Size | Bytes of the object that were sent, copied or received. A failed write counts all of them if it was sent, but not with `s3-aws`, and a failed read none |
 
 | Status | After |
 | ------ | ----- |
-| `FAIL_IO` | A connection or an answer that broke off, or nothing at all before the time limit. Without a start, the request was never sent |
+| `FAIL_IO` | A connection or an answer that broke off, or nothing at all before the time limit. Also everything that fails with `s3-tables` |
 | `FAIL_TIMEOUT` | HTTP 504 |
 | `RESP_FAIL_AUTH` | HTTP 401 and 403 |
 | `RESP_FAIL_NOT_FOUND` | HTTP 404, or an answer without the upload ID or the ETag that it needs |
@@ -895,18 +906,28 @@ the names of its columns:
 | `RESP_FAIL_CORRUPT` | Data that is not that of the object |
 | `FAIL_UNKNOWN` | A request that an [expression](#headers-and-arguments-that-change) made impossible |
 
+A failed request without a start was never sent. With `s3-aws`, 413 and 414 are `RESP_FAIL_CLIENT` and 504 is
+`RESP_FAIL_SVC`, as in v5.
+
 - Each attempt of an operation has a row, and so have the start, the parts and the end of an
   [upload](#store-and-read-objects-in-parts). A READ in parts has a row for each of them, and one without an endpoint for the object.
 - Requests that prepare a step, look for its objects or check them have none. Operations that the end of the step cut off
   have none either. As in v5, neither has a step that only makes objects for others, `PreconditionLoad` in scripts.
 - The rows are in no strict order. Sort them by their start if you need one.
-- With [workers](#run-a-distributed-step), `op.trace.csv` has the rows of all, one worker after the other, and `op.trace.node-NNN.csv` those of one.
-- With `s3-aws`, a request has one row, however often the SDK has tried it. With `s3-tables`, a row is
-  one file with its commit, without a path.
+- A step that could not write all of its rows, for example because the disk is full, fails and says so.
+- With [workers](#run-a-distributed-step), `op.trace.csv` has the rows of all, one worker after the other, and `op.trace.node-NNN.csv` those of one. The same goes for `timing.metrics.log`.
+  Each file of a worker can have 64 GiB, and all of them have 30 minutes to get to the controller after the step.
+- With `s3-aws`, a request has one row, however often the SDK has tried it. As in v5, its latency lasts
+  until all headers of the answer are there, and one without a connection has the time that the SDK spent on trying.
+- With `s3-tables`, a row is one operation without a path, such as a file with its commit.
 - [Standalone DELETE](#measure-deletes) steps refuse the setting, as in v5. Their `delete.requests.csv` has each request.
+- No item list can have one of these names in the directory of a step, whether the step writes the file or not. New files of the
+  `fs` driver cannot go below the directory of the results, whether `item.output.path` or the prefix of their names leads there. Do not
+  use item lists or expressions that lead there either.
 
 With `output.metrics.timing.persist=true`, `timing.metrics.log` in the step directory has a line for each
-operation that succeeded: its latency and its duration in microseconds, with a space between them.
+operation that succeeded: its latency and its duration in microseconds, with a space between them. Unlike with the trace,
+so has a step that only makes objects for others. Standalone DELETE steps ignore the setting and say so.
 
 Differences from v5:
 
@@ -1018,7 +1039,8 @@ reader.stop();
   for `load.op.wait.limit` seconds at most. That is no failure of the step.
 - `run()` is `start()` and `await()` in one.
 - A step without a count, size or time limit that creates new objects, or repeats those
-  of a list, runs until `stop()`, Ctrl-C or `--auto-terminate-seconds` ends it.
+  of a list, runs until `stop()`, Ctrl-C or `--auto-terminate-seconds` ends it, or until
+  an operation has failed on each object of the list.
 - `load.step.limit.time` counts from the start of the step and ends it whether or
   not the script waits for it.
 - When the script ends, SPT stops the steps that still run and warns about each.
@@ -1205,7 +1227,8 @@ of the command line. Those in the script have their own. Differences from v5:
   get the same one.
 - An expression needs a value when the step starts. Otherwise the step is refused, while v5
   sends an empty text. Write a first value behind an expression with `this.last()`.
-- SPT refuses an expression whose text is another one. v5 evaluates some of them again.
+- SPT refuses an expression whose text, or first value, is another one. v5 evaluates some of them again.
+  A later value that looks like an expression is only a text.
 - If a later evaluation fails, `${...}` is empty, as in v5, and `#{...}` keeps its value.
 - A request fails, and is not sent, if an expression gives it a header or argument that
   SPT sets itself, that is there already, or that HTTP does not permit. `errors.log` names

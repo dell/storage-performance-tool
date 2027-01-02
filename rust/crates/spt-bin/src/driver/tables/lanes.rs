@@ -61,13 +61,16 @@ impl Connection for Lane {
     }
 
     async fn issue(&mut self, index: u64) -> Result<Sample, Failure> {
-        let (plan, began) = (&self.1.plan, Instant::now());
+        let plan = &self.1.plan;
+        let began = (plan.traces.operations.as_ref()).map(|_| Instant::now());
         let done = self.0.perform(index).await.map(|done| Sample {
             bytes: done.bytes,
             latency_us: done.latency_us,
             first_byte_us: Some(done.ttfb_us),
         });
-        plan.traces.table(plan.op, began, done.as_ref().ok());
+        if let Some(began) = began {
+            plan.traces.table(plan.op, began, done.as_ref().ok());
+        }
         done.map_err(|_| Failure::Storage)
     }
 

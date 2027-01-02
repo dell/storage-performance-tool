@@ -590,6 +590,9 @@ fn check_listed(name: &str, op: OpType) -> Result<(), String> {
 /// Each of the names that a load generates on all hosts, up to so many on each,
 /// has to be a new one, as the step changes what the objects have.
 fn check_names(shares: &[(Names, Option<u64>)]) -> Result<(), String> {
+    if shares.iter().any(|(names, _)| names.are_open()) {
+        return Err("item.naming.prefix ends with an expression that changes, so several objects could get the same name, and the step changes the data of its objects, for which each needs a name of its own. End the prefix with a character such as '-' or '/'".into());
+    }
     if spt_data::repeat_names(shares) {
         return Err("item.naming gives the same name to several objects, and the step changes the data of its objects, for which each needs a name of its own".into());
     }
@@ -753,6 +756,9 @@ impl ValidatedLoad {
         };
         if driver::files::are_used(v) {
             driver::files::check(&items, op, mixed.as_ref())?;
+            if let Some(files) = items.base_directory() {
+                artifacts::check_directory(home, &files)?;
+            }
         }
         if deletes.is_some() {
             // It has evidence of its own.
@@ -1119,7 +1125,7 @@ impl ValidatedStep {
                     &base
                 };
                 check_listed(worst, op).map_err(|reason| place.explain(reason.into()))?;
-                if tags && !versions && items.has_versions() {
+                if tags && !versions && items.has_versions(false) {
                     let reason = "an item.output.file has the versions of a manifest only with storage.object.versioning=true";
                     return Err(place.explain(reason.into()));
                 }
@@ -1286,10 +1292,14 @@ impl ValidatedLoad {
         if cells.as_ref().is_some_and(cells::Settings::needs_data) && items.is_manifest() {
             return Err("an integrity manifest does not say what its objects have, so item.data.verify=true and updates of their data need an item list".into());
         }
-        if files && op != OpType::Noop && items.has_versions() {
-            return Err("the fs storage driver has no versions of objects, which the manifest in item.input.file names".into());
+        let has_versions = |list: &Items| list.has_versions(true);
+        if files
+            && op != OpType::Noop
+            && (has_versions(&items) || (mix.iter().flat_map(mixed::Mix::lists)).any(has_versions))
+        {
+            return Err("the fs storage driver has no versions of objects, which a manifest of this step names".into());
         }
-        if random && items.is_manifest() && items.has_versions() && !versions {
+        if random && has_versions(&items) && items.is_manifest() && !versions {
             let reason = "cannot read the versions of objects that the manifest in item.input.file names. Leave its version_id empty to read the current ones";
             return Err(format!("{} {reason}", Random::SETTING).into());
         }
@@ -1339,7 +1349,9 @@ impl ValidatedLoad {
         }
         let target = target
             .map(|mut t| {
-                t.trace(&traces, mix.is_none().then_some(op));
+                // As in v5, metadata has the versions of its objects apart from their names.
+                let named = versions && integrity.is_none();
+                t.trace(&traces, mix.is_none().then_some(op), named);
                 let buckets = Targets::of(&items, op, mix.as_ref()).map_err(|e| {
                     if inventory || mix.is_some() {
                         StepError::Execution(e)
@@ -1399,12 +1411,10 @@ impl ValidatedLoad {
         // New objects never come again.
         let renews = renews && repeats;
         let changes = renews || updates;
-        // Another attempt must not get another object.
-        let turns = if changes || retry.is_some() {
-            Gone::counted
-        } else {
-            Gone::later
-        };
+        // Another attempt must not get another object, and a lane with split
+        // reads looks at the size of one before it asks for it.
+        let asks = changes || retry.is_some() || payloads.split.is_some();
+        let turns = if asks { Gone::counted } else { Gone::later };
         let plan = Plan {
             gone: rows.filter(|_| ranges.is_none()).map(turns),
             serial: rows.filter(|_| changes).map(Serial::new),
@@ -1510,7 +1520,7 @@ impl PreparedStep {
             self.run(dir.clone(), control, publish, share)
         };
         // All lanes have ended.
-        let result = result.and(traces.finish());
+        let result = traces::judge(traces.have_lost(), result);
         if result.is_err()
             && let Some(run) = run
             && !bound.is_empty()
@@ -1531,6 +1541,9 @@ impl PreparedStep {
         if result.is_err()
             && let Ok(mut log) = File::options().append(true).open(dir.join("errors.log"))
         {
+            if traces.have_lost() {
+                let _ = writeln!(log, "{}", traces::LOST);
+            }
             let _ = writeln!(
                 log,
                 "Step failed or was cancelled. Check the terminal operation counts."
@@ -1785,6 +1798,7 @@ impl PreparedStep {
             artifacts::complain(&step.directory, NO_PROGRESS)
                 .map_err(|_| "cannot write byte progress failure evidence")?;
         }
+        let lost = step.plan.traces.have_lost();
         // No objects can be the right answer of a listing.
         let nothing = step.plan.items.is_empty()
             || (found.is_some() && totals.accepted > 0)
@@ -1797,6 +1811,7 @@ impl PreparedStep {
             succeeded: ok,
             failed,
             nothing,
+            lost,
             error: report.error,
         };
         set_state(&mut final_row, verdict.state());
@@ -1911,6 +1926,8 @@ struct Verdict {
     failed: u64,
     /// No success can be right.
     nothing: bool,
+    /// Lines are missing in its traces, for which the step fails in the end.
+    lost: bool,
     error: Option<String>,
 }
 
@@ -1919,6 +1936,7 @@ impl Verdict {
         if self.cancelled {
             "STOPPED"
         } else if !self.stalled
+            && !self.lost
             && self.reconciled
             && self.error.is_none()
             && (self.succeeded > 0 || self.nothing)

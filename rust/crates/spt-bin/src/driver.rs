@@ -118,7 +118,8 @@ impl Plan {
 
     /// What a load that repeats its objects has left out of them.
     fn left_out(&self) -> Option<Note> {
-        let (lost, all) = self.gone.as_ref()?.lost()?;
+        let ranges = || self.ranges.as_ref()?.gone();
+        let (lost, all) = self.gone.as_ref().or_else(ranges)?.lost()?;
         let text = format!(
             "{lost} of {all} objects were not used again after an operation on them that had not succeeded"
         );
@@ -171,6 +172,12 @@ impl Plan {
     async fn turn(&self, index: u64) -> u64 {
         match &self.gone {
             Some(gone) if gone.replaces(index) => {
+                if gone.keeps(index, |index| self.row(index)) {
+                    return index;
+                }
+                if let Some(turn) = gone.soon(|index| self.row(index)) {
+                    return turn;
+                }
                 let next = Box::pin(gone.next(|index| self.row(index)));
                 next.await.unwrap_or(index)
             }
@@ -813,7 +820,7 @@ impl TargetSettings {
 
     /// Have the operations of a load of this type write to `traces`. A mixed step
     /// has several types.
-    pub(crate) fn trace(&mut self, traces: &traces::Traces, op: Option<OpType>) {
+    pub(crate) fn trace(&mut self, traces: &traces::Traces, op: Option<OpType>, versions: bool) {
         let Some(trace) = &traces.operations else {
             return;
         };
@@ -822,7 +829,7 @@ impl TargetSettings {
             Route::Planned(selection) => selection.clients(),
         };
         for client in clients {
-            *client = client.clone().traced(trace.clone(), op);
+            *client = client.clone().traced(trace.clone(), op, versions);
         }
     }
 

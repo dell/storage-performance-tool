@@ -445,7 +445,7 @@ impl Client {
         action: Action<'_>,
         reply: &mut Reply,
     ) -> Result<(), RequestError> {
-        self.prepare_object("PUT", path, &[])?;
+        self.prepare_object("PUT", path, "", &[])?;
         if self.sender.is_some() {
             let what = match action {
                 Action::Start { headers } => What::Start { headers },

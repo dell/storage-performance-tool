@@ -6,7 +6,7 @@ use crate::OpType;
 use std::{
     fmt::Write as _,
     fs::File,
-    io::{self, BufWriter, Write},
+    io::{BufWriter, Write},
     sync::{
         Mutex,
         atomic::{AtomicBool, Ordering::Relaxed},
@@ -140,11 +140,18 @@ impl Trace {
 
     pub fn write(&self, row: Row<'_>) {
         let mut line = String::with_capacity(160);
+        line.push_str(row.node);
+        line.push(',');
         // As in v5, nothing stands for a comma.
         let end = row.path.find([',', '\r', '\n']);
         let path = &row.path[..end.unwrap_or(row.path.len())];
-        let (op, status) = (row.op.as_str(), row.status.name());
-        let _ = write!(line, "{},{path},{op},{status},", row.node);
+        if path.starts_with('"') {
+            // It would begin a column that does not end where the path does.
+            let _ = write!(line, "\"{}\"", path.replace('"', "\"\""));
+        } else {
+            line.push_str(path);
+        }
+        let _ = write!(line, ",{},{},", row.op.as_str(), row.status.name());
         let latency = Some(row.latency);
         // v5 leaves out those that cannot be.
         let most = row.duration.unwrap_or_default();
@@ -183,16 +190,13 @@ impl Trace {
         }
     }
 
-    /// No lane writes a line any more.
-    pub fn finish(&self) -> io::Result<()> {
-        let flushed = match self.out.lock().unwrap().take() {
-            Some(mut out) => out.flush(),
-            None => Ok(()),
-        };
-        if self.failed.load(Relaxed) {
-            return Err(io::Error::other("some lines were not written"));
+    /// Whether the file has all lines up to now.
+    pub fn is_whole(&self) -> bool {
+        let mut out = self.out.lock().unwrap();
+        if out.as_mut().is_some_and(|out| out.flush().is_err()) {
+            self.failed.store(true, Relaxed);
         }
-        flushed
+        !self.failed.load(Relaxed)
     }
 }
 
@@ -223,21 +227,25 @@ mod tests {
             size: None,
             ..row
         });
-        trace.write(Row::plain(OpType::Noop, "/b/\u{fc}"));
-        trace.finish().unwrap();
+        trace.write(Row::plain(OpType::Noop, "/b/\u{fc}\""));
+        trace.write(Row::plain(OpType::Noop, "\"a\"b"));
+        assert!(trace.is_whole());
         let start = trace.began.1 + 7;
         assert_eq!(
             fs::read_to_string(&path).unwrap(),
             format!(
                 "192.0.2.1:9000,/b/a b,READ,SUCC,{start},50,50,,10\n\
                  192.0.2.1:9000,/b/a b,READ,RESP_FAIL_NOT_FOUND,{start},50,20,30,\n\
-                 ,/b/\u{fc},NOOP,SUCC,,,,,0\n"
+                 ,/b/\u{fc}\",NOOP,SUCC,,,,,0\n\
+                 ,\"\"\"a\"\"b\",NOOP,SUCC,,,,,0\n"
             )
         );
-        // A row without a file is missing.
-        trace.write(row);
-        assert!(trace.finish().is_err());
         fs::remove_file(path).unwrap();
+        // A row without a file is missing.
+        let trace = Trace::default();
+        assert!(trace.is_whole());
+        trace.write(row);
+        assert!(!trace.is_whole());
     }
 
     #[test]

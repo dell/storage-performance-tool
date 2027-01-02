@@ -1,6 +1,9 @@
 //! What the trace of a step says about the requests of a client. Few steps
 //! have one, and only their clients do any of this.
-use crate::{Client, ClientConfig, RequestError, special::Special};
+use crate::{
+    Client, ClientConfig, RequestError,
+    special::{Named, Special},
+};
 use spt_core::{
     OpType,
     trace::{Row, Status, Trace},
@@ -14,6 +17,8 @@ pub(super) struct Tracing {
     trace: Arc<Trace>,
     /// Of the load. None if it mixes several ones.
     op: Option<OpType>,
+    /// The names of its objects have their versions.
+    versions: bool,
 }
 
 /// A request, from before it is sent until somebody writes it down. That is not
@@ -22,6 +27,8 @@ pub(super) struct Tracer {
     config: Tracing,
     node: String,
     path: String,
+    /// If the load works with them, the one that the request or its answer names.
+    version: String,
     op: OpType,
     /// None as long as nobody knows, and if nobody is waiting for it any more.
     status: Option<Status>,
@@ -32,9 +39,18 @@ pub(super) struct Tracer {
     /// What the request has to send, which counts also if it fails.
     pub body: u64,
     size: u64,
-    /// Where the connection leads to, if the name of the endpoint does not say
-    /// that.
-    address: Option<Ipv4Addr>,
+    place: Place,
+}
+
+/// Where the connection leads to.
+#[derive(Clone, Copy)]
+pub(super) enum Place {
+    /// To the endpoint that the client has chosen.
+    Named,
+    /// To one of its addresses.
+    At(Ipv4Addr),
+    /// Nobody knows, as there was no answer about the next endpoint.
+    Nowhere,
 }
 
 impl Tracer {
@@ -43,6 +59,7 @@ impl Tracer {
             config: config.clone(),
             node: String::new(),
             path: String::new(),
+            version: String::new(),
             op: OpType::Noop,
             status: None,
             started: None,
@@ -51,15 +68,19 @@ impl Tracer {
             data_latency: 0,
             body: 0,
             size: 0,
-            address: None,
+            place: Place::Named,
         }
     }
 
-    fn begin(&mut self, op: OpType, path: &str, body: usize) {
+    fn begin(&mut self, op: OpType, path: &str, version: &str, body: usize) {
         self.write();
         self.op = self.config.op.unwrap_or(op);
         self.path.clear();
         self.path.push_str(path);
+        self.version.clear();
+        if self.config.versions {
+            self.version.push_str(version);
+        }
         (self.started, self.duration) = (None, None);
         (self.latency, self.data_latency) = (0, 0);
         self.body = body as u64;
@@ -70,6 +91,10 @@ impl Tracer {
         let Some(status) = self.status.take() else {
             return;
         };
+        if !self.version.is_empty() {
+            self.path.push('~');
+            self.path.push_str(&self.version);
+        }
         self.config.trace.write(Row {
             node: &self.node,
             path: &self.path,
@@ -83,15 +108,20 @@ impl Tracer {
         });
     }
 
-    /// The endpoint of the connection, if it is another one than the settings
-    /// name.
-    pub fn lead_to(&mut self, address: Option<Ipv4Addr>) {
-        self.address = address;
+    pub fn lead_to(&mut self, place: Place) {
+        self.place = place;
     }
 
     /// The request is on its way.
     pub fn start(&mut self) {
         self.started = Some(Instant::now());
+    }
+
+    /// Its answer has these headers.
+    pub fn name(&mut self, named: Named) {
+        if self.config.versions && self.version.is_empty() {
+            self.version = named.version().unwrap_or_default();
+        }
     }
 
     /// Nobody waits for it any more.
@@ -100,17 +130,18 @@ impl Tracer {
             return;
         };
         let since = |moment: Instant| (moment - started).as_micros() as u64;
-        self.duration = Some(since(Instant::now()));
-        // Both count from the end of the request. If the answer was not wanted to
-        // its end, it was one to a request without a body.
+        self.duration = Some(since(Instant::now()).max(1));
+        // Both count from the end of the request.
         let sending = match response {
             Some(response) => {
                 self.latency = response.latency_us;
                 response.ttfb_us.saturating_sub(response.latency_us)
             }
             None => {
-                self.latency = seen.answer.map_or(0, since);
-                0
+                let sending = seen.sent.map_or(0, since);
+                let latency = |answer| since(answer).saturating_sub(sending).max(1);
+                self.latency = seen.answer.map_or(0, latency);
+                sending
             }
         };
         let data = seen.data.filter(|_| self.op == OpType::Read);
@@ -124,9 +155,11 @@ impl Drop for Tracer {
     }
 }
 
-/// When an answer began, and the payload of a good one.
+/// When a request was out, its answer began, and the payload of a good one did.
 #[derive(Clone, Copy, Default)]
 pub(super) struct Seen {
+    /// Only if somebody tells.
+    sent: Option<Instant>,
     answer: Option<Instant>,
     data: Option<Instant>,
 }
@@ -135,6 +168,7 @@ pub(super) struct Watch<'a, V: ?Sized> {
     visit: &'a mut V,
     good: bool,
     pub seen: Seen,
+    pub named: Named,
 }
 
 impl<'a, V: ?Sized> Watch<'a, V> {
@@ -143,11 +177,17 @@ impl<'a, V: ?Sized> Watch<'a, V> {
             visit,
             good: false,
             seen: Seen::default(),
+            named: Named::default(),
         }
     }
 }
 
 impl<V: Visitor + ?Sized> Visitor for Watch<'_, V> {
+    fn answered(&mut self, sent: Instant, came: Instant) {
+        (self.seen.sent, self.seen.answer) = (Some(sent), Some(came));
+        self.visit.answered(sent, came);
+    }
+
     fn status(&mut self, status: u16) {
         self.good = (200..300).contains(&status);
         self.seen.answer.get_or_insert_with(Instant::now);
@@ -155,11 +195,13 @@ impl<V: Visitor + ?Sized> Visitor for Watch<'_, V> {
     }
 
     fn header(&mut self, name: &str, value: &[u8]) {
+        self.named.header(name, value);
         self.visit.header(name, value);
     }
 
     fn body(&mut self, part: &[u8]) {
-        if self.good {
+        // The first part can be empty.
+        if self.good && !part.is_empty() {
             self.seen.data.get_or_insert_with(Instant::now);
         }
         self.visit.body(part);
@@ -203,9 +245,14 @@ pub fn status_of(reason: RequestError, by_sdk: bool) -> Status {
 
 impl ClientConfig {
     /// Have each request about an object leave a row in `trace`, for a load of
-    /// this type, or for one that mixes them.
-    pub fn traced(mut self, trace: Arc<Trace>, op: Option<OpType>) -> Self {
-        self.tracing = Some(Tracing { trace, op });
+    /// this type, or for one that mixes them. It names their `versions` if the
+    /// item lists of the load do.
+    pub fn traced(mut self, trace: Arc<Trace>, op: Option<OpType>, versions: bool) -> Self {
+        self.tracing = Some(Tracing {
+            trace,
+            op,
+            versions,
+        });
         // Its requests are no plain ones any more.
         self.special
             .get_or_insert_with(|| Arc::new(Special::default()));
@@ -233,10 +280,11 @@ impl Client {
         &mut self,
         method: &str,
         path: &str,
+        version: &str,
         body: &[u8],
     ) -> Result<(), RequestError> {
         if let Some(tracer) = &mut self.tracer {
-            tracer.begin(operation(method), path, body.len());
+            tracer.begin(operation(method), path, version, body.len());
         }
         match self.prepare_path(method, path, body) {
             Ok(false) => Ok(()),
@@ -255,7 +303,7 @@ impl Client {
     /// Likewise for a page with the objects of a bucket.
     pub(super) fn prepare_page(&mut self, bucket: &str, prefix: &str) -> Result<(), RequestError> {
         if let Some(tracer) = &mut self.tracer {
-            tracer.begin(OpType::List, prefix, 0);
+            tracer.begin(OpType::List, prefix, "", 0);
         }
         // Like any request for a bucket itself.
         match self.prepare_path("HEAD", bucket, &[]) {
@@ -281,7 +329,9 @@ impl Client {
         tracer.start();
         let sent = (self.connection).request_connected_visited(head, body, &mut watch);
         let result = sent.await;
-        tracer.stop(result.as_ref().ok(), watch.seen);
+        let (seen, named) = (watch.seen, watch.named);
+        tracer.stop(result.as_ref().ok(), seen);
+        tracer.name(named);
         if let Ok(response) = &result {
             (self.latency_us, self.ttfb_us) = (response.latency_us, response.ttfb_us);
         }
@@ -314,16 +364,18 @@ impl Client {
         tracer.node.clear();
         if !by_sdk {
             let endpoint = &self.config.targets[self.place].endpoint;
-            tracer.node = match tracer.address {
-                Some(address) => format!("{address}:{}", endpoint.port()),
-                None => endpoint.authority(),
+            let one = self.config.targets.len() == 1;
+            tracer.node = match tracer.place {
+                Place::At(address) => format!("{address}:{}", endpoint.port()),
+                Place::Nowhere if !one => String::new(),
+                _ => endpoint.authority(),
             };
         }
         let status = reason.map(|reason| status_of(reason, by_sdk));
         tracer.status = Some(status.unwrap_or(Status::Succeeded));
         // As in v5, whose SDK only counts what it has stored.
         tracer.size = match reason {
-            Some(_) if by_sdk => 0,
+            Some(_) if by_sdk || tracer.started.is_none() => 0,
             Some(_) => tracer.body,
             None => size,
         };
@@ -350,10 +402,16 @@ impl Client {
     }
 
     /// An operation on this object has failed without any request.
-    pub fn unsent(&mut self, op: OpType, path: &str, reason: RequestError) {
+    pub fn unsent(&mut self, op: OpType, path: &str, version: &str, reason: RequestError) {
         if let Some(tracer) = &mut self.tracer {
-            tracer.begin(op, path, 0);
+            tracer.begin(op, path, version, 0);
+            // Nobody looked for an endpoint if SPT itself does not send it.
+            let refused = matches!(reason, RequestError::NoRange(_) | RequestError::OntoItself);
+            let before = refused.then(|| std::mem::replace(&mut tracer.place, Place::Nowhere));
             self.trace_end(Some(reason), 0);
+            if let Some((tracer, place)) = self.tracer.as_mut().zip(before) {
+                tracer.lead_to(place);
+            }
         }
     }
 }

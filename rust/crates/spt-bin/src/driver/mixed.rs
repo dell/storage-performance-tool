@@ -642,6 +642,10 @@ impl MixedLane {
             let size = size.map_err(Failure::Fatal)?;
             files::perform(plan, files, work, size, path, scratch).await?
         } else {
+            if plan.versions && choice.op != OpType::Create {
+                // Nothing asks for it, but a trace still has it.
+                versions::add(&mut self.path, &self.version);
+            }
             Sample {
                 bytes: match choice.op {
                     OpType::Create | OpType::Read => size as u64,

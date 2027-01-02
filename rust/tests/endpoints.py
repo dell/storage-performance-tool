@@ -274,13 +274,34 @@ def a_failed_lookup_fails_its_operation(run, work):
         # The first ones are about the bucket.
         return turns(name, n) if n < 4 else {1: 3, 2: [], 3: 2, 4: None}.get(n % 6, ["127.0.0.1"])
     with names(answer) as (server, asked):
-        r = run(engine("create", 60, STORE, LOOKS, server, setting("dns-timeoutMilliSec", 100)))
+        r = run(engine("create", 60, STORE, LOOKS, server, setting("dns-timeoutMilliSec", 500)))
     (row,) = r.rows()
     nodes, connections, (lookups, failures, _) = r.summary()
     succeeded, failed = int(row["CountSucc"]), int(row["CountFail"])
     assert r.code == 0 and succeeded + failed == 60 == lookups and 35 < failed < 45, (r.output, row)
     assert set(failures) == {"NOT_FOUND", "NO_ADDRESS", "SERVER_FAILURE", "TIMEOUT"} and sum(failures.values()) == failed
     assert sum(nodes.values()) == succeeded == len(r.objects) and connections == (succeeded, 0, 0, 0)
+
+
+@case
+def a_late_lookup_costs_no_object_its_turn(run, work):
+    objects, seen = stored(6), Counter()
+    first, second, third, *_ = paths = sorted(objects)
+
+    def answer(name, n):
+        # The one for the second read of the second object, after that for the bucket.
+        time.sleep(0.65 * (n == 9))
+        return ["127.0.0.1"]
+
+    def broken(_, path, *rest):
+        seen[path] += 1
+        return "broken" if path == third and seen[path] == 2 else None
+    with names(answer) as (server, _):
+        items = stages.listing(work, objects, paths, "items")
+        r = run(engine("read", 12, STORE, LOOKS, server, f"--item-input-file={items}", "--load-op-recycle-mode=true", "--load-op-limit-rate=10", threads=2),
+                objects=objects, damage=broken)
+    # Once an object has failed, the others take turns in another way.
+    assert r.code == 0 and r.custody()["failed"] == 1 and seen == dict.fromkeys(paths, 2), (r.output, seen)
 
 
 @case

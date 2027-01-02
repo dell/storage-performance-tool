@@ -131,7 +131,10 @@ async fn send_named(
     let sent = lane.send(shared, nic, client, object, &mut named).await?;
     Some(sent.and_then(|bytes| match named.replace(version) {
         Ok(()) => Ok(bytes),
-        Err(reason) => Err((Failure::Storage, reason)),
+        Err(reason) => {
+            client.refute(reason);
+            Err((Failure::Storage, reason))
+        }
     }))
 }
 
@@ -526,12 +529,17 @@ impl Connection for Lane {
             counts.failed += 1;
             self.plan.lose(self.number, self.index);
             // The request may not even have started.
+            let mut path = (self.op != OpType::List).then_some(&*self.path);
             if let Some((checker, _)) = self.checked.as_deref() {
                 checker.gave_up();
+                path = path.or_else(|| Some(checker.prefix()));
             }
             if let Some(reason) = self.setup_error.take() {
                 self.plan.refuse(reason);
-                slot.client.unsent(self.op, &self.path, reason);
+                // Somebody else knows the prefix of any other listing.
+                if let Some(path) = path {
+                    slot.client.unsent(self.op, path, &self.version, reason);
+                }
                 if let Some((lane, shared)) = self.rdma.as_deref_mut().zip(self.paths.rdma.as_ref())
                     && reason == RequestError::RdmaPreparation
                 {

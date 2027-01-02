@@ -5,16 +5,21 @@ only difference that the setting makes: the requests stay what they are.
 """
 
 import csv
+import json
+import resource
 import time
 from collections import Counter, namedtuple
 from pathlib import Path
 
 import copies
 import data
+import endpoints
+import integrity
 import lists
 import mixed
 import multipart
 import options
+import ranges
 import settings
 import stages
 import tables
@@ -28,6 +33,7 @@ from stages import file, load, repeated, weighted
 INTO = "--item-output-path=/fixture"
 ON, TIMES = "--output-metrics-trace-persist=true", "--output-metrics-timing-persist=true"
 TRACE, TIMING = "op.trace.csv", "timing.metrics.log"
+LOST = "cannot write all lines of op.trace.csv or timing.metrics.log"
 Row = namedtuple("Row", "node path op status start duration latency data size")
 
 # What v5 calls each status, and what the SDK's driver calls some of them.
@@ -134,7 +140,12 @@ def the_requests_stay_what_they_are(run, work):
                     assert (r.steps[0] / TRACE).exists() == (r.steps[0] / TIMING).exists() == bool(traced)
                     each.append((requests(r), r.objects.keys(), r.done()))
                 assert each[0] == each[1], (op, more, route, *(list((a - b).items())[:2] for a, b in ((each[0][0], each[1][0]), (each[1][0], each[0][0]))))
-                assert len(trace(r)) == 12 == len(times(r)), trace(r)
+                rows = trace(r)
+                assert len(rows) == 12 == len(times(r)), rows
+                # A name has its version only if the lists of the step have it, too.
+                version = dict(row.path.partition("~")[::2] for row in rows)
+                right = [version[path] == "old" if i % 2 else version[path] not in ("", "old") or op == "delete" for i, path in enumerate(there)]
+                assert version.keys() == there.keys() and (all(right) if more == versions else not any(version.values())), (op, more, route, rows)
 
 
 @case
@@ -177,6 +188,12 @@ def an_object_in_parts_has_rows_for_all_requests(run, work):
         good = [row for row in parts if row.status == "SUCC"]
         assert Counter(row.size for row in good if row.path not in gone) == {"30720": 21, "7840": 7}, good
         assert {row.path for row in parts if row.status != "SUCC"} == gone and len(times(r)) == 7, parts
+        # The first answer says which version the object has.
+        there, (out,) = {path: [("new", *versions[0][1:])] for path, versions in objects.items()}, names(work, f"out-{len(more)}")
+        r = run(multipart.read(work, there, ON, "--storage-object-versioning=true", f"--item-output-file={out}", *more), objects=there, by=multipart.Run, versioned=True)
+        rows = trace(r)
+        assert r.code == 0 and count([row for row in rows if not row.node], "path") == {(f"{path}~new",): 1 for path in there}, (r.output, rows)
+        assert count([row for row in rows if row.node], "path") == {(f"{path}~new",): 4 for path in there} and {row[0] for row in data.rows(out)} == {f"{path}~new" for path in there}, rows
 
 
 @case
@@ -219,6 +236,154 @@ def an_answer_can_be_about_something_else(run, work):
     rows = trace(r)
     assert r.code == 0 and r.done()[:2] == (7, 3) and count(rows, "status") == {("SUCC",): 7} | {(status,): 1 for _, status in answers.values()}, rows
     assert all(row.path.startswith("/other/new/fixture/") and row.size == str(100 + int(row.path[-8:-4])) for row in rows), rows
+
+
+@case
+def an_answer_can_have_no_usable_version(run, work):
+    named = ["--storage-object-versioning=true"]
+    # No item list can have the names that this server gives.
+    for more in [], [NIC]:
+        r = run(multipart.engine("create", 1, ON, TIMES, *named, *more, part="30KB"), versioned=True, by=multipart.Run)
+        rows = trace(r)
+        assert r.code == 1 and count(rows, "status") == {("SUCC",): 5, ("RESP_FAIL_CLIENT",): 1} and not times(r), (r.output, rows)
+
+    class Twice(integrity.Storage):
+        def receive(self):
+            data, headers = super().receive()
+            return data, [*headers, ("x-amz-version-id", "another")]
+    for n, more in enumerate(([], [NIC])):
+        r = run(integrity.create(work.with_name(f"{work.name}-{n}"), 1, ON, TIMES, *more), versioned=True, handler=Twice, by=integrity.Run)
+        rows = trace(r)
+        assert r.code == 1 and "invalid object version" in r.output and [row.status for row in rows] == ["RESP_FAIL_CLIENT"] and not times(r), (r.output, rows)
+
+
+@case
+def an_answer_begins_when_it_comes(run, work):
+    class Slow(integrity.Storage):
+        """Waits before the data, or within the headers of an answer that breaks off."""
+
+        def do_GET(self):
+            self.close_connection = True
+            data = b"x" * 1000
+            if self.server.mode == "cut":
+                self.wfile.write(b"HTTP/1.1 200 OK\r\n")
+                time.sleep(0.3)
+                self.wfile.write(b"Content-Length: 1000\r\n\r\nx")
+                return
+            length = b"" if self.server.mode == "unframed" else b"Content-Length: 1000\r\n"
+            self.wfile.write(b"HTTP/1.1 200 OK\r\nConnection: close\r\n" + length + b"\r\n")
+            time.sleep(0.3)
+            self.wfile.write(data)
+    items = listed(work, stored(1))
+    for more in [], [NIC]:
+        for mode in "framed", "unframed", "cut":
+            r = run(on("read", items, None, ON, *more), handler=Slow, mode=mode, by=integrity.Run)
+            row, = trace(r)
+            assert int(row.duration) >= 290_000 and 0 < int(row.latency) < 150_000, (mode, r.output, row)
+            assert row.status == ("FAIL_IO" if mode == "cut" else "SUCC") and int(row.data) >= 290_000, (mode, row)
+
+
+@case
+def a_lookup_that_fails_is_no_servers_fault(run, work):
+    with endpoints.names(lambda name, n: 3 if n == 2 else endpoints.turns(name, n)) as (server, _):
+        r = run(endpoints.engine("create", 3, ON, endpoints.STORE, endpoints.LOOKS, server), by=endpoints.Run)
+    nodes = [(row.node, row.status) for row in trace(r)]
+    port = r.server.server_port
+    assert r.code == 0 and nodes == [(f"127.0.0.2:{port}", "SUCC"), (f"s3.example.com:{port}", "FAIL_IO"), (f"127.0.0.1:{port}", "SUCC")], (r.output, nodes)
+    # Nor is a read without a request, because the object is too small.
+    small = {"/fixture/a": [("", b"x" * 1000, {})], "/fixture/b": [("", b"x" * 100, {})]}
+    with endpoints.names(endpoints.turns) as (server, _):
+        r = run(ranges.read(work, small, "500B", ON, endpoints.STORE, endpoints.LOOKS, server, "--storage-driver-limit-concurrency=1"),
+                objects=small, storage=ranges.Storage, by=endpoints.Run)
+    rows = {row.path: (row.node.partition(":")[0], row.status) for row in trace(r)}
+    assert rows["/fixture/a"][0].startswith("127.0.0.") and rows["/fixture/b"] == ("s3.example.com", "RESP_FAIL_CLIENT"), (r.output, rows)
+
+
+@case
+def a_request_without_a_connection_has_no_times(run, work):
+    many = ["--load-op-limit-count=3", "--item-data-size=1KB"]
+    for more in [], [NIC]:
+        for args, op, path, size in ((data.engine("create", *many, INTO, ON, *more), "CREATE", "/fixture/", "0"),
+                                     (on("read", listed(work, stored(3)), None, ON, *more), "READ", "/fixture/o", "0"),
+                                     (lists.lists(ON, *more, prefix="xyz"), "LIST", "xyz", "")):
+            r = run(args, mode="leaves", by=integrity.Run)
+            rows = trace(r)
+            assert r.code == 1 and rows and count(rows, "op", "status", "size") == {(op, "FAIL_IO", size): len(rows)}, (more, r.output, rows)
+            assert all(row.path.startswith(path) and not row.duration for row in rows), (more, rows)
+
+
+@case
+def a_path_can_have_any_sign(run, work):
+    args = ["--storage-driver-type=dummy-mock", "--item-output-path=", "--load-op-limit-count=4", ON]
+    for prefix, begins in ('"abc', '"abc'), ('a"b"', 'a"b"'), ("a,b", "a"):
+        r = run(data.engine("create", *args, f"--item-naming-prefix={prefix}"))
+        rows = trace(r)
+        assert r.code == 0 and len(rows) == 4 and all(row.path.startswith(begins) for row in rows), (prefix, r.output, rows)
+
+
+@case
+def nothing_hides_that_rows_are_missing(run, work):
+    class Refuses(integrity.Storage):
+        def do_PUT(self):
+            self.receive()
+            time.sleep(0.005)
+            self.reply(403 if self.server.mode == "refuses" else 200)
+    for mode in "", "refuses":
+        args = data.engine("create", "--load-op-limit-count=1000", INTO, "--item-data-size=1KB", ON, "--output-metrics-average-persist=false")
+        r = run(args, mode=mode, handler=Refuses, by=integrity.Run, stop=lambda server: server.requests > 10,
+                act=lambda process: resource.prlimit(process.pid, resource.RLIMIT_FSIZE, (30_000, 30_000)))
+        errors, counts = (r.steps[0] / "errors.log").read_text(), json.loads((r.steps[0] / "custody.json").read_text())
+        assert r.code == 1 and LOST in r.output and LOST in errors and counts["lost_lines"] is True, (mode, r.output, errors, counts)
+    # Another reason comes first.
+    args = lambda *more: integrity.create(work.with_name(f"{work.name}-made-{len(more)}"), 1000, "--storage-integrity-output-requireExactCount=true", ON,
+                                          "--output-metrics-average-persist=false", *more, size="1KB")
+    with fleet(work.with_name(f"{work.name}-both"), n=2) as workers:
+        for more in [], workers.args:
+            r = run(args(*more), mode="refuse-some", by=integrity.Run, stop=lambda server: server.requests > 10,
+                    act=lambda process: resource.prlimit(workers.workers()[1] if more else process.pid, resource.RLIMIT_FSIZE, (30_000, 30_000)))
+            errors = (r.steps[0] / "errors.log").read_text()
+            assert r.code == 1 and "expected 1000 created objects, but 667 succeeded; " + LOST in r.output and LOST in errors, (r.output, errors)
+    args = on("read", listed(work, stored(3000)), None, ON, TIMES)
+    for weak, limit in (False, 30_000), (True, 30_000), (False, 150_000):
+        # Either one of the workers has no space for its files, or the controller has none for theirs, or only for each alone.
+        with fleet(work.with_name(f"{work.name}-{weak}-{limit}"), n=2) as workers:
+            def act(process):
+                resource.prlimit(workers.workers()[1] if weak else process.pid, resource.RLIMIT_FSIZE, (limit, limit))
+            r = run([*args, *workers.args], objects=stored(3000), stop=lambda server: server.requests > 100, act=act, by=integrity.Run)
+        errors = (r.steps[0] / "errors.log").read_text()
+        if weak or limit > 30_000:
+            own, counts = [file.read_text() for file in r.steps[0].glob("errors.node-*.log")], r.custody()
+            assert r.code == 1 and LOST in r.output and LOST in errors and sum(LOST in text for text in own) == weak and counts["lost_lines"] is True and counts["accepted"] == 3000, (r.output, errors, own)
+            lines = [file.read_bytes().count(b"\n") for file in r.steps[0].glob("op.trace.node-*.csv")]
+            assert (min(lines) < 1500) == weak and max(lines) == 1500 and (r.steps[0] / TRACE).stat().st_size <= 200_000, lines
+        else:
+            assert r.code == 1 and "cannot store the files of a worker in the temporary directory" in r.output, (r.output, errors)
+    # A listing without all rows is still a whole one.
+    prefix = "dir" * 65
+    with fleet(work.with_name(f"{work.name}-list"), n=2) as workers:
+        r = run([*lists.lists("--load-op-list-max_keys=1", ON, prefix=prefix, threads=1), *workers.args], objects=lists.named([f"{prefix}{i:04}" for i in range(150)]),
+                mode=lists.slow(0.003), by=lists.Run, stop=lambda server: server.count["LIST"] > 8,
+                act=lambda process: resource.prlimit(workers.workers()[1], resource.RLIMIT_FSIZE, (30_000, 30_000)))
+    errors = (r.steps[0] / "errors.log").read_text()
+    assert r.code == 1 and LOST in errors and "listing" not in errors + r.output and r.custody()["accepted"] == 300, (r.output, errors)
+
+
+@case
+def no_workload_gets_at_the_results(run, work):
+    listed_ = work.with_name(f"{work.name}-list.csv")
+    listed_.write_text(f"{TRACE},0,1,0/0\n")
+    args = lambda into, *names: data.engine("create", "--storage-driver-type=fs", "--load-op-limit-count=1", "--load-step-id=linear", "--item-data-size=1B",
+                                            *(names or [f"--item-input-file={listed_}"]), f"--item-output-path={into}", ON)
+    root = work.with_name(work.name.removesuffix("-files"))
+    for n, (into, prefix) in enumerate((("log/linear", ""), ("log", ""), ("./log//linear/below", ""), ("files/../log/linear", ""), ("", "log/linear/a"), ("files", "../log/%{1}"))):
+        r = run(args(f"{root}/{n}/{into}", *[f"--item-naming-prefix={prefix}"] * bool(prefix)))
+        assert r.work == root / str(n), (r.work, root)
+        assert r.code == 2 and "item.output.path cannot be a directory for the results of the steps" in r.output and not r.steps, r.output
+    # Files beside that directory are fine.
+    r = run(args(root / "6", "--item-naming-prefix=log"))
+    assert r.code == 0 and len(trace(r)) == 1 and trace(r)[0].path.startswith(f"{root}/6/log"), r.output
+    r = run(args(root / "7/log/../files"))
+    assert r.code == 0 and (root / "7/files" / TRACE).read_bytes() and len(trace(r)) == 1, r.output
 
 
 @case
@@ -354,5 +519,4 @@ def a_standalone_delete_has_its_own_files(run, work):
 
 
 if __name__ == "__main__":
-    import integrity
     integrity.main(CASES, prepare, launch)

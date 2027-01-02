@@ -10,7 +10,7 @@ use crate::{CHUNK_SIZE, DEFAULT_LAYER_SIZE, SeedRingBuffer, SizeBounds, State, f
 use serde_json::Value;
 use spt_core::{
     OpType,
-    buckets::{Buckets, can_change},
+    buckets::{Buckets, MARKERS, can_change},
     versions,
 };
 use spt_integrity::{Completion, Record, publish::open};
@@ -194,6 +194,8 @@ pub struct Once {
     paths: Vec<String>,
     /// Like [ItemPlan::from], if the step copies the objects.
     from: Option<String>,
+    /// The step changes them, or their copies.
+    changes: bool,
     create: bool,
     versions: bool,
     /// A name can lead to another object elsewhere than as a file.
@@ -201,15 +203,16 @@ pub struct Once {
     path: String,
     hashers: [std::hash::RandomState; 2],
     seen: Vec<u128>,
-    /// Each copy and its source.
-    copies: Vec<[u128; 2]>,
+    /// Each copy, its source, and what else tells two sources with the same
+    /// path apart.
+    copies: Vec<(u128, u128, u64)>,
     /// There is no memory for more of them.
     full: bool,
 }
 
 impl Once {
-    /// The next object has this name in an item list.
-    pub fn name(&mut self, name: &str) {
+    /// The next object has this name and size in an item list.
+    pub fn name(&mut self, name: &str, size: u64) {
         self.path.clear();
         if self.files {
             local_path(&mut self.path, &self.paths, self.create, name);
@@ -230,12 +233,13 @@ impl Once {
             false => (name, ""),
         };
         source_path_of(&mut self.path, from, self.files, name);
-        self.copy(object, version);
+        self.copy(object, version, size);
     }
 
     /// The next object is in this row of an item list.
     pub fn row(&mut self, index: u64, bytes: &[u8]) -> Result<(), String> {
-        self.name(Row::parse(bytes, index)?.name);
+        let row = Row::parse(bytes, index)?;
+        self.name(row.name, row.size as u64);
         Ok(())
     }
 
@@ -253,7 +257,7 @@ impl Once {
         }
         self.path.clear();
         record.path(&mut self.path);
-        self.copy(object, &record.version);
+        self.copy(object, &record.version, record.size);
     }
 
     fn add(&mut self, object: u128) {
@@ -263,20 +267,23 @@ impl Once {
         }
     }
 
-    /// The source of this copy has `path` and this version, or the latest one.
-    fn copy(&mut self, object: u128, version: &str) {
-        if !version.is_empty() {
+    /// The source of this copy has `path`, this size, and this version or the
+    /// latest one.
+    fn copy(&mut self, object: u128, version: &str, size: u64) {
+        let rest = self.hashers[0].hash_one((version, size));
+        // A new object can take the place of these two.
+        if !["", "null"].contains(&version) {
             self.path.push('\0');
             self.path.push_str(version);
         }
         let source = self.number();
         // That one never begins.
-        if source == object {
+        if source == object && version.is_empty() {
             return;
         }
         self.full = self.full || self.copies.try_reserve(1).is_err();
         if !self.full {
-            self.copies.push([object, source]);
+            self.copies.push((object, source, rest));
         }
     }
 
@@ -300,27 +307,23 @@ impl Once {
     /// After all of them.
     pub fn check(mut self) -> Result<(), String> {
         if self.full {
-            return Err("there is not enough memory to compare the objects of the item list, which needs at least 16 bytes for each, and 32 for a copy".into());
+            return Err("there is not enough memory to compare the objects of the item list, which needs at least 16 bytes for each, and 48 for a copy".into());
         }
-        self.copies.sort_unstable();
-        // With versions, each of them stays.
-        let keeps = self.versions && !self.files;
-        if !keeps
-            && (self.copies.windows(2)).any(|pair| pair[0][0] == pair[1][0] && pair[0] != pair[1])
-        {
-            return Err("the item list has several objects whose copies would have the same name, so only one of them would be left".into());
+        let copies = &mut self.copies;
+        copies.sort_unstable();
+        // Nobody knows here whether a bucket really keeps each version.
+        if (copies.windows(2)).any(|pair| pair[0].0 == pair[1].0 && pair[0] != pair[1]) {
+            return Err("the item list has different sources whose copies would have the same name, so only one of them would be left".into());
         }
-        let replaces = |[_, source]: &[u128; 2]| {
-            let first = self.copies.partition_point(|[object, _]| object < source);
-            self.copies
-                .get(first)
-                .is_some_and(|[object, _]| object == source)
+        let replaces = |(own, source, _): &(u128, u128, u64)| {
+            own != source && (copies.binary_search_by_key(source, |(object, ..)| *object)).is_ok()
         };
-        if self.copies.iter().any(replaces) {
+        if copies.iter().any(replaces) {
             return Err("the copy of an object in the item list would replace another one that the step copies too. Choose a different item.output.path".into());
         }
+        let copied = self.changes && copies.windows(2).any(|pair| pair[0].0 == pair[1].0);
         self.seen.sort_unstable();
-        if self.seen.windows(2).all(|pair| pair[0] != pair[1]) {
+        if !copied && self.seen.windows(2).all(|pair| pair[0] != pair[1]) {
             return Ok(());
         }
         Err("the item list has an object in several rows, and the step changes the data of its objects, for which each needs one row".into())
@@ -640,6 +643,21 @@ impl ItemPlan {
         }
     }
 
+    /// The directory of all new files, as far as no expression leads to it.
+    pub fn base_directory(&self) -> Option<String> {
+        self.ring.as_ref()?;
+        let prefix = match &self.source {
+            Input::Generated(names) => names.prefix(),
+            _ => "",
+        };
+        let mut path = String::new();
+        local_path(&mut path, &self.paths, true, prefix);
+        let marks = MARKERS.iter().filter_map(|marker| path.find(*marker));
+        path.truncate(marks.min().unwrap_or(path.len()));
+        path.truncate(path.rfind('/')? + 1);
+        Some(path)
+    }
+
     /// What the names of the new objects begin with, if the storage makes them
     /// as copies of others.
     pub fn copies_to(&self) -> Option<&str> {
@@ -667,7 +685,7 @@ impl ItemPlan {
             let Some(mut once) = once else {
                 return Manifest::from_file(list, stop);
             };
-            let list = Manifest::visited(list, stop, |name| once.name(name))?;
+            let list = Manifest::visited(list, stop, |name, size| once.name(name, size))?;
             once.check().map(|()| list)
         };
         self.source = Input::Received(read().map_err(ItemError::Inventory)?);
@@ -698,6 +716,7 @@ impl ItemPlan {
             files,
             paths: self.paths.clone(),
             from: self.copies.and(self.from.clone()),
+            changes: self.is_changed(),
             create: self.ring.is_some(),
             versions: self.versions,
             path: String::new(),
@@ -770,7 +789,7 @@ impl ItemPlan {
     /// Those that the load generates.
     pub fn names(&self) -> Option<Names> {
         match &self.source {
-            Input::Generated(names) => Some(names.names()),
+            Input::Generated(names) => Some(names.names(self.is_evaluated())),
             _ => None,
         }
     }
@@ -872,7 +891,7 @@ fn names(file: &str, once: &mut Once, stop: &dyn Fn() -> bool) -> Result<Option<
     if is_manifest(&open) {
         return Ok(None);
     }
-    Manifest::visited(open, stop, |name| once.name(name)).map(Some)
+    Manifest::visited(open, stop, |name, size| once.name(name, size)).map(Some)
 }
 
 /// Refuse a path that is another one for each object.
@@ -1240,14 +1259,15 @@ impl Items {
         }
     }
 
-    /// Whether a manifest names a version of any existing object.
-    pub fn has_versions(&self) -> bool {
+    /// Whether a manifest names a version of any object that is there, among them
+    /// the `sources` of copies. These get versions of their own, like all new objects.
+    pub fn has_versions(&self, sources: bool) -> bool {
         match &self.source {
             Source::Canonical(manifest) => {
-                // New objects get their own, but copies need those of their sources.
-                (self.ring.is_none() || self.from.is_some()) && manifest.has_versions()
+                let there = self.ring.is_none() || (sources && self.from.is_some());
+                there && manifest.has_versions()
             }
-            Source::Shared(items, _) => items.has_versions(),
+            Source::Shared(items, _) => items.has_versions(sources),
             _ => false,
         }
     }

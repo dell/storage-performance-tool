@@ -4,6 +4,8 @@ use crate::{
     artifacts,
     driver::{Plan, Step, by_bucket, carrier::Carrier},
 };
+use spt_core::OpType;
+use spt_driver_s3::RequestError;
 use spt_engine::{ByteProgress, Connection, Failure, Sample, Stop, Workload};
 use std::{
     sync::Arc,
@@ -110,6 +112,12 @@ impl<C: Carrier> Connection for Lane<C> {
     fn settled(&mut self, result: Option<&Sample>) {
         self.carrier.settled(result);
         // Without a connection, nothing was issued.
+        if let Some(turn) = &self.turn
+            && let Some(client) = self.carrier.requester()
+        {
+            let prefix = shards(&self.step.plan).request(&turn.part).prefix;
+            client.unsent(OpType::List, prefix, "", RequestError::Transport);
+        }
         self.fail();
     }
 
