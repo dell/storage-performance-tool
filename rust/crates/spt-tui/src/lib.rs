@@ -24,32 +24,53 @@ use time::OffsetDateTime;
 
 const OUTPUT_TIMEOUT: Duration = Duration::from_millis(250);
 
-static TRACE: Mutex<Option<File>> = Mutex::new(None);
+static TRACE: Mutex<Option<Trace>> = Mutex::new(None);
+
+struct Trace {
+    file: File,
+    /// The line that says what it is comes before the next one.
+    new: bool,
+}
 
 /// From now on, everything that this process tells its user also goes to
-/// `file`, with its time. A `new` one gets the line that says what it is.
+/// `file`, with its time. A `new` one begins with a line that says what it is.
 pub fn trace(file: File, new: bool) {
-    *TRACE.lock().unwrap() = Some(file);
-    if new {
-        write_trace(|| format!("{TITLE}\n"));
-    }
+    *TRACE.lock().unwrap() = Some(Trace { file, new });
 }
 
 /// The first line of a trace.
 const TITLE: &str = "# Trace of SPT v6, with times in UTC";
-/// How those of v5 begin.
-const OLD_TITLES: [&str; 2] = ["# Trace file: ", "Multi-Host Headless Mode Trace - "];
+/// How the first two lines of those of v5 begin. The second one ends with a time.
+const OLD_TITLES: [[&str; 2]; 3] = [
+    ["# Trace file: ", "# Generated: "],
+    ["# TUI trace file: ", "# Generated: "],
+    ["Multi-Host Headless Mode Trace - ", "Started: "],
+];
 
 /// Whether this is a trace. Lines with a time are in all kinds of logs, so
-/// only the first line tells. It reads no more than that needs.
+/// only the first ones tell. It reads no more than those need, which can have
+/// the longest path of a file.
 pub fn is_trace(file: impl Read) -> io::Result<bool> {
     let mut begin = Vec::new();
-    file.take(TITLE.len() as u64 + 1).read_to_end(&mut begin)?;
-    let old = OLD_TITLES.iter();
-    Ok(begin.strip_suffix(b"\n") == Some(TITLE.as_bytes())
-        || old
-            .map(|title| title.as_bytes())
-            .any(|title| begin.starts_with(title)))
+    file.take(8192).read_to_end(&mut begin)?;
+    let mut lines = begin.split_inclusive(|byte| *byte == b'\n');
+    let mut line = || lines.next().and_then(|line| line.strip_suffix(b"\n"));
+    let (first, second) = (line().unwrap_or_default(), line().unwrap_or_default());
+    let old = |title: &[&str; 2]| {
+        let time = second.strip_prefix(title[1].as_bytes());
+        first.starts_with(title[0].as_bytes()) && time.is_some_and(is_time)
+    };
+    Ok(first == TITLE.as_bytes() || OLD_TITLES.iter().any(old))
+}
+
+/// Whether this is a time such as `2026-12-31 23:59:59`.
+fn is_time(text: &[u8]) -> bool {
+    let form = b"0000-00-00 00:00:00";
+    text.len() == form.len()
+        && text.iter().zip(form).all(|(byte, form)| match form {
+            b'0' => byte.is_ascii_digit(),
+            _ => byte == form,
+        })
 }
 
 /// Add lines to the trace, if there is one. An output that fails is no reason
@@ -66,10 +87,13 @@ pub fn note(text: &str) {
 
 fn write_trace(text: impl FnOnce() -> String) {
     let mut trace = TRACE.lock().unwrap();
-    let Some(file) = &mut *trace else {
+    let Some(Trace { file, new }) = &mut *trace else {
         return;
     };
-    if let Err(e) = file.write_all(text().as_bytes()) {
+    let title = if std::mem::take(new) { TITLE } else { "" };
+    let end = if title.is_empty() { "" } else { "\n" };
+    let text = format!("{title}{end}{}", text());
+    if let Err(e) = file.write_all(text.as_bytes()) {
         *trace = None;
         drop(trace);
         let _ = writeln!(io::stderr(), "Warning: the trace file ends here: {e}");
