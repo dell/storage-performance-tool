@@ -9,13 +9,13 @@ use super::{
 };
 use aws_lc_rs::digest::{Context, SHA256};
 use serde::{Serialize, Serializer, ser::SerializeMap};
-use spt_core::Stop;
+use spt_core::{OpType, StepKind, Stop};
 use spt_data::Items;
-use spt_integrity::{Completion, HEADER, Record, write_record};
+use spt_integrity::{Completion, HEADER, Record, publish, write_record};
 use std::{
     collections::BTreeMap,
     fs::File,
-    io::{Seek, Write},
+    io::{self, Seek, Write},
     ops::Range,
     path::{Path, PathBuf},
     sync::Mutex,
@@ -35,22 +35,27 @@ const COMPLETE: &str = "delete.complete.json";
 /// Whether only a step that deletes writes a file with this name, in lower case.
 pub(crate) fn is_result(name: &str) -> bool {
     let tables = [TOTALS, REQUESTS, OBJECTS, VERIFICATION];
-    name == COMPLETE || tables.iter().any(|table| is_table(name, table))
+    tables.iter().any(|table| is_table(name, table))
 }
 
-/// Whether a step that deletes has a list with this name, in lower case, which
-/// other steps can also write.
+/// Whether a step that deletes has a list or a record with this name, in lower
+/// case, which other steps can also write.
 pub(crate) fn is_list(name: &str) -> bool {
     let record = Completion::path(Path::new(SELECTION));
-    name == SELECTION || record.as_os_str() == name || is_table(name, RESIDUAL)
+    [SELECTION, COMPLETE].contains(&name) || record.as_os_str() == name || is_table(name, RESIDUAL)
 }
 
 /// Whether the directory is that of a step that deletes, as its settings say.
 /// Other steps can have several documents of those, and it has one.
 pub(crate) fn is_in(dir: &Path) -> bool {
-    let settings = std::fs::read_to_string(dir.join("config.yaml")).unwrap_or_default();
-    let settings = serde_yaml_ng::from_str::<serde_json::Value>(&settings);
-    settings.is_ok_and(|v| super::are_asked(&v))
+    // Somebody can have a pipe with this name, which has no end.
+    let settings = publish::open(&dir.join("config.yaml")).and_then(io::read_to_string);
+    let settings = serde_yaml_ng::from_str::<serde_json::Value>(&settings.unwrap_or_default());
+    settings.is_ok_and(|v| {
+        // A pipeline can have the setting for its loads, and they can change it.
+        let op = crate::settings::operation(&v, StepKind::Ordinary);
+        op == Ok(OpType::Delete) && super::are_asked(&v)
+    })
 }
 
 /// Whether this is `table` of the step or of one of its engines.
