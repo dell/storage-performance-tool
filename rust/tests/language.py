@@ -266,12 +266,15 @@ def the_result_files_of_all_steps_are_kept(run, work):
             # The evidence of a delete has names that other steps can use for their lists.
             for place, free in (("delete/delete.objects.csv", False), ("delete/items.csv", False),
                                 ("delete/items.node-000.csv", False), ("delete/delete.complete.json", False),
-                                ("delete/verify-input.complete.json", False), ("later/items.csv", True)):
+                                ("delete/verify-input.complete.json", False), ("later/items.csv", True),
+                                ("delete/delete.csv", True), ("delete/delete.csv", None)):
                 objects = deletes.held(12)
                 settings = deletes.config(deletes.inventory(work, objects), 1, threads=1)
+                # A metadata step also writes a completion record beside its list.
+                more = ", storage: {integrity: {mode: 'metadata'}}" if free is None else ""
                 source = f"""
                     const all = DeleteLoad.config({json.dumps(settings)}).start();
-                    create("later", {{file: "log/{place}", count: 6}}).run();
+                    create("later", {{file: "log/{place}", count: 6{more}}}).run();
                     all.await();"""
                 slow = lambda op, *_: 0.16 if op == "DELETE" else None
                 r = run(script(work, source, *args), objects=objects, storage=deletes.Storage, damage=slow)
@@ -283,6 +286,14 @@ def the_result_files_of_all_steps_are_kept(run, work):
                     told = "item.output.file cannot be a result file of a step", "cannot create fresh item output"
                     assert r.code == 1 and any(text in r.output for text in told), r.output
                     assert not r.count["PUT"], (place, r.count)
+                    record = r.work / "log/delete/delete.complete.json"
+                    assert not record.exists() or "later" not in record.read_text(), record.read_text()
+            # A list with the name of one does not make another step a delete.
+            source = """
+                create("a", {file: "log/a/verify-input.csv", count: 6}).run();
+                create("b", {file: "log/a/items.csv", count: 6}).run();"""
+            r = run(script(work, source, *args))
+            assert r.code == 0 and len(rows(r.work / "log/a/items.csv")) == 6, r.output
 
 
 @case
@@ -522,7 +533,7 @@ def steps_end_before_somebody_reads_why(run, work):
     """Nobody reads the output of SPT before the program has ended."""
     ended = work.with_name("ended.txt")
     source = f"""
-        for (let i = 0; i < 100; i++) print("x".repeat(1000));
+        print("x".repeat(100000));
         for (let i = 0; i < 8; i++) create(`a${{i}}`).start();
         sh("trap 'date +%s.%N > {ended}; exit' TERM; while :; do sleep 0.01; done").start();
         java.lang.Thread.sleep(1000);"""

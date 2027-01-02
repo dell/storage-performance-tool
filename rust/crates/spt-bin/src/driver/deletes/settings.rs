@@ -25,13 +25,18 @@ pub(crate) struct Settings {
     pub started: Option<u64>,
 }
 
+/// Whether these are the settings of a step that deletes objects on its own.
+pub(crate) fn are_asked(v: &Value) -> bool {
+    v["load"]["op"]["delete"]["standalone"] == true
+}
+
 impl Settings {
     /// None for any other step. Apply the rules of v5. What the command line
     /// says about the selected objects is not used, as their list has it all.
     pub fn parse(v: &Value, op: OpType, kind: StepKind) -> Result<Option<Self>, String> {
         let load = &v["load"];
         let delete = &load["op"]["delete"];
-        if delete["standalone"] != true {
+        if !are_asked(v) {
             return Ok(None);
         }
         let set = |value: &Value| value == true;
