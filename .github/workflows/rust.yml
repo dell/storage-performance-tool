@@ -330,8 +330,12 @@ jobs:
           python3 -m venv "$RUNNER_TEMP/differential"
           "$RUNNER_TEMP/differential/bin/python3" -m pip install PyYAML==6.0.3
           echo "$RUNNER_TEMP/differential/bin" >> "$GITHUB_PATH"
+          PATH="$RUNNER_TEMP/differential/bin:$PATH"
           cd rust/tests/differential
-          docker pull "$("$RUNNER_TEMP/differential/bin/python3" -c 'import run; print(run.IMAGE)')"
-          docker pull "$("$RUNNER_TEMP/differential/bin/python3" -c 'import sizes; print(sizes.IMAGE)')"
+          # The registries refuse a download now and then.
+          for image in "$(python3 -c 'import run; print(run.IMAGE)')" "$(python3 -c 'import sizes; print(sizes.IMAGE)')" \
+              "$(python3 -c 'import s3; print(s3.STORE)')"; do
+            docker pull "$image" || { sleep 20; docker pull "$image"; } || { sleep 60; docker pull "$image"; }
+          done
       - name: Run
         run: ${{ matrix.script }}

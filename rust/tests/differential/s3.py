@@ -14,6 +14,7 @@ from pathlib import Path
 import run
 
 root = Path(__file__).resolve().parents[3]
+STORE = "chrislusf/seaweedfs:4.47"
 
 
 def check(binary):
@@ -87,7 +88,7 @@ def check(binary):
                 "AWS_SECRET_ACCESS_KEY",
                 "--entrypoint",
                 "weed",
-                "chrislusf/seaweedfs:4.47",
+                STORE,
                 "mini",
                 "-dir=/tmp/store",
                 "-ip.bind=0.0.0.0",
