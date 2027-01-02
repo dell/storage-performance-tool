@@ -31,6 +31,8 @@ pub const SILENCE: Duration = crate::session::LEASE
 const LOST: &str = "worker session lost";
 /// An [Observer] can know more about it.
 pub const BUCKETS: &str = "worker target bucket check failed";
+/// What a participant has sent needs space on the controller.
+pub const UNSTORED: &str = "cannot store the files of a worker in the temporary directory";
 pub const REJECTED: &str = "worker rejected step preparation";
 /// Nobody knows whether any of the objects is missing.
 pub const UNSEARCHED: &str = "run cancelled before the step had looked for all its objects";

@@ -15,6 +15,7 @@ import copy
 import csv
 import importlib.util
 import json
+import re
 import sys
 import threading
 from collections import Counter, namedtuple
@@ -49,27 +50,35 @@ def load(op, count=0, *, listed=True, item=None, **more):
 
 
 def case(name, *loads, done, objects=30, size=1000, faults=None, damage=None, copies=None, varies=lambda row: row, twice=False, completed=True,
-         chance=False, kind="Pipeline", driver="s3", nodes=1, args=()):
+         chance=False, kind="Pipeline", driver="s3", nodes=1, versions=False, args=()):
     """`done` has the successes and failures of each load. `varies` leaves out of a row what is different on purpose. With
     `twice`, v5 has two rows without an address for what one tells. An upload that was not `completed` has no row for its
-    abort. By `chance`, only the kinds of rows are the same."""
+    abort. By `chance`, only the kinds of rows are the same. The bucket can keep `versions`, and the list names older ones."""
+    if versions:
+        args = [*args, "--storage-object-versioning=true"]
     CASES[name] = {"loads": loads, "done": done, "objects": faulty.stored(objects, size) if isinstance(objects, int) else objects, "faults": faults,
                    "damage": damage, "copies": copies, "varies": varies, "twice": twice, "completed": completed, "chance": chance, "kind": kind, "driver": driver,
-                   "nodes": nodes, "args": args}
+                   "nodes": nodes, "versions": versions, "args": args}
 
 
 ANSWERS = [301, 400, 401, 403, 404, 405, 409, 412, 413, 414, 416, 429, 500, 501, 502, 503, 504, 505, 507, 599, "cut"]
 wrong = lambda answers: lambda method, path, n: dict(enumerate(answers)).get(int(path[-3:]))
 untimed = lambda row: row._replace(latency="", data="")
+# v5 leaves out a duration below a microsecond.
+instant = lambda row: untimed(row)._replace(duration="")
 new = lambda row: row._replace(path="NEW") if row.op == "CREATE" else row
 unsized = lambda row: row._replace(size="")
+# Which object gets which version is a matter of chance.
+anyone = lambda row: row._replace(path=re.sub("(~[uv]).*", r"\1", row.path))
 aborted = lambda row: row._replace(status="") if row.size == "0" else row
 
 for op in "create", "read", "stat", "update", "delete":
     case(op, load(op), done=[(30, 0)])
     case(f"failed-{op}", load(op), faults=wrong(ANSWERS), done=[(30 - len(ANSWERS), len(ANSWERS))])
 # Nobody has asked for the times of what does not happen.
-case("noop", load("noop"), done=[(30, 0)], varies=untimed)
+for op in "create", "read", "stat", "update", "delete":
+    case(f"versions-{op}", load(op), versions=True, done=[(30, 0)], varies=(lambda row: row) if op in ("read", "stat") else anyone)
+case("noop", load("noop"), done=[(30, 0)], varies=instant)
 case("new-objects", load("create", 30, listed=False), objects=0, done=[(30, 0)])
 case("empty", load("create", 30, listed=False, item={"data": {"size": "0"}}), objects=0, done=[(30, 0)])
 case("tried-again", load("read", retry=True, retryLimit=5), faults=lambda method, path, n: 503 if n < 2 and faulty.chosen(path) else None, done=[(30, 0)])
@@ -123,7 +132,7 @@ case("a-range-again", part("read"), damage=sometimes("RANGE", 503), done=[(30, 0
 
 case("files", load("create", 30, listed=False, item={"output": {"path": "OUT/files"}}), objects=0, driver="fs", done=[(30, 0)])
 case("no-files", load("read"), driver="fs", done=[(0, 30)])
-case("mock", load("create", 30, listed=False), objects=0, driver="dummy-mock", done=[(30, 0)], varies=untimed)
+case("mock", load("create", 30, listed=False), objects=0, driver="dummy-mock", done=[(30, 0)], varies=instant)
 for op in "create", "read", "delete":
     case(f"sdk-{op}", load(op), driver="s3-aws", done=[(30, 0)])
 # The two SDKs try the others again, each in its own way.
@@ -147,15 +156,21 @@ class Pair(mixes.Pair):
             suite, trouble = parts, case["damage"]()
         elif case["faults"]:
             mode = faulty.Faults(case["faults"])
-        storage = type("Storage", (sdk.Chunked,) * (case["driver"] == "s3-aws") + (suite.Run.storage,), {"exact": native, "upload": "u{}-x"})
-        server = suite.Run.service(copy.deepcopy(case["objects"]), mode, False, trouble, storage, self.options.gateway)
+        elif case["versions"]:
+            suite, mode = faulty.Versioned, faulty.Kept(lambda *_: None)
+        run = getattr(suite, "Run", suite)
+        storage = type("Storage", (sdk.Chunked,) * (case["driver"] == "s3-aws") + (run.storage,), {"exact": native, "upload": "u{}-x"})
+        objects = copy.deepcopy(case["objects"])
+        if case["versions"]:
+            objects = {path: [("old", data, headers), ("new", data[:-1], headers)] for path, [(_, data, headers)] in objects.items()}
+        server = run.service(objects, mode, case["versions"], trouble, storage, self.options.gateway)
         server.sorts = native
         return server
 
     def engine(self, native):
         case, directory = self.case, self.work / ("native" if native else "java")
         (directory / "staged").mkdir(parents=True)
-        (directory / "staged/in.csv").write_text("".join(f"{path},0,{len(each[-1][1])},0/0\n" for path, each in case["objects"].items()))
+        (directory / "staged/in.csv").write_text("".join(f"{path}{'~old' * case['versions']},0,{len(each[-1][1])},0/0\n" for path, each in case["objects"].items()))
         common = {"load": {"step": {"id": "pair"}}, "storage": {"driver": {"limit": {"concurrency": 4}}}}
         if case["driver"] != "s3":
             common["storage"]["driver"]["type"] = case["driver"]

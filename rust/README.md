@@ -537,7 +537,8 @@ the whole path of its source below `item.output.path`, as in v5. The metrics cou
 - SPT refuses copies with `storage.checksum.enabled`, tags, `storage.integrity.mode=metadata`,
   several target buckets or `load.op.recycle.content.update`, and with
   `item.data.ranges.threshold` if an object reaches it. v5 has no copies in parts either.
-- As in v5, an answer with status 200 and an error document is a failure.
+- As in v5, an answer with status 200 and an error document is a failure. With `load.op.retry`, the copy is
+  only tried again if the document says that the service was busy or had a problem of its own.
 - With `s3-rdma`, copies go over HTTP, as they have no data.
 
 ### Names that change
@@ -866,18 +867,18 @@ the names of its columns:
 | Column | Meaning |
 | ------ | ------- |
 | Endpoint | Host and port that the request went to. Empty for operations without requests of their own, files, and `s3-aws`, whose SDK chooses it |
-| Path | `/bucket/key`, up to its first comma. For a page of a listing, its prefix |
+| Path | `/bucket/key`, up to its first comma. With `storage.object.versioning=true`, the version follows after a `~`. For a page of a listing, its prefix |
 | Operation | `CREATE`, `READ`, `UPDATE`, `STAT`, `DELETE`, `LIST` or `NOOP` |
 | Status | `SUCC`, or a kind of failure |
 | Start | Microseconds since 1970 |
 | Duration | Microseconds until the end of the answer |
 | Latency | Microseconds from the end of the request until the answer began |
 | Data latency | Microseconds from the end of the request until the data of a READ began |
-| Size | Bytes of the object that were sent, copied or received. A failed write counts all of them, but not with `s3-aws`, and a failed read none |
+| Size | Bytes of the object that were sent, copied or received. A failed write counts all of them if it was sent, but not with `s3-aws`, and a failed read none |
 
 | Status | After |
 | ------ | ----- |
-| `FAIL_IO` | A connection or an answer that broke off, or nothing at all before the time limit. Without a start, the request was never sent |
+| `FAIL_IO` | A connection or an answer that broke off, or nothing at all before the time limit. Also everything that fails with `s3-tables` |
 | `FAIL_TIMEOUT` | HTTP 504 |
 | `RESP_FAIL_AUTH` | HTTP 401 and 403 |
 | `RESP_FAIL_NOT_FOUND` | HTTP 404, or an answer without the upload ID or the ETag that it needs |
@@ -887,18 +888,25 @@ the names of its columns:
 | `RESP_FAIL_CORRUPT` | Data that is not that of the object |
 | `FAIL_UNKNOWN` | A request that an [expression](#headers-and-arguments-that-change) made impossible |
 
+A failed request without a start was never sent. With `s3-aws`, 413 and 414 are `RESP_FAIL_CLIENT` and 504 is
+`RESP_FAIL_SVC`, as in v5.
+
 - Each attempt of an operation has a row, and so have the start, the parts and the end of an
   [upload](#store-and-read-objects-in-parts). A READ in parts has a row for each of them, and one without an endpoint for the object.
 - Requests that prepare a step, look for its objects or check them have none. Operations that the end of the step cut off
   have none either. As in v5, neither has a step that only makes objects for others, `PreconditionLoad` in scripts.
 - The rows are in no strict order. Sort them by their start if you need one.
-- With [workers](#run-a-distributed-step), `op.trace.csv` has the rows of all, one worker after the other, and `op.trace.node-NNN.csv` those of one.
+- A step that could not write all of its rows, for example because the disk is full, fails and says so.
+- With [workers](#run-a-distributed-step), `op.trace.csv` has the rows of all, one worker after the other, and `op.trace.node-NNN.csv` those of one. The same goes for `timing.metrics.log`.
 - With `s3-aws`, a request has one row, however often the SDK has tried it. With `s3-tables`, a row is
-  one file with its commit, without a path.
+  one operation without a path, such as a file with its commit.
 - [Standalone DELETE](#measure-deletes) steps refuse the setting, as in v5. Their `delete.requests.csv` has each request.
+- No item list can have one of these names in the directory of a step, whether the step writes the file or not. New files of the
+  `fs` driver cannot go below the directory of the results. Do not use item lists that name files there.
 
 With `output.metrics.timing.persist=true`, `timing.metrics.log` in the step directory has a line for each
-operation that succeeded: its latency and its duration in microseconds, with a space between them.
+operation that succeeded: its latency and its duration in microseconds, with a space between them. Unlike with the trace,
+so has a step that only makes objects for others. Standalone DELETE steps ignore the setting and say so.
 
 Differences from v5:
 

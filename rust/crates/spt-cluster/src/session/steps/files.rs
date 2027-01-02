@@ -4,7 +4,7 @@ use super::super::{
     Artifact, Controller, Phase,
     wire::{Fetch, Part, step_request::Action},
 };
-use crate::inventory::CHUNK_BYTES;
+use crate::{fleet::UNSTORED, inventory::CHUNK_BYTES};
 use aws_lc_rs::digest::{Context, SHA256};
 use std::{
     collections::BTreeMap,
@@ -106,7 +106,7 @@ impl Copy {
         let mut copy = match copy {
             Some(copy) => copy,
             None => Self {
-                file: tempfile::tempfile().map_err(|_| "cannot create artifact copy")?,
+                file: tempfile::tempfile().map_err(|_| UNSTORED)?,
                 hash: Context::new(&SHA256),
                 size: part.size,
                 offset: 0,
@@ -127,13 +127,9 @@ impl Copy {
         } else if !part.sha256.is_empty() {
             return Err(INVALID);
         }
-        copy.file
-            .write_all(&part.data)
-            .map_err(|_| "cannot write artifact copy")?;
+        copy.file.write_all(&part.data).map_err(|_| UNSTORED)?;
         if copy.offset == copy.size {
-            copy.file
-                .rewind()
-                .map_err(|_| "cannot rewind artifact copy")?;
+            copy.file.rewind().map_err(|_| UNSTORED)?;
         }
         Ok(copy)
     }

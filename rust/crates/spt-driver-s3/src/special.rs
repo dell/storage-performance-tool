@@ -314,7 +314,7 @@ impl Client {
         tags: Option<&Document>,
         visit: &mut impl Visitor,
     ) -> Result<u64, RequestError> {
-        self.prepare_object(method, path, &[])?;
+        self.prepare_object(method, path, version, &[])?;
         self.acquire::<ACQUIRED>().await?;
         self.query.clear();
         self.query.push_str("tagging=");

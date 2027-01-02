@@ -265,7 +265,7 @@ impl<C: Carrier> Lane<C> {
             }
             Err(reason) => {
                 if let Some(client) = self.carrier.requester() {
-                    client.unsent(OpType::Read, &self.path, reason);
+                    client.unsent(OpType::Read, &self.path, &self.version, reason);
                 }
                 Err(reason)
             }
@@ -392,7 +392,7 @@ impl<C: Carrier> Connection for Lane<C> {
                 self.counts.refused += 1;
                 let reason = RequestError::NoRange(reason);
                 if let Some(client) = self.carrier.requester() {
-                    client.unsent(OpType::Read, &self.path, reason);
+                    client.unsent(OpType::Read, &self.path, &self.version, reason);
                 }
                 Err(reason)
             }

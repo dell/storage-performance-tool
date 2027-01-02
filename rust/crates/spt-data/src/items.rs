@@ -640,6 +640,11 @@ impl ItemPlan {
         }
     }
 
+    /// What the paths of new objects begin with.
+    pub fn base_directory(&self) -> Option<&str> {
+        self.ring.as_ref().map(|_| &*self.paths[0])
+    }
+
     /// What the names of the new objects begin with, if the storage makes them
     /// as copies of others.
     pub fn copies_to(&self) -> Option<&str> {

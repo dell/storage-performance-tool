@@ -237,7 +237,7 @@ impl Client {
             Operation::Get => "GET",
             Operation::Put => "PUT",
         };
-        self.prepare_object(method, object.path, &[])
+        self.prepare_object(method, object.path, object.version, &[])
             .map_err(|_| Error::InvalidPath)?;
         if op == Operation::Put
             && let Some(tracer) = &mut self.tracer

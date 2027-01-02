@@ -340,7 +340,13 @@ impl Client {
             }
             Task::Copy(_) => unreachable!("it has its own request"),
         };
-        self.prepare_object(method, path, body)?;
+        // A changed object gets another version.
+        let old = if answer.is_some() {
+            version.as_str()
+        } else {
+            ""
+        };
+        self.prepare_object(method, path, old, body)?;
         let by_sdk = self.sender.is_some();
         if by_sdk && (answer.is_some() || range.is_some_and(|range| !is_whole(range, body))) {
             return Err(RequestError::Transport);
@@ -419,7 +425,7 @@ impl Client {
         version: &mut String,
         source: Source<'_>,
     ) -> Result<u64, RequestError> {
-        self.prepare_object("PUT", path, &[])?;
+        self.prepare_object("PUT", path, "", &[])?;
         if !super::is_object(source.path) {
             return Err(RequestError::Transport);
         }

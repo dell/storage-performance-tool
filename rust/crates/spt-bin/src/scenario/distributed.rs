@@ -18,7 +18,7 @@ use receipt::{Expected, Receipt};
 use spt_build_info::EngineBuildInfo;
 use spt_cluster::{
     LinearPlan,
-    fleet::{BUCKETS, Evidence, Observer, REJECTED},
+    fleet::{BUCKETS, Evidence, Observer, REJECTED, UNSTORED},
     session::{Artifact, LoadInput, StepInput},
 };
 use spt_core::{Signals, WorkerFile};
@@ -806,8 +806,16 @@ impl Collection {
         publish: &Publisher,
         cancel: &AtomicBool,
     ) -> Result<(), String> {
-        self.collect(slots, started, publish, cancel)
-            .map_err(|_| "cannot publish distributed step evidence".to_owned())?
+        let unstored = slots
+            .iter()
+            .any(|slot| slot.as_ref().err() == Some(&UNSTORED));
+        let result = self
+            .collect(slots, started, publish, cancel)
+            .map_err(|_| "cannot publish distributed step evidence".to_owned())?;
+        match result {
+            Err(_) if unstored => Err(UNSTORED.into()),
+            result => result,
+        }
     }
 
     fn collect(
@@ -863,7 +871,8 @@ impl Collection {
                 Err(
                     reason @ ("worker start cancelled"
                     | "worker step drain timed out"
-                    | "worker evidence transfer timed out"),
+                    | "worker evidence transfer timed out"
+                    | UNSTORED),
                 ) => *reason,
                 _ => "worker session lost",
             };
@@ -985,7 +994,7 @@ impl Collection {
             artifacts::note(dir, id, &[("INFO", artifacts::CUT_SHORT.into())])?;
         }
         let nothing = all.cause.is_none() || (cut_short && totals.failed == 0);
-        let mut ok = whole && (totals.accepted > 0 || nothing);
+        let mut ok = whole && !totals.lost && (totals.accepted > 0 || nothing);
         let mut row = metrics.json();
         if complete {
             let mut custody = all.json();
@@ -1076,25 +1085,31 @@ impl Collection {
         if ok {
             Ok(Ok(()))
         } else {
-            let error = if !complete {
-                "incomplete worker evidence"
+            let found = totals.accepted > 0 || nothing;
+            let result = if !complete {
+                Err("incomplete worker evidence")
             } else if self.deletes.is_some() && failed {
-                "a worker could not finish its deletes, and its log says why"
+                Err("a worker could not finish its deletes, and its log says why")
             } else if !all.end.reconciled {
-                super::unreconciled(stopped)
+                Err(super::unreconciled(stopped))
             } else if stalled {
-                NO_PROGRESS
+                Err(NO_PROGRESS)
             } else if stopped && (totals.accepted > 0 || totals.failed == 0) {
-                CANCELLED
+                Err(CANCELLED)
             } else if gap && !stopped {
-                "the listing of a worker is not whole, and its log says why"
+                Err("the listing of a worker is not whole, and its log says why")
             } else if stopped {
-                "run cancelled: no successful operations"
+                Err("run cancelled: no successful operations")
+            } else if totals.lost && found {
+                Ok(())
             } else {
-                "no successful operations"
+                Err("no successful operations")
             };
-            writeln!(errors, "{error}")?;
-            Ok(Err(error.into()))
+            let result = traces::judge(totals.lost, result.map_err(Into::into));
+            if let Err(reason) = &result {
+                writeln!(errors, "{reason}")?;
+            }
+            Ok(result)
         }
     }
 }

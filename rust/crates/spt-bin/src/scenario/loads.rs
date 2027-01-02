@@ -495,6 +495,7 @@ impl PreparedStep {
             succeeded: total.totals.accepted,
             failed: total.totals.failed,
             nothing: total.is_cut_short(),
+            lost: (loads.all.iter()).any(|load| load.step.plan.traces.have_lost()),
             error: total.error,
         };
         if verdict.stalled {

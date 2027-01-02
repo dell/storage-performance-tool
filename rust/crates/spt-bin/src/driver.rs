@@ -809,7 +809,7 @@ impl TargetSettings {
 
     /// Have the operations of a load of this type write to `traces`. A mixed step
     /// has several types.
-    pub(crate) fn trace(&mut self, traces: &traces::Traces, op: Option<OpType>) {
+    pub(crate) fn trace(&mut self, traces: &traces::Traces, op: Option<OpType>, versions: bool) {
         let Some(trace) = &traces.operations else {
             return;
         };
@@ -818,7 +818,7 @@ impl TargetSettings {
             Route::Planned(selection) => selection.clients(),
         };
         for client in clients {
-            *client = client.clone().traced(trace.clone(), op);
+            *client = client.clone().traced(trace.clone(), op, versions);
         }
     }
 

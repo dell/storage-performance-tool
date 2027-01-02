@@ -24,6 +24,9 @@ pub(super) struct Counts {
     pub cut: u64,
     /// Only for a load with objects in parts.
     pub requests: Option<split::Requests>,
+    /// The files with the requests of the step, or with their times, do not have
+    /// all of their lines.
+    pub lost: bool,
 }
 
 /// Whether nothing is open.
@@ -132,6 +135,7 @@ impl Counts {
                 Value::Null => None,
                 requests => Some(split::Requests::read(requests).ok_or(INVALID)?),
             },
+            lost: value["lost_lines"] == true,
         };
         let attempted = counts
             .accepted
@@ -169,6 +173,7 @@ impl Counts {
         self.unattempted += c.unattempted;
         self.unresolved += c.unresolved;
         self.cut += c.cut;
+        self.lost |= c.lost;
         if let Some(requests) = c.requests {
             self.requests = Some(self.requests.unwrap_or_default().add(requests));
         }
@@ -204,6 +209,9 @@ impl Counts {
         }
         if let Some(requests) = self.requests {
             custody["requests"] = requests.json();
+        }
+        if self.lost {
+            custody["lost_lines"] = json!(true);
         }
         custody
     }

@@ -206,7 +206,7 @@ impl Client {
         let special = self.config.special.as_ref();
         let versions = special.is_some_and(|special| special.versions);
         reply.version = (versions || reply.size.is_some()).then(Named::default);
-        self.prepare_object("GET", path, &[])?;
+        self.prepare_object("GET", path, version, &[])?;
         let result = if self.sender.is_some() {
             reply.sent = true;
             let what = What::Get {

@@ -497,11 +497,14 @@ impl Client {
             return Err(REFUSED.into());
         }
         if let Some(selection) = self.config.selection.clone() {
+            if let Some(tracer) = &mut self.tracer {
+                tracer.lead_to(trace::Place::Nowhere);
+            }
             let next = selection.next().await;
             let (place, address, attempt) = next.map_err(|_| "endpoint resolution failed")?;
             self.turn(place);
             if let Some(tracer) = &mut self.tracer {
-                tracer.lead_to(address);
+                tracer.lead_to(address.map_or(trace::Place::Named, trace::Place::At));
             }
             let opened = self.connection.open(address).await;
             attempt.end(opened.as_ref().ok().copied());
@@ -605,7 +608,7 @@ impl Client {
         body: &[u8],
         visit: &mut impl Visitor,
     ) -> Result<u64, RequestError> {
-        self.prepare_object(method, object.path, body)?;
+        self.prepare_object(method, object.path, object.version, body)?;
         if self.sender.is_some() {
             let what = What::of(method, object, body);
             let response = self.delegate(object.path, what, visit).await?;

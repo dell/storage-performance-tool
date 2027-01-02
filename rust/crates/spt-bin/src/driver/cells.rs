@@ -591,7 +591,7 @@ impl<C: Carrier> Lane<C> {
     fn unsent(&mut self, reason: RequestError) {
         let op = self.plan.op;
         if let Some(client) = self.carrier.requester() {
-            client.unsent(op, &self.path, reason);
+            client.unsent(op, &self.path, &self.version, reason);
         } else if self.plan.files.is_some() {
             let traces = &self.plan.traces;
             traces.local(op, &self.path, Instant::now(), None);

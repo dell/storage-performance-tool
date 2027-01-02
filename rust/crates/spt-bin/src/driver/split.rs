@@ -3,7 +3,7 @@
 //! step stops first, its upload is aborted.
 use super::{
     carrier::{Carrier, Trouble},
-    integrity::Identity,
+    integrity::{self, Identity},
     mixed::Choice,
     paths::evidence,
     stages::{self, Stage},
@@ -13,7 +13,7 @@ use crate::artifacts;
 use board::{Board, End, Ending, How, Job, Limits, Object, Open, Part, Timing};
 use journal::{Fate, Journal};
 use serde_json::json;
-use spt_core::range::Span;
+use spt_core::{range::Span, versions};
 use spt_driver_s3::{
     multipart::{self, Action, Reply},
     range,
@@ -821,7 +821,7 @@ impl<C: Carrier + by_bucket::Located> Lane<C> {
             Ok(()) => self.carrier.manage(&object.path, action, reply).await,
             Err(reason) => {
                 if let Some(client) = self.carrier.requester() {
-                    client.unsent(OpType::Create, &object.path, reason);
+                    client.unsent(OpType::Create, &object.path, "", reason);
                 }
                 Err(reason)
             }
@@ -942,7 +942,7 @@ impl<C: Carrier + by_bucket::Located> Lane<C> {
                     false => OpType::Read,
                 };
                 if let Some(client) = carrier.requester() {
-                    client.unsent(op, &object.path, trouble.1);
+                    client.unsent(op, &object.path, &object.version, trouble.1);
                 }
                 Err(trouble)
             }
@@ -1098,7 +1098,11 @@ impl<C: Carrier + by_bucket::Located> Lane<C> {
                     let reason = trouble.as_ref().map(|(_, reason)| *reason);
                     reason.unwrap_or(RequestError::Unsent)
                 });
-                plan.traces.whole(&object.path, began, duration, result);
+                let mut path = object.path.clone();
+                if !object.version.is_empty() {
+                    versions::add(&mut path, &object.version);
+                }
+                plan.traces.whole(&path, began, duration, result);
             }
             let choice = object.choice.as_ref();
             shared.record(choice, &object.path, self.shard, duration, sample);
@@ -1160,14 +1164,29 @@ impl<C: Carrier + by_bucket::Located> Lane<C> {
     /// known afterwards if the step works with versions.
     fn stored(&mut self, object: &Object, reply: Reply) -> Result<(), Trouble> {
         let plan = &self.shared.step.plan;
-        if let Some(checker) = self.carrier.checker() {
-            let version = reply.named.version();
-            let created = checker.created(&object.path, object.size, version);
-            return created.map_err(|failure| (failure, RequestError::Unnamed));
+        let judged = match self.carrier.checker() {
+            Some(_) => match integrity::named(reply.named.version()) {
+                Ok(version) => {
+                    self.version = version;
+                    Ok(())
+                }
+                Err(failure) => Err((failure, RequestError::Unnamed)),
+            },
+            None if plan.versions => {
+                let named = reply.named.replace(&mut self.version);
+                named.map_err(|reason| (Failure::Storage, reason))
+            }
+            None => Ok(()),
+        };
+        if let (Err((_, reason)), Some(client)) = (&judged, self.carrier.requester()) {
+            client.refute(*reason);
         }
-        if plan.versions {
-            let named = reply.named.replace(&mut self.version);
-            named.map_err(|reason| (Failure::Storage, reason))?;
+        judged?;
+        if let Some(checker) = self.carrier.checker() {
+            let version = std::mem::take(&mut self.version);
+            let created = checker.created(&object.path, object.size, version);
+            // No request is to blame.
+            return created.map_err(|failure| (failure, RequestError::Transport));
         }
         self.keep(object)
     }

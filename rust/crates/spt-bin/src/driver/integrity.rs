@@ -870,6 +870,13 @@ pub(crate) enum Subject {
     Page,
 }
 
+/// The version that the service returned for a new object, which is None if nobody
+/// can tell what it means.
+pub(crate) fn named(version: Option<String>) -> Result<String, Failure> {
+    let version = version.filter(|version| version.len() <= MAX_VERSION);
+    version.ok_or_else(|| Failure::Fatal("the service returned an invalid object version".into()))
+}
+
 /// Response headers that name the object and the request.
 #[derive(Default)]
 struct Seen {
@@ -994,6 +1001,12 @@ impl Checker {
         self.part.is_some()
     }
 
+    /// What the next page of a listing is about.
+    pub fn prefix(&self) -> &str {
+        let listing = self.evidence.listing.as_ref().zip(self.part.as_ref());
+        listing.map_or("", |(listing, part)| listing.request(part).prefix)
+    }
+
     /// Tell a listing that one of its pages is missing.
     pub fn gave_up(&self) {
         if let Some(listing) = &self.evidence.listing {
@@ -1082,22 +1095,18 @@ impl Checker {
             .exchange("PUT", object, payload, &mut seen)
             .await
             .map_err(|reason| self.failed(reason))?;
-        let version = (!seen.ambiguous).then_some(seen.version);
+        let version = named((!seen.ambiguous).then_some(seen.version));
+        let version = version.inspect_err(|_| transport.refute(RequestError::Unnamed))?;
         self.created(path, metadata.size, version)?;
         Ok(bytes)
     }
 
-    /// Record a stored object under the version that the service returned,
-    /// which is None if nobody can tell what it means.
-    pub fn created(&self, path: &str, size: u64, version: Option<String>) -> Result<(), Failure> {
+    /// Record a stored object under the version that it got.
+    pub fn created(&self, path: &str, size: u64, version: String) -> Result<(), Failure> {
         let (bucket, key) = path
             .strip_prefix('/')
             .and_then(|path| path.split_once('/'))
             .ok_or_else(|| Failure::Fatal("missing target bucket".into()))?;
-        let version = version.filter(|version| version.len() <= MAX_VERSION);
-        let version = version.ok_or_else(|| {
-            Failure::Fatal("the service returned an invalid object version".into())
-        })?;
         self.evidence.succeeded(&Record {
             bucket: bucket.into(),
             key: key.into(),

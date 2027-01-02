@@ -218,6 +218,7 @@ impl Receipt {
             Some("COMPLETED")
                 if e.success
                     && !stalled
+                    && !counts.lost
                     && !expected.withheld
                     && (counts.accepted > 0 || removes || cut_short && counts.failed == 0)
                     && end.reconciled =>
@@ -227,7 +228,12 @@ impl Receipt {
             Some("STOPPED") if !e.success => "STOPPED",
             Some("FAILED")
                 if !e.success
-                    && (stalled || gap || removes || counts.accepted == 0 || !end.reconciled) =>
+                    && (stalled
+                        || gap
+                        || removes
+                        || counts.lost
+                        || counts.accepted == 0
+                        || !end.reconciled) =>
             {
                 "FAILED"
             }

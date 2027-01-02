@@ -489,6 +489,7 @@ impl PreparedStep {
             succeeded: ok,
             failed,
             nothing: !idle && (deletes.controller.is_some() || report.is_cut_short()),
+            lost: false,
             error,
         };
         set_state(&mut final_row, verdict.state());

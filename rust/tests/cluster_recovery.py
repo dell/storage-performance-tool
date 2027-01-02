@@ -96,7 +96,8 @@ def loopback(home, env, more=""):
         )
     ready = (home / "sshd.pid").exists
     for _ in range(5):
-        with child(["/usr/sbin/sshd", "-D", "-f", configure(home, more)], home, env) as server:
+        # A worker that inherits this gets an error like that of a full disk from a limit for its files.
+        with child(["/usr/sbin/sshd", "-D", "-f", configure(home, more)], home, env, restore_signals=False) as server:
             # A case that runs beside this one can take the port first. Then sshd ends at once.
             wait(lambda: ready() or server.poll() is not None, "loopback sshd", 15)
             if server.poll() is None:

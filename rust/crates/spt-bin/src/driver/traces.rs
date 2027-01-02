@@ -11,6 +11,18 @@ use spt_driver_s3::{RequestError, status_of};
 use spt_engine::Sample;
 use std::{fs::File, io, path::Path, sync::Arc, time::Instant};
 
+pub(crate) const LOST: &str = "cannot write all lines of op.trace.csv or timing.metrics.log";
+
+/// What a step with this `result` says if its files have `lost` lines. Whoever
+/// reads what is there has to know it.
+pub(crate) fn judge(lost: bool, result: Result<(), String>) -> Result<(), String> {
+    match result {
+        result if !lost => result,
+        Ok(()) => Err(LOST.into()),
+        Err(reason) => Err(format!("{reason}; {LOST}")),
+    }
+}
+
 /// Which files the settings of a load ask for.
 #[derive(Clone, Copy, Default)]
 pub(crate) struct Wanted {
@@ -81,12 +93,15 @@ impl Traces {
         })
     }
 
-    /// All lanes have ended.
-    pub fn finish(&self) -> Result<(), String> {
-        self.each().try_for_each(|(name, trace)| {
-            let written = trace.finish();
-            written.map_err(|reason| format!("cannot write {name}: {reason}"))
-        })
+    /// All lanes have ended. Whether lines of theirs are missing.
+    pub fn have_lost(&self) -> bool {
+        let whole = [&self.operations, &self.timing].map(|file| {
+            let Some(file) = file else {
+                return true;
+            };
+            file.is_whole()
+        });
+        whole.contains(&false)
     }
 
     /// An operation is over.
