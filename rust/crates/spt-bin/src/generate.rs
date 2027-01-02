@@ -110,7 +110,8 @@ fn append(text: &mut String, step: &Step, own: &Own<'_>) {
 }
 
 /// Settings as JavaScript. Files that the run makes are in whatever directory
-/// the scenario runs, so that nobody has to replace names in the text.
+/// the scenario runs, so that nobody has to replace names in the text. Those of
+/// the user stay the same ones, wherever somebody runs it.
 fn code(settings: &Value, own: &Own<'_>) -> String {
     // No path has this character, and JSON writes it in another way.
     const HOME: &str = "\0";
@@ -119,13 +120,16 @@ fn code(settings: &Value, own: &Own<'_>) -> String {
             Value::Object(all) => {
                 for (name, value) in all {
                     let file = value.as_str().filter(|_| name == "file");
-                    match file.and_then(|file| own.place(Path::new(file))) {
-                        Some(place) => {
-                            let parts = place.components().map(|part| part.as_os_str());
-                            let parts: Vec<_> = parts.map(|part| part.to_string_lossy()).collect();
-                            *value = format!("{HOME}/{}", parts.join("/")).into();
-                        }
-                        None => mark(value, own),
+                    let Some(file) = file.map(Path::new) else {
+                        mark(value, own);
+                        continue;
+                    };
+                    if let Some(place) = own.place(file) {
+                        let parts = place.components().map(|part| part.as_os_str());
+                        let parts: Vec<_> = parts.map(|part| part.to_string_lossy()).collect();
+                        *value = format!("{HOME}/{}", parts.join("/")).into();
+                    } else if let Ok(file) = std::path::absolute(file) {
+                        *value = file.to_string_lossy().into();
                     }
                 }
             }
@@ -220,14 +224,12 @@ mod tests {
             let file = format!(r#""file": spt.homeDir() + "/{file}""#);
             assert!(text.contains(&file), "{text}");
         }
-        for other in [
-            "a/b/log",
-            "a/b/",
-            "a/bc/items.csv",
-            "a/b/items.csv",
-            "a/b/log/xy",
-        ] {
+        for other in ["a/b/log", "a/b/"] {
             assert!(text.contains(&format!("\"{other}\"")), "{text}");
+        }
+        for list in ["a/bc/items.csv", "a/b/items.csv", "a/b/log/xy"] {
+            let list = json!(std::path::absolute(list).unwrap());
+            assert!(text.contains(&format!("\"file\": {list}")), "{text}");
         }
     }
 

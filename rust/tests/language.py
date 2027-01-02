@@ -294,6 +294,24 @@ def the_result_files_of_all_steps_are_kept(run, work):
                 create("b", {file: "log/a/items.csv", count: 6}).run();"""
             r = run(script(work, source, *args))
             assert r.code == 0 and len(rows(r.work / "log/a/items.csv")) == 6, r.output
+            # Nor does a record with such a name, or a setting that its loads change.
+            source = """
+                create("a", {file: "log/a/delete.csv", count: 6, storage: {integrity: {mode: "metadata"}}}).run();
+                PipelineLoad
+                    .config({load: {step: {id: "b"}, op: {delete: {standalone: true}}}, item: {data: {size: "1KB"}}})
+                    .append({load: {op: {type: "create", delete: {standalone: false}, limit: {count: 6}}},
+                             item: {output: {path: "/fixture/b", file: "log/b/items.csv"}}})
+                    .run();"""
+            r = run(script(work, source, *args))
+            assert r.code == 0 and len(rows(r.work / "log/b/items.csv")) == 6, r.output
+            assert (r.work / "log/a/delete.complete.json").exists(), r.output
+    # A look at the directory has an end, whatever somebody has put there.
+    source = """
+        sh("mkdir -p log/lists && mkfifo log/lists/config.yaml").start().waitFor();
+        create("a", {file: "log/lists/items.csv", count: 6}).run();
+        sh("rm log/lists/config.yaml").start().waitFor();"""
+    r = run(script(work, source))
+    assert r.code == 0 and len(rows(r.work / "log/lists/items.csv")) == 6, r.output
 
 
 @case
