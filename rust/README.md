@@ -209,8 +209,8 @@ program.destroy();
   they have started in the background. After two seconds it kills them. It does not find
   those that have left the process group of their program, as with `setsid`.
 - A redirect to a named pipe waits until somebody reads from it.
-- Scripts for `spt node` cannot start programs. There, and on Windows, `ProcessBuilder`
-  only knows the commands above.
+- On Windows, `ProcessBuilder` only knows `sleep` and `echo`. Scripts for `spt node` have
+  neither these nor programs.
 
 ## Look at a run from outside
 
@@ -1848,10 +1848,10 @@ Snapshots mask credential keys recursively, including HTTP headers and
 query arguments. Matching uses the [listed names](crates/spt-core/src/redaction.rs)
 without regard to case. Custom headers or parameters under other names
 can be visible in output. API responses also hide scenario values. Local JavaScript
-diagnostics, redirects of commands and what programs write to the output of SPT mask
-verbatim credential values from the starting configuration and of the variables with
-keys for S3, AWS and the API of SPT. A file that a program writes is not masked, also
-if the script has redirected its output. Trusted scripts can still transform values or
+diagnostics, what `echo` writes to a file and what programs write to the output of SPT
+mask verbatim credential values from the starting configuration and of the variables with
+keys for S3, AWS and the API of SPT. Files that other commands copy or programs write are
+not masked, also if the script has redirected their output. Trusted scripts can still transform values or
 supply literals of their own. Script output may be dropped if stderr stalls. Keep the
 result files for an authoritative record.
 Storage failures retain the first HTTP status or transport category without

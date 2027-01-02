@@ -173,14 +173,17 @@ impl<R: Runner> Together<'_, '_, R> {
         if std::mem::replace(&mut self.over, true) {
             return;
         }
-        for one in self.all.iter().filter(|one| good && one.runs()) {
-            spt_tui::diagnostic(format!(
-                "Warning: {}: the scenario is over and did not wait for this step, which stops now. Use its await() or close()",
-                one.id
-            ));
-        }
+        let left = self.all.iter().filter(|one| good && one.runs());
+        let left: Vec<_> = left.map(|one| format!(
+            "Warning: {}: the scenario is over and did not wait for this step, which stops now. Use its await() or close()",
+            one.id
+        )).collect();
         let all = self.all.iter();
         all.for_each(|one| one.signals.end(Leave::Forgotten));
+        // Only now, as somebody can keep SPT waiting who does not read this.
+        if !left.is_empty() {
+            spt_tui::diagnostic(left.join("\n"));
+        }
     }
 
     /// The script has come to this `end`.

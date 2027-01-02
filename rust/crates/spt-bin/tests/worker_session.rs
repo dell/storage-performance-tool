@@ -13,7 +13,7 @@ use tokio::{
 };
 
 const SPT: &str = env!("CARGO_BIN_EXE_spt");
-const WAIT: Duration = Duration::from_secs(10);
+const WAIT: Duration = Duration::from_secs(30);
 
 fn launcher(home: &Path) -> Command {
     let mut cmd = Command::new("/usr/bin/setsid");

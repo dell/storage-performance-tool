@@ -32,6 +32,32 @@ const VERIFICATION: &str = "delete.verification";
 const RESIDUAL: &str = "items";
 const COMPLETE: &str = "delete.complete.json";
 
+/// Whether only a step that deletes writes a file with this name, in lower case.
+pub(crate) fn is_result(name: &str) -> bool {
+    let tables = [TOTALS, REQUESTS, OBJECTS, VERIFICATION];
+    name == COMPLETE || tables.iter().any(|table| is_table(name, table))
+}
+
+/// Whether a step that deletes has a list with this name, in lower case, which
+/// other steps can also write.
+pub(crate) fn is_list(name: &str) -> bool {
+    let record = Completion::path(Path::new(SELECTION));
+    name == SELECTION || record.as_os_str() == name || is_table(name, RESIDUAL)
+}
+
+/// Whether the directory is that of a step that deletes. It has the list of
+/// the objects from its start.
+pub(crate) fn is_in(dir: &Path) -> bool {
+    dir.join(SELECTION).exists()
+}
+
+/// Whether this is `table` of the step or of one of its engines.
+fn is_table(name: &str, table: &str) -> bool {
+    let rest = name.strip_prefix(table);
+    let rest = rest.and_then(|rest| rest.strip_suffix(".csv"));
+    rest.is_some_and(|rest| rest.is_empty() || rest.starts_with(".node-"))
+}
+
 const TOTALS_HEADER: &str = "schema_version,request_unit,object_unit,batch_unit,mode,configured_batch_size,selection_order,requests_attempted,requests_full_success,requests_partial,requests_failed,requests_unresolved,objects_selected,objects_attempted,objects_accepted,objects_failed,objects_unattempted,objects_unresolved,batch_actual_requests,batch_actual_objects,batch_full_count,batch_partial_count,terminal_reconciled\n";
 const REQUESTS_HEADER: &str = "schema_version,request_id,batch_id,target_count,outcome,node,start_us,duration_us,latency_us\n";
 const OBJECTS_HEADER: &str = "schema_version,request_id,target_id,target_index,bucket,key,size,version_id,outcome,error_classification,error\n";

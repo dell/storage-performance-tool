@@ -1,5 +1,6 @@
 use crate::driver::{
     Step,
+    deletes::evidence as deletes,
     listing::Found,
     paths::evidence::{self, End, Requests},
     ranges::evidence as ranges,
@@ -82,7 +83,7 @@ pub fn open_beside(step: &Path, id: &str, settings: &[Value]) -> Result<PathBuf,
 
 /// Refuse an item list that is a result file in the directory of any step,
 /// which can run at the same time, or in the `home` of the run. Writing the
-/// result would replace the list.
+/// result would replace the list, or the list would keep it from its name.
 pub(crate) fn check_outputs<'a>(
     home: &Path,
     lists: impl IntoIterator<Item = &'a Path>,
@@ -94,8 +95,11 @@ pub(crate) fn check_outputs<'a>(
         let name = list.file_name().unwrap_or_default().to_string_lossy();
         let of_run = of_run.iter().any(|own| own.eq_ignore_ascii_case(&name));
         let name = name.to_ascii_lowercase();
-        let of_step = RESULTS.contains(&&*name) || WorkerFile::registered(&name).is_some();
-        if !of_run && !of_step {
+        let of_step = RESULTS.contains(&&*name)
+            || WorkerFile::registered(&name).is_some()
+            || deletes::is_result(&name);
+        let of_delete = deletes::is_list(&name);
+        if !(of_run || of_step || of_delete) {
             continue;
         }
         // An empty one is the working directory.
@@ -107,6 +111,7 @@ pub(crate) fn check_outputs<'a>(
         let whose = match parent.parent() {
             _ if of_run && is(&parent, home) => "the run",
             Some(above) if of_step && is(above, &steps) => "a step",
+            Some(above) if of_delete && is(above, &steps) && deletes::is_in(&parent) => "a step",
             _ => continue,
         };
         return Err(format!(
