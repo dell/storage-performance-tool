@@ -278,6 +278,12 @@ def several_loads_can_find_objects(run, work):
             path.write_text(f"MixedLoad.config({integrity.json.dumps(config)}).run();\n")
             r = run(["engine", f"--run-scenario={path}", "--run-id=77", "--load-step-id=mixed", "--item-output-path=/fixture", *more], objects=first)
             assert r.code == 0 and sum(n for _, n in r.succeeded()) == 30 and not r.count["LIST"] and set(first) <= set(r.objects), (r.output, r.count)
+            # Its own ones have other names than those that are there, also if another step named them in the same way.
+            config["item"]["naming"] = {"type": "serial", "seed": 0, "step": 1, "shards": 0}
+            path.write_text(f"MixedLoad.config({integrity.json.dumps(config)}).run();\n")
+            there = {f"/fixture/{n}": [("", b"original", {})] for n in "0123456789abcdefghijklmnopqrstuvwxyz"}
+            r = run(["engine", f"--run-scenario={path}", "--run-id=77", "--load-step-id=mixed", "--item-output-path=/fixture", *more], objects=there)
+            assert r.code == 0 and there.items() <= r.objects.items(), (r.output, r.objects)
 
 
 @case
@@ -371,13 +377,16 @@ def nothing_is_copied_onto_itself(run, work):
 
 
 @case
-def a_manifest_has_versions_for_those_who_ask(run, work):
+def a_manifest_says_which_versions_to_copy(run, work):
     r = run(integrity.create(work, 5), mode=Has(versioning="Enabled"))
     assert r.code == 0 and all(version for (version, *_), in r.objects.values()), (r.output, r.objects)
     for on in "false", "true":
-        again = run(copy(f"--item-input-file={work}.csv", f"--storage-object-versioning={on}", into="/other"), objects=r.objects, mode=Has(versioning="Enabled"))
-        versions = {version for _, (_, version) in again.copied()}
-        assert again.code == 0 and again.done()[:2] == (5, 0) and (versions == {""}) == (on == "false"), (again.output, versions)
+        # Its sizes are those of these versions.
+        objects = {path: [*versions, ("newer", b"something else", {})] for path, versions in r.objects.items()}
+        again = run(copy(f"--item-input-file={work}.csv", f"--storage-object-versioning={on}", into="/other"), objects=objects, mode=Has(versioning="Enabled"))
+        copied = {path: version for _, (path, version) in again.copied()}
+        assert again.code == 0 and again.done() == (5, 0, sum(len(each[0][1]) for each in r.objects.values())), again.output
+        assert copied == {path: versions[0][0] for path, versions in r.objects.items()}, copied
 
 
 class Here:
@@ -487,6 +496,17 @@ def files_are_found_and_copied(run, work):
     out.write_text(f"{top}/other,0,3,0/0\n{top}/below/obj,0,9,0/0\n")
     r = run(fs(copy(f"--item-input-file={out}", path=top, into=top)))
     assert r.code == 1 and r.done() == (0, 2, 0) and (top / "other").read_bytes() == b"abc", (r.output, r.says())
+    # Other texts for the same directory.
+    for into in (f"{top}//", f"/{top}/", f"{work.parent}//{top.name}"):
+        r = run(fs(copy(path=top, into=into)))
+        assert r.code == 2 and "or one of its parent directories: each copy" in r.output, r.output
+        r = run(fs(copy(f"--item-input-file={out}", path=top, into=into)))
+        assert r.code == 1 and r.done() == (0, 2, 0) and not [*top.glob("**/other/**/other")], (r.output, r.says())
+    # This one is the directory as soon as another one exists.
+    out.write_text("other,0,3,0/0\n")
+    r = run(fs(copy(f"--item-input-file={out}", path=top, into=f"{top}/absent/..")))
+    assert r.code == 1 and (top / "other").read_bytes() == b"abc" and "as it has the same place" in r.says(), (r.output, r.says())
+    (top / "absent").rmdir()
     r = run(fs(engine("read", path=f"{top}/none")))
     assert r.code == 1 and f"cannot list the directory {top}/none: " in r.output, r.output
     r = run(fs(engine("delete", path=top, prefix="obj")))
@@ -569,6 +589,9 @@ def some_expressions_have_one_value_for_all(run, work):
     # What it gives is a plain text.
     r = run(numbered(5, path="/fixture/%{env:get('S3_REGION')}/${rnd.nextInt(5)}"), env={"S3_REGION": "${nothing()}"})
     assert r.code == 2 and "invalid configuration expression in item-output-path" in r.output and not r.count["PUT"], r.output
+    for path in ("/fixture/%{'$'}{this.last()+1}-${1}", "/fixture/%{env:get('S3_REGION')}"):
+        r = run(numbered(5, path=path, prefix="x"), env={"S3_REGION": "${this.last()+1}"})
+        assert r.code == 2 and "invalid configuration expression in item-output-path" in r.output and not r.count["PUT"], r.output
 
 
 @case
@@ -616,6 +639,13 @@ def files_and_mocks_have_such_names_too(run, work):
             assert numbers == (sorted([*range(1, 5)] * 3) if more else [*range(1, 13)]), numbers
             r = run([*data.on("read", out, None, *more, verify=True), fs])
             assert r.code == 0 and r.done() == (12, 0, 120_000), (r.output, r.says())
+            # The list has the whole path, also if the text does not begin with it.
+            out.unlink()
+            path = "${'" + f"{top}/whole-{len(more)}" + "'}/%{1}"
+            r = run(numbered(12, out, fs, *more, path=path))
+            assert r.code == 0 and all(row[0].startswith(f"{top}/whole-") and Path(row[0]).is_file() for row in rows(out)), rows(out)
+            r = run([*data.on("read", out, None, *more, verify=True), fs])
+            assert r.code == 0 and r.done() == (12, 0, 120_000), (r.output, r.says())
     # A later load knows where the files are, below the directory of the process.
     names_ = {"output": {"path": "new/${path:random(16, 2)}"}, "naming": {"prefix": NUMBER + "-"}}
     r = run([*stages.script(work, "Pipeline", [load("create", 12, **names_), load("read")]), fs])
@@ -643,6 +673,7 @@ def what_has_to_be_known_before_is_refused(run, work):
             (numbered(5, prefix="${nothing()}"), "configuration expression in item.naming.prefix"),
             (copy(into="/other/${rnd.nextInt(5)}"), "for objects with new names"),
             (engine("read", prefix="${rnd.nextInt(5)}"), "if it chooses the objects in item.input.path"),
+            (copy(prefix="foo-%{1}-${rnd.nextInt(5)}"), "if it chooses the objects in item.input.path"),
             (engine("list", "--item-type=path", prefix="${rnd.nextInt(5)}"), "a LIST step cannot have an expression that changes"),
             (["engine", f"--run-scenario={mixed}", "--run-id=77"], "of a mixed step cannot have expressions")):
         r = run(args, objects=stored(2))

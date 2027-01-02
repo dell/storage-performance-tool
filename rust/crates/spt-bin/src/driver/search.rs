@@ -167,14 +167,9 @@ impl Searcher {
 /// Refuse copies of what is at `place`, which the settings name `path`, over
 /// their own sources. As in v5, warn if only some of them can be that.
 fn apart(into: &str, path: &str, place: &Place) -> Result<Option<String>, String> {
-    // Whether `path` has to be below `top`, or the same.
-    let is_in = |path: &str, top: &str| {
-        let rest = path.strip_prefix(top);
-        rest.is_some_and(|rest| rest.is_empty() || top.ends_with('/') || rest.starts_with('/'))
-    };
     let bucket = match place {
         Place::Directory(listed) => {
-            if !is_in(&format!("{listed}/"), into) {
+            if !spt_data::is_in(&format!("{listed}/"), into) {
                 return Ok(None);
             }
             return Err(format!(
@@ -188,7 +183,7 @@ fn apart(into: &str, path: &str, place: &Place) -> Result<Option<String>, String
         other if other == bucket => Err(format!(
             "The copy output path \"{into}\" is the item input path \"{path}\": every object would be copied onto itself. Choose a different output path"
         )),
-        other => Ok(is_in(other, bucket).then(|| format!(
+        other => Ok(spt_data::is_in(other, bucket).then(|| format!(
             "the copy output path \"{into}\" lies under the item input path \"{path}\": the listing also returns keys already under the output path, such as an earlier run's copies, and those are copied onto themselves"
         ))),
     }

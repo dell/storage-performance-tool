@@ -32,8 +32,6 @@ pub struct Items {
     ring: Option<SeedRingBuffer>,
     /// Only for a copy: what comes before the names of its sources.
     from: Option<String>,
-    /// The step asks for versions of its objects.
-    versions: bool,
     /// This load gets each object only once, and nobody needs it after that.
     ends: bool,
 }
@@ -521,6 +519,9 @@ impl ItemPlan {
             return Err("multiple target buckets require generated items".into());
         }
         match &source {
+            Input::Search(search) if can_change(search.prefix()) => {
+                return Err("item.naming.prefix cannot have an expression that changes if it chooses the objects in item.input.path".into());
+            }
             Input::Generated(names)
                 if create && evaluated::is_needed(&paths[0], names.prefix()) =>
             {
@@ -533,9 +534,6 @@ impl ItemPlan {
             }
             Input::Generated(_) => {}
             _ if create => constant(&paths[0])?,
-            Input::Search(search) if can_change(search.prefix()) => {
-                return Err("item.naming.prefix cannot have an expression that changes if it chooses the objects in item.input.path".into());
-            }
             _ => {}
         }
         let ring = if create {
@@ -791,7 +789,6 @@ impl ItemPlan {
             paths: self.paths,
             ring,
             from: self.from,
-            versions: self.versions,
             ends: false,
         })
     }
@@ -860,7 +857,6 @@ impl Items {
             paths: Vec::new(),
             ring: None,
             from: None,
-            versions: items.versions,
             source: Source::Shared(items.clone(), notes.at(place)),
             ends: false,
         };
@@ -1338,10 +1334,7 @@ impl Items {
             if !local {
                 return join(path, from, name);
             }
-            let start = match is_below(name, from) {
-                true => 0,
-                false => local_base(path, from),
-            };
+            let start = local_base(path, from);
             path.push_str(name);
             local_join(path, start);
         };
@@ -1355,9 +1348,8 @@ impl Items {
             Source::Canonical(manifest) => {
                 let record = manifest.record(index)?;
                 record.path(path);
-                if self.versions {
-                    *version = record.version;
-                }
+                // Its size is that of this version.
+                *version = record.version;
                 Ok(())
             }
             _ => Err("only an item list has the sources of copies".into()),
@@ -1626,7 +1618,12 @@ impl Items {
         let plain = path.strip_prefix('/').unwrap_or(path);
         // A relative CREATE destination stays relative in DataItemImpl.toString().
         let create = self.ring.is_some();
-        let relative = create && !self.paths[0].is_empty() && !self.paths[0].starts_with('/');
+        // What an expression gives is only the start of files, and these have
+        // the right path.
+        let whole = ["/", "${", "#{"]
+            .iter()
+            .any(|start| self.paths[0].starts_with(start));
+        let relative = create && !self.paths[0].is_empty() && !whole;
         let path = if relative { plain } else { path };
         match &self.source {
             Source::File(file) | Source::Versioned(file) => file
@@ -1700,20 +1697,19 @@ fn local_base(buf: &mut String, path: &str) -> usize {
 /// be absolute or relative.
 fn local_join(buf: &mut String, start: usize) {
     let (base, name) = buf.split_at(start);
-    if name.starts_with(base) {
+    if is_in(name, base) && !is_in(base, name) {
         buf.drain(..start);
     } else if !base.is_empty() && name.starts_with('/') {
         buf.remove(start);
     }
 }
 
-/// Whether the absolute name of a file begins with this path, however many
+/// Whether the name of a file is this path or begins with it, however many
 /// slashes each of them has.
-fn is_below(name: &str, path: &str) -> bool {
+pub fn is_in(name: &str, path: &str) -> bool {
     let parts = |text| str::split(text, '/').filter(|part| !part.is_empty());
     let mut name_parts = parts(name);
-    name.starts_with('/')
-        && path.starts_with('/')
+    name.starts_with('/') == path.starts_with('/')
         && parts(path).all(|part| name_parts.next() == Some(part))
 }
 
