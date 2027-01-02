@@ -28,16 +28,25 @@ pub const CANCELLED: &str = "run cancelled";
 const UNRECONCILED: &str = "run cancelled with unreconciled operations";
 
 /// Whether a step of a cancelled run says with this only that it has stopped.
-/// What was under way then says so in its own words.
+/// What was under way then says so in its own words, and its callers may say
+/// before that what it was. Errors about settings are never a cancellation.
 pub fn is_cancellation(error: &str) -> bool {
-    let preparations = ["preparation", "start", "input"];
-    let mut stopped = preparations.iter().map(|what| format!(" {what} cancelled"));
-    ["cancelled", CANCELLED, spt_js::CANCELLED].contains(&error)
-        || stopped.any(|end| error.ends_with(&end))
+    let reason = error.rsplit(": ").next().unwrap_or_default();
+    [
+        "cancelled",
+        CANCELLED,
+        spt_js::CANCELLED,
+        "inventory preparation cancelled",
+        "worker preparation cancelled",
+        "worker input cancelled",
+        "worker start cancelled",
+        "RDMA preparation cancelled",
+    ]
+    .contains(&reason)
 }
 
-/// The error of a step for its script, which has a text of its own for a
-/// cancellation.
+/// The error of a step that has begun to prepare, for its script. A script
+/// has a text of its own for a cancellation.
 pub fn to_script(error: String, cancel: &AtomicBool) -> String {
     match cancel.load(Relaxed) && is_cancellation(&error) {
         true => spt_js::CANCELLED.into(),
@@ -91,6 +100,9 @@ mod tests {
             "cancelled",
             "inventory preparation cancelled",
             "worker preparation cancelled",
+            "load 1: cancelled",
+            "MixedLoad: seed items file could not be read: cancelled",
+            "cannot commit the integrity manifest: cancelled",
         ] {
             assert_eq!(to_script(text.into(), &cancelled), spt_js::CANCELLED);
         }

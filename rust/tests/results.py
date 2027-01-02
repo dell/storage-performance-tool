@@ -243,6 +243,19 @@ def a_time_limit_of_the_run_is_a_planned_end(run, work):
     r = run(["read", f"--items-file={items}", "-n", "1", "--auto-terminate-seconds=1"])
     assert r.code == 1 and "the 1 s deadline was over before the first step began" in r.output, r.output
     assert not r.steps and not r.count, r.count
+    # A later step is still looking at its list, whoever wants to have it.
+    items.write_text("bucket,key,size,version_id\n" + "".join(f"fixture,o{i:07},1024,\n" for i in range(1_500_000)))
+    mock, given = {"storage": {"driver": {"type": "dummy-mock"}}}, {"item": {"input": {"file": str(items)}}}
+    load = given | {"load": {"op": {"type": "read", "weight": 100, "limit": {"count": 5}}}}
+    mixed = given | {"load": {"op": {"limit": {"count": 5}, "weights": {"get": 50, "put": 50, "delete": 0, "stat": 0}}}}
+    for step in (f"WeightedLoad.config({json.dumps(mock)}).append({json.dumps(load)})",
+                 f"PipelineLoad.config({json.dumps(mock)}).append({json.dumps(load)})",
+                 f"MixedLoad.config({json.dumps(mock)}).config({json.dumps(mixed)})",
+                 f"ReadLoad.config({json.dumps(mock)}).config({json.dumps(load)})"):
+        script.write_text(f"""Load.config({json.dumps(mock | {"load": {"op": {"limit": {"count": 10}}}})}).run();
+            {step}.run();""")
+        r = run(["--scenario", str(script), "--auto-terminate-seconds=1"])
+        assert r.code == 0 and "the run was stopped at the 1 s deadline" in r.output and len(r.steps) == 1, (step, r.output[-1500:])
     # It does not hide a failure, and nothing is proved before its end.
     items = work.with_name("limit.csv")
     items.write_text("fixture/none,0,1024,0/0\n")

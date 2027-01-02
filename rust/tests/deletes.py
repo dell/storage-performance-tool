@@ -76,6 +76,8 @@ class Storage(stages.Storage):
             time.sleep(0.05)
         elif kind == "late":
             time.sleep(3)
+        elif isinstance(kind, float):
+            time.sleep(kind)
         elif kind == "cut":
             self.close_connection = True
             return None
@@ -1127,13 +1129,16 @@ def a_time_limit_of_the_run_hides_no_broken_budget(run, work):
     with fleet(work, 2) as workers:
         for i, more in enumerate(([], workers.args)):
             made, script = work.with_name(f"limited-{i}.csv"), work.with_name(f"limited-{i}.js")
+            # Workers can need some time to begin. An answer that is late comes after the limit.
+            limit = 5 if more else 2
+            late = limit + 1.0
             write = {"storage": service | {"integrity": {"mode": "metadata", "algorithm": "sha256"}},
                      "item": {"data": {"size": "10"}, "output": {"path": "/fixture", "file": str(made)}},
                      "load": {"op": {"limit": {"count": 40}}, "step": {"id": "first"}}}
             source = {"provenance": "engine_step", "expectedProducerId": "first"}
 
             def stopped(damage, time="0", **settings):
-                """A run of 2 s that creates objects and deletes them like that."""
+                """A short run that creates objects and deletes them like that."""
                 for old in made.parent.glob(made.stem + "*"):
                     old.unlink()
                 remove = config(made, 1, budget=budget(2), storage=service | {
@@ -1141,16 +1146,16 @@ def a_time_limit_of_the_run_hides_no_broken_budget(run, work):
                 remove["load"]["op"]["delete"] |= settings | {"duration": time != "0"}
                 remove["load"]["step"]["limit"] = {"time": time}
                 script.write_text(f"CreateLoad.config({json.dumps(write)}).run();\nDeleteLoad.config({json.dumps(remove)}).run();\n")
-                r = run(["--scenario", str(script), "--auto-terminate-seconds=2", *target, *more], damage=damage)
+                r = run(["--scenario", str(script), f"--auto-terminate-seconds={limit}", *target, *more], damage=damage)
                 assert r.code == 1, (more, r.output[-900:])
                 return r
             # The step is over its budget and still waits for the first answer.
-            r = stopped(lambda op, n, *_: None if op != "DELETE" else "late" if n == 1 else 403)
+            r = stopped(lambda op, n, *_: None if op != "DELETE" else late if n == 1 else 403)
             assert "run cancelled: Standalone DELETE failed-object budget" in r.output, r.output[-900:]
             log = (r.steps[0] / "messages.log").read_text()
             assert r.steps[0].name == "delete" and "was cancelled; failure-budget status only" in log, log
             # The objects are still there. The first worker waits for an answer, and the other knows it for certain.
-            r = stopped(lambda op, n, *_: None if op != "DELETE" else "late" if n == 1 and more else "kept",
+            r = stopped(lambda op, n, *_: None if op != "DELETE" else late if n == 1 and more else "kept",
                         **AFTER | {"verificationTimeoutMillis": 300 if more else 20000})
             assert "run cancelled: Standalone DELETE post-verification reported" in r.output, r.output[-900:]
             # Later looks without an answer do not change that.
@@ -1159,11 +1164,16 @@ def a_time_limit_of_the_run_hides_no_broken_budget(run, work):
                             **AFTER | {"verificationTimeoutMillis": 20000})
                 assert "run cancelled: Standalone DELETE post-verification reported" in r.output, r.output[-900:]
             # There were too few objects for the time.
-            r = stopped(lambda op, *_: time.sleep(3) if op == "HEAD" else None, time="30s",
+            r = stopped(lambda op, *_: time.sleep(late) if op == "HEAD" else None, time="30s",
                         **AFTER | {"verificationTimeoutMillis": 20000})
             assert "run cancelled: Standalone DELETE inventory slice exhausted" in r.output, r.output[-900:]
+            # So it is if the last requests still wait for their answers.
+            last = 36 if more else 38
+            r = stopped(lambda op, n, *_: late if op == "DELETE" and n > last else None, time="30s")
+            assert "run cancelled: Standalone DELETE inventory slice exhausted" in r.output, r.output[-900:]
+            assert more or not r.objects, r.objects
             # Nobody knows yet whether all objects are there.
-            r = stopped(lambda op, n, *_: None if op != "HEAD" else 404 if n == 3 else time.sleep(2.5) if n > 3 else None,
+            r = stopped(lambda op, n, *_: None if op != "HEAD" else 404 if n == 3 else time.sleep(late) if n > 3 else None,
                         preValidation=True, verificationTimeoutMillis=20000)
             assert "run cancelled before the step had looked for all its objects" in r.output, r.output[-900:]
             assert not r.count["DELETE"] and len(r.objects) == 40, (r.count, r.output)

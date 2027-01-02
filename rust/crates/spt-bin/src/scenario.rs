@@ -371,8 +371,9 @@ impl Scenario {
             self.cancel.clone(),
             |load| {
                 let step = self.resolve(&load.class, &load.config, &load.appended);
-                step.and_then(|step| self.validated(&step))
-                    .and_then(|step| step.prepare_until(&self.cancel))
+                let step = step.and_then(|step| self.validated(&step));
+                (step.map_err(StepError::message)?)
+                    .prepare_until(&self.cancel)
                     .map_err(StepError::message)
                     .and_then(|step| step.execute(&self.cancel, &self.publish))
                     .map_err(|e| crate::to_script(e, &self.cancel))

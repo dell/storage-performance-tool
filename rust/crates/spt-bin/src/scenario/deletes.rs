@@ -122,7 +122,10 @@ impl Ending<'_> {
         .write()?;
 
         let explained = settings.policy.explain(&tally, judged);
-        let early = settings.timed && self.exhausted && findings.missing == 0;
+        // A stop that came while the last requests waited for their answers is
+        // not the reason why the objects did not last.
+        let dry = self.exhausted || self.cancelled && parts().any(Part::has_sent_all);
+        let early = settings.timed && dry && findings.missing == 0;
         let mut lines = Vec::new();
         if settings.timed
             && let Some((scheduled, drain)) = self.times.scheduled.zip(self.times.drain)

@@ -395,9 +395,13 @@ impl<S: Session> Fleet<S> {
             // Nobody knows how long it takes to look for all objects.
             let admission = Admission::new(None, &cancel);
             let missing = search(&members[..n], &admission).await;
-            ready = match cancel.load(Ordering::Acquire) {
-                true => Err(UNSEARCHED),
-                false => missing.map(|missing| observer.withheld.store(missing, Ordering::Release)),
+            ready = match missing {
+                Ok(missing) => {
+                    observer.withheld.store(missing, Ordering::Release);
+                    Ok(())
+                }
+                Err(_) if cancel.load(Ordering::Acquire) => Err(UNSEARCHED),
+                Err(reason) => Err(reason),
             };
         }
         if ready.is_err() || cancel.load(Ordering::Acquire) {
@@ -405,7 +409,12 @@ impl<S: Session> Fleet<S> {
             // would kill it before it could remove its private directory.
             shutdown(members).await?;
             self.shutdown_confirmed = true;
-            return ready.and(Err("worker preparation cancelled"));
+            // Nobody judges any more what the search has found.
+            let reason = match observer.withheld.load(Ordering::Acquire) {
+                true => UNSEARCHED,
+                false => "worker preparation cancelled",
+            };
+            return ready.and(Err(reason));
         }
 
         let started = std::time::SystemTime::now();

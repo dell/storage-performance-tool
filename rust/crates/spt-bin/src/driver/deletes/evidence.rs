@@ -104,6 +104,18 @@ pub(crate) struct Part<'a> {
 }
 
 impl Part<'_> {
+    /// Whether it had no object left for another request.
+    pub fn has_sent_all(&self) -> bool {
+        let Tally {
+            full,
+            partial,
+            failed,
+            cut,
+            ..
+        } = self.tally;
+        full + partial + failed + cut == self.batches.len()
+    }
+
     fn visit(
         &self,
         rows: Range<u64>,

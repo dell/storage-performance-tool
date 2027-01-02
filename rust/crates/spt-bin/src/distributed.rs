@@ -413,21 +413,19 @@ impl Execution<'_> {
                 scenario.trusted,
                 scenario.cancel.clone(),
                 |load| {
-                    let mut execute = || {
-                        let step = resolve(
-                            scenario,
-                            run,
-                            self.hosts,
-                            &load.class,
-                            &load.config,
-                            &load.appended,
-                        );
-                        let step = step.map_err(StepError::message)?;
-                        let step = admitted(&step, self.admitted)?;
-                        let plan = DistributedStep::validate(&step, &scenario.home);
-                        self.execute(plan.map_err(StepError::message)?)
-                    };
-                    execute().map_err(|e| spt_bin::to_script(e, &scenario.cancel))
+                    let step = resolve(
+                        scenario,
+                        run,
+                        self.hosts,
+                        &load.class,
+                        &load.config,
+                        &load.appended,
+                    );
+                    let step = step.map_err(StepError::message)?;
+                    let step = admitted(&step, self.admitted)?;
+                    let plan = DistributedStep::validate(&step, &scenario.home);
+                    self.execute(plan.map_err(StepError::message)?)
+                        .map_err(|e| spt_bin::to_script(e, &scenario.cancel))
                 },
             )
             .map_err(|e| failure(script_error(e)));
