@@ -156,8 +156,10 @@ scenario("types/additional/copy_load_using_env_vars", [20], objects=copies.store
          env={"ITEM_INPUT_FILE": "", "ITEM_INPUT_PATH": "/fixture", "ITEM_OUTPUT_PATH": "/other/dst"})
 scenario("types/additional/load_type", [None] * 5,
          env={**ITEMS, "FIRST_STEP_DURATION_LIMIT": "1s", "UPDATE_RANDOM_RANGES_COUNT": "2"}, **PARTS)
-# The last step compares the objects with a list from before they changed.
-scenario("types/additional/update_and_read_variants", [20, 20, 20, 20, 0], damaged=20, env={**ITEMS, "FIRST_STEP_COUNT_LIMIT": "20"}, **PARTS)
+# The last step compares the objects with a list from before they changed. The example changes one cell of each, which can
+# have one byte, and that byte can be the same afterwards.
+scenario("types/additional/update_and_read_variants", [20, 20, 20, 20, 0], damaged=20, env={**ITEMS, "FIRST_STEP_COUNT_LIMIT": "20"},
+         shorter=[("UpdateRandomRangeLoad", 'UpdateRandomRangeLoad.config({"item": {"data": {"ranges": {"random": 4}}}})')], **PARTS)
 scenario("types/parallel_shell_commands", more=shown("Hello world!"))
 scenario("types/pipeline", [None], shorter=[("5m", "2s")], more=handed_on)
 scenario("types/pipeline_with_delay_using_env_vars", [None], endless=4, shorter=[('"1m"', '"1s"')], env=ZONES,
