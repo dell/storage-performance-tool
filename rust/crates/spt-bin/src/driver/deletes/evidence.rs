@@ -108,25 +108,24 @@ pub(crate) struct Part<'a> {
 
 impl Part<'_> {
     /// Whether it had no object left for another request before its time was
-    /// over. A stop that came while the last requests waited for their answers
-    /// is not the reason why the objects did not last.
-    pub fn ran_dry(&self, cancelled: bool) -> bool {
+    /// over. If a stop was `early`, and came while the last requests waited for
+    /// their answers, it is not the reason why the objects did not last.
+    pub fn ran_dry(&self, early: bool) -> bool {
         match self.stop {
             Some(Stop::Exhausted) => true,
-            Some(Stop::Cancelled) => cancelled && self.has_sent_all(),
+            Some(Stop::Cancelled) => early && self.has_answers_to_all(),
             _ => false,
         }
     }
 
-    fn has_sent_all(&self) -> bool {
+    fn has_answers_to_all(&self) -> bool {
         let Tally {
             full,
             partial,
             failed,
-            cut,
             ..
         } = self.tally;
-        full + partial + failed + cut == self.batches.len()
+        full + partial + failed == self.batches.len()
     }
 
     fn visit(

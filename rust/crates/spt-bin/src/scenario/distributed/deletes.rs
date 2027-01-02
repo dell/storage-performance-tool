@@ -16,6 +16,7 @@ use spt_cluster::{LinearPlan, fleet::Report, inventory::Inventory};
 use spt_config::Config;
 use spt_core::Stop;
 use spt_data::{ItemPlan, Items};
+use spt_engine::Limits;
 use spt_integrity::Completion;
 use std::{
     fs::File,
@@ -41,7 +42,7 @@ pub(super) struct Deletion {
     settings: Settings,
     /// Of a worker, to read the lists in the same way.
     config: Config,
-    drain: Duration,
+    limits: Limits,
     began: Instant,
     selection: Selection,
     given: Vec<Given>,
@@ -55,11 +56,11 @@ pub(super) struct Deletion {
 }
 
 impl Deletion {
-    pub fn new(settings: Settings, config: Config, drain: Duration) -> Self {
+    pub fn new(settings: Settings, config: Config, limits: Limits) -> Self {
         Self {
             settings,
             config,
-            drain,
+            limits,
             began: Instant::now(),
             selection: Selection::default(),
             given: Vec::new(),
@@ -265,7 +266,8 @@ impl Deletion {
             known: here().count() == removed.len() && here().all(|removed| removed.known) && !gap,
             cancelled,
             exceeded: self.exceeded.load(Relaxed),
-            drain: self.drain,
+            drain: self.limits.drain,
+            duration: self.limits.duration,
             began: self.began,
             parts: &parts,
         };
@@ -376,7 +378,8 @@ mod tests {
         let config = Config::load().unwrap();
         let mut settings = Settings::simple();
         settings.policy.max_failed = 5;
-        let mut step = Deletion::new(settings, config, Duration::ZERO);
+        let limits = crate::settings::limits(config.values()).unwrap();
+        let mut step = Deletion::new(settings, config, limits);
         for i in 0..21 {
             step.selection.add(&spt_integrity::Record {
                 bucket: if i < 1 { "a" } else { "b" }.into(),

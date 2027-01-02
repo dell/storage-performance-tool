@@ -95,6 +95,8 @@ pub(super) struct Ending<'a> {
     pub exceeded: bool,
     /// How long requests could take after a stop.
     pub drain: Duration,
+    /// How long it should have objects.
+    pub duration: Option<Duration>,
     /// When the step began.
     pub began: Instant,
 }
@@ -120,7 +122,10 @@ impl Ending<'_> {
         .write()?;
 
         let explained = settings.policy.explain(&tally, judged);
-        let dry = || parts().any(|part| part.ran_dry(self.cancelled));
+        // The last answers can come so late that no more objects were needed.
+        let worked = self.times.worked().zip(self.duration);
+        let stopped = self.cancelled && worked.is_none_or(|(worked, whole)| worked < whole);
+        let dry = || parts().any(|part| part.ran_dry(stopped));
         let early = settings.timed && findings.missing == 0 && dry();
         let mut lines = Vec::new();
         if settings.timed
@@ -448,6 +453,7 @@ impl PreparedStep {
                 cancelled,
                 exceeded: deletes.is_exceeded(),
                 drain: limits.drain,
+                duration: limits.duration,
                 began,
             };
             let (summary, reason) = ending.conclude()?;

@@ -269,7 +269,7 @@ impl<'a> DistributedStep<'a> {
                     });
                     if let Some(settings) = load.deletes.take() {
                         let config = slice.each()[n].clone();
-                        deletes = Some(Deletion::new(settings, config, load.limits.drain));
+                        deletes = Some(Deletion::new(settings, config, load.limits));
                     }
                     objects.push(Objects::of(load, v));
                 }
