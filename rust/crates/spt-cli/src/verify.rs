@@ -112,8 +112,10 @@ pub fn parse(args: &[String]) -> Result<Verify, String> {
     let env = Environment::load()?;
     let mut options = resolve(flags.workers, &env)?;
     options.warnings.extend(warnings);
-    if let Some(port) = flags.api_port.filter(|port| !port.is_empty()) {
-        super::status::port(&port)?;
+    if let Some(port) = flags.api_port {
+        if !port.is_empty() {
+            super::status::port(&port)?;
+        }
         let hint = "ignoring --api-port, as workers need no port";
         options.warnings.push(hint.into());
     }

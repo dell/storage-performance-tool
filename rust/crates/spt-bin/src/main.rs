@@ -20,7 +20,7 @@ use spt_bin::{Allowed, CANCELLED, Scenario, StepError, build, validate_sizes};
 use spt_config::Config;
 use std::{
     env, fs,
-    io::{self, Read},
+    io::{self, Seek},
     net::{IpAddr, Ipv4Addr},
     path::{Path, PathBuf},
     process::ExitCode,
@@ -302,44 +302,44 @@ fn trace(run: &mut spt_cli::Run) -> Outcome {
     let Some(trace) = run.trace.take() else {
         return Ok(());
     };
-    let file = open_trace(&trace).map_err(|e| {
+    let (file, new) = open_trace(&trace).map_err(|e| {
         let path = trace.path.display();
         failure(format!("cannot open the trace file {path}: {e}"))
     })?;
     let _ = spt_js::COPY.set(spt_tui::note);
-    spt_tui::trace(file);
+    spt_tui::trace(file, new);
     Ok(())
 }
 
-fn open_trace(trace: &spt_cli::Trace) -> io::Result<fs::File> {
+/// The file, and whether it is empty.
+fn open_trace(trace: &spt_cli::Trace) -> io::Result<(fs::File, bool)> {
     if let Some(parent) = trace.path.parent() {
         fs::create_dir_all(parent)?;
     }
     let mut options = fs::OpenOptions::new();
-    options.create(true).write(true).append(trace.append);
+    // Reading shows what is in the very file that this writes. Not all devices allow it.
+    let known = fs::metadata(&trace.path).is_ok_and(|file| !file.is_file());
+    options.create(true).write(true);
+    options.append(trace.append).read(!known);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
         // Opening a pipe that nobody reads would never end.
         options.custom_flags(rustix::fs::OFlags::NONBLOCK.bits() as i32);
     }
-    let file = options.open(&trace.path)?;
+    let mut file = options.open(&trace.path)?;
     let metadata = file.metadata()?;
     // The user may have named a scenario, or the evidence of another run.
-    if metadata.is_file() && metadata.len() > 0 {
-        let mut begin = Vec::new();
-        let size = spt_tui::TRACES.iter().map(|text| text.len()).max();
-        let size = size.unwrap_or_default() as u64;
-        fs::File::open(&trace.path)?
-            .take(size)
-            .read_to_end(&mut begin)?;
-        if !spt_tui::is_trace(&begin) {
+    let old = metadata.is_file() && metadata.len() > 0;
+    if old {
+        if !spt_tui::is_trace(&file)? {
             return Err(io::Error::other(
                 "it exists and is no trace, so choose another name",
             ));
         }
         if !trace.append {
             file.set_len(0)?;
+            file.rewind()?;
         }
     }
     #[cfg(unix)]
@@ -347,7 +347,7 @@ fn open_trace(trace: &spt_cli::Trace) -> io::Result<fs::File> {
         use rustix::fs::{OFlags, fcntl_getfl, fcntl_setfl};
         fcntl_setfl(&file, fcntl_getfl(&file)? - OFlags::NONBLOCK)?;
     }
-    Ok(file)
+    Ok((file, !(old && trace.append)))
 }
 
 /// Serve the measurements of a run until the returned value is gone.

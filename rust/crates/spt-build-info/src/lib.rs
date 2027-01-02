@@ -89,6 +89,8 @@ impl EngineBuildInfo {
         // scripts/package.py looks for it in executables for other platforms.
         const MARK: &str = concat!(
             "spt-build-mark ",
+            env!("CARGO_PKG_VERSION"),
+            " ",
             env!("SPT_TARGET_TRIPLE"),
             " ",
             env!("SPT_GIT_REVISION"),

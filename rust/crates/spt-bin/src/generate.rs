@@ -1,5 +1,6 @@
 //! The steps of a run as a scenario that its user can read, change and run.
 use super::*;
+use serde_json::Value;
 use spt_cli::{Generated, Run, Step, verify::Verify};
 use std::{
     fmt::Write as _,
@@ -42,12 +43,9 @@ fn text(run: &Run, command: &str, distributed: bool) -> String {
     });
     note(command);
     note(match run.scenario {
-        Generated::Keep => {
-            "SPT has done so once. To repeat it, replace this directory in the whole file:"
-        }
-        _ => "To repeat it, replace this directory in the whole file:",
+        Generated::Keep => "SPT has done so once. To repeat it, use another --log-dir.",
+        _ => "To repeat it, use another --log-dir.",
     });
-    note(&shown(&run.output.display().to_string()));
     if run.verification.is_some() || run.deletion.is_some() {
         note("spt run also judges the evidence of these steps.");
     }
@@ -55,12 +53,12 @@ fn text(run: &Run, command: &str, distributed: bool) -> String {
         note("The network interfaces of single hosts are not in here.");
     }
     for step in &run.steps {
-        append(&mut text, step);
+        append(&mut text, step, &run.output);
     }
     text
 }
 
-fn append(text: &mut String, step: &Step) {
+fn append(text: &mut String, step: &Step, results: &Path) {
     text.push('\n');
     if step.pause_seconds > 0 {
         let _ = writeln!(text, "spt.sleep({});", step.pause_seconds * 1000);
@@ -71,11 +69,46 @@ fn append(text: &mut String, step: &Step) {
     if step.optional.is_some() {
         text.push_str("// spt run leaves this out if there is no object in the list.\n");
     }
-    let _ = write!(text, "{}.config({:#})", step.class, step.overlay);
+    let _ = write!(
+        text,
+        "{}.config({})",
+        step.class,
+        code(&step.overlay, results)
+    );
     for load in &step.loads {
-        let _ = write!(text, ".append({load:#})");
+        let _ = write!(text, ".append({})", code(load, results));
     }
     text.push_str(".run();\n");
+}
+
+/// Settings as JavaScript. Files of the run are in whatever directory the
+/// scenario runs, so that nobody has to replace names in the text.
+fn code(settings: &Value, results: &Path) -> String {
+    // No path has this character, and JSON writes it in another way.
+    const HOME: &str = "\0";
+    fn mark(settings: &mut Value, results: &Path) {
+        match settings {
+            Value::Object(all) => {
+                for (name, value) in all {
+                    let own = value.as_str().filter(|_| name == "file");
+                    let own = own.and_then(|path| Path::new(path).strip_prefix(results).ok());
+                    match own {
+                        Some(own) => {
+                            let parts = own.components().map(|part| part.as_os_str());
+                            let parts: Vec<_> = parts.map(|part| part.to_string_lossy()).collect();
+                            *value = format!("{HOME}/{}", parts.join("/")).into();
+                        }
+                        None => mark(value, results),
+                    }
+                }
+            }
+            Value::Array(all) => all.iter_mut().for_each(|value| mark(value, results)),
+            _ => {}
+        }
+    }
+    let mut settings = settings.clone();
+    mark(&mut settings, results);
+    format!("{settings:#}").replace("\"\\u0000/", "spt.homeDir() + \"/")
 }
 
 /// The engine has no options for the storage, but takes all settings.
@@ -138,6 +171,23 @@ mod tests {
         }
         assert!(!base.is_secret("--storage-net-node-addrs=secret"));
         assert!(!base.is_secret("--storage-auth-version=4"));
+    }
+
+    #[test]
+    fn only_files_of_the_run_follow_its_directory() {
+        let settings = json!({"item": {
+            "input": {"file": "a/b/log/x/items.csv"},
+            "output": {"file": "a/bc/items.csv", "path": "a/b/log"},
+            "naming": {"prefix": "a/b/"}
+        }});
+        let text = code(&settings, Path::new("a/b"));
+        assert!(
+            text.contains(r#""file": spt.homeDir() + "/log/x/items.csv""#),
+            "{text}"
+        );
+        for other in [r#""a/bc/items.csv""#, r#""a/b/log""#, r#""a/b/""#] {
+            assert!(text.contains(other), "{text}");
+        }
     }
 
     #[test]

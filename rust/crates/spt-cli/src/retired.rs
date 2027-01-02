@@ -120,13 +120,21 @@ pub fn without_log(args: &mut Vec<String>) -> Result<Option<String>, String> {
             args.push(arg);
             continue;
         };
+        let valid = |value: &str| match *name {
+            "--log-level" => ["debug", "info", "warn", "error"].contains(&value),
+            "--log-file" => !value.is_empty(),
+            _ => boolean(value).is_ok(),
+        };
         // Never take another option for the value of this one.
+        let apart = |value: &String| value == "-" || !value.starts_with('-');
         let valid = match value {
-            Some(value) if *needs => !value.is_empty(),
-            Some(value) => boolean(value).is_ok(),
+            Some(value) => valid(value),
             None => {
-                let value = |value: String| value == "-" || !value.starts_with('-');
-                !needs || given.next().is_some_and(value)
+                !needs
+                    || given
+                        .next()
+                        .filter(apart)
+                        .is_some_and(|value| valid(&value))
             }
         };
         if !valid {
@@ -165,6 +173,9 @@ fn options_of_the_log_never_hide_others() {
         "run mock --log-level",
         "run mock --log-level=",
         "run mock --log-level -n 5",
+        "run mock --log-level=wibble",
+        "run mock --log-level wibble",
+        "run --log-file  mock",
         "run mock --debug=bogus",
     ] {
         assert!(take(line).is_err(), "{line}");

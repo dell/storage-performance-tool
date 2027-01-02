@@ -57,27 +57,34 @@ pub fn to_script(error: StepError, cancel: &AtomicBool) -> String {
 }
 
 pub fn build() -> EngineBuildInfo {
+    // scripts/package.py looks for them in executables for other platforms.
+    macro_rules! feature {
+        ($name:literal) => {{
+            std::hint::black_box(concat!("spt-feature-mark ", $name, ";"));
+            $name
+        }};
+    }
     let features = [
-        "dummy-mock",
-        "fs",
-        "js",
-        "s3",
+        feature!("dummy-mock"),
+        feature!("fs"),
+        feature!("js"),
+        feature!("s3"),
         #[cfg(feature = "s3-aws")]
-        "s3-aws",
+        feature!("s3-aws"),
         #[cfg(all(
             feature = "rdma",
             target_os = "linux",
             target_env = "gnu",
             any(target_arch = "x86_64", target_arch = "aarch64")
         ))]
-        "s3-rdma",
+        feature!("s3-rdma"),
         #[cfg(feature = "s3-tables")]
-        "s3-tables",
+        feature!("s3-tables"),
         #[cfg(all(
             target_os = "linux",
             any(target_arch = "x86_64", target_arch = "aarch64")
         ))]
-        "worker-session",
+        feature!("worker-session"),
     ];
     EngineBuildInfo::current(features.map(String::from).to_vec())
 }

@@ -217,16 +217,16 @@ program.destroy();
 - `--api-port PORT` serves the measurements of the run on 127.0.0.1 while it lasts, like
   [the one of the engine](#monitor-and-control), for `spt status` or a scraper of
   `/metrics`. Unlike in v5, a run without this option listens on no port.
-- `--trace-file FILE` also writes everything that SPT and the `print()` of a script print
-  to a file, with the time (UTC) of each line. The output of programs that a script starts
-  is not in it. An older trace with this name is replaced, or kept with `--trace-append`.
-  SPT never writes into any other file that exists. Unlike in v5, a run does not make a
-  trace by itself.
+- `--trace-file FILE` also writes everything that SPT prints to a file, with the time (UTC)
+  of each line. That includes what a script prints, and its programs after `inheritIO()`.
+  An older trace with this name is replaced, or kept with `--trace-append`. SPT knows it by
+  its first line and never writes into any other file that exists. Unlike in v5, a run does
+  not make a trace by itself.
 - `--generate-only` writes the steps of a run to `spt-scenario-<run ID>.js` in the current
   directory, prints them and runs nothing. `--keep-scenario` writes them and runs them.
   The file begins with the command that runs it, on the same workers. It has no
-  credentials. Each run needs a results directory of its own, so replace its name in the
-  whole file before you run the steps again. In a run, SPT also cleans up after a failure,
+  credentials. Each run needs a results directory of its own, so give the command another
+  `--log-dir` before you run the steps again. In a run, SPT also cleans up after a failure,
   skips a cleanup without objects, and judges the evidence of a verification or a delete,
   which the script alone does not. `read-verify` and `delete` with `--items-file` cannot be
   written as a script, as SPT checks and copies the list before the steps.
@@ -1903,7 +1903,8 @@ rdma-core.
 ```sh
 docker run --rm --network host --volume "$PWD:/spt" spt run mock --duration 10s
 docker run --rm --network host --device /dev/infiniband --cap-add IPC_LOCK \
-    --ulimit memlock=-1 --volume "$PWD:/spt" spt verify --use-rdma --interfaces auto
+    --ulimit memlock=-1 --volume "$PWD:/spt" spt verify --use-rdma --interfaces auto \
+    --endpoints http://192.0.2.100:9000
 ```
 
 ## Checks
