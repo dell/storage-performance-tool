@@ -167,11 +167,16 @@
         start() {
             if (spawn) return new Process(spawn(encode({...this.options, argv: [...this.args].map(String)})));
             const result = runCommand(this.args, this.options);
-            return {
-                waitFor: () => result.exitCode,
+            const done = {
+                waitFor: (...most) => most.length ? true : result.exitCode,
+                exitValue: () => result.exitCode,
+                isAlive: () => false,
+                destroy() {},
+                destroyForcibly: () => done,
                 getInputStream: () => stream(result.stdout),
                 getErrorStream: () => stream(result.stderr)
             };
+            return done;
         }
     }
     ProcessBuilder.Redirect = {

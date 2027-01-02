@@ -8,12 +8,14 @@ import csv
 import json
 import os
 import signal
+import threading
 import time
 import urllib.request
 from contextlib import contextmanager
 
 import cluster_recovery
 import deletes
+import endpoints
 import integrity
 import listing
 import rdma_integrity
@@ -38,6 +40,7 @@ class Storage(stages.Storage):
             while len(there) < int(server.mode[5:]):
                 assert time.monotonic() < until, f"only {there} at the same time"
                 time.sleep(0.005)
+        server.failures["last"] = time.time()
         super().do_PUT()
 
 
@@ -63,14 +66,22 @@ def case(function):
 
 
 SOURCE = """
+const S3 = {storage: {driver: {type: "s3"}}};
 const { MILLISECONDS, SECONDS } = java.util.concurrent.TimeUnit;
 const expect = (value, wanted) => { if (value !== wanted) throw Error(`${value} instead of ${wanted}`); };
 const step = (type, id, {count = 0, time = 0, item = {}, ...more} = {}) => Load
     .config({load: {step: {id, limit: {time}}, op: {type, limit: {count}}}, item: {data: {size: "1KB"}, ...item}})
     .config(more);
 const create = (id, {file = null, ...more} = {}) => step("create", id, {...more, item: {output: {path: "/fixture/" + id, file}}});
+const sh = (...more) => new java.lang.ProcessBuilder("/bin/sh", "-c", ...more);
 const read = (id, file, more) => step("read", id, {...more, item: {input: {file}}});
 """
+
+
+# An ordinary run with a script needs to know where the objects are, and its steps what they are.
+TARGET = [f"--engine-override=storage.{name}={value}" for name, value in (
+    ("driver.type", "s3"), ("net.node.addrs", "127.0.0.1"), ("net.node.port", "PORT"), ("auth.uid", "fixture"),
+    ("auth.secret", integrity.SECRET), ("auth.version", "4"))]
 
 
 @contextmanager
@@ -222,17 +233,44 @@ def a_failure_ends_the_script(run, work):
 
 
 @case
+def the_reason_of_a_failure_is_not_lost(run, work):
+    """A program that ignores its end delays that of the run. The steps end before it, and no time limit hides the reason."""
+    beats = work.with_name("beats.txt")
+    source = f"""
+        create("a", S3).start();
+        sh("trap '' TERM; while sleep 0.05; do date +%s.%N >> {beats}; done").start();
+        java.lang.Thread.sleep(2500);
+        throw Error("user-assertion");"""
+    r = run(script(work, source, "--auto-terminate-seconds=4", *TARGET, engine=False))
+    assert r.code == 1 and "user-assertion" in r.output, r.output
+    assert r.step("a")["stop"] == "Script" and r.step("a")["accepted"] == r.count["PUT"] > 20, r.step("a")
+    late = float(beats.read_text().split()[-1]) - r.server.failures["last"]
+    assert 1.5 < late < 3, f"the step ended {late} s before the program"
+
+
+@case
+def the_result_files_of_all_steps_are_kept(run, work):
+    with fleet(work) as workers:
+        for args in ([], workers.args):
+            for place in ("log/a/operation.lifecycle.csv", "log/./a/custody.json", "log/b/../a/metrics.csv"):
+                source = f"""
+                    create("a").start();
+                    create("b", {{file: "{place}", count: 5}}).start();
+                    create("later", {{count: 5}}).run();"""
+                r = run(script(work, source, *args))
+                assert r.code == 1 and "item.output.file cannot be a result file of a step" in r.output, r.output
+                assert [s.name for s in r.steps] == ["a", "b"] and r.step("a")["stop"] == "Script", r.output
+                with (r.steps[0] / "operation.lifecycle.csv").open(newline="") as f:
+                    assert len(list(csv.DictReader(f))) == (3 if args else 1), r.output
+
+
+@case
 def the_time_limit_of_the_run_ends_all_steps(run, work):
-    given = {"driver.type": "s3", "net.node.addrs": "127.0.0.1", "net.node.port": "PORT", "auth.uid": "fixture",
-             "auth.secret": integrity.SECRET, "auth.version": "4"}
-    args = [f"--engine-override=storage.{name}={value}" for name, value in given.items()]
-    source = """
-        const s3 = {storage: {driver: {type: "s3"}}};
-        create("a", s3).start(); create("b", s3).start().await();"""
+    source = 'create("a", S3).start(); create("b", S3).start().await();'
     with fleet(work) as workers:
         # The second step needs some seconds to start its own workers.
         for more, limit in (([], 3), (workers.args, 10)):
-            r = run(script(work, source, f"--auto-terminate-seconds={limit}", *args, *more, engine=False))
+            r = run(script(work, source, f"--auto-terminate-seconds={limit}", *TARGET, *more, engine=False))
             assert r.code == 0 and f"the run was stopped at the {limit} s deadline" in r.output, r.output
             assert [r.step(name)["stop"] for name in "ab"] == ["Cancelled"] * 2, r.output
             assert all(f"│ {name} " in r.output for name in "AB"), r.output
@@ -275,6 +313,63 @@ def a_lost_worker_ends_only_its_own_step(run, work):
 
 
 @case
+def a_step_gets_new_workers_after_a_loss(run, work):
+    source = """
+        const a = create("a").start();
+        java.lang.Thread.sleep(8000);
+        create("b", {count: 9}).run();
+        a.await();
+        create("c", {count: 9}).run();"""
+    with fleet(work) as workers:
+        kill = lambda _: os.kill(cluster_recovery.workers(workers.server, Run.options.binary)[-1], signal.SIGKILL)
+        r = run(script(work, source, *workers.args), stop=lambda server: server.count["PUT"] > 30, act=kill)
+        assert r.code == 1 and "incomplete worker evidence" in r.output and "closed" not in r.output, r.output
+        assert r.step("b")["accepted"] == 9 and not (r.work / "log" / "c").exists(), r.output
+
+
+@case
+def a_delete_can_stop_before_it_has_begun(run, work):
+    """Nobody says where the objects are until it is too late."""
+    objects = held(50)
+    path = inventory(work, objects)
+    with integrity.fleet(work) as workers:
+        for args in ([], workers.args):
+            for more in ({}, deletes.AFTER | {"verificationTimeoutMillis": 30000}):
+                source = f"""
+                    const one = DeleteLoad.config({json.dumps(deletes.config(path, 1, threads=3, **more))}).start();
+                    expect(one.await(100, MILLISECONDS), false);"""
+                held_since = []
+
+                def answer(_, n):
+                    # The checks of the bucket come first.
+                    if n >= (3 if args else 1):
+                        held_since.append(time.monotonic())
+                        time.sleep(max(0, held_since[0] + 4 - time.monotonic()))
+                    return ["127.0.0.1"]
+                with endpoints.names(answer) as (server, asked):
+                    r = run(script(work, source, *args, server, endpoints.LOOKS, endpoints.STORE), objects=objects,
+                            storage=deletes.Storage)
+                assert r.code == 0 and "rror" not in r.output, (r.output, len(asked))
+                assert r.step("delete")["stop"] == "Script" and not r.step("delete")["accepted"], r.step("delete")
+                assert r.objects == objects and not r.count["DELETE"] and r.seconds < 20, (r.count, r.seconds)
+                assert "stopped it before its first request" in r.says("delete"), r.says("delete")
+
+
+@case
+def a_delete_without_its_objects_does_not_start(run, work):
+    objects = held(50)
+    path = inventory(work, objects)
+    source = f"""
+        DeleteLoad.config({json.dumps(deletes.config(path, 1, threads=3, **deletes.BEFORE))}).start();
+        throw Error("it has started");"""
+    objects.popitem()
+    with integrity.fleet(work) as workers:
+        for args in ([], workers.args):
+            r = run(script(work, source, *args), objects=objects, storage=deletes.Storage)
+            assert r.code == 1 and "it has started" not in r.output and not r.count["DELETE"], r.output
+
+
+@case
 def a_delete_and_a_selection_can_stop(run, work):
     objects = held(3000)
     path = inventory(work, objects)
@@ -295,7 +390,7 @@ def a_delete_and_a_selection_can_stop(run, work):
     def page(number, query, text):
         time.sleep(1)
         return text
-    r = run(script(work, source), objects=named(f"{i:03}" for i in range(50)), damage=page, storage=listing.Storage)
+    r = run(script(work, source), objects=named(f"{i:03}" for i in range(50)), mode=page, storage=listing.Storage)
     assert r.code == 1 and "stopped" in r.output and not (r.work / "selection.csv").exists(), (r.code, r.output, r.count)
 
 
@@ -303,7 +398,6 @@ def a_delete_and_a_selection_can_stop(run, work):
 def programs_run_beside_the_steps(run, work):
     marker = work.with_name("programs.txt")
     source = f"""
-        const sh = (...more) => new java.lang.ProcessBuilder("/bin/sh", "-c", ...more);
         const lines = from => {{
             const all = [], reader = new java.io.BufferedReader(new java.io.InputStreamReader(from));
             for (let line = reader.readLine(); line !== null; line = reader.readLine()) all.push(line);
@@ -333,6 +427,53 @@ def programs_run_beside_the_steps(run, work):
             assert where == str(r.work), (where, r.work)
             assert not [line for line in integrity.Path("/proc").glob(pid)], "a program goes on without its scenario"
             assert r.step("a")["accepted"] > 100 and r.seconds < 30, r.output
+
+
+@case
+def many_programs_end_at_once(run, work):
+    """What they leave in the background holds their output open."""
+    marker = work.with_name("many.txt")
+    source = f"""
+        for (let i = 0; i < 27; i++) sh("sleep 600 & echo $! >> {marker}").inheritIO().start().waitFor(1, SECONDS);
+        const ended = Array.from({{length: 5}}, () => sh("exit 3").start());
+        java.lang.Thread.sleep(500);
+        // The first lets SPT look for the ones that are over.
+        sh("true").start().waitFor();
+        const look = sh("cat /proc/[0-9]*/stat 2> /dev/null | grep -c \\") Z $PPID \\"").start();
+        look.waitFor();
+        expect(new java.io.BufferedReader(new java.io.InputStreamReader(look.getInputStream())).readLine(), "0");
+        ended.forEach(one => expect(one.waitFor(), 3));"""
+    r = run(script(work, source))
+    assert r.code == 0 and r.seconds < 20, (r.seconds, r.output)
+    left = marker.read_text().split()
+    assert len(left) == 27 and not [pid for pid in left if integrity.Path(f"/proc/{pid}").exists()], left
+
+
+@case
+def a_program_can_write_to_a_pipe(run, work):
+    pipe = work.with_name("pipe")
+    os.mkfifo(pipe)
+    source = f"""
+        create("a", {{count: 5}}).run();
+        const program = sh("echo one; echo two").redirectOutput(new java.io.File("{pipe}")).start();
+        expect(program.waitFor(), 0);"""
+    heard = []
+
+    def listen():
+        time.sleep(2)
+        heard.append(pipe.read_text())
+    reader = threading.Thread(target=listen)
+    reader.start()
+    r = run(script(work, source))
+    reader.join()
+    assert r.code == 0 and heard == ["one\ntwo\n"], (heard, r.output)
+
+    def later(process):
+        time.sleep(1)
+        process.send_signal(signal.SIGINT)
+    # Nobody reads, and Ctrl-C still works.
+    r = run(script(work, source), stop=lambda server: server.count["PUT"] == 5, act=later)
+    assert r.code == 1 and r.seconds < 10 and "cancelled" in r.output, (r.seconds, r.output)
 
 
 if __name__ == "__main__":

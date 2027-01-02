@@ -193,7 +193,7 @@ read the file that it writes. A failure is an error, which ends a scenario that 
 not catch it.
 
 `java.lang.ProcessBuilder` starts any program of this host, also several at the same
-time and beside the steps:
+time and beside the steps, on Linux and macOS:
 
 ```javascript
 const program = new java.lang.ProcessBuilder("sh", "-c", "iostat -x 5 > iostat.txt").start();
@@ -206,8 +206,11 @@ program.destroy();
 - SPT keeps up to 1 MiB each of its output and its errors. Use `redirectOutput`, or a
   shell as above, for more. To read a line that is not complete makes the script wait.
 - At the end of the scenario, SPT stops programs that still run, with all that
-  they have started. After two seconds it kills them.
-- Scripts for `spt node` cannot start programs, and neither can those on Windows.
+  they have started in the background. After two seconds it kills them. It does not find
+  those that have left the process group of their program, as with `setsid`.
+- A redirect to a named pipe waits until somebody reads from it.
+- Scripts for `spt node` cannot start programs. There, and on Windows, `ProcessBuilder`
+  only knows the commands above.
 
 ## Look at a run from outside
 
@@ -654,7 +657,7 @@ These points differ from v5:
 - Each row shows the concurrency of its own load.
 - `messages.log` says how many objects each load of a pipeline got.
 - A step with a load ID whose directory already exists is refused, and so is an
-  `item.output.file` with the place and the name of a result file.
+  `item.output.file` with the place and the name of a result file of any step.
 
 ## Run steps at the same time
 
@@ -684,7 +687,8 @@ reader.stop();
   not the script waits for it.
 - When the script ends, SPT stops the steps that still run and warns about each.
   If the script or a step that it waits for fails, the others stop too, and the run fails.
-  So does `--auto-terminate-seconds`.
+  `--auto-terminate-seconds` stops all of them too, and then the
+  [usual rules](#read-the-results-of-a-run) decide whether the run has failed.
 - Every step object runs once. Use `config()` again for another one.
 
 Each step has its own directory, limits, metrics and connections. The budget for RDMA
@@ -1844,10 +1848,12 @@ Snapshots mask credential keys recursively, including HTTP headers and
 query arguments. Matching uses the [listed names](crates/spt-core/src/redaction.rs)
 without regard to case. Custom headers or parameters under other names
 can be visible in output. API responses also hide scenario values. Local JavaScript
-diagnostics and redirects mask verbatim credential values from the starting
-configuration and of the variables with keys for S3, AWS and the API of SPT. Trusted scripts can
-still transform values or supply literals of their own. Script output may be
-dropped if stderr stalls. Keep the result files for an authoritative record.
+diagnostics, redirects of commands and what programs write to the output of SPT mask
+verbatim credential values from the starting configuration and of the variables with
+keys for S3, AWS and the API of SPT. A file that a program writes is not masked, also
+if the script has redirected its output. Trusted scripts can still transform values or
+supply literals of their own. Script output may be dropped if stderr stalls. Keep the
+result files for an authoritative record.
 Storage failures retain the first HTTP status or transport category without
 including the request path or server message.
 

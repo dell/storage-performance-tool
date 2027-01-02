@@ -142,11 +142,12 @@ impl Marks {
     }
 
     /// Whether another look can have a better answer. An object can take a
-    /// while to disappear, but it does not appear again.
+    /// while to disappear, but it does not appear again. One that nobody has
+    /// deleted stays.
     fn is_open(&self, row: u64, phase: Phase) -> bool {
         match self.presence(row, phase) {
             Presence::Unresolved => true,
-            Presence::Present => phase == Phase::After,
+            Presence::Present => phase == Phase::After && self.fate(row) != Fate::Unattempted,
             _ => false,
         }
     }

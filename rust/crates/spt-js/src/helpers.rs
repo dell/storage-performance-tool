@@ -252,7 +252,10 @@ fn programs<'js>(
                 return Err(UNTRUSTED.into());
             }
             let given = serde_json::from_str(&json).map_err(|_| "invalid program or options")?;
-            own.programs.all.borrow_mut().start(&given, &hidden)
+            let start = Instant::now();
+            let started = (own.programs.all.borrow_mut()).start(&own, &given, &hidden);
+            own.excuse(start);
+            started
         };
         start().map_err(|e| throw(&ctx, e))
     };
