@@ -403,7 +403,8 @@ impl Config {
     }
 
     /// The fields of an object such as `{"step": {"id": "a"}}` of `test`, which
-    /// has no settings of its own and only leads to aliases.
+    /// has no settings of its own and only leads to aliases. The name can be an
+    /// alias too: `list` is one, and so is the `accel` in an object of `list`.
     fn old_branch<'a>(&self, name: &str, input: &'a Value) -> Option<&'a Map<String, Value>> {
         let fields = input.as_object()?;
         let leads = |alias: &Value| {
@@ -411,7 +412,8 @@ impl Config {
             rest.is_some_and(|rest| rest.starts_with('-'))
         };
         let aliases = self.values["aliasing"].as_array()?;
-        (aliases.iter().any(leads) && self.find(name, input).is_err()).then_some(fields)
+        (aliases.iter().any(leads) && self.place(name, Cow::Borrowed(input)).is_err())
+            .then_some(fields)
     }
 
     fn find<'a>(&'a self, name: &'a str, input: &'a Value) -> Result<Place<'a>, String> {
@@ -427,6 +429,11 @@ impl Config {
         } else {
             (name, Cow::Borrowed(input))
         };
+        self.place(name, input)
+    }
+
+    /// Where a name that is no alias leads to.
+    fn place<'a>(&'a self, name: &'a str, input: Cow<'a, Value>) -> Result<Place<'a>, String> {
         let mut schema = self.schema();
         let mut path = String::new();
         let mut rest = name;

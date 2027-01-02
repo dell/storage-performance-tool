@@ -404,7 +404,19 @@ fn objects_can_lead_to_old_names() {
             .any(|one| one.path == "load-step-limit-time" && one.value == "3s")
     );
     assert_eq!(listed.len(), 7);
+    // This name is an alias itself, and others begin with it.
+    let mut config = Config::load().unwrap();
+    config.merge(&json!({"list": {"accel": "none"}})).unwrap();
+    assert_eq!(config.values()["load"]["op"]["type"], "create");
+    assert_eq!(
+        config.values()["load"]["op"]["list"]["sharding"]["mode"],
+        "none"
+    );
     for (wrong, reason) in [
+        (
+            json!({"list": {"no": true}}),
+            "unknown configuration option",
+        ),
         (
             json!({"test": {"step": {"no": 1}}}),
             "unknown configuration option",
