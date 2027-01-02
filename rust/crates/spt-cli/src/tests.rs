@@ -1246,6 +1246,16 @@ fn verification_refuses_what_would_change_its_meaning() {
             "{line}: {error:?}"
         );
     }
+    for (line, flag) in [
+        ("read", "Use --items-file"),
+        ("mixed --duration 1s", "Use --read-items-file"),
+    ] {
+        // The seed would write over the objects of this list.
+        let list = "--engine-override item.input.file=";
+        let error = resolve(&format!("run {line} {list}x"), s3_env()).err();
+        assert!(error.is_some_and(|e| e.contains(flag)), "{line}");
+        resolve(&format!("run {line} {list}"), s3_env()).unwrap();
+    }
     let deferred = || {
         let mut env = s3_env();
         env.0.insert("SPT_DEFER_VERIFICATION".into(), "true".into());

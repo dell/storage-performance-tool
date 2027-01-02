@@ -116,6 +116,7 @@ impl Flags {
         let pool = match pool {
             Some(file) => file.clone(),
             None => {
+                plan.check_seed("--read-items-file")?;
                 let step = plan.push("seed", "PreconditionLoad", "create");
                 step["load"]["op"]["limit"]["count"] = json!(self.seed_objects.unwrap_or(2500));
                 if let Some(prefix) = apart {

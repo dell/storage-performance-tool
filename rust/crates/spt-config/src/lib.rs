@@ -6,7 +6,7 @@ pub use participant::LIMIT as PARTICIPANT_BYTES;
 use expression::Environment;
 pub use expression::Template;
 
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use spt_core::buckets;
 use std::{
     borrow::Cow,
@@ -355,6 +355,12 @@ impl Config {
     }
 
     fn list(&self, name: &str, input: &Value, all: &mut Vec<Setting>) -> Result<(), String> {
+        if let Some(fields) = self.old_branch(name, input) {
+            for (key, value) in fields {
+                self.list(&format!("{name}-{key}"), value, all)?;
+            }
+            return Ok(());
+        }
         let place = self.find(name, input)?;
         let (path, schema) = (place.path, place.schema);
         let setting = |key: Option<&str>, value: &Value| Setting {
@@ -394,6 +400,18 @@ impl Config {
     fn alias(&self, name: &str) -> Option<&Value> {
         let aliases = self.values["aliasing"].as_array();
         aliases?.iter().find(|alias| alias["name"] == name)
+    }
+
+    /// The fields of an object such as `{"step": {"id": "a"}}` of `test`, which
+    /// has no settings of its own and only leads to aliases.
+    fn old_branch<'a>(&self, name: &str, input: &'a Value) -> Option<&'a Map<String, Value>> {
+        let fields = input.as_object()?;
+        let leads = |alias: &Value| {
+            let rest = alias["name"].as_str().and_then(|n| n.strip_prefix(name));
+            rest.is_some_and(|rest| rest.starts_with('-'))
+        };
+        let aliases = self.values["aliasing"].as_array()?;
+        (aliases.iter().any(leads) && self.find(name, input).is_err()).then_some(fields)
     }
 
     fn find<'a>(&'a self, name: &'a str, input: &'a Value) -> Result<Place<'a>, String> {
@@ -451,6 +469,12 @@ impl Config {
         input: &Value,
         seed: &mut NamingSeed,
     ) -> Result<(), String> {
+        if let Some(fields) = self.old_branch(name, input) {
+            for (key, value) in fields {
+                self.set(root, &format!("{name}-{key}"), value, seed)?;
+            }
+            return Ok(());
+        }
         let place = self.find(name, input)?;
         let (path, schema, input) = (place.path, place.schema, &*place.input);
         let parts = path.split('-');

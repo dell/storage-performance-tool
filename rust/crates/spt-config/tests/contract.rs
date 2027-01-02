@@ -383,6 +383,48 @@ fn step_seeds_refresh_the_default_and_preserve_explicit_choices() {
 }
 
 #[test]
+fn objects_can_lead_to_old_names() {
+    let mut config = Config::load().unwrap();
+    let old = json!({
+        "test": {"step": {"id": "old", "limit": {"count": 5, "time": "3s"}}},
+        "item": {"data": {"content": {"seed": "7a42d9c483244167"}, "size": "1KB"}},
+        "load": {"queue": {"size": 9}, "generator": {"shuffle": true}},
+    });
+    config.merge(&old).unwrap();
+    let values = config.values();
+    assert_eq!(values["load"]["step"]["id"], "old");
+    assert_eq!(values["load"]["op"]["limit"]["count"], 5);
+    assert_eq!(values["load"]["op"]["limit"]["recycle"], 9);
+    assert_eq!(values["load"]["op"]["shuffle"], true);
+    assert_eq!(values["item"]["data"]["input"]["seed"], "7a42d9c483244167");
+    let listed = config.settings(&old).unwrap();
+    assert!(
+        listed
+            .iter()
+            .any(|one| one.path == "load-step-limit-time" && one.value == "3s")
+    );
+    assert_eq!(listed.len(), 7);
+    for (wrong, reason) in [
+        (
+            json!({"test": {"step": {"no": 1}}}),
+            "unknown configuration option",
+        ),
+        (json!({"test": {"step": 1}}), "unknown configuration option"),
+        (
+            json!({"load": {"queue": {"no": 1}}}),
+            "unknown option under load",
+        ),
+        (
+            json!({"test": {"step": {"distributed": true}}}),
+            "--test-step-distributed is unsupported. no longer supported",
+        ),
+    ] {
+        assert_eq!(config.settings(&wrong).unwrap_err(), reason);
+        assert_eq!(config.merge(&wrong).unwrap_err(), reason);
+    }
+}
+
+#[test]
 fn a_patch_lists_its_settings() {
     let config = Config::load().unwrap();
     let patch = json!({

@@ -191,6 +191,9 @@ impl Flags {
         let engine_args = plan.run.engine_args.clone();
         let mut items = self.items_file.clone().unwrap_or_default();
         if !from_file {
+            if read {
+                plan.check_seed("--items-file")?;
+            }
             let name = match () {
                 _ if read => "seed",
                 _ if pipeline => "create-delete",
@@ -449,6 +452,17 @@ impl Plan<'_> {
     pub fn own_prefix(&self, name: &str) -> String {
         let given = self.given("item-naming-prefix").unwrap_or_default();
         format!("{given}{name}-{}-", self.names.stamp)
+    }
+
+    /// An override of the item list reaches every phase that has no list of its
+    /// own. One that creates objects to read would write over those in the list.
+    pub fn check_seed(&self, flag: &str) -> Result<(), String> {
+        if self.given("item-input-file").is_none_or(str::is_empty) {
+            return Ok(());
+        }
+        Err(format!(
+            "the engine override item.input.file would let the seed phase write over the objects of that list. Use {flag} to read them"
+        ))
     }
 
     /// What an engine override sets for an option.
