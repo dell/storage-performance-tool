@@ -608,6 +608,13 @@ async fn lane<W: Workload>(
             }
             (handle, prepared, before)
         } else {
+            // The close of the window may have woken a lane before the step
+            // says that it stops.
+            let gate = &state.gauges[shard].admission;
+            let _gate = W::Client::WAITS.then(|| gate.lock().unwrap());
+            if W::Client::WAITS && state.stopping.load(Relaxed) {
+                break;
+            }
             let mut tracker = slab.borrow_mut();
             let h = tracker.admit_generated().expect("one slot per lane");
             assert!(tracker.mark_dispatched(h));
