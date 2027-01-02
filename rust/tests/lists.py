@@ -26,11 +26,22 @@ class Storage(listing.Storage):
             server.now += 1
             server.most = max(server.most, server.now)
             server.asked.append(self.path)
+        self.open = 1
         try:
             super().do_GET()
         finally:
-            with server.lock:
-                server.now -= 1
+            self.close()
+
+    def close(self):
+        with self.server.lock:
+            self.server.now -= self.open
+        self.open = 0
+
+    def end_headers(self):
+        # Once the client has the answer, another lane can ask for the next page.
+        if "list-type" in self.path or "versions" in self.path:
+            self.close()
+        super().end_headers()
 
 
 class Server(integrity.Server):

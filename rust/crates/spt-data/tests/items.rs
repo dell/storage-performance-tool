@@ -660,10 +660,89 @@ fn fails_closed_on_output_and_unsupported_sources() {
     let input = Input::new(b"/bucket/sub/key,0,0,0/0\n/key,1,4,0/0\n");
     let mut config = input.config();
     config["item"]["input"]["path"] = json!("source");
-    assert!(Items::from_config(&config, "CREATE").is_err());
     let items = Items::from_config(&config, "READ").unwrap();
     assert_eq!(item(&items, 0).0, "/bucket/sub/key");
     assert_eq!(item(&items, 1).0, "/source/key");
+}
+
+#[test]
+fn a_copy_has_a_source_and_all_that_it_has() {
+    let source = |items: &Items, index, local| {
+        let (mut path, mut version) = ("replaced".to_owned(), "too".to_owned());
+        items.source(index, local, &mut path, &mut version).unwrap();
+        pair(&path, &version)
+    };
+    let input = Input::new(b"/from/a/b,2a,7,1/3\nc~v,1,4,0/0\n");
+    let mut config = input.config();
+    config["item"]["input"]["path"] = json!("/from");
+    config["item"]["output"]["path"] = json!("to/d");
+    let plan = ItemPlan::parse(&config, "CREATE").unwrap();
+    assert!(plan.copies_to() == Some("to/d") && plan.search().is_none());
+    let items = plan.open().unwrap();
+    assert_eq!(item(&items, 0), ("/to/d/from/a/b".into(), 7));
+    assert_eq!(row(&items, 0), "to/d/from/a/b,2a,7,1/03\n");
+    assert_eq!(source(&items, 0, false), pair("/from/a/b", ""));
+    assert_eq!(source(&items, 1, false), pair("/from/c~v", ""));
+    let buckets = |items: &Items| items.source_buckets().map(|all| all.names().to_vec());
+    assert_eq!(buckets(&items), Some(vec!["from".into()]));
+    let (state, _) = items.state(0, "/to/d/from/a/b", false).unwrap();
+    assert_eq!((state.offset, state.size), (42, 7));
+    // The place of a new object is no part of its name.
+    config["storage"] = json!({"driver":{"type":"s3"},"object":{"versioning":true}});
+    let items = ItemPlan::parse(&config, "CREATE").unwrap().open().unwrap();
+    assert_eq!(source(&items, 1, false), pair("/from/c", "v"));
+    assert_eq!(item(&items, 1).0, "/to/d/c");
+    // Without the path, the load gives its own data to objects with these names.
+    config["item"]["input"]["path"] = json!("");
+    let plan = ItemPlan::parse(&config, "CREATE").unwrap();
+    assert!(plan.copies_to().is_none());
+    let items = plan.open().unwrap();
+    assert!(items.source_buckets().is_none() && row(&items, 0).ends_with(",2a,7,1/0\n"));
+    config["item"]["input"]["path"] = json!("/from");
+    let plan = ItemPlan::parse(&config, "READ").unwrap();
+    assert!(plan.copies_to().is_none());
+
+    let input = Input::new(b"/d/x,0,7,0/0\ny,0,4,0/0\n");
+    let mut config = input.config();
+    config["item"]["input"]["path"] = json!("/d");
+    config["item"]["output"]["path"] = json!("new/");
+    let items = Items::from_config(&config, "CREATE").unwrap();
+    let mut path = String::new();
+    let places = [0, 1].map(|index| {
+        items.local_path(index, &mut path).unwrap();
+        (path.clone(), source(&items, index, true).0)
+    });
+    let expected = [("new/d/x", "/d/x"), ("new/y", "/d/y")];
+    assert_eq!(places, expected.map(|(a, b)| (a.to_owned(), b.to_owned())));
+
+    let input = Input::new(b"bucket,key,size,version_id\nb,k/l,9,w\n");
+    let mut config = input.config();
+    config["item"]["input"]["path"] = json!("/other");
+    config["item"]["output"]["path"] = json!("/to");
+    let items = Items::from_config(&config, "CREATE").unwrap();
+    assert_eq!(source(&items, 0, false), pair("/b/k/l", "w"));
+    assert_eq!(item(&items, 0), ("/to/k/l".into(), 9));
+    assert_eq!(buckets(&items), Some(vec!["b".into()]));
+}
+
+#[test]
+fn somebody_finds_the_objects_of_a_path_first() {
+    let config = json!({"item":{"input":{"path":"/b"},"naming":{"prefix":"x"}}});
+    let mut plan = ItemPlan::parse(&config, "READ").unwrap();
+    let search = plan.search().unwrap();
+    assert_eq!((search.path(), search.prefix()), ("/b", "x"));
+    assert!(plan.has_inventory());
+    let mut list = tempfile::tempfile().unwrap();
+    list.write_all(b"/b/x1,1,7,0/0\n/b/x2,2,8,0/0\n").unwrap();
+    plan.found(list, &|| false).unwrap();
+    assert!(plan.search().is_none());
+    let items = plan.open().unwrap();
+    assert_eq!(
+        (items.len(), item(&items, 1)),
+        (Some(2), ("/b/x2".into(), 8))
+    );
+    let plan = ItemPlan::parse(&config, "READ").unwrap();
+    assert!(matches!(plan.open(), Err(ItemError::Configuration(_))));
 }
 
 #[test]

@@ -93,6 +93,8 @@ pub(super) trait Payload {
     fn signed(&self) -> impl Display {
         V4_HEADERS
     }
+    /// Whether all of those come before `x-amz-date` in that order.
+    const EARLY: bool = false;
     /// Visit the additional headers in this order.
     fn each<'a>(&'a self, _visit: &mut impl FnMut(&'a str, &'a str)) {}
     fn extra(&self, out: &mut String, end: &str) {
@@ -193,6 +195,28 @@ impl Payload for Pieces<'_> {
 
     fn query(&self) -> Option<Query<'_>> {
         self.query
+    }
+}
+
+/// A request without a payload, for a copy of the object at the encoded path
+/// `source`, which can have arguments.
+#[derive(Clone, Copy)]
+pub(super) struct Copied<'a>(pub &'a str);
+
+impl Payload for Copied<'_> {
+    const EXTRA: bool = true;
+    const EARLY: bool = true;
+
+    fn length(&self) -> usize {
+        0
+    }
+
+    fn signed(&self) -> impl Display {
+        "host;x-amz-content-sha256;x-amz-copy-source;x-amz-date"
+    }
+
+    fn each<'a>(&'a self, visit: &mut impl FnMut(&'a str, &'a str)) {
+        visit("x-amz-copy-source", self.0);
     }
 }
 
@@ -369,12 +393,14 @@ impl Signer {
                     if let Some(kind) = payload.kind() {
                         writeln!(buf, "content-type:{kind}").unwrap();
                     }
-                    write!(
-                        buf,
-                        "host:{host}\nx-amz-content-sha256:{hash_header}\nx-amz-date:{timestamp}\n"
-                    )
-                    .unwrap();
-                    payload.extra(buf, "\n");
+                    writeln!(buf, "host:{host}\nx-amz-content-sha256:{hash_header}").unwrap();
+                    if P::EARLY {
+                        payload.extra(buf, "\n");
+                    }
+                    writeln!(buf, "x-amz-date:{timestamp}").unwrap();
+                    if !P::EARLY {
+                        payload.extra(buf, "\n");
+                    }
                     write!(buf, "\n{signed}\n{hash_header}").unwrap();
                 } else {
                     write!(buf, "{method}\n{path}\n\nhost:{host}\nx-amz-content-sha256:{hash_header}\nx-amz-date:{timestamp}\n\n{signed}\n{hash_header}").unwrap();

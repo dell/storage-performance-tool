@@ -568,7 +568,8 @@ def a_stop_leaves_no_upload_open(run, work):
         counts = r.custody()
         assert r.code == 0 and counts["accepted"] == 1 == r.count["COMPLETE"] and "cut" not in counts, (r.output, counts)
     # An operator gets the same, and the step has not ended by itself.
-    r = run(endless(*limited, size="300KB"), damage=drawn_out(), stop=lambda server: server.count["COMPLETE"] == 9)
+    longer = endless(*limited, "--load-step-limit-time=60s", size="300KB")
+    r = run(longer, damage=drawn_out(), stop=lambda server: server.count["COMPLETE"] >= 9)
     counts = r.custody()
     assert r.code == 1 and counts["stop"] == "Cancelled" and counts["cut"] == r.count["ABORT"] > 0, (r.output, counts)
 

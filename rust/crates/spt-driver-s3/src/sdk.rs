@@ -55,6 +55,10 @@ pub enum What<'a> {
         part: Part<'a>,
         body: &'a [u8],
     },
+    /// Of the object at this encoded path, which can have a version.
+    Copy {
+        source: &'a str,
+    },
     Get {
         version: &'a str,
         span: Option<Span>,

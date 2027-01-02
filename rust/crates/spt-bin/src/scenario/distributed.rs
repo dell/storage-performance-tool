@@ -274,7 +274,7 @@ impl<'a> DistributedStep<'a> {
                         let config = slice.each()[n].clone();
                         deletes = Some(Deletion::new(settings, config, load.limits));
                     }
-                    objects.push(Objects::of(load, v));
+                    objects.push(Objects::of(load, v, slices.participants().len())?);
                 }
                 loads[n].paths.push(paths);
             }
@@ -438,6 +438,10 @@ impl<'a> DistributedStep<'a> {
         }
         if let Some(deletes) = &mut deletes {
             deletes.retain(&dir)?;
+        }
+        for (load, objects) in loads.iter().zip(&objects) {
+            artifacts::note(&dir, &load.id, &objects.notes)
+                .map_err(|_| "cannot write the notes of the step")?;
         }
         loads::note_weights(&dir, weights)?;
         let created = loads[0].output.clone().filter(|_| mixed);

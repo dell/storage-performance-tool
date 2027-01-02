@@ -78,6 +78,52 @@ pub fn create(path: &str, content: &mut impl Content, stop: &AtomicBool) -> Resu
     Ok(done)
 }
 
+/// Write a file with the first `size` bytes of the one at `source`, which has
+/// to have them.
+pub fn copy(source: &str, path: &str, size: u64, stop: &AtomicBool) -> Result<u64, Error> {
+    let from = go_on(stop).and_then(|()| File::open(source));
+    let mut from = from.map_err(to("open", source))?;
+    let about = from.metadata().map_err(to("read", source))?;
+    let other = |reason: &str| Err(io::Error::other(reason));
+    let proper = match std::fs::metadata(path) {
+        _ if !about.is_file() => other("it is not a regular file"),
+        _ if about.len() < size => other("it has fewer bytes than its list says"),
+        Ok(there) if is_same(source, &about, path, &there) => {
+            other("the copy would replace it, as it has the same place")
+        }
+        _ => Ok(()),
+    };
+    proper.map_err(to("copy", source))?;
+    let file = go_on(stop).and_then(|()| open(path.as_ref()));
+    let mut file = file.map_err(to("open", path))?;
+    let mut done = 0;
+    while done < size {
+        // The system moves the bytes on its own if it can.
+        let part = (size - done).min(16 * PIECE as u64);
+        let moved = go_on(stop).and_then(|()| io::copy(&mut (&mut from).take(part), &mut file));
+        let moved = moved.and_then(|n| match n {
+            0 => other("its source has become shorter").map(|()| 0),
+            n => Ok(n),
+        });
+        done += moved.map_err(to("write", path))?;
+    }
+    close(file).map_err(to("close", path))?;
+    Ok(done)
+}
+
+/// Whether both paths lead to one file.
+#[cfg(unix)]
+fn is_same(_: &str, a: &std::fs::Metadata, _: &str, b: &std::fs::Metadata) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    (a.dev(), a.ino()) == (b.dev(), b.ino())
+}
+
+#[cfg(not(unix))]
+fn is_same(a: &str, _: &std::fs::Metadata, b: &str, _: &std::fs::Metadata) -> bool {
+    let whole = std::fs::canonicalize;
+    whole(a).is_ok_and(|a| whole(b).is_ok_and(|b| a == b))
+}
+
 fn open(path: &Path) -> io::Result<File> {
     let open = || {
         OpenOptions::new()
@@ -378,6 +424,33 @@ mod tests {
             let error = read_parts("/", none, &mut buffer, None, Some(0), began, &go);
             assert!(error.unwrap_err().to_string().starts_with("cannot verify "));
         }
+    }
+
+    #[test]
+    fn a_copy_has_what_its_source_has() {
+        let dir = tempfile::tempdir().unwrap();
+        let at = |name: &str| dir.path().join(name).to_str().unwrap().to_owned();
+        let (from, to, go) = (at("a"), at("b/c"), AtomicBool::new(false));
+        let data: Vec<u8> = (0..16 * PIECE + 9).map(|i| (i % 251) as u8).collect();
+        std::fs::write(&from, &data).unwrap();
+        for size in [data.len(), 5, 0] {
+            assert_eq!(copy(&from, &to, size as u64, &go).unwrap(), size as u64);
+            assert!(std::fs::read(&to).unwrap() == data[..size]);
+        }
+        let fail = |from: &str, to: &str, size| copy(from, to, size, &go).unwrap_err().to_string();
+        let size = data.len() as u64;
+        assert!(fail(&from, &to, size + 1).ends_with("it has fewer bytes than its list says"));
+        assert!(fail(&at(""), &to, 0).ends_with("it is not a regular file"));
+        assert!(fail(&at("none"), &to, 0).starts_with("cannot open "));
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&from, at("link")).unwrap();
+        #[cfg(not(unix))]
+        std::fs::hard_link(&from, at("link")).unwrap();
+        for path in ["a", "./a", "link"] {
+            assert!(fail(&from, &at(path), 5).ends_with("as it has the same place"));
+        }
+        assert!(std::fs::read(&from).unwrap() == data);
+        assert_eq!(std::fs::read(&to).unwrap(), b"");
     }
 
     #[test]

@@ -1,12 +1,12 @@
-//! Operations on some parts of each object, those that change its data, and
-//! reads that compare it. What an operation asks for and what it expects
+//! Operations on some parts of each object, those that change its data, reads
+//! that compare it, and copies, which the storage makes. What an operation asks for and what it expects
 //! depends on the state of its object, which its list and the operations
 //! before it tell.
 use super::{carrier::Carrier, split::Sent, *};
 use crate::artifacts::Note;
 use spt_core::range::{Policy, Span};
 use spt_data::{Change, DataInput, ItemError, Layers, State, Wanted};
-use spt_driver_s3::pieces::{Pieces, Task};
+use spt_driver_s3::pieces::{Pieces, Source, Task};
 use std::fmt::Write as _;
 
 const OUTSIDE: &str = "the object does not have all bytes of item.data.ranges.fixed";
@@ -93,6 +93,8 @@ pub(crate) struct Settings {
     cover: Cover,
     /// Compare what reads get.
     verify: bool,
+    /// Each new object is a copy of another one.
+    copies: bool,
     /// The content of the objects, if that matters.
     data: Option<DataInput>,
     /// No data moves at all.
@@ -115,6 +117,9 @@ impl Settings {
                 ),
                 false => Ok(None),
             };
+        }
+        if copies(v, op) {
+            return Self::copying(v).map(Some);
         }
         let (reads, tags) = (op == OpType::Read, special::has_tags(v));
         let updates = op == OpType::Update && (ranged || !tags);
@@ -152,11 +157,39 @@ impl Settings {
             return Ok((updates || ranged || verify).then(|| Self {
                 cover,
                 verify,
+                copies: false,
                 data: ((updates || verify) && !mock).then_some(data),
                 mock,
             }));
         };
         Err(format!("{what} {refusal}"))
+    }
+
+    /// For a load that makes copies.
+    fn copying(v: &Value) -> Result<Self, String> {
+        let storage = &v["storage"];
+        let recycle = &v["load"]["op"]["recycle"];
+        let needed = if storage["object"]["tagging"]["enabled"] == true {
+            "storage.object.tagging.enabled=false"
+        } else if storage["checksum"]["enabled"] == true {
+            // SPT does not have the data.
+            "storage.checksum.enabled=false"
+        } else if spt_core::in_metadata_mode(v) {
+            "storage.integrity.mode=none"
+        } else if recycle["mode"] == true && recycle["content"]["update"] == true {
+            "load.op.recycle.content.update=false"
+        } else {
+            return Ok(Self {
+                cover: Cover::Whole,
+                verify: false,
+                copies: true,
+                data: None,
+                mock: storage["driver"]["type"] == "dummy-mock",
+            });
+        };
+        Err(format!(
+            "item.input.path makes the new objects copies, which needs {needed}"
+        ))
     }
 
     pub fn needs_data(&self) -> bool {
@@ -167,6 +200,7 @@ impl Settings {
         let Self {
             cover,
             verify,
+            copies,
             data,
             mock,
         } = self;
@@ -174,11 +208,19 @@ impl Settings {
         Ok(Cells {
             cover,
             verify,
+            copies,
             layers,
             mock,
             sent: Sent::default(),
         })
     }
+}
+
+/// Whether the storage makes the new objects of such a load as copies of others,
+/// as in v5.
+pub(crate) fn copies(v: &Value, op: OpType) -> bool {
+    let path = v["item"]["input"]["path"].as_str();
+    op == OpType::Create && path.is_some_and(|path| !path.is_empty())
 }
 
 /// Whether the operations of a load are about parts of their objects.
@@ -242,6 +284,7 @@ pub(crate) fn renews(v: &Value, op: OpType, kind: StepKind) -> Result<bool, Stri
 pub(crate) struct Cells {
     cover: Cover,
     verify: bool,
+    pub copies: bool,
     /// None if nobody needs their bytes.
     pub layers: Option<Layers>,
     mock: bool,
@@ -261,6 +304,8 @@ pub(crate) struct Work {
     /// Then nothing may come after this, if the operation goes to the end.
     pub end: Option<u64>,
     pub ranged: bool,
+    /// The file to copy.
+    pub source: Option<String>,
 }
 
 impl Cells {
@@ -388,6 +433,8 @@ pub(crate) struct Lane<C> {
     rng: fastrand::Rng,
     path: String,
     version: String,
+    /// What the object becomes a copy of, and its version.
+    source: [String; 2],
     turn: Option<Turn>,
     spans: Vec<Span>,
     sorted: Vec<Span>,
@@ -414,7 +461,24 @@ impl<C: Carrier> Lane<C> {
         } else {
             plan.items.path(row, path)
         };
-        located.map_err(Failure::Fatal)?;
+        let size = located.map_err(Failure::Fatal)?;
+        if cells.copies {
+            let [source, version] = &mut self.source;
+            let found = plan
+                .items
+                .source(row, plan.files.is_some(), source, version);
+            found.map_err(Failure::Fatal)?;
+            self.spans.clear();
+            self.spans.extend(Span::new(0, size as u64));
+            self.turn = Some(Turn {
+                index,
+                row,
+                state: State::new(0, size as u64, 0),
+                change: None,
+                opened: Ok(None),
+            });
+            return Ok(());
+        }
         if updates && !cells.mock {
             // The object gets a new one.
             version.clear();
@@ -476,9 +540,17 @@ impl<C: Carrier> Lane<C> {
         let cells = plan.cells.as_ref().expect("a load with cells");
         let layers = cells.layers.as_ref().filter(|_| cells.verify);
         let mut differs = |at, bytes: &[u8]| layers.and_then(|l| l.differs(state, at, bytes));
-        let task = match updates {
-            true => Task::Write(&self.body),
-            false => Task::Read(&self.sorted, layers.is_some().then_some(&mut differs)),
+        let task = if cells.copies {
+            let [path, version] = &self.source;
+            Task::Copy(Source {
+                path,
+                version,
+                size: state.size,
+            })
+        } else if updates {
+            Task::Write(&self.body)
+        } else {
+            Task::Read(&self.sorted, layers.is_some().then_some(&mut differs))
         };
         let pieces = Pieces {
             range: Some(&*self.range).filter(|range| !range.is_empty()),
@@ -566,6 +638,7 @@ impl<C: Carrier> Connection for Lane<C> {
                 verify: cells.verify,
                 end: (cells.verify && cells.goes_to_the_end()).then_some(state.size),
                 ranged: cells.is_ranged(),
+                source: cells.copies.then(|| std::mem::take(&mut self.source[0])),
             };
             let (path, buffer) = (&mut self.path, &mut self.body);
             let sample = files::work(&plan, files, work, path, buffer).await?;
@@ -599,7 +672,12 @@ impl<C: Carrier> Connection for Lane<C> {
             None => state,
         };
         if let Some(output) = &plan.output {
-            plan.keep_state(output, index, row, &self.path, &state)?;
+            if cells.copies {
+                // It has all that the list says about its source.
+                plan.keep(output, index, row, &self.path, state.size as usize)?;
+            } else {
+                plan.keep_state(output, index, row, &self.path, &state)?;
+            }
         }
         std::mem::forget(unfinished);
         Ok(sample)
@@ -618,6 +696,7 @@ impl<W: Workload<Client: Carrier>> Workload for Parted<W> {
             rng: fastrand::Rng::new(),
             path: String::with_capacity(128),
             version: String::new(),
+            source: Default::default(),
             turn: None,
             spans: Vec::new(),
             sorted: Vec::new(),
@@ -652,6 +731,7 @@ mod tests {
         Ok(Cells {
             cover: Cover::parse(&ranges)?,
             verify: false,
+            copies: false,
             layers: None,
             mock: false,
             sent: Sent::default(),

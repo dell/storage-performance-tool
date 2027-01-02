@@ -291,7 +291,12 @@ pub(crate) fn look(
     // The work has its own limits.
     const NEVER: Duration = Duration::from_secs(u32::MAX as u64);
     let work = async { LocalSet::new().run_until(work).await };
-    let repeated = control(NEVER, "looking for the objects timed out", cancel, work)?;
+    let repeated = control(
+        NEVER,
+        "looking for the objects timed out",
+        || cancel.load(Relaxed),
+        work,
+    )?;
     let took = started.elapsed();
     let _ = deletes.looked[phase as usize].set(took);
     let unresolved = marks.found(phase, Presence::Unresolved);

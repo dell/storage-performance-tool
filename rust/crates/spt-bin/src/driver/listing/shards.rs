@@ -194,7 +194,7 @@ impl Shards {
             Ok(())
         };
         let late = "dividing the listing timed out";
-        match crate::driver::control(PROBES, late, cancel, work) {
+        match crate::driver::control(PROBES, late, || cancel.load(Relaxed), work) {
             Ok(()) => {}
             Err(reason) if reason == late => notes.push(("WARN", reason)),
             Err(reason) => return Err(reason),

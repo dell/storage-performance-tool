@@ -367,6 +367,8 @@ pub enum RequestError {
     Refused {
         passes: bool,
     },
+    /// The same for a copy.
+    NotCopied,
     /// The server ignored or refused the RDMA offer.
     RdmaDeclined,
     /// The server accepted the offer, but its reply breaks the contract.
@@ -419,6 +421,9 @@ impl fmt::Display for RequestError {
             Self::Delete(reason) => f.write_str(reason),
             Self::NoUpload => f.write_str("the answer does not name the upload that it started"),
             Self::NoETag => f.write_str("the answer has no ETag for the part"),
+            Self::NotCopied => {
+                f.write_str("the target did not copy the object, although its status said so")
+            }
             Self::Refused { .. } => {
                 f.write_str("the target did not complete the upload, although its status said so")
             }

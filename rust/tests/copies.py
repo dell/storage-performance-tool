@@ -1,0 +1,437 @@
+"""Steps that find their objects in the storage, and steps whose new objects are copies.
+
+The server lists what it has and makes the copies itself. It checks the
+signature of every request, so also what a copy says about its source.
+"""
+
+import csv
+import re
+import time
+from pathlib import Path
+from urllib.parse import parse_qs, unquote
+
+import data
+import endpoints
+import integrity
+import listing
+import options
+import stages
+from aws import by_sdk
+from data import names, rows, shared
+from integrity import fleet
+from rdma_integrity import ENGINE, fake, prepare
+from stages import file, load
+
+REFUSED = b"<Error><Code>InternalError</Code><Message>try again</Message></Error>"
+
+
+class Has(options.Has):
+    """What the service says about a page, from its number, its query and its text, and about a copy, from its number
+    and its path: a status, or the document of a good answer."""
+
+    def __init__(self, there=("fixture", "other"), *args, pages=None, copies=None, **settings):
+        super().__init__(there, *args, **settings)
+        self.pages, self.copies = pages, copies
+
+    def __call__(self, number, query, text=None):
+        # Other requests have no text.
+        return self.pages(number, query, text) if self.pages and text else text
+
+
+class Storage(data.Parts, options.Storage, listing.Storage):
+    def do_GET(self):
+        if "list-type=2" not in self.path:
+            return options.Storage.do_GET(self)
+        self.mark("LIST")
+        listing.Storage.do_GET(self)
+
+    def do_PUT(self):
+        source = self.headers["x-amz-copy-source"]
+        if source is None:
+            return super().do_PUT()
+        # The SDK has no length for a request without content.
+        assert self.headers["Content-Length"] in ("0", None) and self.headers["Range"] is None, self.headers.items()
+        # Everything is encoded, except what separates the parts of the path.
+        assert re.fullmatch(r"/[^/?]+/[A-Za-z0-9/._~%-]+(\?versionId=[A-Za-z0-9._~%-]+)?", source), source
+        place, _, query = source.partition("?")
+        version = parse_qs(query).get("versionId", [""])[0]
+        server, path = self.server, self.target()[0]
+        with server.lock:
+            server.count["COPY"] += 1
+            number = server.count["COPY"]
+            server.log.append(("COPY", path, (unquote(place), version), self.connection.getsockname()[0]))
+            found = [entry for entry in server.objects.get(unquote(place), []) if not version or entry[0] == version]
+            says = server.mode.copies(number, path) if server.mode.copies else None
+            if found and says is None:
+                name = server.version.format(f"c{number}") if server.versioned else ""
+                server.objects[path] = [*(server.objects.get(path, []) if name else []), (name, found[-1][1], found[-1][2])]
+        if not found or isinstance(says, int):
+            return self.reply(says or 404, b"<Error><Code>NoSuchKey</Code></Error>")
+        named = [("x-amz-version-id", name), ("x-amz-copy-source-version-id", found[-1][0])] if says is None and name else []
+        self.reply(200, says or b'<?xml version="1.0"?>\n<CopyObjectResult><ETag>"1"</ETag></CopyObjectResult>', named)
+
+
+class Run(data.Told, options.Run):
+    storage = Storage
+
+    def __init__(self, *args, mode=None, **settings):
+        super().__init__(*args, mode=Has() if mode is None else mode, **settings)
+
+    def copied(self):
+        """The path of each copy and its source."""
+        return [(path, source) for kind, path, source, *_ in self.log if kind == "COPY"]
+
+
+class Chosen(Run):
+    """The server has three addresses."""
+    service = type("Nodes", (endpoints.Nodes, options.Server), {})
+
+
+def launch(*args, by=Run, **settings):
+    return by(*args, **settings)
+
+
+CASES = {}
+
+
+def case(function):
+    CASES[function.__name__.replace("_", "-")] = function
+    return function
+
+
+def engine(op, *args, path="/fixture", prefix="", threads=4):
+    return data.engine(op, f"--item-input-path={path}", *[f"--item-naming-prefix={prefix}"] * bool(prefix), *args, threads=threads)
+
+
+def copy(*args, into="/other/new", **settings):
+    return engine("create", f"--item-output-path={into}", *args, **settings)
+
+
+def stored(n, prefix="", size=100):
+    """These objects have names that say nothing about their data."""
+    return {f"/fixture/{prefix}{i:04}.bin": [("", bytes([i % 251]) * (size + i), {})] for i in range(n)}
+
+
+def held(r, top):
+    """What is there after a run, by the name below this path."""
+    return {path.removeprefix(top): each[-1][1] for path, each in r.objects.items() if path.startswith(top)}
+
+
+def made(run, out, n=12, *args, **settings):
+    """Objects of SPT, and the list of them."""
+    r = run(data.create(n, out, "--item-naming-prefix=obj/", *args), **settings)
+    assert r.code == 0 and len(r.objects) == n, r.output
+    return r.objects
+
+
+@case
+def a_step_finds_its_objects(run, work):
+    out, = names(work, "out")
+    objects = stored(30, "a/") | stored(7, "b/")
+    size = sum(100 + i for i in range(30))
+    for op, count, bytes_ in (("read", "GET", size), ("stat", "HEAD", 0), ("noop", None, 0)):
+        out.unlink(missing_ok=True)
+        r = run(engine(op, f"--item-output-file={out}", prefix="a/"), objects=objects)
+        assert r.code == 0 and r.done() == (30, 0, bytes_) and r.count["LIST"] == 1, (op, r.output, r.done(), r.count)
+        assert sorted((name, size) for name, _, size, *_ in rows(out)) == [(path, len(each[0][1])) for path, each in sorted(objects.items())][:30]
+        # As in v5, the user learns that nobody knows what these objects have.
+        assert ("WARN | " in r.says() and 'bucket fixture, prefix "a/": 30 listed keys are not SPT-generated item ids (first '
+                '"a/0000.bin"); the path item input uses them with data offset 0' in r.says()), r.says()
+    # The list comes before the step, and its first request before those for the objects.
+    assert not list(r.steps[-1].glob("*.csv.*")) and r.log[0][0] == "LIST" or "LIST" in [kind for kind, *_ in r.log][:3], r.log[:5]
+    r = run(engine("delete", prefix="/a/"), objects=objects)
+    assert r.code == 0 and r.done()[0] == 30 and set(r.objects) == set(stored(7, "b/")), r.output
+    # It does not ask for more objects than it needs.
+    sizes = []
+    pages = lambda number, query, text: sizes.append((int(query["max-keys"]), query.get("continuation-token"))) or text
+    r = run(engine("read", "--load-op-limit-count=5"), objects=objects, mode=Has(pages=pages))
+    assert r.code == 0 and r.done()[:2] == (5, 0) and sizes == [(5, None)], (r.output, sizes)
+    sizes.clear()
+    many = {f"/fixture/{i:05}": [("", b"x", {})] for i in range(2300)}
+    r = run(engine("read", "--load-op-limit-count=2200", threads=32), objects=many, mode=Has(pages=pages))
+    assert r.code == 0 and r.done() == (2200, 0, 2200) and [size for size, _ in sizes] == [1000, 1000, 200], (r.output, sizes)
+    # Objects can come again and in another order.
+    r = run(engine("read", "--load-op-recycle-mode=true", "--load-op-limit-count=100", prefix="a/"), objects=objects)
+    assert r.code == 0 and r.done()[:2] == (100, 0), r.output
+    r = run(engine("read", "--load-op-shuffle=true", prefix="a/", threads=1), objects=objects)
+    asked = [path for kind, path, *_ in r.log if kind == "GET AT"]
+    assert r.code == 0 and r.done()[:2] == (30, 0) and sorted(asked) == sorted(objects)[:30] != asked, (r.output, asked)
+
+
+@case
+def names_tell_what_the_objects_have(run, work):
+    out, = names(work, "out")
+    for more in ([], ["--item-naming-type=serial", "--item-naming-radix=16"]):
+        out.unlink(missing_ok=True)
+        objects = made(run, out, 12, *more)
+        r = run(engine("read", "--item-data-verify=true", *more, prefix="obj/"), objects=objects)
+        assert r.code == 0 and r.done() == (12, 0, 120_000) and "WARN" not in r.says(), (r.output, r.says())
+        # So an update of a listed object can be verified, too.
+        after = out.with_suffix(".after")
+        after.unlink(missing_ok=True)
+        r = run(engine("update", "--item-data-ranges-random=2", f"--item-output-file={after}", *more, prefix="obj/"), objects=objects)
+        assert r.code == 0 and r.done()[:2] == (12, 0), r.output
+        r = run(data.on("read", after, verify=True), objects=r.objects)
+        assert r.code == 0 and r.done() == (12, 0, 120_000), (r.output, r.says())
+    r = run(engine("read", "--item-data-verify=true", prefix="obj/"), objects=objects | stored(1, "obj/"))
+    assert r.code == 1 and "is no name that SPT generated" in r.output and not r.count["GET"], (r.output, r.count)
+
+
+@case
+def a_listing_that_fails_ends_the_step(run, work):
+    objects = stored(3)
+    fails = lambda status, times: Has(pages=lambda number, query, text: status if number <= times else text)
+    for status, times, good in ((503, 2, True), (500, 2, True), (429, 1, True), (503, 9, False), (403, 1, False), (404, 1, False)):
+        r = run(engine("read"), objects=objects, mode=fails(status, times))
+        assert r.count["LIST"] == (times + good if good else 3 if status == 503 else 1), (status, r.count)
+        if good:
+            assert r.code == 0 and r.done()[:2] == (3, 0), r.output
+        else:
+            assert r.code == 1 and f"cannot list the bucket fixture: HTTP {status}" in r.output and not r.count["GET"], (r.output, r.count)
+    r = run(engine("read"), objects=objects, mode=Has(pages=lambda number, query, text: "<Else/>"))
+    assert r.code == 1 and "cannot list the bucket fixture: " in r.output, r.output
+    # There is nothing to do for the step, which is a mistake.
+    r = run(engine("read", prefix="none"), objects=objects)
+    assert r.code == 1 and 'the bucket fixture, prefix "none" has no objects for the step' in r.output, r.output
+    for name, versioning, text in (("a,b", None, "has a comma or a line break"), ("a\nb", None, "has a comma or a line break"),
+                                   ("a~b", "Enabled", "cannot tell the end of the key")):
+        found = objects | {f"/fixture/{name}": [("v0" if versioning else "", b"x", {})]}
+        more = [f"--storage-object-versioning={'true' if versioning else 'false'}"]
+        r = run(engine("read", *more), objects=found, mode=Has(versioning=versioning))
+        assert r.code == 1 and text in r.output and not r.count["GET"], (name, r.output)
+    for args, text in (
+            (engine("read", path="/fixture/below"), 'names a place in the bucket "fixture", and only a whole bucket can be listed. '
+                                                    'Use item.naming.prefix for what the keys start with, such as "below/"'),
+            (engine("read", path="/"), "has no bucket to list"),
+            (engine("read", "--storage-driver-type=dummy-mock"), "the dummy-mock storage driver has nothing that a listing")):
+        r = run(args, objects=objects)
+        assert r.code == 2 and text in r.output and not r.count, (r.output, r.count)
+
+
+@case
+def a_stop_also_ends_the_listing(run, work):
+    def slow(number, query, text):
+        time.sleep(0.3)
+        return text
+    objects = {f"/fixture/{i:05}": [("", b"x", {})] for i in range(9000)}
+    with fleet(work) as workers:
+        for more in ([], workers.args):
+            r = run(engine("read", *more), objects=objects, mode=Has(pages=slow), stop=lambda server: server.count["LIST"] >= 2)
+            assert r.code == 1 and "cancelled" in r.output and r.count["LIST"] < 9 and not r.count["GET"], (r.output, r.count)
+
+
+@case
+def workers_share_what_the_controller_finds(run, work):
+    out, = names(work, "out")
+    objects = stored(31, "a/")
+    with fleet(work) as workers:
+        r = run(engine("read", f"--item-output-file={out}", *workers.args, prefix="a/"), objects=objects)
+        assert r.code == 0 and r.done() == (31, 0, sum(len(each[0][1]) for each in objects.values())) and r.count["LIST"] == 1, (r.output, r.count)
+        assert {row[0] for row in rows(out)} == set(objects) and "31 listed keys are not SPT-generated" in r.says(), r.says()
+        # Each worker has to do its part of the operations.
+        sizes = []
+        pages = lambda number, query, text: sizes.append(int(query["max-keys"])) or text
+        r = run(engine("read", "--load-op-limit-count=10", *workers.args), objects=objects, mode=Has(pages=pages))
+        assert r.code == 0 and r.done()[:2] == (10, 0) and sizes == [12], (r.output, sizes)
+        r = run(engine("read", *workers.args, prefix="none"), objects=objects)
+        assert r.code == 1 and "has no objects for the step" in r.output and not r.count["GET"], r.output
+        r = run(copy(*workers.args, prefix="a/"), objects=objects)
+        assert r.code == 0 and r.done()[:2] == (31, 0) and r.count["COPY"] == 31, (r.output, r.count)
+        assert held(r, "/other/new/fixture/") == held(r, "/fixture/"), sorted(r.objects)
+
+
+@case
+def several_loads_can_find_objects(run, work):
+    first, second = stored(20, "a/"), stored(10, "b/")
+    place = lambda prefix, **more: dict(input={"path": "/fixture"}, naming={"prefix": prefix}, **more)
+    args = stages.script(work, "Pipeline", [load("read", **place("a/")), load("delete")])
+    weighted = [load("read", **place("a/")), load("stat", **place("b/"))]
+    for one in weighted:
+        one["load"]["op"]["weight"] = 50
+    both = work.with_name(f"{work.name}-both")
+    with fleet(work) as workers:
+        for more in ([], workers.args):
+            r = run(args + more, objects=first | second)
+            assert r.code == 0 and r.succeeded() == [("READ", 20), ("DELETE", 20)] and set(r.objects) == set(second), r.output
+            r = run(stages.script(both, "Weighted", weighted, *more), objects=first | second)
+            assert r.code == 0 and r.succeeded() == [("READ", 20), ("STAT", 10)] and r.count["LIST"] == 2, (r.output, r.count)
+            # A mixed step has its pool there. None of its objects comes only once.
+            config = {"load": {"op": {"weights": {"get": 60, "stat": 40, "put": 0, "delete": 0}, "limit": {"count": 300}}}, "item": place("a/")}
+            path = work.with_name(f"{work.name}-mixed.js")
+            path.write_text(f"MixedLoad.config({integrity.json.dumps(config)}).run();\n")
+            r = run(["engine", f"--run-scenario={path}", "--run-id=77", "--load-step-id=mixed", *more], objects=first | second)
+            assert r.code == 0 and sum(n for _, n in r.succeeded()) == 300 and r.count["LIST"] == 1, (r.output, r.count)
+            assert {path for kind, path, *_ in r.log if kind == "GET AT"} <= set(first), (r.log, r.says())
+            assert more or "MixedLoad: loaded 20 seed items from /fixture" in r.says(), r.says()
+
+
+@case
+def a_copy_is_made_by_the_storage(run, work):
+    out, listed = names(work, "out", "listed")
+    strange = "a b+c&d=é%/~x?y#z\u20ac"
+    objects = stored(20, "a/") | {f"/fixture/a/{strange}": [("", b"strange", {})]}
+    size = sum(len(each[0][1]) for each in objects.values())
+    for more in ([], ["--storage-auth-version=2"]):
+        out.unlink(missing_ok=True)
+        r = run(copy(f"--item-output-file={out}", *more, prefix="a/"), objects=objects)
+        assert r.code == 0 and r.done() == (21, 0, size) and r.count["COPY"] == 21 and not r.count["PUT"], (r.output, r.done(), r.count)
+        assert r.rows()[0]["OpType"] == "CREATE" and held(r, "/other/new/fixture/") == held(r, "/fixture/"), sorted(r.objects)
+        assert {row[0]: row[2] for row in rows(out)} == {path: len(each[-1][1]) for path, each in r.objects.items() if path.startswith("/other")}
+    r = run(data.on("read", out), objects=r.objects)
+    assert r.code == 0 and r.done() == (21, 0, size), r.output
+    # A list names the objects as well. Without a path in front of them, it only has the names of new ones.
+    listed.write_text("a/0001.bin,0,101,0/0\n/fixture/a/0002.bin,0,102,0/0\n")
+    place = [f"--item-input-file={listed}", "--item-output-path=/other"]
+    r = run(engine("create", *place), objects=objects)
+    assert r.code == 0 and r.done() == (2, 0, 203) and not r.count["LIST"], (r.output, r.count)
+    assert sorted(r.copied()) == [("/other/a/0001.bin", ("/fixture/a/0001.bin", "")),
+                                  ("/other/fixture/a/0002.bin", ("/fixture/a/0002.bin", ""))], r.copied()
+    r = run(data.engine("create", *place), objects=objects)
+    assert r.code == 0 and r.done() == (2, 0, 203) and not r.count["COPY"] and r.count["PUT"] == 2, (r.output, r.count)
+    # A copy can be made again and again.
+    r = run(copy("--load-op-recycle-mode=true", "--load-op-limit-count=100", prefix="a/0"), objects=objects)
+    assert r.code == 0 and r.done()[:2] == (100, 0) and len(held(r, "/other/")) == 20, (r.output, r.done())
+
+
+@case
+def a_copy_has_the_data_of_its_source(run, work):
+    made_, changed, out = names(work, "made", "changed", "out")
+    objects = made(run, made_)
+    r = run(data.on("update", made_, changed, random=3), objects=objects)
+    args = [f"--item-input-file={changed}", f"--item-output-file={out}"]
+    r = run(copy(*args, into="/other"), objects=r.objects)
+    assert r.code == 0 and r.done() == (12, 0, 120_000), r.output
+    assert sorted(row[1:] for row in rows(out)) == sorted(row[1:] for row in rows(changed)), rows(out)
+    r = run(data.on("read", out, verify=True), objects=r.objects)
+    assert r.code == 0 and r.done() == (12, 0, 120_000), (r.output, r.says())
+    # So do later loads of a pipeline know it.
+    settings = {"input": {"path": "/fixture"}, "naming": {"prefix": "obj/"}, "output": {"path": "/other"}}
+    loads = [load("create", **settings), load("read", data={"verify": True}), load("update", data={"ranges": {"random": 2}}),
+             load("read", data={"verify": True}), load("delete")]
+    with fleet(work) as workers:
+        for more in ([], workers.args):
+            r = run(stages.script(work, "Pipeline", loads, *more), objects=objects)
+            assert r.code == 0 and {n for _, n in r.succeeded()} == {12} and set(r.objects) == set(objects), (r.output, r.says())
+
+
+@case
+def a_copy_has_a_version(run, work):
+    out, listed = names(work, "out", "listed")
+    each = [("v1.+=", b"first", {}), ("v2.+=", b"the second", {})]
+    objects = {f"/fixture/a/{i}": each for i in range(5)}
+    there = lambda **more: Has(versioning="Enabled", **more)
+    on = "--storage-object-versioning=true"
+    r = run(copy(on, f"--item-output-file={out}"), objects=objects, mode=there())
+    assert r.code == 0 and r.done() == (5, 0, 50) and {version for _, (_, version) in r.copied()} == {""}, (r.output, r.copied())
+    found = {path: versions[-1][0] for path, versions in r.objects.items() if path.startswith("/other")}
+    assert len(found) == 5 and {row[0] for row in rows(out)} == {f"{path}~{version}" for path, version in found.items()}, (rows(out), found)
+    # A list can name another one than the latest.
+    listed.write_text("".join(f"/fixture/a/{i}~v1.+=,0,5,0/0\n" for i in range(5)))
+    for by in (Run, by_sdk(Here)):
+        out.unlink()
+        r = run(copy(on, f"--item-input-file={listed}", f"--item-output-file={out}"), objects=objects, mode=there(), by=by)
+        assert r.code == 0 and r.done() == (5, 0, 25) and {version for _, (_, version) in r.copied()} == {"v1.+="}, (r.output, r.copied())
+        assert set(held(r, "/other/").values()) == {b"first"}, r.objects
+
+
+class Here:
+    """This suite for `by_sdk`."""
+    Run = Run
+
+
+@case
+def a_good_status_is_not_enough_for_a_copy(run, work):
+    objects = stored(6)
+    answers = {1: REFUSED, 2: b"  \n \r\n" * 900 + b'<?xml version="1.0"?>\n' + REFUSED, 3: 500, 4: 404}
+    for threads in (1, 4):
+        r = run(copy(threads=threads), objects=objects, mode=Has(copies=lambda number, path: answers.get(number)))
+        assert r.code == 0 and r.done()[:2] == (2, 4) and len(held(r, "/other/")) == 2, (r.output, r.done())
+    r = run(copy(threads=1), objects=objects, mode=Has(copies=lambda number, path: REFUSED))
+    assert r.code == 1 and r.done() == (0, 6, 0), r.output
+    assert "the target did not copy the object, although its status said so" in r.says() + r.output, r.says()
+    # An object that is gone by then.
+    more = lambda number, query, text: text.replace("<IsTruncated>", "<Contents><Key>z</Key><Size>5</Size></Contents><IsTruncated>")
+    r = run(copy(), objects=objects, mode=Has(pages=more))
+    assert r.code == 0 and r.done()[:2] == (6, 1) and "404" in r.says(), (r.output, r.says())
+
+
+@case
+def other_routes_find_and_copy_too(run, work):
+    objects = stored(24, "a/")
+    bound = ["--storage-net-interfaces=lo"]
+    device, sdk = fake(Run.options), by_sdk(Here)
+    chosen = [endpoints.ALL, endpoints.TURNS]
+    with fleet(work, more=shared(device)) as workers:
+        for args, settings in ((bound, {}), (bound + workers.args, {}), (chosen, {"by": Chosen}), (ENGINE, {"device": device}),
+                               ([*ENGINE, *workers.args], {"device": device}), ([], {"by": sdk}), (workers.args, {"by": sdk})):
+            r = run(copy(*args, prefix="a/"), objects=objects, **settings)
+            assert r.code == 0 and r.done()[:2] == (24, 0) and (r.count["COPY"], r.count["LIST"]) == (24, 1), (args, r.output, r.says(), r.count)
+            assert held(r, "/other/new/fixture/") == held(r, "/fixture/"), args
+            assert len({address for kind, _, _, address in (entry for entry in r.log if entry[0] == "COPY")}) == (3 if args == chosen else 1), args
+            r = run(engine("read", *args, prefix="a/"), objects=objects, **settings)
+            assert r.code == 0 and r.done()[:2] == (24, 0) and r.count["LIST"] == 1, (args, r.output, r.says())
+
+
+@case
+def what_is_no_copy_is_refused(run, work):
+    listed, = names(work, "listed")
+    listed.write_text("/fixture/a,0,1000,0/0\n")
+    objects = stored(3)
+    needs = "item.input.path makes the new objects copies, which needs "
+    for args, code, text in (
+            (copy("--storage-checksum-enabled=true"), 2, needs + "storage.checksum.enabled=false"),
+            (copy("--storage-integrity-mode=metadata", "--storage-integrity-algorithm=sha256"), 2, needs + "storage.integrity.mode=none"),
+            (copy("--load-op-recycle-mode=true", "--load-op-recycle-content-update=true"), 2, "load.op.recycle.content.update"),
+            (copy("--item-data-ranges-threshold=10", f"--item-input-file={listed}"), 2, "SPT copies each object with one request"),
+            (copy("--storage-targetBucket-count=2"), 2, "cannot be combined with item.input.path in a CREATE step"),
+            (copy(into="/fixture/"), 2, 'The copy output path "/fixture/" is the item input path "/fixture": every object would be copied onto itself'),
+            (copy(into=""), 2, "need a bucket in item.output.path")):
+        r = run(args, objects=objects)
+        assert r.code == code and text in r.output and not r.count["COPY"], (args, r.code, r.output)
+    # Some of what is there already would be copied onto itself.
+    r = run(copy(into="/fixture/copies"), objects=objects)
+    assert r.code == 0 and r.done()[:2] == (3, 0), r.output
+    assert 'WARN | ' in r.says() and 'the copy output path "/fixture/copies" lies under the item input path "/fixture": the listing also returns keys' in r.says()
+    # Smaller ones do not reach the threshold.
+    r = run(copy("--item-data-ranges-threshold=1MB"), objects=objects)
+    assert r.code == 0 and r.done()[:2] == (3, 0), r.output
+    r = run(copy(f"--item-input-file={listed}", "--storage-driver-type=dummy-mock"))
+    assert r.code == 0 and r.done() == (1, 0, 1000) and not r.count, r.output
+
+
+@case
+def files_are_found_and_copied(run, work):
+    top, to, (out, after) = work.with_name(f"{work.name}-data"), work.with_name(f"{work.name}-copies"), names(work, "out", "after")
+    fs = lambda args: [*args, "--storage-driver-type=fs"]
+    r = run(fs(data.create(10, out, "--item-naming-prefix=obj", path=top)))
+    assert r.code == 0, r.output
+    (top / "below").mkdir(), (top / "below/obj").write_bytes(b"x"), (top / "other").write_bytes(b"abc")
+    (top / "link").symlink_to(top / "other"), (top / "obj-gone").symlink_to(top / "none")
+    with fleet(work) as workers:
+        for more in ([], workers.args):
+            r = run(fs(engine("read", "--item-data-verify=true", *more, path=f"{top}/", prefix="obj")))
+            assert r.code == 0 and r.done() == (10, 0, 100_000), (r.output, r.says())
+            assert "skipped entries that are not regular files, such as subdirectories: 1." in r.says(), r.says()
+            # Any word is a number, unless it is too long.
+            r = run(fs(engine("read", *more, path=top)))
+            assert r.code == 0 and r.done() == (12, 0, 100_006) and "10 listed keys are not SPT-generated" in r.says(), (r.output, r.says())
+            after.unlink(missing_ok=True)
+            r = run(fs(copy(f"--item-output-file={after}", *more, path=top, prefix="obj", into=to)))
+            assert r.code == 0 and r.done() == (10, 0, 100_000) and len(rows(after)) == 10, (r.output, r.says())
+            assert all(Path(name).read_bytes() == (top / Path(name).name).read_bytes() for name, *_ in rows(after)), rows(after)
+            r = run(fs(data.on("read", after, None, *more, verify=True)))
+            assert r.code == 0 and r.done() == (10, 0, 100_000), (r.output, r.says())
+    for into in (top, top.parent):
+        r = run(fs(copy(path=top, into=into)))
+        assert r.code == 2 and "or one of its parent directories: each copy would write over its own source file" in r.output, r.output
+    out.write_text(f"{top}/other,0,3,0/0\n{top}/below/obj,0,9,0/0\n")
+    r = run(fs(copy(f"--item-input-file={out}", path=top, into=top)))
+    assert r.code == 1 and r.done() == (0, 2, 0) and (top / "other").read_bytes() == b"abc", (r.output, r.says())
+    r = run(fs(engine("read", path=f"{top}/none")))
+    assert r.code == 1 and f"cannot list the directory {top}/none: " in r.output, r.output
+    r = run(fs(engine("delete", path=top, prefix="obj")))
+    assert r.code == 0 and {p.name for p in top.iterdir()} == {"below", "other", "link", "obj-gone"}, r.output
+
+
+if __name__ == "__main__":
+    integrity.main(CASES, prepare, launch)

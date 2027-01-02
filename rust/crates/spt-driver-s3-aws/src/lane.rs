@@ -170,6 +170,10 @@ impl Lane {
                 let sent = self.put_part(bucket, key, part, body, exchange).await;
                 sent.map(drop)
             }
+            What::Copy { source } => {
+                let request = client.copy_object().bucket(bucket).key(key);
+                ask!(request.copy_source(source), exchange, NO_HEADERS).map(drop)
+            }
             What::Head { version } => {
                 let request = client.head_object().bucket(bucket).key(key);
                 let request = request.set_version_id(some(version));

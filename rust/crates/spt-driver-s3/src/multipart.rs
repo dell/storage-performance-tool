@@ -228,6 +228,16 @@ impl Visitor for Reply {
 }
 
 impl Reply {
+    /// Whether the document of a good answer about a copy says something else.
+    pub(super) fn refuses_copy(&self) -> bool {
+        refusal(&self.body).is_some()
+    }
+
+    /// What the answer says about the object.
+    pub(super) fn into_named(self) -> Named {
+        self.named
+    }
+
     /// Forget what is before the first element, which can be long. `false` if
     /// there is nothing.
     fn make_room(&mut self) -> bool {
@@ -351,8 +361,8 @@ fn root(text: &[u8]) -> Option<&[u8]> {
 }
 
 /// Whether an answer with a good status is an error document. S3 can find out
-/// late that it cannot complete an upload, and keeps the connection open with
-/// spaces until then. As in v5, an answer without any element is a good one.
+/// late that it cannot complete an upload or a copy, and keeps the connection
+/// open with spaces until then. As in v5, an answer without any element is a good one.
 fn refusal(body: &[u8]) -> Option<Refusal> {
     let unreadable = || Refusal {
         code: "(unreadable)".into(),

@@ -182,7 +182,7 @@ pub(crate) struct Part {
 }
 
 impl Part {
-    fn new(prefix: String) -> Self {
+    pub fn new(prefix: String) -> Self {
         Self {
             prefix,
             position: Position::Start,
@@ -192,10 +192,19 @@ impl Part {
 
     pub fn request<'a>(&'a self, settings: &'a Settings) -> Request<'a> {
         Request {
-            prefix: &self.prefix,
             delimiter: &settings.delimiter,
             versions: settings.versions,
-            max_keys: settings.max_keys,
+            ..self.plain(settings.max_keys)
+        }
+    }
+
+    /// For the current objects themselves.
+    pub fn plain(&self, max_keys: u32) -> Request<'_> {
+        Request {
+            prefix: &self.prefix,
+            delimiter: "",
+            versions: false,
+            max_keys,
             position: &self.position,
         }
     }
@@ -215,7 +224,7 @@ impl Part {
     }
 
     /// Go on from `next`, which the last page named.
-    fn advance(&mut self, next: Position) {
+    pub fn advance(&mut self, next: Position) {
         self.passed.insert(self.hash(&next));
         self.position = next;
     }
@@ -328,7 +337,7 @@ impl Listing {
             Ok(best)
         };
         let late = "dividing the listing timed out";
-        match super::control(PROBES, late, cancel, work) {
+        match super::control(PROBES, late, || cancel.load(Relaxed), work) {
             Ok(groups) => {
                 if !groups.is_empty() && groups.len() >= lanes {
                     notes.push(("INFO", format!("listing {} prefixes", groups.len())));

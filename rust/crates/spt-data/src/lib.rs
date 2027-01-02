@@ -12,6 +12,7 @@ pub use manifest_size::{MANIFEST_HEADER, manifest_size};
 mod names;
 mod naming;
 mod payload;
+mod search;
 mod state;
 
 pub use bounds::{SizeBounds, size_exponent};
@@ -21,6 +22,7 @@ pub use items::{ItemError, ItemPlan, Items, Once, Told, UNLISTED};
 pub use layers::{Layers, Wanted};
 pub use manifest::{item_size, open_existing, visit_inventory};
 pub use payload::{DataInput, PreparedPayload};
+pub use search::Search;
 pub use spt_integrity::publish::open as open_inventory;
 pub use state::{Change, State};
 use thiserror::Error;

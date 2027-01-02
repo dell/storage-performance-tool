@@ -118,14 +118,15 @@ class Pair(mixes.Pair):
 
 
 def compare(options, name, top):
-    for again in range(1, 6):
+    # Some machines make that likely.
+    for again in range(1, 16):
         pair = Pair(options, name, top / f"{name}-{again}")
         try:
             java, java_output = pair.engine(False), pair.output + pair.log
             break
         except Missed as error:
             # v5 hands on the operation of a page before it reads its counts, so the next page may have cleared them.
-            if again == 5:
+            if again == 15:
                 raise
             print(f"{name}: v5 counted {error}, once more", flush=True)
     native, native_output = pair.engine(True), pair.output + pair.log

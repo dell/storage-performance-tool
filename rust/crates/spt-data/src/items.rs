@@ -4,6 +4,7 @@ use crate::manifest::{Manifest, Row, first_segment, has_path, open_existing};
 use crate::names::{Sizes, States, Versions};
 use crate::naming::Naming;
 use crate::payload::{Content, DataInput, PreparedPayload};
+use crate::search::Search;
 use crate::{CHUNK_SIZE, DEFAULT_LAYER_SIZE, SeedRingBuffer, SizeBounds, State, fnv1a_64};
 use serde_json::Value;
 use spt_core::{OpType, buckets::Buckets, versions};
@@ -24,6 +25,8 @@ pub struct Items {
     size: usize,
     paths: Vec<String>,
     ring: Option<SeedRingBuffer>,
+    /// Only for a copy: what comes before the names of its sources.
+    from: Option<String>,
     /// This load gets each object only once, and nobody needs it after that.
     ends: bool,
 }
@@ -152,6 +155,8 @@ enum Input {
     Existing(String),
     /// The prefix to list. `paths` has the bucket.
     Listing(String),
+    /// Somebody has to look for them first, and to say what is [ItemPlan::found].
+    Search(Search),
     /// [Items::share] has them.
     Handed,
 }
@@ -162,6 +167,8 @@ pub struct ItemPlan {
     size: usize,
     paths: Vec<String>,
     ring: Option<DataInput>,
+    /// Only for a copy: what comes before the names of its sources.
+    from: Option<String>,
     versions: bool,
     /// The step changes the objects, so each has to have one row that fits it.
     changes: bool,
@@ -314,6 +321,7 @@ impl ItemPlan {
             size: 0,
             paths: vec![format!("/{bucket}")],
             ring: None,
+            from: None,
             versions: false,
             changes: false,
         })
@@ -365,6 +373,7 @@ impl ItemPlan {
             return Err("received inventory cannot specify an input file".into());
         }
         let mut plan = Self::parse_source(&without_input(config), op, None)?;
+        plan.from = source_path(config, op)?;
         plan.source = Input::Indexed(manifest.0);
         Ok(plan)
     }
@@ -416,10 +425,6 @@ impl ItemPlan {
         if received.is_some() && !file.is_empty() {
             return Err("received inventory cannot specify an input file".into());
         }
-        let generated = file.is_empty() && received.is_none();
-        if !path.is_empty() && (generated || create) {
-            return Err("item.input.path listing and storage-side copy are unsupported".into());
-        }
         // The output destination only applies to CREATE. On later steps the
         // source path is already in the item, even if sharedConfig sets output.
         let paths = if create {
@@ -427,17 +432,15 @@ impl ItemPlan {
         } else {
             vec![path.to_owned()]
         };
-        let source = if generated {
-            Input::Generated(Naming::new(&item["naming"])?)
-        } else {
-            if paths.len() > 1 {
-                return Err("multiple target buckets require generated items".into());
-            }
-            match received {
-                Some(handle) => Input::Received(handle),
-                None => Input::File(file.to_owned()),
-            }
+        let source = match received {
+            Some(handle) => Input::Received(handle),
+            None if !file.is_empty() => Input::File(file.to_owned()),
+            None if !path.is_empty() => Input::Search(Search::parse(item, path)?),
+            None => Input::Generated(Naming::new(&item["naming"])?),
         };
+        if paths.len() > 1 && !matches!(source, Input::Generated(_)) {
+            return Err("multiple target buckets require generated items".into());
+        }
         let ring = if create {
             Some(DataInput::parse(config)?)
         } else {
@@ -448,9 +451,37 @@ impl ItemPlan {
             size,
             paths,
             ring,
+            from: source_path(config, op)?,
             versions: versions::are_used(config),
             changes: false,
         })
+    }
+
+    /// What the names of the new objects begin with, if the storage makes them
+    /// as copies of others.
+    pub fn copies_to(&self) -> Option<&str> {
+        self.from.as_ref().map(|_| &*self.paths[0])
+    }
+
+    /// Where somebody has to look for the objects before the step starts.
+    pub fn search(&self) -> Option<&Search> {
+        match &self.source {
+            Input::Search(search) => Some(search),
+            _ => None,
+        }
+    }
+
+    /// That gave this `list`.
+    pub fn found(
+        &mut self,
+        mut list: std::fs::File,
+        stop: &dyn Fn() -> bool,
+    ) -> Result<(), ItemError> {
+        use std::io::Seek;
+        let rewound = list.rewind().map_err(|_| "cannot rewind items file".into());
+        let list = rewound.and_then(|()| self.listed(list, stop));
+        self.source = Input::Received(list.map_err(ItemError::Inventory)?);
+        Ok(())
     }
 
     /// The step changes the data of the objects. Then a list cannot have any of
@@ -482,7 +513,7 @@ impl ItemPlan {
         buf.clear();
         match (&self.source, row) {
             (Input::Generated(names), None) => join(buf, &self.paths[0], names.prefix()),
-            (Input::File(_) | Input::Existing(_), Some((index, bytes))) => {
+            (Input::File(_) | Input::Existing(_) | Input::Search(_), Some((index, bytes))) => {
                 let row = Row::parse(bytes, index)?;
                 if self.changes && row.is_odd() {
                     return Err(odd(index));
@@ -564,6 +595,7 @@ impl ItemPlan {
                 })
                 .map_err(ItemError::Inventory)?,
             Input::Listing(prefix) => Source::Listing(prefix),
+            Input::Search(_) => return Err("nobody has listed item.input.path".into()),
             Input::Handed => return Err("a load of a pipeline needs the one before it".into()),
             Input::Canonical(file, origin) => Source::Canonical(
                 Canonical::open(file.as_ref(), origin.as_ref(), stop)
@@ -585,27 +617,43 @@ impl ItemPlan {
             size: self.size,
             paths: self.paths,
             ring,
+            from: self.from,
             ends: false,
         })
     }
 
-    /// Open the item file at `file`, which has each object once. None for a
-    /// manifest.
+    /// Open the item file at `file`. None for a manifest.
     fn once(&self, file: &str, stop: &dyn Fn() -> bool) -> Result<Option<Manifest>, String> {
         let open = open(file.as_ref());
         let open = open.map_err(|e| format!("cannot open items file ({})", e.kind()))?;
         if is_manifest(&open) {
             return Ok(None);
         }
+        self.listed(open, stop).map(Some)
+    }
+
+    /// An open item file. It has each object once if the step changes them.
+    fn listed(&self, file: std::fs::File, stop: &dyn Fn() -> bool) -> Result<Manifest, String> {
+        if !self.changes {
+            return Manifest::from_file(file, stop);
+        }
         let (mut once, mut path) = (Once::default(), String::new());
-        let list = Manifest::visited(open, stop, |name| {
+        let list = Manifest::visited(file, stop, |name| {
             path.clear();
             file_path(&mut path, &self.paths, self.ring.is_some(), name);
             once.add(self.changed(&path).unwrap_or(&path));
         })?;
         once.check()?;
-        Ok(Some(list))
+        Ok(list)
     }
+}
+
+/// What comes before the names of the objects that a load copies. None if it
+/// does something else. As in v5, a path next to a list makes the difference
+/// between copies and new objects with the same names.
+fn source_path(config: &Value, op: &str) -> Result<Option<String>, String> {
+    let path = setting(&config["item"]["input"]["path"], "")?;
+    Ok((op == "CREATE" && !path.is_empty()).then(|| path.to_owned()))
 }
 
 /// The objects in the open `file` at `path`. As in v5, its header tells a
@@ -638,6 +686,7 @@ impl Items {
             size: items.size,
             paths: Vec::new(),
             ring: None,
+            from: None,
             source: Source::Shared(items.clone(), notes.at(place)),
             ends: false,
         };
@@ -699,7 +748,8 @@ impl Items {
         path: &str,
         stamped: bool,
     ) -> Result<(State, Option<u64>), String> {
-        let create = self.ring.is_some();
+        // A copy has all that its source has.
+        let create = self.ring.is_some() && self.from.is_none();
         match &self.source {
             Source::Generated(names) => {
                 let id = names.id(row);
@@ -819,6 +869,25 @@ impl Items {
 
     pub fn is_empty(&self) -> bool {
         self.len() == Some(0)
+    }
+
+    /// Of a copy, the buckets of its sources.
+    pub fn source_buckets(&self) -> Option<Buckets> {
+        if let Source::Shared(items, _) = &self.source {
+            return items.source_buckets();
+        }
+        let from = self.from.as_ref()?;
+        Some(match &self.source {
+            Source::Canonical(manifest) => manifest.buckets().clone(),
+            Source::File(file) | Source::Versioned(file) if matches!(&**from, "/") => {
+                file.buckets().clone()
+            }
+            _ => {
+                let mut buckets = Buckets::default();
+                buckets.add(first_segment(from));
+                buckets
+            }
+        })
     }
 
     /// The buckets of all objects, in the order of the first one in each. New
@@ -1036,6 +1105,47 @@ impl Items {
                 let listed = items.local_path(index, buf)?;
                 Ok(notes.size(index, listed))
             }
+        }
+    }
+
+    /// The object that the one at `index` becomes a copy of, which can be a
+    /// local file: replace `path` and `version`, which is empty for the latest
+    /// one.
+    pub fn source(
+        &self,
+        index: u64,
+        local: bool,
+        path: &mut String,
+        version: &mut String,
+    ) -> Result<(), String> {
+        if let Source::Shared(items, _) = &self.source {
+            return items.source(index, local, path, version);
+        }
+        let from = self.from.as_ref().ok_or("only a copy has a source")?;
+        path.clear();
+        version.clear();
+        let mut place = |name: &str| {
+            if !local {
+                return join(path, from, name);
+            }
+            let start = local_base(path, from);
+            path.push_str(name);
+            local_join(path, start);
+        };
+        match &self.source {
+            Source::File(file) => file.with_row(index, |row| place(row.name)),
+            Source::Versioned(file) => file.with_row(index, |row| {
+                let (name, listed) = split(std::slice::from_ref(from), row.name);
+                place(name);
+                version.push_str(listed);
+            }),
+            Source::Canonical(manifest) => {
+                let record = manifest.record(index)?;
+                record.path(path);
+                *version = record.version;
+                Ok(())
+            }
+            _ => Err("only an item list has the sources of copies".into()),
         }
     }
 
@@ -1307,7 +1417,8 @@ impl Items {
                     // which has no first slash.
                     let relative = !create && !row.name.starts_with('/') && row.name.contains('/');
                     let path = if relative { plain } else { path };
-                    write(writer, path, Some(if create { row.whole() } else { row }))
+                    let new = create && self.from.is_none();
+                    write(writer, path, Some(if new { row.whole() } else { row }))
                 })
                 .map_err(io::Error::other)?,
             Source::Generated(_) | Source::Canonical(_) => write(writer, path, None),

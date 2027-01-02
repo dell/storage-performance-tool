@@ -8,6 +8,7 @@ use crate::{
         cells, deletes as removal,
         gone::Gone,
         integrity, listing, mixed, pace, ranges,
+        search::Searcher,
         selecting::Selecting,
         serial::{Serial, Serially},
         split, stages,
@@ -193,6 +194,8 @@ struct ValidatedLoad {
     place: Place,
     stage: Option<stages::Settings>,
     items: ItemPlan,
+    /// Somebody has to find the items first.
+    search: Option<Searcher>,
     listing: Option<listing::Settings>,
     integrity: Option<integrity::Settings>,
     mixed: Option<mixed::Settings>,
@@ -246,6 +249,8 @@ struct PreparedLoad {
     limits: spt_engine::Limits,
     byte_limit: Option<u64>,
     metrics: MetricsConfig,
+    /// What the log of the step says about its preparation.
+    notes: Vec<artifacts::Note>,
 }
 
 /// Existing objects that a worker got from its controller.
@@ -762,6 +767,24 @@ impl ValidatedLoad {
         };
         let target = driver::TargetSettings::from_config(v, op)?;
         let tables = Tables::open(v)?;
+        let pool = match &mixed {
+            Some(mixed) => mixed.pool(&items),
+            None => &items,
+        };
+        let search = (pool.search())
+            .map(|search| {
+                let client = || match &target {
+                    Some(target) => Ok(target.errands()),
+                    None => driver::errands(v),
+                };
+                let into = items.copies_to();
+                let searcher = Searcher::new(v, op, search, into, limits.count, client)?;
+                Ok::<_, String>(match &mixed {
+                    Some(_) => searcher.for_all(),
+                    None => searcher,
+                })
+            })
+            .transpose()?;
         if target.is_some() && !items.has_inventory() {
             let mut prefix = String::new();
             items.preview_path(None, &mut prefix)?;
@@ -798,6 +821,7 @@ impl ValidatedLoad {
             place,
             stage,
             items,
+            search,
             listing,
             integrity,
             mixed,
@@ -1001,10 +1025,11 @@ impl ValidatedLoad {
             redacted,
             place,
             stage,
-            items,
+            mut items,
+            search,
             listing,
             integrity,
-            mixed,
+            mut mixed,
             ranges,
             cells,
             renews,
@@ -1027,6 +1052,19 @@ impl ValidatedLoad {
         } = self;
         if let Some(tables) = &tables {
             tables.ready().map_err(StepError::Configuration)?;
+        }
+        let mut notes = Vec::new();
+        if let Some(searcher) = search {
+            // A worker gets what its controller has found.
+            let pool = match &mut mixed {
+                Some(mixed) => mixed.pool_mut(&mut items),
+                None => &mut items,
+            };
+            let search = pool.search().filter(|_| !participant);
+            let search = search.ok_or("a worker has no list of its objects")?;
+            let found = searcher.run(search, stop).map_err(StepError::Execution)?;
+            pool.found(found.list, stop)?;
+            notes = found.notes;
         }
         let inventory = items.has_inventory();
         // New items never repeat.
@@ -1091,6 +1129,9 @@ impl ValidatedLoad {
         // The requests of the others are their operations.
         if let Some(split) = split {
             payloads.split = split.fit(&payloads.sizes)?;
+            if payloads.split.is_some() && cells.as_ref().is_some_and(|cells| cells.copies) {
+                return Err("an object is larger than item.data.ranges.threshold, and SPT copies each object with one request".into());
+            }
         }
         if cells.is_some() {
             // RDMA moves no parts of objects.
@@ -1191,6 +1232,7 @@ impl ValidatedLoad {
             limits,
             byte_limit,
             metrics,
+            notes,
         }))
     }
 }
@@ -1235,6 +1277,10 @@ impl PreparedStep {
         } else {
             Vec::new()
         };
+        for load in &self.loads {
+            artifacts::note(&dir, &load.id, &load.notes)
+                .map_err(|_| "cannot write the notes of the step")?;
+        }
         let bound: Vec<_> = (self.loads.iter().enumerate())
             .filter_map(|(i, load)| Some((i, load.target.as_ref()?.paths.clone()?)))
             .collect();
@@ -1298,6 +1344,7 @@ impl PreparedStep {
             metrics,
             repeats,
             stage: _,
+            notes: _,
         } = self.loads.pop().expect("a step has a load");
         let items = share.as_mut().and_then(|share| share.items.pop().flatten());
         let created = output.clone().filter(|_| plan.mix.is_some());

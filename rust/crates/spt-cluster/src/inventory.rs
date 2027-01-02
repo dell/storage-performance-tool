@@ -241,6 +241,27 @@ impl LinearPlan<'_> {
             .map_err(|e| format!("could not be read: {e}"))
     }
 
+    /// The same for an item file that is open. The caller judges whether it has
+    /// [Self::enough].
+    pub fn scatter_found(
+        &self,
+        file: File,
+        items: &ItemPlan,
+        cancel: &AtomicBool,
+        mut validate: impl FnMut(&str) -> Result<(), String>,
+    ) -> Result<Vec<Inventory>, String> {
+        let (mut path, mut once) = (String::new(), spt_data::Once::default());
+        let shares = self.divide(file, cancel, |index, row| {
+            items.preview_path(Some((index, row)), &mut path)?;
+            if let Some(object) = items.changed(&path) {
+                once.add(object);
+            }
+            validate(&path)
+        })?;
+        once.check()?;
+        Ok(shares)
+    }
+
     fn either(
         &self,
         file: File,
@@ -249,19 +270,10 @@ impl LinearPlan<'_> {
         cancel: &AtomicBool,
         mut validate: impl FnMut(&str) -> Result<(), String>,
     ) -> Result<Vec<Inventory>, String> {
-        let mut path = String::new();
         if !spt_data::is_manifest(&file) {
-            let mut once = spt_data::Once::default();
-            let shares = self.divide(file, cancel, |index, row| {
-                items.preview_path(Some((index, row)), &mut path)?;
-                if let Some(object) = items.changed(&path) {
-                    once.add(object);
-                }
-                validate(&path)
-            })?;
-            once.check()?;
-            return Ok(shares);
+            return self.scatter_found(file, items, cancel, validate);
         }
+        let mut path = String::new();
         let divided = self.scatter_manifest(source, None, |record| {
             going_on(cancel)?;
             items.record_path(record, &mut path);
@@ -271,7 +283,7 @@ impl LinearPlan<'_> {
     }
 
     /// Whether the participants can do their work with these shares.
-    fn enough(&self, shares: Vec<Inventory>) -> Result<Vec<Inventory>, String> {
+    pub fn enough(&self, shares: Vec<Inventory>) -> Result<Vec<Inventory>, String> {
         let rows: u64 = shares.iter().map(|share| share.description.rows).sum();
         let n = self.participants().len() as u64;
         let load = &self.base.values()["load"];

@@ -19,6 +19,7 @@ pub(crate) mod pace;
 )]
 pub(crate) mod paths;
 pub(crate) mod ranges;
+pub(crate) mod search;
 pub(crate) mod selecting;
 pub(crate) mod serial;
 pub(crate) mod special;
@@ -593,7 +594,7 @@ impl Workload for Step {
 fn control<T>(
     budget: Duration,
     late: &str,
-    cancel: &AtomicBool,
+    stop: impl Fn() -> bool,
     work: impl Future<Output = Result<T, String>>,
 ) -> Result<T, String> {
     let runtime = tokio::runtime::Builder::new_current_thread()
@@ -604,7 +605,7 @@ fn control<T>(
         tokio::select! {
             result = work => result,
             _ = async {
-                while !cancel.load(Relaxed) {
+                while !stop() {
                     tokio::time::sleep(Duration::from_millis(20)).await;
                 }
             } => Err("cancelled".into()),
@@ -673,6 +674,11 @@ fn client(v: &Value) -> Result<ClientConfig, String> {
     ClientConfig::from_config(v)
 }
 
+/// For requests of a load that sends no others, such as one of NOOP operations.
+pub(crate) fn errands(v: &Value) -> Result<ClientConfig, String> {
+    Ok(client(v)?.apart())
+}
+
 impl TargetSettings {
     pub(crate) fn planned(&self) -> Option<paths::Planned> {
         match &self.route {
@@ -719,6 +725,15 @@ impl TargetSettings {
         };
         let create = op == OpType::Create && v["storage"]["targetBucket"]["provision"] == true;
         Ok(Some(Self { route, create }))
+    }
+
+    /// For requests before anything else is ready. They take the route that the
+    /// kernel chooses.
+    pub(crate) fn errands(&self) -> ClientConfig {
+        match &self.route {
+            Route::Default(config) => config.apart(),
+            Route::Planned(selection) => selection.errands(),
+        }
     }
 
     #[cfg(all(
@@ -912,7 +927,8 @@ impl Target {
             // Each request has its own.
             None => Duration::MAX,
         };
-        let report = control(budget, late, cancel, async {
+        let stop = || cancel.load(Relaxed);
+        let report = control(budget, late, stop, async {
             let errand = buckets::Errand {
                 client: if self.errands.selects() {
                     self.errands.client()

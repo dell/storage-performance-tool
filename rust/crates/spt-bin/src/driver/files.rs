@@ -103,7 +103,7 @@ pub(crate) fn check(items: &ItemPlan, op: OpType, mix: Option<&Settings>) -> Res
     {
         let op = op.as_str().to_lowercase();
         return Err(format!(
-            "the fs storage driver needs item.input.file, a list of the files to {op}"
+            "the fs storage driver needs item.input.file, a list of the files to {op}, or item.input.path, their directory"
         ));
     }
     Ok(())
@@ -219,6 +219,10 @@ impl Job {
 
     fn run_parts(&mut self, work: &Work, mut sample: Sample) -> Result<Sample, fs::Error> {
         let (path, stop) = (&*self.path, &self.running.0.stop);
+        if let Some(source) = &work.source {
+            sample.bytes = fs::copy(source, path, work.state.size, stop)?;
+            return Ok(sample);
+        }
         let Work { state, stamp, .. } = work;
         let parts = work.spans.iter().map(|span| (span.first(), span.length()));
         let cells = self.plan.cells.as_ref();

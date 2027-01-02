@@ -1,7 +1,10 @@
 //! Several parts of an object in one request, or all of it, whose content
 //! somebody knows. Like [crate::range], this takes only an answer with exactly
 //! what was requested.
-use super::{Client, Named, RequestError, named, range::content_range, sdk::What, signing};
+use super::{
+    Client, Named, RequestError, encode, multipart::Reply, named, range::content_range, sdk::What,
+    signing,
+};
 use spt_core::range::Span;
 use spt_http::{Cause, Fault, Response, Visitor};
 use std::time::SystemTime;
@@ -23,6 +26,17 @@ pub enum Task<'a> {
     /// Get these parts, which have the order of the object and do not overlap.
     /// An object without any bytes has none.
     Read(&'a [Span], Option<Check<'a>>),
+    /// Have the service make the object, as a copy of another one.
+    Copy(Source<'a>),
+}
+
+#[derive(Clone, Copy)]
+pub struct Source<'a> {
+    pub path: &'a str,
+    /// Empty for the current one.
+    pub version: &'a str,
+    /// As far as anybody knows.
+    pub size: u64,
 }
 
 /// What comes next in an answer.
@@ -302,6 +316,9 @@ impl Client {
         pieces: Pieces<'_>,
     ) -> Result<u64, RequestError> {
         let Pieces { range, task } = pieces;
+        if let Task::Copy(source) = task {
+            return self.copy(path, version, source).await;
+        }
         let special = self.config.special.as_ref();
         let versions = special.is_some_and(|special| special.versions);
         let (method, body, mut answer) = match task {
@@ -311,6 +328,7 @@ impl Client {
                 let answer = Answer::new(range.is_some(), spans, check);
                 ("GET", &[] as &[u8], Some((size, answer)))
             }
+            Task::Copy(_) => unreachable!("it has its own request"),
         };
         if self
             .prepare_path(method, path, body)
@@ -372,6 +390,69 @@ impl Client {
         if !versions {
             return result;
         }
+        let bytes = named.judge(version, result)?;
+        named.replace(version)?;
+        Ok(bytes)
+    }
+}
+
+impl Client {
+    async fn copy(
+        &mut self,
+        path: &str,
+        version: &mut String,
+        source: Source<'_>,
+    ) -> Result<u64, RequestError> {
+        if self
+            .prepare_path("PUT", path, &[])
+            .map_err(|_| RequestError::Transport)?
+            || !super::is_object(source.path)
+        {
+            return Err(RequestError::Transport);
+        }
+        let named = &mut self.query;
+        named.clear();
+        encode::<true>(source.path, named);
+        if !source.version.is_empty() {
+            named.push_str("?versionId=");
+            encode::<false>(source.version, named);
+        }
+        let mut reply = Reply::default();
+        let sent = if self.sender.is_some() {
+            let named = std::mem::take(&mut self.query);
+            let what = What::Copy { source: &named };
+            let sent = self.delegate(path, Some(what), &mut reply).await;
+            self.query = named;
+            sent
+        } else {
+            self.signer.headers(
+                &self.credentials,
+                "PUT",
+                &self.path,
+                signing::Copied(&self.query),
+                SystemTime::now(),
+                &mut self.head,
+            )?;
+            let head = self.head.as_bytes();
+            let connection = &mut self.connection;
+            let sent = connection.request_connected_visited(head, &[], &mut reply);
+            let sent = sent.await;
+            if let Ok(response) = &sent {
+                (self.latency_us, self.ttfb_us) = (response.latency_us, response.ttfb_us);
+            }
+            sent.map_err(|_| RequestError::Transport)
+        };
+        let result = match sent?.status {
+            200 | 201 | 204 if reply.refuses_copy() => Err(RequestError::NotCopied),
+            200 | 201 | 204 => Ok(source.size),
+            status => Err(RequestError::Http(status)),
+        };
+        let special = self.config.special.as_ref();
+        if !special.is_some_and(|special| special.versions) {
+            return result;
+        }
+        // The answer also names the version of the source, in another header.
+        let named = reply.into_named();
         let bytes = named.judge(version, result)?;
         named.replace(version)?;
         Ok(bytes)

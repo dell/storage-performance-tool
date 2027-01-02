@@ -198,8 +198,9 @@ impl Targets {
     pub fn of(items: &Items, op: OpType, mix: Option<&mixed::Mix>) -> Result<Self, String> {
         let own = items.buckets();
         let mut used = Buckets::default();
-        for list in mix.iter().flat_map(|mix| mix.lists()) {
-            let found = list.buckets();
+        let lists = mix.iter().flat_map(|mix| mix.lists());
+        let sources = items.source_buckets().filter(|_| op == OpType::Create);
+        for found in lists.map(Items::buckets).chain(sources) {
             let others = found.names().iter().filter(|name| !own.has(name));
             others.for_each(|name| used.add(name));
         }

@@ -92,6 +92,11 @@ pub(crate) fn nic_set(v: &Value) -> bool {
 }
 
 impl Selection {
+    /// For requests to the first endpoint beside the operations of the load.
+    pub(super) fn errands(&self) -> ClientConfig {
+        self.clients[0].apart()
+    }
+
     pub(super) fn planned(&self) -> Planned {
         let ports = self.clients.iter().map(|c| c.port());
         Planned {

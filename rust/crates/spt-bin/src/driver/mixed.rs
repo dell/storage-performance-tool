@@ -96,6 +96,8 @@ pub(crate) fn operation(v: &Value) -> Result<OpType, String> {
 struct Sources {
     pool: Option<PathBuf>,
     deletes: Option<PathBuf>,
+    /// Where the pool is if no file lists it.
+    path: Option<String>,
 }
 
 impl Sources {
@@ -104,8 +106,11 @@ impl Sources {
             let name = v.pointer(key)?.as_str()?;
             (!name.is_empty()).then(|| PathBuf::from(name))
         };
+        let pool = file("/item/input/file");
+        let path = file("/item/input/path").filter(|_| pool.is_none());
         Self {
-            pool: file("/item/input/file"),
+            path: path.map(|path| path.display().to_string()),
+            pool,
             deletes: file("/load/op/delete/input/file"),
         }
     }
@@ -154,6 +159,9 @@ impl Settings {
             (received, _) => Ok(received),
         };
         let mut pool = existing(pool, &names.pool)?;
+        if pool.is_none() && names.path.is_some() {
+            pool = Some(ItemPlan::parse(v, "READ")?);
+        }
         let deletes = existing(deletes, &names.deletes)?;
         let mut settings = Self {
             weights,
@@ -173,6 +181,15 @@ impl Settings {
         };
         settings.pool = pool;
         Ok((settings, items))
+    }
+
+    /// The objects that the step reads, of which `items` are those of the step.
+    pub fn pool<'a>(&'a self, items: &'a ItemPlan) -> &'a ItemPlan {
+        self.pool.as_ref().unwrap_or(items)
+    }
+
+    pub fn pool_mut<'a>(&'a mut self, items: &'a mut ItemPlan) -> &'a mut ItemPlan {
+        self.pool.as_mut().unwrap_or(items)
     }
 
     /// The same files in the order of [Self::lists].
@@ -258,9 +275,11 @@ impl Settings {
                 } else {
                     "items"
                 };
-                let place = match file {
-                    Some(file) => file.display().to_string(),
-                    None => "the controller".into(),
+                let path = self.names.path.as_ref();
+                let place = match (file, path.filter(|_| kind == "seed items")) {
+                    _ if participant => "the controller".into(),
+                    (Some(file), _) => file.display().to_string(),
+                    (None, path) => path.cloned().unwrap_or_default(),
                 };
                 notes.push(format!("MixedLoad: {what} {rows} {kind} from {place}"));
             }
