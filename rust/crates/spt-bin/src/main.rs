@@ -326,7 +326,7 @@ fn open_trace(trace: &spt_cli::Trace) -> io::Result<(fs::File, bool)> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        // Opening a pipe that nobody reads would never end.
+        // A pipe that nobody reads must not hold up what the user sees.
         options.custom_flags(rustix::fs::OFlags::NONBLOCK.bits() as i32);
     }
     let mut file = options.open(&trace.path)?;
@@ -343,11 +343,6 @@ fn open_trace(trace: &spt_cli::Trace) -> io::Result<(fs::File, bool)> {
             file.set_len(0)?;
             file.rewind()?;
         }
-    }
-    #[cfg(unix)]
-    if !metadata.is_file() {
-        use rustix::fs::{OFlags, fcntl_getfl, fcntl_setfl};
-        fcntl_setfl(&file, fcntl_getfl(&file)? - OFlags::NONBLOCK)?;
     }
     Ok((file, !(old && trace.append)))
 }

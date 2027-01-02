@@ -134,7 +134,11 @@ def a_list_of_the_user_stays_where_it_is(run, work):
             r = run(["run", *kind, "-o", "1KB", "--log-dir=first", *target, "--generate-only"], before=lists).end()
             (path,) = r.work.glob("*.js")
             command = re.search(r"^// (spt engine .*)$", path.read_text(), re.M)[1]
-            run(command.replace("--log-dir=first", "--log-dir=again"), directory=r.work, shell=True).end()
+            # Also if it runs in a directory where the same words name another one.
+            (r.work / "beside/first").mkdir(parents=True)
+            (r.work / "again/items.csv").rename(r.work / "beside/first/items.csv")
+            command = command.replace("--log-dir=first", "--log-dir=../again").replace("--run-scenario=", "--run-scenario=../")
+            run(command, directory=r.work / "beside", shell=True).end()
             assert (r.work / "again/log").is_dir() and "/fixture/other" in server.objects, server.log
             assert "/fixture/mine" not in server.objects, server.log
 
@@ -191,15 +195,16 @@ def a_trace_replaces_nothing_but_a_trace(run, work):
         (directory / "link").symlink_to("a.js")
         os.link(directory / "a.js", directory / "hard")
         os.mkfifo(directory / "pipe")
-        (directory / "old").write_text("# Trace file: old\n# Generated: 2026-01-01 00:00:00\n")
-        (directory / "hosts").write_text("Multi-Host Headless Mode Trace - 2 hosts\nStarted: 2026-01-01 00:00:00\n")
+        (directory / "old").write_text("# Trace file: old\n# Generated: 2026-01-01 00:00:00\n# Command: spt\n#\n")
+        (directory / "hosts").write_text("Multi-Host Headless Mode Trace - 2 hosts\nStarted: 2026-01-01 00:00:00\nRuntime: linux amd64\n")
         (directory / "screen").write_text("# TUI trace file: screen\n# Generated: 2026-01-01 00:00:00\n# Command: spt\n")
         (directory / "settings.yaml").write_text("# Trace file: logs/client.log\ntrace: logs/client.log\n")
+        (directory / "viewer.yaml").write_text("# TUI trace file: a\n# Generated: 2026-01-01 00:00:00\ntrace: a\n")
         (directory / "backup.log").write_text("[2026-12-31 21:14:53.042] [backup] disk error\n")
         (directory / "almost").write_text(TITLE + " and more\n")
         (directory / "empty").touch(0o200)
     r = run(args, before=files).end()
-    for name in ("a.js", "link", "hard", "backup.log", "almost", "settings.yaml"):
+    for name in ("a.js", "link", "hard", "backup.log", "almost", "settings.yaml", "viewer.yaml"):
         for more in ([], ["--trace-append"]):
             again = run([*args, f"--trace-file={name}", *more], directory=r.work).end(1)
             assert again.output == f"spt: cannot open the trace file {name}: it exists and is no trace, so choose another name\n", again.output
@@ -219,7 +224,8 @@ def a_trace_replaces_nothing_but_a_trace(run, work):
         while pipe.write(b"x" * 4096):
             pass
         again = run([*args, "--trace-file=pipe"], directory=r.work).end()
-        assert (r.work / "results").is_dir(), again.output
+        assert (r.work / "results").is_dir() and "Run completed" in again.output, again.output
+        assert again.output.count("Warning: the trace file ends here: ") == 1, again.output
 
 
 @case
