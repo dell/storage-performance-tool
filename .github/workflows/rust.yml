@@ -208,6 +208,10 @@ jobs:
               sudo prlimit --pid $$ --memlock=unlimited:unlimited
               python3 rust/tests/data.py "$binary"
               python3 rust/tests/copies.py "$binary"
+          - name: Failures, ends and lists
+            script: |
+              sudo prlimit --pid $$ --memlock=unlimited:unlimited
+              python3 rust/tests/settings.py "$binary"
           - name: Deletes
             script: |
               sudo prlimit --pid $$ --memlock=unlimited:unlimited
@@ -285,6 +289,9 @@ jobs:
           - name: Same found and copied objects as v5
             java: true
             script: python3 rust/tests/differential/copies.py "$binary" --jobs 4
+          - name: Same failures, ends and lists as v5
+            java: true
+            script: python3 rust/tests/differential/settings.py "$binary" --jobs 4
           - name: Same deletes as v5
             java: true
             script: python3 rust/tests/differential/deletes.py "$binary" --jobs 2

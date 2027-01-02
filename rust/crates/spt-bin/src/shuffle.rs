@@ -35,7 +35,8 @@ impl Shuffle {
 
     pub fn row(&self, index: u64) -> u64 {
         if index >= self.tail_start {
-            return self.tail_start + self.tail[(index - self.tail_start) as usize] as u64;
+            let row = self.tail.get((index - self.tail_start) as usize);
+            return row.map_or(index, |row| self.tail_start + u64::from(*row));
         }
         let offset = index % self.full.len() as u64;
         index - offset + self.full[offset as usize] as u64
@@ -65,6 +66,11 @@ mod tests {
             }
             assert!(seen.into_iter().all(|x| x));
         }
+        // Nobody knows how many new objects there will be.
+        let order = Shuffle::new(u64::MAX, 7).unwrap();
+        let mut rows: Vec<_> = (700..707).map(|i| order.row(i)).collect();
+        rows.sort_unstable();
+        assert_eq!(rows, (700..707).collect::<Vec<_>>());
         assert!(Shuffle::new(0, 1).is_err());
         assert!(Shuffle::new(1, 0).is_err());
         assert!(Shuffle::new(1, 1_000_001).is_err());

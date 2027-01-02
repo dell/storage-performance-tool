@@ -364,10 +364,14 @@ impl Connection for Lane {
                     self.checked.is_some(),
                 )
                 .await
-                .inspect_err(|_| {
+                .map_err(|failure| {
                     self.setup_error = Some(RequestError::RdmaPreparation);
                     if let Some(epoch) = epoch {
                         gate.lock().unwrap().abandon(epoch);
+                    }
+                    match failure {
+                        Failure::Fatal(_) => failure,
+                        _ => plan.unready(RequestError::RdmaPreparation),
                     }
                 })?;
         }
@@ -383,7 +387,7 @@ impl Connection for Lane {
             if let Some((lane, shared)) = rdma {
                 lane.withdraw(shared, route.nic)?;
             }
-            return Err(Failure::Storage);
+            return Err(plan.unready(RequestError::Transport));
         }
         Ok(())
     }
@@ -441,10 +445,7 @@ impl Connection for Lane {
                 lane.send(shared, nic, client, Object::plain(&self.path), &mut ())
                     .await
             };
-            moved = sent.transpose().map_err(|(failure, reason)| {
-                plan.storage_error.get_or_init(|| reason);
-                failure
-            })?;
+            moved = sent.transpose().map_err(|trouble| plan.blame(trouble))?;
         }
         let bytes = if let Some(bytes) = moved {
             self.payload = None;
@@ -473,10 +474,7 @@ impl Connection for Lane {
                     .request_version::<true>(method, &self.path, &self.version, data)
                     .await
             };
-            sent.map_err(|reason| {
-                plan.storage_error.get_or_init(|| reason);
-                Failure::Storage
-            })?
+            sent.map_err(|reason| plan.refuse(reason))?
         };
         // Of a mixed step, only what it created.
         if special && self.op == plan.op {
@@ -522,7 +520,7 @@ impl Connection for Lane {
                 checker.gave_up();
             }
             if let Some(reason) = self.setup_error.take() {
-                self.plan.storage_error.get_or_init(|| reason);
+                self.plan.refuse(reason);
                 if let Some((lane, shared)) = self.rdma.as_deref_mut().zip(self.paths.rdma.as_ref())
                     && reason == RequestError::RdmaPreparation
                 {

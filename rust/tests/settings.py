@@ -1,0 +1,525 @@
+"""Settings of a load that say what it does about failures, at its end and with its list.
+
+The server fails in the way that a case wants, for each attempt of an operation. So it knows how often SPT has tried each
+of them, and the evidence of the step has to say the same.
+"""
+
+import csv
+import json
+import time
+import zlib
+from collections import Counter
+
+import data
+import endpoints
+import integrity
+import stages
+from aws import by_sdk
+from data import engine, names, on, rows
+from integrity import fleet
+from rdma_integrity import ENGINE, fake, prepare
+from stages import file, limited, load, repeated
+
+NIC = "--storage-net-interfaces=lo"
+TURNS = ["--storage-net-endpoint-selection=round-robin", endpoints.ALL]
+
+
+class Faults:
+    """`what(method, path, number)` says what happens to an attempt, from 0, of a request about an object: a status, "cut"
+    for a connection that closes, the seconds that it takes, or `late(status)` if it takes effect before that."""
+
+    def __init__(self, what):
+        self.what, self.seen = what, Counter()
+
+    def attempts(self, method):
+        return {path: n for (kind, path), n in self.seen.items() if kind == method}
+
+
+class late(int):
+    pass
+
+
+class Faulty:
+    def parse_request(self):
+        self.late = None
+        if not super().parse_request():
+            return False
+        path, mode = self.target()[0], self.server.mode
+        if not isinstance(mode, Faults) or path.count("/") < 2:
+            return True
+        with self.server.lock:
+            number = mode.seen[self.command, path]
+            mode.seen[self.command, path] += 1
+        wrong = mode.what(self.command, path, number)
+        if wrong is None:
+            return True
+        if isinstance(wrong, late):
+            self.late = int(wrong)
+            return True
+        if isinstance(wrong, float):
+            time.sleep(wrong)
+            return True
+        self.rfile.read(int(self.headers["Content-Length"] or 0))
+        if wrong == "cut":
+            self.close_connection = True
+        else:
+            self.reply(wrong, b"" if self.command == "HEAD" else b"<Error><Code>Fixture</Code></Error>")
+        return False
+
+    def reply(self, status, *more, **settings):
+        if self.late:
+            return super().reply(self.late)
+        super().reply(status, *more, **settings)
+
+
+class Run(data.Run):
+    storage = type("Storage", (Faulty, data.Storage), {})
+
+
+class Chosen(data.Told, endpoints.Run):
+    """The server has three addresses."""
+
+    def __init__(self, *args, **settings):
+        super().__init__(*args, storage=Run.storage, **settings)
+
+
+def launch(*args, by=Run, **settings):
+    return by(*args, **settings)
+
+
+CASES = {}
+
+
+def case(function):
+    CASES[function.__name__.replace("_", "-")] = function
+    return function
+
+
+def chosen(path, of=3):
+    """One in so many objects."""
+    return zlib.crc32(path.encode()) % of == 0
+
+
+def first(times, kind=503, of=3):
+    """These objects fail so often before they do not."""
+    return Faults(lambda method, path, n: kind if n < times and chosen(path, of) else None)
+
+
+def retry(limit=10):
+    return ["--load-op-retry=true", f"--load-op-retryLimit={limit}"]
+
+
+def trying(settings, limit=10):
+    settings["load"]["op"] |= {"retry": True, "retryLimit": limit}
+    return settings
+
+
+def stored(n, size=1000):
+    return {f"/fixture/o{i:03}": [("", bytes([i % 251]) * size, {})] for i in range(n)}
+
+
+def listed(work, objects, name="items"):
+    path, = names(work, name)
+    path.write_text("".join(f"{name},0,{len(each[-1][1])},0/0\n" for name, each in objects.items()))
+    return path
+
+
+def told(r, step=-1):
+    """How many operations were tried again, and why the first was."""
+    for line in (r.steps[step] / "messages.log").read_text().splitlines():
+        before, found, reason = line.partition(" operations failed and were tried again (load.op.retry). The first one failed with: ")
+        if found:
+            return int(before.rpartition(" ")[2]), reason
+    return 0, ""
+
+
+def custody(r):
+    """Those of a step that has not waited for all of its operations."""
+    counts = json.loads((r.steps[-1] / "custody.json").read_text())
+    assert counts["terminally_reconciled"] == (counts["unresolved"] == 0), counts
+    return counts
+
+
+def sent(r, method):
+    return sum(r.server.mode.attempts(method).values())
+
+
+ROUTES = {"default": ([], {}), "nic": ([NIC], {}), "turns": (TURNS, {"by": Chosen}), "aws": ([], {"by": by_sdk(data)})}
+
+
+@case
+def what_fails_for_a_while_is_tried_again(run, work):
+    out, = names(work, "out")
+    objects = stored(40)
+    items = listed(work, objects)
+    bad = sum(chosen(path) for path in objects)
+    sdk = type("Sdk", (ROUTES["aws"][1]["by"],), {"storage": type("Storage", (Faulty, data.Storage), {})})
+    for route, (more, settings) in (ROUTES | {"aws": ([], {"by": sdk})}).items():
+        for op, method, kind in (("read", "GET", 503), ("stat", "HEAD", 500), ("read", "GET", "cut"), ("delete", "DELETE", 503)):
+            out.unlink(missing_ok=True)
+            r = run(on(op, items, out, *retry(3), *more), objects=objects, mode=first(2, kind), **settings)
+            size = sum(len(each[0][1]) for each in objects.values()) if op == "read" else 0
+            assert r.code == 0 and r.done() == (40, 0, size), (route, op, kind, r.output)
+            counts = r.custody()
+            assert (counts["selected"], counts["accepted"], counts["failed"]) == (40, 40, 0), counts
+            assert Counter(r.server.mode.attempts(method).values()) == {1: 40 - bad, 3: bad}, (route, op, kind)
+            (times, reason), text = told(r), (r.steps[0] / "errors.log").read_text()
+            assert times == 2 * bad and "operations failed" not in text, (r.says(), text)
+            assert ("transport" in reason or "connection" in reason) if kind == "cut" else reason == f"HTTP {kind}", reason
+            assert sorted(row[0] for row in rows(out)) == sorted(objects), route
+
+
+@case
+def new_objects_keep_their_names(run, work):
+    for more, settings in ROUTES["default"], ROUTES["nic"], ROUTES["turns"]:
+        out = work.with_name(f"{work.name}-{len(more)}.csv")
+        # Half of them were stored before the answer said otherwise.
+        faults = lambda _, path, n: None if n > 1 or not chosen(path, 2) else late(500) if n else 503
+        r = run(data.create(50, out, *retry(), *more), mode=Faults(faults), **settings)
+        attempts = r.server.mode.attempts("PUT")
+        bad = sum(n > 1 for n in attempts.values())
+        assert r.code == 0 and r.done() == (50, 0, 500000) and len(r.objects) == 50 == len(attempts), r.output
+        assert bad > 10 and set(attempts.values()) == {1, 3} and told(r) == (2 * bad, "HTTP 503"), (attempts, r.says())
+        assert {row[0] for row in rows(out)} == set(r.objects)
+        # What the list says about their data holds.
+        r = run(on("read", out, verify=True), objects=r.objects)
+        assert r.code == 0 and r.done() == (50, 0, 500000), r.output
+
+
+@case
+def what_lasts_is_not_tried_again(run, work):
+    objects = stored(30)
+    items = listed(work, objects)
+    bad = [path for path in objects if chosen(path)]
+    for kind, limit, sent, text in ((404, 5, 1, "HTTP 404"), (403, 5, 1, "HTTP 403"), (507, 5, 1, "HTTP 507"), (503, 0, 1, "HTTP 503"),
+                                    (503, 2, 3, "HTTP 503"), ("cut", 1, 2, "transport failure")):
+        for more in [], [NIC]:
+            r = run(on("read", items, None, *retry(limit), *more), objects=objects, mode=first(99, kind))
+            assert r.code == 0 and r.done()[:2] == (30 - len(bad), len(bad)), (kind, limit, r.output)
+            attempts = r.server.mode.attempts("GET")
+            assert {attempts[path] for path in bad} == {sent} and sum(attempts.values()) == 30 + len(bad) * (sent - 1), (kind, attempts)
+            assert told(r)[0] == len(bad) * (sent - 1), r.says()
+            assert f"{len(bad)} storage operations failed. First error: {text}" in (r.steps[0] / "errors.log").read_text()
+    # Without the setting, nothing is.
+    r = run(on("read", items), objects=objects, mode=first(99))
+    assert sent == 2 and set(r.server.mode.attempts("GET").values()) == {1} and told(r)[0] == 0
+
+
+@case
+def updates_send_the_same_again(run, work):
+    made, out = names(work, "made", "out")
+    kept = run(data.create(40, made)).objects
+    for how in {"random": 3}, {"fixed": "100-199,500-"}, {}:
+        for more in [], [NIC]:
+            out.unlink(missing_ok=True)
+            # The service has stored what it does not admit.
+            r = run(on("update", made, out, *retry(), *more, **how), objects=kept, mode=first(2, late(500), of=2))
+            attempts = r.server.mode.attempts("PUT")
+            assert r.code == 0 and r.done()[:2] == (40, 0) and max(attempts.values()) == 3 and len(attempts) == 40, r.output
+            if "fixed" not in how:
+                check = run(on("read", out, verify=True), objects=r.objects)
+                assert check.code == 0 and check.done()[:2] == (40, 0), (how, more, check.output)
+
+
+@case
+def repeated_updates_wait_for_each_other(run, work):
+    made, out = names(work, "made", "out")
+    kept = run(data.create(8, made)).objects
+    r = run(on("update", made, out, "--load-op-recycle-mode=true", "--load-op-limit-count=200", *retry(), random=2),
+            objects=kept, mode=Faults(lambda method, path, n: late(500) if n % 3 == 0 else None))
+    assert r.code == 0 and r.done()[:2] == (200, 0) and len(rows(out)) == 8, r.output
+    check = run(on("read", out, verify=True), objects=r.objects)
+    assert check.code == 0 and check.done()[:2] == (8, 0), check.output
+
+
+@case
+def repeated_reads_leave_out_what_has_failed_for_good(run, work):
+    out, = names(work, "out")
+    objects = stored(10)
+    items = listed(work, objects)
+    lost = "/fixture/o003"
+    # Several lanes can read an object at the same time, so this may be the same one twice.
+    faults = lambda _, path, n: 503 if path == lost or n in (1, 5) else None
+    for more in [], ["--load-op-limit-rate=400"], [NIC]:
+        out.unlink(missing_ok=True)
+        r = run(on("read", items, out, "--load-op-recycle-mode=true", "--load-op-limit-count=300", *retry(2), *more), objects=objects, mode=Faults(faults))
+        succeeded, failed, _ = r.done()
+        assert r.code == 0 and succeeded + failed == 300 and 1 <= failed <= 4, (r.done(), r.output)
+        assert r.server.mode.attempts("GET")[lost] == 3 * failed and "1 of 10 objects were not used again" in r.says(), r.says()
+        assert sorted(row[0] for row in rows(out)) == sorted(set(objects) - {lost})
+
+
+@case
+def loads_of_a_step_can_do_it_too(run, work):
+    faults = lambda: Faults(lambda method, path, n: 503 if n < 2 and chosen(method + path) else None)
+    for more in [], [NIC]:
+        r = run(stages.script(work, "Pipeline", [trying(load("create", 60)), trying(load("read")), trying(load("delete"))], *more), mode=faults())
+        assert r.code == 0 and not r.objects and r.succeeded() == [("CREATE", 60), ("READ", 60), ("DELETE", 60)], r.output
+        assert all(set(r.server.mode.attempts(method).values()) == {1, 3} for method in ("PUT", "GET", "DELETE"))
+        objects = stored(20)
+        items = listed(work, objects, f"items{len(more)}")
+        r = run(stages.script(work, "Weighted", [
+            trying(limited(stages.weighted("create", 50), count=40)),
+            trying(limited(stages.weighted("read", 50, input=file(items)), count=20))], *more), objects=objects, mode=faults())
+        assert r.code == 0 and r.succeeded() == [("CREATE", 40), ("READ", 20)], r.output
+        assert set(r.server.mode.attempts("PUT").values()) == {1, 3} == set(r.server.mode.attempts("GET").values())
+
+
+@case
+def every_attempt_takes_a_turn(run, work):
+    objects = stored(40)
+    items = listed(work, objects)
+    for more in [], [NIC]:
+        r = run(on("read", items, None, *retry(), "--load-op-limit-rate=40", *more), objects=objects, mode=first(1, of=1))
+        at = [at for kind, _, at in r.log if kind == "GET AT"]
+        assert r.code == 0 and r.done()[:2] == (40, 0) and sent(r, "GET") == 80, r.output
+        # These are only the good ones, which are half of all.
+        assert r.seconds > 1.9 and len(at) == 40, r.seconds
+
+
+@case
+def a_time_limit_leaves_no_failure_out(run, work):
+    """v5 never tries an operation again in such a step, and loses most failures."""
+    faults = lambda: Faults(lambda _, path, n: 503 if n < 1 and chosen(path) or chosen(path, 50) else 0.01)
+    for more in [], [NIC]:
+        r = run(engine("create", "--item-output-path=/fixture", "--item-data-size=1KB", "--load-step-limit-time=2s", *retry(2), *more, threads=8), mode=faults())
+        attempts, (succeeded, failed, _) = r.server.mode.attempts("PUT"), r.done()
+        counts = r.custody()
+        assert r.code == 0 and succeeded == len(r.objects) == counts["accepted"] and counts["stop"] == "Deadline", r.output
+        assert failed == counts["failed"] == len(attempts) - succeeded > 0, (r.done(), len(attempts))
+        assert sum(n > 1 for n in attempts.values()) > 20 and r.seconds < 8, r.seconds
+
+
+@case
+def what_waits_at_the_stop_has_failed(run, work):
+    objects = stored(6)
+    items = listed(work, objects)
+    for more, settings in ROUTES["default"], ROUTES["nic"], ROUTES["turns"]:
+        r = run(on("read", items, None, "--load-step-limit-time=2s", *retry(1000000), *more), objects=objects, mode=first(1 << 30, of=1), **settings)
+        counts = r.custody()
+        # All four lanes are between two attempts nearly all the time.
+        assert r.code == 1 and counts["accepted"] == 0 and counts["failed"] == 4 and counts["unresolved"] == 0, (r.output, counts)
+        assert r.seconds < 6 and sent(r, "GET") > 8 and "4 storage operations failed. First error: HTTP 503" in r.says(), r.says()
+        r = run(on("read", items, None, *retry(1000000), *more), objects=objects, mode=first(1 << 30, of=1),
+                stop=lambda server: sum(server.mode.seen.values()) > 12, **settings)
+        assert r.code == 1 and r.seconds < 8 and r.custody()["stop"] == "Cancelled" and "cancelled" in r.output, r.output
+
+
+@case
+def the_time_is_that_of_the_last_attempt(run, work):
+    objects = stored(10)
+    items = listed(work, objects)
+    for more, settings in ROUTES["default"], ROUTES["nic"], ROUTES["turns"]:
+        mode = Faults(lambda _, path, n: 503 if n < 5 else None)
+        r = run(on("read", items, None, *retry(), *more), objects=objects, mode=mode, **settings)
+        (row,) = r.rows()
+        # Together, the pauses take more than a second.
+        assert r.code == 0 and r.done()[:2] == (10, 0) and float(row["DurationMax[us]"]) < 100e3, row
+
+
+@case
+def files_are_tried_again(run, work):
+    work.mkdir()
+    (work / "good").write_bytes(b"x" * 1000), (work / "loop").symlink_to(work / "loop")
+    items, = names(work, "items")
+    items.write_text("".join(f"{work}/{name},0,1000,0/0\n" for name in ("good", "loop", "none")))
+    r = run(on("read", items, None, *retry(2), "--storage-driver-type=fs"))
+    assert r.code == 0 and r.done() == (1, 2, 1000), r.output
+    # Nobody has made the third one in the meantime.
+    times, reason = told(r)
+    assert times == 2 and "/loop: " in reason, (times, reason)
+    assert "2 storage operations failed. First error: cannot open" in r.says(), r.says()
+
+
+@case
+def metadata_is_proven_after_another_attempt(run, work):
+    for more in [], [NIC], ENGINE:
+        device = {"device": fake(data.Run.options)} if more is ENGINE else {}
+        place = work.with_name(f"{work.name}-{len(more)}")
+        r = run(integrity.create(place, 30, *retry(), *more), mode=first(2), **device)
+        bad = sum(n > 1 for n in r.server.mode.attempts("PUT").values())
+        assert r.code == 0 and len(r.objects) == 30 and bad and told(r)[0] == 2 * bad, r.output
+        made = place.with_name(place.name + ".csv")
+        assert len(integrity.committed(made, "create")) == 30
+        r = run(integrity.read(made, *retry(), *more, provenance="external"), objects=r.objects, mode=first(1, "cut"), **device)
+        assert r.code == 0 and r.done()[:2] == (30, 0) and sent(r, "GET") > 30 and r.total("CountCorrupt") == 0, r.output
+
+
+@case
+def memory_is_registered_again(run, work):
+    out, = names(work, "out")
+    for threshold in 0, 1 << 20:
+        out.unlink(missing_ok=True)
+        args = [*ENGINE[:2], f"--storage-rdma-thresholdBytes={threshold}"]
+        r = run(data.create(30, out, *retry(), *args), mode=first(2), device=fake(data.Run.options))
+        assert r.code == 0 and r.done()[:2] == (30, 0) and sent(r, "PUT") > 30, r.output
+        r = run(on("read", out, None, *retry(), *args), objects=r.objects, mode=first(1, "cut"), device=fake(data.Run.options))
+        assert r.code == 0 and r.done()[:2] == (30, 0) and sent(r, "GET") > 30, r.output
+
+
+@case
+def workers_try_again_too(run, work):
+    made, out = names(work, "made", "out")
+    with fleet(work) as workers:
+        for more in [], [NIC]:
+            out.unlink(missing_ok=True), made.unlink(missing_ok=True)
+            r = run(data.create(61, made, *retry(), *more, *workers.args), mode=first(2))
+            attempts = r.server.mode.attempts("PUT")
+            assert r.code == 0 and r.done()[:2] == (61, 0) and len(r.objects) == 61 == len(rows(made)) and max(attempts.values()) == 3, r.output
+            kept = r.objects
+            r = run(on("read", made, out, *retry(1), *more, *workers.args), objects=kept, mode=first(2))
+            bad = sum(chosen(path) for path in kept)
+            assert r.code == 0 and r.done()[:2] == (61 - bad, bad) and sent(r, "GET") == 61 + bad and len(rows(out)) == 61 - bad, r.output
+            r = run(on("update", made, None, *retry(), *more, *workers.args, random=2), objects=kept, mode=first(2, late(500)))
+            assert r.code == 0 and r.done()[:2] == (61, 0) and sent(r, "PUT") == 61 + 2 * bad, r.output
+
+
+@case
+def what_cannot_be_tried_again_is_refused(run, work):
+    objects = stored(4)
+    items = listed(work, objects)
+    mixed = work.with_name(f"{work.name}-mixed.js")
+    config = {"load": {"op": {"retry": True, "weights": {"put": 60, "delete": 40, "get": 0, "stat": 0}, "limit": {"count": 30}}}, "item": {"output": {"path": "/fixture"}}}
+    mixed.write_text(f"MixedLoad.config({json.dumps(config)}).run();\n")
+    for args, text in (
+            (["engine", f"--run-scenario={mixed}", "--run-id=77"], "load.op.retry is unavailable for a mixed step"),
+            (engine("list", "--item-type=path", "--item-input-path=/fixture", *retry()), "load.op.retry is unavailable for a LIST step"),
+            (on("read", items, None, *retry(-1)), "load.op.retryLimit needs a whole number that is not negative"),
+            (data.create(3, work.with_name("none.csv"), *retry(), "--item-data-ranges-threshold=5MB", size="6MB"), "larger than item.data.ranges.threshold")):
+        r = run(args, objects=objects)
+        assert r.code in (1, 2) and text in r.output and not r.count["GET"] and not r.count["PUT"], (args, r.output)
+    # These are not that large.
+    out, = names(work, "out")
+    for more in [], [NIC]:
+        out.unlink(missing_ok=True)
+        r = run(data.create(20, out, *retry(), "--item-data-ranges-threshold=5MB", *more), mode=first(1))
+        assert r.code == 0 and r.done()[:2] == (20, 0) and sent(r, "PUT") > 20, r.output
+
+
+@case
+def more_failures_than_successes_end_a_step(run, work):
+    def fails(method, path, n):
+        # The storage breaks after some time.
+        fails.seen += 1
+        time.sleep(0.005)
+        return 503 if fails.seen > 300 and fails.seen % 10 else None
+    for more, limit in ([], True), ([NIC], True), ([], False):
+        fails.seen = 0
+        r = run(engine("create", "--item-output-path=/fixture", "--item-data-size=1KB", "--load-step-limit-time=5s", "--load-op-limit-fail-count=1000000",
+                       f"--load-op-limit-fail-rate={str(limit).lower()}", *more), mode=Faults(fails))
+        counts = r.custody()
+        assert r.code == 0 and counts["stop"] == ("FailureLimit" if limit else "Deadline") and counts["accepted"] >= 300, (r.output, counts)
+        text = "the step stopped as more operations failed ("
+        assert (text in r.says()) == limit and (r.seconds < 4.5) == limit, (r.seconds, r.says())
+    # The other limit says so, too.
+    r = run(engine("create", "--item-output-path=/fixture", "--item-data-size=1KB", "--load-op-limit-count=500", "--load-op-limit-fail-count=5"), mode=first(9))
+    assert r.custody()["stop"] == "FailureLimit" and "operations failed, more than load.op.limit.fail.count=5 allows" in r.says(), r.says()
+
+
+@case
+def workers_and_loads_look_at_their_own_failures(run, work):
+    with fleet(work) as workers:
+        r = run(engine("create", "--item-output-path=/fixture", "--item-data-size=1KB", "--load-step-limit-time=20s", "--load-op-limit-fail-count=1000000",
+                       "--load-op-limit-fail-rate=true", *workers.args), mode=Faults(lambda _, path, n: 0.01 if chosen(path, 5) else 503))
+        counts = r.custody()
+        assert r.code == 0 and counts["stop"] == "FailureLimit" and counts["failed"] > counts["accepted"] > 0 and r.seconds < 15, (r.output, counts)
+    bad = load("read", input=file(listed(work, stored(5))))
+    bad["load"]["op"] |= {"recycle": {"mode": True}, "limit": {"fail": {"rate": True, "count": 1000000}}}
+    bad["load"]["op"]["weight"] = 50
+    good = stages.weighted("create", 50)
+    r = run(stages.script(work, "Weighted", [good, bad], limits={"time": "20s"}), objects=stored(5), mode=Faults(lambda method, path, n: 503 if method == "GET" and n else 0.005))
+    # The reads that fail are left out, so they end before that.
+    assert r.code == 0 and r.seconds < 21 and r.succeeded()[0][1] > 0, r.output
+
+
+@case
+def a_list_can_have_every_success(run, work):
+    out, = names(work, "out")
+    objects = stored(5)
+    items = listed(work, objects)
+    often = ["--load-op-recycle-mode=true", "--load-op-limit-count=23"]
+    for more, found in ([], 5), (["--load-op-output-duplicates=true"], 23), (["--load-op-output-duplicates=true", NIC], 23):
+        out.unlink(missing_ok=True)
+        r = run(on("read", items, out, *often, *more), objects=objects)
+        assert r.code == 0 and r.done()[0] == 23 and len(rows(out)) == found and {row[0] for row in rows(out)} == set(objects), (r.output, rows(out))
+    # What a later step reads from it comes as often.
+    r = run(on("read", out), objects=objects)
+    assert r.code == 0 and r.done()[0] == 23, r.output
+    out.unlink()
+    with fleet(work) as workers:
+        r = run(on("read", items, out, "--load-op-recycle-mode=true", "--load-op-limit-count=60", "--load-op-output-duplicates=true", *workers.args), objects=objects)
+        assert r.code == 0 and r.done()[0] == 60 and len(rows(out)) == 60, r.output
+    last = work.with_name(f"{work.name}-last.csv")
+    both = [load("read", input=file(items)), repeated("stat", 40, output=file(last))]
+    both[1]["load"]["op"]["output"] = {"duplicates": True}
+    r = run(stages.script(work, "Pipeline", both), objects=objects)
+    assert r.code == 0 and r.succeeded() == [("READ", 5), ("STAT", 40)] and len(rows(last)) == 40, (r.output, rows(last))
+    last.unlink()
+    both[0]["load"]["op"] |= {"recycle": {"mode": True}, "output": {"duplicates": True}}
+    r = run(stages.script(work, "Pipeline", both), objects=objects)
+    assert r.code == 1 and "load.op.output.duplicates is unavailable for a load of a pipeline that hands on" in r.output and not r.count["GET"], r.output
+    out.unlink()
+    # Nothing comes twice here.
+    r = run(on("read", items, out, "--load-op-output-duplicates=true"), objects=objects)
+    assert r.code == 0 and len(rows(out)) == 5
+    r = run(on("update", items, work.with_name("none.csv"), *often, "--load-op-output-duplicates=true", random=1), objects=objects)
+    assert r.code == 2 and "load.op.output.duplicates is unavailable for a load that changes the data" in r.output and not r.count["UPDATE"], r.output
+
+
+@case
+def a_step_can_leave_its_last_operations(run, work):
+    objects = stored(200)
+    items = listed(work, objects)
+    slow = lambda: Faults(lambda method, path, n: 3.0 if int(path[-3:]) >= 20 else None)
+    for more in [], [NIC]:
+        r = run(on("read", items, None, "--load-step-limit-time=1s", "--load-op-wait-finish=false", *more), objects=objects, mode=slow())
+        counts = custody(r)
+        assert r.code == 0 and counts["stop"] == "Deadline" and counts["accepted"] >= 16, (r.output, counts)
+        assert counts["unresolved"] == counts["cut"] == 4 and counts["failed"] == 0 and counts["reconciled"], counts
+        assert r.done() == (counts["accepted"], 0, 1000 * counts["accepted"]) and r.seconds < 4, (r.done(), r.seconds)
+    # All of them end before a step without other limits does.
+    r = run(on("read", items, None, "--load-op-wait-finish=false"), objects=objects, mode=Faults(lambda *_: 0.02))
+    assert r.code == 0 and r.done()[0] == 200 and "cut" not in r.custody(), r.output
+    with fleet(work) as workers:
+        r = run(on("read", items, None, "--load-step-limit-time=1s", "--load-op-wait-finish=false", *workers.args), objects=objects, mode=slow())
+        counts = custody(r)
+        assert r.code == 0 and counts["unresolved"] == counts["cut"] and 4 <= counts["cut"] <= 12 and counts["failed"] == 0, (r.output, counts)
+    for args in (integrity.create(work, 5), integrity.read(integrity.inventory(work, integrity.stored(3)))):
+        r = run([*args, "--load-op-wait-finish=false"])
+        assert r.code == 2 and "load.op.wait.finish=false is unavailable" in r.output and not r.count["PUT"], r.output
+
+
+@case
+def every_load_can_take_its_objects_in_another_order(run, work):
+    made, out = names(work, "made", "out")
+    kept = run(data.create(60, made)).objects
+    shuffle = ["--load-op-shuffle=true", "--load-batch-size=20", "--storage-driver-limit-concurrency=1"]
+    listed_ = [row[0] for row in rows(made)]
+    for op, method, how in (("read", "GET", {}), ("stat", "HEAD", {}), ("update", "PUT", {}), ("update", "PUT", {"random": 2}), ("delete", "DELETE", {})):
+        r = run(on(op, made, None, *shuffle, **how), objects=kept, mode=Faults(lambda *_: None))
+        asked = list(r.server.mode.attempts(method))
+        assert r.code == 0 and r.done()[:2] == (60, 0), r.output
+        # It stays within each batch.
+        assert asked != listed_ and all(sorted(asked[i:i + 20]) == sorted(listed_[i:i + 20]) for i in (0, 20, 40)), (op, asked)
+    r = run(data.create(50, out, *shuffle, "--item-naming-type=serial", "--item-naming-seed=99", "--item-naming-step=1", "--item-naming-radix=10"),
+            mode=Faults(lambda *_: None))
+    asked = [int(path.rpartition("/")[2]) for path in r.server.mode.attempts("PUT")]
+    assert r.code == 0 and asked != sorted(asked) and [sorted(asked[i:i + 20]) for i in (0, 20, 40)] == [[*range(100 + i, min(120 + i, 150))] for i in (0, 20, 40)], asked
+    r = run(engine("list", "--item-type=path", "--item-input-path=/fixture", *shuffle))
+    assert r.code == 2 and "load.op.shuffle is unavailable for a LIST step" in r.output, r.output
+
+
+@case
+def what_has_no_use_is_said(run, work):
+    out, = names(work, "out")
+    r = run(data.create(5, out, "--item-output-delay=2s"))
+    assert r.code == 0 and r.seconds < 2 and "item.output.delay has no effect" in r.says(), r.says()
+    out.unlink()
+    for args, text in ((["--storage-driver-limit-concurrency=0"], "storage.driver.limit.concurrency=0, for no limit, is unavailable"),
+                       (["--output-metrics-threshold=0.9"], "output.metrics.threshold is unavailable")):
+        r = run(data.create(5, out, *args))
+        assert r.code == 2 and text in r.output and not r.count["PUT"], r.output
+
+
+if __name__ == "__main__":
+    integrity.main(CASES, prepare, launch)

@@ -132,9 +132,8 @@ impl<C: Carrier> Connection for Lane<C> {
         let page = sent
             .and_then(|page| part.check(&page).map(|()| page))
             .map_err(|reason| {
-                step.plan.storage_error.get_or_init(|| reason);
                 self.fail();
-                Failure::Storage
+                step.plan.refuse(reason)
             })?;
         let turn = self.turn.take().expect("an admitted page");
         let found = shards.advance(turn, page, began.elapsed());

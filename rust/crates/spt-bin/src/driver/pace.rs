@@ -1,4 +1,5 @@
 //! Spaces the requests of a load whose lanes wait for their turn themselves.
+use super::gone::Gone;
 use spt_engine::Limits;
 use std::{
     sync::{
@@ -31,6 +32,20 @@ impl Pace {
 
     pub fn is_limited(&self) -> bool {
         self.rate > 0.
+    }
+
+    /// The same for a load whose objects can all be `gone` before that, which
+    /// gives `false`.
+    pub async fn turn_for(&self, gone: &Gone) -> bool {
+        if !self.is_limited() {
+            return true;
+        }
+        let mut over = gone.watch();
+        tokio::select! {
+            biased;
+            _ = over.wait_for(|over| *over) => false,
+            () = self.turn() => true,
+        }
     }
 
     pub async fn turn(&self) {

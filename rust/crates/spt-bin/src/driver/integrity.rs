@@ -4,7 +4,7 @@
 //! none of this code.
 use super::{
     Plan, Step, by_bucket,
-    carrier::Direct,
+    carrier::{Direct, Trouble},
     listing::{Found, Listing, Part},
 };
 use serde_json::Value;
@@ -1043,9 +1043,8 @@ impl Checker {
         }
     }
 
-    fn failed(&self, (failure, reason): (Failure, RequestError)) -> Failure {
-        self.step.plan.storage_error.get_or_init(|| reason);
-        failure
+    fn failed(&self, trouble: Trouble) -> Failure {
+        self.step.plan.blame(trouble)
     }
 
     async fn create(

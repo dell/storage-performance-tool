@@ -363,10 +363,10 @@ spt run read -b bench -e https://store.example --items-file items.csv -n 1000 --
   [workers](#run-a-distributed-step) apply as in other reads.
 
 In a script or on the engine command, the settings are `load.op.read.range.size`,
-`offset` and `align`, also for loads of a pipeline or a weighted step. Only
-these reads support `load.op.retry`. A read then sends up to
-`load.op.retryLimit` further requests for the same range after a lost
-connection or a reply with a status such as 500 or 503. The
+`offset` and `align`, also for loads of a pipeline or a weighted step. With
+`load.op.retry`, a read sends up to
+`load.op.retryLimit` further requests for the same range after the
+[same failures](#try-operations-again) as other loads. The
 rate limit counts requests, and a retry waits for its turn too.
 
 `range.read.csv` in the step directory has the columns of v5 and a row for each
@@ -757,6 +757,82 @@ These points differ from v5:
   describes it.
 - `item.input.file` and `item.output.file` are refused, as v5 does not use them.
 
+## Say what happens after failures and at the end
+
+Loads in scripts and on the engine command have v5's settings for this. They
+apply to each load of a pipeline or a weighted step on its own.
+
+### Try operations again
+
+```sh
+spt engine --storage-driver-type=s3 --load-op-type=read --item-input-file=items.csv \
+  --load-op-retry=true --load-op-retryLimit=5
+```
+
+With `load.op.retry`, an operation that has failed is tried again, up to
+`load.op.retryLimit` times (10 if nothing else is set). This needs a failure that can pass:
+
+- a lost or refused connection, or a request that took too long
+- an answer with a status of 500 or more, except 507 (no space left), or with 413 or 414
+- an RDMA transfer that the service declined or that took too long
+- with files, everything but a file that is missing, closed to SPT, full or no file
+
+All attempts of an operation use the same object, and an UPDATE sends the same ranges
+with the same data. Each waits for a random time first, up to 0.2 seconds before the second
+attempt and up to one second later on, and for its turn if the load has a rate limit. The metrics
+count an operation once, when it succeeds or has failed for the last time, and its
+latency and duration are those of the last attempt. `messages.log` says how many
+attempts failed, and why the first one did. `errors.log` only has the operations that
+failed in the end. An operation that still waits when the step stops has failed.
+
+These settings are refused for mixed steps and for standalone deletes, as in v5, and for LIST,
+S3 tables and objects that SPT sends [in parts](#store-and-read-objects-in-parts). Requests
+for parts are repeated up to three times anyway. With `SPT_S3_DRIVER=aws`, the SDK makes up
+to three attempts for each of those that SPT counts.
+
+### Stop after too many failures
+
+- `load.op.limit.fail.count` ends a load once more operations than that have failed.
+- `load.op.limit.fail.rate=true` ends it once more operations fail than succeed. Like
+  v5, SPT compares the rates of the last seconds, not the sums.
+
+`messages.log` says which of them ended the load, and `custody.json` has `FailureLimit` as
+its `stop`. The run does not fail if the load had any success. With workers each one looks at its own
+operations. A mixed step is judged by all of its operations, where v5 only looks at its
+first type. Standalone deletes have a [failure budget](#measure-deletes) instead.
+
+### Leave the last operations
+
+At its end a load waits for the operations under way, `load.op.wait.limit` seconds at most.
+With `load.op.wait.finish=false` it does not. Those that a time or size limit cuts off
+are `unresolved` in `custody.json`, do not count in the metrics, and are no failure of the
+step. A load that ends because it has no more objects, or has reached its count, still waits for all.
+Metadata mode and standalone deletes refuse this setting, because they have to know what became
+of each object.
+
+### Change the order or the list
+
+- `load.op.shuffle` mixes the objects within each `load.batch.size` of them, for any
+  load that has a list or makes new names. `spt run read --shuffle` does this for reads.
+- A load that repeats its objects lists each of them once in `item.output.file`. With
+  `load.op.output.duplicates=true` it has a row for every successful operation. Loads that change data
+  and metadata mode refuse this, as nobody could use such a list afterwards, and so does a load
+  of a pipeline that hands on the objects it repeats.
+
+These points differ from v5:
+
+- In a step with a time limit, v5 never tries a failed CREATE again, and nearly all of its failures
+  are missing in the metrics.
+- A load keeps its place among `storage.driver.limit.concurrency` while it waits for the
+  next attempt.
+- `operation.lifecycle.csv` counts operations, not attempts, and there is one line about all
+  failed attempts instead of one for each.
+- `output.metrics.threshold` is refused. In v5 its files have the operations since the
+  start of the step, not those since the threshold was reached. `metrics.steady.total.csv`
+  has the metrics of the steady part of a step.
+- `storage.driver.limit.concurrency=0`, which means no limit in v5, is refused. Set the number of
+  operations that the storage should get at a time.
+
 ## Run several loads in one step
 
 In a script, `PipelineLoad` and `WeightedLoad` run up to 64 loads at the same
@@ -783,6 +859,7 @@ finished successfully.
 - Only the first load can create objects or read an item list. Only the last
   one writes `item.output.file`.
 - `item.output.delay` of a load holds back each of its objects for that time.
+  It has no effect on a load that hands nothing on, and `messages.log` says so.
   At most `item.output.queue.limit` objects wait for the next load. Then the
   load waits too.
 - A load with `load.op.recycle.mode` takes its objects again when it has had all
@@ -1891,7 +1968,9 @@ python3 rust/tests/differential/language.py rust/target/debug/spt
 python3 rust/tests/differential/ranges.py rust/target/debug/spt
 python3 rust/tests/differential/multipart.py rust/target/debug/spt
 python3 rust/tests/differential/copies.py rust/target/debug/spt
+python3 rust/tests/differential/settings.py rust/target/debug/spt
 python3 rust/tests/differential/aws.py rust/target/debug/spt
+python3 rust/tests/settings.py rust/target/debug/spt
 python3 rust/tests/examples.py rust/target/debug/spt
 python3 rust/tests/node.py rust/target/debug/spt --seconds 300
 ```

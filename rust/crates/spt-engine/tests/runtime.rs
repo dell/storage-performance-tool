@@ -98,6 +98,7 @@ fn limits() -> Limits {
         rate: 0.,
         fail_limit: None,
         drain: Duration::from_millis(250),
+        leaves: false,
     }
 }
 
@@ -150,6 +151,29 @@ fn stuck_requests_are_unresolved_not_invented_failures() {
     assert_eq!(report.totals.failed, 0);
     assert!(report.totals.is_losslessly_accounted());
     assert!(!report.totals.is_terminally_reconciled());
+}
+
+#[test]
+fn a_step_can_leave_its_last_operations() {
+    let limits = Limits {
+        duration: Some(Duration::from_millis(200)),
+        drain: Duration::ZERO,
+        ..limits()
+    };
+    for leaves in [false, true] {
+        let work = Arc::new(Probe {
+            stall: true,
+            ..Probe::default()
+        });
+        let start = Instant::now();
+        let report = run(work, Limits { leaves, ..limits }, &AtomicBool::new(false)).unwrap();
+        assert!(start.elapsed() < Duration::from_secs(2));
+        assert_eq!((report.stop, report.totals.unresolved), (Stop::Deadline, 7));
+        // This is as it should be only if nobody wants to know more.
+        assert_eq!(report.cut, if leaves { 7 } else { 0 });
+        assert_eq!(report.is_reconciled(), leaves);
+        assert!(!report.totals.is_terminally_reconciled());
+    }
 }
 
 #[test]

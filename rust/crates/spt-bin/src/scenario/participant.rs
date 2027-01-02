@@ -69,7 +69,7 @@ fn resolve(input: StepInput, stop: &AtomicBool, workspace: &Path) -> Result<Part
     for load in input.loads {
         let config = load.config;
         config.check_participant()?;
-        settings::verify(config.values(), true, kind)?;
+        settings::verify(config.values(), true)?;
         let op = settings::operation(config.values(), kind)?;
         let canonical = integrity::Settings::parse(config.values(), op, kind)?.is_some();
         let prepare = |data: Option<Inventory>| {

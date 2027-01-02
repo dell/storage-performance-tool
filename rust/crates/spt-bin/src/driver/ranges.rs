@@ -48,10 +48,7 @@ impl Settings {
         }
         let op = &v["load"]["op"];
         let retries = if op["retry"] == true {
-            let limit = op["retryLimit"].as_i64().filter(|limit| *limit >= 0);
-            let limit =
-                limit.ok_or("load.op.retryLimit needs a whole number that is not negative")?;
-            u32::try_from(limit).unwrap_or(u32::MAX)
+            super::retry::limit(op)?
         } else {
             0
         };
@@ -159,19 +156,6 @@ impl Ranges {
         &self.settings
     }
 
-    /// Wait for a turn. `false` if there is nothing to take it for.
-    async fn turn(&self, gone: &Gone) -> bool {
-        if !self.pace.is_limited() {
-            return true;
-        }
-        let mut over = gone.watch();
-        tokio::select! {
-            biased;
-            _ = over.wait_for(|over| *over) => false,
-            () = self.pace.turn() => true,
-        }
-    }
-
     /// Wait until another read can fail without a request. A list of objects
     /// that are all too small would be over in no time otherwise, or keep the
     /// processors busy.
@@ -216,7 +200,7 @@ impl Ranges {
 }
 
 /// As in `OperationRetryPolicy` of v5, where `part` is from 0 to 1.
-fn backoff(tries: u32, part: f64) -> Duration {
+pub(super) fn backoff(tries: u32, part: f64) -> Duration {
     let most = Duration::from_millis(200 << tries.min(16)).min(Duration::from_secs(1));
     most.mul_f64(part)
 }
@@ -224,9 +208,12 @@ fn backoff(tries: u32, part: f64) -> Duration {
 /// Whether a server can have a better answer to the same request. As in v5,
 /// it cannot after an answer that says what is wrong with the request, and not
 /// either after one that is wrong itself.
-fn passes(reason: RequestError) -> bool {
+pub(super) fn passes(reason: RequestError) -> bool {
+    use RequestError::*;
     match reason {
-        RequestError::Transport => true,
+        Transport | Unsent | RdmaDeclined | RdmaTimeout | RdmaPreparation => true,
+        // S3 says so if it fails after it has begun to copy.
+        NotCopied => true,
         RequestError::Http(507) => false,
         RequestError::Http(status) => matches!(status, 413 | 414 | 500.. | ..100),
         _ => false,
@@ -338,7 +325,7 @@ impl<C: Carrier> Connection for Lane<C> {
         let plan = self.plan.clone();
         let ranges = plan.ranges.as_ref()?;
         let index = match &ranges.gone {
-            Some(gone) if !ranges.turn(gone).await => return None,
+            Some(gone) if !ranges.pace.turn_for(gone).await => return None,
             Some(gone) => gone.next(|index| plan.row(index)).await?,
             None => {
                 ranges.pace.turn().await;
@@ -403,11 +390,10 @@ impl<C: Carrier> Connection for Lane<C> {
             Choice::Broken(reason) => return Err(Failure::Fatal(std::mem::take(reason))),
         };
         let bytes = result.map_err(|reason| {
-            plan.storage_error.get_or_init(|| reason);
             if let Some(gone) = &self.ranges().gone {
                 gone.add(row);
             }
-            Failure::Storage
+            plan.refuse(reason)
         })?;
         plan.keep_version(index, row, &mut self.path, &self.version);
         if let Some(output) = &plan.output {
@@ -428,7 +414,7 @@ impl<C: Carrier> Connection for Lane<C> {
             return false;
         };
         self.counts.reads.count(reason);
-        self.plan.storage_error.get_or_init(|| reason);
+        self.plan.refuse(reason);
         // The engine may have dropped the read while it opened a connection for
         // its next request.
         self.carrier.leave();

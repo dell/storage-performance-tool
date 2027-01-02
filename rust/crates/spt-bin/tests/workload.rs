@@ -144,11 +144,10 @@ fn unsupported_workloads_fail_before_creating_steps() {
     let temp = tempfile::tempdir().unwrap();
     let home = temp.path();
     for option in [
-        "--item-output-delay=2",
-        "--load-op-limit-fail-rate=true",
-        "--load-op-output-duplicates=true",
-        "--load-op-wait-finish=false",
-        "--output-metrics-threshold=2",
+        "--item-type=token",
+        "--output-metrics-threshold=0.5",
+        "--output-metrics-trace-persist=true",
+        "--storage-driver-limit-concurrency=0",
     ] {
         let result = binary(home)
             .args(["engine", "--load-op-limit-count=1", option])

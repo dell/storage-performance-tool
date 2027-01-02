@@ -820,6 +820,10 @@ impl<C: Connection> Connection for StagedLane<C> {
         self.lane.has_failed()
     }
 
+    fn began(&self) -> Option<Instant> {
+        self.lane.began()
+    }
+
     async fn issue(&mut self, index: u64) -> Result<Sample, Failure> {
         if !C::DEFER_CLAIM {
             self.start();

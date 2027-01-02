@@ -35,6 +35,8 @@ pub struct Limits {
     /// Number of failures permitted before the next failure requests a stop.
     pub fail_limit: Option<u64>,
     pub drain: Duration,
+    /// Whether the step may end with operations that are not over after that.
+    pub leaves: bool,
 }
 
 impl Limits {
@@ -64,7 +66,8 @@ pub struct Report {
     pub stop: Stop,
     pub totals: CustodyTotals,
     /// How many of the unresolved operations the stop has ended between two
-    /// requests, so that none is without an answer.
+    /// requests, so that none is without an answer. All of them if the step
+    /// [leaves](Limits::leaves) them.
     pub cut: u64,
     pub error: Option<String>,
 }
@@ -102,6 +105,9 @@ pub struct Sample {
 /// A storage error is an attempted operation. A fatal error also stops admission.
 pub enum Failure {
     Storage,
+    /// Likewise, for a reason that may not last. A client that tries it again
+    /// asks for this. To the engine, it is the same.
+    Passing(String),
     Fatal(String),
 }
 
@@ -169,6 +175,12 @@ pub trait Connection {
     /// used with [Self::WAITS], but without a default, which a client around
     /// another one could take for its own.
     fn has_failed(&mut self) -> bool;
+
+    /// When the operation that has just ended began, if that was later than
+    /// the engine thinks. Only used with [Self::WAITS].
+    fn began(&self) -> Option<Instant> {
+        None
+    }
 }
 
 /// One control-thread observation of successful payload bytes and all
@@ -557,7 +569,7 @@ async fn lane<W: Workload>(
         if state.stopping.load(Relaxed) {
             break;
         }
-        let (handle, prepared, before) = if W::Client::DEFER_CLAIM {
+        let (handle, prepared, mut before) = if W::Client::DEFER_CLAIM {
             let gauge = &state.gauges[shard];
             let handle = {
                 let _gate = gauge.admission.lock().unwrap();
@@ -616,6 +628,7 @@ async fn lane<W: Workload>(
         };
         if W::Client::WAITS {
             *current = None;
+            before = client.began().unwrap_or(before);
         }
         let us = elapsed_us(before);
         let terminal = if result.is_ok() {
@@ -905,6 +918,10 @@ pub fn run<'a, W: Workload>(
     }
     let (shared, cut) = state.shared();
     total.add_assign(shared);
+    let cut = match limits.leaves {
+        true => total.unresolved,
+        false => cut,
+    };
     let error = state.error.lock().unwrap().take();
     Ok(Report {
         stop,

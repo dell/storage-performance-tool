@@ -359,8 +359,6 @@ def steps_that_cannot_work_are_refused(run, work):
     size = {"load": {"op": {"read": {"range": {"size": "1KB"}}}}}
     create = load("create", 5)
     create["load"]["op"]["read"] = size["load"]["op"]["read"]
-    retry = load("read", input=items)
-    retry["load"]["op"] |= {"retry": True}
     for settings, more, reason in (
         (create, [], "load.op.read.range needs load.op.type=read"),
         (ranged("1KB", input=items), ["--storage-integrity-mode=metadata"], "needs storage.integrity.mode=none"),
@@ -371,7 +369,6 @@ def steps_that_cannot_work_are_refused(run, work):
         (ranged(None, offset="5", input=items), [], "need a size"),
         (ranged("10", offset="5", align="2", input=items), [], "a multiple of the alignment"),
         (ranged("10", offset="9223372036854775807", input=items), [], "exceeds 2^63-1"),
-        (retry, [], "unsupported native setting /load/op/retry"),
         (ranged("1KB", input=items, retry=-1), [], "load.op.retryLimit needs a whole number that is not negative"),
     ):
         r = run(alone(work, settings, *more), objects=objects)

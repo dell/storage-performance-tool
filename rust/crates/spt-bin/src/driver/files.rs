@@ -16,7 +16,7 @@ use spt_engine::{Failure, Sample};
 use std::{
     io,
     sync::{
-        Arc, OnceLock,
+        Arc,
         atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed},
     },
     time::{Duration, Instant},
@@ -28,8 +28,6 @@ const LATE: Duration = Duration::from_secs(10);
 /// What the lanes of a load with files share.
 #[derive(Default)]
 pub(crate) struct Files {
-    /// The first thing that went wrong.
-    pub error: OnceLock<String>,
     state: Arc<State>,
 }
 
@@ -118,10 +116,8 @@ impl Plan {
 
     /// For the log of the step.
     pub(crate) fn first_error(&self) -> Option<String> {
-        let file = self.files.as_ref().and_then(|files| files.error.get());
-        let storage = || Some(self.storage_error.get()?.to_string());
         let tables = || self.tables.as_ref()?.first_error();
-        file.cloned().or_else(storage).or_else(tables)
+        self.storage_error.get().cloned().or_else(tables)
     }
 }
 
@@ -286,7 +282,7 @@ pub(crate) async fn perform(
         began: Instant::now(),
         running: Running::new(&files.state),
     };
-    finish(files, job, path, scratch).await
+    finish(plan, job, path, scratch).await
 }
 
 /// Do `work` on the file at `path`.
@@ -309,12 +305,12 @@ pub(crate) async fn work(
         began: Instant::now(),
         running: Running::new(&files.state),
     };
-    finish(files, job, path, scratch).await
+    finish(plan, job, path, scratch).await
 }
 
 /// Leave `job` to another thread.
 async fn finish(
-    files: &Files,
+    plan: &Plan,
     mut job: Job,
     path: &mut String,
     scratch: &mut Vec<u8>,
@@ -328,7 +324,10 @@ async fn finish(
         .map_err(|_| Failure::Fatal("an operation on a file broke off".into()))?;
     (*path, *scratch) = (own, buffer);
     result.map_err(|reason| {
-        files.error.get_or_init(|| reason.to_string());
+        if plan.retry.is_some() && reason.may_pass() {
+            return Failure::Passing(reason.to_string());
+        }
+        plan.storage_error.get_or_init(|| reason.to_string());
         Failure::Storage
     })
 }

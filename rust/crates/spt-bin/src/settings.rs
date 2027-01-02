@@ -70,6 +70,11 @@ pub fn limits(v: &Value) -> Result<Limits, String> {
         &driver["limit"]["concurrency"],
         "storage.driver.limit.concurrency",
     )? as usize;
+    if concurrency == 0 {
+        // Each operation has a place of its own here, which there has to be
+        // some number of.
+        return Err("storage.driver.limit.concurrency=0, for no limit, is unavailable. Give a number instead, such as load.op.limit.rate times the seconds that an operation takes at most".into());
+    }
     let threads = number(&driver["threads"], "storage.driver.threads")? as usize;
     let shards = if threads == 0 {
         std::thread::available_parallelism()
@@ -92,6 +97,8 @@ pub fn limits(v: &Value) -> Result<Limits, String> {
         .filter(|n| *n >= 0.0 && n.is_finite())
         .ok_or("invalid load.op.limit.rate")?;
     let drain = number(&op["wait"]["limit"], "load.op.wait.limit")?;
+    // The step does not wait then for operations that are not over when it ends.
+    let leaves = op["wait"]["finish"] == false;
     let mut limits = Limits {
         concurrency,
         shards,
@@ -99,7 +106,8 @@ pub fn limits(v: &Value) -> Result<Limits, String> {
         duration: (!duration.is_zero()).then_some(duration),
         rate,
         fail_limit: (fails != 0).then_some(fails),
-        drain: Duration::from_secs(drain),
+        drain: Duration::from_secs(if leaves { 0 } else { drain }),
+        leaves,
     };
     #[cfg(feature = "s3-aws")]
     if spt_core::uses_sdk(v)
@@ -111,7 +119,7 @@ pub fn limits(v: &Value) -> Result<Limits, String> {
     Ok(limits)
 }
 
-pub fn verify(v: &Value, trusted: bool, kind: StepKind) -> Result<(), String> {
+pub fn verify(v: &Value, trusted: bool) -> Result<(), String> {
     // Cargo unifies the configuration crate's optional schema profiles when
     // testing the whole workspace. Only dispatch drivers linked in this binary.
     let driver = v["storage"]["driver"]["type"].as_str();
@@ -132,13 +140,7 @@ pub fn verify(v: &Value, trusted: bool, kind: StepKind) -> Result<(), String> {
     if !concat.is_null() && concat != "" {
         return Err("unsupported native setting /item/data/ranges/concat".into());
     }
-    // Only reads of ranges can be repeated.
-    if v["load"]["op"]["retry"] == true && spt_core::range::Policy::from_config(v)?.is_none() {
-        return Err("unsupported native setting /load/op/retry".into());
-    }
     for key in [
-        "/load/op/limit/fail/rate",
-        "/load/op/output/duplicates",
         "/output/metrics/trace/persist",
         "/output/metrics/timing/persist",
     ] {
@@ -146,21 +148,9 @@ pub fn verify(v: &Value, trusted: bool, kind: StepKind) -> Result<(), String> {
             return Err(format!("unsupported native setting {key}"));
         }
     }
-    for key in ["/item/output/delay", "/output/metrics/threshold"] {
-        // The delay is for the next load. The last one has the setting of
-        // the step, but nothing to delay.
-        if kind == StepKind::Pipeline && key == "/item/output/delay" {
-            continue;
-        }
-        if let Some(value) = v.pointer(key)
-            && value.as_f64() != Some(0.0)
-            && value != "0"
-        {
-            return Err(format!("unsupported native setting {key}"));
-        }
-    }
-    if v["load"]["op"]["wait"]["finish"] == false {
-        return Err("native runs require load.op.wait.finish".into());
+    let threshold = &v["output"]["metrics"]["threshold"];
+    if !threshold.is_null() && threshold.as_f64() != Some(0.0) && threshold != "0" {
+        return Err("output.metrics.threshold is unavailable. metrics.steady.total.csv has the metrics of the steady part of a step".into());
     }
     if !trusted {
         if v["item"]["data"]["input"]["layer"]["size"] != "4MB"

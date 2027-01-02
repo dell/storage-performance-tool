@@ -127,6 +127,7 @@ fn exercise(mode: Mode) -> (spt_engine::Report, Arc<Calls>) {
         rate: 0.,
         fail_limit: None,
         drain: Duration::from_millis(250),
+        leaves: false,
     };
     let report = std::thread::scope(|scope| {
         if matches!(
@@ -211,6 +212,7 @@ fn wait_for_a_route_precedes_item_selection_and_the_duration_clock() {
             rate: 0.,
             fail_limit: None,
             drain: Duration::from_secs(1),
+            leaves: false,
         },
         &AtomicBool::new(false),
     )

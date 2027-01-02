@@ -66,6 +66,8 @@ impl Settings {
             Some("with a positive load-step-limit-time requires load-op-delete-duration=true")
         } else if set(&load["op"]["recycle"]["mode"]) {
             Some("does not support recycle mode")
+        } else if set(&load["op"]["retry"]) {
+            Some("does not support load-op-retry")
         } else if output.is_some_and(|path| !path.is_empty()) {
             Some("cannot use ordinary successful-item output")
         } else if crate::settings::byte_limit(v)? > 0 {

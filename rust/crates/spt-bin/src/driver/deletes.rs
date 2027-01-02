@@ -580,9 +580,8 @@ impl<C: Carrier> Connection for Lane<C> {
             .settle(self.shard, work.run, work.objects, &entry, failed)
             .map_err(|_| Failure::Fatal("cannot keep what became of a request".into()))?;
         result.map_err(|reason| {
-            plan.storage_error.get_or_init(|| reason);
             deletes.judge();
-            Failure::Storage
+            plan.refuse(reason)
         })?;
         Ok(Sample {
             bytes: 0,

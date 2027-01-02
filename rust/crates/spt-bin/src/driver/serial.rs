@@ -125,10 +125,7 @@ impl<C: Located> Located for Lane<C> {
 impl<C: Connection> Connection for Lane<C> {
     const DEFER_CLAIM: bool = C::DEFER_CLAIM;
     const TIME_FROM_CLAIM: bool = C::TIME_FROM_CLAIM;
-    const WAITS: bool = {
-        assert!(!C::WAITS, "the turns of such a load are all chosen here");
-        true
-    };
+    const WAITS: bool = true;
 
     async fn admit(&mut self, _: u64) -> Option<u64> {
         self.held = None;
@@ -137,6 +134,10 @@ impl<C: Connection> Connection for Lane<C> {
         let gone = plan.gone.as_ref().expect("a load that repeats its objects");
         let (turn, held) = serial.next(gone, |index| plan.row(index)).await?;
         self.held = Some(held);
+        if C::WAITS {
+            // All turns are chosen here, but this one may have to wait.
+            return self.lane.admit(turn).await;
+        }
         Some(turn)
     }
 
@@ -186,6 +187,10 @@ impl<C: Connection> Connection for Lane<C> {
 
     fn has_failed(&mut self) -> bool {
         self.lane.has_failed()
+    }
+
+    fn began(&self) -> Option<Instant> {
+        self.lane.began()
     }
 }
 

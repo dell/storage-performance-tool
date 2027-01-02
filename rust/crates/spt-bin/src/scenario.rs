@@ -7,7 +7,7 @@ use crate::{
         carrier::Carrier,
         cells, deletes as removal,
         gone::Gone,
-        integrity, listing, mixed, pace, ranges,
+        integrity, listing, mixed, pace, ranges, retry,
         search::Searcher,
         selecting::Selecting,
         serial::{Serial, Serially},
@@ -206,9 +206,15 @@ struct ValidatedLoad {
     /// That, or it updates them.
     changes: bool,
     split: Option<split::Settings>,
+    /// How often it tries a failed operation again.
+    retries: Option<u32>,
+    /// It may not fail more often than it succeeds.
+    fail_rate: bool,
     deletes: Option<removal::Settings>,
     op: OpType,
     recycle: bool,
+    /// An object that comes again is in the list as often.
+    duplicates: bool,
     batch: Option<u64>,
     mock_root: Option<String>,
     /// The name of an object can have its version.
@@ -244,6 +250,8 @@ struct PreparedLoad {
     plan: Plan,
     /// It can work on an object more than once.
     repeats: bool,
+    /// That, and it lists each of them once.
+    once: bool,
     listing: Option<listing::Settings>,
     integrity: Option<integrity::Settings>,
     target: Option<driver::Target>,
@@ -356,7 +364,7 @@ impl Scenario {
     /// What not every kind of step allows is judged with the steps.
     pub fn check_base(&self) -> Result<(), StepError> {
         if !self.trusted {
-            settings::verify(self.base.values(), false, StepKind::Pipeline)?;
+            settings::verify(self.base.values(), false)?;
         }
         Ok(())
     }
@@ -365,7 +373,7 @@ impl Scenario {
     pub fn check_submission(&self, step: &Resolved) -> Result<(), StepError> {
         if !self.trusted {
             for load in step.each() {
-                settings::verify(load.values(), false, step.kind)?;
+                settings::verify(load.values(), false)?;
             }
         }
         Ok(())
@@ -681,7 +689,7 @@ impl ValidatedLoad {
     ) -> Result<Self, StepError> {
         let v = config.values();
         let kind = place.kind;
-        settings::verify(v, trusted, kind)?;
+        settings::verify(v, trusted)?;
         let id = step_id(config)?;
         let mut metrics = MetricsConfig::parse(v).map_err(|e| e.to_string())?;
         let op = settings::operation(v, kind)?;
@@ -698,6 +706,7 @@ impl ValidatedLoad {
         let cells = cells::Settings::parse(v, op, kind)?;
         let renews = cells::renews(v, op, kind)?;
         let split = split::Settings::parse(v, op, kind)?;
+        let retries = retry::parse(v, op, kind)?;
         let deletes = removal::Settings::parse(v, op, kind)?;
         let mut integrity = integrity::Settings::parse(v, op, kind)?;
         let mut listing = (op == OpType::List)
@@ -758,6 +767,9 @@ impl ValidatedLoad {
             // Its budget is about objects.
             limits.fail_limit = None;
         }
+        if limits.leaves && (integrity.is_some() || deletes.is_some()) {
+            return Err("load.op.wait.finish=false is unavailable for a step that has to know what became of each object, as with storage.integrity.mode=metadata or load.op.delete.standalone=true".into());
+        }
         let bytes = settings::byte_limit(v)?;
         // Pages have no size.
         let byte_limit = (bytes > 0 && (listing.is_none() || selects)).then_some(bytes);
@@ -801,8 +813,17 @@ impl ValidatedLoad {
             }
         }
         let batch = if v["load"]["op"]["shuffle"] == true && mixed.is_none() {
-            if op != OpType::Read || !finite || place.handed() {
-                return Err("native shuffle requires a read with an item list".into());
+            let refusal = if op == OpType::List {
+                Some("a LIST step")
+            } else if spt_core::uses_tables(v) {
+                Some("the s3-tables storage driver")
+            } else if place.handed() {
+                Some("a load of a pipeline that gets its objects from the one before")
+            } else {
+                None
+            };
+            if let Some(what) = refusal {
+                return Err(format!("load.op.shuffle is unavailable for {what}").into());
             }
             let batch = v["load"]["batch"]["size"].as_u64().unwrap_or_default();
             crate::shuffle::Shuffle::validate(batch)?;
@@ -823,6 +844,26 @@ impl ValidatedLoad {
             }
             _ => output.filter(|_| !place.hands_over()),
         };
+        let duplicates = v["load"]["op"]["output"]["duplicates"] == true;
+        let fail_rate = v["load"]["op"]["limit"]["fail"]["rate"] == true && deletes.is_none();
+        // Only an object that comes again can have several rows.
+        if duplicates && recycle && finite && (output.is_some() || place.hands_over()) {
+            let reason = if place.hands_over() {
+                Some("a load of a pipeline that hands on the objects it repeats")
+            } else if changes {
+                Some(
+                    "a load that changes the data of its objects, as each row would need what its object had then",
+                )
+            } else if integrity.is_some() {
+                Some("storage.integrity.mode=metadata, whose lists have each object once")
+            } else {
+                None
+            };
+            if let Some(what) = reason {
+                let text = format!("load.op.output.duplicates is unavailable for {what}");
+                return Err(text.into());
+            }
+        }
         if mixed.is_some() && items.is_evaluated() {
             return Err("item.output.path and item.naming.prefix of a mixed step cannot have expressions such as ${...} or #{...}".into());
         }
@@ -895,9 +936,12 @@ impl ValidatedLoad {
             renews,
             changes,
             split,
+            retries,
+            fail_rate,
             deletes,
             op,
             recycle,
+            duplicates,
             batch,
             mock_root,
             versions: spt_core::versions::are_used(v),
@@ -1101,9 +1145,12 @@ impl ValidatedLoad {
             renews,
             changes: _,
             split,
+            retries,
+            fail_rate,
             deletes,
             op,
             recycle,
+            duplicates,
             batch,
             mock_root,
             versions,
@@ -1179,13 +1226,10 @@ impl ValidatedLoad {
         }
         let batch = batch.filter(|_| !nothing);
         let target = target.filter(|_| !nothing);
-        let shuffle = match (batch, items.len()) {
-            (Some(batch), Some(rows)) => Some(crate::shuffle::Shuffle::new(
-                rows.min(limits.count.unwrap_or(rows)),
-                batch,
-            )?),
-            _ => None,
-        };
+        let rows = items.len().into_iter().chain(limits.count).min();
+        let shuffle = batch
+            .map(|batch| crate::shuffle::Shuffle::new(rows.unwrap_or(u64::MAX), batch))
+            .transpose()?;
         let mut payloads = Payloads {
             sizes: match &mix {
                 Some(mix) => mix.payloads(&items),
@@ -1199,6 +1243,9 @@ impl ValidatedLoad {
             if payloads.split.is_some() && cells.as_ref().is_some_and(|cells| cells.copies) {
                 return Err("an object is larger than item.data.ranges.threshold, and SPT copies each object with one request".into());
             }
+        }
+        if payloads.split.is_some() && retries.is_some() {
+            return Err("load.op.retry is unavailable for objects larger than item.data.ranges.threshold. SPT repeats each request for a part of them up to three times by itself".into());
         }
         if cells.is_some() {
             // RDMA moves no parts of objects.
@@ -1231,6 +1278,7 @@ impl ValidatedLoad {
             let rows = items.len().filter(|_| repeats && stage.is_none());
             ranges::Ranges::new(settings, &mut limits, rows)
         });
+        let retry = retries.map(|limit| retry::Retry::new(limit, &mut limits));
         // A later operation on an object needs to know its version.
         let passes_on = mix.as_ref().is_some_and(mixed::Mix::passes_on);
         let told = Told {
@@ -1262,11 +1310,18 @@ impl ValidatedLoad {
         // New objects never come again.
         let renews = renews && repeats;
         let changes = renews || updates;
-        let turns = if changes { Gone::counted } else { Gone::later };
+        // Another attempt must not get another object.
+        let turns = if changes || retry.is_some() {
+            Gone::counted
+        } else {
+            Gone::later
+        };
         let plan = Plan {
             gone: rows.filter(|_| ranges.is_none()).map(turns),
             serial: rows.filter(|_| changes).map(Serial::new),
             renews,
+            retry,
+            fail_rate: fail_rate.then(OnceLock::new),
             ranges,
             cells,
             shards,
@@ -1292,6 +1347,7 @@ impl ValidatedLoad {
             stage,
             plan,
             repeats,
+            once: repeats && !duplicates,
             listing,
             integrity,
             target,
@@ -1409,7 +1465,8 @@ impl PreparedStep {
             limits,
             byte_limit,
             metrics,
-            repeats,
+            repeats: _,
+            once,
             stage: _,
             notes: _,
         } = self.loads.pop().expect("a step has a load");
@@ -1435,7 +1492,7 @@ impl PreparedStep {
                     File::create_new(path).map_err(|_| "cannot create fresh item output")?
                 }
             };
-            plan.list(file, repeats);
+            plan.list(file, once);
         }
         let paths = target.as_ref().and_then(|target| target.paths.clone());
         driver::settle(
@@ -1530,7 +1587,8 @@ impl PreparedStep {
         let notes = notes.chain(shards.and_then(|s| s.summary()));
         let tables = step.plan.tables.iter();
         let notes = notes.chain(tables.flat_map(|tables| tables.summary()));
-        let notes: Vec<_> = notes.chain(late).chain(step.plan.left_out()).collect();
+        let failures = step.plan.explain(&report, limits.fail_limit);
+        let notes: Vec<_> = notes.chain(late).chain(failures).collect();
         artifacts::note(&step.directory, &id, &notes)
             .map_err(|_| "cannot write the notes of the step")?;
         if let Some(paths) = &paths
@@ -1696,15 +1754,7 @@ impl Alone<'_> {
         }
         if step.plan.cells.is_some() {
             let work = Arc::new(cells::Parted(work, step.plan.clone()));
-            if step.plan.serial.is_some() {
-                let work = Serially(work, step.plan.clone());
-                return by_bucket::run(step, Arc::new(work), limits, control);
-            }
-            return by_bucket::run(step, work, limits, control);
-        }
-        if step.plan.serial.is_some() {
-            let work = Serially(work, step.plan.clone());
-            return by_bucket::run(step, Arc::new(work), limits, control);
+            return single(step, work, limits, control);
         }
         if step.plan.shards.is_some() {
             let work = listing::lanes::Listed {
@@ -1715,8 +1765,42 @@ impl Alone<'_> {
             };
             return by_bucket::run(step, Arc::new(work), limits, control);
         }
-        by_bucket::run(step, work, limits, control)
+        single(step, work, limits, control)
     }
+}
+
+/// Run a load that does one thing with each of its objects.
+fn single<W>(
+    step: &Arc<Step>,
+    work: Arc<W>,
+    limits: spt_engine::Limits,
+    control: Control,
+) -> Result<spt_engine::Report, String>
+where
+    W: Workload<Client: retry::Repeating>,
+{
+    if step.plan.retry.is_some() {
+        let work = Arc::new(retry::Retrying(work, step.plan.clone()));
+        return in_turn(step, work, limits, control);
+    }
+    in_turn(step, work, limits, control)
+}
+
+/// The same once it is clear whether failures count at once.
+fn in_turn<W>(
+    step: &Arc<Step>,
+    work: Arc<W>,
+    limits: spt_engine::Limits,
+    control: Control,
+) -> Result<spt_engine::Report, String>
+where
+    W: Workload<Client: Located>,
+{
+    if step.plan.serial.is_some() {
+        let work = Serially(work, step.plan.clone());
+        return by_bucket::run(step, Arc::new(work), limits, control);
+    }
+    by_bucket::run(step, work, limits, control)
 }
 
 /// How a step has ended. A reconciled partial result still feeds the

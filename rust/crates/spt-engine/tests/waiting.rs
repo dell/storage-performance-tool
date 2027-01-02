@@ -91,6 +91,7 @@ fn limits() -> Limits {
         rate: 0.,
         fail_limit: None,
         drain: Duration::from_secs(20),
+        leaves: false,
     }
 }
 
@@ -104,6 +105,83 @@ fn exercise(work: &Arc<Work>, limits: Limits, cancel: &AtomicBool) -> Report {
         work.issued.lock().unwrap().len()
     );
     report
+}
+
+/// Each operation has an attempt before the one that counts.
+struct Retrying(Option<Instant>);
+
+impl Connection for Retrying {
+    const WAITS: bool = true;
+
+    async fn admit(&mut self, index: u64) -> Option<u64> {
+        Some(index)
+    }
+
+    fn has_failed(&mut self) -> bool {
+        false
+    }
+
+    async fn issue(&mut self, index: u64) -> Result<Sample, Failure> {
+        self.0 = None;
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        // Every second one has succeeded before.
+        if index % 2 == 0 {
+            self.0 = Some(Instant::now());
+        }
+        Ok(Sample {
+            bytes: 1,
+            latency_us: 1,
+            first_byte_us: None,
+        })
+    }
+
+    fn began(&self) -> Option<Instant> {
+        self.0
+    }
+}
+
+struct Times(Mutex<Vec<u64>>);
+
+impl Workload for Times {
+    type Client = Retrying;
+    fn connect(&self, _: usize, _: usize) -> Result<Retrying, String> {
+        Ok(Retrying(None))
+    }
+    fn record(&self, _: usize, duration: u64, _: Option<&Sample>) {
+        self.0.lock().unwrap().push(duration);
+    }
+    fn gives_up(&self) -> bool {
+        false
+    }
+    fn byte_progress(&self) -> Option<spt_engine::ByteProgress> {
+        None
+    }
+    fn tick(&self, _: u64, _: bool) -> Result<(), String> {
+        Ok(())
+    }
+    fn close_window(&self, _: Stop, _: u64) {}
+}
+
+#[test]
+fn the_time_of_an_operation_can_begin_later() {
+    let limits = Limits {
+        count: Some(8),
+        ..limits()
+    };
+    let times = Arc::new(Times(Mutex::default()));
+    let report = run(times.clone(), limits, &AtomicBool::new(false)).unwrap();
+    assert_eq!(report.totals.accepted, 8);
+    let times = times.0.lock().unwrap();
+    assert_eq!(
+        times.iter().filter(|us| **us < 50_000).count(),
+        4,
+        "{times:?}"
+    );
+    assert_eq!(
+        times.iter().filter(|us| **us >= 60_000).count(),
+        4,
+        "{times:?}"
+    );
 }
 
 #[test]
@@ -282,6 +360,7 @@ fn an_operation_ends_with_the_drain_or_not_at_all() {
         count: Some(2),
         duration: Some(Duration::from_millis(100)),
         drain: Duration::ZERO,
+        leaves: false,
         ..limits()
     };
     let report = run(work.clone(), limits, &AtomicBool::new(false)).unwrap();

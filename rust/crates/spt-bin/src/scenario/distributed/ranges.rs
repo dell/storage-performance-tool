@@ -96,9 +96,11 @@ mod tests {
             concurrency: 1,
             output: None,
             repeats: false,
+            once: false,
             endless: false,
             splits: false,
             cells: false,
+            retries: false,
             names: Vec::new(),
             disabled: false,
             range: range.map(|length| Settings {

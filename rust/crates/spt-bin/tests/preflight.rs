@@ -79,7 +79,7 @@ fn rejects_invalid_direct_options_before_binding_or_persisting() {
         "--storage-driver-threads=257",
         "--load-op-wait-limit=86401",
         "--output-metrics-quantiles=1.1",
-        "--load-op-shuffle=true",
+        "--output-metrics-threshold=0.5",
     ] {
         let mut command = Command::new(env!("CARGO_BIN_EXE_spt"));
         command

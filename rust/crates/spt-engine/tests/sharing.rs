@@ -140,6 +140,7 @@ fn limits(count: u64) -> Limits {
         rate: 0.,
         fail_limit: None,
         drain: Duration::from_secs(20),
+        leaves: false,
     }
 }
 

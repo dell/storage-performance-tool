@@ -19,6 +19,7 @@ pub(crate) mod pace;
 )]
 pub(crate) mod paths;
 pub(crate) mod ranges;
+pub(crate) mod retry;
 pub(crate) mod search;
 pub(crate) mod selecting;
 pub(crate) mod serial;
@@ -26,6 +27,7 @@ pub(crate) mod special;
 pub(crate) mod split;
 pub(crate) mod stages;
 pub(crate) mod tables;
+use crate::artifacts::Note;
 use serde_json::Value;
 use spt_api::Publisher;
 use spt_core::{OpType, StepKind, versions};
@@ -40,7 +42,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex, OnceLock,
-        atomic::{AtomicBool, Ordering::Relaxed},
+        atomic::{AtomicBool, AtomicU64, Ordering::Relaxed},
     },
     time::{Duration, Instant},
 };
@@ -58,7 +60,8 @@ pub struct Plan {
     pub mock_root: Option<String>,
     /// Lists of the objects name their versions.
     pub versions: bool,
-    pub storage_error: OnceLock<RequestError>,
+    /// Why the first operation that counts as failed has done so.
+    pub storage_error: OnceLock<String>,
     /// Only if the objects are files.
     pub files: Option<files::Files>,
     /// Only if the step works on tables.
@@ -73,6 +76,11 @@ pub struct Plan {
     pub serial: Option<serial::Serial>,
     /// Objects that come again get new content, and [Self::gone] tells when.
     pub renews: bool,
+    /// Only if failed operations are tried again.
+    pub retry: Option<retry::Retry>,
+    /// Stop once more operations fail than succeed in a second. This has both
+    /// numbers then.
+    pub fail_rate: Option<OnceLock<[f64; 2]>>,
     /// Only for reads of a part of each object.
     pub ranges: Option<ranges::Ranges>,
     /// Only for operations on the cells or some ranges of each object, for
@@ -105,12 +113,37 @@ impl Plan {
     }
 
     /// What a load that repeats its objects has left out of them.
-    pub fn left_out(&self) -> Option<crate::artifacts::Note> {
+    fn left_out(&self) -> Option<Note> {
         let (lost, all) = self.gone.as_ref()?.lost()?;
         let text = format!(
             "{lost} of {all} objects were not used again after an operation on them that had not succeeded"
         );
         Some(("WARN", text))
+    }
+
+    /// What the log says about the failures of a load that ended like this.
+    pub fn explain(&self, report: &spt_engine::Report, limit: Option<u64>) -> Vec<Note> {
+        let failed = report.totals.failed;
+        let stopped = (report.stop == Stop::FailureLimit).then(|| {
+            let counted = limit.filter(|limit| failed > *limit);
+            let rates = self.fail_rate.as_ref().and_then(|seen| seen.get());
+            match (counted, rates) {
+                (Some(limit), _) => format!(
+                    "the step stopped as {failed} operations failed, more than load.op.limit.fail.count={limit} allows"
+                ),
+                (None, Some([success, failed])) => format!(
+                    "the step stopped as more operations failed ({failed:.3} per second) than succeeded ({success:.3}), which load.op.limit.fail.rate=true does not allow"
+                ),
+                (None, None) => "the step stopped as another load reached a limit for failures".into(),
+            }
+        });
+        let again = self.retry.as_ref().and_then(retry::Retry::summary);
+        let stopped = stopped.map(|text| ("WARN", text));
+        stopped
+            .into_iter()
+            .chain(again)
+            .chain(self.left_out())
+            .collect()
     }
 
     /// Wait until no object is left for another operation, if that can be.
@@ -188,7 +221,8 @@ impl Plan {
     #[cold]
     fn lose(&self, index: u64, row: u64) {
         self.repeated(index, row, false);
-        if let Some(gone) = &self.gone {
+        // It is not lost as long as it can be tried again.
+        if let Some(gone) = self.gone.as_ref().filter(|_| self.retry.is_none()) {
             gone.add(row);
         }
     }
@@ -384,10 +418,7 @@ impl Connection for Lane {
                 }
                 client.request_typed(method, &self.path, data).await
             };
-            let bytes = sent.map_err(|reason| {
-                plan.storage_error.get_or_init(|| reason);
-                Failure::Storage
-            })?;
+            let bytes = sent.map_err(|reason| plan.refuse(reason))?;
             Sample {
                 bytes,
                 latency_us: client.latency_us(),
@@ -443,7 +474,13 @@ pub(crate) fn note(
 ) -> Result<(), &'static str> {
     let whole = split::Settings::note(settings, op, kind);
     let notes = whole.map(|note| ("INFO", note)).into_iter();
-    let notes: Vec<_> = notes.chain(cells::note(settings, op)).collect();
+    let delay = &settings["item"]["output"]["delay"];
+    let delayed = !delay.is_null() && delay.as_f64() != Some(0.) && delay != "0";
+    let idle = (delayed && kind != StepKind::Pipeline).then(|| {
+        let text = "item.output.delay has no effect, as no other load gets the objects of this one";
+        ("INFO", text.to_owned())
+    });
+    let notes: Vec<_> = notes.chain(cells::note(settings, op)).chain(idle).collect();
     crate::artifacts::note(dir, id, &notes).map_err(|_| "cannot write the notes of the step")
 }
 
@@ -544,7 +581,15 @@ impl Workload for Step {
         record(self.metrics.meters(), shard, duration, result);
     }
     fn gives_up(&self) -> bool {
-        false
+        let Some(seen) = &self.plan.fail_rate else {
+            return false;
+        };
+        let rates = self.metrics.last_rates();
+        let exceeded = rates[1] > rates[0];
+        if exceeded {
+            seen.get_or_init(|| rates);
+        }
+        exceeded
     }
     fn byte_progress(&self) -> Option<spt_engine::ByteProgress> {
         let limit = self.byte_limit?;

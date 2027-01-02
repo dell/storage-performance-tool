@@ -613,10 +613,7 @@ impl MixedLane {
                     .await
             };
             Sample {
-                bytes: sent.map_err(|reason| {
-                    plan.storage_error.get_or_init(|| reason);
-                    Failure::Storage
-                })?,
+                bytes: sent.map_err(|reason| plan.refuse(reason))?,
                 latency_us: client.latency_us(),
                 first_byte_us: Some(client.ttfb_us()),
             }

@@ -391,6 +391,15 @@ impl StepMetrics {
         })
     }
 
+    /// How many operations of the whole step succeed, and how many fail, in a
+    /// second, as the rows of the step have it for the last one.
+    pub fn last_rates(&self) -> [f64; 2] {
+        self.operations().fold([0.; 2], |[success, failed], m| {
+            let last = m.state.lock().unwrap().rates.last;
+            [success + last.success, failed + last.failed]
+        })
+    }
+
     /// The successful operations of some types.
     pub fn successes(&self, of: impl Fn(OpType) -> bool) -> u64 {
         let wanted = self.operations().filter(|m| of(m.op_type));

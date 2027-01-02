@@ -431,6 +431,10 @@ pub(crate) struct Lane<C> {
     carrier: C,
     plan: Arc<Plan>,
     rng: fastrand::Rng,
+    /// The operation that drew its cells last, and what it drew them from. If
+    /// that is tried again, it needs the same ones, as the storage may have
+    /// what was sent before.
+    drew: Option<(u64, fastrand::Rng)>,
     path: String,
     version: String,
     /// What the object becomes a copy of, and its version.
@@ -488,6 +492,10 @@ impl<C: Carrier> Lane<C> {
         let found = plan.items.state(row, path, stamped);
         let (state, stamp) = found.map_err(Failure::Fatal)?;
         self.stamp = stamp;
+        match &self.drew {
+            Some((last, rng)) if *last == index => self.rng = rng.clone(),
+            _ => self.drew = Some((index, self.rng.clone())),
+        }
         let draw = |below| self.rng.u64(..below);
         let (spans, range) = (&mut self.spans, &mut self.range);
         let chosen = cells
@@ -625,11 +633,7 @@ impl<C: Carrier> Connection for Lane<C> {
         let unfinished = Unfinished(&plan, index, row);
         let updates = plan.op == OpType::Update;
         let cells = plan.cells.as_ref().expect("a load with cells");
-        let refused = |reason| {
-            plan.storage_error.get_or_init(|| reason);
-            Failure::Storage
-        };
-        let opened = opened.map_err(|reason| refused(RequestError::NoRange(reason)))?;
+        let opened = opened.map_err(|reason| plan.refuse(RequestError::NoRange(reason)))?;
         let sample = if let Some(files) = &plan.files {
             let work = Work {
                 state: change.map_or(state, |change| state.after(&change)),
@@ -658,7 +662,7 @@ impl<C: Carrier> Connection for Lane<C> {
             }
         } else {
             let sent = self.request(&state, updates, opened).await;
-            let bytes = sent.map_err(refused)?;
+            let bytes = sent.map_err(|reason| plan.refuse(reason))?;
             plan.keep_version(index, row, &mut self.path, &self.version);
             let [latency_us, first_byte_us] = self.carrier.times();
             Sample {
@@ -684,6 +688,13 @@ impl<C: Carrier> Connection for Lane<C> {
     }
 }
 
+impl<C: Carrier> super::retry::Repeating for Lane<C> {
+    fn leave(&mut self) {
+        self.turn = None;
+        self.carrier.leave();
+    }
+}
+
 /// A load with such operations, on any route.
 pub(crate) struct Parted<W>(pub Arc<W>, pub Arc<Plan>);
 
@@ -694,6 +705,7 @@ impl<W: Workload<Client: Carrier>> Workload for Parted<W> {
             carrier: self.0.connect(shard, lane)?,
             plan: self.1.clone(),
             rng: fastrand::Rng::new(),
+            drew: None,
             path: String::with_capacity(128),
             version: String::new(),
             source: Default::default(),

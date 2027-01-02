@@ -4,6 +4,7 @@ An example runs against a small server, or SPT refuses it for the reason given
 here. Only times, numbers and sizes are smaller than in the files.
 """
 
+import json
 import os
 import re
 import subprocess
@@ -24,8 +25,7 @@ VERIFICATION = [f"engine/core/spt-base/doc/usage/input/scenarios/s3_integrity_{n
 ROBOT = "engine/extensions/storage-drivers/{}/src/test/robot/api/storage/data/"
 # Not there yet.
 AGAIN = "use a fresh step id"
-FINISH = "native runs require load.op.wait.finish"
-UNLIMITED = "invalid concurrency"
+UNLIMITED = "storage.driver.limit.concurrency=0, for no limit, is unavailable"
 
 CASES = {}
 
@@ -58,7 +58,9 @@ def example(path, steps=(), refused=None, shorter=(), args=(), endless=False, mo
         assert r.code == (1 if refused or endless or damaged else 0), (r.code, r.output)
         for text in [refused or "", "run cancelled" if endless else ""]:
             assert text in r.output, r.output
-        done = [r.custody(step) for step in range(len(r.steps))]
+        done = [json.loads((step / "custody.json").read_text()) for step in r.steps]
+        # Some steps do not wait for their last operations.
+        assert all(step["unresolved"] == step.get("cut", 0) for step in done), done
         found = [step["accepted"] for step in done]
         if endless and not steps:
             # How many steps have begun depends on the host.
@@ -152,8 +154,8 @@ scenario("types/additional/copy_load_using_env_vars", [20], objects=copies.store
          env={"ITEM_INPUT_FILE": "", "ITEM_INPUT_PATH": "/fixture", "ITEM_OUTPUT_PATH": "/other/dst"})
 scenario("types/additional/load_type", [None] * 5,
          env={**ITEMS, "FIRST_STEP_DURATION_LIMIT": "1s", "UPDATE_RANDOM_RANGES_COUNT": "2"}, **PARTS)
-# It has a setting that v5 does not know either.
-scenario("types/additional/update_and_read_variants", refused="unknown configuration option", env={**ITEMS, "FIRST_STEP_COUNT_LIMIT": "20"})
+# The last step compares the objects with a list from before they changed.
+scenario("types/additional/update_and_read_variants", [20, 20, 20, 20, 0], damaged=20, env={**ITEMS, "FIRST_STEP_COUNT_LIMIT": "20"}, **PARTS)
 scenario("types/parallel_shell_commands", more=shown("Hello world!"))
 scenario("types/pipeline", [None], shorter=[("5m", "2s")], more=handed_on)
 scenario("types/pipeline_with_delay_using_env_vars", [None], endless=4, shorter=[('"1m"', '"1s"')], env=ZONES,
@@ -165,15 +167,12 @@ scenario("s3_list_benchmark", [1], storage=listing.Storage,
               "S3_ACCESS_KEY": "fixture", "LIST_CONCURRENCY": "4"},
          objects={f"/fixture/{i:03}": [("", b"x", {})] for i in range(300)})
 
-for kind, name in [("implementations/s3", "s3"), ("implementations/swift", "swift"), ("protocols/fs", "fs")]:
+for kind in "implementations/s3", "implementations/swift", "protocols/fs":
     place = ROBOT.format(kind)
-    finish = FINISH if "s3" in kind else None
-    example(place + "copy_using_input_path.js", [] if finish else [None] * 2, refused=finish, env=COPY, shorter=[("3m", "1s")],
-            by=copies.Run)
-    example(place + "custom_headers.js", refused=finish, endless=False if finish else 1)
+    example(place + "copy_using_input_path.js", [None] * 2, env=COPY, shorter=[("3m", "1s")], by=copies.Run)
+    example(place + "custom_headers.js", endless=1)
     for way in ["read", "update"]:
-        example(place + way + "_multiple_random_byte_ranges.js", refused=finish, endless=False if finish else 1,
-                env={**ITEMS, "RANDOM_BYTE_RANGE_COUNT": "2"})
+        example(place + way + "_multiple_random_byte_ranges.js", endless=1, env={**ITEMS, "RANDOM_BYTE_RANGE_COUNT": "2"})
 example("engine/core/spt-base/src/test/robot/api/remote/data/scenario_dummy.js", endless=1)
 example("cli/internal/replay/testdata/backlog/js_processbuilder_noload.js", files={"ssh": "#!/bin/sh\necho ssh to $1\n"},
         env={"CLIENT": "client.example", "BUCKET": "fixture", "PATH": f".:{os.defpath}"}, more=shown("ssh to client.example"))

@@ -90,7 +90,7 @@ impl Workload for Work {
     }
 
     fn gives_up(&self) -> bool {
-        false
+        self.step.gives_up()
     }
 
     fn tick(&self, in_flight: u64, exhausted: bool) -> Result<(), String> {

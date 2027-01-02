@@ -25,6 +25,28 @@ impl Error {
     pub fn is_interrupted(&self) -> bool {
         self.reason.kind() == io::ErrorKind::Interrupted
     }
+
+    /// Whether the same operation can end well later. As in v5, it cannot if
+    /// the file is not there, or SPT may not use it, or has no space.
+    pub fn may_pass(&self) -> bool {
+        use io::ErrorKind::*;
+        let lasts = matches!(
+            self.reason.kind(),
+            Interrupted
+                | NotFound
+                | PermissionDenied
+                | ReadOnlyFilesystem
+                | StorageFull
+                | QuotaExceeded
+                | FileTooLarge
+                | IsADirectory
+                | NotADirectory
+                | InvalidInput
+                | InvalidFilename
+        );
+        // Nor can other content change by itself.
+        !lasts && self.act != "verify"
+    }
 }
 
 impl fmt::Display for Error {
@@ -363,6 +385,26 @@ mod tests {
             .to_string();
         assert!(text.starts_with(&format!("cannot open {path}: ")), "{text}");
         assert_eq!(create(path, &mut pieces(&[]), &go).unwrap(), 0);
+    }
+
+    #[test]
+    fn some_failures_can_pass() {
+        let error = |kind: io::ErrorKind, act| Error {
+            act,
+            path: "a".into(),
+            reason: kind.into(),
+        };
+        for (kind, passes) in [
+            (io::ErrorKind::NotFound, false),
+            (io::ErrorKind::PermissionDenied, false),
+            (io::ErrorKind::StorageFull, false),
+            (io::ErrorKind::IsADirectory, false),
+            (io::ErrorKind::TimedOut, true),
+            (io::ErrorKind::Other, true),
+        ] {
+            assert_eq!(error(kind, "open").may_pass(), passes, "{kind}");
+        }
+        assert!(!error(io::ErrorKind::Other, "verify").may_pass());
     }
 
     #[test]

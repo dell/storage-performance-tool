@@ -49,6 +49,8 @@ impl Counts {
 pub(crate) enum Requests {
     /// The last one of an operation decides about it. As many have failed.
     Repeated(u64),
+    /// Likewise, and they can use RDMA. Each operation that has failed had one.
+    Retried(u64),
     /// Each operation has one over HTTP, except some that failed before. So
     /// many have failed.
     Single(u64),
@@ -85,6 +87,14 @@ pub(crate) fn agree(
             (succeeded, failed) == (c.accepted, others)
                 && unresolved <= c.unresolved
                 && unfinished <= left
+        }
+        // The stop can interrupt one that was not the first of its operation,
+        // which has failed then.
+        Some(Requests::Retried(others)) => {
+            (succeeded, failed) == (c.accepted, others)
+                && others >= c.failed
+                && unresolved <= c.unresolved
+                && interrupted <= c.unattempted.saturating_add(c.failed)
         }
         // The step can end between a failed connection and the claim of its
         // operation, which then counts as one that nobody tried.
@@ -303,4 +313,33 @@ pub(crate) fn idle(run: i64, id: &str, loads: &[(usize, Arc<Paths>)]) -> io::Res
         total.attempts() == 0
     })?;
     Ok(file)
+}
+
+#[test]
+fn requests_of_repeated_operations_add_up() {
+    let totals = |accepted, failed, unattempted, unresolved| CustodyTotals {
+        selected: accepted + failed + unattempted + unresolved,
+        accepted,
+        failed,
+        unattempted,
+        unresolved,
+        ..CustodyTotals::default()
+    };
+    let agrees = |sums, totals: &CustodyTotals, n| agree(sums, totals, Some(Requests::Retried(n)));
+    // Two operations have failed at last, and some of the others at first.
+    let ended = totals(10, 2, 0, 0);
+    assert!(agrees([10, 7, 0, 0], &ended, 7));
+    assert!(!agrees([10, 7, 0, 0], &ended, 6));
+    assert!(
+        !agrees([10, 1, 0, 0], &ended, 1),
+        "a failure without a request"
+    );
+    assert!(!agrees([9, 7, 0, 0], &ended, 7));
+    // The stop has interrupted the last attempts of two operations. These have
+    // failed before.
+    assert!(agrees([10, 7, 2, 0], &ended, 7));
+    assert!(!agrees([10, 7, 3, 0], &ended, 7));
+    assert!(agrees([10, 7, 3, 0], &totals(10, 2, 1, 0), 7));
+    assert!(agrees([10, 7, 0, 1], &totals(10, 2, 0, 1), 7));
+    assert!(!agrees([10, 7, 0, 1], &ended, 7));
 }

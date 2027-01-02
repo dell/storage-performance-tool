@@ -8,6 +8,7 @@ use std::sync::{
     Arc,
     atomic::{AtomicUsize, Ordering::Relaxed},
 };
+use std::time::Instant;
 
 /// A lane that knows its object.
 pub(crate) trait Located: Connection {
@@ -88,6 +89,10 @@ impl<C: Located> Connection for Lane<C> {
             self.sort();
         }
         failed
+    }
+
+    fn began(&self) -> Option<Instant> {
+        self.lane.began()
     }
 }
 

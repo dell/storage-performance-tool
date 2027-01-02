@@ -5,6 +5,7 @@ use crate::driver::{
     cells::Parted,
     paths::Bound,
     ranges::Ranged,
+    retry::{Repeating, Retrying},
     stages::{Stage, Staged, Weights},
 };
 use spt_engine::{Control, Limits, Report};
@@ -122,12 +123,24 @@ impl Load {
             return by_bucket::run(&self.step, work, limits, control);
         }
         if plan.cells.is_some() {
-            let work = Arc::new(Parted(work, plan.clone()));
+            return self.single(Arc::new(Parted(work, plan)), control);
+        }
+        self.single(work, control)
+    }
+
+    /// Run `work`, which does one thing with each object.
+    fn single<W>(&self, work: Arc<W>, control: Control) -> Result<Report, String>
+    where
+        W: Workload<Client: Repeating>,
+    {
+        let plan = self.step.plan.clone();
+        if plan.retry.is_some() {
+            let work = Arc::new(Retrying(work, plan.clone()));
             let work = Arc::new(Staged(work, plan));
-            return by_bucket::run(&self.step, work, limits, control);
+            return by_bucket::run(&self.step, work, self.limits, control);
         }
         let work = Arc::new(Staged(work, plan));
-        by_bucket::run(&self.step, work, limits, control)
+        by_bucket::run(&self.step, work, self.limits, control)
     }
 }
 
@@ -329,7 +342,7 @@ impl PreparedStep {
                     .transpose()?,
             };
             if let Some(file) = file {
-                load.plan.list(file, load.repeats);
+                load.plan.list(file, load.once);
             }
         }
         let paths: Vec<_> = (loads.iter())
@@ -527,6 +540,8 @@ impl Loads<'_> {
             if let Some(client) = &load.step.client {
                 artifacts::note(self.dir, &load.id, &client.summary())?;
             }
+            let notes = load.step.plan.explain(report, load.limits.fail_limit);
+            artifacts::note(self.dir, &load.id, &notes)?;
             if let Some(reason) = load.step.plan.first_error() {
                 let failed = report.totals.failed;
                 let text =

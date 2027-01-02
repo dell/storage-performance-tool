@@ -56,8 +56,10 @@ struct Load {
     ops: Vec<OpType>,
     concurrency: usize,
     output: Option<PathBuf>,
-    /// It can work on an object more than once, and lists it only once.
+    /// It can work on an object more than once.
     repeats: bool,
+    /// That, and it lists each of them once.
+    once: bool,
     /// It repeats them as often as its count or size says, however long that
     /// takes.
     endless: bool,
@@ -67,6 +69,8 @@ struct Load {
     splits: bool,
     /// Its operations do so on a bound route.
     cells: bool,
+    /// It tries failed operations again.
+    retries: bool,
     /// For each participant, the names that it generates for objects which the
     /// step changes, and how many.
     names: Vec<(Names, Option<u64>)>,
@@ -269,10 +273,12 @@ impl<'a> DistributedStep<'a> {
                         concurrency: load.limits.concurrency,
                         output: load.output.clone(),
                         repeats: load.recycle && load.items.has_inventory(),
+                        once: load.recycle && load.items.has_inventory() && !load.duplicates,
                         endless: load.recycle && load.limits.duration.is_none(),
                         range: load.ranges,
                         splits: load.split.is_some(),
                         cells: load.cells.is_some(),
+                        retries: load.retries.is_some(),
                         names: Vec::new(),
                         disabled: load.is_disabled(),
                         paths: Vec::new(),

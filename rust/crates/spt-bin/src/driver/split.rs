@@ -118,14 +118,22 @@ impl Plan {
     /// Those of a load that counts them.
     pub fn requests(&self) -> Option<evidence::Requests> {
         if let Some(cells) = &self.cells {
-            return Some(evidence::Requests::Single(cells.sent.requests().failed));
+            let failed = cells.sent.requests().failed;
+            return Some(match self.retry {
+                Some(_) => evidence::Requests::Repeated(failed),
+                None => evidence::Requests::Single(failed),
+            });
+        }
+        if let Some(retry) = &self.retry {
+            return Some(evidence::Requests::Retried(retry.failed()));
         }
         let split = self.split.as_ref()?;
         Some(evidence::Requests::Parts(split.sent.requests()))
     }
 }
 
-/// The requests of a load whose settings ask for parts. If all its objects are
+/// The requests of a load that can have several for an operation, or whose
+/// settings ask for parts. If all its objects are
 /// too small for that, each operation was one request. With `paths`, they also
 /// have to agree with what those have counted.
 pub(crate) fn requests(
@@ -136,6 +144,18 @@ pub(crate) fn requests(
 ) -> Option<Requests> {
     if let Some(cells) = plan.cells.as_ref().filter(|_| paths) {
         return Some(cells.sent.requests());
+    }
+    if let Some(retry) = plan
+        .retry
+        .as_ref()
+        .filter(|_| paths || plan.parts.is_some())
+    {
+        let moves = |op| matches!(op, OpType::Create | OpType::Read);
+        return Some(Requests {
+            succeeded: totals.accepted,
+            failed: retry.failed(),
+            payloads: metrics.successes(|op| plan.parts.map_or(moves(op), |s| s.moves(op))),
+        });
     }
     let settings = plan.parts?;
     Some(match &plan.split {
@@ -1061,11 +1081,10 @@ impl<C: Carrier + by_bucket::Located> Lane<C> {
             shared.record(choice, &object.path, self.shard, duration, sample);
             desk.end(sample.is_some());
         }
-        if let Err(Some((failure, reason))) = result {
-            plan.storage_error.get_or_init(|| reason);
-            if let Failure::Fatal(reason) = failure {
-                desk.fail(reason);
-            }
+        if let Err(Some(trouble)) = result
+            && let Failure::Fatal(reason) = plan.blame(trouble)
+        {
+            desk.fail(reason);
         }
         if end.early {
             return;
