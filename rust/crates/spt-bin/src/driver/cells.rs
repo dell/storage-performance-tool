@@ -431,10 +431,12 @@ pub(crate) struct Lane<C> {
     carrier: C,
     plan: Arc<Plan>,
     rng: fastrand::Rng,
-    /// The operation that drew its cells last, and what it drew them from. If
-    /// that is tried again, it needs the same ones, as the storage may have
-    /// what was sent before.
-    drew: Option<(u64, fastrand::Rng)>,
+    /// What the last operation drew its cells from, if the load tries operations
+    /// again. Such an attempt needs the same ones, as the storage may have what
+    /// was sent before.
+    drew: Option<fastrand::Rng>,
+    /// It is one.
+    again: bool,
     path: String,
     version: String,
     /// What the object becomes a copy of, and its version.
@@ -492,9 +494,11 @@ impl<C: Carrier> Lane<C> {
         let found = plan.items.state(row, path, stamped);
         let (state, stamp) = found.map_err(Failure::Fatal)?;
         self.stamp = stamp;
-        match &self.drew {
-            Some((last, rng)) if *last == index => self.rng = rng.clone(),
-            _ => self.drew = Some((index, self.rng.clone())),
+        if plan.retry.is_some() {
+            match &self.drew {
+                Some(rng) if self.again => self.rng = rng.clone(),
+                _ => self.drew = Some(self.rng.clone()),
+            }
         }
         let draw = |below| self.rng.u64(..below);
         let (spans, range) = (&mut self.spans, &mut self.range);
@@ -693,6 +697,10 @@ impl<C: Carrier> super::retry::Repeating for Lane<C> {
         self.turn = None;
         self.carrier.leave();
     }
+
+    fn attempt(&mut self, tries: u32) {
+        self.again = tries > 0;
+    }
 }
 
 /// A load with such operations, on any route.
@@ -706,6 +714,7 @@ impl<W: Workload<Client: Carrier>> Workload for Parted<W> {
             plan: self.1.clone(),
             rng: fastrand::Rng::new(),
             drew: None,
+            again: false,
             path: String::with_capacity(128),
             version: String::new(),
             source: Default::default(),

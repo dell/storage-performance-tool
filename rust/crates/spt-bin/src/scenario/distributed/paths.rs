@@ -340,7 +340,7 @@ fn transports(
     // object can be smaller than its inventory says, a created one cannot.
     let least = moved[0].checked_mul(rdma.threshold);
     // Nor does a copy, which is always over HTTP, need a buffer.
-    let copied = matches!(requests, Some(Requests::Single(_)));
+    let copied = requests.is_some_and(Requests::need_http);
     let created = !copied && !ops.contains(&OpType::Read) && ops.contains(&OpType::Create);
     let oversize = if created && rdma.threshold == 0 && !rdma.fallback {
         moved[1].checked_mul(LARGEST + 1)

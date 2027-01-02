@@ -278,7 +278,9 @@ impl Receipt {
             let proper = match &counts.requests {
                 // Each operation that succeeds has a request with data.
                 Some(of) if cells => [of.succeeded, of.payloads] == [counts.accepted; 2],
-                Some(_) => load.splits || retries,
+                // All others have failed.
+                Some(of) if retries => of.succeeded == counts.accepted,
+                Some(_) => load.splits,
                 None => !cells && !retries,
             };
             if !proper {

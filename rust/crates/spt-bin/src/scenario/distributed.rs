@@ -1052,7 +1052,7 @@ impl Collection {
             writeln!(errors, "{}", integrity::damage(corrupt, read))?;
         }
         if let Some(path) = self.created.as_ref().filter(|_| whole) {
-            mixed::conclude(dir, id, path, &row).map_err(io::Error::other)?;
+            mixed::conclude(dir, id, path, &row, totals.cut).map_err(io::Error::other)?;
         }
         // A protective Halt on surviving workers is not an operator stop.
         let state = if cancelled || (complete && stopped) {

@@ -1078,7 +1078,7 @@ impl ValidatedStep {
             && !loads.iter().any(|load| load.repeats)
             && let Some(last) = loads.last_mut()
         {
-            last.plan.items.end();
+            last.plan.items.end(last.plan.retry.is_some());
         }
         // A worker may have nothing for any of the weighted loads.
         if participant && loads.iter().all(|load| load.plan.items.is_empty()) {
@@ -1288,11 +1288,14 @@ impl ValidatedLoad {
             states: repeats && (renews || updates),
         };
         let alone = !place.handed() && !place.hands_over();
-        let items = match told {
+        let mut items = match told {
             _ if !alone => items,
             Told::NOTHING => items,
             told => items.share(0, told).remove(0),
         };
+        if retry.is_some() && alone {
+            items.hold();
+        }
         let mut listing = listing;
         let place = items.listed().filter(|_| integrity.is_none());
         let shards = place.and_then(|place| {
@@ -1511,7 +1514,7 @@ impl PreparedStep {
             artifacts::note(&directory, &id, &tables.introduction())
                 .map_err(|_| "cannot write the notes of the step")?;
         }
-        driver::note(&directory, &id, &redacted, plan.op, kind)?;
+        driver::note(&directory, &id, &redacted, plan.op, kind, false)?;
         let listing = evidence.as_ref().and_then(|e| e.listing.as_ref());
         if let Some((listing, client)) = listing.zip(client.as_ref()) {
             let notes = listing.seed(&client.apart(), limits.concurrency, cancel)?;
@@ -1672,7 +1675,7 @@ impl PreparedStep {
         }
         let mut final_row = step.row();
         if let Some(path) = created.filter(|_| whole && !cancelled && !shared) {
-            mixed::conclude(&step.directory, &id, &path, &final_row)?;
+            mixed::conclude(&step.directory, &id, &path, &final_row, report.cut)?;
         }
         if let Some(reason) = step.plan.first_error() {
             let text = format!("{failed} storage operations failed. First error: {reason}");

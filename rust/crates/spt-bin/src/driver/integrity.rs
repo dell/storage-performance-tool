@@ -424,7 +424,14 @@ impl Evidence {
         self.corrupt.load(Relaxed)
     }
 
-    fn failed(&self, record: &Record, seen: &Seen, verdict: &Verdict) -> Result<(), Failure> {
+    /// This `attempt` of an operation has found out that an object is damaged.
+    fn failed(
+        &self,
+        record: &Record,
+        seen: &Seen,
+        verdict: &Verdict,
+        attempt: u32,
+    ) -> Result<(), Failure> {
         let (Some(failures), Some(reason)) = (&self.failures, verdict.failure) else {
             return Ok(());
         };
@@ -452,7 +459,7 @@ impl Evidence {
                 &expected.map_or(String::new(), |e| e.size.to_string()),
                 &verdict.actual.size.to_string(),
                 "",
-                "1",
+                &attempt.to_string(),
             ],
         );
         failures
@@ -943,6 +950,8 @@ pub(crate) struct Checker {
     shard: usize,
     hashing: Hashing,
     part: Option<Part>,
+    /// That of the operation. The first one is 1.
+    pub attempt: u32,
 }
 
 impl Drop for Checker {
@@ -959,6 +968,7 @@ impl Checker {
             shard,
             hashing: Hashing::default(),
             part: None,
+            attempt: 1,
         }
     }
 
@@ -1146,7 +1156,8 @@ impl Checker {
             // The engine records the failed operation right after this, even
             // if its row cannot be written.
             self.step.mark_corrupt(self.shard, path);
-            self.evidence.failed(record, &seen, &verdict)?;
+            let attempt = self.attempt;
+            self.evidence.failed(record, &seen, &verdict, attempt)?;
             return Err(Failure::Storage);
         }
         if let Some(reason) = damage {

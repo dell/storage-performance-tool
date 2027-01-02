@@ -46,18 +46,33 @@ pub(crate) fn warn(step: &Path, id: &str, warning: &str) -> Result<(), String> {
 }
 
 /// Say where the objects are that the finished step created. `rows` are its
-/// results.
-pub(crate) fn conclude(step: &Path, id: &str, file: &Path, rows: &Value) -> Result<(), String> {
+/// results, and nobody knows how `left` other operations ended.
+pub(crate) fn conclude(
+    step: &Path,
+    id: &str,
+    file: &Path,
+    rows: &Value,
+    left: u64,
+) -> Result<(), String> {
     let created = rows
         .as_array()
         .and_then(|rows| rows.iter().find(|row| row["op_type"] == "CREATE"))
         .and_then(|row| row["operations"]["success_count"].as_u64())
         .unwrap_or_default();
-    let text = format!(
-        "{id}: \"{}\" lists all {created} items the step created",
-        file.display()
-    );
-    crate::artifacts::log(step, "messages.log", SOURCE, [("INFO", text)])
+    let file = file.display();
+    let line = match left {
+        0 => (
+            "INFO",
+            format!("{id}: \"{file}\" lists all {created} items the step created"),
+        ),
+        _ => (
+            "WARN",
+            format!(
+                "{id}: \"{file}\" lists the {created} items the step is known to have created. It left {left} operations without waiting for their end, which can have created others"
+            ),
+        ),
+    };
+    crate::artifacts::log(step, "messages.log", SOURCE, [line])
         .map_err(|_| "cannot write the notes of the step".into())
 }
 

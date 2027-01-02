@@ -53,7 +53,7 @@ pub(crate) struct Retry {
     failed: AtomicU64,
     /// Those after which there was another one, and why the first of them has
     /// failed.
-    repeated: AtomicU64,
+    followed: AtomicU64,
     first: OnceLock<String>,
 }
 
@@ -65,7 +65,7 @@ impl Retry {
             pace: Pace::take(limits),
             closed: watch::Sender::new(false),
             failed: AtomicU64::new(0),
-            repeated: AtomicU64::new(0),
+            followed: AtomicU64::new(0),
             first: OnceLock::new(),
         }
     }
@@ -77,19 +77,21 @@ impl Retry {
     /// For the log of the step.
     pub fn summary(&self) -> Option<crate::artifacts::Note> {
         let first = self.first.get()?;
-        let repeated = self.repeated.load(Relaxed);
+        let followed = self.followed.load(Relaxed);
         let text = format!(
-            "{repeated} operations failed and were tried again (load.op.retry). The first one failed with: {first}"
+            "{followed} attempts failed after which an operation was tried again (load.op.retry). The first one failed with: {first}"
         );
         Some(("WARN", text))
     }
 
-    /// `false` if the step stops before the end of `wait`.
-    async fn unless_over(&self, wait: impl Future<Output = ()>) -> bool {
+    /// `false` if the step stops before the end of `wait`, or has no object left
+    /// that it could use.
+    async fn unless_over(&self, plan: &Plan, wait: impl Future<Output = ()>) -> bool {
         let mut closed = self.closed.subscribe();
         tokio::select! {
             biased;
             _ = closed.wait_for(|closed| *closed) => false,
+            () = plan.is_used_up() => false,
             () = wait => true,
         }
     }
@@ -130,11 +132,19 @@ impl Plan {
 pub(crate) trait Repeating: Located {
     /// There is no further attempt on the route that it has chosen.
     fn leave(&mut self);
+    /// Another attempt begins, after so many `tries` of the same operation.
+    fn attempt(&mut self, tries: u32);
 }
 
 impl<C: Carrier + Located> Repeating for C {
     fn leave(&mut self) {
         Carrier::leave(self);
+    }
+
+    fn attempt(&mut self, tries: u32) {
+        if let Some(checker) = self.checker() {
+            checker.attempt = tries.saturating_add(1);
+        }
     }
 }
 
@@ -166,23 +176,24 @@ impl<C: Repeating> Lane<C> {
             sleep(backoff(tries, fastrand::f64())).await;
             retry.pace.turn().await;
         };
-        if !retry.unless_over(wait).await {
+        if !retry.unless_over(&plan, wait).await {
             return None;
         }
+        self.lane.attempt(tries + 1);
         if !C::DEFER_CLAIM {
             self.began = Some(Instant::now());
             return Some(Ok(()));
         }
         while !self.lane.try_acquire() {
             let wait = sleep(Duration::from_millis(10));
-            if !retry.unless_over(wait).await {
+            if !retry.unless_over(&plan, wait).await {
                 return None;
             }
         }
         self.began = Some(Instant::now());
         let mut ready = Ok(());
         let prepare = async { ready = self.lane.prepare(index).await };
-        if !retry.unless_over(prepare).await {
+        if !retry.unless_over(&plan, prepare).await {
             self.lane.leave();
             return None;
         }
@@ -252,6 +263,7 @@ impl<C: Repeating> Connection for Lane<C> {
     }
 
     async fn prepare(&mut self, index: u64) -> Result<(), Failure> {
+        self.lane.attempt(0);
         self.unready = self.lane.prepare(index).await.err();
         Ok(())
     }
@@ -267,7 +279,33 @@ impl<C: Repeating> Connection for Lane<C> {
     }
 
     async fn issue(&mut self, index: u64) -> Result<Sample, Failure> {
+        let result = self.perform(index).await;
+        self.plan.items.release(self.plan.row(index));
+        result
+    }
+
+    fn has_failed(&mut self) -> bool {
+        let Some(reason) = self.waiting.take() else {
+            return false;
+        };
+        self.plan.storage_error.get_or_init(|| reason);
+        // The engine may have dropped it while it prepared the next attempt.
+        self.lane.leave();
+        true
+    }
+
+    fn began(&self) -> Option<Instant> {
+        self.began
+    }
+}
+
+impl<C: Repeating> Lane<C> {
+    /// Try until the operation has succeeded, or cannot do so any more.
+    async fn perform(&mut self, index: u64) -> Result<Sample, Failure> {
         (self.settled, self.began) = (false, None);
+        if !C::DEFER_CLAIM {
+            self.lane.attempt(0);
+        }
         let mut ready = self.unready.take().map_or(Ok(()), Err);
         let mut tries = 0;
         loop {
@@ -290,25 +328,11 @@ impl<C: Repeating> Connection for Lane<C> {
                 return Err(Failure::Storage);
             };
             if let Some((retry, reason)) = self.plan.retry.as_ref().zip(self.waiting.take()) {
-                retry.repeated.fetch_add(1, Relaxed);
+                retry.followed.fetch_add(1, Relaxed);
                 retry.first.get_or_init(|| reason);
             }
             (ready, tries) = (next, tries + 1);
         }
-    }
-
-    fn has_failed(&mut self) -> bool {
-        let Some(reason) = self.waiting.take() else {
-            return false;
-        };
-        self.plan.storage_error.get_or_init(|| reason);
-        // The engine may have dropped it while it prepared the next attempt.
-        self.lane.leave();
-        true
-    }
-
-    fn began(&self) -> Option<Instant> {
-        self.began
     }
 }
 

@@ -867,10 +867,13 @@ impl Items {
         }
     }
 
-    /// This load gets each object only once, and nobody needs it after that.
-    pub fn end(&mut self) {
+    /// This load gets each object only once, and nobody needs it after that. With
+    /// `again`, its operations can ask for theirs several times.
+    pub fn end(&mut self, again: bool) {
         self.ends = true;
-        if let Source::Shared(_, notes) = &mut self.source {
+        if let Source::Shared(_, notes) = &mut self.source
+            && !again
+        {
             notes
                 .versions
                 .iter_mut()
@@ -1012,6 +1015,21 @@ impl Items {
         notes.versions.iter().for_each(|known| known.forget(row));
         notes.sizes.iter().for_each(|known| known.forget(row));
         notes.states.iter().for_each(|known| known.forget(row));
+    }
+
+    /// Operations of this load, which shares the objects with no other one, can ask
+    /// for theirs several times until somebody calls [Self::release].
+    pub fn hold(&mut self) {
+        if let Source::Evaluated(_, evaluated) = &mut self.source {
+            evaluated.keep();
+        }
+    }
+
+    /// The operation on the object at `row` is over.
+    pub fn release(&self, row: u64) {
+        if let Source::Evaluated(_, evaluated) = &self.source {
+            evaluated.forget(row);
+        }
     }
 
     /// No load asks for the name of the object at `row` any more.

@@ -374,6 +374,8 @@ def other_routes_find_and_copy_too(run, work):
             r = run(copy(*args, prefix="a/"), objects=objects, **settings)
             assert r.code == 0 and r.done()[:2] == (24, 0) and (r.count["COPY"], r.count["LIST"]) == (24, 1), (args, r.output, r.says(), r.count)
             assert held(r, "/other/new/fixture/") == held(r, "/fixture/"), args
+            again = run(copy(*args, "--load-op-retry=true", prefix="a/"), objects=objects, mode=Has(copies=lambda number, path: 503 if number % 4 == 1 else None), **settings)
+            assert again.code == 0 and again.done()[:2] == (24, 0) and again.count["COPY"] > 24, (args, again.output, again.says(), again.count)
             assert len({address for kind, _, _, address in (entry for entry in r.log if entry[0] == "COPY")}) == (3 if args == chosen else 1), args
             r = run(engine("read", *args, prefix="a/"), objects=objects, **settings)
             assert r.code == 0 and r.done()[:2] == (24, 0) and r.count["LIST"] == 1, (args, r.output, r.says())

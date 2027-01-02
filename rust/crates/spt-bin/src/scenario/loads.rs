@@ -354,12 +354,14 @@ impl PreparedStep {
         let clients: Vec<_> = (loads.iter_mut())
             .map(|load| load.target.take().map(driver::Target::connect))
             .collect();
-        for (load, client) in loads.iter().zip(&clients) {
+        for (i, (load, client)) in loads.iter().zip(&clients).enumerate() {
             if let Some(client) = client {
                 artifacts::note(dir, &load.id, &client.introduction())
                     .map_err(|_| "cannot write the notes of the step")?;
             }
-            driver::note(dir, &load.id, &load.redacted, load.plan.op, kind)?;
+            let hands_over = kind == StepKind::Pipeline && i + 1 < loads.len();
+            let (settings, op) = (&load.redacted, load.plan.op);
+            driver::note(dir, &load.id, settings, op, kind, hands_over)?;
         }
         let settings: Vec<_> = (loads.iter())
             .map(|load| {

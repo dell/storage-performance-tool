@@ -777,13 +777,16 @@ With `load.op.retry`, an operation that has failed is tried again, up to
 - an RDMA transfer that the service declined or that took too long
 - with files, everything but a file that is missing, closed to SPT, full or no file
 
-All attempts of an operation use the same object, and an UPDATE sends the same ranges
-with the same data. Each waits for a random time first, up to 0.2 seconds before the second
+All attempts of an operation use the same object in the same version, and an UPDATE sends the
+same ranges with the same data. Each waits for a random time first, up to 0.2 seconds before the second
 attempt and up to one second later on, and for its turn if the load has a rate limit. The metrics
 count an operation once, when it succeeds or has failed for the last time, and its
-latency and duration are those of the last attempt. `messages.log` says how many
-attempts failed, and why the first one did. `errors.log` only has the operations that
-failed in the end. An operation that still waits when the step stops has failed.
+latency and duration are those of the last attempt (the duration of a
+[ranged read](#read-a-part-of-each-object) begins with the first one). `messages.log` says how many
+attempts failed that another one followed, and why the first did. `errors.log` only has the
+operations that failed in the end. An operation that still waits when the step stops, or when the
+load has no object left that it could repeat, has failed. An attempt that seems to have failed can
+have had its effect, so a bucket with versions can get several versions of an object.
 
 These settings are refused for mixed steps and for standalone deletes, as in v5, and for LIST,
 S3 tables and objects that SPT sends [in parts](#store-and-read-objects-in-parts). Requests
@@ -808,12 +811,15 @@ With `load.op.wait.finish=false` it does not. Those that a time or size limit cu
 are `unresolved` in `custody.json`, do not count in the metrics, and are no failure of the
 step. A load that ends because it has no more objects, or has reached its count, still waits for all.
 Metadata mode and standalone deletes refuse this setting, because they have to know what became
-of each object.
+of each object. The storage can still carry out what was left. So a list of the step, such as
+`put-remaining.csv` of a mixed step, can lack objects that were created, and `messages.log` warns
+about that after a mixed step.
 
 ### Change the order or the list
 
 - `load.op.shuffle` mixes the objects within each `load.batch.size` of them, for any
   load that has a list or makes new names. `spt run read --shuffle` does this for reads.
+  A mixed step has an order of its own, and `messages.log` says that this changes nothing there.
 - A load that repeats its objects lists each of them once in `item.output.file`. With
   `load.op.output.duplicates=true` it has a row for every successful operation. Loads that change data
   and metadata mode refuse this, as nobody could use such a list afterwards, and so does a load

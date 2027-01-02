@@ -125,14 +125,15 @@ impl Plan {
     pub fn explain(&self, report: &spt_engine::Report, limit: Option<u64>) -> Vec<Note> {
         let failed = report.totals.failed;
         let stopped = (report.stop == Stop::FailureLimit).then(|| {
-            let counted = limit.filter(|limit| failed > *limit);
+            // Nobody asks for the rates once there are too many.
             let rates = self.fail_rate.as_ref().and_then(|seen| seen.get());
-            match (counted, rates) {
-                (Some(limit), _) => format!(
-                    "the step stopped as {failed} operations failed, more than load.op.limit.fail.count={limit} allows"
-                ),
-                (None, Some([success, failed])) => format!(
+            let counted = limit.filter(|limit| failed > *limit);
+            match (rates, counted) {
+                (Some([success, failed]), _) => format!(
                     "the step stopped as more operations failed ({failed:.3} per second) than succeeded ({success:.3}), which load.op.limit.fail.rate=true does not allow"
+                ),
+                (None, Some(limit)) => format!(
+                    "the step stopped as {failed} operations failed, more than load.op.limit.fail.count={limit} allows"
                 ),
                 (None, None) => "the step stopped as another load reached a limit for failures".into(),
             }
@@ -464,22 +465,28 @@ impl Connection for Lane {
 }
 
 /// Say in the log in `dir` what a load with these settings does not do although
-/// they ask for it.
+/// they ask for it. It can hand its objects over to another one.
 pub(crate) fn note(
     dir: &Path,
     id: &str,
     settings: &Value,
     op: OpType,
     kind: StepKind,
+    hands_over: bool,
 ) -> Result<(), &'static str> {
     let whole = split::Settings::note(settings, op, kind);
     let notes = whole.map(|note| ("INFO", note)).into_iter();
     let delay = &settings["item"]["output"]["delay"];
     let delayed = !delay.is_null() && delay.as_f64() != Some(0.) && delay != "0";
-    let idle = (delayed && kind != StepKind::Pipeline).then(|| {
-        let text = "item.output.delay has no effect, as no other load gets the objects of this one";
-        ("INFO", text.to_owned())
-    });
+    let idle = (delayed && !hands_over).then_some(
+        "item.output.delay has no effect, as no other load gets the objects of this one",
+    );
+    // As in v5.
+    let ordered = (kind == StepKind::Mixed && settings["load"]["op"]["shuffle"] == true).then_some(
+        "load.op.shuffle has no effect on a mixed step, which always reads and deletes in a random order, and creates objects in the order of their names",
+    );
+    let idle = [idle, ordered].into_iter().flatten();
+    let idle = idle.map(|text| ("INFO", text.to_owned()));
     let notes: Vec<_> = notes.chain(cells::note(settings, op)).chain(idle).collect();
     crate::artifacts::note(dir, id, &notes).map_err(|_| "cannot write the notes of the step")
 }
