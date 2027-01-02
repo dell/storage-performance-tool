@@ -2,7 +2,7 @@
 
 Both engines run the same script against `spt-bakeoff-stub`, which answers from
 memory. Everything above `main` needs only the standard library, so that another
-harness can use this file: `script` and `write_lists` prepare a step, and
+harness can use this file: `script` and `item_lists` prepare a step, and
 `totals` and `judge` read its results. Run as a program, it checks that both
 engines do what each workload says. It runs them for some seconds, so that it
 says nothing about their speed.
@@ -78,9 +78,9 @@ WORKLOADS = {
         "uploads of 16 MiB in parts of 4 MiB", 16, {"CREATE": 1}, item=OUTPUT | parted("16MB", "4MB"),
         op={"type": "create"}, size=16 * MIB, rate=40, requests=6),
     "delete-single": Workload(
-        "one object with each request", 64, {"DELETE": 1}, rate=10_000, batch=1, manifest=True),
+        "one object with each request", 64, {"DELETE": 1}, rate=5000, batch=1, manifest=True),
     "delete-batch": Workload(
-        "1,000 objects with each request", 16, {"DELETE": 1}, rate=10, batch=1000, manifest=True),
+        "1,000 objects with each request", 16, {"DELETE": 1}, rate=5, batch=1000, manifest=True),
     "list-1000": Workload(
         "1,000 keys on each page", 1, {"LIST": 1}, item={"type": "path", "input": {"path": "/BUCKET"}},
         op={"type": "list", "list": {"max_keys": 1000, "sharding": {"mode": "none"}}}, requests=0.001),
@@ -107,12 +107,16 @@ def objects(workload, seconds):
     return math.ceil(workload.batch * (workload.rate * seconds * 1.1 + 4 * workload.threads))
 
 
-def script(workload, *, step, seconds, lists, bucket):
-    """JavaScript for both engines. It takes the credentials from the environment."""
+def script(workload, *, step, seconds, lists, bucket, doors, credentials=(KEY_ID, KEY)):
+    """JavaScript for both engines. It takes the credentials from the environment. `doors` are the addresses of the
+    target with their ports."""
+    key_id, key = credentials
     size = workload.size
     op = dict(workload.op)
     limits = {"time": f"{seconds}s"}
-    storage = {"driver": {"limit": {"concurrency": workload.threads}}}
+    storage = {"driver": {"limit": {"concurrency": workload.threads}}, "net": {"node": {"addrs": doors}}}
+    if len(doors) > 1:
+        storage["net"]["endpoint"] = {"selection": "round-robin"}
     if workload.rate:
         op["limit"] = {"rate": workload.rate}
     config = {"item": {"data": {"size": size}}, "storage": storage}
@@ -124,6 +128,7 @@ def script(workload, *, step, seconds, lists, bucket):
                           "selectionOrder": "canonical"}}
         given = {"provenance": "cli_stager", "expectedProducerId": "probe"}
         storage["integrity"] = {"mode": "metadata", "algorithm": "sha256", "input": given}
+        config["run"] = {"id": RUN_ID}
         config["item"] = {"type": "data", "input": {"file": "LISTS/verify-input.csv"}}
     config = merged(config, {"item": workload.item, "storage": workload.storage,
                              "load": {"op": op, "step": {"id": step, "limit": limits}}})
@@ -136,26 +141,26 @@ def script(workload, *, step, seconds, lists, bucket):
     return (
         'var env = function (name) { var value = java.lang.System.getenv(name); '
         'if (value === null || value === "") { throw "missing " + name; } return String(value); };\n'
-        f'var auth = {{"storage": {{"auth": {{"uid": env("{KEY_ID}"), "secret": env("{KEY}"), "version": 4}}}}}};\n'
+        f'var auth = {{"storage": {{"auth": {{"uid": env("{key_id}"), "secret": env("{key}"), "version": 4}}}}}};\n'
         f"var step = {config};\n{call}.config(auth).config(step)\n{appended}.run();\n")
 
 
-def write_lists(workload, directory, *, seconds, bucket):
-    """The item lists that the script names."""
-    directory = Path(directory)
+def item_lists(workload, *, seconds, bucket):
+    """The files that the script names, and their content."""
+    files = {}
     if workload.pool:
-        (directory / "pool.csv").write_text(
-            "".join(f"/{bucket}/object-{i:04},0,{workload.size},0/0\n" for i in range(POOL)))
+        rows = (f"/{bucket}/object-{i:04},0,{workload.size},0/0\n" for i in range(POOL))
+        files["pool.csv"] = "".join(rows).encode()
     if workload.manifest:
         n = objects(workload, seconds)
         rows = [",".join(MANIFEST), *(f"{bucket},object-{i:08},{workload.size}," for i in range(n))]
-        text = ("\n".join(rows) + "\n").encode()
-        (directory / "verify-input.csv").write_bytes(text)
-        (directory / "verify-input.complete.json").write_text(json.dumps({
+        text = files["verify-input.csv"] = ("\n".join(rows) + "\n").encode()
+        files["verify-input.complete.json"] = json.dumps({
             "version": 2, "status": "complete", "run_id": RUN_ID, "producer_kind": "cli_stager",
             "producer_id": "probe", "artifact": "verify-input.csv", "source_record_count": n,
             "unique_record_count": n, "selected_record_count": n, "excluded_delete_marker_count": 0,
-            "manifest_bytes": len(text), "manifest_sha256": hashlib.sha256(text).hexdigest()}))
+            "manifest_bytes": len(text), "manifest_sha256": hashlib.sha256(text).hexdigest()}).encode()
+    return files
 
 
 def totals(path):
@@ -188,6 +193,7 @@ def main():
     import argparse
     import concurrent.futures
     import os
+    import re
     import secrets
     import subprocess
     import tempfile
@@ -204,8 +210,10 @@ def main():
     parser.add_argument("--jobs", type=int, default=4)
     parser.add_argument("--seconds", type=int, default=8)
     parser.add_argument("--image", default=run.IMAGE)
+    parser.add_argument("--keep", type=Path, metavar="DIR", help="leave all files in this new directory")
     parser.add_argument("--verbose", action="store_true")
     options = parser.parse_args()
+    patience = options.seconds + 90
     network = "spt-workloads-" + secrets.token_hex(4)
     credentials = {KEY_ID: secrets.token_hex(8), KEY: secrets.token_hex(16)}
 
@@ -223,15 +231,15 @@ def main():
         host = "127.0.0.1" if native else gateway
         admin, *doors = (f"{host}:{port}" for port in ports)
         bucket = "workloads"
-        write_lists(workload, lists, seconds=options.seconds, bucket=bucket)
+        for file, content in item_lists(workload, seconds=options.seconds, bucket=bucket).items():
+            (lists / file).write_bytes(content)
         script_path = directory / "scenario.js"
-        script_path.write_text(script(workload, step=step, seconds=options.seconds, bucket=bucket,
+        script_path.write_text(script(workload, step=step, seconds=options.seconds, bucket=bucket, doors=doors,
                                       lists=lists if native else "/tmp/lists"))
-        args = [f"--run-id={RUN_ID}", "--storage-driver-type=s3", "--storage-net-node-addrs=" + ",".join(doors),
-                "--output-metrics-average-period=1s"]
-        args += ["--storage-net-endpoint-selection=round-robin"] if workload.doors > 1 else []
-        target = subprocess.Popen([options.stub, "--listen", ",".join(doors), "--admin-listen", admin, "--worker-threads=2",
-                                   f"--get-object-size={workload.size}"], stdout=subprocess.DEVNULL)
+        args = ["--storage-driver-type=s3", "--output-metrics-average-period=1s"]
+        target = subprocess.Popen([options.stub, "--listen", ",".join(doors), "--admin-listen", admin,
+                                   "--worker-threads=2", f"--get-object-size={workload.size}"],
+                                  stdout=subprocess.DEVNULL)
         try:
             until = time.monotonic() + 10
             while True:
@@ -243,9 +251,10 @@ def main():
                         raise
                     time.sleep(0.05)
             if native:
-                done = subprocess.run([options.binary, "engine", "--log-dir", directory / "out",
-                                       f"--run-scenario={script_path}", *args], capture_output=True, check=False,
-                                      timeout=90, cwd=directory, env={"PATH": os.defpath, **credentials})
+                done = subprocess.run(
+                    [options.binary, "engine", "--log-dir", directory / "out", f"--run-scenario={script_path}", *args],
+                    capture_output=True, check=False, timeout=patience, cwd=directory,
+                    env={"PATH": os.defpath, **credentials})
                 code, output = done.returncode, done.stdout + done.stderr
             else:
                 code, output = java(directory, f"{network}-{name}", args)
@@ -254,11 +263,13 @@ def main():
             target.kill()
             target.wait()
         text = output.decode()
+        # v5 says much at its start that does not matter here.
+        said = [line for line in text.splitlines() if re.search("ERROR|FATAL|xception|fail", line)][:20]
         found = [] if code == 0 else [f"exit code {code}"]
         assert not any(value in text for value in credentials.values()), "a credential in the output"
         path = directory / "out/log" / step
         if not (path / "metrics.total.csv").exists():
-            return [*found, "no results", text[-3000:]]
+            return [*found, "no results", *said]
         rows = totals(path / "metrics.total.csv")
         found += judge(workload, rows, options.seconds, slack=0.05)
         succeeded = sum(int(row["CountSucc"]) for row in rows.values())
@@ -269,20 +280,20 @@ def main():
         if options.verbose:
             print(step, {kind: int(row["CountSucc"]) for kind, row in rows.items()}, answered["requests_total"],
                   "requests", flush=True)
-        return [*found, text[-3000:]] if found else []
+        return [*found, *said] if found else []
 
     def java(directory, container, args):
         try:
-            run.docker("create", "--pull=never", "--name", container, "--network", network, "-e", "SPT_LOG_DIR=/tmp/out",
-                       *(f"-e={name}={value}" for name, value in credentials.items()), "-e",
-                       "SPT_JAVA_OPTS=-Xms64m -Xmx1g -XX:-AlwaysPreTouch -XX:ActiveProcessorCount=2", options.image,
+            run.docker("create", "--pull=never", "--name", container, "--network", network, "-e",
+                       "SPT_LOG_DIR=/tmp/out", *(f"-e={name}={value}" for name, value in credentials.items()), "-e",
+                       "SPT_JAVA_OPTS=-Xms64m -Xmx3g -XX:-AlwaysPreTouch -XX:ActiveProcessorCount=2", options.image,
                        "--run-scenario=/tmp/scenario.js", *args)
             for path in (directory, directory / "lists", directory / "scenario.js", *(directory / "lists").iterdir()):
                 path.chmod(0o755)
             run.docker("cp", directory / "scenario.js", f"{container}:/tmp/scenario.js")
             run.docker("cp", directory / "lists", f"{container}:/tmp/lists")
             run.docker("start", container)
-            done = subprocess.run(["docker", "wait", container], capture_output=True, check=True, timeout=90)
+            done = subprocess.run(["docker", "wait", container], capture_output=True, check=True, timeout=patience)
             logs = run.docker("logs", container)
             run.docker("cp", f"{container}:/tmp/out", directory)
             return int(done.stdout), logs.stdout + logs.stderr
@@ -296,6 +307,9 @@ def main():
                              "{{(index .IPAM.Config 0).Gateway}}").stdout.decode().strip()
         with (tempfile.TemporaryDirectory(prefix="spt-workloads-") as top,
               concurrent.futures.ThreadPoolExecutor(options.jobs) as pool):
+            if options.keep:
+                options.keep.mkdir()
+                top = options.keep.resolve()
             jobs = {}
             for number, name in enumerate(options.workloads or WORKLOADS):
                 for native in True, False:

@@ -594,6 +594,9 @@ spt run mixed -b bench -e https://store.example -t 16 -d 2m --read-items-file it
   with at least two above zero. The step repeats a shuffled schedule of 1000
   operations, so every 1000 of them have these shares.
 - GET and STAT pick any seeded object, or any of `--read-items-file`.
+- While a phase creates the objects to read, for `mixed` or `read`, an engine
+  override of `item.input.file` is refused, since that phase would write over
+  the objects of the list.
 - DELETE removes the objects of `--delete-items-file`, then the ones that PUT
   has created, the oldest first. While there is nothing to delete, another
   operation takes its turn. That is why DELETE may have a higher percentage
@@ -2242,7 +2245,9 @@ output. `spt-engine` owns scheduling and custody through `Workload` and
 The API and display consume schema 5 rows produced by `StepMetrics`.
 
 Build the Linux test target with `cargo build --locked -p spt-bakeoff-stub`.
-Its binary name and options are unchanged. The legacy transport experiment
+Its binary name and options are unchanged. It answers reads, also of ranges, writes, uploads
+in parts, batch deletes and listings from memory, and
+[workloads.py](tests/differential/workloads.py) uses it. The legacy transport experiment
 remains in `spt-bakeoff`, which enables the optional `spt-metrics/bakeoff`
 router for its schema 1 collector probe. Neither package is required to
 build the native CLI. Check out the original revision to reproduce past

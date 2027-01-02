@@ -334,6 +334,13 @@ jobs:
           - name: Same files as v5
             java: true
             script: python3 rust/tests/differential/files.py "$binary" --jobs 4
+          - name: Same work as v5 in comparisons of speed
+            java: true
+            # Comparisons also use this target, so that it is kept.
+            keep: rust/target/release/spt-bakeoff-stub
+            script: |
+              cargo build --locked --release --manifest-path rust/Cargo.toml -p spt-bakeoff-stub
+              python3 rust/tests/differential/workloads.py "$binary" rust/target/release/spt-bakeoff-stub --jobs 2
     defaults:
       run:
         working-directory: .
@@ -372,3 +379,8 @@ jobs:
           done
       - name: Run
         run: ${{ matrix.script }}
+      - uses: actions/upload-artifact@v7
+        if: matrix.keep
+        with:
+          name: spt-bakeoff-stub-x86_64-unknown-linux-gnu
+          path: ${{ matrix.keep }}

@@ -325,3 +325,16 @@ time, one after the other, until the script or its end stops them, or beside a p
 checks what each call returns. Both have to leave the same files with the same rows, apart from
 numbers that only time decides. The [guide](../../README.md#run-steps-at-the-same-time) lists
 the differences.
+
+## Workloads for comparisons of speed
+
+```sh
+cargo build --manifest-path rust/Cargo.toml --locked --release -p spt-bakeoff-stub
+python3 -B rust/tests/differential/workloads.py rust/target/debug/spt rust/target/release/spt-bakeoff-stub
+```
+
+[workloads.py](workloads.py) defines steps for comparisons of the speed of both engines, such as
+mixed steps, pipelines, ranges, uploads in parts, deletes and listings. Here they run for some
+seconds each against a target in memory, and the results have to show the kinds, shares and rates
+of operations that the workload names, without failures, and as many requests as the target has
+counted. Nothing here measures speed.
